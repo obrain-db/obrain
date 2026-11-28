@@ -1636,6 +1636,10 @@ fn t9c_un_detenteur_tue_est_vole_par_son_pair() {
                 "apres_mort",
                 Value::String(format!("pair-{tour}").into()),
             );
+            // Relâcher le store AVANT le signal : la fermeture — et son éventuel
+            // blocage — reste ainsi couverte par le `recv_timeout` du parent. Un
+            // `join` après le signal, lui, attendrait SANS borne si `Drop` bloque.
+            drop(s);
             let _ = tx.send(());
         });
         assert!(
