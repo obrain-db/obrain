@@ -1373,9 +1373,16 @@ mod tests {
         }
         let mut ids = vec![0; nodes.len()];
         refine_lambda2(&weights, &mut ids, 0.5);
-        assert!(ids[..4].iter().all(|&id| id == ids[0]));
-        assert!(ids[4..].iter().all(|&id| id == ids[4]));
-        assert_ne!(ids[0], ids[4]);
+        // Comparaison par ENSEMBLES : ni l'ordre des nœuds, ni l'identifiant
+        // attribué à chaque côté, ni le signe global du vecteur n'interviennent.
+        let attendus = ensembles(
+            [&nodes[..4], &nodes[4..]]
+                .into_iter()
+                .enumerate()
+                .flat_map(|(c, side)| side.iter().map(move |&node| (node, c as u64))),
+        );
+        let obtenus = ensembles(nodes.iter().copied().zip(ids.iter().map(|&id| id as u64)));
+        assert_eq!(obtenus, attendus);
 
         let cut = conductances(&store, &combined)[0].conductance.unwrap();
         let refined = nodes
@@ -1391,6 +1398,106 @@ mod tests {
             lambda2_interne(&store, &refined)
                 .iter()
                 .all(|&(_, value)| value > 0.5)
+        );
+    }
+
+    /// Partition → ensemble de ses communautés (chacune un ensemble de nœuds) :
+    /// invariant par renumérotation des communautés et par ordre des nœuds.
+    fn ensembles(
+        partition: impl IntoIterator<Item = (NodeId, u64)>,
+    ) -> std::collections::BTreeSet<std::collections::BTreeSet<NodeId>> {
+        let mut groupes: std::collections::BTreeMap<u64, std::collections::BTreeSet<NodeId>> =
+            std::collections::BTreeMap::new();
+        for (node, id) in partition {
+            groupes.entry(id).or_default().insert(node);
+        }
+        groupes.into_values().collect()
+    }
+
+    /// Oracles fermés du laplacien normalisé : Kₙ a λ₂ = n/(n−1), le chemin
+    /// P₃ a le spectre {0, 1, 2}. Une arête doublée dans les deux sens ne
+    /// change pas λ₂ (mise à l'échelle uniforme des poids).
+    #[test]
+    fn lambda2_vaut_l_oracle_ferme_sur_communautes_connexes() {
+        let store = SubstrateStore::open_tempfile().unwrap();
+        let k4: [NodeId; 4] = std::array::from_fn(|_| store.create_node(&["N"]));
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                store.create_edge(k4[i], k4[j], "E");
+                store.create_edge(k4[j], k4[i], "E");
+            }
+        }
+        let p3: [NodeId; 3] = std::array::from_fn(|_| store.create_node(&["N"]));
+        store.create_edge(p3[0], p3[1], "E");
+        store.create_edge(p3[2], p3[1], "E");
+        // Arête sortante : exclue du sous-graphe induit, ne doit rien changer.
+        store.create_edge(p3[0], k4[0], "E");
+
+        let partition: FxHashMap<_, _> = k4
+            .iter()
+            .map(|&n| (n, 1))
+            .chain(p3.iter().map(|&n| (n, 2)))
+            .collect();
+        let valeurs = lambda2_interne(&store, &partition);
+        assert_eq!(valeurs.len(), 2, "{valeurs:?}");
+        assert_eq!(valeurs[0].0, 1);
+        assert!((valeurs[0].1 - 4.0 / 3.0).abs() < 1e-9, "{valeurs:?}");
+        assert_eq!(valeurs[1].0, 2);
+        assert!((valeurs[1].1 - 1.0).abs() < 1e-9, "{valeurs:?}");
+    }
+
+    /// Partition PARTIELLE : un nœud absent de la partition ne relie pas la
+    /// communauté. Ici les deux cliques ne sont jointes QUE par `hors`, absent
+    /// de la partition : le sous-graphe induit est déconnecté (λ₂ = 0 exact),
+    /// le redécoupage conserve exactement les membres et ne touche pas `hors`.
+    #[test]
+    fn partition_partielle_un_absent_ne_connecte_pas_la_communaute() {
+        let store = SubstrateStore::open_tempfile().unwrap();
+        let nodes: Vec<NodeId> = (0..8).map(|_| store.create_node(&["N"])).collect();
+        for side in [&nodes[..4], &nodes[4..]] {
+            for i in 0..4 {
+                for j in (i + 1)..4 {
+                    store.create_edge(side[i], side[j], "E");
+                }
+            }
+        }
+        let hors = store.create_node(&["N"]);
+        for &node in &nodes {
+            store.create_edge(node, hors, "E");
+        }
+        let combined: FxHashMap<_, _> = nodes.iter().map(|&n| (n, 3)).collect();
+        assert_eq!(lambda2_interne(&store, &combined), vec![(3, 0.0)]);
+
+        // Le même groupe AVEC `hors` est connexe : λ₂ > 0. Le cas précédent
+        // ne vaut donc 0 que parce que l'absent est exclu.
+        let mut avec_hors = combined.clone();
+        avec_hors.insert(hors, 3);
+        assert!(lambda2_interne(&store, &avec_hors)[0].1 > 0.0);
+
+        // Redécoupage par la procédure sur le même graphe : chaque nœud reste
+        // présent une fois, et aucune communauté rendue n'a λ₂ sous le seuil.
+        let mut params = Parameters::new();
+        params.set_float("min_lambda2", 0.5);
+        let result = LouvainAlgorithm.execute(&store, &params).unwrap();
+        let partition: FxHashMap<_, _> = result
+            .rows
+            .into_iter()
+            .map(|row| {
+                (
+                    NodeId(row[0].as_int64().unwrap() as u64),
+                    row[1].as_int64().unwrap() as u64,
+                )
+            })
+            .collect();
+        let mut attendu: Vec<_> = nodes.iter().copied().chain([hors]).collect();
+        let mut obtenu: Vec<_> = partition.keys().copied().collect();
+        attendu.sort_unstable();
+        obtenu.sort_unstable();
+        assert_eq!(obtenu, attendu);
+        assert!(
+            lambda2_interne(&store, &partition)
+                .iter()
+                .all(|&(_, value)| value >= 0.5)
         );
     }
 
