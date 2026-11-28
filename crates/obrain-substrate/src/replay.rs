@@ -627,7 +627,7 @@ fn replay_from_avec(
                     // (vec/blob) : l'ancre de chaîne n'est que la DERNIÈRE voie
                     // de lecture. Sans cette vérification, l'audit comptait
                     // 100 % des nœuds d'une base à colonnes comme des coquilles
-                    // (`label_only == node_count`, mesuré sur `codex.obrain`).
+                    // (`label_only == node_count` sur une base à colonnes, 28/11/2026).
                     if let Some(colonnes) =
                         colonnes.get_or_insert_with(|| ColonnesProprietes::ouvrir(substrate))
                         && colonnes.porte(i as u32)
@@ -763,14 +763,14 @@ impl RegimeAncres {
 
 /// Propriétés rangées EN COLONNE, vues par l'audit d'ancres du rejeu.
 ///
-/// ── POURQUOI (mesuré le 28/11/2026, base `codex.obrain`, format 3) ──
+/// ── POURQUOI (mesuré le 28/11/2026 sur une base à colonnes, format 3) ──
 ///
 /// La lecture d'une propriété suit `vec_column → blob_column → chaîne v2
 /// (`first_prop_off`) → DashMap` : la tête de chaîne est le DERNIER recours.
 /// Une chaîne de plus de `BLOB_COLUMN_THRESHOLD_BYTES` part en colonne blob, et
 /// le record du nœud garde `first_prop_off == 0` — exactement la forme que
 /// l'audit prenait pour une coquille. Mesuré : `label_only` valait
-/// `node_count` tout entier (704/704 puis 708/708) alors qu'aucune propriété
+/// `node_count` tout entier, alors qu'aucune propriété
 /// n'était perdue (validate vert, propriétés obligatoires toutes relues). Une
 /// garde qui crie sur 100 % d'une base ne porte plus aucun signal.
 ///
@@ -3024,8 +3024,8 @@ mod tests {
     ///
     /// L'audit ne connaît que `first_prop_off` : il compte donc comme coquille
     /// tout nœud dont les propriétés vivent en colonne. Mesuré sur la base de
-    /// coordination `codex.obrain` : `label_only` valait exactement
-    /// `node_count` (704/704 puis 708/708) alors que les propriétés
+    /// d'une base à colonnes : `label_only` valait exactement
+    /// `node_count` alors que les propriétés
     /// obligatoires restaient toutes lisibles.
     ///
     /// Ce témoin oppose les DEUX formes réelles dans la même base : un nœud à
