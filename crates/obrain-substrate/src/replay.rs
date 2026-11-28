@@ -1880,8 +1880,18 @@ fn apply(
         WalPayload::PropSetInline { .. }
         | WalPayload::PropRemoveInline { .. }
         | WalPayload::EdgePropSetInline { .. }
-        | WalPayload::EdgePropRemoveInline { .. }
-        | WalPayload::PropSetVersioned { .. } => Ok(Applied::Skipped),
+        | WalPayload::EdgePropRemoveInline { .. } => Ok(Applied::Skipped),
+
+        // RESERVE — jamais ecrit par aucun chemin de production. Ajoute par
+        // #411 comme fondation de la convergence CRDT (#334) et jamais cable ;
+        // le LWW de #334 vit a la lecture dans la PropsZone v2 (voir
+        // props_zone::PropsZone::est_plus_recente), pas au rejeu WAL. Si une
+        // frame existait, la sauter ici serait la bonne reponse : nous ne
+        // saurions pas quoi en faire. La variante est conservee a son indice
+        // bincode (voir doc de WalKind::PropSetVersioned) ; aucune base
+        // ouvrable aujourd'hui ne peut en contenir. decision PO
+        // bb1efb08-a31d-47e2-84cc-d8cc5ee0da28, note 8bc63396.
+        WalPayload::PropSetVersioned { .. } => Ok(Applied::Skipped),
 
         // Forme HERITEE des proprietes, adressee par `key_id`. Remplacee par
         // les variantes `*Inline`, qui portent le nom de la cle et ne
