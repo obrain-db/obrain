@@ -528,3 +528,151 @@ fn deux_observations_distinctes_formees_volontairement_survivent() {
         );
     }
 }
+
+/// TÉMOIN — les trois preuves sont DISTINCTES, et la troisième n'existe pas.
+///
+/// Sur le chemin formatif natif (head e038990e), trois notions ne doivent pas
+/// être confondues :
+///
+/// 1. IDENTITÉ D'OBSERVATION/ÉPISODE — `Engram::source_episodes` (plusieurs
+///    épisodes) et `Engram::structural_key` (cle opaque fournie par l'appelant).
+/// 2. RÉVISION DE L'INCARNATION — `Engram::revision`, avancée par `revise` /
+///    `revise_with_id` sur le MÊME `EngramId` (reconsolidation en place).
+/// 3. LIEN ORIENTÉ ENTRE DEUX ENGRAMS — n'existe pas : aucun champ
+///    `derived_from` / `superseded_by` / `ancestor` sur `Engram`, aucune arête
+///    (`DERIVED_FROM` de `consolidation.rs` relie des NŒUDS condensés, pas des
+///    engrams). C'est pourtant la preuve qu'exigerait une filiation
+///    « le fragment est une version antérieure du complet » entre deux ids.
+///
+/// Ce test établit POSITIVEMENT : `revise` avance la révision de la MÊME
+/// incarnation sans créer de second engramme ni de lien ; deux formations
+/// indépendantes qui se recouvrent restent deux engrams distincts, sans lien,
+/// avant comme après réouverture. OBSERVATION ANNEXE : la stratégie Additive de
+/// `revise` n'ajoute pas le nœud `c` au fragment — la révision n'est donc pas
+/// non plus le chemin qui « complète » le fragment.
+#[test]
+fn revision_mutate_la_meme_incarnation_sans_creer_de_lien_entre_engrammes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let chemin = dir.path().join("base");
+    {
+        let db = ObrainDB::open_substrate_observed(&chemin).expect("open");
+        let session = db.session();
+        session
+            .execute("CREATE (:Item {name:'a'}), (:Item {name:'b'}), (:Item {name:'c'})")
+            .expect("create");
+        quiesce(&db);
+        let a = id_de(&session, "a");
+        let b = id_de(&session, "b");
+        let c = id_de(&session, "c");
+        let mgr = db
+            .cognitive_engine()
+            .expect("moteur")
+            .engram_manager()
+            .expect("manager");
+
+        // 1) IDENTITÉ D'ÉPISODE : non produite (mesuré sur ce chemin).
+        let p = mgr.form_observation(&[a, b]);
+        let q = mgr.form_observation(&[a, b, c]);
+        assert_ne!(p, q, "deux incarnations distinctes");
+        let eng_p = mgr.store().get(p).expect("p");
+        let eng_q = mgr.store().get(q).expect("q");
+        assert!(
+            eng_p.source_episodes.is_empty() && eng_q.source_episodes.is_empty(),
+            "preuve 1 (épisodes) non produite par le chemin observé"
+        );
+
+        // 2) RÉVISION DE L'INCARNATION : même id, révision avancée, AUCUN second
+        //    engramme créé. Le fragment reste le fragment (Additive n'ajoute pas c).
+        let rev_avant = eng_p.revision;
+        let resultat = mgr.revise(p, &[a, b, c], 0.0).expect("revise");
+        assert_eq!(
+            resultat.engram_id, p,
+            "revision = MÊME incarnation (id inchangé), pas une filiation"
+        );
+        let eng_p_apres = mgr.store().get(p).expect("p après revise");
+        assert!(
+            eng_p_apres.revision > rev_avant,
+            "la révision canonique avance ({} → {})",
+            rev_avant,
+            eng_p_apres.revision
+        );
+        assert_eq!(
+            mgr.store().list().len(),
+            2,
+            "toujours deux engrams, pas trois"
+        );
+
+        // 3) AUCUN LIEN ORIENTÉ : p (révisé) et q (formé) restent deux engrams
+        //    distincts, sans arête ni champ qui les relie. Le fragment {a,b} et
+        //    le complet {a,b,c} coexistent : l'ambiguïté demeure, légitime.
+        let resultats = mgr.recall(&[a], 5);
+        let rendus: Vec<Vec<u64>> = resultats
+            .iter()
+            .map(|r| ensemble_trie(&r.engram.node_ids()))
+            .collect();
+        assert!(
+            rendus.contains(&ensemble_trie(&[a, b])),
+            "le fragment révisé reste rappelable (obtenu {rendus:?})"
+        );
+        assert!(
+            rendus.contains(&ensemble_trie(&[a, b, c])),
+            "le complet reste rappelable (obtenu {rendus:?})"
+        );
+        assert_eq!(
+            diagnostiquer_imbrications(&[a], &resultats).len(),
+            1,
+            "l'ambiguïté d'imbrication demeure, sans attribution"
+        );
+        db.close().expect("close");
+    }
+
+    // RÉOUVERTURE : la révision est persistée, les deux incarnations survivent,
+    // et toujours aucun lien.
+    let db2 = ObrainDB::open_substrate_observed(&chemin).expect("reopen");
+    let session2 = db2.session();
+    let a2 = id_de(&session2, "a");
+    let b2 = id_de(&session2, "b");
+    let c2 = id_de(&session2, "c");
+    let mgr2 = db2
+        .cognitive_engine()
+        .expect("moteur2")
+        .engram_manager()
+        .expect("manager2");
+    let engs2 = mgr2.store().list();
+    assert_eq!(
+        engs2.len(),
+        2,
+        "les deux incarnations survivent à la réouverture"
+    );
+    let portent_ab = engs2
+        .iter()
+        .filter(|e| ensemble_trie(&e.node_ids()) == ensemble_trie(&[a2, b2]))
+        .count();
+    let portent_abc = engs2
+        .iter()
+        .filter(|e| ensemble_trie(&e.node_ids()) == ensemble_trie(&[a2, b2, c2]))
+        .count();
+    assert_eq!(portent_ab, 1, "le fragment révisé persiste tel quel");
+    assert_eq!(portent_abc, 1, "le complet formé persiste tel quel");
+    // MESURÉ : `Engram::revision` n'est PAS durable. Avant fermeture, la révision
+    // du fragment avait bien avancé (0 → 1) sur le même id ; après réouverture,
+    // elle relit 0 — exactement comme `structural_key`. Les deux seules traces
+    // d'identité qui existent (`revision`, `structural_key`) sont en mémoire,
+    // `source_episodes` n'est jamais produit, et aucun lien orienté n'existe :
+    // aucune des trois preuves ne traverse la réouverture.
+    let rev_ab = engs2
+        .iter()
+        .find(|e| ensemble_trie(&e.node_ids()) == ensemble_trie(&[a2, b2]))
+        .map(|e| e.revision)
+        .expect("fragment présent");
+    let rev_abc = engs2
+        .iter()
+        .find(|e| ensemble_trie(&e.node_ids()) == ensemble_trie(&[a2, b2, c2]))
+        .map(|e| e.revision)
+        .expect("complet présent");
+    assert_eq!(
+        (rev_ab, rev_abc),
+        (0, 0),
+        "MESURÉ : la révision par incarnation n'est pas persistée (0 après réouverture)"
+    );
+}
