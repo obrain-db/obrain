@@ -34,7 +34,7 @@ fn verifier_octets(base: &Path, avant: BTreeMap<OsString, Vec<u8>>) {
         "la lecture seule ne crée ni ne supprime de fichier"
     );
     for (nom, octets) in avant {
-        assert!(apres[&nom] == octets, "fichier modifié : {nom:?}");
+        assert!(apres[&nom] == octets, "fichier modifié : {}", nom.display());
     }
 }
 
