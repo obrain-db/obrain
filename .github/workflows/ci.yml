@@ -10,7 +10,13 @@ name: CI
 on:
   push:
     branches: [main]
+  # `ready_for_review` : une PR ouverte en brouillon ne lance AUCUN job (#141,
+  # garde `draft == false` ci-dessous) ; sans ce type, la passer « prête »
+  # ne déclenchait rien — le contrôle du code neuf (réservé aux runs
+  # `pull_request`) n'avait lieu qu'au prochain push. opened / synchronize /
+  # reopened sont les types par défaut, conservés à l'identique.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   # ── DÉCLENCHEMENT MANUEL (2026-11-13) ────────────────────────────────────
   # #141 fait qu'une PR en draft ne lance plus aucun job : une PR draft n'a donc
   # aucune couverture CI. Ce déclenchement rend la CI lançable à la main sur une
@@ -1238,7 +1244,7 @@ jobs:
               echo "SCCACHE_CACHE_SIZE=30G"
             } >> "$GITHUB_ENV"
           fi
-      - uses: EmbarkStudios/cargo-deny-action@70f81531115945ba6eb6b941ec9d39d063438eb9 # v2.1.2
+      - uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
         with:
           command: check
       - name: Nettoyage du répertoire temporaire du job
