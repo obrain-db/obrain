@@ -53937,4 +53937,41 @@ mod reservation_tests {
         );
         assert_eq!(s.node_ids().len(), 1, "exactement un nœud vivant");
     }
+
+    /// Facette « compteur » du refus PropsZone v2 : sur le chemin NON strict
+    /// (`set_node_property`, best-effort), un refus v2 est COMPTÉ
+    /// (`v2_appends_refuses`) et la valeur replie sur la DashMap — lisible dans
+    /// la session. C'est la contrepartie du chemin STRICT qualifié par
+    /// `echec_durabilite_sur_propriete_de_construction` : le refactor de
+    /// `poser_propriete_noeud` (paramètre `strict`) ne doit pas avoir cassé le
+    /// compteur. Un refactor qui retirerait ce `fetch_add` laisserait un refus
+    /// v2 SILENCIEUX (valeur perdue au redémarrage, sans trace) : ce test est
+    /// le garde.
+    #[test]
+    fn refus_v2_non_strict_compte_et_replie_sur_la_dashmap() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path()).unwrap();
+        let n = s.create_node(&["Doc"]);
+
+        let avant = s
+            .v2_appends_refuses
+            .load(std::sync::atomic::Ordering::Relaxed);
+        ECHEC_APPEND_V2_CLE.with(|c| c.set(Some("payload")));
+        s.set_node_property(n, "payload", Value::Int64(7));
+        ECHEC_APPEND_V2_CLE.with(|c| c.set(None));
+        let apres = s
+            .v2_appends_refuses
+            .load(std::sync::atomic::Ordering::Relaxed);
+
+        assert_eq!(
+            apres - avant,
+            1,
+            "un refus v2 non strict doit être COMPTÉ, pas seulement journalisé"
+        );
+        assert_eq!(
+            s.get_node_property(n, &PropertyKey::new("payload")),
+            Some(Value::Int64(7)),
+            "le repli DashMap conserve la valeur dans la session (lisible)"
+        );
+    }
 }
