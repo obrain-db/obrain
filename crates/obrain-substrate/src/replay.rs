@@ -837,10 +837,9 @@ impl ColonnesProprietes {
                 if spec.entity_kind != EntityKind::Node || spec.dim == 0 {
                     continue;
                 }
+                // `pas = dim × taille(dtype)` : non nul dès que `dim != 0`
+                // (testé juste au-dessus) et que le dtype a une taille ≥ 1.
                 let pas = spec.slot_stride();
-                if pas == 0 {
-                    continue;
-                }
                 let Ok(zf) = substrate.open_named_zone_read_only(&spec.filename()) else {
                     continue;
                 };
@@ -867,29 +866,24 @@ impl ColonnesProprietes {
             if slot >= *n_slots {
                 continue;
             }
-            let Some(debut) = (slot as usize)
-                .checked_mul(crate::blob_column::BLOB_SLOT_STRIDE)
-                .and_then(|o| o.checked_add(crate::blob_column::BLOB_HEADER_SIZE))
-            else {
-                continue;
-            };
-            let Some(fin_entree) = debut.checked_add(crate::blob_column::BLOB_SLOT_STRIDE) else {
-                continue;
-            };
-            let Some(brut) = idx.as_slice().get(debut..fin_entree) else {
-                continue;
-            };
-            let Ok(entree) =
+            // `slot < n_slots` et `n_slots` est dérivé de la LONGUEUR réelle de
+            // l'index : la fenêtre de 16 o est toujours dans la tranche, et
+            // l'arithmétique ne peut pas déborder sur 64 bits. Une lecture POD
+            // non alignée de taille exacte est infaillible ; sur l'impossible,
+            // l'entrée vaut zéro (absente) et le nœud reste candidat.
+            let debut = crate::blob_column::BLOB_HEADER_SIZE
+                + slot as usize * crate::blob_column::BLOB_SLOT_STRIDE;
+            let brut = &idx.as_slice()[debut..debut + crate::blob_column::BLOB_SLOT_STRIDE];
+            let entree =
                 bytemuck::try_pod_read_unaligned::<crate::blob_column::BlobSlotEntry>(brut)
-            else {
-                continue;
-            };
+                    .unwrap_or_default();
             if entree.len == 0 {
                 continue;
             }
-            // MÊME BORNE QUE `BlobColumnReader::read_slot` (revue du 28/11) :
-            // sans elle, un index survivant à un `.dat` tronqué ferait taire
-            // l'alerte pour une propriété inaccessible.
+            // CONTRÔLE RÉEL CONSERVÉ : `arena_offset` est un u64 lu BRUT, son
+            // addition avec `len` PEUT déborder, et la plage doit tenir dans le
+            // `.dat` réel — sinon la propriété est inaccessible et le nœud est
+            // une coquille.
             let Some(fin_charge) = entree.arena_offset.checked_add(u64::from(entree.len)) else {
                 continue;
             };
@@ -3291,7 +3285,11 @@ mod tests {
             .flatten()
             .map(|e| e.path())
             .find(|p| {
-                let n = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let n = p
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
                 n.starts_with("substrate.blobcol.node.") && n.ends_with(".idx")
             })
             .expect("index de colonne blob de nœud");
@@ -3313,7 +3311,11 @@ mod tests {
             .flatten()
             .map(|e| e.path())
             .find(|p| {
-                let n = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let n = p
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
                 n.starts_with("substrate.veccol.node.")
             })
             .expect("zone de colonne vecteur de nœud");
@@ -3328,6 +3330,75 @@ mod tests {
                  joignable : l'audit doit crier pour chacun"
             );
         }
+    }
+
+    /// ── (2026-11-28, revue) UN ARENA_OFFSET QUI DÉBORDE RESTE UNE COQUILLE ──
+    ///
+    /// `arena_offset` est un `u64` lu BRUT : `arena_offset + len` PEUT déborder.
+    /// Ce témoin forge une entrée d'index dont l'offset vaut `u64::MAX` avec une
+    /// longueur non nulle, et exige que l'audit compte le nœud : la plage
+    /// débordée ne peut désigner aucune propriété joignable.
+    #[test]
+    fn audit_colonnes_un_arena_offset_qui_deborde_reste_une_coquille() {
+        use crate::blob_column_registry::BLOB_COLUMN_THRESHOLD_BYTES;
+        use crate::store::SubstrateStore;
+        use obrain_common::types::Value;
+        use obrain_core::graph::traits::GraphStoreMut;
+
+        let dir = tempdir().unwrap();
+        let sub_path = dir.path().join("kb");
+        let noeud = {
+            let s = SubstrateStore::create(&sub_path).unwrap();
+            let n = s.create_node(&["Colonne"]);
+            s.set_node_property(
+                n,
+                "texte",
+                Value::String("x".repeat(BLOB_COLUMN_THRESHOLD_BYTES + 32).into()),
+            );
+            s.flush().unwrap();
+            n
+        };
+
+        // Forger l'entrée d'index du nœud : arena_offset = u64::MAX, len = 1.
+        let idx = std::fs::read_dir(&sub_path)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                let n = p
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                n.starts_with("substrate.blobcol.node.") && n.ends_with(".idx")
+            })
+            .expect("index de colonne blob de nœud");
+        {
+            use std::os::unix::fs::FileExt;
+            let f = std::fs::OpenOptions::new().write(true).open(&idx).unwrap();
+            let mut entree = [0u8; crate::blob_column::BLOB_SLOT_STRIDE];
+            entree[0..8].copy_from_slice(&u64::MAX.to_le_bytes());
+            entree[8..12].copy_from_slice(&1u32.to_le_bytes());
+            let off = crate::blob_column::BLOB_HEADER_SIZE
+                + (noeud.0 as usize) * crate::blob_column::BLOB_SLOT_STRIDE;
+            f.write_all_at(&entree, off as u64).unwrap();
+        }
+
+        // ── GARDE DE NON-VACUITÉ + L'ASSERTION QUI COMPTE ──────────────────
+        // L'entrée forgée déborde bien : le contrôle conservé (checked_add)
+        // écarte la plage, et le nœud est compté comme coquille.
+        let sub = SubstrateFile::open(&sub_path).unwrap();
+        let colonnes = ColonnesProprietes::ouvrir(&sub).expect("une colonne blob existe");
+        assert!(
+            !colonnes.porte(noeud.0 as u32),
+            "arena_offset = u64::MAX, len = 1 : la plage déborde, ce n'est pas une \
+             propriété joignable"
+        );
+        let stats = replay_from(&sub, 0).unwrap();
+        assert_eq!(
+            stats.label_only_nodes, 1,
+            "le nœud dont la plage déborde est une coquille : l'audit doit crier"
+        );
     }
 
     /// LE VRAI POSITIF QUI COMPTE : la signature de coquille du 25/07. Le WAL
