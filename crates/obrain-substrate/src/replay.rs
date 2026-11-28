@@ -594,6 +594,9 @@ fn replay_from_avec(
                 }
             };
             stats.audit_slots_scanned = fin_excl.saturating_sub(debut) as u64;
+            // Vue des propriétés rangées EN COLONNE, ouverte au premier
+            // candidat seulement (voir `ColonnesProprietes`).
+            let mut colonnes: Option<Option<ColonnesProprietes>> = None;
             for i in debut..fin_excl {
                 let rec: &NodeRecord =
                     bytemuck::from_bytes(&buf[i * NodeRecord::SIZE..(i + 1) * NodeRecord::SIZE]);
@@ -620,6 +623,17 @@ fn replay_from_avec(
                 }
                 let anchor: u64 = rec.first_prop_off.to_u64();
                 if anchor == 0 {
+                    // (2026-11-28) Une propriété peut vivre EN COLONNE
+                    // (vec/blob) : l'ancre de chaîne n'est que la DERNIÈRE voie
+                    // de lecture. Sans cette vérification, l'audit comptait
+                    // 100 % des nœuds d'une base à colonnes comme des coquilles
+                    // (`label_only == node_count`, mesuré sur `codex.obrain`).
+                    if let Some(colonnes) =
+                        colonnes.get_or_insert_with(|| ColonnesProprietes::ouvrir(substrate))
+                        && colonnes.porte(i as u32)
+                    {
+                        continue;
+                    }
                     stats.label_only_nodes += 1;
                 } else if regime.ancre_pendante(anchor) {
                     stats.dangling_prop_anchors += 1;
@@ -744,6 +758,118 @@ impl RegimeAncres {
             Self::PagesV2 { .. } => "pages_v2",
             Self::OctetsHerites { .. } => "octets_herites",
         }
+    }
+}
+
+/// Propriétés rangées EN COLONNE, vues par l'audit d'ancres du rejeu.
+///
+/// ── POURQUOI (mesuré le 28/11/2026, base `codex.obrain`, format 3) ──
+///
+/// La lecture d'une propriété suit `vec_column → blob_column → chaîne v2
+/// (`first_prop_off`) → DashMap` : la tête de chaîne est le DERNIER recours.
+/// Une chaîne de plus de `BLOB_COLUMN_THRESHOLD_BYTES` part en colonne blob, et
+/// le record du nœud garde `first_prop_off == 0` — exactement la forme que
+/// l'audit prenait pour une coquille. Mesuré : `label_only` valait
+/// `node_count` tout entier (704/704 puis 708/708) alors qu'aucune propriété
+/// n'était perdue (validate vert, propriétés obligatoires toutes relues). Une
+/// garde qui crie sur 100 % d'une base ne porte plus aucun signal.
+///
+/// ── COÛT ──
+/// La liste des colonnes vient d'un `read_dir` ; aucune n'est ouverte avant le
+/// premier candidat (ancre nulle), une seule fois par rejeu. On lit l'INDEX des
+/// colonnes blob (16 o par slot, sans toucher au dat ni recalculer de CRC) et
+/// l'en-tête des colonnes vecteur pour n'examiner que le pas du slot demandé.
+struct ColonnesProprietes {
+    /// (index mmappé, nombre de slots) par colonne blob de NŒUDS.
+    blobs: Vec<(ZoneFile, u32)>,
+    /// (zone, début du payload, pas d'un slot, nombre de slots) par colonne vec.
+    vecs: Vec<(ZoneFile, usize, usize, u32)>,
+}
+
+impl ColonnesProprietes {
+    /// `None` si le store n'a aucune colonne de nœuds : l'audit garde alors son
+    /// comportement d'origine, sans coût ni changement.
+    fn ouvrir(substrate: &SubstrateFile) -> Option<Self> {
+        use crate::vec_column::EntityKind;
+        let mut blobs = Vec::new();
+        let mut vecs = Vec::new();
+        for entree in std::fs::read_dir(substrate.path()).ok()?.flatten() {
+            let nom = entree.file_name().to_string_lossy().into_owned();
+            if let Some(spec) = crate::blob_column::BlobColSpec::parse_idx_filename(&nom) {
+                if spec.entity_kind != EntityKind::Node {
+                    continue;
+                }
+                let Ok(zf) = substrate.open_named_zone(&spec.idx_filename()) else {
+                    continue;
+                };
+                let n_slots = zf
+                    .as_slice()
+                    .len()
+                    .saturating_sub(crate::blob_column::BLOB_HEADER_SIZE)
+                    / crate::blob_column::BLOB_SLOT_STRIDE;
+                blobs.push((zf, n_slots as u32));
+            } else if let Some(spec) = crate::vec_column::VecColSpec::parse_filename(&nom) {
+                if spec.entity_kind != EntityKind::Node || spec.dim == 0 {
+                    continue;
+                }
+                let Ok(zf) = substrate.open_named_zone(&spec.filename()) else {
+                    continue;
+                };
+                let Some(entete) = crate::vec_column::VecColumnHeader::try_read(zf.as_slice())
+                else {
+                    continue;
+                };
+                vecs.push((
+                    zf,
+                    crate::vec_column::HEADER_SIZE,
+                    spec.slot_stride(),
+                    entete.n_slots,
+                ));
+            }
+        }
+        if blobs.is_empty() && vecs.is_empty() {
+            return None;
+        }
+        Some(Self { blobs, vecs })
+    }
+
+    /// Le nœud `slot` porte-t-il une propriété rangée en colonne ?
+    ///
+    /// Limite connue et assumée : une colonne VECTEUR est dense (aucun marqueur
+    /// de présence par slot) ; un slot entièrement nul y est tenu pour absent.
+    /// Un nœud dont la seule propriété serait un vecteur nul resterait donc
+    /// candidat — bruit résiduel, jamais silence sur une perte réelle.
+    fn porte(&self, slot: u32) -> bool {
+        for (zf, n_slots) in &self.blobs {
+            if slot >= *n_slots {
+                continue;
+            }
+            let debut = crate::blob_column::BLOB_HEADER_SIZE
+                + slot as usize * crate::blob_column::BLOB_SLOT_STRIDE;
+            let buf = zf.as_slice();
+            let Some(brut) = buf.get(debut..debut + crate::blob_column::BLOB_SLOT_STRIDE) else {
+                continue;
+            };
+            if let Ok(entree) =
+                bytemuck::try_pod_read_unaligned::<crate::blob_column::BlobSlotEntry>(brut)
+                && entree.len != 0
+            {
+                return true;
+            }
+        }
+        for (zf, debut, pas, n_slots) in &self.vecs {
+            if slot >= *n_slots || *pas == 0 {
+                continue;
+            }
+            let depart = debut + slot as usize * pas;
+            let buf = zf.as_slice();
+            if let Some(brut) = buf.get(depart..depart + pas)
+                && brut.iter().any(|b| *b != 0)
+            {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -2840,6 +2966,92 @@ mod tests {
             stats.dangling_prop_anchors, 0,
             "et rien ne pend dans une zone neuve"
         );
+    }
+
+    /// ── (2026-11-28) L'AUDIT AVEUGLE AUX COLONNES ─────────────────────────
+    ///
+    /// La lecture d'une propriété suit `vec_column → blob_column → chaîne v2
+    /// (first_prop_off) → DashMap` : la tête de chaîne est le DERNIER recours.
+    /// Une chaîne de plus de `BLOB_COLUMN_THRESHOLD_BYTES` part en colonne
+    /// blob, et le record du nœud garde `first_prop_off == 0`.
+    ///
+    /// L'audit ne connaît que `first_prop_off` : il compte donc comme coquille
+    /// tout nœud dont les propriétés vivent en colonne. Mesuré sur la base de
+    /// coordination `codex.obrain` : `label_only` valait exactement
+    /// `node_count` (704/704 puis 708/708) alors que les propriétés
+    /// obligatoires restaient toutes lisibles.
+    ///
+    /// Ce témoin oppose les DEUX formes réelles dans la même base : un nœud à
+    /// propriété EN COLONNE (ne doit pas crier) et un nœud à LABELS NUS (doit
+    /// crier). Le second garde l'alerte vivante ; le premier seul ne prouverait
+    /// rien, puisque l'audit doit continuer à signaler une perte réelle.
+    #[test]
+    fn audit_colonnes_un_noeud_a_propriete_en_colonne_n_est_pas_une_coquille() {
+        use crate::blob_column_registry::BLOB_COLUMN_THRESHOLD_BYTES;
+        use crate::store::SubstrateStore;
+        use obrain_common::types::Value;
+        use obrain_core::graph::traits::GraphStoreMut;
+
+        let dir = tempdir().unwrap();
+        let sub_path = dir.path().join("kb");
+        let id_colonne = {
+            let s = SubstrateStore::create(&sub_path).unwrap();
+            let id_colonne = s.create_node(&["Colonne"]);
+            // Labels nus : la VRAIE coquille que l'audit doit continuer à voir.
+            s.create_node(&["Nue"]);
+            s.set_node_property(
+                id_colonne,
+                "texte",
+                Value::String("x".repeat(BLOB_COLUMN_THRESHOLD_BYTES + 32).into()),
+            );
+            s.flush().unwrap();
+            id_colonne
+        };
+
+        // ── GARDE DE NON-VACUITÉ ───────────────────────────────────────────
+        // Le défaut n'existe que si la propriété a été ROUTÉE en colonne
+        // (fichier de colonne présent) et si le record ne porte aucune ancre.
+        // Si le routage change un jour, c'est ici qu'on l'apprend — plutôt que
+        // de croire le défaut disparu tout seul.
+        assert!(
+            std::fs::read_dir(&sub_path)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .any(|e| e
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("substrate.blobcol.node.")),
+            "la fixture doit réellement produire une colonne blob de nœud"
+        );
+        {
+            let sub = SubstrateFile::open(&sub_path).unwrap();
+            let zf = sub.open_zone(crate::file::Zone::Nodes).unwrap();
+            let buf = zf.as_slice();
+            let off = (id_colonne.0 as usize) * NodeRecord::SIZE;
+            let rec: &NodeRecord = bytemuck::from_bytes(&buf[off..off + NodeRecord::SIZE]);
+            assert!(rec.is_live(), "le nœud à propriété en colonne est vivant");
+            assert_eq!(
+                rec.first_prop_off.to_u64(),
+                0,
+                "propriété en colonne ⇒ aucune ancre de chaîne : c'est la forme \
+                 exacte que l'audit prend pour une coquille"
+            );
+        }
+
+        // ── L'ASSERTION QUI COMPTE ─────────────────────────────────────────
+        let sub = SubstrateFile::open(&sub_path).unwrap();
+        let stats = replay_from(&sub, 0).unwrap();
+        assert!(
+            stats.audit_slots_scanned >= 2,
+            "l'audit doit avoir balayé les deux nœuds (balayés : {})",
+            stats.audit_slots_scanned
+        );
+        assert_eq!(
+            stats.label_only_nodes, 1,
+            "seul le nœud à labels nus est une coquille ; le nœud dont les \
+             propriétés vivent en colonne ne l'est pas"
+        );
+        assert_eq!(stats.dangling_prop_anchors, 0, "aucune ancre ici");
     }
 
     /// LE VRAI POSITIF QUI COMPTE : la signature de coquille du 25/07. Le WAL
