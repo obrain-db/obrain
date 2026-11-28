@@ -167,7 +167,7 @@ pub struct ObrainDB {
     /// Shared commit counter for auto-GC across sessions.
     pub(super) commit_counter: Arc<AtomicUsize>,
     /// Whether the database is open.
-    pub(super) is_open: RwLock<bool>,
+    pub(super) is_open: Arc<RwLock<bool>>,
     /// Change data capture log for tracking mutations.
     #[cfg(feature = "cdc")]
     pub(super) cdc_log: Arc<crate::cdc::CdcLog>,
@@ -380,11 +380,8 @@ pub struct ObrainDB {
     /// listeners écoutaient un canal que personne n'alimentait.
     #[cfg(feature = "cognitive")]
     cognitive_bus: Option<Arc<obrain_reactive::MutationBus>>,
-    /// Runtime tokio DÉDIÉ (1 worker), créé seulement si aucun runtime n'est
-    /// courant à la construction : le `Scheduler` ne lance sa tâche de
-    /// dispatch que sous un runtime (`Handle::try_current`), donc une base
-    /// ouverte depuis du code synchrone (CLI, tests) n'avait aucun listener
-    /// actif. Arrêté par `shutdown_background` (jamais bloquant) à `close()`.
+    /// Runtime dédié au dispatch observé. Son worker reste disponible même
+    /// lorsque `close()` attend depuis le runtime de l'appelant.
     #[cfg(feature = "cognitive")]
     cognitive_runtime: parking_lot::Mutex<Option<RuntimeCognitif>>,
     /// L'observateur substrat → bus, gardé pour vider son tampon à la
@@ -444,8 +441,6 @@ fn observateur_cognitif(
 fn arreter_flusher_cognitif(f: FlusherCognitif) {
     f.abort();
 }
-#[cfg(all(feature = "cognitive", target_arch = "wasm32"))]
-fn arreter_flusher_cognitif(_f: FlusherCognitif) {}
 
 /// Configuration du moteur cognitif : les défauts, ou le fichier TOML désigné
 /// par `OBRAIN_COGNITIVE_CONFIG` (2026-11-12, plan 808fa9a7). Un fichier
@@ -487,40 +482,32 @@ fn config_cognitive() -> obrain_cognitive::CognitiveConfig {
     }
 }
 
-/// Runtime porteur du dispatch cognitif quand l'appelant n'en a pas.
+/// Runtime porteur du dispatch cognitif des bases observées.
 #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
 type RuntimeCognitif = tokio::runtime::Runtime;
 /// Sous wasm32 le scheduler est synchrone : rien à porter.
 #[cfg(all(feature = "cognitive", target_arch = "wasm32"))]
 type RuntimeCognitif = ();
 
-/// Crée un runtime dédié SEULEMENT si aucun runtime tokio n'est courant.
-/// Un worker suffit : le dispatch est par lots et ne doit jamais rivaliser
-/// avec le plan chaud (plan b30650e2 : « plan cognitif asynchrone, batché »).
+/// Le worker dédié traite les lots hors du plan chaud et permet de les vider
+/// au cours d'une fermeture synchrone, même sous un runtime monothread.
 #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
-fn runtime_cognitif_dedie() -> Option<RuntimeCognitif> {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        return None;
-    }
-    match tokio::runtime::Builder::new_multi_thread()
+fn runtime_cognitif_dedie() -> Result<Option<RuntimeCognitif>> {
+    tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .thread_name("obrain-cognitif")
         .enable_all()
         .build()
-    {
-        Ok(rt) => Some(rt),
-        Err(e) => {
-            tracing::warn!(
-                error = %e,
-                "runtime cognitif dédié impossible : les listeners cognitifs resteront inactifs"
-            );
-            None
-        }
-    }
+        .map(Some)
+        .map_err(|e| {
+            obrain_common::utils::error::Error::Internal(format!(
+                "démarrage du runtime cognitif : {e}"
+            ))
+        })
 }
 #[cfg(all(feature = "cognitive", target_arch = "wasm32"))]
-fn runtime_cognitif_dedie() -> Option<RuntimeCognitif> {
-    None
+fn runtime_cognitif_dedie() -> Result<Option<RuntimeCognitif>> {
+    Ok(None)
 }
 
 /// Entre dans le runtime dédié (s'il existe) le temps de construire le
@@ -534,15 +521,12 @@ fn entrer_runtime_cognitif(_rt: &Option<RuntimeCognitif>) -> Option<()> {
     None
 }
 
-/// Arrêt NON bloquant : `Runtime::drop` bloquerait (et paniquerait depuis un
-/// contexte async) en attendant les tâches ; `shutdown_background` les
-/// abandonne et rend la main.
+/// Libère le runtime une fois le scheduler arrêté. Cet appel est aussi valide
+/// depuis un contexte async.
 #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
 fn arreter_runtime_cognitif(rt: RuntimeCognitif) {
     rt.shutdown_background();
 }
-#[cfg(all(feature = "cognitive", target_arch = "wasm32"))]
-fn arreter_runtime_cognitif(_rt: RuntimeCognitif) {}
 
 // ---------------------------------------------------------------------------
 // (V3, parade p8) Registre PROCESSUS des substrats vivants
@@ -1253,10 +1237,8 @@ impl ObrainDB {
         // Energy/Synapse stores pick up the column-native constructors.
         #[cfg(feature = "cognitive")]
         {
-            // (2026-11-12) Runtime dédié si l'appelant n'en a pas, sinon le
-            // scheduler s'accroche au runtime courant (cas du hub).
             let runtime = if observe {
-                runtime_cognitif_dedie()
+                runtime_cognitif_dedie()?
             } else {
                 None
             };
@@ -1465,7 +1447,7 @@ impl ObrainDB {
             let db = if is_read_only {
                 Self::open_substrate_read_only(db_path)?
             } else {
-                Self::open_substrate(db_path)?
+                Self::open_substrate_inner(db_path, false, observe)?
             };
             // (2026-08-31) FIX READ-ONLY PERDU SUR LE CHEMIN SUBSTRATE.
             //
@@ -1605,10 +1587,8 @@ impl ObrainDB {
             cognitive_observer,
             cognitive_flusher,
         ) = {
-            // (2026-11-12) Même câblage que `with_substrate_store` : runtime
-            // dédié hors runtime courant, bus conservé, observateur substrat.
             let runtime = if observe {
-                runtime_cognitif_dedie()
+                runtime_cognitif_dedie()?
             } else {
                 None
             };
@@ -1692,7 +1672,7 @@ impl ObrainDB {
             rdf_wal: None,
             query_cache,
             commit_counter: Arc::new(AtomicUsize::new(0)),
-            is_open: RwLock::new(true),
+            is_open: Arc::new(RwLock::new(true)),
             #[cfg(feature = "cdc")]
             cdc_log: Arc::new(crate::cdc::CdcLog::new()),
             cdc_observer_active: std::sync::atomic::AtomicBool::new(false),
@@ -1873,7 +1853,7 @@ impl ObrainDB {
             rdf_wal: None,
             query_cache,
             commit_counter: Arc::new(AtomicUsize::new(0)),
-            is_open: RwLock::new(true),
+            is_open: Arc::new(RwLock::new(true)),
             #[cfg(feature = "cdc")]
             cdc_log: Arc::new(crate::cdc::CdcLog::new()),
             cdc_observer_active: std::sync::atomic::AtomicBool::new(false),
@@ -2048,6 +2028,11 @@ impl ObrainDB {
             commit_counter: Arc::clone(&self.commit_counter),
             gc_interval: self.config.gc_interval,
             read_only: self.read_only,
+            #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
+            ouverture_observee: self
+                .cognitive_observer
+                .as_ref()
+                .map(|_| Arc::clone(&self.is_open)),
         };
 
         if let Some(ref ext_store) = self.external_store {
@@ -2243,9 +2228,9 @@ impl ObrainDB {
             .map_or(0, obrain_reactive::Scheduler::events_dispatched)
     }
 
-    /// Événements perdus parce que le dispatch a pris du retard au-delà de
-    /// la capacité du bus. Non nul = la cognition a manqué des mutations ;
-    /// l'écrivain, lui, n'a jamais attendu.
+    /// Lots de mutations perdus à cause d'un retard sur le bus. La taille
+    /// des lots varie. Le nombre exact de mutations non traitées se mesure
+    /// après fermeture en comparant les compteurs publiés et dispatchés.
     #[cfg(feature = "cognitive")]
     #[must_use]
     pub fn cognitive_events_lost(&self) -> u64 {
@@ -2254,8 +2239,8 @@ impl ObrainDB {
             .map_or(0, obrain_reactive::Scheduler::events_lost)
     }
 
-    /// Attend (au plus `timeout`) que tout événement publié ait été traité
-    /// ou compté perdu. Rend `true` si la cognition est à jour.
+    /// Attend (au plus `timeout`) que tous les événements publiés aient été
+    /// traités. Une perte constatée rend `false` immédiatement.
     ///
     /// Attente par sondage avec sommeil de 2 ms : prévue pour les tests et
     /// les imports (après un lot, avant de lire énergie ou synapses), pas
@@ -2270,8 +2255,11 @@ impl ObrainDB {
             if let Some(obs) = &self.cognitive_observer {
                 obs.vider();
             }
+            if self.cognitive_events_lost() != 0 {
+                return false;
+            }
             let publies = self.cognitive_events_published();
-            let traites = self.cognitive_events_dispatched() + self.cognitive_events_lost();
+            let traites = self.cognitive_events_dispatched();
             if traites >= publies {
                 return true;
             }
@@ -2501,15 +2489,62 @@ impl ObrainDB {
     // Lifecycle
     // =========================================================================
 
+    #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
+    fn clore_cognition(&self) -> Result<()> {
+        use obrain_common::utils::error::Error;
+
+        let Some(runtime) = self.cognitive_runtime.lock().take() else {
+            return Ok(());
+        };
+        if let Some(observateur) = &self.cognitive_observer {
+            observateur.fermer();
+        }
+        if let Some(flusher) = self.cognitive_flusher.lock().take() {
+            arreter_flusher_cognitif(flusher);
+        }
+        let drainage = self
+            ._cognitive_scheduler
+            .as_ref()
+            .and_then(|scheduler| scheduler.begin_shutdown());
+        let resultat = if let Some(tache) = drainage {
+            let (signaler, attendre) = std::sync::mpsc::channel();
+            runtime.spawn(async move {
+                let _ = signaler.send(tache.await);
+            });
+            // Le runtime dédié reste en service même lorsque l'appelant ferme
+            // la base depuis une tâche de son propre runtime monothread.
+            attendre
+                .recv()
+                .map_err(|e| Error::Internal(format!("arrêt du runtime cognitif : {e}")))
+                .and_then(|r| r.map_err(|e| Error::Internal(format!("vidage cognitif : {e}"))))
+        } else {
+            Ok(())
+        };
+        arreter_runtime_cognitif(runtime);
+        resultat?;
+
+        let publies = self.cognitive_events_published();
+        let traites = self.cognitive_events_dispatched();
+        if traites != publies {
+            return Err(Error::Internal(format!(
+                "fermeture cognitive incomplète : {traites} événements traités sur {publies} publiés"
+            )));
+        }
+        Ok(())
+    }
+
     /// Closes the database, flushing all pending writes.
     ///
     /// For persistent databases, this ensures everything is safely on disk.
     /// Called automatically when the database is dropped, but you can call
     /// it explicitly if you need to guarantee durability at a specific point.
+    /// On an observed database, close waits for commits already being
+    /// finalized. Complete direct writes through raw graph handles first.
     ///
     /// # Errors
     ///
-    /// Returns an error if the WAL can't be flushed (check disk space/permissions).
+    /// Returns an error if the WAL can't be flushed or if an observed database
+    /// closes with incompletely processed cognitive events.
     pub fn close(&self) -> Result<()> {
         let mut is_open = self.is_open.write();
         if !*is_open {
@@ -2531,22 +2566,13 @@ impl ObrainDB {
         if let Some(rt) = self.thinker_runtime.lock().take() {
             rt.shutdown();
         }
+        // Persiste les effets des listeners au même flush que le graphe.
+        #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
+        let fermeture_cognitive = self.clore_cognition();
         // Une base fermée cesse d'être « vivante » pour l'ouvreur (voir
         // `open_substrate_inner`) : la rouvrir après `close()` est permis.
         if let Some(ref p) = self.config.path {
             desinscrire_substrat_vivant(p);
-        }
-
-        // (2026-11-12) Runtime cognitif dédié : arrêt non bloquant. Les
-        // événements encore en vol sont abandonnés — la cognition est
-        // « eventually consistent », jamais une condition de fermeture.
-        #[cfg(feature = "cognitive")]
-        if let Some(f) = self.cognitive_flusher.lock().take() {
-            arreter_flusher_cognitif(f);
-        }
-        #[cfg(feature = "cognitive")]
-        if let Some(rt) = self.cognitive_runtime.lock().take() {
-            arreter_runtime_cognitif(rt);
         }
 
         // Read-only databases: just release the shared lock, no checkpointing
@@ -2596,9 +2622,11 @@ impl ObrainDB {
         // marking the database closed. Without this, reopen sees an empty
         // or stale dict and treats all previously allocated nodes/edges as
         // non-live (is_live_on_disk → false).
-        if let Some(ref sub) = self.substrate_store
-            && let Err(e) = sub.flush()
-        {
+        let flush = self
+            .substrate_store
+            .as_ref()
+            .map_or(Ok(()), |sub| sub.flush());
+        if let Err(ref e) = flush {
             tracing::error!("substrate flush during close failed: {e}");
         }
 
@@ -2621,6 +2649,17 @@ impl ObrainDB {
         self.repersister_index_vectoriels();
 
         *is_open = false;
+        #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
+        {
+            fermeture_cognitive?;
+            if self.cognitive_observer.is_some() {
+                return flush.map_err(|e| {
+                    obrain_common::utils::error::Error::Internal(format!(
+                        "flush du substrat à la fermeture : {e}"
+                    ))
+                });
+            }
+        }
         Ok(())
     }
 
@@ -3095,6 +3134,37 @@ impl FromValue for bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn quiescence_refuse_un_evenement_perdu() {
+        use obrain_cognitive::energy::{EnergyConfig, EnergyListener, EnergyStore};
+        use obrain_common::types::NodeId;
+        use obrain_reactive::{BatchConfig, MutationBus, MutationEvent, NodeSnapshot, Scheduler};
+
+        let bus = Arc::new(MutationBus::with_capacity(1));
+        let scheduler = Scheduler::new(&bus, BatchConfig::default());
+        let energie = Arc::new(EnergyStore::new(EnergyConfig::default()));
+        scheduler.register_listener(Arc::new(EnergyListener::new(energie)));
+        for id in 1..=3 {
+            assert!(bus.publish(MutationEvent::NodeCreated {
+                node: NodeSnapshot {
+                    id: NodeId(id),
+                    labels: Default::default(),
+                    properties: Vec::new()
+                },
+            }));
+        }
+        scheduler.begin_shutdown().unwrap().await.unwrap();
+
+        let mut db = ObrainDB::new_in_memory();
+        db.cognitive_bus = Some(bus);
+        db._cognitive_scheduler = Some(scheduler);
+        assert_eq!(db.cognitive_events_published(), 3);
+        assert_eq!(db.cognitive_events_dispatched(), 1);
+        assert_eq!(db.cognitive_events_lost(), 2);
+        assert!(!db.cognitive_quiesce(std::time::Duration::ZERO));
+    }
 
     #[test]
     fn test_create_in_memory_database() {

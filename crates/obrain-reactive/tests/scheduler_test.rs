@@ -231,6 +231,36 @@ async fn shutdown_drains_pending_events() {
     assert_eq!(total, 10, "shutdown should drain all pending events");
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn shutdown_reports_lag_and_drains_remaining_events_in_batches() {
+    let bus = MutationBus::with_capacity(4);
+    let scheduler = Scheduler::new(&bus, BatchConfig::new(2, Duration::from_secs(60)));
+    let (listener, batches, _rx) = RecordingListener::new("surcharge");
+    scheduler.register_listener(listener);
+    for id in 0..7 {
+        assert!(bus.publish(make_node_event(id)));
+    }
+
+    scheduler.begin_shutdown().unwrap().await.unwrap();
+
+    assert_eq!(scheduler.events_lost(), 3);
+    assert_eq!(scheduler.events_dispatched(), 4);
+    let ids: Vec<Vec<_>> = batches
+        .lock()
+        .iter()
+        .map(|batch| {
+            batch
+                .iter()
+                .map(|event| match event {
+                    MutationEvent::NodeCreated { node } => node.id.0,
+                    _ => panic!("unexpected event: {event:?}"),
+                })
+                .collect()
+        })
+        .collect();
+    assert_eq!(ids, vec![vec![3, 4], vec![5, 6]]);
+}
+
 #[tokio::test]
 async fn accepts_filter_skips_unwanted_events() {
     struct NodeOnlyListener {

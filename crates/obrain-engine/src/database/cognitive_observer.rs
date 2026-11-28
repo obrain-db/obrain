@@ -68,8 +68,9 @@ const TAMPON_MAX: usize = 4096;
 /// limite.
 pub struct CognitiveObserver {
     bus: Weak<MutationBus>,
-    /// `None` en mode direct.
-    tampon: Option<Mutex<Vec<MutationEvent>>>,
+    /// `None` en mode direct. En mode tamponné, la garde contient `None`
+    /// lorsque l'observateur a publié son dernier lot à la fermeture.
+    tampon: Option<Mutex<Option<Vec<MutationEvent>>>>,
 }
 
 impl CognitiveObserver {
@@ -97,7 +98,7 @@ impl CognitiveObserver {
         };
         let obs = Arc::new(Self {
             bus: Arc::downgrade(bus),
-            tampon: Some(Mutex::new(Vec::new())),
+            tampon: Some(Mutex::new(Some(Vec::new()))),
         });
         let pour_tache = Arc::downgrade(&obs);
         let tache = handle.spawn(async move {
@@ -115,15 +116,30 @@ impl CognitiveObserver {
     /// Nombre d'événements en attente dans le tampon (0 en mode direct).
     #[must_use]
     pub fn en_attente(&self) -> usize {
-        self.tampon.as_ref().map_or(0, |t| t.lock().len())
+        self.tampon
+            .as_ref()
+            .map_or(0, |t| t.lock().as_ref().map_or(0, Vec::len))
     }
 
     /// Publie tout de suite ce que le tampon contient (sans effet en mode
     /// direct). Appelé par la tâche de vidage et par `cognitive_quiesce`.
     pub fn vider(&self) {
         let Some(tampon) = &self.tampon else { return };
-        let lot = std::mem::take(&mut *tampon.lock());
-        self.publier_lot(lot);
+        let mut garde = tampon.lock();
+        if let Some(evenements) = garde.as_mut() {
+            self.publier_lot(std::mem::take(evenements));
+        }
+    }
+
+    /// Ferme le tampon après avoir publié son dernier lot. Le verrou évite
+    /// qu'un vidage périodique publie un lot après le signal d'arrêt.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn fermer(&self) {
+        let Some(tampon) = &self.tampon else { return };
+        let mut garde = tampon.lock();
+        if let Some(lot) = garde.take() {
+            self.publier_lot(lot);
+        }
     }
 
     fn publier_lot(&self, lot: Vec<MutationEvent>) {
@@ -144,17 +160,12 @@ impl CognitiveObserver {
                 }
             }
             Some(tampon) => {
-                let plein = {
-                    let mut t = tampon.lock();
-                    t.push(event);
-                    if t.len() >= TAMPON_MAX {
-                        Some(std::mem::take(&mut *t))
-                    } else {
-                        None
+                let mut garde = tampon.lock();
+                if let Some(evenements) = garde.as_mut() {
+                    evenements.push(event);
+                    if evenements.len() >= TAMPON_MAX {
+                        self.publier_lot(std::mem::take(evenements));
                     }
-                };
-                if let Some(lot) = plein {
-                    self.publier_lot(lot);
                 }
             }
         }
