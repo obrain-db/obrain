@@ -605,46 +605,78 @@ fn le_commit_observe_survit_au_sigkill_meme_sans_la_queue_cognitive_du_wal() {
         panic!("mesure incomplète {mesure}");
     };
     eprintln!("commit observé C={fin}, D_ack={durable_ack}, D={durable}, T={total}");
-    // Borne écrite : la fin de la frame de CE commit est couverte à son
-    // acquittement, et la queue cognitive ajoute au plus D_final - D_ack.
+    // Borne écrite. D_ack = D_final n'est PAS un invariant : c'est une mesure.
     assert!(
         fin <= durable_ack && durable_ack <= durable,
         "borne violée : C={fin} D_ack={durable_ack} D_final={durable}"
     );
-    // Domaine de ce témoin : aucune synchronisation après l'ack ne fait avancer
-    // la ligne durable (D_ack = D_final). Si ce n'est plus vrai, le témoin ne
-    // décrit plus ce scénario : il échoue plutôt que de le couvrir en silence.
-    assert_eq!(
-        *durable_ack, *durable,
-        "hors domaine du témoin : la ligne durable a avancé après l'ack \
-         (D_ack={durable_ack}, D_final={durable}) ; cas réservé à un lot distinct"
-    );
     eprintln!(
-        "queue cognitive : D_final - D_ack = {} octets (durable après cognition) ; \
-         T - D_final = {} octets (non synchronisés)",
+        "queue cognitive : D_final - D_ack = {} octets ; T - D_final = {} octets",
         durable - durable_ack,
         total - durable
     );
+
+    // Copie APRÈS le SIGKILL : les coupures ci-dessous partent toutes de là.
     let base = td.path().join("base");
-    // Ordre réel du scénario : l'enfant acquitte le commit, laisse la cognition
-    // écrire, puis est tué. Ici on ne reconstitue donc PAS l'état d'un instant
-    // précis : on prend la copie APRÈS le SIGKILL et on tronque son WAL à la
-    // frontière d'acquittement. Les autres fichiers de la copie (zones, index)
-    // ont pu évoluer après l'ack ; seul le WAL est ramené à D_ack.
-    // Témoin BORNÉ : D_ack = D_final est exigé (voir ci-dessous) ; le cas
-    // D_final > D_ack relève d'un lot distinct, avec un second écrivain.
-    let coupe = td.path().join("coupure");
-    copier_repertoire(&base, &coupe);
-    tronquer(&coupe.join("substrate.wal"), *durable_ack);
-    for chemin in [base, coupe] {
-        let db = ObrainDB::open(chemin).expect("réouverture après SIGKILL");
-        let resultat = db
+
+    // Début de la frame TxCommit de CE commit : la fin de frame `fin` la termine.
+    let debut_commit = {
+        use obrain_substrate::wal::WalPayload;
+        use obrain_substrate::wal_io::WalReader;
+        let journal = WalReader::open(&base.join("substrate.wal")).expect("lecture du WAL");
+        journal
+            .iter_from(0)
+            .find_map(|entree| {
+                let (frame, position, longueur) = entree.expect("frame valide");
+                (position + longueur as u64 == *fin
+                    && matches!(frame.payload, WalPayload::TxCommit { .. }))
+                .then_some(position)
+            })
+            .expect("la frame TxCommit de ce commit doit exister")
+    };
+
+    // Trois coupures de la même copie (SIGKILL puis WAL ramené à une borne) :
+    //   avant_txcommit : juste avant la frame du commit (il n'est pas acquitté durable) ;
+    //   ack            : D_ack (frontière de l'acquittement) ;
+    //   final          : D_final (ligne durable après la cognition).
+    let coupures = [
+        ("avant_txcommit", debut_commit),
+        ("ack", *durable_ack),
+        ("final", *durable),
+    ];
+    for (nom, longueur_wal) in coupures {
+        let copie = td.path().join(format!("coupure_{nom}"));
+        copier_repertoire(&base, &copie);
+        tronquer(&copie.join("substrate.wal"), longueur_wal);
+        let db = ObrainDB::open(&copie).expect("réouverture après SIGKILL");
+        let noeuds = match db
+            .session()
+            .execute("MATCH (n:Durable) RETURN count(n)")
+            .expect("comptage des nœuds")
+            .rows
+            .first()
+            .and_then(|r| r.first())
+        {
+            Some(Value::Int64(n)) => *n,
+            autre => panic!("comptage inattendu : {autre:?}"),
+        };
+        let liens = db
             .session()
             .execute("MATCH (a:Durable)-[:LIEN]->(b:Durable) RETURN a.k, b.k")
-            .expect("requête sur le commit récupéré");
-        assert_eq!(
-            resultat.rows,
-            vec![vec![Value::Int64(17), Value::Int64(29)]]
+            .expect("requête sur le commit récupéré")
+            .rows;
+        eprintln!("coupure {nom} (WAL={longueur_wal} octets) : noeuds={noeuds} liens={liens:?}");
+        // Atomicité : jamais une moitié de commit (un nœud sans son lien attendu).
+        assert!(
+            noeuds == 0 || noeuds == 2,
+            "coupure {nom} : commit partiel ({noeuds} nœuds)"
         );
+        if nom != "avant_txcommit" {
+            assert_eq!(
+                liens,
+                vec![vec![Value::Int64(17), Value::Int64(29)]],
+                "coupure {nom} : commit acquitté durable absent"
+            );
+        }
     }
 }
