@@ -611,6 +611,14 @@ fn le_commit_observe_survit_au_sigkill_meme_sans_la_queue_cognitive_du_wal() {
         fin <= durable_ack && durable_ack <= durable,
         "borne violée : C={fin} D_ack={durable_ack} D_final={durable}"
     );
+    // Domaine de ce témoin : aucune synchronisation après l'ack ne fait avancer
+    // la ligne durable (D_ack = D_final). Si ce n'est plus vrai, le témoin ne
+    // décrit plus ce scénario : il échoue plutôt que de le couvrir en silence.
+    assert_eq!(
+        *durable_ack, *durable,
+        "hors domaine du témoin : la ligne durable a avancé après l'ack \
+         (D_ack={durable_ack}, D_final={durable}) ; cas réservé à un lot distinct"
+    );
     eprintln!(
         "queue cognitive : D_final - D_ack = {} octets (durable après cognition) ; \
          T - D_final = {} octets (non synchronisés)",
@@ -618,8 +626,13 @@ fn le_commit_observe_survit_au_sigkill_meme_sans_la_queue_cognitive_du_wal() {
         total - durable
     );
     let base = td.path().join("base");
-    // Coupure à la frontière de L'ACQUITTEMENT (et non à D_final relevée
-    // après cognition) : c'est l'image que laisse un SIGKILL juste après l'ack.
+    // Ordre réel du scénario : l'enfant acquitte le commit, laisse la cognition
+    // écrire, puis est tué. Ici on ne reconstitue donc PAS l'état d'un instant
+    // précis : on prend la copie APRÈS le SIGKILL et on tronque son WAL à la
+    // frontière d'acquittement. Les autres fichiers de la copie (zones, index)
+    // ont pu évoluer après l'ack ; seul le WAL est ramené à D_ack.
+    // Témoin BORNÉ : D_ack = D_final est exigé (voir ci-dessous) ; le cas
+    // D_final > D_ack relève d'un lot distinct, avec un second écrivain.
     let coupe = td.path().join("coupure");
     copier_repertoire(&base, &coupe);
     tronquer(&coupe.join("substrate.wal"), *durable_ack);
