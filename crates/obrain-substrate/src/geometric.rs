@@ -98,7 +98,7 @@ use obrain_core::graph::Direction;
 use obrain_core::graph::traits::GraphStore;
 use rayon::prelude::*;
 
-use crate::error::SubstrateResult;
+use crate::error::{SubstrateError, SubstrateResult};
 use crate::record::edge_flags;
 use crate::store::SubstrateStore;
 
@@ -287,11 +287,21 @@ pub struct RicciRefreshStats {
 ///
 /// Returns [`RicciRefreshStats`] covering the full run.
 ///
+/// Run with exclusive access to the database and no concurrent graph edits.
+/// Opening a database does not trigger this maintenance operation.
+///
 /// The function is intended to be triggered:
 /// * on initial substrate import (T15 migration),
 /// * periodically by the Dreamer thinker,
 /// * manually via a maintenance CLI entry.
 pub fn refresh_all_ricci(store: &SubstrateStore) -> SubstrateResult<RicciRefreshStats> {
+    store.exiger_ecriture("recalcul de la courbure de Ricci")?;
+    if store.avec_substrate(crate::file::SubstrateFile::est_ecriture_partagee) {
+        return Err(SubstrateError::Internal(
+            "recalcul de la courbure de Ricci : ouvrir la base en écriture exclusive".into(),
+        ));
+    }
+
     // ---- Phase 1: neighbourhoods ---------------------------------------
     //
     // Only nodes that actually appear as an endpoint need neighbourhood
@@ -401,10 +411,12 @@ pub fn refresh_all_ricci(store: &SubstrateStore) -> SubstrateResult<RicciRefresh
         stats.negative_fraction = neg as f32 / stats.edges_visited as f32;
         stats.positive_fraction = pos as f32 / stats.edges_visited as f32;
     }
-    // Le recalcul est effectif : on persiste la version de formule (#346).
-    // Posé APRÈS le succès, jamais avant — une coupure au milieu laisse
-    // l'ancienne version (donc un avertissement à la prochaine lecture).
-    store.marquer_ricci_formule_a_jour()?;
+    if !store.ricci_formule_a_jour() {
+        // Le marqueur n'est publiable qu'après la synchronisation des mises
+        // à jour dans le WAL, y compris en mode groupé.
+        store.fsync_wal()?;
+        store.marquer_ricci_formule_a_jour()?;
+    }
     Ok(stats)
 }
 
@@ -646,6 +658,9 @@ fn compute_ricci_from_neighbourhoods(
 /// have ensured the underlying edges are fresh (via
 /// [`refresh_all_ricci`] or [`refresh_stale_edges`]).
 ///
+/// Returns `None` when the persisted formula still needs a full refresh.
+/// Run `obrain enrich <database> --ricci` before reading an older database.
+///
 /// Returns `None` if the node has zero live incident edges (dangling
 /// or removed). On an isolated node `κ(v)` is undefined; returning
 /// `None` lets callers branch on "unknown" instead of picking a
@@ -656,6 +671,23 @@ fn compute_ricci_from_neighbourhoods(
 /// default weight 0 (freshly-created edges before any Hebbian update),
 /// the function falls back to unweighted arithmetic mean.
 pub fn node_curvature(store: &SubstrateStore, node: NodeId) -> Option<f32> {
+    if !ricci_formule_lisible(store) {
+        return None;
+    }
+    node_curvature_fresh_formula(store, node)
+}
+
+const RICCI_PERIME: &str = "courbure de Ricci périmée : exécutez obrain enrich <base> --ricci";
+
+fn ricci_formule_lisible(store: &SubstrateStore) -> bool {
+    let valide = store.ricci_formule_a_jour();
+    if !valide {
+        AVERTI_RICCI_PERIME.get_or_init(|| tracing::warn!("{RICCI_PERIME}"));
+    }
+    valide
+}
+
+fn node_curvature_fresh_formula(store: &SubstrateStore, node: NodeId) -> Option<f32> {
     let mut sum_kw = 0.0_f64;
     let mut sum_w = 0.0_f64;
     let mut count = 0usize;
@@ -692,24 +724,16 @@ pub fn node_curvature(store: &SubstrateStore, node: NodeId) -> Option<f32> {
 ///
 /// Useful for feeding a bottleneck-detector loop that wants to scan
 /// the whole graph after a batch Ricci refresh.
+/// Returns an error when the persisted formula needs a full refresh.
 pub fn compute_all_node_curvatures(
     store: &SubstrateStore,
 ) -> SubstrateResult<HashMap<NodeId, f32>> {
-    // Les `ricci_u8` lus ici sont ceux persistés par `refresh_all_ricci` /
-    // `refresh_stale_edges`. Une base antérieure à #305 porte l'ANCIENNE
-    // formule : on le signale une fois, sans bloquer (recalcul à la demande).
-    // Contrôle en AMONT de la boucle : `node_curvature` est appelé par nœud,
-    // relire le sidecar à chaque appel serait une régression O(V) en E/S.
-    if !store.ricci_formule_a_jour() {
-        AVERTI_RICCI_PERIME.get_or_init(|| {
-            tracing::warn!(
-                "courbure de Ricci périmée : la formule a changé (#305), relancez refresh_all_ricci sur cette base"
-            );
-        });
+    if !ricci_formule_lisible(store) {
+        return Err(SubstrateError::Internal(RICCI_PERIME.into()));
     }
     let mut out: HashMap<NodeId, f32> = HashMap::new();
     for nid in GraphStore::node_ids(store) {
-        if let Some(k) = node_curvature(store, nid) {
+        if let Some(k) = node_curvature_fresh_formula(store, nid) {
             out.insert(nid, k);
         }
     }
@@ -1118,6 +1142,7 @@ pub fn compute_all_forman(store: &SubstrateStore) -> SubstrateResult<HashMap<Edg
 /// below `threshold`. Input `threshold` is on the same `[-1, 1]` scale
 /// as [`node_curvature`]. Results sorted ascending (most negative first)
 /// so the Dreamer Thinker picks the worst bridges first.
+/// An older formula awaiting refresh produces an empty result.
 ///
 /// Useful upstream of synapse-proposal logic: a node with strongly
 /// negative curvature sits on a narrow community boundary and is a
@@ -1795,33 +1820,69 @@ mod tests {
     }
 
     #[test]
-    fn compute_all_node_curvatures_avertit_une_base_perimee() {
-        let (_td, s) = store();
-        // Base neuve : pas de marqueur → `compute_all_node_curvatures` passe
-        // par le bloc d'avertissement (couverture du chemin « formule périmée »).
-        let _ = compute_all_node_curvatures(&s).expect("curvatures (base vide)");
+    fn les_courbures_d_une_base_perimee_restent_indisponibles_jusqu_au_recalcul() {
+        let (td, s) = store();
+        let a = s.create_node(&["N"]);
+        let b = s.create_node(&["N"]);
+        let c = s.create_node(&["N"]);
+        link(&s, a, b);
+        link(&s, b, c);
+        link(&s, c, a);
+        s.flush().unwrap();
+        drop(s);
+
+        let dir = td.path().join("ricci");
+        let marqueur = dir.join("substrate.ricci.version");
+        std::fs::write(&marqueur, b"version=1\n").unwrap();
+        let s = SubstrateStore::open_read_only(&dir).unwrap();
+        assert_eq!(node_curvature(&s, a), None);
+        assert!(
+            compute_all_node_curvatures(&s)
+                .unwrap_err()
+                .to_string()
+                .contains("obrain enrich")
+        );
+        assert!(bottleneck_nodes(&s, 1.0).is_empty());
+        assert!(matches!(
+            refresh_all_ricci(&s),
+            Err(SubstrateError::LectureSeule { .. })
+        ));
+        assert_eq!(std::fs::read(&marqueur).unwrap(), b"version=1\n");
+        drop(s);
+
+        let s = SubstrateStore::open_with_mode(&dir, crate::wal_io::SyncMode::Group).unwrap();
+        let fsyncs_avant = s.wal_fsyncs();
+        refresh_all_ricci(&s).unwrap();
+        assert!(s.wal_fsyncs() > fsyncs_avant);
+        assert!(node_curvature(&s, a).unwrap() > 0.49);
+        drop(s);
+
+        let s = SubstrateStore::open_read_only(&dir).unwrap();
+        let courbures = compute_all_node_curvatures(&s).unwrap();
+        assert_eq!(courbures.len(), 3);
+        assert!(courbures.values().all(|k| (*k - 0.5).abs() < 0.01));
     }
 
     #[test]
-    fn marquer_ricci_formule_a_jour_couvre_les_chemins_d_erreur() {
+    fn la_courbure_ricci_est_disponible_apres_recalcul_en_memoire() {
+        let s = SubstrateStore::open_memory().unwrap();
+        let a = s.create_node(&["N"]);
+        let b = s.create_node(&["N"]);
+        link(&s, a, b);
+        assert_eq!(node_curvature(&s, a), None);
+        refresh_all_ricci(&s).unwrap();
+        assert!(node_curvature(&s, a).is_some());
+    }
+
+    #[test]
+    fn un_echec_de_publication_ne_valide_pas_la_version_ricci() {
         let (td, s) = store();
         let dir = td.path().join("ricci");
         let chemin = dir.join("substrate.ricci.version");
-        let temporaire = dir.join("substrate.ricci.version.tmp");
-        // 1. File::create échoue : le chemin .tmp est un répertoire (EISDIR).
-        std::fs::create_dir_all(&temporaire).unwrap();
-        assert!(
-            s.marquer_ricci_formule_a_jour().is_err(),
-            "File::create sur un répertoire doit échouer"
-        );
-        std::fs::remove_dir_all(&temporaire).unwrap();
-        // 2. rename échoue : la destination est un répertoire non vide.
         std::fs::create_dir_all(&chemin).unwrap();
         std::fs::write(chemin.join("occupe"), b"x").unwrap();
-        assert!(
-            s.marquer_ricci_formule_a_jour().is_err(),
-            "rename vers un répertoire non vide doit échouer"
-        );
+        assert!(refresh_all_ricci(&s).is_err());
+        assert!(!s.ricci_formule_a_jour());
     }
 
     /// Trefoil graph — three triangles `{A1,A2,A3}`, `{B1,B2,B3}`,
