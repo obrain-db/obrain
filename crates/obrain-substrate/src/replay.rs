@@ -774,15 +774,35 @@ impl RegimeAncres {
 /// n'était perdue (validate vert, propriétés obligatoires toutes relues). Une
 /// garde qui crie sur 100 % d'une base ne porte plus aucun signal.
 ///
+/// ── CE QUE L'AUDIT DOIT VÉRIFIER AVANT DE SE TAIRE (revue du 28/11) ──
+///
+/// Conclure « propriété en colonne » sur le seul `len != 0` de l'index serait
+/// pire que le bruit qu'on corrige : un index survivant à un `.dat` absent ou
+/// tronqué décrit une propriété INACCESSIBLE — `BlobColumnReader::read_slot`,
+/// comme le chemin d'écriture, refusent une plage hors du fichier. On applique
+/// donc la MÊME borne (`arena_offset + len <= longueur du .dat`, arithmétique
+/// vérifiée) avant de tenir le nœud pour porteur.
+///
 /// ── COÛT ──
 /// La liste des colonnes vient d'un `read_dir` ; aucune n'est ouverte avant le
-/// premier candidat (ancre nulle), une seule fois par rejeu. On lit l'INDEX des
-/// colonnes blob (16 o par slot, sans toucher au dat ni recalculer de CRC) et
-/// l'en-tête des colonnes vecteur pour n'examiner que le pas du slot demandé.
+/// premier candidat (ancre nulle), une seule fois par rejeu. Les zones sont
+/// ouvertes en LECTURE SEULE (`open_named_zone_read_only` : l'audit ne crée
+/// jamais un fichier absent). On lit l'INDEX des colonnes blob (16 o par slot,
+/// sans toucher au `.dat` ni recalculer de CRC) et, pour une colonne vecteur,
+/// le seul pas du slot demandé. Aucun CRC de colonne entière n'est payé.
+///
+/// ── LIMITE ASSUMÉE ──
+/// Une colonne VECTEUR est dense : aucun marqueur de présence par slot. Un slot
+/// entièrement nul y est tenu pour absent, donc un nœud dont la SEULE propriété
+/// serait un vecteur nul resterait candidat — bruit résiduel, jamais silence
+/// sur une perte réelle. Le cas blob, lui, est exact : `len == 0` signifie
+/// « jamais écrit ».
 struct ColonnesProprietes {
-    /// (index mmappé, nombre de slots) par colonne blob de NŒUDS.
-    blobs: Vec<(ZoneFile, u32)>,
-    /// (zone, début du payload, pas d'un slot, nombre de slots) par colonne vec.
+    /// (index mmappé en lecture seule, entrées lisibles, longueur du `.dat`)
+    /// par colonne blob de NŒUDS.
+    blobs: Vec<(ZoneFile, u32, u64)>,
+    /// (zone en lecture seule, début du payload, pas d'un slot, slots lisibles)
+    /// par colonne vecteur de NŒUDS.
     vecs: Vec<(ZoneFile, usize, usize, u32)>,
 }
 
@@ -799,32 +819,40 @@ impl ColonnesProprietes {
                 if spec.entity_kind != EntityKind::Node {
                     continue;
                 }
-                let Ok(zf) = substrate.open_named_zone(&spec.idx_filename()) else {
+                // LECTURE SEULE : l'audit ne crée jamais une zone absente.
+                let Ok(idx) = substrate.open_named_zone_read_only(&spec.idx_filename()) else {
                     continue;
                 };
-                let n_slots = zf
+                let n_slots = idx
                     .as_slice()
                     .len()
                     .saturating_sub(crate::blob_column::BLOB_HEADER_SIZE)
                     / crate::blob_column::BLOB_SLOT_STRIDE;
-                blobs.push((zf, n_slots as u32));
+                // Longueur RÉELLE du `.dat` : c'est elle que borne `read_slot`.
+                let dat_len = std::fs::metadata(substrate.path().join(spec.dat_filename()))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                blobs.push((idx, n_slots as u32, dat_len));
             } else if let Some(spec) = crate::vec_column::VecColSpec::parse_filename(&nom) {
                 if spec.entity_kind != EntityKind::Node || spec.dim == 0 {
                     continue;
                 }
-                let Ok(zf) = substrate.open_named_zone(&spec.filename()) else {
+                let pas = spec.slot_stride();
+                if pas == 0 {
+                    continue;
+                }
+                let Ok(zf) = substrate.open_named_zone_read_only(&spec.filename()) else {
                     continue;
                 };
-                let Some(entete) = crate::vec_column::VecColumnHeader::try_read(zf.as_slice())
-                else {
-                    continue;
-                };
-                vecs.push((
-                    zf,
-                    crate::vec_column::HEADER_SIZE,
-                    spec.slot_stride(),
-                    entete.n_slots,
-                ));
+                // Borné par la LONGUEUR LISIBLE et non par l'en-tête : après un
+                // arrêt brutal, l'en-tête peut être en retard sur un payload
+                // déjà écrit, et un slot valide serait déclaré absent.
+                let n_slots = zf
+                    .as_slice()
+                    .len()
+                    .saturating_sub(crate::vec_column::HEADER_SIZE)
+                    / pas;
+                vecs.push((zf, crate::vec_column::HEADER_SIZE, pas, n_slots as u32));
             }
         }
         if blobs.is_empty() && vecs.is_empty() {
@@ -833,27 +861,39 @@ impl ColonnesProprietes {
         Some(Self { blobs, vecs })
     }
 
-    /// Le nœud `slot` porte-t-il une propriété rangée en colonne ?
-    ///
-    /// Limite connue et assumée : une colonne VECTEUR est dense (aucun marqueur
-    /// de présence par slot) ; un slot entièrement nul y est tenu pour absent.
-    /// Un nœud dont la seule propriété serait un vecteur nul resterait donc
-    /// candidat — bruit résiduel, jamais silence sur une perte réelle.
+    /// Le nœud `slot` porte-t-il une propriété rangée en colonne ET joignable ?
     fn porte(&self, slot: u32) -> bool {
-        for (zf, n_slots) in &self.blobs {
+        for (idx, n_slots, dat_len) in &self.blobs {
             if slot >= *n_slots {
                 continue;
             }
-            let debut = crate::blob_column::BLOB_HEADER_SIZE
-                + slot as usize * crate::blob_column::BLOB_SLOT_STRIDE;
-            let buf = zf.as_slice();
-            let Some(brut) = buf.get(debut..debut + crate::blob_column::BLOB_SLOT_STRIDE) else {
+            let Some(debut) = (slot as usize)
+                .checked_mul(crate::blob_column::BLOB_SLOT_STRIDE)
+                .and_then(|o| o.checked_add(crate::blob_column::BLOB_HEADER_SIZE))
+            else {
                 continue;
             };
-            if let Ok(entree) =
+            let Some(fin_entree) = debut.checked_add(crate::blob_column::BLOB_SLOT_STRIDE) else {
+                continue;
+            };
+            let Some(brut) = idx.as_slice().get(debut..fin_entree) else {
+                continue;
+            };
+            let Ok(entree) =
                 bytemuck::try_pod_read_unaligned::<crate::blob_column::BlobSlotEntry>(brut)
-                && entree.len != 0
-            {
+            else {
+                continue;
+            };
+            if entree.len == 0 {
+                continue;
+            }
+            // MÊME BORNE QUE `BlobColumnReader::read_slot` (revue du 28/11) :
+            // sans elle, un index survivant à un `.dat` tronqué ferait taire
+            // l'alerte pour une propriété inaccessible.
+            let Some(fin_charge) = entree.arena_offset.checked_add(u64::from(entree.len)) else {
+                continue;
+            };
+            if fin_charge <= *dat_len {
                 return true;
             }
         }
@@ -861,9 +901,16 @@ impl ColonnesProprietes {
             if slot >= *n_slots || *pas == 0 {
                 continue;
             }
-            let depart = debut + slot as usize * pas;
-            let buf = zf.as_slice();
-            if let Some(brut) = buf.get(depart..depart + pas)
+            let Some(depart) = (slot as usize)
+                .checked_mul(*pas)
+                .and_then(|o| o.checked_add(*debut))
+            else {
+                continue;
+            };
+            let Some(fin) = depart.checked_add(*pas) else {
+                continue;
+            };
+            if let Some(brut) = zf.as_slice().get(depart..fin)
                 && brut.iter().any(|b| *b != 0)
             {
                 return true;
@@ -3050,6 +3097,117 @@ mod tests {
             stats.label_only_nodes, 1,
             "seul le nœud à labels nus est une coquille ; le nœud dont les \
              propriétés vivent en colonne ne l'est pas"
+        );
+        assert_eq!(stats.dangling_prop_anchors, 0, "aucune ancre ici");
+    }
+
+    /// ── (2026-11-28, revue) UN INDEX SANS DAT NE DOIT PAS FAIRE TAIRE L'ALERTE ──
+    ///
+    /// `ColonnesProprietes::porte` concluait sur le seul `len != 0` de l'index
+    /// blob. Or `BlobColumnReader::read_slot` — et le chemin d'écriture —
+    /// refusent une plage hors du `.dat` : un index survivant à un `.dat`
+    /// absent ou tronqué décrit une propriété **inaccessible**. Conclure
+    /// « propriété en colonne » sur le seul index ferait taire l'alerte pour un
+    /// nœud réellement sans propriété lisible : la coquille redeviendrait
+    /// invisible, ce qui est pire que le bruit qu'on corrige.
+    ///
+    /// Le témoin tronque le `.dat` sans toucher à l'index, vérifie que la
+    /// colonne est bien ILLISIBLE (`BlobColumnReader::open` rend `None`) tandis
+    /// que l'entrée d'index reste non vide, puis exige que les DEUX nœuds —
+    /// celui dont la propriété n'est plus joignable et celui à labels nus —
+    /// soient comptés.
+    #[test]
+    fn audit_colonnes_un_index_sans_dat_ne_fait_pas_taire_l_alerte() {
+        use crate::blob_column_registry::BLOB_COLUMN_THRESHOLD_BYTES;
+        use crate::store::SubstrateStore;
+        use obrain_common::types::Value;
+        use obrain_core::graph::traits::GraphStoreMut;
+
+        let dir = tempdir().unwrap();
+        let sub_path = dir.path().join("kb");
+        {
+            let s = SubstrateStore::create(&sub_path).unwrap();
+            let id = s.create_node(&["Colonne"]);
+            s.create_node(&["Nue"]);
+            s.set_node_property(
+                id,
+                "texte",
+                Value::String("x".repeat(BLOB_COLUMN_THRESHOLD_BYTES + 32).into()),
+            );
+            s.flush().unwrap();
+        }
+
+        // Le `.dat` des colonnes blob de NŒUDS disparaît (tronqué à zéro) ;
+        // l'index, lui, garde ses entrées — c'est la panne qu'un désalignement
+        // de fichiers laisse derrière lui.
+        let mut tronques = 0usize;
+        for entree in std::fs::read_dir(&sub_path).unwrap().flatten() {
+            let nom = entree.file_name().to_string_lossy().into_owned();
+            if nom.starts_with("substrate.blobcol.node.") && nom.ends_with(".dat") {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(entree.path())
+                    .unwrap();
+                tronques += 1;
+            }
+        }
+        assert_eq!(tronques, 1, "la fixture doit tronquer exactement un .dat");
+
+        // ── GARDE DE NON-VACUITÉ ───────────────────────────────────────────
+        let sub = SubstrateFile::open(&sub_path).unwrap();
+        {
+            let mut vus = 0usize;
+            for entree in std::fs::read_dir(&sub_path).unwrap().flatten() {
+                let nom = entree.file_name().to_string_lossy().into_owned();
+                let Some(spec) = crate::blob_column::BlobColSpec::parse_idx_filename(&nom) else {
+                    continue;
+                };
+                if spec.entity_kind != crate::vec_column::EntityKind::Node {
+                    continue;
+                }
+                vus += 1;
+                // L'index porte toujours une entrée NON VIDE…
+                let idx = sub.open_named_zone_read_only(&spec.idx_filename()).unwrap();
+                let buf = idx.as_slice();
+                let mut non_vides = 0usize;
+                let mut slot = 0usize;
+                while let Some(brut) = buf.get(
+                    crate::blob_column::BLOB_HEADER_SIZE
+                        + slot * crate::blob_column::BLOB_SLOT_STRIDE
+                        ..crate::blob_column::BLOB_HEADER_SIZE
+                            + (slot + 1) * crate::blob_column::BLOB_SLOT_STRIDE,
+                ) {
+                    let e =
+                        bytemuck::try_pod_read_unaligned::<crate::blob_column::BlobSlotEntry>(brut)
+                            .unwrap();
+                    if e.len != 0 {
+                        non_vides += 1;
+                    }
+                    slot += 1;
+                }
+                assert!(
+                    non_vides > 0,
+                    "l'index doit garder son entrée : c'est elle qui trompe l'audit"
+                );
+                // …et la colonne est pourtant ILLISIBLE : c'est le fait qui
+                // autorise à dire que la propriété n'est plus joignable.
+                assert!(
+                    crate::blob_column::BlobColumnReader::open(&sub, spec)
+                        .unwrap()
+                        .is_none(),
+                    "un .dat tronqué doit rendre la colonne illisible"
+                );
+            }
+            assert_eq!(vus, 1, "une seule colonne blob de nœuds dans la fixture");
+        }
+
+        // ── L'ASSERTION QUI COMPTE ─────────────────────────────────────────
+        let stats = replay_from(&sub, 0).unwrap();
+        assert_eq!(
+            stats.label_only_nodes, 2,
+            "les DEUX nœuds sont sans propriété joignable : celui dont le .dat a \
+             disparu et celui à labels nus — l'audit ne doit pas se taire"
         );
         assert_eq!(stats.dangling_prop_anchors, 0, "aucune ancre ici");
     }
