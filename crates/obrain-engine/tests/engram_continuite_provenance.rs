@@ -549,7 +549,10 @@ fn deux_observations_distinctes_formees_volontairement_survivent() {
 /// indépendantes qui se recouvrent restent deux engrams distincts, sans lien,
 /// avant comme après réouverture. OBSERVATION ANNEXE : la stratégie Additive de
 /// `revise` n'ajoute pas le nœud `c` au fragment — la révision n'est donc pas
-/// non plus le chemin qui « complète » le fragment.
+/// non plus le chemin qui « complète » le fragment. PORTÉE : ce témoin exerce le
+/// chemin GÉNÉRIQUE (`open_substrate_observed`, sans `attach_substrate_natif`) ;
+/// la révision d'observation DURABLE du chemin natif est couverte par
+/// `engram_incarnation_durable.rs` (#441), et reste PAR INCARNATION.
 #[test]
 fn revision_mutate_la_meme_incarnation_sans_creer_de_lien_entre_engrammes() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -654,12 +657,15 @@ fn revision_mutate_la_meme_incarnation_sans_creer_de_lien_entre_engrammes() {
         .count();
     assert_eq!(portent_ab, 1, "le fragment révisé persiste tel quel");
     assert_eq!(portent_abc, 1, "le complet formé persiste tel quel");
-    // MESURÉ : `Engram::revision` n'est PAS durable. Avant fermeture, la révision
-    // du fragment avait bien avancé (0 → 1) sur le même id ; après réouverture,
-    // elle relit 0 — exactement comme `structural_key`. Les deux seules traces
-    // d'identité qui existent (`revision`, `structural_key`) sont en mémoire,
-    // `source_episodes` n'est jamais produit, et aucun lien orienté n'existe :
-    // aucune des trois preuves ne traverse la réouverture.
+    // MESURÉ, chemin GÉNÉRIQUE : `Engram::revision` n'est pas durable — avant
+    // fermeture elle a avancé (0→1) sur le même id, après réouverture elle relit
+    // 0, exactement comme `structural_key` (None). DISTINCTION À CONSERVER : le
+    // chemin NATIF (`attach_substrate_natif`, #441) persiste une révision
+    // d'OBSERVATION distincte (`observation_revision`) portée par le nœud
+    // d'incarnation — mais elle est PAR INCARNATION (même `EngramId`), donc elle
+    // n'est pas non plus un lien entre deux engrams. Aucun lien orienté n'existe,
+    // `source_episodes` n'est jamais produit : la filiation entre deux EngramId
+    // reste sans preuve, sur les deux chemins.
     let rev_ab = engs2
         .iter()
         .find(|e| ensemble_trie(&e.node_ids()) == ensemble_trie(&[a2, b2]))
