@@ -96,7 +96,6 @@ fn lancer_enfant(cas: &str, env: &str, dir: &Path) -> std::process::Child {
         .args([cas, "--exact", "--nocapture"])
         .env(env, dir)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
         .spawn()
         .expect("spawn enfant")
 }
@@ -477,4 +476,148 @@ fn une_coupure_simulee_ne_garde_que_les_commits_durables() {
         0,
         "des écritures jamais commitées sont réapparues après la coupure simulée"
     );
+}
+
+// #415 : le runtime à un seul fil permet de laisser les observations en attente
+// jusqu’à l’acquittement, puis d’exécuter les vrais listeners sans toucher au WAL.
+#[cfg(feature = "cognitive")]
+const ENV_OBSERVE: &str = "OBRAIN_TEST_KILL9_OBSERVE";
+
+#[cfg(feature = "cognitive")]
+#[test]
+fn enfant_commite_puis_laisse_ecrire_la_cognition() {
+    use obrain_substrate::wal::WalPayload;
+    use obrain_substrate::wal_io::WalReader;
+
+    let Ok(dir) = std::env::var(ENV_OBSERVE) else {
+        return;
+    };
+    let dir = Path::new(&dir);
+    let base = dir.join("base");
+    let wal = base.join("substrate.wal");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime cognitif");
+    let (db, fin, durable_ack, ancre) = {
+        let _runtime = runtime.enter();
+        let db = ObrainDB::open_substrate_observed(&base).expect("open observé");
+        let mut s = db.session();
+        s.begin_transaction().expect("begin");
+        s.execute("CREATE (:Durable {k: 17})-[:LIEN]->(:Durable {k: 29})")
+            .expect("create observé");
+        s.commit().expect("commit observé");
+        let sub = db.substrate_handle().expect("substrat");
+        let fin = sub
+            .frontiere_du_commit_du_fil()
+            .expect("frontière du commit applicatif");
+        let durable_ack = db.wal_octets_durables().expect("frontière durable à l’ack");
+        assert_eq!(db.cognitive_events_dispatched(), 0);
+        assert!(
+            fin > 0 && fin <= durable_ack,
+            "C={fin}, D_ack={durable_ack}"
+        );
+        let ancre = sub.writer().wal().ancre();
+        (db, fin, durable_ack, ancre)
+    };
+
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let publies = db.cognitive_events_published();
+                if publies > 0 && db.cognitive_events_dispatched() == publies {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("le dispatch cognitif doit aboutir");
+    });
+    assert_eq!(db.cognitive_events_lost(), 0);
+    let sub = db.substrate_handle().expect("substrat");
+    assert_eq!(
+        sub.writer().wal().ancre(),
+        ancre,
+        "les frontières se comparent dans la même génération"
+    );
+    let durable = db
+        .wal_octets_durables()
+        .expect("frontière durable après cognition");
+    let journal = WalReader::open(&wal).expect("lecture des frames du WAL");
+    let total = journal.len() as u64;
+    assert!(
+        fin <= durable && durable < total,
+        "scénario discriminant C={fin}, D_ack={durable_ack}, D={durable}, T={total}"
+    );
+    assert!(
+        journal.iter_from(0).any(|entree| {
+            let (frame, position, longueur) = entree.expect("frame valide");
+            position + longueur as u64 == fin
+                && matches!(frame.payload, WalPayload::TxCommit { .. })
+        }),
+        "la frontière doit être la fin d’une frame de commit"
+    );
+    assert!(
+        journal.iter_from(durable).any(|entree| matches!(
+            entree.expect("frame valide").0.payload,
+            WalPayload::EnergyReinforce { .. } | WalPayload::SynapseReinforce { .. }
+        )),
+        "une vraie écriture cognitive doit figurer dans la queue non synchronisée"
+    );
+    ecrire_atomique(
+        &dir.join("pret"),
+        &format!("{fin} {durable_ack} {durable} {total}"),
+    );
+    dormir_pour_toujours();
+}
+
+#[cfg(feature = "cognitive")]
+#[test]
+fn le_commit_observe_survit_au_sigkill_meme_sans_la_queue_cognitive_du_wal() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let mut enfant = lancer_enfant(
+        "enfant_commite_puis_laisse_ecrire_la_cognition",
+        ENV_OBSERVE,
+        td.path(),
+    );
+    let pret = td.path().join("pret");
+    let echeance = std::time::Instant::now() + Duration::from_secs(15);
+    while !pret.exists() {
+        assert_eq!(enfant.try_wait().expect("statut de l’enfant"), None);
+        if std::time::Instant::now() >= echeance {
+            let _ = enfant.kill();
+            let _ = enfant.wait();
+            panic!("l’enfant n’a pas terminé son scénario avant l’échéance");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    enfant.kill().expect("SIGKILL");
+    let statut = enfant.wait().expect("attendre l’enfant tué");
+    assert!(!statut.success());
+
+    let mesure = std::fs::read_to_string(pret).expect("frontières publiées");
+    let valeurs: Vec<u64> = mesure
+        .split_whitespace()
+        .map(|champ| champ.parse().expect("frontière en octets"))
+        .collect();
+    let [fin, durable_ack, durable, total] = valeurs.as_slice() else {
+        panic!("mesure incomplète {mesure}");
+    };
+    eprintln!("commit observé C={fin}, D_ack={durable_ack}, D={durable}, T={total}");
+    let base = td.path().join("base");
+    let coupe = td.path().join("coupure");
+    copier_repertoire(&base, &coupe);
+    tronquer(&coupe.join("substrate.wal"), *durable);
+    for chemin in [base, coupe] {
+        let db = ObrainDB::open(chemin).expect("réouverture après SIGKILL");
+        let resultat = db
+            .session()
+            .execute("MATCH (a:Durable)-[:LIEN]->(b:Durable) RETURN a.k, b.k")
+            .expect("requête sur le commit récupéré");
+        assert_eq!(
+            resultat.rows,
+            vec![vec![Value::Int64(17), Value::Int64(29)]]
+        );
+    }
 }
