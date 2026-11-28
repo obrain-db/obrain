@@ -3212,6 +3212,124 @@ mod tests {
         assert_eq!(stats.dangling_prop_anchors, 0, "aucune ancre ici");
     }
 
+    /// ── (2026-11-28) LES AUTRES CHEMINS DE COLONNE DE L'AUDIT ─────────────
+    ///
+    /// Les deux témoins précédents n'exercent que la colonne blob de NŒUD en
+    /// forme nominale et l'index orphelin. Celui-ci traverse ce que l'audit
+    /// doit encore savoir faire sans crier à tort :
+    ///
+    /// 1. colonne VECTEUR de nœuds : un porteur de vecteur n'est pas une coquille ;
+    /// 2. colonnes d'ARÊTE (blob et vecteur) : étrangères aux nœuds, ignorées ;
+    /// 3. nœuds dont l'identifiant DÉPASSE les slots alloués d'une colonne :
+    ///    aucune donnée à lire, le candidat nu reste compté ;
+    /// 4. zone de colonne ILLISIBLE (index remplacé par un répertoire, puis
+    ///    fichier vecteur retiré) : la colonne est écartée et le nœud qu'elle
+    ///    portait redevient candidat — une absence de donnée lisible ne doit
+    ///    jamais être lue comme une preuve de présence.
+    #[test]
+    fn audit_colonnes_couvre_vecteur_arete_et_zone_illisible() {
+        use crate::blob_column_registry::BLOB_COLUMN_THRESHOLD_BYTES;
+        use crate::store::SubstrateStore;
+        use obrain_common::types::Value;
+        use obrain_core::graph::traits::GraphStoreMut;
+
+        let dir = tempdir().unwrap();
+        let sub_path = dir.path().join("kb");
+        let (id_vecteur, id_blob) = {
+            let s = SubstrateStore::create(&sub_path).unwrap();
+            let id_vecteur = s.create_node(&["Vecteur"]);
+            let id_blob = s.create_node(&["Colonne"]);
+            // Deux nœuds NUS : leurs identifiants dépassent les slots alloués
+            // par les colonnes créées plus bas.
+            s.create_node(&["Nue"]);
+            s.create_node(&["Nue"]);
+            s.set_node_property(
+                id_vecteur,
+                "plongement",
+                Value::Vector(vec![0.5_f32, 0.25, 0.75].into()),
+            );
+            s.set_node_property(
+                id_blob,
+                "texte",
+                Value::String("x".repeat(BLOB_COLUMN_THRESHOLD_BYTES + 32).into()),
+            );
+            // Colonnes d'ARÊTE : elles ne concernent aucun nœud.
+            let arete = s.create_edge(id_vecteur, id_blob, "R");
+            s.set_edge_property(
+                arete,
+                "texte",
+                Value::String("y".repeat(BLOB_COLUMN_THRESHOLD_BYTES + 32).into()),
+            );
+            s.set_edge_property(
+                arete,
+                "plongement",
+                Value::Vector(vec![0.1_f32, 0.2, 0.3].into()),
+            );
+            s.flush().unwrap();
+            (id_vecteur, id_blob)
+        };
+
+        // ── 1) Forme saine : deux porteurs (vecteur, colonne blob), deux nus.
+        {
+            let sub = SubstrateFile::open(&sub_path).unwrap();
+            let stats = replay_from(&sub, 0).unwrap();
+            assert!(
+                stats.audit_slots_scanned >= 4,
+                "l'audit doit avoir balayé les quatre nœuds (balayés : {})",
+                stats.audit_slots_scanned
+            );
+            assert_eq!(
+                stats.label_only_nodes, 2,
+                "seuls les deux nœuds à labels nus sont des coquilles : le porteur \
+                 de vecteur et celui de la colonne blob ne le sont pas"
+            );
+        }
+
+        // ── 2) Index blob de nœud remplacé par un répertoire : zone illisible.
+        let idx_blob = std::fs::read_dir(&sub_path)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                let n = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                n.starts_with("substrate.blobcol.node.") && n.ends_with(".idx")
+            })
+            .expect("index de colonne blob de nœud");
+        std::fs::remove_file(&idx_blob).unwrap();
+        std::fs::create_dir(&idx_blob).unwrap();
+        {
+            let sub = SubstrateFile::open(&sub_path).unwrap();
+            let stats = replay_from(&sub, 0).unwrap();
+            assert_eq!(
+                stats.label_only_nodes, 3,
+                "la colonne blob devenue illisible ne porte plus rien d'atteignable : \
+                 son nœud redevient candidat, en plus des deux nus"
+            );
+        }
+
+        // ── 3) Fichier vecteur retiré : la colonne vecteur est écartée à son tour.
+        let zone_vecteur = std::fs::read_dir(&sub_path)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                let n = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                n.starts_with("substrate.veccol.node.")
+            })
+            .expect("zone de colonne vecteur de nœud");
+        std::fs::remove_file(&zone_vecteur).unwrap();
+        {
+            let sub = SubstrateFile::open(&sub_path).unwrap();
+            let stats = replay_from(&sub, 0).unwrap();
+            let _ = (id_vecteur, id_blob);
+            assert_eq!(
+                stats.label_only_nodes, 4,
+                "sans colonne vecteur lisible, les quatre nœuds sont sans propriété \
+                 joignable : l'audit doit crier pour chacun"
+            );
+        }
+    }
+
     /// LE VRAI POSITIF QUI COMPTE : la signature de coquille du 25/07. Le WAL
     /// ne porte pour `NodeInsert` que le `label_bitset` ; un rejeu sur une
     /// zone nodes perdue recrée donc des nœuds À LABELS SANS ANCRE. L audit
