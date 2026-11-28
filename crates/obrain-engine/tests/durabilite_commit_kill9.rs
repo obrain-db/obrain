@@ -605,10 +605,24 @@ fn le_commit_observe_survit_au_sigkill_meme_sans_la_queue_cognitive_du_wal() {
         panic!("mesure incomplète {mesure}");
     };
     eprintln!("commit observé C={fin}, D_ack={durable_ack}, D={durable}, T={total}");
+    // Borne écrite : la fin de la frame de CE commit est couverte à son
+    // acquittement, et la queue cognitive ajoute au plus D_final - D_ack.
+    assert!(
+        fin <= durable_ack && durable_ack <= durable,
+        "borne violée : C={fin} D_ack={durable_ack} D_final={durable}"
+    );
+    eprintln!(
+        "queue cognitive : D_final - D_ack = {} octets (durable après cognition) ; \
+         T - D_final = {} octets (non synchronisés)",
+        durable - durable_ack,
+        total - durable
+    );
     let base = td.path().join("base");
+    // Coupure à la frontière de L'ACQUITTEMENT (et non à D_final relevée
+    // après cognition) : c'est l'image que laisse un SIGKILL juste après l'ack.
     let coupe = td.path().join("coupure");
     copier_repertoire(&base, &coupe);
-    tronquer(&coupe.join("substrate.wal"), *durable);
+    tronquer(&coupe.join("substrate.wal"), *durable_ack);
     for chemin in [base, coupe] {
         let db = ObrainDB::open(chemin).expect("réouverture après SIGKILL");
         let resultat = db
