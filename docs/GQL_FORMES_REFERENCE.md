@@ -1,934 +1,292 @@
-# Référence des formes GQL d'Obrain — v0.0.1
+# Référence des formes GQL cognitives d'Obrain
 
-> **SHA de référence** : `b8eea17d8fa8c9e9c1181878006923b2d15db8e7` (origin/main, 2026-11-29)
+> **SHA relu** : `b8eea17d8fa8c9e9c1181878006923b2d15db8e7` (origin/main, 2026-11-29).
+> **Révision du document** : r2 — corrige r1 (f5c4d4fb), dont plusieurs signatures
+> étaient fausses ou devinées.
 >
-> **Méthode** : chaque forme est documentée depuis sa source, testée par un
-> exemple GQL exécuté, et mesurée quand un banc existe. Rien n'est inventé :
-> une forme non exposée ou non mesurable le dit.
+> **Aucune mesure n'est inscrite dans ce document.** Les bancs sont écrits
+> (`crates/obrain-engine/tests/gql_formes_bench.rs`) et n'ont pas encore été
+> exécutés sur ce SHA. Voir [§ Mesures](#mesures-état-au-sha-relu).
+
+## Légende des statuts
+
+| Statut | Sens exact |
+|---|---|
+| **TEST** | La requête GQL figure, mot pour mot ou à l'argument près, dans un test du dépôt (fichier cité). Elle n'est **pas rejouée** par cette référence. |
+| **RELU** | Signature, colonnes et erreurs lues dans le code source cité ; aucune requête jouée, aucun test de dépôt ne la porte. |
+| **BANC** | Jouée par `gql_formes_bench.rs` avec parité/oracle ; ne devient « jouée » qu'après une exécution consignée (voir Mesures). |
+| **RUST** | Forme Rust seule : aucune procédure `CALL`. |
+
+Aucune forme n'est étiquetée « exécutée » : ce mot est réservé aux lignes du
+tableau de Mesures, une fois des données brutes archivées.
+
+## Règles communes (dispatch relu : `planner/lpg/mutation.rs`, `plan_call_procedure`)
+
+- **`CALL` exige la feature `algos`** (« CALL procedures require the 'algos' feature »). Une feature de famille s'y ajoute (colonne *Features*).
+- Ordre de résolution : `obrain.procedures` → catalogue (`db.labels`…) → `projection.*` → `window_*` → `search_delta` → `search_surprise` → `relief` → `search_by_role` → `search_causes/effects` → `reachable_count` → `search_conflicts` → `hybrid_search` → `db.index.vector.queryNodes` → `spatial.*` → `cognitive.*`/`decide`/`settle`/`engrams.*` → procédures utilisateur du catalogue → registre d'algorithmes (`BuiltinProcedures`).
+- Les familles « recherche » sont **exécutées à la planification** et rendues par un résultat statique ; `YIELD` se lie **par nom de colonne** (alias admis). Une colonne inconnue → `YIELD column 'x' not found (available: …)`.
+- Procédure non résolue → `Unknown procedure: '<nom>'. Use CALL obrain.procedures() to list available procedures.`
+- Lecture seule : `query/plan.rs:308-401` (`PROCEDURES_DE_LECTURE`) liste les procédures admises en session `open_read_only`. Y figurent : catalogue, `projection.list`, `cognitive.spread`, `decide`, `window_2d`, `window_2d_energy`, `search_delta`, `search_surprise`, `relief`, `search_by_role`, `search_conflicts`, `search_causes`, `search_effects`, `reachable_count`, `hybrid_search`, `db.index.vector.queryNodes`. **Absentes** (donc refusées en lecture seule, ou transaction payée) : `projection.create/drop`, `cognitive.reinforce/bootstrap/distill/search/detect_gaps/synthesize`, `settle`, `engrams.*`, `cognitive.metrics`, et **`obrain.spatial.nearest/within`** — ce dernier point est relevé dans la liste ; son comportement réel en session lecture seule **n'est pas vérifié** (à tester, voir Limites).
+- Les arguments des familles CDC, `by_role`, causalité et fenêtre sont lus comme **littéraux entiers ≥ 0** (`LogicalExpression::Literal(Value::Int64)`). Une valeur d'un autre type → `… argument i (nom) must be a non-negative integer`.
+- Résultat Rust : `QueryResult { columns, column_types, rows: Vec<Vec<Value>>, … }`. Entier = `Value::Int64`, flottant = `Value::Float64`, chaîne = `Value::String`.
 
 ---
 
-## Table des matières
+## 1. Catalogue et introspection
 
-1. [Introspection et catalogue](#1-introspection-et-catalogue)
-2. [Projections](#2-projections)
-3. [Fenêtrage Z-order](#3-fenêtrage-z-order)
-4. [Recherches temporelles/CDC](#4-recherches-temporellescdc)
-5. [Relief contextuel (11 dimensions)](#5-relief-contextuel-11-dimensions)
-6. [Recherches structurelles/causales](#6-recherches-structurellescausales)
-7. [Recherches hybrides/vectorielles](#7-recherches-hybridesvectorielles)
-8. [Recherches spatiales](#8-recherches-spatiales)
-9. [Cognitives](#9-cognitives)
-10. [Décision](#10-décision)
-11. [Engrammes/Mémoire](#11-engrammesmémoire)
-12. [Algorithmes de graphe](#12-algorithmes-de-graphe)
-13. [Rappel (lexical/vectoriel/associatif/hybride)](#13-rappel)
-14. [Composition/Diamants/Hyperarêtes](#14-compositiondiamantshyperarêtes)
-15. [Consolidation et révision](#15-consolidation-et-révision)
-16. [Communautés et géométrie](#16-communautés-et-géométrie)
-17. [Bancs et mesures](#17-bancs-et-mesures)
+| Forme | Colonnes | Features | Effet | Statut |
+|---|---|---|---|---|
+| `CALL obrain.procedures()` (alias `procedures`) | `name, description, parameters, output_columns` (toutes chaînes) | `algos` | Lecture | TEST `tests/vector_query_nodes_209_rouge.rs:83`, `procedure_qui_ecrit.rs:166` ; BANC (export brut) |
+| `CALL db.labels()` / `obrain.labels()` | `label` | `algos` | Lecture | RELU `mutation.rs:1190` |
+| `CALL db.relationshipTypes()` / `obrain.relationshipTypes()` | `relationshipType` | `algos` | Lecture | RELU `mutation.rs:1198` |
+| `CALL db.propertyKeys()` / `obrain.propertyKeys()` | `propertyKey` | `algos` | Lecture | RELU `mutation.rs:1206` |
 
----
+`obrain.procedures()` est la **seule source fiable** des noms, paramètres et colonnes des
+algorithmes du registre (§ 12) : le banc en exporte la sortie brute à chaque exécution.
+Hors registre, **seules** `hybrid_search`, `db.index.vector.queryNodes` et `spatial.*` y sont ajoutées (`procedures.rs:384-389`). Les familles CDC (`search_*`, `relief`), `window_*`, `reachable_count`, `projection.*`, `cognitive.*`, `decide`, `settle` et `engrams.*` **ne figurent pas** dans `obrain.procedures()` : l'absence d'une procédure dans ce catalogue ne prouve pas qu'elle n'existe pas (à corriger côté moteur si l'on veut un catalogue honnête ; propriétaire : lot code).
 
-## 1. Introspection et catalogue
+## 2. Projections (état global au processus)
 
-### `obrain.procedures()`
+`procedures.rs:415-562`. Le registre est un `OnceLock` **global au processus** : il est partagé par toutes les bases ouvertes dans le processus (limite, non testée ici).
 
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Lister toutes les procédures CALL disponibles |
-| **Feature** | `algos` |
-| **Lecture/Écriture** | Lecture pure |
-| **Magasin** | Registre en mémoire (BuiltinProcedures) |
+| Forme | Arguments | Colonnes | Statut |
+|---|---|---|---|
+| `CALL obrain.projection.create(name, {node_labels:[…], edge_types:[…]})` | nom (chaîne littérale), map optionnelle ; clés inconnues **ignorées sans erreur** | `name, status` (`'created'`) | TEST `lecture_seule_moteur.rs:182` (drop) ; RELU |
+| `CALL obrain.projection.drop(name)` | nom | non relues | RELU |
+| `CALL obrain.projection.list()` | — | `name, node_labels, edge_types` (listes jointes par `", "` en une chaîne) | RELU |
 
-**Exemple GQL exécuté** (test `crates/obrain-engine/tests/procedure_qui_ecrit.rs:166`) :
-```gql
-CALL obrain.procedures() YIELD name, description
-RETURN name, description
+Écriture : `create`/`drop`. Lecture : `list`. Erreurs : nom absent ou non chaîne (`first argument must be a projection name (string)`), nom déjà existant (message du registre).
+
+## 3. Fenêtre 2D substrat (centralité × degré)
+
+`window_procedures.rs`. Features : `algos`. Magasin : substrat (`requires a substrate-backed database` sinon). Lecture.
+
+| Forme | Arguments | Colonnes |
+|---|---|---|
+| `CALL obrain.window_2d(community_id, c_lo, c_hi, d_lo, d_hi)` (alias `window_2d`) | `c_*` ≤ 65535 (u16), `d_*` ≤ 4294967295 (u32) | `node_id` |
+| `CALL obrain.window_2d_energy(community_id, c_lo, c_hi, d_lo, d_hi, energy_min_q15)` | `energy_min_q15` ≤ 65535 (seuil Q1.15 saturé à 32767) | `node_id, energy` (Float64 dans [0,1]) |
+
+Erreurs nommées : `centrality bounds must fit in u16 (0..=65535), got […]`, `degree bounds must fit in u32`, `energy_min_q15 must fit in u16`. Communauté inconnue → **résultat vide, sans erreur**.
+Jumeau Rust : `ObrainDB::window_query_2d(u32,u16,u16,u32,u32) -> Vec<u64>` (`database/window.rs:30`).
+Statut : **TEST** `tests/window_call_procedure.rs` (égalité CALL = méthode moteur) ; BANC (parité + chrono).
+
+## 4. Recherche temporelle sur le CDC
+
+Features : `cdc` + `algos`. Prérequis : journal CDC attaché (`ObrainDB::open_substrate` : **TEST**) sinon `requires the CDC log (feature 'cdc' + persistor attaché)`. Fenêtre chaude bornée : `CDC_RELOAD_CAP = 100_000` (`cdc_persist.rs:112`).
+
+| Forme | Arguments (positionnels) | Colonnes | Jumeau Rust |
+|---|---|---|---|
+| `obrain.search_delta(since_ms [, only_nodes, only_edges, limit])` | `only_*` booléens, `limit` défaut **10 000** | `entity_id, kind, timestamp` (`kind` ∈ `'create'`,`'update'`,`'delete'` ; id nœud **ou** arête en Int64) | `search_delta(since, only_nodes, only_edges) -> Vec<ChangeEvent>` (**non borné** : parité = tronquer au même `limit`) |
+| `obrain.search_surprise(since_ms [, limit, signed])` | `signed` booléen | `node_id, activity, degree, expected, surprise` | `search_surprise(since, limit, signed)` |
+| `obrain.search_conflicts(since_ms [, limit])` | — | `node_id, property, reversals` | `search_conflicts(since, limit)` |
+| `obrain.relief(since_ms [, limit])` | — | `node_id, relief, novelty, recency, centrality, conflict` | `search_relief(since, limit)` |
+
+- `search_surprise`, `relief` exigent **en plus** un substrat (`requires a substrate-backed database`).
+- `search_conflicts` : compte les reversals A→B→A→… par couple (nœud, propriété) ; une valeur strictement monotone → 0 ligne. Tri par `reversals` décroissant. **TEST** `tests/search_conflicts.rs` (oracle naïf indépendant inclus).
+- `search_delta` : **TEST** `tests/search_delta.rs` ; `search_surprise` : **TEST** `tests/search_surprise.rs` ; `relief` : **TEST** `tests/search_relief.rs`.
+- Bornes d'erreur : argument non entier ≥ 0 → `obrain.<forme>(): argument i (nom) must be a non-negative integer`.
+- Diff « ce qui a changé » : **la fenêtre est le CDC**, pas l'historique complet du magasin.
+
+## 5. Relief contextuel — les quatre dimensions réellement calculées
+
+Source : `database/search_relief.rs` (en-tête). **Le relief a 11 dimensions nommées dans la doc du module ; 4 sont calculées, 7 n'ont aucun signal honnête et ne sont ni calculées ni rendues.**
+
+`relief = θ_N·N + θ_T·T + θ_B·B − θ_X·X`, θ par défaut **fixes** `(0,35 ; 0,15 ; 0,25 ; 0,25)` (`RELIEF_DEFAULT_THETA`), **non paramétrables** à ce SHA (« phase 2 »).
+
+| Dim | Signal | Normalisation ∈ [0,1] | Colonne |
+|---|---|---|---|
+| N nouveauté | `search_surprise` (z ≥ 0) | `max(0,z)/max_z` sur la fenêtre | `novelty` |
+| T fraîcheur | dernière activité CDC du nœud | `(t_last − t_min)/(t_max − t_min)` | `recency` |
+| B centralité de passage | degré (out+in) | `deg/max_deg` (nœuds actifs) | `centrality` |
+| X contradiction (pénalité) | reversals de `search_conflicts` | `reversals/max_reversals` | `conflict` |
+
+Non calculées, **absentes du résultat** (pas de colonne NULL : le module les « liste dans la doc ») : **E** preuve, **C** levier causal, **S** rôle, **G** but, **A** actionnabilité, **U** incertitude, **D** dépendance.
+
+**Intervalle de `relief`** : chaque composante est dans [0,1], donc `relief ∈ [−0,25 ; +0,75]` (la pénalité peut le rendre négatif). `limit` : défaut `RELIEF_DEFAULT_LIMIT = 20`, plafond `RELIEF_MAX_LIMIT = 10 000` (constantes du module ; le plafonnement effectif de l'argument n'est pas relevé dans `execute_relief`).
+
+> **À ne pas confondre** : (a) ce relief à 11 dimensions (4 calculées), (b) le graphe/ontologie du tissage `weave_ontology_demo` (§ 6), (c) les « six paires du contrat This (#404) » et (d) l'éventuel « autre modèle à 12 dimensions » : **(c) et (d) n'ont pas de source dans ce dépôt à ce SHA** (recherche textuelle `six paires`, `12 dimensions`, `#404` dans `docs/` et `crates/` : vide). Je ne les décris pas : leur source est à fournir par le propriétaire du contrat This ou par le lot d'exposition.
+
+## 6. Structure, rôle, causalité, portée
+
+| Forme | Arguments | Colonnes | Features / magasin | Jumeau Rust |
+|---|---|---|---|---|
+| `obrain.search_by_role(node_id [, limit, label])` | `label` chaîne, `null`/`false` = aucun | `node_id, distance` (Float64) | `algos`, substrat. Rôle structurel HKS à 3 échelles, invariant au contenu | `search_by_role(u64, usize, Option<&str>) -> Vec<RoleMatch{node_id,distance:f32}>` |
+| `obrain.search_causes(node_id [, limit, depth])` | — | `node_id, level, score` | `algos`, substrat. BFS **inverse** | `search_causes(u64,usize,usize) -> Vec<CauseRow{node_id,level,score}>` |
+| `obrain.search_effects(node_id [, limit, depth])` | — | `node_id, level, score` | idem, BFS **direct** | `search_effects(…)` |
+| `obrain.reachable_count(from_label, edge_type [, min_hops, max_hops])` **ou** `({from_label, edge_type, min_hops, max_hops})` | `min_hops ≤ max_hops` sinon erreur nommée | `hop_count, distinct_count` | `algos`, substrat | `reachable_count(&str,&str,usize,usize) -> Vec<ReachableCountRow>` |
+
+- `reachable_count` : **TEST** `tests/reachable_count.rs` — parité exacte avec `MATCH … RETURN count(DISTINCT d)` saut par saut, formes positionnelle et map. C'est l'oracle réutilisé par le banc.
+- `search_by_role` : **TEST** `tests/search_by_role.rs`. `search_causes/effects` : ordre vérifié par `tests/weave_ontology_demo.rs` (`effects(X) = [Y, Z]`, `causes(Z) = [Y, X]`) ; la sémantique de `level` (0- ou 1-based) **n'est pas relevée** : le banc n'en suppose pas la valeur.
+- Arguments non entiers → `… (node_id) must be a non-negative integer`.
+
+## 7. Recherche hybride et vectorielle
+
+### `obrain.hybrid_search` — `database/hybrid_procedure.rs`
+
+```text
+CALL obrain.hybrid_search(label, text_property, vector_property, query_text
+                          [, query_vector] [, {k, fusion, rrf_k, weights}])
+YIELD node_id, score
 ```
 
-**Colonnes YIELD** : `name`, `description`, `parameters`, `output_columns`
+- **4 à 6 arguments** (`attend 4 à 6 arguments`). `query_vector` : liste de nombres, `Value::Vector`, `null`, ou paramètre ; **sans vecteur, seul BM25 contribue**. Options (map **en dernier**, une seule) : `k` (défaut 10), `fusion` `'rrf'`(défaut)|`'weighted'`, `rrf_k` (défaut 60), `weights` (défaut `[0.5,0.5]`). Option inconnue → `option inconnue 'x' (admises : k, fusion, rrf_k, weights)`.
+- Features : `hybrid-search` (⇒ `text-index` + `vector-index`) + `algos`. Prérequis : index texte sur `:label(text_property)` (`create_text_index`) ; index vectoriel sur `:label(vector_property)` dès qu'un vecteur est donné (`create_vector_index`). Un index **déclaré mais non chargé** est nommé, pas sauté. Lecture pure.
+- Jumeau Rust : `ObrainDB::hybrid_search(label, text, vec_prop, query_text, Option<&[f32]>, k, Option<FusionMethod>) -> …` (`database/search.rs:525`) — **même poignée, même fusion**. L'API Rust est tolérante (fusionne ce qui existe), la procédure est stricte.
+- Exemples **TEST** (`crates/obrain/tests/readme_examples.rs:411-480`, README.fr.md:104-111) :
+  ```sql
+  CALL obrain.hybrid_search('Doc', 'title', 'emb', 'Rust graph', [1.0, 0.0, 0.0], {k: 3}) YIELD node_id, score
+  CALL obrain.hybrid_search('Doc', 'title', 'emb', 'Rust graph') YIELD node_id, score
+  CALL obrain.hybrid_search('Doc', 'title', 'emb', 'Rust graph', [1.0, 0.0, 0.0], {k: 2}) YIELD node_id MATCH (n) WHERE id(n) = node_id RETURN n.title
+  CALL obrain.hybrid_search('Doc', 'title', 'emb', 'Rust graph', [1.0, 0.0, 0.0], {k: 3, fusion: 'weighted', weights: [0.5, 0.5]}) YIELD node_id, score
+  ```
+- Limite connue (note PO « RAG topologique », 21/11) : `hybrid_search` **tronque chaque source à `2k`** avant fusion RRF (`rang 1-based`, `1/(60+rang)`) ; deux appels à `k` différents ne sont donc pas des préfixes l'un de l'autre.
 
-**Erreurs possibles** : aucune (toujours succès)
+### `db.index.vector.queryNodes` — `database/vector_query_nodes.rs`
 
----
-
-### `db.labels()` / `obrain.labels()`
-
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Lister tous les labels de nœuds du graphe |
-| **Feature** | `algos` |
-| **Lecture/Écriture** | Lecture pure |
-| **Magasin** | Scan du store (label_ids) |
-
-**Exemple GQL** :
-```gql
-CALL db.labels() YIELD label
-RETURN label
+```text
+CALL db.index.vector.queryNodes(index_name, k, query_vector) YIELD node, score
 ```
 
-**Colonnes YIELD** : `label`
+- **Ordre des arguments : `(index_name, k, query_vector)`** — exactement 3 (`attend 3 arguments`). `k` entier strictement positif (un flottant entier est admis). `score` = **cosinus** (`1 − distance`), tri décroissant ; **pas** la normalisation Neo4j `(1+cos)/2`.
+- Index **nommé** : `create_named_vector_index(nom, label, propriété, Some(dim), Some("cosine"), None, None)` (**TEST** `tests/vector_query_nodes_209.rs`, `lecture_seule_procedures_lecture.rs:48`). Nom inconnu → erreur qui **nomme** l'index (jamais un résultat vide).
+- `node` porte un **nœud** (pas un scalaire) : `YIELD node AS n WHERE n.status = … RETURN n`.
+- Features : `vector-index` + `algos`. Lecture pure (liste de lecture seule). Jumeau Rust : `ObrainDB::vector_search` (même chemin `search::chercher_top_k`).
+- Un index vectoriel n'indexe que des `Value::Vector` (pas des listes) — gotcha mesuré par PO.
 
----
+## 8. Recherche spatiale
 
-### `db.relationshipTypes()` / `obrain.relationshipTypes()`
+`database/spatial_procedure.rs`. Features : `algos` (l'index spatial est toujours compilé).
 
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Lister tous les types de relations |
-| **Feature** | `algos` |
-| **Lecture/Écriture** | Lecture pure |
-
-**Colonnes YIELD** : `relationshipType`
-
----
-
-### `db.propertyKeys()` / `obrain.propertyKeys()`
-
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Lister toutes les clés de propriétés |
-| **Feature** | `algos` |
-| **Lecture/Écriture** | Lecture pure |
-
-**Colonnes YIELD** : `propertyKey`
-
----
-
-## 2. Projections
-
-### `obrain.projection.create(name, config)`
-
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Créer une projection de graphe nommée (sous-graphe virtuel) |
-| **Feature** | `algos` |
-| **Lecture/Écriture** | **Écriture** (registre global OnceLock) |
-
-**Exemple GQL** :
-```gql
-CALL obrain.projection.create('social', {
-  node_labels: ['Person'],
-  edge_types: ['KNOWS', 'FOLLOWS']
-}) YIELD name, node_count, edge_count
-RETURN name, node_count, edge_count
+```text
+CREATE INDEX lieux_pos FOR (n:Lieu) ON (n.pos) USING SPATIAL        -- DDL, TEST spatial_gql_procedures.rs:35
+CALL obrain.spatial.nearest(index_name, lon, lat, k)        YIELD node, distance
+CALL obrain.spatial.within (index_name, lon, lat, rayon_m)  YIELD node, distance
 ```
 
-**Colonnes YIELD** : `name`, `node_count`, `edge_count`
+- **Exactement 4 arguments.** Latitude hors `[-90,90]` → `latitude … hors de [-90, 90]`. `k` : entier positif. Points stockés en `Value::List([lon, lat])` (Float64). `node` est un nœud ; `distance` Float64 en **mètres, distance de grand cercle, ordre croissant** (description de `obrain.procedures()`, `spatial_procedure.rs:1009`).
+- Index inconnu → erreur qui le nomme. **TEST** `tests/spatial_gql_procedures.rs` (ordre croissant, premier voisin < 1 m).
+- Note PO (21/11) : un identifiant d'index non déclaré **ne construit plus d'index implicite** ; une référence « sans index » de banc doit être prouvée comme un balayage (`distance(n.pos, point(..)) <= r` avec arguments inversés = balayage).
+- Pas de jumeau Rust relevé dans ce passage (non cherché) : **parité Rust/GQL non établie** pour cette famille.
 
-**Erreurs** :
-- `ProjectionAlreadyExists` si le nom existe déjà
+## 9. Couche cognitive — `cognitive_procedures.rs`
 
----
+Features : `cognitive` (+ `algos` pour `CALL`). Sans moteur cognitif attaché au planificateur, ces procédures ne sont pas résolues.
 
-### `obrain.projection.drop(name)`
+| Forme | Arguments | Colonnes | Effet |
+|---|---|---|---|
+| `obrain.cognitive.spread(seeds, {hops:3, causal_edge_types:[…], causal_boost:1.0})` | `seeds` = id entier **ou** liste d'ids (non vide) | `activated, energy` | **Lecture** (prouvée, liste lecture seule). Ne se propage que par les **synapses existantes** : sur une base importée sans co-activation, ne sort pas des graines (commentaire source) |
+| `obrain.cognitive.reinforce(a, b, {amount})` | deux ids entiers | `source, target, amount` | **Écriture** |
+| `obrain.cognitive.bootstrap({edge_types, weight, direction})` | map | `source, target, weight` (une branche rend `count`) | **Écriture** : crée une synapse par arête |
+| `obrain.cognitive.distill({min_weight})` | map | `artifact` | non classée lecture |
+| `obrain.cognitive.search(…)` | arguments **non relus** | `node_id, score, signal_similarity, signal_energy, signal_topology, signal_synapse` | voir limite ci-dessous |
+| `obrain.cognitive.detect_gaps([ids], {top_k:20})` | **scope explicite obligatoire** (pas de balayage global) | `kind, node_a, node_b, score, detail` (`kind` ∈ `missing_link`, `dead_node`) | Lecture ; feature `cognitive-gap-detection` |
+| `obrain.cognitive.synthesize([ids], {budget_tokens})` | liste d'ids, map | `text` | feature `cognitive-synthesis` |
+| `obrain.decide({question, options:[…], type:'choice'})` | map ; `options` non vide | `node_id, decision, confidence` | **Lecture prouvée** (postérieur Beta, prior 0,5 sans preuve) ; feature `decision` |
+| `obrain.settle({question, option, success, type, options})` | map | `question, option, success` | **Écriture** ; refusée en lecture seule ; feature `decision` |
 
-| Clé | Valeur |
-|-----|--------|
-| **Lecture/Écriture** | **Écriture** |
+**Limite relevée à `obrain.cognitive.search`** : le code construit `vector_candidates: Vec::new()` (« placeholder candidates — the actual vector search integration happens at the ObrainDB level when wiring the procedure »). **La procédure ne reçoit donc aucun candidat vectoriel à ce SHA** : ne pas la déclarer fonctionnelle, ne pas la mesurer comme un rappel. Propriétaire du câblage : lot d'exposition.
 
-**Colonnes YIELD** : `name`, `dropped`
+Statut : `spread/reinforce/…` **TEST** `tests/cognitive_query_test.rs` (appel direct du dispatcher `try_execute_cognitive_procedure`, pas par `Session::execute`) ; `decide`/`settle` : colonnes et arguments **RELU** (aucun test GQL de session repéré dans ce passage).
 
----
+## 10. Engrammes et mémoire
 
-### `obrain.projection.list()`
+Features : `cognitive-engram` + `algos` (le test GQL est gaté `all(cognitive-engram, algos)`). Base ouverte avec `ObrainDB::open_substrate_observed` (chaîne observée CognitiveObserver → MutationBus → Scheduler → bridge) ; `db.cognitive_quiesce(durée)` avant de lire.
 
-| Clé | Valeur |
-|-----|--------|
-| **Lecture/Écriture** | Lecture pure |
+| Forme | Colonnes | Effet |
+|---|---|---|
+| `obrain.engrams.list()` | `id, strength, valence, precision, recall_count, horizon, …` (début de liste relu ; la suite n'est pas relevée) | non classée lecture |
+| `obrain.engrams.inspect(id)` | idem | idem |
+| `obrain.engrams.forget(id)` | `id, status, relations_removed` | **Écriture** (effacement) |
+| `obrain.cognitive.metrics()` | 20 colonnes : `engrams_active, engrams_formed, engrams_decayed, engrams_recalled, engrams_crystallized, formations_attempted, recalls_attempted, recalls_successful, recalls_rejected, homeostasis_sweeps, prediction_errors_total, mean_strength, pheromone_entropy, max_pheromone_ratio, immune_fp_rate, immune_detector_count, avg_precision_beta, marks_evaluated, marks_applied, marks_suppressed` | non classée lecture |
 
-**Colonnes YIELD** : `name`, `node_count`, `edge_count`
+**TEST** `tests/cognitive_engram_gql_test.rs` (3 tests, via `Session::execute`) ; `cognitive_engram_procedures_test.rs` (dispatcher direct).
 
----
+Formes **Rust seules** (aucune procédure `CALL`) : `EngramManager::predict/revise/reconsolidate`, `EngramStore::recall(NodeId)` (cf. `obrain-cognitive/tests/engram_substrate_test.rs`), `PersonaRecallEngine::recall(&cues, Option<persona>)` (`persona_integration_test.rs`). Propriétaire : `obrain-cognitive`. Limites établies par la note PO du 25/11 : `reconsolidate` est additive ; `HebbianWithSurprise::should_form_engram` n'est pas idempotent ; `predict` = centroïde sur k=8 engrammes rappelés.
 
-## 3. Fenêtrage Z-order
+## 11. Rappel — ce que le GQL expose et ce qu'il n'expose pas
 
-> RFC zorder-superposition, capacité C5
+| Voie | Forme GQL | Constat |
+|---|---|---|
+| Lexical (BM25) | `hybrid_search` **sans vecteur** | BM25 seul (README). Aucune procédure BM25 distincte. |
+| Vectoriel | `db.index.vector.queryNodes` ; `hybrid_search` avec vecteur | cosinus ; cascade à paliers (pas HNSW, décision PO `6f9602af`) |
+| Hybride | `hybrid_search` | RRF ou pondéré |
+| Associatif (synapses) | `obrain.cognitive.spread` | propage par synapses existantes uniquement |
+| Associatif (engrammes) | — | **RUST seul** (`EngramStore::recall`) |
+| Partiel (indices = ids de nœuds) | — | **RUST seul** (`PersonaRecallEngine::recall(&[NodeId], persona)`) ; chemin sans texte non mesuré (note PO 17/11) |
+| Pipeline 4 signaux (vecteur, énergie, topologie, synapse) | `obrain.cognitive.search` | **câblage vectoriel absent** (§ 9) |
 
-### `obrain.window_2d(bits, x_min, x_max, y_min, y_max)`
+## 12. Algorithmes de graphe du registre (`BuiltinProcedures`)
 
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Recherche par fenêtre 2D sur index z-order substrate |
-| **Feature** | aucune (substrate natif) |
-| **Lecture/Écriture** | Lecture pure |
-| **Magasin** | SubstrateStore (zone zorder) |
-| **Prérequis** | Base substrate avec index zorder peuplé |
+Familles enregistrées (`procedures.rs:36-126`) — **les noms, paramètres et colonnes exacts ne sont pas recopiés ici** (r1 en avait deviné) : ils sont rendus par `CALL obrain.procedures()`, que le banc exporte en donnée brute.
 
-**Source** : `crates/obrain-engine/src/window_procedures.rs`
+PageRank, Betweenness, Closeness, Degree, HITS · BFS, DFS · composantes connexes / fortement connexes, tri topologique · Dijkstra, SSSP, Bellman-Ford, Floyd-Warshall, A* · coefficient de clustering, comptage de triangles · Label propagation, Louvain, Leiden, communautés stables · Kruskal, Prim · max-flow, min-cost-flow · points d'articulation, ponts, k-core · k-hop · similarité de nœuds, top-k similaires, Jaccard, cosinus, Adamic-Adar · PageRank personnalisé · noyau irréductible Φ₀ (graine fixe 0), plongement spectral, noyau de chaleur, features de Hilbert, contraction de sous-graphe.
 
-**Exemple GQL** (test `window_call_procedure.rs:65`) :
-```gql
-CALL obrain.window_2d(7, 0, 65535, 0, 4294967295)
-  YIELD node_id
-RETURN node_id
-```
+Exemples dont les colonnes sont **TEST/README** : `CALL obrain.pagerank({damping: 0.85, max_iterations: 20})` ; `CALL obrain.louvain() YIELD node_id, community_id` ; `CALL obrain.pagerank() YIELD node_id AS id, score AS rank` (README.fr.md).
 
-**Colonnes YIELD** : `node_id`
+## 13. Composition, diamants, hyperarêtes
 
-**Erreurs** :
-- `SubstrateStoreRequired` si la base n'a pas de substrate
-- Arguments invalides (bits hors plage, bornes inversées)
+- **Aucune procédure `CALL` de composition** dans le dispatch relu à ce SHA.
+- La primitive existe en **Rust** : `obrain_engine::composition::{Composition, KnowledgeSpec, ChildRef, Relation, ResolveError}` (`Composition::construct` / `resolve`, « détection de cycles/diamants », relations avec rôle et multiplicité) — tests `composition_primitive.rs`, `_recursive`, `_relations`, `_occurrence`, `_versioning`, `_validation`, `_fidelity`, `_reconstruction`, `composition_graph_native.rs`.
+- Les syntaxes GQL de chemins composés (#189) sont une autre chose : `chemin_nomme_compose_189.rs`, `semantique_chemins_composes_189.rs`.
+- Degré d'exposition : **RUST seul**. Propriétaire : lot code/registre GQL (frère `d5303629`) pour toute décision d'exposition. Le banc « diamant partagé vs arbre/cycle » est donc un banc **Rust** (hors de ce fichier) : reprise nommée en § Reprises.
+- Hyperarêtes : aucun type natif relevé dans le dispatch ; non documenté plus avant faute de source relue.
 
----
+## 14. Consolidation, révision, décision
 
-### `obrain.window_2d_energy(bits, x_min, x_max, y_min, y_max, min_energy)`
+- Révision : `EngramManager::revise*` / `reconsolidate` — **RUST seul**.
+- Décision : `obrain.decide` (lecture) / `obrain.settle` (écriture), § 9.
+- Consolidation de mémoire : aucune procédure.
 
-Variante cognitive C3 avec seuil d'énergie.
+## 15. Communautés, géométrie
 
-**Colonnes YIELD** : `node_id`, `energy`
-
----
-
-## 4. Recherches temporelles/CDC
-
-> Feature `cdc` requise pour toutes les procédures de cette section.
-> Prérequis : base ouverte avec CDC actif (`ObrainDB::open_substrate`).
-
-### `obrain.search_delta(since_ms)`
-
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Lister tous les changements (nœuds, arêtes, propriétés) depuis un timestamp |
-| **Feature** | `cdc` |
-| **Lecture/Écriture** | Lecture pure |
-| **Magasin** | CdcLog (fenêtre chaude bornée par `CDC_RELOAD_CAP`) |
-
-**Source** : `crates/obrain-engine/src/database/search_delta.rs`
-
-**Exemple GQL** (test `search_delta.rs:78`) :
-```gql
-CALL obrain.search_delta(0)
-  YIELD entity_id, kind
-RETURN entity_id, kind
-```
-
-**Colonnes YIELD** : `entity_id`, `kind`, `timestamp`, `operation`
-
-**Bornes** : fenêtre CDC limitée à `CDC_RELOAD_CAP` (défaut 100 000 événements)
+Louvain / Leiden / label propagation / communautés stables et plongement spectral / noyau de chaleur / features de Hilbert / Φ₀ : procédures du registre (§ 12). Fenêtre 2D par communauté : § 3.
 
 ---
 
-### `obrain.search_surprise(since_ms, limit, include_negative)`
-
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Trouver les nœuds dont l'activité dépasse l'attente (z-score > 0) |
-| **Feature** | `cdc` |
-| **Lecture/Écriture** | Lecture pure |
-| **Algorithme** | Z-score sur l'activité CDC vs moyenne mobile |
-
-**Source** : `crates/obrain-engine/src/database/search_surprise.rs`
-
-**Exemple GQL** (test `search_surprise.rs:132`) :
-```gql
-CALL obrain.search_surprise(1700000000000, 10, false)
-  YIELD node_id, activity
-RETURN node_id, activity
-```
-
-**Colonnes YIELD** : `node_id`, `surprise` (z-score), `activity` (compte brut)
-
----
-
-### `obrain.search_conflicts(since_ms, limit)`
-
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Détecter les valeurs de propriétés qui oscillent A→B→A |
-| **Feature** | `cdc` |
-| **Lecture/Écriture** | Lecture pure |
-
-**Source** : `crates/obrain-engine/src/database/search_conflicts.rs`
-
-**Exemple GQL** (test `search_conflicts.rs:99`) :
-```gql
-CALL obrain.search_conflicts(0, 10)
-  YIELD node_id, property, reversals
-RETURN reversals
-```
-
-**Colonnes YIELD** : `node_id`, `property`, `reversals` (nombre de retournements)
-
----
-
-## 5. Relief contextuel (11 dimensions)
-
-### `obrain.relief(since_ms, limit)`
-
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Projeter le relief contextuel R_q sur les nœuds actifs |
-| **Feature** | `cdc` |
-| **Lecture/Écriture** | Lecture pure |
-| **Algorithme** | `relief = θ_N·N + θ_T·T + θ_B·B − θ_X·X` |
-
-**Source** : `crates/obrain-engine/src/database/search_relief.rs`
-
-**Poids par défaut** : `[θ_N=0.35, θ_T=0.15, θ_B=0.25, θ_X=0.25]`
-
-**Dimensions CALCULÉES (4/11)** :
-
-| Dim | Signal | Définition normalisée ∈ [0,1] |
-|-----|--------|-------------------------------|
-| **N** (nouveauté) | `search_surprise` z≥0 | `max(0, z)/max_z` sur la fenêtre |
-| **T** (fraîcheur) | dernière activité CDC | `(t_last − t_min)/(t_max − t_min)` |
-| **B** (centralité de passage) | degré (out+in) courant | `deg/max_deg` (nœuds actifs) |
-| **X** (contradiction, PÉNALITÉ) | `search_conflicts` reversals | `reversals/max_reversals` |
-
-**Dimensions NON CALCULÉES (7/11)** — signalées NULL, anti-déformation :
-
-| Dim | Nom | Raison de l'absence |
-|-----|-----|---------------------|
-| **E** | preuve | Pas de signal honnête aujourd'hui |
-| **C** | levier causal | Pas de signal honnête |
-| **S** | rôle | Pas de signal honnête |
-| **G** | but | Pas de signal honnête |
-| **A** | actionnabilité | Pas de signal honnête |
-| **U** | incertitude | Pas de signal honnête |
-| **D** | dépendance | Pas de signal honnête |
-
-**Exemple GQL** :
-```gql
-CALL obrain.relief(0, 20)
-  YIELD node_id, relief, novelty, recency, centrality, conflict
-RETURN node_id, relief
-ORDER BY relief DESC
-```
-
-**Colonnes YIELD** : `node_id`, `relief`, `novelty`, `recency`, `centrality`, `conflict`
-
-**Bornes** :
-- `limit` plafonné à `RELIEF_MAX_LIMIT` (10 000)
-- défaut `limit` = `RELIEF_DEFAULT_LIMIT` (20)
-
----
-
-## 6. Recherches structurelles/causales
-
-### `obrain.search_by_role(node_id, limit, label?)`
-
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Trouver les jumeaux structurels (même rôle topologique, contenu différent) |
-| **Feature** | aucune (substrate natif) |
-| **Algorithme** | HKS (Heat Kernel Signature) à 3 échelles |
-| **Lecture/Écriture** | Lecture pure |
-
-**Source** : `crates/obrain-engine/src/database/search_by_role.rs`
-
-**Exemple GQL** (test `search_by_role.rs:120`) :
-```gql
-CALL obrain.search_by_role(42, 5)
-  YIELD node_id, distance
-RETURN node_id, distance
-```
-
-**Colonnes YIELD** : `node_id`, `distance` (distance HKS)
-
----
-
-### `obrain.search_causes(node_id, limit, max_depth)`
-
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Remonter la chaîne causale (BFS inverse amorti) |
-| **Feature** | aucune |
-| **Lecture/Écriture** | Lecture pure |
-
-**Source** : `crates/obrain-engine/src/database/search_causality.rs`
-
-**Colonnes YIELD** : `node_id`, `depth`, `path`
-
----
-
-### `obrain.search_effects(node_id, limit, max_depth)`
-
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Descendre la chaîne causale (BFS direct amorti) |
-
-**Colonnes YIELD** : `node_id`, `depth`, `path`
-
----
-
-### `obrain.reachable_count(label, edge_type, min_hops?, max_hops?)`
-
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Compter les nœuds atteignables par frontières distinctes (sans énumération des chemins) |
-| **Feature** | aucune |
-| **Algorithme** | Fermeture par frontières BFS |
-| **Lecture/Écriture** | Lecture pure |
-
-**Source** : `crates/obrain-engine/src/database/reachable_count.rs`
-
-**Exemple GQL** (test `reachable_count.rs:80`) :
-```gql
-CALL obrain.reachable_count('L', 'T', 1, 3)
-  YIELD from_node, hop_count, distinct_count
-RETURN from_node, hop_count, distinct_count
-```
-
-**Colonnes YIELD** : `from_node`, `hop_count`, `distinct_count`
-
----
-
-## 7. Recherches hybrides/vectorielles
-
-### `obrain.hybrid_search(query, k)`
-
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Recherche combinée BM25 (texte) + cosinus (vecteur), fusion RRF |
-| **Feature** | `hybrid-search` |
-| **Lecture/Écriture** | Lecture pure |
-| **Prérequis** | Index texte BM25 et/ou index vectoriel chargés |
-
-**Source** : `crates/obrain-engine/src/database/hybrid_procedure.rs`
-
-**Exemple GQL** :
-```gql
-CALL obrain.hybrid_search('concept de mémoire', 10)
-  YIELD node_id, score
-RETURN node_id, score
-```
-
-**Colonnes YIELD** : `node_id`, `score`
-
-**Bornes** : k plafonné par configuration de l'index
-
-**Erreurs** :
-- `NoHybridSearchHandle` si la poignée n'est pas câblée
-- Index non chargé
-
----
-
-### `db.index.vector.queryNodes(index_name, vector, k)`
-
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Recherche k-NN sur un index vectoriel nommé (forme Neo4j) |
-| **Feature** | `vector-index` |
-| **Lecture/Écriture** | Lecture pure |
-| **Particularité** | La colonne `node` porte un NŒUD (pas un scalaire) |
-
-**Source** : `crates/obrain-engine/src/database/vector_query_nodes.rs`
-
-**Exemple GQL** :
-```gql
-CALL db.index.vector.queryNodes('embeddings', [0.1, 0.2, ...], 10)
-  YIELD node, score
-WHERE node.status = 'active'
-RETURN node.name, score
-```
-
-**Colonnes YIELD** : `node` (nœud complet), `score`
-
-**Erreurs** :
-- `aucun index vectoriel nommé '<name>'` si l'index n'existe pas
-
----
-
-## 8. Recherches spatiales
-
-### `obrain.spatial.nearest(index_name, lon, lat, limit)`
-
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | k plus proches voisins géographiques |
-| **Feature** | aucune (substrate natif) |
-| **Lecture/Écriture** | Lecture pure |
-| **Prérequis** | Index spatial créé via `CREATE SPATIAL INDEX` |
-
-**Source** : `crates/obrain-engine/src/database/spatial_procedure.rs`
-
-**Exemple GQL** (test `spatial_gql_procedures.rs:42`) :
-```gql
-CALL obrain.spatial.nearest('lieux_pos', 2.020, 48.012, 5)
-  YIELD node, distance
-RETURN node.name, distance
-```
-
-**Colonnes YIELD** : `node` (nœud complet), `distance` (mètres)
-
----
-
-### `obrain.spatial.within(index_name, lon, lat, radius_meters)`
-
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Tous les points dans un rayon |
-
-**Exemple GQL** (test `spatial_gql_procedures.rs:71`) :
-```gql
-CALL obrain.spatial.within('lieux_pos', 2.020, 48.012, 300)
-  YIELD node, distance
-RETURN node.name, distance
-```
-
-**Colonnes YIELD** : `node`, `distance`
-
----
-
-## 9. Cognitives
-
-> Feature `cognitive` requise.
-
-### `obrain.cognitive.spread(node_or_seeds, options)`
-
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Propagation d'activation sur le graphe synaptique |
-| **Feature** | `cognitive` |
-| **Lecture/Écriture** | Lecture pure (prouvé) |
-| **Algorithme** | Spreading activation avec amortissement |
-
-**Source** : `crates/obrain-engine/src/cognitive_procedures.rs:121`
-
-**Options** :
-- `hops` : nombre de sauts (défaut 3)
-- `causal_edge_types` : types d'arêtes causales
-- `causal_boost` : facteur de boost causal (défaut 2.0)
-
-**Exemple GQL** :
-```gql
-CALL obrain.cognitive.spread(42, {hops: 3, causal_boost: 2.0})
-  YIELD activated, energy
-RETURN activated, energy
-```
-
-**Colonnes YIELD** : `activated` (node_id), `energy`
-
----
-
-### `obrain.cognitive.reinforce(node_a, node_b, options)`
-
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Renforcer la synapse entre deux nœuds |
-| **Feature** | `cognitive` |
-| **Lecture/Écriture** | **Écriture** (prouvé) |
-
-**Options** :
-- `amount` : poids de renforcement (défaut 0.3)
-
-**Colonnes YIELD** : `source`, `target`, `amount`
-
----
-
-### `obrain.cognitive.synthesize(nodes, options)`
-
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Synthétiser un résumé textuel depuis des nœuds |
-| **Feature** | `cognitive` |
-| **Options** | `budget_tokens` (défaut 750) |
-
-**Colonnes YIELD** : `text`
-
----
-
-### `obrain.cognitive.detect_gaps(nodes, options)`
-
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Détecter les lacunes de connaissances entre nœuds |
-| **Options** | `top_k` (défaut 20) |
-
-**Colonnes YIELD** : `kind`, `source`, `target`, `score`, `energy`, `reason`
-
----
-
-### `obrain.cognitive.distill(options)`
-
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Distiller les artefacts pertinents |
-| **Options** | `min_weight` (défaut 0.1) |
-
-**Colonnes YIELD** : `artifact`
-
----
-
-### `obrain.cognitive.bootstrap(options)`
-
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Initialiser les synapses depuis la structure du graphe |
-
-**Options** :
-- `edge_types` : types d'arêtes à convertir
-- `weight` : poids initial (défaut 1.0)
-- `direction` : 'out' | 'in' | 'both'
-
-**Colonnes YIELD** : `source`, `target`, `weight`
-
----
-
-## 10. Décision
-
-> DEC-P1 : couche de décision calibrée.
-
-### `obrain.decide(options)`
-
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Calculer une distribution de probabilité calibrée sur les options |
-| **Feature** | `cognitive` |
-| **Lecture/Écriture** | Lecture pure (prouvé) |
-
-**Source** : `crates/obrain-engine/src/cognitive_procedures.rs:302`
-
-**Options requises** :
-- `question` : string
-- `options` : liste de strings
-- `type` : 'choice' | 'ranking' | 'score'
-
-**Exemple GQL** :
-```gql
-CALL obrain.decide({
-  question: 'Quel framework utiliser ?',
-  options: ['React', 'Vue', 'Svelte'],
-  type: 'choice'
-}) YIELD node_id, decision, confidence
-RETURN decision, confidence
-```
-
-**Colonnes YIELD** : `node_id`, `decision`, `confidence`
-
----
-
-### `obrain.settle(options)`
-
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Enregistrer l'issue d'une décision (feedback loop) |
-| **Lecture/Écriture** | **Écriture** (prouvé) |
-
-**Options requises** :
-- `question` : string
-- `option` : string choisi
-- `success` : boolean
-
-**Colonnes YIELD** : `question`, `option`, `success`
-
----
-
-## 11. Engrammes/Mémoire
-
-> Feature `cognitive-engram` requise.
-
-### `obrain.engrams.list()`
-
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Lister tous les engrammes formés |
-| **Lecture/Écriture** | Lecture (sans transaction optimisée) |
-
-**Colonnes YIELD** : `engram_id`, `size`, `weight`, `created_at`
-
----
-
-### `obrain.engrams.inspect(engram_id)`
-
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Inspecter les membres d'un engramme |
-
-**Colonnes YIELD** : `engram_id`, `members` (liste de node_ids), `weight`
-
----
-
-### `obrain.engrams.forget(engram_id)`
-
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Oublier un engramme (RGPD, effacement volontaire) |
-| **Lecture/Écriture** | **Écriture** (prouvé) |
-
-**Colonnes YIELD** : `engram_id`, `forgotten`
-
----
-
-### `obrain.cognitive.metrics()`
-
-| Clé | Valeur |
-|-----|--------|
-| **Problème** | Métriques du système cognitif |
-
-**Colonnes YIELD** : `metric`, `value`
-
----
-
-## 12. Algorithmes de graphe
-
-> Feature `algos` requise. Dispatch via `BuiltinProcedures`.
-
-### Centralité
-
-| Procédure | Algorithme |
-|-----------|-----------|
-| `obrain.pagerank({damping: 0.85})` | PageRank |
-| `obrain.personalized_pagerank(node_id, {damping: 0.85})` | PPR |
-| `obrain.betweenness()` | Betweenness centrality |
-| `obrain.closeness()` | Closeness centrality |
-| `obrain.degree()` | Degree centrality |
-| `obrain.hits()` | HITS (hubs/authorities) |
-
-### Traversée
-
-| Procédure | Algorithme |
-|-----------|-----------|
-| `obrain.bfs(start_node)` | Breadth-first search |
-| `obrain.dfs(start_node)` | Depth-first search |
-
-### Composantes
-
-| Procédure | Algorithme |
-|-----------|-----------|
-| `obrain.connected_components()` | Composantes connexes |
-| `obrain.strongly_connected_components()` | Composantes fortement connexes |
-| `obrain.topological_sort()` | Tri topologique (DAG) |
-
-### Plus court chemin
-
-| Procédure | Algorithme |
-|-----------|-----------|
-| `obrain.dijkstra(source, target)` | Dijkstra |
-| `obrain.sssp(source)` | Single-source shortest path |
-| `obrain.bellman_ford(source)` | Bellman-Ford (poids négatifs) |
-| `obrain.floyd_warshall()` | Floyd-Warshall (all-pairs) |
-| `obrain.astar(source, target, heuristic)` | A* |
-
-### Clustering
-
-| Procédure | Algorithme |
-|-----------|-----------|
-| `obrain.clustering_coefficient()` | Coefficient de clustering |
-| `obrain.triangle_count()` | Comptage de triangles |
-
-### Communautés
-
-| Procédure | Algorithme |
-|-----------|-----------|
-| `obrain.label_propagation()` | Label propagation |
-| `obrain.louvain()` | Louvain |
-| `obrain.leiden({resolution: 1.0, gamma: 0.01})` | Leiden |
-| `obrain.stable_communities()` | Communautés stables |
-
-### Arbres couvrants
-
-| Procédure | Algorithme |
-|-----------|-----------|
-| `obrain.kruskal()` | Kruskal MST |
-| `obrain.prim()` | Prim MST |
-
-### Flots
-
-| Procédure | Algorithme |
-|-----------|-----------|
-| `obrain.max_flow(source, sink)` | Flot maximum |
-| `obrain.min_cost_flow(source, sink)` | Flot à coût minimum |
-
-### Structure
-
-| Procédure | Algorithme |
-|-----------|-----------|
-| `obrain.articulation_points()` | Points d'articulation |
-| `obrain.bridges()` | Ponts |
-| `obrain.k_core(k)` | k-core |
-
-### Sous-graphe
-
-| Procédure | Algorithme |
-|-----------|-----------|
-| `obrain.k_hop(node, k)` | k-hop neighborhood |
-| `obrain.subgraph.khop(center, k, rel_types, max_per_hop)` | k-hop avec filtres |
-| `obrain.subgraph_contraction()` | Contraction |
-
-### Similarité
-
-| Procédure | Algorithme |
-|-----------|-----------|
-| `obrain.node_similarity(node1, node2)` | Similarité de nœuds |
-| `obrain.similarity(node1, node2, metric)` | Similarité paramétrable |
-| `obrain.similarity.topk(node, k, metric)` | Top-k similaires |
-| `obrain.jaccard(node1, node2)` | Jaccard |
-| `obrain.cosine_similarity(node1, node2)` | Cosinus |
-| `obrain.adamic_adar(node1, node2)` | Adamic-Adar |
-
-### Spectral
-
-| Procédure | Algorithme |
-|-----------|-----------|
-| `obrain.spectral_embedding(dims)` | Embedding spectral |
-| `obrain.heat_kernel(t)` | Noyau de chaleur |
-| `obrain.hilbert_features()` | Features de Hilbert |
-| `obrain.irreducible_kernel()` | Noyau irréductible Φ₀ |
-
----
-
-## 13. Rappel
-
-> Le rappel combine plusieurs voies : lexicale (BM25), vectorielle (cosinus),
-> associative (synapses), et hybride (fusion).
-
-### Voie lexicale (BM25)
-
-- **API Rust** : `ObrainDB::text_search(query, k)`
-- **Index** : `SubstrateTextIndex` (trigrammes, TF-IDF)
-- **Pas de procédure GQL dédiée** (via `hybrid_search` avec poids)
-
-### Voie vectorielle
-
-- **API Rust** : `ObrainDB::vector_search(property, vector, k)`
-- **Procédure GQL** : `db.index.vector.queryNodes`
-- **Index** : cascade à paliers L0/L1/L2 (pas HNSW)
-
-### Voie associative (synapses)
-
-- **API Rust** : `EngramStore::recall(cues: &[NodeId])`
-- **Mécanisme** : Hopfield-like, bitset bloom + membres
-- **Pas de procédure GQL dédiée**
-
-### Voie hybride
-
-- **API Rust** : `ObrainDB::hybrid_search(query, k, weights)`
-- **Procédure GQL** : `obrain.hybrid_search`
-- **Fusion** : RRF (Reciprocal Rank Fusion) ou pondérée
-
-### Rappel contextuel (Persona)
-
-- **API Rust** : `PersonaRecallEngine::recall(cues, persona_id)`
-- **Mécanisme** : bias par persona sur les poids synaptiques
-- **Pas de procédure GQL dédiée**
-
----
-
-## 14. Composition/Diamants/Hyperarêtes
-
-### Composition native (#416)
-
-> PR `feat/composition-native` (d20dfee)
-
-- **API Rust** : `compose(relations, options)`
-- **Pas de procédure GQL dédiée** (Rust only)
-
-### Diamants partagés
-
-> Un diamant est un nœud partagé entre plusieurs structures.
-> Testé dans `weave_ontology_demo.rs`.
-
-### Hyperarêtes
-
-> Les hyperarêtes sont modélisées comme nœuds de jonction.
-> Pas de support natif GQL.
-
----
-
-## 15. Consolidation et révision
-
-### Révision des engrammes
-
-- **API Rust** : `EngramManager::revise(engram_id, observation, error)`
-- **Mécanisme** : reconsolidation pilotée par l'erreur réelle
-- **Seuil** : `reconsolidate_threshold` (défaut 0.1)
-
-### Consolidation de la mémoire
-
-- **Pas de procédure GQL** (processus interne)
-
----
-
-## 16. Communautés et géométrie
-
-### Détection de communautés
-
-- **Louvain** : `obrain.louvain()`
-- **Leiden** : `obrain.leiden({resolution: 1.0})`
-- **Label propagation** : `obrain.label_propagation()`
-
-### Géométrie spectrale
-
-- **Embedding** : `obrain.spectral_embedding(dims)`
-- **Heat kernel** : `obrain.heat_kernel(t)`
-- **Hilbert features** : `obrain.hilbert_features()`
-
----
-
-## 17. Bancs et mesures
-
-### Bancs existants (SHA `b8eea17d`)
-
-| Fichier | Cible | Mesure |
-|---------|-------|--------|
-| `crates/obrain-cognitive/benches/cognitive_bench.rs` | Criterion | spreading activation |
-| `crates/obrain-cognitive/benches/hopfield_bench.rs` | Criterion | rappel Hopfield |
-| `crates/obrain-engine/benches/query_bench.rs` | Criterion | requêtes GQL élémentaires |
-| `crates/obrain-engine/benches/phase_a_write_goulot.rs` | Criterion | chemin d'écriture |
-| `crates/obrain-substrate/benches/tiered_scan.rs` | Criterion | retrieval vectoriel par paliers |
-| `crates/obrain-substrate/benches/wal_append.rs` | Criterion | débit WAL |
-| `crates/obrain-engine/tests/weave_ontology_demo.rs` | test | cohérence des formes de recherche |
-
-### Chiffres de référence
-
-Voir `docs/BENCHMARKS.md` pour les mesures datées et contextualisées.
-
-### Commandes de reproduction
-
-```bash
-# Tous les bancs Criterion
-make bench-v001
-
-# Bancs individuels
-cargo bench -p obrain-substrate --bench tiered_scan
-cargo bench -p obrain-engine --bench query_bench
-cargo bench -p obrain-cognitive --bench cognitive_bench
-cargo bench -p obrain-cognitive --bench hopfield_bench
-
-# Tests de cohérence (weave_ontology_demo)
-cargo test -p obrain-engine --features cdc,algos --test weave_ontology_demo
-```
-
----
-
-## Annexe A : Contrat This (#404)
-
-> Six paires du contrat de représentation.
-
-| Paire | Description |
-|-------|-------------|
-| (1) Identité/Provenance | Chaque entité a une identité stable et une provenance traçable |
-| (2) Structure/Contenu | Séparation topologie vs données |
-| (3) Temps/Espace | Coordonnées temporelles et spatiales |
-| (4) Énergie/Attention | Saillance et allocation |
-| (5) Rôle/Relation | Position structurelle vs lien explicite |
-| (6) Local/Global | Vue individuelle vs agrégée |
-
----
-
-## Annexe B : Modèle à 12 dimensions
-
-> Référence à chercher : un modèle à 12 dimensions est mentionné mais sa source
-> exacte n'a pas été trouvée dans le code à ce SHA. Les 11 dimensions du relief
-> (4 calculées + 7 non exposées) sont documentées en section 5.
-
----
-
-## Annexe C : Features et dépendances
-
-| Feature | Procédures activées |
-|---------|---------------------|
-| `algos` | Toutes les procédures de graphe, introspection |
-| `cdc` | search_delta, search_surprise, relief, search_conflicts |
-| `cognitive` | cognitive.*, decide, settle |
-| `cognitive-engram` | engrams.* |
-| `hybrid-search` | hybrid_search |
-| `vector-index` | db.index.vector.queryNodes |
-| `cypher` | Syntaxe Cypher (pas de procédure) |
-
----
-
-*Document généré le 2026-11-29 depuis origin/main b8eea17d.*
+## Mesures (état au SHA relu)
+
+**Aucun chiffre pour l'instant** : les bancs n'ont pas encore été exécutés sur ce SHA.
+
+### Accès au calcul et classe d'une mesure
+
+- **L'accès au calcul dépend uniquement du gouverneur existant** (`gate.sh exec`, non modifié). Le script de recette ne refuse jamais un lancement à cause de la charge.
+- La charge 1 min est **relevée avant et après** et sert à **classer** la mesure, pas à l'interdire :
+  - **exploratoire** (défaut) : ordre de grandeur, parité Rust/GQL ; **non comparable** entre exécutions ; à citer avec sa charge.
+  - **comparable** : charge avant **et** après ≤ `SEUIL_COMPARABLE` (réglage propre à ce banc, défaut 2, `off` pour ne jamais l'attribuer), sur un hôte déclaré stable (`HOTE_STABLE`), même SHA, passes alternées. Seule une série comparable autorise une comparaison entre deux SHA ou deux hôtes.
+- Le seuil de 2 est un paramètre de ce banc, **pas une règle utilisateur** ni une règle du gouverneur.
+
+### Protocole (`scripts/gql-formes-bench.sh`)
+
+1. `parite` : parité, oracles, bornes, sans chrono, sous `gate.sh exec`.
+2. `chrono` : mêmes tests en `--release` avec chronométrage ; une ligne `"type":"classe"` clôt le fichier brut.
+3. Chaque ligne brute (JSONL) porte : forme, mode (`premier_appel` / `repete`), taille de fixture, graine, SHA, hôte, features, charge avant, échantillons en ns, min / médiane / p95 / max. La mémoire n'est pas mesurée (champ `"non mesuree"`).
+4. « À froid » = **premier appel après construction de la base** dans le processus ; le cache de pages de l'OS n'est **pas** vidé (ce n'est pas un froid disque). Les ouvertures de base sont mesurées à part (`ouverture_froide_chaude`).
+
+### Table des formes couvertes par le banc
+
+| Famille | Banc | Oracle / parité | Mesure |
+|---|---|---|---|
+| `obrain.procedures()` | `procedures_export` | export brut ; présence des noms de ce document | non faite |
+| `search_conflicts` | `conflicts_oracle` | reversals exacts par comptage naïf ; GQL = Rust | non faite |
+| `search_delta` | `delta_parite` | GQL = Rust à `limit` égal ; `only_nodes ⊎ only_edges = tout` | non faite |
+| `search_surprise` / `relief` | `surprise_relief_parite` | GQL = Rust ; `relief ∈ [−0,25 ; 0,75]`, composantes ∈ [0,1] | non faite |
+| `search_by_role` | `role_parite` | GQL = Rust | non faite |
+| `search_causes/effects` | `causalite_chaine` | ordre exact sur chaîne `CAUSES` ; GQL = Rust | non faite |
+| `reachable_count` | `reachable_oracle_match` | GQL = Rust = `MATCH count(DISTINCT)` | non faite |
+| diamant (`definition`, `resolve`, `list`) | **en attente** — signatures du lot code/GQL non annoncées ; aucun paramètre figé ici | fixtures prévues : diamant partagé vs arbre vs cycle, événement complet/partiel, négatifs de provenance ; oracle = résolution Rust (`Composition::resolve`) | non écrit |
+| `window_2d` | `window_parite` | GQL = `window_query_2d` | non faite |
+| `hybrid_search` | `hybrid_ablations` | top-1 exact ; ablations texte seul / vecteur seul / hybride ; GQL = Rust | non faite |
+| `queryNodes` | `vecteur_recall_oracle` | recall@10 contre cosinus exact (force brute) | non faite |
+| `spatial.*` | `spatial_bornes` | bornes seulement (pas d'oracle exact) | non faite |
+
+## Reprises (formes non mesurables aujourd'hui, avec preuve)
+
+| Forme | Preuve du blocage | Reprise |
+|---|---|---|
+| `cognitive.spread/search/decide/settle`, `engrams.*`, `cognitive.metrics` | demandent `open_substrate_observed` + `cognitive_quiesce` et des features `cognitive*`/`decision` ; non intégrées au banc de cette révision | banc dédié, feature `cognitive-engram,decision,algos` |
+| `obrain.cognitive.search` | `vector_candidates` vide (§ 9) | attendre le câblage ; ne pas mesurer avant |
+| Composition / diamants | RUST seul (§ 13) | banc Rust avec fixtures diamant partagé / arbre / cycle ; propriétaire code |
+| Rappel associatif et partiel | RUST seul (§ 11) | idem |
+| Parité Rust/GQL de `spatial.*` | jumeau Rust non relevé | chercher l'API, sinon oracle force brute |
+| `spatial.*` en session lecture seule | absent de `PROCEDURES_DE_LECTURE` | test dédié (un `open_read_only` + `CALL obrain.spatial.nearest`) |
+| « Six paires » #404, « modèle à 12 dimensions » | aucune source dans le dépôt | source à fournir |
