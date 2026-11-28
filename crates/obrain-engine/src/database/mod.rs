@@ -1329,7 +1329,7 @@ impl ObrainDB {
             if observe {
                 let (observateur, flusher) = observateur_cognitif(&bus);
                 typed
-                    .add_mutation_observer(Arc::clone(&observateur)
+                    .add_committed_mutation_observer(Arc::clone(&observateur)
                         as Arc<dyn obrain_substrate::StoreMutationObserver>);
                 db.cognitive_observer = Some(observateur);
                 *db.cognitive_flusher.lock() = flusher;
@@ -1658,7 +1658,7 @@ impl ObrainDB {
             );
             let (observateur, flusher) = if observe {
                 let (o, f) = observateur_cognitif(&bus);
-                typed.add_mutation_observer(
+                typed.add_committed_mutation_observer(
                     Arc::clone(&o) as Arc<dyn obrain_substrate::StoreMutationObserver>
                 );
                 (Some(o), parking_lot::Mutex::new(f))

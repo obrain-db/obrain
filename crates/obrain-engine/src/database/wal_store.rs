@@ -465,6 +465,10 @@ impl GraphStoreMut for WalGraphStore {
         Some(self.merge_lock.clone())
     }
 
+    fn edge_created_by_other_transaction(&self, id: EdgeId, tx: TransactionId) -> bool {
+        self.inner.edge_created_by_other_transaction(id, tx)
+    }
+
     // --- Aretes inter-bases (V1) : delegation pure (voir GraphStore). ---
     fn create_external_edge(
         &self,

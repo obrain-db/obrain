@@ -580,6 +580,9 @@ impl super::Planner {
         )
         .with_transaction_context(self.viewing_epoch, self.transaction_id);
 
+        if let Some(ref tracker) = self.write_tracker {
+            merge_op = merge_op.with_write_tracker(Arc::clone(tracker));
+        }
         if let Some(ref validator) = self.validator {
             merge_op = merge_op.with_validator(Arc::clone(validator));
         }
@@ -694,6 +697,9 @@ impl super::Planner {
             MergeRelationshipOperator::new(Arc::clone(&self.store), input_op, config)
                 .with_transaction_context(self.viewing_epoch, self.transaction_id);
 
+        if let Some(ref tracker) = self.write_tracker {
+            merge_rel_op = merge_rel_op.with_write_tracker(Arc::clone(tracker));
+        }
         if let Some(ref validator) = self.validator {
             merge_rel_op = merge_rel_op.with_validator(Arc::clone(validator));
         }

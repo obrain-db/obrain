@@ -19,7 +19,9 @@
 //! point par lequel passent le CDC (`CdcObserver`) et la persistance des index
 //! vectoriels. S'y brancher couvre **toutes** les origines d'écriture (sessions
 //! GQL, `graph_store_mut()` direct, import) sans envelopper les 143 méthodes du
-//! trait `GraphStoreMut`, et sans dépendre du chemin de commit de la session.
+//! trait `GraphStoreMut`. La base inscrit cet adaptateur parmi les observateurs
+//! de mutations validées. Les écritures transactionnelles attendent leur
+//! scellement avant d'alimenter le bus et leurs annulations restent muettes.
 //!
 //! ## Ce que l'événement porte
 //!

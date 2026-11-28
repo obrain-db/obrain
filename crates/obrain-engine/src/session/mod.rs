@@ -4327,11 +4327,6 @@ impl Session {
         #[cfg(feature = "rdf")]
         self.commit_rdf_transaction(transaction_id);
 
-        for graph_name in &touched {
-            let store = self.resolve_store(graph_name);
-            store.commit_transaction_properties(transaction_id);
-        }
-
         // Sync epoch for all touched graphs so that convenience lookups
         // (edge_type, get_edge, get_node) can see versions at the latest epoch.
         let current_epoch = self.transaction_manager.current_epoch();
@@ -4349,10 +4344,20 @@ impl Session {
         // qui est visible. En cas d'erreur, l'état est visible en mémoire
         // mais pas garanti sur disque — on le dit à l'appelant plutôt que de
         // rendre un `Ok` faux.
+        let scellement = touched
+            .iter()
+            .try_for_each(|graph_name| self.resolve_store(graph_name).seal_commit(transaction_id));
         for graph_name in &touched {
             let store = self.resolve_store(graph_name);
-            store.seal_commit(transaction_id)?;
+            if scellement.is_ok() {
+                store.commit_transaction_properties_with_observation(transaction_id, commit_epoch);
+            } else {
+                // L'erreur de scellement laisse les écritures visibles en
+                // mémoire. Elle ne doit pas produire de signal cognitif.
+                store.commit_transaction_properties(transaction_id);
+            }
         }
+        scellement?;
 
         // Reset read-only flag, clear savepoints and touched graphs
         *self.read_only_tx.lock() = self.db_read_only;
