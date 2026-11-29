@@ -14568,7 +14568,7 @@ impl SubstrateStore {
         value: &Value,
     ) -> SubstrateResult<()> {
         // Sonde de test : force l'échec de l'ajout v2 pour UNE clé donnée, afin
-        // de qualifier le chemin STRICT de `creer_noeud_atomique` (une
+        // de qualifier le chemin STRICT de `creer_noeud_scelle` (une
         // propriété non durable au MILIEU de la construction doit faire rendre
         // `Err`, pas un `Cree` trompeur). Absente du binaire de production.
         #[cfg(test)]
@@ -18711,7 +18711,7 @@ impl SubstrateStore {
         proprietes.push((prop_def, Value::Bytes(Arc::from(definition.to_vec()))));
         // L'échec de scellement est propagé : ni entrée d'index ni `Cree`
         // (la réservation ne doit pas être acquittée non durable).
-        let id = self.creer_noeud_atomique(&labels_refs, &proprietes)?;
+        let id = self.creer_noeud_scelle(&labels_refs, &proprietes)?;
         index.insert(kind, hash, id.0 as u32);
         Ok(res::IssueReservation::Cree(id.0 as u32))
     }
@@ -29369,7 +29369,6 @@ impl GraphStoreMut for SubstrateStore {
         properties: &[(PropertyKey, Value)],
     ) -> NodeId {
         self.creer_noeud_atomique(labels, properties)
-            .expect("création atomique nœud+propriétés : scellement WAL impossible")
     }
 
     fn create_node_with_props_versioned(
@@ -29391,9 +29390,7 @@ impl GraphStoreMut for SubstrateStore {
             }
             return id;
         }
-        let id = self
-            .creer_noeud_atomique(labels, properties)
-            .expect("création atomique nœud+propriétés : scellement WAL impossible");
+        let id = self.creer_noeud_atomique(labels, properties);
         if epoch.0 > 0 {
             self.naissances_noeuds.insert(id, epoch.0);
             self.note_mvcc_actif();
@@ -47751,6 +47748,7 @@ impl SubstrateStore {
         // de moins qu'une déclaration séparée.
         let tx = match en_vol {
             DeclarationEnVol::Aucune => None,
+            DeclarationEnVol::CreationAuto => Some(Self::tx_creation_auto(id)),
             DeclarationEnVol::Transaction(tx) => Some(tx),
         };
         match tx {
@@ -47895,15 +47893,20 @@ impl SubstrateStore {
         self.notify_node_created(id);
     }
 
-    /// Crée un nœud et pose ses propriétés comme UNE unité de rejeu, sans
-    /// nouveau format disque (obrain#120 pt 4).
+    /// Création SCELLÉE (naissance différée) : le nœud et ses propriétés forment
+    /// UNE unité de rejeu, sans nouveau format disque (obrain#120 pt 4).
+    ///
+    /// Réservée à `reserver_identite`, seul chemin FALLIBLE : l'échec est rendu
+    /// à l'appelant, jamais une panique. Les entrées historiques du trait
+    /// (`create_node_with_props` et sa variante versionnée) gardent
+    /// `creer_noeud_atomique`, identique à main.
     ///
     /// Naissance DIFFÉRÉE : le nœud est écrit « en vol » (sans `ALLOCATED`) et
     /// ne devient visible qu'après le scellement (`Writer::sceller_noeud` :
     /// `TxCommit` + `NodeUpdateV3` dans le même `append_batch`). Un échec
     /// intermédiaire ou de scellement laisse un nœud invisible, écarté au rejeu
     /// (pas de `TxCommit`) — jamais un nœud partiel présenté comme valide.
-    fn creer_noeud_atomique(
+    fn creer_noeud_scelle(
         &self,
         labels: &[&str],
         properties: &[(PropertyKey, Value)],
@@ -47964,6 +47967,41 @@ impl SubstrateStore {
         }
         Ok(id)
     }
+
+    /// Crée un nœud et pose ses propriétés comme UNE unité de rejeu, sans
+    /// nouveau format disque (obrain#120 pt 4).
+    ///
+    /// Avant : `NodeInsert` puis un record WAL par propriété, liés par rien. Un
+    /// `kill -9` entre deux rejouait un nœud vivant portant une partie de ses
+    /// propriétés. Maintenant : `TxNoeudEnAttente` (déclaré avant le
+    /// `NodeInsert`), le nœud, les propriétés, puis `TxCommit` SANS
+    /// `FLAG_COMMIT` (pas de fsync de plus : la durabilité de l'auto-commit
+    /// reste celle des autres écritures). Le rejeu existant écarte (`NodeDelete`)
+    /// toute déclaration jamais scellée : le nœud existe entier ou pas du tout.
+    /// Sans propriétés il n'y a rien à lier : chemin inchangé.
+    fn creer_noeud_atomique(&self, labels: &[&str], properties: &[(PropertyKey, Value)]) -> NodeId {
+        if properties.is_empty() {
+            return self.creer_noeud(labels, DeclarationEnVol::Aucune);
+        }
+        let id = self.creer_noeud(labels, DeclarationEnVol::CreationAuto);
+        obrain_common::utils::panne::point_creation_noeud(0);
+        for (rang, (k, v)) in properties.iter().enumerate() {
+            self.set_node_property(id, k.as_str(), v.clone());
+            obrain_common::utils::panne::point_creation_noeud(rang as u64 + 1);
+        }
+        let rec = WalRecord {
+            lsn: 0,
+            timestamp: horodatage_micros(),
+            flags: 0,
+            payload: WalPayload::TxCommit {
+                tx: Self::tx_creation_auto(id),
+            },
+        };
+        if let Err(e) = self.writer.wal().append_encoded(&rec) {
+            tracing::error!(error = %e, "WAL : impossible de sceller la création du nœud");
+        }
+        id
+    }
 }
 
 /// Déclaration « en vol » écrite AVANT le `NodeInsert` d'une création, dans
@@ -47972,6 +48010,9 @@ impl SubstrateStore {
 enum DeclarationEnVol {
     /// Auto-commit sans propriétés : rien à lier.
     Aucune,
+    /// Auto-commit avec propriétés : transaction privée (`tx_creation_auto`),
+    /// scellée par `creer_noeud_atomique` (obrain#120 pt 4).
+    CreationAuto,
     /// Transaction explicite : le nœud reste en vol jusqu'à son `TxCommit`.
     Transaction(u64),
 }
@@ -53427,7 +53468,7 @@ mod tests_type_synapse_bien_connu {
 // production.
 #[cfg(test)]
 thread_local! {
-    /// VRAI : `creer_noeud_atomique` échoue à SCELLER (simule un échec d'append
+    /// VRAI : `creer_noeud_scelle` échoue à SCELLER (simule un échec d'append
     /// du `TxCommit`) — le nœud reste déclaré en vol, non scellé, et la
     /// primitive rend `Err`. Consommé une fois (remis à `false` à l'usage).
     static ECHEC_SCELLEMENT_ATOMIQUE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -53439,7 +53480,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Suspension de `creer_noeud_atomique` juste après la création du nœud (avant
+/// Suspension de `creer_noeud_scelle` juste après la création du nœud (avant
 /// toute propriété, donc avant que le marqueur de réservation soit posé), pour
 /// qu'un lecteur INDÉPENDANT sur un autre fil observe l'état en vol.
 ///
@@ -54030,8 +54071,141 @@ mod reserves_naissance_differee_tests {
     use super::*;
     use std::sync::Mutex;
 
+    /// Ce qu'un observateur a reçu : créations de nœuds et propriétés posées.
+    #[derive(Default)]
+    struct Journal {
+        crees: Mutex<Vec<NodeId>>,
+        proprietes: Mutex<Vec<(NodeId, String)>>,
+    }
+
+    impl StoreMutationObserver for Journal {
+        fn node_created(&self, id: NodeId, _epoch: u64) {
+            self.crees.lock().unwrap().push(id);
+        }
+        fn edge_created(&self, _: EdgeId, _: NodeId, _: NodeId, _: u64) {}
+        fn node_property_set(&self, id: NodeId, key: &str) {
+            self.proprietes.lock().unwrap().push((id, key.to_owned()));
+        }
+    }
+
     fn props() -> Vec<(PropertyKey, Value)> {
         vec![(PropertyKey::new("payload"), Value::Int64(1))]
+    }
+
+    const KIND: u8 = 1;
+    const CLE: &[u8] = b"cle-reserves";
+    const DEFINITION: &[u8] = b"definition-reserves";
+
+    /// Résultat d'une construction : `(labels, propriétés)` ou une erreur.
+    type Construction = SubstrateResult<(Vec<String>, Vec<(PropertyKey, Value)>)>;
+
+    fn construction() -> Construction {
+        Ok((vec!["structure".to_string()], props()))
+    }
+
+    /// Portée de #438 : l'ÉCHEC d'une réservation ne publie RIEN — ni nœud
+    /// visible, ni compteur, ni notification (création, propriété), ni entrée
+    /// d'index de labels — et l'erreur est rendue (pas de panique).
+    #[test]
+    fn echec_de_reservation_ne_publie_rien() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let journal = Arc::new(Journal::default());
+        s.set_mutation_observer(journal.clone());
+
+        ECHEC_SCELLEMENT_ATOMIQUE.with(|c| c.set(true));
+        let r = s.reserver_identite(KIND, CLE, DEFINITION, construction);
+        assert!(r.is_err(), "l'échec est rendu à l'appelant : {r:?}");
+
+        assert_eq!(s.node_ids(), Vec::<NodeId>::new(), "aucun nœud visible");
+        assert_eq!(s.nodes_by_label("structure"), Vec::<NodeId>::new());
+        assert_eq!(s.node_count(), 0, "aucun compteur");
+        assert!(
+            journal.crees.lock().unwrap().is_empty(),
+            "aucun node_created"
+        );
+        assert!(
+            journal.proprietes.lock().unwrap().is_empty(),
+            "aucune notification de propriété"
+        );
+    }
+
+    /// Les deux entrées HISTORIQUES du trait gardent le comportement de main :
+    /// elles n'empruntent pas la création scellée (ni sa sonde, ni son échec
+    /// injecté), ne paniquent pas, et le nœud est visible avec ses propriétés
+    /// et notifié une seule fois.
+    #[test]
+    fn entrees_historiques_du_trait_gardent_le_comportement_de_main() {
+        let td = tempfile::tempdir().unwrap();
+        let s = Arc::new(SubstrateStore::create(td.path().join("kb")).unwrap());
+        let journal = Arc::new(Journal::default());
+        s.set_mutation_observer(journal.clone());
+
+        // Une sonde et un échec de scellement armés : la voie scellée les
+        // consommerait. Les entrées historiques ne doivent pas y toucher.
+        let appels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let appels2 = Arc::clone(&appels);
+        let _sonde = SondeInstallee::poser(
+            &s,
+            Arc::new(move |_| {
+                appels2.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        ECHEC_SCELLEMENT_ATOMIQUE.with(|c| c.set(true));
+
+        let a = GraphStoreMut::create_node_with_props(&*s, &["structure"], &props());
+        let b = GraphStoreMut::create_node_with_props_versioned(
+            &*s,
+            &["structure"],
+            &props(),
+            EpochId(0),
+            TransactionId::SYSTEM,
+        );
+
+        assert_eq!(
+            appels.load(Ordering::SeqCst),
+            0,
+            "la sonde scellée n'est pas appelée"
+        );
+        assert!(
+            ECHEC_SCELLEMENT_ATOMIQUE.with(|c| c.replace(false)),
+            "l'échec scellé injecté n'a pas été consommé : voie scellée non empruntée"
+        );
+        for id in [a, b] {
+            assert_eq!(
+                s.get_node_property(id, &PropertyKey::new("payload")),
+                Some(Value::Int64(1)),
+                "propriété posée sur {id:?}"
+            );
+        }
+        let mut ids = s.node_ids();
+        ids.sort_by_key(|n| n.0);
+        assert_eq!(ids, vec![a, b], "deux nœuds visibles");
+        assert_eq!(
+            *journal.crees.lock().unwrap(),
+            vec![a, b],
+            "une notification chacun"
+        );
+    }
+
+    /// Même contrat que main sur un échec de DURABILITÉ de propriété : le
+    /// trait ne panique pas, la propriété se replie sur la DashMap (best-effort)
+    /// et reste lisible — la voie STRICTE n'est pas utilisée.
+    #[test]
+    fn entree_historique_echec_de_durabilite_se_replie_sans_panique() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path().join("kb")).unwrap();
+
+        ECHEC_APPEND_V2_CLE.with(|c| c.set(Some("payload")));
+        let id = GraphStoreMut::create_node_with_props(&s, &["structure"], &props());
+        ECHEC_APPEND_V2_CLE.with(|c| c.set(None));
+
+        assert_eq!(s.node_ids(), vec![id]);
+        assert_eq!(
+            s.get_node_property(id, &PropertyKey::new("payload")),
+            Some(Value::Int64(1)),
+            "repli best-effort sur la DashMap, comme sur main"
+        );
     }
 
     /// R2 — une sonde posée sur un store ne perturbe PAS un autre store, même
@@ -54055,14 +54229,14 @@ mod reserves_naissance_differee_tests {
         );
 
         let a2 = Arc::clone(&a);
-        let fil_a = std::thread::spawn(move || a2.creer_noeud_atomique(&["x"], &props()));
+        let fil_a = std::thread::spawn(move || a2.creer_noeud_scelle(&["x"], &props()));
         let id_a = rx_noeud
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("la sonde de A se déclenche");
 
         // A est suspendu. B crée, sur un autre fil, sans attendre A.
         let b2 = Arc::clone(&b);
-        let fil_b = std::thread::spawn(move || b2.creer_noeud_atomique(&["x"], &props()));
+        let fil_b = std::thread::spawn(move || b2.creer_noeud_scelle(&["x"], &props()));
         let t0 = std::time::Instant::now();
         while !fil_b.is_finished() {
             assert!(
@@ -54091,7 +54265,7 @@ mod reserves_naissance_differee_tests {
         let s = SubstrateStore::create(td.path().join("kb")).unwrap();
 
         // Un premier nœud scellé, puis une requête qui CONSTRUIT l'index.
-        let vivant = s.creer_noeud_atomique(&["structure"], &props()).unwrap();
+        let vivant = s.creer_noeud_scelle(&["structure"], &props()).unwrap();
         assert_eq!(s.nodes_by_label("structure"), vec![vivant]);
         let avant = s.diagnostic_index_labels();
         assert!(
@@ -54101,7 +54275,7 @@ mod reserves_naissance_differee_tests {
 
         // Naissance posée en mmap (slot noté dans l'index) puis annulée.
         crate::writer::armer_echec_append_scellement(true);
-        let r = s.creer_noeud_atomique(&["structure"], &props());
+        let r = s.creer_noeud_scelle(&["structure"], &props());
         assert!(r.is_err(), "échec CONNU du scellement : {r:?}");
 
         let indexe = s.nodes_by_label("structure");
@@ -54120,7 +54294,7 @@ mod reserves_naissance_differee_tests {
         );
 
         // Une création suivante reste rendue, sans le tombstone.
-        let suivant = s.creer_noeud_atomique(&["structure"], &props()).unwrap();
+        let suivant = s.creer_noeud_scelle(&["structure"], &props()).unwrap();
         assert_eq!(s.nodes_by_label("structure"), vec![vivant, suivant]);
     }
 }
