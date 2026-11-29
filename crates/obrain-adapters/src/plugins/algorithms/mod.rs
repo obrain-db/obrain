@@ -100,8 +100,8 @@ pub use clustering::{
 
 // Community detection algorithms
 pub use community::{
-    CertificatConductance, LouvainResult, community_count, conductances, label_propagation, leiden,
-    louvain,
+    CertificatConductance, LouvainResult, community_count, conductances, label_propagation,
+    lambda2_interne, leiden, louvain,
 };
 
 // Minimum Spanning Tree algorithms

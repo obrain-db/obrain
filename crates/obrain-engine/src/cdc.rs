@@ -264,7 +264,23 @@ impl CdcLog {
                 let mut by = self.by_ts.lock();
                 by.clear();
                 by.extend(rebuilt);
-                by.sort_unstable_by_key(|(t, _, _)| *t);
+                // (2026-11-29, tâche a60ba9b2) Tri DÉTERMINISTE de l'index
+                // temporel : `sort_unstable_by_key(|t|)` réordonne les événements
+                // de MÊME milliseconde (tri instable + entrée HashMap arbitraire).
+                // `search_conflicts` est sensible à l'ordre (reversal A→B→A) :
+                // deux écritures de la même (entité, propriété) dans la même ms
+                // perdaient leur ordre d'append et le comptage sous-comptait
+                // (banc #451 : 30/39 reversals vus au lieu de 39). La clé
+                // (ts, nature, id, idx) est unique par événement : l'ordre est
+                // déterministe et préserve l'ordre d'append par entité
+                // (idx croissant) — rien ne change hors égalité de timestamp.
+                by.sort_unstable_by_key(|(t, ent, idx)| {
+                    let (nature, id) = match ent {
+                        EntityId::Node(n) => (0u8, n.as_u64()),
+                        EntityId::Edge(e) => (1u8, e.as_u64()),
+                    };
+                    (*t, nature, id, *idx)
+                });
             }
         }
         self.history_loaded
@@ -1026,5 +1042,74 @@ mod tests {
              voie froide process neuf, rechargement process neuf] : \
              chaque occurrence une fois, aucune perdue"
         );
+    }
+
+    /// (2026-11-29, tâche a60ba9b2) TÉMOIN INDÉPENDANT DE L'ORDRE : des
+    /// événements de MÊME milliseconde sur une même entité doivent être relus
+    /// dans l'ordre d'append après rechargement. Le jeu est DISCRIMINANT :
+    /// plusieurs entités aux timestamps ENTRELACÉS (ts = 1000 + (i % 4)) rendent
+    /// l'entrée de l'index temporel non triée, si bien que l'ancien tri
+    /// `sort_unstable_by_key(|t|)` partitionne et réordonne les événements de
+    /// même milliseconde — `search_conflicts`, ordre-sensible, sous-compte
+    /// (banc #451 : 30/39 au lieu de 39). Verdict mesuré : ROUGE sur 48e7e345
+    /// (entité 2 réordonnée [2007,2008,2001..2006]), VERT avec le tri
+    /// déterministe. Un jeu mono-entité à ts tous égaux est « déjà trié » et
+    /// l'ancien tri n'y touche pas (faux négatif).
+    #[test]
+    fn test_rechargement_preserve_ordre_meme_milliseconde() {
+        use crate::cdc_persist::CdcPersist;
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            obrain_substrate::SubstrateStore::create(dir.path().join("cdc_meme_ms")).unwrap();
+        let persist = CdcPersist::open(std::sync::Arc::new(store));
+        let n_entites: i64 = 16;
+        let par_entite: i64 = 8;
+        for i in 0..n_entites {
+            let eid = NodeId::new((i + 1) as u64);
+            for j in 0..par_entite {
+                let v = i * 1000 + j; // payload unique, croissant dans l'append
+                let mut before = HashMap::new();
+                before.insert("x".to_string(), Value::Int64(v));
+                let mut after = HashMap::new();
+                after.insert("x".to_string(), Value::Int64(v + 1));
+                persist
+                    .append(&ChangeEvent {
+                        entity_id: EntityId::Node(eid),
+                        kind: ChangeKind::Update,
+                        epoch: EpochId(i as u64), // même epoch par entité (rafale)
+                        timestamp: 1_000 + (i % 4) as u64, // timestamps ENTRELACÉS
+                        before: Some(before),
+                        after: Some(after),
+                    })
+                    .unwrap();
+            }
+        }
+        // Réouverture simulée : log neuf, persistor attaché, rechargement lazy.
+        let log = CdcLog::new();
+        log.attach_persist(persist);
+        let got = log.changes_since_timestamp(0, |_| true);
+        assert_eq!(
+            got.len(),
+            (n_entites * par_entite) as usize,
+            "aucun événement perdu au rechargement"
+        );
+        // Pour chaque entité, la séquence des payloads doit rester l'ordre
+        // d'append (valeurs croissantes), indépendamment de l'entrelacement ts.
+        for i in 0..n_entites {
+            let eid = (i + 1) as u64;
+            let vals: Vec<i64> = got
+                .iter()
+                .filter(|e| matches!(e.entity_id, EntityId::Node(NodeId(id)) if id == eid))
+                .map(|e| match e.after.as_ref().and_then(|m| m.values().next()) {
+                    Some(Value::Int64(v)) => *v,
+                    other => panic!("payload attendu Int64, got {other:?}"),
+                })
+                .collect();
+            let attendu: Vec<i64> = (0..par_entite).map(|j| i * 1000 + j + 1).collect();
+            assert_eq!(
+                vals, attendu,
+                "entité {i} : ordre d'append préservé après rechargement"
+            );
+        }
     }
 }
