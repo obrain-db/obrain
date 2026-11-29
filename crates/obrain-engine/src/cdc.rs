@@ -258,7 +258,23 @@ impl CdcLog {
                 let mut by = self.by_ts.lock();
                 by.clear();
                 by.extend(rebuilt);
-                by.sort_unstable_by_key(|(t, _, _)| *t);
+                // (2026-11-29, tâche a60ba9b2) Tri DÉTERMINISTE de l'index
+                // temporel : `sort_unstable_by_key(|t|)` réordonne les événements
+                // de MÊME milliseconde (tri instable + entrée HashMap arbitraire).
+                // `search_conflicts` est sensible à l'ordre (reversal A→B→A) :
+                // deux écritures de la même (entité, propriété) dans la même ms
+                // perdaient leur ordre d'append et le comptage sous-comptait
+                // (banc #451 : 30/39 reversals vus au lieu de 39). La clé
+                // (ts, nature, id, idx) est unique par événement : l'ordre est
+                // déterministe et préserve l'ordre d'append par entité
+                // (idx croissant) — rien ne change hors égalité de timestamp.
+                by.sort_unstable_by_key(|(t, ent, idx)| {
+                    let (nature, id) = match ent {
+                        EntityId::Node(n) => (0u8, n.as_u64()),
+                        EntityId::Edge(e) => (1u8, e.as_u64()),
+                    };
+                    (*t, nature, id, *idx)
+                });
             }
         }
         self.history_loaded
