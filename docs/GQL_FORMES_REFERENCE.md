@@ -348,7 +348,13 @@ section n'a donc été exécuté ici. Statut de chaque ligne : **RELU au SHA** �
 - Les syntaxes GQL de chemins composés (#189) sont une autre chose :
   `chemin_nomme_compose_189.rs`, `semantique_chemins_composes_189.rs`.
 
-### 13.2 Scénario exact du banc (figé, non encore exécuté)
+### 13.2 Scénario exact du banc
+
+**Écrit, non encore exécuté** : branche `bench/composition-gql`, tête `fd108a6e`
+(base `cf6864c3`), fichier `crates/obrain-engine/tests/banc_composition_gql.rs` —
+distinct de #455 et de cette PR, parce que ces procédures n'existent pas sur la tête
+d'ici. `rustfmt` vert ; sa **première compilation** sera le passage de parité sur un
+créneau gouverné.
 
 Même base pour la voie Rust et la voie GQL, reprise du témoin `composition_gql.rs:157` :
 
@@ -529,7 +535,7 @@ d'ex æquo de `surprise`, séparation réouverture/témoin, `window_parite` sur 
 | `search_by_role` | `role_parite` | GQL = Rust | **parité vérifiée** ; chrono (exploratoire, `f3812527`) : **20 518 µs** au premier appel (taille 200) contre **117 µs** répété |
 | `search_causes/effects` | `causalite_chaine` | ordre exact sur chaîne `CAUSES` ; GQL = Rust | **ordre et parité vérifiés** ; chrono (exploratoire, `f3812527`) : **24,8 µs** premier appel / **3,5 µs** répété (taille 200) |
 | `reachable_count` | `reachable_oracle_match` | GQL = Rust = `MATCH count(DISTINCT)` | **parité GQL = Rust = MATCH vérifiée** (positionnelle et map) ; chrono (exploratoire, `f3812527`) : **3 262 µs** à 2 000 nœuds contre **59 752 µs** pour `MATCH count(DISTINCT)` |
-| composition (`definition`, `resolve`, `key`, `list`) | **écrit sur la base du lot GQL** (`cf6864c3`, base `48e7e345`) — pas sur cette branche ; scénario figé en § 13.2 | GQL = Rust sur la même base : `definition` = `read_spec`, `resolve` = `Composition::resolve`, `key` = `structural_key_of`/`construction_state_of`, `list` = porteurs du label triés ; diamant (même référence, feuille comptée une fois) ; plat vs factorisé | non exécuté ici : les procédures n'existent pas à `b8eea17d` |
+| composition (`definition`, `resolve`, `key`, `list`) | **écrit** : branche `bench/composition-gql`, tête `fd108a6e` (base `cf6864c3`) — pas sur cette branche ; scénario en § 13.2 | GQL = Rust sur la même base : `definition` = `read_spec`, `resolve` = `Composition::resolve`, `key` = `structural_key_of`/`construction_state_of`, `list` = porteurs du label triés ; diamant (même référence, feuille comptée une fois) ; plat vs factorisé | non exécuté ici : les procédures n'existent pas à `b8eea17d` |
 | `window_2d` | `window_parite` | GQL = `window_query_2d` | **parité vérifiée**, seuil d'énergie vérifié ; chrono (exploratoire, `f3812527`) : **100 µs** premier appel / **49,8 µs** répété (900 nœuds) |
 | `hybrid_search` | `hybride::hybrid_ablations` | top-1 exact ; ablations texte seul / vecteur seul / hybride ; GQL = Rust | **parité vérifiée** (texte, vecteur, hybride) ; chrono (exploratoire, `f3812527`) : k = 6, **211 µs** répété (GQL) contre **202 µs** (Rust) |
 | `queryNodes` | `hybride::vecteur_recall_oracle` | recall@10 contre cosinus exact (force brute) | **recall@10 = 1,0000** (n = 1000, dim 16, 20 requêtes ; enregistré, aucun seuil) ; chrono (exploratoire, `f3812527`) : **1 119 µs** premier appel / **386 µs** médiane répétée (p95 938) |
