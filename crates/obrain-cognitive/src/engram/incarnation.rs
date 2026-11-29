@@ -331,6 +331,18 @@ pub(crate) fn lire_etat_natif_vivant_avec(
     engram_id: u64,
     apres_lecture: impl FnOnce(),
 ) -> Result<Option<EtatNatifVivant>, ErreurLectureNative> {
+    lire_etat_natif_vivant_fenetre(store, engram_id, apres_lecture, || {})
+}
+
+/// Corps complet : `apres_revalidation` s'exécute APRÈS la revalidation de la
+/// liaison et AVANT la capture finale de l'identité et de la vie (second point
+/// d'entrelacement déterministe pour les tests ; no-op en production).
+pub(crate) fn lire_etat_natif_vivant_fenetre(
+    store: &SubstrateStore,
+    engram_id: u64,
+    apres_lecture: impl FnOnce(),
+    apres_revalidation: impl FnOnce(),
+) -> Result<Option<EtatNatifVivant>, ErreurLectureNative> {
     let noeud = match lier(store, engram_id) {
         Liaison::Vivante(n) => n,
         Liaison::Absente | Liaison::Retiree(_) => return Ok(None),
@@ -358,6 +370,7 @@ pub(crate) fn lire_etat_natif_vivant_avec(
             return Err(ErreurLectureNative::ExtinctionPendantLecture);
         }
     }
+    apres_revalidation();
     // 2. identité ET vie du nœud sont capturées ENSEMBLE (même capture, sans
     //    écriture : valable sur un store en lecture seule) puis vérifiées.
     let pre = store
@@ -798,5 +811,90 @@ mod tests {
 
         // Un nœud inexistant n'a pas de vie lisible.
         assert!(vie_du_noeud(&st, NodeId(987_654)).is_err());
+    }
+
+    /// Le slot lu est INCOHÉRENT (membres mutés seuls : l'empreinte des poids ne
+    /// correspond plus) : `read_engram_state` refuse, le lecteur natif rend une
+    /// erreur de lecture nommée, la liaison reste vivante et rien n'est réparé.
+    #[test]
+    fn lecture_native_refuse_un_couple_membres_poids_incoherent() {
+        let td = tempfile::tempdir().unwrap();
+        let (st, es) = natif_disque(&td.path().join("kb"), true);
+        for _ in 0..2 {
+            st.create_node(&["membre"]);
+        }
+        let a = es.form(&[NodeId(1), NodeId(2)]).unwrap();
+        let slot = a.0 as u16;
+        assert!(matches!(lier(&st, a.0), Liaison::Vivante(_)));
+        assert!(matches!(
+            st.writer().read_engram_state(slot),
+            Ok(Some((_, Some(_))))
+        ));
+
+        // Mutation des membres SEULE (ancien moteur) : empreinte divergente.
+        st.writer()
+            .set_engram_members(slot, vec![1, 2, 99])
+            .unwrap();
+        assert!(st.writer().read_engram_state(slot).is_err());
+
+        match lire_etat_natif_vivant(&st, a.0) {
+            Err(ErreurLectureNative::Lecture(m)) => assert_ne!(m.len(), 0),
+            autre => panic!("Lecture attendue : {autre:?}"),
+        }
+        assert!(matches!(lier(&st, a.0), Liaison::Vivante(_)));
+    }
+
+    /// Entre la revalidation de la liaison et la capture finale : vie mal typée
+    /// (illisible), incarnation éteinte, identité d'un autre engramme — chaque
+    /// cas est refusé par la capture finale, jamais publié.
+    #[test]
+    fn lecture_native_refuse_ce_que_la_capture_finale_observe() {
+        let former = || {
+            let td = tempfile::tempdir().unwrap();
+            let (st, es) = natif_disque(&td.path().join("kb"), true);
+            for _ in 0..2 {
+                st.create_node(&["membre"]);
+            }
+            let a = es.form(&[NodeId(1), NodeId(2)]).unwrap();
+            let Liaison::Vivante(noeud) = lier(&st, a.0) else {
+                panic!("vivante attendue");
+            };
+            (td, st, a, noeud)
+        };
+
+        // Sans intercalation : lecture publiée.
+        let (_td, st, a, _) = former();
+        assert!(
+            lire_etat_natif_vivant_fenetre(&st, a.0, || {}, || {})
+                .unwrap()
+                .is_some()
+        );
+
+        // Vie mal typée dans la fenêtre : illisible.
+        let (_td, st, a, noeud) = former();
+        let r = lire_etat_natif_vivant_fenetre(
+            &st,
+            a.0,
+            || {},
+            || st.set_node_property(noeud, CLE_RETIREE, Value::from(1i64)),
+        );
+        assert!(matches!(r, Err(ErreurLectureNative::LiaisonIllisible(_))));
+        assert!(slot_occupe(&st, a.0), "rien n'est réparé");
+
+        // Incarnation éteinte dans la fenêtre.
+        let (_td, st, a, _) = former();
+        let r = lire_etat_natif_vivant_fenetre(&st, a.0, || {}, || retirer(&st, a.0).unwrap());
+        assert_eq!(r, Err(ErreurLectureNative::ExtinctionPendantLecture));
+        assert!(slot_occupe(&st, a.0), "rien n'est réparé");
+
+        // Identité réécrite pour un autre engramme dans la fenêtre.
+        let (_td, st, a, noeud) = former();
+        let r = lire_etat_natif_vivant_fenetre(
+            &st,
+            a.0,
+            || {},
+            || st.set_node_property(noeud, CLE_ID, Value::from(a.0 as i64 + 1)),
+        );
+        assert_eq!(r, Err(ErreurLectureNative::ExtinctionPendantLecture));
     }
 }
