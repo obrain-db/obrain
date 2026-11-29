@@ -261,7 +261,10 @@ fn un_index_connu_sans_voisin_rend_zero_ligne_sans_erreur() {
 #[cfg(feature = "cognitive-engram")]
 #[test]
 fn les_engrammes_formes_se_relisent_par_la_procedure() {
-    use obrain_cognitive::CognitiveEngine as _;
+    // Aucun `use obrain_cognitive::CognitiveEngine` : `db.cognitive_engine()`
+    // rend déjà `&Arc<dyn CognitiveEngine>`, et une méthode de trait s'appelle
+    // sur un objet-trait SANS importer le trait. L'import était superflu — la
+    // CI le refuse (`-D unused-imports`), et c'est elle qui a raison.
 
     // `new_in_memory()` laisse `cognitive_engine: None` (l'attachement du
     // moteur est fait par la voie substrate, `database/mod.rs`). Le témoin
