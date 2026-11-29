@@ -2236,6 +2236,15 @@ pub struct SubstrateStore {
     /// aucun trou dans la zone d'aretes. Filigrane restaure a l'ouverture
     /// depuis le sidecar ET la fenetre WAL (fetch_max, jamais en arriere).
     next_external_edge_id: AtomicU64,
+    /// Index VÉRIFIÉ des identités réservées `(kind, hash_cle) → nœuds`
+    /// (#416). Miroir en mémoire, reconstruit paresseusement au premier
+    /// `reserver_identite` (même contrat que l'index simplicial — l'ouverture
+    /// ne paie rien). SECTION CRITIQUE COMMUNE : tenu pendant toute la
+    /// séquence recherche-vérifiée → construction, c'est lui qui empêche la
+    /// course TOCTOU de `find_by_key` → `create_node`. N'est PAS un verrou de
+    /// zone : les lectures/écritures de propriétés en dessous reprennent leurs
+    /// propres verrous, sans interblocage.
+    reservation_index: Mutex<Option<crate::reservation::ReservationIndex>>,
     /// T17b — index de propriété natif substrate, clés ENREGISTRÉES
     /// uniquement (la présence d'une clé dans la carte externe vaut
     /// enregistrement). `(propriété → (valeur scalaire → ids))`.
@@ -4162,6 +4171,11 @@ impl SubstrateStore {
         let _un_ecrivain = self.verrou_ecriture_noeud(reference.cible).lock();
         let mut par_cle = Vec::with_capacity(reference.effets.len());
         for (i, cle) in reference.effets.iter().enumerate() {
+            // `i` n'est lu que sous `#[cfg(test)]` (suspension après la
+            // première clé) : le lire ici aussi empêche le compilateur de
+            // signaler un « unused variable » en compilation non-test
+            // (`-D warnings` de la CI).
+            let _ = i;
             let etat = self.resoudre_effet_historique_verrouille(
                 reference.cible,
                 cle,
@@ -8907,6 +8921,31 @@ impl SubstrateStore {
         Self::open_with_mode(path, SyncMode::EveryCommit)
     }
 
+    /// Rouvre en écriture exclusive un substrat monographe au format courant.
+    /// Le verrou doit déjà exister. Le rejeu WAL et la récupération usuelle
+    /// d'un substrat au format courant restent actifs.
+    pub fn open_existing_current_format(path: impl AsRef<Path>) -> SubstrateResult<Self> {
+        let sub = SubstrateFile::open_existing_current_format(path.as_ref())?;
+        // La remise en service ordinaire ouvrirait les sous-graphes via
+        // `open_with_mode`, qui peut migrer leur format indépendamment.
+        match std::fs::symlink_metadata(sub.path().join("graphs")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+            Ok(_) => {
+                return Err(SubstrateError::Internal(
+                    "strict substrate open does not support persistent named graphs (graphs/)"
+                        .to_string(),
+                ));
+            }
+        }
+        Self::from_substrate_partage(
+            sub,
+            SyncMode::EveryCommit,
+            true,
+            DomaineOuverture::Reouverture,
+        )
+    }
+
     /// (2026-09-05) Installe l'observateur de mutations (engine, feature cdc).
     pub fn set_mutation_observer(&self, observer: Arc<dyn StoreMutationObserver>) {
         *self.mutation_observer.write() = vec![observer];
@@ -10638,6 +10677,7 @@ impl SubstrateStore {
             external_inbound: DashMap::new(),
             external_by_id: DashMap::new(),
             next_external_edge_id: AtomicU64::new(1),
+            reservation_index: Mutex::new(None),
         };
 
         // ── LE FILIGRANE EST RELEVÉ DES ZONES, PAS DU DICT (Phase B, pièce 2) ─
@@ -14552,6 +14592,16 @@ impl SubstrateStore {
         key: &str,
         value: &Value,
     ) -> SubstrateResult<()> {
+        // Sonde de test : force l'échec de l'ajout v2 pour UNE clé donnée, afin
+        // de qualifier le chemin STRICT de `creer_noeud_scelle` (une
+        // propriété non durable au MILIEU de la construction doit faire rendre
+        // `Err`, pas un `Cree` trompeur). Absente du binaire de production.
+        #[cfg(test)]
+        if ECHEC_APPEND_V2_CLE.with(|c| c.get()) == Some(key) {
+            return Err(SubstrateError::Internal(format!(
+                "échec injecté (test) pour la propriété {key:?}"
+            )));
+        }
         let pz_lock = self
             .props_zone
             .as_ref()
@@ -18553,6 +18603,142 @@ impl SubstrateStore {
         let raw: Vec<u32> = members.iter().map(|n| n.0 as u32).collect();
         self.writer
             .upsert_simplex(kind, type_id, flags, &raw, props)
+    }
+
+    // ==================================================================
+    // Réservation d'identité générique (#416)
+    // ==================================================================
+
+    /// Construit l'index VÉRIFIÉ des identités réservées en balayant les
+    /// nœuds vivants. Lecture paresseuse : uniquement sous le verrou de
+    /// réservation, au premier `reserver_identite` (jamais à l'ouverture).
+    fn construire_index_reservations(
+        &self,
+    ) -> SubstrateResult<crate::reservation::ReservationIndex> {
+        let mut index = crate::reservation::ReservationIndex::default();
+        let prop_cle = PropertyKey::new(crate::reservation::PROP_CLE);
+        for id in self.node_ids() {
+            let Some(Value::Bytes(stocke)) = self.lire_propriete_noeud_vivant(id, &prop_cle) else {
+                continue;
+            };
+            // Clé persistée = [kind] ++ cle. Un octet unique de kind ne porte
+            // aucune clé : entrée inutilisable, ignorée sans bruit.
+            if stocke.is_empty() {
+                continue;
+            }
+            let kind = stocke[0];
+            let hash = crate::reservation::hash_cle(&stocke[1..]);
+            index.insert(kind, hash, id.0 as u32);
+        }
+        Ok(index)
+    }
+
+    /// Construction transactionnelle sous identité réservée (#416) —
+    /// indépendante de `KnowledgeSpec` et des engrammes.
+    ///
+    /// Réutilise le modèle de [`Writer::upsert_simplex`] : une clé canonique,
+    /// un hash de départage, un index VÉRIFIÉ (comparaison du contenu
+    /// complet, jamais le hash seul) tenu sous une section critique commune,
+    /// puis la matérialisation atomique. Réservation et construction forment
+    /// la même unité transactionnelle : la recherche ne peut pas s'entrelacer
+    /// avec la construction, et le nœud n'existe jamais « clé écrite, arêtes
+    /// ou propriétés pas encore posées ».
+    ///
+    /// # Paramètres
+    ///
+    /// * `kind` — espace de noms (deux familles d'identité ne se croisent
+    ///   jamais, même à clé identique) ;
+    /// * `cle` — clé canonique d'identité (octets) ;
+    /// * `definition` — définition canonique (octets) : départage « identique
+    ///   » / « incompatible » quand la clé est déjà réservée ;
+    /// * `construction` — produit `(labels, propriétés)` ; invoquée UNIQUEMENT
+    ///   quand l'identité n'existe pas encore, sous la section critique. Elle
+    ///   ne doit pas ré-entrer dans `reserver_identite` (interblocage) et doit
+    ///   être PURE : déterministe, sans effet de bord externe — elle peut être
+    ///   invoquée une fois, zéro fois, ou rejetée sans prévenir.
+    ///
+    /// # Contrat de durabilité
+    ///
+    /// La primitive matérialise un NŒUD + ses propriétés (une seule unité de
+    /// rejeu), PAS une structure multi-nœuds ni des relations. Le scellement
+    /// est journalisé SANS `fsync` systématique : la durabilité de la
+    /// réservation est celle des écritures auto-commit — acquise au prochain
+    /// `flush`/`close`, pas à chaque appel. Un `Err` de scellement est PROPAGÉ
+    /// (état indéterminé : l'identité n'est ni indexée ni acquittée `Cree`).
+    ///
+    /// # Résultat
+    ///
+    /// * [`crate::reservation::IssueReservation::Existante`] — clé déjà
+    ///   réservée, définition identique (aucun nœud créé) ;
+    /// * [`crate::reservation::IssueReservation::Cree`] — nouvelle identité
+    ///   publiée ;
+    /// * [`crate::reservation::IssueReservation::Conflit`] — clé déjà réservée,
+    ///   définition incompatible (rien n'est écrit) ;
+    /// * `Err(_)` — la construction a échoué ou a été abandonnée : aucun
+    ///   nœud, aucune entrée d'index ; un appel suivant peut reconstruire.
+    pub fn reserver_identite(
+        &self,
+        kind: u8,
+        cle: &[u8],
+        definition: &[u8],
+        construction: impl FnOnce() -> SubstrateResult<(Vec<String>, Vec<(PropertyKey, Value)>)>,
+    ) -> SubstrateResult<crate::reservation::IssueReservation> {
+        use crate::reservation as res;
+        self.refuser_mutation_en_lecture_seule("reserver_identite");
+
+        let hash = res::hash_cle(cle);
+        // Clé persistée = [kind] ++ cle : le kind survit au redémarrage et la
+        // reconstruction de l'index retrouve l'espace de noms exact.
+        let cle_persistee: Vec<u8> = std::iter::once(kind).chain(cle.iter().copied()).collect();
+
+        // SECTION CRITIQUE COMMUNE — recherche vérifiée PUIS construction sous
+        // le même verrou. C'est lui, et non SnapshotIsolation, qui empêche deux
+        // lecteurs « absent » de créer deux identités (course TOCTOU mesurée
+        // dans `reservation_concurrente.rs`).
+        let mut garde = self.reservation_index.lock();
+        if garde.is_none() {
+            *garde = Some(self.construire_index_reservations()?);
+        }
+        let index = garde.as_mut().unwrap();
+
+        let prop_cle = PropertyKey::new(res::PROP_CLE);
+        let prop_def = PropertyKey::new(res::PROP_DEFINITION);
+
+        // find_verified : le hash départage, la clé complète conclut.
+        if let Some(candidats) = index.candidats(kind, hash) {
+            for &nid in candidats {
+                let noeud = NodeId(u64::from(nid));
+                if !self.is_live_on_disk(noeud) {
+                    continue;
+                }
+                let Some(Value::Bytes(stocke)) = self.lire_propriete_noeud_vivant(noeud, &prop_cle)
+                else {
+                    continue;
+                };
+                if stocke.as_ref() != cle_persistee.as_slice() {
+                    continue; // collision de hash, pas la même clé
+                }
+                // Même clé : la définition départage identique / incompatible.
+                let definition_stockee = self.lire_propriete_noeud_vivant(noeud, &prop_def);
+                return Ok(match definition_stockee {
+                    Some(Value::Bytes(d)) if d.as_ref() == definition => {
+                        res::IssueReservation::Existante(nid)
+                    }
+                    _ => res::IssueReservation::Conflit(nid),
+                });
+            }
+        }
+
+        // Clé inconnue : construction dans la même unité transactionnelle.
+        let (labels, mut proprietes) = construction()?;
+        let labels_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        proprietes.push((prop_cle, Value::Bytes(Arc::from(cle_persistee))));
+        proprietes.push((prop_def, Value::Bytes(Arc::from(definition.to_vec()))));
+        // L'échec de scellement est propagé : ni entrée d'index ni `Cree`
+        // (la réservation ne doit pas être acquittée non durable).
+        let id = self.creer_noeud_scelle(&labels_refs, &proprietes)?;
+        index.insert(kind, hash, id.0 as u32);
+        Ok(res::IssueReservation::Cree(id.0 as u32))
     }
 
     /// Tombstone d'un simplexe. `false` si le slot est vide ou déjà mort.
@@ -28050,6 +28236,489 @@ impl SubstrateStore {
             edge_type_source_label_counts,
         }
     }
+
+    /// Chemin de mutation interne de propriété de nœud, DURABLE ou best-effort
+    /// selon `strict`. `vivant_exige = false` autorise l'écriture sur un nœud
+    /// « en vol » (naissance différée, pas encore ALLOCATED).
+    fn poser_propriete_noeud(
+        &self,
+        id: NodeId,
+        key: &str,
+        value: Value,
+        strict: bool,
+        vivant_exige: bool,
+    ) -> SubstrateResult<()> {
+        self.refuser_mutation_en_lecture_seule("set_node_property");
+        let _marqueur = self.marquer_ecriture_hors_transaction(EntityKind::Node, id.0, key);
+        if vivant_exige && !self.is_live_on_disk(id) {
+            // LpgStore silently no-ops on missing nodes; match that contract.
+            return Ok(());
+        }
+        // Intern the key in the property-key registry up-front so
+        // `all_property_keys()` reports it regardless of which downstream
+        // path takes the write (dense vec column, blob column, PropsZone
+        // v2, or the DashMap fallback — the last of which would otherwise
+        // bypass the registry entirely). Idempotent; overflow at >u16 keys
+        // is swallowed here to match the best-effort semantics of the
+        // DashMap-fallback path below.
+        // Point unique : interne ET journalise. L internement MUET qui vivait
+        // ici rendait `neuf` faux pour les sites v2 en aval, donc aucun
+        // `KeyIntern` n arrivait au WAL — voir `interner_cle_journalisee`.
+        let _ = self.interner_cle_journalisee(key);
+        // T16.7: `Value::Vector` writes bypass the DashMap + props
+        // sidecar and go straight to a dense mmap'd column. This keeps
+        // embeddings off the anon heap. Scalar values still take the
+        // in-memory path.
+        if let Value::Vector(ref v) = value {
+            // (MP-3b, revue du 24/11) Le chemin VECTEUR de NŒUD sortait AVANT le
+            // verrou d'entité, alors que son pendant ARÊTE le prend : deux
+            // processus qui écrivaient un vecteur sur le même nœud pouvaient
+            // s'entrelacer dans la colonne dense, protégée seulement par un
+            // verrou intra-processus. Même asymétrie que celle corrigée sur les
+            // scalaires d'arête — on ferme.
+            let _verrou_entite = self.verrou_entite(id.0);
+            self.route_vector_write(EntityKind::Node, id.0 as u32, key, v);
+            if vivant_exige {
+                self.notify_vector_written(id, key, v);
+                self.notify_node_property_set(id, key);
+            }
+            return Ok(());
+        }
+        // T16.7 Step 4d: oversized `Value::String` / `Value::Bytes`
+        // payloads route to the blob-column registry. `encode_blob_payload`
+        // returns `Some(tagged_bytes)` iff the payload qualifies — `None`
+        // for short scalars, non-blob variants, etc. The 1-byte type tag
+        // at the head of the returned buffer lets the reader reconstruct
+        // the original `Value` variant byte-exactly on the get side.
+        // ── UN SEUL ÉCRIVAIN PAR NŒUD, DE L'ENTRÉE NEUVE AU RETRAIT DE L'ANCIENNE ──
+        //
+        // Pris AVANT le routage blob (revue 5, point 1) : le chemin blob
+        // retournait avant ce verrou, et un blob croisé avec un scalaire sur le
+        // même nœud laissait la valeur lisible (le blob, lu en premier) sans
+        // l'entrée que le scalaire venait de retirer.
+        //
+        // Sans verrou, deux écrivains sur le MÊME (nœud, clé) pouvaient se
+        // croiser (revue 3, C2) : W1 écrit A dans la zone, W2 écrit X (la
+        // zone dit X), W2 passe par la carte avant W1 — W1 lit X comme
+        // « ancienne valeur » et RETIRE l'entrée X : la valeur lisible est X,
+        // sans entrée d'index. Un verrou PAR NŒUD (tranche de 256) tient
+        // ensemble l'entrée neuve, l'écriture de la valeur et le retrait de
+        // l'ancienne ; deux nœuds différents ne s'attendent pas, et il n'est
+        // jamais pris sous un garde de zone (il est le plus EXTÉRIEUR). Sous
+        // lui, `remove_node_property` appelle `notify_node_property_removed`,
+        // dont l'observateur d'index vectoriel fait une suppression (E/S) :
+        // pas de cycle (l'observateur ne revient pas vers ce verrou), mais
+        // cette E/S allonge la détention pour CE nœud.
+        let _verrou_entite = self.verrou_entite(id.0);
+        let _un_ecrivain = self.verrou_ecriture_noeud(id).lock();
+        let pkey = PropertyKey::new(key);
+        if let Some(tagged) = encode_blob_payload(&value) {
+            // Une chaîne datetime longue est un INSTANT que l'index doit
+            // connaître (revue 4, A2) : l'entrée entre AVANT que la valeur
+            // soit lisible, comme sur le chemin scalaire.
+            let cle_neuve = cle_instant(&value);
+            let index_tenu = self.property_indexes.contains_key(&pkey);
+            // La valeur qu'on écrase — blob OU scalaire court (revue 6, N6),
+            // par l'ordre de lecture complet : son entrée doit sortir si elle
+            // se range ailleurs (sinon elle s'accumule, et `taille_candidats`
+            // surcompte).
+            let ancienne = if index_tenu {
+                self.lire_propriete_noeud_vivant(id, &pkey)
+            } else {
+                None
+            };
+            let colonne_existait = self.cle_a_colonne_blob(&pkey);
+            if index_tenu && cle_neuve.is_some() {
+                self.prop_index_insert(&pkey, &value, id);
+            }
+            #[cfg(test)]
+            AVANT_ROUTAGE_BLOB.with(|h| {
+                if let Some(f) = h.borrow().as_ref() {
+                    f(self);
+                }
+            });
+            point_de_crash("noeud:blob:avant_route");
+            self.route_blob_write(EntityKind::Node, id.0 as u32, key, &tagged);
+            point_de_crash("noeud:blob:apres_route");
+            // Clé enregistrée PENDANT l'écriture (construction qui n'a pas vu le
+            // blob) : l'entrée entre en queue, comme sur le chemin scalaire
+            // (revue 5, point 2). Idempotent si elle y est déjà.
+            if cle_neuve.is_some() && !index_tenu && self.property_indexes.contains_key(&pkey) {
+                self.prop_index_insert(&pkey, &value, id);
+            }
+            if let Some(ancienne) = ancienne
+                && Some(cle_de_rangement(&ancienne)) != cle_neuve
+            {
+                self.prop_index_remove(&pkey, &ancienne, id);
+            }
+            // ── UNE COLONNE BLOB QUI APPARAÎT POUR UNE CLÉ INDEXÉE (revue 6, N4) ──
+            //
+            // La colonne vient d'être créée dans ce processus. Si un processus
+            // antérieur est mort entre `blob_columns.sync_all` et la persistance
+            // du dictionnaire (obrain#120), l'en-tête de colonne était durable
+            // sans que le dictionnaire porte sa spec : la colonne vient d'être
+            // ROUVERTE avec ses anciens slots, et d'anciens blobs redeviennent
+            // lisibles alors que l'index, bâti sans colonne, les ignore. On
+            // retire donc la complétude de la clé : la recherche suivante la
+            // reconstruit, colonne comprise — une fois par processus et par clé
+            // qui reçoit sa première colonne.
+            // MÉMOIRE SEULEMENT (revue 7, e) : le retrait de complétude ne
+            // survit pas à la fermeture. Entre cette écriture et la
+            // reconstruction que la recherche suivante déclenche, lecture et
+            // index restent cohérents (la recherche passe par le balayage tant
+            // que la marque manque) ; après un nouveau kill, la clé, à colonne
+            // blob connue du dictionnaire ou non, repasse par la règle R ou par
+            // ce même retrait à la première écriture longue.
+            //
+            // Sous v2 seulement : c'est le rebâti à la demande depuis les
+            // chaînes (`assurer_index_bati_depuis_v2`) qui rend la complétude.
+            // En régime hérité, un index ne voit pas les colonnes blob —
+            // trou antérieur, inchangé ici (obrain#120).
+            if !colonne_existait
+                && self.props_zone.is_some()
+                && self.property_indexes.contains_key(&pkey)
+            {
+                self.index_batis_depuis_v2.remove(&pkey);
+                self.index_ram_complets.remove(&pkey);
+                self.egalite_couverte.remove(&pkey);
+            }
+            if vivant_exige {
+                self.notify_node_property_set(id, key);
+            }
+            return Ok(());
+        }
+        // (2026-08-20) LA VALEUR NE VA PAS EN COLONNE BLOB — IL FAUT DONC
+        // EFFACER CELLE QUI S'Y TROUVE PEUT-ÊTRE ENCORE.
+        //
+        // L'ordre de lecture est vec → blob → v2 → DashMap : une valeur blob
+        // ANCIENNE gagne sur la valeur v2 qu'on s'apprête à écrire, et la
+        // masque indéfiniment. Mesuré avant correctif : `SET n.body = <300 o>`
+        // puis `SET n.body = "court"` rend les 300 octets.
+        //
+        // (obrain#172) MAIS L'EFFACEMENT VIENT APRÈS L'ÉCRITURE DE LA NOUVELLE
+        // VALEUR, PAS AVANT. `clear_slot` met l'entrée d'index de la colonne à
+        // zéro EN PLACE : l'ancienne valeur est illisible aussitôt, et la page
+        // mmap survit au processus. Effacer d'abord, écrire ensuite, c'est
+        // laisser une fenêtre où un `kill -9` ne laisse NI l'ancienne NI la
+        // nouvelle — mesuré : un `hash` long acquitté, remplacé par un court,
+        // rouvrait absent (`remplacement_blob_kill9.rs`, point
+        // `entre_les_deux` : 20/20 sans ce réordonnancement). Une écriture hors
+        // transaction ne déclare aucune valeur d'avant : rien ne la restaure.
+        // Écrire d'abord, effacer ensuite : entre les deux, la lecture rend
+        // l'ANCIENNE (le blob gagne), après, la NOUVELLE — jamais rien. Ce que
+        // l'ordre perd : une écriture NON acquittée tuée entre les deux reste
+        // masquée par l'ancienne jusqu'au prochain `SET` de la clé ; c'est
+        // l'issue permise (une transaction dont le commit n'est pas franchi).
+        //
+        // Le défaut est ANTÉRIEUR — il porte déjà sur `String`, `Bytes` et les
+        // listes routées le 19/08. Il est traité ICI parce que router les
+        // cartes vers les blobs, ce que fait ce commit, y exposerait une
+        // famille de plus : on échangerait une perte contre une PÉRIMÉE, et
+        // « zéro ressemble à une réponse » (0b6c4763) vaut aussi pour une
+        // vieille valeur rendue avec aplomb.
+        //
+        // COÛT : un `get` de DashMap par écriture scalaire, qui sort avant
+        // tout verrou de colonne dès qu'aucune colonne blob n'existe pour
+        // cette clé — le cas de l'écrasante majorité des propriétés.
+        // La valeur BLOB que `effacer_ombre_blob` va masquer : son entrée
+        // d'index doit sortir avec elle (revue 5, mineur).
+        let ombre_blob = if self.property_indexes.contains_key(&pkey) {
+            self.blob_columns
+                .read_value(&pkey, EntityKind::Node, id.0 as u32)
+        } else {
+            None
+        };
+        point_de_crash("noeud:remplacement_inline:avant_tout");
+        // ── L'ENTRÉE D'INDEX ENTRE AVANT QUE LA VALEUR SOIT LISIBLE ──
+        //
+        // L'ordre d'origine écrivait la valeur PUIS mettait l'index à jour.
+        // Entre les deux, un lecteur concurrent LISAIT la valeur neuve
+        // (`get_node_property`) mais ne trouvait pas le nœud par l'index :
+        // deux réponses contradictoires sur le même état, et pour une
+        // vérification d'unicité, un doublon accepté.
+        //
+        // L'index est un SUR-ENSEMBLE revérifié : y inscrire le nœud trop tôt
+        // est sans danger (tant que la valeur n'est pas écrite, la
+        // revérification l'écarte), l'y inscrire trop tard ne l'est pas.
+        // L'ordre est donc : (1) l'entrée NEUVE entre, (2) la valeur est
+        // écrite — c'est le SEUL instant qui tranche, pour tous les lecteurs —
+        // (3) l'entrée ANCIENNE sort, en queue de fonction. Aucun verrou :
+        // à tout instant l'index contient le porteur de la valeur lisible.
+        // La clé est-elle DÉJÀ enregistrée ? C'est ce qu'il faut retenir, pas
+        // « existe-t-il un index » : un index de CETTE clé déclaré pendant
+        // l'écriture (par `create_property_index` ou la préparation
+        // d'arrière-plan) bâtit depuis les chaînes, où la valeur n'est pas
+        // encore — et l'entrée doit alors entrer en queue (revue 3, B2).
+        let index_tenu_pour_cle = self.property_indexes.contains_key(&pkey);
+        if index_tenu_pour_cle {
+            self.prop_index_insert(&pkey, &value, id);
+        }
+        #[cfg(test)]
+        AVANT_ECRITURE_VALEUR.with(|h| {
+            if let Some(f) = h.borrow().as_ref() {
+                f(self);
+            }
+        });
+        // T17c Step 3b.2b: dual-write into PropsZone v2 when enabled.
+        // Best-effort — if PropsZone fails (e.g. page-size overflow for an
+        // exotic value), we log and still fall back to the DashMap sidecar
+        // so the call is never lost. 3c will remove the DashMap path once
+        // PropsZone is the single source of truth.
+        // (2026-08-19) On retient si la zone v2 a bien PRIS l ecriture : c est
+        // ce qui autorise, plus bas, a ne PAS la redoubler dans la DashMap.
+        let mut v2_a_pris = false;
+        if self.props_zone.is_some() {
+            match self.append_scalar_to_props_zone_v2(id, key, &value) {
+                Ok(()) => v2_a_pris = true,
+                Err(err) => {
+                    // STRICT : la durabilité est exigée par l'appelant — on
+                    // PROPAGE le refus au lieu de replier sur la DashMap non
+                    // persistée (la valeur disparaîtrait à la réouverture).
+                    if strict {
+                        return Err(SubstrateError::Internal(format!(
+                            "propriété de nœud {id} {key:?} non durable (zone v2 refusée) : {err}"
+                        )));
+                    }
+                    // (2026-08-19) On COMPTE en plus d avertir — voir le pavé
+                    // du champ `v2_appends_refuses`. Un warn dans un journal
+                    // de 400 Mo n a arrêté personne ; un compteur, si.
+                    self.v2_appends_refuses
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    // (2026-08-20) `warn!` → `error!`. Le repli DashMap n'est
+                    // PAS une dégradation bénigne sur une base finalisée : la
+                    // carte n'y est plus persistée, donc la valeur est perdue
+                    // au prochain redémarrage. Mesuré par
+                    // `une_carte_qui_deborde_la_page_de_tas_survit_a_la_reouverture`.
+                    // Le routage blob de ce commit doit rendre ce chemin
+                    // INATTEIGNABLE pour toute variante à repli bincode ; s'il
+                    // s'allume encore, c'est une famille non cartographiée, et
+                    // le niveau doit le dire.
+                    tracing::error!(
+                        node_id = id.0,
+                        key = %key,
+                        error = %err,
+                        "PERTE PROBABLE : ajout PropsZone v2 REFUSE, repli sur la \
+                         DashMap — qui n'est plus persistee sur une base finalisee. \
+                         La valeur disparaitra a la reouverture."
+                    );
+                }
+            }
+        }
+        #[cfg(test)]
+        ENTRE_ZONE_ET_CARTE.with(|h| {
+            if let Some(f) = h.borrow().as_ref() {
+                f(self);
+            }
+        });
+        // GARANTIE MEMOIRE (2026-07-25) : WAL-first — le contenu de la
+        // propriete part au journal AVANT l insertion memoire. Best-effort
+        // assume : un echec du WAL (disque plein...) ne perd pas l ecriture
+        // memoire, il retire seulement la garantie de survie au crash pour
+        // CETTE entree — et le dit fort.
+        //
+        // ── (2026-09-06, RFC double-journalisation-wal-props — option C) ──
+        // Quand la zone v2 a PRIS l'ecriture (`v2_a_pris`), la valeur vit dans
+        // la page mmap : elle survit au kill de processus via la page cache
+        // (perimetre documente, cf. `a_property_written_then_killed_without_
+        // flush_survives_reopen_regime_v2`), et le rejeu des VALEURS
+        // `PropSetInline` est de toute facon SAUTE sous `v2_has_pages`
+        // (`merge_wal_inline_props`, plus haut dans ce fichier). Le record ne
+        // sert alors plus qu'au regime HERITE / aux bases non finalisees / au
+        // repli anti-refus — c'est-a-dire exactement quand `v2_a_pris` est
+        // faux. On ne redouble donc plus dans le WAL quand v2 a pris :
+        // -1 encode -1 write syscall par prop scalaire (volume WAL allège).
+        // Sur un refus v2 (ou une base heritee), l'append reste — c'est le
+        // filet qui empeche la perte au rejeu.
+        if !v2_a_pris {
+            match Self::wal_inline_encode_value(&value) {
+                Ok(bytes) => {
+                    // (pièce 2, 2026-10-06) `append_prop_set_inline` encode le
+                    // payload EMPRUNTÉ : plus de `key.to_string()` ni de
+                    // `value_bincode` cloné par record (deux allocations,
+                    // 46,4 ns/record mesurés). Les octets écrits sont IDENTIQUES à
+                    // ceux de `WalPayload::PropSetInline` (test
+                    // `payload_emprunte_encode_les_memes_octets`).
+                    if let Err(e) = self.writer.append_prop_set_inline(id.0 as u32, key, &bytes) {
+                        tracing::warn!(node_id = id.0, key = %key, error = %e,
+                            "PropSetInline WAL append failed — write is memory-only until next flush");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(node_id = id.0, key = %key, error = %e,
+                        "PropSetInline encode failed — write is memory-only until next flush");
+                }
+            }
+        }
+        point_de_crash("noeud:remplacement_inline:entre_les_deux");
+        // (obrain#172) La nouvelle valeur est écrite (zone v2 ou trame) : l'ancienne
+        // peut partir. Voir le commentaire de tête de cette branche.
+        #[cfg(test)]
+        AVANT_EFFACEMENT_OMBRE.with(|h| {
+            if let Some(f) = h.borrow().as_ref() {
+                f(self);
+            }
+        });
+        self.effacer_ombre_blob(EntityKind::Node, id.0 as u32, key);
+        point_de_crash("noeud:remplacement_inline:apres_tout");
+        // ── (2026-08-19) RECENSEMENT DES LECTEURS DE LA DASHMAP ─────────
+        //
+        // Retirer l ecriture double REVEILLE tout chemin qui ne lit QUE ces
+        // cartes : tant qu elles etaient remplies a chaque ecriture, un tel
+        // chemin voyait les donnees meme sur une base v2. Le recensement a
+        // donc ete refait a la main — les deux champs sont PRIVES et aucun
+        // autre fichier du crate n y touche (verifie par grep), donc la liste
+        // des `self.node_properties` / `self.edge_properties` de ce fichier
+        // est EXHAUSTIVE. Chaque site a ete classe en LISANT la fonction et
+        // ce qu elle appelle, le grep se trompant dans les deux sens.
+        //
+        // DEJA v2-CONSCIENTS (rien a faire) :
+        //   `get_node_property`, `get_edge_property` et leurs corps extraits
+        //   `lire_propriete_{noeud,arete}_vivant*` ; `read_all_properties_
+        //   for_{node,edge}` (fusion en 4 passes, donc `get_node`/`get_edge`,
+        //   donc `get_*_at_epoch`, `get_*_history`, `all_nodes`/`all_edges`
+        //   et `copy_named_graph` qui en derivent) ; `get_node_property_batch`,
+        //   `get_nodes_properties_batch`, `get_nodes_properties_selective_
+        //   batch`, `get_edges_properties_selective_batch` ;
+        //   `find_nodes_by_property`, `find_nodes_by_properties`,
+        //   `node_matches_all_props` ; `valeur_effacable_{de_noeud,d_arete}`
+        //   et donc `remove_*_property{,_versioned}` ; `set_*_property_
+        //   versioned` (lisent par `get_*_property`).
+        //
+        // CORRIGE ICI : `find_nodes_in_range`. Les quinze correctifs du 19/08
+        // ont tous porte sur l EGALITE ; la COMPARAISON n avait jamais ete
+        // auditee, et cette fonction ne parcourait que la DashMap. Elle
+        // rendait deja ZERO sur une base migree — trou pre-existant que la
+        // decommission a rendu visible, `find_nodes_in_range_uses_inclusive_
+        // bounds` passant au rouge sur une base NEUVE.
+        //
+        // CORRECTS SANS ECRITURE, et pourquoi :
+        //   · `delete_node` / `delete_edge` purgent l index enregistre depuis
+        //     ce qu ils retirent de la carte. Or `set_node_property` ECRIT
+        //     dans la carte exactement quand un index existe (garde
+        //     `property_indexes.is_empty()` ci-dessous) : les deux conditions
+        //     coincident. Le seul residu — index declare APRES des ecritures,
+        //     donc bati depuis v2 sur des nœuds absents de la carte — laisse
+        //     une entree perimee que `indexed_candidates` ecarte par
+        //     `is_live_on_disk` PUIS par reverification de la valeur.
+        //   · `delete_{node,edge}_versioned` capturent les proprietes pour le
+        //     journal d annulation. La capture rend `None` sous v2, mais la
+        //     chaine v2 SURVIT au tombstone : la resurrection retrouve les
+        //     valeurs sans capture prealable. Eprouve par
+        //     `suppression_versionnee{,_d_arete}_annulee_restaure_les_
+        //     proprietes_v2`.
+        //   · `persist_properties`, `persist_edge_properties_sidecar`,
+        //     `delete_legacy_props_sidecar`, `finalize_{props,edge_props}_v2` :
+        //     ce sont les organes du regime HERITE et de la migration. Ils
+        //     doivent voir la carte telle qu elle est. Le seul effet du
+        //     retrait est que le sidecar herite cesse d etre alimente — c est
+        //     la regression `OBRAIN_PROPS_V2=0`, traitee a l ouverture.
+        //   · `empreinte_memoire`, `edge_properties_count`, `memory_breakdown`
+        //     et les compteurs : instrumentation. Elle compte moins parce
+        //     qu il y a REELLEMENT moins.
+        //   · `load_properties`, `merge_wal_inline_props`, `ressuscite_*` :
+        //     peupleurs, pas lecteurs.
+        //
+        // `node_property_might_match` / `edge_property_might_match` rendent
+        // `true` inconditionnellement — presélection pessimiste, insensible.
+        //
+        // ── (2026-08-19) NE PLUS REDOUBLER L ECRITURE QUAND v2 L A PRISE ──
+        //
+        // `set_node_property` ecrivait la valeur DEUX fois : sur la chaine v2
+        // ET dans cette DashMap. C est cette seconde ecriture qu on retire —
+        // et elle seule. Les chemins de LECTURE gardent leur repli sur la
+        // DashMap : les ~1 528 bases non migrees n ont aucune zone v2 et
+        // leurs proprietes n existent QUE la.
+        //
+        // TROIS conditions, et il en fallait bien trois :
+        //
+        //  · `v2_a_pris` — si l ajout v2 a ete REFUSE (valeur exotique, page
+        //    saturee : compte par `v2_appends_refuses`), la DashMap reste le
+        //    filet qui empeche la perte. C est le point de durabilite le plus
+        //    sensible du chemin : sauter l ecriture sur un refus v2 perdrait
+        //    la propriete en silence. La preuve par mutation le rattrape
+        //    (`un_refus_v2_retombe_sur_la_dashmap_sans_perdre_la_valeur`).
+        //
+        //  · `property_indexes.is_empty()` — l index retire l ANCIENNE valeur
+        //    en la lisant ici (`prev`). Sans la DashMap on ne la connait plus,
+        //    et la relire depuis v2 couterait un parcours de chaine par
+        //    ecriture. Tant qu un index est enregistre on garde donc le
+        //    comportement d avant, a l identique. Les index sont declares par
+        //    cle et rares ; l import en masse, lui, n en declare aucun.
+        //
+        //  · `!dashmap_noeuds_hydratee` — LA condition que la premiere
+        //    version de ce changement avait manquee. Sur une base v2 dont la
+        //    migration n est pas achevee, `load_properties` hydrate la
+        //    DashMap depuis le sidecar herite : cesser de l ecrire n y laisse
+        //    pas un trou mais une valeur PERIMEE, et le balayage de fin de
+        //    `find_nodes_by_property` ne reverifie PAS ce qu il tire de la
+        //    carte. Faux positif sur l ancienne valeur, mesure par
+        //    `une_valeur_reecrite_sous_v2_ne_laisse_pas_la_dashmap_perimee`.
+        //    Voir le pave du champ.
+        //
+        // Sur une base HERITEE (`props_zone == None`, ~1 528 bases)
+        // `v2_a_pris` est faux par construction : ce chemin reste inchange,
+        // bit pour bit.
+        //
+        // ORDRE DES TROIS CONDITIONS, et il n est pas cosmetique :
+        // `DashMap::is_empty` appelle `len()`, qui prend un verrou de lecture
+        // sur CHACUN de ses ~128 shards. Les deux premieres conditions sont
+        // un booleen de pile et un `AtomicBool` — gratuites — donc elles
+        // court-circuitent avant. Le compte total reste celui d avant ce
+        // commit : le code sortant appelait deja `property_indexes.is_empty()`
+        // une fois par ecriture, pour maintenir l index en queue de fonction ;
+        // sur le chemin d import (aucun index, carte non hydratee) on en
+        // appelle toujours UNE, et on retourne avant la queue.
+        if v2_a_pris
+            && !self.dashmap_noeuds_hydratee.load(Ordering::Acquire)
+            && self.property_indexes.is_empty()
+        {
+            if vivant_exige {
+                self.notify_node_property_set(id, key);
+            }
+            return Ok(());
+        }
+        let prev = self
+            .node_properties
+            .entry(id)
+            .or_default()
+            .insert(pkey.clone(), value.clone());
+        self.noter_props_modifiees();
+        #[cfg(test)]
+        APRES_ECRITURE_VALEUR.with(|h| {
+            if let Some(f) = h.borrow().as_ref() {
+                f(self);
+            }
+        });
+        // T17b : maintenir l'index enregistré — l'ancienne valeur sort,
+        // la nouvelle entre. Garde `is_empty` pour que le chemin sans index
+        // ne paie rien. Les vecteurs/blobs sont sortis plus haut : mêmes
+        // limites que le scan que l'index remplace.
+        if !self.property_indexes.is_empty() {
+            // Clé enregistrée PENDANT cette écriture : l'entrée neuve n'a pas
+            // pu entrer en tête de fonction, et la construction a pu passer
+            // sur ce nœud avant la valeur. Idempotent si elle y est déjà.
+            if !index_tenu_pour_cle {
+                self.prop_index_insert(&pkey, &value, id);
+            }
+            // L'ancienne valeur sort — SAUF si elle se range sous la même clé
+            // que la neuve : on retirerait l'entrée qu'on vient de poser.
+            if let Some(ref old) = prev
+                && cle_de_rangement(old) != cle_de_rangement(&value)
+            {
+                self.prop_index_remove(&pkey, old, id);
+            }
+            if let Some(ref blob) = ombre_blob
+                && cle_instant(blob).is_some()
+                && cle_instant(blob) != Some(cle_de_rangement(&value))
+            {
+                self.prop_index_remove(&pkey, blob, id);
+            }
+        }
+        if vivant_exige {
+            self.notify_node_property_set(id, key);
+        }
+        Ok(())
+    }
 }
 
 impl GraphStoreMut for SubstrateStore {
@@ -29043,459 +29712,8 @@ impl GraphStoreMut for SubstrateStore {
 
     // -- Property mutation --
     fn set_node_property(&self, id: NodeId, key: &str, value: Value) {
-        self.refuser_mutation_en_lecture_seule("set_node_property");
-        let _marqueur = self.marquer_ecriture_hors_transaction(EntityKind::Node, id.0, key);
-        if !self.is_live_on_disk(id) {
-            // LpgStore silently no-ops on missing nodes; match that contract.
-            return;
-        }
-        // Intern the key in the property-key registry up-front so
-        // `all_property_keys()` reports it regardless of which downstream
-        // path takes the write (dense vec column, blob column, PropsZone
-        // v2, or the DashMap fallback — the last of which would otherwise
-        // bypass the registry entirely). Idempotent; overflow at >u16 keys
-        // is swallowed here to match the best-effort semantics of the
-        // DashMap-fallback path below.
-        // Point unique : interne ET journalise. L internement MUET qui vivait
-        // ici rendait `neuf` faux pour les sites v2 en aval, donc aucun
-        // `KeyIntern` n arrivait au WAL — voir `interner_cle_journalisee`.
-        let _ = self.interner_cle_journalisee(key);
-        // T16.7: `Value::Vector` writes bypass the DashMap + props
-        // sidecar and go straight to a dense mmap'd column. This keeps
-        // embeddings off the anon heap. Scalar values still take the
-        // in-memory path.
-        if let Value::Vector(ref v) = value {
-            // (MP-3b, revue du 24/11) Le chemin VECTEUR de NŒUD sortait AVANT le
-            // verrou d'entité, alors que son pendant ARÊTE le prend : deux
-            // processus qui écrivaient un vecteur sur le même nœud pouvaient
-            // s'entrelacer dans la colonne dense, protégée seulement par un
-            // verrou intra-processus. Même asymétrie que celle corrigée sur les
-            // scalaires d'arête — on ferme.
-            let _verrou_entite = self.verrou_entite(id.0);
-            self.route_vector_write(EntityKind::Node, id.0 as u32, key, v);
-            self.notify_vector_written(id, key, v);
-            self.notify_node_property_set(id, key);
-            return;
-        }
-        // T16.7 Step 4d: oversized `Value::String` / `Value::Bytes`
-        // payloads route to the blob-column registry. `encode_blob_payload`
-        // returns `Some(tagged_bytes)` iff the payload qualifies — `None`
-        // for short scalars, non-blob variants, etc. The 1-byte type tag
-        // at the head of the returned buffer lets the reader reconstruct
-        // the original `Value` variant byte-exactly on the get side.
-        // ── UN SEUL ÉCRIVAIN PAR NŒUD, DE L'ENTRÉE NEUVE AU RETRAIT DE L'ANCIENNE ──
-        //
-        // Pris AVANT le routage blob (revue 5, point 1) : le chemin blob
-        // retournait avant ce verrou, et un blob croisé avec un scalaire sur le
-        // même nœud laissait la valeur lisible (le blob, lu en premier) sans
-        // l'entrée que le scalaire venait de retirer.
-        //
-        // Sans verrou, deux écrivains sur le MÊME (nœud, clé) pouvaient se
-        // croiser (revue 3, C2) : W1 écrit A dans la zone, W2 écrit X (la
-        // zone dit X), W2 passe par la carte avant W1 — W1 lit X comme
-        // « ancienne valeur » et RETIRE l'entrée X : la valeur lisible est X,
-        // sans entrée d'index. Un verrou PAR NŒUD (tranche de 256) tient
-        // ensemble l'entrée neuve, l'écriture de la valeur et le retrait de
-        // l'ancienne ; deux nœuds différents ne s'attendent pas, et il n'est
-        // jamais pris sous un garde de zone (il est le plus EXTÉRIEUR). Sous
-        // lui, `remove_node_property` appelle `notify_node_property_removed`,
-        // dont l'observateur d'index vectoriel fait une suppression (E/S) :
-        // pas de cycle (l'observateur ne revient pas vers ce verrou), mais
-        // cette E/S allonge la détention pour CE nœud.
-        let _verrou_entite = self.verrou_entite(id.0);
-        let _un_ecrivain = self.verrou_ecriture_noeud(id).lock();
-        let pkey = PropertyKey::new(key);
-        if let Some(tagged) = encode_blob_payload(&value) {
-            // Une chaîne datetime longue est un INSTANT que l'index doit
-            // connaître (revue 4, A2) : l'entrée entre AVANT que la valeur
-            // soit lisible, comme sur le chemin scalaire.
-            let cle_neuve = cle_instant(&value);
-            let index_tenu = self.property_indexes.contains_key(&pkey);
-            // La valeur qu'on écrase — blob OU scalaire court (revue 6, N6),
-            // par l'ordre de lecture complet : son entrée doit sortir si elle
-            // se range ailleurs (sinon elle s'accumule, et `taille_candidats`
-            // surcompte).
-            let ancienne = if index_tenu {
-                self.lire_propriete_noeud_vivant(id, &pkey)
-            } else {
-                None
-            };
-            let colonne_existait = self.cle_a_colonne_blob(&pkey);
-            if index_tenu && cle_neuve.is_some() {
-                self.prop_index_insert(&pkey, &value, id);
-            }
-            #[cfg(test)]
-            AVANT_ROUTAGE_BLOB.with(|h| {
-                if let Some(f) = h.borrow().as_ref() {
-                    f(self);
-                }
-            });
-            point_de_crash("noeud:blob:avant_route");
-            self.route_blob_write(EntityKind::Node, id.0 as u32, key, &tagged);
-            point_de_crash("noeud:blob:apres_route");
-            // Clé enregistrée PENDANT l'écriture (construction qui n'a pas vu le
-            // blob) : l'entrée entre en queue, comme sur le chemin scalaire
-            // (revue 5, point 2). Idempotent si elle y est déjà.
-            if cle_neuve.is_some() && !index_tenu && self.property_indexes.contains_key(&pkey) {
-                self.prop_index_insert(&pkey, &value, id);
-            }
-            if let Some(ancienne) = ancienne
-                && Some(cle_de_rangement(&ancienne)) != cle_neuve
-            {
-                self.prop_index_remove(&pkey, &ancienne, id);
-            }
-            // ── UNE COLONNE BLOB QUI APPARAÎT POUR UNE CLÉ INDEXÉE (revue 6, N4) ──
-            //
-            // La colonne vient d'être créée dans ce processus. Si un processus
-            // antérieur est mort entre `blob_columns.sync_all` et la persistance
-            // du dictionnaire (obrain#120), l'en-tête de colonne était durable
-            // sans que le dictionnaire porte sa spec : la colonne vient d'être
-            // ROUVERTE avec ses anciens slots, et d'anciens blobs redeviennent
-            // lisibles alors que l'index, bâti sans colonne, les ignore. On
-            // retire donc la complétude de la clé : la recherche suivante la
-            // reconstruit, colonne comprise — une fois par processus et par clé
-            // qui reçoit sa première colonne.
-            // MÉMOIRE SEULEMENT (revue 7, e) : le retrait de complétude ne
-            // survit pas à la fermeture. Entre cette écriture et la
-            // reconstruction que la recherche suivante déclenche, lecture et
-            // index restent cohérents (la recherche passe par le balayage tant
-            // que la marque manque) ; après un nouveau kill, la clé, à colonne
-            // blob connue du dictionnaire ou non, repasse par la règle R ou par
-            // ce même retrait à la première écriture longue.
-            //
-            // Sous v2 seulement : c'est le rebâti à la demande depuis les
-            // chaînes (`assurer_index_bati_depuis_v2`) qui rend la complétude.
-            // En régime hérité, un index ne voit pas les colonnes blob —
-            // trou antérieur, inchangé ici (obrain#120).
-            if !colonne_existait
-                && self.props_zone.is_some()
-                && self.property_indexes.contains_key(&pkey)
-            {
-                self.index_batis_depuis_v2.remove(&pkey);
-                self.index_ram_complets.remove(&pkey);
-                self.egalite_couverte.remove(&pkey);
-            }
-            self.notify_node_property_set(id, key);
-            return;
-        }
-        // (2026-08-20) LA VALEUR NE VA PAS EN COLONNE BLOB — IL FAUT DONC
-        // EFFACER CELLE QUI S'Y TROUVE PEUT-ÊTRE ENCORE.
-        //
-        // L'ordre de lecture est vec → blob → v2 → DashMap : une valeur blob
-        // ANCIENNE gagne sur la valeur v2 qu'on s'apprête à écrire, et la
-        // masque indéfiniment. Mesuré avant correctif : `SET n.body = <300 o>`
-        // puis `SET n.body = "court"` rend les 300 octets.
-        //
-        // (obrain#172) MAIS L'EFFACEMENT VIENT APRÈS L'ÉCRITURE DE LA NOUVELLE
-        // VALEUR, PAS AVANT. `clear_slot` met l'entrée d'index de la colonne à
-        // zéro EN PLACE : l'ancienne valeur est illisible aussitôt, et la page
-        // mmap survit au processus. Effacer d'abord, écrire ensuite, c'est
-        // laisser une fenêtre où un `kill -9` ne laisse NI l'ancienne NI la
-        // nouvelle — mesuré : un `hash` long acquitté, remplacé par un court,
-        // rouvrait absent (`remplacement_blob_kill9.rs`, point
-        // `entre_les_deux` : 20/20 sans ce réordonnancement). Une écriture hors
-        // transaction ne déclare aucune valeur d'avant : rien ne la restaure.
-        // Écrire d'abord, effacer ensuite : entre les deux, la lecture rend
-        // l'ANCIENNE (le blob gagne), après, la NOUVELLE — jamais rien. Ce que
-        // l'ordre perd : une écriture NON acquittée tuée entre les deux reste
-        // masquée par l'ancienne jusqu'au prochain `SET` de la clé ; c'est
-        // l'issue permise (une transaction dont le commit n'est pas franchi).
-        //
-        // Le défaut est ANTÉRIEUR — il porte déjà sur `String`, `Bytes` et les
-        // listes routées le 19/08. Il est traité ICI parce que router les
-        // cartes vers les blobs, ce que fait ce commit, y exposerait une
-        // famille de plus : on échangerait une perte contre une PÉRIMÉE, et
-        // « zéro ressemble à une réponse » (0b6c4763) vaut aussi pour une
-        // vieille valeur rendue avec aplomb.
-        //
-        // COÛT : un `get` de DashMap par écriture scalaire, qui sort avant
-        // tout verrou de colonne dès qu'aucune colonne blob n'existe pour
-        // cette clé — le cas de l'écrasante majorité des propriétés.
-        // La valeur BLOB que `effacer_ombre_blob` va masquer : son entrée
-        // d'index doit sortir avec elle (revue 5, mineur).
-        let ombre_blob = if self.property_indexes.contains_key(&pkey) {
-            self.blob_columns
-                .read_value(&pkey, EntityKind::Node, id.0 as u32)
-        } else {
-            None
-        };
-        point_de_crash("noeud:remplacement_inline:avant_tout");
-        // ── L'ENTRÉE D'INDEX ENTRE AVANT QUE LA VALEUR SOIT LISIBLE ──
-        //
-        // L'ordre d'origine écrivait la valeur PUIS mettait l'index à jour.
-        // Entre les deux, un lecteur concurrent LISAIT la valeur neuve
-        // (`get_node_property`) mais ne trouvait pas le nœud par l'index :
-        // deux réponses contradictoires sur le même état, et pour une
-        // vérification d'unicité, un doublon accepté.
-        //
-        // L'index est un SUR-ENSEMBLE revérifié : y inscrire le nœud trop tôt
-        // est sans danger (tant que la valeur n'est pas écrite, la
-        // revérification l'écarte), l'y inscrire trop tard ne l'est pas.
-        // L'ordre est donc : (1) l'entrée NEUVE entre, (2) la valeur est
-        // écrite — c'est le SEUL instant qui tranche, pour tous les lecteurs —
-        // (3) l'entrée ANCIENNE sort, en queue de fonction. Aucun verrou :
-        // à tout instant l'index contient le porteur de la valeur lisible.
-        // La clé est-elle DÉJÀ enregistrée ? C'est ce qu'il faut retenir, pas
-        // « existe-t-il un index » : un index de CETTE clé déclaré pendant
-        // l'écriture (par `create_property_index` ou la préparation
-        // d'arrière-plan) bâtit depuis les chaînes, où la valeur n'est pas
-        // encore — et l'entrée doit alors entrer en queue (revue 3, B2).
-        let index_tenu_pour_cle = self.property_indexes.contains_key(&pkey);
-        if index_tenu_pour_cle {
-            self.prop_index_insert(&pkey, &value, id);
-        }
-        #[cfg(test)]
-        AVANT_ECRITURE_VALEUR.with(|h| {
-            if let Some(f) = h.borrow().as_ref() {
-                f(self);
-            }
-        });
-        // T17c Step 3b.2b: dual-write into PropsZone v2 when enabled.
-        // Best-effort — if PropsZone fails (e.g. page-size overflow for an
-        // exotic value), we log and still fall back to the DashMap sidecar
-        // so the call is never lost. 3c will remove the DashMap path once
-        // PropsZone is the single source of truth.
-        // (2026-08-19) On retient si la zone v2 a bien PRIS l ecriture : c est
-        // ce qui autorise, plus bas, a ne PAS la redoubler dans la DashMap.
-        let mut v2_a_pris = false;
-        if self.props_zone.is_some() {
-            match self.append_scalar_to_props_zone_v2(id, key, &value) {
-                Ok(()) => v2_a_pris = true,
-                Err(err) => {
-                    // (2026-08-19) On COMPTE en plus d avertir — voir le pavé
-                    // du champ `v2_appends_refuses`. Un warn dans un journal
-                    // de 400 Mo n a arrêté personne ; un compteur, si.
-                    self.v2_appends_refuses
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    // (2026-08-20) `warn!` → `error!`. Le repli DashMap n'est
-                    // PAS une dégradation bénigne sur une base finalisée : la
-                    // carte n'y est plus persistée, donc la valeur est perdue
-                    // au prochain redémarrage. Mesuré par
-                    // `une_carte_qui_deborde_la_page_de_tas_survit_a_la_reouverture`.
-                    // Le routage blob de ce commit doit rendre ce chemin
-                    // INATTEIGNABLE pour toute variante à repli bincode ; s'il
-                    // s'allume encore, c'est une famille non cartographiée, et
-                    // le niveau doit le dire.
-                    tracing::error!(
-                        node_id = id.0,
-                        key = %key,
-                        error = %err,
-                        "PERTE PROBABLE : ajout PropsZone v2 REFUSE, repli sur la \
-                         DashMap — qui n'est plus persistee sur une base finalisee. \
-                         La valeur disparaitra a la reouverture."
-                    );
-                }
-            }
-        }
-        #[cfg(test)]
-        ENTRE_ZONE_ET_CARTE.with(|h| {
-            if let Some(f) = h.borrow().as_ref() {
-                f(self);
-            }
-        });
-        // GARANTIE MEMOIRE (2026-07-25) : WAL-first — le contenu de la
-        // propriete part au journal AVANT l insertion memoire. Best-effort
-        // assume : un echec du WAL (disque plein...) ne perd pas l ecriture
-        // memoire, il retire seulement la garantie de survie au crash pour
-        // CETTE entree — et le dit fort.
-        //
-        // ── (2026-09-06, RFC double-journalisation-wal-props — option C) ──
-        // Quand la zone v2 a PRIS l'ecriture (`v2_a_pris`), la valeur vit dans
-        // la page mmap : elle survit au kill de processus via la page cache
-        // (perimetre documente, cf. `a_property_written_then_killed_without_
-        // flush_survives_reopen_regime_v2`), et le rejeu des VALEURS
-        // `PropSetInline` est de toute facon SAUTE sous `v2_has_pages`
-        // (`merge_wal_inline_props`, plus haut dans ce fichier). Le record ne
-        // sert alors plus qu'au regime HERITE / aux bases non finalisees / au
-        // repli anti-refus — c'est-a-dire exactement quand `v2_a_pris` est
-        // faux. On ne redouble donc plus dans le WAL quand v2 a pris :
-        // -1 encode -1 write syscall par prop scalaire (volume WAL allège).
-        // Sur un refus v2 (ou une base heritee), l'append reste — c'est le
-        // filet qui empeche la perte au rejeu.
-        if !v2_a_pris {
-            match Self::wal_inline_encode_value(&value) {
-                Ok(bytes) => {
-                    // (pièce 2, 2026-10-06) `append_prop_set_inline` encode le
-                    // payload EMPRUNTÉ : plus de `key.to_string()` ni de
-                    // `value_bincode` cloné par record (deux allocations,
-                    // 46,4 ns/record mesurés). Les octets écrits sont IDENTIQUES à
-                    // ceux de `WalPayload::PropSetInline` (test
-                    // `payload_emprunte_encode_les_memes_octets`).
-                    if let Err(e) = self.writer.append_prop_set_inline(id.0 as u32, key, &bytes) {
-                        tracing::warn!(node_id = id.0, key = %key, error = %e,
-                            "PropSetInline WAL append failed — write is memory-only until next flush");
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(node_id = id.0, key = %key, error = %e,
-                        "PropSetInline encode failed — write is memory-only until next flush");
-                }
-            }
-        }
-        point_de_crash("noeud:remplacement_inline:entre_les_deux");
-        // (obrain#172) La nouvelle valeur est écrite (zone v2 ou trame) : l'ancienne
-        // peut partir. Voir le commentaire de tête de cette branche.
-        #[cfg(test)]
-        AVANT_EFFACEMENT_OMBRE.with(|h| {
-            if let Some(f) = h.borrow().as_ref() {
-                f(self);
-            }
-        });
-        self.effacer_ombre_blob(EntityKind::Node, id.0 as u32, key);
-        point_de_crash("noeud:remplacement_inline:apres_tout");
-        // ── (2026-08-19) RECENSEMENT DES LECTEURS DE LA DASHMAP ─────────
-        //
-        // Retirer l ecriture double REVEILLE tout chemin qui ne lit QUE ces
-        // cartes : tant qu elles etaient remplies a chaque ecriture, un tel
-        // chemin voyait les donnees meme sur une base v2. Le recensement a
-        // donc ete refait a la main — les deux champs sont PRIVES et aucun
-        // autre fichier du crate n y touche (verifie par grep), donc la liste
-        // des `self.node_properties` / `self.edge_properties` de ce fichier
-        // est EXHAUSTIVE. Chaque site a ete classe en LISANT la fonction et
-        // ce qu elle appelle, le grep se trompant dans les deux sens.
-        //
-        // DEJA v2-CONSCIENTS (rien a faire) :
-        //   `get_node_property`, `get_edge_property` et leurs corps extraits
-        //   `lire_propriete_{noeud,arete}_vivant*` ; `read_all_properties_
-        //   for_{node,edge}` (fusion en 4 passes, donc `get_node`/`get_edge`,
-        //   donc `get_*_at_epoch`, `get_*_history`, `all_nodes`/`all_edges`
-        //   et `copy_named_graph` qui en derivent) ; `get_node_property_batch`,
-        //   `get_nodes_properties_batch`, `get_nodes_properties_selective_
-        //   batch`, `get_edges_properties_selective_batch` ;
-        //   `find_nodes_by_property`, `find_nodes_by_properties`,
-        //   `node_matches_all_props` ; `valeur_effacable_{de_noeud,d_arete}`
-        //   et donc `remove_*_property{,_versioned}` ; `set_*_property_
-        //   versioned` (lisent par `get_*_property`).
-        //
-        // CORRIGE ICI : `find_nodes_in_range`. Les quinze correctifs du 19/08
-        // ont tous porte sur l EGALITE ; la COMPARAISON n avait jamais ete
-        // auditee, et cette fonction ne parcourait que la DashMap. Elle
-        // rendait deja ZERO sur une base migree — trou pre-existant que la
-        // decommission a rendu visible, `find_nodes_in_range_uses_inclusive_
-        // bounds` passant au rouge sur une base NEUVE.
-        //
-        // CORRECTS SANS ECRITURE, et pourquoi :
-        //   · `delete_node` / `delete_edge` purgent l index enregistre depuis
-        //     ce qu ils retirent de la carte. Or `set_node_property` ECRIT
-        //     dans la carte exactement quand un index existe (garde
-        //     `property_indexes.is_empty()` ci-dessous) : les deux conditions
-        //     coincident. Le seul residu — index declare APRES des ecritures,
-        //     donc bati depuis v2 sur des nœuds absents de la carte — laisse
-        //     une entree perimee que `indexed_candidates` ecarte par
-        //     `is_live_on_disk` PUIS par reverification de la valeur.
-        //   · `delete_{node,edge}_versioned` capturent les proprietes pour le
-        //     journal d annulation. La capture rend `None` sous v2, mais la
-        //     chaine v2 SURVIT au tombstone : la resurrection retrouve les
-        //     valeurs sans capture prealable. Eprouve par
-        //     `suppression_versionnee{,_d_arete}_annulee_restaure_les_
-        //     proprietes_v2`.
-        //   · `persist_properties`, `persist_edge_properties_sidecar`,
-        //     `delete_legacy_props_sidecar`, `finalize_{props,edge_props}_v2` :
-        //     ce sont les organes du regime HERITE et de la migration. Ils
-        //     doivent voir la carte telle qu elle est. Le seul effet du
-        //     retrait est que le sidecar herite cesse d etre alimente — c est
-        //     la regression `OBRAIN_PROPS_V2=0`, traitee a l ouverture.
-        //   · `empreinte_memoire`, `edge_properties_count`, `memory_breakdown`
-        //     et les compteurs : instrumentation. Elle compte moins parce
-        //     qu il y a REELLEMENT moins.
-        //   · `load_properties`, `merge_wal_inline_props`, `ressuscite_*` :
-        //     peupleurs, pas lecteurs.
-        //
-        // `node_property_might_match` / `edge_property_might_match` rendent
-        // `true` inconditionnellement — presélection pessimiste, insensible.
-        //
-        // ── (2026-08-19) NE PLUS REDOUBLER L ECRITURE QUAND v2 L A PRISE ──
-        //
-        // `set_node_property` ecrivait la valeur DEUX fois : sur la chaine v2
-        // ET dans cette DashMap. C est cette seconde ecriture qu on retire —
-        // et elle seule. Les chemins de LECTURE gardent leur repli sur la
-        // DashMap : les ~1 528 bases non migrees n ont aucune zone v2 et
-        // leurs proprietes n existent QUE la.
-        //
-        // TROIS conditions, et il en fallait bien trois :
-        //
-        //  · `v2_a_pris` — si l ajout v2 a ete REFUSE (valeur exotique, page
-        //    saturee : compte par `v2_appends_refuses`), la DashMap reste le
-        //    filet qui empeche la perte. C est le point de durabilite le plus
-        //    sensible du chemin : sauter l ecriture sur un refus v2 perdrait
-        //    la propriete en silence. La preuve par mutation le rattrape
-        //    (`un_refus_v2_retombe_sur_la_dashmap_sans_perdre_la_valeur`).
-        //
-        //  · `property_indexes.is_empty()` — l index retire l ANCIENNE valeur
-        //    en la lisant ici (`prev`). Sans la DashMap on ne la connait plus,
-        //    et la relire depuis v2 couterait un parcours de chaine par
-        //    ecriture. Tant qu un index est enregistre on garde donc le
-        //    comportement d avant, a l identique. Les index sont declares par
-        //    cle et rares ; l import en masse, lui, n en declare aucun.
-        //
-        //  · `!dashmap_noeuds_hydratee` — LA condition que la premiere
-        //    version de ce changement avait manquee. Sur une base v2 dont la
-        //    migration n est pas achevee, `load_properties` hydrate la
-        //    DashMap depuis le sidecar herite : cesser de l ecrire n y laisse
-        //    pas un trou mais une valeur PERIMEE, et le balayage de fin de
-        //    `find_nodes_by_property` ne reverifie PAS ce qu il tire de la
-        //    carte. Faux positif sur l ancienne valeur, mesure par
-        //    `une_valeur_reecrite_sous_v2_ne_laisse_pas_la_dashmap_perimee`.
-        //    Voir le pave du champ.
-        //
-        // Sur une base HERITEE (`props_zone == None`, ~1 528 bases)
-        // `v2_a_pris` est faux par construction : ce chemin reste inchange,
-        // bit pour bit.
-        //
-        // ORDRE DES TROIS CONDITIONS, et il n est pas cosmetique :
-        // `DashMap::is_empty` appelle `len()`, qui prend un verrou de lecture
-        // sur CHACUN de ses ~128 shards. Les deux premieres conditions sont
-        // un booleen de pile et un `AtomicBool` — gratuites — donc elles
-        // court-circuitent avant. Le compte total reste celui d avant ce
-        // commit : le code sortant appelait deja `property_indexes.is_empty()`
-        // une fois par ecriture, pour maintenir l index en queue de fonction ;
-        // sur le chemin d import (aucun index, carte non hydratee) on en
-        // appelle toujours UNE, et on retourne avant la queue.
-        if v2_a_pris
-            && !self.dashmap_noeuds_hydratee.load(Ordering::Acquire)
-            && self.property_indexes.is_empty()
-        {
-            self.notify_node_property_set(id, key);
-            return;
-        }
-        let prev = self
-            .node_properties
-            .entry(id)
-            .or_default()
-            .insert(pkey.clone(), value.clone());
-        self.noter_props_modifiees();
-        #[cfg(test)]
-        APRES_ECRITURE_VALEUR.with(|h| {
-            if let Some(f) = h.borrow().as_ref() {
-                f(self);
-            }
-        });
-        // T17b : maintenir l'index enregistré — l'ancienne valeur sort,
-        // la nouvelle entre. Garde `is_empty` pour que le chemin sans index
-        // ne paie rien. Les vecteurs/blobs sont sortis plus haut : mêmes
-        // limites que le scan que l'index remplace.
-        if !self.property_indexes.is_empty() {
-            // Clé enregistrée PENDANT cette écriture : l'entrée neuve n'a pas
-            // pu entrer en tête de fonction, et la construction a pu passer
-            // sur ce nœud avant la valeur. Idempotent si elle y est déjà.
-            if !index_tenu_pour_cle {
-                self.prop_index_insert(&pkey, &value, id);
-            }
-            // L'ancienne valeur sort — SAUF si elle se range sous la même clé
-            // que la neuve : on retirerait l'entrée qu'on vient de poser.
-            if let Some(ref old) = prev
-                && cle_de_rangement(old) != cle_de_rangement(&value)
-            {
-                self.prop_index_remove(&pkey, old, id);
-            }
-            if let Some(ref blob) = ombre_blob
-                && cle_instant(blob).is_some()
-                && cle_instant(blob) != Some(cle_de_rangement(&value))
-            {
-                self.prop_index_remove(&pkey, blob, id);
-            }
-        }
-        self.notify_node_property_set(id, key);
+        // Contrat best-effort du trait : un refus v2 retombe sur la DashMap.
+        let _ = self.poser_propriete_noeud(id, key, value, false, true);
     }
 
     fn set_edge_property(&self, id: EdgeId, key: &str, value: Value) {
@@ -47664,6 +47882,117 @@ impl SubstrateStore {
         (1u64 << 63) | id.0
     }
 
+    /// Écrit un nœud « en vol » (naissance différée) pour la construction
+    /// atomique : `TxNoeudEnAttente` + `NodeInsert` SANS `ALLOCATED` — invisible
+    /// aux chemins de lecture jusqu'au scellement (`Writer::sceller_noeud`).
+    fn creer_noeud_en_vol(&self, labels: &[&str]) -> SubstrateResult<(NodeId, u64)> {
+        self.refuser_mutation_en_lecture_seule("create_node");
+        let id = self.allocate_node_id();
+        let bitset = self
+            .intern_labels_to_bitset(labels)
+            .expect("label registry overflow (>64 labels); step 3 lifts this");
+        let rec = NodeRecord {
+            label_bitset: bitset,
+            ..Default::default()
+        };
+        let tx = Self::tx_creation_auto(id);
+        self.writer.write_node_precede_pending(
+            id.0 as u32,
+            rec,
+            WalPayload::TxNoeudEnAttente {
+                tx,
+                node_id: id.0 as u32,
+            },
+        )?;
+        Ok((id, bitset))
+    }
+
+    /// Compteurs + observateurs EN MÉMOIRE, appelés APRÈS `sceller_noeud` (qui a
+    /// déjà rendu la naissance durable — `NodeUpdateV3` — et l'a posée en mmap).
+    /// Aucun de ces pas ne peut échouer.
+    fn finaliser_noeud_compteurs(&self, id: NodeId, bitset: u64) {
+        self.total_live_nodes.fetch_add(1, Ordering::Relaxed);
+        self.incr_label_counts(bitset, 1);
+        self.incr_first_label_count(bitset, 1);
+        self.note_naissance_noeud(id);
+        self.notify_node_created(id);
+    }
+
+    /// Création SCELLÉE (naissance différée) : le nœud et ses propriétés forment
+    /// UNE unité de rejeu, sans nouveau format disque (obrain#120 pt 4).
+    ///
+    /// Réservée à `reserver_identite`, seul chemin FALLIBLE : l'échec est rendu
+    /// à l'appelant, jamais une panique. Les entrées historiques du trait
+    /// (`create_node_with_props` et sa variante versionnée) gardent
+    /// `creer_noeud_atomique`, identique à main.
+    ///
+    /// Naissance DIFFÉRÉE : le nœud est écrit « en vol » (sans `ALLOCATED`) et
+    /// ne devient visible qu'après le scellement (`Writer::sceller_noeud` :
+    /// `TxCommit` + `NodeUpdateV3` dans le même `append_batch`). Un échec
+    /// intermédiaire ou de scellement laisse un nœud invisible, écarté au rejeu
+    /// (pas de `TxCommit`) — jamais un nœud partiel présenté comme valide.
+    fn creer_noeud_scelle(
+        &self,
+        labels: &[&str],
+        properties: &[(PropertyKey, Value)],
+    ) -> SubstrateResult<NodeId> {
+        if properties.is_empty() {
+            return Ok(self.creer_noeud(labels, DeclarationEnVol::Aucune));
+        }
+        let (id, bitset) = self.creer_noeud_en_vol(labels)?;
+        obrain_common::utils::panne::point_creation_noeud(0);
+        // Sonde de test : suspendre la construction après la création du nœud,
+        // AVANT toute propriété — le nœud est encore « en vol » (invisible) et
+        // le marqueur de réservation n'est pas posé.
+        #[cfg(test)]
+        if let Some(sonde) = sonde_creation_noeud(self) {
+            // Le verrou du registre est déjà relâché : la sonde peut bloquer
+            // sans empêcher un AUTRE store (ou test) de créer un nœud.
+            sonde(id.0 as u32);
+        }
+        for (rang, (k, v)) in properties.iter().enumerate() {
+            // STRICT + « en vol accepté » : un échec de durabilité d'une
+            // propriété empêche le scellement — la réservation ne serait pas
+            // durable. `?` propage : le nœud reste « en vol » (invisible) et est
+            // écarté au rejeu (aucun `TxCommit`).
+            self.poser_propriete_noeud(id, k.as_str(), v.clone(), true, false)?;
+            obrain_common::utils::panne::point_creation_noeud(rang as u64 + 1);
+        }
+        // SCELLEMENT + NAISSANCE ATOMIQUES : `sceller_noeud` écrit `TxCommit` ET
+        // `NodeUpdateV3` (bit ALLOCATED) dans le MÊME `append_batch` (une seule
+        // écriture WAL). Aucun instant où le `TxCommit` est scellé sans la
+        // naissance : avant le batch rien n'est scellé (nœud écarté au rejeu),
+        // après le batch scellé ET né.
+        #[cfg(test)]
+        if ECHEC_SCELLEMENT_ATOMIQUE.with(|c| c.replace(false)) {
+            return Err(SubstrateError::Internal(
+                "scellement saboté (test) : TxCommit non journalisé".into(),
+            ));
+        }
+        let rec_noeud = self.writer.read_node(id.0 as u32)?.ok_or_else(|| {
+            SubstrateError::Internal(format!("nœud en vol {id} absent avant scellement"))
+        })?;
+        self.writer
+            .sceller_noeud(id.0 as u32, Self::tx_creation_auto(id), rec_noeud)?;
+        // Compteurs + observateurs en mémoire (aucun ne peut échouer) ; la
+        // naissance est déjà durable (NodeUpdateV3) et posée en mmap.
+        self.finaliser_noeud_compteurs(id, bitset);
+        // Les propriétés ont été écrites « en vol » avec `vivant_exige=false`
+        // (pas d'exigence de visibilité, donc pas de notification pendant la
+        // construction) : on notifie les observateurs APRÈS la naissance, quand
+        // le nœud est vivant et complet. C'est le pendant exact des `notify_*`
+        // que `set_node_property` émet sur le chemin non différé ; sans lui, les
+        // index en mémoire (vecteur, plein texte, cognitif) ne voient jamais les
+        // propriétés d'un nœud créé atomiquement.
+        for (k, v) in properties.iter() {
+            if let Value::Vector(vec) = v {
+                self.notify_vector_written(id, k.as_str(), vec);
+            }
+            self.notify_node_property_set(id, k.as_str());
+        }
+        Ok(id)
+    }
+
     /// Crée un nœud et pose ses propriétés comme UNE unité de rejeu, sans
     /// nouveau format disque (obrain#120 pt 4).
     ///
@@ -48442,7 +48771,7 @@ mod fenetre_remplacement_blob {
 mod application_evenement {
     use super::*;
 
-    fn creer_noeud(store: &SubstrateStore) -> NodeId {
+    fn creer_noeud_ressource(store: &SubstrateStore) -> NodeId {
         let id = store.create_node(&["ressource"]);
         store.set_node_property(id, "revision", Value::from("rev0"));
         id
@@ -48452,7 +48781,7 @@ mod application_evenement {
     fn a_premiere_application_etat_et_preuve_presents() {
         let td = tempfile::tempdir().unwrap();
         let store = SubstrateStore::create(td.path().join("kb")).unwrap();
-        let id = creer_noeud(&store);
+        let id = creer_noeud_ressource(&store);
         let r = appliquer_evenement(&store, id, "e1", "def-e1", "rev0", "rev1", Value::Int64(7))
             .unwrap();
         assert_eq!(r, IssueEvenement::Applique);
@@ -48470,7 +48799,7 @@ mod application_evenement {
     fn b_rejeu_identique_aucun_nouvel_effet() {
         let td = tempfile::tempdir().unwrap();
         let store = SubstrateStore::create(td.path().join("kb")).unwrap();
-        let id = creer_noeud(&store);
+        let id = creer_noeud_ressource(&store);
         appliquer_evenement(&store, id, "e1", "def-e1", "rev0", "rev1", Value::Int64(7)).unwrap();
         let r = appliquer_evenement(&store, id, "e1", "def-e1", "rev1", "rev2", Value::Int64(9))
             .unwrap();
@@ -48486,7 +48815,7 @@ mod application_evenement {
     fn c_meme_identite_contenu_different_conflit() {
         let td = tempfile::tempdir().unwrap();
         let store = SubstrateStore::create(td.path().join("kb")).unwrap();
-        let id = creer_noeud(&store);
+        let id = creer_noeud_ressource(&store);
         appliquer_evenement(&store, id, "e1", "def-a", "rev0", "rev1", Value::Int64(1)).unwrap();
         let r = appliquer_evenement(&store, id, "e1", "def-b", "rev1", "rev2", Value::Int64(2))
             .unwrap();
@@ -48497,7 +48826,7 @@ mod application_evenement {
     fn d_conflit_de_revision_refus() {
         let td = tempfile::tempdir().unwrap();
         let store = SubstrateStore::create(td.path().join("kb")).unwrap();
-        let id = creer_noeud(&store);
+        let id = creer_noeud_ressource(&store);
         let r = appliquer_evenement(
             &store,
             id,
@@ -53156,6 +53485,917 @@ mod tests_type_synapse_bien_connu {
         assert_eq!(
             reg2.id_for(crate::record::SYNAPSE_EDGE_TYPE_NAME),
             Some(crate::record::SYNAPSE_EDGE_TYPE_ID)
+        );
+    }
+}
+
+// SONDES DE TEST de la réservation d'identité (#416). Absentes du binaire de
+// production.
+#[cfg(test)]
+thread_local! {
+    /// VRAI : `creer_noeud_scelle` échoue à SCELLER (simule un échec d'append
+    /// du `TxCommit`) — le nœud reste déclaré en vol, non scellé, et la
+    /// primitive rend `Err`. Consommé une fois (remis à `false` à l'usage).
+    static ECHEC_SCELLEMENT_ATOMIQUE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// Clé dont `append_scalar_to_props_zone_v2` échoue (test) : injecte un
+    /// échec de DURABILITÉ au milieu d'une construction, pour qualifier le
+    /// chemin STRICT (pas de `Cree` trompeur, pas d'entrée d'index).
+    static ECHEC_APPEND_V2_CLE: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Suspension de `creer_noeud_scelle` juste après la création du nœud (avant
+/// toute propriété, donc avant que le marqueur de réservation soit posé), pour
+/// qu'un lecteur INDÉPENDANT sur un autre fil observe l'état en vol.
+///
+/// RATTACHÉE À UN STORE (clé = adresse du `SubstrateStore`) : le fil qui
+/// construit n'est pas celui qui pose la sonde, donc elle ne peut pas être
+/// `thread_local!` ; mais une sonde GLOBALE serait appelée par n'importe quel
+/// test parallèle qui crée un nœud atomique. Le verrou du registre n'est tenu
+/// que le temps de cloner l'`Arc` : jamais pendant que la sonde attend.
+#[cfg(test)]
+type SondeCreationNoeud = std::sync::Arc<dyn Fn(u32) + Send + Sync>;
+
+#[cfg(test)]
+type RegistreSondes = std::sync::Mutex<std::collections::HashMap<usize, SondeCreationNoeud>>;
+
+#[cfg(test)]
+static APRES_CREATION_NOEUD_ATOMIQUE: std::sync::OnceLock<RegistreSondes> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn cle_sonde(store: &SubstrateStore) -> usize {
+    std::ptr::from_ref(store) as usize
+}
+
+/// La sonde posée pour CE store, clonée hors verrou.
+#[cfg(test)]
+fn sonde_creation_noeud(store: &SubstrateStore) -> Option<SondeCreationNoeud> {
+    let registre = APRES_CREATION_NOEUD_ATOMIQUE.get()?;
+    registre.lock().unwrap().get(&cle_sonde(store)).cloned()
+}
+
+/// Pose une sonde pour `store` ; retirée à la destruction du garde (y compris
+/// sur panique), pour qu'une adresse réutilisée ne l'hérite pas.
+#[cfg(test)]
+struct SondeInstallee(usize);
+
+#[cfg(test)]
+impl SondeInstallee {
+    fn poser(store: &SubstrateStore, sonde: SondeCreationNoeud) -> Self {
+        let registre = APRES_CREATION_NOEUD_ATOMIQUE
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let cle = cle_sonde(store);
+        registre.lock().unwrap().insert(cle, sonde);
+        Self(cle)
+    }
+}
+
+#[cfg(test)]
+impl Drop for SondeInstallee {
+    fn drop(&mut self) {
+        if let Some(registre) = APRES_CREATION_NOEUD_ATOMIQUE.get() {
+            registre.lock().unwrap().remove(&self.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod reservation_tests {
+    use super::*;
+
+    const KIND: u8 = 1;
+    const CLE: &[u8] = b"cle-canonique";
+    const DEFINITION: &[u8] = b"definition-v1";
+
+    /// Le résultat d'une construction : `(labels, propriétés)` ou une erreur.
+    type Construction = SubstrateResult<(Vec<String>, Vec<(PropertyKey, Value)>)>;
+
+    fn construction() -> Construction {
+        Ok((
+            vec!["structure".to_string()],
+            vec![(PropertyKey::new("payload"), Value::Int64(1))],
+        ))
+    }
+
+    fn cle_persistee() -> Vec<u8> {
+        std::iter::once(KIND).chain(CLE.iter().copied()).collect()
+    }
+
+    /// L'échec du scellement (`TxCommit` non journalisé) est propagé : ni
+    /// entrée d'index, ni `Cree`. La réservation non durable n'est pas
+    /// réutilisée comme identité valide, et le nœud non scellé est écarté au
+    /// rejeu.
+    #[test]
+    fn echec_scellement_ne_indexe_pas_et_ne_rend_pas_cree() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path()).unwrap();
+
+        ECHEC_SCELLEMENT_ATOMIQUE.with(|c| c.set(true));
+        let r = s.reserver_identite(KIND, CLE, DEFINITION, construction);
+        assert!(
+            r.is_err(),
+            "l'échec de scellement doit être propagé : {r:?}"
+        );
+
+        // L'index n'a PAS été pollué : même clé → une NOUVELLE identité, pas un
+        // `Existante` sur le nœud non scellé.
+        let r2 = s
+            .reserver_identite(KIND, CLE, DEFINITION, construction)
+            .unwrap();
+        assert!(
+            matches!(r2, crate::reservation::IssueReservation::Cree(_)),
+            "nouvelle identité après l'échec : {r2:?}"
+        );
+
+        // Au rejeu, le nœud non scellé est écarté : après réouverture, une seule
+        // identité durable, la scellée (si le nœud saboté survivait, il serait
+        // trouvé en premier par l'ordre de slots).
+        s.close().unwrap();
+        let s2 = SubstrateStore::open(td.path()).unwrap();
+        let r3 = s2
+            .reserver_identite(KIND, CLE, DEFINITION, construction)
+            .unwrap();
+        assert!(
+            matches!(r3, crate::reservation::IssueReservation::Existante(_)),
+            "identité scellée retrouvée après réouverture : {r3:?}"
+        );
+        assert_eq!(r3.identite(), r2.identite(), "la durable est la scellée");
+    }
+
+    /// Isolation réelle : pendant la construction (nœud créé, propriétés pas
+    /// encore posées), un lecteur indépendant n'observe AUCUNE réservation.
+    #[test]
+    fn aucune_visibilite_partielle_pendant_construction() {
+        let td = tempfile::tempdir().unwrap();
+        let s = Arc::new(SubstrateStore::create(td.path()).unwrap());
+
+        let (tx_noeud, rx_noeud) = std::sync::mpsc::channel::<u32>();
+        let (tx_liberer, rx_liberer) = std::sync::mpsc::channel::<()>();
+
+        // `Receiver` n'est pas `Sync` : le `Mutex` rend la sonde partageable ; son
+        // verrou ne concerne que CETTE sonde (celle de ce store).
+        let rx_liberer = std::sync::Mutex::new(rx_liberer);
+        let _sonde = SondeInstallee::poser(
+            &s,
+            std::sync::Arc::new(move |id: u32| {
+                let _ = tx_noeud.send(id);
+                let _ = rx_liberer.lock().unwrap().recv();
+            }),
+        );
+
+        let s2 = Arc::clone(&s);
+        let fil =
+            std::thread::spawn(move || s2.reserver_identite(KIND, CLE, DEFINITION, construction));
+
+        let id = rx_noeud
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("le nœud est créé avant les propriétés");
+        let nid = NodeId(u64::from(id));
+
+        // Lecteur INDÉPENDANT (pas `reserver_identite`, donc pas le même
+        // mutex) : pendant la construction, la réservation n'est PAS observable
+        // — ni sa clé, ni sa définition (le marqueur n'est posé qu'à la fin,
+        // avec la définition complète).
+        assert_eq!(
+            s.get_node_property(nid, &PropertyKey::new(crate::reservation::PROP_CLE)),
+            None,
+            "la clé de réservation n'est pas encore observable"
+        );
+        assert_eq!(
+            s.get_node_property(nid, &PropertyKey::new(crate::reservation::PROP_DEFINITION)),
+            None,
+            "la définition de réservation n'est pas encore observable"
+        );
+
+        // Libère la construction ; le garde `_sonde` retire la sonde à la sortie.
+        tx_liberer.send(()).unwrap();
+
+        let issue = fil.join().unwrap().unwrap();
+        assert!(matches!(
+            issue,
+            crate::reservation::IssueReservation::Cree(_)
+        ));
+
+        // Après la construction : clé et définition complètes.
+        assert_eq!(
+            s.get_node_property(nid, &PropertyKey::new(crate::reservation::PROP_CLE)),
+            Some(Value::Bytes(Arc::from(cle_persistee())))
+        );
+        assert_eq!(
+            s.get_node_property(nid, &PropertyKey::new(crate::reservation::PROP_DEFINITION)),
+            Some(Value::Bytes(Arc::from(DEFINITION.to_vec())))
+        );
+    }
+
+    /// Collision de hash forcée : deux clés différentes qui hachent à la même
+    /// valeur donnent DEUX identités, et chaque clé retrouve la sienne —
+    /// l'index VÉRIFIÉ lève la collision par comparaison du contenu complet.
+    #[test]
+    fn collision_de_hash_levee_par_comparaison_complete() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path()).unwrap();
+
+        // Le hash forcé doit rester actif pendant TOUS les appels (construction
+        // comme recherche) : l'index est bâti sous la clé `(kind, 42)`, la
+        // recherche doit interroger la même clé.
+        crate::reservation::forcer_hash_cle(Some(42));
+        let a = s
+            .reserver_identite(KIND, b"cle-a", DEFINITION, construction)
+            .unwrap();
+        let b = s
+            .reserver_identite(KIND, b"cle-b", DEFINITION, construction)
+            .unwrap();
+        let retrouve_a = s
+            .reserver_identite(KIND, b"cle-a", DEFINITION, construction)
+            .unwrap();
+        let retrouve_b = s
+            .reserver_identite(KIND, b"cle-b", DEFINITION, construction)
+            .unwrap();
+        crate::reservation::forcer_hash_cle(None);
+
+        assert!(matches!(a, crate::reservation::IssueReservation::Cree(_)));
+        assert!(matches!(b, crate::reservation::IssueReservation::Cree(_)));
+        assert_ne!(
+            a.identite(),
+            b.identite(),
+            "deux identités malgré la collision"
+        );
+
+        // Chaque clé retrouve SA propre identité (pas celle de l'autre).
+        assert_eq!(
+            retrouve_a,
+            crate::reservation::IssueReservation::Existante(a.identite())
+        );
+        assert_eq!(
+            retrouve_b,
+            crate::reservation::IssueReservation::Existante(b.identite())
+        );
+    }
+
+    /// Injection d'un échec de durabilité sur la propriété DE LA CONSTRUCTION
+    /// ("payload", la première posée) : `reserver_identite` rend `Err` (pas de
+    /// `Cree` trompeur), n'indexe pas, et le nœud en vol ne porte rien.
+    #[test]
+    fn echec_durabilite_sur_propriete_de_construction() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path()).unwrap();
+
+        ECHEC_APPEND_V2_CLE.with(|c| c.set(Some("payload")));
+        let r = s.reserver_identite(KIND, CLE, DEFINITION, construction);
+        assert!(r.is_err(), "pas de Cree trompeur : {r:?}");
+        ECHEC_APPEND_V2_CLE.with(|c| c.set(None));
+
+        // Pas d'entrée d'index.
+        let garde = s.reservation_index.lock();
+        assert!(
+            garde
+                .as_ref()
+                .unwrap()
+                .candidats(KIND, crate::reservation::hash_cle(CLE))
+                .is_none(),
+            "pas d'entrée d'index après l'échec"
+        );
+        drop(garde);
+
+        // Le nœud en vol (naissance différée) est INVISIBLE aux chemins de
+        // lecture : aucun nœud partiel n'est présenté comme valide.
+        assert_eq!(
+            s.node_ids(),
+            Vec::<NodeId>::new(),
+            "aucun nœud en vol visible après l'échec"
+        );
+    }
+
+    /// Injection d'un échec de durabilité sur la propriété D'IDENTITÉ (la clé
+    /// réservée, posée APRÈS "payload") : observation AVANT toute retentative,
+    /// puis close+open immédiat sans retentative, puis retentative.
+    #[test]
+    fn echec_durabilite_sur_propriete_d_identite_et_reconstruction() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path()).unwrap();
+
+        ECHEC_APPEND_V2_CLE.with(|c| c.set(Some(crate::reservation::PROP_CLE)));
+        let r = s.reserver_identite(KIND, CLE, DEFINITION, construction);
+        assert!(r.is_err(), "pas de Cree trompeur : {r:?}");
+        ECHEC_APPEND_V2_CLE.with(|c| c.set(None));
+
+        // Pas d'entrée d'index.
+        let garde = s.reservation_index.lock();
+        assert!(
+            garde
+                .as_ref()
+                .unwrap()
+                .candidats(KIND, crate::reservation::hash_cle(CLE))
+                .is_none(),
+            "pas d'entrée d'index après l'échec"
+        );
+        drop(garde);
+
+        // AVANT toute retentative : le nœud en vol (naissance différée) est
+        // INVISIBLE — aucun nœud partiel (même une propriété déjà posée) n'est
+        // exposé par les chemins de lecture.
+        let slot_reserve = u64::from(s.next_node_id.load(Ordering::Acquire) - 1);
+        assert_eq!(
+            s.node_ids(),
+            Vec::<NodeId>::new(),
+            "aucun nœud en vol visible (échec au milieu)"
+        );
+        assert_eq!(
+            s.get_node_property(NodeId(slot_reserve), &PropertyKey::new("payload")),
+            None,
+            "aucune propriété d'un nœud partiel n'est lisible"
+        );
+
+        // close + open IMMÉDIAT, sans retentative : le nœud non scellé est
+        // écarté au rejeu (aucun vestige).
+        s.close().unwrap();
+        let s2 = SubstrateStore::open(td.path()).unwrap();
+        assert_eq!(s2.node_ids().len(), 0, "aucun vestige après rejeu");
+
+        // ENSUITE seulement : retentative → Cree, définition complète, un seul
+        // nœud vivant, pas de doublon.
+        let r2 = s2
+            .reserver_identite(KIND, CLE, DEFINITION, construction)
+            .unwrap();
+        assert!(
+            matches!(r2, crate::reservation::IssueReservation::Cree(_)),
+            "{r2:?}"
+        );
+        let nid2 = NodeId(u64::from(r2.identite()));
+        assert_eq!(
+            s2.get_node_property(nid2, &PropertyKey::new("payload")),
+            Some(Value::Int64(1)),
+            "définition complète après reconstruction"
+        );
+        assert_eq!(
+            s2.get_node_property(nid2, &PropertyKey::new(crate::reservation::PROP_CLE)),
+            Some(Value::Bytes(Arc::from(cle_persistee())))
+        );
+        assert_eq!(
+            s2.get_node_property(nid2, &PropertyKey::new(crate::reservation::PROP_DEFINITION)),
+            Some(Value::Bytes(Arc::from(DEFINITION.to_vec())))
+        );
+        assert_eq!(
+            s2.node_ids().len(),
+            1,
+            "un seul nœud vivant, pas de doublon"
+        );
+    }
+
+    /// Isolation RÉELLE après un échec (résultat indéterminé) : un LECTEUR
+    /// INDÉPENDANT (le fil courant, B) ne doit pas voir le nœud partiellement
+    /// matérialisé comme un nœud valide. Le fil A rend son `Err` puis B
+    /// interroge les chemins de lecture PUBLICS.
+    #[test]
+    fn lecteur_independant_ne_voit_pas_le_noeud_partiel_apres_echec() {
+        let td = tempfile::tempdir().unwrap();
+        let s = Arc::new(SubstrateStore::create(td.path()).unwrap());
+
+        let (tx_result, rx_result) =
+            std::sync::mpsc::channel::<SubstrateResult<crate::reservation::IssueReservation>>();
+        let s2 = Arc::clone(&s);
+        let fil = std::thread::spawn(move || {
+            // Arme l'injection SUR CE fil (thread-local), puis construit.
+            ECHEC_APPEND_V2_CLE.with(|c| c.set(Some(crate::reservation::PROP_CLE)));
+            let r = s2.reserver_identite(KIND, CLE, DEFINITION, construction);
+            ECHEC_APPEND_V2_CLE.with(|c| c.set(None));
+            let _ = tx_result.send(r);
+        });
+
+        // A signale son résultat ; la construction est terminée (mutex relâché).
+        let r = rx_result
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("le fil A rend son résultat");
+        assert!(r.is_err(), "le fil A doit rendre Err (indéterminé) : {r:?}");
+        fil.join().unwrap();
+
+        // Lecteur INDÉPENDANT (B) : le nœud en vol (résultat indéterminé) ne
+        // doit pas être présenté comme un nœud valide par les chemins publics.
+        // Le slot effectivement alloué par la construction en échec est
+        // `next_node_id - 1` (aucun nœud valide ne doit y être lisible).
+        let slot_reserve = u64::from(s.next_node_id.load(Ordering::Acquire) - 1);
+        let ids = s.node_ids();
+        assert_eq!(
+            ids,
+            Vec::<NodeId>::new(),
+            "node_ids ne doit exposer aucun nœud partiel (vu : {ids:?})"
+        );
+        assert_eq!(
+            s.nodes_by_label("structure"),
+            Vec::<NodeId>::new(),
+            "recherche par label : aucun nœud partiel"
+        );
+        assert_eq!(
+            s.find_nodes_by_property("payload", &Value::Int64(1)),
+            Vec::<NodeId>::new(),
+            "recherche par propriété : aucun nœud partiel"
+        );
+        assert!(
+            s.get_node(NodeId(slot_reserve)).is_none(),
+            "get_node ne doit pas rendre le nœud partiel (slot {slot_reserve})"
+        );
+        assert_eq!(
+            s.get_node_property(NodeId(slot_reserve), &PropertyKey::new("payload")),
+            None,
+            "get_node_property ne doit pas rendre une propriété du nœud partiel"
+        );
+    }
+
+    /// Contre-épreuve DÉTERMINISTE (réserves #419) : interruption AVANT le
+    /// scellement → rien n'est scellé, le nœud en vol est écarté au rejeu, la
+    /// retentative construit UNE seule identité (jamais zéro ni deux).
+    #[test]
+    fn interruption_avant_scellement_reconstruit_une_seule_identite() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        let s = SubstrateStore::create(&chemin).unwrap();
+
+        ECHEC_SCELLEMENT_ATOMIQUE.with(|c| c.set(true));
+        let r = s.reserver_identite(KIND, CLE, DEFINITION, construction);
+        assert!(r.is_err(), "échec CONNU avant scellement : {r:?}");
+
+        s.close().unwrap();
+        let s2 = SubstrateStore::open(&chemin).unwrap();
+        assert_eq!(
+            s2.node_ids(),
+            Vec::<NodeId>::new(),
+            "rien de scellé → rien après rejeu"
+        );
+
+        let r2 = s2
+            .reserver_identite(KIND, CLE, DEFINITION, construction)
+            .unwrap();
+        assert!(
+            matches!(r2, crate::reservation::IssueReservation::Cree(_)),
+            "une identité, jamais zéro ni deux : {r2:?}"
+        );
+        assert_eq!(s2.node_ids().len(), 1, "exactement un nœud");
+    }
+
+    /// Contre-épreuve DÉTERMINISTE : échec de la naissance mmap (écriture
+    /// partielle du record) AVANT le scellement → rien n'est scellé, l'issue
+    /// est CONNUE (Err), la retentative construit UNE seule identité.
+    #[test]
+    fn echec_mmap_naissance_ne_scelle_rien() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        let s = SubstrateStore::create(&chemin).unwrap();
+
+        crate::writer::armer_echec_mmap_scellement(true);
+        let r = s.reserver_identite(KIND, CLE, DEFINITION, construction);
+        assert!(r.is_err(), "échec CONNU de la naissance mmap : {r:?}");
+
+        s.close().unwrap();
+        let s2 = SubstrateStore::open(&chemin).unwrap();
+        assert_eq!(
+            s2.node_ids(),
+            Vec::<NodeId>::new(),
+            "rien de scellé → rien après rejeu"
+        );
+
+        let r2 = s2
+            .reserver_identite(KIND, CLE, DEFINITION, construction)
+            .unwrap();
+        assert!(
+            matches!(r2, crate::reservation::IssueReservation::Cree(_)),
+            "une identité, jamais zéro ni deux : {r2:?}"
+        );
+        assert_eq!(s2.node_ids().len(), 1, "exactement un nœud");
+    }
+
+    /// NAISSANCE DIFFÉRÉE (contrat #435) : un nœud « en vol » (créé, propriétés
+    /// posées, NON scellé) n'est PAS exposé comme complet — il n'est visible et
+    /// complet qu'APRÈS le scellement (`sceller_noeud`). Deux facettes, sans
+    /// sonde globale (donc sans course entre tests) :
+    ///  1. une construction qui échoue au milieu laisse un nœud « en vol »
+    ///     INVISIBLE aux chemins de lecture — aucun nœud partiel présenté ;
+    ///  2. une construction qui aboutit rend un nœud COMPLET et visible, et
+    ///     l'identité réservée est conservée via l'index de réservation (PAS
+    ///     via une visibilité transitoire du nœud avant engagement).
+    #[test]
+    fn naissance_differee_invisible_avant_scellement_puis_complet_apres() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path()).unwrap();
+
+        // Facette 1 — AVANT le scellement (échec de durabilité au milieu de la
+        // construction) : le nœud « en vol » n'est pas exposé.
+        ECHEC_APPEND_V2_CLE.with(|c| c.set(Some(crate::reservation::PROP_CLE)));
+        let r = s.reserver_identite(KIND, CLE, DEFINITION, construction);
+        assert!(r.is_err(), "échec au milieu de la construction : {r:?}");
+        ECHEC_APPEND_V2_CLE.with(|c| c.set(None));
+        assert_eq!(
+            s.node_ids(),
+            Vec::<NodeId>::new(),
+            "avant scellement : aucun nœud exposé aux chemins de lecture"
+        );
+
+        // Facette 2 — APRÈS le scellement : le nœud est COMPLET, visible, et
+        // l'identité est conservée dans l'index de réservation.
+        let cree = s
+            .reserver_identite(KIND, CLE, DEFINITION, construction)
+            .unwrap();
+        let crate::reservation::IssueReservation::Cree(slot) = cree else {
+            panic!("attendu Cree : {cree:?}");
+        };
+        let nid = NodeId(u64::from(slot));
+        assert_eq!(
+            s.node_ids(),
+            vec![nid],
+            "après scellement : le nœud est visible"
+        );
+        assert_eq!(
+            s.get_node_property(nid, &PropertyKey::new("payload")),
+            Some(Value::Int64(1)),
+            "après scellement : nœud complet (propriétés posées), pas partiel"
+        );
+        let retrouve = s
+            .reserver_identite(KIND, CLE, DEFINITION, construction)
+            .unwrap();
+        assert_eq!(
+            retrouve,
+            crate::reservation::IssueReservation::Existante(slot),
+            "l'identité réservée est consultable dans l'index de réservation"
+        );
+    }
+
+    /// Échec CERTAIN du scellement (append WAL) APRÈS la naissance mmap : le
+    /// rollback rend le nœud invisible dans le store VIVANT, et la retentative
+    /// (avant réouverture) construit UNE seule identité.
+    #[test]
+    fn echec_append_scellement_rollback_et_reconstruit_une_identite() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path()).unwrap();
+
+        crate::writer::armer_echec_append_scellement(true);
+        let r = s.reserver_identite(KIND, CLE, DEFINITION, construction);
+        assert!(r.is_err(), "échec CERTAIN du scellement : {r:?}");
+
+        // Store VIVANT (sans réouverture) : le rollback a rendu le nœud
+        // invisible — aucun nœud « né mais non scellé » exposé.
+        assert_eq!(
+            s.node_ids(),
+            Vec::<NodeId>::new(),
+            "naissance annulée (rollback), aucun nœud exposé"
+        );
+
+        // Retentative AVANT réouverture → UNE identité.
+        let r2 = s
+            .reserver_identite(KIND, CLE, DEFINITION, construction)
+            .unwrap();
+        assert!(
+            matches!(r2, crate::reservation::IssueReservation::Cree(_)),
+            "une identité, jamais zéro ni deux : {r2:?}"
+        );
+        assert_eq!(s.node_ids().len(), 1, "exactement un nœud vivant");
+    }
+
+    /// Facette « compteur » du refus PropsZone v2 : sur le chemin NON strict
+    /// (`set_node_property`, best-effort), un refus v2 est COMPTÉ
+    /// (`v2_appends_refuses`) et la valeur replie sur la DashMap — lisible dans
+    /// la session. C'est la contrepartie du chemin STRICT qualifié par
+    /// `echec_durabilite_sur_propriete_de_construction` : le refactor de
+    /// `poser_propriete_noeud` (paramètre `strict`) ne doit pas avoir cassé le
+    /// compteur. Un refactor qui retirerait ce `fetch_add` laisserait un refus
+    /// v2 SILENCIEUX (valeur perdue au redémarrage, sans trace) : ce test est
+    /// le garde.
+    #[test]
+    fn refus_v2_non_strict_compte_et_replie_sur_la_dashmap() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path()).unwrap();
+        let n = s.create_node(&["Doc"]);
+
+        let avant = s
+            .v2_appends_refuses
+            .load(std::sync::atomic::Ordering::Relaxed);
+        ECHEC_APPEND_V2_CLE.with(|c| c.set(Some("payload")));
+        s.set_node_property(n, "payload", Value::Int64(7));
+        ECHEC_APPEND_V2_CLE.with(|c| c.set(None));
+        let apres = s
+            .v2_appends_refuses
+            .load(std::sync::atomic::Ordering::Relaxed);
+
+        assert_eq!(
+            apres - avant,
+            1,
+            "un refus v2 non strict doit être COMPTÉ, pas seulement journalisé"
+        );
+        assert_eq!(
+            s.get_node_property(n, &PropertyKey::new("payload")),
+            Some(Value::Int64(7)),
+            "le repli DashMap conserve la valeur dans la session (lisible)"
+        );
+    }
+}
+
+/// Réserves de revue de #438 (R2 : sonde isolée par store, R3 : index de
+/// labels face à une naissance annulée).
+#[cfg(test)]
+mod reserves_naissance_differee_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// Ce qu'un observateur a reçu : créations de nœuds et propriétés posées.
+    #[derive(Default)]
+    struct Journal {
+        crees: Mutex<Vec<NodeId>>,
+        proprietes: Mutex<Vec<(NodeId, String)>>,
+    }
+
+    impl StoreMutationObserver for Journal {
+        fn node_created(&self, id: NodeId, _epoch: u64) {
+            self.crees.lock().unwrap().push(id);
+        }
+        fn edge_created(&self, _: EdgeId, _: NodeId, _: NodeId, _: u64) {}
+        fn node_property_set(&self, id: NodeId, key: &str) {
+            self.proprietes.lock().unwrap().push((id, key.to_owned()));
+        }
+    }
+
+    fn props() -> Vec<(PropertyKey, Value)> {
+        vec![(PropertyKey::new("payload"), Value::Int64(1))]
+    }
+
+    const KIND: u8 = 1;
+    const CLE: &[u8] = b"cle-reserves";
+    const DEFINITION: &[u8] = b"definition-reserves";
+
+    /// Résultat d'une construction : `(labels, propriétés)` ou une erreur.
+    type Construction = SubstrateResult<(Vec<String>, Vec<(PropertyKey, Value)>)>;
+
+    fn construction() -> Construction {
+        Ok((vec!["structure".to_string()], props()))
+    }
+
+    /// Portée de #438 : l'ÉCHEC d'une réservation ne publie RIEN — ni nœud
+    /// visible, ni compteur, ni notification (création, propriété), ni entrée
+    /// d'index de labels — et l'erreur est rendue (pas de panique).
+    #[test]
+    fn echec_de_reservation_ne_publie_rien() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let journal = Arc::new(Journal::default());
+        s.set_mutation_observer(journal.clone());
+
+        ECHEC_SCELLEMENT_ATOMIQUE.with(|c| c.set(true));
+        let r = s.reserver_identite(KIND, CLE, DEFINITION, construction);
+        assert!(r.is_err(), "l'échec est rendu à l'appelant : {r:?}");
+
+        assert_eq!(s.node_ids(), Vec::<NodeId>::new(), "aucun nœud visible");
+        assert_eq!(s.nodes_by_label("structure"), Vec::<NodeId>::new());
+        assert_eq!(s.node_count(), 0, "aucun compteur");
+        assert!(
+            journal.crees.lock().unwrap().is_empty(),
+            "aucun node_created"
+        );
+        assert!(
+            journal.proprietes.lock().unwrap().is_empty(),
+            "aucune notification de propriété"
+        );
+    }
+
+    /// Les deux entrées HISTORIQUES du trait gardent le comportement de main :
+    /// elles n'empruntent pas la création scellée (ni sa sonde, ni son échec
+    /// injecté), ne paniquent pas, et le nœud est visible avec ses propriétés
+    /// et notifié une seule fois.
+    #[test]
+    fn entrees_historiques_du_trait_gardent_le_comportement_de_main() {
+        let td = tempfile::tempdir().unwrap();
+        let s = Arc::new(SubstrateStore::create(td.path().join("kb")).unwrap());
+        let journal = Arc::new(Journal::default());
+        s.set_mutation_observer(journal.clone());
+
+        // Une sonde et un échec de scellement armés : la voie scellée les
+        // consommerait. Les entrées historiques ne doivent pas y toucher.
+        let appels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let appels2 = Arc::clone(&appels);
+        let _sonde = SondeInstallee::poser(
+            &s,
+            Arc::new(move |_| {
+                appels2.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        ECHEC_SCELLEMENT_ATOMIQUE.with(|c| c.set(true));
+
+        let a = GraphStoreMut::create_node_with_props(&*s, &["structure"], &props());
+        let b = GraphStoreMut::create_node_with_props_versioned(
+            &*s,
+            &["structure"],
+            &props(),
+            EpochId(0),
+            TransactionId::SYSTEM,
+        );
+
+        assert_eq!(
+            appels.load(Ordering::SeqCst),
+            0,
+            "la sonde scellée n'est pas appelée"
+        );
+        assert!(
+            ECHEC_SCELLEMENT_ATOMIQUE.with(|c| c.replace(false)),
+            "l'échec scellé injecté n'a pas été consommé : voie scellée non empruntée"
+        );
+        for id in [a, b] {
+            assert_eq!(
+                s.get_node_property(id, &PropertyKey::new("payload")),
+                Some(Value::Int64(1)),
+                "propriété posée sur {id:?}"
+            );
+        }
+        let mut ids = s.node_ids();
+        ids.sort_by_key(|n| n.0);
+        assert_eq!(ids, vec![a, b], "deux nœuds visibles");
+        assert_eq!(
+            *journal.crees.lock().unwrap(),
+            vec![a, b],
+            "une notification chacun"
+        );
+    }
+
+    /// Même contrat que main sur un échec de DURABILITÉ de propriété : le
+    /// trait ne panique pas, la propriété se replie sur la DashMap (best-effort)
+    /// et reste lisible — la voie STRICTE n'est pas utilisée.
+    #[test]
+    fn entree_historique_echec_de_durabilite_se_replie_sans_panique() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path().join("kb")).unwrap();
+
+        ECHEC_APPEND_V2_CLE.with(|c| c.set(Some("payload")));
+        let id = GraphStoreMut::create_node_with_props(&s, &["structure"], &props());
+        ECHEC_APPEND_V2_CLE.with(|c| c.set(None));
+
+        assert_eq!(s.node_ids(), vec![id]);
+        assert_eq!(
+            s.get_node_property(id, &PropertyKey::new("payload")),
+            Some(Value::Int64(1)),
+            "repli best-effort sur la DashMap, comme sur main"
+        );
+    }
+
+    /// R2 — une sonde posée sur un store ne perturbe PAS un autre store, même
+    /// pendant qu'elle est suspendue : l'autre crée son nœud sans attendre et
+    /// n'envoie aucun signal sur le canal de la sonde.
+    #[test]
+    fn sonde_d_un_store_ne_bloque_ni_ne_signale_un_autre_store() {
+        let td = tempfile::tempdir().unwrap();
+        let a = Arc::new(SubstrateStore::create(td.path().join("a")).unwrap());
+        let b = Arc::new(SubstrateStore::create(td.path().join("b")).unwrap());
+
+        let (tx_noeud, rx_noeud) = std::sync::mpsc::channel::<u32>();
+        let (tx_liberer, rx_liberer) = std::sync::mpsc::channel::<()>();
+        let rx_liberer = Mutex::new(rx_liberer);
+        let _sonde = SondeInstallee::poser(
+            &a,
+            Arc::new(move |id: u32| {
+                let _ = tx_noeud.send(id);
+                let _ = rx_liberer.lock().unwrap().recv();
+            }),
+        );
+
+        let a2 = Arc::clone(&a);
+        let fil_a = std::thread::spawn(move || a2.creer_noeud_scelle(&["x"], &props()));
+        let id_a = rx_noeud
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("la sonde de A se déclenche");
+
+        // A est suspendu. B crée, sur un autre fil, sans attendre A.
+        let b2 = Arc::clone(&b);
+        let fil_b = std::thread::spawn(move || b2.creer_noeud_scelle(&["x"], &props()));
+        let t0 = std::time::Instant::now();
+        while !fil_b.is_finished() {
+            assert!(
+                t0.elapsed() < std::time::Duration::from_secs(10),
+                "B est bloqué par la sonde de A (verrou tenu pendant l'attente)"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        fil_b.join().unwrap().unwrap();
+        assert!(
+            rx_noeud.try_recv().is_err(),
+            "la création de B n'a pas déclenché la sonde de A"
+        );
+
+        tx_liberer.send(()).unwrap();
+        let rendu = fil_a.join().unwrap().unwrap();
+        assert_eq!(u64::from(id_a), rendu.0, "la sonde a vu le nœud de A");
+    }
+
+    /// R3 — l'index de labels, DÉJÀ construit, ne rend jamais un nœud dont la
+    /// naissance a été annulée (`rollback_naissance` : TOMBSTONED en mmap alors
+    /// que le slot est déjà noté dans l'index) ; il est identique au balayage.
+    #[test]
+    fn index_de_labels_filtre_la_naissance_annulee() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path().join("kb")).unwrap();
+
+        // Un premier nœud scellé, puis une requête qui CONSTRUIT l'index.
+        let vivant = s.creer_noeud_scelle(&["structure"], &props()).unwrap();
+        assert_eq!(s.nodes_by_label("structure"), vec![vivant]);
+        let avant = s.diagnostic_index_labels();
+        assert!(
+            avant.actif && avant.construit,
+            "l'index sert ce store : {avant:?}"
+        );
+
+        // Naissance posée en mmap (slot noté dans l'index) puis annulée.
+        crate::writer::armer_echec_append_scellement(true);
+        let r = s.creer_noeud_scelle(&["structure"], &props());
+        assert!(r.is_err(), "échec CONNU du scellement : {r:?}");
+
+        let indexe = s.nodes_by_label("structure");
+        assert_eq!(indexe, vec![vivant], "l'index ne rend pas le tombstone");
+        assert_eq!(
+            indexe,
+            s.nodes_by_label_balayage("structure"),
+            "index et balayage concordent"
+        );
+        assert_eq!(s.node_count_by_label("structure"), 1);
+        assert_eq!(s.node_ids(), vec![vivant]);
+        let apres = s.diagnostic_index_labels();
+        assert!(
+            apres.requetes > avant.requetes,
+            "la 2e requête est bien servie par l'index : {apres:?}"
+        );
+
+        // Une création suivante reste rendue, sans le tombstone.
+        let suivant = s.creer_noeud_scelle(&["structure"], &props()).unwrap();
+        assert_eq!(s.nodes_by_label("structure"), vec![vivant, suivant]);
+    }
+    /// Collecteur de journal minimal — même motif que `slot_remap::tests` :
+    /// `tracing-subscriber` n'est pas une dépendance de développement de ce
+    /// crate, et l'ajouter pour une assertion serait disproportionné.
+    #[derive(Clone, Default)]
+    struct JournalTest(std::sync::Arc<parking_lot::Mutex<Vec<(tracing::Level, String)>>>);
+
+    impl JournalTest {
+        fn contient(&self, niveau: tracing::Level, extrait: &str) -> bool {
+            self.0
+                .lock()
+                .iter()
+                .any(|(n, m)| *n == niveau && m.contains(extrait))
+        }
+        fn tout(&self) -> Vec<(tracing::Level, String)> {
+            self.0.lock().clone()
+        }
+    }
+
+    struct CapteurMessage<'a>(&'a mut Option<String>);
+
+    impl tracing::field::Visit for CapteurMessage<'_> {
+        fn record_debug(&mut self, champ: &tracing::field::Field, valeur: &dyn std::fmt::Debug) {
+            if champ.name() == "message" {
+                *self.0 = Some(format!("{valeur:?}"));
+            }
+        }
+    }
+
+    impl tracing::Subscriber for JournalTest {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, evenement: &tracing::Event<'_>) {
+            let mut message = None;
+            evenement.record(&mut CapteurMessage(&mut message));
+            if let Some(m) = message {
+                self.0.lock().push((*evenement.metadata().level(), m));
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Le refus v2 sur le chemin NON strict (best-effort) laisse une trace de
+    /// niveau ERROR nommant la perte probable. Le témoin installe un abonné :
+    /// sans abonné, `tracing` n'évalue pas les champs de l'événement, donc la
+    /// branche de journalisation ne serait jamais exécutée — on ne prouverait
+    /// que le compteur, pas le diagnostic.
+    ///
+    /// Ce que ça garde : une régression qui redescendrait ce diagnostic en
+    /// `warn!` (ou le supprimerait) casse le test, alors qu'un simple compteur
+    /// resterait vert.
+    #[test]
+    fn refus_v2_non_strict_journalise_une_erreur_de_perte() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path()).unwrap();
+        let n = s.create_node(&["Doc"]);
+
+        let journal = JournalTest::default();
+        tracing::subscriber::with_default(journal.clone(), || {
+            ECHEC_APPEND_V2_CLE.with(|c| c.set(Some("payload")));
+            s.set_node_property(n, "payload", Value::Int64(7));
+        });
+        ECHEC_APPEND_V2_CLE.with(|c| c.set(None));
+
+        assert!(
+            journal.contient(tracing::Level::ERROR, "PERTE PROBABLE"),
+            "le refus v2 doit être journalisé en ERROR, pas seulement compté : {:?}",
+            journal.tout()
         );
     }
 }
