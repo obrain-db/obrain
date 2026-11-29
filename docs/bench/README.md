@@ -8,6 +8,7 @@ sorties du script, à l'octet près, sauf l'identifiant de poste retiré.
 |---|---|
 | `2026-11-29-chrono-f3812527.jsonl` | 90 lignes : 34 séries de chrono (`type":"chrono"`, échantillons en ns conservés), le catalogue exporté (`"procedure"`), les présences `obrain.procedures()` (`"catalogue"`), la fidélité du rappel vectoriel (`"fidelite"`) et la classe de la mesure (`"classe"`). |
 | `2026-11-29-chrono-f3812527-contexte.txt` | SHA, hôte, rustc, features, familles sélectionnées, charge avant/après, classe. |
+| `2026-11-29-parite-5bb19f98.log` | Passage de **parité** identifiant (arbre propre, SHA `5bb19f98`) : sortie des 14 tests, les trois rouges avec leur mesure exacte, et les sept lectures de la **sonde de cohérence CDC** (en mémoire vs après `drop` vs après `close()`). Sortie du script, codes couleur retirés, chemins et identifiant de poste remplacés par `<worktree>` / `<home>` / `<creneau>`. |
 
 ## Conditions de la mesure `f3812527`
 

@@ -6,13 +6,12 @@
 > `docs/bench/` ; r3 avait aligné les exemples sur les **chaînes exactes jouées**
 > par le banc.
 >
-> **Deux états à ne pas confondre.** (a) **Parité** : un passage sans chrono a
-> tourné le 29/11 sur `b4f086d7` **plus des modifications non commitées** (arbre
-> sale, SHA non identifiant) → **10 verts, 3 rouges** ; les trois rouges sont des
-> écarts moteur confiés au lot de correction (`PO` a60ba9b2), assertions
-> conservées. (b) **Chrono** : 34 séries au SHA identifiant `f3812527`, sur les
-> **familles indépendantes seulement** — les trois écarts sont donc **hors de
-> cette série**, qui ne les mesure ni ne les masque.
+> **Deux états à ne pas confondre.** (a) **Parité** : passage **identifiant**
+> (arbre propre, SHA `5bb19f98`) → **11 verts, 3 rouges**, 102,79 s ; les trois
+> rouges sont des écarts moteur confiés au lot de correction (`PO` a60ba9b2),
+> assertions conservées et mesurées. (b) **Chrono** : 34 séries au SHA identifiant
+> `f3812527`, sur les **familles indépendantes seulement** — les trois écarts sont
+> donc **hors de cette série**, qui ne les mesure ni ne les masque.
 > Voir [§ Mesures](#mesures-état-au-29-11).
 
 ## Légende des statuts
@@ -495,19 +494,38 @@ hôte, même passage) :
 familles indépendantes. Ils restent mesurés et rouges au passage de parité ci-dessous, et
 leur correction appartient au lot moteur CDC (`PO` a60ba9b2).
 
-**Trois rouges mesurés à ce passage** (écarts moteur, assertions conservées telles quelles,
-propriétaire du correctif : lot moteur CDC, PO `a60ba9b2`) :
+**Passage identifiant** (arbre propre, `scripts/gql-formes-bench.sh parite`, SHA
+`5bb19f98`) : **11 verts, 3 rouges**, 102,79 s de tests. Les trois rouges sont des écarts
+moteur, assertions conservées telles quelles ; propriétaire du correctif : lot moteur CDC,
+PO `a60ba9b2`.
 
-| Rouge | Ce qui est établi | Ce qui n'est pas établi |
+| Rouge | Mesure au SHA identifiant | Ce qui n'est pas établi |
 |---|---|---|
-| `conflicts_oracle` | le moteur **sous-compte** les reversals : 30 vus sur 39 attendus (taille 200), stable entre deux lectures ; jamais de sur-compte | la cause (fenêtre CDC bornée ? compaction ?) — diagnostic non fait ici |
-| `surprise_relief_parite` | `relief` est vert (parité exacte au bit) ; l'**ordre** de `search_surprise` à \|z\| égaux varie d'un appel à l'autre (209/210 permutés) et le nombre de lignes diffère entre passages (202 / 204 / 210) | si l'écart vient du tri (ex æquo non départagés) ou de la fenêtre — non tranché |
-| `cdc_reouverture_parite` (ex-`ouverture_froide_chaude`) | après `close()` puis réouverture, la fenêtre CDC relue **n'égale pas** la fenêtre en mémoire (12 lignes d'écart constatées) | la règle exacte de rechargement (`CDC_RELOAD_CAP`) — non tranchée |
+| `conflicts_oracle` | **36 reversals vus sur 39** (taille 200). L'écart n'est pas un simple sous-comptage : certains couples sont **sur-comptés** (nœud 223 : 4 contre 3 attendus ; 228 : 1 contre absent) et d'autres sous-comptés (227 : 3 contre 5 ; 220 : absent contre 2) | la cause (fenêtre CDC bornée, compaction, ordre de rejeu) — diagnostic non fait ici |
+| `surprise_relief_parite` | `relief` **vert** (parité exacte au bit) ; pour `search_surprise`, le désaccord porte **dès le rang 1** (nœud 177 côté GQL, 80 côté Rust, taille 200) — ce n'est donc pas seulement l'ordre des ex æquo, contrairement à ce que le passage sur arbre sale laissait croire | si la fenêtre lue par les deux voies diffère, ou si le tri seul diverge — non tranché |
+| `cdc_reouverture_parite` | après `close()` puis `open_substrate`, la fenêtre CDC relue rend **12 178 événements sur 12 188** : 10 événements perdus, donc un diff faux | la règle exacte de rechargement (`CDC_RELOAD_CAP`, rejeu WAL) — non tranchée |
 
-**Modifications postérieures à ce passage, pas encore rejouées** (elles changeront peut-être
-le verdict) : déplacement du verdict strict de `conflicts_oracle` en fin de test, sonde
-d'ex æquo de `surprise`, séparation réouverture/témoin, `window_parite` sur base fraîche,
-`N_FROID` et marquage du p95 non fiable sous n = 20, script de recette par familles.
+**Sonde de cohérence CDC** (observation, aucun verdict, `sonde_coherence_cdc`, même
+passage) — elle donne au propriétaire du correctif de quoi trancher la cause. Reversals vus
+sur les attendus, pour cinq lectures successives puis après réouverture :
+
+| Taille | 5 lectures en mémoire | après `drop` + réouverture | après `close()` + réouverture |
+|---|---|---|---|
+| 200 | **24/39**, identique aux cinq lectures | **20/39** | **35/39** |
+| 2000 | **21/28**, identique aux cinq lectures | **14/28** | **11/28** |
+
+Trois faits que cette sonde établit : (a) en mémoire, le compte est **stable** (ni le
+`flush_wal`, ni 500 ms d'attente, ni une lecture par `search_delta` ne le changent) ;
+(b) la réouverture **change** le compte, dans les **deux sens** selon la manière de fermer —
+`drop` baisse, `close()` fait monter au-dessus de la valeur en mémoire ; (c) le nombre
+d'événements relus diffère lui aussi (1 403 contre 1 406 à taille 200). Le défaut n'est donc
+pas un « manque d'événements » uniforme : c'est une **divergence entre la fenêtre en mémoire
+et la fenêtre rechargée**. Après quoi la composition diffère, le tri de surprise aussi.
+
+**Modifications postérieures au passage sur arbre sale, désormais rejouées** (le passage
+identifiant les a exécutées) : verdict strict de `conflicts_oracle` déplacé en fin de test,
+sonde d'ex æquo et de cohérence CDC, séparation réouverture/témoin, `window_parite` sur base
+fraîche, `N_FROID` et marquage `p95_fiable`, script de recette par familles.
 
 ### Accès au calcul et classe d'une mesure
 

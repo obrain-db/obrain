@@ -1,0 +1,104 @@
+gate: créneau 1 utilisé en dernier par <home>/… — sources de <worktree> touchées pour forcer la recompilation des crates locaux
+gate: créneau 1 (attente 75s, 5 tâches, cible <creneau>/cible, arbre <worktree>)
+  --> Cargo.toml:87:1
+87 | aes-gcm = "0.10"
+  --> Cargo.toml:88:1
+88 | argon2 = "0.5"
+  --> Cargo.toml:77:1
+77 | bcrypt = "0.16"
+   --> Cargo.toml:104:1
+104 | ed25519-dalek = "2"
+  --> Cargo.toml:92:1
+92 | hex = "0.4"
+  --> Cargo.toml:89:1
+89 | hkdf = "0.12"
+  --> Cargo.toml:42:1
+42 | obrain = { path = "crates/obrain", version = "0.0.1" }
+  --> Cargo.toml:97:1
+97 | rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+  --> Cargo.toml:98:1
+98 | rustls-pemfile = "2.2"
+  --> Cargo.toml:99:1
+99 | webpki-roots = "1.0"
+  --> Cargo.toml:90:1
+90 | zeroize = "1"
+  --> Cargo.toml:34:1
+34 | description = "A high-performance, embeddable graph database with support for LPG RDF and all major graph query languages."
+   --> crates/obrain-indexer/Cargo.toml
+  --> crates/obrain-web/Cargo.toml
+   Compiling obrain-common v0.0.1 (<worktree>/crates/obrain-common)
+   Compiling obrain-core v0.0.1 (<worktree>/crates/obrain-core)
+   Compiling obrain-substrate v0.0.1 (<worktree>/crates/obrain-substrate)
+   Compiling obrain-adapters v0.0.1 (<worktree>/crates/obrain-adapters)
+   Compiling obrain-engine v0.0.1 (<worktree>/crates/obrain-engine)
+   Compiling obrain-bases-banc v0.0.1 (<worktree>/crates/obrain-bases-banc)
+    Finished `test` profile [optimized + debuginfo] target(s) in 36m 22s
+     Running tests/gql_formes_bench.rs (<creneau>/cible/debug/build/obrain-engine/a02f16078f868938/out/gql_formes_bench-a02f16078f868938)
+running 14 tests
+test causalite_chaine ...   CHRONO NON AUTORISE : gql:search_effects(depth=3) (taille 200) — parité seule
+ok
+test cdc_reouverture_parite ...   CDC réouverture t=2000 : 12178/12188 événements relus
+thread 'cdc_reouverture_parite' (232735931) panicked at crates/obrain-engine/tests/gql_formes_bench.rs:1117:5:
+assertion `left == right` failed: fenêtre CDC relue ≠ fenêtre en mémoire
+  left: 12178
+ right: 12188
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test conflicts_oracle ...   ORACLE conflits t=200 : 36/39 reversals vus (19 nœuds vus / 19 attendus)
+thread 'conflicts_oracle' (232738740) panicked at crates/obrain-engine/tests/gql_formes_bench.rs:445:9:
+assertion `left == right` failed: voie Rust ≠ oracle (taille 200)
+  left: {(213, "x", 4), (214, "x", 4), (215, "x", 1), (216, "x", 2), (217, "x", 1), (218, "x", 1), (219, "x", 1), (221, "x", 1), (222, "x", 1), (223, "x", 4), (224, "x", 2), (225, "x", 1), (226, "x", 2), (227, "x", 3), (228, "x", 1), (229, "x", 2), (230, "x", 2), (231, "x", 1), (232, "x", 2)}
+ right: {(213, "x", 4), (214, "x", 4), (215, "x", 1), (216, "x", 2), (217, "x", 1), (218, "x", 1), (219, "x", 1), (220, "x", 2), (221, "x", 1), (222, "x", 1), (223, "x", 3), (224, "x", 2), (225, "x", 1), (226, "x", 3), (227, "x", 5), (229, "x", 2), (230, "x", 2), (231, "x", 1), (232, "x", 2)}
+FAILED
+test delta_parite ...   CHRONO NON AUTORISE : gql:search_delta(limit=100000) (taille 200) — parité seule
+  CHRONO NON AUTORISE : rust:search_delta (taille 200) — parité seule
+  CHRONO NON AUTORISE : gql:search_delta(limit=100000) (taille 2000) — parité seule
+  CHRONO NON AUTORISE : rust:search_delta (taille 2000) — parité seule
+ok
+test hybride::hybrid_ablations ...   CHRONO NON AUTORISE : gql:hybrid_search(texte+vecteur,k=6) (taille 6) — parité seule
+  CHRONO NON AUTORISE : rust:hybrid_search(texte+vecteur,k=6) (taille 6) — parité seule
+ok
+test hybride::vecteur_recall_oracle ...   recall@10 (n=1000, dim=16, 20 requêtes) = 1.0000
+  CHRONO NON AUTORISE : gql:queryNodes(k=10) (taille 1000) — parité seule
+ok
+test ouverture_froide_chaude ...   CHRONO NON AUTORISE : ouverture_froide_chaude
+ok
+test procedures_export ... ok
+test reachable_oracle_match ...   CHRONO NON AUTORISE : gql:reachable_count(1..3) (taille 200) — parité seule
+  CHRONO NON AUTORISE : match:count_distinct(3 sauts) (taille 200) — parité seule
+  CHRONO NON AUTORISE : gql:reachable_count(1..3) (taille 2000) — parité seule
+  CHRONO NON AUTORISE : match:count_distinct(3 sauts) (taille 2000) — parité seule
+ok
+test role_parite ...   CHRONO NON AUTORISE : gql:search_by_role (taille 200) — parité seule
+  CHRONO NON AUTORISE : gql:search_by_role (taille 2000) — parité seule
+ok
+test sonde_coherence_cdc ...   SONDE t=200 lecture_1 : reversals 24/39, événements 1406, surprise 232, relief 232
+  SONDE t=200 lecture_2 : reversals 24/39, événements 1406, surprise 232, relief 232
+  SONDE t=200 lecture_3_via_gql_delta : reversals 24/39, événements 1406, surprise 232, relief 232
+  SONDE t=200 apres_flush_wal : reversals 24/39, événements 1406, surprise 232, relief 232
+  SONDE t=200 apres_500ms : reversals 24/39, événements 1406, surprise 232, relief 232
+  SONDE t=200 reouverture_apres_drop : reversals 20/39, événements 1403, surprise 232, relief 232
+  SONDE t=200 reouverture_apres_close : reversals 35/39, événements 1403, surprise 232, relief 232
+  SONDE t=2000 lecture_1 : reversals 21/28, événements 12188, surprise 2032, relief 2032
+  SONDE t=2000 lecture_2 : reversals 21/28, événements 12188, surprise 2032, relief 2032
+  SONDE t=2000 lecture_3_via_gql_delta : reversals 21/28, événements 12188, surprise 2032, relief 2032
+  SONDE t=2000 apres_flush_wal : reversals 21/28, événements 12188, surprise 2032, relief 2032
+  SONDE t=2000 apres_500ms : reversals 21/28, événements 12188, surprise 2032, relief 2032
+  SONDE t=2000 reouverture_apres_drop : reversals 14/28, événements 12179, surprise 2032, relief 2032
+  SONDE t=2000 reouverture_apres_close : reversals 11/28, événements 12179, surprise 2032, relief 2032
+ok
+test spatial_bornes ...   CHRONO NON AUTORISE : gql:spatial.nearest(k=5) (taille 1000) — parité seule
+ok
+test surprise_relief_parite ... 
+thread 'surprise_relief_parite' (232754603) panicked at crates/obrain-engine/tests/gql_formes_bench.rs:725:9:
+surprise : parité ordonnée GQL/Rust rompue (taille 200) : Some("rang 1 : GQL node 177 contre Rust node 80")
+FAILED
+test window_parite ...   CHRONO NON AUTORISE : gql:window_2d(300/communauté) (taille 900) — parité seule
+ok
+failures:
+failures:
+    cdc_reouverture_parite
+    conflicts_oracle
+    surprise_relief_parite
+test result: FAILED. 11 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 102.79s
+error: test failed, to rerun pass `-p obrain-engine --test gql_formes_bench`
