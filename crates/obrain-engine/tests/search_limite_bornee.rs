@@ -48,8 +48,13 @@ fn litteral(v: &[f32]) -> String {
 
 /// Trois nœuds, un index nommé `ix` sur `:Note(embedding)`.
 fn base() -> ObrainDB {
+    base_de(3)
+}
+
+/// `n` nœuds, un index nommé `ix` sur `:Note(embedding)`.
+fn base_de(n: u32) -> ObrainDB {
     let db = ObrainDB::new_in_memory();
-    for i in 0..3u32 {
+    for i in 0..n {
         let n = db.create_node(&["Note"]);
         db.set_node_property(n, "embedding", Value::Vector(vecteur(i).into()));
     }
@@ -72,6 +77,23 @@ fn cognitive_search(db: &ObrainDB, limit: &str) -> Result<usize, String> {
          YIELD node_id RETURN node_id",
         litteral(&vecteur(0))
     ))
+    .map(|r| r.rows.len())
+    .map_err(|e| e.to_string())
+}
+
+/// La même porte, la limite passée en PARAMÈTRE `{limit: $k}` — chemin de
+/// `substitute_params`, celui d'un client qui ne colle pas la valeur au texte.
+fn cognitive_search_param(db: &ObrainDB, k: Value) -> Result<usize, String> {
+    let mut params = std::collections::HashMap::new();
+    params.insert("k".to_string(), k);
+    db.execute_with_params(
+        &format!(
+            "CALL obrain.cognitive.search({{query_embedding: {}, index_name: 'ix', limit: $k}}) \
+             YIELD node_id RETURN node_id",
+            litteral(&vecteur(0))
+        ),
+        params,
+    )
     .map(|r| r.rows.len())
     .map_err(|e| e.to_string())
 }
@@ -159,17 +181,75 @@ fn cognitive_search_un_flottant_entier_est_admis_comme_dans_query_nodes() {
 
 #[test]
 fn cognitive_search_sans_limit_garde_sa_valeur_par_defaut() {
-    let db = base();
+    // Douze vecteurs : le défaut 10 est OBSERVÉ, pas masqué par la taille
+    // de l'index (sur trois vecteurs, 10 et « tout » se confondent).
+    let db = base_de(12);
     let n = db
         .execute(&format!(
             "CALL obrain.cognitive.search({{query_embedding: {}, index_name: 'ix'}}) \
              YIELD node_id RETURN node_id",
             litteral(&vecteur(0))
         ))
-        .expect("sans limit : défaut 10, borné par l'index")
+        .expect("sans limit : défaut 10")
         .rows
         .len();
-    assert_eq!(n, 3);
+    assert_eq!(n, 10);
+}
+
+#[test]
+fn cognitive_search_moins_zero_vaut_zero() {
+    let db = base();
+    assert_eq!(
+        cognitive_search(&db, "-0"),
+        Ok(0),
+        "-0 est 0, pas un négatif"
+    );
+    assert_eq!(cognitive_search(&db, "-0.0"), Ok(0), "-0.0 non plus");
+}
+
+// ── porte PARAMÉTRÉE `{limit: $k}` : même règle que le littéral ──────────
+
+#[test]
+fn cognitive_search_parametre_entier_suit_la_regle_du_litteral() {
+    let db = base();
+    assert_eq!(cognitive_search_param(&db, Value::Int64(2)), Ok(2));
+    assert_eq!(cognitive_search_param(&db, Value::Int64(0)), Ok(0));
+    assert_eq!(cognitive_search_param(&db, Value::Int64(i64::MAX)), Ok(3));
+    let message = cognitive_search_param(&db, Value::Int64(-1))
+        .expect_err("un $k négatif est un refus nommé");
+    assert!(
+        message.contains("limit") && message.contains("-1"),
+        "{message}"
+    );
+}
+
+#[test]
+fn cognitive_search_parametre_nul_garde_le_defaut() {
+    // Un client qui transmet un paramètre optionnel à `null` obtenait 10
+    // avant la validation : il l'obtient toujours.
+    let db = base_de(12);
+    assert_eq!(cognitive_search_param(&db, Value::Null), Ok(10));
+}
+
+#[test]
+fn cognitive_search_parametre_flottant_seuil_de_2_puissance_63() {
+    let db = base();
+    assert_eq!(cognitive_search_param(&db, Value::Float64(2.0)), Ok(2));
+    assert_eq!(cognitive_search_param(&db, Value::Float64(-0.0)), Ok(0));
+    // 2^63 = `i64::MAX as f64` (l'arrondi monte) : premier flottant hors i64.
+    let seuil = i64::MAX as f64;
+    assert_eq!(seuil.to_bits(), 2.0_f64.powi(63).to_bits());
+    // Son prédécesseur immédiat (2^63 − 1024) est un i64 exact : admis, et
+    // borné par l'index.
+    let sous_le_seuil = f64::from_bits(seuil.to_bits() - 1);
+    assert_eq!(
+        cognitive_search_param(&db, Value::Float64(sous_le_seuil)),
+        Ok(3)
+    );
+    // 2^63 lui-même est refusé — jamais saturé en i64::MAX.
+    let message = cognitive_search_param(&db, Value::Float64(seuil))
+        .expect_err("2^63 n'est pas une limite représentable");
+    assert!(message.contains("limit"), "{message}");
 }
 
 #[test]

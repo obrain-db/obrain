@@ -1147,15 +1147,26 @@ fn procedure_result_to_algorithm_result(
     result
 }
 
-/// Extracts an integer from a map expression argument: `{key: value}`.
-/// La `limit` de `obrain.cognitive.search`, validée : absente → 10 ; entier
-/// (ou sa négation, forme que le traducteur GQL produit pour `-1`) → refusé
-/// s'il est négatif ou hors représentation `usize`, admis sinon (`0` compris) ;
-/// flottant entier (`10.0`, venu d'un client JSON) → admis comme dans
-/// `queryNodes` ; tout autre type → refusé en le nommant plutôt que d'être
-/// remplacé par la valeur par défaut en silence.
+/// La `limit` de `obrain.cognitive.search`, validée. Elle arrive ici APRÈS
+/// substitution des paramètres (`substitute_params` remplace `{limit: $k}`
+/// par `Literal(valeur de $k)`), donc littéral et paramètre suivent la même
+/// règle :
+///
+/// - absente, ou `null` (paramètre optionnel non renseigné) → 10 ;
+/// - entier → admis s'il est dans `[0, usize::MAX]`, refusé sinon (`0` compris
+///   et admis : zéro ligne) ;
+/// - négation (forme que le traducteur produit pour `-1`) → refusée, sauf
+///   `-0` / `-0.0`, qui valent 0 ;
+/// - flottant entier (`10.0`, venu d'un client JSON) → admis comme dans
+///   `queryNodes`, s'il est strictement sous 2^63. `i64::MAX as f64` s'arrondit
+///   à 2^63, qui n'est pas un `i64` : la borne est donc exclusive et écrite en
+///   clair, pour qu'aucun flottant ne soit saturé en silence ;
+/// - tout autre type → refusé en le nommant plutôt que remplacé par le défaut.
 fn limite_de_recherche(arg: Option<&LogicalExpression>) -> Result<usize> {
     const DEFAUT: usize = 10;
+    // 2^63 : premier flottant hors de `i64`. Tout flottant entier strictement
+    // inférieur (et positif) s'y convertit exactement.
+    const BORNE_EXCLUSIVE_F64: f64 = 9_223_372_036_854_775_808.0;
     let Some(LogicalExpression::Map(entries)) = arg else {
         return Ok(DEFAUT);
     };
@@ -1169,9 +1180,11 @@ fn limite_de_recherche(arg: Option<&LogicalExpression>) -> Result<usize> {
         ))
     };
     let n: i64 = match v {
+        LogicalExpression::Literal(Value::Null) => return Ok(DEFAUT),
         LogicalExpression::Literal(Value::Int64(n)) => *n,
         LogicalExpression::Literal(Value::Float64(f)) if f.fract() == 0.0 && f.is_finite() => {
-            if *f < 0.0 || *f > i64::MAX as f64 {
+            // `-0.0 < 0.0` est faux : -0.0 est admis et vaut 0.
+            if *f < 0.0 || *f >= BORNE_EXCLUSIVE_F64 {
                 return Err(refus(format!("{f}")));
             }
             *f as i64
@@ -1180,6 +1193,8 @@ fn limite_de_recherche(arg: Option<&LogicalExpression>) -> Result<usize> {
             op: crate::query::plan::UnaryOp::Neg,
             operand,
         } => match operand.as_ref() {
+            LogicalExpression::Literal(Value::Int64(0)) => 0,
+            LogicalExpression::Literal(Value::Float64(f)) if *f == 0.0 => 0,
             LogicalExpression::Literal(Value::Int64(n)) => return Err(refus(format!("-{n}"))),
             LogicalExpression::Literal(Value::Float64(f)) => {
                 return Err(refus(format!("-{f}")));
@@ -1191,6 +1206,7 @@ fn limite_de_recherche(arg: Option<&LogicalExpression>) -> Result<usize> {
     usize::try_from(n).map_err(|_| refus(n.to_string()))
 }
 
+/// Extracts an integer from a map expression argument: `{key: value}`.
 fn extract_map_int(arg: Option<&LogicalExpression>, key: &str) -> Option<i64> {
     if let Some(LogicalExpression::Map(entries)) = arg {
         for (k, v) in entries {
