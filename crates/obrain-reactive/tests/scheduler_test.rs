@@ -3,7 +3,8 @@
 use async_trait::async_trait;
 use obrain_common::types::NodeId;
 use obrain_reactive::{
-    BatchConfig, MutationBus, MutationEvent, MutationListener, NodeSnapshot, Scheduler,
+    BatchConfig, EventContext, MutationBatch, MutationBus, MutationEvent, MutationListener,
+    NodeSnapshot, Scheduler,
 };
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -328,4 +329,61 @@ async fn accepts_filter_skips_unwanted_events() {
     assert_eq!(total, 2, "node-only listener should skip edge events");
 
     scheduler.shutdown().await;
+}
+
+struct PanickingListener;
+
+#[async_trait]
+impl MutationListener for PanickingListener {
+    fn name(&self) -> &str {
+        "panicking"
+    }
+
+    async fn on_event(&self, _event: &MutationEvent) {}
+
+    async fn on_batch(&self, _events: &[MutationEvent]) {
+        panic!("échec volontaire du listener");
+    }
+}
+
+#[tokio::test]
+async fn un_listener_qui_panique_est_isole() {
+    let bus = MutationBus::new();
+    let scheduler = Scheduler::new(&bus, BatchConfig::new(10, Duration::from_millis(20)));
+    scheduler.register_listener(Arc::new(PanickingListener));
+    for i in 0..3 {
+        bus.publish(make_node_event(i));
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    scheduler.shutdown().await;
+}
+
+#[tokio::test]
+async fn un_scheduler_sans_listener_dispatch_sans_erreur() {
+    let bus = MutationBus::new();
+    let scheduler = Scheduler::new(&bus, BatchConfig::new(10, Duration::from_millis(20)));
+    for i in 0..3 {
+        bus.publish(make_node_event(i));
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    scheduler.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_draine_un_lot_avec_contexte() {
+    let bus = MutationBus::new();
+    let scheduler = Scheduler::new(&bus, BatchConfig::new(1000, Duration::from_secs(60)));
+    let (listener, batches, _rx) = RecordingListener::new("contexte");
+    scheduler.register_listener(listener);
+
+    let contexte = Arc::new(EventContext::tenant("tenant-test"));
+    bus.publish_batch(MutationBatch::with_context(
+        vec![make_node_event(0)],
+        contexte,
+    ));
+
+    scheduler.begin_shutdown().unwrap().await.unwrap();
+
+    let recus: usize = batches.lock().iter().map(|b| b.len()).sum();
+    assert_eq!(recus, 1, "le lot avec contexte doit être drainé");
 }

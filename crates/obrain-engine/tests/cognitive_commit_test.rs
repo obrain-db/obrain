@@ -236,3 +236,44 @@ fn les_mutations_directes_restent_observees() {
     assert_eq!(db.cognitive_events_published(), 4);
     assert!(paire_apprise(&db, "Direct"));
 }
+
+#[test]
+fn les_suppressions_et_proprietes_sont_observees() {
+    let db = ObrainDB::new_in_memory_observed();
+    let store = db.graph_store_mut();
+    let a = store.create_node(&["M"]);
+    attendre(&db);
+    let base = db.cognitive_events_published();
+    store.set_node_property(a, "nom", Value::from("b"));
+    let _ = store.remove_node_property(a, "nom");
+    let _ = store.delete_node(a);
+    attendre(&db);
+    assert_eq!(db.cognitive_events_published() - base, 3);
+}
+
+#[test]
+fn un_merge_transactionnel_exerce_les_chemins_versionnes() {
+    let db = ObrainDB::new_in_memory_observed();
+    let mut session = db.session();
+    session
+        .execute("CREATE (:Chantier {nom:'c'}), (:Relais {nom:'r'})")
+        .unwrap();
+    attendre(&db);
+
+    session.begin_transaction().unwrap();
+    // MERGE nœud qui CRÉE → create_node_with_props_versioned + record_node_write.
+    session.execute("MERGE (:Nouveau {nom:'n'})").unwrap();
+    // MERGE arête qui CRÉE avec propriété → create_edge_versioned + set_edge_property_versioned.
+    session
+        .execute("MATCH (c:Chantier), (r:Relais) MERGE (c)-[l:A_RELAIS {source:'tx'}]->(r)")
+        .unwrap();
+    // MERGE arête qui MATCHE avec ON MATCH SET → apply_on_match_edge + edge_created_by_other_transaction.
+    session
+        .execute(
+            "MATCH (c:Chantier), (r:Relais) MERGE (c)-[l:A_RELAIS]->(r) ON MATCH SET l.poids = 1",
+        )
+        .unwrap();
+    session.commit().unwrap();
+    attendre(&db);
+    assert!(db.cognitive_events_published() > 0);
+}
