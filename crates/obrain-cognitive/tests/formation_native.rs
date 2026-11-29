@@ -10,11 +10,12 @@ use std::sync::Arc;
 
 use obrain_cognitive::InMemoryVectorIndex;
 use obrain_cognitive::engram::{
-    EngramId, EngramManager, EngramManagerConfig, FormationNative, FormationNativeError,
-    FormationNativeEtat, InMemoryAtomicEventLedger, ObservationId, ObservationOutcome,
-    SourceRevision, SubstrateAtomicEventLedger,
+    AbandonOutcome, AtomicEventLedger, CognitiveObservationAdapter, EngramId, EngramManager,
+    EngramManagerConfig, FormationNative, FormationNativeError, FormationNativeEtat,
+    InMemoryAtomicEventLedger, LedgerOutcome, ObservationDefinition, ObservationId,
+    ObservationOutcome, ResolvedState, SourceRevision, SubstrateAtomicEventLedger,
 };
-use obrain_common::types::NodeId;
+use obrain_common::types::{NodeId, Value};
 use obrain_core::graph::GraphStoreMut;
 use obrain_substrate::SubstrateStore;
 
@@ -104,6 +105,45 @@ fn formation_native_idempotente_revisable_et_durable() {
     );
     assert_eq!(m.store().count(), 1, "pas de seconde formation");
     assert_eq!(m.observation_revision(id).unwrap(), 1);
+
+    // LECTURE NATIVE du slot après réouverture : l'état RÉVISÉ (membre 3 ajouté,
+    // poids de la reconsolidation), pas la version initiale de la formation.
+    let (membres, poids) = store
+        .writer()
+        .read_engram_state(id.0 as u16)
+        .unwrap()
+        .expect("slot occupé après réouverture");
+    let mut tries = membres.clone();
+    tries.sort_unstable();
+    assert_eq!(tries, vec![1, 2, 3], "membres relus du slot natif");
+    let poids = poids.expect("poids présents");
+    assert_eq!(poids.len(), membres.len());
+    assert!(
+        poids.iter().any(|w| *w < 1.0),
+        "les poids sont ceux de la révision : {poids:?}"
+    );
+    // Le cache rechargé et le slot disent la même chose, membre par membre.
+    let recharge = m.store().get(id).expect("engramme rechargé");
+    for (n, w) in &recharge.ensemble {
+        let i = membres.iter().position(|x| u64::from(*x) == n.0).unwrap();
+        assert_eq!((*w as f32).to_bits(), poids[i].to_bits(), "poids de {n:?}");
+    }
+
+    // REJEU de la révision après formation et réouverture : même identité, aucun
+    // second effet, slot inchangé.
+    let (rejeu, _) = m
+        .revise_with_id(obs(100), id, &[NodeId(3)], 0.5, SourceRevision(0))
+        .unwrap();
+    assert!(
+        matches!(rejeu, ObservationOutcome::Replayed { .. }),
+        "{rejeu:?}"
+    );
+    assert_eq!(m.observation_revision(id).unwrap(), 1, "aucun second effet");
+    assert_eq!(
+        store.writer().read_engram_state(id.0 as u16).unwrap(),
+        Some((membres, Some(poids))),
+        "slot inchangé par le rejeu"
+    );
 }
 
 /// Définition divergente refusée : aucun nouvel engramme, aucun id consommé.
@@ -258,4 +298,386 @@ fn deux_managers_meme_store() {
         FormationNative::Replayed { engram_id }
     );
     assert_eq!(nb_incarnations(&store), 1);
+}
+
+/// Une identité enregistrée par l'ANCIEN chemin (effet historique) n'est jamais
+/// adoptée comme formation native : refus explicite, rien d'alloué.
+#[test]
+fn identite_de_l_ancien_chemin_n_est_pas_adoptee() {
+    let store = magasin(3);
+    let m = manager_natif(&store);
+    let ancien = CognitiveObservationAdapter::new(SubstrateAtomicEventLedger::new(store.clone()));
+    let d = ObservationDefinition::new(&[NodeId(1), NodeId(2)], 0.0).unwrap();
+    let mut ressource = b"F:".to_vec();
+    ressource.extend_from_slice(&obs(70).0);
+    assert_eq!(
+        ancien.apply_formation(obs(70), &ressource, &d).unwrap(),
+        ObservationOutcome::Formed
+    );
+    let avant = store.next_engram_id();
+    assert_eq!(
+        m.form_native(obs(70), &[NodeId(1), NodeId(2)]).unwrap_err(),
+        FormationNativeError::HistoriqueNonNatif
+    );
+    assert_eq!(
+        m.formation_native_de(obs(70)).unwrap_err(),
+        FormationNativeError::HistoriqueNonNatif
+    );
+    assert_eq!(store.next_engram_id(), avant, "aucun identifiant consommé");
+    assert_eq!(m.store().count(), 0);
+    assert_eq!(nb_incarnations(&store), 0);
+}
+
+/// Une identité ABANDONNÉE n'est jamais formée.
+#[test]
+fn identite_abandonnee_refusee() {
+    let store = magasin(3);
+    let m = manager_natif(&store);
+    let adapter = CognitiveObservationAdapter::new(SubstrateAtomicEventLedger::new(store.clone()));
+    adapter.abandon(obs(71)).unwrap();
+    let avant = store.next_engram_id();
+    assert_eq!(
+        m.form_native(obs(71), &[NodeId(1), NodeId(2)]).unwrap_err(),
+        FormationNativeError::Abandoned
+    );
+    assert_eq!(
+        m.formation_native_de(obs(71)).unwrap_err(),
+        FormationNativeError::Abandoned
+    );
+    assert_eq!(store.next_engram_id(), avant);
+    assert_eq!(m.store().count(), 0);
+    assert_eq!(nb_incarnations(&store), 0);
+}
+
+/// Rejeu d'une formation CONFIRMÉE dont l'engramme a été retiré : refus, jamais
+/// de résurrection ni de nouvel engramme.
+#[test]
+fn rejeu_d_une_formation_retiree_est_refuse() {
+    let store = magasin(3);
+    let m = manager_natif(&store);
+    let FormationNative::Formed { engram_id: id } =
+        m.form_native(obs(72), &[NodeId(1), NodeId(2)]).unwrap()
+    else {
+        panic!("Formed attendu");
+    };
+    assert!(m.store().remove(id).is_some());
+    let avant = store.next_engram_id();
+    assert_eq!(
+        m.form_native(obs(72), &[NodeId(1), NodeId(2)]).unwrap_err(),
+        FormationNativeError::Retiree(id)
+    );
+    assert_eq!(store.next_engram_id(), avant, "aucun identifiant consommé");
+    assert_eq!(m.store().count(), 0, "pas de résurrection");
+    assert!(
+        store
+            .writer()
+            .read_engram_state(id.0 as u16)
+            .unwrap()
+            .is_none_or(|(membres, _)| membres.is_empty()),
+        "slot resté vide"
+    );
+}
+
+/// Rejeu d'une formation CONFIRMÉE dont le slot a disparu : jamais « rejoué »
+/// sur un slot vide (état incohérent nommé).
+#[test]
+fn rejeu_refuse_si_le_slot_d_une_formation_confirmee_est_vide() {
+    let store = magasin(3);
+    let m = manager_natif(&store);
+    let FormationNative::Formed { engram_id: id } =
+        m.form_native(obs(73), &[NodeId(1), NodeId(2)]).unwrap()
+    else {
+        panic!("Formed attendu");
+    };
+    store
+        .writer()
+        .set_engram_state(id.0 as u16, Vec::new(), Vec::new())
+        .unwrap();
+    let e = m.form_native(obs(73), &[NodeId(1), NodeId(2)]).unwrap_err();
+    assert!(matches!(e, FormationNativeError::Incoherent(_)), "{e:?}");
+}
+
+/// Les refus se lisent et se distinguent : chaque variante a un message propre
+/// (le refus est « explicite » pour le consommateur, pas seulement typé).
+#[test]
+fn les_erreurs_se_lisent_et_se_distinguent() {
+    let d = ObservationDefinition::new(&[NodeId(1)], 0.0).unwrap();
+    let id = EngramId(7);
+    let toutes = [
+        FormationNativeError::NonNatif,
+        FormationNativeError::RegistreIncompatible,
+        FormationNativeError::DefinitionInvalide("x".into()),
+        FormationNativeError::IdentityConflict { recorded: d },
+        FormationNativeError::Abandoned,
+        FormationNativeError::Indeterminate,
+        FormationNativeError::HistoriqueNonNatif,
+        FormationNativeError::Retiree(id),
+        FormationNativeError::SlotDivergent(id),
+        FormationNativeError::AdoptionRefusee(id),
+        FormationNativeError::Incoherent("y".into()),
+        FormationNativeError::Persistance("z".into()),
+    ];
+    let messages: std::collections::BTreeSet<String> =
+        toutes.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        messages.len(),
+        toutes.len(),
+        "messages distincts : {messages:?}"
+    );
+    assert!(messages.iter().all(|m| m.starts_with("formation native")));
+    let _: &dyn std::error::Error = &toutes[0];
+}
+
+/// Un nœud non représentable (nul, hors `u32`) est refusé avant toute allocation.
+#[test]
+fn noeud_non_representable_refuse() {
+    let store = magasin(2);
+    let m = manager_natif(&store);
+    let avant = store.next_engram_id();
+    for faux in [NodeId(0), NodeId(u64::from(u32::MAX) + 1)] {
+        let e = m.form_native(obs(80), &[NodeId(1), faux]).unwrap_err();
+        assert!(
+            matches!(e, FormationNativeError::DefinitionInvalide(_)),
+            "{e:?}"
+        );
+    }
+    assert_eq!(store.next_engram_id(), avant);
+    assert_eq!(m.formation_native_de(obs(80)).unwrap(), None);
+}
+
+/// Allocateur natif épuisé : refus explicite AVANT d'enregistrer l'identité.
+#[test]
+fn allocateur_epuise_refuse_avant_enregistrement() {
+    let store = magasin(2);
+    let m = manager_natif(&store);
+    store.raise_engram_floor(1 << 20);
+    let e = m.form_native(obs(81), &[NodeId(1), NodeId(2)]).unwrap_err();
+    assert!(matches!(e, FormationNativeError::Persistance(_)), "{e:?}");
+    assert_eq!(
+        m.formation_native_de(obs(81)).unwrap(),
+        None,
+        "aucun K enregistré"
+    );
+    assert_eq!(m.store().count(), 0);
+}
+
+/// Rejeu d'une formation confirmée dont l'incarnation devient ambiguë, illisible
+/// ou de propriété mal typée : refus nommé, jamais un faux `Replayed`.
+#[test]
+fn rejeu_refuse_sur_une_incarnation_ambigue_illisible_ou_mal_possedee() {
+    let incoherent = |e: FormationNativeError, mot: &str| match e {
+        FormationNativeError::Incoherent(c) => assert!(c.contains(mot), "{c}"),
+        autre => panic!("Incoherent attendu : {autre:?}"),
+    };
+    let former = |o: u128| {
+        let store = magasin(3);
+        let m = manager_natif(&store);
+        let FormationNative::Formed { engram_id } =
+            m.form_native(obs(o), &[NodeId(1), NodeId(2)]).unwrap()
+        else {
+            panic!("Formed attendu");
+        };
+        (store, m, engram_id)
+    };
+    let intrus = |store: &SubstrateStore, id: Value| {
+        let n = store.create_node(&["__engram_incarnation__"]);
+        store.set_node_property(n, "_engram_id", id);
+    };
+
+    // Ambiguë.
+    let (store, m, id) = former(82);
+    intrus(&store, Value::from(id.0 as i64));
+    incoherent(
+        m.form_native(obs(82), &[NodeId(1), NodeId(2)]).unwrap_err(),
+        "ambiguë",
+    );
+    // Illisible : une identité mal typée rend la lecture entière illisible.
+    let (store, m, _) = former(83);
+    intrus(&store, Value::from("sept"));
+    incoherent(
+        m.form_native(obs(83), &[NodeId(1), NodeId(2)]).unwrap_err(),
+        "illisible",
+    );
+    // Propriété (observation propriétaire) mal typée.
+    let (store, m, _) = former(84);
+    let noeud = store.nodes_by_label_balayage("__engram_incarnation__")[0];
+    store.set_node_property(noeud, "_formation", Value::from(5i64));
+    incoherent(
+        m.form_native(obs(84), &[NodeId(1), NodeId(2)]).unwrap_err(),
+        "mal typé",
+    );
+}
+
+/// Registre dont les réponses sont scriptées : chaque réponse ambiguë ou
+/// refusante du registre devient un refus explicite, sans engramme créé.
+struct RegistreScripte {
+    domaine: u128,
+    mode: Mode,
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Indetermine,
+    ApplicationIndeterminee,
+    ApplicationAbandonnee,
+    ApplicationAncienChemin,
+    ApplicationEnConflitDeRevision,
+    /// La lecture du registre échoue.
+    LectureEnErreur,
+    /// Un registre TIERS projette l'état natif réservé en `Applied` et REFUSE
+    /// l'acquittement natif.
+    AckRefuse,
+}
+
+impl AtomicEventLedger for RegistreScripte {
+    fn resource_revision(&self, _: &[u8]) -> Result<u64, String> {
+        Ok(0)
+    }
+    fn resource_state(&self, _: &[u8]) -> Result<Option<(Vec<u8>, u64)>, String> {
+        Ok(None)
+    }
+    fn apply_event(
+        &self,
+        _: &[u8; 16],
+        _: &[u8],
+        _: &[u8],
+        _: u64,
+        _: &[u8],
+        _: u64,
+    ) -> Result<LedgerOutcome, String> {
+        Ok(match self.mode {
+            Mode::ApplicationIndeterminee => LedgerOutcome::Indeterminate,
+            Mode::ApplicationAbandonnee => LedgerOutcome::Abandoned,
+            Mode::ApplicationAncienChemin => LedgerOutcome::AlreadyApplied {
+                state: vec![0x03],
+                revision: 1,
+            },
+            Mode::ApplicationEnConflitDeRevision => LedgerOutcome::PreconditionFailed {
+                current_revision: 9,
+            },
+            Mode::Indetermine | Mode::LectureEnErreur => LedgerOutcome::Applied,
+            Mode::AckRefuse => LedgerOutcome::AlreadyApplied {
+                state: etat_natif_reserve(1),
+                revision: 1,
+            },
+        })
+    }
+    fn resolve(&self, _: &[u8; 16]) -> Result<ResolvedState, String> {
+        match self.mode {
+            Mode::Indetermine => Ok(ResolvedState::Indeterminate {
+                definition: Vec::new(),
+                state: Vec::new(),
+                revision: 0,
+            }),
+            Mode::LectureEnErreur => Err("registre illisible".to_string()),
+            Mode::AckRefuse => Ok(ResolvedState::Applied {
+                definition: Vec::new(),
+                state: etat_natif_reserve(1),
+                revision: 1,
+            }),
+            _ => Ok(ResolvedState::NotApplied),
+        }
+    }
+    fn abandon(&self, _: &[u8; 16]) -> Result<AbandonOutcome, String> {
+        Err("non scripté".into())
+    }
+    fn complete_formation(&self, _: &[u8; 16]) -> Result<bool, String> {
+        Ok(false)
+    }
+    fn complete_formation_native(&self, _: &[u8; 16], _: u64) -> Result<bool, String> {
+        Ok(false)
+    }
+    fn domaine_substrat(&self) -> Option<u128> {
+        Some(self.domaine)
+    }
+}
+
+/// Effet natif RÉSERVÉ pour l'engramme `id` : préfixe `0x04` puis l'identifiant
+/// en u64 big-endian (format enregistré par le registre).
+fn etat_natif_reserve(id: u64) -> Vec<u8> {
+    let mut e = vec![0x04];
+    e.extend_from_slice(&id.to_be_bytes());
+    e
+}
+
+#[test]
+fn les_reponses_du_registre_deviennent_des_refus_explicites() {
+    let cas = [
+        (Mode::Indetermine, FormationNativeError::Indeterminate),
+        (
+            Mode::ApplicationIndeterminee,
+            FormationNativeError::Indeterminate,
+        ),
+        (Mode::ApplicationAbandonnee, FormationNativeError::Abandoned),
+        (
+            Mode::ApplicationAncienChemin,
+            FormationNativeError::HistoriqueNonNatif,
+        ),
+        (
+            Mode::ApplicationEnConflitDeRevision,
+            FormationNativeError::Indeterminate,
+        ),
+    ];
+    for (mode, attendu) in cas {
+        let store = magasin(2);
+        let m = manager_natif(&store).with_observation_ledger(Arc::new(RegistreScripte {
+            domaine: store.domaine_id(),
+            mode,
+        }));
+        assert_eq!(
+            m.form_native(obs(90), &[NodeId(1), NodeId(2)]).unwrap_err(),
+            attendu
+        );
+        assert_eq!(m.store().count(), 0, "aucun engramme créé");
+        assert_eq!(nb_incarnations(&store), 0, "aucune incarnation");
+    }
+    // Lecture seule : un état indéterminé reste un refus, jamais « absent ».
+    let store = magasin(1);
+    let m = manager_natif(&store).with_observation_ledger(Arc::new(RegistreScripte {
+        domaine: store.domaine_id(),
+        mode: Mode::Indetermine,
+    }));
+    assert_eq!(
+        m.formation_native_de(obs(91)).unwrap_err(),
+        FormationNativeError::Indeterminate
+    );
+}
+
+/// Un registre qui échoue en lecture, ou qui REFUSE l'acquittement natif, n'est
+/// jamais présenté comme un succès : refus explicite, la formation reste
+/// « réservée » et rien n'est annoncé confirmé.
+#[test]
+fn registre_en_erreur_ou_refusant_l_ack_n_annonce_pas_de_succes() {
+    // Lecture du registre en erreur : refus de persistance, rien d'alloué.
+    let store = magasin(2);
+    let m = manager_natif(&store).with_observation_ledger(Arc::new(RegistreScripte {
+        domaine: store.domaine_id(),
+        mode: Mode::LectureEnErreur,
+    }));
+    let avant = store.next_engram_id();
+    let e = m.form_native(obs(95), &[NodeId(1), NodeId(2)]).unwrap_err();
+    assert!(
+        matches!(&e, FormationNativeError::Persistance(c) if c.contains("registre illisible")),
+        "{e:?}"
+    );
+    assert_eq!(store.next_engram_id(), avant, "aucun identifiant consommé");
+    assert_eq!(m.store().count(), 0);
+
+    // Registre tiers qui projette l'état réservé en `Applied` et refuse l'ack :
+    // l'activation a eu lieu, mais la formation n'est PAS annoncée confirmée.
+    let store = magasin(2);
+    let m = manager_natif(&store).with_observation_ledger(Arc::new(RegistreScripte {
+        domaine: store.domaine_id(),
+        mode: Mode::AckRefuse,
+    }));
+    let e = m.form_native(obs(96), &[NodeId(1), NodeId(2)]).unwrap_err();
+    assert!(
+        matches!(&e, FormationNativeError::Incoherent(c) if c.contains("acquittement")),
+        "{e:?}"
+    );
+    assert_eq!(
+        m.formation_native_de(obs(96)).unwrap(),
+        Some(FormationNativeEtat::Reservee(EngramId(1))),
+        "jamais confirmée"
+    );
 }

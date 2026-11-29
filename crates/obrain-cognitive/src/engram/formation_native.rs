@@ -367,6 +367,7 @@ mod tests {
     };
     use crate::engram::observation_substrate::SubstrateAtomicEventLedger;
     use crate::engram::traits::InMemoryVectorIndex;
+    use obrain_common::types::Value;
     use obrain_core::graph::traits::GraphStoreMut;
 
     fn obs(n: u128) -> ObservationId {
@@ -450,6 +451,10 @@ mod tests {
         assert_eq!(
             a.lire_formation_native(obs(1)).unwrap(),
             FormationNativeLecture::Native(FormationNativeEtat::Reservee(id))
+        );
+        assert!(
+            !a.complete_formation_native(obs(1), id).unwrap(),
+            "pas d'acquittement sans incarnation ni slot"
         );
         assert!(
             !a.complete_formation_native(obs(1), EngramId(id.0 + 1))
@@ -761,6 +766,18 @@ mod tests {
             a.resolve(o).unwrap(),
             ResolvedState::Applied { .. }
         ));
+        // Une identité de formation native n'est jamais lue comme une RÉVISION :
+        // `apply` sur la même identité (même définition) reste indéterminé.
+        let revision = crate::engram::observation::ResultingState {
+            ensemble: Vec::new(),
+            strength: 0.5,
+            recall_count: 0,
+        };
+        assert_eq!(
+            a.apply(o, EngramId(7), b"E:", &d, SourceRevision(0), &revision, 1)
+                .unwrap(),
+            ObservationOutcome::Indeterminate
+        );
         // Registre sans ack natif (méthode par défaut du trait) : refus nommé.
         struct SansAck;
         impl AtomicEventLedger for SansAck {
@@ -795,5 +812,153 @@ mod tests {
             }
         }
         assert!(SansAck.complete_formation_native(&o.0, 7).is_err());
+    }
+
+    fn store_natif(store: &Arc<SubstrateStore>) -> EngramStore {
+        let es = EngramStore::new(None);
+        es.attach_substrate_store(store.clone());
+        es
+    }
+
+    fn incarnation_factice(store: &SubstrateStore, id: Value) {
+        let n = store.create_node(&["__engram_incarnation__"]);
+        store.set_node_property(n, "_engram_id", id);
+    }
+
+    /// `activer` refuse, sans écrire, les états incohérents : incarnation vivante
+    /// au slot vide ; liaison ambiguë ; liaison illisible.
+    #[test]
+    fn activer_refuse_les_etats_incoherents() {
+        let n = [NodeId(1), NodeId(2)];
+        let ens: Vec<(NodeId, f64)> = n.iter().map(|&x| (x, 1.0)).collect();
+
+        // Vivante mais slot vide.
+        let store = magasin(3);
+        let m = manager_natif(&store);
+        let FormationNative::Formed { engram_id: id } = m.form_native(obs(60), &n).unwrap() else {
+            panic!("Formed attendu");
+        };
+        store
+            .writer()
+            .set_engram_state(id.0 as u16, Vec::new(), Vec::new())
+            .unwrap();
+        let e = activer(m.store(), id, &ens, obs(60)).unwrap_err();
+        assert!(
+            matches!(&e, FormationNativeError::Incoherent(c) if c.contains("slot vide")),
+            "{e:?}"
+        );
+
+        // Liaison ambiguë : deux nœuds revendiquent l'identifiant.
+        let store = magasin(3);
+        incarnation_factice(&store, Value::from(3i64));
+        incarnation_factice(&store, Value::from(3i64));
+        let e = activer(&store_natif(&store), EngramId(3), &ens, obs(61)).unwrap_err();
+        assert!(
+            matches!(&e, FormationNativeError::Incoherent(c) if c.contains("ambiguë")),
+            "{e:?}"
+        );
+
+        // Liaison illisible : identité mal typée.
+        let store = magasin(3);
+        incarnation_factice(&store, Value::from("trois"));
+        let e = activer(&store_natif(&store), EngramId(4), &ens, obs(62)).unwrap_err();
+        assert!(
+            matches!(&e, FormationNativeError::Incoherent(c) if c.contains("illisible")),
+            "{e:?}"
+        );
+        assert!(slot_de(&store, EngramId(4)).is_none_or(|(m, _)| m.is_empty()));
+    }
+
+    /// Un slot qui n'a pas de zone de poids n'est PAS la définition : refusé,
+    /// jamais attesté ni écrasé.
+    #[test]
+    fn slot_sans_poids_est_divergent() {
+        let store = magasin(3);
+        let m = manager_natif(&store);
+        let n = [NodeId(1), NodeId(2)];
+        let id = reserver(&store, obs(63), &n);
+        store
+            .writer()
+            .set_engram_members(id.0 as u16, vec![1, 2])
+            .unwrap();
+        let avant = slot_de(&store, id);
+        assert_eq!(
+            m.form_native(obs(63), &n).unwrap_err(),
+            FormationNativeError::SlotDivergent(id)
+        );
+        assert_eq!(slot_de(&store, id), avant, "slot non écrasé");
+        assert_eq!(nb_incarnations(&store), 0, "aucune attestation");
+    }
+
+    /// Un identifiant ENREGISTRÉ hors de l'espace natif (registre altéré) est
+    /// refusé : aucun slot, aucune incarnation.
+    #[test]
+    fn un_identifiant_enregistre_hors_de_l_espace_natif_est_refuse() {
+        let store = magasin(3);
+        let m = manager_natif(&store);
+        let n = [NodeId(1), NodeId(2)];
+        let issue = adapter(&store)
+            .apply_formation_native(
+                obs(64),
+                &ressource_formation(obs(64)),
+                &def(&n),
+                EngramId(70_000),
+            )
+            .unwrap();
+        assert_eq!(issue, FormationNativeIssue::Reservee);
+        let e = m.form_native(obs(64), &n).unwrap_err();
+        assert!(
+            matches!(&e, FormationNativeError::Incoherent(c) if c.contains("hors de l'espace")),
+            "{e:?}"
+        );
+        assert_eq!(nb_incarnations(&store), 0);
+        assert_eq!(m.store().count(), 0);
+    }
+
+    /// REPRISE par un second manager dont le cache ignore l'engramme : elle
+    /// reconstruit le cache depuis le SLOT (état déjà révisé), pas depuis la
+    /// définition initiale ; aucune écriture.
+    #[test]
+    fn la_reprise_reconstruit_le_cache_depuis_le_slot() {
+        let store = magasin(4);
+        let (a, b) = (manager_natif(&store), manager_natif(&store));
+        let n = [NodeId(1), NodeId(2)];
+        let id = reserver(&store, obs(65), &n);
+        // A active (état attesté) mais ne confirme pas ; une révision réussit.
+        let ens: Vec<(NodeId, f64)> = n.iter().map(|&x| (x, 1.0)).collect();
+        assert_eq!(
+            activer(a.store(), id, &ens, obs(65)).unwrap(),
+            Activation::Activee
+        );
+        a.revise_with_id(obs(165), id, &[NodeId(3)], 0.5, SourceRevision(0))
+            .unwrap();
+        let avant = slot_de(&store, id);
+        assert!(
+            b.store().get(id).is_none(),
+            "le cache de B ignore l'engramme"
+        );
+
+        assert_eq!(
+            b.form_native(obs(65), &n).unwrap(),
+            FormationNative::Recovered { engram_id: id }
+        );
+        assert_eq!(slot_de(&store, id), avant, "aucune écriture du slot");
+        let recharge = b.store().get(id).expect("cache reconstruit");
+        assert!(
+            recharge.ensemble.iter().any(|(x, _)| *x == NodeId(3)),
+            "l'état RÉVISÉ du slot, pas la définition initiale : {:?}",
+            recharge.ensemble
+        );
+    }
+
+    /// Un acquittement natif pour une identité inconnue n'acquitte rien.
+    #[test]
+    fn acquittement_d_une_identite_inconnue_refuse() {
+        let store = magasin(1);
+        assert!(
+            !adapter(&store)
+                .complete_formation_native(obs(66), EngramId(1))
+                .unwrap()
+        );
     }
 }
