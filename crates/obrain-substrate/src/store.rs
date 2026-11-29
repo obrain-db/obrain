@@ -16326,6 +16326,141 @@ impl SubstrateStore {
         Ok((n, mw))
     }
 
+    /// (obrain#181) Taille en zone d'une entité du lot posée dans un slot
+    /// packé : la somme des entrées que le lot écrit lui-même (chaînes courtes
+    /// et scalaires), avec EXACTEMENT la règle de la passe A de
+    /// [`Self::construire_pages_en_parallele`]. Une référence de tas fait
+    /// 8 octets quel que soit son numéro : la taille se connaît avant tout
+    /// internement. Les valeurs différées (vecteurs, blobs, autres genres)
+    /// comptent 0 — elles ne vont pas en zone par ce chemin. `0` : rien en
+    /// zone, l'entité reste aux pages, qui n'en posent pas non plus.
+    fn taille_en_slot_lot(liste: &[(&str, Value)]) -> usize {
+        use crate::page::{ENTRY_HEADER_SIZE as H, ENTRY_STAMP_BYTES as S};
+        liste
+            .iter()
+            .map(|(_, v)| match v {
+                Value::String(t) if t.len() <= BLOB_COLUMN_THRESHOLD_BYTES => H + 8 + S,
+                Value::Null => H + S,
+                Value::Bool(_) => H + 1 + S,
+                Value::Int64(_) | Value::Float64(_) => H + 8 + S,
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// (obrain#181) Construit EN LOT les carriers packés des entités que
+    /// [`Self::taille_en_slot_lot`] fait tenir dans un slot : unité 0 =
+    /// `CarrierControl`, unités 1..=7 = un `SlotPage` par entité. Rend
+    /// (têtes, différées, propriétés écrites), comme
+    /// [`Self::construire_pages_en_parallele`].
+    ///
+    /// Commun avec les pages du lot, donc inchangé :
+    /// - aucune trame WAL, ni `PropSet` ni `NodePropHeadUpdate` ;
+    /// - estampille et clés du lot ; chaînes internées par `TasEnLot` ;
+    /// - mêmes valeurs différées que la passe parallèle (même `genre`) ;
+    /// - `pwrite` d'une plage réservée par `reserver_et_avancer` (borne
+    ///   partagée MP-3 : plage disjointe de celle de tout pair) ;
+    /// - têtes posées par l'appelant sous verrou, CHECKPOINT de l'appelant.
+    ///
+    /// FRONTIÈRE SANS TROU : le nombre d'entités est connu AVANT la
+    /// réservation, qui compte donc exactement les carriers écrits
+    /// (`ceil(n / 7)`) ; chacun porte `CARRIER_PACKED_MAGIC`, le dernier
+    /// aussi, même partiel. La recherche de frontière à la réouverture
+    /// (`compute_next_page_idx`, qui suppose un préfixe vivant contigu) ne
+    /// voit aucune page vide sous une page vivante. Une entrée refusée par
+    /// un slot malgré la répartition est une incohérence de la règle de
+    /// taille : erreur, levée AVANT toute réservation de pages de
+    /// propriétés. Après la réservation, seule l'écriture elle-même peut
+    /// échouer, comme pour les pages du lot.
+    #[allow(clippy::type_complexity)]
+    fn construire_carriers_en_lot<'v>(
+        &self,
+        pz_lock: &parking_lot::RwLock<crate::props_zone::PropsZone>,
+        courts: &[(u32, &'v [(&'v str, Value)])],
+        cles: &std::collections::HashMap<&str, u16>,
+        horloge: u64,
+    ) -> SubstrateResult<(
+        Vec<(u32, crate::record::U48)>,
+        Vec<(u32, &'v str, &'v Value)>,
+        u64,
+    )> {
+        use crate::page::{OwnerKind, PropertyValue as PV};
+        use crate::unite::{CarrierControl, SLOTS_UTILISABLES_PAR_CARRIER, SlotPage, UNITE_SIZE};
+        let mut differees: Vec<(u32, &'v str, &'v Value)> = Vec::new();
+        let mut ecrites = 0u64;
+        let mut slots: Vec<(u32, SlotPage)> = Vec::with_capacity(courts.len());
+        let mut pz = pz_lock.write();
+        // 1. Les slots, en mémoire ; les chaînes vont au tas du lot.
+        let mut tas = crate::props_zone::TasEnLot::default();
+        for &(slot, liste) in courts {
+            let mut unite = SlotPage::with_owner(slot, OwnerKind::Node);
+            for (k, v) in liste {
+                // Même aiguillage que `genre` (passe parallèle), même ordre.
+                let pv = match v {
+                    Value::String(t) if t.len() <= BLOB_COLUMN_THRESHOLD_BYTES => {
+                        PV::StringRef(pz.intern_bytes_en_lot(&mut tas, t.as_bytes())?)
+                    }
+                    Value::Null => PV::Null,
+                    Value::Bool(b) => PV::Bool(*b),
+                    Value::Int64(x) => PV::I64(*x),
+                    Value::Float64(x) => PV::F64(*x),
+                    _ => {
+                        differees.push((slot, *k, v));
+                        continue;
+                    }
+                };
+                let entree = PropertyEntry::new_stamped(cles[k], pv, self.writer_id, horloge);
+                unite.append_entry(&entree).map_err(|e| {
+                    SubstrateError::Internal(format!(
+                        "carriers en lot : entrée refusée par le slot du nœud {slot} \
+                         malgré la répartition ({e:?})"
+                    ))
+                })?;
+                ecrites += 1;
+            }
+            unite.seal_crc32();
+            slots.push((slot, unite));
+        }
+        pz.clore_tas_en_lot(&mut tas)?;
+        // 2. Réserver EXACTEMENT les carriers qui seront écrits.
+        let n = u32::try_from(slots.len().div_ceil(SLOTS_UTILISABLES_PAR_CARRIER))
+            .map_err(|_| SubstrateError::Internal("carriers en lot : trop de carriers".into()))?;
+        let (debut, debut_tas) = pz.reserver_et_avancer(n, 0)?;
+        drop(pz);
+        // 3. Assembler les carriers (aucune erreur possible ici : au plus 7
+        //    unités par carrier, adresse de carrier sur 32 bits).
+        let mut octets = vec![0u8; n as usize * crate::page::PAGE_SIZE];
+        let mut tetes = Vec::with_capacity(slots.len());
+        for (c, groupe) in slots.chunks(SLOTS_UTILISABLES_PAR_CARRIER).enumerate() {
+            let carrier = debut + c as u32;
+            let base = c * crate::page::PAGE_SIZE;
+            let mut ctrl = CarrierControl::new();
+            for (slot, unite) in groupe {
+                let u = ctrl
+                    .reserver_unite()
+                    .expect("au plus 7 slots par carrier (chunks)");
+                let d = base + usize::from(u) * UNITE_SIZE;
+                octets[d..d + UNITE_SIZE].copy_from_slice(bytemuck::bytes_of(unite));
+                let addr = crate::unite::encode_slot(carrier, u)
+                    .expect("unité 1..=7 et carrier sur 32 bits");
+                tetes.push((*slot, crate::record::U48::from_u64(addr)));
+            }
+            ctrl.seal_crc32();
+            octets[base..base + core::mem::size_of::<CarrierControl>()]
+                .copy_from_slice(bytemuck::bytes_of(&ctrl));
+        }
+        // 4. Une plage, un `pwrite`, comme les pages du lot.
+        pz_lock.read().ecrire_blocs_en_lot(
+            &[(debut, octets)],
+            &[],
+            debut,
+            debut_tas,
+            debut + n,
+            debut_tas,
+        )?;
+        Ok((tetes, differees, ecrites))
+    }
+
     /// Passe A (compte), sommes préfixes, passe B (construction), écriture
     /// parallèle — voir `bulk_import_node_props`. Rend (têtes, différées,
     /// propriétés traitées).
@@ -16624,6 +16759,14 @@ impl SubstrateStore {
     /// un index d'égalité enregistré, et tout le chemin quand une transaction à
     /// valeur d'avant est en vol.
     ///
+    /// (obrain#181) Si `OBRAIN_PROPS_SLOTS_512` est actif, une entité NEUVE
+    /// dont les entrées en zone tiennent dans un slot de 488 o est posée dans
+    /// un carrier packé (7 slots par page de 4 Kio) construit EN LOT
+    /// (`construire_carriers_en_lot`) ; les autres gardent les pages
+    /// 4 Kio du lot. Même contrat que les pages : aucune trame WAL par entité
+    /// ni par propriété, têtes posées sous verrou, CHECKPOINT de l'appelant.
+    /// Mode désactivé : rien ne change.
+    ///
     /// Les autres valeurs qui ne passent pas par une page (entrées plus grandes
     /// qu'une page) prennent le chemin unitaire `set_node_property`, qui les
     /// route exactement comme d'habitude. Rend le nombre de propriétés écrites.
@@ -16689,6 +16832,38 @@ impl SubstrateStore {
             self.props_lot_chainees_sur_existant
                 .fetch_add(unitaires.len() as u64, Ordering::AcqRel);
         }
+        // ── (obrain#181) PAGES 4 KIO OU CARRIERS PACKÉS, TOUJOURS EN LOT ─────
+        //
+        // Les constructeurs de pages ci-dessous ne posent qu'une `PropertyPage`
+        // de 4 Kio par entité. Mesuré (témoin `zone_props_lot_vs_unitaire_181`,
+        // d78494ea) : mode packé actif, 4 096 o par nœud de 6 propriétés contre
+        // 512 o par le chemin unitaire. Le jumeau arête se replie sur l'unitaire
+        // (`tout_unitaire`), qui paie une trame WAL par propriété ; ici, non :
+        // une entité NEUVE dont les entrées en zone tiennent dans un slot
+        // (`Self::taille_en_slot_lot`, même règle de taille que la passe A
+        // parallèle) part au constructeur de carriers EN LOT ; une entité qui
+        // ne tient pas reste aux pages du lot. Aucune n'est envoyée à
+        // l'unitaire par ce choix.
+        //
+        // `retenues` reste le périmètre du lot (clés internées, ombre blob,
+        // pose des têtes) ; `pour_pages` est ce que voient les constructeurs de
+        // pages, les entités en carrier y étant vides.
+        let construire_slots = crate::props_zone::PropsZone::slots_512_actifs();
+        let mut pour_pages: Vec<&'v [(&'v str, Value)]> = Vec::with_capacity(retenues.len());
+        let mut courts: Vec<(u32, &'v [(&'v str, Value)])> = Vec::new();
+        for (i, liste) in retenues.iter().copied().enumerate() {
+            let t = if construire_slots {
+                Self::taille_en_slot_lot(liste)
+            } else {
+                0
+            };
+            if t > 0 && t <= crate::unite::SLOT_PAYLOAD_SIZE {
+                courts.push((premier_slot + i as u32, liste));
+                pour_pages.push(&[]);
+            } else {
+                pour_pages.push(liste);
+            }
+        }
         let mut cles: std::collections::HashMap<&str, u16> = std::collections::HashMap::new();
         for liste in &retenues {
             for (k, _) in liste.iter() {
@@ -16725,26 +16900,27 @@ impl SubstrateStore {
         // des sommes préfixes donnent les bases, et la passe B construit.
         // `OBRAIN_LOT_SEQUENTIEL=1` garde le chemin séquentiel (banc A/B).
         let sequentiel = std::env::var("OBRAIN_LOT_SEQUENTIEL").is_ok_and(|v| v == "1");
-        let rien_a_construire = retenues.iter().all(|l| l.is_empty());
+        let rien_a_construire = pour_pages.iter().all(|l| l.is_empty());
         let estampille = {
             let millis = crate::horloge_hybride::horloge_murale_millis();
             self.horloge.lock().maintenant(millis)
         };
-        let (mut tetes, differees, mut ecrites) = if rien_a_construire {
-            // Tout le lot est reparti au chemin unitaire (#386).
+        let (mut tetes, mut differees, mut ecrites) = if rien_a_construire {
+            // Rien en pages : tout le lot est reparti au chemin unitaire (#386)
+            // ou part aux carriers (obrain#181).
             (
                 Vec::<(u32, crate::record::U48)>::new(),
                 Vec::<(u32, &'v str, &'v Value)>::new(),
                 0u64,
             )
         } else if sequentiel {
-            let mut tetes: Vec<(u32, crate::record::U48)> = Vec::with_capacity(retenues.len());
+            let mut tetes: Vec<(u32, crate::record::U48)> = Vec::with_capacity(pour_pages.len());
             let mut differees: Vec<(u32, &'v str, &'v Value)> = Vec::new();
             let mut ecrites: u64 = 0;
             // Estimation de la place : ~1 page par nœud (+ débordement des gros
             // porteurs), et les octets de chaînes pour le tas.
             let (mut pages_props, mut octets_tas) = (0u64, 0u64);
-            for liste in retenues.iter().copied() {
+            for liste in pour_pages.iter().copied() {
                 pages_props += 1 + (liste.len() as u64) / 150;
                 for (_, v) in liste {
                     if let Value::String(t) = v
@@ -16766,7 +16942,7 @@ impl SubstrateStore {
                 )?;
                 let mut tas = crate::props_zone::TasEnLot::default();
                 let mut tampon = crate::props_zone::TamponPages::default();
-                for (i, liste) in retenues.iter().copied().enumerate() {
+                for (i, liste) in pour_pages.iter().copied().enumerate() {
                     let slot = premier_slot + i as u32;
                     let mut page =
                         crate::page::PropertyPage::with_owner(slot, crate::page::OwnerKind::Node);
@@ -16834,12 +17010,23 @@ impl SubstrateStore {
             self.construire_pages_en_parallele(
                 pz_lock,
                 premier_slot,
-                &retenues,
+                &pour_pages,
                 &cles,
                 estampille.pack(),
                 crate::page::OwnerKind::Node,
             )?
         };
+        // (obrain#181) Les entités courtes : carriers construits en lot, même
+        // estampille, mêmes clés. Leurs têtes rejoignent celles des pages AVANT
+        // le tri et la pose sous verrou : une seule pose, têtes mixtes (page
+        // legacy et slot), même règle de course perdue (#386) pour les deux.
+        if !courts.is_empty() {
+            let (t_slots, d_slots, e_slots) =
+                self.construire_carriers_en_lot(pz_lock, &courts, &cles, estampille.pack())?;
+            tetes.extend(t_slots);
+            differees.extend(d_slots);
+            ecrites += e_slots;
+        }
         tetes.sort_unstable_by_key(|t| t.0);
         let t_pages = t0.elapsed();
         let cpu_pages = crate::compteurs::temps_cpu("thread-self") - cpu0;
