@@ -979,6 +979,7 @@ fn t4_reparation_de_queue_par_un_autre_processus_puis_100_appends() {
 
     // (1) L'écrivain meurt en plein travail.
     let go = td.path().join("jamais_ecrit");
+    let premiere = td.path().join("premiere_frame_t4");
     let mut enfant = Enfant::lancer(
         test,
         &[
@@ -988,9 +989,18 @@ fn t4_reparation_de_queue_par_un_autre_processus_puis_100_appends() {
             ("MW_TAG", "1".into()),
             ("MW_M", "0".into()),
             ("MW_GO", go.display().to_string()),
+            ("MW_MARQUEUR_PREMIERE", premiere.display().to_string()),
         ],
     );
-    enfant.attendre("PRET");
+    // Attente BORNÉE (30 s) du marqueur de la 1re frame : à l'échec, TUE le fils avant de paniquer.
+    let debut = Instant::now();
+    while !premiere.exists() {
+        if debut.elapsed() >= Duration::from_secs(30) {
+            enfant.tuer();
+            panic!("T4 : première frame absente après 30 s");
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
     std::thread::sleep(Duration::from_millis(3));
     enfant.tuer();
 
