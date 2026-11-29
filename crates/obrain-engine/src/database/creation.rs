@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::fs::{self, File, Permissions};
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 
 use obrain_common::utils::error::{Error, Result};
@@ -20,8 +20,8 @@ impl ObrainDB {
     /// Le parent doit déjà exister et rester sous le contrôle de l'appelant
     /// pendant l'opération. Il faut exclure les autres écrivains susceptibles
     /// de déplacer ou de remplacer le staging dans ce parent. La base est
-    /// initialisée et fermée dans un staging privé voisin (0700). Seul le
-    /// renommage sans remplacement publie la base complète.
+    /// initialisée et fermée dans un staging privé voisin. Seul le
+    /// renommage sans remplacement publie la base complète (mode 0700).
     ///
     /// Un nom déjà occupé, même par un répertoire vide, produit
     /// `AlreadyExists`. Aucun chemin de refus n'ouvre la destination.
@@ -73,6 +73,7 @@ impl Creation {
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in(parent)?;
         let base = staging.path().join("base");
+        fs::DirBuilder::new().mode(0o700).create(&base)?;
         let store = SubstrateStore::create(&base)
             .map_err(|e| Error::Internal(format!("création du staging Obrain : {e}")))?;
         store
@@ -147,6 +148,10 @@ mod tests {
 
         let neuve = dir.path().join("neuve");
         ObrainDB::create_new_current_format(&neuve).unwrap();
+        assert_eq!(
+            fs::metadata(&neuve).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         let db = ObrainDB::open_existing_current_format(&neuve).unwrap();
         assert_eq!(db.node_count(), 0);
         db.close().unwrap();
