@@ -1339,6 +1339,35 @@ mod imbrication {
         );
     }
 
+    /// CONFIRMATION DU COÛT sur la profondeur top-k RÉELLEMENT utilisée.
+    ///
+    /// La fonction est appelée sur la liste rendue par `recall(cues, k)`. Aux
+    /// profondeurs usuelles (k = 5 dans les tests, k <= 20 en pratique) le nombre
+    /// de paires examinees est `k*(k-1)/2` : 10 a k = 5, 190 a k = 20 — trivial.
+    /// La croissance quadratique ne devient materielle qu'a grand k (k = 200 ->
+    /// 19 900 paires).
+    ///
+    /// Ce test MESURE (affichage avec `--nocapture`) et verifie la justesse ; il
+    /// n'assert AUCUN temps : une machine chargee n'est pas une regression.
+    #[test]
+    fn cout_au_top_k_utilise() {
+        let cinq: Vec<RecallResult> = (0..5).map(|i| resultat(i + 1, &[1, 2, 3], 0.5)).collect();
+        let debut = std::time::Instant::now();
+        for _ in 0..1000 {
+            let _ = diagnostiquer_imbrications(&[NodeId(1)], &cinq);
+        }
+        let micros = debut.elapsed().as_secs_f64() * 1e6 / 1000.0;
+        println!("k=5 (10 paires) : {micros:.3} us/appel");
+        // 5 ensembles IDENTIQUES : aucun n'est un sous-ensemble STRICT d'un autre,
+        // donc AUCUNE ambiguite (egalite != imbrication). Le cout est pourtant
+        // paye : les 10 paires sont examinees.
+        assert_eq!(
+            diagnostiquer_imbrications(&[NodeId(1)], &cinq).len(),
+            0,
+            "ensembles identiques : pas d'imbrication STRICTE"
+        );
+    }
+
     /// Le diagnostic ne modifie pas la liste reçue (aucun retrait, aucun tri).
     #[test]
     fn le_diagnostic_ne_modifie_pas_les_resultats() {
