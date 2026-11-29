@@ -48533,6 +48533,62 @@ mod wal_erreur_memorisee {
         s.fsync_wal().unwrap();
     }
 
+    /// (g) Création atomique d'un nœud à propriétés : si la trame qui SCELLE la
+    /// création est refusée, le nœud et ses propriétés restent entiers EN
+    /// MÉMOIRE (les propriétés de la transaction privée sont validées, pas
+    /// défaites), et l'échec n'est pas perdu : le flush WAL suivant rend Err
+    /// jusqu'à un `flush()` complet.
+    #[test]
+    fn echec_du_scellement_d_une_creation_garde_le_noeud_et_memorise_l_erreur() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path().join("kb")).unwrap();
+        s.create_node(&["Amorce"]);
+        s.fsync_wal().unwrap();
+
+        // Assez d'échecs pour que TOUTES les trames de la création, scellement
+        // compris, soient refusées : le chemin d'erreur du scellement est joué.
+        injecter_echecs(64);
+        let n = s.create_node_with_props(
+            &["A"],
+            &[
+                (PropertyKey::new("age"), Value::Int64(42)),
+                (PropertyKey::new("nom"), Value::from("Camille")),
+            ],
+        );
+        let consommes = 64 - echecs_restants();
+        injecter_echecs(0);
+        assert!(
+            consommes >= 1,
+            "au moins la trame de scellement a été refusée ({consommes} échecs consommés)"
+        );
+
+        assert_eq!(
+            s.get_node_property(n, &PropertyKey::new("age")),
+            Some(Value::Int64(42)),
+            "la propriété posée avant le scellement refusé reste lisible"
+        );
+        assert_eq!(
+            s.get_node_property(n, &PropertyKey::new("nom")),
+            Some(Value::from("Camille")),
+        );
+        assert!(
+            s.get_node(n).is_some_and(|noeud| noeud.has_label("A")),
+            "le nœud existe, avec son étiquette"
+        );
+        assert!(
+            s.fsync_wal().is_err(),
+            "la trame refusée est mémorisée : le flush WAL ne l'acquitte pas"
+        );
+        s.flush().unwrap();
+        s.fsync_wal()
+            .expect("un flush complet réussi lève l'erreur mémorisée");
+        assert_eq!(
+            s.get_node_property(n, &PropertyKey::new("age")),
+            Some(Value::Int64(42)),
+            "la propriété survit au flush qui répare"
+        );
+    }
+
     /// (c) Chemin sain : sans injection, rien ne change.
     #[test]
     fn chemin_sain_inchange() {
