@@ -295,4 +295,96 @@ mod tests {
         assert!(est_interne_propriete("_kernel_embedding"));
         assert!(!est_interne_propriete("name"));
     }
+
+    /// Sans runtime, `tamponne` retombe en mode direct : aucun tampon, aucune
+    /// tâche, et chaque mutation part tout de suite sur le bus. C'est le repli
+    /// documenté (« un tampon que personne ne vide perdrait la queue »).
+    #[test]
+    fn sans_runtime_l_observateur_tamponne_retombe_en_mode_direct() {
+        use obrain_substrate::StoreMutationObserver as _;
+
+        let bus = Arc::new(MutationBus::with_capacity(16));
+        let _abonne = bus.subscribe();
+        let (obs, tache) =
+            CognitiveObserver::tamponne(&bus, None, std::time::Duration::from_secs(3600));
+
+        assert!(tache.is_none(), "pas de runtime, pas de tâche de vidage");
+        assert_eq!(obs.en_attente(), 0, "mode direct : jamais d'attente");
+        assert!(format!("{obs:?}").contains("tamponne: false"));
+
+        obs.node_created(NodeId::new(1), 0);
+        assert_eq!(obs.en_attente(), 0);
+        assert_eq!(
+            bus.total_events_published(),
+            1,
+            "un événement publié sur-le-champ"
+        );
+        // `vider` n'a rien à faire en mode direct, et ne publie rien de plus.
+        obs.vider();
+        assert_eq!(bus.total_events_published(), 1);
+    }
+
+    /// Le tampon retient ses événements jusqu'au vidage, part tout seul à
+    /// `TAMPON_MAX` en UN lot, et ne publie plus rien une fois fermé.
+    #[test]
+    fn le_tampon_compte_ses_evenements_part_au_seuil_et_se_tait_une_fois_ferme() {
+        use obrain_substrate::StoreMutationObserver as _;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime de test");
+        let bus = Arc::new(MutationBus::with_capacity(16));
+        let mut abonne = bus.subscribe();
+        // Période d'une heure : seul le seuil, `vider` et `fermer` publient.
+        let (obs, tache) = CognitiveObserver::tamponne(
+            &bus,
+            Some(runtime.handle().clone()),
+            std::time::Duration::from_secs(3600),
+        );
+        assert!(tache.is_some(), "une tâche de vidage périodique");
+        assert!(format!("{obs:?}").contains("tamponne: true"));
+
+        // 1. Trois événements : retenus, rien sur le bus.
+        for i in 0..3 {
+            obs.node_created(NodeId::new(i), 0);
+        }
+        assert_eq!(obs.en_attente(), 3);
+        assert!(format!("{obs:?}").contains("en_attente: 3"));
+        assert_eq!(bus.total_events_published(), 0, "rien avant le vidage");
+
+        // 2. `vider` publie le tout en un lot de 3 et remet le compteur à zéro.
+        obs.vider();
+        assert_eq!(obs.en_attente(), 0);
+        assert_eq!(bus.total_events_published(), 3);
+        assert_eq!(abonne.try_recv().expect("premier lot").len(), 3);
+
+        // 3. `TAMPON_MAX` événements : le dernier déclenche l'envoi, en UN lot,
+        //    sans aucun `vider` — l'attente retombe à zéro.
+        for i in 0..TAMPON_MAX as u64 {
+            obs.node_created(NodeId::new(i), 0);
+        }
+        assert_eq!(obs.en_attente(), 0, "le seuil vide le tampon");
+        assert_eq!(bus.total_events_published(), 3 + TAMPON_MAX as u64);
+        assert_eq!(
+            abonne.try_recv().expect("lot du seuil").len(),
+            TAMPON_MAX,
+            "un seul lot, de la taille du seuil"
+        );
+
+        // 4. Un reste, puis la fermeture le publie ; après elle, plus rien.
+        obs.node_created(NodeId::new(7), 0);
+        assert_eq!(obs.en_attente(), 1);
+        obs.fermer();
+        assert_eq!(obs.en_attente(), 0);
+        let publies = bus.total_events_published();
+        assert_eq!(publies, 3 + TAMPON_MAX as u64 + 1, "le reste est publié");
+        obs.node_created(NodeId::new(8), 0);
+        assert_eq!(obs.en_attente(), 0, "fermé : aucun événement retenu");
+        assert_eq!(bus.total_events_published(), publies, "ni publié");
+
+        if let Some(tache) = tache {
+            tache.abort();
+        }
+    }
 }
