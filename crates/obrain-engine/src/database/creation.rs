@@ -52,7 +52,21 @@ impl ObrainDB {
     /// Une interruption brutale avant le renommage peut laisser un staging
     /// privé voisin. Cette méthode ne reprend jamais un staging antérieur.
     pub fn create_new_current_format(path: impl AsRef<Path>) -> Result<(), ErreurCreationBase> {
-        Creation::preparer(path.as_ref())?.publier()
+        Self::create_new_current_format_with(path, |_| Ok(()))
+    }
+
+    /// Comme [`create_new_current_format`](Self::create_new_current_format), avec
+    /// ajout de fichiers applicatifs dans la base privée avant publication.
+    ///
+    /// Le callback reçoit le chemin de la base fermée, encore invisible au nom
+    /// final. Il doit laisser les fichiers moteur intacts et rendre durables
+    /// les fichiers qu'il ajoute. Le moteur synchronise ensuite le répertoire.
+    /// Une erreur du callback refuse la publication et libère le staging.
+    pub fn create_new_current_format_with(
+        path: impl AsRef<Path>,
+        initialiser: impl FnOnce(&Path) -> ResultObrain<()>,
+    ) -> Result<(), ErreurCreationBase> {
+        Creation::preparer(path.as_ref(), initialiser)?.publier()
     }
 }
 
@@ -63,7 +77,10 @@ struct Creation {
 }
 
 impl Creation {
-    fn preparer(path: &Path) -> ResultObrain<Self> {
+    fn preparer(
+        path: &Path,
+        initialiser: impl FnOnce(&Path) -> ResultObrain<()>,
+    ) -> ResultObrain<Self> {
         let nom = path.file_name().ok_or_else(|| {
             io::Error::new(ErrorKind::InvalidInput, "nouveau nom de base Obrain requis")
         })?;
@@ -100,6 +117,7 @@ impl Creation {
             .close()
             .map_err(|e| Error::Internal(format!("fermeture du staging Obrain : {e}")))?;
         drop(store);
+        initialiser(&base)?;
         File::open(&base)?.sync_all()?;
 
         Ok(Self {
@@ -143,7 +161,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
 
         let cible = dir.path().join("base");
-        let reservation = Creation::preparer(&cible).unwrap();
+        let reservation = Creation::preparer(&cible, |_| Ok(())).unwrap();
         assert!(!cible.exists());
         let historique = ObrainDB::open_substrate(&cible).unwrap();
         historique.create_node(&["Temoin"]);
@@ -182,7 +200,7 @@ mod tests {
     fn lechec_de_synchronisation_apres_rename_identifie_la_base_publiee() {
         let dir = tempfile::tempdir().unwrap();
         let cible = dir.path().join("base");
-        let creation = Creation::preparer(&cible).unwrap();
+        let creation = Creation::preparer(&cible, |_| Ok(())).unwrap();
         let erreur = creation
             .publier_avec(|_, _| Err(io::Error::from_raw_os_error(libc::EIO)))
             .unwrap_err();
@@ -193,5 +211,47 @@ mod tests {
         let db = ObrainDB::open_existing_current_format(&cible).unwrap();
         assert_eq!(db.node_count(), 0);
         db.close().unwrap();
+    }
+
+    #[test]
+    fn le_fichier_applicatif_est_publie_avec_la_base() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cible = dir.path().join("base");
+        ObrainDB::create_new_current_format_with(&cible, |base| {
+            assert!(!cible.exists());
+            let mut fichier = File::create(base.join("marqueur-applicatif"))?;
+            fichier.write_all(b"schema=1")?;
+            fichier.sync_all()?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read(cible.join("marqueur-applicatif")).unwrap(),
+            b"schema=1"
+        );
+        ObrainDB::open_existing_current_format(&cible)
+            .unwrap()
+            .close()
+            .unwrap();
+    }
+
+    #[test]
+    fn lerreur_du_callback_ne_publie_rien() {
+        let dir = tempfile::tempdir().unwrap();
+        let cible = dir.path().join("base");
+        let erreur = ObrainDB::create_new_current_format_with(&cible, |base| {
+            fs::write(base.join("marqueur-incomplet"), b"temporaire")?;
+            Err(io::Error::from_raw_os_error(libc::EIO).into())
+        })
+        .unwrap_err();
+        assert!(matches!(
+            erreur,
+            ErreurCreationBase::AvantPublication(Error::Io(e))
+                if e.raw_os_error() == Some(libc::EIO)
+        ));
+        assert!(!cible.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }
