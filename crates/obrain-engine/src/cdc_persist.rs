@@ -289,6 +289,19 @@ impl CdcPersist {
         zf.as_slice_mut()[8..16].copy_from_slice(&count.to_le_bytes());
         let new_used = used + 4 + frame.len();
         zf.as_slice_mut()[16..24].copy_from_slice(&(new_used as u64).to_le_bytes());
+        // (2026-11-29, tâche a60ba9b2) DURABILITÉ DU JOURNAL : la zone nommée
+        // `substrate.cdc_journal` est écrite par mmap et n'est PAS couverte par
+        // `SubstrateStore::flush` (`msync_zones` ne touche que les zones
+        // structurelles). Sans msync ici, la queue des événements pouvait être
+        // perdue à la réouverture — mesuré : CDC 1406→1390 (16 événements), et
+        // `search_conflicts` qui perdait ses reversals de queue (banc #451).
+        // Chaque append rend donc sa frame durable ; l'échec reste fail-soft
+        // (le journal chaud garde l'événement, la zone seule le perd). msync
+        // (pages mmap) puis fsync (métadonnées/taille) : sans fsync, un `read`
+        // sur un fd distinct (chemin `load`) peut encore observer un fichier en
+        // retard.
+        zf.msync()?;
+        zf.fsync()?;
         Ok(())
     }
 
@@ -310,25 +323,34 @@ impl CdcPersist {
         if zf.len() < TAIL_FILE_LEN as u64 {
             zf.grow_to(TAIL_FILE_LEN as u64)?;
         }
-        let s = zf.as_slice_mut();
-        if s.len() < TAIL_HEADER_LEN || &s[..4] != TAIL_MAGIC {
-            // Fichier neuf ou résiduel (crash pendant l'init) → en-tête propre.
-            s[..4].copy_from_slice(TAIL_MAGIC);
-            s[4..8].copy_from_slice(&TAIL_VERSION.to_le_bytes());
-            s[8..16].copy_from_slice(&0u64.to_le_bytes());
-            s[16..24].copy_from_slice(&0u64.to_le_bytes());
+        {
+            let s = zf.as_slice_mut();
+            if s.len() < TAIL_HEADER_LEN || &s[..4] != TAIL_MAGIC {
+                // Fichier neuf ou résiduel (crash pendant l'init) → en-tête propre.
+                s[..4].copy_from_slice(TAIL_MAGIC);
+                s[4..8].copy_from_slice(&TAIL_VERSION.to_le_bytes());
+                s[8..16].copy_from_slice(&0u64.to_le_bytes());
+                s[16..24].copy_from_slice(&0u64.to_le_bytes());
+            }
+            let head = u64::from_le_bytes(s[8..16].try_into().unwrap_or([0; 8])) as usize % TAIL_CAP;
+            let count =
+                (u64::from_le_bytes(s[16..24].try_into().unwrap_or([0; 8])) as usize).min(TAIL_CAP);
+            let (slot, new_head, new_count) = tail_ring_slot(TAIL_CAP, head, count);
+            let base = TAIL_HEADER_LEN + slot * TAIL_FRAME_LEN;
+            s[base..base + 8].copy_from_slice(&ts.to_le_bytes());
+            s[base + 8..base + 16].copy_from_slice(&payload_off.to_le_bytes());
+            s[base + 16..base + 20].copy_from_slice(&frame_len.to_le_bytes());
+            // Publication (frame écrite avant head/count).
+            s[8..16].copy_from_slice(&(new_head as u64).to_le_bytes());
+            s[16..24].copy_from_slice(&(new_count as u64).to_le_bytes());
         }
-        let head = u64::from_le_bytes(s[8..16].try_into().unwrap_or([0; 8])) as usize % TAIL_CAP;
-        let count =
-            (u64::from_le_bytes(s[16..24].try_into().unwrap_or([0; 8])) as usize).min(TAIL_CAP);
-        let (slot, new_head, new_count) = tail_ring_slot(TAIL_CAP, head, count);
-        let base = TAIL_HEADER_LEN + slot * TAIL_FRAME_LEN;
-        s[base..base + 8].copy_from_slice(&ts.to_le_bytes());
-        s[base + 8..base + 16].copy_from_slice(&payload_off.to_le_bytes());
-        s[base + 16..base + 20].copy_from_slice(&frame_len.to_le_bytes());
-        // Publication (frame écrite avant head/count).
-        s[8..16].copy_from_slice(&(new_head as u64).to_le_bytes());
-        s[16..24].copy_from_slice(&(new_count as u64).to_le_bytes());
+        // (2026-11-29, tâche a60ba9b2) Même durabilité que le journal : l'index
+        // de queue est un cache dérivé — s'il est périmé (msync absent), la voie
+        // froide se désiste et le rechargement lazy relit la zone. Mais sans
+        // msync, l'entrée de queue elle-même pouvait ne pas survivre à la
+        // réouverture, décallant la couverture. msync la rend durable.
+        zf.msync()?;
+        zf.fsync()?;
         Ok(())
     }
 
