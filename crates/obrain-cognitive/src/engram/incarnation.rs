@@ -266,6 +266,16 @@ pub(crate) fn proprietaire(
         Liaison::Ambigue => return Err("liaison d'incarnation ambiguë".to_string()),
         Liaison::Illisible(e) => return Err(format!("liaison d'incarnation illisible : {e}")),
     };
+    proprietaire_du_noeud(store, n)
+}
+
+/// Observation propriétaire d'un nœud d'incarnation DÉJÀ résolu : ne re-résout
+/// pas la liaison (aucune fenêtre entre la résolution et cette lecture). Le
+/// propriétaire est écrit à la création du nœud et n'est jamais modifié.
+pub(crate) fn proprietaire_du_noeud(
+    store: &SubstrateStore,
+    n: NodeId,
+) -> Result<Option<[u8; 16]>, String> {
     match store.lire_etat_propriete(n, CLE_FORMATION) {
         Ok(EtatPropriete::Presente { valeur, .. }) => valeur
             .as_bytes()

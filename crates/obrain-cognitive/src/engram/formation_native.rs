@@ -180,15 +180,31 @@ pub(crate) fn slot_vivant_occupe(
     engram_id: u64,
     proprietaire: Option<&[u8; 16]>,
 ) -> Result<bool, String> {
-    match incarnation::lier(store, engram_id) {
-        Liaison::Vivante(_) => {}
+    slot_vivant_occupe_apres(store, engram_id, proprietaire, || {})
+}
+
+/// Corps de [`slot_vivant_occupe`]. La vie et le propriétaire sont ceux du MÊME
+/// nœud, capturé une seule fois (le propriétaire n'est pas relu par une seconde
+/// résolution de la liaison). Après la lecture du slot, la liaison est
+/// REVALIDÉE : elle doit désigner encore ce nœud, vivant ; une incarnation
+/// retirée entre-temps (marqueur posé, slot pas encore effacé) donne `Ok(false)`.
+/// `apres_lecture` : point d'entrelacement déterministe des tests (no-op en
+/// production), exécuté APRÈS la lecture du slot et AVANT la revalidation.
+pub(crate) fn slot_vivant_occupe_apres(
+    store: &SubstrateStore,
+    engram_id: u64,
+    proprietaire: Option<&[u8; 16]>,
+    apres_lecture: impl FnOnce(),
+) -> Result<bool, String> {
+    let noeud = match incarnation::lier(store, engram_id) {
+        Liaison::Vivante(n) => n,
         Liaison::Absente | Liaison::Retiree(_) => return Ok(false),
         Liaison::Ambigue => return Err("liaison d'incarnation ambiguë".to_string()),
         Liaison::Illisible(e) => return Err(format!("liaison d'incarnation illisible : {e}")),
-    }
-    // Provenance : l'incarnation doit appartenir à l'observation demandée.
+    };
+    // Provenance : l'incarnation capturée doit appartenir à l'observation demandée.
     if let Some(attendu) = proprietaire
-        && incarnation::proprietaire(store, engram_id)?.as_ref() != Some(attendu)
+        && incarnation::proprietaire_du_noeud(store, noeud)?.as_ref() != Some(attendu)
     {
         return Ok(false);
     }
@@ -199,6 +215,13 @@ pub(crate) fn slot_vivant_occupe(
         .writer()
         .read_engram_state(slot)
         .map_err(|e| e.to_string())?;
+    apres_lecture();
+    match incarnation::lier(store, engram_id) {
+        Liaison::Vivante(n) if n == noeud => {}
+        Liaison::Ambigue => return Err("liaison d'incarnation ambiguë".to_string()),
+        Liaison::Illisible(e) => return Err(format!("liaison d'incarnation illisible : {e}")),
+        Liaison::Absente | Liaison::Retiree(_) | Liaison::Vivante(_) => return Ok(false),
+    }
     Ok(lu.is_some_and(|(membres, _)| !membres.is_empty()))
 }
 
@@ -1274,6 +1297,95 @@ mod tests {
             "la projection préexistante de B n'est pas celle de ce rejeu"
         );
         assert!(dans_l_index(&index_b, &requete, id));
+    }
+
+    /// INTERCALATION DANS le recontrôle : un autre manager pose SEULEMENT le
+    /// marqueur de retrait (le slot reste occupé, pas encore effacé) après la
+    /// lecture du slot par le recontrôle. Sans la revalidation de la liaison, le
+    /// rejeu répondrait `Replayed` en laissant la projection réhydratée.
+    #[test]
+    fn rejeu_dont_le_marqueur_est_pose_dans_la_fenetre_du_recontrole_refuse_sans_projection() {
+        let store = magasin(3);
+        let (a, _) = manager_avec_index(&store);
+        let (b, index_b) = manager_avec_index(&store);
+        let n = [NodeId(1), NodeId(2)];
+        let FormationNative::Formed { engram_id: id } = a.form_native(obs(79), &n).unwrap() else {
+            panic!("Formed attendu");
+        };
+        let requete = a.store().get(id).unwrap().spectral_signature;
+
+        let r = b.form_native_fenetre(
+            obs(79),
+            &n,
+            || {},
+            || {},
+            || {},
+            || incarnation::retirer(&store, id.0).expect("marqueur seul"),
+        );
+        assert_eq!(r.unwrap_err(), FormationNativeError::Retiree(id));
+
+        // Aucune projection résiduelle.
+        assert!(b.store().get(id).is_none(), "cache de B nettoyé");
+        assert!(!dans_l_index(&index_b, &requete, id), "index de B nettoyé");
+        // Seul le marqueur a été posé : le slot est INTACT (pas d'effacement), et
+        // le rejeu n'a rien écrit.
+        assert!(
+            slot_de(&store, id).is_some_and(|(m, _)| !m.is_empty()),
+            "slot encore occupé : seul le marqueur est posé"
+        );
+        assert!(matches!(
+            incarnation::lier(&store, id.0),
+            Liaison::Retiree(_)
+        ));
+        assert_eq!(
+            b.formation_native_de(obs(79)).unwrap(),
+            Some(FormationNativeEtat::Confirmee(id))
+        );
+    }
+
+    /// La revalidation de `slot_vivant_occupe_apres` : marqueur posé, doublon
+    /// apparu, vie mal typée dans la fenêtre ; et le cas sans intercalation.
+    #[test]
+    fn slot_vivant_occupe_revalide_la_liaison_apres_la_lecture() {
+        let n = [NodeId(1), NodeId(2)];
+        let former = |o: u128| {
+            let store = magasin(3);
+            let m = manager_natif(&store);
+            let FormationNative::Formed { engram_id } = m.form_native(obs(o), &n).unwrap() else {
+                panic!("Formed attendu");
+            };
+            (store, engram_id)
+        };
+
+        // Sans intercalation : vivante et occupée.
+        let (store, id) = former(80);
+        assert_eq!(
+            slot_vivant_occupe_apres(&store, id.0, Some(&obs(80).0), || {}),
+            Ok(true)
+        );
+        // Marqueur posé dans la fenêtre : plus vivante.
+        assert_eq!(
+            slot_vivant_occupe_apres(&store, id.0, Some(&obs(80).0), || {
+                incarnation::retirer(&store, id.0).unwrap();
+            }),
+            Ok(false)
+        );
+
+        // Doublon apparu dans la fenêtre : ambiguë.
+        let (store, id) = former(81);
+        let e = slot_vivant_occupe_apres(&store, id.0, Some(&obs(81).0), || {
+            incarnation_factice(&store, Value::from(id.0 as i64));
+        })
+        .unwrap_err();
+        assert!(e.contains("ambiguë"), "{e}");
+
+        // Identité mal typée apparue dans la fenêtre : illisible.
+        let (store, id) = former(82);
+        let e = slot_vivant_occupe_apres(&store, id.0, Some(&obs(82).0), || {
+            incarnation_factice(&store, Value::from("sept"));
+        })
+        .unwrap_err();
+        assert!(e.contains("illisible"), "{e}");
     }
 
     /// `rehydrater` refuse une incarnation RETIRÉE et une liaison ILLISIBLE.

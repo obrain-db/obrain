@@ -1001,6 +1001,29 @@ impl EngramManager {
         avant_acquittement: impl FnOnce(),
         avant_recontrole: impl FnOnce(),
     ) -> Result<FormationNative, FormationNativeError> {
+        self.form_native_fenetre(
+            observation_id,
+            nodes,
+            avant_activation,
+            avant_acquittement,
+            avant_recontrole,
+            || {},
+        )
+    }
+
+    /// Corps le plus complet : ajoute `dans_le_recontrole`, exécuté DANS le
+    /// recontrôle final, après sa lecture du slot et avant sa revalidation de
+    /// l'incarnation (no-op en production).
+    #[cfg(feature = "substrate")]
+    pub(crate) fn form_native_fenetre(
+        &self,
+        observation_id: ObservationId,
+        nodes: &[NodeId],
+        avant_activation: impl FnOnce(),
+        avant_acquittement: impl FnOnce(),
+        avant_recontrole: impl FnOnce(),
+        dans_le_recontrole: impl FnOnce(),
+    ) -> Result<FormationNative, FormationNativeError> {
         let natif = self.store.natif().ok_or(FormationNativeError::NonNatif)?;
         // AUTORITÉ : le registre doit être le registre durable de CE substrat. Un
         // registre volatil, ou d'un autre domaine (par ex. remplacé après
@@ -1103,10 +1126,11 @@ impl EngramManager {
                     //     POSTÉRIEUR n'est pas observé par ce rejeu (et un retrait
                     //     n'invalide pas les caches des autres managers : limite
                     //     connue) ; le rejeu suivant est jugé sur l'état courant.
-                    match super::formation_native::slot_vivant_occupe(
+                    match super::formation_native::slot_vivant_occupe_apres(
                         &natif,
                         id.0,
                         Some(&observation_id.0),
+                        dans_le_recontrole,
                     ) {
                         Ok(true) => Ok(FormationNative::Replayed { engram_id: id }),
                         autre => {
