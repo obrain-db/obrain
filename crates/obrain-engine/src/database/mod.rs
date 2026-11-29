@@ -105,6 +105,13 @@ use crate::query::cache::QueryCache;
 use crate::session::Session;
 use crate::transaction::TransactionManager;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OuvertureSubstrat {
+    OuCreer,
+    LectureSeule,
+    FormatCourant,
+}
+
 /// Your handle to a Obrain database.
 ///
 /// Start here. Create one with [`new_in_memory()`](Self::new_in_memory) for
@@ -696,13 +703,21 @@ impl ObrainDB {
     ///
     /// [`with_store`]: Self::with_store
     pub fn open_substrate(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        Self::open_substrate_inner(path, false, false)
+        Self::open_substrate_inner(path, OuvertureSubstrat::OuCreer, false)
+    }
+
+    /// Rouvre en écriture exclusive une base existante au format courant.
+    /// Une base absente, une version différente, un verrou manquant ou des
+    /// graphes nommés persistants sont refusés. La récupération WAL normale
+    /// d'une base au format courant reste active.
+    pub fn open_existing_current_format(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        Self::open_substrate_inner(path, OuvertureSubstrat::FormatCourant, false)
     }
 
     /// Comme [`open_substrate`](Self::open_substrate), avec la cognition
     /// OBSERVÉE (voir [`new_in_memory_observed`](Self::new_in_memory_observed)).
     pub fn open_substrate_observed(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        Self::open_substrate_inner(path, false, true)
+        Self::open_substrate_inner(path, OuvertureSubstrat::OuCreer, true)
     }
 
     /// Ouvre une base substrat ET démarre la flotte de thinkers (T13) en
@@ -769,15 +784,16 @@ impl ObrainDB {
     /// store simultanément (contrat promis par `Config::read_only`, tenu
     /// depuis 2026-08-31).
     pub(crate) fn open_substrate_read_only(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        Self::open_substrate_inner(path, true, false)
+        Self::open_substrate_inner(path, OuvertureSubstrat::LectureSeule, false)
     }
 
     fn open_substrate_inner(
         path: impl AsRef<std::path::Path>,
-        read_only: bool,
+        mode: OuvertureSubstrat,
         observe: bool,
     ) -> Result<Self> {
         let path_ref = path.as_ref();
+        let read_only = mode == OuvertureSubstrat::LectureSeule;
         // ── UNE BASE, UNE INSTANCE PAR PROCESSUS (V1-EXHAUSTIF, 2026-11-01) ──
         // Le verrou de répertoire est PARTAGÉ entre les ouvertures d'un même
         // processus (`acquerir_verrou_repertoire` : « même processus : on
@@ -804,7 +820,16 @@ impl ObrainDB {
         // otherwise create. This mirrors the semantics of ObrainDB::open(path)
         // on the legacy path (open-or-create idempotent).
         let meta_path = path_ref.join("substrate.meta");
-        let store = if meta_path.is_file() {
+        let store = if mode == OuvertureSubstrat::FormatCourant {
+            obrain_substrate::SubstrateStore::open_existing_current_format(path_ref).map_err(
+                |e| {
+                    obrain_common::utils::error::Error::Internal(format!(
+                        "substrate: failed to open existing store at current format at {}: {e}",
+                        path_ref.display()
+                    ))
+                },
+            )?
+        } else if meta_path.is_file() {
             if read_only {
                 obrain_substrate::SubstrateStore::open_read_only(path_ref).map_err(|e| {
                     obrain_common::utils::error::Error::Internal(format!(
@@ -3095,6 +3120,46 @@ impl FromValue for bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ouverture_format_courant_ne_cree_pas_de_base_ni_de_verrou() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("base");
+        assert!(ObrainDB::open_existing_current_format(&chemin).is_err());
+        assert!(!chemin.exists());
+        std::fs::create_dir(&chemin).unwrap();
+        assert!(ObrainDB::open_existing_current_format(&chemin).is_err());
+        assert_eq!(std::fs::read_dir(&chemin).unwrap().count(), 0);
+
+        drop(ObrainDB::open_substrate(&chemin).unwrap());
+        let verrou = chemin.join("substrate.dirlock");
+        std::fs::remove_file(&verrou).unwrap();
+        assert!(ObrainDB::open_existing_current_format(&chemin).is_err());
+        assert!(!verrou.exists());
+    }
+
+    #[test]
+    fn ouverture_format_courant_relit_une_base_monographe() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("base");
+        {
+            let db = ObrainDB::open_substrate(&chemin).unwrap();
+            db.create_node(&["Person"]);
+            db.close().unwrap();
+        }
+        let db = ObrainDB::open_existing_current_format(&chemin).unwrap();
+        assert_eq!(db.node_count(), 1);
+        assert!(ObrainDB::open_existing_current_format(&chemin).is_err());
+        drop(db);
+
+        let graphes = chemin.join("graphs");
+        std::fs::create_dir(&graphes).unwrap();
+        match ObrainDB::open_existing_current_format(&chemin) {
+            Err(e) => assert!(e.to_string().contains("persistent named graphs"), "{e}"),
+            Ok(_) => panic!("les graphes nommés doivent être explicitement refusés"),
+        }
+        assert_eq!(std::fs::read_dir(graphes).unwrap().count(), 0);
+    }
 
     #[test]
     fn test_create_in_memory_database() {
