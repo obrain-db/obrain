@@ -290,13 +290,23 @@ Exemples dont les colonnes sont **TEST/README** : `CALL obrain.pagerank({damping
 
 ### 13.1 État de l'exposition
 
-L'exposition est au commit **`cf6864c3`** (base `48e7e345`, lot `d5303629`) ; son
-**contrat** est corrigé au commit **`4d6171ad`**, tête de #455 (**13/13 témoins ciblés
-verts** : coût réel de `list`, pagination prouvée jusqu'à épuisement, erreurs
-requalifiées). Les deux commits sont absents de la branche de ce document. **Il n'est pas sur la branche de ce document** (`b8eea17d`) : rien de cette
-section n'a donc été exécuté ici. Statut de chaque ligne : **RELU au SHA** — source
-`crates/obrain-engine/src/composition_procedure.rs` et témoins
-`crates/obrain-engine/tests/composition_gql.rs` (13 tests), lus au commit, jamais édités.
+**Disponibilité actuelle.** Les quatre procédures sont **sur `main` et donc sur cette
+branche** : #455 y est intégrée en squash **`6c517184c8c220151288b27307473877de8063ca`**
+(vraie tête de PR avant fusion : `9957cf33`), héritée par le merge de `main` `e9566e83`.
+Le blob de `crates/obrain-engine/src/composition_procedure.rs` est **identique**
+(`6b2b9fca`) à celui de `4d6171ad` et à celui du squash ; la source et le contrat décrits
+ci-dessous sont donc ceux qui sont présents ici.
+
+**Historique des révisions de l'exposition.** Elle a été écrite au commit **`cf6864c3`**
+(base `48e7e345`, lot `d5303629`), puis son **contrat** a été corrigé au commit
+**`4d6171ad`**, tête de #455 à l'époque (**13/13 témoins ciblés verts** : coût réel de
+`list`, pagination prouvée jusqu'à épuisement, erreurs requalifiées). Ces deux commits
+sont des étapes d'historique de #455, pas des états à rejoindre. Ce qui n'est **pas** sur
+cette branche, c'est le **banc de composition** (§ 13.2) : seules les procédures le sont.
+Aucun banc de composition n'a été exécuté sur cette branche. Statut de chaque ligne :
+**RELU au SHA** — source `crates/obrain-engine/src/composition_procedure.rs` et témoins
+`crates/obrain-engine/tests/composition_gql.rs` (13 tests), lus à `4d6171ad`, dont le blob
+de source est identique à celui du squash `6c517184` ; jamais édités.
 
 | Forme | Arguments | Colonnes | Effet |
 |---|---|---|---|
@@ -375,7 +385,8 @@ section n'a donc été exécuté ici. Statut de chaque ligne : **RELU au SHA** �
 **Écrit et exécuté** : branche `bench/composition-gql`, **tête mesurée `1f197574`**
 (18 correctifs et archives au-dessus), base `cf6864c3`, fichier
 `crates/obrain-engine/tests/banc_composition_gql.rs` — distinct de #455 et de cette PR,
-parce que ces procédures n'existent pas sur la tête d'ici. Parité **9/9** (dont le
+parce que ce banc n'est pas sur cette branche (les procédures, elles, y sont : squash
+`6c517184`). Parité **9/9** (dont le
 garde-fou qui refuse de chronométrer sans `OBRAIN_MESURE_COMPOSITION`), puis mesure
 **1/1** en release ; archive sous `docs/bench/2026-11-29-composition-1f197574/`.
 
@@ -412,9 +423,11 @@ identique dans les deux encodages ; **(2) coût** : médiane/p95 de `resolve` (G
 **(3) taille** : lignes de `definition`, arêtes touchées. Le modèle natif est décrit dans
 `DESIGN-composition.md` (simplex `members` + référence de composition).
 
-> **Deux têtes, si le banc tourne sur un snapshot combiné** : `cf6864c3` (base `48e7e345`,
-> lot `d5303629`) **et** la tête de la branche du banc. Aucun chiffre de ce banc ne peut
-> être attribué au SHA de ce document (`b8eea17d`), où ces procédures n'existent pas.
+> **Deux têtes, si le banc tourne sur un snapshot combiné** : la révision des procédures
+> **et** la tête de la branche du banc. Les chiffres archivés valent pour `1f197574`
+> (parent `cf6864c3`, antérieur aux corrections de contrat de `4d6171ad`) ; aucun n'a été
+> mesuré sur le squash `6c517184` ni sur `main` `e9566e83`, et ne peut leur être attribué
+> sans nouvelle mesure.
 
 **Série mesurée, rattachée séparément** : le banc historique **`1f197574`**, dont le
 **parent est `cf6864c3`** — donc antérieur aux corrections de contrat de `4d6171ad`. Sa
@@ -613,7 +626,7 @@ fraîche, `N_FROID` et marquage `p95_fiable`, script de recette par familles.
 | `search_by_role` | `role_parite` | GQL = Rust | **parité vérifiée** ; chrono (exploratoire, `f3812527`) : **20 518 µs** au premier appel (taille 200) contre **117 µs** répété |
 | `search_causes/effects` | `causalite_chaine` | ordre exact sur chaîne `CAUSES` ; GQL = Rust | **ordre et parité vérifiés** ; chrono (exploratoire, `f3812527`) : **24,8 µs** premier appel / **3,5 µs** répété (taille 200) |
 | `reachable_count` | `reachable_oracle_match` | GQL = Rust = `MATCH count(DISTINCT)` | **parité GQL = Rust = MATCH vérifiée** (positionnelle et map) ; chrono (exploratoire, `f3812527`) : **3 262 µs** à 2 000 nœuds contre **59 752 µs** pour `MATCH count(DISTINCT)` |
-| composition (`definition`, `resolve`, `key`, `list`) | **écrit et exécuté** : branche `bench/composition-gql`, tête mesurée `1f197574` (parent `cf6864c3`), archive `47f1cf5f` — pas sur cette branche ; scénario en § 13.2 | GQL = Rust sur la même base : `definition` = `read_spec`, `resolve` = `Composition::resolve`, `key` = `structural_key_of`/`construction_state_of`, `list` = porteurs du label triés ; diamant (même référence, feuille comptée une fois) ; plat vs factorisé | non exécuté ici : les procédures n'existent pas à `b8eea17d` |
+| composition (`definition`, `resolve`, `key`, `list`) | **écrit et exécuté** : branche `bench/composition-gql`, tête mesurée `1f197574` (parent `cf6864c3`), archive `47f1cf5f` — banc pas sur cette branche ; scénario en § 13.2 | GQL = Rust sur la même base : `definition` = `read_spec`, `resolve` = `Composition::resolve`, `key` = `structural_key_of`/`construction_state_of`, `list` = porteurs du label triés ; diamant (même référence, feuille comptée une fois) ; plat vs factorisé | banc de composition non exécuté sur cette branche : les procédures y sont (squash `6c517184`), pas le banc ; la mesure `1f197574` reste rattachée à son SHA |
 | `window_2d` | `window_parite` | GQL = `window_query_2d` | **parité vérifiée**, seuil d'énergie vérifié ; chrono (exploratoire, `f3812527`) : **100 µs** premier appel / **49,8 µs** répété (900 nœuds) |
 | `hybrid_search` | `hybride::hybrid_ablations` | top-1 exact ; ablations texte seul / vecteur seul / hybride ; GQL = Rust | **parité vérifiée** (texte, vecteur, hybride) ; chrono (exploratoire, `f3812527`) : k = 6, **211 µs** répété (GQL) contre **202 µs** (Rust) |
 | `queryNodes` | `hybride::vecteur_recall_oracle` | recall@10 contre cosinus exact (force brute) | **recall@10 = 1,0000** (n = 1000, dim 16, 20 requêtes ; enregistré, aucun seuil) ; chrono (exploratoire, `f3812527`) : **1 119 µs** premier appel / **386 µs** médiane répétée (p95 938) |
@@ -625,7 +638,7 @@ fraîche, `N_FROID` et marquage `p95_fiable`, script de recette par familles.
 |---|---|---|
 | `cognitive.spread/search/decide/settle`, `engrams.*`, `cognitive.metrics` | demandent `open_substrate_observed` + `cognitive_quiesce` et des features `cognitive*`/`decision` ; non intégrées au banc de cette révision | banc dédié, feature `cognitive-engram,decision,algos` |
 | `obrain.cognitive.search` | `vector_candidates` vide (§ 9) | attendre le câblage ; ne pas mesurer avant |
-| Composition / diamants | les quatre procédures existent au commit `cf6864c3`, absent de cette branche (§ 13.1) | banc sur une branche partant de `cf6864c3` : scénario figé en § 13.2, deux têtes déclarées ; propriétaire du raccord : lot `d5303629` |
+| Composition / diamants | les quatre procédures sont sur cette branche via le squash de #455 `6c517184` (§ 13.1) ; le banc de composition ne l'est pas | banc sur sa propre branche (`bench/composition-gql`, mesuré à `1f197574`, parent `cf6864c3`) : scénario figé en § 13.2 ; une mesure sur le squash `6c517184` reste à faire ; propriétaire du raccord : lot `d5303629` |
 | Rappel associatif et partiel | RUST seul (§ 11) | idem |
 | Parité Rust/GQL de `spatial.*` | jumeau Rust non relevé | chercher l'API, sinon oracle force brute |
 | `spatial.*` en session lecture seule | absent de `PROCEDURES_DE_LECTURE` | test dédié (un `open_read_only` + `CALL obrain.spatial.nearest`) |
