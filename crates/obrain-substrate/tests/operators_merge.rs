@@ -220,3 +220,330 @@ fn t17b_merge_uses_property_index_and_stays_correct() {
     let _ = m3.next().unwrap();
     assert_eq!(store.nodes_by_label("Rec").len(), 2);
 }
+
+// ---------------------------------------------------------------------------
+// #452 — MERGE sous transaction : écriture versionnée, déclaration au traqueur
+// de conflits, et relation. Les opérateurs sont pilotés directement sur un
+// `SubstrateStore` réel : aucun double du store, seul le traqueur est un
+// témoin qui ENREGISTRE ce qu'on lui déclare.
+// ---------------------------------------------------------------------------
+
+use obrain_common::types::{EdgeId, NodeId, TransactionId};
+use obrain_core::execution::chunk::{DataChunk, DataChunkBuilder};
+use obrain_core::execution::operators::{
+    MergeRelationshipConfig, MergeRelationshipOperator, OperatorError, OperatorResult,
+    SharedWriteTracker, WriteTracker,
+};
+use obrain_core::graph::Direction;
+use std::sync::Mutex;
+
+/// Traqueur témoin : garde, dans l'ordre, chaque écriture déclarée.
+#[derive(Default)]
+struct TraqueurTemoin {
+    noeuds: Mutex<Vec<(TransactionId, NodeId)>>,
+    aretes: Mutex<Vec<(TransactionId, EdgeId)>>,
+    refuser: bool,
+}
+
+impl WriteTracker for TraqueurTemoin {
+    fn record_node_write(&self, tx: TransactionId, id: NodeId) -> Result<(), OperatorError> {
+        if self.refuser {
+            return Err(OperatorError::WriteConflict(format!("noeud {id:?}")));
+        }
+        self.noeuds.lock().unwrap().push((tx, id));
+        Ok(())
+    }
+
+    fn record_edge_write(&self, tx: TransactionId, id: EdgeId) -> Result<(), OperatorError> {
+        if self.refuser {
+            return Err(OperatorError::WriteConflict(format!("arête {id:?}")));
+        }
+        self.aretes.lock().unwrap().push((tx, id));
+        Ok(())
+    }
+}
+
+/// Entrée à une seule ligne `(source, cible)` pour `MergeRelationshipOperator`.
+/// `reset` la rend rejouable : un même opérateur peut donc être rejoué.
+struct UneLigne {
+    src: NodeId,
+    dst: NodeId,
+    servi: bool,
+}
+
+impl Operator for UneLigne {
+    fn next(&mut self) -> OperatorResult {
+        if self.servi {
+            return Ok(None);
+        }
+        self.servi = true;
+        let mut builder =
+            DataChunkBuilder::with_capacity(&[LogicalType::Node, LogicalType::Node], 1);
+        builder.column_mut(0).unwrap().push_node_id(self.src);
+        builder.column_mut(1).unwrap().push_node_id(self.dst);
+        builder.advance_row();
+        Ok(Some(builder.finish()))
+    }
+
+    fn reset(&mut self) {
+        self.servi = false;
+    }
+
+    fn name(&self) -> &'static str {
+        "UneLigne"
+    }
+}
+
+fn config_noeud(on_match: Vec<(&str, Value)>, match_props: Vec<(&str, Value)>) -> MergeConfig {
+    MergeConfig {
+        variable: "n".to_string(),
+        labels: vec!["Person".to_string()],
+        match_properties: const_props(match_props),
+        on_create_properties: vec![],
+        on_match_properties: const_props(on_match),
+        output_schema: vec![LogicalType::Node],
+        output_column: 0,
+        bound_variable_column: None,
+    }
+}
+
+fn noeud_de(chunk: &DataChunk) -> NodeId {
+    chunk
+        .column(0)
+        .and_then(|c| c.get_node_id(0))
+        .expect("la colonne 0 porte le nœud fusionné")
+}
+
+fn config_arete(
+    on_create: Vec<(&str, Value)>,
+    on_match: Vec<(&str, Value)>,
+) -> MergeRelationshipConfig {
+    MergeRelationshipConfig {
+        source_column: 0,
+        target_column: 1,
+        source_variable: "a".to_string(),
+        target_variable: "b".to_string(),
+        edge_type: "KNOWS".to_string(),
+        match_properties: const_props(vec![("depuis", Value::Int64(2020))]),
+        on_create_properties: const_props(on_create),
+        on_match_properties: const_props(on_match),
+        output_schema: vec![LogicalType::Node, LogicalType::Node, LogicalType::Edge],
+        edge_output_column: 2,
+    }
+}
+
+fn arete_de(chunk: &DataChunk) -> EdgeId {
+    chunk
+        .column(2)
+        .and_then(|c| c.get_edge_id(0))
+        .expect("la colonne 2 porte l'arête fusionnée")
+}
+
+/// Création d'un nœud SOUS transaction : écriture versionnée (le store la
+/// connaît sous cette transaction) ET déclaration au traqueur, une seule fois,
+/// avec l'identifiant réellement rendu par l'opérateur.
+#[test]
+fn merge_noeud_sous_transaction_cree_et_declare_l_ecriture() {
+    let store: Arc<dyn GraphStoreMut> = Arc::new(SubstrateStore::open_tempfile().unwrap());
+    let traqueur = Arc::new(TraqueurTemoin::default());
+    let tx = TransactionId::new(41);
+
+    let mut merge = MergeOperator::new(
+        Arc::clone(&store),
+        None,
+        config_noeud(vec![], vec![("name", Value::String("Vincent".into()))]),
+    )
+    .with_transaction_context(store.current_epoch(), Some(tx))
+    .with_write_tracker(Arc::clone(&traqueur) as SharedWriteTracker);
+
+    let chunk = merge.next().unwrap().expect("un chunk");
+    let cree = noeud_de(&chunk);
+
+    assert_eq!(
+        *traqueur.noeuds.lock().unwrap(),
+        vec![(tx, cree)],
+        "exactement une déclaration, pour le nœud créé, sous la bonne transaction"
+    );
+    assert!(
+        traqueur.aretes.lock().unwrap().is_empty(),
+        "aucune arête déclarée par un MERGE de nœud"
+    );
+    let noeud = store.get_node(cree).expect("le nœud créé est lisible");
+    assert!(noeud.has_label("Person"));
+    assert_eq!(
+        noeud.properties.get(&PropertyKey::new("name")),
+        Some(&Value::String("Vincent".into()))
+    );
+}
+
+/// Un traqueur qui refuse (conflit écriture-écriture) fait ÉCHOUER le MERGE :
+/// le conflit n'est jamais avalé.
+#[test]
+fn merge_noeud_propage_le_refus_du_traqueur() {
+    let store: Arc<dyn GraphStoreMut> = Arc::new(SubstrateStore::open_tempfile().unwrap());
+    let traqueur = Arc::new(TraqueurTemoin {
+        refuser: true,
+        ..TraqueurTemoin::default()
+    });
+
+    let mut merge = MergeOperator::new(
+        Arc::clone(&store),
+        None,
+        config_noeud(vec![], vec![("name", Value::String("Georges".into()))]),
+    )
+    .with_transaction_context(store.current_epoch(), Some(TransactionId::new(42)))
+    .with_write_tracker(traqueur as SharedWriteTracker);
+
+    match merge.next() {
+        Err(OperatorError::WriteConflict(_)) => {}
+        autre => panic!("le refus du traqueur doit remonter en WriteConflict : {autre:?}"),
+    }
+}
+
+/// Sur un nœud EXISTANT, sous transaction : le porteur est rendu (pas de
+/// doublon), `ON MATCH` s'applique, et l'écriture n'est déclarée au traqueur
+/// QUE s'il y a quelque chose à écrire.
+#[test]
+fn merge_noeud_existant_sous_transaction_ne_declare_que_ce_qui_ecrit() {
+    let store: Arc<dyn GraphStoreMut> = Arc::new(SubstrateStore::open_tempfile().unwrap());
+    let existant = store.create_node_with_props(
+        &["Person"],
+        &[(PropertyKey::new("name"), Value::String("Mia".into()))],
+    );
+    let traqueur = Arc::new(TraqueurTemoin::default());
+    let tx = TransactionId::new(43);
+    let motif = || vec![("name", Value::String("Mia".into()))];
+
+    // 1. ON MATCH vide : le porteur est rendu, rien à déclarer.
+    let mut sans_ecriture =
+        MergeOperator::new(Arc::clone(&store), None, config_noeud(vec![], motif()))
+            .with_transaction_context(store.current_epoch(), Some(tx))
+            .with_write_tracker(Arc::clone(&traqueur) as SharedWriteTracker);
+    let chunk = sans_ecriture.next().unwrap().expect("un chunk");
+    assert_eq!(noeud_de(&chunk), existant, "le porteur existant est rendu");
+    assert!(
+        traqueur.noeuds.lock().unwrap().is_empty(),
+        "ON MATCH vide : aucune écriture à déclarer"
+    );
+
+    // 2. ON MATCH non vide : l'écriture est déclarée, pour ce nœud.
+    let mut avec_ecriture = MergeOperator::new(
+        Arc::clone(&store),
+        None,
+        config_noeud(vec![("vu", Value::Bool(true))], motif()),
+    )
+    .with_transaction_context(store.current_epoch(), Some(tx))
+    .with_write_tracker(Arc::clone(&traqueur) as SharedWriteTracker);
+    let chunk = avec_ecriture.next().unwrap().expect("un chunk");
+    assert_eq!(noeud_de(&chunk), existant);
+    assert_eq!(*traqueur.noeuds.lock().unwrap(), vec![(tx, existant)]);
+    assert_eq!(
+        store.nodes_by_label("Person").len(),
+        1,
+        "aucun doublon créé par le MERGE sous transaction"
+    );
+}
+
+/// MERGE de relation HORS transaction : création non versionnée, puis, au
+/// second passage, l'arête existante est rendue (pas de doublon).
+#[test]
+fn merge_relation_hors_transaction_cree_puis_retrouve() {
+    let store: Arc<dyn GraphStoreMut> = Arc::new(SubstrateStore::open_tempfile().unwrap());
+    let a = store.create_node(&["Person"]);
+    let b = store.create_node(&["Person"]);
+
+    let mut merge = MergeRelationshipOperator::new(
+        Arc::clone(&store),
+        Box::new(UneLigne {
+            src: a,
+            dst: b,
+            servi: false,
+        }),
+        config_arete(vec![("poids", Value::Int64(7))], vec![]),
+    );
+
+    let premiere = arete_de(&merge.next().unwrap().expect("un chunk"));
+    let sortantes = store.edges_from(a, Direction::Outgoing);
+    assert_eq!(sortantes, vec![(b, premiere)], "une arête a → b");
+    let arete = store.get_edge(premiere).expect("arête lisible");
+    assert_eq!(arete.edge_type.as_str(), "KNOWS");
+    assert_eq!(arete.get_property("depuis"), Some(&Value::Int64(2020)));
+    assert_eq!(arete.get_property("poids"), Some(&Value::Int64(7)));
+
+    merge.reset();
+    let seconde = arete_de(&merge.next().unwrap().expect("un chunk"));
+    assert_eq!(seconde, premiere, "même motif : la même arête");
+    assert_eq!(
+        store.edges_from(a, Direction::Outgoing).len(),
+        1,
+        "aucun doublon d'arête"
+    );
+}
+
+/// MERGE de relation SOUS transaction : l'arête est créée versionnée et
+/// déclarée ; la reprendre dans la MÊME transaction applique `ON MATCH` et la
+/// déclare de nouveau ; la reprendre depuis une AUTRE transaction est un
+/// conflit d'écriture, jamais une modification silencieuse.
+#[test]
+fn merge_relation_sous_transaction_declare_et_refuse_une_autre_transaction() {
+    let store: Arc<dyn GraphStoreMut> = Arc::new(SubstrateStore::open_tempfile().unwrap());
+    let a = store.create_node(&["Person"]);
+    let b = store.create_node(&["Person"]);
+    let traqueur = Arc::new(TraqueurTemoin::default());
+    let tx = TransactionId::new(44);
+
+    let mut creation = MergeRelationshipOperator::new(
+        Arc::clone(&store),
+        Box::new(UneLigne {
+            src: a,
+            dst: b,
+            servi: false,
+        }),
+        config_arete(
+            vec![("poids", Value::Int64(7))],
+            vec![("vu", Value::Bool(true))],
+        ),
+    )
+    .with_transaction_context(store.current_epoch(), Some(tx))
+    .with_write_tracker(Arc::clone(&traqueur) as SharedWriteTracker);
+
+    let cree = arete_de(&creation.next().unwrap().expect("un chunk"));
+    assert_eq!(
+        *traqueur.aretes.lock().unwrap(),
+        vec![(tx, cree)],
+        "la création est déclarée une fois, pour l'arête rendue"
+    );
+    assert!(traqueur.noeuds.lock().unwrap().is_empty());
+
+    // Même transaction, même motif : ON MATCH s'applique, déclaration de plus.
+    creation.reset();
+    let reprise = arete_de(&creation.next().unwrap().expect("un chunk"));
+    assert_eq!(reprise, cree, "la même arête, pas de doublon");
+    assert_eq!(
+        *traqueur.aretes.lock().unwrap(),
+        vec![(tx, cree), (tx, cree)],
+        "ON MATCH non vide : une seconde déclaration"
+    );
+
+    // Une AUTRE transaction ne peut pas reprendre l'arête de la première.
+    let mut intrus = MergeRelationshipOperator::new(
+        Arc::clone(&store),
+        Box::new(UneLigne {
+            src: a,
+            dst: b,
+            servi: false,
+        }),
+        config_arete(vec![], vec![("vu", Value::Bool(false))]),
+    )
+    .with_transaction_context(store.current_epoch(), Some(TransactionId::new(45)))
+    .with_write_tracker(Arc::clone(&traqueur) as SharedWriteTracker);
+    match intrus.next() {
+        Err(OperatorError::WriteConflict(_)) => {}
+        autre => panic!("une autre transaction doit se heurter à un WriteConflict : {autre:?}"),
+    }
+    assert_eq!(
+        traqueur.aretes.lock().unwrap().len(),
+        2,
+        "le refus n'a rien déclaré de plus"
+    );
+}
