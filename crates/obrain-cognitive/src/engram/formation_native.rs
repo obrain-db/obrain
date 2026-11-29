@@ -1180,4 +1180,129 @@ mod tests {
             "seule l'incarnation factice du test"
         );
     }
+
+    /// Le recontrôle final observe un état INCOHÉRENT (slot vidé, liaison
+    /// devenue ambiguë) : refus nommé, et la SEULE projection installée par ce
+    /// rejeu est retirée. Un rejeu qui n'a RIEN installé n'éteint pas une
+    /// projection préexistante.
+    #[test]
+    fn rejeu_dont_le_recontrole_observe_un_etat_incoherent_nettoie_sa_projection() {
+        let n = [NodeId(1), NodeId(2)];
+
+        // (a) Slot vidé entre l'installation et le recontrôle, incarnation vivante.
+        let store = magasin(3);
+        let (a, _) = manager_avec_index(&store);
+        let (b, index_b) = manager_avec_index(&store);
+        let FormationNative::Formed { engram_id: id } = a.form_native(obs(74), &n).unwrap() else {
+            panic!("Formed attendu");
+        };
+        let requete = a.store().get(id).unwrap().spectral_signature;
+        let e = b
+            .form_native_complet(
+                obs(74),
+                &n,
+                || {},
+                || {},
+                || {
+                    store
+                        .writer()
+                        .set_engram_state(id.0 as u16, Vec::new(), Vec::new())
+                        .unwrap();
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&e, FormationNativeError::Incoherent(c) if c.contains("slot vide")),
+            "{e:?}"
+        );
+        assert!(b.store().get(id).is_none(), "cache de B nettoyé");
+        assert!(!dans_l_index(&index_b, &requete, id), "index de B nettoyé");
+
+        // (b) Liaison devenue ambiguë entre l'installation et le recontrôle.
+        let store = magasin(3);
+        let (a, _) = manager_avec_index(&store);
+        let (b, index_b) = manager_avec_index(&store);
+        let FormationNative::Formed { engram_id: id } = a.form_native(obs(75), &n).unwrap() else {
+            panic!("Formed attendu");
+        };
+        let requete = a.store().get(id).unwrap().spectral_signature;
+        let e = b
+            .form_native_complet(
+                obs(75),
+                &n,
+                || {},
+                || {},
+                || incarnation_factice(&store, Value::from(id.0 as i64)),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&e, FormationNativeError::Incoherent(c) if c.contains("ambiguë")),
+            "{e:?}"
+        );
+        assert!(b.store().get(id).is_none(), "cache de B nettoyé");
+        assert!(!dans_l_index(&index_b, &requete, id), "index de B nettoyé");
+
+        // (c) Rien installé par CE rejeu (B a déjà rejoué une fois et possède
+        //     l'engramme) : un retrait observé au recontrôle refuse, mais
+        //     n'éteint pas la projection préexistante, qui n'est pas celle de ce
+        //     rejeu (limite connue : le retrait n'invalide pas le cache de B).
+        let store = magasin(3);
+        let (a, _) = manager_avec_index(&store);
+        let (b, index_b) = manager_avec_index(&store);
+        let FormationNative::Formed { engram_id: id } = a.form_native(obs(76), &n).unwrap() else {
+            panic!("Formed attendu");
+        };
+        let requete = a.store().get(id).unwrap().spectral_signature;
+        assert_eq!(
+            b.form_native(obs(76), &n).unwrap(),
+            FormationNative::Replayed { engram_id: id }
+        );
+        let e = b
+            .form_native_complet(
+                obs(76),
+                &n,
+                || {},
+                || {},
+                || {
+                    a.store().remove(id).expect("retrait pendant le rejeu");
+                },
+            )
+            .unwrap_err();
+        assert_eq!(e, FormationNativeError::Retiree(id));
+        assert!(
+            b.store().get(id).is_some(),
+            "la projection préexistante de B n'est pas celle de ce rejeu"
+        );
+        assert!(dans_l_index(&index_b, &requete, id));
+    }
+
+    /// `rehydrater` refuse une incarnation RETIRÉE et une liaison ILLISIBLE.
+    #[test]
+    fn rehydrater_refuse_une_incarnation_retiree_ou_illisible() {
+        let n = [NodeId(1), NodeId(2)];
+        let store = magasin(3);
+        let m = manager_natif(&store);
+        let FormationNative::Formed { engram_id: id } = m.form_native(obs(77), &n).unwrap() else {
+            panic!("Formed attendu");
+        };
+        let es = store_natif(&store);
+
+        incarnation_factice(&store, Value::from("sept"));
+        let e = rehydrater(&es, id, obs(77)).unwrap_err();
+        assert!(
+            matches!(&e, FormationNativeError::Incoherent(c) if c.contains("illisible")),
+            "{e:?}"
+        );
+
+        let store = magasin(3);
+        let m = manager_natif(&store);
+        let FormationNative::Formed { engram_id: id } = m.form_native(obs(78), &n).unwrap() else {
+            panic!("Formed attendu");
+        };
+        m.store().remove(id).expect("retrait");
+        assert_eq!(
+            rehydrater(&store_natif(&store), id, obs(78)).unwrap_err(),
+            FormationNativeError::Retiree(id)
+        );
+    }
 }
