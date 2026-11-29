@@ -290,6 +290,17 @@ pub enum ResolveError {
     InvalidMultiplicity,
     /// Écriture demandée sur une base ouverte en lecture seule.
     ReadOnly,
+    /// Une connaissance de la descendance (ou la racine d'une publication) est
+    /// restée à l'état `pending` : sa structure se lit, elle n'est pas publiée.
+    NotPublished(NodeId),
+    /// La publication n'est pas confirmée durable : le WAL a perdu une trame
+    /// d'écriture (détail du refus natif).
+    NotDurable(String),
+    /// Le sceau `published` est DURABLE au WAL (fsync acquitté) mais la
+    /// persistance qui suit (zones, dictionnaire) a échoué : l'appel a échoué,
+    /// la publication peut exister à la réouverture. À réconcilier par relecture
+    /// indépendante ; aucune promotion automatique de vue.
+    CommitUncertain(String),
 }
 
 impl ResolveError {
@@ -319,6 +330,9 @@ impl ResolveError {
             Self::AbandonFailed(_) => "AbandonFailed",
             Self::InvalidMultiplicity => "InvalidMultiplicity",
             Self::ReadOnly => "ReadOnly",
+            Self::NotPublished(_) => "NotPublished",
+            Self::NotDurable(_) => "NotDurable",
+            Self::CommitUncertain(_) => "CommitUncertain",
         }
     }
 }
@@ -362,6 +376,11 @@ impl std::fmt::Display for ResolveError {
             Self::AbandonFailed(id) => format!("échec de la suppression de {id}"),
             Self::InvalidMultiplicity => "multiplicité nulle".to_string(),
             Self::ReadOnly => "écriture sur une base en lecture seule".to_string(),
+            Self::NotPublished(id) => format!("connaissance non publiée (pending): {id}"),
+            Self::NotDurable(detail) => format!("publication non durable: {detail}"),
+            Self::CommitUncertain(detail) => {
+                format!("sceau durable, persistance incertaine: {detail}")
+            }
         };
         write!(f, "{} ({})", self.nom(), detail)
     }
@@ -471,6 +490,13 @@ impl Composition<'_, ObrainDB> {
             // décision séparée, explicite et prouvée (`abandon_incomplete`).
             match self.read_spec(existing) {
                 Ok(_) => {
+                    // Un nœud structurellement lisible mais resté `pending` est
+                    // une construction INTERROMPUE, pas une connaissance
+                    // publiée : on signale l'occupation (l'abandon reste
+                    // explicite). Un nœud legacy sans marqueur est réutilisé.
+                    if self.construction_state_of(existing).as_deref() == Some("pending") {
+                        return Err(ResolveError::IncompleteConstruction(existing));
+                    }
                     self.migrate_encoding(existing)?;
                     return Ok(existing);
                 }
@@ -536,6 +562,158 @@ impl Composition<'_, ObrainDB> {
         Ok(true)
     }
 
+    /// PUBLICATION explicite par l'HÔTE : fait passer une connaissance (et toute
+    /// sa descendance) de `complete` à `published`, et ne rend `Ok` que si ce
+    /// passage est DURABLE. `complete` est un marqueur logique de construction ;
+    /// `published` est le seul état que le rappel admet (voir [`Self::lire_publie`]).
+    ///
+    /// Un append WAL de propriété refusé laisse la valeur lisible en mémoire
+    /// sans trame au WAL, et un `flush` « répare » en écrivant les zones sans
+    /// que le rejeu à la réouverture ne rende la valeur (mesuré : `pending`
+    /// revenait). Le protocole ne s'appuie donc jamais sur une réparation :
+    ///
+    /// 0. AVANT toute mutation : chaque nœud est `complete`/`published`/legacy
+    ///    (sinon `NotPublished`), sa définition est relue par `read_spec`
+    ///    (une `KeyDivergence` refuse, la clé n'est JAMAIS réécrite), la
+    ///    structure se résout, et le WAL ne porte AUCUNE trame perdue en
+    ///    attente (`fsync_wal`) — sinon `NotDurable`, sans masquer cette erreur
+    ///    par un flush ;
+    /// 1. phase `complete` : marqueur ré-écrit (trame fraîche) pour les nœuds
+    ///    `complete`, contrôle des nouveaux appends (`fsync_wal`), puis
+    ///    persistance du substrat (`flush` : zones, y compris les propriétés v2
+    ///    portées par mmap sans trame) ;
+    /// 2. phase `published` : marqueur posé, même contrôle, même persistance ;
+    /// 3. issues d'échec, distinguées :
+    ///    * `NotDurable` (garde, trame refusée, ou persistance de la phase
+    ///      `complete`) : les états antérieurs sont rétablis EN CACHE. Des effets
+    ///      partiels sur disque restent possibles (trame `complete` fraîche) ;
+    ///    * `CommitUncertain` (phase `published` seulement : le `fsync` du sceau
+    ///      a été acquitté, puis la persistance a échoué) : AUCUNE compensation.
+    ///      En v2 le sceau peut n'exister qu'en mmap, et le `fsync` n'acquitte
+    ///      que le WAL : la publication est peut-être durable, peut-être pas ;
+    ///    * dans les deux cas l'hôte NE PROMEUT PAS sa vue automatiquement : il
+    ///      réconcilie par relecture indépendante (poignée rouverte).
+    ///
+    /// Un `Ok` n'est pas un reçu lisible par le rappel : [`Self::lire_publie`]
+    /// est une lecture conditionnelle sur une vue déjà validée par l'hôte.
+    ///
+    /// Un nœud déjà `published` n'est pas ré-écrit (aucune rétrogradation). Écrit
+    /// (admission explicite) ; le rappel n'appelle pas ceci. Pas de verrou : le
+    /// hôte sérialise ses publications (un écrivain concurrent pourrait voir une
+    /// trame perdue levée par le `flush` de cette fonction).
+    pub fn publier(&self, id: NodeId) -> Result<(), ResolveError> {
+        self.publier_avec_point(id, || {})
+    }
+
+    /// [`Self::publier`] avec un POINT DE REPRISE de test, appelé juste avant
+    /// l'écriture du sceau `published` (après la phase `complete` persistée).
+    /// Sert à provoquer une panne exactement au sceau. No-op en production.
+    #[doc(hidden)]
+    pub fn publier_avec_point(
+        &self,
+        id: NodeId,
+        avant_sceau: impl FnOnce(),
+    ) -> Result<(), ResolveError> {
+        self.publier_avec_points(id, avant_sceau, || {})
+    }
+
+    /// [`Self::publier_avec_point`] avec un second point, appelé APRÈS le `fsync`
+    /// du sceau (durable au WAL) et AVANT la persistance des zones : la
+    /// frontière où l'appel peut échouer alors que la publication est déjà durable.
+    #[doc(hidden)]
+    pub fn publier_avec_points(
+        &self,
+        id: NodeId,
+        avant_sceau: impl FnOnce(),
+        apres_fsync_sceau: impl FnOnce(),
+    ) -> Result<(), ResolveError> {
+        if self.db.is_read_only() {
+            return Err(ResolveError::ReadOnly);
+        }
+        // Une base non persistante (même adossée à un substrat TEMPORAIRE,
+        // comme `new_in_memory`) ne survit pas au processus : `published` n'y
+        // aurait aucun sens. Refus AVANT toute mutation.
+        let substrat = match self.db.substrate_handle() {
+            Some(s) if self.db.is_persistent() => s,
+            _ => {
+                return Err(ResolveError::NotDurable(
+                    "base non persistante : aucune publication durable possible".to_string(),
+                ));
+            }
+        };
+        let noeuds = self.noeuds_a_publier(id)?;
+        // 0. Aucune mutation avant d'avoir tout validé. Un nœud legacy sans
+        //    marqueur est noté `""` : l'hôte le promeut explicitement ici.
+        let mut avant: Vec<(NodeId, Option<String>)> = Vec::with_capacity(noeuds.len());
+        for n in &noeuds {
+            let etat = self.construction_state_of(*n);
+            match etat.as_deref() {
+                Some("complete" | "published") | None => {}
+                Some(_) => return Err(ResolveError::NotPublished(*n)),
+            }
+            self.read_spec(*n)?;
+            avant.push((*n, Some(etat.unwrap_or_default())));
+        }
+        self.resolve(id)?;
+        let confirmer_wal = || -> Result<(), ResolveError> {
+            substrat
+                .fsync_wal()
+                .map_err(|e| ResolveError::NotDurable(e.to_string()))
+        };
+        confirmer_wal()?;
+
+        // Phase `complete` : un échec de persistance reste `NotDurable` (aucun
+        // sceau posé). Phase `published` : après le `fsync` acquitté du sceau,
+        // un échec du `flush` est INCERTAIN, pas « non durable ».
+        let persister = |sceau: bool,
+                         apres_fsync: &mut Option<Box<dyn FnOnce() + '_>>|
+         -> Result<(), ResolveError> {
+            confirmer_wal()?;
+            if let Some(h) = apres_fsync.take() {
+                h();
+            }
+            substrat.flush().map_err(|e| {
+                if sceau {
+                    ResolveError::CommitUncertain(format!("persistance du sceau incertaine: {e}"))
+                } else {
+                    ResolveError::NotDurable(e.to_string())
+                }
+            })
+        };
+        let ecrire = |etat: &str, de: &[&str]| {
+            for (n, ancien) in &avant {
+                if ancien.as_deref().is_some_and(|a| de.contains(&a)) {
+                    self.db.set_node_property(*n, KEY_STATE, Value::from(etat));
+                }
+            }
+        };
+        let resultat = (|| -> Result<(), ResolveError> {
+            // 1. complete : trame fraîche pour les nœuds `complete` et legacy.
+            ecrire("complete", &["complete", ""]);
+            persister(false, &mut None)?;
+            avant_sceau();
+            // 2. published : les mêmes ; un nœud déjà publié n'est pas touché.
+            ecrire("published", &["complete", ""]);
+            let mut point: Option<Box<dyn FnOnce() + '_>> = Some(Box::new(apres_fsync_sceau));
+            persister(true, &mut point)
+        })();
+        // 3. Compensation EN CACHE pour `NotDurable` seulement. Sur
+        //    `CommitUncertain` le sceau est peut-être durable : le retirer du
+        //    cache affirmerait une absence de commit que rien ne prouve.
+        if matches!(resultat, Err(ResolveError::NotDurable(_))) {
+            for (n, ancien) in &avant {
+                match ancien.as_deref() {
+                    Some("") => {
+                        self.db.remove_node_property(*n, KEY_STATE);
+                    }
+                    Some(a) => self.db.set_node_property(*n, KEY_STATE, Value::from(a)),
+                    None => {}
+                }
+            }
+        }
+        resultat
+    }
+
     /// ABANDON EXPLICITE d'une construction incomplète. C'est la SEULE voie qui
     /// supprime un nœud de composition ; JAMAIS automatique, JAMAIS fondée sur
     /// une simple erreur de lecture. Conditions PROUVÉES, sinon refus :
@@ -563,6 +741,65 @@ impl Composition<'_, ObrainDB> {
 }
 
 impl<G: GrapheComposition + ?Sized> Composition<'_, G> {
+    /// ENTRÉE DE LECTURE PURE du rappel : la définition et les participants
+    /// feuilles d'une connaissance PUBLIÉE. Aucune écriture, aucun `fsync`
+    /// (un `fsync` poserait le tampon en mode Group : ce n'est pas une lecture).
+    ///
+    /// Contrairement à `resolve` (diagnostic structurel, qui lit aussi un
+    /// `pending`), elle exige le sceau `published` EXPLICITE sur la racine ET
+    /// chaque descendant — un nœud legacy sans marqueur reste du diagnostic,
+    /// pas une admission — et relit chaque définition (`read_spec`) : une clé
+    /// divergente refuse. Un `NodeId` cité librement n'est donc servi que s'il
+    /// a franchi [`Self::publier`] jusqu'au sceau. Ne remplace aucun registre :
+    /// l'identité reste le `NodeId`.
+    ///
+    /// Ce qu'elle NE prouve PAS : la durabilité du sceau lui-même. Un sceau dont
+    /// la trame a été refusée est retiré de la mémoire par `publier` (retour à
+    /// l'état d'avant), mais une vue de rappel SÛRE est une poignée en lecture
+    /// seule ouverte APRÈS une publication confirmée ET une réouverture
+    /// vérifiée, sous sérialisation de l'hôte — pas la base de travail. Et
+    /// « lecture seule » n'exclut pas un écrivain partagé concurrent.
+    pub fn lire_publie(
+        &self,
+        id: NodeId,
+    ) -> Result<(KnowledgeSpec, BTreeSet<NodeId>), ResolveError> {
+        let noeuds = self.noeuds_a_publier(id)?;
+        for n in &noeuds {
+            if self.construction_state_of(*n).as_deref() != Some("published") {
+                return Err(ResolveError::NotPublished(*n));
+            }
+            self.read_spec(*n)?;
+        }
+        let membres = self.resolve(id)?;
+        Ok((self.read_spec(id)?, membres))
+    }
+
+    /// La racine et toutes les connaissances de sa descendance (arêtes `child`),
+    /// sans doublon. Suppose la structure sans cycle : `resolve` le vérifie.
+    fn noeuds_a_publier(&self, id: NodeId) -> Result<Vec<NodeId>, ResolveError> {
+        let Some(root) = self.db.noeud(id) else {
+            return Err(ResolveError::RootMissing(id));
+        };
+        if !root.labels.iter().any(|l| l.as_str() == LABEL_KNOWLEDGE) {
+            return Err(ResolveError::RootNotKnowledge(id));
+        }
+        let mut vus = BTreeSet::from([id]);
+        let mut pile = vec![id];
+        let mut ordre = vec![id];
+        while let Some(n) = pile.pop() {
+            for (dst, eid) in self.outgoing(n) {
+                let Some(edge) = self.db.arete(eid) else {
+                    return Err(ResolveError::MissingReference(dst));
+                };
+                if edge.edge_type.as_str() == EDGE_CHILD && vus.insert(dst) {
+                    pile.push(dst);
+                    ordre.push(dst);
+                }
+            }
+        }
+        Ok(ordre)
+    }
+
     /// Résolution : aplatit transitivement les `child` en participants feuilles.
     /// Signale racine absente/invalide, référence absente/non-connaissance,
     /// participant absent, cycle, profondeur excessive. Un diamant (même cible
@@ -768,6 +1005,17 @@ impl<G: GrapheComposition + ?Sized> Composition<'_, G> {
                     if !child.labels.iter().any(|l| l.as_str() == LABEL_KNOWLEDGE) {
                         return Err(ResolveError::NotKnowledge(dst));
                     }
+                    // Un descendant explicitement `pending` n'est pas publié : il
+                    // ne contribue pas aux membres d'un parent. La RACINE reste
+                    // résoluble en diagnostic ; seule la descendance est filtrée.
+                    if child
+                        .properties
+                        .get(&PropertyKey::from(KEY_STATE))
+                        .and_then(|v| v.as_str())
+                        == Some("pending")
+                    {
+                        return Err(ResolveError::NotPublished(dst));
+                    }
                     self.resolve_dfs(dst, members, state, path, depth + 1)?;
                 }
                 // Autre type d'arête : hors périmètre constitutif, ignoré.
@@ -858,7 +1106,7 @@ impl<G: GrapheComposition + ?Sized> Composition<'_, G> {
 
 #[cfg(test)]
 mod tests_nom_erreurs {
-    //! Les vingt noms de `ResolveError` sont un CONTRAT : un appelant (GQL,
+    //! Les vingt-trois noms de `ResolveError` sont un CONTRAT : un appelant (GQL,
     //! journal, consommateur) les cite sans dépendre du libellé. Ce module
     //! fige le nom et la forme `<Nom> (<détail>)` de chaque variante — c'est la
     //! preuve que le « nom stable » promis par [`ResolveError::nom`] tient.
@@ -898,8 +1146,17 @@ mod tests_nom_erreurs {
             ("AbandonFailed", ResolveError::AbandonFailed(id(8))),
             ("InvalidMultiplicity", ResolveError::InvalidMultiplicity),
             ("ReadOnly", ResolveError::ReadOnly),
+            ("NotPublished", ResolveError::NotPublished(id(9))),
+            (
+                "NotDurable",
+                ResolveError::NotDurable("trame perdue".into()),
+            ),
+            (
+                "CommitUncertain",
+                ResolveError::CommitUncertain("flush".into()),
+            ),
         ];
-        assert_eq!(cas.len(), 20, "toutes les variantes sont couvertes");
+        assert_eq!(cas.len(), 23, "toutes les variantes sont couvertes");
         for (nom_attendu, erreur) in cas {
             assert_eq!(erreur.nom(), nom_attendu, "nom stable de {erreur:?}");
             let texte = erreur.to_string();
