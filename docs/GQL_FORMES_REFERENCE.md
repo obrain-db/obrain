@@ -1,12 +1,16 @@
 # Référence des formes GQL cognitives d'Obrain
 
 > **SHA relu** : `b8eea17d8fa8c9e9c1181878006923b2d15db8e7` (origin/main, 2026-11-29).
-> **Révision du document** : r2 — corrige r1 (f5c4d4fb), dont plusieurs signatures
-> étaient fausses ou devinées.
+> **Révision du document** : r3 — aligne les exemples sur les **chaînes exactes
+> jouées** par le banc (r2 les citait de mémoire), et remplace l'état « aucun
+> passage » par l'état mesuré du 29/11.
 >
-> **Aucune mesure n'est inscrite dans ce document.** Les bancs sont écrits
-> (`crates/obrain-engine/tests/gql_formes_bench.rs`) et n'ont pas encore été
-> exécutés sur ce SHA. Voir [§ Mesures](#mesures-état-au-sha-relu).
+> **Aucune série p50/p95 n'est inscrite dans ce document.** Un passage de
+> **parité** (sans chrono) a été exécuté le 29/11 sur `b4f086d7` **plus des
+> modifications non commitées** (arbre sale : le SHA n'identifie donc pas ce qui
+> a tourné). Résultat : **10 verts, 3 rouges**. Les trois rouges sont des écarts
+> moteur, confiés au lot de correction (`PO` a60ba9b2) ; ils restent rouges ici,
+> assertions non retirées ni affaiblies. Voir [§ Mesures](#mesures-état-au-sha-relu).
 
 ## Légende des statuts
 
@@ -43,7 +47,9 @@ tableau de Mesures, une fois des données brutes archivées.
 
 `obrain.procedures()` est la **seule source fiable** des noms, paramètres et colonnes des
 algorithmes du registre (§ 12) : le banc en exporte la sortie brute à chaque exécution.
-Hors registre, **seules** `hybrid_search`, `db.index.vector.queryNodes` et `spatial.*` y sont ajoutées (`procedures.rs:384-389`). Les familles CDC (`search_*`, `relief`), `window_*`, `reachable_count`, `projection.*`, `cognitive.*`, `decide`, `settle` et `engrams.*` **ne figurent pas** dans `obrain.procedures()` : l'absence d'une procédure dans ce catalogue ne prouve pas qu'elle n'existe pas (à corriger côté moteur si l'on veut un catalogue honnête ; propriétaire : lot code).
+Hors registre, **seules** `hybrid_search`, `db.index.vector.queryNodes` et `spatial.*` y sont ajoutées (`procedures.rs:384-389`) — **confirmé par exécution** (`procedures_export`, passage de parité du 29/11 sur b4f086d7) : `search_delta`, `relief`, `window_2d`, `reachable_count`, `decide` répondent `false` à « listé par `obrain.procedures()` ».
+
+**Défaut de catalogue mesuré** (même passage) : quatre algorithmes sont listés sous un **double préfixe** — `obrain.obrain.heat_kernel_diffusion`, `obrain.obrain.hilbert_features`, `obrain.obrain.spectral_embedding`, `obrain.obrain.subgraph_contraction`. Cause lue : `register()` retire `obrain.` pour la **clé** (`procedures.rs:48`) mais `list()` reformate `format!("obrain.{}", algo.name())` sur le nom **non** dépouillé (`:146`). Ces quatre sont joignables par `CALL obrain.spectral_embedding(…)` (clé) mais annoncés sous un nom qui ne résout pas. Propriétaire : lot code. Autre doublon listé : `obrain.k_core` (`node_id, core_number, max_core`) et `obrain.kcore` (`node_id, value`). Les familles CDC (`search_*`, `relief`), `window_*`, `reachable_count`, `projection.*`, `cognitive.*`, `decide`, `settle` et `engrams.*` **ne figurent pas** dans `obrain.procedures()` : l'absence d'une procédure dans ce catalogue ne prouve pas qu'elle n'existe pas (à corriger côté moteur si l'on veut un catalogue honnête ; propriétaire : lot code).
 
 ## 2. Projections (état global au processus)
 
@@ -70,6 +76,15 @@ Erreurs nommées : `centrality bounds must fit in u16 (0..=65535), got […]`, `
 Jumeau Rust : `ObrainDB::window_query_2d(u32,u16,u16,u32,u32) -> Vec<u64>` (`database/window.rs:30`).
 Statut : **TEST** `tests/window_call_procedure.rs` (égalité CALL = méthode moteur) ; BANC (parité + chrono).
 
+Chaînes exactes jouées par le banc (`window_parite`, sur base **fraîche** par communauté) :
+
+```sql
+CALL obrain.window_2d(7, 0, 65535, 0, 4294967295) YIELD node_id RETURN node_id
+CALL obrain.window_2d(42, 0, 65535, 0, 4294967295) YIELD node_id RETURN node_id          -- communauté inconnue : 0 ligne, aucune erreur
+CALL obrain.window_2d_energy(7, 0, 65535, 0, 4294967295, 20000) YIELD node_id, energy RETURN node_id, energy
+CALL obrain.window_2d(7, 0, 70000, 0, 10) YIELD node_id RETURN node_id                    -- attendu : erreur « centrality bounds must fit in u16 »
+```
+
 ## 4. Recherche temporelle sur le CDC
 
 Features : `cdc` + `algos`. Prérequis : journal CDC attaché (`ObrainDB::open_substrate` : **TEST**) sinon `requires the CDC log (feature 'cdc' + persistor attaché)`. Fenêtre chaude bornée : `CDC_RELOAD_CAP = 100_000` (`cdc_persist.rs:112`).
@@ -86,6 +101,19 @@ Features : `cdc` + `algos`. Prérequis : journal CDC attaché (`ObrainDB::open_s
 - `search_delta` : **TEST** `tests/search_delta.rs` ; `search_surprise` : **TEST** `tests/search_surprise.rs` ; `relief` : **TEST** `tests/search_relief.rs`.
 - Bornes d'erreur : argument non entier ≥ 0 → `obrain.<forme>(): argument i (nom) must be a non-negative integer`.
 - Diff « ce qui a changé » : **la fenêtre est le CDC**, pas l'historique complet du magasin.
+
+Chaînes exactes jouées par le banc (`delta_parite`, `surprise_relief_parite`) :
+
+```sql
+CALL obrain.search_delta(0, false, false, 100000) YIELD entity_id RETURN entity_id
+CALL obrain.search_surprise(0, 1000000, false) YIELD node_id, activity, degree, expected, surprise RETURN node_id, activity, degree, expected, surprise
+CALL obrain.search_surprise(0, 50, false) YIELD node_id RETURN node_id
+CALL obrain.relief(0, 50) YIELD node_id, relief, novelty, recency, centrality, conflict RETURN node_id, relief, novelty, recency, centrality, conflict
+CALL obrain.search_conflicts(0, 1000) YIELD node_id, property, reversals RETURN node_id, property, reversals
+CALL obrain.search_conflicts(0, 2) YIELD node_id, reversals RETURN node_id, reversals
+```
+
+La forme `search_delta` à trois arguments (`(0, {nodes}, {edges})`, `limit` par défaut) est aussi jouée : le banc compare les deux voies à `limit` égal, `limit` devant tronquer la voie Rust non bornée.
 
 ## 5. Relief contextuel — les quatre dimensions réellement calculées
 
@@ -119,6 +147,17 @@ Non calculées, **absentes du résultat** (pas de colonne NULL : le module les �
 - `search_by_role` : **TEST** `tests/search_by_role.rs`. `search_causes/effects` : ordre vérifié par `tests/weave_ontology_demo.rs` (`effects(X) = [Y, Z]`, `causes(Z) = [Y, X]`) ; la sémantique de `level` (0- ou 1-based) **n'est pas relevée** : le banc n'en suppose pas la valeur.
 - Arguments non entiers → `… (node_id) must be a non-negative integer`.
 
+Chaînes exactes jouées par le banc (`role_parite`, `causalite_chaine`, `reachable_oracle_match`) :
+
+```sql
+CALL obrain.search_by_role({id}, 10) YIELD node_id, distance RETURN node_id, distance
+CALL obrain.search_causes({src}, 10, 3) YIELD node_id, level, score RETURN node_id, level, score
+CALL obrain.search_effects({src}, 10, 3) YIELD node_id, level, score RETURN node_id, level, score
+CALL obrain.reachable_count('P', 'T', 1, 3) YIELD hop_count, distinct_count RETURN hop_count, distinct_count
+CALL obrain.reachable_count({from_label: 'P', edge_type: 'T', min_hops: 1, max_hops: 3}) YIELD hop_count, distinct_count RETURN hop_count, distinct_count
+CALL obrain.reachable_count('P', 'T', 5, 3) YIELD hop_count RETURN hop_count   -- attendu : refus (min_hops > max_hops)
+```
+
 ## 7. Recherche hybride et vectorielle
 
 ### `obrain.hybrid_search` — `database/hybrid_procedure.rs`
@@ -139,6 +178,12 @@ YIELD node_id, score
   CALL obrain.hybrid_search('Doc', 'title', 'emb', 'Rust graph', [1.0, 0.0, 0.0], {k: 2}) YIELD node_id MATCH (n) WHERE id(n) = node_id RETURN n.title
   CALL obrain.hybrid_search('Doc', 'title', 'emb', 'Rust graph', [1.0, 0.0, 0.0], {k: 3, fusion: 'weighted', weights: [0.5, 0.5]}) YIELD node_id, score
   ```
+- Chaîne exacte jouée par le banc (`hybride::hybrid_ablations`, k variable, vecteur présent ou absent) :
+  ```sql
+  CALL obrain.hybrid_search('Doc', 'title', 'emb', 'rust graph', [1.0, 0.0, 0.0], {k: 6}) YIELD node_id, score RETURN node_id, score
+  CALL obrain.hybrid_search('Doc', 'title', 'emb', 'zzzqqq', [1.0, 0.0, 0.0], {k: 6}) YIELD node_id, score RETURN node_id, score
+  ```
+  Le banc compare **les résultats** à `ObrainDB::hybrid_search` (mêmes colonnes, mêmes candidats, même `k`) avant tout chrono.
 - Limite connue (note PO « RAG topologique », 21/11) : `hybrid_search` **tronque chaque source à `2k`** avant fusion RRF (`rang 1-based`, `1/(60+rang)`) ; deux appels à `k` différents ne sont donc pas des préfixes l'un de l'autre.
 
 ### `db.index.vector.queryNodes` — `database/vector_query_nodes.rs`
@@ -149,9 +194,14 @@ CALL db.index.vector.queryNodes(index_name, k, query_vector) YIELD node, score
 
 - **Ordre des arguments : `(index_name, k, query_vector)`** — exactement 3 (`attend 3 arguments`). `k` entier strictement positif (un flottant entier est admis). `score` = **cosinus** (`1 − distance`), tri décroissant ; **pas** la normalisation Neo4j `(1+cos)/2`.
 - Index **nommé** : `create_named_vector_index(nom, label, propriété, Some(dim), Some("cosine"), None, None)` (**TEST** `tests/vector_query_nodes_209.rs`, `lecture_seule_procedures_lecture.rs:48`). Nom inconnu → erreur qui **nomme** l'index (jamais un résultat vide).
-- `node` porte un **nœud** (pas un scalaire) : `YIELD node AS n WHERE n.status = … RETURN n`.
+- `node` porte un **nœud** (pas un scalaire) : `YIELD node AS n WHERE n.status = … RETURN n`. **Mesuré** (`vecteur_recall_oracle`, b4f086d7) : `RETURN node` rend le nœud **matérialisé** en `Value::Map` — `{_id: Int64, _labels: List, <propriétés…>}`, embedding compris —, pas un entier. Pour un identifiant seul, projeter `id(node)` ; un consommateur qui attend un scalaire doit le savoir (coût de matérialisation d'un vecteur par ligne non mesuré ici).
 - Features : `vector-index` + `algos`. Lecture pure (liste de lecture seule). Jumeau Rust : `ObrainDB::vector_search` (même chemin `search::chercher_top_k`).
 - Un index vectoriel n'indexe que des `Value::Vector` (pas des listes) — gotcha mesuré par PO.
+- Chaîne exacte jouée par le banc (`hybride::vecteur_recall_oracle`, n = 1000 vecteurs de dim 16, 20 requêtes, oracle = cosinus force brute) :
+  ```sql
+  CALL db.index.vector.queryNodes('bench_emb', {k}, [{liste}]) YIELD node, score RETURN node, score
+  CALL db.index.vector.queryNodes('inconnu', 3, [1.0, 0.0]) YIELD node RETURN node   -- attendu : erreur nommant l'index
+  ```
 
 ## 8. Recherche spatiale
 
@@ -167,6 +217,14 @@ CALL obrain.spatial.within (index_name, lon, lat, rayon_m)  YIELD node, distance
 - Index inconnu → erreur qui le nomme. **TEST** `tests/spatial_gql_procedures.rs` (ordre croissant, premier voisin < 1 m).
 - Note PO (21/11) : un identifiant d'index non déclaré **ne construit plus d'index implicite** ; une référence « sans index » de banc doit être prouvée comme un balayage (`distance(n.pos, point(..)) <= r` avec arguments inversés = balayage).
 - Pas de jumeau Rust relevé dans ce passage (non cherché) : **parité Rust/GQL non établie** pour cette famille.
+- Chaînes exactes jouées par le banc (`spatial_bornes`) :
+  ```sql
+  CREATE INDEX lieux_pos FOR (n:Lieu) ON (n.pos) USING SPATIAL
+  CALL obrain.spatial.nearest('lieux_pos', 2.020, 48.012, 5) YIELD node, distance RETURN distance
+  CALL obrain.spatial.within('lieux_pos', 2.020, 48.012, 300) YIELD node, distance RETURN distance
+  CALL obrain.spatial.nearest('inexistant', 2.0, 48.0, 3) YIELD node RETURN node    -- attendu : erreur nommant l'index
+  CALL obrain.spatial.nearest('lieux_pos', 2.0, 95.0, 3) YIELD node RETURN node      -- attendu : latitude hors [-90, 90]
+  ```
 
 ## 9. Couche cognitive — `cognitive_procedures.rs`
 
@@ -243,9 +301,28 @@ Louvain / Leiden / label propagation / communautés stables et plongement spectr
 
 ---
 
-## Mesures (état au SHA relu)
+## Mesures (état au 29/11)
 
-**Aucun chiffre pour l'instant** : les bancs n'ont pas encore été exécutés sur ce SHA.
+**Aucune série chronométrée (p50/p95) n'existe encore.** Ce qui existe : un passage de
+**parité** — aucun chrono — exécuté le 29/11 sur `b4f086d7` **plus des modifications non
+commitées** ; l'arbre était sale, donc ce SHA **n'identifie pas** ce qui a tourné. Le
+passage identifiant se fait arbre propre via `scripts/gql-formes-bench.sh parite`, qui
+écrit ses preuves sous `target/gql-formes-bench/<SHA>/brut-parite.jsonl` ; il sera cité
+par son SHA et son hôte, jamais par ce paragraphe.
+
+**Trois rouges mesurés à ce passage** (écarts moteur, assertions conservées telles quelles,
+propriétaire du correctif : lot moteur CDC, PO `a60ba9b2`) :
+
+| Rouge | Ce qui est établi | Ce qui n'est pas établi |
+|---|---|---|
+| `conflicts_oracle` | le moteur **sous-compte** les reversals : 30 vus sur 39 attendus (taille 200), stable entre deux lectures ; jamais de sur-compte | la cause (fenêtre CDC bornée ? compaction ?) — diagnostic non fait ici |
+| `surprise_relief_parite` | `relief` est vert (parité exacte au bit) ; l'**ordre** de `search_surprise` à \|z\| égaux varie d'un appel à l'autre (209/210 permutés) et le nombre de lignes diffère entre passages (202 / 204 / 210) | si l'écart vient du tri (ex æquo non départagés) ou de la fenêtre — non tranché |
+| `cdc_reouverture_parite` (ex-`ouverture_froide_chaude`) | après `close()` puis réouverture, la fenêtre CDC relue **n'égale pas** la fenêtre en mémoire (12 lignes d'écart constatées) | la règle exacte de rechargement (`CDC_RELOAD_CAP`) — non tranchée |
+
+**Modifications postérieures à ce passage, pas encore rejouées** (elles changeront peut-être
+le verdict) : déplacement du verdict strict de `conflicts_oracle` en fin de test, sonde
+d'ex æquo de `surprise`, séparation réouverture/témoin, `window_parite` sur base fraîche,
+`N_FROID` et marquage du p95 non fiable sous n = 20, script de recette par familles.
 
 ### Accès au calcul et classe d'une mesure
 
@@ -264,20 +341,20 @@ Louvain / Leiden / label propagation / communautés stables et plongement spectr
 
 ### Table des formes couvertes par le banc
 
-| Famille | Banc | Oracle / parité | Mesure |
+| Famille | Banc | Oracle / parité | État (passage de parité 29/11, `b4f086d7` + arbre sale, Mac, charge 1 min 60–130) |
 |---|---|---|---|
-| `obrain.procedures()` | `procedures_export` | export brut ; présence des noms de ce document | non faite |
-| `search_conflicts` | `conflicts_oracle` | reversals exacts par comptage naïf ; GQL = Rust | non faite |
-| `search_delta` | `delta_parite` | GQL = Rust à `limit` égal ; `only_nodes ⊎ only_edges = tout` | non faite |
-| `search_surprise` / `relief` | `surprise_relief_parite` | GQL = Rust ; `relief ∈ [−0,25 ; 0,75]`, composantes ∈ [0,1] | non faite |
-| `search_by_role` | `role_parite` | GQL = Rust | non faite |
-| `search_causes/effects` | `causalite_chaine` | ordre exact sur chaîne `CAUSES` ; GQL = Rust | non faite |
-| `reachable_count` | `reachable_oracle_match` | GQL = Rust = `MATCH count(DISTINCT)` | non faite |
-| diamant (`definition`, `resolve`, `list`) | **en attente** — signatures du lot code/GQL non annoncées ; aucun paramètre figé ici | fixtures prévues : diamant partagé vs arbre vs cycle, événement complet/partiel, négatifs de provenance ; oracle = résolution Rust (`Composition::resolve`) | non écrit |
-| `window_2d` | `window_parite` | GQL = `window_query_2d` | non faite |
-| `hybrid_search` | `hybrid_ablations` | top-1 exact ; ablations texte seul / vecteur seul / hybride ; GQL = Rust | non faite |
-| `queryNodes` | `vecteur_recall_oracle` | recall@10 contre cosinus exact (force brute) | non faite |
-| `spatial.*` | `spatial_bornes` | bornes seulement (pas d'oracle exact) | non faite |
+| `obrain.procedures()` | `procedures_export` | export brut ; présence des noms de ce document | export brut archivé (voir § 1) ; chrono non fait |
+| `search_conflicts` | `conflicts_oracle` | reversals exacts par comptage naïf ; GQL = Rust | **ROUGE** : GQL = Rust (parité vérifiée) mais sous-compte vs oracle (30/39) — lot a60ba9b2 |
+| `search_delta` | `delta_parite` | GQL = Rust à `limit` égal ; `only_nodes ⊎ only_edges = tout` | **parité vérifiée** (200 et 2000 nœuds) ; chrono non fait |
+| `search_surprise` / `relief` | `surprise_relief_parite` | GQL = Rust ; `relief ∈ [−0,25 ; 0,75]`, composantes ∈ [0,1] | `relief` **vert** (parité exacte) ; `search_surprise` **ROUGE** en ordre à \|z\| égaux — lot a60ba9b2 |
+| `search_by_role` | `role_parite` | GQL = Rust | **parité vérifiée** ; chrono non fait |
+| `search_causes/effects` | `causalite_chaine` | ordre exact sur chaîne `CAUSES` ; GQL = Rust | **ordre et parité vérifiés** ; chrono non fait |
+| `reachable_count` | `reachable_oracle_match` | GQL = Rust = `MATCH count(DISTINCT)` | **parité GQL = Rust = MATCH vérifiée** (formes positionnelle et map) ; chrono non fait |
+| diamant (`definition`, `resolve`, `list`) | **en attente** — quatre noms en validation côté lot GQL (`definition`, `resolve`, `list`, + le quatrième non annoncé) ; **aucun paramètre figé ici** | fixtures prévues : diamant partagé vs arbre vs cycle, événement complet/partiel, négatifs de provenance ; oracle = résolution Rust (`Composition::resolve`) ; **coût et fidélité « plat vs diamant factorisé »** à mesurer, modèle natif décrit dans `DESIGN-composition.md` (simplex `members` + référence de composition) | non écrit — reprise nommée, à ouvrir quand les quatre noms sont stabilisés |
+| `window_2d` | `window_parite` | GQL = `window_query_2d` | **parité vérifiée**, seuil d'énergie vérifié ; chrono non fait |
+| `hybrid_search` | `hybride::hybrid_ablations` | top-1 exact ; ablations texte seul / vecteur seul / hybride ; GQL = Rust | **parité vérifiée** (texte, vecteur, hybride) ; chrono non fait |
+| `queryNodes` | `hybride::vecteur_recall_oracle` | recall@10 contre cosinus exact (force brute) | **recall@10 = 1,0000** (n = 1000, dim 16, 20 requêtes ; enregistré, aucun seuil imposé) ; chrono non fait |
+| `spatial.*` | `spatial_bornes` | bornes seulement (pas d'oracle exact) | bornes vérifiées ; chrono non fait |
 
 ## Reprises (formes non mesurables aujourd'hui, avec preuve)
 

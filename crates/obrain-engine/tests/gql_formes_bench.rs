@@ -87,6 +87,19 @@ fn chaine(v: &Value) -> String {
     }
 }
 
+/// `RETURN node` après `YIELD node` rend le nœud **matérialisé** en map
+/// (`_id`, `_labels`, propriétés) — mesuré sur ce SHA — et non un entier.
+fn id_noeud(v: &Value) -> i64 {
+    match v {
+        Value::Map(m) => m
+            .iter()
+            .find(|(k, _)| k.as_str() == "_id")
+            .map(|(_, v)| int(v))
+            .unwrap_or_else(|| panic!("nœud sans _id : {m:?}")),
+        autre => int(autre),
+    }
+}
+
 fn gql(db: &ObrainDB, q: &str) -> QueryResult {
     db.session()
         .execute(q)
@@ -145,7 +158,7 @@ fn emettre(forme: &str, mode: &str, taille: usize, ech: &mut [u128]) {
         .join(",");
     ecrire_ligne(&format!(
         "{{\"type\":\"chrono\",\"forme\":\"{}\",\"mode\":\"{}\",\"taille\":{},\"graine\":{},\
-         \"n\":{},\"min_ns\":{},\"mediane_ns\":{},\"p95_ns\":{},\"max_ns\":{},\
+         \"n\":{},\"min_ns\":{},\"mediane_ns\":{},\"p95_ns\":{},\"p95_fiable\":{},\"max_ns\":{},\
          \"sha\":\"{}\",\"hote\":\"{}\",\"features\":\"{}\",\"charge_avant\":\"{}\",\
          \"memoire\":\"non mesuree\",\"echantillons_ns\":[{}]}}",
         echapper(forme),
@@ -156,6 +169,8 @@ fn emettre(forme: &str, mode: &str, taille: usize, ech: &mut [u128]) {
         ech[0],
         med,
         p95,
+        // Sous 20 échantillons, le rang 95 % est le maximum : p95 non fiable.
+        n >= 20,
         ech[n - 1],
         echapper(&env_requis("OBRAIN_GQL_BENCH_SHA")),
         echapper(&env_requis("OBRAIN_GQL_BENCH_HOTE")),
@@ -165,16 +180,20 @@ fn emettre(forme: &str, mode: &str, taille: usize, ech: &mut [u128]) {
     ));
 }
 
-/// Mesure froid (5 constructions neuves, un appel chacune) puis chaud
-/// (10 appels d'échauffement écartés, 200 mesurés). Ne fait **rien** si le
-/// chrono n'est pas autorisé.
+/// Nombre de constructions neuves du mode « premier appel » : 20 pour que le
+/// p95 ne soit plus le maximum (n = 5 donnait p95 = max).
+const N_FROID: usize = 20;
+
+/// Mesure froid (`N_FROID` constructions NEUVES de la base via `build`, un appel
+/// chacune) puis chaud (10 appels d'échauffement écartés, 200 mesurés sur une
+/// base construite une fois). Ne fait **rien** si le chrono n'est pas autorisé.
 fn froid_chaud<T>(forme: &str, taille: usize, build: impl Fn() -> T, appel: impl Fn(&T)) {
     if !chrono_autorise() {
         eprintln!("  CHRONO NON AUTORISE : {forme} (taille {taille}) — parité seule");
         return;
     }
     let mut froid = Vec::new();
-    for _ in 0..5 {
+    for _ in 0..N_FROID {
         let monde = build();
         let t = Instant::now();
         appel(&monde);
@@ -251,6 +270,13 @@ fn monde(taille: usize) -> Monde {
     let mut claims = Vec::new();
     for _ in 0..20 {
         let n = db.create_node(&["Claim"]);
+        // État initial DISTINCT (99 ∉ {0,1,2}), même contrat que le test du
+        // dépôt `search_conflicts_concorde_avec_l_oracle_naif` : le moteur ne
+        // suit que les événements `Update` (before ET after présents) ; la
+        // première écriture d'une clé n'entre pas dans la chaîne. L'oracle sur
+        // la séquence seule vaut l'oracle sur [99] ++ séquence, 99 n'y
+        // revenant jamais.
+        db.set_node_property(n, "x", Value::Int64(99));
         let len = 3 + rng.below(6) as usize;
         let mut v: Vec<i64> = Vec::with_capacity(len);
         for _ in 0..len {
@@ -365,7 +391,6 @@ fn conflicts_oracle() {
                 .into_iter()
                 .map(|r| (r.node_id, r.property, r.reversals as i64))
                 .collect();
-        assert_eq!(rust, attendu, "voie Rust ≠ oracle (taille {taille})");
 
         let r = gql(
             &m.db,
@@ -378,7 +403,31 @@ fn conflicts_oracle() {
             .iter()
             .map(|l| (int(&l[0]) as u64, chaine(&l[1]), int(&l[2])))
             .collect();
-        assert_eq!(g, attendu, "voie GQL ≠ oracle (taille {taille})");
+        // 1. PARITÉ GQL = Rust : ce que ce banc établit.
+        assert_eq!(g, rust, "voie GQL ≠ voie Rust (taille {taille})");
+
+        // 2. ORACLE (assertion STRICTE conservée, évaluée en dernier). Mesuré
+        //    ROUGE sur b4f086d7 : le moteur sous-compte (30/39 à 200 nœuds,
+        //    18/28 à 2 000), de façon stable entre lectures (`sonde_coherence_cdc`).
+        //    Les observations sont émises AVANT l'assertion pour que les
+        //    données brutes existent même quand le verdict est rouge.
+        let oracle: BTreeMap<u64, i64> = attendu.iter().map(|(n, _, r)| (*n, *r)).collect();
+        let total_oracle: i64 = oracle.values().sum();
+        let total_vu: i64 = rust.iter().map(|x| x.2).sum();
+        ecrire_ligne(&format!(
+            "{{\"type\":\"observation\",\"sonde\":\"conflits_vs_oracle\",\"taille\":{taille},\
+             \"reversals_oracle\":{total_oracle},\"reversals_vus\":{total_vu},\
+             \"manquants\":{},\"noeuds_oracle\":{},\"noeuds_vus\":{}}}",
+            total_oracle - total_vu,
+            oracle.len(),
+            rust.len()
+        ));
+        eprintln!(
+            "  ORACLE conflits t={taille} : {total_vu}/{total_oracle} reversals vus \
+             ({} nœuds vus / {} attendus)",
+            rust.len(),
+            oracle.len()
+        );
 
         // Borne : limit respectée et tri par reversals décroissant.
         let top = gql(
@@ -391,6 +440,10 @@ fn conflicts_oracle() {
             rev.windows(2).all(|w| w[0] >= w[1]),
             "tri décroissant : {rev:?}"
         );
+
+        // Verdict strict (rouge sur ce SHA — propriétaire : lot moteur CDC).
+        assert_eq!(rust, attendu, "voie Rust ≠ oracle (taille {taille})");
+        assert_eq!(g, attendu, "voie GQL ≠ oracle (taille {taille})");
 
         froid_chaud(
             "gql:search_conflicts",
@@ -517,30 +570,106 @@ fn surprise_relief_parite() {
     for taille in TAILLES {
         let m = monde(taille);
 
-        // Surprise.
-        let rust = m.db.search_surprise(0, 50, false).expect("surprise");
+        // Surprise. L'ORDRE DES ÉGALITÉS n'est pas déterministe (agrégation
+        // `HashMap` puis tri sur |surprise| sans départage — mesuré 29/11 :
+        // deux appels permutent des node_id, ex. 209/210) : la parité se
+        // compare en ENSEMBLE à limite couvrante ; l'ordre n'est vérifié que
+        // par la monotonie de |surprise|. `relief`, lui, départage par node_id.
+        let rust = m.db.search_surprise(0, 1_000_000, false).expect("surprise");
         assert!(
             !rust.is_empty(),
             "fixture : aucune surprise sur une fenêtre active"
         );
         let r = gql(
             &m.db,
-            "CALL obrain.search_surprise(0, 50, false) YIELD node_id, activity, degree, expected, surprise \
+            "CALL obrain.search_surprise(0, 1000000, false) YIELD node_id, activity, degree, expected, surprise \
              RETURN node_id, activity, degree, expected, surprise",
         );
         assert_eq!(
             colonnes(&r),
             ["node_id", "activity", "degree", "expected", "surprise"]
         );
-        assert_eq!(r.rows.len(), rust.len(), "surprise : nombre de lignes");
-        assert!(r.rows.len() <= 50, "surprise : limit 50");
-        for (l, s) in r.rows.iter().zip(&rust) {
-            assert_eq!(int(&l[0]) as u64, s.node_id);
-            assert_eq!(int(&l[1]) as u64, s.activity);
-            assert_eq!(int(&l[2]) as usize, s.degree);
-            assert_eq!(flt(&l[3]).to_bits(), s.expected.to_bits(), "expected");
-            assert_eq!(flt(&l[4]).to_bits(), s.surprise.to_bits(), "surprise");
-        }
+        let cle = |n: u64, a: u64, d: usize, e: f64, s: f64| (n, a, d, e.to_bits(), s.to_bits());
+        let g: BTreeSet<_> = r
+            .rows
+            .iter()
+            .map(|l| {
+                cle(
+                    int(&l[0]) as u64,
+                    int(&l[1]) as u64,
+                    int(&l[2]) as usize,
+                    flt(&l[3]),
+                    flt(&l[4]),
+                )
+            })
+            .collect();
+        let ru: BTreeSet<_> = rust
+            .iter()
+            .map(|s| cle(s.node_id, s.activity, s.degree, s.expected, s.surprise))
+            .collect();
+        assert_eq!(g, ru, "surprise : GQL ≠ Rust en ensemble (taille {taille})");
+        let abs: Vec<f64> = r.rows.iter().map(|l| flt(&l[4]).abs()).collect();
+        assert!(
+            abs.windows(2).all(|w| w[0] >= w[1]),
+            "surprise : |z| doit décroître"
+        );
+        let top = gql(
+            &m.db,
+            "CALL obrain.search_surprise(0, 50, false) YIELD node_id RETURN node_id",
+        );
+        assert!(top.rows.len() <= 50, "surprise : limit 50");
+        let egalites = r
+            .rows
+            .windows(2)
+            .filter(|w| flt(&w[0][4]).to_bits() == flt(&w[1][4]).to_bits())
+            .count();
+        ecrire_ligne(&format!(
+            "{{\"type\":\"observation\",\"sonde\":\"surprise_egalites\",\"taille\":{taille},\
+             \"lignes\":{},\"egalites_consecutives\":{egalites}}}",
+            r.rows.len()
+        ));
+        // Parité ORDONNÉE ligne à ligne à limit 50 — l'assertion d'origine,
+        // conservée. Rouge mesuré sur b4f086d7 : à valeurs |z| égales l'ordre
+        // varie d'un appel à l'autre (209/210 permutés ; 202 vs 204, 210 vs
+        // 209 lignes aux passages 1 et 2). Verdict évalué après les familles
+        // indépendantes de ce test (relief).
+        let rust50 = m.db.search_surprise(0, 50, false).expect("surprise 50");
+        let g50 = gql(
+            &m.db,
+            "CALL obrain.search_surprise(0, 50, false) YIELD node_id, activity, degree, expected, surprise \
+             RETURN node_id, activity, degree, expected, surprise",
+        );
+        let ecart_ordre: Option<String> = if g50.rows.len() != rust50.len() {
+            Some(format!(
+                "{} lignes GQL contre {} Rust",
+                g50.rows.len(),
+                rust50.len()
+            ))
+        } else {
+            g50.rows
+                .iter()
+                .zip(&rust50)
+                .enumerate()
+                .find_map(|(i, (l, s))| {
+                    let ok = int(&l[0]) as u64 == s.node_id
+                        && int(&l[1]) as u64 == s.activity
+                        && int(&l[2]) as usize == s.degree
+                        && flt(&l[3]).to_bits() == s.expected.to_bits()
+                        && flt(&l[4]).to_bits() == s.surprise.to_bits();
+                    (!ok).then(|| {
+                        format!(
+                            "rang {i} : GQL node {} contre Rust node {}",
+                            int(&l[0]),
+                            s.node_id
+                        )
+                    })
+                })
+        };
+        ecrire_ligne(&format!(
+            "{{\"type\":\"observation\",\"sonde\":\"surprise_ordre\",\"taille\":{taille},\
+             \"ecart\":\"{}\"}}",
+            echapper(ecart_ordre.as_deref().unwrap_or("aucun"))
+        ));
 
         // Relief.
         let rust = m.db.search_relief(0, 50).expect("relief");
@@ -590,6 +719,13 @@ fn surprise_relief_parite() {
                 recompose
             );
         }
+
+        // Verdict strict de l'ordre de surprise (rouge sur ce SHA — propriétaire :
+        // lot moteur, ex æquo de `search_surprise`).
+        assert!(
+            ecart_ordre.is_none(),
+            "surprise : parité ordonnée GQL/Rust rompue (taille {taille}) : {ecart_ordre:?}"
+        );
 
         froid_chaud(
             "gql:relief(0,50)",
@@ -834,8 +970,9 @@ fn reachable_oracle_match() {
 // 8. Fenêtre 2D : parité avec window_query_2d + oracle d'énergie
 // ============================================================================
 
-#[test]
-fn window_parite() {
+/// Base fraîche : 3 communautés × 300 nœuds, centralités tirées de la graine.
+/// Reconstruite à chaque appel — `froid_chaud` y mesure un VRAI premier appel.
+fn base_fenetre() -> (tempfile::TempDir, ObrainDB, BTreeMap<u32, Vec<(u64, u16)>>) {
     let td = tempfile::tempdir().expect("tempdir");
     let db = ObrainDB::open_substrate(td.path().join("kb")).expect("open_substrate");
     let store = db.substrate_handle().expect("base substrat");
@@ -851,6 +988,14 @@ fn window_parite() {
             par_cid.entry(cid).or_default().push((node.0, q16));
         }
     }
+    drop(store);
+    (td, db, par_cid)
+}
+
+#[test]
+fn window_parite() {
+    let (_td, db, par_cid) = base_fenetre();
+    let store = db.substrate_handle().expect("base substrat");
     assert_eq!(
         par_cid.values().map(Vec::len).sum::<usize>(),
         900,
@@ -931,10 +1076,10 @@ fn window_parite() {
     froid_chaud(
         "gql:window_2d(300/communauté)",
         900,
-        || (),
-        |_| {
+        base_fenetre,
+        |(_, base, _)| {
             gql(
-                &db,
+                base,
                 "CALL obrain.window_2d(7, 0, 65535, 0, 4294967295) YIELD node_id RETURN node_id",
             );
         },
@@ -945,28 +1090,61 @@ fn window_parite() {
 // 9. Ouvertures froide / chaude d'une base substrat (CDC rechargé)
 // ============================================================================
 
+/// Témoin STRICT, non chronométré : après `close()` puis réouverture, la
+/// fenêtre CDC relue doit égaler la fenêtre en mémoire. **Rouge mesuré** sur
+/// b4f086d7 : 12 188 en mémoire → 12 176/12 181 relus (2 000 nœuds) ; 1 406 →
+/// 1 390 (200 nœuds) ; `drop` seul ou `close()` : même perte. Cause lue :
+/// `CdcLog::persist_event` avale l'erreur d'append (`let _ = p.append(event)`,
+/// cdc.rs) — hypothèse de lecture, non démontrée. Propriétaire : lot moteur CDC.
+#[test]
+fn cdc_reouverture_parite() {
+    let m = monde(2000);
+    let chemin = m.chemin.clone();
+    let taille = m.taille;
+    let attendu = evt_rust(&m.db, false, false, usize::MAX).len();
+    let _td = m._td;
+    m.db.close().expect("close");
+    drop(m.db);
+
+    let db = ObrainDB::open_substrate(&chemin).expect("réouverture");
+    let apres = evt_rust(&db, false, false, usize::MAX).len();
+    ecrire_ligne(&format!(
+        "{{\"type\":\"observation\",\"sonde\":\"cdc_reouverture\",\"taille\":{taille},\
+         \"evenements_avant_close\":{attendu},\"evenements_relus\":{apres},\"perdus\":{}}}",
+        attendu as i64 - apres as i64
+    ));
+    eprintln!("  CDC réouverture t={taille} : {apres}/{attendu} événements relus");
+    assert_eq!(apres, attendu, "fenêtre CDC relue ≠ fenêtre en mémoire");
+}
+
+/// Ouverture d'une base substrat existante : `open_substrate` puis premier
+/// `search_delta` (le CDC est rechargé à la première lecture). Indépendant de
+/// l'écart CDC ci-dessus : seule la durée est mesurée. Cache de pages OS non
+/// vidé : ce n'est pas un froid disque.
 #[test]
 fn ouverture_froide_chaude() {
     let m = monde(2000);
     let chemin = m.chemin.clone();
     let taille = m.taille;
-    let attendu = evt_rust(&m.db, false, false, CDC_RELOAD_CAP).len();
     let _td = m._td;
+    m.db.close().expect("close");
     drop(m.db);
 
-    // Parité de contenu après réouverture : le CDC persisté est relu en entier.
-    let db = ObrainDB::open_substrate(&chemin).expect("réouverture");
-    let apres = evt_gql(&db, false, false, CDC_RELOAD_CAP).len();
-    assert_eq!(apres, attendu, "fenêtre CDC après réouverture ≠ avant");
-    drop(db);
-
+    // La base se rouvre et répond : fixture valide (pas de parité CDC ici).
+    {
+        let db = ObrainDB::open_substrate(&chemin).expect("réouverture");
+        assert!(
+            !evt_gql(&db, false, false, CDC_RELOAD_CAP).is_empty(),
+            "fixture : fenêtre CDC vide après réouverture"
+        );
+    }
     if !chrono_autorise() {
         eprintln!("  CHRONO NON AUTORISE : ouverture_froide_chaude");
         return;
     }
     let mut ouv = Vec::new();
     let mut premier = Vec::new();
-    for _ in 0..5 {
+    for _ in 0..N_FROID {
         let t = Instant::now();
         let db = ObrainDB::open_substrate(&chemin).expect("open");
         ouv.push(t.elapsed().as_nanos());
@@ -979,13 +1157,13 @@ fn ouverture_froide_chaude() {
     }
     emettre(
         "open_substrate(réouverture, cache OS non vidé)",
-        "premier_appel",
+        "ouverture_repetee",
         taille,
         &mut ouv,
     );
     emettre(
         "gql:search_delta après réouverture",
-        "premier_appel",
+        "ouverture_repetee",
         taille,
         &mut premier,
     );
@@ -994,6 +1172,69 @@ fn ouverture_froide_chaude() {
 // ============================================================================
 // 10. Spatial : bornes (pas d'oracle exact ; voir la référence § 8)
 // ============================================================================
+
+/// SONDE (observation, pas de verdict) : la fenêtre CDC lue juste après une
+/// rafale d'écritures est-elle stable ? Écart constaté au premier passage de
+/// parité : sous-comptage des reversals, 202 vs 204 lignes de surprise entre
+/// deux lectures, 12 événements absents après réouverture. La sonde relit la
+/// même grandeur à quatre instants et consigne chaque valeur brute.
+#[test]
+fn sonde_coherence_cdc() {
+    for taille in TAILLES {
+        let m = monde(taille);
+        let attendu: usize = m.claims.iter().map(|(_, v)| reversals(v)).sum();
+        let releve = |db: &ObrainDB| -> [usize; 4] {
+            [
+                db.search_conflicts(0, 1_000_000)
+                    .expect("conflits")
+                    .iter()
+                    .map(|x| x.reversals)
+                    .sum(),
+                evt_rust(db, false, false, usize::MAX).len(),
+                db.search_surprise(0, 1_000_000, false)
+                    .expect("surprise")
+                    .len(),
+                db.search_relief(0, 1_000_000).expect("relief").len(),
+            ]
+        };
+        let mut obs: Vec<(&str, [usize; 4])> = Vec::new();
+        obs.push(("lecture_1", releve(&m.db)));
+        obs.push(("lecture_2", releve(&m.db)));
+        obs.push(("lecture_3_via_gql_delta", {
+            // Une lecture GQL intercalée : change-t-elle les lectures suivantes ?
+            let _ = evt_gql(&m.db, false, false, CDC_RELOAD_CAP);
+            releve(&m.db)
+        }));
+        m.db.flush_wal().expect("flush_wal");
+        obs.push(("apres_flush_wal", releve(&m.db)));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        obs.push(("apres_500ms", releve(&m.db)));
+        let chemin = m.chemin.clone();
+        let _td = m._td;
+        drop(m.db);
+        {
+            let db = ObrainDB::open_substrate(&chemin).expect("réouverture sans close");
+            obs.push(("reouverture_apres_drop", releve(&db)));
+            db.close().expect("close");
+        }
+        {
+            let db = ObrainDB::open_substrate(&chemin).expect("réouverture après close");
+            obs.push(("reouverture_apres_close", releve(&db)));
+            db.close().expect("close");
+        }
+        for (instant, [rev, evts, surp, rel]) in &obs {
+            ecrire_ligne(&format!(
+                "{{\"type\":\"observation\",\"sonde\":\"coherence_cdc\",\"taille\":{taille},\
+                 \"instant\":\"{instant}\",\"reversals_attendus\":{attendu},\"reversals_vus\":{rev},\
+                 \"evenements_vus\":{evts},\"lignes_surprise\":{surp},\"lignes_relief\":{rel}}}"
+            ));
+            eprintln!(
+                "  SONDE t={taille} {instant} : reversals {rev}/{attendu}, événements {evts}, \
+                 surprise {surp}, relief {rel}"
+            );
+        }
+    }
+}
 
 #[test]
 fn spatial_bornes() {
@@ -1075,7 +1316,8 @@ mod hybride {
 
     /// Six documents. Le classement texte et le classement vecteur DIFFÈRENT :
     /// - texte (BM25 « rust graph ») : d0 > d1 (d2…d5 ne contiennent aucun des deux mots) ;
-    /// - vecteur (cosinus à [1,0,0]) : d1 > d2 > d0 > d3 > d4 > d5.
+    /// - vecteur (cosinus à [1,0,0]) : d1 (1,0) > d2 (0,994) > d3 (0,707) >
+    ///   d4 (0,243) > {d0, d5} (0, ex æquo : leur ordre n'est pas affirmé).
     fn docs() -> (ObrainDB, Vec<NodeId>) {
         let db = ObrainDB::new_in_memory();
         let corpus: [(&str, [f32; 3]); 6] = [
@@ -1152,8 +1394,8 @@ mod hybride {
         let vecteur = appel(&db, "zzzqqq", true, k);
         let ordre_v: Vec<i64> = vecteur.iter().map(|x| x.0).collect();
         assert_eq!(
-            ordre_v[..3],
-            [id(1), id(2), id(0)],
+            ordre_v[..4],
+            [id(1), id(2), id(3), id(4)],
             "vecteur seul : classement cosinus {ordre_v:?}"
         );
 
@@ -1314,12 +1556,12 @@ mod hybride {
             assert_eq!(r.rows.len(), k, "k lignes attendues");
             let scores: Vec<f64> = r.rows.iter().map(|l| flt(&l[1])).collect();
             assert!(scores.windows(2).all(|w| w[0] >= w[1]), "score décroissant");
-            let trouves: BTreeSet<i64> = r.rows.iter().map(|l| int(&l[0])).collect();
+            let trouves: BTreeSet<i64> = r.rows.iter().map(|l| id_noeud(&l[0])).collect();
             // Cohérence du score : c'est le cosinus lui-même (pas (1+cos)/2).
             for l in &r.rows {
                 let i = ids
                     .iter()
-                    .position(|x| x.0 as i64 == int(&l[0]))
+                    .position(|x| x.0 as i64 == id_noeud(&l[0]))
                     .expect("id inconnu");
                 assert!(
                     (flt(&l[1]) - cosinus(q, &vecs[i])).abs() < 1e-4,
