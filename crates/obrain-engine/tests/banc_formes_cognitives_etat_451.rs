@@ -22,11 +22,17 @@
 //! ## Ce que le banc a appris en s'exécutant (CI du 29/11, run 46207637488)
 //!
 //! `spread` n'est pas bit à bit reproductible : le poids d'une synapse décroît
-//! dans le temps (`W(t) = W0 · 2^(-Δt/half_life)`) et la décroissance est
-//! appliquée À LA LECTURE. Deux appels consécutifs — et a fortiori GQL contre
-//! l'oracle Rust — diffèrent donc de ~1e-11 à ~1e-16 en relatif. Les
-//! comparaisons de cartes se font à `TOLERANCE_RELATIVE = 1e-9`, soit ~10^5 fois
-//! plus serré que le pas de la colonne Q0.16 qui porte le poids.
+//! dans le temps (`W(t) = W0 · 2^(-Δt / H)`) et la décroissance est appliquée À
+//! LA LECTURE. Relevé au profil debug de la CI : 1,19e-10 relatif entre GQL et
+//! l'oracle Rust (cas « lien organique »), ~1,0e-10 après réouverture, 6,8e-12
+//! entre deux `spread` consécutifs — soit un Δt de l'ordre de 100 µs pour la
+//! demi-vie de 7 jours de la fixture.
+//!
+//! La borne n'est donc PAS une constante : elle est recalculée à chaque
+//! comparaison depuis l'intervalle réellement mesuré et la demi-vie lue dans
+//! `SynapseStore::config()`, et refusée si elle dépasse le seuil de
+//! discrimination (`ECART_DISCRIMINANT`). Un témoin dédié vérifie que cette borne
+//! refuse un poids faux de 1 %, un nœud manquant et un nœud en trop.
 //!
 //! ## Exécution
 //!
@@ -175,39 +181,96 @@ fn spread_oracle(db: &ObrainDB, graines: &[NodeId], sauts: u32) -> BTreeMap<i64,
         .collect()
 }
 
-/// Tolérance des cartes d'activation.
+/// Comparaison de cartes d'activation : borne DÉRIVÉE de la fixture, pas une
+/// constante choisie à la main.
 ///
-/// Le poids d'une synapse DÉCROÎT dans le temps : `W(t) = W0 · 2^(-Δt/half_life)`
-/// (`Synapse::weight_at`, `synapse.rs`), appliqué à la LECTURE. Deux appels
-/// successifs — même à quelques microsecondes d'écart — ne peuvent donc pas être
-/// bit à bit identiques : mesuré sur la CI du 29/11, l'écart relatif entre deux
-/// lectures vaut ~1e-11, et ~1e-16 entre GQL et l'oracle Rust.
+/// Le poids d'une synapse décroît dans le temps — `W(t) = W0 · 2^(-Δt / H)`
+/// (`Synapse::weight_at`) — et la décroissance est appliquée À LA LECTURE. Deux
+/// lectures séparées de Δt diffèrent donc d'au plus `ln2 · Δt / H` en relatif :
+/// c'est une conséquence du modèle, pas du bruit de mesure.
 ///
-/// `1e-9` relatif est le bon ordre de grandeur : ~10^5 fois plus serré que le pas
-/// de la colonne Q0.16 qui porte le poids (`1/65536 ≈ 1,5e-4`), et huit ordres
-/// sous le moindre écart sémantique — un saut de trop ou une synapse manquante
-/// change une énergie d'un facteur 5, pas d'un milliardième.
-const TOLERANCE_RELATIVE: f64 = 1e-9;
+/// Relevé sur la CI du 29/11 (run 46207637488, profil debug) : entre GQL et
+/// l'oracle Rust, 1,19e-10 relatif sur le cas « lien organique » et ~1,0e-10
+/// après réouverture — soit Δt ≈ 100 µs pour une demi-vie de 7 jours. Une borne
+/// FIXE serait un pari sur l'ordonnancement : sur un runner préempté, Δt peut
+/// atteindre des dizaines de millisecondes et dépasser n'importe quelle constante
+/// raisonnable. On MESURE donc Δt autour des deux appels et on borne l'écart par
+/// `ln2 · Δt / H`, multiplié par un facteur de sécurité, avec un plancher pour
+/// l'arrondi flottant.
+///
+/// Le seuil de DISCRIMINATION est l'autre moitié du contrat : au-delà de
+/// [`ECART_DISCRIMINANT`], la borne n'interdirait plus rien d'utile — le pas de la
+/// colonne Q0.16 qui porte le poids vaut `1/65536 ≈ 1,5e-5`, et un poids faux de
+/// 1 % est 650 fois plus gros. Si la borne dépasse ce seuil, la comparaison est
+/// REFUSÉE : la machine a été trop lente entre les deux lectures pour que le
+/// verdict veuille dire quelque chose.
+const FACTEUR_SECURITE: f64 = 4.0;
+const PLANCHER_RELATIF: f64 = 1e-12;
+const ECART_DISCRIMINANT: f64 = 1e-5;
 
 fn ecart_relatif(a: f64, b: f64) -> f64 {
     (a - b).abs() / (1.0 + a.abs().max(b.abs()))
 }
 
-/// Exige la MÊME carte — mêmes nœuds activés, énergies égales à la tolérance
-/// près — et nomme le nœud fautif avec l'écart constaté.
-fn carte_proche(gauche: &BTreeMap<i64, f64>, droite: &BTreeMap<i64, f64>, contexte: &str) {
-    assert_eq!(
-        gauche.keys().collect::<Vec<_>>(),
-        droite.keys().collect::<Vec<_>>(),
-        "{contexte} : les mêmes nœuds doivent être activés (gauche {gauche:?}, droite {droite:?})"
+/// Borne d'écart admissible pour un intervalle mesuré entre les deux lectures.
+///
+/// La demi-vie est lue dans la configuration VIVANTE du store
+/// (`SynapseStore::config`), pas supposée : changer la fixture change la borne.
+fn borne_de_derive(db: &ObrainDB, intervalle: Duration) -> f64 {
+    let demi_vie = db
+        .cognitive_engine()
+        .and_then(|e| e.synapse_store())
+        .expect("store de synapses actif")
+        .config()
+        .default_half_life;
+    let derive = std::f64::consts::LN_2 * intervalle.as_secs_f64() / demi_vie.as_secs_f64();
+    let borne = (derive * FACTEUR_SECURITE).max(PLANCHER_RELATIF);
+    assert!(
+        borne <= ECART_DISCRIMINANT,
+        "borne {borne:.3e} > seuil de discrimination {ECART_DISCRIMINANT:.0e} : Δt = {intervalle:?} \
+         pour une demi-vie de {demi_vie:?} — la machine a été trop lente entre les deux lectures, \
+         la comparaison ne distinguerait plus un poids faux. Relancer."
     );
+    borne
+}
+
+/// Compare deux cartes : mêmes nœuds ACTIVÉS (égalité stricte des ensembles),
+/// puis énergies à la borne près. Rend le premier écart rencontré, sans paniquer,
+/// pour que le témoin de discrimination puisse l'interroger directement.
+fn ecart_de_carte(
+    gauche: &BTreeMap<i64, f64>,
+    droite: &BTreeMap<i64, f64>,
+    borne: f64,
+) -> Result<(), String> {
+    if gauche.len() != droite.len() {
+        return Err(format!(
+            "ensembles de nœuds différents : {gauche:?} contre {droite:?}"
+        ));
+    }
     for (id, energie) in gauche {
-        let reference = droite[id];
-        let ecart = ecart_relatif(*energie, reference);
-        assert!(
-            ecart <= TOLERANCE_RELATIVE,
-            "{contexte} : nœud {id} — {energie} contre {reference} (écart relatif {ecart:.3e} > {TOLERANCE_RELATIVE:.0e})"
-        );
+        let Some(reference) = droite.get(id) else {
+            return Err(format!(
+                "nœud {id} activé à gauche, absent à droite ({droite:?})"
+            ));
+        };
+        let ecart = ecart_relatif(*energie, *reference);
+        if ecart > borne {
+            return Err(format!(
+                "nœud {id} — {energie} contre {reference} : écart relatif {ecart:.3e} > borne {borne:.3e}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn carte_proche(
+    gauche: &BTreeMap<i64, f64>,
+    droite: &BTreeMap<i64, f64>,
+    borne: f64,
+    contexte: &str,
+) {
+    if let Err(ecart) = ecart_de_carte(gauche, droite, borne) {
+        panic!("{contexte} : {ecart}");
     }
 }
 
@@ -222,11 +285,12 @@ fn spread_sans_lien_appris_ne_sort_pas_des_graines() {
     let db = ObrainDB::open_substrate_observed(dir.path().join("base")).expect("ouverture");
     let session = db.session();
 
-    // Le quiesce ENTRE les deux CREATE n'est pas décoratif : la règle de
-    // co-activation par défaut (`Coactivation::Batch`) apparie TOUS les nœuds
-    // touchés par un même lot (jusqu'à 50 ms). Deux CREATE enchaînés
-    // apprendraient donc une synapse, et le cas « sans lien » n'en serait plus
-    // un. Un lot par nœud ⇒ aucun couple co-activé.
+    // En mode OBSERVÉ, la co-activation suit les ARÊTES, pas les lots :
+    // `config_cognitive_pour` (`database/mod.rs`) force `batch` → `edges`, donc
+    // seule une arête co-active ses deux extrémités et un nœud créé seul
+    // n'apprend rien. Le quiesce entre les deux CREATE garde le cas vrai même si
+    // la configuration revenait à `batch`, où tous les nœuds d'un lot (50 ms)
+    // sont appariés deux à deux.
     session.execute("CREATE (:Iso {nom:'a'})").expect("nœud a");
     quiesce(&db);
     session.execute("CREATE (:Iso {nom:'b'})").expect("nœud b");
@@ -283,9 +347,11 @@ fn spread_avec_lien_appris_organique_suit_le_poids_du_store() {
         "poids de la synapse apprise = {poids} (attendu > 0)"
     );
 
+    let debut = Instant::now();
     let gql = spread_gql(&db, &[a], 1);
     let oracle = spread_oracle(&db, &[a], 1);
-    carte_proche(&gql, &oracle, "spread avec lien appris organique");
+    let borne = borne_de_derive(&db, debut.elapsed());
+    carte_proche(&gql, &oracle, borne, "spread avec lien appris organique");
 
     let energie_b = *gql
         .get(&(b.0 as i64))
@@ -305,8 +371,8 @@ fn spread_apres_reinforce_rejoint_loracle_rust() {
     let db = ObrainDB::open_substrate_observed(dir.path().join("base")).expect("ouverture");
     let session = db.session();
 
-    // Un lot par nœud (voir le test « sans lien appris ») : sans cela la
-    // synapse existerait déjà et « reinforce » ne prouverait rien.
+    // Un nœud par lot (voir le test « sans lien appris ») : la synapse ne doit
+    // pas exister avant `reinforce`, sinon le test ne prouverait rien.
     session.execute("CREATE (:Ren {nom:'a'})").expect("nœud a");
     quiesce(&db);
     session.execute("CREATE (:Ren {nom:'b'})").expect("nœud b");
@@ -335,9 +401,11 @@ fn spread_apres_reinforce_rejoint_loracle_rust() {
         nombre_synapses(&db)
     );
 
+    let debut = Instant::now();
     let gql = spread_gql(&db, &[a], 2);
     let oracle = spread_oracle(&db, &[a], 2);
-    carte_proche(&gql, &oracle, "spread après reinforce");
+    let borne = borne_de_derive(&db, debut.elapsed());
+    carte_proche(&gql, &oracle, borne, "spread après reinforce");
     assert!(
         gql.contains_key(&(b.0 as i64)),
         "b doit être atteint après renforcement"
@@ -361,14 +429,79 @@ fn spread_redonne_la_meme_carte_et_ne_mute_pas_le_store() {
     let ids = ids_etiquetes(&session, "Det");
     let avant = nombre_synapses(&db);
 
+    let debut = Instant::now();
     let premier = spread_gql(&db, &[ids[0]], 3);
     let second = spread_gql(&db, &[ids[0]], 3);
+    let borne = borne_de_derive(&db, debut.elapsed());
 
-    carte_proche(&premier, &second, "deux spread consécutifs, même graine");
+    carte_proche(
+        &premier,
+        &second,
+        borne,
+        "deux spread consécutifs, même graine",
+    );
     assert_eq!(
         nombre_synapses(&db),
         avant,
         "spread ne doit pas créer de synapse"
+    );
+}
+
+/// Le comparateur n'est pas complaisant — sans ce témoin, une borne généreuse
+/// passerait pour une preuve.
+///
+/// Trois écarts RÉELS doivent être refusés : un poids faux de 1 % (650 fois le pas
+/// de la colonne Q0.16), un nœud activé manquant, un nœud activé en trop. Et les
+/// cartes réellement produites doivent passer la MÊME borne, dans le même appel.
+#[test]
+fn le_comparateur_refuse_un_ecart_reel_de_poids_ou_d_ensemble() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = ObrainDB::open_substrate_observed(dir.path().join("base")).expect("ouverture");
+    let session = db.session();
+
+    session
+        .execute("CREATE (:Tem {nom:'a'})-[:COACT]->(:Tem {nom:'b'})")
+        .expect("arête a -> b");
+    quiesce(&db);
+
+    let ids = ids_etiquetes(&session, "Tem");
+    let (a, b) = (ids[0], ids[1]);
+
+    let debut = Instant::now();
+    let gql = spread_gql(&db, &[a], 1);
+    let oracle = spread_oracle(&db, &[a], 1);
+    let borne = borne_de_derive(&db, debut.elapsed());
+
+    assert!(
+        ecart_de_carte(&gql, &oracle, borne).is_ok(),
+        "les cartes réellement produites passent la borne : {:?}",
+        ecart_de_carte(&gql, &oracle, borne)
+    );
+
+    // 1 % sur le poids appris : c'est un poids FAUX, pas une dérive d'horloge.
+    let mut poids_faux = oracle.clone();
+    if let Some(energie) = poids_faux.get_mut(&(b.0 as i64)) {
+        *energie *= 1.01;
+    }
+    assert!(
+        ecart_de_carte(&gql, &poids_faux, borne).is_err(),
+        "un poids faux de 1 % doit être refusé (borne {borne:.3e})"
+    );
+
+    // Un nœud activé manquant : ce n'est plus la même propagation.
+    let mut noeud_manquant = oracle.clone();
+    noeud_manquant.remove(&(b.0 as i64));
+    assert!(
+        ecart_de_carte(&gql, &noeud_manquant, borne).is_err(),
+        "un nœud activé manquant doit être refusé"
+    );
+
+    // Un nœud activé en trop, à énergie faible : le piège du « presque pareil ».
+    let mut noeud_en_trop = oracle.clone();
+    noeud_en_trop.insert(b.0 as i64 + 1000, 1e-6);
+    assert!(
+        ecart_de_carte(&gql, &noeud_en_trop, borne).is_err(),
+        "un nœud activé en trop doit être refusé"
     );
 }
 
@@ -1112,9 +1245,11 @@ fn reouverture_garde_la_parite_avec_le_store_natif() {
     //    supposée.
     let ids = ids_etiquetes(&session, "Item");
     if ids.len() >= 2 {
+        let debut = Instant::now();
         let gql = spread_gql(&db, &[ids[0]], 1);
         let oracle = spread_oracle(&db, &[ids[0]], 1);
-        carte_proche(&gql, &oracle, "spread après réouverture");
+        let borne = borne_de_derive(&db, debut.elapsed());
+        carte_proche(&gql, &oracle, borne, "spread après réouverture");
         if poids_synapse(&db, ids[0], ids[1]).is_some() {
             assert!(
                 gql.contains_key(&(ids[1].0 as i64)),
