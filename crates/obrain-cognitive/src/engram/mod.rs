@@ -43,11 +43,11 @@ pub use observation::{
     ObservationId, ObservationOutcome, ResolvedState, ResultingState, SourceRevision,
 };
 
-#[cfg(feature = "substrate")]
+#[cfg(all(feature = "engram", feature = "substrate"))]
 mod formation_native;
 #[cfg(feature = "substrate")]
 mod incarnation;
-#[cfg(feature = "substrate")]
+#[cfg(all(feature = "engram", feature = "substrate"))]
 pub use formation_native::{FormationNative, FormationNativeError};
 #[cfg(all(feature = "engram", feature = "substrate"))]
 mod observation_substrate;
