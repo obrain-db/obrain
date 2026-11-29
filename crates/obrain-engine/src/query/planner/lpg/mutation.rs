@@ -947,6 +947,20 @@ impl super::Planner {
             );
         }
 
+        // Composition native (`CALL obrain.composition.*`, PR #416). LECTURE
+        // SEULE ET SANS POIGNÉE : la résolution lit le graphe par le store de
+        // la session, la même logique que `Composition` sur `ObrainDB` (voir
+        // `composition::GrapheComposition`). Aucune forme d'ÉCRITURE n'est
+        // exposée : `construct` n'est ni atomique ni sérialisé, et l'état
+        // `complete` n'est pas une publication transactionnelle.
+        if let Some(result) = crate::composition_procedure::try_execute_composition_procedure(
+            &resolved_name,
+            &call.arguments,
+            &(Arc::clone(&self.store) as Arc<dyn GraphStore>),
+        )? {
+            return self.plan_static_result(result, &call.yield_items);
+        }
+
         // Cognitive procedures (CALL obrain.cognitive.*)
         #[cfg(feature = "cognitive")]
         if let Some(engine) = &self.cognitive_engine

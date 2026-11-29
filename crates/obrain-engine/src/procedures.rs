@@ -389,7 +389,15 @@ pub fn procedures_result(registry: &BuiltinProcedures) -> AlgorithmResult {
     for ligne in crate::database::spatial_procedure::lignes_procedures() {
         result.add_row(ligne);
     }
-    #[cfg(any(feature = "hybrid-search", feature = "vector-index"))]
+    // Composition native (`obrain.composition.*`, PR #416) : toujours compilée,
+    // donc toujours déclarée. Quatre noms que `CALL` accepte déjà — les taire
+    // rendrait faux le renvoi « Use CALL obrain.procedures() ».
+    for ligne in crate::composition_procedure::lignes_procedures() {
+        result.add_row(ligne);
+    }
+    // Tri TOUJOURS appliqué : maintenant que deux familles s'ajoutent hors
+    // registre, un ordre qui dépendrait des features rendrait la liste
+    // illisible en changeant de profil de compilation.
     result.rows.sort_by(|a, b| match (&a[0], &b[0]) {
         (Value::String(x), Value::String(y)) => x.cmp(y),
         _ => std::cmp::Ordering::Equal,
