@@ -38,15 +38,19 @@ pub use store::{EngramStore, LoadReport, RejectCause, StoreError};
 mod observation;
 #[cfg(feature = "engram")]
 pub use observation::{
-    AbandonOutcome, AtomicEventLedger, CognitiveObservationAdapter, InMemoryAtomicEventLedger,
-    LedgerOutcome, ObservationDefinition, ObservationId, ObservationOutcome, ResolvedState,
-    ResultingState, SourceRevision,
+    AbandonOutcome, AtomicEventLedger, CognitiveObservationAdapter, FormationNativeEtat,
+    FormationNativeLecture, InMemoryAtomicEventLedger, LedgerOutcome, ObservationDefinition,
+    ObservationId, ObservationOutcome, ResolvedState, ResultingState, SourceRevision,
 };
 
+#[cfg(all(feature = "engram", feature = "substrate"))]
+mod formation_native;
 #[cfg(feature = "substrate")]
 mod incarnation;
 #[cfg(feature = "substrate")]
 pub use incarnation::{ErreurLectureNative, EtatNatifVivant, lire_etat_natif_vivant};
+#[cfg(all(feature = "engram", feature = "substrate"))]
+pub use formation_native::{FormationNative, FormationNativeError};
 #[cfg(all(feature = "engram", feature = "substrate"))]
 mod observation_substrate;
 #[cfg(all(feature = "engram", feature = "substrate"))]

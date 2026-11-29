@@ -182,11 +182,17 @@ impl CdcLog {
     /// DÉDUPLICATION : un même process peut avoir `record`é des événements
     /// AVANT la première lecture (écrivain + search_delta en session) — ces
     /// événements sont déjà en mémoire ET dans la zone. On n'importe donc que
-    /// les événements de la zone ABSENTS de la mémoire, et l'identité comparée
-    /// est l'ÉVÉNEMENT ENTIER (voir [`DedupCdc`]) : l'ancienne clé
-    /// `(entity_id, epoch, timestamp)` effaçait les écritures multiples d'une
+    /// les OCCURRENCES de la zone qui excèdent celles de la mémoire, et
+    /// l'identité comparée est l'ÉVÉNEMENT ENTIER (voir [`DedupCdc`]) : l'ancienne
+    /// clé `(entity_id, epoch, timestamp)` effaçait les écritures multiples d'une
     /// même milliseconde — un cinquième des événements d'une rafale, et les
     /// contradictions avec eux.
+    ///
+    /// (2026-11-29, #458) MULTIENSEMBLE, PAS ENSEMBLE : deux occurrences égales
+    /// (la rafale `1, 2, 1, 2, 1` d'une même milliseconde écrit deux fois `1→2`)
+    /// sont deux événements. La sémantique d'ensemble en gardait une seule à la
+    /// relecture : 397 événements à chaud, 360 relus sur Linux x64 (run
+    /// 46219115129), où le fsync rapide multiplie les ex æquo.
     fn ensure_history_loaded(&self) {
         if self
             .history_loaded
@@ -209,7 +215,7 @@ impl CdcLog {
             let mut deja = DedupCdc::default();
             for vec in events.values() {
                 for ev in vec {
-                    deja.deja_connu(ev);
+                    deja.connaitre(ev);
                 }
             }
             let mut max_ts = self
@@ -217,8 +223,8 @@ impl CdcLog {
                 .load(std::sync::atomic::Ordering::Relaxed);
             let mut importes = 0usize;
             for (_ts, mut ev) in loaded {
-                if !deja.neuf(&ev) {
-                    continue; // EXACTEMENT le même événement, déjà en mémoire
+                if deja.apparier(&ev) {
+                    continue; // la MÊME occurrence, déjà en mémoire
                 }
                 // (2026-09-05) RÉTENTION LÉGÈRE au rechargement : la zone
                 // garde tout ; la vue mémoire ne retient les payloads
@@ -258,7 +264,23 @@ impl CdcLog {
                 let mut by = self.by_ts.lock();
                 by.clear();
                 by.extend(rebuilt);
-                by.sort_unstable_by_key(|(t, _, _)| *t);
+                // (2026-11-29, tâche a60ba9b2) Tri DÉTERMINISTE de l'index
+                // temporel : `sort_unstable_by_key(|t|)` réordonne les événements
+                // de MÊME milliseconde (tri instable + entrée HashMap arbitraire).
+                // `search_conflicts` est sensible à l'ordre (reversal A→B→A) :
+                // deux écritures de la même (entité, propriété) dans la même ms
+                // perdaient leur ordre d'append et le comptage sous-comptait
+                // (banc #451 : 30/39 reversals vus au lieu de 39). La clé
+                // (ts, nature, id, idx) est unique par événement : l'ordre est
+                // déterministe et préserve l'ordre d'append par entité
+                // (idx croissant) — rien ne change hors égalité de timestamp.
+                by.sort_unstable_by_key(|(t, ent, idx)| {
+                    let (nature, id) = match ent {
+                        EntityId::Node(n) => (0u8, n.as_u64()),
+                        EntityId::Edge(e) => (1u8, e.as_u64()),
+                    };
+                    (*t, nature, id, *idx)
+                });
             }
         }
         self.history_loaded
@@ -518,9 +540,9 @@ impl CdcLog {
         for mut ev in zone_events {
             // Rétention légère — miroir exact de `ensure_history_loaded`.
             retenir_leger(&mut ev);
-            if !deja.neuf(&ev) {
-                continue;
-            }
+            // Chaque frame de la zone est une occurrence : aucune n'en efface
+            // une autre (deux écritures égales d'une même milliseconde comptent).
+            deja.connaitre(&ev);
             if filter(&ev) {
                 results.push(ev);
             }
@@ -542,8 +564,8 @@ impl CdcLog {
                 // fois (`DedupCdc` compare l'événement entier).
                 let mut vu = event.clone();
                 retenir_leger(&mut vu);
-                if !deja.neuf(&vu) {
-                    continue;
+                if deja.apparier(&vu) {
+                    continue; // la MÊME occurrence, déjà lue dans la zone
                 }
                 if filter(&vu) {
                     results.push(vu);
@@ -618,6 +640,9 @@ struct DedupGroupe {
     par_hachage: std::collections::HashMap<u64, Vec<usize>>,
     /// Les événements acceptés (source de vérité de l'égalité).
     vus: Vec<ChangeEvent>,
+    /// Pour chaque position de `vus` : occurrences connues de la première
+    /// source pas encore appariées à la seconde (multiensemble, pas ensemble).
+    libres: Vec<usize>,
 }
 
 /// Un hachage STABLE et déterministe des champs qui décident de l'égalité.
@@ -649,31 +674,58 @@ fn hachage_fin(ev: &ChangeEvent) -> u64 {
 }
 
 impl DedupCdc {
-    /// Enregistre `ev` s'il n'a jamais été vu ; rend `true` dans ce cas.
+    /// Position, dans le groupe, de l'événement ÉGAL à `ev` (s'il est connu).
     ///
-    /// Rend `false` quand l'événement est **exactement** celui déjà vu — et non
-    /// quand il lui ressemble : c'est toute la différence entre dédupliquer et
-    /// effacer.
-    fn neuf(&mut self, ev: &ChangeEvent) -> bool {
+    /// Seuls les événements qui HACHENT pareil sont comparés : le coût ne dépend
+    /// pas de la taille du groupe, seulement des collisions.
+    fn position(groupe: &DedupGroupe, h: u64, ev: &ChangeEvent) -> Option<usize> {
+        groupe
+            .par_hachage
+            .get(&h)?
+            .iter()
+            .copied()
+            .find(|i| groupe.vus[*i] == *ev)
+    }
+
+    /// Enregistre UNE occurrence de `ev` lue dans la première source.
+    ///
+    /// Deux occurrences égales (même nœud, même milliseconde, même avant/après :
+    /// la rafale `1, 2, 1, 2, 1` écrit deux fois `1→2`) sont DEUX événements :
+    /// on les compte, on ne les fusionne pas.
+    fn connaitre(&mut self, ev: &ChangeEvent) {
         let cle = (ev.entity_id, ev.epoch, ev.timestamp);
         let h = hachage_fin(ev);
         let groupe = self.par_cle.entry(cle).or_default();
-        if let Some(candidats) = groupe.par_hachage.get(&h) {
-            // Seuls les événements qui HACHENT pareil sont comparés : le coût ne
-            // dépend plus de la taille du groupe, seulement des collisions.
-            if candidats.iter().any(|i| groupe.vus[*i] == *ev) {
-                return false;
-            }
+        if let Some(i) = Self::position(groupe, h, ev) {
+            groupe.libres[i] += 1;
+            return;
         }
         let position = groupe.vus.len();
         groupe.vus.push(ev.clone());
+        groupe.libres.push(1);
         groupe.par_hachage.entry(h).or_default().push(position);
-        true
     }
 
-    /// Marque un événement DÉJÀ connu (pré-remplissage), sans le rendre.
-    fn deja_connu(&mut self, ev: &ChangeEvent) {
-        let _ = self.neuf(ev);
+    /// Apparie `ev`, lu dans la seconde source, à une occurrence connue encore
+    /// libre. Rend `true` quand c'est la MÊME occurrence lue des deux côtés (à ne
+    /// pas recompter), `false` quand c'est une occurrence de plus (à garder).
+    ///
+    /// Résultat : chaque événement apparaît `max(n_première, n_seconde)` fois —
+    /// le multiensemble exact, ni l'ensemble (perte des ex æquo), ni la somme
+    /// (double compte mémoire + zone).
+    fn apparier(&mut self, ev: &ChangeEvent) -> bool {
+        let cle = (ev.entity_id, ev.epoch, ev.timestamp);
+        let Some(groupe) = self.par_cle.get_mut(&cle) else {
+            return false;
+        };
+        let h = hachage_fin(ev);
+        match Self::position(groupe, h, ev) {
+            Some(i) if groupe.libres[i] > 0 => {
+                groupe.libres[i] -= 1;
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -899,5 +951,165 @@ mod tests {
                 .is_empty(),
             "résultat attendu"
         );
+    }
+
+    /// (2026-11-29, #458, run 46219115129) DEUX OCCURRENCES IDENTIQUES SONT DEUX
+    /// ÉVÉNEMENTS. La rafale `status = 1, 2, 1, 2, 1` sur un même nœud produit
+    /// deux fois `1→2` et deux fois `2→1` ; quand elles tombent dans la même
+    /// milliseconde (même epoch), elles sont égales champ à champ. Une
+    /// déduplication à sémantique d'ENSEMBLE n'en garde qu'une à la relecture :
+    /// 397 événements à chaud, 360 relus sur Linux x64 (fsync rapide, beaucoup
+    /// d'ex æquo), 397/397 sur Mac (fsync ~10 ms, presque aucun ex æquo).
+    ///
+    /// Ce témoin fixe les ex æquo à la main : il ne dépend pas de la vitesse du
+    /// disque. Le contrat est le multiensemble : chaque source compte, et une
+    /// même occurrence lue des deux côtés (mémoire ET zone) ne compte qu'une fois.
+    #[test]
+    fn test_occurrences_identiques_conservees_multiensemble() {
+        use crate::cdc_persist::CdcPersist;
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(
+            obrain_substrate::SubstrateStore::create(dir.path().join("cdc_multi")).unwrap(),
+        );
+        let maj = |avant: i64, apres: i64| {
+            let mut b = HashMap::new();
+            b.insert("status".to_string(), Value::Int64(avant));
+            let mut a = HashMap::new();
+            a.insert("status".to_string(), Value::Int64(apres));
+            ChangeEvent {
+                entity_id: EntityId::Node(NodeId::new(10)),
+                kind: ChangeKind::Update,
+                epoch: EpochId(4),
+                timestamp: 1_000,
+                before: Some(b),
+                after: Some(a),
+            }
+        };
+        // Même nœud, même epoch, même milliseconde : 1→2, 2→1, 1→2, 2→1.
+        let rafale = [maj(1, 2), maj(2, 1), maj(1, 2), maj(2, 1)];
+
+        let ecrivain = CdcLog::new();
+        ecrivain.attach_persist(CdcPersist::open(std::sync::Arc::clone(&store)));
+        for ev in &rafale {
+            ecrivain.record(ev.clone());
+        }
+
+        // `since` = 1 000 : couvert par l'index de queue, donc VRAIE voie froide
+        // (`since` = 0, plus vieux que la queue, retomberait sur le rechargement).
+        // Les quatre comptes sont relevés AVANT d'asserter : un rouge montre
+        // d'un coup quels chemins perdent des occurrences.
+        //
+        // (1) Même process, voie froide : mémoire ET zone portent les 4
+        //     occurrences → 4, ni 2 (ensemble) ni 8 (somme).
+        let froid_meme = ecrivain.changes_since_timestamp(1_000, |_| true).len();
+        let froid_meme_sans_recharge = !ecrivain
+            .history_loaded
+            .load(std::sync::atomic::Ordering::Relaxed);
+        // (2) Même process, rechargement de la fenêtre : la zone ne double pas
+        //     la mémoire.
+        ecrivain.ensure_history_loaded();
+        let recharge_meme = ecrivain.event_count();
+        // (3) Process neuf (mémoire vide), voie froide par l'index de queue.
+        let relecteur = CdcLog::new();
+        relecteur.attach_persist(CdcPersist::open(std::sync::Arc::clone(&store)));
+        let froid_neuf = relecteur.changes_since_timestamp(1_000, |_| true).len();
+        let froid_neuf_sans_recharge = !relecteur
+            .history_loaded
+            .load(std::sync::atomic::Ordering::Relaxed);
+        // (4) Process neuf, rechargement de la fenêtre.
+        let recharge = CdcLog::new();
+        recharge.attach_persist(CdcPersist::open(std::sync::Arc::clone(&store)));
+        recharge.ensure_history_loaded();
+        let recharge_neuf = recharge.event_count();
+
+        // Garde du protocole : les deux lectures « voie froide » ont bien été
+        // servies par l'index de queue, sans retomber sur le rechargement.
+        assert!(
+            froid_meme_sans_recharge && froid_neuf_sans_recharge,
+            "voie froide réellement exercée (même process={froid_meme_sans_recharge}, \
+             process neuf={froid_neuf_sans_recharge})"
+        );
+        let releves = [froid_meme, recharge_meme, froid_neuf, recharge_neuf];
+        eprintln!(
+            "occurrences relues (attendu 4 partout) : voie froide même process={froid_meme}, \
+             rechargement même process={recharge_meme}, voie froide process neuf={froid_neuf}, \
+             rechargement process neuf={recharge_neuf}"
+        );
+        assert_eq!(
+            releves,
+            [4, 4, 4, 4],
+            "[voie froide même process, rechargement même process, \
+             voie froide process neuf, rechargement process neuf] : \
+             chaque occurrence une fois, aucune perdue"
+        );
+    }
+
+    /// (2026-11-29, tâche a60ba9b2) TÉMOIN INDÉPENDANT DE L'ORDRE : des
+    /// événements de MÊME milliseconde sur une même entité doivent être relus
+    /// dans l'ordre d'append après rechargement. Le jeu est DISCRIMINANT :
+    /// plusieurs entités aux timestamps ENTRELACÉS (ts = 1000 + (i % 4)) rendent
+    /// l'entrée de l'index temporel non triée, si bien que l'ancien tri
+    /// `sort_unstable_by_key(|t|)` partitionne et réordonne les événements de
+    /// même milliseconde — `search_conflicts`, ordre-sensible, sous-compte
+    /// (banc #451 : 30/39 au lieu de 39). Verdict mesuré : ROUGE sur 48e7e345
+    /// (entité 2 réordonnée [2007,2008,2001..2006]), VERT avec le tri
+    /// déterministe. Un jeu mono-entité à ts tous égaux est « déjà trié » et
+    /// l'ancien tri n'y touche pas (faux négatif).
+    #[test]
+    fn test_rechargement_preserve_ordre_meme_milliseconde() {
+        use crate::cdc_persist::CdcPersist;
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            obrain_substrate::SubstrateStore::create(dir.path().join("cdc_meme_ms")).unwrap();
+        let persist = CdcPersist::open(std::sync::Arc::new(store));
+        let n_entites: i64 = 16;
+        let par_entite: i64 = 8;
+        for i in 0..n_entites {
+            let eid = NodeId::new((i + 1) as u64);
+            for j in 0..par_entite {
+                let v = i * 1000 + j; // payload unique, croissant dans l'append
+                let mut before = HashMap::new();
+                before.insert("x".to_string(), Value::Int64(v));
+                let mut after = HashMap::new();
+                after.insert("x".to_string(), Value::Int64(v + 1));
+                persist
+                    .append(&ChangeEvent {
+                        entity_id: EntityId::Node(eid),
+                        kind: ChangeKind::Update,
+                        epoch: EpochId(i as u64), // même epoch par entité (rafale)
+                        timestamp: 1_000 + (i % 4) as u64, // timestamps ENTRELACÉS
+                        before: Some(before),
+                        after: Some(after),
+                    })
+                    .unwrap();
+            }
+        }
+        // Réouverture simulée : log neuf, persistor attaché, rechargement lazy.
+        let log = CdcLog::new();
+        log.attach_persist(persist);
+        let got = log.changes_since_timestamp(0, |_| true);
+        assert_eq!(
+            got.len(),
+            (n_entites * par_entite) as usize,
+            "aucun événement perdu au rechargement"
+        );
+        // Pour chaque entité, la séquence des payloads doit rester l'ordre
+        // d'append (valeurs croissantes), indépendamment de l'entrelacement ts.
+        for i in 0..n_entites {
+            let eid = (i + 1) as u64;
+            let vals: Vec<i64> = got
+                .iter()
+                .filter(|e| matches!(e.entity_id, EntityId::Node(NodeId(id)) if id == eid))
+                .map(|e| match e.after.as_ref().and_then(|m| m.values().next()) {
+                    Some(Value::Int64(v)) => *v,
+                    other => panic!("payload attendu Int64, got {other:?}"),
+                })
+                .collect();
+            let attendu: Vec<i64> = (0..par_entite).map(|j| i * 1000 + j + 1).collect();
+            assert_eq!(
+                vals, attendu,
+                "entité {i} : ordre d'append préservé après rechargement"
+            );
+        }
     }
 }

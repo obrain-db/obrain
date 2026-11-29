@@ -34,6 +34,7 @@ pub mod cognitive_procedures;
 #[cfg(feature = "cognitive")]
 pub mod cognitive_udfs;
 pub mod composition;
+pub mod composition_procedure;
 pub mod config;
 pub mod database;
 #[cfg(feature = "embed")]
