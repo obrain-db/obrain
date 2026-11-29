@@ -225,6 +225,9 @@ fn borne_de_derive(db: &ObrainDB, intervalle: Duration) -> f64 {
         .default_half_life;
     let derive = std::f64::consts::LN_2 * intervalle.as_secs_f64() / demi_vie.as_secs_f64();
     let borne = (derive * FACTEUR_SECURITE).max(PLANCHER_RELATIF);
+    // Profil exact : ce que la machine a réellement laissé s'écouler entre les
+    // deux lectures, et la borne qui en découle. Visible avec `--nocapture`.
+    println!("borne d'écart : Δt = {intervalle:?}, demi-vie = {demi_vie:?}, borne = {borne:.3e}");
     assert!(
         borne <= ECART_DISCRIMINANT,
         "borne {borne:.3e} > seuil de discrimination {ECART_DISCRIMINANT:.0e} : Δt = {intervalle:?} \
