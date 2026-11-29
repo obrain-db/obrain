@@ -151,6 +151,31 @@ fn cognitive_search_une_limite_negative_est_refusee_en_la_nommant() {
 }
 
 #[test]
+fn cognitive_search_un_flottant_negatif_est_refuse_en_le_nommant() {
+    let db = base();
+    for forme in ["-2.5", "-2.0"] {
+        let message = cognitive_search(&db, forme).expect_err("un flottant négatif est un refus");
+        assert!(
+            message.contains("limit") && message.contains(&forme[1..]),
+            "le refus nomme la clé et la valeur reçue ({forme}) : {message}"
+        );
+    }
+}
+
+#[test]
+fn cognitive_search_la_negation_d_un_autre_type_est_refusee_en_la_nommant() {
+    // Le parseur accepte `-` devant toute expression unaire et le lieur
+    // type la négation en `Any` : `-'dix'` atteint bien la procédure.
+    let db = base();
+    let message =
+        cognitive_search(&db, "-'dix'").expect_err("la négation d'une chaîne n'est pas une limite");
+    assert!(
+        message.contains("limit"),
+        "le refus nomme la clé : {message}"
+    );
+}
+
+#[test]
 fn cognitive_search_une_limite_d_un_autre_type_est_refusee_en_la_nommant() {
     let db = base();
     let message = cognitive_search(&db, "'dix'").expect_err("une chaîne n'est pas une limite");
