@@ -48,7 +48,8 @@ fn decoder_hex(hex: &str) -> (WalPayload, usize) {
 
 /// Héritée. 0x5A, variante bincode 0x36. Ancre : garantit que le format
 /// général (en-tête, CRC, bincode fixint) n'a pas dérivé.
-const FIXTURE_TX_ANNULEE: &str = "0c0000005a0000000100000000000000000000000000000080d0cf61360000000700000000000000";
+const FIXTURE_TX_ANNULEE: &str =
+    "0c0000005a0000000100000000000000000000000000000080d0cf61360000000700000000000000";
 
 /// RÉSERVÉE, jamais émise. 0x75, variante bincode 0x37. Interdit tout
 /// décalage de l'indice par retrait ou insertion.
