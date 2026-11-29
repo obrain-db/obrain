@@ -1885,6 +1885,18 @@ mod tests {
         assert!(!s.ricci_formule_a_jour());
     }
 
+    #[test]
+    fn refresh_all_ricci_refuse_l_ecriture_partagee() {
+        let (td, s) = store();
+        drop(s);
+        let s = SubstrateStore::open_shared_write(td.path().join("ricci")).unwrap();
+        let err = refresh_all_ricci(&s).unwrap_err();
+        assert!(
+            err.to_string().contains("écriture exclusive"),
+            "message inattendu : {err}"
+        );
+    }
+
     /// Trefoil graph — three triangles `{A1,A2,A3}`, `{B1,B2,B3}`,
     /// `{C1,C2,C3}`, linked pairwise by a single bridge edge
     /// `A1-B1`, `B2-C1`, `C2-A2`.
