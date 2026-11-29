@@ -1475,7 +1475,7 @@ impl ObrainDB {
             let db = if is_read_only {
                 Self::open_substrate_read_only(db_path)?
             } else {
-                Self::open_substrate_inner(db_path, false, observe)?
+                Self::open_substrate_inner(db_path, OuvertureSubstrat::OuCreer, observe)?
             };
             // (2026-08-31) FIX READ-ONLY PERDU SUR LE CHEMIN SUBSTRATE.
             //
