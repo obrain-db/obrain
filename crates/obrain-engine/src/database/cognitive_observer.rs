@@ -387,4 +387,47 @@ mod tests {
             tache.abort();
         }
     }
+
+    /// Après la fermeture, `vider` (la tâche périodique peut encore tirer) et
+    /// une seconde `fermer` (fermeture répétée de la base) ne publient RIEN :
+    /// le dernier lot est déjà parti, il n'y a plus de tampon à vider.
+    #[test]
+    fn apres_fermeture_ni_vider_ni_refermer_ne_publient() {
+        use obrain_substrate::StoreMutationObserver as _;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime de test");
+        let bus = Arc::new(MutationBus::with_capacity(16));
+        let mut abonne = bus.subscribe();
+        let (obs, tache) = CognitiveObserver::tamponne(
+            &bus,
+            Some(runtime.handle().clone()),
+            std::time::Duration::from_secs(3600),
+        );
+
+        obs.node_created(NodeId::new(1), 0);
+        obs.fermer();
+        assert_eq!(
+            bus.total_events_published(),
+            1,
+            "le reste part à la fermeture"
+        );
+        assert_eq!(abonne.try_recv().expect("lot de fermeture").len(), 1);
+
+        obs.vider();
+        obs.fermer();
+        assert_eq!(
+            bus.total_events_published(),
+            1,
+            "ni vider ni une seconde fermeture ne publient après la fermeture"
+        );
+        assert!(abonne.try_recv().is_err(), "aucun lot de plus sur le bus");
+        assert_eq!(obs.en_attente(), 0);
+
+        if let Some(tache) = tache {
+            tache.abort();
+        }
+    }
 }

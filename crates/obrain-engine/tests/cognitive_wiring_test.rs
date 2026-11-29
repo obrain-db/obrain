@@ -258,3 +258,26 @@ fn le_commit_n_attend_pas_le_dispatch_des_listeners() {
         "200 nœuds énergisés"
     );
 }
+
+/// Une base cognitive NON observée (`open_substrate`) a son moteur et son
+/// runtime, mais ni observateur ni tâche de vidage : sa fermeture n'a rien à
+/// fermer de ce côté, ne publie rien, et rend `Ok`.
+#[test]
+fn une_base_cognitive_non_observee_se_ferme_sans_observateur_ni_vidage() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let db = ObrainDB::open_substrate(td.path().join("kb")).expect("ouverture non observée");
+    assert!(
+        db.cognitive_engine().is_some(),
+        "le moteur cognitif existe aussi sans observation"
+    );
+    db.session()
+        .execute("CREATE (:Fermee {nom:'a'})-[:LIEN]->(:Fermee {nom:'b'})")
+        .expect("écriture");
+    assert_eq!(
+        db.cognitive_events_published(),
+        0,
+        "sans observateur, aucune mutation n'est publiée sur le bus"
+    );
+    db.close().expect("fermeture sans observateur ni vidage");
+    assert_eq!(db.cognitive_events_dispatched(), 0, "rien à traiter");
+}

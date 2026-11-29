@@ -547,3 +547,47 @@ fn merge_relation_sous_transaction_declare_et_refuse_une_autre_transaction() {
         "le refus n'a rien déclaré de plus"
     );
 }
+
+/// Une transaction SANS traqueur de conflits (le cas d'un opérateur construit
+/// hors planificateur, ou d'un appelant qui ne déclare pas ses écritures) :
+/// la création reste versionnée et le résultat est le même, il n'y a
+/// simplement personne à qui déclarer l'écriture.
+#[test]
+fn merge_sous_transaction_sans_traqueur_cree_le_noeud_et_la_relation() {
+    let store: Arc<dyn GraphStoreMut> = Arc::new(SubstrateStore::open_tempfile().unwrap());
+    let tx = TransactionId::new(46);
+
+    let mut noeud = MergeOperator::new(
+        Arc::clone(&store),
+        None,
+        config_noeud(vec![], vec![("name", Value::String("Lou".into()))]),
+    )
+    .with_transaction_context(store.current_epoch(), Some(tx));
+    let cree = noeud_de(&noeud.next().unwrap().expect("un chunk"));
+    let lu = store
+        .get_node(cree)
+        .expect("le nœud créé sans traqueur est lisible");
+    assert!(lu.has_label("Person"));
+    assert_eq!(
+        lu.properties.get(&PropertyKey::new("name")),
+        Some(&Value::String("Lou".into()))
+    );
+
+    let autre = store.create_node(&["Person"]);
+    let mut relation = MergeRelationshipOperator::new(
+        Arc::clone(&store),
+        Box::new(UneLigne {
+            src: cree,
+            dst: autre,
+            servi: false,
+        }),
+        config_arete(vec![("poids", Value::Int64(3))], vec![]),
+    )
+    .with_transaction_context(store.current_epoch(), Some(tx));
+    let arete = arete_de(&relation.next().unwrap().expect("un chunk"));
+    assert_eq!(
+        store.edges_from(cree, Direction::Outgoing),
+        vec![(autre, arete)],
+        "une seule arête, celle rendue par l'opérateur"
+    );
+}

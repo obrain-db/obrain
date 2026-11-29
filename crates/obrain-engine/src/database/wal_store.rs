@@ -933,6 +933,31 @@ mod tests {
         assert_eq!(wal.record_count(), 1);
     }
 
+    /// MERGE interroge `edge_created_by_other_transaction` avant d'appliquer
+    /// `ON MATCH` : à travers le WAL, la réponse doit être celle du store
+    /// interne — l'auteur de l'arête n'est pas « autre », une autre
+    /// transaction l'est — et la question n'écrit rien au WAL.
+    #[test]
+    fn edge_created_by_other_transaction_delegue_au_store_interne() {
+        let (ws, wal) = setup();
+        let epoch = ws.current_epoch();
+        let auteur = TransactionId::new(7);
+        let a = ws.create_node(&["Node"]);
+        let b = ws.create_node(&["Node"]);
+        let eid = ws.create_edge_versioned(a, b, "KNOWS", epoch, auteur);
+        let journal = wal.record_count();
+
+        assert!(
+            !ws.edge_created_by_other_transaction(eid, auteur),
+            "l'auteur de l'arête n'est pas une autre transaction"
+        );
+        assert!(
+            ws.edge_created_by_other_transaction(eid, TransactionId::new(8)),
+            "une autre transaction voit l'arête comme créée par autrui"
+        );
+        assert_eq!(wal.record_count(), journal, "une question n'écrit rien");
+    }
+
     #[test]
     fn create_edge_versioned_delegates_and_logs() {
         let (ws, wal) = setup();
