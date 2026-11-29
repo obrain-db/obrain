@@ -53445,9 +53445,11 @@ thread_local! {
 /// (et non `thread_local!`) : le fil qui construit n'est pas celui qui pose la
 /// sonde. Le `Mutex` sert à pouvoir la poser/retirer d'un test à l'autre.
 #[cfg(test)]
-#[allow(clippy::type_complexity)]
+type SondeCreationNoeud = Box<dyn Fn(u32) + Send>;
+
+#[cfg(test)]
 static APRES_CREATION_NOEUD_ATOMIQUE: std::sync::OnceLock<
-    std::sync::Mutex<Option<Box<dyn Fn(u32) + Send>>>,
+    std::sync::Mutex<Option<SondeCreationNoeud>>,
 > = std::sync::OnceLock::new();
 
 #[cfg(test)]
