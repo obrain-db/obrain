@@ -918,13 +918,16 @@ mod tests {
     }
 
     /// (2026-11-29, tâche a60ba9b2) TÉMOIN INDÉPENDANT DE L'ORDRE : des
-    /// événements de MÊME milliseconde (et même epoch) sur la même entité,
-    /// avec des payloads distincts, doivent être relus dans l'ordre d'append
-    /// après rechargement. Sans le tri déterministe de `by_ts`, l'index
-    /// temporel réordonne ces événements (sort instable sur entrée HashMap) et
-    /// `search_conflicts`, ordre-sensible, sous-compte. Le témoin force les
-    /// timestamps égaux (au lieu d'attendre une collision d'horloge murale) et
-    /// vérifie la séquence des payloads à la réouverture (rechargement lazy).
+    /// événements de MÊME milliseconde sur une même entité doivent être relus
+    /// dans l'ordre d'append après rechargement. Le jeu est DISCRIMINANT :
+    /// plusieurs entités aux timestamps ENTRELACÉS (ts = 1000 + (i % 4)) rendent
+    /// l'entrée de l'index temporel non triée, si bien que l'ancien tri
+    /// `sort_unstable_by_key(|t|)` partitionne et réordonne les événements de
+    /// même milliseconde — `search_conflicts`, ordre-sensible, sous-compte
+    /// (banc #451 : 30/39 au lieu de 39). Verdict mesuré : ROUGE sur 48e7e345
+    /// (entité 2 réordonnée [2007,2008,2001..2006]), VERT avec le tri
+    /// déterministe. Un jeu mono-entité à ts tous égaux est « déjà trié » et
+    /// l'ancien tri n'y touche pas (faux négatif).
     #[test]
     fn test_rechargement_preserve_ordre_meme_milliseconde() {
         use crate::cdc_persist::CdcPersist;
@@ -932,41 +935,54 @@ mod tests {
         let store =
             obrain_substrate::SubstrateStore::create(dir.path().join("cdc_meme_ms")).unwrap();
         let persist = CdcPersist::open(std::sync::Arc::new(store));
-        let n = 32i64;
-        for i in 0..n {
-            let mut before = HashMap::new();
-            before.insert("x".to_string(), Value::Int64(i));
-            let mut after = HashMap::new();
-            after.insert("x".to_string(), Value::Int64(i + 1));
-            persist
-                .append(&ChangeEvent {
-                    entity_id: EntityId::Node(NodeId::new(7)),
-                    kind: ChangeKind::Update,
-                    epoch: EpochId(1), // même epoch, comme une rafale d'écritures
-                    timestamp: 1_000,  // même milliseconde (forcée)
-                    before: Some(before),
-                    after: Some(after),
-                })
-                .unwrap();
+        let n_entites: i64 = 16;
+        let par_entite: i64 = 8;
+        for i in 0..n_entites {
+            let eid = NodeId::new((i + 1) as u64);
+            for j in 0..par_entite {
+                let v = i * 1000 + j; // payload unique, croissant dans l'append
+                let mut before = HashMap::new();
+                before.insert("x".to_string(), Value::Int64(v));
+                let mut after = HashMap::new();
+                after.insert("x".to_string(), Value::Int64(v + 1));
+                persist
+                    .append(&ChangeEvent {
+                        entity_id: EntityId::Node(eid),
+                        kind: ChangeKind::Update,
+                        epoch: EpochId(i as u64), // même epoch par entité (rafale)
+                        timestamp: 1_000 + (i % 4) as u64, // timestamps ENTRELACÉS
+                        before: Some(before),
+                        after: Some(after),
+                    })
+                    .unwrap();
+            }
         }
         // Réouverture simulée : log neuf, persistor attaché, rechargement lazy.
         let log = CdcLog::new();
         log.attach_persist(persist);
         let got = log.changes_since_timestamp(0, |_| true);
-        assert_eq!(got.len(), n as usize, "aucun événement perdu au rechargement");
-        let vals: Vec<i64> = got
-            .iter()
-            .map(|e| {
-                match e.after.as_ref().and_then(|m| m.values().next()) {
+        assert_eq!(
+            got.len(),
+            (n_entites * par_entite) as usize,
+            "aucun événement perdu au rechargement"
+        );
+        // Pour chaque entité, la séquence des payloads doit rester l'ordre
+        // d'append (valeurs croissantes), indépendamment de l'entrelacement ts.
+        for i in 0..n_entites {
+            let eid = (i + 1) as u64;
+            let vals: Vec<i64> = got
+                .iter()
+                .filter(|e| matches!(e.entity_id, EntityId::Node(NodeId(id)) if id == eid))
+                .map(|e| match e.after.as_ref().and_then(|m| m.values().next()) {
                     Some(Value::Int64(v)) => *v,
                     other => panic!("payload attendu Int64, got {other:?}"),
-                }
-            })
-            .collect();
-        assert_eq!(
-            vals,
-            (1..=n).collect::<Vec<i64>>(),
-            "ordre d'append préservé après rechargement"
-        );
+                })
+                .collect();
+            let attendu: Vec<i64> = (0..par_entite).map(|j| i * 1000 + j + 1).collect();
+            assert_eq!(
+                vals, attendu,
+                "entité {i} : ordre d'append préservé après rechargement"
+            );
+        }
     }
 }
