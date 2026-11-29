@@ -56,8 +56,10 @@
 //! ligne à rendre à `definition`, et son identité ne doit pas dépendre de son
 //! contenu.
 //!
-//! `list` est PAGINÉ et BORNÉ par défaut : la collecte s'arrête à `limit`
-//! lignes, elle ne matérialise pas l'inventaire entier pour le couper ensuite.
+//! `list` est PAGINÉ et BORNÉ par défaut : les LIGNES s'arrêtent à `limit`.
+//! Le TRAVAIL n'est borné que par les backends qui savent énumérer par label
+//! en s'arrêtant (voir le coût exact sur `execute_list`) — le défaut du trait
+//! énumère tout puis tronque.
 //!
 //! ── DÉCOUVERTE ───────────────────────────────────────────────────────────
 //!
@@ -74,13 +76,17 @@
 //! elles ne se listent pas. Le combler est un lot à part (une seule source
 //! pour les six familles), pas une retouche de chaque module.
 //!
-//! ── ERREURS NOMMÉES ──────────────────────────────────────────────────────
+//! ── ERREURS NOMMÉES : UN PRÉFIXE DE MESSAGE, PAS UN TYPE GQL ────────────
 //!
 //! Toute erreur de composition remonte avec le nom de sa variante en tête
-//! (`Cycle (cycle de références: 1 -> 2 -> 1)`), via
-//! [`ResolveError::nom`] et son `Display`. Un cycle et une
-//! référence absente ne sont donc pas deux « erreurs internes »
-//! interchangeables : le nom est stable et citable.
+//! (`Cycle (cycle de références: 1 -> 2 -> 1)`), via [`ResolveError::nom`] et
+//! son `Display`, mais le porteur GQL est `Error::Internal(String)` : le nom
+//! vit dans le TEXTE du message. Un appelant GQL lit donc un préfixe stable
+//! (`Cycle`, `MissingReference`, `KeyDivergence`…), il ne reçoit pas de champ
+//! typé — seul un appelant RUST de `Composition` obtient un `ResolveError`
+//! sur lequel faire un `match`. La garantie offerte ici est : « le mot est
+//! stable, il ouvre le message et il nomme la procédure » ; ce n'est pas
+//! « le message est analysable sans convention ».
 //!
 //! ── PORTE `algos` ────────────────────────────────────────────────────────
 //!
@@ -305,12 +311,8 @@ fn execute_resolve(
         .resolve(id)
         .map_err(|e| erreur_procedure(NOM_RESOLVE, &e))?;
 
-    let mut resultat = AlgorithmResult::new(
-        COLONNES_RESOLVE
-            .iter()
-            .map(|c| (*c).to_string())
-            .collect(),
-    );
+    let mut resultat =
+        AlgorithmResult::new(COLONNES_RESOLVE.iter().map(|c| (*c).to_string()).collect());
     for participant in participants {
         resultat.add_row(vec![Value::Int64(participant.0 as i64)]);
     }
@@ -337,12 +339,8 @@ fn execute_key(
         .map_err(|e| erreur_procedure(NOM_KEY, &e))?;
     let cle = composition.structural_key_of(id);
     let etat = composition.construction_state_of(id);
-    let mut resultat = AlgorithmResult::new(
-        COLONNES_IDENTITE
-            .iter()
-            .map(|c| (*c).to_string())
-            .collect(),
-    );
+    let mut resultat =
+        AlgorithmResult::new(COLONNES_IDENTITE.iter().map(|c| (*c).to_string()).collect());
     resultat.add_row(vec![
         Value::Int64(id.0 as i64),
         valeur_option(cle.as_deref()),
@@ -361,20 +359,44 @@ fn execute_key(
 /// ne bornerait RIEN — le résultat de la procédure est calculé à la
 /// planification, avant que le `LIMIT` de la requête englobante n'agisse.
 ///
-/// ── COÛT RÉEL ───────────────────────────────────────────────────────────
+/// ── COÛT RÉEL, PAR BACKEND (mesuré par lecture du trait et des impls) ────
 ///
-/// Le parcours passe par `GraphStore::nodes_by_label_capped` : il ne lit que
-/// les porteurs du label de connaissance, et il s'arrête après
-/// `offset + limit` d'entre eux. Le coût est donc O(k) lectures de label
-/// (k = porteurs, borné par le backend) plus O(m log m) de tri pour
-/// m ≤ offset + limit connaissances retenues — et non un parcours de tous les
-/// nœuds du graphe, que `node_ids()` aurait matérialisés puis triés.
+/// Le parcours passe par `GraphStore::nodes_by_label_capped(label, offset +
+/// limit)`. Ce que cela coûte dépend ENTIÈREMENT du backend, et il faut le
+/// dire au lieu de promettre une borne :
+///
+/// - `SubstrateStore` SURCHARGE la méthode : elle lit l'index de labels quand
+///   il est actif, sinon elle balaie les slots en s'arrêtant au plafond. En
+///   lecture seule ou en écriture partagée l'index de labels est INACTIF : le
+///   coût redevient un balayage de slots O(slots) jusqu'à `offset + limit`
+///   porteurs trouvés.
+/// - tout wrapper qui ne surcharge pas (c'est le cas d'un store de graphe
+///   nommé, `WalGraphStore`) tombe sur le DÉFAUT du trait
+///   (`obrain-core/src/graph/traits.rs`, « delegate to `nodes_by_label` then
+///   truncate ») : énumération COMPLÈTE puis troncature. La borne porte alors
+///   sur les LIGNES, pas sur le travail.
+/// - `nodes_by_label` n'a pas de défaut : un backend qui ne l'implémente pas
+///   ne compile pas, donc « liste vide silencieuse » n'existe pas.
+///
+/// Coût propre à la procédure, une fois l'énumération faite : O(m log m) de tri
+/// pour m ≤ offset + limit identifiants retenus, plus O(1) lecture de clé et
+/// d'état par ligne rendue. Jamais un tri de tous les nœuds du graphe.
+///
+/// ── ORDRE ET PAGINATION ─────────────────────────────────────────────────
+///
+/// Le tri est appliqué AUX SEULS identifiants retenus : il rend chaque page
+/// croissante, il ne réordonne pas une énumération partielle. L'union des pages
+/// ne peut donc être exacte (sans recouvrement ni trou) que si le préfixe rendu
+/// par le backend est STABLE et croissant. C'est vrai sur la surface livrée :
+/// `SubstrateStore` rend l'ordre des slots (= identifiants croissants), et le
+/// témoin `list_est_borne_par_defaut_et_se_pagine` vérifie l'union des pages
+/// sur cette surface. Sur un backend dont l'énumération par label n'est pas
+/// ordonnée, `list` reste exact page par page, mais la pagination n'est pas
+/// garantie : ce n'est pas un contrat du trait, et la parade (énumération
+/// complète puis tri) coûterait exactement le O(N) qu'on refuse ici.
 ///
 /// AUCUN index accessoire n'est ajouté : un index secondaire serait une
-/// seconde structure à tenir d'accord avec le graphe. Le prix assumé est que le
-/// backend doive savoir énumérer par label (c'est le cas de tous ceux que le
-/// moteur livre ; un backend sans ce chemin rend une liste vide plutôt qu'une
-/// erreur, comportement du défaut du trait).
+/// seconde structure à tenir d'accord avec le graphe.
 ///
 /// ── PORTÉE ──────────────────────────────────────────────────────────────
 ///
@@ -395,12 +417,8 @@ fn execute_list(
     let limite = arg_usize(arguments, 0, NOM_LIST, "limit", LISTE_LIMITE_DEFAUT)?;
     let decalage = arg_usize(arguments, 1, NOM_LIST, "offset", 0)?;
 
-    let mut resultat = AlgorithmResult::new(
-        COLONNES_IDENTITE
-            .iter()
-            .map(|c| (*c).to_string())
-            .collect(),
-    );
+    let mut resultat =
+        AlgorithmResult::new(COLONNES_IDENTITE.iter().map(|c| (*c).to_string()).collect());
     if limite == 0 {
         return Ok(resultat);
     }

@@ -324,8 +324,13 @@ impl ResolveError {
 }
 
 impl std::fmt::Display for ResolveError {
-    /// `<NomDeVariante> (<détail>)` — le nom d'abord, pour qu'un message
-    /// d'erreur de procédure soit TRIABLE sans analyse de texte.
+    /// `<NomDeVariante> (<détail>)` — le nom de variante ouvre le message.
+    ///
+    /// C'est une CONVENTION DE MESSAGE, pas un type : l'API Rust rend un
+    /// [`ResolveError`] typique et peut faire un `match` ; un appelant GQL ne
+    /// reçoit qu'un texte, et doit lire ce préfixe. Le nom est stable (cf.
+    /// [`ResolveError::nom`]) — la garantie porte sur le MOT, pas sur le
+    /// format du reste.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let detail = match self {
             Self::RootMissing(id) => format!("connaissance absente: {id}"),
@@ -344,7 +349,9 @@ impl std::fmt::Display for ResolveError {
             }
             Self::MissingSource => "occurrence relationnelle sans source".to_string(),
             Self::MissingDestination => "occurrence relationnelle sans destination".to_string(),
-            Self::WrongRelationLabel => "nœud référencé sans label `relation_occurrence`".to_string(),
+            Self::WrongRelationLabel => {
+                "nœud référencé sans label `relation_occurrence`".to_string()
+            }
             Self::MissingRelationType => "occurrence relationnelle sans type".to_string(),
             Self::NonTextualRole => "rôle présent mais non textuel".to_string(),
             Self::KeyDivergence => "clé recalculée différente de la clé persistée".to_string(),
@@ -555,7 +562,7 @@ impl Composition<'_, ObrainDB> {
     }
 }
 
-impl<'a, G: GrapheComposition + ?Sized> Composition<'a, G> {
+impl<G: GrapheComposition + ?Sized> Composition<'_, G> {
     /// Résolution : aplatit transitivement les `child` en participants feuilles.
     /// Signale racine absente/invalide, référence absente/non-connaissance,
     /// participant absent, cycle, profondeur excessive. Un diamant (même cible
@@ -806,7 +813,6 @@ impl<'a, G: GrapheComposition + ?Sized> Composition<'a, G> {
         None
     }
 
-
     /// État de construction explicite d'une connaissance (`pending`/`complete`).
     pub fn construction_state_of(&self, id: NodeId) -> Option<String> {
         let node = self.db.noeud(id)?;
@@ -817,7 +823,8 @@ impl<'a, G: GrapheComposition + ?Sized> Composition<'a, G> {
 
     /// Vrai si une AUTRE connaissance référence `id` par une arête `child`.
     fn is_referenced(&self, id: NodeId) -> bool {
-        self.db.aretes(id, Direction::Incoming)
+        self.db
+            .aretes(id, Direction::Incoming)
             .into_iter()
             .any(|(src, eid)| {
                 src != id

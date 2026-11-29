@@ -99,7 +99,12 @@ fn lire_definitions(db: &ObrainDB, id: NodeId) -> Vec<Definition> {
         .map(|(i, c)| (c.as_str(), i))
         .collect();
     let get = |ligne: &Vec<Value>, col: &str| -> Value {
-        ligne.get(*index.get(col).unwrap_or_else(|| panic!("colonne {col} absente")))
+        ligne
+            .get(
+                *index
+                    .get(col)
+                    .unwrap_or_else(|| panic!("colonne {col} absente")),
+            )
             .cloned()
             .unwrap_or(Value::Null)
     };
@@ -114,7 +119,9 @@ fn lire_definitions(db: &ObrainDB, id: NodeId) -> Vec<Definition> {
             src: get(ligne, "src").as_int64(),
             dst: get(ligne, "dst").as_int64(),
             canonical_key: get(ligne, "canonical_key").as_str().map(str::to_string),
-            construction_state: get(ligne, "construction_state").as_str().map(str::to_string),
+            construction_state: get(ligne, "construction_state")
+                .as_str()
+                .map(str::to_string),
         })
         .collect()
 }
@@ -172,7 +179,11 @@ fn diamant_definition_directe_et_projection_transitive_sont_distinctes() {
     let k = comp
         .construct(&spec(
             &[racine],
-            &[(ka, Some("gauche"), 1), (ka, Some("droite"), 1), (kb, None, 1)],
+            &[
+                (ka, Some("gauche"), 1),
+                (ka, Some("droite"), 1),
+                (kb, None, 1),
+            ],
             &[],
         ))
         .unwrap();
@@ -202,7 +213,9 @@ fn diamant_definition_directe_et_projection_transitive_sont_distinctes() {
         "chaque (cible, rôle) est une occurrence unique : {enfants:?}"
     );
     assert!(
-        enfants.iter().all(|e| e.target == Some(ka.0 as i64) || e.target == Some(kb.0 as i64)),
+        enfants
+            .iter()
+            .all(|e| e.target == Some(ka.0 as i64) || e.target == Some(kb.0 as i64)),
         "la définition directe ne descend pas : {enfants:?}"
     );
     // La clé et l'état accompagnent chaque ligne : identité locale lisible.
@@ -245,7 +258,11 @@ fn roles_distincts_et_multiplicites_sont_preserves_et_distinguent_l_identite() {
 
     // Deux rôles sur la même cible = deux occurrences distinctes.
     let deux_roles = comp
-        .construct(&spec(&[], &[(cible, Some("sujet"), 1), (cible, Some("objet"), 1)], &[]))
+        .construct(&spec(
+            &[],
+            &[(cible, Some("sujet"), 1), (cible, Some("objet"), 1)],
+            &[],
+        ))
         .unwrap();
     // Même rôle deux fois = une occurrence de multiplicité 2.
     let meme_role = comp
@@ -314,7 +331,11 @@ fn relations_orientes_sont_exposees_avec_leur_direction_et_leur_role() {
         .into_iter()
         .filter(|l| l.kind == "relation")
         .collect();
-    assert_eq!(relations.len(), 2, "x→y et y→x sont deux occurrences : {relations:?}");
+    assert_eq!(
+        relations.len(),
+        2,
+        "x→y et y→x sont deux occurrences : {relations:?}"
+    );
     relations.sort_by_key(|r| (r.src, r.dst));
 
     let xy = relations
@@ -330,7 +351,10 @@ fn relations_orientes_sont_exposees_avec_leur_direction_et_leur_role() {
         .find(|r| r.src == Some(y.0 as i64) && r.dst == Some(x.0 as i64))
         .expect("y→x présente : la direction n'est pas perdue");
     assert_eq!(yx.multiplicity, 1);
-    assert_eq!(yx.role, None, "None ≠ Some(\"\") : le rôle absent reste absent");
+    assert_eq!(
+        yx.role, None,
+        "None ≠ Some(\"\") : le rôle absent reste absent"
+    );
 
     db.close().unwrap();
 }
@@ -350,7 +374,10 @@ fn identite_partagee_apres_fermeture_et_reouverture() {
         let k = comp.construct(&s).unwrap();
         // Deuxième construction de la MÊME définition : même nœud, pas un doublon.
         let encore = comp.construct(&s).unwrap();
-        assert_eq!(encore, k, "la clé structurelle est l'identité de définition");
+        assert_eq!(
+            encore, k,
+            "la clé structurelle est l'identité de définition"
+        );
         let cle = comp.structural_key_of(k).expect("clé persistée");
         db.close().unwrap();
         (k, feuille, cle)
@@ -593,7 +620,12 @@ fn yield_partiel_et_order_by_s_appliquent_au_resultat_de_la_procedure() {
         ))
         .expect("YIELD partiel");
     assert_eq!(r.columns, vec!["kind".to_string()]);
-    let kinds: Vec<&str> = r.rows.iter().filter_map(|l| l.first()).filter_map(Value::as_str).collect();
+    let kinds: Vec<&str> = r
+        .rows
+        .iter()
+        .filter_map(|l| l.first())
+        .filter_map(Value::as_str)
+        .collect();
     assert_eq!(kinds.len(), 2, "un membre + un enfant : {kinds:?}");
     assert!(kinds.contains(&"member") && kinds.contains(&"child"));
 
@@ -605,7 +637,12 @@ fn yield_partiel_et_order_by_s_appliquent_au_resultat_de_la_procedure() {
             k.0
         ))
         .expect("ORDER BY sur la sortie de procédure");
-    let kinds: Vec<&str> = r.rows.iter().filter_map(|l| l.first()).filter_map(Value::as_str).collect();
+    let kinds: Vec<&str> = r
+        .rows
+        .iter()
+        .filter_map(|l| l.first())
+        .filter_map(Value::as_str)
+        .collect();
     assert_eq!(kinds, vec!["child", "member"], "tri alphabétique appliqué");
 
     db.close().unwrap();
@@ -617,21 +654,25 @@ fn yield_partiel_et_order_by_s_appliquent_au_resultat_de_la_procedure() {
 fn arite_exacte_un_argument_de_trop_est_une_erreur() {
     let db = ObrainDB::new_in_memory();
     let trop = db.execute("CALL obrain.composition.definition(1, 2) YIELD kind RETURN kind");
-    let message = trop.expect_err("un argument de trop doit être REFUSÉ").to_string();
+    let message = trop
+        .expect_err("un argument de trop doit être REFUSÉ")
+        .to_string();
     assert!(
         message.contains("exactly 1 argument"),
         "l'arité est vérifiée, pas ignorée : {message}"
     );
 
-    let absent = db.execute("CALL obrain.composition.resolve() YIELD participant RETURN participant");
-    let message = absent.expect_err("l'argument manquant doit être REFUSÉ").to_string();
+    let absent =
+        db.execute("CALL obrain.composition.resolve() YIELD participant RETURN participant");
+    let message = absent
+        .expect_err("l'argument manquant doit être REFUSÉ")
+        .to_string();
     assert!(
         message.contains("requires 1 argument"),
         "l'argument manquant est nommé : {message}"
     );
 
-    let mauvais_type =
-        db.execute("CALL obrain.composition.definition('x') YIELD kind RETURN kind");
+    let mauvais_type = db.execute("CALL obrain.composition.definition('x') YIELD kind RETURN kind");
     let message = mauvais_type
         .expect_err("un type non entier doit être REFUSÉ")
         .to_string();
@@ -722,8 +763,38 @@ fn list_est_borne_par_defaut_et_se_pagine() {
     );
     assert_eq!(
         page1,
-        construites[0..2].iter().map(|n| n.0 as i64).collect::<Vec<_>>(),
+        construites[0..2]
+            .iter()
+            .map(|n| n.0 as i64)
+            .collect::<Vec<_>>(),
         "l'ordre est stable (identifiants croissants) donc la pagination est sûre"
+    );
+
+    // Union des pages sur TOUTE la surface : 2 par 2 jusqu'à épuisement.
+    let mut union: Vec<i64> = Vec::new();
+    let mut page = 0usize;
+    loop {
+        let r = db
+            .execute(&format!(
+                "CALL obrain.composition.list(2, {}) YIELD node_id RETURN node_id",
+                page * 2
+            ))
+            .expect("list paginé");
+        if r.rows.is_empty() {
+            break;
+        }
+        union.extend(ids(&r));
+        page += 1;
+        assert!(
+            page <= 10,
+            "la pagination doit s'arrêter sur 5 connaissances"
+        );
+    }
+    assert_eq!(
+        union,
+        construites.iter().map(|n| n.0 as i64).collect::<Vec<_>>(),
+        "l'union des pages donne EXACTEMENT l'inventaire, dans l'ordre croissant, \
+         sans recouvrement ni trou (préfixe croissant du backend + tri de page)"
     );
 
     // `list(0)` : aucune ligne, sans erreur.
@@ -785,7 +856,10 @@ fn l_inventaire_ne_sort_pas_du_graphe_actif_de_la_session() {
         "CALL obrain.composition.key($id) YIELD node_id RETURN node_id",
         params,
     ) {
-        Ok(r) => panic!("hors du graphe actif, K ne doit pas être lisible : {:?}", r.rows),
+        Ok(r) => panic!(
+            "hors du graphe actif, K ne doit pas être lisible : {:?}",
+            r.rows
+        ),
         Err(e) => e.to_string(),
     };
     assert!(
@@ -819,7 +893,12 @@ fn obrain_procedures_publie_les_quatre_formes_avec_leurs_colonnes() {
                 l.get(*index.get(col).expect("colonne de obrain.procedures"))
                     .and_then(Value::as_str)
             };
-            (champ("name") == Some(nom)).then(|| (champ("parameters").unwrap_or(""), champ("output_columns").unwrap_or("")))
+            (champ("name") == Some(nom)).then(|| {
+                (
+                    champ("parameters").unwrap_or(""),
+                    champ("output_columns").unwrap_or(""),
+                )
+            })
         })
     };
 
@@ -841,7 +920,10 @@ fn obrain_procedures_publie_les_quatre_formes_avec_leurs_colonnes() {
     assert_eq!(key.1, "node_id, canonical_key, construction_state");
 
     let list = ligne("obrain.composition.list").expect("list publiée");
-    assert_eq!(list.0, "limit (Int64, default 1000), offset (Int64, default 0)");
+    assert_eq!(
+        list.0,
+        "limit (Int64, default 1000), offset (Int64, default 0)"
+    );
     assert_eq!(list.1, "node_id, canonical_key, construction_state");
 
     // Et le registre des algorithmes est toujours là.
