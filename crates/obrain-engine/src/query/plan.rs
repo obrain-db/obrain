@@ -398,6 +398,21 @@ const PROCEDURES_DE_LECTURE: &[&str] = &[
     // hybrid_search, aucune reconstruction sur ce chemin (le préchargement des
     // index nommés se fait à la création de la session, hors plan).
     "db.index.vector.queryNodes",
+    // Composition native (`obrain.composition.*`, PR #416) : lecture pure
+    // PROUVÉE par la signature — les trois procédures passent par
+    // `composition::GrapheComposition`, qui n'expose que `noeud`, `arete`,
+    // `aretes` et `ids_noeuds` (aucun create/set/delete). `construct` et
+    // `abandon_incomplete` ne sont PAS exposés en `CALL` : sans cette entrée,
+    // une session `open_read_only` refuserait la LECTURE d'une composition —
+    // le même piège que `spread` et `decide`.
+    "obrain.composition.definition",
+    "composition.definition",
+    "obrain.composition.resolve",
+    "composition.resolve",
+    "obrain.composition.key",
+    "composition.key",
+    "obrain.composition.list",
+    "composition.list",
 ];
 
 impl LogicalOperator {

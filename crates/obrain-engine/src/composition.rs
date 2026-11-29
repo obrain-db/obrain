@@ -41,7 +41,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use obrain_common::types::{EdgeId, NodeId, PropertyKey, Value};
-use obrain_core::graph::Direction;
+use obrain_core::graph::lpg::{Edge, Node};
+use obrain_core::graph::{Direction, GraphStore};
 
 use crate::database::ObrainDB;
 
@@ -291,17 +292,147 @@ pub enum ResolveError {
     ReadOnly,
 }
 
-/// Interface compositionnelle sur le graphe natif (construire, résoudre).
-pub struct Composition<'a> {
-    db: &'a ObrainDB,
+impl ResolveError {
+    /// Nom STABLE de la variante, celui que les appelants (procédures `CALL`,
+    /// consommateurs, journaux) peuvent citer sans dépendre du texte d'un
+    /// message. Il ne change pas quand un libellé est reformulé.
+    #[must_use]
+    pub fn nom(&self) -> &'static str {
+        match self {
+            Self::RootMissing(_) => "RootMissing",
+            Self::RootNotKnowledge(_) => "RootNotKnowledge",
+            Self::MissingReference(_) => "MissingReference",
+            Self::NotKnowledge(_) => "NotKnowledge",
+            Self::MissingParticipant(_) => "MissingParticipant",
+            Self::Cycle(_) => "Cycle",
+            Self::DepthExceeded => "DepthExceeded",
+            Self::MultipleSources => "MultipleSources",
+            Self::MultipleDestinations => "MultipleDestinations",
+            Self::MissingSource => "MissingSource",
+            Self::MissingDestination => "MissingDestination",
+            Self::WrongRelationLabel => "WrongRelationLabel",
+            Self::MissingRelationType => "MissingRelationType",
+            Self::NonTextualRole => "NonTextualRole",
+            Self::KeyDivergence => "KeyDivergence",
+            Self::IncompleteConstruction(_) => "IncompleteConstruction",
+            Self::AbandonRefused(_) => "AbandonRefused",
+            Self::AbandonFailed(_) => "AbandonFailed",
+            Self::InvalidMultiplicity => "InvalidMultiplicity",
+            Self::ReadOnly => "ReadOnly",
+        }
+    }
 }
 
-impl<'a> Composition<'a> {
-    /// Construit un accès compositionnel sur la base `db`.
-    pub fn new(db: &'a ObrainDB) -> Self {
-        Self { db }
+impl std::fmt::Display for ResolveError {
+    /// `<NomDeVariante> (<détail>)` — le nom d'abord, pour qu'un message
+    /// d'erreur de procédure soit TRIABLE sans analyse de texte.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let detail = match self {
+            Self::RootMissing(id) => format!("connaissance absente: {id}"),
+            Self::RootNotKnowledge(id) => format!("le nœud {id} n'est pas une connaissance"),
+            Self::MissingReference(id) => format!("référence absente: {id}"),
+            Self::NotKnowledge(id) => format!("la cible {id} n'est pas une connaissance"),
+            Self::MissingParticipant(id) => format!("participant absent: {id}"),
+            Self::Cycle(chemin) => {
+                let ids: Vec<String> = chemin.iter().map(|n| n.to_string()).collect();
+                format!("cycle de références: {}", ids.join(" -> "))
+            }
+            Self::DepthExceeded => "profondeur de résolution dépassée".to_string(),
+            Self::MultipleSources => "occurrence relationnelle à plusieurs sources".to_string(),
+            Self::MultipleDestinations => {
+                "occurrence relationnelle à plusieurs destinations".to_string()
+            }
+            Self::MissingSource => "occurrence relationnelle sans source".to_string(),
+            Self::MissingDestination => "occurrence relationnelle sans destination".to_string(),
+            Self::WrongRelationLabel => "nœud référencé sans label `relation_occurrence`".to_string(),
+            Self::MissingRelationType => "occurrence relationnelle sans type".to_string(),
+            Self::NonTextualRole => "rôle présent mais non textuel".to_string(),
+            Self::KeyDivergence => "clé recalculée différente de la clé persistée".to_string(),
+            Self::IncompleteConstruction(id) => {
+                format!("clé occupée par une construction incomplète: {id}")
+            }
+            Self::AbandonRefused(id) => format!("abandon refusé pour {id}"),
+            Self::AbandonFailed(id) => format!("échec de la suppression de {id}"),
+            Self::InvalidMultiplicity => "multiplicité nulle".to_string(),
+            Self::ReadOnly => "écriture sur une base en lecture seule".to_string(),
+        };
+        write!(f, "{} ({})", self.nom(), detail)
+    }
+}
+
+/// Primitives de LECTURE sur le graphe dont la composition a besoin.
+///
+/// Quatre opérations — un nœud par identifiant, une arête par identifiant, les
+/// arêtes incidentes à un nœud dans un sens, la liste des nœuds — sont TOUT ce
+/// que la reconstruction de structure et la résolution lisent. Les nommer ici
+/// plutôt que d'appeler [`ObrainDB`] directement permet à la MÊME logique de
+/// tourner sur un `dyn GraphStore` — le store d'une session, qui ne porte ni
+/// `Arc<ObrainDB>` ni le droit d'écrire. La résolution exposée en GQL n'est donc
+/// pas une seconde implémentation : c'est celle-ci.
+pub trait GrapheComposition: Send + Sync {
+    /// Le nœud `id`, s'il existe.
+    fn noeud(&self, id: NodeId) -> Option<Node>;
+    /// L'arête `id`, si elle existe.
+    fn arete(&self, id: EdgeId) -> Option<Edge>;
+    /// Arêtes incidentes à `id` dans le sens demandé : `(extrémité, arête)`.
+    fn aretes(&self, id: NodeId, direction: Direction) -> Vec<(NodeId, EdgeId)>;
+    /// Tous les identifiants de nœuds du graphe.
+    fn ids_noeuds(&self) -> Vec<NodeId>;
+}
+
+impl GrapheComposition for ObrainDB {
+    fn noeud(&self, id: NodeId) -> Option<Node> {
+        self.get_node(id)
     }
 
+    fn arete(&self, id: EdgeId) -> Option<Edge> {
+        self.get_edge(id)
+    }
+
+    fn aretes(&self, id: NodeId, direction: Direction) -> Vec<(NodeId, EdgeId)> {
+        self.data_store().edges_from(id, direction)
+    }
+
+    fn ids_noeuds(&self) -> Vec<NodeId> {
+        self.data_store().node_ids()
+    }
+}
+
+impl GrapheComposition for dyn GraphStore {
+    fn noeud(&self, id: NodeId) -> Option<Node> {
+        GraphStore::get_node(self, id)
+    }
+
+    fn arete(&self, id: EdgeId) -> Option<Edge> {
+        GraphStore::get_edge(self, id)
+    }
+
+    fn aretes(&self, id: NodeId, direction: Direction) -> Vec<(NodeId, EdgeId)> {
+        GraphStore::edges_from(self, id, direction)
+    }
+
+    fn ids_noeuds(&self) -> Vec<NodeId> {
+        GraphStore::node_ids(self)
+    }
+}
+
+/// Interface compositionnelle sur le graphe natif (construire, résoudre).
+pub struct Composition<'a, G: GrapheComposition + ?Sized = ObrainDB> {
+    db: &'a G,
+}
+
+impl<'a, G: GrapheComposition + ?Sized> Composition<'a, G> {
+    /// Construit un accès compositionnel sur le graphe `db`.
+    pub fn new(db: &'a G) -> Self {
+        Self { db }
+    }
+}
+
+/// Les TROIS ÉCRITURES du module, sur `ObrainDB` SEULEMENT : `construct`,
+/// `migrate_encoding` et `abandon_incomplete` ont besoin de `create_node`,
+/// `set_node_property` et `delete_node`, que `dyn GraphStore` n'expose pas.
+/// Une LECTURE ne peut donc pas, par construction, écrire.
+impl Composition<'_, ObrainDB> {
     /// Construction canonique : deux spécifications structurellement identiques
     /// → même nœud. Sous-connaissances et relations portent une MULTIPLICITÉ.
     ///
@@ -375,12 +506,62 @@ impl<'a> Composition<'a> {
         Ok(id)
     }
 
+    /// MIGRE explicitement la clé d'une connaissance vers v3. Écriture EXPLICITE
+    /// (jamais pendant une lecture). Retourne `true` si réécrite, `false` si déjà
+    /// en v3. Refuse une clé non legacy (`KeyDivergence`) et toute écriture sur
+    /// une base en LECTURE SEULE (`ReadOnly`). Une erreur de persistance du
+    /// substrat est propagée par le substrat lui-même (pas masquée).
+    pub fn migrate_encoding(&self, id: NodeId) -> Result<bool, ResolveError> {
+        let spec = self.reconstruct_structure(id)?;
+        let recomputed = spec.structural_key();
+        let persisted = self.structural_key_of(id);
+        if persisted.as_deref() == Some(recomputed.as_str()) {
+            return Ok(false);
+        }
+        if !self.key_encoding_matches(&spec, persisted.as_deref()) {
+            return Err(ResolveError::KeyDivergence);
+        }
+        if self.db.is_read_only() {
+            return Err(ResolveError::ReadOnly);
+        }
+        self.db
+            .set_node_property(id, KEY_CANONICAL, Value::from(recomputed));
+        Ok(true)
+    }
+
+    /// ABANDON EXPLICITE d'une construction incomplète. C'est la SEULE voie qui
+    /// supprime un nœud de composition ; JAMAIS automatique, JAMAIS fondée sur
+    /// une simple erreur de lecture. Conditions PROUVÉES, sinon refus :
+    /// - marqueur d'état EXPLICITE `pending` (construction non scellée) ;
+    /// - aucune connaissance ne le référence par une arête `child`.
+    ///   Refus → `AbandonRefused` ; échec de suppression → `AbandonFailed`.
+    pub fn abandon_incomplete(&self, id: NodeId) -> Result<(), ResolveError> {
+        let Some(node) = self.db.noeud(id) else {
+            return Err(ResolveError::RootMissing(id));
+        };
+        if !node.labels.iter().any(|l| l.as_str() == LABEL_KNOWLEDGE) {
+            return Err(ResolveError::RootNotKnowledge(id));
+        }
+        if self.construction_state_of(id).as_deref() != Some("pending") {
+            return Err(ResolveError::AbandonRefused(id));
+        }
+        if self.is_referenced(id) {
+            return Err(ResolveError::AbandonRefused(id));
+        }
+        if !self.db.delete_node(id) {
+            return Err(ResolveError::AbandonFailed(id));
+        }
+        Ok(())
+    }
+}
+
+impl<'a, G: GrapheComposition + ?Sized> Composition<'a, G> {
     /// Résolution : aplatit transitivement les `child` en participants feuilles.
     /// Signale racine absente/invalide, référence absente/non-connaissance,
     /// participant absent, cycle, profondeur excessive. Un diamant (même cible
     /// référencée deux fois) est toléré.
     pub fn resolve(&self, id: NodeId) -> Result<BTreeSet<NodeId>, ResolveError> {
-        let Some(root) = self.db.get_node(id) else {
+        let Some(root) = self.db.noeud(id) else {
             return Err(ResolveError::RootMissing(id));
         };
         if !root.labels.iter().any(|l| l.as_str() == LABEL_KNOWLEDGE) {
@@ -395,7 +576,7 @@ impl<'a> Composition<'a> {
 
     /// Clé structurelle d'une connaissance existante, si elle en a une.
     pub fn structural_key_of(&self, id: NodeId) -> Option<String> {
-        let node = self.db.get_node(id)?;
+        let node = self.db.noeud(id)?;
         node.properties
             .get(&PropertyKey::from(KEY_CANONICAL))
             .and_then(|v| v.as_str().map(|s| s.to_string()))
@@ -406,7 +587,7 @@ impl<'a> Composition<'a> {
     /// relationnelles avec direction/type/rôle et multiplicité). Ne vérifie PAS
     /// la clé persistée (voir `read_spec`).
     fn reconstruct_structure(&self, id: NodeId) -> Result<KnowledgeSpec, ResolveError> {
-        let root = self.db.get_node(id).ok_or(ResolveError::RootMissing(id))?;
+        let root = self.db.noeud(id).ok_or(ResolveError::RootMissing(id))?;
         if !root.labels.iter().any(|l| l.as_str() == LABEL_KNOWLEDGE) {
             return Err(ResolveError::RootNotKnowledge(id));
         }
@@ -416,17 +597,17 @@ impl<'a> Composition<'a> {
         for (dst, eid) in self.outgoing(id) {
             let edge = self
                 .db
-                .get_edge(eid)
+                .arete(eid)
                 .ok_or(ResolveError::MissingReference(dst))?;
             match edge.edge_type.as_str() {
                 EDGE_MEMBER => {
-                    if self.db.get_node(dst).is_none() {
+                    if self.db.noeud(dst).is_none() {
                         return Err(ResolveError::MissingParticipant(dst));
                     }
                     members.insert(dst);
                 }
                 EDGE_CHILD => {
-                    let Some(child) = self.db.get_node(dst) else {
+                    let Some(child) = self.db.noeud(dst) else {
                         return Err(ResolveError::MissingReference(dst));
                     };
                     if !child.labels.iter().any(|l| l.as_str() == LABEL_KNOWLEDGE) {
@@ -483,34 +664,11 @@ impl<'a> Composition<'a> {
         .any(|k| persisted == Some(k.as_str()))
     }
 
-    /// MIGRE explicitement la clé d'une connaissance vers v3. Écriture EXPLICITE
-    /// (jamais pendant une lecture). Retourne `true` si réécrite, `false` si déjà
-    /// en v3. Refuse une clé non legacy (`KeyDivergence`) et toute écriture sur
-    /// une base en LECTURE SEULE (`ReadOnly`). Une erreur de persistance du
-    /// substrat est propagée par le substrat lui-même (pas masquée).
-    pub fn migrate_encoding(&self, id: NodeId) -> Result<bool, ResolveError> {
-        let spec = self.reconstruct_structure(id)?;
-        let recomputed = spec.structural_key();
-        let persisted = self.structural_key_of(id);
-        if persisted.as_deref() == Some(recomputed.as_str()) {
-            return Ok(false);
-        }
-        if !self.key_encoding_matches(&spec, persisted.as_deref()) {
-            return Err(ResolveError::KeyDivergence);
-        }
-        if self.db.is_read_only() {
-            return Err(ResolveError::ReadOnly);
-        }
-        self.db
-            .set_node_property(id, KEY_CANONICAL, Value::from(recomputed));
-        Ok(true)
-    }
-
     /// Lit une occurrence relationnelle : type, rôle, source, destination.
     fn read_relation_occurrence(&self, occ: NodeId) -> Result<Relation, ResolveError> {
         let node = self
             .db
-            .get_node(occ)
+            .noeud(occ)
             .ok_or(ResolveError::MissingReference(occ))?;
         if !node.labels.iter().any(|l| l.as_str() == LABEL_RELATION) {
             return Err(ResolveError::WrongRelationLabel);
@@ -532,14 +690,14 @@ impl<'a> Composition<'a> {
         for (target, eid) in self.outgoing(occ) {
             let edge = self
                 .db
-                .get_edge(eid)
+                .arete(eid)
                 .ok_or(ResolveError::MissingReference(target))?;
             match edge.edge_type.as_str() {
                 EDGE_SRC => {
                     if src.is_some() {
                         return Err(ResolveError::MultipleSources);
                     }
-                    if self.db.get_node(target).is_none() {
+                    if self.db.noeud(target).is_none() {
                         return Err(ResolveError::MissingParticipant(target));
                     }
                     src = Some(target);
@@ -548,7 +706,7 @@ impl<'a> Composition<'a> {
                     if dst.is_some() {
                         return Err(ResolveError::MultipleDestinations);
                     }
-                    if self.db.get_node(target).is_none() {
+                    if self.db.noeud(target).is_none() {
                         return Err(ResolveError::MissingParticipant(target));
                     }
                     dst = Some(target);
@@ -587,17 +745,17 @@ impl<'a> Composition<'a> {
         for (dst, eid) in self.outgoing(id) {
             let edge = self
                 .db
-                .get_edge(eid)
+                .arete(eid)
                 .ok_or(ResolveError::MissingReference(dst))?;
             match edge.edge_type.as_str() {
                 EDGE_MEMBER => {
-                    if self.db.get_node(dst).is_none() {
+                    if self.db.noeud(dst).is_none() {
                         return Err(ResolveError::MissingParticipant(dst));
                     }
                     members.insert(dst);
                 }
                 EDGE_CHILD => {
-                    let Some(child) = self.db.get_node(dst) else {
+                    let Some(child) = self.db.noeud(dst) else {
                         return Err(ResolveError::MissingReference(dst));
                     };
                     if !child.labels.iter().any(|l| l.as_str() == LABEL_KNOWLEDGE) {
@@ -615,7 +773,7 @@ impl<'a> Composition<'a> {
     }
 
     fn outgoing(&self, id: NodeId) -> Vec<(NodeId, EdgeId)> {
-        self.db.data_store().edges_from(id, Direction::Outgoing)
+        self.db.aretes(id, Direction::Outgoing)
     }
 
     /// Trouve un nœud par clé, y compris un nœud LEGACY (clé v2) dont la
@@ -626,9 +784,8 @@ impl<'a> Composition<'a> {
         if let Some(id) = self.find_by_key(key) {
             return Some(id);
         }
-        let store = self.db.data_store();
-        for id in store.node_ids() {
-            let Some(node) = self.db.get_node(id) else {
+        for id in self.db.ids_noeuds() {
+            let Some(node) = self.db.noeud(id) else {
                 continue;
             };
             if !node.labels.iter().any(|l| l.as_str() == LABEL_KNOWLEDGE) {
@@ -649,34 +806,10 @@ impl<'a> Composition<'a> {
         None
     }
 
-    /// ABANDON EXPLICITE d'une construction incomplète. C'est la SEULE voie qui
-    /// supprime un nœud de composition ; JAMAIS automatique, JAMAIS fondée sur
-    /// une simple erreur de lecture. Conditions PROUVÉES, sinon refus :
-    /// - marqueur d'état EXPLICITE `pending` (construction non scellée) ;
-    /// - aucune connaissance ne le référence par une arête `child`.
-    ///   Refus → `AbandonRefused` ; échec de suppression → `AbandonFailed`.
-    pub fn abandon_incomplete(&self, id: NodeId) -> Result<(), ResolveError> {
-        let Some(node) = self.db.get_node(id) else {
-            return Err(ResolveError::RootMissing(id));
-        };
-        if !node.labels.iter().any(|l| l.as_str() == LABEL_KNOWLEDGE) {
-            return Err(ResolveError::RootNotKnowledge(id));
-        }
-        if self.construction_state_of(id).as_deref() != Some("pending") {
-            return Err(ResolveError::AbandonRefused(id));
-        }
-        if self.is_referenced(id) {
-            return Err(ResolveError::AbandonRefused(id));
-        }
-        if !self.db.delete_node(id) {
-            return Err(ResolveError::AbandonFailed(id));
-        }
-        Ok(())
-    }
 
     /// État de construction explicite d'une connaissance (`pending`/`complete`).
     pub fn construction_state_of(&self, id: NodeId) -> Option<String> {
-        let node = self.db.get_node(id)?;
+        let node = self.db.noeud(id)?;
         node.properties
             .get(&PropertyKey::from(KEY_STATE))
             .and_then(|v| v.as_str().map(|s| s.to_string()))
@@ -684,23 +817,20 @@ impl<'a> Composition<'a> {
 
     /// Vrai si une AUTRE connaissance référence `id` par une arête `child`.
     fn is_referenced(&self, id: NodeId) -> bool {
-        self.db
-            .data_store()
-            .edges_from(id, Direction::Incoming)
+        self.db.aretes(id, Direction::Incoming)
             .into_iter()
             .any(|(src, eid)| {
                 src != id
                     && self
                         .db
-                        .get_edge(eid)
+                        .arete(eid)
                         .is_some_and(|e| e.edge_type.as_str() == EDGE_CHILD)
             })
     }
 
     fn find_by_key(&self, key: &str) -> Option<NodeId> {
-        let store = self.db.data_store();
-        for id in store.node_ids() {
-            let Some(node) = self.db.get_node(id) else {
+        for id in self.db.ids_noeuds() {
+            let Some(node) = self.db.noeud(id) else {
                 continue;
             };
             if !node.labels.iter().any(|l| l.as_str() == LABEL_KNOWLEDGE) {
