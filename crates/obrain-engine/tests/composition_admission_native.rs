@@ -18,6 +18,7 @@
 //! L'identité reste le `NodeId` natif : aucun registre parallèle.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::path::Path;
 
 use obrain_common::types::{NodeId, Value};
@@ -247,12 +248,12 @@ fn poser_quota(octets: u64) -> libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
         };
-        assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut ancien), 0);
+        assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &raw mut ancien), 0);
         let nouveau = libc::rlimit {
             rlim_cur: octets,
             rlim_max: ancien.rlim_max,
         };
-        assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &nouveau), 0);
+        assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &raw const nouveau), 0);
         ancien
     }
 }
@@ -296,7 +297,7 @@ fn enfant_c(dir: &Path) -> ! {
     let comp = Composition::new(&db);
     let sub = db.substrate_handle().expect("base substrat");
     let mut o = String::new();
-    let mut note = |k: &str, v: String| o.push_str(&format!("{k}={v}\n"));
+    let mut note = |k: &str, v: String| writeln!(o, "{k}={v}").unwrap();
     note("id", id.0.to_string());
     note("wal_grandi", (apres != avant).to_string());
     note("etat", format!("{:?}", etat(&db, id)));
@@ -336,7 +337,7 @@ fn enfant_g(dir: &Path) -> ! {
     lever_quota(&ancien.expect("le point de reprise a été atteint"));
 
     let mut o = String::new();
-    let mut note = |k: &str, v: String| o.push_str(&format!("{k}={v}\n"));
+    let mut note = |k: &str, v: String| writeln!(o, "{k}={v}").unwrap();
     note("id", id.0.to_string());
     note("publication", format!("{publication:?}"));
     note("etat", format!("{:?}", etat(&db, id)));
@@ -600,7 +601,7 @@ fn enfant_h(dir: &Path) -> ! {
     lever_quota(&ancien.expect("le point après fsync a été atteint"));
 
     let mut o = String::new();
-    let mut note = |k: &str, v: String| o.push_str(&format!("{k}={v}\n"));
+    let mut note = |k: &str, v: String| writeln!(o, "{k}={v}").unwrap();
     note("id", id.0.to_string());
     note("publication", format!("{publication:?}"));
     note("etat", format!("{:?}", etat(&db, id)));
