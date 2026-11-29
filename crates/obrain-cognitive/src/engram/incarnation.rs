@@ -218,6 +218,65 @@ pub(crate) fn attester(store: &SubstrateStore, engram_id: u64) -> Result<NodeId,
     }
 }
 
+/// Propriété d'une incarnation créée par une FORMATION NATIVE : l'identité de
+/// l'observation (16 octets) qui l'a réservée. Écrite AVANT l'identité
+/// d'engramme : un arrêt entre les deux laisse un nœud orphelin, ignoré par
+/// [`lier`], jamais une incarnation sans propriétaire.
+const CLE_FORMATION: &str = "_formation";
+
+/// Attestation d'une incarnation POSSÉDÉE par une observation de formation.
+/// Idempotente ; ne change jamais le propriétaire d'une incarnation existante.
+pub(crate) fn attester_pour(
+    store: &SubstrateStore,
+    engram_id: u64,
+    proprietaire: &[u8; 16],
+) -> Result<NodeId, String> {
+    match lier(store, engram_id) {
+        Liaison::Vivante(n) | Liaison::Retiree(n) => Ok(n),
+        Liaison::Absente => {
+            let n = store.create_node(&[LABEL_INCARNATION]);
+            publier_strict(
+                store,
+                n,
+                CLE_FORMATION,
+                Value::from(proprietaire.to_vec()),
+                &[],
+                |_| Ok(()),
+            )?;
+            publier_strict(store, n, CLE_ID, Value::from(engram_id as i64), &[], |_| {
+                Ok(())
+            })?;
+            Ok(n)
+        }
+        Liaison::Ambigue => Err("liaison d'incarnation ambiguë : attestation refusée".to_string()),
+        Liaison::Illisible(e) => Err(format!("liaison d'incarnation illisible : {e}")),
+    }
+}
+
+/// Observation propriétaire de l'incarnation de `engram_id` (`None` : incarnation
+/// absente, ou créée hors formation native). Erreur si la liaison est ambiguë ou
+/// illisible, ou si la propriété est mal typée.
+pub(crate) fn proprietaire(
+    store: &SubstrateStore,
+    engram_id: u64,
+) -> Result<Option<[u8; 16]>, String> {
+    let n = match lier(store, engram_id) {
+        Liaison::Vivante(n) | Liaison::Retiree(n) => n,
+        Liaison::Absente => return Ok(None),
+        Liaison::Ambigue => return Err("liaison d'incarnation ambiguë".to_string()),
+        Liaison::Illisible(e) => return Err(format!("liaison d'incarnation illisible : {e}")),
+    };
+    match store.lire_etat_propriete(n, CLE_FORMATION) {
+        Ok(EtatPropriete::Presente { valeur, .. }) => valeur
+            .as_bytes()
+            .and_then(|b| <[u8; 16]>::try_from(b).ok())
+            .map(Some)
+            .ok_or_else(|| "propriétaire d'incarnation mal typé".to_string()),
+        Ok(_) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Éteint l'incarnation (engramme supprimé) par le chemin canonique faillible,
 /// la précondition portant l'identité ET la vie. Idempotent si déjà éteinte ou
 /// jamais attestée (legacy). ÉCHOUE — sans rien avoir écrit — si la liaison est

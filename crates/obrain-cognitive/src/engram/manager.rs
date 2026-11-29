@@ -14,6 +14,8 @@ use tracing::{debug, instrument};
 
 use super::decay::{FsrsConfig, FsrsScheduler, ReviewRating};
 use super::formation::{CoActivationSnapshot, FormationConfig, HebbianWithSurprise};
+#[cfg(feature = "substrate")]
+use super::formation_native::{FormationNative, FormationNativeError};
 use super::homeostasis::{HomeostasisConfig, HomeostasisEngine};
 use super::hopfield::{
     Prediction, PredictionErrorCalculator, PredictiveModel, bayesian_update,
@@ -24,6 +26,8 @@ use super::observation::{
     ObservationDefinition, ObservationId, ObservationOutcome, ResolvedState, ResultingState,
     SourceRevision, ressource_engramme,
 };
+#[cfg(feature = "substrate")]
+use super::observation::{FormationNativeEtat, FormationNativeIssue, FormationNativeLecture};
 use super::observe::EngramMetricsCollector;
 use super::recall::{
     RecallEngine, RecallResult, WarmupConfig, WarmupSelector, reconsolidate, reconsolidate_adaptive,
@@ -402,6 +406,24 @@ impl EngramManager {
         self.observation_ledger.read().clone()
     }
 
+    /// Verrou de sérialisation d'un engramme (révision, formation native).
+    ///
+    /// Avec un store natif attaché, le verrou est PARTAGÉ par tous les managers
+    /// du processus qui visent le même domaine substrat : deux managers sur le
+    /// même store ne se marchent pas dessus. Sans store natif, il reste propre au
+    /// manager. Entre PROCESSUS, la sérialisation n'est PAS assurée par ce
+    /// verrou : seule la précondition stricte du registre protège l'acquittement.
+    fn verrou_engramme(&self, id: EngramId) -> Arc<Mutex<()>> {
+        #[cfg(feature = "substrate")]
+        if let Some(natif) = self.store.natif() {
+            return super::formation_native::verrou_partage(natif.domaine_id(), id);
+        }
+        let mut m = self.revise_locks.lock();
+        m.entry(id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
     /// Returns a reference to the shared engram store.
     pub fn store(&self) -> &Arc<EngramStore> {
         &self.store
@@ -707,12 +729,7 @@ impl EngramManager {
         // projection, jusqu'à ce que la discipline native couvre la publication.
         // Sans elle, A peut lire sigma1 puis publier sigma1 APRÈS que B a publié
         // sigma2 (projection obsolète réintroduite).
-        let lock = {
-            let mut m = self.revise_locks.lock();
-            m.entry(engram_id)
-                .or_insert_with(|| Arc::new(Mutex::new(())))
-                .clone()
-        };
+        let lock = self.verrou_engramme(engram_id);
         let _guard = lock.lock();
         // RATTRAPAGE : une mutation sans identité ne doit JAMAIS partir d'un
         // état en retard sur le registre (un effet accepté mais non matérialisé
@@ -928,6 +945,199 @@ impl EngramManager {
         id
     }
 
+    /// Formation NATIVE d'un engramme par observation durable.
+    ///
+    /// `observation_id` est l'identité durable (hachage 128 bits de domaine + K,
+    /// calculé par l'appelant) ; la définition est l'ensemble CANONIQUE des
+    /// nœuds. Un même couple (identité, définition) forme UN SEUL engramme, quel
+    /// que soit le nombre de rejeux, de concurrents ou de reprises : l'identifiant
+    /// enregistré fait foi. Une définition divergente est refusée.
+    ///
+    /// Exige [`Self::attach_substrate_natif`]. Aucun identifiant non attesté :
+    /// l'incarnation est attestée avant l'acquittement.
+    ///
+    /// # Errors
+    /// Voir [`FormationNativeError`].
+    #[cfg(feature = "substrate")]
+    pub fn form_native(
+        &self,
+        observation_id: ObservationId,
+        nodes: &[NodeId],
+    ) -> Result<FormationNative, FormationNativeError> {
+        self.form_native_avec(observation_id, nodes, || {}, || {})
+    }
+
+    /// Corps de [`Self::form_native`]. Deux points d'entrelacement déterministes
+    /// pour les tests (no-op en production) : `avant_activation` s'exécute APRÈS
+    /// la lecture / l'enregistrement de l'identité et AVANT la prise du verrou
+    /// d'activation (fenêtre d'un répétiteur retardé) ; `avant_acquittement`
+    /// s'exécute APRÈS l'activation et AVANT l'acquittement natif.
+    #[cfg(feature = "substrate")]
+    pub(crate) fn form_native_avec(
+        &self,
+        observation_id: ObservationId,
+        nodes: &[NodeId],
+        avant_activation: impl FnOnce(),
+        avant_acquittement: impl FnOnce(),
+    ) -> Result<FormationNative, FormationNativeError> {
+        let natif = self.store.natif().ok_or(FormationNativeError::NonNatif)?;
+        // AUTORITÉ : le registre doit être le registre durable de CE substrat. Un
+        // registre volatil, ou d'un autre domaine (par ex. remplacé après
+        // l'attachement), refuserait de lier l'identité à l'incarnation.
+        if self.observation_ledger().domaine_substrat() != Some(natif.domaine_id()) {
+            return Err(FormationNativeError::RegistreIncompatible);
+        }
+        let definition =
+            ObservationDefinition::new(nodes, 0.0).map_err(FormationNativeError::Persistance)?;
+        let ensemble: Vec<(NodeId, f64)> = definition
+            .canonical_nodes()
+            .iter()
+            .map(|&n| (n, 1.0))
+            .collect();
+        // ENTRÉES : non vide et représentable, AVANT toute lecture, allocation
+        // ou écriture d'identité.
+        super::formation_native::valider_definition(&ensemble)?;
+        let adapter = CognitiveObservationAdapter::new(self.observation_ledger());
+        let ressource = super::formation_native::ressource_formation(observation_id);
+        let err = |e: String| FormationNativeError::Persistance(e);
+
+        // 1. Lecture : un rejeu ou une reprise ne CONSOMME aucun identifiant.
+        let (proposition, neuve) = match adapter
+            .lire_formation_native(observation_id)
+            .map_err(err)?
+        {
+            FormationNativeLecture::Absente => {
+                // Membres VIVANTS dans CE substrat, vérifiés AVANT de consommer un
+                // identifiant ou d'enregistrer une identité.
+                super::formation_native::valider_membres_vivants(&natif, &ensemble)?;
+                let reserve = natif
+                    .reserve_engram_id()
+                    .map_err(|e| FormationNativeError::Persistance(e.to_string()))?;
+                (EngramId(u64::from(reserve)), true)
+            }
+            FormationNativeLecture::Native(etat) => (super::formation_native::id_de(etat), false),
+            FormationNativeLecture::NonNative => {
+                return Err(FormationNativeError::HistoriqueNonNatif);
+            }
+            FormationNativeLecture::Abandonnee => return Err(FormationNativeError::Abandoned),
+            FormationNativeLecture::Indeterminee => {
+                return Err(FormationNativeError::Indeterminate);
+            }
+        };
+
+        // 2. Enregistrement : check-and-set de l'identité ; l'id ENREGISTRÉ fait foi.
+        let issue = adapter
+            .apply_formation_native(observation_id, &ressource, &definition, proposition)
+            .map_err(err)?;
+        let (engram_id, etat) = match issue {
+            FormationNativeIssue::Reservee => {
+                (proposition, FormationNativeEtat::Reservee(proposition))
+            }
+            FormationNativeIssue::Enregistree(etat) => (super::formation_native::id_de(etat), etat),
+            FormationNativeIssue::NonNative => {
+                return Err(FormationNativeError::HistoriqueNonNatif);
+            }
+            FormationNativeIssue::IdentityConflict { recorded } => {
+                return Err(FormationNativeError::IdentityConflict { recorded });
+            }
+            FormationNativeIssue::Abandoned => return Err(FormationNativeError::Abandoned),
+            FormationNativeIssue::Indeterminate => return Err(FormationNativeError::Indeterminate),
+        };
+
+        // 3. Déjà confirmée : relecture seule de la vie, aucune écriture.
+        if let FormationNativeEtat::Confirmee(id) = etat {
+            // Vie ET slot valide (occupé) : une incarnation vivante au slot vide
+            // n'est pas une formation rejouable. Pas de comparaison à la version
+            // initiale : le slot a pu être révisé depuis.
+            return match super::formation_native::slot_vivant_occupe(
+                &natif,
+                id.0,
+                Some(&observation_id.0),
+            ) {
+                Ok(true) => Ok(FormationNative::Replayed { engram_id: id }),
+                Ok(false) => match super::incarnation::lier(&natif, id.0) {
+                    super::incarnation::Liaison::Retiree(_) => {
+                        Err(FormationNativeError::Retiree(id))
+                    }
+                    autre => Err(FormationNativeError::Incoherent(format!(
+                        "formation confirmée mais incarnation {autre:?} ou slot vide"
+                    ))),
+                },
+                Err(e) => Err(FormationNativeError::Incoherent(e)),
+            };
+        }
+
+        // 4. Activation idempotente, SOUS le verrou par engramme de revise_with_id.
+        avant_activation();
+        let verrou = self.verrou_engramme(engram_id);
+        let _garde = verrou.lock();
+        super::formation_native::activer(&self.store, engram_id, &ensemble, observation_id)?;
+        // Projection dérivée (signature + index vectoriel) : cache seul.
+        if let Some(engram) = self.store.get(engram_id)
+            && engram.spectral_signature.is_empty()
+        {
+            let signature = self.spectral.encode(&engram.ensemble);
+            self.vector_index.upsert(&engram_id.to_string(), &signature);
+            self.store.rehydrate_signature(engram_id, signature);
+        }
+
+        // 5. Acquittement NATIF : revérifie incarnation vivante et slot occupé.
+        avant_acquittement();
+        let confirme = adapter
+            .complete_formation_native(observation_id, engram_id)
+            .map_err(FormationNativeError::Persistance)?;
+        if !confirme {
+            // Retrait intercalé : jamais confirmé, jamais ressuscité.
+            if matches!(
+                super::incarnation::lier(&natif, engram_id.0),
+                super::incarnation::Liaison::Retiree(_)
+            ) {
+                return Err(FormationNativeError::Retiree(engram_id));
+            }
+            // Concurrent déjà passé à CONFIRMÉE : relire plutôt que présumer.
+            match adapter.lire_formation_native(observation_id).map_err(err)? {
+                FormationNativeLecture::Native(FormationNativeEtat::Confirmee(id))
+                    if id == engram_id => {}
+                autre => {
+                    return Err(FormationNativeError::Incoherent(format!(
+                        "acquittement natif refusé ({autre:?})"
+                    )));
+                }
+            }
+        }
+        if neuve && matches!(etat, FormationNativeEtat::Reservee(id) if id == proposition) {
+            self.metrics.record_formation();
+            Ok(FormationNative::Formed { engram_id })
+        } else {
+            Ok(FormationNative::Recovered { engram_id })
+        }
+    }
+
+    /// Relit, SANS effet, la formation native d'une identité d'observation :
+    /// `Some(état)` avec l'identifiant enregistré (réservé ou confirmé), `None`
+    /// si rien n'a été réservé. L'incarnation attestée de l'engramme se relit
+    /// avec les API d'incarnation du consommateur.
+    ///
+    /// # Errors
+    /// Identité non native, abandonnée ou indéterminée ; échec de lecture.
+    #[cfg(feature = "substrate")]
+    pub fn formation_native_de(
+        &self,
+        observation_id: ObservationId,
+    ) -> Result<Option<FormationNativeEtat>, FormationNativeError> {
+        let adapter = CognitiveObservationAdapter::new(self.observation_ledger());
+        match adapter
+            .lire_formation_native(observation_id)
+            .map_err(FormationNativeError::Persistance)?
+        {
+            FormationNativeLecture::Absente => Ok(None),
+            FormationNativeLecture::Native(etat) => Ok(Some(etat)),
+            FormationNativeLecture::NonNative => Err(FormationNativeError::HistoriqueNonNatif),
+            FormationNativeLecture::Abandonnee => Err(FormationNativeError::Abandoned),
+            FormationNativeLecture::Indeterminee => Err(FormationNativeError::Indeterminate),
+        }
+    }
+
     /// (Re)DECLARE la cle structurelle d un engramme et leve l etat PERIME.
     ///
     /// Ce n est PAS une verification : la cle reste une etiquette opaque
@@ -1082,12 +1292,7 @@ impl EngramManager {
         // coïncident exactement.
         let canonical_nodes: Vec<NodeId> = definition.canonical_nodes().to_vec();
 
-        let lock = {
-            let mut m = self.revise_locks.lock();
-            m.entry(engram_id)
-                .or_insert_with(|| Arc::new(Mutex::new(())))
-                .clone()
-        };
+        let lock = self.verrou_engramme(engram_id);
         let _guard = lock.lock();
 
         let adapter = CognitiveObservationAdapter::new(self.observation_ledger());

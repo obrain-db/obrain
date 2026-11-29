@@ -1,0 +1,799 @@
+//! Formation NATIVE d'un engramme par observation durable.
+//!
+//! Une formation est identifiée par une observation (domaine + K, hachés par
+//! l'appelant en [`ObservationId`]). Son identifiant d'engramme est RÉSERVÉ sur
+//! l'allocateur natif et enregistré dans le registre durable AVEC l'identité
+//! (effet `NATIF_PENDING(id)`) : un rejeu ou un concurrent retrouve l'unique
+//! incarnation de l'observation, jamais une seconde.
+//!
+//! L'activation (état natif + incarnation) est IDEMPOTENTE et décide sur l'état
+//! RÉEL du slot et de la vie, jamais par un reset : un répétiteur retardé ne
+//! réécrit pas un slot déjà attesté (et révisé entre-temps), un retiré n'est pas
+//! ressuscité, un état incomplet est réparé seulement s'il est conforme à la
+//! définition. La sérialisation par engramme est celle de `revise_with_id`
+//! (intra-processus) ; entre processus, seule la précondition stricte du registre
+//! protège l'acquittement.
+
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+
+use obrain_common::types::NodeId;
+use obrain_core::graph::traits::GraphStore;
+use obrain_substrate::SubstrateStore;
+use parking_lot::Mutex;
+
+use super::incarnation::{self, Liaison};
+use super::observation::{FormationNativeEtat, ObservationDefinition, ObservationId};
+use super::store::EngramStore;
+use super::types::{Engram, EngramId};
+
+/// Issue d'une formation native réussie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormationNative {
+    /// Cet appel a réservé, activé et confirmé la formation.
+    Formed {
+        /// Engramme formé (incarnation attestée).
+        engram_id: EngramId,
+    },
+    /// La formation était déjà confirmée : l'identifiant enregistré est rendu,
+    /// aucune écriture.
+    Replayed {
+        /// Engramme déjà formé.
+        engram_id: EngramId,
+    },
+    /// La formation était réservée mais non confirmée (interruption entre
+    /// l'effet et l'acquittement, ou concurrent en cours) : l'activation a été
+    /// reprise de façon idempotente puis confirmée.
+    Recovered {
+        /// Engramme dont l'activation a été reprise.
+        engram_id: EngramId,
+    },
+}
+
+/// Refus ou échec d'une formation native.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormationNativeError {
+    /// Aucun store natif attaché ([`super::EngramManager::attach_substrate_natif`]).
+    NonNatif,
+    /// Le registre d'observations du manager n'est pas le registre durable du
+    /// substrat attaché (volatil, ou d'un autre domaine) : refus avant toute
+    /// réservation.
+    RegistreIncompatible,
+    /// Définition inutilisable : vide, nœud non représentable, absent ou supprimé
+    /// de CE substrat (cause jointe). Refusée avant toute réservation.
+    DefinitionInvalide(String),
+    /// Même identité d'observation, définition différente.
+    IdentityConflict {
+        /// Définition effectivement enregistrée.
+        recorded: ObservationDefinition,
+    },
+    /// Identité abandonnée.
+    Abandoned,
+    /// État transactionnel indéterminé : ne pas rejouer en aveugle.
+    Indeterminate,
+    /// Identité enregistrée par l'ancien chemin (ou comme révision) : ce n'est
+    /// pas une formation native.
+    HistoriqueNonNatif,
+    /// L'incarnation de l'engramme est éteinte : jamais ressuscitée.
+    Retiree(EngramId),
+    /// Le slot existant ne correspond pas à la définition : jamais écrasé.
+    SlotDivergent(EngramId),
+    /// L'incarnation de cet identifiant n'appartient pas à cette observation
+    /// (formée par une autre, ou hors formation native) : jamais adoptée.
+    AdoptionRefusee(EngramId),
+    /// Liaison ambiguë, illisible ou état natif incohérent (cause jointe).
+    Incoherent(String),
+    /// Échec de persistance ou de lecture (cause jointe).
+    Persistance(String),
+}
+
+impl std::fmt::Display for FormationNativeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NonNatif => f.write_str("formation native : aucun store natif attaché"),
+            Self::IdentityConflict { .. } => {
+                f.write_str("formation native : identité d'observation déjà enregistrée avec une autre définition")
+            }
+            Self::RegistreIncompatible => f.write_str(
+                "formation native : le registre d'observations n'est pas le registre durable du substrat attaché",
+            ),
+            Self::DefinitionInvalide(e) => write!(f, "formation native : définition invalide ({e})"),
+            Self::Abandoned => f.write_str("formation native : identité abandonnée"),
+            Self::Indeterminate => f.write_str("formation native : état transactionnel indéterminé"),
+            Self::HistoriqueNonNatif => {
+                f.write_str("formation native : identité enregistrée par l'ancien chemin")
+            }
+            Self::Retiree(id) => write!(f, "formation native : incarnation {id} éteinte, non ressuscitée"),
+            Self::AdoptionRefusee(id) => write!(
+                f,
+                "formation native : l'incarnation de {id} n'appartient pas à cette observation"
+            ),
+            Self::SlotDivergent(id) => {
+                write!(f, "formation native : slot de {id} divergent de la définition, non écrasé")
+            }
+            Self::Incoherent(e) => write!(f, "formation native : état incohérent ({e})"),
+            Self::Persistance(e) => write!(f, "formation native : persistance ({e})"),
+        }
+    }
+}
+
+impl std::error::Error for FormationNativeError {}
+
+/// Verrous de sérialisation par (domaine substrat, engramme), PARTAGÉS par tous
+/// les managers du processus : révision et activation d'un même engramme ne
+/// s'entrelacent pas, même via deux managers sur le même store.
+static VERROUS: LazyLock<Mutex<HashMap<(u128, u64), Arc<Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(crate) fn verrou_partage(domaine: u128, id: EngramId) -> Arc<Mutex<()>> {
+    VERROUS
+        .lock()
+        .entry((domaine, id.0))
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+/// Définition non vide et représentable (slots `u32`).
+pub(crate) fn valider_definition(ensemble: &[(NodeId, f64)]) -> Result<(), FormationNativeError> {
+    if ensemble.is_empty() {
+        return Err(FormationNativeError::DefinitionInvalide(
+            "aucun nœud".to_string(),
+        ));
+    }
+    for (n, _) in ensemble {
+        if u32::try_from(n.0).is_err() || n.0 == 0 {
+            return Err(FormationNativeError::DefinitionInvalide(format!(
+                "nœud {n:?} non représentable"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Chaque membre existe (non supprimé) dans CE substrat.
+pub(crate) fn valider_membres_vivants(
+    store: &SubstrateStore,
+    ensemble: &[(NodeId, f64)],
+) -> Result<(), FormationNativeError> {
+    for (n, _) in ensemble {
+        if store.get_node(*n).is_none() {
+            return Err(FormationNativeError::DefinitionInvalide(format!(
+                "nœud {n:?} absent ou supprimé de ce substrat"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Ressource SYNTHÉTIQUE d'une formation : `b"F:" + 16 octets` de l'observation.
+pub(crate) fn ressource_formation(observation_id: ObservationId) -> Vec<u8> {
+    let mut r = b"F:".to_vec();
+    r.extend_from_slice(&observation_id.0);
+    r
+}
+
+/// L'incarnation de `engram_id` est-elle VIVANTE et son slot OCCUPÉ ?
+/// `Ok(false)` : absente, retirée, hors espace natif ou slot vide. Ambiguë ou
+/// illisible : erreur. Lecture seule.
+pub(crate) fn slot_vivant_occupe(
+    store: &SubstrateStore,
+    engram_id: u64,
+    proprietaire: Option<&[u8; 16]>,
+) -> Result<bool, String> {
+    match incarnation::lier(store, engram_id) {
+        Liaison::Vivante(_) => {}
+        Liaison::Absente | Liaison::Retiree(_) => return Ok(false),
+        Liaison::Ambigue => return Err("liaison d'incarnation ambiguë".to_string()),
+        Liaison::Illisible(e) => return Err(format!("liaison d'incarnation illisible : {e}")),
+    }
+    // Provenance : l'incarnation doit appartenir à l'observation demandée.
+    if let Some(attendu) = proprietaire
+        && incarnation::proprietaire(store, engram_id)?.as_ref() != Some(attendu)
+    {
+        return Ok(false);
+    }
+    let Ok(slot) = u16::try_from(engram_id) else {
+        return Ok(false);
+    };
+    let lu = store
+        .writer()
+        .read_engram_state(slot)
+        .map_err(|e| e.to_string())?;
+    Ok(lu.is_some_and(|(membres, _)| !membres.is_empty()))
+}
+
+/// Ce que l'activation a fait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Activation {
+    /// Incarnation vivante et slot occupé : relecture seule, aucune écriture.
+    DejaAttestee,
+    /// Slot écrit puis incarnation attestée (état neuf).
+    Activee,
+    /// Slot déjà conforme mais non attesté (arrêt entre miroir et attestation) :
+    /// incarnation attestée, slot non réécrit.
+    Reparee,
+}
+
+fn slot_u16(id: EngramId) -> Result<u16, FormationNativeError> {
+    u16::try_from(id.0).map_err(|_| {
+        FormationNativeError::Incoherent(format!("identifiant {id} hors de l'espace natif u16"))
+    })
+}
+
+fn membres_u32(ensemble: &[(NodeId, f64)]) -> Result<Vec<u32>, FormationNativeError> {
+    ensemble
+        .iter()
+        .map(|(n, _)| {
+            u32::try_from(n.0).map_err(|_| {
+                FormationNativeError::Incoherent(format!("nœud {n:?} hors de l'espace u32"))
+            })
+        })
+        .collect()
+}
+
+/// Active (idempotent) l'engramme `id` d'ensemble `ensemble`, sur l'état RÉEL
+/// du slot et de la vie. À appeler sous le verrou par engramme.
+pub(crate) fn activer(
+    store: &EngramStore,
+    id: EngramId,
+    ensemble: &[(NodeId, f64)],
+    observation_id: ObservationId,
+) -> Result<Activation, FormationNativeError> {
+    let natif = store.natif().ok_or(FormationNativeError::NonNatif)?;
+    let slot = slot_u16(id)?;
+    let lu = natif
+        .writer()
+        .read_engram_state(slot)
+        .map_err(|e| FormationNativeError::Persistance(e.to_string()))?;
+    let occupe = lu.as_ref().is_some_and(|(m, _)| !m.is_empty());
+
+    match incarnation::lier(&natif, id.0) {
+        Liaison::Vivante(_) if occupe => {
+            // PROVENANCE : l'incarnation vivante doit être celle de CETTE
+            // observation ; sinon un autre K adopterait le slot d'un autre.
+            let proprietaire = incarnation::proprietaire(&natif, id.0)
+                .map_err(FormationNativeError::Incoherent)?;
+            if proprietaire != Some(observation_id.0) {
+                return Err(FormationNativeError::AdoptionRefusee(id));
+            }
+            // Déjà attesté : AUCUNE écriture (une révision a pu réussir depuis).
+            if store.get(id).is_none() {
+                let (membres, poids) = lu.expect("slot occupé");
+                let poids = poids.unwrap_or_default();
+                let reconstruit: Vec<(NodeId, f64)> = membres
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &m)| {
+                        (
+                            NodeId(u64::from(m)),
+                            poids.get(i).copied().map_or(1.0, f64::from),
+                        )
+                    })
+                    .collect();
+                store.installer_en_cache(Engram::new(id, reconstruit));
+            }
+            Ok(Activation::DejaAttestee)
+        }
+        Liaison::Vivante(_) => Err(FormationNativeError::Incoherent(format!(
+            "incarnation de {id} vivante mais slot vide"
+        ))),
+        Liaison::Retiree(_) => Err(FormationNativeError::Retiree(id)),
+        Liaison::Ambigue => Err(FormationNativeError::Incoherent(
+            "liaison d'incarnation ambiguë".to_string(),
+        )),
+        Liaison::Illisible(e) => Err(FormationNativeError::Incoherent(format!(
+            "liaison d'incarnation illisible : {e}"
+        ))),
+        Liaison::Absente => {
+            let membres = membres_u32(ensemble)?;
+            valider_membres_vivants(&natif, ensemble)?;
+            let reparation = if occupe {
+                // État incomplet : conforme à la définition, ou refusé.
+                let (existants, poids_existants) = lu.expect("slot occupé");
+                // Membres ET poids : un poids absent ou divergent n'est pas la
+                // définition (jamais « réparé » en l'écrasant).
+                let Some(poids_existants) = poids_existants else {
+                    return Err(FormationNativeError::SlotDivergent(id));
+                };
+                if poids_existants.len() != existants.len() {
+                    return Err(FormationNativeError::SlotDivergent(id));
+                }
+                let mut a: Vec<(u32, u32)> = existants
+                    .iter()
+                    .zip(&poids_existants)
+                    .map(|(m, w)| (*m, w.to_bits()))
+                    .collect();
+                let mut b: Vec<(u32, u32)> = membres
+                    .iter()
+                    .zip(ensemble)
+                    .map(|(m, (_, w))| (*m, (*w as f32).to_bits()))
+                    .collect();
+                a.sort_unstable();
+                b.sort_unstable();
+                if a != b {
+                    return Err(FormationNativeError::SlotDivergent(id));
+                }
+                true
+            } else {
+                let poids: Vec<f32> = ensemble.iter().map(|(_, w)| *w as f32).collect();
+                natif
+                    .writer()
+                    .set_engram_state(slot, membres.clone(), poids)
+                    .map_err(|e| FormationNativeError::Persistance(e.to_string()))?;
+                false
+            };
+            for n in &membres {
+                natif
+                    .writer()
+                    .ensure_engram_bit(*n, slot)
+                    .map_err(|e| FormationNativeError::Persistance(e.to_string()))?;
+            }
+            incarnation::attester_pour(&natif, id.0, &observation_id.0)
+                .map_err(FormationNativeError::Persistance)?;
+            // Une incarnation préexistante d'un autre propriétaire n'est jamais
+            // adoptée (réparation d'un slot conforme comprise).
+            if incarnation::proprietaire(&natif, id.0).map_err(FormationNativeError::Incoherent)?
+                != Some(observation_id.0)
+            {
+                return Err(FormationNativeError::AdoptionRefusee(id));
+            }
+            if store.get(id).is_none() {
+                store.installer_en_cache(Engram::new(id, ensemble.to_vec()));
+            }
+            Ok(if reparation {
+                Activation::Reparee
+            } else {
+                Activation::Activee
+            })
+        }
+    }
+}
+
+/// Un état enregistré en [`FormationNativeEtat`] → identifiant.
+pub(crate) fn id_de(etat: FormationNativeEtat) -> EngramId {
+    match etat {
+        FormationNativeEtat::Reservee(id) | FormationNativeEtat::Confirmee(id) => id,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engram::manager::{EngramManager, EngramManagerConfig};
+    use crate::engram::observation::{
+        AtomicEventLedger, CognitiveObservationAdapter, FormationNativeIssue,
+        FormationNativeLecture, InMemoryAtomicEventLedger, ObservationOutcome, ResolvedState,
+        SourceRevision,
+    };
+    use crate::engram::observation_substrate::SubstrateAtomicEventLedger;
+    use crate::engram::traits::InMemoryVectorIndex;
+    use obrain_core::graph::traits::GraphStoreMut;
+
+    fn obs(n: u128) -> ObservationId {
+        ObservationId::from_u128(0xF100_0000_0000_0000 + n)
+    }
+
+    fn magasin(nb: usize) -> Arc<SubstrateStore> {
+        let store = Arc::new(SubstrateStore::open_memory().unwrap());
+        for _ in 0..nb {
+            store.create_node(&["membre"]);
+        }
+        store
+    }
+
+    fn manager_natif(store: &Arc<SubstrateStore>) -> EngramManager {
+        let m = EngramManager::new(
+            EngramManagerConfig::default(),
+            Arc::new(InMemoryVectorIndex::new()),
+        );
+        m.attach_substrate_natif(store.clone());
+        m
+    }
+
+    fn adapter(
+        store: &Arc<SubstrateStore>,
+    ) -> CognitiveObservationAdapter<SubstrateAtomicEventLedger> {
+        CognitiveObservationAdapter::new(SubstrateAtomicEventLedger::new(store.clone()))
+    }
+
+    fn def(nodes: &[NodeId]) -> ObservationDefinition {
+        ObservationDefinition::new(nodes, 0.0).unwrap()
+    }
+
+    /// Réserve un identifiant natif et enregistre l'effet `NATIF_PENDING` (la
+    /// formation est interrompue avant toute activation).
+    fn reserver(store: &Arc<SubstrateStore>, o: ObservationId, nodes: &[NodeId]) -> EngramId {
+        let id = EngramId(u64::from(store.reserve_engram_id().unwrap()));
+        let issue = adapter(store)
+            .apply_formation_native(o, &ressource_formation(o), &def(nodes), id)
+            .unwrap();
+        assert_eq!(issue, FormationNativeIssue::Reservee);
+        id
+    }
+
+    fn slot_de(store: &SubstrateStore, id: EngramId) -> Option<(Vec<u32>, Option<Vec<f32>>)> {
+        store.writer().read_engram_state(id.0 as u16).unwrap()
+    }
+
+    fn nb_incarnations(store: &SubstrateStore) -> usize {
+        store
+            .nodes_by_label_balayage("__engram_incarnation__")
+            .len()
+    }
+
+    /// Une formation NATIVE n'est ni lue comme faite par le décodage historique,
+    /// ni acquittée par l'ACK historique, ni tenue pour Applied par la projection
+    /// historique `resolve` ; elle se reprend après interruption.
+    #[test]
+    fn lecture_et_ack_historiques_ne_valident_pas_une_formation_native() {
+        let store = magasin(3);
+        let m = manager_natif(&store);
+        let a = adapter(&store);
+        let n = [NodeId(1), NodeId(2)];
+        let id = reserver(&store, obs(1), &n);
+
+        assert_eq!(
+            a.apply_formation(obs(1), &ressource_formation(obs(1)), &def(&n))
+                .unwrap(),
+            ObservationOutcome::Indeterminate,
+            "décodage historique : jamais « déjà formée »"
+        );
+        assert!(
+            !a.complete_formation(obs(1)).unwrap(),
+            "ACK historique sans effet"
+        );
+        // Projection historique : indéterminée tant que non confirmée.
+        assert!(matches!(
+            a.resolve(obs(1)).unwrap(),
+            ResolvedState::Indeterminate { .. }
+        ));
+        assert_eq!(
+            a.lire_formation_native(obs(1)).unwrap(),
+            FormationNativeLecture::Native(FormationNativeEtat::Reservee(id))
+        );
+        assert!(
+            !a.complete_formation_native(obs(1), EngramId(id.0 + 1))
+                .unwrap()
+        );
+
+        // Reprise : activation puis ACK natif.
+        assert_eq!(
+            m.form_native(obs(1), &n).unwrap(),
+            FormationNative::Recovered { engram_id: id }
+        );
+        assert!(matches!(
+            a.resolve(obs(1)).unwrap(),
+            ResolvedState::Applied { .. }
+        ));
+        assert_eq!(
+            a.lire_formation_native(obs(1)).unwrap(),
+            FormationNativeLecture::Native(FormationNativeEtat::Confirmee(id))
+        );
+        assert!(
+            !a.complete_formation_native(obs(1), id).unwrap(),
+            "déjà confirmée"
+        );
+
+        // Les anciens PENDING à un octet restent Applied (non régressif).
+        let ancien =
+            CognitiveObservationAdapter::new(SubstrateAtomicEventLedger::new(store.clone()));
+        assert_eq!(
+            ancien
+                .apply_formation(obs(2), &ressource_formation(obs(2)), &def(&n))
+                .unwrap(),
+            ObservationOutcome::Formed
+        );
+        assert!(matches!(
+            ancien.resolve(obs(2)).unwrap(),
+            ResolvedState::Applied { .. }
+        ));
+        assert!(ancien.complete_formation(obs(2)).unwrap());
+    }
+
+    /// État incomplet (slot écrit, jamais attesté) : réparé SANS réécriture s'il
+    /// est conforme (membres ET poids) ; slot divergent (poids, membres) refusé,
+    /// jamais écrasé, aucune incarnation.
+    #[test]
+    fn etat_incomplet_repare_et_slot_divergent_refuse() {
+        let ecrire_slot = |store: &Arc<SubstrateStore>, id: EngramId, ens: Vec<(NodeId, f64)>| {
+            let hist = EngramManager::new(
+                EngramManagerConfig::default(),
+                Arc::new(InMemoryVectorIndex::new()),
+            );
+            hist.attach_substrate(store.writer_arc());
+            hist.store().insert(Engram::new(id, ens));
+        };
+        let n = [NodeId(1), NodeId(2)];
+
+        // Conforme : réparé, slot non réécrit.
+        let store = magasin(3);
+        let m = manager_natif(&store);
+        let id = reserver(&store, obs(10), &n);
+        ecrire_slot(&store, id, vec![(NodeId(1), 1.0), (NodeId(2), 1.0)]);
+        let avant = slot_de(&store, id);
+        assert_eq!(nb_incarnations(&store), 0);
+        assert_eq!(
+            m.form_native(obs(10), &n).unwrap(),
+            FormationNative::Recovered { engram_id: id }
+        );
+        assert_eq!(slot_de(&store, id), avant, "slot conforme non réécrit");
+        assert_eq!(nb_incarnations(&store), 1);
+
+        // Poids divergents.
+        let store = magasin(3);
+        let m = manager_natif(&store);
+        let id = reserver(&store, obs(11), &n);
+        ecrire_slot(&store, id, vec![(NodeId(1), 1.0), (NodeId(2), 0.5)]);
+        let avant = slot_de(&store, id);
+        assert_eq!(
+            m.form_native(obs(11), &n).unwrap_err(),
+            FormationNativeError::SlotDivergent(id)
+        );
+        assert_eq!(slot_de(&store, id), avant, "slot divergent non écrasé");
+        assert_eq!(nb_incarnations(&store), 0);
+        assert_eq!(
+            m.formation_native_de(obs(11)).unwrap(),
+            Some(FormationNativeEtat::Reservee(id)),
+            "jamais confirmée"
+        );
+
+        // Membres divergents.
+        let store = magasin(3);
+        let m = manager_natif(&store);
+        let id = reserver(&store, obs(12), &n);
+        ecrire_slot(&store, id, vec![(NodeId(1), 1.0), (NodeId(3), 1.0)]);
+        assert_eq!(
+            m.form_native(obs(12), &n).unwrap_err(),
+            FormationNativeError::SlotDivergent(id)
+        );
+        assert_eq!(nb_incarnations(&store), 0);
+    }
+
+    /// RÉPÉTITEUR RETARDÉ : B a lu PENDING ; entre-temps A reprend et une
+    /// révision réussit ; B retombe sur « déjà attesté » — slot et révision
+    /// inchangés, aucune réécriture de la version initiale.
+    #[test]
+    fn repetiteur_retarde_ne_reecrit_pas_un_slot_deja_revise() {
+        let store = magasin(4);
+        let m = manager_natif(&store);
+        let n = [NodeId(1), NodeId(2)];
+        let id = reserver(&store, obs(20), &n);
+
+        let r = m
+            .form_native_avec(
+                obs(20),
+                &n,
+                || {
+                    // A : reprise complète, puis révision réussie.
+                    assert_eq!(
+                        m.form_native(obs(20), &n).unwrap(),
+                        FormationNative::Recovered { engram_id: id }
+                    );
+                    let (issue, _) = m
+                        .revise_with_id(obs(120), id, &[NodeId(3)], 0.5, SourceRevision(0))
+                        .unwrap();
+                    assert!(
+                        matches!(issue, ObservationOutcome::Applied { .. }),
+                        "{issue:?}"
+                    );
+                },
+                || {},
+            )
+            .unwrap();
+        assert_eq!(r, FormationNative::Recovered { engram_id: id });
+        let revise = m.store().get(id).unwrap();
+        assert_eq!(revise.revision, 1, "la révision de A est conservée");
+        assert!(
+            revise.ensemble.iter().any(|(x, _)| *x == NodeId(3)),
+            "membre révisé conservé"
+        );
+        let (membres, _) = slot_de(&store, id).unwrap();
+        assert!(
+            membres.contains(&3),
+            "le slot révisé n'a pas été remis à zéro"
+        );
+        assert_eq!(nb_incarnations(&store), 1);
+    }
+
+    /// RETRAIT entre la lecture et l'activation : pas de résurrection.
+    #[test]
+    fn retrait_avant_activation_ne_ressuscite_pas() {
+        let store = magasin(3);
+        let m = manager_natif(&store);
+        let n = [NodeId(1), NodeId(2)];
+        let id = reserver(&store, obs(30), &n);
+        let r = m.form_native_avec(
+            obs(30),
+            &n,
+            || {
+                m.form_native(obs(30), &n).unwrap();
+                m.store().remove(id).expect("retrait");
+            },
+            || {},
+        );
+        assert_eq!(r.unwrap_err(), FormationNativeError::Retiree(id));
+        assert!(
+            slot_de(&store, id).is_none_or(|(m, _)| m.is_empty()),
+            "slot resté vide"
+        );
+        assert_eq!(m.store().count(), 0);
+    }
+
+    /// RETRAIT entre l'activation et l'acquittement : jamais confirmée ni
+    /// ressuscitée, y compris au rejeu.
+    #[test]
+    fn retrait_avant_acquittement_ni_confirme_ni_ressuscite() {
+        let store = magasin(3);
+        let m = manager_natif(&store);
+        let n = [NodeId(1), NodeId(2)];
+        let r = m.form_native_avec(
+            obs(31),
+            &n,
+            || {},
+            || {
+                let id = EngramId(1);
+                m.store().remove(id).expect("retrait");
+            },
+        );
+        let id = EngramId(1);
+        assert_eq!(r.unwrap_err(), FormationNativeError::Retiree(id));
+        assert_eq!(
+            m.formation_native_de(obs(31)).unwrap(),
+            Some(FormationNativeEtat::Reservee(id)),
+            "jamais confirmée"
+        );
+        assert_eq!(
+            m.form_native(obs(31), &n).unwrap_err(),
+            FormationNativeError::Retiree(id)
+        );
+        assert_eq!(m.store().count(), 0);
+        assert!(slot_de(&store, id).is_none_or(|(m, _)| m.is_empty()));
+    }
+
+    /// PROVENANCE : un autre K ne peut pas adopter le slot vivant de K1, ni celui
+    /// d'un engramme formé hors formation native.
+    #[test]
+    fn un_autre_k_n_adopte_pas_un_slot_vivant() {
+        let store = magasin(4);
+        let m = manager_natif(&store);
+        let n = [NodeId(1), NodeId(2)];
+        let FormationNative::Formed { engram_id: x } = m.form_native(obs(40), &n).unwrap() else {
+            panic!("Formed attendu");
+        };
+        // Registre altéré : K2 enregistré avec l'identifiant de K1.
+        let issue = adapter(&store)
+            .apply_formation_native(obs(41), &ressource_formation(obs(41)), &def(&n), x)
+            .unwrap();
+        assert_eq!(issue, FormationNativeIssue::Reservee);
+        let avant = slot_de(&store, x);
+        assert_eq!(
+            m.form_native(obs(41), &n).unwrap_err(),
+            FormationNativeError::AdoptionRefusee(x)
+        );
+        assert_eq!(slot_de(&store, x), avant, "slot de K1 intact");
+        assert_eq!(
+            m.formation_native_de(obs(41)).unwrap(),
+            Some(FormationNativeEtat::Reservee(x)),
+            "K2 jamais confirmée"
+        );
+        // L'ACK du registre refuse lui aussi : l'incarnation n'est pas à K2.
+        assert!(
+            !adapter(&store)
+                .complete_formation_native(obs(41), x)
+                .unwrap()
+        );
+
+        // Engramme formé HORS formation native : pas d'adoption non plus.
+        let hors = m.store().form(&[NodeId(3), NodeId(4)]).unwrap();
+        let issue = adapter(&store)
+            .apply_formation_native(
+                obs(42),
+                &ressource_formation(obs(42)),
+                &def(&[NodeId(3), NodeId(4)]),
+                hors,
+            )
+            .unwrap();
+        assert_eq!(issue, FormationNativeIssue::Reservee);
+        assert_eq!(
+            m.form_native(obs(42), &[NodeId(3), NodeId(4)]).unwrap_err(),
+            FormationNativeError::AdoptionRefusee(hors)
+        );
+    }
+
+    /// Les verrous d'un même (domaine, engramme) sont PARTAGÉS entre managers.
+    #[test]
+    fn le_verrou_d_engramme_est_partage_entre_managers() {
+        let store = magasin(1);
+        let (a, b) = (manager_natif(&store), manager_natif(&store));
+        let _ = (&a, &b);
+        let d = store.domaine_id();
+        assert!(Arc::ptr_eq(
+            &verrou_partage(d, EngramId(5)),
+            &verrou_partage(d, EngramId(5))
+        ));
+        assert!(!Arc::ptr_eq(
+            &verrou_partage(d, EngramId(5)),
+            &verrou_partage(d, EngramId(6))
+        ));
+        assert!(!Arc::ptr_eq(
+            &verrou_partage(d, EngramId(5)),
+            &verrou_partage(d + 1, EngramId(5))
+        ));
+    }
+
+    /// Le registre MÉMOIRE sait lui aussi réserver, lire et confirmer une
+    /// formation native, avec l'identifiant ENREGISTRÉ pour un rejeu.
+    #[test]
+    fn registre_memoire_formation_native() {
+        let a = CognitiveObservationAdapter::new(InMemoryAtomicEventLedger::new());
+        let d = def(&[NodeId(1)]);
+        let autre = def(&[NodeId(2)]);
+        let o = obs(50);
+        let r = ressource_formation(o);
+        assert_eq!(
+            a.lire_formation_native(o).unwrap(),
+            FormationNativeLecture::Absente
+        );
+        assert_eq!(
+            a.apply_formation_native(o, &r, &d, EngramId(7)).unwrap(),
+            FormationNativeIssue::Reservee
+        );
+        assert!(matches!(
+            a.resolve(o).unwrap(),
+            ResolvedState::Indeterminate { .. }
+        ));
+        assert_eq!(
+            a.apply_formation_native(o, &r, &d, EngramId(9)).unwrap(),
+            FormationNativeIssue::Enregistree(FormationNativeEtat::Reservee(EngramId(7)))
+        );
+        assert!(matches!(
+            a.apply_formation_native(o, &r, &autre, EngramId(7))
+                .unwrap(),
+            FormationNativeIssue::IdentityConflict { .. }
+        ));
+        assert!(!a.complete_formation_native(o, EngramId(9)).unwrap());
+        assert!(a.complete_formation_native(o, EngramId(7)).unwrap());
+        assert_eq!(
+            a.lire_formation_native(o).unwrap(),
+            FormationNativeLecture::Native(FormationNativeEtat::Confirmee(EngramId(7)))
+        );
+        assert!(matches!(
+            a.resolve(o).unwrap(),
+            ResolvedState::Applied { .. }
+        ));
+        // Registre sans ack natif (méthode par défaut du trait) : refus nommé.
+        struct SansAck;
+        impl AtomicEventLedger for SansAck {
+            fn resource_revision(&self, _: &[u8]) -> Result<u64, String> {
+                Ok(0)
+            }
+            fn resource_state(&self, _: &[u8]) -> Result<Option<(Vec<u8>, u64)>, String> {
+                Ok(None)
+            }
+            fn apply_event(
+                &self,
+                _: &[u8; 16],
+                _: &[u8],
+                _: &[u8],
+                _: u64,
+                _: &[u8],
+                _: u64,
+            ) -> Result<crate::engram::observation::LedgerOutcome, String> {
+                Err("x".into())
+            }
+            fn resolve(&self, _: &[u8; 16]) -> Result<ResolvedState, String> {
+                Err("x".into())
+            }
+            fn abandon(
+                &self,
+                _: &[u8; 16],
+            ) -> Result<crate::engram::observation::AbandonOutcome, String> {
+                Err("x".into())
+            }
+            fn complete_formation(&self, _: &[u8; 16]) -> Result<bool, String> {
+                Ok(false)
+            }
+        }
+        assert!(SansAck.complete_formation_native(&o.0, 7).is_err());
+    }
+}

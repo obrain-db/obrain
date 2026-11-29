@@ -330,6 +330,21 @@ impl EngramStore {
         *self.natif.write() = Some(store);
     }
 
+    /// Store substrat NATIF attaché (allocateur + incarnation), s'il y en a un.
+    #[cfg(feature = "substrate")]
+    pub(crate) fn natif(&self) -> Option<Arc<SubstrateStore>> {
+        self.natif.read().clone()
+    }
+
+    /// Installe un engramme dans le cache SANS écrire dans le substrat : l'état
+    /// natif est déjà là (relu) ou vient d'être publié par l'appelant. Ne touche
+    /// ni le miroir, ni les réservations.
+    #[cfg(feature = "substrate")]
+    pub(crate) fn installer_en_cache(&self, engram: Engram) {
+        self.cache.insert(engram.id, engram);
+        self.revision.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Returns `true` when a substrate writer is attached.
     #[cfg(feature = "substrate")]
     pub fn has_substrate(&self) -> bool {
