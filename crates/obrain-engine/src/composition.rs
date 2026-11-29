@@ -855,3 +855,58 @@ impl<G: GrapheComposition + ?Sized> Composition<'_, G> {
         None
     }
 }
+
+#[cfg(test)]
+mod tests_nom_erreurs {
+    //! Les vingt noms de `ResolveError` sont un CONTRAT : un appelant (GQL,
+    //! journal, consommateur) les cite sans dépendre du libellé. Ce module
+    //! fige le nom et la forme `<Nom> (<détail>)` de chaque variante — c'est la
+    //! preuve que le « nom stable » promis par [`ResolveError::nom`] tient.
+
+    use super::*;
+
+    fn id(n: u64) -> NodeId {
+        NodeId(n)
+    }
+
+    #[test]
+    fn chaque_variante_a_un_nom_stable_et_un_display_prefixe() {
+        let cas: Vec<(&str, ResolveError)> = vec![
+            ("RootMissing", ResolveError::RootMissing(id(1))),
+            ("RootNotKnowledge", ResolveError::RootNotKnowledge(id(2))),
+            ("MissingReference", ResolveError::MissingReference(id(3))),
+            ("NotKnowledge", ResolveError::NotKnowledge(id(4))),
+            (
+                "MissingParticipant",
+                ResolveError::MissingParticipant(id(5)),
+            ),
+            ("Cycle", ResolveError::Cycle(vec![id(1), id(2), id(1)])),
+            ("DepthExceeded", ResolveError::DepthExceeded),
+            ("MultipleSources", ResolveError::MultipleSources),
+            ("MultipleDestinations", ResolveError::MultipleDestinations),
+            ("MissingSource", ResolveError::MissingSource),
+            ("MissingDestination", ResolveError::MissingDestination),
+            ("WrongRelationLabel", ResolveError::WrongRelationLabel),
+            ("MissingRelationType", ResolveError::MissingRelationType),
+            ("NonTextualRole", ResolveError::NonTextualRole),
+            ("KeyDivergence", ResolveError::KeyDivergence),
+            (
+                "IncompleteConstruction",
+                ResolveError::IncompleteConstruction(id(6)),
+            ),
+            ("AbandonRefused", ResolveError::AbandonRefused(id(7))),
+            ("AbandonFailed", ResolveError::AbandonFailed(id(8))),
+            ("InvalidMultiplicity", ResolveError::InvalidMultiplicity),
+            ("ReadOnly", ResolveError::ReadOnly),
+        ];
+        assert_eq!(cas.len(), 20, "toutes les variantes sont couvertes");
+        for (nom_attendu, erreur) in cas {
+            assert_eq!(erreur.nom(), nom_attendu, "nom stable de {erreur:?}");
+            let texte = erreur.to_string();
+            assert!(
+                texte.starts_with(&format!("{nom_attendu} (")),
+                "Display ouvre par `<Nom> (` : {texte:?}"
+            );
+        }
+    }
+}

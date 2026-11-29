@@ -647,7 +647,30 @@ fn yield_partiel_et_order_by_s_appliquent_au_resultat_de_la_procedure() {
     db.close().unwrap();
 }
 
-// ── 9. Arité exacte des identifiants ─────────────────────────────────────
+// ── 9. Arité exacte des identifiants et des bornes de `list` ──────────────
+
+#[test]
+fn arite_exacte_de_list_et_bornes_negatives_refusees() {
+    let db = ObrainDB::new_in_memory();
+
+    let trop = db.execute("CALL obrain.composition.list(1, 0, 1) YIELD node_id RETURN node_id");
+    let message = trop
+        .expect_err("trois arguments à list() doivent être REFUSÉS")
+        .to_string();
+    assert!(
+        message.contains("at most 2 arguments"),
+        "l'arité de list est bornée et dite : {message}"
+    );
+
+    let negatif = db.execute("CALL obrain.composition.list(-1) YIELD node_id RETURN node_id");
+    let message = negatif
+        .expect_err("une borne négative doit être REFUSÉE")
+        .to_string();
+    assert!(
+        message.contains("non-negative integer"),
+        "la borne négative est nommée : {message}"
+    );
+}
 
 #[test]
 fn arite_exacte_un_argument_de_trop_est_une_erreur() {
