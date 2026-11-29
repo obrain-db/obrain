@@ -43,10 +43,10 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - **Budget HKS corrigé** : l'ancien « ~89 pas, ~125 ms » décrivait l'opérateur
   d'avant. Mesuré (dgx, charge ≈ 10) : 3 échelles = 661 ms à 10⁵ nœuds, 8,35 s à
   10⁶ ; la porte « ≤ 150 ms à 10⁶ » du banc n'est pas tenue.
-- **Recalcul de Ricci à la demande**. `obrain enrich <base> --ricci` recalcule
-  les courbures en écriture exclusive et enregistre la version de la formule
-  après synchronisation du WAL. Les lectures de courbure sont indisponibles
-  tant que la version est absente ou périmée. L'ouverture ne lance aucun recalcul.
+- **Recalcul de Ricci à la demande**. `refresh_all_ricci` exige l'écriture
+  exclusive et enregistre la version de la formule après synchronisation du
+  WAL. Les lectures de courbure sont indisponibles tant que la version est
+  absente ou périmée. L'ouverture ne lance aucun recalcul.
 
 ### Écriture partagée : les pages de propriétés sont allouées sur une borne partagée (MP-3)
 
