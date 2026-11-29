@@ -1,4 +1,4 @@
-//! Banc séparé de `obrain.cognitive.search` — vérité terrain, parité et
+//! Banc séparé de `obrain.cognitive.search` — vérité terrain, parité d'API et
 //! ablations, sans chrono par défaut.
 //!
 //! Base de référence : `6d70cee8` (`main`, #460 `d78494ea` porte les candidats
@@ -7,27 +7,37 @@
 //!
 //! Ce que ce banc établit, dans l'ordre (parité AVANT chrono) :
 //!   1. la fixture est valide : un index nommé réel, un candidat connu rendu ;
-//!   2. vérité terrain : les candidats de `cognitive.search` sont les MÊMES que
-//!      l'oracle `db.index.vector.queryNodes` (cosinus exact, force brute), et le
-//!      premier est le nœud dont l'embedding EST la requête (distance 0) ;
-//!   3. ablation « similarité seule » (weights similarity=1, les autres 0) : le
-//!      CLASSEMENT GQL égale le classement de l'oracle vectoriel ;
-//!   4. ablation « similarité nulle » (similarity=0, énergie/synapse/topologie
-//!      absents) : `signal_similarity` tombe à 0 — le signal isolé est bien celui
-//!      qu'on croit isoler.
+//!   2. **vérité terrain par cosinus EXHAUSTIF** : recalculée côté test depuis
+//!      les vecteurs de fixture (produit scalaire d'unitaires), SANS réutiliser
+//!      l'index — donc indépendante de `chercher_par_nom` ;
+//!   3. **parité d'API** : `cognitive.search` et `db.index.vector.queryNodes`
+//!      partagent `chercher_par_nom` (`vector_query_nodes.rs:127` vs
+//!      `cognitive_procedures.rs:704`) — on vérifie qu'ils rendent les MÊMES
+//!      candidats (ce n'est PAS une vérité terrain, c'est la même source) ;
+//!   4. **ablation « similarité seule »** : le CLASSEMENT suit la vérité
+//!      terrain (score = similarité, les autres signaux à 0) ;
+//!   5. **signal brut vs contribution** : un poids nul ne EFFACE pas
+//!      `signal_similarity` (la similarité brute reste), il retire sa
+//!      CONTRIBUTION au `score` (`search.rs` : `signal_similarity` = brute
+//!      clampée, `score` = somme pondérée).
 //!
-//! Nuance de signal, NON escamotée : `signal_similarity` est `(1 - distance)`
-//! BORNÉ à `[0,1]` (`clamp`), alors que le `score` de l'oracle
-//! `db.index.vector.queryNodes` est le cosinus NON borné (`1 - distance` en f32).
-//! La parité porte donc sur les CANDIDATS et le CLASSEMENT, pas sur l'égalité
-//! ligne à ligne des scores dans le régime des corrélations négatives.
+//! Ablations NON permises par le profil `algos,cognitive,vector-index` (nommées,
+//! pas silencieusement sautées) : énergie, topologie et synapse exigent un
+//! magasin attaché (`EnergyStore`, `FabricStore`, `SynapseStore`) ; sans
+//! `cognitive-engram` / `cognitive-fabric` / `synapse`, ces signaux sont 0 et
+//! leurs ablations ne sont pas observables. On n'ablate donc que la similarité.
+//!
+//! Comportement déclaré AVANT clamp :
+//!   - **cosinus négatif** : `signal_similarity = (1 - distance).clamp(0,1)` ;
+//!     un cosinus négatif est RENDU 0 (l'oracle exhaustif, lui, le garde négatif).
+//!   - **ex æquo** : avec des vecteurs pseudo-aléatoires déterministes, deux
+//!     cosinus strictement égaux sont improbables ; en cas d'égalité, le tri
+//!     stable préserve l'ordre d'insertion (ordre non spécifié).
 //!
 //! Chronométrage : **aucun** par défaut. `OBRAIN_MESURE_SEARCH=<dir>` l'active
-//! (`mesure_search`) et écrit un TSV (séries p50/p95/p99 + échantillons).
+//! (`mesure_search`) et écrit un TSV (série p50/p95/p99 + échantillons).
 //!
 //! Profil : `--features algos,cognitive,vector-index`.
-//! `CALL` exige `algos` ; les candidats exigent `vector-index` ; le pipeline
-//! cognitif exige `cognitive`.
 
 #![cfg(all(feature = "algos", feature = "cognitive", feature = "vector-index"))]
 
@@ -37,7 +47,6 @@ use std::time::Instant;
 use obrain_common::types::{NodeId, Value};
 use obrain_engine::ObrainDB;
 
-/// Graine consignée (aucun tirage aléatoire : déterminisme).
 const DIM: usize = 16;
 const N: usize = 64;
 
@@ -104,8 +113,28 @@ fn base_avec_index(d: usize, n: usize) -> (ObrainDB, String, Vec<NodeId>) {
     (db, nom, ids)
 }
 
-/// Oracle vectoriel : `(node_id, score_cosinus)` trié par score DÉCROISSANT.
-/// `score` est le cosinus NON borné (`1 - distance`, en f32).
+/// **Vérité terrain** : cosinus EXHAUSTIF recalculé depuis les vecteurs de
+/// fixture (produit scalaire d'unitaires), `(node_id, cosinus)` trié par cosinus
+/// DÉCROISSANT. Indépendant de l'index, donc indépendant de `chercher_par_nom`.
+fn verite_terrain(q: &[f32], n: usize, d: usize) -> Vec<(u64, f64)> {
+    let mut v: Vec<(u64, f64)> = (0..n)
+        .map(|i| {
+            let emb = vecteur_unitaire(d, i as f32);
+            let cos = q
+                .iter()
+                .zip(&emb)
+                .map(|(a, b)| f64::from(a * b))
+                .sum::<f64>();
+            (i as u64, cos)
+        })
+        .collect();
+    v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    v
+}
+
+/// Parité d'API : `(node_id, score)` de `db.index.vector.queryNodes`. C'est la
+/// MÊME source d'index que `cognitive.search` — à ne pas prendre pour une vérité
+/// terrain, mais pour vérifier que les deux procédures s'accordent.
 fn oracle_vecteur(db: &ObrainDB, nom: &str, k: i64, q: &[f32]) -> Vec<(u64, f64)> {
     let params = HashMap::from([
         ("k".to_string(), Value::Int64(k)),
@@ -164,7 +193,12 @@ fn cognitive_search(
         .collect()
 }
 
-// ── 1. Fixture + vérité terrain ──────────────────────────────────────────
+/// cosinus → la similarité bornée `[0,1]` que la procédure expose.
+fn borner(cos: f64) -> f64 {
+    cos.clamp(0.0, 1.0)
+}
+
+// ── 1. Fixture + vérité terrain + parité d'API ───────────────────────────
 
 #[test]
 fn fixture_et_verite_terrain() {
@@ -172,44 +206,47 @@ fn fixture_et_verite_terrain() {
     // La requête est EXACTEMENT le vecteur du nœud 0 : distance 0, similarité 1.
     let q = vecteur_unitaire(DIM, 0.0);
 
-    let oracle = oracle_vecteur(&db, &nom, 10, &q);
-    assert_eq!(oracle.len(), 10, "l'oracle rend k lignes");
-    assert_eq!(
-        oracle[0].0, ids[0].0,
-        "le nœud 0 est son plus proche voisin"
-    );
-    assert!(
-        (oracle[0].1 - 1.0).abs() < 1e-6,
-        "cosinus 1 pour distance 0"
-    );
+    // Vérité terrain : cosinus exhaustif, indépendant de l'index.
+    let gt = verite_terrain(&q, N, DIM);
+    assert_eq!(gt[0].0, ids[0].0, "le nœud 0 est son plus proche voisin");
+    assert!((gt[0].1 - 1.0).abs() < 1e-6, "cosinus 1 pour distance 0");
 
     let got = cognitive_search(&db, &q, &nom, 10, None);
     assert_eq!(got.len(), 10, "cognitive.search rend k lignes");
-    assert_eq!(got[0].0, ids[0].0, "le premier rendu est le nœud 0");
-    assert!(
-        (got[0].2 - 1.0).abs() < 1e-4,
-        "signal_similarity 1 pour distance 0 : {}",
-        got[0].2
-    );
-    // Vérité terrain : MÊMES candidats que l'oracle (la parité porte sur
-    // l'ensemble et le classement, pas sur l'égalité des scores bornés).
+
+    // Parité d'API : mêmes candidats que `queryNodes` (même `chercher_par_nom`).
+    let api = oracle_vecteur(&db, &nom, 10, &q);
+    let ensemble_api: BTreeSet<u64> = api.iter().map(|(id, _)| *id).collect();
     let ensemble_gql: BTreeSet<u64> = got.iter().map(|(id, _, _)| *id).collect();
-    let ensemble_oracle: BTreeSet<u64> = oracle.iter().map(|(id, _)| *id).collect();
-    assert_eq!(ensemble_gql, ensemble_oracle, "mêmes top-k candidats");
-    // signal_similarity est borné à [0,1] par construction.
-    for (_id, _score, sim) in &got {
-        assert!((0.0..=1.0).contains(sim), "signal_similarity borné : {sim}");
+    assert_eq!(ensemble_gql, ensemble_api, "parité d'API : mêmes candidats");
+
+    // Vérité terrain : l'index (donc la procédure) rend bien les top-k exacts.
+    let ensemble_gt: BTreeSet<u64> = gt.iter().take(10).map(|(id, _)| *id).collect();
+    assert_eq!(
+        ensemble_gql, ensemble_gt,
+        "mêmes top-k candidats que l'exhaustif"
+    );
+
+    // Signal brut : `signal_similarity` == cosinus borné (le cosinus négatif est
+    // rendu 0, l'exhaustif le garde négatif — on compare au BORNÉ).
+    let gt_par_id: HashMap<u64, f64> = gt.iter().cloned().collect();
+    for (id, _score, sim) in &got {
+        let attendu = borner(gt_par_id[id]);
+        assert!(
+            (sim - attendu).abs() < 1e-4,
+            "signal_similarity == cosinus borné (nœud {id}) : {sim} vs {attendu}"
+        );
     }
 }
 
-// ── 2. Ablation « similarité seule » : le classement suit l'oracle ───────
+// ── 2. Ablation « similarité seule » : le classement suit la vérité ─────
 
 #[test]
-fn ablation_similarite_seule_suit_l_oracle() {
+fn ablation_similarite_seule_suit_la_verite() {
     let (db, nom, ids) = base_avec_index(DIM, N);
     let q = vecteur_unitaire(DIM, 3.0); // requête = vecteur du nœud 3
 
-    let oracle = oracle_vecteur(&db, &nom, 10, &q);
+    let gt = verite_terrain(&q, N, DIM);
     let got = cognitive_search(
         &db,
         &q,
@@ -217,11 +254,13 @@ fn ablation_similarite_seule_suit_l_oracle() {
         10,
         Some("similarity:1.0, energy:0.0, topology:0.0, synapse:0.0"),
     );
+    // Le top-10 est à cosinus POSITIF (le nœud 3 à 1,0 et 9 autres positifs sur
+    // ~31 positifs) : le clamp est une opération nulle sur ce classement.
     let classement_gql: Vec<u64> = got.iter().map(|(id, _, _)| *id).collect();
-    let classement_oracle: Vec<u64> = oracle.iter().map(|(id, _)| *id).collect();
+    let classement_gt: Vec<u64> = gt.iter().take(10).map(|(id, _)| *id).collect();
     assert_eq!(
-        classement_gql, classement_oracle,
-        "similarité seule : le classement GQL égale l'oracle vectoriel"
+        classement_gql, classement_gt,
+        "similarité seule : le classement GQL égale la vérité terrain exhaustive"
     );
     assert_eq!(
         classement_gql[0], ids[3].0,
@@ -229,13 +268,18 @@ fn ablation_similarite_seule_suit_l_oracle() {
     );
 }
 
-// ── 3. Ablation « similarité nulle » : le signal isolé tombe à 0 ─────────
+// ── 3. Signal brut vs contribution : un poids nul ne l'efface pas ────────
 
 #[test]
-fn ablation_similarite_nulle_rend_un_signal_nul() {
+fn poids_nul_garde_le_signal_brut_et_retire_la_contribution() {
     let (db, nom, _ids) = base_avec_index(DIM, N);
     let q = vecteur_unitaire(DIM, 0.0);
+    let gt = verite_terrain(&q, N, DIM);
+    let gt_par_id: HashMap<u64, f64> = gt.iter().cloned().collect();
 
+    // similarité à 0, énergie à 1 : l'énergie n'a PAS de magasin attaché dans ce
+    // profil, donc sa contribution est 0 aussi. Le `score` tombe à 0, mais
+    // `signal_similarity` garde la similarité BRUTE (bornée).
     let got = cognitive_search(
         &db,
         &q,
@@ -243,10 +287,15 @@ fn ablation_similarite_nulle_rend_un_signal_nul() {
         10,
         Some("similarity:0.0, energy:1.0, topology:0.0, synapse:0.0"),
     );
-    for (id, _score, sim) in &got {
+    for (id, score, sim) in &got {
+        let attendu = borner(gt_par_id[id]);
         assert!(
-            sim.abs() < 1e-6,
-            "similarité nulle : signal_similarity nul (nœud {id}), pas un résidu : {sim}"
+            (sim - attendu).abs() < 1e-4,
+            "signal_similarity BRUT conservé malgré le poids nul (nœud {id}) : {sim} vs {attendu}"
+        );
+        assert!(
+            score.abs() < 1e-9,
+            "score = contribution : similarité (poids 0) et énergie (sans magasin) contribuent 0 (nœud {id}) : {score}"
         );
     }
 }
@@ -264,7 +313,6 @@ fn mesure_search() {
     let (db, nom, _ids) = base_avec_index(DIM, N);
     let q = vecteur_unitaire(DIM, 0.0);
 
-    // Série « répété » : une base déjà chaude, 200 échantillons.
     let n_rep = 200usize;
     let mut ech: Vec<u128> = Vec::with_capacity(n_rep);
     for _ in 0..n_rep {

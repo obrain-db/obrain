@@ -19,12 +19,16 @@ référence fusionnée (#451) et n'y retouche pas.
 ## 2. `obrain.cognitive.search` (priorité 2) — banc séparé
 
 - `crates/obrain-engine/tests/banc_cognitive_search.rs` : index nommé réel,
-  vérité terrain par l'oracle `db.index.vector.queryNodes`, **ablations** des
-  signaux (similarité seule / similarité nulle), parité candidats/classement
+  **vérité terrain par cosinus EXHAUSTIF** (recalculée côté test, indépendante
+  de l'index), **parité d'API** avec `db.index.vector.queryNodes` (même
+  `chercher_par_nom`), **ablations** (similarité seule → classement = vérité ;
+  poids nul → signal brut conservé, contribution retirée du `score`), parité
   **avant** chrono. Le chrono est hors CI (`OBRAIN_MESURE_SEARCH=<dir>`).
-- Nuance conservée : `signal_similarity` est `(1 - distance)` **borné `[0,1]`**,
-  l'oracle rend le cosinus **non borné** — la parité porte sur candidats et
-  classement, pas sur l'égalité des scores dans le régime négatif.
+- Signal brut vs contribution : un poids nul n'efface PAS `signal_similarity`
+  (brute, `(1 - distance)` **bornée `[0,1]`**), il retire sa contribution au
+  `score` (`search.rs`). Les ablations énergie/topologie/synapse exigent un
+  magasin (`cognitive-engram`/`cognitive-fabric`/`synapse`) : **non permises**
+  dans le profil `algos,cognitive,vector-index`, nommées comme telles.
 - Tête du correctif de limites (« 54b0… ») **non relevée** : non disponible
   localement, à fournir avant toute mesure pour éviter un rechrono trompeur.
 
