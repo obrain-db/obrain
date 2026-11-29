@@ -3,7 +3,9 @@
 > **SHA relu** : `e9566e8360d37a05f9508b6ff7637df0fcea7990` (origin/main, 2026-11-29,
 > squash de #462, SHA de la parité) ; la relecture de `obrain.cognitive.search` (§ 9)
 > est faite à `main` `d78494ea` (#460) ; les autres relectures citent leur propre SHA.
-> **Révision du document** : r5 — rejoue la **parité** sur `main` avec la correction de
+> **Révision du document** : r6 — § 1 seulement : le correctif #464 (noms canoniques du
+> catalogue, `main` `c9512422`) est consigné sous l'observation historique de #451, sans
+> nouveau chiffre de banc. r5 rejouait la **parité** sur `main` avec la correction de
 > multiplicité CDC (#462) : **14 verts**. r4 avait ajouté la **première série chronométrée**
 > (classe *exploratoire*), mesurée au SHA `f3812527`, brute archivée sous
 > `docs/bench/` ; r3 avait aligné les exemples sur les **chaînes exactes jouées**
@@ -55,7 +57,44 @@ tableau de Mesures, une fois des données brutes archivées.
 algorithmes du registre (§ 12) : le banc en exporte la sortie brute à chaque exécution.
 Hors registre, **seules** `hybrid_search`, `db.index.vector.queryNodes` et `spatial.*` y sont ajoutées (`procedures.rs:384-389`) — **confirmé par exécution** (`procedures_export`, passage de parité du 29/11 sur b4f086d7) : `search_delta`, `relief`, `window_2d`, `reachable_count`, `decide` répondent `false` à « listé par `obrain.procedures()` ».
 
-**Défaut de catalogue mesuré** (même passage) : quatre algorithmes sont listés sous un **double préfixe** — `obrain.obrain.heat_kernel_diffusion`, `obrain.obrain.hilbert_features`, `obrain.obrain.spectral_embedding`, `obrain.obrain.subgraph_contraction`. Cause lue : `register()` retire `obrain.` pour la **clé** (`procedures.rs:48`) mais `list()` reformate `format!("obrain.{}", algo.name())` sur le nom **non** dépouillé (`:146`). Ces quatre sont joignables par `CALL obrain.spectral_embedding(…)` (clé) mais annoncés sous un nom qui ne résout pas. Propriétaire : lot code. Autre doublon listé : `obrain.k_core` (`node_id, core_number, max_core`) et `obrain.kcore` (`node_id, value`). Les familles CDC (`search_*`, `relief`), `window_*`, `reachable_count`, `projection.*`, `cognitive.*`, `decide`, `settle` et `engrams.*` **ne figurent pas** dans `obrain.procedures()` : l'absence d'une procédure dans ce catalogue ne prouve pas qu'elle n'existe pas (à corriger côté moteur si l'on veut un catalogue honnête ; propriétaire : lot code).
+**Défaut de catalogue mesuré** (même passage ; **historique** — corrigé par #464, voir
+ci-dessous ; les numéros de ligne cités sont ceux de `main` `b4f086d7`) : quatre algorithmes sont listés sous un **double préfixe** — `obrain.obrain.heat_kernel_diffusion`, `obrain.obrain.hilbert_features`, `obrain.obrain.spectral_embedding`, `obrain.obrain.subgraph_contraction`. Cause lue : `register()` retire `obrain.` pour la **clé** (`procedures.rs:48`) mais `list()` reformate `format!("obrain.{}", algo.name())` sur le nom **non** dépouillé (`:146`). Ces quatre sont joignables par `CALL obrain.spectral_embedding(…)` (clé) mais annoncés sous un nom qui ne résout pas. Propriétaire : lot code. Autre doublon listé : `obrain.k_core` (`node_id, core_number, max_core`) et `obrain.kcore` (`node_id, value`). Les familles CDC (`search_*`, `relief`), `window_*`, `reachable_count`, `projection.*`, `cognitive.*`, `decide`, `settle` et `engrams.*` **ne figurent pas** dans `obrain.procedures()` : l'absence d'une procédure dans ce catalogue ne prouve pas qu'elle n'existe pas (à corriger côté moteur si l'on veut un catalogue honnête ; propriétaire : lot code).
+
+**Correctif consigné — #464, squash `c951242253d5f613a808ba478d54a5465ef20094` sur `main`
+(parent `2cfff7c7`, 29/11/2026), un seul fichier `crates/obrain-engine/src/procedures.rs`
+(+106/−3).** `list()` (`procedures.rs:155` à ce SHA) annonce désormais `format!("obrain.{cle}")`
+depuis la **clé** du registre — la même source que `register()` et `resolve_name` — et
+`algo.name()` n'est plus une autorité pour un nom annoncé. Les quatre noms **canoniques**,
+tels que `CALL obrain.procedures()` les rend et tels qu'un `CALL` les résout :
+`obrain.heat_kernel_diffusion`, `obrain.hilbert_features`, `obrain.spectral_embedding`,
+`obrain.subgraph_contraction`. Tri, descriptions, paramètres, `output_columns` et plan
+d'appel inchangés.
+
+*Preuve.* Témoin `procedures::tests::test_noms_annonces_derives_des_cles_et_resolvables`
+(même module) : couverture 1:1 du registre, unicité, déterminisme sur deux relevés, un seul
+préfixe `obrain.` par nom, résolution par `get()` avec **identité d'instance** (`Arc::ptr_eq`
+contre l'entrée de la clé — ni alias ni homonyme), reconnaissance des quatre noms par
+`est_algorithme_integre` (prédicat du planificateur), présence dans la sortie réelle de
+`CALL obrain.procedures()`. **Rouge** sans le correctif (« double préfixe annoncé :
+obrain.obrain.heat_kernel_diffusion », 1 failed), **vert** avec (28 passed, module complet),
+`cargo test --locked -p obrain-engine --lib --features algos procedures::tests`.
+CI de la PR sur la tête `fbb15083` (run `46280737411`, **22/22** jobs verts) : le témoin a
+tourné `ok` dans les **deux profils** de tests — « Tests (features par défaut) » et « Tests
+(toutes features) » — et dans le job « Couverture » (code neuf **2/2 lignes couvertes,
+100 %**, seuil 95 % ; une ligne exécutable ajoutée sans donnée de couverture, avertissement
+non bloquant du script) ; **aucune** occurrence de `obrain.obrain.` dans le journal complet
+du run. Le blob fusionné de `procedures.rs` (`29e51e88`) est identique à celui de la tête
+vérifiée. Aucun chiffre de banc n'est attaché à ce correctif : il ne change qu'une chaîne
+annoncée, pas une exécution.
+
+*Reste distinct, non traité par #464.* (a) Le doublon `obrain.k_core` / `obrain.kcore` :
+deux clés réelles, deux jeux de colonnes — pas un défaut d'annonce. (b) La **découvrabilité
+des familles spécialisées** — CDC (`search_*`, `relief`), `window_*`, `reachable_count`,
+`projection.*`, `cognitive.*`, `decide`, `settle`, `engrams.*` — toujours **absentes** de
+`obrain.procedures()` : la phrase ci-dessus reste exacte, le catalogue n'est pas encore
+honnête sur ce point (propriétaire : lot code, sujet séparé). (c) Les `output_columns` des
+quatre procédures restent la branche par défaut de `output_columns_for`, qui matche encore
+`algo.name()`.
 
 ## 2. Projections (état global au processus)
 
