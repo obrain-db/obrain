@@ -19,6 +19,15 @@
 //! | `CALL obrain.engrams.list()/inspect(id)` | `EngramStore::list()` / `get(id)`                           |
 //! | `CALL obrain.decide({...})`              | `DecisionStore::distribution` = `posterior_beta(k, n)`       |
 //!
+//! ## Ce que le banc a appris en s'exécutant (CI du 29/11, run 46207637488)
+//!
+//! `spread` n'est pas bit à bit reproductible : le poids d'une synapse décroît
+//! dans le temps (`W(t) = W0 · 2^(-Δt/half_life)`) et la décroissance est
+//! appliquée À LA LECTURE. Deux appels consécutifs — et a fortiori GQL contre
+//! l'oracle Rust — diffèrent donc de ~1e-11 à ~1e-16 en relatif. Les
+//! comparaisons de cartes se font à `TOLERANCE_RELATIVE = 1e-9`, soit ~10^5 fois
+//! plus serré que le pas de la colonne Q0.16 qui porte le poids.
+//!
 //! ## Exécution
 //!
 //! ```text
@@ -166,6 +175,42 @@ fn spread_oracle(db: &ObrainDB, graines: &[NodeId], sauts: u32) -> BTreeMap<i64,
         .collect()
 }
 
+/// Tolérance des cartes d'activation.
+///
+/// Le poids d'une synapse DÉCROÎT dans le temps : `W(t) = W0 · 2^(-Δt/half_life)`
+/// (`Synapse::weight_at`, `synapse.rs`), appliqué à la LECTURE. Deux appels
+/// successifs — même à quelques microsecondes d'écart — ne peuvent donc pas être
+/// bit à bit identiques : mesuré sur la CI du 29/11, l'écart relatif entre deux
+/// lectures vaut ~1e-11, et ~1e-16 entre GQL et l'oracle Rust.
+///
+/// `1e-9` relatif est le bon ordre de grandeur : ~10^5 fois plus serré que le pas
+/// de la colonne Q0.16 qui porte le poids (`1/65536 ≈ 1,5e-4`), et huit ordres
+/// sous le moindre écart sémantique — un saut de trop ou une synapse manquante
+/// change une énergie d'un facteur 5, pas d'un milliardième.
+const TOLERANCE_RELATIVE: f64 = 1e-9;
+
+fn ecart_relatif(a: f64, b: f64) -> f64 {
+    (a - b).abs() / (1.0 + a.abs().max(b.abs()))
+}
+
+/// Exige la MÊME carte — mêmes nœuds activés, énergies égales à la tolérance
+/// près — et nomme le nœud fautif avec l'écart constaté.
+fn carte_proche(gauche: &BTreeMap<i64, f64>, droite: &BTreeMap<i64, f64>, contexte: &str) {
+    assert_eq!(
+        gauche.keys().collect::<Vec<_>>(),
+        droite.keys().collect::<Vec<_>>(),
+        "{contexte} : les mêmes nœuds doivent être activés (gauche {gauche:?}, droite {droite:?})"
+    );
+    for (id, energie) in gauche {
+        let reference = droite[id];
+        let ecart = ecart_relatif(*energie, reference);
+        assert!(
+            ecart <= TOLERANCE_RELATIVE,
+            "{contexte} : nœud {id} — {energie} contre {reference} (écart relatif {ecart:.3e} > {TOLERANCE_RELATIVE:.0e})"
+        );
+    }
+}
+
 /// Sans aucun lien appris, la propagation ne doit pas sortir des graines.
 ///
 /// Deux nœuds isolés, une instruction `CREATE` chacun : aucune arête, donc
@@ -240,7 +285,7 @@ fn spread_avec_lien_appris_organique_suit_le_poids_du_store() {
 
     let gql = spread_gql(&db, &[a], 1);
     let oracle = spread_oracle(&db, &[a], 1);
-    assert_eq!(gql, oracle, "GQL et oracle Rust sur le même store");
+    carte_proche(&gql, &oracle, "spread avec lien appris organique");
 
     let energie_b = *gql
         .get(&(b.0 as i64))
@@ -253,9 +298,9 @@ fn spread_avec_lien_appris_organique_suit_le_poids_du_store() {
 
 /// `reinforce` est le côté ÉCRITURE de `spread` : il matérialise une synapse
 /// que `spread` ne pourrait jamais découvrir depuis une arête nue. Après lui,
-/// GQL et oracle Rust doivent rendre exactement la même carte d'activation.
+/// GQL et oracle Rust rendent la même carte d'activation à la tolérance près.
 #[test]
-fn spread_apres_reinforce_est_exactement_loracle_rust() {
+fn spread_apres_reinforce_rejoint_loracle_rust() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = ObrainDB::open_substrate_observed(dir.path().join("base")).expect("ouverture");
     let session = db.session();
@@ -292,7 +337,7 @@ fn spread_apres_reinforce_est_exactement_loracle_rust() {
 
     let gql = spread_gql(&db, &[a], 2);
     let oracle = spread_oracle(&db, &[a], 2);
-    assert_eq!(gql, oracle, "GQL et oracle Rust après renforcement");
+    carte_proche(&gql, &oracle, "spread après reinforce");
     assert!(
         gql.contains_key(&(b.0 as i64)),
         "b doit être atteint après renforcement"
@@ -300,9 +345,10 @@ fn spread_apres_reinforce_est_exactement_loracle_rust() {
 }
 
 /// La propagation est une LECTURE : deux appels consécutifs rendent la même
-/// carte et ne changent pas le nombre de synapses.
+/// carte (à la décroissance temporelle du poids près, voir [`TOLERANCE_RELATIVE`])
+/// et ne changent pas le nombre de synapses.
 #[test]
-fn spread_est_deterministe_et_ne_mute_pas_le_store() {
+fn spread_redonne_la_meme_carte_et_ne_mute_pas_le_store() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = ObrainDB::open_substrate_observed(dir.path().join("base")).expect("ouverture");
     let session = db.session();
@@ -318,7 +364,7 @@ fn spread_est_deterministe_et_ne_mute_pas_le_store() {
     let premier = spread_gql(&db, &[ids[0]], 3);
     let second = spread_gql(&db, &[ids[0]], 3);
 
-    assert_eq!(premier, second, "deux spread identiques → même carte");
+    carte_proche(&premier, &second, "deux spread consécutifs, même graine");
     assert_eq!(
         nombre_synapses(&db),
         avant,
@@ -1068,7 +1114,7 @@ fn reouverture_garde_la_parite_avec_le_store_natif() {
     if ids.len() >= 2 {
         let gql = spread_gql(&db, &[ids[0]], 1);
         let oracle = spread_oracle(&db, &[ids[0]], 1);
-        assert_eq!(gql, oracle, "spread après réouverture");
+        carte_proche(&gql, &oracle, "spread après réouverture");
         if poids_synapse(&db, ids[0], ids[1]).is_some() {
             assert!(
                 gql.contains_key(&(ids[1].0 as i64)),
