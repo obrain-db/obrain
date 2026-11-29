@@ -179,7 +179,7 @@ fn spectral_eigenvectors(adj: &[Vec<(usize, f64)>], k: usize) -> Vec<Vec<f64>> {
 /// vector. A block handles multiple eigenvalues (rings) that a sequential
 /// deflation with a fixed iteration budget cannot.
 #[allow(clippy::many_single_char_names)] // notation matricielle : i, j, w (indices et poids de l'arête)
-fn spectral_eigenpairs(
+pub(super) fn spectral_eigenpairs(
     adj: &[Vec<(usize, f64)>],
     k: usize,
 ) -> (Vec<f64>, Vec<Vec<f64>>, Vec<usize>) {
