@@ -541,14 +541,16 @@ fn enfant_commite_puis_laisse_ecrire_la_cognition() {
         ancre,
         "les frontières se comparent dans la même génération"
     );
-    let durable = db
+    let durable_mid = db
         .wal_octets_durables()
         .expect("frontière durable après cognition");
     let journal = WalReader::open(&wal).expect("lecture des frames du WAL");
-    let total = journal.len() as u64;
+    let total_mid = journal.len() as u64;
+    // Contrôles AVANT le second commit (inchangés) : la queue cognitive est
+    // au-delà de la ligne durable, et la frontière C est la fin d'un TxCommit.
     assert!(
-        fin <= durable && durable < total,
-        "scénario discriminant C={fin}, D_ack={durable_ack}, D={durable}, T={total}"
+        fin <= durable_mid && durable_mid < total_mid,
+        "scénario discriminant C={fin}, D_ack={durable_ack}, D={durable_mid}, T={total_mid}"
     );
     assert!(
         journal.iter_from(0).any(|entree| {
@@ -559,15 +561,72 @@ fn enfant_commite_puis_laisse_ecrire_la_cognition() {
         "la frontière doit être la fin d’une frame de commit"
     );
     assert!(
-        journal.iter_from(durable).any(|entree| matches!(
+        journal.iter_from(durable_mid).any(|entree| matches!(
             entree.expect("frame valide").0.payload,
             WalPayload::EnergyReinforce { .. } | WalPayload::SynapseReinforce { .. }
         )),
         "une vraie écriture cognitive doit figurer dans la queue non synchronisée"
     );
+
+    // Second commit applicatif APRÈS la cognition. L'acquittement initial
+    // (C, D_ack) est déjà relevé et n'est pas modifié ; le fsync de ce commit
+    // couvre la queue cognitive écrite avant lui : la ligne durable dépasse D_ack.
+    let publies_avant = db.cognitive_events_published();
+    let mut s = db.session();
+    s.begin_transaction().expect("begin du second commit");
+    s.execute("CREATE (:Apres {k: 41})")
+        .expect("create du second commit");
+    s.commit().expect("second commit");
+    let fin2 = sub
+        .frontiere_du_commit_du_fil()
+        .expect("frontière du second commit");
+    let durable_final = db
+        .wal_octets_durables()
+        .expect("frontière durable après le second commit");
+    assert!(
+        total_mid < fin2 && fin2 <= durable_final,
+        "le second commit suit la queue cognitive et est durable : \
+         T_mid={total_mid} C2={fin2} D_final={durable_final}"
+    );
+
+    // Seconde vague cognitive (événements du second commit) : elle laisse une
+    // queue NON synchronisée au-delà de D_final, pour que la coupure à D_final
+    // soit une vraie troncature.
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let publies = db.cognitive_events_published();
+                if publies > publies_avant && db.cognitive_events_dispatched() == publies {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("le dispatch cognitif du second commit doit aboutir");
+    });
+    assert_eq!(db.cognitive_events_lost(), 0);
+    assert_eq!(
+        sub.writer().wal().ancre(),
+        ancre,
+        "les frontières se comparent dans la même génération"
+    );
+    let journal = WalReader::open(wal).expect("relecture des frames du WAL");
+    let total = journal.len() as u64;
+    assert!(
+        durable_final < total,
+        "une queue non synchronisée doit suivre D_final : D_final={durable_final} T={total}"
+    );
+    assert!(
+        journal.iter_from(durable_final).any(|entree| matches!(
+            entree.expect("frame valide").0.payload,
+            WalPayload::EnergyReinforce { .. } | WalPayload::SynapseReinforce { .. }
+        )),
+        "la queue au-delà de D_final doit être cognitive"
+    );
     ecrire_atomique(
         &dir.join("pret"),
-        &format!("{fin} {durable_ack} {durable} {total}"),
+        &format!("{fin} {durable_ack} {durable_mid} {fin2} {durable_final} {total}"),
     );
     dormir_pour_toujours();
 }
@@ -582,7 +641,8 @@ fn le_commit_observe_survit_au_sigkill_meme_sans_la_queue_cognitive_du_wal() {
         td.path(),
     );
     let pret = td.path().join("pret");
-    let echeance = std::time::Instant::now() + Duration::from_secs(15);
+    // Délai large : la machine partagée peut être très chargée.
+    let echeance = std::time::Instant::now() + Duration::from_secs(120);
     while !pret.exists() {
         assert_eq!(enfant.try_wait().expect("statut de l’enfant"), None);
         if std::time::Instant::now() >= echeance {
@@ -601,91 +661,96 @@ fn le_commit_observe_survit_au_sigkill_meme_sans_la_queue_cognitive_du_wal() {
         .split_whitespace()
         .map(|champ| champ.parse().expect("frontière en octets"))
         .collect();
-    let [fin, durable_ack, durable, total] = valeurs.as_slice() else {
+    let &[fin, durable_ack, durable_mid, fin2, durable_final, total] = valeurs.as_slice() else {
         panic!("mesure incomplète {mesure}");
     };
-    eprintln!("commit observé C={fin}, D_ack={durable_ack}, D={durable}, T={total}");
-    // Borne écrite. D_ack = D_final n'est PAS un invariant : c'est une mesure.
-    assert!(
-        fin <= durable_ack && durable_ack <= durable,
-        "borne violée : C={fin} D_ack={durable_ack} D_final={durable}"
-    );
     eprintln!(
-        "queue cognitive : D_final - D_ack = {} octets ; T - D_final = {} octets",
-        durable - durable_ack,
-        total - durable
+        "commit observé C={fin} D_ack={durable_ack} D_mid={durable_mid} \
+         C2={fin2} D_final={durable_final} T={total}"
+    );
+    // Bornes écrites, dont l'inégalité STRICTE D_ack < D_final de ce scénario.
+    assert!(
+        fin <= durable_ack && durable_ack <= durable_mid,
+        "borne violée : C={fin} D_ack={durable_ack} D_mid={durable_mid}"
+    );
+    assert!(
+        durable_ack < fin2 && fin2 <= durable_final && durable_final < total,
+        "borne violée : D_ack={durable_ack} C2={fin2} D_final={durable_final} T={total}"
     );
 
     // Copie APRÈS le SIGKILL : les coupures ci-dessous partent toutes de là.
     let base = td.path().join("base");
+    assert_eq!(
+        std::fs::metadata(base.join("substrate.wal")).unwrap().len(),
+        total,
+        "le WAL laissé par le SIGKILL doit avoir la taille publiée"
+    );
 
-    // Début de la frame TxCommit de CE commit : la fin de frame `fin` la termine.
+    // Début de la frame TxCommit du PREMIER commit : `fin` la termine.
     let debut_commit = {
         use obrain_substrate::wal::WalPayload;
         use obrain_substrate::wal_io::WalReader;
-        let journal = WalReader::open(&base.join("substrate.wal")).expect("lecture du WAL");
+        let journal = WalReader::open(base.join("substrate.wal")).expect("lecture du WAL");
         journal
             .iter_from(0)
             .find_map(|entree| {
                 let (frame, position, longueur) = entree.expect("frame valide");
-                (position + longueur as u64 == *fin
+                (position + longueur as u64 == fin
                     && matches!(frame.payload, WalPayload::TxCommit { .. }))
                 .then_some(position)
             })
-            .expect("la frame TxCommit de ce commit doit exister")
+            .expect("la frame TxCommit du premier commit doit exister")
     };
 
-    // Fenêtre documentée : entre le début de la frame TxCommit (négatif) et D_ack,
-    // le commit n'est pas encore couvert par la ligne durable à l'instant de la
-    // coupure ; à partir de D_ack il l'est. Cette fenêtre est mesurée pour CE
-    // commit, sans extrapolation à d'autres tailles ni à la garantie cognitive.
-    // Trois coupures de la même copie (SIGKILL puis WAL ramené à une borne) :
-    //   avant_txcommit : juste avant la frame du commit (il n'est pas acquitté durable) ;
-    //   ack            : D_ack (frontière de l'acquittement) ;
-    //   final          : D_final (ligne durable après la cognition).
-    let coupures = [
-        ("avant_txcommit", debut_commit),
-        ("ack", *durable_ack),
-        ("final", *durable),
+    // Ordre réel : ack du commit 1, cognition, commit 2 (fsync), seconde cognition,
+    // SIGKILL. Chaque copie part de l'état après SIGKILL et seul son WAL est
+    // ramené à une borne ; les zones ont pu évoluer après l'ack. Verdicts exacts :
+    //   avant_txcommit : WAL avant la frame du commit 1 → rien ;
+    //   ack (D_ack)    : commit 1 entier, commit 2 ABSENT (rougit si l'on coupe à D_final) ;
+    //   final (D_final): commits 1 et 2 entiers ;
+    //   base entière   : WAL complet (T), commits 1 et 2 entiers.
+    // Fenêtre mesurée pour CE scénario, sans extrapolation à la garantie cognitive.
+    let lien_attendu = vec![vec![Value::Int64(17), Value::Int64(29)]];
+    let coupures: [(&str, Option<u64>, i64, Vec<Vec<Value>>, i64); 4] = [
+        ("avant_txcommit", Some(debut_commit), 0, Vec::new(), 0),
+        ("ack", Some(durable_ack), 2, lien_attendu.clone(), 0),
+        ("final", Some(durable_final), 2, lien_attendu.clone(), 1),
+        ("base_entiere", None, 2, lien_attendu, 1),
     ];
-    for (nom, longueur_wal) in coupures {
-        let copie = td.path().join(format!("coupure_{nom}"));
-        copier_repertoire(&base, &copie);
-        tronquer(&copie.join("substrate.wal"), longueur_wal);
-        let db = ObrainDB::open(&copie).expect("réouverture après SIGKILL");
-        let noeuds = match db
-            .session()
-            .execute("MATCH (n:Durable) RETURN count(n)")
-            .expect("comptage des nœuds")
-            .rows
-            .first()
-            .and_then(|r| r.first())
-        {
-            Some(Value::Int64(n)) => *n,
-            autre => panic!("comptage inattendu : {autre:?}"),
+    for (nom, coupure, noeuds_attendus, liens_attendus, apres_attendu) in coupures {
+        let (chemin, longueur_attendue) = match coupure {
+            Some(longueur) => {
+                let copie = td.path().join(format!("coupure_{nom}"));
+                copier_repertoire(&base, &copie);
+                tronquer(&copie.join("substrate.wal"), longueur);
+                (copie, longueur)
+            }
+            None => (base.clone(), total),
         };
+        assert_eq!(
+            std::fs::metadata(chemin.join("substrate.wal"))
+                .unwrap()
+                .len(),
+            longueur_attendue,
+            "coupure {nom} : taille du WAL avant réouverture"
+        );
+        let db = ObrainDB::open(&chemin).expect("réouverture après SIGKILL");
+        let noeuds = compte(&db, "Durable");
+        let apres = compte(&db, "Apres");
         let liens = db
             .session()
             .execute("MATCH (a:Durable)-[:LIEN]->(b:Durable) RETURN a.k, b.k")
             .expect("requête sur le commit récupéré")
             .rows;
-        eprintln!("coupure {nom} (WAL={longueur_wal} octets) : noeuds={noeuds} liens={liens:?}");
-        // Verdicts EXACTS, par coupure (mesurés sur b8eea17d) :
-        //   avant_txcommit : aucun nœud, aucun lien : le commit est absent entièrement ;
-        //   ack / final    : deux nœuds et le lien 17→29 : le commit est entier.
-        // Toute autre forme (un nœud seul, des nœuds sans lien) est une régression.
-        let (noeuds_attendus, liens_attendus) = if nom == "avant_txcommit" {
-            (0, Vec::new())
-        } else {
-            (2, vec![vec![Value::Int64(17), Value::Int64(29)]])
-        };
-        assert_eq!(
-            noeuds, noeuds_attendus,
-            "coupure {nom} (WAL={longueur_wal}) : nombre de nœuds inattendu"
+        eprintln!(
+            "coupure {nom} (WAL={longueur_attendue} octets) : Durable={noeuds} \
+             liens={liens:?} Apres={apres}"
         );
+        assert_eq!(noeuds, noeuds_attendus, "coupure {nom} : nœuds :Durable");
+        assert_eq!(liens, liens_attendus, "coupure {nom} : liens");
         assert_eq!(
-            liens, liens_attendus,
-            "coupure {nom} (WAL={longueur_wal}) : liens inattendus"
+            apres, apres_attendu,
+            "coupure {nom} : nœuds :Apres (second commit)"
         );
     }
 }
