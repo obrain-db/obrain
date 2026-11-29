@@ -82,3 +82,35 @@ fn une_negation_d_un_non_nombre_est_refusee() {
         "le refus nomme la clé fautive : {message}"
     );
 }
+
+/// Un appelant Rust passe un embedding déjà évalué (`Literal(Value::List)`),
+/// forme que le traducteur GQL ne produit pas (il rend `LogicalExpression::List`)
+/// mais que l'API publique `try_execute_cognitive_procedure` accepte. Un élément
+/// non numérique doit être refusé en nommant `query_embedding`, pas ignoré.
+#[tokio::test]
+async fn un_embedding_deja_evalue_avec_un_element_non_numerique_est_refuse() {
+    use obrain_common::types::Value;
+    use obrain_core::graph::GraphStore;
+    use obrain_engine::cognitive_procedures::try_execute_cognitive_procedure;
+    use obrain_engine::query::plan::LogicalExpression;
+
+    let store: Arc<dyn GraphStore> =
+        Arc::new(obrain_substrate::SubstrateStore::open_tempfile().unwrap());
+    let args = vec![LogicalExpression::Map(vec![(
+        "query_embedding".to_string(),
+        LogicalExpression::Literal(Value::List(
+            vec![Value::Float64(0.1), Value::String("a".into())].into(),
+        )),
+    )])];
+
+    // `AlgorithmResult` n'implémente pas `Debug` : `expect_err` ne compile pas.
+    let Err(erreur) =
+        try_execute_cognitive_procedure("obrain.cognitive.search", &args, &moteur(), store)
+    else {
+        panic!("un élément non numérique doit être refusé");
+    };
+    assert!(
+        erreur.to_string().contains("query_embedding"),
+        "le refus nomme la clé fautive : {erreur}"
+    );
+}
