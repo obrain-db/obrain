@@ -594,6 +594,9 @@ fn replay_from_avec(
                 }
             };
             stats.audit_slots_scanned = fin_excl.saturating_sub(debut) as u64;
+            // Vue des propriétés rangées EN COLONNE, ouverte au premier
+            // candidat seulement (voir `ColonnesProprietes`).
+            let mut colonnes: Option<Option<ColonnesProprietes>> = None;
             for i in debut..fin_excl {
                 let rec: &NodeRecord =
                     bytemuck::from_bytes(&buf[i * NodeRecord::SIZE..(i + 1) * NodeRecord::SIZE]);
@@ -620,6 +623,17 @@ fn replay_from_avec(
                 }
                 let anchor: u64 = rec.first_prop_off.to_u64();
                 if anchor == 0 {
+                    // (2026-11-28) Une propriété peut vivre EN COLONNE
+                    // (vec/blob) : l'ancre de chaîne n'est que la DERNIÈRE voie
+                    // de lecture. Sans cette vérification, l'audit comptait
+                    // 100 % des nœuds d'une base à colonnes comme des coquilles
+                    // (`label_only == node_count` sur une base à colonnes, 28/11/2026).
+                    if let Some(colonnes) =
+                        colonnes.get_or_insert_with(|| ColonnesProprietes::ouvrir(substrate))
+                        && colonnes.porte(i as u32)
+                    {
+                        continue;
+                    }
                     stats.label_only_nodes += 1;
                 } else if regime.ancre_pendante(anchor) {
                     stats.dangling_prop_anchors += 1;
@@ -744,6 +758,159 @@ impl RegimeAncres {
             Self::PagesV2 { .. } => "pages_v2",
             Self::OctetsHerites { .. } => "octets_herites",
         }
+    }
+}
+
+/// Propriétés rangées EN COLONNE, vues par l'audit d'ancres du rejeu.
+///
+/// ── POURQUOI (mesuré le 28/11/2026 sur une base à colonnes, format 3) ──
+///
+/// La lecture d'une propriété suit `vec_column → blob_column → chaîne v2
+/// (`first_prop_off`) → DashMap` : la tête de chaîne est le DERNIER recours.
+/// Une chaîne de plus de `BLOB_COLUMN_THRESHOLD_BYTES` part en colonne blob, et
+/// le record du nœud garde `first_prop_off == 0` — exactement la forme que
+/// l'audit prenait pour une coquille. Mesuré : `label_only` valait
+/// `node_count` tout entier, alors qu'aucune propriété
+/// n'était perdue (validate vert, propriétés obligatoires toutes relues). Une
+/// garde qui crie sur 100 % d'une base ne porte plus aucun signal.
+///
+/// ── CE QUE L'AUDIT DOIT VÉRIFIER AVANT DE SE TAIRE (revue du 28/11) ──
+///
+/// Conclure « propriété en colonne » sur le seul `len != 0` de l'index serait
+/// pire que le bruit qu'on corrige : un index survivant à un `.dat` absent ou
+/// tronqué décrit une propriété INACCESSIBLE — `BlobColumnReader::read_slot`,
+/// comme le chemin d'écriture, refusent une plage hors du fichier. On applique
+/// donc la MÊME borne (`arena_offset + len <= longueur du .dat`, arithmétique
+/// vérifiée) avant de tenir le nœud pour porteur.
+///
+/// ── COÛT ──
+/// La liste des colonnes vient d'un `read_dir` ; aucune n'est ouverte avant le
+/// premier candidat (ancre nulle), une seule fois par rejeu. Les zones sont
+/// ouvertes en LECTURE SEULE (`open_named_zone_read_only` : l'audit ne crée
+/// jamais un fichier absent). On lit l'INDEX des colonnes blob (16 o par slot,
+/// sans toucher au `.dat` ni recalculer de CRC) et, pour une colonne vecteur,
+/// le seul pas du slot demandé. Aucun CRC de colonne entière n'est payé.
+///
+/// ── LIMITE ASSUMÉE ──
+/// Une colonne VECTEUR est dense : aucun marqueur de présence par slot. Un slot
+/// entièrement nul y est tenu pour absent, donc un nœud dont la SEULE propriété
+/// serait un vecteur nul resterait candidat — bruit résiduel, jamais silence
+/// sur une perte réelle. Le cas blob, lui, est exact : `len == 0` signifie
+/// « jamais écrit ».
+struct ColonnesProprietes {
+    /// (index mmappé en lecture seule, entrées lisibles, longueur du `.dat`)
+    /// par colonne blob de NŒUDS.
+    blobs: Vec<(ZoneFile, u32, u64)>,
+    /// (zone en lecture seule, début du payload, pas d'un slot, slots lisibles)
+    /// par colonne vecteur de NŒUDS.
+    vecs: Vec<(ZoneFile, usize, usize, u32)>,
+}
+
+impl ColonnesProprietes {
+    /// `None` si le store n'a aucune colonne de nœuds : l'audit garde alors son
+    /// comportement d'origine, sans coût ni changement.
+    fn ouvrir(substrate: &SubstrateFile) -> Option<Self> {
+        use crate::vec_column::EntityKind;
+        let mut blobs = Vec::new();
+        let mut vecs = Vec::new();
+        for entree in std::fs::read_dir(substrate.path()).ok()?.flatten() {
+            let nom = entree.file_name().to_string_lossy().into_owned();
+            if let Some(spec) = crate::blob_column::BlobColSpec::parse_idx_filename(&nom) {
+                if spec.entity_kind != EntityKind::Node {
+                    continue;
+                }
+                // LECTURE SEULE : l'audit ne crée jamais une zone absente.
+                let Ok(idx) = substrate.open_named_zone_read_only(&spec.idx_filename()) else {
+                    continue;
+                };
+                let n_slots = idx
+                    .as_slice()
+                    .len()
+                    .saturating_sub(crate::blob_column::BLOB_HEADER_SIZE)
+                    / crate::blob_column::BLOB_SLOT_STRIDE;
+                // Longueur RÉELLE du `.dat` : c'est elle que borne `read_slot`.
+                let dat_len = std::fs::metadata(substrate.path().join(spec.dat_filename()))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                blobs.push((idx, n_slots as u32, dat_len));
+            } else if let Some(spec) = crate::vec_column::VecColSpec::parse_filename(&nom) {
+                if spec.entity_kind != EntityKind::Node || spec.dim == 0 {
+                    continue;
+                }
+                // `pas = dim × taille(dtype)` : non nul dès que `dim != 0`
+                // (testé juste au-dessus) et que le dtype a une taille ≥ 1.
+                let pas = spec.slot_stride();
+                let Ok(zf) = substrate.open_named_zone_read_only(&spec.filename()) else {
+                    continue;
+                };
+                // Borné par la LONGUEUR LISIBLE et non par l'en-tête : après un
+                // arrêt brutal, l'en-tête peut être en retard sur un payload
+                // déjà écrit, et un slot valide serait déclaré absent.
+                let n_slots = zf
+                    .as_slice()
+                    .len()
+                    .saturating_sub(crate::vec_column::HEADER_SIZE)
+                    / pas;
+                vecs.push((zf, crate::vec_column::HEADER_SIZE, pas, n_slots as u32));
+            }
+        }
+        if blobs.is_empty() && vecs.is_empty() {
+            return None;
+        }
+        Some(Self { blobs, vecs })
+    }
+
+    /// Le nœud `slot` porte-t-il une propriété rangée en colonne ET joignable ?
+    fn porte(&self, slot: u32) -> bool {
+        for (idx, n_slots, dat_len) in &self.blobs {
+            if slot >= *n_slots {
+                continue;
+            }
+            // `slot < n_slots` et `n_slots` est dérivé de la LONGUEUR réelle de
+            // l'index : la fenêtre de 16 o est toujours dans la tranche, et
+            // l'arithmétique ne peut pas déborder sur 64 bits. Une lecture POD
+            // non alignée de taille exacte est infaillible ; sur l'impossible,
+            // l'entrée vaut zéro (absente) et le nœud reste candidat.
+            let debut = crate::blob_column::BLOB_HEADER_SIZE
+                + slot as usize * crate::blob_column::BLOB_SLOT_STRIDE;
+            let brut = &idx.as_slice()[debut..debut + crate::blob_column::BLOB_SLOT_STRIDE];
+            let entree =
+                bytemuck::try_pod_read_unaligned::<crate::blob_column::BlobSlotEntry>(brut)
+                    .unwrap_or_default();
+            if entree.len == 0 {
+                continue;
+            }
+            // CONTRÔLE RÉEL CONSERVÉ : `arena_offset` est un u64 lu BRUT, son
+            // addition avec `len` PEUT déborder, et la plage doit tenir dans le
+            // `.dat` réel — sinon la propriété est inaccessible et le nœud est
+            // une coquille.
+            let Some(fin_charge) = entree.arena_offset.checked_add(u64::from(entree.len)) else {
+                continue;
+            };
+            if fin_charge <= *dat_len {
+                return true;
+            }
+        }
+        for (zf, debut, pas, n_slots) in &self.vecs {
+            if slot >= *n_slots || *pas == 0 {
+                continue;
+            }
+            let Some(depart) = (slot as usize)
+                .checked_mul(*pas)
+                .and_then(|o| o.checked_add(*debut))
+            else {
+                continue;
+            };
+            let Some(fin) = depart.checked_add(*pas) else {
+                continue;
+            };
+            if let Some(brut) = zf.as_slice().get(depart..fin)
+                && brut.iter().any(|b| *b != 0)
+            {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -2839,6 +3006,526 @@ mod tests {
         assert_eq!(
             stats.dangling_prop_anchors, 0,
             "et rien ne pend dans une zone neuve"
+        );
+    }
+
+    /// ── (2026-11-28) L'AUDIT AVEUGLE AUX COLONNES ─────────────────────────
+    ///
+    /// La lecture d'une propriété suit `vec_column → blob_column → chaîne v2
+    /// (first_prop_off) → DashMap` : la tête de chaîne est le DERNIER recours.
+    /// Une chaîne de plus de `BLOB_COLUMN_THRESHOLD_BYTES` part en colonne
+    /// blob, et le record du nœud garde `first_prop_off == 0`.
+    ///
+    /// L'audit ne connaît que `first_prop_off` : il compte donc comme coquille
+    /// tout nœud dont les propriétés vivent en colonne. Mesuré sur la base de
+    /// d'une base à colonnes : `label_only` valait exactement
+    /// `node_count` alors que les propriétés
+    /// obligatoires restaient toutes lisibles.
+    ///
+    /// Ce témoin oppose les DEUX formes réelles dans la même base : un nœud à
+    /// propriété EN COLONNE (ne doit pas crier) et un nœud à LABELS NUS (doit
+    /// crier). Le second garde l'alerte vivante ; le premier seul ne prouverait
+    /// rien, puisque l'audit doit continuer à signaler une perte réelle.
+    #[test]
+    fn audit_colonnes_un_noeud_a_propriete_en_colonne_n_est_pas_une_coquille() {
+        use crate::blob_column_registry::BLOB_COLUMN_THRESHOLD_BYTES;
+        use crate::store::SubstrateStore;
+        use obrain_common::types::Value;
+        use obrain_core::graph::traits::GraphStoreMut;
+
+        let dir = tempdir().unwrap();
+        let sub_path = dir.path().join("kb");
+        let id_colonne = {
+            let s = SubstrateStore::create(&sub_path).unwrap();
+            let id_colonne = s.create_node(&["Colonne"]);
+            // Labels nus : la VRAIE coquille que l'audit doit continuer à voir.
+            s.create_node(&["Nue"]);
+            s.set_node_property(
+                id_colonne,
+                "texte",
+                Value::String("x".repeat(BLOB_COLUMN_THRESHOLD_BYTES + 32).into()),
+            );
+            s.flush().unwrap();
+            id_colonne
+        };
+
+        // ── GARDE DE NON-VACUITÉ ───────────────────────────────────────────
+        // Le défaut n'existe que si la propriété a été ROUTÉE en colonne
+        // (fichier de colonne présent) et si le record ne porte aucune ancre.
+        // Si le routage change un jour, c'est ici qu'on l'apprend — plutôt que
+        // de croire le défaut disparu tout seul.
+        assert!(
+            std::fs::read_dir(&sub_path)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .any(|e| e
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("substrate.blobcol.node.")),
+            "la fixture doit réellement produire une colonne blob de nœud"
+        );
+        {
+            let sub = SubstrateFile::open(&sub_path).unwrap();
+            let zf = sub.open_zone(crate::file::Zone::Nodes).unwrap();
+            let buf = zf.as_slice();
+            let off = (id_colonne.0 as usize) * NodeRecord::SIZE;
+            let rec: &NodeRecord = bytemuck::from_bytes(&buf[off..off + NodeRecord::SIZE]);
+            assert!(rec.is_live(), "le nœud à propriété en colonne est vivant");
+            assert_eq!(
+                rec.first_prop_off.to_u64(),
+                0,
+                "propriété en colonne ⇒ aucune ancre de chaîne : c'est la forme \
+                 exacte que l'audit prend pour une coquille"
+            );
+        }
+
+        // ── L'ASSERTION QUI COMPTE ─────────────────────────────────────────
+        let sub = SubstrateFile::open(&sub_path).unwrap();
+        let stats = replay_from(&sub, 0).unwrap();
+        assert!(
+            stats.audit_slots_scanned >= 2,
+            "l'audit doit avoir balayé les deux nœuds (balayés : {})",
+            stats.audit_slots_scanned
+        );
+        assert_eq!(
+            stats.label_only_nodes, 1,
+            "seul le nœud à labels nus est une coquille ; le nœud dont les \
+             propriétés vivent en colonne ne l'est pas"
+        );
+        assert_eq!(stats.dangling_prop_anchors, 0, "aucune ancre ici");
+    }
+
+    /// ── (2026-11-28, revue) UN INDEX SANS DAT NE DOIT PAS FAIRE TAIRE L'ALERTE ──
+    ///
+    /// `ColonnesProprietes::porte` concluait sur le seul `len != 0` de l'index
+    /// blob. Or `BlobColumnReader::read_slot` — et le chemin d'écriture —
+    /// refusent une plage hors du `.dat` : un index survivant à un `.dat`
+    /// absent ou tronqué décrit une propriété **inaccessible**. Conclure
+    /// « propriété en colonne » sur le seul index ferait taire l'alerte pour un
+    /// nœud réellement sans propriété lisible : la coquille redeviendrait
+    /// invisible, ce qui est pire que le bruit qu'on corrige.
+    ///
+    /// Le témoin tronque le `.dat` sans toucher à l'index, vérifie que la
+    /// colonne est bien ILLISIBLE (`BlobColumnReader::open` rend `None`) tandis
+    /// que l'entrée d'index reste non vide, puis exige que les DEUX nœuds —
+    /// celui dont la propriété n'est plus joignable et celui à labels nus —
+    /// soient comptés.
+    #[test]
+    fn audit_colonnes_un_index_sans_dat_ne_fait_pas_taire_l_alerte() {
+        use crate::blob_column_registry::BLOB_COLUMN_THRESHOLD_BYTES;
+        use crate::store::SubstrateStore;
+        use obrain_common::types::Value;
+        use obrain_core::graph::traits::GraphStoreMut;
+
+        let dir = tempdir().unwrap();
+        let sub_path = dir.path().join("kb");
+        {
+            let s = SubstrateStore::create(&sub_path).unwrap();
+            let id = s.create_node(&["Colonne"]);
+            s.create_node(&["Nue"]);
+            s.set_node_property(
+                id,
+                "texte",
+                Value::String("x".repeat(BLOB_COLUMN_THRESHOLD_BYTES + 32).into()),
+            );
+            s.flush().unwrap();
+        }
+
+        // Le `.dat` des colonnes blob de NŒUDS disparaît (tronqué à zéro) ;
+        // l'index, lui, garde ses entrées — c'est la panne qu'un désalignement
+        // de fichiers laisse derrière lui.
+        let mut tronques = 0usize;
+        for entree in std::fs::read_dir(&sub_path).unwrap().flatten() {
+            let nom = entree.file_name().to_string_lossy().into_owned();
+            if nom.starts_with("substrate.blobcol.node.") && nom.ends_with(".dat") {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(entree.path())
+                    .unwrap();
+                tronques += 1;
+            }
+        }
+        assert_eq!(tronques, 1, "la fixture doit tronquer exactement un .dat");
+
+        // ── GARDE DE NON-VACUITÉ ───────────────────────────────────────────
+        let sub = SubstrateFile::open(&sub_path).unwrap();
+        {
+            let mut vus = 0usize;
+            for entree in std::fs::read_dir(&sub_path).unwrap().flatten() {
+                let nom = entree.file_name().to_string_lossy().into_owned();
+                let Some(spec) = crate::blob_column::BlobColSpec::parse_idx_filename(&nom) else {
+                    continue;
+                };
+                if spec.entity_kind != crate::vec_column::EntityKind::Node {
+                    continue;
+                }
+                vus += 1;
+                // L'index porte toujours une entrée NON VIDE…
+                let idx = sub.open_named_zone_read_only(&spec.idx_filename()).unwrap();
+                let buf = idx.as_slice();
+                let mut non_vides = 0usize;
+                let mut slot = 0usize;
+                while let Some(brut) = buf.get(
+                    crate::blob_column::BLOB_HEADER_SIZE
+                        + slot * crate::blob_column::BLOB_SLOT_STRIDE
+                        ..crate::blob_column::BLOB_HEADER_SIZE
+                            + (slot + 1) * crate::blob_column::BLOB_SLOT_STRIDE,
+                ) {
+                    let e =
+                        bytemuck::try_pod_read_unaligned::<crate::blob_column::BlobSlotEntry>(brut)
+                            .unwrap();
+                    if e.len != 0 {
+                        non_vides += 1;
+                    }
+                    slot += 1;
+                }
+                assert!(
+                    non_vides > 0,
+                    "l'index doit garder son entrée : c'est elle qui trompe l'audit"
+                );
+                // …et la colonne est pourtant ILLISIBLE : c'est le fait qui
+                // autorise à dire que la propriété n'est plus joignable.
+                assert!(
+                    crate::blob_column::BlobColumnReader::open(&sub, spec)
+                        .unwrap()
+                        .is_none(),
+                    "un .dat tronqué doit rendre la colonne illisible"
+                );
+            }
+            assert_eq!(vus, 1, "une seule colonne blob de nœuds dans la fixture");
+        }
+
+        // ── L'ASSERTION QUI COMPTE ─────────────────────────────────────────
+        let stats = replay_from(&sub, 0).unwrap();
+        assert_eq!(
+            stats.label_only_nodes, 2,
+            "les DEUX nœuds sont sans propriété joignable : celui dont le .dat a \
+             disparu et celui à labels nus — l'audit ne doit pas se taire"
+        );
+        assert_eq!(stats.dangling_prop_anchors, 0, "aucune ancre ici");
+    }
+
+    /// ── (2026-11-28) LES AUTRES CHEMINS DE COLONNE DE L'AUDIT ─────────────
+    ///
+    /// Les deux témoins précédents n'exercent que la colonne blob de NŒUD en
+    /// forme nominale et l'index orphelin. Celui-ci traverse ce que l'audit
+    /// doit encore savoir faire sans crier à tort :
+    ///
+    /// 1. colonne VECTEUR de nœuds : un porteur de vecteur n'est pas une coquille ;
+    /// 2. colonnes d'ARÊTE (blob et vecteur) : étrangères aux nœuds, ignorées ;
+    /// 3. nœuds dont l'identifiant DÉPASSE les slots alloués d'une colonne :
+    ///    aucune donnée à lire, le candidat nu reste compté ;
+    /// 4. zone de colonne ILLISIBLE (index remplacé par un répertoire, puis
+    ///    fichier vecteur retiré) : la colonne est écartée et le nœud qu'elle
+    ///    portait redevient candidat — une absence de donnée lisible ne doit
+    ///    jamais être lue comme une preuve de présence.
+    #[test]
+    fn audit_colonnes_couvre_vecteur_arete_et_zone_illisible() {
+        use crate::blob_column_registry::BLOB_COLUMN_THRESHOLD_BYTES;
+        use crate::store::SubstrateStore;
+        use obrain_common::types::Value;
+        use obrain_core::graph::traits::GraphStoreMut;
+
+        let dir = tempdir().unwrap();
+        let sub_path = dir.path().join("kb");
+        let (id_vecteur, id_blob) = {
+            let s = SubstrateStore::create(&sub_path).unwrap();
+            let id_vecteur = s.create_node(&["Vecteur"]);
+            let id_blob = s.create_node(&["Colonne"]);
+            // Deux nœuds NUS : leurs identifiants dépassent les slots alloués
+            // par les colonnes créées plus bas.
+            s.create_node(&["Nue"]);
+            s.create_node(&["Nue"]);
+            s.set_node_property(
+                id_vecteur,
+                "plongement",
+                Value::Vector(vec![0.5_f32, 0.25, 0.75].into()),
+            );
+            s.set_node_property(
+                id_blob,
+                "texte",
+                Value::String("x".repeat(BLOB_COLUMN_THRESHOLD_BYTES + 32).into()),
+            );
+            // Colonnes d'ARÊTE : elles ne concernent aucun nœud.
+            let arete = s.create_edge(id_vecteur, id_blob, "R");
+            s.set_edge_property(
+                arete,
+                "texte",
+                Value::String("y".repeat(BLOB_COLUMN_THRESHOLD_BYTES + 32).into()),
+            );
+            s.set_edge_property(
+                arete,
+                "plongement",
+                Value::Vector(vec![0.1_f32, 0.2, 0.3].into()),
+            );
+            s.flush().unwrap();
+            (id_vecteur, id_blob)
+        };
+
+        // ── 1) Forme saine : deux porteurs (vecteur, colonne blob), deux nus.
+        {
+            let sub = SubstrateFile::open(&sub_path).unwrap();
+            let stats = replay_from(&sub, 0).unwrap();
+            assert!(
+                stats.audit_slots_scanned >= 4,
+                "l'audit doit avoir balayé les quatre nœuds (balayés : {})",
+                stats.audit_slots_scanned
+            );
+            assert_eq!(
+                stats.label_only_nodes, 2,
+                "seuls les deux nœuds à labels nus sont des coquilles : le porteur \
+                 de vecteur et celui de la colonne blob ne le sont pas"
+            );
+        }
+
+        // ── 2) Index blob de nœud remplacé par un répertoire : zone illisible.
+        let idx_blob = std::fs::read_dir(&sub_path)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                let n = p
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                n.starts_with("substrate.blobcol.node.") && n.ends_with(".idx")
+            })
+            .expect("index de colonne blob de nœud");
+        std::fs::remove_file(&idx_blob).unwrap();
+        std::fs::create_dir(&idx_blob).unwrap();
+        {
+            let sub = SubstrateFile::open(&sub_path).unwrap();
+            let stats = replay_from(&sub, 0).unwrap();
+            assert_eq!(
+                stats.label_only_nodes, 3,
+                "la colonne blob devenue illisible ne porte plus rien d'atteignable : \
+                 son nœud redevient candidat, en plus des deux nus"
+            );
+        }
+
+        // ── 3) Fichier vecteur retiré : la colonne vecteur est écartée à son tour.
+        let zone_vecteur = std::fs::read_dir(&sub_path)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                let n = p
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                n.starts_with("substrate.veccol.node.")
+            })
+            .expect("zone de colonne vecteur de nœud");
+        std::fs::remove_file(&zone_vecteur).unwrap();
+        {
+            let sub = SubstrateFile::open(&sub_path).unwrap();
+            let stats = replay_from(&sub, 0).unwrap();
+            let _ = (id_vecteur, id_blob);
+            assert_eq!(
+                stats.label_only_nodes, 4,
+                "sans colonne vecteur lisible, les quatre nœuds sont sans propriété \
+                 joignable : l'audit doit crier pour chacun"
+            );
+        }
+    }
+
+    /// ── (2026-11-28, revue) UN ARENA_OFFSET QUI DÉBORDE RESTE UNE COQUILLE ──
+    ///
+    /// `arena_offset` est un `u64` lu BRUT : `arena_offset + len` PEUT déborder.
+    /// Ce témoin forge une entrée d'index dont l'offset vaut `u64::MAX` avec une
+    /// longueur non nulle, et exige que l'audit compte le nœud : la plage
+    /// débordée ne peut désigner aucune propriété joignable.
+    #[test]
+    fn audit_colonnes_un_arena_offset_qui_deborde_reste_une_coquille() {
+        use crate::blob_column_registry::BLOB_COLUMN_THRESHOLD_BYTES;
+        use crate::store::SubstrateStore;
+        use obrain_common::types::Value;
+        use obrain_core::graph::traits::GraphStoreMut;
+
+        let dir = tempdir().unwrap();
+        let sub_path = dir.path().join("kb");
+        let noeud = {
+            let s = SubstrateStore::create(&sub_path).unwrap();
+            let n = s.create_node(&["Colonne"]);
+            s.set_node_property(
+                n,
+                "texte",
+                Value::String("x".repeat(BLOB_COLUMN_THRESHOLD_BYTES + 32).into()),
+            );
+            s.flush().unwrap();
+            n
+        };
+
+        // Forger l'entrée d'index du nœud : arena_offset = u64::MAX, len = 1.
+        let idx = std::fs::read_dir(&sub_path)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                let n = p
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                n.starts_with("substrate.blobcol.node.") && n.ends_with(".idx")
+            })
+            .expect("index de colonne blob de nœud");
+        {
+            use std::os::unix::fs::FileExt;
+            let f = std::fs::OpenOptions::new().write(true).open(&idx).unwrap();
+            let mut entree = [0u8; crate::blob_column::BLOB_SLOT_STRIDE];
+            entree[0..8].copy_from_slice(&u64::MAX.to_le_bytes());
+            entree[8..12].copy_from_slice(&1u32.to_le_bytes());
+            let off = crate::blob_column::BLOB_HEADER_SIZE
+                + (noeud.0 as usize) * crate::blob_column::BLOB_SLOT_STRIDE;
+            f.write_all_at(&entree, off as u64).unwrap();
+        }
+
+        // ── GARDE DE NON-VACUITÉ + L'ASSERTION QUI COMPTE ──────────────────
+        // L'entrée forgée déborde bien : le contrôle conservé (checked_add)
+        // écarte la plage, et le nœud est compté comme coquille.
+        let sub = SubstrateFile::open(&sub_path).unwrap();
+        let colonnes = ColonnesProprietes::ouvrir(&sub).expect("une colonne blob existe");
+        assert!(
+            !colonnes.porte(noeud.0 as u32),
+            "arena_offset = u64::MAX, len = 1 : la plage déborde, ce n'est pas une \
+             propriété joignable"
+        );
+        let stats = replay_from(&sub, 0).unwrap();
+        assert_eq!(
+            stats.label_only_nodes, 1,
+            "le nœud dont la plage déborde est une coquille : l'audit doit crier"
+        );
+    }
+
+    /// ── (2026-11-29) UNE ZONE VECTEUR ILLISIBLE EST ÉCARTÉE ───────────────
+    ///
+    /// Couvre le rejet d'ouverture de la zone VECTEUR : le fichier est présent
+    /// dans le répertoire (donc parsé), mais remplacé par un RÉPERTOIRE de même
+    /// nom — `open_named_zone_read_only` échoue, et l'audit doit écarter la
+    /// colonne sans paniquer : le porteur redevient une coquille.
+    #[test]
+    fn audit_colonnes_une_zone_vecteur_illisible_est_ecartee() {
+        use crate::store::SubstrateStore;
+        use obrain_common::types::Value;
+        use obrain_core::graph::traits::GraphStoreMut;
+
+        let dir = tempdir().unwrap();
+        let sub_path = dir.path().join("kb");
+        {
+            let s = SubstrateStore::create(&sub_path).unwrap();
+            let n = s.create_node(&["Vecteur"]);
+            s.set_node_property(n, "plongement", Value::Vector(vec![0.5_f32, 0.25].into()));
+            s.flush().unwrap();
+        }
+
+        let zone = std::fs::read_dir(&sub_path)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .starts_with("substrate.veccol.node.")
+            })
+            .expect("zone de colonne vecteur de nœud");
+        // Non-vacuité : le fichier existait, et il devient un répertoire.
+        assert!(
+            zone.is_file(),
+            "la fixture doit partir d'une zone vecteur réelle"
+        );
+        std::fs::remove_file(&zone).unwrap();
+        std::fs::create_dir(&zone).unwrap();
+        assert!(zone.is_dir(), "la zone vecteur est désormais un répertoire");
+
+        let sub = SubstrateFile::open(&sub_path).unwrap();
+        let stats = replay_from(&sub, 0).unwrap();
+        assert_eq!(
+            stats.label_only_nodes, 1,
+            "la colonne vecteur illisible ne porte plus rien : son nœud est une coquille"
+        );
+    }
+
+    /// ── (2026-11-29) UN SLOT HORS CAPACITÉ DES COLONNES RESTE UNE COQUILLE ──
+    ///
+    /// Couvre les gardes `slot >= n_slots` des deux boucles (blob et vecteur) :
+    /// l'index blob et la zone vecteur sont tronqués à leur seul en-tête (64 o),
+    /// donc `n_slots == 0` — tout identifiant de nœud dépasse la capacité, et
+    /// l'audit ne doit PAS conclure « porteur ».
+    #[test]
+    fn audit_colonnes_un_slot_hors_capacite_des_colonnes_reste_une_coquille() {
+        use crate::blob_column_registry::BLOB_COLUMN_THRESHOLD_BYTES;
+        use crate::store::SubstrateStore;
+        use obrain_common::types::Value;
+        use obrain_core::graph::traits::GraphStoreMut;
+
+        let dir = tempdir().unwrap();
+        let sub_path = dir.path().join("kb");
+        {
+            let s = SubstrateStore::create(&sub_path).unwrap();
+            let a = s.create_node(&["Colonne"]);
+            let b = s.create_node(&["Vecteur"]);
+            s.set_node_property(
+                a,
+                "texte",
+                Value::String("x".repeat(BLOB_COLUMN_THRESHOLD_BYTES + 32).into()),
+            );
+            s.set_node_property(b, "plongement", Value::Vector(vec![0.5_f32, 0.25].into()));
+            s.flush().unwrap();
+        }
+
+        // Tronquer l'index blob et la zone vecteur à leur SEUL en-tête : n_slots = 0.
+        let mut vus = 0usize;
+        for entree in std::fs::read_dir(&sub_path).unwrap().flatten() {
+            let nom = entree.file_name().to_string_lossy().into_owned();
+            let cible = (nom.starts_with("substrate.blobcol.node.") && nom.ends_with(".idx"))
+                || nom.starts_with("substrate.veccol.node.");
+            if !cible {
+                continue;
+            }
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(entree.path())
+                .unwrap();
+            f.set_len(crate::blob_column::BLOB_HEADER_SIZE as u64)
+                .unwrap();
+            vus += 1;
+        }
+        assert_eq!(
+            vus, 2,
+            "la fixture doit tronquer exactement index blob et zone vecteur"
+        );
+
+        // ── PRÉCONDITION DU CHARGEUR ──────────────────────────────────────
+        // Les zones tronquées doivent être CHARGÉES (et non écartées par leur
+        // ouverture) avec n_slots == 0 : sinon le témoin passerait sans jamais
+        // atteindre les gardes `slot >= n_slots`.
+        let sub = SubstrateFile::open(&sub_path).unwrap();
+        for entree in std::fs::read_dir(&sub_path).unwrap().flatten() {
+            let nom = entree.file_name().to_string_lossy().into_owned();
+            let cible = (nom.starts_with("substrate.blobcol.node.") && nom.ends_with(".idx"))
+                || nom.starts_with("substrate.veccol.node.");
+            if !cible {
+                continue;
+            }
+            assert_eq!(
+                entree.metadata().unwrap().len(),
+                crate::blob_column::BLOB_HEADER_SIZE as u64,
+                "la zone {nom} doit être tronquée à son seul en-tête"
+            );
+            assert!(
+                sub.open_named_zone_read_only(&nom).is_ok(),
+                "la zone {nom} doit rester ouvrable en lecture seule (chargée, pas écartée)"
+            );
+        }
+        let stats = replay_from(&sub, 0).unwrap();
+        assert_eq!(
+            stats.label_only_nodes, 2,
+            "deux colonnes sans slot lisible : les deux porteurs sont des coquilles"
         );
     }
 

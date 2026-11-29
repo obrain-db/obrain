@@ -2794,6 +2794,8 @@ pub struct SubstrateStore {
     /// de degrés typées exige un store en écriture ; en lecture seule on
     /// se contente de mémoriser les types douteux (fallback pré-filtre).
     read_only: std::sync::atomic::AtomicBool,
+    /// Formule Ricci validée au premier usage ou publiée après recalcul.
+    formule_ricci_a_jour: std::sync::atomic::AtomicBool,
     /// Lecture seule : les histogrammes de labels pairs manquent au dictionnaire
     /// (base flushée sans eux) et n'ont PAS été reconstruits à l'ouverture.
     /// L'écrivain les reconstruit puis réécrit le dictionnaire une fois ; un
@@ -10594,6 +10596,7 @@ impl SubstrateStore {
             degrees_health_checked: std::sync::atomic::AtomicBool::new(false),
             props_decode_echecs: std::sync::atomic::AtomicU64::new(0),
             read_only: std::sync::atomic::AtomicBool::new(lecture_seule),
+            formule_ricci_a_jour: std::sync::atomic::AtomicBool::new(false),
             histogrammes_pairs_differes: parking_lot::Mutex::new(false),
             compteurs_a_verifier: std::sync::atomic::AtomicBool::new(false),
             verrou_verification_compteurs: parking_lot::Mutex::new(()),
@@ -13289,50 +13292,47 @@ impl SubstrateStore {
     /// formule de Ricci. L'absence du marqueur (base antérieure à #305) rend
     /// `false` — c'est le signal « valeurs périmées, à recalculer ».
     pub fn ricci_formule_a_jour(&self) -> bool {
-        let chemin = {
-            let sub = self.substrate.lock();
-            sub.path().join(RICCI_VERSION_FILENAME)
-        };
+        if self.formule_ricci_a_jour.load(Ordering::Acquire) {
+            return true;
+        }
+        let chemin = self.avec_substrate(|sub| {
+            (!sub.is_memory()).then(|| sub.path().join(RICCI_VERSION_FILENAME))
+        });
+        let Some(chemin) = chemin else { return false };
         let Ok(contenu) = std::fs::read_to_string(&chemin) else {
             return false;
         };
-        contenu
+        let actuel = contenu
             .lines()
             .find_map(|l| l.strip_prefix("version="))
             .and_then(|v| v.trim().parse::<u32>().ok())
-            .is_some_and(|v| v == crate::geometric::RICCI_FORMULA_VERSION)
+            .is_some_and(|v| v == crate::geometric::RICCI_FORMULA_VERSION);
+        if actuel {
+            self.formule_ricci_a_jour.store(true, Ordering::Release);
+        }
+        actuel
     }
 
     /// Persiste la version courante de la formule de Ricci. Appelé par
     /// [`crate::geometric::refresh_all_ricci`] APRÈS le recalcul effectif.
     /// Écriture atomique (tmp + fsync + rename) : une coupure ne laisse jamais
     /// un marqueur partiel, seulement l'ancien état ou le nouveau.
-    pub fn marquer_ricci_formule_a_jour(&self) -> SubstrateResult<()> {
-        let chemin = {
-            let sub = self.substrate.lock();
-            sub.path().join(RICCI_VERSION_FILENAME)
-        };
-        let temporaire = chemin.with_file_name(format!("{RICCI_VERSION_FILENAME}.tmp"));
-        {
-            use std::io::Write;
-            let mut f = std::fs::File::create(&temporaire).map_err(|e| {
-                SubstrateError::Internal(format!(
-                    "marqueur Ricci : création de {} impossible : {e}",
-                    temporaire.display()
-                ))
-            })?;
-            f.write_all(
-                format!("version={}\n", crate::geometric::RICCI_FORMULA_VERSION).as_bytes(),
-            )
-            .map_err(SubstrateError::Io)?;
-            f.sync_all().map_err(SubstrateError::Io)?;
+    pub(crate) fn marquer_ricci_formule_a_jour(&self) -> SubstrateResult<()> {
+        let emplacement =
+            self.avec_substrate(|sub| (!sub.is_memory()).then(|| sub.path().to_owned()));
+        if let Some(repertoire) = emplacement {
+            let chemin = repertoire.join(RICCI_VERSION_FILENAME);
+            let temporaire = crate::wal_io::chemin_tmp_unique(&chemin);
+            let espace = crate::es::espace();
+            let version = format!("version={}\n", crate::geometric::RICCI_FORMULA_VERSION);
+            espace.ecrire_synchronise(&temporaire, version.as_bytes())?;
+            if let Err(erreur) = espace.renommer(&temporaire, &chemin) {
+                let _ = espace.supprimer(&temporaire);
+                return Err(erreur.into());
+            }
+            espace.synchroniser_repertoire(&repertoire)?;
         }
-        std::fs::rename(&temporaire, &chemin).map_err(|e| {
-            SubstrateError::Internal(format!(
-                "marqueur Ricci : rename vers {} impossible : {e}",
-                chemin.display()
-            ))
-        })?;
+        self.formule_ricci_a_jour.store(true, Ordering::Release);
         Ok(())
     }
 

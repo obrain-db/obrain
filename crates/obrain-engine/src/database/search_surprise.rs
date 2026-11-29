@@ -152,11 +152,20 @@ pub fn compute_search_surprise(
         })
         .collect();
 
+    // ── DÉPARTAGE DÉTERMINISTE (2026-11-29, tâche a60ba9b2) ────────────────
+    // Le tri ne portait que sur le score (signé ou absolu) : à score ÉGAL, les
+    // lignes venaient d'un `HashMap` (ordre arbitraire) et `truncate(limit)`
+    // gardait alors des nœuds différents d'une exécution à l'autre — le banc
+    // #451 l'a vu comme une ligne en plus ou en moins (210 vs 209) à la borne
+    // de troncature. Le départage par `node_id` croissant reprend la convention
+    // déjà en vigueur dans `search_conflicts` et `search_relief` : il ne change
+    // RIEN hors égalité, il fixe seulement l'ordre des ex æquo.
     if signed {
         rows.sort_by(|a, b| {
             b.surprise
                 .partial_cmp(&a.surprise)
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.node_id.cmp(&b.node_id))
         });
     } else {
         rows.sort_by(|a, b| {
@@ -164,6 +173,7 @@ pub fn compute_search_surprise(
                 .abs()
                 .partial_cmp(&a.surprise.abs())
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.node_id.cmp(&b.node_id))
         });
     }
     rows.truncate(limit.min(SEARCH_SURPRISE_MAX_LIMIT));

@@ -223,6 +223,16 @@ WHERE score > 0.5
 RETURN node.name, score
 ```
 
+Louvain and Leiden accept an optional `min_lambda2` between 0 and 2. A positive
+value splits communities whose induced normalized Laplacian has a smaller
+second eigenvalue. Each split is checked again until all remaining groups meet
+the threshold or contain a single node. The default of 0 disables refinement.
+
+```sql
+CALL obrain.louvain({min_lambda2: 0.25}) YIELD node_id, community_id
+RETURN node_id, community_id
+```
+
 ### Inline Subquery CALL
 
 `CALL { ... }` runs an inline subquery for each input row. Variables from the outer query are visible inside the block.
