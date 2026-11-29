@@ -1,7 +1,8 @@
 # Référence des formes GQL cognitives d'Obrain
 
 > **SHA relu** : `e9566e8360d37a05f9508b6ff7637df0fcea7990` (origin/main, 2026-11-29,
-> squash de #462) ; les relectures de forme antérieures citent leur propre SHA.
+> squash de #462, SHA de la parité) ; la relecture de `obrain.cognitive.search` (§ 9)
+> est faite à `main` `d78494ea` (#460) ; les autres relectures citent leur propre SHA.
 > **Révision du document** : r5 — rejoue la **parité** sur `main` avec la correction de
 > multiplicité CDC (#462) : **14 verts**. r4 avait ajouté la **première série chronométrée**
 > (classe *exploratoire*), mesurée au SHA `f3812527`, brute archivée sous
@@ -241,13 +242,13 @@ Features : `cognitive` (+ `algos` pour `CALL`). Sans moteur cognitif attaché au
 | `obrain.cognitive.reinforce(a, b, {amount})` | deux ids entiers | `source, target, amount` | **Écriture** |
 | `obrain.cognitive.bootstrap({edge_types, weight, direction})` | map | `source, target, weight` (une branche rend `count`) | **Écriture** : crée une synapse par arête |
 | `obrain.cognitive.distill({min_weight})` | map | `artifact` | non classée lecture |
-| `obrain.cognitive.search(…)` | arguments **non relus** | `node_id, score, signal_similarity, signal_energy, signal_topology, signal_synapse` | voir limite ci-dessous |
+| `obrain.cognitive.search({query_embedding, index_name, weights:{similarity,energy,topology,synapse}, limit})` | map ; `query_embedding` (liste de flottants non vide) et `index_name` (nom d'un index vectoriel nommé) **obligatoires** ; `weights` (défauts 0,3 / 0,3 / 0,3 / 0,1) et `limit` (défaut 10) optionnels | `node_id, score, signal_similarity, signal_energy, signal_topology, signal_synapse` | **RELU** au SHA `d78494ea` (#460) ; voir précisions ci-dessous |
 | `obrain.cognitive.detect_gaps([ids], {top_k:20})` | **scope explicite obligatoire** (pas de balayage global) | `kind, node_a, node_b, score, detail` (`kind` ∈ `missing_link`, `dead_node`) | Lecture ; feature `cognitive-gap-detection` |
 | `obrain.cognitive.synthesize([ids], {budget_tokens})` | liste d'ids, map | `text` | feature `cognitive-synthesis` |
 | `obrain.decide({question, options:[…], type:'choice'})` | map ; `options` non vide | `node_id, decision, confidence` | **Lecture prouvée** (postérieur Beta, prior 0,5 sans preuve) ; feature `decision` |
 | `obrain.settle({question, option, success, type, options})` | map | `question, option, success` | **Écriture** ; refusée en lecture seule ; feature `decision` |
 
-**Limite relevée à `obrain.cognitive.search`** : le code construit `vector_candidates: Vec::new()` (« placeholder candidates — the actual vector search integration happens at the ObrainDB level when wiring the procedure »). **La procédure ne reçoit donc aucun candidat vectoriel à ce SHA** : ne pas la déclarer fonctionnelle, ne pas la mesurer comme un rappel. Propriétaire du câblage : lot d'exposition.
+**`obrain.cognitive.search` — état relu à `main` `d78494ea` (#460).** La procédure **relit ses arguments** et tire ses candidats d'un **index vectoriel nommé** (`IndexVectorielsNommes::chercher_par_nom`, le chemin de `db.index.vector.queryNodes`) : `signal_similarity = 1 − distance`, les six colonnes sont inchangées. Elle **refuse en le nommant** : `query_embedding` absent ou vide ; `index_name` absent ; session sans source d'index (feature `vector-index` non compilée, ou pas de base) ; nom d'index inconnu ; dimension incohérente. Un index **connu sans voisin** rend **zéro ligne sans erreur**. Le plongement passé par `CALL` est lu sous ses trois formes (liste d'expressions, `Value::List`, `Value::Vector`) y compris les composantes négatives. Énergie et synapses viennent du moteur cognitif attaché à la base, la topologie du `fabric_store` quand la feature est compilée : ces sources sont celles de la **base**, pas d'un graphe choisi par la requête. Ce document **ne rend aucune mesure** de cette procédure : les témoins `tests/cognitive_search_candidats.rs` et `tests/cognitive_search_refus.rs` existent sur `main`, ils n'ont pas été rejoués ici, et **aucun banc de #451 ne l'appelle**. Les statuts de ce passage sont donc **RELU**, pas exécutés ; ne pas la présenter comme un rappel mesuré. Avant `d78494ea` (relu à `48e7e345`), le code construisait `vector_candidates: Vec::new()` : cet état est **historique**, il ne décrit plus `main`.
 
 Statut : `spread/reinforce/…` **TEST** `tests/cognitive_query_test.rs` (appel direct du dispatcher `try_execute_cognitive_procedure`, pas par `Session::execute`) ; `decide`/`settle` : colonnes et arguments **RELU** (aucun test GQL de session repéré dans ce passage).
 
@@ -276,7 +277,7 @@ Formes **Rust seules** (aucune procédure `CALL`) : `EngramManager::predict/revi
 | Associatif (synapses) | `obrain.cognitive.spread` | propage par synapses existantes uniquement |
 | Associatif (engrammes) | — | **RUST seul** (`EngramStore::recall`) |
 | Partiel (indices = ids de nœuds) | — | **RUST seul** (`PersonaRecallEngine::recall(&[NodeId], persona)`) ; chemin sans texte non mesuré (note PO 17/11) |
-| Pipeline 4 signaux (vecteur, énergie, topologie, synapse) | `obrain.cognitive.search` | **câblage vectoriel absent** (§ 9) |
+| Pipeline 4 signaux (vecteur, énergie, topologie, synapse) | `obrain.cognitive.search` | candidats vectoriels **câblés** à `d78494ea` via un index nommé (§ 9) ; non mesuré ici |
 
 ## 12. Algorithmes de graphe du registre (`BuiltinProcedures`)
 
@@ -637,7 +638,7 @@ fraîche, `N_FROID` et marquage `p95_fiable`, script de recette par familles.
 | Forme | Preuve du blocage | Reprise |
 |---|---|---|
 | `cognitive.spread/search/decide/settle`, `engrams.*`, `cognitive.metrics` | demandent `open_substrate_observed` + `cognitive_quiesce` et des features `cognitive*`/`decision` ; non intégrées au banc de cette révision | banc dédié, feature `cognitive-engram,decision,algos` |
-| `obrain.cognitive.search` | `vector_candidates` vide (§ 9) | attendre le câblage ; ne pas mesurer avant |
+| `obrain.cognitive.search` | candidats vectoriels câblés à `d78494ea` (index nommé obligatoire, § 9) ; aucun banc de #451 ne l'appelle | banc dédié à écrire (index nommé créé, plongement, poids), classe de mesure à déclarer ; hors de cette PR |
 | Composition / diamants | les quatre procédures sont sur cette branche via le squash de #455 `6c517184` (§ 13.1) ; le banc de composition ne l'est pas | banc sur sa propre branche (`bench/composition-gql`, mesuré à `1f197574`, parent `cf6864c3`) : scénario figé en § 13.2 ; une mesure sur le squash `6c517184` reste à faire ; propriétaire du raccord : lot `d5303629` |
 | Rappel associatif et partiel | RUST seul (§ 11) | idem |
 | Parité Rust/GQL de `spatial.*` | jumeau Rust non relevé | chercher l'API, sinon oracle force brute |
