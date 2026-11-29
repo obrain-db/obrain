@@ -510,4 +510,19 @@ fn le_lot_packe_construit_les_carriers_sans_wal_par_propriete() {
         "contrôle : l'unitaire packé émet des NodePropHeadUpdate ({:?})",
         u1.wal
     );
+    // Sans présumer du NOM des genres par propriété : tout genre que
+    // l'unitaire émet et que le lot legacy n'émet pas est absent du lot packé.
+    let par_propriete: Vec<&String> = u1.wal.keys().filter(|g| !l0.wal.contains_key(*g)).collect();
+    assert!(
+        !par_propriete.is_empty(),
+        "contrôle : l'unitaire émet des genres absents du lot ({:?} / {:?})",
+        u1.wal,
+        l0.wal
+    );
+    for g in par_propriete {
+        assert!(
+            !l1.wal.contains_key(g) && !l1s.wal.contains_key(g),
+            "lot packé : aucune trame {g}"
+        );
+    }
 }

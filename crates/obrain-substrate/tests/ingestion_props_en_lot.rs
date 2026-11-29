@@ -221,9 +221,12 @@ fn apres_un_lot_une_ecriture_ordinaire_n_ecrase_rien() {
     }
 }
 
-/// Les pages partent par blocs de 64 Mo : ce test en écrit ≈ 80 Mo de pages
-/// de propriétés (20 000 nœuds) pour que le vidage INTERMÉDIAIRE ait lieu, puis
-/// relit tout à froid.
+/// Gros lot (20 000 nœuds) relu à froid. Le vidage INTERMÉDIAIRE par blocs de
+/// 64 Mo n'existe que dans le constructeur séquentiel (`poser_page_remplie`) :
+/// le chemin par défaut (parallèle) ne le traverse pas, et en mode packé
+/// (obrain#181) ces nœuds vont en carriers (≈ 11,7 Mo). La preuve explicite
+/// du vidage, voie legacy séquentielle forcée, est dans
+/// `zone_props_carriers_en_lot_181_bords.rs`.
 #[test]
 fn le_vidage_par_blocs_des_pages_ne_perd_rien() {
     let d = tempfile::tempdir().unwrap();
