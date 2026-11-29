@@ -61,7 +61,10 @@ fn cdc_aucune_perte_apres_close_reouverture() {
 
     let db = ObrainDB::open_substrate(&path).expect("reopen");
     let cold_delta = db.search_delta(0, false, false).expect("delta cold");
-    let cold_conflicts = db.search_conflicts(0, 100_000).expect("conflicts cold").len();
+    let cold_conflicts = db
+        .search_conflicts(0, 100_000)
+        .expect("conflicts cold")
+        .len();
     let cold = multiensemble(&cold_delta);
     let cold_count: usize = cold.values().sum();
 

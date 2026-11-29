@@ -1920,6 +1920,23 @@ impl ZoneFile {
         Ok(())
     }
 
+    /// msync d'une plage précise (coût O(plage), pas O(mapping entier) —
+    /// l'append CDC écrit quelques octets par événement ; `msync()` repasserait
+    /// sur toute la zone grandissante).
+    pub fn flush_range(&self, offset: usize, len: usize) -> SubstrateResult<()> {
+        match &self.backing {
+            ZoneBacking::Mmap { map, .. } => {
+                if let Some(m) = map.as_ref() {
+                    m.flush_range(offset, len)?;
+                }
+            }
+            // En mémoire ou en lecture seule, rien à pousser (même contrat que
+            // `msync`).
+            ZoneBacking::Ram(_) | ZoneBacking::Privee(_) => {}
+        }
+        Ok(())
+    }
+
     /// Fsync the underlying file descriptor.
     pub fn fsync(&self) -> SubstrateResult<()> {
         if let ZoneBacking::Mmap { file, .. } = &self.backing {

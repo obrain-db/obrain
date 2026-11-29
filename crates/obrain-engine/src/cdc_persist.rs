@@ -128,6 +128,15 @@ pub fn cdc_reload_cap() -> usize {
 pub struct CdcPersist {
     /// Le store substrate (zone `cdc_journal`).
     store: std::sync::Arc<obrain_substrate::SubstrateStore>,
+    /// (2026-11-29) Zones nommées TENUES OUVERTES : l'append n'ouvre plus
+    /// (open+mmap) ni ne referme (unmap) la zone par événement — le mmap est
+    /// acquis une fois, réutilisé, et on ne fait que `flush_range` (msync de la
+    /// plage écrite) par append, au lieu d'un `msync` du mapping entier. Le
+    /// `fsync` reste PAR APPEND (mesuré nécessaire sur macOS pour la visibilité
+    /// au `read` de la réouverture) ; `flush`/`Drop` en font un dernier à la
+    /// fermeture, sur le même handle tenu.
+    journal: parking_lot::Mutex<Option<obrain_substrate::ZoneFile>>,
+    tail: parking_lot::Mutex<Option<obrain_substrate::ZoneFile>>,
 }
 
 impl std::fmt::Debug for CdcPersist {
@@ -138,10 +147,58 @@ impl std::fmt::Debug for CdcPersist {
     }
 }
 
+/// (2026-11-29, tâche a60ba9b2) DURABILITÉ À LA FERMETURE : quand le dernier
+/// `Arc<CdcPersist>` tombe (le cycle close du writer a relâché `CdcLog`), on
+/// fsync les zones tenues ouvertes SUR LE MÊME handle — la frontière promise
+/// par le contrat (« zone = vérité froide, checkpointée par le compact »).
+impl Drop for CdcPersist {
+    fn drop(&mut self) {
+        if let Err(e) = self.flush() {
+            tracing::warn!(erreur = %e, "flush CDC à la fermeture échoué");
+        }
+    }
+}
+
 impl CdcPersist {
     /// Ouvre le persistor sur le store substrate.
     pub fn open(store: std::sync::Arc<obrain_substrate::SubstrateStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            journal: parking_lot::Mutex::new(None),
+            tail: parking_lot::Mutex::new(None),
+        }
+    }
+
+    /// fsync des deux zones tenues ouvertes — la frontière de durabilité
+    /// « à la fermeture ». Appelé par [`Drop`] quand le dernier Arc tombe.
+    pub fn flush(&self) -> SubstrateResult<()> {
+        let j = self.journal.lock();
+        if let Some(z) = j.as_ref() {
+            z.fsync()?;
+        }
+        drop(j);
+        let t = self.tail.lock();
+        if let Some(z) = t.as_ref() {
+            z.fsync()?;
+        }
+        Ok(())
+    }
+
+    /// Acquiert (une seule fois) la zone nommée tenue ouverte, sous le verrou
+    /// du substrat, puis la stocke dans le slot. Les écritures suivantes se
+    /// font sur le mmap tenu, sans reprendre le verrou du substrat.
+    fn zone_tenue(
+        slot: &parking_lot::Mutex<Option<obrain_substrate::ZoneFile>>,
+        store: &obrain_substrate::SubstrateStore,
+        nom: &str,
+    ) -> SubstrateResult<()> {
+        let mut z = slot.lock();
+        if z.is_none() {
+            let sub = store.writer().substrate();
+            let guard = sub.lock();
+            *z = Some(guard.open_named_zone(nom)?);
+        }
+        Ok(())
     }
 
     /// Recharge le journal depuis la zone (au boot), PL AFONNÉ à
@@ -243,9 +300,9 @@ impl CdcPersist {
             }
         };
 
-        let sub = self.store.writer().substrate();
-        let guard = sub.lock();
-        let mut zf = guard.open_named_zone(CDC_JOURNAL_FILENAME)?;
+        Self::zone_tenue(&self.journal, &self.store, CDC_JOURNAL_FILENAME)?;
+        let mut j = self.journal.lock();
+        let zf = j.as_mut().expect("zone journal tenue ouverte");
         // Zone vide → en-tête.
         if zf.len() < HEADER_LEN as u64 {
             zf.grow_to(HEADER_LEN as u64)?;
@@ -270,17 +327,10 @@ impl CdcPersist {
         }
         // (2026-09-06, cdc_tail) Index de queue — l'entrée est écrite AVANT la
         // frame et la mise à jour de `used` : un lecteur concurrent ne peut
-        // jamais voir un `used` qui englobe une frame non indexée (la
-        // vérification d'extent exige la cohérence exacte dernière-entrée ==
-        // used). Échec ici → append entier en échec (fail-soft amont), journal
-        // intact et cohérent.
+        // jamais voir un `used` qui englobe une frame non indexée. Échec ici →
+        // append entier en échec (fail-soft amont), journal intact.
         let off = used;
-        self.tail_push(
-            &guard,
-            event.timestamp,
-            (off + 4) as u64,
-            frame.len() as u32,
-        )?;
+        self.tail_push(event.timestamp, (off + 4) as u64, frame.len() as u32)?;
         // Écrit la frame.
         zf.as_slice_mut()[off..off + 4].copy_from_slice(&(frame.len() as u32).to_le_bytes());
         zf.as_slice_mut()[off + 4..off + 4 + frame.len()].copy_from_slice(&frame);
@@ -289,18 +339,14 @@ impl CdcPersist {
         zf.as_slice_mut()[8..16].copy_from_slice(&count.to_le_bytes());
         let new_used = used + 4 + frame.len();
         zf.as_slice_mut()[16..24].copy_from_slice(&(new_used as u64).to_le_bytes());
-        // (2026-11-29, tâche a60ba9b2) DURABILITÉ DU JOURNAL : la zone nommée
-        // `substrate.cdc_journal` est écrite par mmap et n'est PAS couverte par
-        // `SubstrateStore::flush` (`msync_zones` ne touche que les zones
-        // structurelles). Sans msync ici, la queue des événements pouvait être
-        // perdue à la réouverture — mesuré : CDC 1406→1390 (16 événements), et
-        // `search_conflicts` qui perdait ses reversals de queue (banc #451).
-        // Chaque append rend donc sa frame durable ; l'échec reste fail-soft
-        // (le journal chaud garde l'événement, la zone seule le perd). msync
-        // (pages mmap) puis fsync (métadonnées/taille) : sans fsync, un `read`
-        // sur un fd distinct (chemin `load`) peut encore observer un fichier en
-        // retard.
-        zf.msync()?;
+        // (2026-11-29, tâche a60ba9b2) msync de la PLAGE SALE SEULEMENT (en-tête
+        // count/used + frame), pas de tout le mapping. Le fsync reste PAR APPEND
+        // (sur le MÊME handle tenu ouvert) : l'expérience a montré que ni un
+        // fsync repoussé à la fermeture, ni un handle rouvert, ne suffisent sur
+        // macOS — la visibilité au `read` de la réouverture exige le fsync
+        // immédiatement après l'écriture.
+        zf.flush_range(8, 16)?;
+        zf.flush_range(off, 4 + frame.len())?;
         zf.fsync()?;
         Ok(())
     }
@@ -312,18 +358,14 @@ impl CdcPersist {
     /// le plus ancien est écrasé (`head` avance). L'écriture de la frame
     /// précède la publication de `head`/`count` (lecteur cohérent à tout
     /// instant).
-    fn tail_push(
-        &self,
-        sub: &obrain_substrate::file::SubstrateFile,
-        ts: u64,
-        payload_off: u64,
-        frame_len: u32,
-    ) -> SubstrateResult<()> {
-        let mut zf = sub.open_named_zone(CDC_TAIL_FILENAME)?;
+    fn tail_push(&self, ts: u64, payload_off: u64, frame_len: u32) -> SubstrateResult<()> {
+        Self::zone_tenue(&self.tail, &self.store, CDC_TAIL_FILENAME)?;
+        let mut t = self.tail.lock();
+        let zf = t.as_mut().expect("zone tail tenue ouverte");
         if zf.len() < TAIL_FILE_LEN as u64 {
             zf.grow_to(TAIL_FILE_LEN as u64)?;
         }
-        {
+        let (base, new_head, new_count) = {
             let s = zf.as_slice_mut();
             if s.len() < TAIL_HEADER_LEN || &s[..4] != TAIL_MAGIC {
                 // Fichier neuf ou résiduel (crash pendant l'init) → en-tête propre.
@@ -332,7 +374,8 @@ impl CdcPersist {
                 s[8..16].copy_from_slice(&0u64.to_le_bytes());
                 s[16..24].copy_from_slice(&0u64.to_le_bytes());
             }
-            let head = u64::from_le_bytes(s[8..16].try_into().unwrap_or([0; 8])) as usize % TAIL_CAP;
+            let head =
+                u64::from_le_bytes(s[8..16].try_into().unwrap_or([0; 8])) as usize % TAIL_CAP;
             let count =
                 (u64::from_le_bytes(s[16..24].try_into().unwrap_or([0; 8])) as usize).min(TAIL_CAP);
             let (slot, new_head, new_count) = tail_ring_slot(TAIL_CAP, head, count);
@@ -343,13 +386,14 @@ impl CdcPersist {
             // Publication (frame écrite avant head/count).
             s[8..16].copy_from_slice(&(new_head as u64).to_le_bytes());
             s[16..24].copy_from_slice(&(new_count as u64).to_le_bytes());
-        }
-        // (2026-11-29, tâche a60ba9b2) Même durabilité que le journal : l'index
-        // de queue est un cache dérivé — s'il est périmé (msync absent), la voie
-        // froide se désiste et le rechargement lazy relit la zone. Mais sans
-        // msync, l'entrée de queue elle-même pouvait ne pas survivre à la
-        // réouverture, décallant la couverture. msync la rend durable.
-        zf.msync()?;
+            (base, new_head, new_count)
+        };
+        let _ = (new_head, new_count);
+        // msync de la plage sale (en-tête head/count + slot d'anneau), pas du
+        // mapping entier ; fsync par append (même handle) — même nécessité que
+        // le journal.
+        zf.flush_range(8, 16)?;
+        zf.flush_range(base, TAIL_FRAME_LEN)?;
         zf.fsync()?;
         Ok(())
     }
