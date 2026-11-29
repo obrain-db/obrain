@@ -147,7 +147,25 @@ pub enum WalKind {
     /// (2026-08-30, T5 passes) Configuration des passes de matérialisation
     /// simpliciales — voir [`WalPayload::SimplexPassesConfig`].
     SimplexPassesConfig = 0x74,
-    /// Écriture de propriété versionnée (auteur + horloge HLC), #334.
+    /// **RÉSERVÉ — jamais émis** (opcode 0x75, variante bincode à index figé).
+    ///
+    /// Ajouté par #411 (b50c655f, 2026-11-25) comme fondation de la convergence
+    /// CRDT (#334) et jamais câblé : aucun chemin d'écriture n'a jamais produit
+    /// cette variante — `git log -S PropSetVersioned --all` ne liste QUE le
+    /// commit qui l'a introduite. Le LWW de #334 vit en fait à la lecture dans
+    /// la PropsZone v2 (`props_zone::PropsZone::est_plus_recente`, comparateur
+    /// `(horloge, auteur)` posé par #413), donc cette trame n'a pas d'emploi
+    /// aujourd'hui (voir #decision:bb1efb08-a31d-47e2-84cc-d8cc5ee0da28).
+    ///
+    /// La variante est NÉANMOINS CONSERVÉE À SON INDICE, et ne doit jamais
+    /// être retirée ni déplacée : `WalPayload` est encodé par bincode et
+    /// `WalRecord::decode` sélectionne la variante par L'INDICE BINCODE DU
+    /// PAYLOAD (l'octet `kind` de l'en-tête n'est que validé par
+    /// [`WalKind::from_u8`]). Un retrait décalerait toutes les variantes
+    /// suivantes — `EngramWeightsSet` (0x76) et `EngramStateSet` (0x77), toutes
+    /// deux ÉMISES EN PRODUCTION et rejouées — et rendrait illisibles les
+    /// frames d'engramme déjà écrites sur les bases existantes. Un test de
+    /// fixture gelée (`wal_fixtures_bincode.rs`) le garde.
     PropSetVersioned = 0x75,
     /// Poids par membre d'engramme (f32 en bits u32, même ordre que les membres).
     EngramWeightsSet = 0x76,
@@ -769,9 +787,17 @@ pub enum WalPayload {
     TxAnnulee {
         tx: u64,
     },
-    /// (2026-11-25, obrain#334) Écriture de propriété versionnée (auteur +
-    /// horloge HLC) pour la convergence CRDT. EN FIN D'ENUM (encodage par
-    /// indice : aucun record existant ne change d'octets).
+    /// (2026-11-25, obrain#334) **RÉSERVÉ — jamais émis.** Écriture de
+    /// propriété versionnée (auteur + horloge HLC), ajoutée par #411 comme
+    /// fondation de la convergence CRDT et jamais câblée : le LWW de #334 vit
+    /// à la lecture dans la PropsZone v2, pas au rejeu WAL. La variante est
+    /// conservée à son indice bincode — un retrait décalerait `EngramWeightsSet`
+    /// et `EngramStateSet` et rendrait illisibles les frames d'engramme déjà
+    /// écrites (voir [`WalKind::PropSetVersioned`] pour les détails, et
+    /// #decision:bb1efb08-a31d-47e2-84cc-d8cc5ee0da28). EN FIN D'ENUM à
+    /// l'introduction (2026-11-25) ; aujourd'hui suivie par `EngramWeightsSet`
+    /// (2026-11-25, après-midi) et `EngramStateSet` (2026-11-26) — l'ordre est
+    /// figé par la fixture d'octets `wal_fixtures_bincode.rs`.
     PropSetVersioned {
         node_id: u32,
         key: String,

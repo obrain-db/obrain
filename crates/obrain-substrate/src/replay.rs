@@ -2047,8 +2047,18 @@ fn apply(
         WalPayload::PropSetInline { .. }
         | WalPayload::PropRemoveInline { .. }
         | WalPayload::EdgePropSetInline { .. }
-        | WalPayload::EdgePropRemoveInline { .. }
-        | WalPayload::PropSetVersioned { .. } => Ok(Applied::Skipped),
+        | WalPayload::EdgePropRemoveInline { .. } => Ok(Applied::Skipped),
+
+        // RESERVE — jamais ecrit par aucun chemin de production. Ajoute par
+        // #411 comme fondation de la convergence CRDT (#334) et jamais cable ;
+        // le LWW de #334 vit a la lecture dans la PropsZone v2 (voir
+        // props_zone::PropsZone::est_plus_recente), pas au rejeu WAL. Si une
+        // frame existait, la sauter ici serait la bonne reponse : nous ne
+        // saurions pas quoi en faire. La variante est conservee a son indice
+        // bincode (voir doc de WalKind::PropSetVersioned) ; aucune base
+        // ouvrable aujourd'hui ne peut en contenir. decision PO
+        // bb1efb08-a31d-47e2-84cc-d8cc5ee0da28, note 8bc63396.
+        WalPayload::PropSetVersioned { .. } => Ok(Applied::Skipped),
 
         // Forme HERITEE des proprietes, adressee par `key_id`. Remplacee par
         // les variantes `*Inline`, qui portent le nom de la cle et ne
@@ -3767,6 +3777,51 @@ mod tests {
             Some(weights.as_slice()),
             "poids altérés ou non ré-attachés au rejeu"
         );
+    }
+
+    /// #334 — `PropSetVersioned` (0x75) est RÉSERVÉE : jamais émise, et son
+    /// bras de rejeu SAUTE la frame (`Applied::Skipped`) au lieu de la refuser
+    /// ou de l'appliquer. Ce témoin fait traverser une frame 0x75 par le vrai
+    /// chemin encode → disque → decode → `apply` (la fixture d'octets de
+    /// `tests/wal_fixtures_bincode.rs` ne fait que décoder) et compte le saut.
+    /// Décision PO bb1efb08-a31d-47e2-84cc-d8cc5ee0da28.
+    #[test]
+    fn rejeu_saute_prop_set_versioned_sans_erreur() {
+        let dir = tempdir().unwrap();
+        let sub_path = dir.path().join("kb");
+        {
+            let sub = SubstrateFile::create(&sub_path).unwrap();
+            let w = Writer::new(sub, SyncMode::EveryCommit).unwrap();
+            w.write_node(1, n(1, 1)).unwrap();
+            w.commit().unwrap();
+            let rec = WalRecord {
+                lsn: 0,
+                timestamp: 0,
+                flags: 0,
+                payload: WalPayload::PropSetVersioned {
+                    node_id: 1,
+                    key: "nom".to_string(),
+                    value_bincode: vec![0x0C, 1, 2, 3],
+                    auteur: 7,
+                    horloge: 9,
+                },
+            };
+            w.wal().append(rec).unwrap();
+            w.commit().unwrap();
+            w.wal().fsync().unwrap();
+        }
+
+        let sub = SubstrateFile::open(&sub_path).unwrap();
+        let stats = replay_from(&sub, 0).unwrap();
+        assert_eq!(
+            stats.decode_errors, 0,
+            "la frame 0x75 doit rester décodable"
+        );
+        assert_eq!(
+            stats.skipped_unsupported, 1,
+            "exactement la frame PropSetVersioned doit être sautée"
+        );
+        assert!(stats.applied >= 1, "le NodeInsert qui précède est appliqué");
     }
 }
 
