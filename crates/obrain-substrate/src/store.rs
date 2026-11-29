@@ -47917,10 +47917,10 @@ impl SubstrateStore {
         // AVANT toute propriété — le nœud est encore « en vol » (invisible) et
         // le marqueur de réservation n'est pas posé.
         #[cfg(test)]
-        if let Some(cell) = APRES_CREATION_NOEUD_ATOMIQUE.get()
-            && let Some(f) = cell.lock().unwrap().as_ref()
-        {
-            f(id.0 as u32);
+        if let Some(sonde) = sonde_creation_noeud(self) {
+            // Le verrou du registre est déjà relâché : la sonde peut bloquer
+            // sans empêcher un AUTRE store (ou test) de créer un nœud.
+            sonde(id.0 as u32);
         }
         for (rang, (k, v)) in properties.iter().enumerate() {
             // STRICT + « en vol accepté » : un échec de durabilité d'une
@@ -53441,16 +53441,59 @@ thread_local! {
 
 /// Suspension de `creer_noeud_atomique` juste après la création du nœud (avant
 /// toute propriété, donc avant que le marqueur de réservation soit posé), pour
-/// qu'un lecteur INDÉPENDANT sur un autre fil observe l'état en vol. GLOBALE
-/// (et non `thread_local!`) : le fil qui construit n'est pas celui qui pose la
-/// sonde. Le `Mutex` sert à pouvoir la poser/retirer d'un test à l'autre.
+/// qu'un lecteur INDÉPENDANT sur un autre fil observe l'état en vol.
+///
+/// RATTACHÉE À UN STORE (clé = adresse du `SubstrateStore`) : le fil qui
+/// construit n'est pas celui qui pose la sonde, donc elle ne peut pas être
+/// `thread_local!` ; mais une sonde GLOBALE serait appelée par n'importe quel
+/// test parallèle qui crée un nœud atomique. Le verrou du registre n'est tenu
+/// que le temps de cloner l'`Arc` : jamais pendant que la sonde attend.
 #[cfg(test)]
-type SondeCreationNoeud = Box<dyn Fn(u32) + Send>;
+type SondeCreationNoeud = std::sync::Arc<dyn Fn(u32) + Send + Sync>;
 
 #[cfg(test)]
-static APRES_CREATION_NOEUD_ATOMIQUE: std::sync::OnceLock<
-    std::sync::Mutex<Option<SondeCreationNoeud>>,
-> = std::sync::OnceLock::new();
+type RegistreSondes = std::sync::Mutex<std::collections::HashMap<usize, SondeCreationNoeud>>;
+
+#[cfg(test)]
+static APRES_CREATION_NOEUD_ATOMIQUE: std::sync::OnceLock<RegistreSondes> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn cle_sonde(store: &SubstrateStore) -> usize {
+    std::ptr::from_ref(store) as usize
+}
+
+/// La sonde posée pour CE store, clonée hors verrou.
+#[cfg(test)]
+fn sonde_creation_noeud(store: &SubstrateStore) -> Option<SondeCreationNoeud> {
+    let registre = APRES_CREATION_NOEUD_ATOMIQUE.get()?;
+    registre.lock().unwrap().get(&cle_sonde(store)).cloned()
+}
+
+/// Pose une sonde pour `store` ; retirée à la destruction du garde (y compris
+/// sur panique), pour qu'une adresse réutilisée ne l'hérite pas.
+#[cfg(test)]
+struct SondeInstallee(usize);
+
+#[cfg(test)]
+impl SondeInstallee {
+    fn poser(store: &SubstrateStore, sonde: SondeCreationNoeud) -> Self {
+        let registre = APRES_CREATION_NOEUD_ATOMIQUE
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let cle = cle_sonde(store);
+        registre.lock().unwrap().insert(cle, sonde);
+        Self(cle)
+    }
+}
+
+#[cfg(test)]
+impl Drop for SondeInstallee {
+    fn drop(&mut self) {
+        if let Some(registre) = APRES_CREATION_NOEUD_ATOMIQUE.get() {
+            registre.lock().unwrap().remove(&self.0);
+        }
+    }
+}
 
 #[cfg(test)]
 mod reservation_tests {
@@ -53525,13 +53568,16 @@ mod reservation_tests {
         let (tx_noeud, rx_noeud) = std::sync::mpsc::channel::<u32>();
         let (tx_liberer, rx_liberer) = std::sync::mpsc::channel::<()>();
 
-        {
-            let cell = APRES_CREATION_NOEUD_ATOMIQUE.get_or_init(|| std::sync::Mutex::new(None));
-            *cell.lock().unwrap() = Some(Box::new(move |id: u32| {
+        // `Receiver` n'est pas `Sync` : le `Mutex` rend la sonde partageable ; son
+        // verrou ne concerne que CETTE sonde (celle de ce store).
+        let rx_liberer = std::sync::Mutex::new(rx_liberer);
+        let _sonde = SondeInstallee::poser(
+            &s,
+            std::sync::Arc::new(move |id: u32| {
                 let _ = tx_noeud.send(id);
-                let _ = rx_liberer.recv();
-            }));
-        }
+                let _ = rx_liberer.lock().unwrap().recv();
+            }),
+        );
 
         let s2 = Arc::clone(&s);
         let fil =
@@ -53557,9 +53603,8 @@ mod reservation_tests {
             "la définition de réservation n'est pas encore observable"
         );
 
-        // Libère la construction, puis retire la sonde.
+        // Libère la construction ; le garde `_sonde` retire la sonde à la sortie.
         tx_liberer.send(()).unwrap();
-        *APRES_CREATION_NOEUD_ATOMIQUE.get().unwrap().lock().unwrap() = None;
 
         let issue = fil.join().unwrap().unwrap();
         assert!(matches!(
@@ -53975,5 +54020,107 @@ mod reservation_tests {
             Some(Value::Int64(7)),
             "le repli DashMap conserve la valeur dans la session (lisible)"
         );
+    }
+}
+
+/// Réserves de revue de #438 (R2 : sonde isolée par store, R3 : index de
+/// labels face à une naissance annulée).
+#[cfg(test)]
+mod reserves_naissance_differee_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn props() -> Vec<(PropertyKey, Value)> {
+        vec![(PropertyKey::new("payload"), Value::Int64(1))]
+    }
+
+    /// R2 — une sonde posée sur un store ne perturbe PAS un autre store, même
+    /// pendant qu'elle est suspendue : l'autre crée son nœud sans attendre et
+    /// n'envoie aucun signal sur le canal de la sonde.
+    #[test]
+    fn sonde_d_un_store_ne_bloque_ni_ne_signale_un_autre_store() {
+        let td = tempfile::tempdir().unwrap();
+        let a = Arc::new(SubstrateStore::create(td.path().join("a")).unwrap());
+        let b = Arc::new(SubstrateStore::create(td.path().join("b")).unwrap());
+
+        let (tx_noeud, rx_noeud) = std::sync::mpsc::channel::<u32>();
+        let (tx_liberer, rx_liberer) = std::sync::mpsc::channel::<()>();
+        let rx_liberer = Mutex::new(rx_liberer);
+        let _sonde = SondeInstallee::poser(
+            &a,
+            Arc::new(move |id: u32| {
+                let _ = tx_noeud.send(id);
+                let _ = rx_liberer.lock().unwrap().recv();
+            }),
+        );
+
+        let a2 = Arc::clone(&a);
+        let fil_a = std::thread::spawn(move || a2.creer_noeud_atomique(&["x"], &props()));
+        let id_a = rx_noeud
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("la sonde de A se déclenche");
+
+        // A est suspendu. B crée, sur un autre fil, sans attendre A.
+        let b2 = Arc::clone(&b);
+        let fil_b = std::thread::spawn(move || b2.creer_noeud_atomique(&["x"], &props()));
+        let t0 = std::time::Instant::now();
+        while !fil_b.is_finished() {
+            assert!(
+                t0.elapsed() < std::time::Duration::from_secs(10),
+                "B est bloqué par la sonde de A (verrou tenu pendant l'attente)"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        fil_b.join().unwrap().unwrap();
+        assert!(
+            rx_noeud.try_recv().is_err(),
+            "la création de B n'a pas déclenché la sonde de A"
+        );
+
+        tx_liberer.send(()).unwrap();
+        let rendu = fil_a.join().unwrap().unwrap();
+        assert_eq!(u64::from(id_a), rendu.0, "la sonde a vu le nœud de A");
+    }
+
+    /// R3 — l'index de labels, DÉJÀ construit, ne rend jamais un nœud dont la
+    /// naissance a été annulée (`rollback_naissance` : TOMBSTONED en mmap alors
+    /// que le slot est déjà noté dans l'index) ; il est identique au balayage.
+    #[test]
+    fn index_de_labels_filtre_la_naissance_annulee() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path().join("kb")).unwrap();
+
+        // Un premier nœud scellé, puis une requête qui CONSTRUIT l'index.
+        let vivant = s.creer_noeud_atomique(&["structure"], &props()).unwrap();
+        assert_eq!(s.nodes_by_label("structure"), vec![vivant]);
+        let avant = s.diagnostic_index_labels();
+        assert!(
+            avant.actif && avant.construit,
+            "l'index sert ce store : {avant:?}"
+        );
+
+        // Naissance posée en mmap (slot noté dans l'index) puis annulée.
+        crate::writer::armer_echec_append_scellement(true);
+        let r = s.creer_noeud_atomique(&["structure"], &props());
+        assert!(r.is_err(), "échec CONNU du scellement : {r:?}");
+
+        let indexe = s.nodes_by_label("structure");
+        assert_eq!(indexe, vec![vivant], "l'index ne rend pas le tombstone");
+        assert_eq!(
+            indexe,
+            s.nodes_by_label_balayage("structure"),
+            "index et balayage concordent"
+        );
+        assert_eq!(s.node_count_by_label("structure"), 1);
+        assert_eq!(s.node_ids(), vec![vivant]);
+        let apres = s.diagnostic_index_labels();
+        assert!(
+            apres.requetes > avant.requetes,
+            "la 2e requête est bien servie par l'index : {apres:?}"
+        );
+
+        // Une création suivante reste rendue, sans le tombstone.
+        let suivant = s.creer_noeud_atomique(&["structure"], &props()).unwrap();
+        assert_eq!(s.nodes_by_label("structure"), vec![vivant, suivant]);
     }
 }
