@@ -116,16 +116,21 @@ fn base_avec_index(d: usize, n: usize) -> (ObrainDB, String, Vec<NodeId>) {
 /// **Vérité terrain** : cosinus EXHAUSTIF recalculé depuis les vecteurs de
 /// fixture (produit scalaire d'unitaires), `(node_id, cosinus)` trié par cosinus
 /// DÉCROISSANT. Indépendant de l'index, donc indépendant de `chercher_par_nom`.
-fn verite_terrain(q: &[f32], n: usize, d: usize) -> Vec<(u64, f64)> {
-    let mut v: Vec<(u64, f64)> = (0..n)
-        .map(|i| {
+fn verite_terrain(q: &[f32], ids: &[NodeId], d: usize) -> Vec<(u64, f64)> {
+    // `ids[i]` porte l'embedding `vecteur_unitaire(d, i)` (ordre de la fixture) :
+    // le vrai `NodeId` vient de la fixture, PAS d'un `i as u64` qui supposerait
+    // le placement/allocation. Indépendant de l'index ET de l'allocation.
+    let mut v: Vec<(u64, f64)> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
             let emb = vecteur_unitaire(d, i as f32);
             let cos = q
                 .iter()
                 .zip(&emb)
                 .map(|(a, b)| f64::from(a * b))
                 .sum::<f64>();
-            (i as u64, cos)
+            (id.0, cos)
         })
         .collect();
     v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -207,7 +212,7 @@ fn fixture_et_verite_terrain() {
     let q = vecteur_unitaire(DIM, 0.0);
 
     // Vérité terrain : cosinus exhaustif, indépendant de l'index.
-    let gt = verite_terrain(&q, N, DIM);
+    let gt = verite_terrain(&q, &ids, DIM);
     assert_eq!(gt[0].0, ids[0].0, "le nœud 0 est son plus proche voisin");
     assert!((gt[0].1 - 1.0).abs() < 1e-6, "cosinus 1 pour distance 0");
 
@@ -246,7 +251,7 @@ fn ablation_similarite_seule_suit_la_verite() {
     let (db, nom, ids) = base_avec_index(DIM, N);
     let q = vecteur_unitaire(DIM, 3.0); // requête = vecteur du nœud 3
 
-    let gt = verite_terrain(&q, N, DIM);
+    let gt = verite_terrain(&q, &ids, DIM);
     let got = cognitive_search(
         &db,
         &q,
@@ -272,9 +277,9 @@ fn ablation_similarite_seule_suit_la_verite() {
 
 #[test]
 fn poids_nul_garde_le_signal_brut_et_retire_la_contribution() {
-    let (db, nom, _ids) = base_avec_index(DIM, N);
+    let (db, nom, ids) = base_avec_index(DIM, N);
     let q = vecteur_unitaire(DIM, 0.0);
-    let gt = verite_terrain(&q, N, DIM);
+    let gt = verite_terrain(&q, &ids, DIM);
     let gt_par_id: HashMap<u64, f64> = gt.iter().cloned().collect();
 
     // similarité à 0, énergie à 1 : l'énergie n'a PAS de magasin attaché dans ce
