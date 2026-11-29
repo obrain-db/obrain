@@ -29,6 +29,21 @@ autre SHA ni à un autre hôte.
 | `etape1-parite.log`, `etape2-mesure.log` | sorties des deux étapes. |
 | `fin.txt` | codes de retour des deux étapes. |
 
+## Empreintes vérifiées
+
+Contrôle indépendant (recalcul des p50/p95/p99 sur les 1 420 mesures brutes, les huit
+séries concordent ; copie DGX et copie locale concordantes). Empreintes SHA-256 **des
+fichiers de cette archive**, revérifiées après copie :
+
+| Fichier | SHA-256 |
+|---|---|
+| `serie.tsv` (synthèse) | `b643a66ed5ff343728d19cdc427a1c4b18ddb69d1e11cab0fea23f4870898424` |
+| `bruts.tsv` | `fb445a92bf752db29ed5f9efd5c2c75b7c10ef39c975ceff452ae42a80fa417a` |
+
+La source date le lancement à **2026-11-29T01:21:02Z** et la fin à **01:22:05Z**.
+`contexte.txt` a une empreinte propre (`e1fcc58c…`) : c'est le seul fichier dont les octets
+diffèrent de l'original, la normalisation de l'identifiant de poste y étant appliquée.
+
 **Octets préservés** : `serie.tsv`, `bruts.tsv` et `fin.txt` sont copiés à l'identique.
 Seule normalisation, dans `contexte.txt` et les deux journaux : l'identifiant de poste
 devient `dgx-aarch64` et les chemins personnels `/home/<utilisateur>/bancs/` deviennent
