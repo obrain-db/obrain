@@ -491,23 +491,26 @@ type RuntimeCognitif = ();
 
 /// Le worker dédié traite les lots hors du plan chaud et permet de les vider
 /// au cours d'une fermeture synchrone, même sous un runtime monothread.
-#[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
+#[cfg(feature = "cognitive")]
 fn runtime_cognitif_dedie() -> Result<Option<RuntimeCognitif>> {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .thread_name("obrain-cognitif")
-        .enable_all()
-        .build()
-        .map(Some)
-        .map_err(|e| {
-            obrain_common::utils::error::Error::Internal(format!(
-                "démarrage du runtime cognitif : {e}"
-            ))
-        })
-}
-#[cfg(all(feature = "cognitive", target_arch = "wasm32"))]
-fn runtime_cognitif_dedie() -> Result<Option<RuntimeCognitif>> {
-    Ok(None)
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("obrain-cognitif")
+            .enable_all()
+            .build()
+            .map(Some)
+            .map_err(|e| {
+                obrain_common::utils::error::Error::Internal(format!(
+                    "démarrage du runtime cognitif : {e}"
+                ))
+            })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Ok(None)
+    }
 }
 
 /// Entre dans le runtime dédié (s'il existe) le temps de construire le
