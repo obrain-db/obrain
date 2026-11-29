@@ -88,8 +88,9 @@ use obrain_substrate::{
 
 use super::incarnation::{self, Liaison};
 use super::observation::{
-    AbandonOutcome, AtomicEventLedger, EFFECT_FORMATION_DONE, EFFECT_FORMATION_PENDING,
-    LedgerOutcome, ResolvedState, est_ressource_engramme,
+    AbandonOutcome, AtomicEventLedger, EFFECT_FORMATION_DONE, EFFECT_FORMATION_NATIF_DONE,
+    EFFECT_FORMATION_PENDING, LedgerOutcome, ResolvedState, decoder_formation_natif,
+    effet_formation_natif, est_ressource_engramme,
 };
 
 /// Clé de la révision courante d'une ressource.
@@ -455,9 +456,13 @@ impl SubstrateAtomicEventLedger {
                 resulting_state,
                 resulting_revision,
             ),
-            Err(_) => {
-                self.apply_formation_durable(event_id, resource_id, definition, resulting_revision)
-            }
+            Err(_) => self.apply_formation_durable(
+                event_id,
+                resource_id,
+                definition,
+                resulting_state,
+                resulting_revision,
+            ),
         }
     }
 
@@ -469,10 +474,18 @@ impl SubstrateAtomicEventLedger {
         event_id: &[u8; 16],
         resource_id: &[u8],
         definition: &[u8],
+        resulting_state: &[u8],
         resulting_revision: u64,
     ) -> Result<(LedgerOutcome, Option<ReferenceTentative>), String> {
         let autorite = self.autorite_canonique()?;
         let cle_ev = cle_evenement(event_id);
+        // Effet enregistré : celui d'une formation NATIVE (identifiant réservé,
+        // `NATIF_PENDING(id)`) tel que transmis ; sinon l'effet HISTORIQUE à un
+        // octet, comme avant.
+        let effet: Vec<u8> = match decoder_formation_natif(resulting_state) {
+            Some((false, _)) => resulting_state.to_vec(),
+            _ => vec![EFFECT_FORMATION_PENDING],
+        };
         for _ in 0..NB_REESSAIS {
             let pre = self
                 .store
@@ -513,7 +526,7 @@ impl SubstrateAtomicEventLedger {
                 RECORD_APPLIQUE,
                 resource_id,
                 definition,
-                &[EFFECT_FORMATION_PENDING],
+                &effet,
                 resulting_revision,
                 None,
             );
@@ -1147,6 +1160,17 @@ impl AtomicEventLedger for SubstrateAtomicEventLedger {
                 // de projection ressource à comparer — l'effet est entièrement
                 // porté par l'identité (une seule écriture canonique).
                 if decoder_cible(&p.resource).is_err() {
+                    // Formation NATIVE réservée : la projection historique ne la
+                    // tient PAS pour acquittée (indéterminée) ; l'état natif se
+                    // lit par `lire_formation_native`. Les anciens PENDING à un
+                    // octet restent `Applied`.
+                    if matches!(decoder_formation_natif(&p.effet), Some((false, _))) {
+                        return Ok(ResolvedState::Indeterminate {
+                            definition: p.definition,
+                            state: p.effet,
+                            revision: p.revision,
+                        });
+                    }
                     return Ok(ResolvedState::Applied {
                         definition: p.definition,
                         state: p.effet,
@@ -1273,6 +1297,77 @@ impl AtomicEventLedger for SubstrateAtomicEventLedger {
             }
         }
         Err("complete_formation : conflit persistant".to_string())
+    }
+
+    /// Confirmation d'une formation NATIVE : `NATIF_PENDING(id)` → `NATIF_DONE(id)`
+    /// SEULEMENT si l'incarnation de `id` est vivante ET son slot occupé
+    /// (revérifié ici, pas supposé) ; sinon `false` sans écrire.
+    fn complete_formation_native(
+        &self,
+        event_id: &[u8; 16],
+        engram_id: u64,
+    ) -> Result<bool, String> {
+        let autorite = self.autorite_canonique()?;
+        let cle_ev = cle_evenement(event_id);
+        for _ in 0..NB_REESSAIS {
+            let pre = self
+                .store
+                .capturer_precondition(autorite, &[cle_ev.as_str()])
+                .map_err(err_substrat)?;
+            let Some(valeur) = pre.valeur_capturee(&cle_ev) else {
+                return Ok(false);
+            };
+            let record = valeur
+                .as_bytes()
+                .ok_or("enregistrement d'événement non-binaire")?;
+            let (prefixe, payload) = decode_record(record)?;
+            let Some(p) = payload else {
+                return Ok(false);
+            };
+            if prefixe != RECORD_APPLIQUE
+                || decoder_formation_natif(&p.effet)
+                    != Some((false, super::types::EngramId(engram_id)))
+            {
+                // Inconnue, historique, autre identifiant, ou déjà confirmée.
+                return Ok(false);
+            }
+            // Pas d'acquittement sans incarnation vivante et slot occupé.
+            if !super::formation_native::slot_vivant_occupe(&self.store, engram_id, Some(event_id))?
+            {
+                return Ok(false);
+            }
+            let nouvel = encode_record(
+                RECORD_APPLIQUE,
+                &p.resource,
+                &p.definition,
+                &effet_formation_natif(
+                    EFFECT_FORMATION_NATIF_DONE,
+                    super::types::EngramId(engram_id),
+                ),
+                p.revision,
+                p.reference.as_ref(),
+            );
+            let nouvelles = [(cle_ev.as_str(), Value::from(nouvel))];
+            let prep = self
+                .store
+                .preparer_transformation(autorite, &nouvelles, &pre, ModePublication::Strict)
+                .map_err(err_substrat)?;
+            match self
+                .store
+                .publier_si_precondition_intacte(prep)
+                .map_err(err_substrat)?
+            {
+                IssuePublication::PublieIntegrale => return Ok(true),
+                IssuePublication::PubliePartielle => {
+                    return Err(
+                        "complete_formation_native : publication partielle (inattendu en mode strict)"
+                            .to_string(),
+                    );
+                }
+                IssuePublication::ConflitPrecondition => continue,
+            }
+        }
+        Err("complete_formation_native : conflit persistant".to_string())
     }
 }
 #[cfg(test)]

@@ -443,7 +443,23 @@ pub trait AtomicEventLedger: Send + Sync {
 
     /// Confirme qu'une FORMATION réservée a bien produit son effet (passe
     /// l'effet de PENDING à DONE). Rend `true` si la transition a eu lieu.
+    ///
+    /// Ne concerne que l'effet HISTORIQUE à un octet : une formation NATIVE se
+    /// confirme par [`Self::complete_formation_native`].
     fn complete_formation(&self, event_id: &[u8; 16]) -> Result<bool, String>;
+
+    /// Confirme une formation NATIVE : `NATIF_PENDING(id)` → `NATIF_DONE(id)`.
+    /// Rend `true` si la transition a eu lieu, `false` si l'identité est
+    /// inconnue, n'est pas une formation native, porte un autre identifiant ou
+    /// est déjà confirmée. Un registre durable ne l'accorde qu'après avoir
+    /// revérifié l'incarnation vivante et son slot.
+    fn complete_formation_native(
+        &self,
+        _event_id: &[u8; 16],
+        _engram_id: u64,
+    ) -> Result<bool, String> {
+        Err("confirmation de formation native non prise en charge par ce registre".to_string())
+    }
 }
 
 // ===================================================================
@@ -495,6 +511,14 @@ impl<T: AtomicEventLedger + ?Sized> AtomicEventLedger for std::sync::Arc<T> {
     fn complete_formation(&self, event_id: &[u8; 16]) -> Result<bool, String> {
         (**self).complete_formation(event_id)
     }
+
+    fn complete_formation_native(
+        &self,
+        event_id: &[u8; 16],
+        engram_id: u64,
+    ) -> Result<bool, String> {
+        (**self).complete_formation_native(event_id, engram_id)
+    }
 }
 
 /// Adaptateur cognitif : sérialise les concepts (`ObservationId`,
@@ -512,6 +536,81 @@ pub(crate) const EFFECT_REVISION: u8 = 0x01;
 pub(crate) const EFFECT_FORMATION_DONE: u8 = 0x02;
 /// Préfixe d'effet : formation RÉSERVÉE, activation pas encore confirmée.
 pub(crate) const EFFECT_FORMATION_PENDING: u8 = 0x03;
+/// Préfixe d'effet : formation NATIVE réservée (incarnation à activer). Suit :
+/// l'`EngramId` réservé (u64 big-endian). DISTINCT de l'historique `0x03` : une
+/// lecture ou un pont historique ne doit jamais la tenir pour confirmée.
+pub(crate) const EFFECT_FORMATION_NATIF_PENDING: u8 = 0x04;
+/// Préfixe d'effet : formation NATIVE confirmée (incarnation attestée). Suit :
+/// l'`EngramId` (u64 big-endian).
+pub(crate) const EFFECT_FORMATION_NATIF_DONE: u8 = 0x05;
+
+/// Effet natif `[préfixe, id u64 BE]`.
+pub(crate) fn effet_formation_natif(prefixe: u8, engram_id: EngramId) -> Vec<u8> {
+    let mut e = Vec::with_capacity(9);
+    e.push(prefixe);
+    e.extend_from_slice(&engram_id.0.to_be_bytes());
+    e
+}
+
+/// Décode un effet de formation NATIVE (`None` si ce n'en est pas un ou s'il est
+/// tronqué).
+pub(crate) fn decoder_formation_natif(effet: &[u8]) -> Option<(bool, EngramId)> {
+    let (&prefixe, reste) = effet.split_first()?;
+    let termine = match prefixe {
+        EFFECT_FORMATION_NATIF_PENDING => false,
+        EFFECT_FORMATION_NATIF_DONE => true,
+        _ => return None,
+    };
+    let octets: [u8; 8] = reste.try_into().ok()?;
+    Some((termine, EngramId(u64::from_be_bytes(octets))))
+}
+
+/// État d'une formation NATIVE enregistrée pour une identité d'observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormationNativeEtat {
+    /// Identifiant réservé, activation (incarnation) pas encore confirmée.
+    Reservee(EngramId),
+    /// Activation confirmée : l'incarnation de cet engramme est attestée.
+    Confirmee(EngramId),
+}
+
+/// Lecture (sans effet) de la formation native d'une identité d'observation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormationNativeLecture {
+    /// Identité inconnue : rien n'a été réservé.
+    Absente,
+    /// Formation native enregistrée.
+    Native(FormationNativeEtat),
+    /// Enregistrée par l'ANCIEN chemin (effet historique, sans identifiant) ou
+    /// comme révision : ce n'est pas une formation native.
+    NonNative,
+    /// Identité abandonnée.
+    Abandonnee,
+    /// État transactionnel indéterminé : ne pas rejouer en aveugle.
+    Indeterminee,
+}
+
+/// Issue de l'enregistrement d'une formation NATIVE.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormationNativeIssue {
+    /// Identité NEUVE : cet appel possède la formation (identifiant réservé
+    /// enregistré, activation à faire).
+    Reservee,
+    /// Identité déjà enregistrée comme formation native (rejeu ou concurrent
+    /// gagnant) : l'identifiant ENREGISTRÉ fait foi, pas celui proposé.
+    Enregistree(FormationNativeEtat),
+    /// Identité enregistrée par l'ancien chemin ou comme révision.
+    NonNative,
+    /// Même identité, définition DIFFÉRENTE : conflit nommé.
+    IdentityConflict {
+        /// Définition effectivement enregistrée.
+        recorded: ObservationDefinition,
+    },
+    /// Identité abandonnée.
+    Abandoned,
+    /// État transactionnel indéterminé.
+    Indeterminate,
+}
 
 /// Préfixe de ressource TYPÉE d'engramme (révision) : distinct d'un `NodeId`
 /// (8 octets) ET de la formation (`F:`). Sans incarnation durable attestée, la
@@ -564,6 +663,11 @@ impl<L: AtomicEventLedger> CognitiveObservationAdapter<L> {
             LedgerOutcome::AlreadyApplied { state, .. } => match state.first() {
                 Some(&EFFECT_FORMATION_DONE) => ObservationOutcome::AlreadyFormed,
                 Some(&EFFECT_FORMATION_PENDING) => ObservationOutcome::FormationPending,
+                // Formation NATIVE : jamais lue comme « faite » par le chemin
+                // historique (l'incarnation n'est pas vérifiée ici).
+                Some(&(EFFECT_FORMATION_NATIF_PENDING | EFFECT_FORMATION_NATIF_DONE)) => {
+                    ObservationOutcome::Indeterminate
+                }
                 _ => ObservationOutcome::AlreadyFormed,
             },
             LedgerOutcome::Abandoned => ObservationOutcome::Abandoned,
@@ -629,6 +733,9 @@ impl<L: AtomicEventLedger> CognitiveObservationAdapter<L> {
                 }
                 Some(&EFFECT_FORMATION_DONE) => ObservationOutcome::AlreadyFormed,
                 Some(&EFFECT_FORMATION_PENDING) => ObservationOutcome::FormationPending,
+                Some(&(EFFECT_FORMATION_NATIF_PENDING | EFFECT_FORMATION_NATIF_DONE)) => {
+                    ObservationOutcome::Indeterminate
+                }
                 _ => return Err("effet enregistré invalide (préfixe inconnu)".into()),
             },
             LedgerOutcome::IdentityConflict {
@@ -649,6 +756,86 @@ impl<L: AtomicEventLedger> CognitiveObservationAdapter<L> {
     /// Confirme la fin d'une formation (PENDING → DONE).
     pub fn complete_formation(&self, observation_id: ObservationId) -> Result<bool, String> {
         self.ledger.complete_formation(&observation_id.0)
+    }
+
+    /// Enregistre une formation NATIVE : identité de l'observation + identifiant
+    /// d'engramme RÉSERVÉ, dans un effet `NATIF_PENDING(id)`. Un rejeu ou un
+    /// concurrent rend l'identifiant DÉJÀ enregistré (`Enregistree`), jamais le
+    /// nouveau.
+    pub(crate) fn apply_formation_native(
+        &self,
+        observation_id: ObservationId,
+        resource: &[u8],
+        definition: &ObservationDefinition,
+        engram_id: EngramId,
+    ) -> Result<FormationNativeIssue, String> {
+        let effet = effet_formation_natif(EFFECT_FORMATION_NATIF_PENDING, engram_id);
+        let outcome = self.ledger.apply_event(
+            &observation_id.0,
+            resource,
+            &definition.canonical_bytes(),
+            0,
+            &effet,
+            1,
+        )?;
+        Ok(match outcome {
+            LedgerOutcome::Applied => FormationNativeIssue::Reservee,
+            LedgerOutcome::AlreadyApplied { state, .. } => match decoder_formation_natif(&state) {
+                Some((false, id)) => {
+                    FormationNativeIssue::Enregistree(FormationNativeEtat::Reservee(id))
+                }
+                Some((true, id)) => {
+                    FormationNativeIssue::Enregistree(FormationNativeEtat::Confirmee(id))
+                }
+                None => FormationNativeIssue::NonNative,
+            },
+            LedgerOutcome::Abandoned => FormationNativeIssue::Abandoned,
+            LedgerOutcome::Indeterminate => FormationNativeIssue::Indeterminate,
+            LedgerOutcome::IdentityConflict {
+                recorded_definition,
+            } => FormationNativeIssue::IdentityConflict {
+                recorded: decode_definition(&recorded_definition)?,
+            },
+            LedgerOutcome::PreconditionFailed { .. } => FormationNativeIssue::Indeterminate,
+        })
+    }
+
+    /// Confirme une formation NATIVE (`NATIF_PENDING(id)` → `NATIF_DONE(id)`).
+    pub(crate) fn complete_formation_native(
+        &self,
+        observation_id: ObservationId,
+        engram_id: EngramId,
+    ) -> Result<bool, String> {
+        self.ledger
+            .complete_formation_native(&observation_id.0, engram_id.0)
+    }
+
+    /// Lit, sans effet, l'état de formation NATIVE d'une identité d'observation.
+    pub fn lire_formation_native(
+        &self,
+        observation_id: ObservationId,
+    ) -> Result<FormationNativeLecture, String> {
+        Ok(match self.ledger.resolve(&observation_id.0)? {
+            ResolvedState::NotApplied => FormationNativeLecture::Absente,
+            ResolvedState::Abandoned => FormationNativeLecture::Abandonnee,
+            // Une formation native RÉSERVÉE est « indéterminée » pour la projection
+            // historique (jamais acquittée) mais lisible ici.
+            ResolvedState::Indeterminate { state, .. } => match decoder_formation_natif(&state) {
+                Some((false, id)) => {
+                    FormationNativeLecture::Native(FormationNativeEtat::Reservee(id))
+                }
+                _ => FormationNativeLecture::Indeterminee,
+            },
+            ResolvedState::Applied { state, .. } => match decoder_formation_natif(&state) {
+                Some((false, id)) => {
+                    FormationNativeLecture::Native(FormationNativeEtat::Reservee(id))
+                }
+                Some((true, id)) => {
+                    FormationNativeLecture::Native(FormationNativeEtat::Confirmee(id))
+                }
+                None => FormationNativeLecture::NonNative,
+            },
+        })
     }
 
     /// Résout un état indéterminé : interroge l'état transactionnel réel.
@@ -900,11 +1087,24 @@ impl AtomicEventLedger for InMemoryAtomicEventLedger {
                 definition,
                 state,
                 revision,
-            }) => Ok(ResolvedState::Applied {
-                definition: definition.clone(),
-                state: state.clone(),
-                revision: *revision,
-            }),
+            }) => {
+                // Formation NATIVE réservée : l'ancien client ne doit pas la
+                // croire acquittée. Projection historique INDÉTERMINÉE ; l'état
+                // natif reste lisible par `lire_formation_native`.
+                if matches!(decoder_formation_natif(state), Some((false, _))) {
+                    Ok(ResolvedState::Indeterminate {
+                        definition: definition.clone(),
+                        state: state.clone(),
+                        revision: *revision,
+                    })
+                } else {
+                    Ok(ResolvedState::Applied {
+                        definition: definition.clone(),
+                        state: state.clone(),
+                        revision: *revision,
+                    })
+                }
+            }
             Some(EventEntry::Abandoned) => Ok(ResolvedState::Abandoned),
             Some(EventEntry::Claimed) => {
                 // Transaction jamais aboutie : aucune application. On nettoie
@@ -935,6 +1135,36 @@ impl AtomicEventLedger for InMemoryAtomicEventLedger {
                         definition,
                         state: vec![EFFECT_FORMATION_DONE],
                         revision: 1,
+                    },
+                );
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn complete_formation_native(
+        &self,
+        event_id: &[u8; 16],
+        engram_id: u64,
+    ) -> Result<bool, String> {
+        let mut events = self.events.lock().unwrap();
+        match events.get(event_id) {
+            Some(EventEntry::Applied {
+                definition,
+                state,
+                revision,
+            }) if decoder_formation_natif(state) == Some((false, EngramId(engram_id))) => {
+                let (definition, revision) = (definition.clone(), *revision);
+                events.insert(
+                    *event_id,
+                    EventEntry::Applied {
+                        definition,
+                        state: effet_formation_natif(
+                            EFFECT_FORMATION_NATIF_DONE,
+                            EngramId(engram_id),
+                        ),
+                        revision,
                     },
                 );
                 Ok(true)
