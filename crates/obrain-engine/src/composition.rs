@@ -296,10 +296,13 @@ pub enum ResolveError {
     /// La publication n'est pas confirmée durable : le WAL a perdu une trame
     /// d'écriture (détail du refus natif).
     NotDurable(String),
-    /// Le sceau `published` est DURABLE au WAL (fsync acquitté) mais la
-    /// persistance qui suit (zones, dictionnaire) a échoué : l'appel a échoué,
-    /// la publication peut exister à la réouverture. À réconcilier par relecture
-    /// indépendante ; aucune promotion automatique de vue.
+    /// Phase `published` : le marqueur a été écrit et le `fsync` du WAL a été
+    /// acquitté, puis la persistance qui suit (zones, dictionnaire) a échoué.
+    /// L'appel a échoué SANS établir que le sceau est durable : en v2 il peut
+    /// n'être porté que par mmap, sans trame, et le `fsync` n'acquitte que le
+    /// WAL. La publication peut donc exister, ou non, à la réouverture. Aucune
+    /// compensation n'est tentée. L'hôte peut rouvrir la base et réconcilier
+    /// par relecture indépendante ; aucune promotion automatique de vue.
     CommitUncertain(String),
 }
 
@@ -585,8 +588,11 @@ impl Composition<'_, ObrainDB> {
     /// 2. phase `published` : marqueur posé, même contrôle, même persistance ;
     /// 3. issues d'échec, distinguées :
     ///    * `NotDurable` (garde, trame refusée, ou persistance de la phase
-    ///      `complete`) : les états antérieurs sont rétablis EN CACHE. Des effets
-    ///      partiels sur disque restent possibles (trame `complete` fraîche) ;
+    ///      `complete`) : les états antérieurs sont rétablis par des écritures
+    ///      ORDINAIRES (`set_node_property` / `remove_node_property`), qui
+    ///      peuvent elles-mêmes ajouter des trames au WAL ; ce n'est PAS un
+    ///      rollback durable. Des effets partiels sur disque restent possibles
+    ///      (trame `complete` fraîche, trames de compensation) ;
     ///    * `CommitUncertain` (phase `published` seulement : le `fsync` du sceau
     ///      a été acquitté, puis la persistance a échoué) : AUCUNE compensation.
     ///      En v2 le sceau peut n'exister qu'en mmap, et le `fsync` n'acquitte
@@ -697,9 +703,11 @@ impl Composition<'_, ObrainDB> {
             let mut point: Option<Box<dyn FnOnce() + '_>> = Some(Box::new(apres_fsync_sceau));
             persister(true, &mut point)
         })();
-        // 3. Compensation EN CACHE pour `NotDurable` seulement. Sur
-        //    `CommitUncertain` le sceau est peut-être durable : le retirer du
-        //    cache affirmerait une absence de commit que rien ne prouve.
+        // 3. Compensation pour `NotDurable` seulement, par des écritures
+        //    ORDINAIRES qui peuvent ajouter des trames au WAL : ce n'est pas un
+        //    rollback durable. Sur `CommitUncertain` rien n'est tenté : le
+        //    sceau peut être durable ou non, et le retirer affirmerait une
+        //    absence de commit que rien ne prouve.
         if matches!(resultat, Err(ResolveError::NotDurable(_))) {
             for (n, ancien) in &avant {
                 match ancien.as_deref() {
