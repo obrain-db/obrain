@@ -1,16 +1,19 @@
 # Référence des formes GQL cognitives d'Obrain
 
 > **SHA relu** : `b8eea17d8fa8c9e9c1181878006923b2d15db8e7` (origin/main, 2026-11-29).
-> **Révision du document** : r3 — aligne les exemples sur les **chaînes exactes
-> jouées** par le banc (r2 les citait de mémoire), et remplace l'état « aucun
-> passage » par l'état mesuré du 29/11.
+> **Révision du document** : r4 — ajoute la **première série chronométrée**
+> (classe *exploratoire*), mesurée au SHA `f3812527`, brute archivée sous
+> `docs/bench/` ; r3 avait aligné les exemples sur les **chaînes exactes jouées**
+> par le banc.
 >
-> **Aucune série p50/p95 n'est inscrite dans ce document.** Un passage de
-> **parité** (sans chrono) a été exécuté le 29/11 sur `b4f086d7` **plus des
-> modifications non commitées** (arbre sale : le SHA n'identifie donc pas ce qui
-> a tourné). Résultat : **10 verts, 3 rouges**. Les trois rouges sont des écarts
-> moteur, confiés au lot de correction (`PO` a60ba9b2) ; ils restent rouges ici,
-> assertions non retirées ni affaiblies. Voir [§ Mesures](#mesures-état-au-sha-relu).
+> **Deux états à ne pas confondre.** (a) **Parité** : un passage sans chrono a
+> tourné le 29/11 sur `b4f086d7` **plus des modifications non commitées** (arbre
+> sale, SHA non identifiant) → **10 verts, 3 rouges** ; les trois rouges sont des
+> écarts moteur confiés au lot de correction (`PO` a60ba9b2), assertions
+> conservées. (b) **Chrono** : 34 séries au SHA identifiant `f3812527`, sur les
+> **familles indépendantes seulement** — les trois écarts sont donc **hors de
+> cette série**, qui ne les mesure ni ne les masque.
+> Voir [§ Mesures](#mesures-état-au-29-11).
 
 ## Légende des statuts
 
@@ -398,12 +401,93 @@ Louvain / Leiden / label propagation / communautés stables et plongement spectr
 
 ## Mesures (état au 29/11)
 
-**Aucune série chronométrée (p50/p95) n'existe encore.** Ce qui existe : un passage de
-**parité** — aucun chrono — exécuté le 29/11 sur `b4f086d7` **plus des modifications non
-commitées** ; l'arbre était sale, donc ce SHA **n'identifie pas** ce qui a tourné. Le
-passage identifiant se fait arbre propre via `scripts/gql-formes-bench.sh parite`, qui
-écrit ses preuves sous `target/gql-formes-bench/<SHA>/brut-parite.jsonl` ; il sera cité
-par son SHA et son hôte, jamais par ce paragraphe.
+**Une série chronométrée existe : elle est EXPLORATOIRE et datée.** Mesurée le 29/11 au
+SHA **`f3812527`** par le script versionné (`scripts/gql-formes-bench.sh chrono`), sur
+10 familles sélectionnées, **code de retour 0**, 34 séries de chrono, charge 1 min
+**1,49 → 1,97**. Classe **exploratoire** au sens du protocole § « classe d'une mesure » :
+aucun seuil comparable n'était défini et l'hôte n'était pas déclaré stable — les valeurs
+ci-dessous se citent **avec** leur charge et leur hôte, jamais comme une comparaison entre
+SHA.
+
+Conditions exactes (fichier archivé `docs/bench/2026-11-29-chrono-f3812527-contexte.txt`) :
+hôte **DGX aarch64, Linux 6.17**, rustc 1.100.0, features `cdc,algos,hybrid-search`,
+familles `delta_parite role_parite causalite_chaine reachable_oracle_match window_parite
+spatial_bornes procedures_export hybride::hybrid_ablations hybride::vecteur_recall_oracle
+ouverture_froide_chaude`. Bruts complets (34 séries + catégories `procedure`, `catalogue`,
+`fidelite`, `classe`), **échantillons par série conservés** :
+`docs/bench/2026-11-29-chrono-f3812527.jsonl` (identifiant de poste retiré, aucun chemin
+personnel).
+
+> **Aucun chiffre de cette série n'est comparable à un autre SHA**, ni entre hôtes : la
+> classe est *exploratoire*, pas *comparable*. `premier_appel` = premier appel après
+> construction de la base **dans le processus** ; le cache de pages de l'OS **n'est pas
+> vidé** (ce n'est pas un froid disque). `p95_fiable = true` sur les 34 séries (n = 20 ou
+> 200). La mémoire n'est pas mesurée.
+
+| Forme | Mode | Taille | n | médiane (µs) | p95 (µs) |
+|---|---|---:|---:|---:|---:|
+| `gql:hybrid_search(texte+vecteur,k=6)` | premier_appel | 6 | 20 | 314 | 353 |
+| `gql:hybrid_search(texte+vecteur,k=6)` | repete | 6 | 200 | 211 | 217 |
+| `gql:queryNodes(k=10)` | premier_appel | 1000 | 20 | 1119 | 1164 |
+| `gql:queryNodes(k=10)` | repete | 1000 | 200 | 386 | 938 |
+| `gql:reachable_count(1..3)` | premier_appel | 200 | 20 | 448 | 516 |
+| `gql:reachable_count(1..3)` | premier_appel | 2000 | 20 | 3632 | 3749 |
+| `gql:reachable_count(1..3)` | repete | 200 | 200 | 325 | 328 |
+| `gql:reachable_count(1..3)` | repete | 2000 | 200 | 3262 | 3269 |
+| `gql:search_by_role` | premier_appel | 200 | 20 | 20518 | 22512 |
+| `gql:search_by_role` | premier_appel | 2000 | 20 | 42663 | 45981 |
+| `gql:search_by_role` | repete | 200 | 200 | 117 | 120 |
+| `gql:search_by_role` | repete | 2000 | 200 | 158 | 161 |
+| `gql:search_delta après réouverture` | ouverture_repetee | 2000 | 20 | 26055 | 26370 |
+| `gql:search_delta(limit=100000)` | premier_appel | 200 | 20 | 2995 | 3101 |
+| `gql:search_delta(limit=100000)` | premier_appel | 2000 | 20 | 28040 | 28564 |
+| `gql:search_delta(limit=100000)` | repete | 200 | 200 | 227 | 230 |
+| `gql:search_delta(limit=100000)` | repete | 2000 | 200 | 2014 | 2037 |
+| `gql:search_effects(depth=3)` | premier_appel | 200 | 20 | 24.8 | 26.2 |
+| `gql:search_effects(depth=3)` | repete | 200 | 200 | 3.5 | 3.7 |
+| `gql:spatial.nearest(k=5)` | premier_appel | 1000 | 20 | 84.0 | 91.4 |
+| `gql:spatial.nearest(k=5)` | repete | 1000 | 200 | 16.9 | 17.9 |
+| `gql:window_2d(300/communauté)` | premier_appel | 900 | 20 | 100.0 | 126 |
+| `gql:window_2d(300/communauté)` | repete | 900 | 200 | 49.8 | 53.2 |
+| `match:count_distinct(3 sauts)` | premier_appel | 200 | 20 | 6593 | 6704 |
+| `match:count_distinct(3 sauts)` | premier_appel | 2000 | 20 | 60554 | 61715 |
+| `match:count_distinct(3 sauts)` | repete | 200 | 200 | 6241 | 6286 |
+| `match:count_distinct(3 sauts)` | repete | 2000 | 200 | 59752 | 60220 |
+| `open_substrate(réouverture, cache OS non vidé)` | ouverture_repetee | 2000 | 20 | 2549 | 2568 |
+| `rust:hybrid_search(texte+vecteur,k=6)` | premier_appel | 6 | 20 | 214 | 220 |
+| `rust:hybrid_search(texte+vecteur,k=6)` | repete | 6 | 200 | 202 | 205 |
+| `rust:search_delta` | premier_appel | 200 | 20 | 2782 | 2886 |
+| `rust:search_delta` | premier_appel | 2000 | 20 | 25474 | 26907 |
+| `rust:search_delta` | repete | 200 | 200 | 49.8 | 50.9 |
+| `rust:search_delta` | repete | 2000 | 200 | 416 | 422 |
+
+**Ce que cette série dit, avec ses bornes** (lectures directes des lignes ci-dessus, même
+hôte, même passage) :
+
+- `search_delta` à 2 000 nœuds, répété : GQL **2 014 µs** (p95 2 037) contre **416 µs**
+  (p95 422) pour la voie Rust — même troncature à `limit` égal. C'est la seule famille où
+  l'écart GQL/Rust dépasse un ordre de grandeur (≈4,8×).
+- `reachable_count` à 2 000 nœuds, répété : GQL **3 262 µs** contre **59 752 µs** pour la
+  requête `MATCH … RETURN count(DISTINCT d)` équivalente — la procédure évite le parcours
+  que la forme `MATCH` paie. Comparaison **entre deux algorithmes**, pas entre deux voies
+  de la même requête.
+- `hybrid_search` k = 6 répété : GQL **211 µs** contre **202 µs** en Rust (≈5 %).
+- `search_by_role` : **20 518 µs** au premier appel (taille 200) contre **117 µs** répété —
+  le premier appel paie la construction du noyau HKS, pas la requête.
+- `queryNodes` k = 10 : médiane répétée **386 µs**, p95 **938 µs** (queue ≈2,4× la
+  médiane) — le p95 importe plus que la médiane pour cette forme.
+- Ouvertures : `open_substrate` (réouverture) **2 549 µs** ; `search_delta` sur la fenêtre
+  relue **26 055 µs**. Cette dernière valeur est cohérente avec le rouge
+  `cdc_reouverture_parite` : après réouverture, la fenêtre CDC n'est pas « chaude ».
+- `recall@10 = 1,0000` (n = 1000, dim 16, 20 requêtes ; `fidelite` dans le brut) — enregistré,
+  aucun seuil imposé.
+- Catalogue, export brut du même passage : `hybrid_search`, `db.index.vector.queryNodes`,
+  `spatial.nearest`, `spatial.within` → `true` ; `search_delta`, `relief`, `window_2d`,
+  `reachable_count`, `decide` → `false` (§ 1).
+
+**Les trois écarts moteur ne sont pas dans cette série** : `chrono` ne sélectionne que les
+familles indépendantes. Ils restent mesurés et rouges au passage de parité ci-dessous, et
+leur correction appartient au lot moteur CDC (`PO` a60ba9b2).
 
 **Trois rouges mesurés à ce passage** (écarts moteur, assertions conservées telles quelles,
 propriétaire du correctif : lot moteur CDC, PO `a60ba9b2`) :
@@ -438,18 +522,18 @@ d'ex æquo de `surprise`, séparation réouverture/témoin, `window_parite` sur 
 
 | Famille | Banc | Oracle / parité | État (passage de parité 29/11, `b4f086d7` + arbre sale, Mac, charge 1 min 60–130) |
 |---|---|---|---|
-| `obrain.procedures()` | `procedures_export` | export brut ; présence des noms de ce document | export brut archivé (voir § 1) ; chrono non fait |
+| `obrain.procedures()` | `procedures_export` | export brut ; présence des noms de ce document | export brut archivé (`docs/bench/…f3812527.jsonl`, lignes `"catalogue"` et `"procedure"`) ; pas de série chrono (forme d'inventaire) |
 | `search_conflicts` | `conflicts_oracle` | reversals exacts par comptage naïf ; GQL = Rust | **ROUGE** : GQL = Rust (parité vérifiée) mais sous-compte vs oracle (30/39) — lot a60ba9b2 |
-| `search_delta` | `delta_parite` | GQL = Rust à `limit` égal ; `only_nodes ⊎ only_edges = tout` | **parité vérifiée** (200 et 2000 nœuds) ; chrono non fait |
+| `search_delta` | `delta_parite` | GQL = Rust à `limit` égal ; `only_nodes ⊎ only_edges = tout` | **parité vérifiée** (200 et 2000 nœuds) ; chrono (exploratoire, `f3812527`) : **2 014 µs** médiane / 2 037 p95 à 2 000 nœuds, contre 416 / 422 en Rust |
 | `search_surprise` / `relief` | `surprise_relief_parite` | GQL = Rust ; `relief ∈ [−0,25 ; 0,75]`, composantes ∈ [0,1] | `relief` **vert** (parité exacte) ; `search_surprise` **ROUGE** en ordre à \|z\| égaux — lot a60ba9b2 |
-| `search_by_role` | `role_parite` | GQL = Rust | **parité vérifiée** ; chrono non fait |
-| `search_causes/effects` | `causalite_chaine` | ordre exact sur chaîne `CAUSES` ; GQL = Rust | **ordre et parité vérifiés** ; chrono non fait |
-| `reachable_count` | `reachable_oracle_match` | GQL = Rust = `MATCH count(DISTINCT)` | **parité GQL = Rust = MATCH vérifiée** (formes positionnelle et map) ; chrono non fait |
+| `search_by_role` | `role_parite` | GQL = Rust | **parité vérifiée** ; chrono (exploratoire, `f3812527`) : **20 518 µs** au premier appel (taille 200) contre **117 µs** répété |
+| `search_causes/effects` | `causalite_chaine` | ordre exact sur chaîne `CAUSES` ; GQL = Rust | **ordre et parité vérifiés** ; chrono (exploratoire, `f3812527`) : **24,8 µs** premier appel / **3,5 µs** répété (taille 200) |
+| `reachable_count` | `reachable_oracle_match` | GQL = Rust = `MATCH count(DISTINCT)` | **parité GQL = Rust = MATCH vérifiée** (positionnelle et map) ; chrono (exploratoire, `f3812527`) : **3 262 µs** à 2 000 nœuds contre **59 752 µs** pour `MATCH count(DISTINCT)` |
 | composition (`definition`, `resolve`, `key`, `list`) | **écrit sur la base du lot GQL** (`cf6864c3`, base `48e7e345`) — pas sur cette branche ; scénario figé en § 13.2 | GQL = Rust sur la même base : `definition` = `read_spec`, `resolve` = `Composition::resolve`, `key` = `structural_key_of`/`construction_state_of`, `list` = porteurs du label triés ; diamant (même référence, feuille comptée une fois) ; plat vs factorisé | non exécuté ici : les procédures n'existent pas à `b8eea17d` |
-| `window_2d` | `window_parite` | GQL = `window_query_2d` | **parité vérifiée**, seuil d'énergie vérifié ; chrono non fait |
-| `hybrid_search` | `hybride::hybrid_ablations` | top-1 exact ; ablations texte seul / vecteur seul / hybride ; GQL = Rust | **parité vérifiée** (texte, vecteur, hybride) ; chrono non fait |
-| `queryNodes` | `hybride::vecteur_recall_oracle` | recall@10 contre cosinus exact (force brute) | **recall@10 = 1,0000** (n = 1000, dim 16, 20 requêtes ; enregistré, aucun seuil imposé) ; chrono non fait |
-| `spatial.*` | `spatial_bornes` | bornes seulement (pas d'oracle exact) | bornes vérifiées ; chrono non fait |
+| `window_2d` | `window_parite` | GQL = `window_query_2d` | **parité vérifiée**, seuil d'énergie vérifié ; chrono (exploratoire, `f3812527`) : **100 µs** premier appel / **49,8 µs** répété (900 nœuds) |
+| `hybrid_search` | `hybride::hybrid_ablations` | top-1 exact ; ablations texte seul / vecteur seul / hybride ; GQL = Rust | **parité vérifiée** (texte, vecteur, hybride) ; chrono (exploratoire, `f3812527`) : k = 6, **211 µs** répété (GQL) contre **202 µs** (Rust) |
+| `queryNodes` | `hybride::vecteur_recall_oracle` | recall@10 contre cosinus exact (force brute) | **recall@10 = 1,0000** (n = 1000, dim 16, 20 requêtes ; enregistré, aucun seuil) ; chrono (exploratoire, `f3812527`) : **1 119 µs** premier appel / **386 µs** médiane répétée (p95 938) |
+| `spatial.*` | `spatial_bornes` | bornes seulement (pas d'oracle exact) | bornes vérifiées ; chrono (exploratoire, `f3812527`) : **84,0 µs** premier appel / **16,9 µs** répété (1 000 points, k = 5) |
 
 ## Reprises (formes non mesurables aujourd'hui, avec preuve)
 
