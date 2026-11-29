@@ -652,11 +652,12 @@ mod tests {
         assert_eq!(etat.poids.as_ref().map(Vec::len), Some(2));
 
         assert_eq!(lire_etat_natif_vivant(&st, 999).unwrap(), None, "absent");
-        assert_eq!(
-            lire_etat_natif_vivant(&st, 70_000).unwrap(),
-            None,
-            "hors espace natif"
-        );
+
+        // Registre vivant mais identité impossible à représenter dans la table des slots.
+        let hors_espace = 70_000;
+        noeud_incarnation(&st, Value::from(hors_espace as i64));
+        assert!(matches!(lier(&st, hors_espace), Liaison::Vivante(_)));
+        assert_eq!(lire_etat_natif_vivant(&st, hors_espace).unwrap(), None);
 
         // Legacy : slot occupé par l'écrivain seul, aucune incarnation.
         let legacy = EngramStore::new(None);
@@ -704,10 +705,9 @@ mod tests {
         let st = SubstrateStore::open_memory().unwrap();
         noeud_incarnation(&st, Value::from(4i64));
         noeud_incarnation(&st, Value::from(4i64));
-        assert_eq!(
-            lire_etat_natif_vivant(&st, 4),
-            Err(ErreurLectureNative::LiaisonAmbigue)
-        );
+        let erreur = lire_etat_natif_vivant(&st, 4).unwrap_err();
+        assert_eq!(erreur, ErreurLectureNative::LiaisonAmbigue);
+        assert!(erreur.to_string().contains("ambiguë"));
         noeud_incarnation(&st, Value::from("sept"));
         assert!(matches!(
             lire_etat_natif_vivant(&st, 9),
@@ -744,6 +744,28 @@ mod tests {
         // Lecture refusée : l'erreur de lecture est elle aussi une erreur nommée.
         let lecture = ErreurLectureNative::Lecture("zone".into());
         assert!(lecture.to_string().contains("zone"));
+    }
+
+    #[test]
+    fn lecture_native_refuse_une_vie_illisible_apres_le_snapshot() {
+        let td = tempfile::tempdir().unwrap();
+        let (st, es) = natif_disque(&td.path().join("kb"), true);
+        for _ in 0..2 {
+            st.create_node(&["membre"]);
+        }
+        let engramme = es.form(&[NodeId(1), NodeId(2)]).unwrap();
+        let Liaison::Vivante(noeud) = lier(&st, engramme.0) else {
+            panic!("l'engramme doit être vivant avant le snapshot");
+        };
+
+        let lecture = lire_etat_natif_vivant_avec(&st, engramme.0, || {
+            st.set_node_property(noeud, CLE_RETIREE, Value::from(1i64));
+        });
+        assert!(matches!(
+            lecture,
+            Err(ErreurLectureNative::LiaisonIllisible(_))
+        ));
+        assert!(slot_occupe(&st, engramme.0));
     }
 
     /// Entre le snapshot du slot et la validation : un DOUBLON apparaît (ambigu)
