@@ -1536,4 +1536,102 @@ mod tests {
         assert_eq!(extract_nested_map_float(None, "poids", "f"), None);
         assert_eq!(extract_nested_map_float(Some(&int(1)), "poids", "f"), None);
     }
+
+    // ── Formes RÉELLES de `query_embedding` selon le chemin ──────────────
+    //
+    // Un `CALL` GQL ne produit PAS la même forme qu'un appel Rust direct :
+    // le traducteur rend `-0.28` en `Unary(Neg, Literal(0.28))`, et un
+    // paramètre substitué en `Literal(Value::List)`. Ces témoins figent les
+    // quatre formes reconnues — sans eux, un embedding NÉGATIF était refusé
+    // (« requires query_embedding ») alors qu'il était fourni.
+
+    #[test]
+    fn float_ou_negation_lit_les_quatre_formes_et_refuse_le_reste() {
+        assert_eq!(float_ou_negation(&float(0.5)), Some(0.5));
+        assert_eq!(float_ou_negation(&int(3)), Some(3.0));
+        assert_eq!(
+            float_ou_negation(&LogicalExpression::Unary {
+                op: crate::query::plan::UnaryOp::Neg,
+                operand: Box::new(float(0.25)),
+            }),
+            Some(-0.25),
+            "la forme que le traducteur GQL produit pour `-0.25`"
+        );
+        assert_eq!(
+            float_ou_negation(&LogicalExpression::Unary {
+                op: crate::query::plan::UnaryOp::Neg,
+                operand: Box::new(int(2)),
+            }),
+            Some(-2.0)
+        );
+        assert_eq!(
+            float_ou_negation(&texte("pas un nombre")),
+            None,
+            "un scalaire non numérique n'est pas un flottant"
+        );
+    }
+
+    #[test]
+    fn extract_map_float_list_lit_les_trois_formes_de_liste() {
+        // 1. `LogicalExpression::List` — la forme du traducteur GQL (et d'un
+        //    appel Rust direct), avec ses coordonnées négatives.
+        let par_expressions = map(vec![(
+            "query_embedding",
+            LogicalExpression::List(vec![
+                float(0.1),
+                LogicalExpression::Unary {
+                    op: crate::query::plan::UnaryOp::Neg,
+                    operand: Box::new(float(0.4)),
+                },
+            ]),
+        )]);
+        assert_eq!(
+            extract_map_float_list(Some(&par_expressions), "query_embedding"),
+            Some(vec![0.1, -0.4])
+        );
+
+        // 2. `Literal(Value::List)` — ce que produit une substitution de
+        //    paramètre quand elle atteint la valeur d'une map.
+        let par_valeur = map(vec![(
+            "query_embedding",
+            LogicalExpression::Literal(Value::List(
+                vec![Value::Float64(0.2), Value::Int64(-3)].into(),
+            )),
+        )]);
+        assert_eq!(
+            extract_map_float_list(Some(&par_valeur), "query_embedding"),
+            Some(vec![0.2, -3.0])
+        );
+
+        // 3. `Literal(Value::Vector)` — un vecteur `f32` natif.
+        let par_vecteur = map(vec![(
+            "query_embedding",
+            LogicalExpression::Literal(Value::Vector(vec![0.5_f32, 0.25].into())),
+        )]);
+        assert_eq!(
+            extract_map_float_list(Some(&par_vecteur), "query_embedding"),
+            Some(vec![0.5, 0.25])
+        );
+
+        // Clé absente, valeur d'un autre type, ou pas de map : None.
+        assert_eq!(
+            extract_map_float_list(Some(&int(1)), "query_embedding"),
+            None
+        );
+        assert_eq!(extract_map_float_list(None, "query_embedding"), None);
+        let autre_type = map(vec![("query_embedding", texte("x"))]);
+        assert_eq!(
+            extract_map_float_list(Some(&autre_type), "query_embedding"),
+            None
+        );
+        // Liste contenant un non-numérique : None (jamais une liste partielle).
+        let melange = map(vec![(
+            "query_embedding",
+            LogicalExpression::List(vec![float(0.1), texte("x")]),
+        )]);
+        assert_eq!(
+            extract_map_float_list(Some(&melange), "query_embedding"),
+            None
+        );
+    }
 }
