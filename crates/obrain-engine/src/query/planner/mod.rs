@@ -958,4 +958,63 @@ mod tests {
         };
         assert!(eval_constant_expression(&non_negation).is_err());
     }
+
+    #[cfg(feature = "algos")]
+    fn neg(operand: LogicalExpression) -> LogicalExpression {
+        LogicalExpression::Unary {
+            op: UnaryOp::Neg,
+            operand: Box::new(operand),
+        }
+    }
+
+    #[cfg(feature = "algos")]
+    #[test]
+    fn eval_constant_negation_entiere_aux_bornes_representables() {
+        // Les deux extrémités représentables et le zéro : -(i64::MAX),
+        // -(i64::MIN + 1) = i64::MAX, -0 = 0 ; une double négation revient
+        // à la valeur de départ.
+        assert_eq!(
+            eval_constant_expression(&neg(int(i64::MAX))).expect("-(i64::MAX)"),
+            Value::Int64(-i64::MAX)
+        );
+        assert_eq!(
+            eval_constant_expression(&neg(int(i64::MIN + 1))).expect("-(i64::MIN + 1)"),
+            Value::Int64(i64::MAX)
+        );
+        assert_eq!(
+            eval_constant_expression(&neg(int(0))).expect("-0"),
+            Value::Int64(0)
+        );
+        assert_eq!(
+            eval_constant_expression(&neg(neg(int(5)))).expect("-(-5)"),
+            Value::Int64(5)
+        );
+    }
+
+    #[cfg(feature = "algos")]
+    #[test]
+    fn eval_constant_refuse_la_negation_entiere_non_representable() {
+        // `-9223372036854775808` est absorbé par le parseur GQL en un littéral
+        // i64::MIN (parser.rs, parse_unary_expression) ; un second moins
+        // (`- -9223372036854775808`), ou `-$k` avec $k = i64::MIN substitué par
+        // le processeur, rend ce nœud `Unary(Neg, Literal(i64::MIN))`. Sans
+        // garde, `-n` panique en profil de test et boucle sur i64::MIN en
+        // release : la réponse doit être un refus typé, jamais une valeur.
+        let err = eval_constant_expression(&neg(int(i64::MIN)))
+            .expect_err("-(i64::MIN) n'est pas représentable en Int64");
+        assert!(matches!(err, Error::InvalidValue(_)), "{err:?}");
+        assert!(err.to_string().contains("overflow"), "{err}");
+
+        // Le refus traverse une négation supplémentaire : -(-(i64::MIN)).
+        let err = eval_constant_expression(&neg(neg(int(i64::MIN))))
+            .expect_err("le refus se propage à travers -(-(i64::MIN))");
+        assert!(matches!(err, Error::InvalidValue(_)), "{err:?}");
+
+        // Le flottant de même magnitude n'a pas cette borne et reste admis.
+        let flottant = LogicalExpression::Literal(Value::Float64(-9_223_372_036_854_775_808.0));
+        assert_eq!(
+            eval_constant_expression(&neg(flottant)).expect("négation d'un flottant"),
+            Value::Float64(9_223_372_036_854_775_808.0)
+        );
+    }
 }
