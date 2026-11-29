@@ -283,11 +283,106 @@ Exemples dont les colonnes sont **TEST/README** : `CALL obrain.pagerank({damping
 
 ## 13. Composition, diamants, hyperarêtes
 
-- **Aucune procédure `CALL` de composition** dans le dispatch relu à ce SHA.
-- La primitive existe en **Rust** : `obrain_engine::composition::{Composition, KnowledgeSpec, ChildRef, Relation, ResolveError}` (`Composition::construct` / `resolve`, « détection de cycles/diamants », relations avec rôle et multiplicité) — tests `composition_primitive.rs`, `_recursive`, `_relations`, `_occurrence`, `_versioning`, `_validation`, `_fidelity`, `_reconstruction`, `composition_graph_native.rs`.
-- Les syntaxes GQL de chemins composés (#189) sont une autre chose : `chemin_nomme_compose_189.rs`, `semantique_chemins_composes_189.rs`.
-- Degré d'exposition : **RUST seul**. Propriétaire : lot code/registre GQL (frère `d5303629`) pour toute décision d'exposition. Le banc « diamant partagé vs arbre/cycle » est donc un banc **Rust** (hors de ce fichier) : reprise nommée en § Reprises.
-- Hyperarêtes : aucun type natif relevé dans le dispatch ; non documenté plus avant faute de source relue.
+### 13.1 État de l'exposition
+
+Le commit candidat `cf6864c3` (base `48e7e345`, lot `d5303629`) expose la composition
+en GQL. **Il n'est pas sur la branche de ce document** (`b8eea17d`) : rien de cette
+section n'a donc été exécuté ici. Statut de chaque ligne : **RELU au SHA** — source
+`crates/obrain-engine/src/composition_procedure.rs` et témoins
+`crates/obrain-engine/tests/composition_gql.rs` (13 tests), lus au commit, jamais édités.
+
+| Forme | Arguments | Colonnes | Effet |
+|---|---|---|---|
+| `CALL obrain.composition.definition(id)` (alias `composition.definition`) | id de nœud, **arité exacte 1** | `kind, target, role, multiplicity, rel_type, src, dst, canonical_key, construction_state` | Lecture |
+| `CALL obrain.composition.resolve(id)` | idem | `participant` (Int64) | Lecture |
+| `CALL obrain.composition.key(id)` | idem | `node_id, canonical_key, construction_state` | Lecture |
+| `CALL obrain.composition.list([limit[, offset]])` | 0 à 2 entiers ; défaut `limit` = **1000**, `offset` = 0 | `node_id, canonical_key, construction_state` | Lecture |
+
+- **Feature** : `algos` seule (c'est elle qui arme `CALL` dans le planificateur) ; aucune
+  feature de famille. **Magasin** : le `Arc<dyn GraphStore>` de la session, donc le graphe
+  **actif** — une session sur un graphe nommé n'inventorie que ce graphe. Aucune poignée
+  `ObrainDB` n'est nécessaire.
+- **Arguments liés** : l'argument est un `LogicalExpression::Literal(Value::Int64)` ;
+  la forme publiée est donc `$id` (paramètre lié résolu en littéral à la planification).
+  Un id négatif ou non entier → erreur nommée ; deux arguments → `… takes exactly 1
+  argument (the node ID of a knowledge), got 2` ; aucun → `… requires 1 argument`.
+- **`definition` = définition DIRECTE** : une ligne `kind='member'` par membre,
+  `kind='child'` par couple (cible, rôle) avec sa `multiplicity`, `kind='relation'` par
+  occurrence relationnelle (`rel_type`, `src`, `dst`, `role`, `multiplicity`). Les
+  colonnes non pertinentes d'un genre valent `Null`. **Aucune descente** : les
+  participants des sous-connaissances n'y figurent pas.
+- **`resolve` = projection TRANSITIVE** : les participants feuilles, **chaque nœud une
+  fois** — un diamant (même sous-connaissance atteinte par deux chemins) n'est pas un
+  cycle et ne duplique pas la ligne. Les deux lectures sont distinctes par construction :
+  les confondre demande deux appels, pas une option.
+- **`key`** : une ligne, clé structurelle + état de construction ; c'est la voie lisible
+  quand la définition est **vide** (aucun membre, aucune sous-connaissance, aucune
+  relation). La structure est **validée** (`read_spec`) avant d'être nommée : une clé
+  persistée qui ne correspond pas au graphe est refusée (`KeyDivergence`).
+- **`list`** : paginé, borné **dans la collecte** (défaut 1000 ; `limit=0` → aucune ligne),
+  ordre par **id de nœud croissant**, `offset` au-delà de l'inventaire → vide. Un `LIMIT`
+  écrit après le `CALL` ne bornerait rien : le résultat est calculé à la planification.
+- **Lecture seule** : les quatre noms sont classés LECTURE (`PROCEDURES_DE_LECTURE`) —
+  une session `open_read_only` les exécute. **Aucune écriture n'est exposée** :
+  `construct` n'est ni atomique ni sérialisé, l'état `complete` n'est pas une publication
+  transactionnelle ; `obrain.composition.construire(…)` reste une procédure inconnue.
+- **Découverte** : les quatre noms se déclarent dans `obrain.procedures()`
+  (`lignes_procedures`), avec leurs paramètres et leurs colonnes — la liste ne les tait
+  donc pas, et le renvoi « Use CALL obrain.procedures() » ne ment pas.
+- **Erreurs nommées** : `ResolveError` porte `nom()` et `Display`, et le nom de la variante
+  ouvre le message (`Cycle (cycle de références: 1 -> 2 -> 1)`). Cycle, référence absente
+  et clé divergente se distinguent donc sans analyse de texte.
+  **Ce qui n'est PAS revendiqué** : aucun **code d'erreur typé** n'est exposé au GQL (le
+  nom est dans le message), et le contrat de **tri/coût** de `list` comme les libellés
+  exacts des erreurs sont en **relecture finale** chez le lot GQL — ils peuvent encore
+  bouger ; ne pas les citer comme figés.
+- **Coût annoncé, non mesuré** : le module décrit un parcours par label borné
+  (`GraphStore::nodes_by_label_capped`) et un tri de `m ≤ offset+limit` éléments. C'est
+  une lecture de source, pas une mesure : aucun chiffre n'en est tiré ici.
+- **Hyperarêtes** : le substrat stocke un simplex (`SimplexView { kind, flags, members }`,
+  `DESIGN-composition.md`), mais **aucune forme GQL ne l'expose** à ce SHA. Non documenté
+  comme forme.
+- Les syntaxes GQL de chemins composés (#189) sont une autre chose :
+  `chemin_nomme_compose_189.rs`, `semantique_chemins_composes_189.rs`.
+
+### 13.2 Scénario exact du banc (figé, non encore exécuté)
+
+Même base pour la voie Rust et la voie GQL, reprise du témoin `composition_gql.rs:157` :
+
+```text
+Nœuds (label "feuille")            : a1, a2, b1, racine
+ka = Composition::construct(members={a1})
+kb = Composition::construct(members={a2})
+k  = Composition::construct(members={racine},
+        children={(ka,"gauche",1), (ka,"droite",1), (kb,None,1)})
+```
+
+```sql
+CALL obrain.composition.definition($id) YIELD kind, target, role, multiplicity, rel_type, src, dst, canonical_key, construction_state RETURN kind, target, role, multiplicity, rel_type, src, dst, canonical_key, construction_state
+CALL obrain.composition.resolve($id) YIELD participant RETURN participant
+CALL obrain.composition.key($id) YIELD node_id, canonical_key, construction_state RETURN node_id, canonical_key, construction_state
+CALL obrain.composition.list(2) YIELD node_id RETURN node_id
+CALL obrain.composition.list(2, 2) YIELD node_id RETURN node_id      -- pagination
+CALL obrain.composition.list(0) YIELD node_id RETURN node_id         -- borne nulle
+```
+
+Oracles (voie Rust, **même base**) : `definition(k)` → 4 lignes (1 `member` + 3 `child`,
+rôles `gauche` et `droite` distincts) ; `resolve(k)` → `{racine, a1, a2}` avec `a1`
+**une seule fois** bien que `ka` soit référencé deux fois ; `key(k)` = `structural_key_of(k)`
+et `construction_state_of(k)` ; `list` = les porteurs du label de connaissance, triés,
+bornés. Négatifs : cycle → `Cycle (…)`, référence absente → nommée, clé divergente →
+`KeyDivergence` ; arité : `definition(1, 2)` refusé.
+
+**Plat vs factorisé** (à mesurer quand les quatre noms sont figés) : même participants
+encodés (a) en graphe plat — nœuds + arêtes typées, sans référence de composition — et
+(b) en compositions. Comparer **(1) fidélité** : l'ensemble rendu par `resolve` est
+identique dans les deux encodages ; **(2) coût** : médiane/p95 de `resolve` (GQL et Rust) ;
+**(3) taille** : lignes de `definition`, arêtes touchées. Le modèle natif est décrit dans
+`DESIGN-composition.md` (simplex `members` + référence de composition).
+
+> **Deux têtes, si le banc tourne sur un snapshot combiné** : `cf6864c3` (base `48e7e345`,
+> lot `d5303629`) **et** la tête de la branche du banc. Aucun chiffre de ce banc ne peut
+> être attribué au SHA de ce document (`b8eea17d`), où ces procédures n'existent pas.
 
 ## 14. Consolidation, révision, décision
 
@@ -350,7 +445,7 @@ d'ex æquo de `surprise`, séparation réouverture/témoin, `window_parite` sur 
 | `search_by_role` | `role_parite` | GQL = Rust | **parité vérifiée** ; chrono non fait |
 | `search_causes/effects` | `causalite_chaine` | ordre exact sur chaîne `CAUSES` ; GQL = Rust | **ordre et parité vérifiés** ; chrono non fait |
 | `reachable_count` | `reachable_oracle_match` | GQL = Rust = `MATCH count(DISTINCT)` | **parité GQL = Rust = MATCH vérifiée** (formes positionnelle et map) ; chrono non fait |
-| diamant (`definition`, `resolve`, `list`) | **en attente** — quatre noms en validation côté lot GQL (`definition`, `resolve`, `list`, + le quatrième non annoncé) ; **aucun paramètre figé ici** | fixtures prévues : diamant partagé vs arbre vs cycle, événement complet/partiel, négatifs de provenance ; oracle = résolution Rust (`Composition::resolve`) ; **coût et fidélité « plat vs diamant factorisé »** à mesurer, modèle natif décrit dans `DESIGN-composition.md` (simplex `members` + référence de composition) | non écrit — reprise nommée, à ouvrir quand les quatre noms sont stabilisés |
+| composition (`definition`, `resolve`, `key`, `list`) | **écrit sur la base du lot GQL** (`cf6864c3`, base `48e7e345`) — pas sur cette branche ; scénario figé en § 13.2 | GQL = Rust sur la même base : `definition` = `read_spec`, `resolve` = `Composition::resolve`, `key` = `structural_key_of`/`construction_state_of`, `list` = porteurs du label triés ; diamant (même référence, feuille comptée une fois) ; plat vs factorisé | non exécuté ici : les procédures n'existent pas à `b8eea17d` |
 | `window_2d` | `window_parite` | GQL = `window_query_2d` | **parité vérifiée**, seuil d'énergie vérifié ; chrono non fait |
 | `hybrid_search` | `hybride::hybrid_ablations` | top-1 exact ; ablations texte seul / vecteur seul / hybride ; GQL = Rust | **parité vérifiée** (texte, vecteur, hybride) ; chrono non fait |
 | `queryNodes` | `hybride::vecteur_recall_oracle` | recall@10 contre cosinus exact (force brute) | **recall@10 = 1,0000** (n = 1000, dim 16, 20 requêtes ; enregistré, aucun seuil imposé) ; chrono non fait |
@@ -362,7 +457,7 @@ d'ex æquo de `surprise`, séparation réouverture/témoin, `window_parite` sur 
 |---|---|---|
 | `cognitive.spread/search/decide/settle`, `engrams.*`, `cognitive.metrics` | demandent `open_substrate_observed` + `cognitive_quiesce` et des features `cognitive*`/`decision` ; non intégrées au banc de cette révision | banc dédié, feature `cognitive-engram,decision,algos` |
 | `obrain.cognitive.search` | `vector_candidates` vide (§ 9) | attendre le câblage ; ne pas mesurer avant |
-| Composition / diamants | RUST seul (§ 13) | banc Rust avec fixtures diamant partagé / arbre / cycle ; propriétaire code |
+| Composition / diamants | les quatre procédures existent au commit `cf6864c3`, absent de cette branche (§ 13.1) | banc sur une branche partant de `cf6864c3` : scénario figé en § 13.2, deux têtes déclarées ; propriétaire du raccord : lot `d5303629` |
 | Rappel associatif et partiel | RUST seul (§ 11) | idem |
 | Parité Rust/GQL de `spatial.*` | jumeau Rust non relevé | chercher l'API, sinon oracle force brute |
 | `spatial.*` en session lecture seule | absent de `PROCEDURES_DE_LECTURE` | test dédié (un `open_read_only` + `CALL obrain.spatial.nearest`) |
