@@ -325,28 +325,28 @@ impl CdcPersist {
             }
             zf.grow_to(new_len)?;
         }
-        // (2026-09-06, cdc_tail) Index de queue — l'entrée est écrite AVANT la
-        // frame et la mise à jour de `used` : un lecteur concurrent ne peut
-        // jamais voir un `used` qui englobe une frame non indexée. Échec ici →
-        // append entier en échec (fail-soft amont), journal intact.
+        // (2026-11-29, revue 88cefb8b) DONNÉE AVANT POINTEUR : la frame est
+        // écrite ET flushée avant que le moindre pointeur (entrée d'index de
+        // queue, en-tête `used`) ne soit publié. Une panne entre les deux
+        // laisse la frame durable sans pointeur — jamais un pointeur vers une
+        // frame non flushée. (Aucune atomicité de panne générale n'est promise :
+        // seul cet ordre-là est garanti ; le fuseau reste `used` == dernière
+        // entrée d'index.)
         let off = used;
-        self.tail_push(event.timestamp, (off + 4) as u64, frame.len() as u32)?;
-        // Écrit la frame.
+        // 1) La donnée : frame écrite puis flushée.
         zf.as_slice_mut()[off..off + 4].copy_from_slice(&(frame.len() as u32).to_le_bytes());
         zf.as_slice_mut()[off + 4..off + 4 + frame.len()].copy_from_slice(&frame);
-        // Met à jour count + used dans l'en-tête.
+        zf.flush_range(off, 4 + frame.len())?;
+        // 2) L'index de queue (pointeur vers la frame, désormais durable).
+        self.tail_push(event.timestamp, (off + 4) as u64, frame.len() as u32)?;
+        // 3) L'en-tête du journal (pointeur de fin `used`), APRÈS la donnée.
         let count = u64::from_le_bytes(zf.as_slice()[8..16].try_into().unwrap()) + 1;
         zf.as_slice_mut()[8..16].copy_from_slice(&count.to_le_bytes());
         let new_used = used + 4 + frame.len();
         zf.as_slice_mut()[16..24].copy_from_slice(&(new_used as u64).to_le_bytes());
-        // (2026-11-29, tâche a60ba9b2) msync de la PLAGE SALE SEULEMENT (en-tête
-        // count/used + frame), pas de tout le mapping. Le fsync reste PAR APPEND
-        // (sur le MÊME handle tenu ouvert) : l'expérience a montré que ni un
-        // fsync repoussé à la fermeture, ni un handle rouvert, ne suffisent sur
-        // macOS — la visibilité au `read` de la réouverture exige le fsync
-        // immédiatement après l'écriture.
+        // flush de l'en-tête (pointeur) puis fsync requis (visibilité macOS au
+        // `read` de la réouverture — le fsync reste PAR APPEND).
         zf.flush_range(8, 16)?;
-        zf.flush_range(off, 4 + frame.len())?;
         zf.fsync()?;
         Ok(())
     }
@@ -389,11 +389,11 @@ impl CdcPersist {
             (base, new_head, new_count)
         };
         let _ = (new_head, new_count);
-        // msync de la plage sale (en-tête head/count + slot d'anneau), pas du
-        // mapping entier ; fsync par append (même handle) — même nécessité que
-        // le journal.
-        zf.flush_range(8, 16)?;
+        // (2026-11-29, revue 88cefb8b) DONNÉE AVANT POINTEUR : le slot d'anneau
+        // (l'entrée, donnée) est flushé AVANT la publication de head/count
+        // (pointeurs) ; puis fsync requis.
         zf.flush_range(base, TAIL_FRAME_LEN)?;
+        zf.flush_range(8, 16)?;
         zf.fsync()?;
         Ok(())
     }

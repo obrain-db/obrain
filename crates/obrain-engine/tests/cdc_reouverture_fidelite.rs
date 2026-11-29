@@ -87,7 +87,13 @@ fn cdc_aucune_perte_apres_close_reouverture() {
         }
     }
 
-    assert_eq!(hot_count, cold_count, "aucun événement perdu");
+    // (2026-11-29, revue 88cefb8b) Le contrat est un MULTIENSEMBLE EXACT, pas un
+    // simple compte : une perte compensée par un doublon doit échouer ici.
+    assert_eq!(hot_count, cold_count, "aucun événement perdu (compte)");
+    assert_eq!(
+        cold, hot,
+        "multiensemble chaud == réouverture (détecte perte + doublon)"
+    );
     // Observation (non fatale) : le comptage des reversals dépend aussi de
     // l'ordre déterministe des événements de même milliseconde
     // (fix/cdc-ordre-timestamps). La parité stricte hot==cold de ce comptage
