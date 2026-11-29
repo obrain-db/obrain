@@ -168,7 +168,6 @@ fn diamant_definition_directe_et_projection_transitive_sont_distinctes() {
 
     let a1 = noeud(&db, "feuille", "a1");
     let a2 = noeud(&db, "feuille", "a2");
-    let b1 = noeud(&db, "feuille", "b1");
     let racine = noeud(&db, "feuille", "racine");
 
     // Deux sous-connaissances disjointes.
