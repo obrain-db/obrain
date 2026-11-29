@@ -679,8 +679,11 @@ fn execute_search(
         }
     };
 
-    // Extract optional parameters
-    let limit = extract_map_int(config_arg, "limit").unwrap_or(10) as usize;
+    // La limite est VALIDÉE, pas convertie à l'aveugle : `as usize` sur un
+    // négatif donnait un k gigantesque, et un `-1` écrit en GQL (forme
+    // `Unary(Neg, 1)`) n'était même pas lu — il retombait sur 10 en silence.
+    // `limit: 0` reste admis et rend zéro ligne sans erreur.
+    let limit = limite_de_recherche(config_arg)?;
 
     // Extract weights from nested map
     let w_similarity = extract_nested_map_float(config_arg, "weights", "similarity").unwrap_or(0.3);
@@ -1145,6 +1148,49 @@ fn procedure_result_to_algorithm_result(
 }
 
 /// Extracts an integer from a map expression argument: `{key: value}`.
+/// La `limit` de `obrain.cognitive.search`, validée : absente → 10 ; entier
+/// (ou sa négation, forme que le traducteur GQL produit pour `-1`) → refusé
+/// s'il est négatif ou hors représentation `usize`, admis sinon (`0` compris) ;
+/// flottant entier (`10.0`, venu d'un client JSON) → admis comme dans
+/// `queryNodes` ; tout autre type → refusé en le nommant plutôt que d'être
+/// remplacé par la valeur par défaut en silence.
+fn limite_de_recherche(arg: Option<&LogicalExpression>) -> Result<usize> {
+    const DEFAUT: usize = 10;
+    let Some(LogicalExpression::Map(entries)) = arg else {
+        return Ok(DEFAUT);
+    };
+    let Some((_, v)) = entries.iter().find(|(k, _)| k == "limit") else {
+        return Ok(DEFAUT);
+    };
+    let refus = |recu: String| {
+        Error::Internal(format!(
+            "obrain.cognitive.search(): limit must be a non-negative integer that fits in \
+             usize (0 is allowed and returns no row), received {recu}"
+        ))
+    };
+    let n: i64 = match v {
+        LogicalExpression::Literal(Value::Int64(n)) => *n,
+        LogicalExpression::Literal(Value::Float64(f)) if f.fract() == 0.0 && f.is_finite() => {
+            if *f < 0.0 || *f > i64::MAX as f64 {
+                return Err(refus(format!("{f}")));
+            }
+            *f as i64
+        }
+        LogicalExpression::Unary {
+            op: crate::query::plan::UnaryOp::Neg,
+            operand,
+        } => match operand.as_ref() {
+            LogicalExpression::Literal(Value::Int64(n)) => return Err(refus(format!("-{n}"))),
+            LogicalExpression::Literal(Value::Float64(f)) => {
+                return Err(refus(format!("-{f}")));
+            }
+            autre => return Err(refus(format!("{autre:?}"))),
+        },
+        autre => return Err(refus(format!("{autre:?}"))),
+    };
+    usize::try_from(n).map_err(|_| refus(n.to_string()))
+}
+
 fn extract_map_int(arg: Option<&LogicalExpression>, key: &str) -> Option<i64> {
     if let Some(LogicalExpression::Map(entries)) = arg {
         for (k, v) in entries {
