@@ -311,7 +311,7 @@ async fn cognitive_search_procedure_rejects_empty_embedding() {
 }
 
 #[tokio::test]
-async fn cognitive_search_procedure_returns_result() {
+async fn cognitive_search_sans_index_refuse_en_le_nommant() {
     let engine = make_engine();
     let args = vec![LogicalExpression::Map(vec![
         (
@@ -348,16 +348,22 @@ async fn cognitive_search_procedure_returns_result() {
             ]),
         ),
     ])];
+    // Nouveau contrat : la procédure exige un `index_name` (source des
+    // candidats) ; sans lui, elle REFUSE en le nommant. L'ancien contrat
+    // (Ok + 6 colonnes, dont `signal_similarity` = 0 faute de candidats)
+    // était le symptôme du stub — il masquait que l'embedding était jeté.
     let result = call("obrain.cognitive.search", &args, &engine);
-    assert!(result.is_ok());
-    let algo_result = result.unwrap().unwrap();
-    assert_eq!(algo_result.columns.len(), 6);
-    assert_eq!(algo_result.columns[0], "node_id");
-    assert_eq!(algo_result.columns[1], "score");
-    assert_eq!(algo_result.columns[2], "signal_similarity");
-    assert_eq!(algo_result.columns[3], "signal_energy");
-    assert_eq!(algo_result.columns[4], "signal_topology");
-    assert_eq!(algo_result.columns[5], "signal_synapse");
+    let message = match result {
+        Ok(_) => panic!("sans index_name, la procédure doit refuser"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        message.contains("index_name"),
+        "le refus nomme la clé manquante : {message}"
+    );
+    // La FORME de sortie reste celle du contrat (6 colonnes) — vérifiée par le
+    // chemin réel dans `tests/cognitive_search_candidats.rs`, où l'index est
+    // fourni et les colonnes node_id/score/signal_* sont lues.
 }
 
 // ---------------------------------------------------------------------------
