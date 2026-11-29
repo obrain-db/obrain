@@ -8921,6 +8921,31 @@ impl SubstrateStore {
         Self::open_with_mode(path, SyncMode::EveryCommit)
     }
 
+    /// Rouvre en écriture exclusive un substrat monographe au format courant.
+    /// Le verrou doit déjà exister. Le rejeu WAL et la récupération usuelle
+    /// d'un substrat au format courant restent actifs.
+    pub fn open_existing_current_format(path: impl AsRef<Path>) -> SubstrateResult<Self> {
+        let sub = SubstrateFile::open_existing_current_format(path.as_ref())?;
+        // La remise en service ordinaire ouvrirait les sous-graphes via
+        // `open_with_mode`, qui peut migrer leur format indépendamment.
+        match std::fs::symlink_metadata(sub.path().join("graphs")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+            Ok(_) => {
+                return Err(SubstrateError::Internal(
+                    "strict substrate open does not support persistent named graphs (graphs/)"
+                        .to_string(),
+                ));
+            }
+        }
+        Self::from_substrate_partage(
+            sub,
+            SyncMode::EveryCommit,
+            true,
+            DomaineOuverture::Reouverture,
+        )
+    }
+
     /// (2026-09-05) Installe l'observateur de mutations (engine, feature cdc).
     pub fn set_mutation_observer(&self, observer: Arc<dyn StoreMutationObserver>) {
         *self.mutation_observer.write() = vec![observer];

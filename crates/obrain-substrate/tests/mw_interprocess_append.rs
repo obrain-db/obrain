@@ -265,9 +265,16 @@ fn role_ecrivain() {
         // par construction.
         w.forcer_surveillance_courses();
         annoncer("PRET");
+        // T3 (MW_MARQUEUR_PREMIERE) : pose un marqueur après la 1re frame du round ; T4 inchangé.
+        let marqueur = std::env::var("MW_MARQUEUR_PREMIERE").ok();
         let mut seq = 0u64;
         loop {
             w.append(record(tag, seq, 64 * 1024)).expect("append");
+            if seq == 0
+                && let Some(ref chemin) = marqueur
+            {
+                std::fs::write(chemin, b"premiere-frame").expect("marqueur première frame");
+            }
             seq += 1;
         }
     }
@@ -845,6 +852,7 @@ fn t3_kill_pendant_l_append_le_dechirement_n_existe_qu_a_la_queue() {
     for round in 0..rounds {
         let tag = (round as u8) + 1;
         let go = td.path().join("jamais_ecrit");
+        let premiere = td.path().join(format!("premiere_frame_{round}"));
         let mut enfant = Enfant::lancer(
             test,
             &[
@@ -854,9 +862,18 @@ fn t3_kill_pendant_l_append_le_dechirement_n_existe_qu_a_la_queue() {
                 ("MW_TAG", tag.to_string()),
                 ("MW_M", "0".into()),
                 ("MW_GO", go.display().to_string()),
+                ("MW_MARQUEUR_PREMIERE", premiere.display().to_string()),
             ],
         );
-        enfant.attendre("PRET");
+        // Attente BORNÉE (30 s) du marqueur de la 1re frame : à l'échec, TUE le fils avant de paniquer.
+        let debut = Instant::now();
+        while !premiere.exists() {
+            if debut.elapsed() >= Duration::from_secs(30) {
+                enfant.tuer();
+                panic!("round {round} : première frame absente après 30 s");
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
         // Fenêtre serrée : quelques dizaines de microsecondes (l'enfant écrit
         // des frames de 64 Kio, donc chaque append dure bien plus longtemps
         // qu'un write de 40 octets — la fenêtre est RÉELLE).
@@ -899,9 +916,13 @@ fn t3_kill_pendant_l_append_le_dechirement_n_existe_qu_a_la_queue() {
             );
         }
         // (d) Zéro perte : tout ce qui a été écrit ENTIER est lisible.
+        // Renforcé par le tag (contrat inchangé) : au moins une frame de CE round
+        // (tag = round+1) est lisible, pas seulement « une frame quelconque »
+        // laissée par un round précédent sur le même fichier.
         assert!(
-            !audit.frames.is_empty(),
-            "round {round} : rien n'a été écrit"
+            audit.frames.iter().any(|(t, _)| *t == tag),
+            "round {round} : aucune frame du tag {tag} de CE round n'est lisible (frames={:?})",
+            audit.frames
         );
 
         // ── (e) LA LEÇON DU ROUND PRÉCÉDENT : ON RÉPARE AVANT DE REPARTIR ────
@@ -958,6 +979,7 @@ fn t4_reparation_de_queue_par_un_autre_processus_puis_100_appends() {
 
     // (1) L'écrivain meurt en plein travail.
     let go = td.path().join("jamais_ecrit");
+    let premiere = td.path().join("premiere_frame_t4");
     let mut enfant = Enfant::lancer(
         test,
         &[
@@ -967,9 +989,18 @@ fn t4_reparation_de_queue_par_un_autre_processus_puis_100_appends() {
             ("MW_TAG", "1".into()),
             ("MW_M", "0".into()),
             ("MW_GO", go.display().to_string()),
+            ("MW_MARQUEUR_PREMIERE", premiere.display().to_string()),
         ],
     );
-    enfant.attendre("PRET");
+    // Attente BORNÉE (30 s) du marqueur de la 1re frame : à l'échec, TUE le fils avant de paniquer.
+    let debut = Instant::now();
+    while !premiere.exists() {
+        if debut.elapsed() >= Duration::from_secs(30) {
+            enfant.tuer();
+            panic!("T4 : première frame absente après 30 s");
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
     std::thread::sleep(Duration::from_millis(3));
     enfant.tuer();
 
