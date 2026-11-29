@@ -234,7 +234,7 @@ fn fixture_et_verite_terrain() {
 
     // Signal brut : `signal_similarity` == cosinus borné (le cosinus négatif est
     // rendu 0, l'exhaustif le garde négatif — on compare au BORNÉ).
-    let gt_par_id: HashMap<u64, f64> = gt.iter().cloned().collect();
+    let gt_par_id: HashMap<u64, f64> = gt.iter().copied().collect();
     for (id, _score, sim) in &got {
         let attendu = borner(gt_par_id[id]);
         assert!(
@@ -280,7 +280,7 @@ fn poids_nul_garde_le_signal_brut_et_retire_la_contribution() {
     let (db, nom, ids) = base_avec_index(DIM, N);
     let q = vecteur_unitaire(DIM, 0.0);
     let gt = verite_terrain(&q, &ids, DIM);
-    let gt_par_id: HashMap<u64, f64> = gt.iter().cloned().collect();
+    let gt_par_id: HashMap<u64, f64> = gt.iter().copied().collect();
 
     // similarité à 0, énergie à 1 : l'énergie n'a PAS de magasin attaché dans ce
     // profil, donc sa contribution est 0 aussi. Le `score` tombe à 0, mais

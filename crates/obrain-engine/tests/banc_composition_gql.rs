@@ -32,7 +32,7 @@ use std::time::Instant;
 
 use obrain_common::types::{NodeId, Value};
 use obrain_engine::ObrainDB;
-use obrain_engine::composition::{ChildRef, Composition, KnowledgeSpec, Relation};
+use obrain_engine::composition::{ChildRef, Composition, KnowledgeSpec};
 use tempfile::TempDir;
 
 /// Graine des fixtures (aucun tirage ici, mais consignée pour la reproduction).
