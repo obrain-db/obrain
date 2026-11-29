@@ -839,7 +839,13 @@ pub(crate) fn chercher_top_k(
             Some(largeur) => index.search_top_k_ef(query, k_brut, largeur),
             None => index.search_top_k(query, k_brut),
         };
-        let mut out: Vec<(NodeId, f32)> = Vec::with_capacity(k);
+        // La capacité est bornée par les DONNÉES, pas par la demande : `out`
+        // ne peut contenir ni plus de `k` éléments, ni plus que l'index n'en
+        // rend (≤ `total`). `with_capacity(k)` brut paniquait (« capacity
+        // overflow ») dès que `k * 16` dépassait la représentation — mesuré
+        // avec `k = i64::MAX` par les deux portes GQL (`queryNodes` et
+        // `obrain.cognitive.search`), sur un index de trois vecteurs.
+        let mut out: Vec<(NodeId, f32)> = Vec::with_capacity(k.min(total));
         for (offset, cosinus) in bruts {
             let id = NodeId(u64::from(offset));
             if let Some(ref set) = permis
