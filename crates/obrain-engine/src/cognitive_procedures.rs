@@ -27,6 +27,21 @@ use std::sync::Arc;
 
 use crate::query::plan::LogicalExpression;
 
+/// Source des candidats vectoriels de `obrain.cognitive.search`.
+///
+/// Un SEUL type, deux états : le planificateur n'a pas deux chemins à tenir
+/// d'accord. `IndexVectoriels` n'existe que si la feature `vector-index` est
+/// compilée ; sans elle, `Absente` est le seul état constructible, et la
+/// procédure REFUSE en nommant la feature manquante plutôt que de rendre un
+/// résultat vide indiscernable d'« aucun voisin ».
+pub enum SourceCandidats<'a> {
+    /// Les index vectoriels nommés de la base (feature `vector-index`).
+    #[cfg(feature = "vector-index")]
+    IndexVectoriels(&'a Arc<dyn crate::database::vector_query_nodes::IndexVectorielsNommes>),
+    /// Aucune source disponible : feature absente, ou session sans base.
+    Absente,
+}
+
 /// Checks if a procedure name matches a cognitive procedure and executes it.
 ///
 /// Returns `Some(AlgorithmResult)` if the name matched, `None` otherwise.
@@ -44,6 +59,30 @@ pub fn try_execute_cognitive_procedure(
     engine: &Arc<dyn CognitiveEngine>,
     store: Arc<dyn GraphStore>,
 ) -> Result<Option<AlgorithmResult>> {
+    try_execute_cognitive_procedure_avec_candidats(
+        resolved_name,
+        arguments,
+        engine,
+        store,
+        SourceCandidats::Absente,
+    )
+}
+
+/// Comme [`try_execute_cognitive_procedure`], avec la SOURCE des candidats
+/// vectoriels.
+///
+/// L'entrée à quatre arguments reste : elle n'a pas d'index, donc
+/// `obrain.cognitive.search` y REFUSE en nommant la source absente (au lieu de
+/// rendre un résultat vide). Le planificateur, lui, appelle celle-ci avec la
+/// poignée d'index de la session — une seule chaîne de décision, la seconde
+/// entrée n'étant que « sans source ».
+pub fn try_execute_cognitive_procedure_avec_candidats(
+    resolved_name: &str,
+    arguments: &[LogicalExpression],
+    engine: &Arc<dyn CognitiveEngine>,
+    store: Arc<dyn GraphStore>,
+    source_candidats: SourceCandidats<'_>,
+) -> Result<Option<AlgorithmResult>> {
     match resolved_name {
         "obrain.cognitive.spread" => {
             let result = execute_spread(arguments, engine, Arc::clone(&store))?;
@@ -54,7 +93,7 @@ pub fn try_execute_cognitive_procedure(
             Ok(Some(result))
         }
         "obrain.cognitive.search" => {
-            let result = execute_search(arguments, engine)?;
+            let result = execute_search(arguments, engine, source_candidats)?;
             Ok(Some(result))
         }
         "obrain.cognitive.detect_gaps" => {
@@ -553,16 +592,50 @@ fn execute_distill(
     Ok(result)
 }
 
-/// `CALL obrain.cognitive.search({query_embedding: [...], weights: {energy: 0.3, ...}, limit: 10})`
+/// `CALL obrain.cognitive.search({query_embedding: [...], index_name: '<nom>',
+///     weights: {energy: 0.3, topology: 0.3, similarity: 0.3, synapse: 0.1},
+///     limit: 10})`
+/// YIELD node_id, score, signal_similarity, signal_energy, signal_topology, signal_synapse
 ///
 /// Performs a multi-signal search combining vector similarity, energy, topology,
 /// and synapse traversal. Returns scored nodes with per-signal breakdown.
+///
+/// ── LES CANDIDATS SORTENT D'UN INDEX, PAS D'UN PLACEHOLDER ───────────────
+///
+/// `index_name` désigne l'index vectoriel NOMMÉ — le même que
+/// `db.index.vector.queryNodes` (posé par `ObrainDB::create_named_vector_index`
+/// ou `name_vector_index`) — d'où sortent les candidats. Sans lui, aucun
+/// candidat ne peut exister : la procédure le REFUSE en le nommant. Rendre
+/// zéro ligne dans ce cas serait indiscernable d'« aucun voisin », et c'est
+/// exactement le défaut que ce raccord supprime : l'embedding était parsé,
+/// validé, puis jeté, et `SearchPipeline::search` ne fabrique ses candidats
+/// QU'À partir de la liste vectorielle (énergie, topologie et synapse ne font
+/// que re-pondérer des nœuds déjà candidats — ils n'en découvrent aucun).
+///
+/// `signal_similarity` = `1 - distance` de l'index, la convention documentée
+/// de `db.index.vector.queryNodes` (cosinus, pas la forme normalisée de
+/// Neo4j).
+///
+/// ── D'OÙ VIENNENT LES AUTRES SIGNAUX ─────────────────────────────────────
+///
+/// Énergie et synapses viennent du moteur cognitif (`CognitiveEngine`) attaché
+/// à la base ; topologie du `fabric_store` quand la feature est compilée. Ces
+/// sources sont celles de la BASE, pas d'un graphe choisi par la requête : la
+/// portée effective de cette procédure sur un graphe nommé est MESURÉE par
+/// `tests/cognitive_search_candidats.rs`, pas supposée ici.
+///
+/// # Errors
+///
+/// `query_embedding` absent ou vide ; `index_name` absent ; aucune source
+/// d'index disponible (feature `vector-index` non compilée, ou session sans
+/// base) ; nom d'index inconnu ; dimension de vecteur incohérente. Un index
+/// CONNU sans voisin rend zéro ligne — ce n'est pas une erreur.
 fn execute_search(
     arguments: &[LogicalExpression],
     engine: &Arc<dyn CognitiveEngine>,
+    source_candidats: SourceCandidats<'_>,
 ) -> Result<AlgorithmResult> {
     use obrain_cognitive::search::{SearchConfig, SearchPipeline, SearchWeights};
-    use obrain_common::types::NodeId;
 
     // Parse the config map (first argument)
     let config_arg = arguments.first();
@@ -581,6 +654,31 @@ fn execute_search(
         ));
     }
 
+    // L'index est OBLIGATOIRE : c'est la source des candidats. Le refus nomme
+    // la clé manquante et ce qu'elle doit désigner.
+    let Some(nom_index) = extract_map_string(config_arg, "index_name") else {
+        return Err(Error::Internal(
+            "obrain.cognitive.search(): requires index_name (the name of a vector index, \
+             the same one db.index.vector.queryNodes accepts) — without it there is no \
+             vector candidate to re-rank, and returning an empty result would be \
+             indistinguishable from 'no neighbour'"
+                .to_string(),
+        ));
+    };
+
+    let poignee = match source_candidats {
+        #[cfg(feature = "vector-index")]
+        SourceCandidats::IndexVectoriels(poignee) => poignee,
+        SourceCandidats::Absente => {
+            return Err(Error::Internal(
+                "obrain.cognitive.search(): no vector index source on this session — either \
+                 the 'vector-index' feature is not compiled, or the session is not backed by \
+                 a database with a vector index registry"
+                    .to_string(),
+            ));
+        }
+    };
+
     // Extract optional parameters
     let limit = extract_map_int(config_arg, "limit").unwrap_or(10) as usize;
 
@@ -596,11 +694,17 @@ fn execute_search(
         ..Default::default()
     };
 
-    // For now, simulate vector candidates from query_embedding
-    // In a full integration, this would delegate to the HNSW index on ObrainDB.
-    // We create placeholder candidates — the actual vector search integration
-    // happens at the ObrainDB level when wiring the procedure.
-    let vector_candidates: Vec<(NodeId, f64)> = Vec::new();
+    // CANDIDATS : le chemin d'index EXISTANT (`chercher_par_nom`, celui de
+    // `db.index.vector.queryNodes` et de `ObrainDB::vector_search`). Il rend
+    // une DISTANCE croissante ; le pipeline attend une similarité dans [0, 1].
+    // Un nom inconnu ou un index non chargé est une ERREUR nommée par la
+    // poignée — jamais une liste vide.
+    let requete: Vec<f32> = query_embedding.iter().map(|x| *x as f32).collect();
+    let vector_candidates: Vec<(obrain_common::types::NodeId, f64)> = poignee
+        .chercher_par_nom(&nom_index, &requete, limit)?
+        .into_iter()
+        .map(|(id, distance)| (id, (1.0 - f64::from(distance)).clamp(0.0, 1.0)))
+        .collect();
 
     // Build the pipeline from cognitive engine stores
     #[allow(unused_mut)]
@@ -625,8 +729,6 @@ fn execute_search(
             pipeline = pipeline.with_fabric_store(Arc::clone(fabric_store));
         }
     }
-
-    let _ = (&query_embedding, engine);
 
     let results = pipeline.search(&vector_candidates, &search_config);
 
@@ -1145,23 +1247,64 @@ fn extract_map_string_list(arg: Option<&LogicalExpression>, key: &str) -> Option
 }
 
 /// Extracts a list of floats from a map expression argument: `{key: [1.0, 2.0]}`.
+/// Un scalaire flottant, ou sa NÉGATION.
+///
+/// Le traducteur GQL représente `-0.28` par `Unary { op: Neg, operand:
+/// Literal(Float64(0.28)) }`, pas par `Literal(Float64(-0.28))`. Un embedding
+/// réel a des composantes négatives : sans ce bras, `query_embedding` était
+/// refusé à la première coordonnée négative (mesuré — « requires
+/// query_embedding » sur un embedding valide).
+fn float_ou_negation(item: &LogicalExpression) -> Option<f64> {
+    match item {
+        LogicalExpression::Literal(Value::Float64(f)) => Some(*f),
+        LogicalExpression::Literal(Value::Int64(n)) => Some(*n as f64),
+        LogicalExpression::Unary {
+            op: crate::query::plan::UnaryOp::Neg,
+            operand,
+        } => match operand.as_ref() {
+            LogicalExpression::Literal(Value::Float64(f)) => Some(-*f),
+            LogicalExpression::Literal(Value::Int64(n)) => Some(-(*n as f64)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn extract_map_float_list(arg: Option<&LogicalExpression>, key: &str) -> Option<Vec<f64>> {
     if let Some(LogicalExpression::Map(entries)) = arg {
         for (k, v) in entries {
-            if k == key
-                && let LogicalExpression::List(items) = v
-            {
-                let mut floats = Vec::with_capacity(items.len());
-                for item in items {
-                    match item {
-                        LogicalExpression::Literal(Value::Float64(f)) => floats.push(*f),
-                        LogicalExpression::Literal(Value::Int64(n)) => {
-                            floats.push(*n as f64);
-                        }
-                        _ => return None,
-                    }
+            if k != key {
+                continue;
+            }
+            // Trois formes acceptées, parce que le chemin GQL et le chemin Rust
+            // ne produisent pas la même :
+            //   1. `LogicalExpression::List` — un appel Rust direct (forme
+            //      historique, celle des tests d'unité du module) ;
+            //   2. `Literal(Value::List)` — ce que le traducteur GQL produit
+            //      pour un littéral `[...]` ou un `$param` substitué ;
+            //   3. `Literal(Value::Vector)` — un vecteur `f32` natif.
+            // Sans 2 et 3, `obrain.cognitive.search` était IMPOSSIBLE à appeler
+            // par `CALL` : `query_embedding` n'était jamais reconnu, et la
+            // procédure répondait « requires query_embedding » à un embedding
+            // pourtant fourni. Mesuré, puis corrigé.
+            match v {
+                LogicalExpression::List(items) => {
+                    return items.iter().map(float_ou_negation).collect();
                 }
-                return Some(floats);
+                LogicalExpression::Literal(Value::List(items)) => {
+                    return items
+                        .iter()
+                        .map(|item| match item {
+                            Value::Float64(f) => Some(*f),
+                            Value::Int64(n) => Some(*n as f64),
+                            _ => None,
+                        })
+                        .collect();
+                }
+                LogicalExpression::Literal(Value::Vector(items)) => {
+                    return Some(items.iter().map(|f| f64::from(*f)).collect());
+                }
+                _ => return None,
             }
         }
     }
@@ -1392,5 +1535,103 @@ mod tests {
         assert_eq!(extract_nested_map_float(Some(&arg), "absente", "f"), None);
         assert_eq!(extract_nested_map_float(None, "poids", "f"), None);
         assert_eq!(extract_nested_map_float(Some(&int(1)), "poids", "f"), None);
+    }
+
+    // ── Formes RÉELLES de `query_embedding` selon le chemin ──────────────
+    //
+    // Un `CALL` GQL ne produit PAS la même forme qu'un appel Rust direct :
+    // le traducteur rend `-0.28` en `Unary(Neg, Literal(0.28))`, et un
+    // paramètre substitué en `Literal(Value::List)`. Ces témoins figent les
+    // quatre formes reconnues — sans eux, un embedding NÉGATIF était refusé
+    // (« requires query_embedding ») alors qu'il était fourni.
+
+    #[test]
+    fn float_ou_negation_lit_les_quatre_formes_et_refuse_le_reste() {
+        assert_eq!(float_ou_negation(&float(0.5)), Some(0.5));
+        assert_eq!(float_ou_negation(&int(3)), Some(3.0));
+        assert_eq!(
+            float_ou_negation(&LogicalExpression::Unary {
+                op: crate::query::plan::UnaryOp::Neg,
+                operand: Box::new(float(0.25)),
+            }),
+            Some(-0.25),
+            "la forme que le traducteur GQL produit pour `-0.25`"
+        );
+        assert_eq!(
+            float_ou_negation(&LogicalExpression::Unary {
+                op: crate::query::plan::UnaryOp::Neg,
+                operand: Box::new(int(2)),
+            }),
+            Some(-2.0)
+        );
+        assert_eq!(
+            float_ou_negation(&texte("pas un nombre")),
+            None,
+            "un scalaire non numérique n'est pas un flottant"
+        );
+    }
+
+    #[test]
+    fn extract_map_float_list_lit_les_trois_formes_de_liste() {
+        // 1. `LogicalExpression::List` — la forme du traducteur GQL (et d'un
+        //    appel Rust direct), avec ses coordonnées négatives.
+        let par_expressions = map(vec![(
+            "query_embedding",
+            LogicalExpression::List(vec![
+                float(0.1),
+                LogicalExpression::Unary {
+                    op: crate::query::plan::UnaryOp::Neg,
+                    operand: Box::new(float(0.4)),
+                },
+            ]),
+        )]);
+        assert_eq!(
+            extract_map_float_list(Some(&par_expressions), "query_embedding"),
+            Some(vec![0.1, -0.4])
+        );
+
+        // 2. `Literal(Value::List)` — ce que produit une substitution de
+        //    paramètre quand elle atteint la valeur d'une map.
+        let par_valeur = map(vec![(
+            "query_embedding",
+            LogicalExpression::Literal(Value::List(
+                vec![Value::Float64(0.2), Value::Int64(-3)].into(),
+            )),
+        )]);
+        assert_eq!(
+            extract_map_float_list(Some(&par_valeur), "query_embedding"),
+            Some(vec![0.2, -3.0])
+        );
+
+        // 3. `Literal(Value::Vector)` — un vecteur `f32` natif.
+        let par_vecteur = map(vec![(
+            "query_embedding",
+            LogicalExpression::Literal(Value::Vector(vec![0.5_f32, 0.25].into())),
+        )]);
+        assert_eq!(
+            extract_map_float_list(Some(&par_vecteur), "query_embedding"),
+            Some(vec![0.5, 0.25])
+        );
+
+        // Clé absente, valeur d'un autre type, ou pas de map : None.
+        assert_eq!(
+            extract_map_float_list(Some(&int(1)), "query_embedding"),
+            None
+        );
+        assert_eq!(extract_map_float_list(None, "query_embedding"), None);
+        let autre_type = map(vec![("query_embedding", texte("x"))]);
+        assert_eq!(
+            extract_map_float_list(Some(&autre_type), "query_embedding"),
+            None
+        );
+        // Liste contenant un non-numérique : None (jamais une liste partielle).
+        let melange = map(vec![(
+            "query_embedding",
+            LogicalExpression::List(vec![float(0.1), texte("x")]),
+        )]);
+        assert_eq!(
+            extract_map_float_list(Some(&melange), "query_embedding"),
+            None
+        );
     }
 }
