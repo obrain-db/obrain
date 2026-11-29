@@ -41,8 +41,19 @@ fichiers de cette archive**, revérifiées après copie :
 | `bruts.tsv` | `fb445a92bf752db29ed5f9efd5c2c75b7c10ef39c975ceff452ae42a80fa417a` |
 
 La source date le lancement à **2026-11-29T01:21:02Z** et la fin à **01:22:05Z**.
-`contexte.txt` a une empreinte propre (`e1fcc58c…`) : c'est le seul fichier dont les octets
-diffèrent de l'original, la normalisation de l'identifiant de poste y étant appliquée.
+
+**Trois** fichiers diffèrent de l'original, et par la seule normalisation décrite plus bas
+(identifiant de poste et chemins) : `contexte.txt` et les **deux journaux d'étape**. Leurs
+empreintes propres, sur les fichiers archivés, sont consignées ici :
+
+| Fichier normalisé | SHA-256 |
+|---|---|
+| `contexte.txt` | `e1fcc58c09750634db9a76d3f8c3a008a6b409a9ba5212220112b10acf727bad` |
+| `etape1-parite.log` | `d99918a0ddac62638d40194b80fb2eb06c9dce1c7b835a972db9f133b107f081` |
+| `etape2-mesure.log` | `ec08398c8fa98301eb6b25212c1008617494f8fa5b7b29dba297cda6a359595b` |
+
+Les trois autres fichiers de l'archive (`serie.tsv`, `bruts.tsv`, `fin.txt`) sont, eux,
+identiques à l'original.
 
 **Octets préservés** : `serie.tsv`, `bruts.tsv` et `fin.txt` sont copiés à l'identique.
 Seule normalisation, dans `contexte.txt` et les deux journaux : l'identifiant de poste
