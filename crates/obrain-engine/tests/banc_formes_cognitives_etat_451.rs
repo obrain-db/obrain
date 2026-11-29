@@ -865,8 +865,7 @@ fn decide_apres_settle_suit_le_posterieur_beta() {
     for (id, option, _) in &gql {
         let attendu = registre
             .option_node_id(question, option)
-            .map(|n| n.0 as i64)
-            .unwrap_or(0);
+            .map_or(0, |n| n.0 as i64);
         assert_eq!(*id, attendu, "node_id de l'option {option}");
     }
 }
