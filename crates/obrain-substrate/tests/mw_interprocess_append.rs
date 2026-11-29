@@ -265,13 +265,7 @@ fn role_ecrivain() {
         // par construction.
         w.forcer_surveillance_courses();
         annoncer("PRET");
-        // (T3, 29/11) PRET ne garantit que « descripteur OUVERT, aucune écriture
-        // encore ». Le parent de T3 attend donc un MARQUEUR posé APRÈS la première
-        // frame RÉELLEMENT écrite de CE round, via le mécanisme BORNÉ existant
-        // (attendre_fichier, plafond 30 s) — PAS Enfant::attendre, sans borne
-        // murale, où un append bloqué figerait le test. Le marqueur n'est posé que
-        // pour T3 (MW_MARQUEUR_PREMIERE défini) : T4, qui partage le mode kill,
-        // garde un enfant STRICTEMENT inchangé.
+        // T3 (MW_MARQUEUR_PREMIERE) : pose un marqueur après la 1re frame du round ; T4 inchangé.
         let marqueur = std::env::var("MW_MARQUEUR_PREMIERE").ok();
         let mut seq = 0u64;
         loop {
@@ -871,12 +865,15 @@ fn t3_kill_pendant_l_append_le_dechirement_n_existe_qu_a_la_queue() {
                 ("MW_MARQUEUR_PREMIERE", premiere.display().to_string()),
             ],
         );
-        enfant.attendre("PRET");
-        // Attendre BORNÉ (attendre_fichier, plafond 30 s) le marqueur de la
-        // PREMIÈRE frame de CE round AVANT la fenêtre d'interruption — ce n'est PAS
-        // un sommeil allongé, et l'absence du marqueur échoue en 30 s au lieu de
-        // figer le runner (Enfant::attendre n'a aucune borne murale).
-        attendre_fichier(&premiere, "la première frame écrite de ce round");
+        // Attente BORNÉE (30 s) du marqueur de la 1re frame : à l'échec, TUE le fils avant de paniquer.
+        let debut = Instant::now();
+        while !premiere.exists() {
+            if debut.elapsed() >= Duration::from_secs(30) {
+                enfant.tuer();
+                panic!("round {round} : première frame absente après 30 s");
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
         // Fenêtre serrée : quelques dizaines de microsecondes (l'enfant écrit
         // des frames de 64 Kio, donc chaque append dure bien plus longtemps
         // qu'un write de 40 octets — la fenêtre est RÉELLE).
