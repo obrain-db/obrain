@@ -5934,3 +5934,21 @@ mod tests_engram_etat_atomique {
         w.advise_zone_willneed(Zone::EngramWeights, 0, 0).unwrap();
     }
 }
+
+/// Garde de [`Writer::rollback_naissance`] : un indice hors bornes (zone
+/// tronquée, index corrompu) ne doit ni paniquer ni écrire hors zone. Le
+/// rollback est best-effort ; il ne peut pas devenir la cause d'un second
+/// incident pendant qu'il répare le premier.
+#[cfg(test)]
+mod rollback_naissance_garde_tests {
+    use super::*;
+
+    #[test]
+    fn indice_hors_bornes_rend_la_main_sans_ecrire() {
+        let sub = SubstrateFile::open_tempfile().unwrap();
+        let w = Writer::new(sub, SyncMode::Never).unwrap();
+        // `u32::MAX` : l'offset dépasse la zone des nœuds quelle que soit sa
+        // croissance — le garde doit rendre la main sans toucher au mmap.
+        w.rollback_naissance(u32::MAX);
+    }
+}
