@@ -388,6 +388,11 @@ pub(crate) fn value_to_logical_type(value: &obrain_common::types::Value) -> Logi
 ///
 /// Only handles literals, unary minus on numeric literals, and simple expressions.
 /// Returns an error for runtime-dependent expressions (variables, property accesses, etc.).
+///
+/// La négation d'un `Int64` qui n'est pas représentable (`-(i64::MIN)`, qui
+/// vaudrait `i64::MAX + 1`) est refusée par `Error::InvalidValue` : sans cette
+/// garde, `-n` panique en profil de test et boucle silencieusement sur
+/// `i64::MIN` en release. Même règle que `UnaryFilterOp::Neg` à l'exécution.
 #[cfg(any(feature = "algos", feature = "vector-index"))]
 pub(crate) fn eval_constant_expression(
     expr: &crate::query::plan::LogicalExpression,
@@ -403,7 +408,11 @@ pub(crate) fn eval_constant_expression(
         } => {
             let val = eval_constant_expression(operand)?;
             match val {
-                Value::Int64(n) => Ok(Value::Int64(-n)),
+                Value::Int64(n) => n.checked_neg().map(Value::Int64).ok_or_else(|| {
+                    Error::InvalidValue(format!(
+                        "integer overflow: -({n}) is not representable as Int64"
+                    ))
+                }),
                 Value::Float64(f) => Ok(Value::Float64(-f)),
                 _ => Err(Error::Internal("Cannot negate non-numeric value".into())),
             }
