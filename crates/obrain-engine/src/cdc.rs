@@ -916,4 +916,57 @@ mod tests {
             "résultat attendu"
         );
     }
+
+    /// (2026-11-29, tâche a60ba9b2) TÉMOIN INDÉPENDANT DE L'ORDRE : des
+    /// événements de MÊME milliseconde (et même epoch) sur la même entité,
+    /// avec des payloads distincts, doivent être relus dans l'ordre d'append
+    /// après rechargement. Sans le tri déterministe de `by_ts`, l'index
+    /// temporel réordonne ces événements (sort instable sur entrée HashMap) et
+    /// `search_conflicts`, ordre-sensible, sous-compte. Le témoin force les
+    /// timestamps égaux (au lieu d'attendre une collision d'horloge murale) et
+    /// vérifie la séquence des payloads à la réouverture (rechargement lazy).
+    #[test]
+    fn test_rechargement_preserve_ordre_meme_milliseconde() {
+        use crate::cdc_persist::CdcPersist;
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            obrain_substrate::SubstrateStore::create(dir.path().join("cdc_meme_ms")).unwrap();
+        let persist = CdcPersist::open(std::sync::Arc::new(store));
+        let n = 32i64;
+        for i in 0..n {
+            let mut before = HashMap::new();
+            before.insert("x".to_string(), Value::Int64(i));
+            let mut after = HashMap::new();
+            after.insert("x".to_string(), Value::Int64(i + 1));
+            persist
+                .append(&ChangeEvent {
+                    entity_id: EntityId::Node(NodeId::new(7)),
+                    kind: ChangeKind::Update,
+                    epoch: EpochId(1), // même epoch, comme une rafale d'écritures
+                    timestamp: 1_000,  // même milliseconde (forcée)
+                    before: Some(before),
+                    after: Some(after),
+                })
+                .unwrap();
+        }
+        // Réouverture simulée : log neuf, persistor attaché, rechargement lazy.
+        let log = CdcLog::new();
+        log.attach_persist(persist);
+        let got = log.changes_since_timestamp(0, |_| true);
+        assert_eq!(got.len(), n as usize, "aucun événement perdu au rechargement");
+        let vals: Vec<i64> = got
+            .iter()
+            .map(|e| {
+                match e.after.as_ref().and_then(|m| m.values().next()) {
+                    Some(Value::Int64(v)) => *v,
+                    other => panic!("payload attendu Int64, got {other:?}"),
+                }
+            })
+            .collect();
+        assert_eq!(
+            vals,
+            (1..=n).collect::<Vec<i64>>(),
+            "ordre d'append préservé après rechargement"
+        );
+    }
 }
