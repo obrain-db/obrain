@@ -15,7 +15,7 @@
 mod admin;
 #[cfg(feature = "cognitive")]
 pub(crate) mod annotator;
-#[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod creation;
 mod crud;
 #[cfg(feature = "embed")]

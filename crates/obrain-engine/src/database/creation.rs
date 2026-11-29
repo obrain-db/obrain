@@ -1,21 +1,21 @@
 //! Publication exclusive d'une base neuve sur un système de fichiers natif.
 
-use std::ffi::{CStr, CString};
+use std::ffi::OsString;
 use std::fs::{self, File, Permissions};
 use std::io::{self, ErrorKind};
-use std::os::fd::AsRawFd;
-use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use obrain_common::utils::error::{Error, Result};
 use obrain_substrate::SubstrateStore;
+use rustix::fs::{RenameFlags, renameat_with};
 use tempfile::TempDir;
 
 use super::ObrainDB;
 
 impl ObrainDB {
     /// Crée une base neuve au format courant sous un nom encore absent.
-    /// Disponible sous Linux GNU et macOS.
+    /// Disponible sous Linux et macOS.
     ///
     /// Le parent doit déjà exister et rester sous le contrôle de l'appelant
     /// pendant l'opération. Il faut exclure les autres écrivains susceptibles
@@ -28,7 +28,7 @@ impl ObrainDB {
     /// Pour servir la base publiée, utiliser
     /// [`open_existing_current_format`](Self::open_existing_current_format).
     ///
-    /// Si le fsync du parent échoue après renommage, l'erreur indique qu'une
+    /// Si la synchronisation des répertoires échoue après renommage, l'erreur indique qu'une
     /// base a été publiée et que sa persistance après coupure reste inconnue.
     /// La destination reste en place pour inspection.
     pub fn create_new_current_format(path: impl AsRef<Path>) -> Result<()> {
@@ -38,7 +38,7 @@ impl ObrainDB {
 
 struct Creation {
     parent: File,
-    nom: CString,
+    nom: OsString,
     staging: TempDir,
 }
 
@@ -47,8 +47,7 @@ impl Creation {
         let nom = path.file_name().ok_or_else(|| {
             io::Error::new(ErrorKind::InvalidInput, "nouveau nom de base Obrain requis")
         })?;
-        let nom =
-            CString::new(nom.as_bytes()).map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
+        let nom = nom.to_os_string();
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -91,50 +90,25 @@ impl Creation {
 
     fn publier(self) -> Result<()> {
         let source = File::open(self.staging.path())?;
-        renommer_sans_remplacer(&source, &self.parent, &self.nom)?;
-        self.parent.sync_all().map_err(|e| {
+        source.sync_all()?;
+        renameat_with(
+            &source,
+            "base",
+            &self.parent,
+            self.nom.as_os_str(),
+            RenameFlags::NOREPLACE,
+        )
+        .map_err(io::Error::from)?;
+        self.parent.sync_all().and_then(|()| source.sync_all()).map_err(|e| {
             io::Error::new(
                 e.kind(),
                 format!(
-                    "base Obrain {:?} publiée ; durabilité du nom indéterminée (fsync du parent : {e})",
+                    "base Obrain {:?} publiée ; durabilité du nom indéterminée (fsync des répertoires : {e})",
                     self.nom
                 ),
             )
         })?;
         Ok(())
-    }
-}
-
-fn renommer_sans_remplacer(source: &File, parent: &File, nom: &CStr) -> io::Result<()> {
-    // SAFETY: both descriptors remain open for the call. The names are
-    // NUL-terminated, local to those directories, and live through the call.
-    // These flags make an occupied destination an error on the two targets.
-    let resultat = unsafe {
-        #[cfg(target_os = "linux")]
-        {
-            libc::renameat2(
-                source.as_raw_fd(),
-                c"base".as_ptr(),
-                parent.as_raw_fd(),
-                nom.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        }
-        #[cfg(target_os = "macos")]
-        {
-            libc::renameatx_np(
-                source.as_raw_fd(),
-                c"base".as_ptr(),
-                parent.as_raw_fd(),
-                nom.as_ptr(),
-                libc::RENAME_EXCL,
-            )
-        }
-    };
-    if resultat == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
     }
 }
 
