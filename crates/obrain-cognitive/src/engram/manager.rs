@@ -1054,7 +1054,38 @@ impl EngramManager {
                 id.0,
                 Some(&observation_id.0),
             ) {
-                Ok(true) => Ok(FormationNative::Replayed { engram_id: id }),
+                Ok(true) => {
+                    // Le manager qui REJOUE (par ex. attaché avant la formation par
+                    // un autre manager) doit pouvoir UTILISER l'engramme : on
+                    // l'installe dans son cache depuis le slot, sous le verrou
+                    // d'engramme. `activer` ne peut ici que rendre `DejaAttestee`
+                    // (incarnation vivante, propriétaire et slot déjà vérifiés) :
+                    // aucune écriture. Toute autre issue est un état inattendu
+                    // (l'incarnation a changé entre-temps), refusé nommément.
+                    let verrou = self.verrou_engramme(id);
+                    let _garde = verrou.lock();
+                    match super::formation_native::activer(
+                        &self.store,
+                        id,
+                        &ensemble,
+                        observation_id,
+                    )? {
+                        super::formation_native::Activation::DejaAttestee => {}
+                        autre => {
+                            return Err(FormationNativeError::Incoherent(format!(
+                                "rejeu d'une formation confirmée : activation inattendue ({autre:?})"
+                            )));
+                        }
+                    }
+                    if let Some(engram) = self.store.get(id)
+                        && engram.spectral_signature.is_empty()
+                    {
+                        let signature = self.spectral.encode(&engram.ensemble);
+                        self.vector_index.upsert(&id.to_string(), &signature);
+                        self.store.rehydrate_signature(id, signature);
+                    }
+                    Ok(FormationNative::Replayed { engram_id: id })
+                }
                 Ok(false) => match super::incarnation::lier(&natif, id.0) {
                     super::incarnation::Liaison::Retiree(_) => {
                         Err(FormationNativeError::Retiree(id))

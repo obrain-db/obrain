@@ -13,7 +13,7 @@ use obrain_cognitive::engram::{
     AbandonOutcome, AtomicEventLedger, CognitiveObservationAdapter, EngramId, EngramManager,
     EngramManagerConfig, FormationNative, FormationNativeError, FormationNativeEtat,
     InMemoryAtomicEventLedger, LedgerOutcome, ObservationDefinition, ObservationId,
-    ObservationOutcome, ResolvedState, SourceRevision, SubstrateAtomicEventLedger,
+    ObservationOutcome, ResolvedState, RevisionError, SourceRevision, SubstrateAtomicEventLedger,
 };
 use obrain_common::types::{NodeId, Value};
 use obrain_core::graph::GraphStoreMut;
@@ -680,4 +680,64 @@ fn registre_en_erreur_ou_refusant_l_ack_n_annonce_pas_de_succes() {
         Some(FormationNativeEtat::Reservee(EngramId(1))),
         "jamais confirmée"
     );
+}
+
+/// REJEU par un SECOND manager (attaché AVANT la formation, donc au cache qui
+/// l'ignore) : l'engramme rendu doit lui être UTILISABLE — présent dans son cache
+/// et révisable — pas seulement un identifiant.
+#[test]
+fn le_rejeu_par_un_second_manager_rend_un_engramme_revisable() {
+    let store = magasin(4);
+    let (a, b) = (manager_natif(&store), manager_natif(&store));
+    let FormationNative::Formed { engram_id } =
+        a.form_native(obs(33), &[NodeId(1), NodeId(2)]).unwrap()
+    else {
+        panic!("Formed attendu");
+    };
+    assert!(
+        b.store().get(engram_id).is_none(),
+        "le cache de B ignore l'engramme formé par A"
+    );
+    assert_eq!(
+        b.form_native(obs(33), &[NodeId(1), NodeId(2)]).unwrap(),
+        FormationNative::Replayed { engram_id }
+    );
+    assert!(
+        b.store().get(engram_id).is_some(),
+        "le rejeu installe l'engramme dans le cache de B"
+    );
+    let (issue, _) = b
+        .revise_with_id(obs(133), engram_id, &[NodeId(3)], 0.5, SourceRevision(0))
+        .expect("B révise l'engramme rejoué");
+    assert!(
+        matches!(issue, ObservationOutcome::Applied { .. }),
+        "{issue:?}"
+    );
+    assert_eq!(nb_incarnations(&store), 1, "toujours une seule incarnation");
+}
+
+/// Réviser avec l'identité d'une FORMATION native est un refus, jamais un faux
+/// succès ni un second effet.
+#[test]
+fn une_revision_sur_l_identite_d_une_formation_native_est_refusee() {
+    let store = magasin(3);
+    let m = manager_natif(&store);
+    let FormationNative::Formed { engram_id } =
+        m.form_native(obs(34), &[NodeId(1), NodeId(2)]).unwrap()
+    else {
+        panic!("Formed attendu");
+    };
+    // Même identité, même définition que la formation (erreur de prédiction 0).
+    match m.revise_with_id(
+        obs(34),
+        engram_id,
+        &[NodeId(1), NodeId(2)],
+        0.0,
+        SourceRevision(0),
+    ) {
+        Err(RevisionError::PersistenceFailed(_) | RevisionError::ValidationFailed(_)) => {}
+        autre => panic!("refus attendu, reçu {autre:?}"),
+    }
+    assert_eq!(m.store().get(engram_id).unwrap().revision, 0, "aucun effet");
+    assert_eq!(nb_incarnations(&store), 1);
 }
