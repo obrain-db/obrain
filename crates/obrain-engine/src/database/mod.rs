@@ -17,6 +17,8 @@ mod admin;
 pub(crate) mod annotator;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod creation;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use creation::ErreurCreationBase;
 mod crud;
 #[cfg(feature = "embed")]
 mod embed;

@@ -6,12 +6,30 @@ use std::io::{self, ErrorKind};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 
-use obrain_common::utils::error::{Error, Result};
+use obrain_common::utils::error::{Error, Result as ResultObrain};
 use obrain_substrate::SubstrateStore;
 use rustix::fs::{RenameFlags, renameat_with};
 use tempfile::TempDir;
 
 use super::ObrainDB;
+
+/// Échec du provisionnement d'une nouvelle base native.
+#[derive(Debug, thiserror::Error)]
+pub enum ErreurCreationBase {
+    /// Le renommage n'a pas eu lieu. La destination a été préservée.
+    #[error("provisionnement Obrain avant publication : {0}")]
+    AvantPublication(#[from] Error),
+    /// Le renommage a réussi, puis un fsync de répertoire a échoué.
+    /// La base visible doit rester en place le temps de vérifier son état.
+    #[error("base Obrain publiée ; durabilité du nom indéterminée : {0}")]
+    PublieeMaisNonConfirmee(#[source] io::Error),
+}
+
+impl From<io::Error> for ErreurCreationBase {
+    fn from(error: io::Error) -> Self {
+        Self::AvantPublication(error.into())
+    }
+}
 
 impl ObrainDB {
     /// Crée une base neuve au format courant sous un nom encore absent.
@@ -28,10 +46,12 @@ impl ObrainDB {
     /// Pour servir la base publiée, utiliser
     /// [`open_existing_current_format`](Self::open_existing_current_format).
     ///
-    /// Si la synchronisation des répertoires échoue après renommage, l'erreur indique qu'une
-    /// base a été publiée et que sa persistance après coupure reste inconnue.
-    /// La destination reste en place pour inspection.
-    pub fn create_new_current_format(path: impl AsRef<Path>) -> Result<()> {
+    /// Si un fsync échoue après renommage, l'erreur
+    /// [`ErreurCreationBase::PublieeMaisNonConfirmee`] identifie la base visible
+    /// dont la persistance après coupure reste inconnue. Le nom est conservé.
+    /// Une interruption brutale avant le renommage peut laisser un staging
+    /// privé voisin. Cette méthode ne reprend jamais un staging antérieur.
+    pub fn create_new_current_format(path: impl AsRef<Path>) -> Result<(), ErreurCreationBase> {
         Creation::preparer(path.as_ref())?.publier()
     }
 }
@@ -43,7 +63,7 @@ struct Creation {
 }
 
 impl Creation {
-    fn preparer(path: &Path) -> Result<Self> {
+    fn preparer(path: &Path) -> ResultObrain<Self> {
         let nom = path.file_name().ok_or_else(|| {
             io::Error::new(ErrorKind::InvalidInput, "nouveau nom de base Obrain requis")
         })?;
@@ -89,7 +109,17 @@ impl Creation {
         })
     }
 
-    fn publier(self) -> Result<()> {
+    fn publier(self) -> Result<(), ErreurCreationBase> {
+        self.publier_avec(|parent, staging| {
+            parent.sync_all()?;
+            staging.sync_all()
+        })
+    }
+
+    fn publier_avec(
+        self,
+        synchroniser: impl FnOnce(&File, &File) -> io::Result<()>,
+    ) -> Result<(), ErreurCreationBase> {
         let source = File::open(self.staging.path())?;
         source.sync_all()?;
         renameat_with(
@@ -100,16 +130,7 @@ impl Creation {
             RenameFlags::NOREPLACE,
         )
         .map_err(io::Error::from)?;
-        self.parent.sync_all().and_then(|()| source.sync_all()).map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!(
-                    "base Obrain {:?} publiée ; durabilité du nom indéterminée (fsync des répertoires : {e})",
-                    self.nom
-                ),
-            )
-        })?;
-        Ok(())
+        synchroniser(&self.parent, &source).map_err(ErreurCreationBase::PublieeMaisNonConfirmee)
     }
 }
 
@@ -131,7 +152,7 @@ mod tests {
         let meta = fs::read(cible.join("substrate.meta")).unwrap();
         assert!(matches!(
             reservation.publier(),
-            Err(Error::Io(e)) if e.kind() == ErrorKind::AlreadyExists
+            Err(ErreurCreationBase::AvantPublication(Error::Io(e))) if e.kind() == ErrorKind::AlreadyExists
         ));
         assert_eq!(fs::read(cible.join("substrate.meta")).unwrap(), meta);
         let rouverte = ObrainDB::open_existing_current_format(&cible).unwrap();
@@ -142,7 +163,7 @@ mod tests {
         fs::create_dir(&vide).unwrap();
         assert!(matches!(
             ObrainDB::create_new_current_format(&vide),
-            Err(Error::Io(e)) if e.kind() == ErrorKind::AlreadyExists
+            Err(ErreurCreationBase::AvantPublication(Error::Io(e))) if e.kind() == ErrorKind::AlreadyExists
         ));
         assert_eq!(fs::read_dir(&vide).unwrap().count(), 0);
 
@@ -153,6 +174,23 @@ mod tests {
             0o700
         );
         let db = ObrainDB::open_existing_current_format(&neuve).unwrap();
+        assert_eq!(db.node_count(), 0);
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn lechec_de_synchronisation_apres_rename_identifie_la_base_publiee() {
+        let dir = tempfile::tempdir().unwrap();
+        let cible = dir.path().join("base");
+        let creation = Creation::preparer(&cible).unwrap();
+        let erreur = creation
+            .publier_avec(|_, _| Err(io::Error::from_raw_os_error(libc::EIO)))
+            .unwrap_err();
+        assert!(matches!(
+            erreur,
+            ErreurCreationBase::PublieeMaisNonConfirmee(e) if e.raw_os_error() == Some(libc::EIO)
+        ));
+        let db = ObrainDB::open_existing_current_format(&cible).unwrap();
         assert_eq!(db.node_count(), 0);
         db.close().unwrap();
     }
