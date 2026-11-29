@@ -153,11 +153,12 @@ fn cognitive_search_une_limite_negative_est_refusee_en_la_nommant() {
 #[test]
 fn cognitive_search_un_flottant_negatif_est_refuse_en_le_nommant() {
     let db = base();
-    for forme in ["-2.5", "-2.0"] {
+    // Le refus rend la valeur par `format!("-{f}")` : `2.0_f64` s'affiche « 2 ».
+    for (forme, rendu) in [("-2.5", "-2.5"), ("-2.0", "-2")] {
         let message = cognitive_search(&db, forme).expect_err("un flottant négatif est un refus");
         assert!(
-            message.contains("limit") && message.contains(&forme[1..]),
-            "le refus nomme la clé et la valeur reçue ({forme}) : {message}"
+            message.contains("limit") && message.contains(rendu),
+            "le refus nomme la clé et la valeur reçue ({forme} → {rendu}) : {message}"
         );
     }
 }
