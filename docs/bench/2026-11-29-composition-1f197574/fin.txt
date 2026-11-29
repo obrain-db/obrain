@@ -1,0 +1,3 @@
+etape1 rc=0
+etape2 rc=0
+termine

@@ -1,0 +1,7 @@
+date_lancement: 2026-11-29T01:21:02Z
+sha: 1f19757438fbe1e997ebc42430d67b38562a0d8d
+hote: dgx-aarch64 Linux 6.17.0-1029-nvidia aarch64
+rustc: rustc 1.100.0 (0ef1bc386 2026-11-09)
+features: algos
+charge_avant: 5.26
+charge_apres: 5.15

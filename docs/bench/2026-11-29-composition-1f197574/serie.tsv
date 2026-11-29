@@ -1,0 +1,9 @@
+forme	mode	graine	n	p50_us	p95_us	p99_us	sha	hote
+gql:composition.definition	repete	20261129	200	40.048	44.752	59.744	1f19757438fbe1e997ebc42430d67b38562a0d8d	dgx-aarch64
+rust:read_spec	repete	20261129	200	8.416	8.608	10.832	1f19757438fbe1e997ebc42430d67b38562a0d8d	dgx-aarch64
+gql:composition.resolve	repete	20261129	200	18.272	18.752	22.352	1f19757438fbe1e997ebc42430d67b38562a0d8d	dgx-aarch64
+rust:resolve	repete	20261129	200	9.536	9.680	10.576	1f19757438fbe1e997ebc42430d67b38562a0d8d	dgx-aarch64
+gql:composition.key	repete	20261129	200	23.424	24.448	35.760	1f19757438fbe1e997ebc42430d67b38562a0d8d	dgx-aarch64
+gql:composition.list	repete	20261129	200	10.400	10.640	14.944	1f19757438fbe1e997ebc42430d67b38562a0d8d	dgx-aarch64
+gql:composition.resolve(base neuve, modele+résolution)	premier_appel	20261129	20	53536.829	55454.689	56297.347	1f19757438fbe1e997ebc42430d67b38562a0d8d	dgx-aarch64
+gql:plat(projection, même ensemble)	repete	20261129	200	9.296	9.760	15.472	1f19757438fbe1e997ebc42430d67b38562a0d8d	dgx-aarch64

@@ -1,0 +1,266 @@
+admission: cargo/rustc/clippy=0 libre=107G charge1=5.26
+warning: unused workspace dependency `aes-gcm`
+  --> Cargo.toml:87:1
+   |
+87 | aes-gcm = "0.10"
+   | ^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `aes-gcm`
+warning: unused workspace dependency `argon2`
+  --> Cargo.toml:88:1
+   |
+88 | argon2 = "0.5"
+   | ^^^^^^
+   |
+help: consider removing the workspace dependency `argon2`
+warning: unused workspace dependency `bcrypt`
+  --> Cargo.toml:77:1
+   |
+77 | bcrypt = "0.16"
+   | ^^^^^^
+   |
+help: consider removing the workspace dependency `bcrypt`
+warning: unused workspace dependency `ed25519-dalek`
+   --> Cargo.toml:104:1
+    |
+104 | ed25519-dalek = "2"
+    | ^^^^^^^^^^^^^
+    |
+help: consider removing the workspace dependency `ed25519-dalek`
+warning: unused workspace dependency `hex`
+  --> Cargo.toml:92:1
+   |
+92 | hex = "0.4"
+   | ^^^
+   |
+help: consider removing the workspace dependency `hex`
+warning: unused workspace dependency `hkdf`
+  --> Cargo.toml:89:1
+   |
+89 | hkdf = "0.12"
+   | ^^^^
+   |
+help: consider removing the workspace dependency `hkdf`
+warning: unused workspace dependency `obrain`
+  --> Cargo.toml:42:1
+   |
+42 | obrain = { path = "crates/obrain", version = "0.0.1" }
+   | ^^^^^^
+   |
+help: consider removing the workspace dependency `obrain`
+warning: unused workspace dependency `rustls`
+  --> Cargo.toml:97:1
+   |
+97 | rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+   | ^^^^^^
+   |
+help: consider removing the workspace dependency `rustls`
+warning: unused workspace dependency `rustls-pemfile`
+  --> Cargo.toml:98:1
+   |
+98 | rustls-pemfile = "2.2"
+   | ^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `rustls-pemfile`
+warning: unused workspace dependency `webpki-roots`
+  --> Cargo.toml:99:1
+   |
+99 | webpki-roots = "1.0"
+   | ^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `webpki-roots`
+warning: unused workspace dependency `zeroize`
+  --> Cargo.toml:90:1
+   |
+90 | zeroize = "1"
+   | ^^^^^^^
+   |
+help: consider removing the workspace dependency `zeroize`
+warning: unused field `description` in `workspace.package`
+  --> Cargo.toml:34:1
+   |
+34 | description = "A high-performance, embeddable graph database with support for LPG RDF and all major graph query languages."
+   | ^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_package_fields` is set to `warn` by default
+help: consider removing the field `workspace.package.description`
+warning: workspace (manifest) generated 12 warnings
+warning: missing `[lints]` to inherit `[workspace.lints]`
+   --> crates/obrain-indexer/Cargo.toml
+    = note: `cargo::missing_lints_inheritance` is set to `warn` by default
+help: to inherit `workspace.lints, add:
+    |
+112 ~ tempfile.workspace = true
+113 + [lints]
+114 + workspace = true
+    |
+help: to clarify your intent to not inherit, add:
+    |
+112 ~ tempfile.workspace = true
+113 + [lints]
+    |
+warning: `obrain-indexer` (manifest) generated 1 warning
+warning: missing `[lints]` to inherit `[workspace.lints]`
+  --> crates/obrain-web/Cargo.toml
+   = note: `cargo::missing_lints_inheritance` is set to `warn` by default
+help: to inherit `workspace.lints, add:
+   |
+54 ~ wasm-opt = false
+55 + [lints]
+56 + workspace = true
+   |
+help: to clarify your intent to not inherit, add:
+   |
+54 ~ wasm-opt = false
+55 + [lints]
+   |
+warning: `obrain-web` (manifest) generated 1 warning
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling libc v0.2.191
+   Compiling cfg-if v1.0.5
+   Compiling crossbeam-utils v0.8.23
+   Compiling serde_core v1.0.229
+   Compiling serde v1.0.229
+   Compiling once_cell v1.21.4
+   Compiling crossbeam-epoch v0.9.21
+   Compiling crossbeam-deque v0.8.8
+   Compiling memchr v2.8.3
+   Compiling parking_lot_core v0.9.12
+   Compiling smallvec v1.16.6
+   Compiling typenum v1.20.1
+   Compiling scopeguard v1.2.0
+   Compiling either v1.19.0
+   Compiling rayon-core v1.13.0
+   Compiling equivalent v1.0.3
+   Compiling regex-syntax v0.8.12
+   Compiling lock_api v0.4.14
+   Compiling allocator-api2 v0.2.21
+   Compiling foldhash v0.2.0
+   Compiling virtue v0.0.18
+   Compiling thiserror v2.0.21
+   Compiling tracing-core v0.1.36
+   Compiling bytes v1.12.2
+   Compiling aho-corasick v1.1.5
+   Compiling hashbrown v0.17.2
+   Compiling hashbrown v0.14.5
+   Compiling pin-project-lite v0.2.17
+   Compiling zmij v1.0.23
+   Compiling unty v0.0.4
+   Compiling web-time v1.1.0
+   Compiling serde_json v1.0.154
+   Compiling tinyvec v1.13.3
+   Compiling const-oid v0.10.2
+   Compiling hybrid-array v0.4.15
+   Compiling zerocopy v0.8.63
+   Compiling byteorder v1.5.0
+   Compiling crc32fast v1.5.6
+   Compiling bincode_derive v2.0.1
+   Compiling bumpalo v3.20.4
+   Compiling crossbeam-channel v0.5.17
+   Compiling crossbeam-queue v0.3.14
+   Compiling unicode-normalization v0.1.26
+   Compiling indexmap v2.14.2
+   Compiling block-buffer v0.12.1
+   Compiling crypto-common v0.2.2
+   Compiling autocfg v1.5.1
+   Compiling find-msvc-tools v0.1.15
+   Compiling itoa v1.0.18
+   Compiling syn v3.0.9
+   Compiling syn v2.0.119
+   Compiling regex-automata v0.4.19
+   Compiling shlex v2.0.1
+   Compiling crossbeam v0.8.5
+   Compiling cpufeatures v0.3.1
+   Compiling cc v1.10.0
+   Compiling memmap2 v0.9.12
+   Compiling num-traits v0.2.19
+   Compiling fs2 v0.4.3
+   Compiling twox-hash v2.1.5
+   Compiling getrandom v0.4.3
+   Compiling anyhow v1.0.105
+   Compiling digest v0.11.3
+   Compiling rustix v1.1.6
+   Compiling dashmap v6.2.1
+   Compiling parking_lot v0.12.5
+   Compiling sha2 v0.11.2
+   Compiling rayon v1.12.0
+   Compiling ciborium-io v0.2.2
+   Compiling plotters-backend v0.3.7
+   Compiling linux-raw-sys v0.12.1
+   Compiling clap_lex v1.1.1
+   Compiling bitflags v2.13.2
+   Compiling anstyle v1.0.14
+   Compiling clap_builder v4.6.7
+   Compiling plotters-svg v0.3.7
+   Compiling itertools v0.13.0
+   Compiling log v0.4.34
+   Compiling same-file v1.0.6
+   Compiling lazy_static v1.5.1
+   Compiling fastrand v2.5.0
+   Compiling cast v0.3.0
+   Compiling tracing-log v0.2.0
+   Compiling sharded-slab v0.1.7
+   Compiling walkdir v2.5.0
+   Compiling page_size v0.6.0
+   Compiling regex v1.13.2
+   Compiling alloca v0.4.0
+   Compiling plotters v0.3.7
+   Compiling thread_local v1.1.10
+   Compiling oorandom v11.1.5
+   Compiling nu-ansi-term v0.50.3
+   Compiling anes v0.1.6
+   Compiling criterion-plot v0.8.2
+   Compiling tracing-subscriber v0.3.23
+   Compiling tempfile v3.27.0
+   Compiling clap v4.6.7
+   Compiling serde_derive v1.0.229
+   Compiling thiserror-impl v2.0.21
+   Compiling tokio-macros v2.7.2
+   Compiling zerocopy-derive v0.8.63
+   Compiling tracing-attributes v0.1.31
+   Compiling bytemuck_derive v1.12.1
+   Compiling tokio v1.54.1
+   Compiling tracing v0.1.44
+   Compiling bytemuck v1.25.2
+   Compiling arcstr v1.2.0
+   Compiling bincode v2.0.1
+   Compiling tinytemplate v1.2.1
+   Compiling obrain-common v0.0.1 (<banc>/comp-1f197574/crates/obrain-common)
+   Compiling obrain-core v0.0.1 (<banc>/comp-1f197574/crates/obrain-core)
+   Compiling half v2.7.1
+   Compiling ciborium-ll v0.2.2
+   Compiling ciborium v0.2.2
+   Compiling criterion v0.8.2
+   Compiling obrain-substrate v0.0.1 (<banc>/comp-1f197574/crates/obrain-substrate)
+   Compiling obrain-adapters v0.0.1 (<banc>/comp-1f197574/crates/obrain-adapters)
+   Compiling obrain-engine v0.0.1 (<banc>/comp-1f197574/crates/obrain-engine)
+   Compiling obrain-bases-banc v0.0.1 (<banc>/comp-1f197574/crates/obrain-bases-banc)
+warning: unused import: `Relation`
+  --> crates/obrain-engine/tests/banc_composition_gql.rs:32:72
+   |
+32 | use obrain_engine::composition::{ChildRef, Composition, KnowledgeSpec, Relation};
+   |                                                                        ^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `obrain-engine` (test "banc_composition_gql") generated 1 warning (run `cargo fix --test "banc_composition_gql" -p obrain-engine` to apply 1 suggestion)
+    Finished `test` profile [optimized + debuginfo] target(s) in 25.31s
+     Running tests/banc_composition_gql.rs (target/debug/build/obrain-engine/eae52dff25cf588b/out/banc_composition_gql-eae52dff25cf588b)
+
+running 9 tests
+test definition_parite_et_diamant ... ok
+test erreurs_nommees_et_arite ... ok
+test fixture_est_valide ... ok
+test key_parite_et_definition_vide ... ok
+test list_parite_borne_et_pagination ... ok
+test mesure_composition ... CHRONO NON AUTORISE : mesure_composition (OBRAIN_MESURE_COMPOSITION absent)
+ok
+test plat_et_factorise_donnent_le_meme_resultat ... ok
+test reouverture_parite ... ok
+test resolve_parite_et_projection ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.85s
+
