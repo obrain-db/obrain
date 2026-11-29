@@ -635,6 +635,10 @@ fn le_commit_observe_survit_au_sigkill_meme_sans_la_queue_cognitive_du_wal() {
             .expect("la frame TxCommit de ce commit doit exister")
     };
 
+    // Fenêtre documentée : entre le début de la frame TxCommit (négatif) et D_ack,
+    // le commit n'est pas encore couvert par la ligne durable à l'instant de la
+    // coupure ; à partir de D_ack il l'est. Cette fenêtre est mesurée pour CE
+    // commit, sans extrapolation à d'autres tailles ni à la garantie cognitive.
     // Trois coupures de la même copie (SIGKILL puis WAL ramené à une borne) :
     //   avant_txcommit : juste avant la frame du commit (il n'est pas acquitté durable) ;
     //   ack            : D_ack (frontière de l'acquittement) ;
@@ -666,17 +670,22 @@ fn le_commit_observe_survit_au_sigkill_meme_sans_la_queue_cognitive_du_wal() {
             .expect("requête sur le commit récupéré")
             .rows;
         eprintln!("coupure {nom} (WAL={longueur_wal} octets) : noeuds={noeuds} liens={liens:?}");
-        // Atomicité : jamais une moitié de commit (un nœud sans son lien attendu).
-        assert!(
-            noeuds == 0 || noeuds == 2,
-            "coupure {nom} : commit partiel ({noeuds} nœuds)"
+        // Verdicts EXACTS, par coupure (mesurés sur b8eea17d) :
+        //   avant_txcommit : aucun nœud, aucun lien : le commit est absent entièrement ;
+        //   ack / final    : deux nœuds et le lien 17→29 : le commit est entier.
+        // Toute autre forme (un nœud seul, des nœuds sans lien) est une régression.
+        let (noeuds_attendus, liens_attendus) = if nom == "avant_txcommit" {
+            (0, Vec::new())
+        } else {
+            (2, vec![vec![Value::Int64(17), Value::Int64(29)]])
+        };
+        assert_eq!(
+            noeuds, noeuds_attendus,
+            "coupure {nom} (WAL={longueur_wal}) : nombre de nœuds inattendu"
         );
-        if nom != "avant_txcommit" {
-            assert_eq!(
-                liens,
-                vec![vec![Value::Int64(17), Value::Int64(29)]],
-                "coupure {nom} : commit acquitté durable absent"
-            );
-        }
+        assert_eq!(
+            liens, liens_attendus,
+            "coupure {nom} (WAL={longueur_wal}) : liens inattendus"
+        );
     }
 }
