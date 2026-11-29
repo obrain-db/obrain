@@ -216,13 +216,20 @@ fn enfant_ecrivain(dir: &Path, n: u64) -> ! {
 /// lesquels `append` a rendu `Ok`. C'est le certificat de non-perte : « Ok » est
 /// la promesse que le substrat fait à son appelant, et rien ne doit pouvoir
 /// l'annuler après coup.
-fn enfant_rafale(wal: &Path, sortie: &Path, arret: &Path, drapeau: &Path) -> ! {
+fn enfant_rafale(wal: &Path, sortie: &Path, arret: &Path, drapeau: &Path, derniere: &Path) -> ! {
     let w = WalWriter::open(wal, SyncMode::Never, ANCRE_INITIALE).expect("ouvrir le WAL");
     w.coordination(CoordinationAppend::OAppend);
     let mut ok: Vec<u64> = Vec::new();
     let _ = std::fs::write(drapeau, b"go");
     let debut = Instant::now();
     let mut i: u64 = 0;
+    // Compte des appends RÉUSSIS depuis que le parent a SIGNALÉ la fin de sa
+    // dernière troncature (`derniere`) : c'est le suffixe qui survivra à l'audit.
+    // On ne compte que les appends POSTÉRIEURS au signal — ceux d'avant sont déjà
+    // emportés par la dernière troncature, et les dépiler ici satisferait la garde
+    // `>50` sans garantir un suffixe substantiel.
+    let mut depuis_derniere: u64 = 0;
+    let mut acquitte = false;
     // Borne de sécurité (30 s) : une rafale ne doit jamais bloquer la suite de
     // tests si le parent meurt avant d'écrire le drapeau d'arrêt.
     while !arret.exists() && debut.elapsed() < Duration::from_secs(30) {
@@ -238,6 +245,13 @@ fn enfant_rafale(wal: &Path, sortie: &Path, arret: &Path, drapeau: &Path) -> ! {
         };
         if w.append(rec).is_ok() {
             ok.push(i);
+            if derniere.exists() {
+                depuis_derniere += 1;
+                if !acquitte && depuis_derniere > 50 {
+                    annoncer(&format!("ACK {}", depuis_derniere));
+                    acquitte = true;
+                }
+            }
         }
         i += 1;
     }
@@ -727,8 +741,9 @@ fn t7_checkpoint_concurrent_ne_laisse_ni_trou_ni_frame_illisible() {
         let sortie = PathBuf::from(env_obligatoire("MWB_SORTIE"));
         let arret = PathBuf::from(env_obligatoire("MWB_ARRET"));
         let drapeau = PathBuf::from(env_obligatoire("MWB_DRAPEAU"));
+        let derniere = PathBuf::from(env_obligatoire("MWB_DERNIERE"));
         match r.as_str() {
-            "rafale" => enfant_rafale(&wal, &sortie, &arret, &drapeau),
+            "rafale" => enfant_rafale(&wal, &sortie, &arret, &drapeau, &derniere),
             autre => panic!("rôle inconnu {autre}"),
         }
     }
@@ -737,6 +752,7 @@ fn t7_checkpoint_concurrent_ne_laisse_ni_trou_ni_frame_illisible() {
     let sortie = td.path().join("certificat-ok");
     let arret = td.path().join("arret");
     let drapeau = td.path().join("rafale-partie");
+    let derniere = td.path().join("derniere-troncature");
 
     let mut enfant = Enfant::lancer(
         "t7_checkpoint_concurrent_ne_laisse_ni_trou_ni_frame_illisible",
@@ -746,6 +762,7 @@ fn t7_checkpoint_concurrent_ne_laisse_ni_trou_ni_frame_illisible() {
             ("MWB_SORTIE", sortie.display().to_string()),
             ("MWB_ARRET", arret.display().to_string()),
             ("MWB_DRAPEAU", drapeau.display().to_string()),
+            ("MWB_DERNIERE", derniere.display().to_string()),
         ],
     );
     attendre_fichier(&drapeau, "la rafale");
@@ -772,8 +789,12 @@ fn t7_checkpoint_concurrent_ne_laisse_ni_trou_ni_frame_illisible() {
         std::thread::sleep(Duration::from_micros(200));
     }
     // La rafale continue APRÈS la dernière troncature : c'est elle qui donne le
-    // suffixe contigu auditable.
-    std::thread::sleep(Duration::from_millis(40));
+    // suffixe contigu auditable. Au lieu d'un sommeil calendaire (40 ms) qui
+    // dépend de la vitesse de la machine, on SIGNALE la fin de la dernière
+    // troncature puis on attend l'ACQUITTEMENT de l'enfant — au moins 51 appends
+    // réussis POSTÉRIEURS à ce signal, donc un suffixe substantiel garanti.
+    std::fs::write(&derniere, b"go").expect("signaler la fin des troncatures");
+    enfant.attendre_ligne("ACK ");
     std::fs::write(&arret, b"stop").expect("signaler l'arrêt");
 
     let n_ok: u64 = enfant.attendre_ligne("OK ").parse().expect("compte Ok");
