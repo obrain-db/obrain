@@ -1,17 +1,20 @@
 # Référence des formes GQL cognitives d'Obrain
 
-> **SHA relu** : `b8eea17d8fa8c9e9c1181878006923b2d15db8e7` (origin/main, 2026-11-29).
-> **Révision du document** : r4 — ajoute la **première série chronométrée**
+> **SHA relu** : `e9566e8360d37a05f9508b6ff7637df0fcea7990` (origin/main, 2026-11-29,
+> squash de #462) ; les relectures de forme antérieures citent leur propre SHA.
+> **Révision du document** : r5 — rejoue la **parité** sur `main` avec la correction de
+> multiplicité CDC (#462) : **14 verts**. r4 avait ajouté la **première série chronométrée**
 > (classe *exploratoire*), mesurée au SHA `f3812527`, brute archivée sous
 > `docs/bench/` ; r3 avait aligné les exemples sur les **chaînes exactes jouées**
 > par le banc.
 >
-> **Deux états à ne pas confondre.** (a) **Parité** : passage **identifiant**
-> (arbre propre, SHA `5bb19f98`) → **11 verts, 3 rouges**, 102,79 s ; les trois
-> rouges sont des écarts moteur confiés au lot de correction (`PO` a60ba9b2),
-> assertions conservées et mesurées. (b) **Chrono** : 34 séries au SHA identifiant
-> `f3812527`, sur les **familles indépendantes seulement** — les trois écarts sont
-> donc **hors de cette série**, qui ne les mesure ni ne les masque.
+> **Deux états à ne pas confondre.** (a) **Parité** : passage **identifiant** sur
+> `main` `e9566e83` (tête de la branche `2db8bef4`, arbre propre) → **14 verts, 0 rouge**,
+> 75,60 s ; avant #462, le passage identifiant `5bb19f98` donnait **11 verts, 3 rouges**
+> (historique conservé plus bas), assertions inchangées entre les deux. (b) **Chrono** : 34
+> séries au SHA identifiant `f3812527`, **mesurées avant** #462, sur les **familles
+> indépendantes seulement** : elles ne portent pas sur le code corrigé et ne sont pas
+> rejouées ici.
 > Voir [§ Mesures](#mesures-état-au-29-11).
 
 ## Légende des statuts
@@ -287,8 +290,10 @@ Exemples dont les colonnes sont **TEST/README** : `CALL obrain.pagerank({damping
 
 ### 13.1 État de l'exposition
 
-Le commit candidat `cf6864c3` (base `48e7e345`, lot `d5303629`) expose la composition
-en GQL. **Il n'est pas sur la branche de ce document** (`b8eea17d`) : rien de cette
+L'exposition est au commit **`cf6864c3`** (base `48e7e345`, lot `d5303629`) ; son
+**contrat** est corrigé au commit **`4d6171ad`**, tête de #455 (**13/13 témoins ciblés
+verts** : coût réel de `list`, pagination prouvée jusqu'à épuisement, erreurs
+requalifiées). Les deux commits sont absents de la branche de ce document. **Il n'est pas sur la branche de ce document** (`b8eea17d`) : rien de cette
 section n'a donc été exécuté ici. Statut de chaque ligne : **RELU au SHA** — source
 `crates/obrain-engine/src/composition_procedure.rs` et témoins
 `crates/obrain-engine/tests/composition_gql.rs` (13 tests), lus au commit, jamais édités.
@@ -321,9 +326,26 @@ section n'a donc été exécuté ici. Statut de chaque ligne : **RELU au SHA** �
   quand la définition est **vide** (aucun membre, aucune sous-connaissance, aucune
   relation). La structure est **validée** (`read_spec`) avant d'être nommée : une clé
   persistée qui ne correspond pas au graphe est refusée (`KeyDivergence`).
-- **`list`** : paginé, borné **dans la collecte** (défaut 1000 ; `limit=0` → aucune ligne),
-  ordre par **id de nœud croissant**, `offset` au-delà de l'inventaire → vide. Un `LIMIT`
-  écrit après le `CALL` ne bornerait rien : le résultat est calculé à la planification.
+- **`list`** : paginé (`limit` défaut **1000**, `offset` défaut 0 ; `limit=0` → aucune
+  ligne ; `offset` au-delà de l'inventaire → vide). Un `LIMIT` écrit après le `CALL` ne
+  bornerait rien : le résultat est calculé à la planification.
+- **Ce que `list` coûte dépend du BACKEND, et ce n'est pas un détail** (corrigé à
+  `4d6171ad`). `GraphStore::nodes_by_label_capped` a pour **défaut** `nodes_by_label`
+  puis `truncate` : la borne porte alors sur les **lignes rendues**, pas sur le travail.
+  Seul `SubstrateStore` surcharge, et **seulement quand son index de labels est actif** —
+  il est **inactif en lecture seule et en écriture partagée**, où le coût redevient un
+  balayage de slots jusqu'à `offset + limit`. Un wrapper qui ne surcharge pas (store de
+  graphe nommé, `WalGraphStore`) retombe sur le défaut. Coût **propre à la procédure**,
+  une fois l'énumération faite : `O(m log m)` de tri pour `m ≤ offset + limit`
+  identifiants retenus, jamais un tri de tous les nœuds du graphe.
+- **Ordre et pagination** : le tri est appliqué aux seuls identifiants retenus. Une page
+  n'est donc comparable à la précédente que si le préfixe rendu par le backend est
+  **stable et croissant** — vrai sur la surface livrée (ordre des slots = identifiants
+  croissants), ce n'est **pas** un contrat du trait. Sur un backend dont l'énumération
+  par label n'est pas ordonnée, `list` reste exact page par page mais la pagination
+  n'est pas garantie complète. Le témoin de `4d6171ad` collecte **toutes** les pages
+  jusqu'à épuisement et exige l'union exacte : ordre croissant, sans recouvrement ni
+  trou.
 - **Lecture seule** : les quatre noms sont classés LECTURE (`PROCEDURES_DE_LECTURE`) —
   une session `open_read_only` les exécute. **Aucune écriture n'est exposée** :
   `construct` n'est ni atomique ni sérialisé, l'état `complete` n'est pas une publication
@@ -331,16 +353,17 @@ section n'a donc été exécuté ici. Statut de chaque ligne : **RELU au SHA** �
 - **Découverte** : les quatre noms se déclarent dans `obrain.procedures()`
   (`lignes_procedures`), avec leurs paramètres et leurs colonnes — la liste ne les tait
   donc pas, et le renvoi « Use CALL obrain.procedures() » ne ment pas.
-- **Erreurs nommées** : `ResolveError` porte `nom()` et `Display`, et le nom de la variante
-  ouvre le message (`Cycle (cycle de références: 1 -> 2 -> 1)`). Cycle, référence absente
-  et clé divergente se distinguent donc sans analyse de texte.
-  **Ce qui n'est PAS revendiqué** : aucun **code d'erreur typé** n'est exposé au GQL (le
-  nom est dans le message), et le contrat de **tri/coût** de `list` comme les libellés
-  exacts des erreurs sont en **relecture finale** chez le lot GQL — ils peuvent encore
-  bouger ; ne pas les citer comme figés.
-- **Coût annoncé, non mesuré** : le module décrit un parcours par label borné
-  (`GraphStore::nodes_by_label_capped`) et un tri de `m ≤ offset+limit` éléments. C'est
-  une lecture de source, pas une mesure : aucun chiffre n'en est tiré ici.
+- **Erreurs nommées — au sens strict** (requalifié à `4d6171ad`) : `ResolveError` porte
+  `nom()` et `Display`, et le nom de la variante ouvre le message
+  (`Cycle (cycle de références: 1 -> 2 -> 1)`). Mais le **porteur GQL** est
+  `Error::Internal(String)` : **le nom vit dans le TEXTE** du message, par convention de
+  préfixe. Seul un appelant **Rust** de `Composition` obtient un `ResolveError` typé.
+  Il ne faut donc **pas** dire que ces erreurs sont « triables sans analyse de texte » —
+  c'est l'erreur que `cf6864c3` contenait et que `4d6171ad` corrige. Aucun code d'erreur
+  typé n'est exposé au GQL.
+- **Aucun coût mesuré ici** : ce qui précède sur `list` est une lecture de source (trait
+  et implémentations), pas une mesure. La seule mesure de cette famille est la série
+  exploratoire du banc, rattachée séparément ci-dessous.
 - **Hyperarêtes** : le substrat stocke un simplex (`SimplexView { kind, flags, members }`,
   `DESIGN-composition.md`), mais **aucune forme GQL ne l'expose** à ce SHA. Non documenté
   comme forme.
@@ -349,11 +372,12 @@ section n'a donc été exécuté ici. Statut de chaque ligne : **RELU au SHA** �
 
 ### 13.2 Scénario exact du banc
 
-**Écrit, non encore exécuté** : branche `bench/composition-gql`, tête `fd108a6e`
-(base `cf6864c3`), fichier `crates/obrain-engine/tests/banc_composition_gql.rs` —
-distinct de #455 et de cette PR, parce que ces procédures n'existent pas sur la tête
-d'ici. `rustfmt` vert ; sa **première compilation** sera le passage de parité sur un
-créneau gouverné.
+**Écrit et exécuté** : branche `bench/composition-gql`, **tête mesurée `1f197574`**
+(18 correctifs et archives au-dessus), base `cf6864c3`, fichier
+`crates/obrain-engine/tests/banc_composition_gql.rs` — distinct de #455 et de cette PR,
+parce que ces procédures n'existent pas sur la tête d'ici. Parité **9/9** (dont le
+garde-fou qui refuse de chronométrer sans `OBRAIN_MESURE_COMPOSITION`), puis mesure
+**1/1** en release ; archive sous `docs/bench/2026-11-29-composition-1f197574/`.
 
 Même base pour la voie Rust et la voie GQL, reprise du témoin `composition_gql.rs:157` :
 
@@ -391,6 +415,13 @@ identique dans les deux encodages ; **(2) coût** : médiane/p95 de `resolve` (G
 > **Deux têtes, si le banc tourne sur un snapshot combiné** : `cf6864c3` (base `48e7e345`,
 > lot `d5303629`) **et** la tête de la branche du banc. Aucun chiffre de ce banc ne peut
 > être attribué au SHA de ce document (`b8eea17d`), où ces procédures n'existent pas.
+
+**Série mesurée, rattachée séparément** : le banc historique **`1f197574`**, dont le
+**parent est `cf6864c3`** — donc antérieur aux corrections de contrat de `4d6171ad`. Sa
+série (8 formes, 200 répétitions, un modèle à trois participants) est archivée sous
+`docs/bench/2026-11-29-composition-1f197574/` avec ses empreintes SHA-256 et ses quatre
+limites écrites. Elle ne vaut que pour `1f197574` : `list` y est mesuré sous l'ancien
+contrat, et le coût par backend décrit ci-dessus n'y est pas exercé.
 
 ## 14. Consolidation, révision, décision
 
@@ -482,8 +513,8 @@ hôte, même passage) :
 - `queryNodes` k = 10 : médiane répétée **386 µs**, p95 **938 µs** (queue ≈2,4× la
   médiane) — le p95 importe plus que la médiane pour cette forme.
 - Ouvertures : `open_substrate` (réouverture) **2 549 µs** ; `search_delta` sur la fenêtre
-  relue **26 055 µs**. Cette dernière valeur est cohérente avec le rouge
-  `cdc_reouverture_parite` : après réouverture, la fenêtre CDC n'est pas « chaude ».
+  relue **26 055 µs**. Cette dernière valeur a été relevée **avant** #462, quand
+  `cdc_reouverture_parite` était rouge (réouverture non fidèle) ; elle n'est pas rejouée sur le moteur corrigé.
 - `recall@10 = 1,0000` (n = 1000, dim 16, 20 requêtes ; `fidelite` dans le brut) — enregistré,
   aucun seuil imposé.
 - Catalogue, export brut du même passage : `hybrid_search`, `db.index.vector.queryNodes`,
@@ -491,13 +522,36 @@ hôte, même passage) :
   `reachable_count`, `decide` → `false` (§ 1).
 
 **Les trois écarts moteur ne sont pas dans cette série** : `chrono` ne sélectionne que les
-familles indépendantes. Ils restent mesurés et rouges au passage de parité ci-dessous, et
-leur correction appartient au lot moteur CDC (`PO` a60ba9b2).
+familles indépendantes, et elle date d'avant #462. Elle ne mesure donc pas le moteur corrigé ;
+la valeur de réouverture `search_delta` (26 055 µs) a été relevée sur le moteur d'**avant**
+correction.
 
-**Passage identifiant** (arbre propre, `scripts/gql-formes-bench.sh parite`, SHA
-`5bb19f98`) : **11 verts, 3 rouges**, 102,79 s de tests. Les trois rouges sont des écarts
-moteur, assertions conservées telles quelles ; propriétaire du correctif : lot moteur CDC,
-PO `a60ba9b2`.
+**Passage identifiant après #462** (arbre propre, `scripts/gql-formes-bench.sh parite`,
+tête de branche `2db8bef4` rebasée sur `main` `e9566e83`, lancé 11:45:03Z, charge 1 min
+29,6 avant lancement) : **14 verts, 0 échec, 0 ignoré**, 75,60 s de tests. Les assertions
+sont celles du passage `5bb19f98`, inchangées (fichiers du banc identiques à `a6d95b76`).
+Journal archivé : `docs/bench/2026-11-29-parite-2db8bef4.log`.
+
+| Cas | Avant #462 (`5bb19f98`) | Après #462 (`2db8bef4`) |
+|---|---|---|
+| `conflicts_oracle` t=200 | 36/39 reversals | **39/39** (19 nœuds vus sur 19 attendus) |
+| `conflicts_oracle` t=2000 | 21/28 (sonde, en mémoire) | **28/28** (14 sur 14) |
+| `cdc_reouverture_parite` t=2000 | 12 178 sur 12 188 événements relus | **12 188 sur 12 188** |
+| `surprise_relief_parite` | `relief` vert ; `search_surprise` en désaccord dès le rang 1 (177 contre 80) | **vert** : parité GQL = Rust, `relief` et `search_surprise` |
+
+Ce que ce passage établit : sur `main` `e9566e83`, GQL = Rust sur ces formes et le
+comptage de reversals égale l'oracle naïf, à 200 et 2000 nœuds, en mémoire et après
+réouverture. Ce qu'il **n'établit pas** : quelle part revient à la multiplicité (#462) et
+quelle part au tri déterministe des ex æquo de même milliseconde (#456, #457, déjà sur
+`main`) — les correctifs n'ont pas été rejoués séparément sur `main` ; un diagnostic local
+antérieur (multiplicité seule sur `cf15f187`, 14/14) ne les sépare pas non plus de #457. Ce
+passage ne dit rien de la **durabilité** (aucun processus tué), ni du coût du correctif.
+
+### Historique : passage `5bb19f98` avant #462
+
+Passage identifiant du même banc avant correction (SHA `5bb19f98`) : **11 verts, 3 rouges**,
+102,79 s de tests, assertions conservées. Conservé pour mémoire, il ne décrit plus l'état de
+`main`.
 
 | Rouge | Mesure au SHA identifiant | Ce qui n'est pas établi |
 |---|---|---|
@@ -505,8 +559,8 @@ PO `a60ba9b2`.
 | `surprise_relief_parite` | `relief` **vert** (parité exacte au bit) ; pour `search_surprise`, le désaccord porte **dès le rang 1** (nœud 177 côté GQL, 80 côté Rust, taille 200) — ce n'est donc pas seulement l'ordre des ex æquo, contrairement à ce que le passage sur arbre sale laissait croire | si la fenêtre lue par les deux voies diffère, ou si le tri seul diverge — non tranché |
 | `cdc_reouverture_parite` | après `close()` puis `open_substrate`, la fenêtre CDC relue rend **12 178 événements sur 12 188** : 10 événements perdus, donc un diff faux | la règle exacte de rechargement (`CDC_RELOAD_CAP`, rejeu WAL) — non tranchée |
 
-**Sonde de cohérence CDC** (observation, aucun verdict, `sonde_coherence_cdc`, même
-passage) — elle donne au propriétaire du correctif de quoi trancher la cause. Reversals vus
+**Sonde de cohérence CDC avant #462** (observation, aucun verdict, `sonde_coherence_cdc`,
+passage `5bb19f98`) — elle donne au propriétaire du correctif de quoi trancher la cause. Reversals vus
 sur les attendus, pour cinq lectures successives puis après réouverture :
 
 | Taille | 5 lectures en mémoire | après `drop` + réouverture | après `close()` + réouverture |
@@ -521,6 +575,12 @@ Trois faits que cette sonde établit : (a) en mémoire, le compte est **stable**
 d'événements relus diffère lui aussi (1 403 contre 1 406 à taille 200). Le défaut n'est donc
 pas un « manque d'événements » uniforme : c'est une **divergence entre la fenêtre en mémoire
 et la fenêtre rechargée**. Après quoi la composition diffère, le tri de surprise aussi.
+
+**Sonde de cohérence CDC après #462** (`2db8bef4`, mêmes sept lectures) : les sept donnent
+le **même** compte, à 200 nœuds **39/39** reversals et 1 406 événements, à 2000 nœuds
+**28/28** et 12 188 événements ; surprise et relief comptent 232 (200) et 2 032 (2000). En
+mémoire, après `flush_wal`, après 500 ms, via `search_delta`, après `drop` et après `close()` :
+la divergence mémoire/rechargement du tableau ci-dessus **n'apparaît plus**.
 
 **Modifications postérieures au passage sur arbre sale, désormais rejouées** (le passage
 identifiant les a exécutées) : verdict strict de `conflicts_oracle` déplacé en fin de test,
@@ -547,13 +607,13 @@ fraîche, `N_FROID` et marquage `p95_fiable`, script de recette par familles.
 | Famille | Banc | Oracle / parité | État (passage de parité 29/11, `b4f086d7` + arbre sale, Mac, charge 1 min 60–130) |
 |---|---|---|---|
 | `obrain.procedures()` | `procedures_export` | export brut ; présence des noms de ce document | export brut archivé (`docs/bench/…f3812527.jsonl`, lignes `"catalogue"` et `"procedure"`) ; pas de série chrono (forme d'inventaire) |
-| `search_conflicts` | `conflicts_oracle` | reversals exacts par comptage naïf ; GQL = Rust | **ROUGE** : GQL = Rust (parité vérifiée) mais sous-compte vs oracle (30/39) — lot a60ba9b2 |
+| `search_conflicts` | `conflicts_oracle` | reversals exacts par comptage naïf ; GQL = Rust | **parité vérifiée** après #462 : **39/39** (200) et **28/28** (2000) reversals vus ; avant #462 (`5bb19f98`) : 36/39, rouge |
 | `search_delta` | `delta_parite` | GQL = Rust à `limit` égal ; `only_nodes ⊎ only_edges = tout` | **parité vérifiée** (200 et 2000 nœuds) ; chrono (exploratoire, `f3812527`) : **2 014 µs** médiane / 2 037 p95 à 2 000 nœuds, contre 416 / 422 en Rust |
-| `search_surprise` / `relief` | `surprise_relief_parite` | GQL = Rust ; `relief ∈ [−0,25 ; 0,75]`, composantes ∈ [0,1] | `relief` **vert** (parité exacte) ; `search_surprise` **ROUGE** en ordre à \|z\| égaux — lot a60ba9b2 |
+| `search_surprise` / `relief` | `surprise_relief_parite` | GQL = Rust ; `relief ∈ [−0,25 ; 0,75]`, composantes ∈ [0,1] | **parité vérifiée** après #462 (`2db8bef4`) : `relief` et `search_surprise` ; avant #462 (`5bb19f98`), `search_surprise` divergeait dès le rang 1, rouge |
 | `search_by_role` | `role_parite` | GQL = Rust | **parité vérifiée** ; chrono (exploratoire, `f3812527`) : **20 518 µs** au premier appel (taille 200) contre **117 µs** répété |
 | `search_causes/effects` | `causalite_chaine` | ordre exact sur chaîne `CAUSES` ; GQL = Rust | **ordre et parité vérifiés** ; chrono (exploratoire, `f3812527`) : **24,8 µs** premier appel / **3,5 µs** répété (taille 200) |
 | `reachable_count` | `reachable_oracle_match` | GQL = Rust = `MATCH count(DISTINCT)` | **parité GQL = Rust = MATCH vérifiée** (positionnelle et map) ; chrono (exploratoire, `f3812527`) : **3 262 µs** à 2 000 nœuds contre **59 752 µs** pour `MATCH count(DISTINCT)` |
-| composition (`definition`, `resolve`, `key`, `list`) | **écrit** : branche `bench/composition-gql`, tête `fd108a6e` (base `cf6864c3`) — pas sur cette branche ; scénario en § 13.2 | GQL = Rust sur la même base : `definition` = `read_spec`, `resolve` = `Composition::resolve`, `key` = `structural_key_of`/`construction_state_of`, `list` = porteurs du label triés ; diamant (même référence, feuille comptée une fois) ; plat vs factorisé | non exécuté ici : les procédures n'existent pas à `b8eea17d` |
+| composition (`definition`, `resolve`, `key`, `list`) | **écrit et exécuté** : branche `bench/composition-gql`, tête mesurée `1f197574` (parent `cf6864c3`), archive `47f1cf5f` — pas sur cette branche ; scénario en § 13.2 | GQL = Rust sur la même base : `definition` = `read_spec`, `resolve` = `Composition::resolve`, `key` = `structural_key_of`/`construction_state_of`, `list` = porteurs du label triés ; diamant (même référence, feuille comptée une fois) ; plat vs factorisé | non exécuté ici : les procédures n'existent pas à `b8eea17d` |
 | `window_2d` | `window_parite` | GQL = `window_query_2d` | **parité vérifiée**, seuil d'énergie vérifié ; chrono (exploratoire, `f3812527`) : **100 µs** premier appel / **49,8 µs** répété (900 nœuds) |
 | `hybrid_search` | `hybride::hybrid_ablations` | top-1 exact ; ablations texte seul / vecteur seul / hybride ; GQL = Rust | **parité vérifiée** (texte, vecteur, hybride) ; chrono (exploratoire, `f3812527`) : k = 6, **211 µs** répété (GQL) contre **202 µs** (Rust) |
 | `queryNodes` | `hybride::vecteur_recall_oracle` | recall@10 contre cosinus exact (force brute) | **recall@10 = 1,0000** (n = 1000, dim 16, 20 requêtes ; enregistré, aucun seuil) ; chrono (exploratoire, `f3812527`) : **1 119 µs** premier appel / **386 µs** médiane répétée (p95 938) |
