@@ -106,6 +106,10 @@ fn id_du_noeud(store: &SubstrateStore, n: NodeId) -> Result<Option<u64>, String>
 fn vie_du_noeud(store: &SubstrateStore, n: NodeId) -> Result<bool, String> {
     match store.lire_etat_propriete(n, CLE_RETIREE) {
         Ok(EtatPropriete::Presente { valeur, .. }) => vie_depuis(Some(&valeur)),
+        // Un nœud d'incarnation qui n'existe plus n'est PAS « vivant ».
+        Ok(EtatPropriete::RessourceInexistante) => {
+            Err("nœud d'incarnation inexistant : vie illisible".to_string())
+        }
         Ok(_) => Ok(true),
         Err(e) => Err(e.to_string()),
     }
@@ -250,11 +254,134 @@ pub(crate) fn retirer(store: &SubstrateStore, engram_id: u64) -> Result<(), Stri
     }
 }
 
+// ── LECTURE NATIVE EN LECTURE SEULE d'un engramme VIVANT ────────────────────
+
+/// État natif d'un engramme VIVANT : membres (slots `u32` de nœuds) et poids,
+/// tels que lus par `Writer::read_engram_state` (même forme).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EtatNatifVivant {
+    /// Membres de l'engramme (slots de nœuds).
+    pub membres: Vec<u32>,
+    /// Poids parallèles aux membres ; `None` pour une base legacy sans zone de
+    /// poids.
+    pub poids: Option<Vec<f32>>,
+}
+
+/// Refus de la lecture native d'un engramme (jamais confondu avec « rien à lire »).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ErreurLectureNative {
+    /// Plusieurs nœuds d'incarnation revendiquent l'identifiant.
+    LiaisonAmbigue,
+    /// Vie ou identité d'incarnation illisible / mal typée (cause jointe).
+    LiaisonIllisible(String),
+    /// Échec de lecture du slot natif (cause jointe).
+    Lecture(String),
+    /// L'incarnation a été éteinte ou modifiée PENDANT la lecture : le
+    /// snapshot lu n'est pas publié comme vivant.
+    ExtinctionPendantLecture,
+}
+
+impl std::fmt::Display for ErreurLectureNative {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LiaisonAmbigue => f.write_str("incarnation d'engramme ambiguë : lecture refusée"),
+            Self::LiaisonIllisible(e) => {
+                write!(
+                    f,
+                    "incarnation d'engramme illisible : lecture refusée ({e})"
+                )
+            }
+            Self::Lecture(e) => write!(f, "lecture du slot natif impossible : {e}"),
+            Self::ExtinctionPendantLecture => f.write_str(
+                "incarnation éteinte pendant la lecture : snapshot non publié comme vivant",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ErreurLectureNative {}
+
+/// Lit, en LECTURE SEULE, le slot natif d'un engramme dont l'incarnation durable
+/// est VIVANTE.
+///
+/// * `Ok(None)` : rien à publier — incarnation absente (legacy, jamais attestée),
+///   éteinte (engramme retiré, y compris si son slot est encore occupé après un
+///   retrait interrompu), identifiant hors espace natif, ou slot vide.
+/// * `Err(..)` : liaison ambiguë ou illisible ; lecture impossible ; incarnation
+///   éteinte pendant la lecture (le snapshot n'est alors PAS publié).
+/// * `Ok(Some(..))` : membres et poids lus d'un seul tenant, PUIS l'incarnation
+///   (identité et vie) revalidée : le snapshot appartient bien à la même
+///   incarnation vivante.
+///
+/// N'écrit rien, ne charge rien, ne répare rien, ne crée aucune incarnation. À
+/// n'appeler que pour les slots que l'appelant a déjà sélectionnés : chaque appel
+/// relit les nœuds d'incarnation, il ne balaie pas la table des slots.
+pub fn lire_etat_natif_vivant(
+    store: &SubstrateStore,
+    engram_id: u64,
+) -> Result<Option<EtatNatifVivant>, ErreurLectureNative> {
+    lire_etat_natif_vivant_avec(store, engram_id, || {})
+}
+
+/// Corps de [`lire_etat_natif_vivant`] ; `apres_lecture` s'exécute entre la
+/// lecture du snapshot et la revalidation de l'incarnation (point d'entrelacement
+/// déterministe pour les tests ; no-op en production).
+pub(crate) fn lire_etat_natif_vivant_avec(
+    store: &SubstrateStore,
+    engram_id: u64,
+    apres_lecture: impl FnOnce(),
+) -> Result<Option<EtatNatifVivant>, ErreurLectureNative> {
+    let noeud = match lier(store, engram_id) {
+        Liaison::Vivante(n) => n,
+        Liaison::Absente | Liaison::Retiree(_) => return Ok(None),
+        Liaison::Ambigue => return Err(ErreurLectureNative::LiaisonAmbigue),
+        Liaison::Illisible(e) => return Err(ErreurLectureNative::LiaisonIllisible(e)),
+    };
+    let Ok(slot) = u16::try_from(engram_id) else {
+        return Ok(None);
+    };
+    let lu = store
+        .writer()
+        .read_engram_state(slot)
+        .map_err(|e| ErreurLectureNative::Lecture(e.to_string()))?;
+    apres_lecture();
+    // REVALIDATION OPTIMISTE de la MÊME incarnation, par slot (pas une
+    // transaction multi-slots) :
+    // 1. la liaison est relue via `lier` APRÈS le snapshot et doit désigner
+    //    exactement le même nœud, vivant : un doublon apparu (ambigu), un label
+    //    retiré ou une incarnation éteinte ne laissent pas publier le slot ;
+    match lier(store, engram_id) {
+        Liaison::Vivante(n) if n == noeud => {}
+        Liaison::Ambigue => return Err(ErreurLectureNative::LiaisonAmbigue),
+        Liaison::Illisible(e) => return Err(ErreurLectureNative::LiaisonIllisible(e)),
+        Liaison::Absente | Liaison::Retiree(_) | Liaison::Vivante(_) => {
+            return Err(ErreurLectureNative::ExtinctionPendantLecture);
+        }
+    }
+    // 2. identité ET vie du nœud sont capturées ENSEMBLE (même capture, sans
+    //    écriture : valable sur un store en lecture seule) puis vérifiées.
+    let pre = store
+        .capturer_precondition(noeud, &CLES_IDENTITE_VIE)
+        .map_err(|e| ErreurLectureNative::Lecture(e.to_string()))?;
+    let identite_ok = matches!(
+        pre.valeur_capturee(CLE_ID).and_then(Value::as_int64),
+        Some(v) if v as u64 == engram_id
+    );
+    match vie_depuis(pre.valeur_capturee(CLE_RETIREE)) {
+        Ok(true) if identite_ok => {}
+        Err(e) => return Err(ErreurLectureNative::LiaisonIllisible(e)),
+        Ok(_) => return Err(ErreurLectureNative::ExtinctionPendantLecture),
+    }
+    Ok(lu.and_then(|(membres, poids)| {
+        (!membres.is_empty()).then_some(EtatNatifVivant { membres, poids })
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engram::store::EngramStore;
-    use crate::engram::types::EngramId;
+    use crate::engram::types::{Engram, EngramId};
     use std::sync::Arc;
 
     fn natif_disque(chemin: &std::path::Path, creer: bool) -> (Arc<SubstrateStore>, EngramStore) {
@@ -494,5 +621,160 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn slot_occupe(st: &SubstrateStore, id: u64) -> bool {
+        st.writer()
+            .read_engram_state(id as u16)
+            .unwrap()
+            .is_some_and(|(membres, _)| !membres.is_empty())
+    }
+
+    fn nb_incarnations(st: &SubstrateStore) -> usize {
+        st.nodes_by_label_balayage(LABEL_INCARNATION).len()
+    }
+
+    /// Engramme attesté lu d'un tenant ; absent, hors espace natif et legacy
+    /// (slot occupé SANS incarnation) : rien.
+    #[test]
+    fn lecture_native_attestee_absente_legacy() {
+        let td = tempfile::tempdir().unwrap();
+        let (st, es) = natif_disque(&td.path().join("kb"), true);
+        for _ in 0..3 {
+            st.create_node(&["membre"]);
+        }
+        let a = es.form(&[NodeId(1), NodeId(2)]).unwrap();
+
+        let etat = lire_etat_natif_vivant(&st, a.0).unwrap().expect("vivant");
+        let mut membres = etat.membres.clone();
+        membres.sort_unstable();
+        assert_eq!(membres, vec![1, 2]);
+        assert_eq!(etat.poids.as_ref().map(Vec::len), Some(2));
+
+        assert_eq!(lire_etat_natif_vivant(&st, 999).unwrap(), None, "absent");
+        assert_eq!(
+            lire_etat_natif_vivant(&st, 70_000).unwrap(),
+            None,
+            "hors espace natif"
+        );
+
+        // Legacy : slot occupé par l'écrivain seul, aucune incarnation.
+        let legacy = EngramStore::new(None);
+        legacy.attach_substrate(st.writer_arc());
+        legacy.insert(Engram::new(
+            EngramId(7),
+            vec![(NodeId(1), 1.0), (NodeId(3), 1.0)],
+        ));
+        assert!(slot_occupe(&st, 7));
+        assert_eq!(lire_etat_natif_vivant(&st, 7).unwrap(), None, "legacy");
+    }
+
+    /// Retrait INTERROMPU (marqueur écrit, slot encore occupé), après
+    /// réouverture en LECTURE SEULE : rien n'est proposé, et la lecture ne
+    /// répare, n'écrit et ne crée rien.
+    #[test]
+    fn lecture_native_ignore_un_engramme_retire_au_slot_occupe_apres_reouverture() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        let a = {
+            let (st, es) = natif_disque(&chemin, true);
+            for _ in 0..3 {
+                st.create_node(&["membre"]);
+            }
+            let a = es.form(&[NodeId(1), NodeId(2)]).unwrap();
+            retirer(&st, a.0).unwrap();
+            fermer(st);
+            a
+        };
+        let st = SubstrateStore::open_read_only(&chemin).unwrap();
+        assert!(slot_occupe(&st, a.0), "le slot est encore occupé");
+        let incarnations = nb_incarnations(&st);
+        assert_eq!(lire_etat_natif_vivant(&st, a.0).unwrap(), None);
+        assert!(slot_occupe(&st, a.0), "aucune réparation par la lecture");
+        assert_eq!(
+            nb_incarnations(&st),
+            incarnations,
+            "aucune incarnation créée"
+        );
+    }
+
+    /// Liaison ambiguë, identité illisible, vie mal typée : REFUS (jamais « rien »).
+    #[test]
+    fn lecture_native_refuse_liaison_ambigue_ou_illisible() {
+        let st = SubstrateStore::open_memory().unwrap();
+        noeud_incarnation(&st, Value::from(4i64));
+        noeud_incarnation(&st, Value::from(4i64));
+        assert_eq!(
+            lire_etat_natif_vivant(&st, 4),
+            Err(ErreurLectureNative::LiaisonAmbigue)
+        );
+        noeud_incarnation(&st, Value::from("sept"));
+        assert!(matches!(
+            lire_etat_natif_vivant(&st, 9),
+            Err(ErreurLectureNative::LiaisonIllisible(_))
+        ));
+
+        // Vie mal typée sur un store sain.
+        let st = SubstrateStore::open_memory().unwrap();
+        let n = attester(&st, 7).unwrap();
+        st.set_node_property(n, CLE_RETIREE, Value::from(1i64));
+        let e = lire_etat_natif_vivant(&st, 7).unwrap_err();
+        assert!(matches!(e, ErreurLectureNative::LiaisonIllisible(_)), "{e}");
+        assert!(e.to_string().contains("illisible"));
+    }
+
+    /// Extinction commencée APRÈS la lecture du snapshot : le snapshot n'est
+    /// pas publié comme vivant (erreur), puis l'engramme est « rien ».
+    #[test]
+    fn lecture_native_refuse_une_extinction_pendant_la_lecture() {
+        let td = tempfile::tempdir().unwrap();
+        let (st, es) = natif_disque(&td.path().join("kb"), true);
+        for _ in 0..3 {
+            st.create_node(&["membre"]);
+        }
+        let a = es.form(&[NodeId(1), NodeId(2)]).unwrap();
+        let r = lire_etat_natif_vivant_avec(&st, a.0, || retirer(&st, a.0).unwrap());
+        assert_eq!(r, Err(ErreurLectureNative::ExtinctionPendantLecture));
+        assert!(
+            r.unwrap_err()
+                .to_string()
+                .contains("éteinte pendant la lecture")
+        );
+        assert_eq!(lire_etat_natif_vivant(&st, a.0).unwrap(), None);
+        // Lecture refusée : l'erreur de lecture est elle aussi une erreur nommée.
+        let lecture = ErreurLectureNative::Lecture("zone".into());
+        assert!(lecture.to_string().contains("zone"));
+    }
+
+    /// Entre le snapshot du slot et la validation : un DOUBLON apparaît (ambigu)
+    /// ou le label du nœud retenu DISPARAÎT — le slot n'est pas publié. Un nœud
+    /// d'incarnation inexistant n'est pas « vivant ».
+    #[test]
+    fn lecture_native_refuse_un_doublon_ou_une_disparition_entre_snapshot_et_validation() {
+        let td = tempfile::tempdir().unwrap();
+        let (st, es) = natif_disque(&td.path().join("kb"), true);
+        for _ in 0..4 {
+            st.create_node(&["membre"]);
+        }
+        let a = es.form(&[NodeId(1), NodeId(2)]).unwrap();
+        let b = es.form(&[NodeId(3), NodeId(4)]).unwrap();
+
+        // Doublon apparu APRÈS le snapshot.
+        let r = lire_etat_natif_vivant_avec(&st, a.0, || {
+            noeud_incarnation(&st, Value::from(a.0 as i64));
+        });
+        assert_eq!(r, Err(ErreurLectureNative::LiaisonAmbigue));
+
+        // Disparition (label retiré) du nœud retenu pour B, après le snapshot.
+        let Liaison::Vivante(nb) = lier(&st, b.0) else {
+            panic!("B doit être vivant");
+        };
+        let r = lire_etat_natif_vivant_avec(&st, b.0, || {
+            assert!(st.remove_label(nb, LABEL_INCARNATION));
+        });
+        assert_eq!(r, Err(ErreurLectureNative::ExtinctionPendantLecture));
+
+        // Un nœud inexistant n'a pas de vie lisible.
+        assert!(vie_du_noeud(&st, NodeId(987_654)).is_err());
     }
 }
