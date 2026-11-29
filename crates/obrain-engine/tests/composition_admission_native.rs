@@ -219,6 +219,87 @@ fn f_lire_publie_ne_rend_que_ce_qui_a_ete_publie() {
     assert_eq!(etat(&db, id).as_deref(), Some("published"));
 }
 
+// ── J — une racine absente ou qui n'est pas une connaissance est refusée ─
+
+#[test]
+fn j_publier_refuse_une_racine_absente_ou_non_connaissance_sans_rien_ecrire() {
+    let (_td, db) = base();
+    let a = db.create_node(&["fn"]);
+    let b = db.create_node(&["fn"]);
+    let comp = Composition::new(&db);
+    let id = comp.construct(&spec_membres(&[a, b])).unwrap();
+    let absent = NodeId(id.0 + 1_000_000);
+
+    let sub = db.substrate_handle().unwrap();
+    db.flush_wal().unwrap();
+    let avant = (sub.wal_octets_durables(), sub.wal_fsyncs());
+
+    assert_eq!(comp.publier(absent), Err(ResolveError::RootMissing(absent)));
+    assert_eq!(
+        comp.lire_publie(absent),
+        Err(ResolveError::RootMissing(absent))
+    );
+    assert_eq!(comp.publier(a), Err(ResolveError::RootNotKnowledge(a)));
+    assert_eq!(comp.lire_publie(a), Err(ResolveError::RootNotKnowledge(a)));
+
+    assert_eq!(
+        (sub.wal_octets_durables(), sub.wal_fsyncs()),
+        avant,
+        "un refus ne pose ni octet au WAL ni fsync"
+    );
+    assert_eq!(
+        etat(&db, a),
+        None,
+        "aucun marqueur d'état sur un nœud qui n'est pas une connaissance"
+    );
+    assert_eq!(etat(&db, id).as_deref(), Some("complete"));
+
+    // Contrôle positif, même base, même harnais : la connaissance, elle, se publie.
+    comp.publier(id).unwrap();
+    assert_eq!(etat(&db, id).as_deref(), Some("published"));
+    assert_eq!(comp.lire_publie(id).map(|(_, m)| m.len()), Ok(2));
+}
+
+// ── K — une base ouverte en lecture seule refuse de publier ──────────────
+
+#[test]
+fn k_publier_refuse_une_base_en_lecture_seule_sans_rien_ecrire() {
+    let (td, db) = base();
+    let a = db.create_node(&["fn"]);
+    let b = db.create_node(&["fn"]);
+    let id = Composition::new(&db)
+        .construct(&spec_membres(&[a, b]))
+        .unwrap();
+    db.flush_wal().unwrap();
+    drop(db);
+    let kb = td.path().join("kb");
+    let wal_avant = taille_du_wal(&kb);
+
+    let lecture = ObrainDB::open_read_only(&kb).unwrap();
+    assert!(lecture.is_read_only());
+    assert_eq!(
+        Composition::new(&lecture).publier(id),
+        Err(ResolveError::ReadOnly)
+    );
+    assert_eq!(etat(&lecture, id).as_deref(), Some("complete"));
+    drop(lecture);
+    assert_eq!(
+        taille_du_wal(&kb),
+        wal_avant,
+        "le refus en lecture seule n'écrit aucun octet au WAL"
+    );
+
+    // Contrôle positif : rouverte en écriture, la même connaissance se publie.
+    let db = ObrainDB::open_substrate(&kb).unwrap();
+    assert_eq!(
+        etat(&db, id).as_deref(),
+        Some("complete"),
+        "le refus n'a rien écrit : l'état est resté `complete`"
+    );
+    Composition::new(&db).publier(id).unwrap();
+    assert_eq!(etat(&db, id).as_deref(), Some("published"));
+}
+
 // ── Processus isolés (C, D) ──────────────────────────────────────────────
 
 const ENV_SCENARIO: &str = "OBRAIN_TEST_COMPOSITION_SCENARIO";
