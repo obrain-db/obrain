@@ -349,6 +349,74 @@ pub(crate) fn activer(
     }
 }
 
+/// Réhydrate, en LECTURE SEULE, le cache d'un manager qui REJOUE une formation
+/// confirmée : lit l'incarnation vivante de CETTE observation et son slot, et
+/// installe l'engramme dans le cache s'il y manque (état RÉVISÉ du slot).
+///
+/// Structurellement incapable d'écrire : elle n'appelle ni `activer`, ni aucune
+/// primitive d'écriture du substrat, du registre ou de l'incarnation. Rend
+/// `Ok(true)` si la projection a été installée ICI (et seulement dans ce cas
+/// l'appelant peut la retirer), `Ok(false)` si le cache l'avait déjà.
+pub(crate) fn rehydrater(
+    store: &EngramStore,
+    id: EngramId,
+    observation_id: ObservationId,
+) -> Result<bool, FormationNativeError> {
+    let natif = store.natif().ok_or(FormationNativeError::NonNatif)?;
+    let slot = slot_u16(id)?;
+    // La liaison doit être VIVANTE ; le propriétaire est relu ensuite par
+    // `proprietaire`, qui re-résout la liaison (aucun NodeId n'est conservé ici).
+    match incarnation::lier(&natif, id.0) {
+        Liaison::Vivante(_) => {}
+        Liaison::Retiree(_) => return Err(FormationNativeError::Retiree(id)),
+        Liaison::Absente => {
+            return Err(FormationNativeError::Incoherent(format!(
+                "incarnation de {id} absente"
+            )));
+        }
+        Liaison::Ambigue => {
+            return Err(FormationNativeError::Incoherent(
+                "liaison d'incarnation ambiguë".to_string(),
+            ));
+        }
+        Liaison::Illisible(e) => {
+            return Err(FormationNativeError::Incoherent(format!(
+                "liaison d'incarnation illisible : {e}"
+            )));
+        }
+    }
+    let proprietaire =
+        incarnation::proprietaire(&natif, id.0).map_err(FormationNativeError::Incoherent)?;
+    if proprietaire != Some(observation_id.0) {
+        return Err(FormationNativeError::AdoptionRefusee(id));
+    }
+    let lu = natif
+        .writer()
+        .read_engram_state(slot)
+        .map_err(|e| FormationNativeError::Persistance(e.to_string()))?;
+    let Some((membres, poids)) = lu.filter(|(m, _)| !m.is_empty()) else {
+        return Err(FormationNativeError::Incoherent(format!(
+            "incarnation de {id} vivante mais slot vide"
+        )));
+    };
+    if store.get(id).is_some() {
+        return Ok(false);
+    }
+    let poids = poids.unwrap_or_default();
+    let reconstruit: Vec<(NodeId, f64)> = membres
+        .iter()
+        .enumerate()
+        .map(|(i, &m)| {
+            (
+                NodeId(u64::from(m)),
+                poids.get(i).copied().map_or(1.0, f64::from),
+            )
+        })
+        .collect();
+    store.installer_en_cache(Engram::new(id, reconstruit));
+    Ok(true)
+}
+
 /// Un état enregistré en [`FormationNativeEtat`] → identifiant.
 pub(crate) fn id_de(etat: FormationNativeEtat) -> EngramId {
     match etat {
@@ -366,7 +434,7 @@ mod tests {
         SourceRevision,
     };
     use crate::engram::observation_substrate::SubstrateAtomicEventLedger;
-    use crate::engram::traits::InMemoryVectorIndex;
+    use crate::engram::traits::{InMemoryVectorIndex, VectorIndex};
     use obrain_common::types::Value;
     use obrain_core::graph::traits::GraphStoreMut;
 
@@ -959,6 +1027,157 @@ mod tests {
             !adapter(&store)
                 .complete_formation_native(obs(66), EngramId(1))
                 .unwrap()
+        );
+    }
+
+    fn manager_avec_index(
+        store: &Arc<SubstrateStore>,
+    ) -> (EngramManager, Arc<InMemoryVectorIndex>) {
+        let index = Arc::new(InMemoryVectorIndex::new());
+        let m = EngramManager::new(EngramManagerConfig::default(), index.clone());
+        m.attach_substrate_natif(store.clone());
+        (m, index)
+    }
+
+    fn dans_l_index(index: &InMemoryVectorIndex, requete: &[f64], id: EngramId) -> bool {
+        index
+            .nearest(requete, 10)
+            .iter()
+            .any(|(k, _)| *k == id.to_string())
+    }
+
+    /// RETRAIT observé ENTRE l'installation de la projection et le recontrôle
+    /// final : refus nommé, et la SEULE projection installée (cache + index) est
+    /// retirée. Aucun effet durable : registre, incarnation (toujours éteinte) et
+    /// slot (resté vide) ne sont pas modifiés par le rejeu.
+    #[test]
+    fn rejeu_avec_retrait_avant_le_recontrole_ne_laisse_aucune_projection() {
+        let store = magasin(3);
+        let (a, _) = manager_avec_index(&store);
+        let (b, index_b) = manager_avec_index(&store);
+        let n = [NodeId(1), NodeId(2)];
+        let FormationNative::Formed { engram_id: id } = a.form_native(obs(70), &n).unwrap() else {
+            panic!("Formed attendu");
+        };
+        let requete = a.store().get(id).unwrap().spectral_signature;
+        assert_ne!(requete.len(), 0, "signature spectrale non vide");
+        assert!(
+            b.store().get(id).is_none(),
+            "le cache de B ignore l'engramme"
+        );
+        let incarnations = nb_incarnations(&store);
+
+        let r = b.form_native_complet(
+            obs(70),
+            &n,
+            || {},
+            || {},
+            || {
+                a.store().remove(id).expect("retrait pendant le rejeu");
+            },
+        );
+        assert_eq!(r.unwrap_err(), FormationNativeError::Retiree(id));
+
+        // Aucune projection obsolète.
+        assert!(b.store().get(id).is_none(), "cache de B nettoyé");
+        assert!(!dans_l_index(&index_b, &requete, id), "index de B nettoyé");
+        // Aucun effet durable du rejeu.
+        assert!(slot_de(&store, id).is_none_or(|(m, _)| m.is_empty()));
+        assert_eq!(nb_incarnations(&store), incarnations);
+        assert!(matches!(
+            incarnation::lier(&store, id.0),
+            Liaison::Retiree(_)
+        ));
+        assert_eq!(
+            b.formation_native_de(obs(70)).unwrap(),
+            Some(FormationNativeEtat::Confirmee(id)),
+            "le registre n'est pas modifié par le rejeu"
+        );
+    }
+
+    /// Un rejeu qui réussit projette bien (cache + index). Un retrait POSTÉRIEUR à
+    /// son dernier point de validation n'est pas observé par ce rejeu — et le
+    /// retrait n'invalide pas les caches des autres managers (limite connue) —
+    /// mais le rejeu SUIVANT est jugé sur l'état courant : refus nommé.
+    #[test]
+    fn un_retrait_posterieur_au_dernier_point_de_validation_est_juge_au_rejeu_suivant() {
+        let store = magasin(3);
+        let (a, _) = manager_avec_index(&store);
+        let (b, index_b) = manager_avec_index(&store);
+        let n = [NodeId(1), NodeId(2)];
+        let FormationNative::Formed { engram_id: id } = a.form_native(obs(71), &n).unwrap() else {
+            panic!("Formed attendu");
+        };
+        let requete = a.store().get(id).unwrap().spectral_signature;
+
+        assert_eq!(
+            b.form_native(obs(71), &n).unwrap(),
+            FormationNative::Replayed { engram_id: id }
+        );
+        assert!(b.store().get(id).is_some(), "projection installée dans B");
+        assert!(dans_l_index(&index_b, &requete, id), "index de B alimenté");
+
+        // Retrait APRÈS le dernier point de validation.
+        a.store().remove(id).expect("retrait");
+        assert!(
+            b.store().get(id).is_some(),
+            "limite connue : le retrait n'invalide pas le cache d'un autre manager"
+        );
+        assert_eq!(
+            b.form_native(obs(71), &n).unwrap_err(),
+            FormationNativeError::Retiree(id),
+            "le rejeu suivant est jugé sur l'état courant"
+        );
+    }
+
+    /// `rehydrater` refuse sans JAMAIS écrire : incarnation absente, ambiguë,
+    /// d'un autre propriétaire, ou au slot vide.
+    #[test]
+    fn rehydrater_refuse_sans_ecrire() {
+        let store = magasin(3);
+        let m = manager_natif(&store);
+        let n = [NodeId(1), NodeId(2)];
+        let FormationNative::Formed { engram_id: id } = m.form_native(obs(72), &n).unwrap() else {
+            panic!("Formed attendu");
+        };
+        let es = store_natif(&store);
+        let (slot_avant, incarnations) = (slot_de(&store, id), nb_incarnations(&store));
+
+        // Autre propriétaire : jamais adopté.
+        assert_eq!(
+            rehydrater(&es, id, obs(73)).unwrap_err(),
+            FormationNativeError::AdoptionRefusee(id)
+        );
+        // Incarnation absente.
+        let e = rehydrater(&es, EngramId(60), obs(72)).unwrap_err();
+        assert!(
+            matches!(&e, FormationNativeError::Incoherent(c) if c.contains("absente")),
+            "{e:?}"
+        );
+        // Slot vide : vivante mais sans état.
+        store
+            .writer()
+            .set_engram_state(id.0 as u16, Vec::new(), Vec::new())
+            .unwrap();
+        let e = rehydrater(&es, id, obs(72)).unwrap_err();
+        assert!(
+            matches!(&e, FormationNativeError::Incoherent(c) if c.contains("slot vide")),
+            "{e:?}"
+        );
+        // Ambiguë.
+        incarnation_factice(&store, Value::from(id.0 as i64));
+        let e = rehydrater(&es, id, obs(72)).unwrap_err();
+        assert!(
+            matches!(&e, FormationNativeError::Incoherent(c) if c.contains("ambiguë")),
+            "{e:?}"
+        );
+
+        // Aucune écriture par `rehydrater` (le slot a été vidé par le test lui-même).
+        assert!(slot_avant.is_some());
+        assert_eq!(
+            nb_incarnations(&store),
+            incarnations + 1,
+            "seule l'incarnation factice du test"
         );
     }
 }

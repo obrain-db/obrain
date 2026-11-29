@@ -735,9 +735,64 @@ fn une_revision_sur_l_identite_d_une_formation_native_est_refusee() {
         0.0,
         SourceRevision(0),
     ) {
-        Err(RevisionError::PersistenceFailed(_) | RevisionError::ValidationFailed(_)) => {}
+        // La CAUSE est nommée : l'identité est enregistrée pour une autre
+        // ressource (la formation), et l'engramme typé est refusé au rejeu.
+        Err(RevisionError::PersistenceFailed(cause)) => {
+            assert!(cause.contains("autre ressource"), "{cause}");
+            assert!(cause.contains("engramme typé"), "{cause}");
+        }
         autre => panic!("refus attendu, reçu {autre:?}"),
     }
     assert_eq!(m.store().get(engram_id).unwrap().revision, 0, "aucun effet");
     assert_eq!(nb_incarnations(&store), 1);
+}
+
+/// REJEU APRÈS RÉVISION par un second manager : le cache de B reflète l'état
+/// RÉVISÉ du slot (membre ajouté, poids de la reconsolidation), pas la définition
+/// initiale ; aucune écriture du slot.
+#[test]
+fn le_rejeu_apres_revision_installe_l_etat_revise_du_slot() {
+    let store = magasin(4);
+    let (a, b) = (manager_natif(&store), manager_natif(&store));
+    let FormationNative::Formed { engram_id } =
+        a.form_native(obs(35), &[NodeId(1), NodeId(2)]).unwrap()
+    else {
+        panic!("Formed attendu");
+    };
+    a.revise_with_id(obs(135), engram_id, &[NodeId(3)], 0.5, SourceRevision(0))
+        .expect("A révise");
+    let slot_avant = store
+        .writer()
+        .read_engram_state(engram_id.0 as u16)
+        .unwrap();
+    assert!(b.store().get(engram_id).is_none());
+
+    assert_eq!(
+        b.form_native(obs(35), &[NodeId(1), NodeId(2)]).unwrap(),
+        FormationNative::Replayed { engram_id }
+    );
+    let (membres, poids) = slot_avant.clone().expect("slot occupé");
+    let poids = poids.expect("poids présents");
+    let cache_b = b.store().get(engram_id).expect("cache de B");
+    assert_eq!(
+        cache_b.ensemble.len(),
+        membres.len(),
+        "membres du slot révisé"
+    );
+    for (n, w) in &cache_b.ensemble {
+        let i = membres.iter().position(|m| u64::from(*m) == n.0).unwrap();
+        assert_eq!((*w as f32).to_bits(), poids[i].to_bits(), "poids de {n:?}");
+    }
+    assert!(
+        cache_b.ensemble.iter().any(|(n, _)| *n == NodeId(3)),
+        "le membre ajouté par la révision est présent"
+    );
+    assert_eq!(
+        store
+            .writer()
+            .read_engram_state(engram_id.0 as u16)
+            .unwrap(),
+        slot_avant,
+        "aucune écriture du slot par le rejeu"
+    );
 }

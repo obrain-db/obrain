@@ -980,6 +980,27 @@ impl EngramManager {
         avant_activation: impl FnOnce(),
         avant_acquittement: impl FnOnce(),
     ) -> Result<FormationNative, FormationNativeError> {
+        self.form_native_complet(
+            observation_id,
+            nodes,
+            avant_activation,
+            avant_acquittement,
+            || {},
+        )
+    }
+
+    /// Corps complet : ajoute `avant_recontrole`, point d'entrelacement du REJEU
+    /// d'une formation confirmée, exécuté APRÈS l'installation de la projection et
+    /// AVANT le recontrôle final (no-op en production).
+    #[cfg(feature = "substrate")]
+    pub(crate) fn form_native_complet(
+        &self,
+        observation_id: ObservationId,
+        nodes: &[NodeId],
+        avant_activation: impl FnOnce(),
+        avant_acquittement: impl FnOnce(),
+        avant_recontrole: impl FnOnce(),
+    ) -> Result<FormationNative, FormationNativeError> {
         let natif = self.store.natif().ok_or(FormationNativeError::NonNatif)?;
         // AUTORITÉ : le registre doit être le registre durable de CE substrat. Un
         // registre volatil, ou d'un autre domaine (par ex. remplacé après
@@ -1056,35 +1077,56 @@ impl EngramManager {
             ) {
                 Ok(true) => {
                     // Le manager qui REJOUE (par ex. attaché avant la formation par
-                    // un autre manager) doit pouvoir UTILISER l'engramme : on
-                    // l'installe dans son cache depuis le slot, sous le verrou
-                    // d'engramme. `activer` ne peut ici que rendre `DejaAttestee`
-                    // (incarnation vivante, propriétaire et slot déjà vérifiés) :
-                    // aucune écriture. Toute autre issue est un état inattendu
-                    // (l'incarnation a changé entre-temps), refusé nommément.
+                    // un autre manager) doit pouvoir UTILISER l'engramme. Verrou
+                    // d'engramme tenu pendant tout l'enchaînement.
                     let verrou = self.verrou_engramme(id);
                     let _garde = verrou.lock();
-                    match super::formation_native::activer(
-                        &self.store,
-                        id,
-                        &ensemble,
-                        observation_id,
-                    )? {
-                        super::formation_native::Activation::DejaAttestee => {}
-                        autre => {
-                            return Err(FormationNativeError::Incoherent(format!(
-                                "rejeu d'une formation confirmée : activation inattendue ({autre:?})"
-                            )));
-                        }
-                    }
-                    if let Some(engram) = self.store.get(id)
+                    // (1) Réhydratation en LECTURE SEULE de la même incarnation
+                    //     vivante : structurellement incapable d'écrire (elle
+                    //     n'emprunte pas `activer`, qui peut écrire).
+                    let installe =
+                        super::formation_native::rehydrater(&self.store, id, observation_id)?;
+                    // (2) Projection dérivée (signature + index), seulement pour ce
+                    //     que CE rejeu vient d'installer.
+                    if installe
+                        && let Some(engram) = self.store.get(id)
                         && engram.spectral_signature.is_empty()
                     {
                         let signature = self.spectral.encode(&engram.ensemble);
                         self.vector_index.upsert(&id.to_string(), &signature);
                         self.store.rehydrate_signature(id, signature);
                     }
-                    Ok(FormationNative::Replayed { engram_id: id })
+                    avant_recontrole();
+                    // (3) DERNIER POINT DE VALIDATION : l'opération se juge ICI. Un
+                    //     retrait observé à ce point retire la SEULE projection
+                    //     installée par ce rejeu (cache + index) et refuse. Un retrait
+                    //     POSTÉRIEUR n'est pas observé par ce rejeu (et un retrait
+                    //     n'invalide pas les caches des autres managers : limite
+                    //     connue) ; le rejeu suivant est jugé sur l'état courant.
+                    match super::formation_native::slot_vivant_occupe(
+                        &natif,
+                        id.0,
+                        Some(&observation_id.0),
+                    ) {
+                        Ok(true) => Ok(FormationNative::Replayed { engram_id: id }),
+                        autre => {
+                            if installe {
+                                self.vector_index.remove(&id.to_string());
+                                self.store.evincer_projection(id);
+                            }
+                            match autre {
+                                Ok(_) => match super::incarnation::lier(&natif, id.0) {
+                                    super::incarnation::Liaison::Retiree(_) => {
+                                        Err(FormationNativeError::Retiree(id))
+                                    }
+                                    sinon => Err(FormationNativeError::Incoherent(format!(
+                                        "rejeu d'une formation confirmée : incarnation {sinon:?} ou slot vide au recontrôle"
+                                    ))),
+                                },
+                                Err(e) => Err(FormationNativeError::Incoherent(e)),
+                            }
+                        }
+                    }
                 }
                 Ok(false) => match super::incarnation::lier(&natif, id.0) {
                     super::incarnation::Liaison::Retiree(_) => {

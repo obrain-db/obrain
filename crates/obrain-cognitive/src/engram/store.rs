@@ -336,6 +336,16 @@ impl EngramStore {
         self.natif.read().clone()
     }
 
+    /// Retire du cache la SEULE projection installée par
+    /// [`Self::installer_en_cache`]. N'écrit rien : ni substrat, ni registre, ni
+    /// incarnation, ni réservation.
+    #[cfg(feature = "substrate")]
+    pub(crate) fn evincer_projection(&self, id: EngramId) {
+        if self.cache.remove(&id).is_some() {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Installe un engramme dans le cache SANS écrire dans le substrat : l'état
     /// natif est déjà là (relu) ou vient d'être publié par l'appelant. Ne touche
     /// ni le miroir, ni les réservations.
