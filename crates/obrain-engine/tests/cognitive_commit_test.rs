@@ -277,3 +277,57 @@ fn un_merge_transactionnel_exerce_les_chemins_versionnes() {
     attendre(&db);
     assert!(db.cognitive_events_published() > 0);
 }
+
+/// La suppression d'une arête DÉJÀ validée, faite dans une transaction, n'est
+/// un signal cognitif qu'AU COMMIT : rien avant, exactement un événement après,
+/// et rien du tout si la transaction est annulée.
+#[test]
+fn la_suppression_d_une_arete_validee_n_est_observee_qu_au_commit() {
+    let db = ObrainDB::new_in_memory_observed();
+    let mut session = db.session();
+    session
+        .execute("CREATE (:Lien {nom:'a'})-[:CONCERNE]->(:Lien {nom:'b'})")
+        .unwrap();
+    attendre(&db);
+    let base = db.cognitive_events_published();
+
+    // Annulée : le signal ne part jamais.
+    session.begin_transaction().unwrap();
+    session
+        .execute("MATCH (:Lien)-[r:CONCERNE]->(:Lien) DELETE r")
+        .unwrap();
+    attendre(&db);
+    assert_eq!(
+        db.cognitive_events_published() - base,
+        0,
+        "dans la transaction, rien n'est encore publié"
+    );
+    session.rollback().unwrap();
+    attendre(&db);
+    assert_eq!(
+        db.cognitive_events_published() - base,
+        0,
+        "annulée : la suppression ne laisse aucun signal"
+    );
+    let restantes = session
+        .execute("MATCH (:Lien)-[r:CONCERNE]->(:Lien) RETURN id(r)")
+        .unwrap()
+        .rows
+        .len();
+    assert_eq!(restantes, 1, "l'annulation a rendu l'arête");
+
+    // Validée : un seul événement, celui de la suppression.
+    session.begin_transaction().unwrap();
+    session
+        .execute("MATCH (:Lien)-[r:CONCERNE]->(:Lien) DELETE r")
+        .unwrap();
+    attendre(&db);
+    assert_eq!(db.cognitive_events_published() - base, 0);
+    session.commit().unwrap();
+    attendre(&db);
+    assert_eq!(
+        db.cognitive_events_published() - base,
+        1,
+        "au commit : exactement la suppression de l'arête"
+    );
+}
