@@ -3401,6 +3401,134 @@ mod tests {
         );
     }
 
+    /// ── (2026-11-29) UNE ZONE VECTEUR ILLISIBLE EST ÉCARTÉE ───────────────
+    ///
+    /// Couvre le rejet d'ouverture de la zone VECTEUR : le fichier est présent
+    /// dans le répertoire (donc parsé), mais remplacé par un RÉPERTOIRE de même
+    /// nom — `open_named_zone_read_only` échoue, et l'audit doit écarter la
+    /// colonne sans paniquer : le porteur redevient une coquille.
+    #[test]
+    fn audit_colonnes_une_zone_vecteur_illisible_est_ecartee() {
+        use crate::store::SubstrateStore;
+        use obrain_common::types::Value;
+        use obrain_core::graph::traits::GraphStoreMut;
+
+        let dir = tempdir().unwrap();
+        let sub_path = dir.path().join("kb");
+        {
+            let s = SubstrateStore::create(&sub_path).unwrap();
+            let n = s.create_node(&["Vecteur"]);
+            s.set_node_property(n, "plongement", Value::Vector(vec![0.5_f32, 0.25].into()));
+            s.flush().unwrap();
+        }
+
+        let zone = std::fs::read_dir(&sub_path)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .starts_with("substrate.veccol.node.")
+            })
+            .expect("zone de colonne vecteur de nœud");
+        // Non-vacuité : le fichier existait, et il devient un répertoire.
+        assert!(
+            zone.is_file(),
+            "la fixture doit partir d'une zone vecteur réelle"
+        );
+        std::fs::remove_file(&zone).unwrap();
+        std::fs::create_dir(&zone).unwrap();
+        assert!(zone.is_dir(), "la zone vecteur est désormais un répertoire");
+
+        let sub = SubstrateFile::open(&sub_path).unwrap();
+        let stats = replay_from(&sub, 0).unwrap();
+        assert_eq!(
+            stats.label_only_nodes, 1,
+            "la colonne vecteur illisible ne porte plus rien : son nœud est une coquille"
+        );
+    }
+
+    /// ── (2026-11-29) UN SLOT HORS CAPACITÉ DES COLONNES RESTE UNE COQUILLE ──
+    ///
+    /// Couvre les gardes `slot >= n_slots` des deux boucles (blob et vecteur) :
+    /// l'index blob et la zone vecteur sont tronqués à leur seul en-tête (64 o),
+    /// donc `n_slots == 0` — tout identifiant de nœud dépasse la capacité, et
+    /// l'audit ne doit PAS conclure « porteur ».
+    #[test]
+    fn audit_colonnes_un_slot_hors_capacite_des_colonnes_reste_une_coquille() {
+        use crate::blob_column_registry::BLOB_COLUMN_THRESHOLD_BYTES;
+        use crate::store::SubstrateStore;
+        use obrain_common::types::Value;
+        use obrain_core::graph::traits::GraphStoreMut;
+
+        let dir = tempdir().unwrap();
+        let sub_path = dir.path().join("kb");
+        {
+            let s = SubstrateStore::create(&sub_path).unwrap();
+            let a = s.create_node(&["Colonne"]);
+            let b = s.create_node(&["Vecteur"]);
+            s.set_node_property(
+                a,
+                "texte",
+                Value::String("x".repeat(BLOB_COLUMN_THRESHOLD_BYTES + 32).into()),
+            );
+            s.set_node_property(b, "plongement", Value::Vector(vec![0.5_f32, 0.25].into()));
+            s.flush().unwrap();
+        }
+
+        // Tronquer l'index blob et la zone vecteur à leur SEUL en-tête : n_slots = 0.
+        let mut vus = 0usize;
+        for entree in std::fs::read_dir(&sub_path).unwrap().flatten() {
+            let nom = entree.file_name().to_string_lossy().into_owned();
+            let cible = (nom.starts_with("substrate.blobcol.node.") && nom.ends_with(".idx"))
+                || nom.starts_with("substrate.veccol.node.");
+            if !cible {
+                continue;
+            }
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(entree.path())
+                .unwrap();
+            f.set_len(crate::blob_column::BLOB_HEADER_SIZE as u64)
+                .unwrap();
+            vus += 1;
+        }
+        assert_eq!(
+            vus, 2,
+            "la fixture doit tronquer exactement index blob et zone vecteur"
+        );
+
+        // ── PRÉCONDITION DU CHARGEUR ──────────────────────────────────────
+        // Les zones tronquées doivent être CHARGÉES (et non écartées par leur
+        // ouverture) avec n_slots == 0 : sinon le témoin passerait sans jamais
+        // atteindre les gardes `slot >= n_slots`.
+        let sub = SubstrateFile::open(&sub_path).unwrap();
+        for entree in std::fs::read_dir(&sub_path).unwrap().flatten() {
+            let nom = entree.file_name().to_string_lossy().into_owned();
+            let cible = (nom.starts_with("substrate.blobcol.node.") && nom.ends_with(".idx"))
+                || nom.starts_with("substrate.veccol.node.");
+            if !cible {
+                continue;
+            }
+            assert_eq!(
+                entree.metadata().unwrap().len(),
+                crate::blob_column::BLOB_HEADER_SIZE as u64,
+                "la zone {nom} doit être tronquée à son seul en-tête"
+            );
+            assert!(
+                sub.open_named_zone_read_only(&nom).is_ok(),
+                "la zone {nom} doit rester ouvrable en lecture seule (chargée, pas écartée)"
+            );
+        }
+        let stats = replay_from(&sub, 0).unwrap();
+        assert_eq!(
+            stats.label_only_nodes, 2,
+            "deux colonnes sans slot lisible : les deux porteurs sont des coquilles"
+        );
+    }
+
     /// LE VRAI POSITIF QUI COMPTE : la signature de coquille du 25/07. Le WAL
     /// ne porte pour `NodeInsert` que le `label_bitset` ; un rejeu sur une
     /// zone nodes perdue recrée donc des nœuds À LABELS SANS ANCRE. L audit
