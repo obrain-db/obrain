@@ -503,6 +503,30 @@ fn reouverture_parite() {
 
 // ── 7. Plat vs factorisé : résultat EXPLICITEMENT équivalent ─────────────
 
+/// Projection **à plat** : parcours d'un saut depuis la racine, PLUS la racine
+/// elle-même, dans un ensemble dédupliqué.
+///
+/// C'est la MÊME fonction qui sert de **preuve** (comparaison de contenu) et de
+/// **mesure** : la fermeture chronométrée fait donc exactement le travail comparé,
+/// ni plus (pas de MATCH nu), ni moins (pas d'ensemble sans la racine). Une
+/// correction antérieure mesurait le seul `MATCH` — deux participants matériels
+/// contre trois dans l'ensemble — et comparait donc deux choses différentes.
+fn projection_plate(db: &ObrainDB, racine: NodeId) -> BTreeSet<NodeId> {
+    let res = db
+        .execute(&format!(
+            "MATCH (r)-[:uses]->(x) WHERE id(r) = {} RETURN id(x) AS id",
+            racine.0
+        ))
+        .expect("parcours plat");
+    let mut out: BTreeSet<NodeId> = res
+        .rows
+        .iter()
+        .map(|l| NodeId(entier(&l[0]) as u64))
+        .collect();
+    out.insert(racine);
+    out
+}
+
 /// Le même contenu encodé **à plat** : des nœuds et des arêtes, aucune référence de
 /// composition. L'équivalence est affirmée, pas supposée : on compare les ensembles.
 #[test]
@@ -518,14 +542,7 @@ fn plat_et_factorise_donnent_le_meme_resultat() {
     plat.create_edge(r, a1, "uses");
     plat.create_edge(r, a2, "uses");
 
-    let res = plat
-        .execute(&format!(
-            "MATCH (r)-[:uses]->(x) WHERE id(r) = {} RETURN id(x) AS id",
-            r.0
-        ))
-        .expect("parcours plat");
-    let mut plat_participants: BTreeSet<i64> = res.rows.iter().map(|l| entier(&l[0])).collect();
-    plat_participants.insert(r.0 as i64);
+    let plat_participants = projection_plate(&plat, r);
 
     // Égalité de CONTENU : même nombre de participants et mêmes rôles sémantiques.
     assert_eq!(
@@ -537,7 +554,7 @@ fn plat_et_factorise_donnent_le_meme_resultat() {
         factorise.iter().map(|n| nom_du_noeud(&m.db, *n)).collect();
     let noms_plat: BTreeSet<String> = plat_participants
         .iter()
-        .map(|n| nom_du_noeud(&plat, NodeId(*n as u64)))
+        .map(|n| nom_du_noeud(&plat, *n))
         .collect();
     assert_eq!(
         noms_factorise, noms_plat,
@@ -739,15 +756,32 @@ fn mesure_composition() {
     let a2 = noeud(&plat, "feuille", "a2");
     plat.create_edge(r, a1, "uses");
     plat.create_edge(r, a2, "uses");
+    // ÉQUIVALENCE VÉRIFIÉE AVANT DE MESURER : on ne chronomètre pas deux
+    // projections différentes. Même helper des deux côtés, racine incluse et
+    // ensemble dédupliqué.
+    let factorise = resolve_gql(&m.db, m.k);
+    let plat_participants = projection_plate(&plat, r);
+    assert_eq!(
+        plat_participants.len(),
+        factorise.len(),
+        "plat vs factorisé : même nombre de participants avant mesure"
+    );
+    assert_eq!(
+        plat_participants
+            .iter()
+            .map(|n| nom_du_noeud(&plat, *n))
+            .collect::<BTreeSet<_>>(),
+        factorise
+            .iter()
+            .map(|n| nom_du_noeud(&m.db, *n))
+            .collect::<BTreeSet<_>>(),
+        "plat vs factorisé : mêmes participants avant toute mesure"
+    );
     let mut f_plat = || {
-        plat.execute(&format!(
-            "MATCH (r)-[:uses]->(x) WHERE id(r) = {} RETURN id(x) AS id",
-            r.0
-        ))
-        .expect("parcours plat");
+        projection_plate(&plat, r);
     };
     series.push((
-        "gql:plat(parcours 1 saut)".to_string(),
+        "gql:plat(projection, même ensemble)".to_string(),
         "repete".to_string(),
         n_chaud as u64,
         echantillons(n_chaud, &mut f_plat),
