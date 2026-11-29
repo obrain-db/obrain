@@ -3,8 +3,7 @@
 #![cfg(all(feature = "cognitive", feature = "algos"))]
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use obrain_common::types::{NodeId, Value};
 use obrain_common::utils::error::{Error, TransactionError};
@@ -13,28 +12,57 @@ use obrain_engine::ObrainDB;
 const INCIDENCE: &str = "substrate.synapse_incidence";
 const POSTINGS: &str = "substrate.synapse_postings";
 
-fn fichiers(base: &Path) -> BTreeMap<OsString, Vec<u8>> {
-    std::fs::read_dir(base)
-        .expect("lister la base")
-        .map(|entree| {
+/// (est_fichier, octets) — un répertoire porte des octets vides.
+type Inventaire = BTreeMap<PathBuf, (bool, Vec<u8>)>;
+
+/// Inventaire récursif de la base : chemins relatifs, type de chaque entrée
+/// et octets des fichiers. Les sous-dossiers sont listés aussi, pour qu'un
+/// ajout, un retrait ou un changement de type soit détecté en lecture seule.
+fn fichiers(base: &Path) -> Inventaire {
+    fn rec(base: &Path, dossier: &Path, out: &mut Inventaire) {
+        for entree in std::fs::read_dir(dossier).expect("lister la base") {
             let entree = entree.expect("entrée du répertoire");
-            (
-                entree.file_name(),
-                std::fs::read(entree.path()).expect("lire les octets d'un fichier de la base"),
-            )
-        })
-        .collect()
+            let chemin = entree.path();
+            let rel = chemin
+                .strip_prefix(base)
+                .expect("chemin relatif")
+                .to_path_buf();
+            if entree.file_type().expect("type de l'entrée").is_dir() {
+                out.insert(rel, (false, Vec::new()));
+                rec(base, &chemin, out);
+            } else {
+                out.insert(
+                    rel,
+                    (true, std::fs::read(&chemin).expect("lire les octets")),
+                );
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    rec(base, base, &mut out);
+    out
 }
 
-fn verifier_octets(base: &Path, avant: BTreeMap<OsString, Vec<u8>>) {
+fn verifier_octets(base: &Path, avant: Inventaire) {
     let apres = fichiers(base);
     assert_eq!(
         avant.keys().collect::<Vec<_>>(),
         apres.keys().collect::<Vec<_>>(),
-        "la lecture seule ne crée ni ne supprime de fichier"
+        "la lecture seule ne crée ni ne supprime ni fichier ni sous-dossier"
     );
-    for (nom, octets) in avant {
-        assert!(apres[&nom] == octets, "fichier modifié : {}", nom.display());
+    for (chemin, (est_fichier, octets)) in avant {
+        assert_eq!(
+            apres[&chemin].0,
+            est_fichier,
+            "type modifié (fichier/répertoire) : {}",
+            chemin.display()
+        );
+        assert_eq!(
+            &apres[&chemin].1,
+            &octets,
+            "octets modifiés : {}",
+            chemin.display()
+        );
     }
 }
 
