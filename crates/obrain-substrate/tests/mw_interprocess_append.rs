@@ -270,10 +270,10 @@ fn role_ecrivain() {
         let mut seq = 0u64;
         loop {
             w.append(record(tag, seq, 64 * 1024)).expect("append");
-            if seq == 0 {
-                if let Some(ref chemin) = marqueur {
-                    std::fs::write(chemin, b"premiere-frame").expect("marqueur première frame");
-                }
+            if seq == 0
+                && let Some(ref chemin) = marqueur
+            {
+                std::fs::write(chemin, b"premiere-frame").expect("marqueur première frame");
             }
             seq += 1;
         }
