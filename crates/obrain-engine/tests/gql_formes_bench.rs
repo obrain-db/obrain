@@ -30,6 +30,7 @@
 #![cfg(all(feature = "cdc", feature = "algos"))]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -94,8 +95,7 @@ fn id_noeud(v: &Value) -> i64 {
         Value::Map(m) => m
             .iter()
             .find(|(k, _)| k.as_str() == "_id")
-            .map(|(_, v)| int(v))
-            .unwrap_or_else(|| panic!("nœud sans _id : {m:?}")),
+            .map_or_else(|| panic!("nœud sans _id : {m:?}"), |(_, v)| int(v)),
         autre => int(autre),
     }
 }
@@ -889,14 +889,14 @@ fn match_distinct(db: &ObrainDB, label: &str, edge: &str, hops: usize) -> i64 {
     let mut motif = String::new();
     for i in 0..=hops {
         if i > 0 {
-            motif.push_str(&format!("-[:{edge}]->"));
+            write!(motif, "-[:{edge}]->").expect("écriture dans un String");
         }
         let v = if i == hops {
             "d".to_string()
         } else {
             format!("x{i}")
         };
-        motif.push_str(&format!("({v}:{label})"));
+        write!(motif, "({v}:{label})").expect("écriture dans un String");
     }
     int(&gql(db, &format!("MATCH {motif} RETURN count(DISTINCT d) AS n")).rows[0][0])
 }
@@ -1036,7 +1036,11 @@ fn window_parite() {
         &db,
         "CALL obrain.window_2d(42, 0, 65535, 0, 4294967295) YIELD node_id RETURN node_id",
     );
-    assert!(r.rows.is_empty());
+    assert_eq!(
+        r.rows.len(),
+        0,
+        "communauté inconnue : aucune ligne, sans erreur"
+    );
     // Bornes : centralité hors u16 → erreur nommée.
     assert!(
         db.session()
@@ -1451,8 +1455,7 @@ mod hybride {
         let e = db2
             .session()
             .execute("CALL obrain.hybrid_search('Doc', 'title', 'emb', 'x') YIELD node_id RETURN node_id")
-            .err()
-            .expect("sans index, la procédure doit refuser")
+            .expect_err("sans index, la procédure doit refuser")
             .to_string();
         assert!(
             e.contains("title"),
@@ -1584,8 +1587,7 @@ mod hybride {
             .execute(
                 "CALL db.index.vector.queryNodes('inconnu', 3, [1.0, 0.0]) YIELD node RETURN node",
             )
-            .err()
-            .expect("index inconnu")
+            .expect_err("index inconnu")
             .to_string();
         assert!(e.contains("inconnu"), "l'erreur doit nommer l'index : {e}");
 
