@@ -3194,6 +3194,144 @@ mod tests {
         assert!(!db.cognitive_quiesce(std::time::Duration::ZERO));
     }
 
+    /// `close()` d'une base OBSERVÉE refuse la fermeture quand le bus a réellement
+    /// perdu des événements : compteurs publiés ≠ traités, erreur nommée.
+    ///
+    /// Le sens négatif du contrat « `close` rend `Ok` ⇔ publiés == traités »
+    /// (`tests/fermeture_observee_test.rs` n'asserte que le sens positif).
+    ///
+    /// Déterminisme, sans sommeil dont dépendrait le verdict :
+    /// 1. un écouteur de test retient le dispatch sur son premier événement
+    ///    (barrière `entree`), le temps de publier `PUBLIES_PENDANT_LA_RETENUE`
+    ///    messages sur le VRAI bus de la base ;
+    /// 2. ce volume dépasse la capacité du canal (`DEFAULT_CAPACITY` = 16 384,
+    ///    constante privée de `obrain-reactive/src/bus.rs`) : le récepteur du
+    ///    scheduler reçoit `Lagged` à la reprise, le scheduler compte la perte ;
+    /// 3. la perte est CONSTATÉE (`cognitive_events_lost() > 0`, attente bornée)
+    ///    avant d'appeler le vrai `close()` public ;
+    /// 4. le test est synchrone : `close()` bloque son `recv()` sur le fil de
+    ///    test, et le scheduler tourne sur le runtime dédié de la base.
+    ///
+    /// Si la capacité du bus dépassait un jour le volume publié, la perte
+    /// n'aurait pas lieu et l'assertion de l'étape 3 échouerait bruyamment.
+    #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
+    #[test]
+    fn close_refuse_une_fermeture_observee_quand_le_bus_a_perdu_des_evenements() {
+        use obrain_reactive::{MutationEvent, MutationListener, NodeSnapshot};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::{Receiver, Sender, channel};
+        use std::time::{Duration, Instant};
+
+        /// Borne de CHAQUE attente : un échec la franchit, jamais un succès.
+        const ATTENTE: Duration = Duration::from_secs(30);
+        /// Supérieur à la capacité documentée du bus (16 384), borné.
+        const PUBLIES_PENDANT_LA_RETENUE: u64 = 20_000;
+
+        /// Retient le dispatch sur son premier événement, jusqu'à libération.
+        struct Retenue {
+            entree: std::sync::Mutex<Sender<()>>,
+            liberation: std::sync::Mutex<Receiver<()>>,
+            deja_pris: AtomicBool,
+        }
+
+        // Signature développée de `#[async_trait]` : `obrain-engine` ne dépend
+        // pas de `async-trait`, et aucune dépendance n'est ajoutée pour un test.
+        impl MutationListener for Retenue {
+            fn name(&self) -> &str {
+                "retenue-de-test"
+            }
+
+            fn on_event<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _event: &'life1 MutationEvent,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    if !self.deja_pris.swap(true, Ordering::SeqCst) {
+                        let _ = self.entree.lock().unwrap().send(());
+                        // Attente bornée : libérée par le test, jamais infinie.
+                        let _ = self.liberation.lock().unwrap().recv_timeout(ATTENTE);
+                    }
+                })
+            }
+        }
+
+        let db = ObrainDB::new_in_memory_observed();
+        // Un vrai nœud : les écouteurs réels traitent des événements sur un id existant.
+        let noeud = db.create_node(&["Retenue"]);
+        assert!(
+            db.cognitive_quiesce(ATTENTE),
+            "la création initiale doit être drainée avant la retenue"
+        );
+        assert_eq!(db.cognitive_events_lost(), 0, "aucune perte au départ");
+
+        let (entree_tx, entree_rx) = channel();
+        let (liberation_tx, liberation_rx) = channel();
+        let retenue = Arc::new(Retenue {
+            entree: std::sync::Mutex::new(entree_tx),
+            liberation: std::sync::Mutex::new(liberation_rx),
+            deja_pris: AtomicBool::new(false),
+        });
+        db._cognitive_scheduler
+            .as_ref()
+            .expect("une base observée porte son scheduler")
+            .register_listener(retenue);
+
+        let bus = db
+            .cognitive_bus
+            .as_ref()
+            .expect("une base observée porte son bus");
+        let evenement = || MutationEvent::NodeCreated {
+            node: NodeSnapshot {
+                id: noeud,
+                labels: Default::default(),
+                properties: Vec::new(),
+            },
+        };
+
+        // Premier événement : le dispatch s'arrête dans l'écouteur de test.
+        assert!(bus.publish(evenement()));
+        entree_rx
+            .recv_timeout(ATTENTE)
+            .expect("l'écouteur de test doit recevoir le premier événement");
+
+        // Le récepteur du scheduler est retenu : on dépasse la capacité du canal.
+        for _ in 0..PUBLIES_PENDANT_LA_RETENUE {
+            assert!(bus.publish(evenement()));
+        }
+        liberation_tx
+            .send(())
+            .expect("l'écouteur de test attend encore sa libération");
+
+        // La perte doit être CONSTATÉE avant de fermer (attente bornée).
+        let fin = Instant::now() + ATTENTE;
+        while db.cognitive_events_lost() == 0 && Instant::now() < fin {
+            std::thread::yield_now();
+        }
+        assert!(
+            db.cognitive_events_lost() > 0,
+            "le bus doit avoir perdu des lots : volume publié au-delà de sa capacité"
+        );
+
+        let erreur = db
+            .close()
+            .expect_err("close doit refuser une fermeture observée avec des événements perdus");
+        assert!(
+            erreur
+                .to_string()
+                .contains("fermeture cognitive incomplète"),
+            "erreur attendue nommée, reçu : {erreur}"
+        );
+        assert!(
+            db.cognitive_events_dispatched() < db.cognitive_events_published(),
+            "compteurs cohérents avec l'erreur : traités < publiés"
+        );
+    }
+
     #[test]
     fn ouverture_format_courant_ne_cree_pas_de_base_ni_de_verrou() {
         let td = tempfile::tempdir().unwrap();
