@@ -265,9 +265,22 @@ fn role_ecrivain() {
         // par construction.
         w.forcer_surveillance_courses();
         annoncer("PRET");
+        // (T3, 29/11) PRET ne garantit que « descripteur OUVERT, aucune écriture
+        // encore ». Le parent de T3 attend donc un MARQUEUR posé APRÈS la première
+        // frame RÉELLEMENT écrite de CE round, via le mécanisme BORNÉ existant
+        // (attendre_fichier, plafond 30 s) — PAS Enfant::attendre, sans borne
+        // murale, où un append bloqué figerait le test. Le marqueur n'est posé que
+        // pour T3 (MW_MARQUEUR_PREMIERE défini) : T4, qui partage le mode kill,
+        // garde un enfant STRICTEMENT inchangé.
+        let marqueur = std::env::var("MW_MARQUEUR_PREMIERE").ok();
         let mut seq = 0u64;
         loop {
             w.append(record(tag, seq, 64 * 1024)).expect("append");
+            if seq == 0 {
+                if let Some(ref chemin) = marqueur {
+                    std::fs::write(chemin, b"premiere-frame").expect("marqueur première frame");
+                }
+            }
             seq += 1;
         }
     }
@@ -845,6 +858,7 @@ fn t3_kill_pendant_l_append_le_dechirement_n_existe_qu_a_la_queue() {
     for round in 0..rounds {
         let tag = (round as u8) + 1;
         let go = td.path().join("jamais_ecrit");
+        let premiere = td.path().join(format!("premiere_frame_{round}"));
         let mut enfant = Enfant::lancer(
             test,
             &[
@@ -854,9 +868,15 @@ fn t3_kill_pendant_l_append_le_dechirement_n_existe_qu_a_la_queue() {
                 ("MW_TAG", tag.to_string()),
                 ("MW_M", "0".into()),
                 ("MW_GO", go.display().to_string()),
+                ("MW_MARQUEUR_PREMIERE", premiere.display().to_string()),
             ],
         );
         enfant.attendre("PRET");
+        // Attendre BORNÉ (attendre_fichier, plafond 30 s) le marqueur de la
+        // PREMIÈRE frame de CE round AVANT la fenêtre d'interruption — ce n'est PAS
+        // un sommeil allongé, et l'absence du marqueur échoue en 30 s au lieu de
+        // figer le runner (Enfant::attendre n'a aucune borne murale).
+        attendre_fichier(&premiere, "la première frame écrite de ce round");
         // Fenêtre serrée : quelques dizaines de microsecondes (l'enfant écrit
         // des frames de 64 Kio, donc chaque append dure bien plus longtemps
         // qu'un write de 40 octets — la fenêtre est RÉELLE).
@@ -899,9 +919,13 @@ fn t3_kill_pendant_l_append_le_dechirement_n_existe_qu_a_la_queue() {
             );
         }
         // (d) Zéro perte : tout ce qui a été écrit ENTIER est lisible.
+        // Renforcé par le tag (contrat inchangé) : au moins une frame de CE round
+        // (tag = round+1) est lisible, pas seulement « une frame quelconque »
+        // laissée par un round précédent sur le même fichier.
         assert!(
-            !audit.frames.is_empty(),
-            "round {round} : rien n'a été écrit"
+            audit.frames.iter().any(|(t, _)| *t == tag),
+            "round {round} : aucune frame du tag {tag} de CE round n'est lisible (frames={:?})",
+            audit.frames
         );
 
         // ── (e) LA LEÇON DU ROUND PRÉCÉDENT : ON RÉPARE AVANT DE REPARTIR ────
