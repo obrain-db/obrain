@@ -138,12 +138,21 @@ impl BuiltinProcedures {
     }
 
     /// Returns info for all registered procedures.
+    ///
+    /// (2026-11-29, #451 §1) Le nom ANNONCÉ dérive de la CLÉ du registre, pas
+    /// de `algo.name()`. Quatre implémentations (`spectral_embedding`,
+    /// `heat_kernel_diffusion`, `hilbert_features`, `subgraph_contraction`)
+    /// portent déjà `obrain.` dans leur `name()`, préfixe que `register()`
+    /// retire pour la clé ; les reformater depuis `name()` annonçait
+    /// `obrain.obrain.<x>`, nom qu'AUCUN `CALL` ne résout (`resolve_name` ne
+    /// retire qu'un seul préfixe). La clé est la seule forme résolvable par
+    /// construction, et c'est elle qui s'annonce.
     pub fn list(&self) -> Vec<ProcedureInfo> {
         let mut result: Vec<ProcedureInfo> = self
             .algorithms
-            .values()
-            .map(|algo| ProcedureInfo {
-                name: format!("obrain.{}", algo.name()),
+            .iter()
+            .map(|(cle, algo)| ProcedureInfo {
+                name: format!("obrain.{cle}"),
                 description: algo.description().to_string(),
                 parameters: algo.parameters().to_vec(),
                 output_columns: output_columns_for(algo.as_ref()),
@@ -638,6 +647,100 @@ mod tests {
             vec!["name", "description", "parameters", "output_columns"]
         );
         assert!(result.rows.len() >= 25);
+    }
+
+    /// #451 §1 — le catalogue annoncé par `CALL obrain.procedures()` doit être
+    /// EXÉCUTABLE : chaque nom listé est la clé du registre, donc il résout.
+    ///
+    /// Rouge sans le correctif de `list()` : les quatre algorithmes dont
+    /// `name()` porte déjà `obrain.` s'annonçaient `obrain.obrain.<x>` — nom
+    /// unique, mais qu'AUCUN `CALL` ne résout (`resolve_name` ne retire qu'un
+    /// seul préfixe, et la clé `obrain.<x>` n'existe pas dans le registre).
+    #[test]
+    fn test_noms_annonces_derives_des_cles_et_resolvables() {
+        let registre = BuiltinProcedures::new();
+        let annonces = registre.list();
+
+        // Le catalogue couvre le registre, sans trou ni doublon.
+        assert_eq!(
+            annonces.len(),
+            registre.algorithms.len(),
+            "le catalogue annoncé ne couvre pas le registre"
+        );
+
+        // Noms uniques : deux entrées sous le même nom rendraient la liste
+        // ambiguë, même si chacune résolvait.
+        let mut tries: Vec<String> = annonces.iter().map(|info| info.name.clone()).collect();
+        tries.sort_unstable();
+        let total = tries.len();
+        tries.dedup();
+        assert_eq!(total, tries.len(), "noms annoncés dupliqués : {tries:?}");
+
+        // Déterministe : deux relevés du même registre donnent la même liste.
+        let releve: Vec<String> = registre.list().into_iter().map(|info| info.name).collect();
+        assert_eq!(tries, releve, "catalogue non déterministe");
+
+        // Chaque nom est qualifié une seule fois et résout l'entrée EXACTE du
+        // registre — la même instance, pas un alias ni un homonyme.
+        for info in &annonces {
+            let Some(cle) = info.name.strip_prefix("obrain.") else {
+                panic!("nom annoncé non qualifié : {}", info.name);
+            };
+            assert!(!cle.is_empty(), "nom annoncé vide : {}", info.name);
+            assert!(
+                !cle.starts_with("obrain."),
+                "double préfixe annoncé : {}",
+                info.name
+            );
+
+            let parts: Vec<String> = info.name.split('.').map(|part| part.to_string()).collect();
+            let resolu = registre.get(&parts).unwrap_or_else(|| {
+                panic!(
+                    "nom annoncé non résolvable : CALL {} rendrait Unknown procedure",
+                    info.name
+                )
+            });
+            let attendu = registre
+                .algorithms
+                .get(cle)
+                .unwrap_or_else(|| panic!("nom annoncé hors des clés du registre : {}", info.name));
+            assert!(
+                Arc::ptr_eq(attendu, &resolu),
+                "{} résout vers une autre entrée du registre",
+                info.name
+            );
+        }
+
+        // Les quatre noms mesurés au §1 de #451, sous leur forme canonique.
+        for nom in [
+            "obrain.spectral_embedding",
+            "obrain.heat_kernel_diffusion",
+            "obrain.hilbert_features",
+            "obrain.subgraph_contraction",
+        ] {
+            assert!(
+                annonces.iter().any(|info| info.name == nom),
+                "{nom} n'est pas annoncé sous sa forme canonique"
+            );
+            let parts: Vec<String> = nom.split('.').map(|part| part.to_string()).collect();
+            assert!(
+                est_algorithme_integre(&parts),
+                "{nom} est annoncé mais n'est pas reconnu comme procédure intégrée"
+            );
+        }
+
+        // Et ce que rend réellement `CALL obrain.procedures()`.
+        let lignes = procedures_result(&registre);
+        for info in &annonces {
+            assert!(
+                lignes
+                    .rows
+                    .iter()
+                    .any(|ligne| ligne[0] == Value::from(info.name.as_str())),
+                "{} est annoncé par list() mais absent de CALL obrain.procedures()",
+                info.name
+            );
+        }
     }
 
     #[test]

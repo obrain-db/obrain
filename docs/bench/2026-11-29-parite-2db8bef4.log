@@ -1,0 +1,112 @@
+gate: créneau 3 (attente 0s, 5 tâches, cible <home>/projects/project-orchestrator/_wt/.targets/slot3, arbre <worktree>)
+87 | aes-gcm = "0.10"
+help: consider removing the workspace dependency `aes-gcm`
+88 | argon2 = "0.5"
+help: consider removing the workspace dependency `argon2`
+77 | bcrypt = "0.16"
+help: consider removing the workspace dependency `bcrypt`
+104 | ed25519-dalek = "2"
+help: consider removing the workspace dependency `ed25519-dalek`
+92 | hex = "0.4"
+help: consider removing the workspace dependency `hex`
+89 | hkdf = "0.12"
+help: consider removing the workspace dependency `hkdf`
+42 | obrain = { path = "crates/obrain", version = "0.0.1" }
+help: consider removing the workspace dependency `obrain`
+97 | rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+help: consider removing the workspace dependency `rustls`
+98 | rustls-pemfile = "2.2"
+help: consider removing the workspace dependency `rustls-pemfile`
+99 | webpki-roots = "1.0"
+help: consider removing the workspace dependency `webpki-roots`
+90 | zeroize = "1"
+help: consider removing the workspace dependency `zeroize`
+34 | description = "A high-performance, embeddable graph database with support for LPG RDF and all major graph query languages."
+help: consider removing the field `workspace.package.description`
+help: to inherit `workspace.lints, add:
+112 ~ tempfile.workspace = true
+113 + [lints]
+114 + workspace = true
+help: to clarify your intent to not inherit, add:
+112 ~ tempfile.workspace = true
+113 + [lints]
+help: to inherit `workspace.lints, add:
+54 ~ wasm-opt = false
+55 + [lints]
+56 + workspace = true
+help: to clarify your intent to not inherit, add:
+54 ~ wasm-opt = false
+55 + [lints]
+   Compiling obrain-common v0.0.1 (<worktree>/crates/obrain-common)
+   Compiling obrain-core v0.0.1 (<worktree>/crates/obrain-core)
+   Compiling obrain-substrate v0.0.1 (<worktree>/crates/obrain-substrate)
+   Compiling obrain-adapters v0.0.1 (<worktree>/crates/obrain-adapters)
+   Compiling obrain-engine v0.0.1 (<worktree>/crates/obrain-engine)
+   Compiling obrain-bases-banc v0.0.1 (<worktree>/crates/obrain-bases-banc)
+    Finished `test` profile [optimized + debuginfo] target(s) in 4m 02s
+     Running tests/gql_formes_bench.rs (<home>/projects/project-orchestrator/_wt/.targets/slot3/debug/build/obrain-engine/a02f16078f868938/out/gql_formes_bench-a02f16078f868938)
+
+running 14 tests
+test causalite_chaine ...   CHRONO NON AUTORISE : gql:search_effects(depth=3) (taille 200) — parité seule
+ok
+test cdc_reouverture_parite ...   CDC réouverture t=2000 : 12188/12188 événements relus
+ok
+test conflicts_oracle ...   ORACLE conflits t=200 : 39/39 reversals vus (19 nœuds vus / 19 attendus)
+  CHRONO NON AUTORISE : gql:search_conflicts (taille 200) — parité seule
+  CHRONO NON AUTORISE : rust:search_conflicts (taille 200) — parité seule
+  ORACLE conflits t=2000 : 28/28 reversals vus (14 nœuds vus / 14 attendus)
+  CHRONO NON AUTORISE : gql:search_conflicts (taille 2000) — parité seule
+  CHRONO NON AUTORISE : rust:search_conflicts (taille 2000) — parité seule
+ok
+test delta_parite ...   CHRONO NON AUTORISE : gql:search_delta(limit=100000) (taille 200) — parité seule
+  CHRONO NON AUTORISE : rust:search_delta (taille 200) — parité seule
+  CHRONO NON AUTORISE : gql:search_delta(limit=100000) (taille 2000) — parité seule
+  CHRONO NON AUTORISE : rust:search_delta (taille 2000) — parité seule
+ok
+test hybride::hybrid_ablations ...   CHRONO NON AUTORISE : gql:hybrid_search(texte+vecteur,k=6) (taille 6) — parité seule
+  CHRONO NON AUTORISE : rust:hybrid_search(texte+vecteur,k=6) (taille 6) — parité seule
+ok
+test hybride::vecteur_recall_oracle ...   recall@10 (n=1000, dim=16, 20 requêtes) = 1.0000
+  CHRONO NON AUTORISE : gql:queryNodes(k=10) (taille 1000) — parité seule
+ok
+test ouverture_froide_chaude ...   CHRONO NON AUTORISE : ouverture_froide_chaude
+ok
+test procedures_export ... ok
+test reachable_oracle_match ...   CHRONO NON AUTORISE : gql:reachable_count(1..3) (taille 200) — parité seule
+  CHRONO NON AUTORISE : match:count_distinct(3 sauts) (taille 200) — parité seule
+  CHRONO NON AUTORISE : gql:reachable_count(1..3) (taille 2000) — parité seule
+  CHRONO NON AUTORISE : match:count_distinct(3 sauts) (taille 2000) — parité seule
+ok
+test role_parite ...   CHRONO NON AUTORISE : gql:search_by_role (taille 200) — parité seule
+  CHRONO NON AUTORISE : gql:search_by_role (taille 2000) — parité seule
+ok
+test sonde_coherence_cdc ...   SONDE t=200 lecture_1 : reversals 39/39, événements 1406, surprise 232, relief 232
+  SONDE t=200 lecture_2 : reversals 39/39, événements 1406, surprise 232, relief 232
+  SONDE t=200 lecture_3_via_gql_delta : reversals 39/39, événements 1406, surprise 232, relief 232
+  SONDE t=200 apres_flush_wal : reversals 39/39, événements 1406, surprise 232, relief 232
+  SONDE t=200 apres_500ms : reversals 39/39, événements 1406, surprise 232, relief 232
+  SONDE t=200 reouverture_apres_drop : reversals 39/39, événements 1406, surprise 232, relief 232
+  SONDE t=200 reouverture_apres_close : reversals 39/39, événements 1406, surprise 232, relief 232
+  SONDE t=2000 lecture_1 : reversals 28/28, événements 12188, surprise 2032, relief 2032
+  SONDE t=2000 lecture_2 : reversals 28/28, événements 12188, surprise 2032, relief 2032
+  SONDE t=2000 lecture_3_via_gql_delta : reversals 28/28, événements 12188, surprise 2032, relief 2032
+  SONDE t=2000 apres_flush_wal : reversals 28/28, événements 12188, surprise 2032, relief 2032
+  SONDE t=2000 apres_500ms : reversals 28/28, événements 12188, surprise 2032, relief 2032
+  SONDE t=2000 reouverture_apres_drop : reversals 28/28, événements 12188, surprise 2032, relief 2032
+  SONDE t=2000 reouverture_apres_close : reversals 28/28, événements 12188, surprise 2032, relief 2032
+ok
+test spatial_bornes ...   CHRONO NON AUTORISE : gql:spatial.nearest(k=5) (taille 1000) — parité seule
+ok
+test surprise_relief_parite ...   CHRONO NON AUTORISE : gql:relief(0,50) (taille 200) — parité seule
+  CHRONO NON AUTORISE : rust:search_relief (taille 200) — parité seule
+  CHRONO NON AUTORISE : gql:search_surprise(0,50) (taille 200) — parité seule
+  CHRONO NON AUTORISE : gql:relief(0,50) (taille 2000) — parité seule
+  CHRONO NON AUTORISE : rust:search_relief (taille 2000) — parité seule
+  CHRONO NON AUTORISE : gql:search_surprise(0,50) (taille 2000) — parité seule
+ok
+test window_parite ...   CHRONO NON AUTORISE : gql:window_2d(300/communauté) (taille 900) — parité seule
+ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 75.60s
+
+rc=0

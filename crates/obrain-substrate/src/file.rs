@@ -543,10 +543,8 @@ fn registre_verrous() -> &'static TableVerrous {
 /// * dans un même processus, les ouvertures PARTAGENT la part : rien n'y est
 ///   exclu, sauf une demande exclusive sur une part partagée.
 ///
-/// `creer = false` (lecture seule) : le fichier de verrou est ouvert SANS droit
-/// d'écriture et n'est PAS créé. Une base qui ne l'a pas (antérieure au verrou
-/// dédié) ne peut pas être protégée d'un écrivain exclusif : l'ouverture en
-/// lecture seule est refusée, en disant quoi faire.
+/// `creer = false` exige un verrou déjà présent. Le lecteur l'ouvre en lecture
+/// seule et l'écrivain exclusif en lecture/écriture, exigé par `F_WRLCK`.
 pub(crate) fn acquerir_verrou_repertoire(
     chemin: &Path,
     verrou_path: &Path,
@@ -606,8 +604,12 @@ pub(crate) fn acquerir_verrou_repertoire(
             .truncate(false)
             .open(verrou_path)
             .map_err(SubstrateError::Io)?
+    } else if exclusif {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(verrou_path)?
     } else {
-        debug_assert!(!exclusif, "une ouverture sans création est un lecteur");
         match File::open(verrou_path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -2083,6 +2085,13 @@ pub struct SubstrateFile {
     pub(crate) feature_epoch: std::sync::atomic::AtomicU64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OuvertureEcriture {
+    Exclusive,
+    Partagee,
+    FormatCourant,
+}
+
 impl SubstrateFile {
     /// Open an existing substrate at `path`. Fails if the directory does not
     /// exist or the meta file has an invalid magic / unsupported version.
@@ -2094,7 +2103,14 @@ impl SubstrateFile {
                 format!("substrate directory does not exist: {}", path.display()),
             )));
         }
-        Self::open_inner(path.to_path_buf(), None, true)
+        Self::open_inner(path.to_path_buf(), None, OuvertureEcriture::Exclusive)
+    }
+
+    /// Ouvre en écriture exclusive un substrat déjà au format courant.
+    /// Le fichier de verrou doit déjà exister. La version est lue sous ce
+    /// verrou et tout autre format est refusé sans lancer de migration.
+    pub(crate) fn open_existing_current_format(path: &Path) -> SubstrateResult<Self> {
+        Self::open_inner(path.to_path_buf(), None, OuvertureEcriture::FormatCourant)
     }
 
     /// Open an existing substrate in SHARED-WRITE mode : verrou PARTAGÉ
@@ -2127,7 +2143,7 @@ impl SubstrateFile {
                 sidecar: sidecar.to_string(),
             });
         }
-        Self::open_inner(path.to_path_buf(), None, false)
+        Self::open_inner(path.to_path_buf(), None, OuvertureEcriture::Partagee)
     }
 
     /// Ouvre un substrat existant en LECTURE SEULE.
@@ -2296,7 +2312,7 @@ impl SubstrateFile {
                 .open(&wal_path)?;
         }
 
-        Self::open_inner(path, None, true)
+        Self::open_inner(path, None, OuvertureEcriture::Exclusive)
     }
 
     /// Crée un substrat EN MÉMOIRE : aucun répertoire, aucun mmap, aucune E/S.
@@ -2364,14 +2380,29 @@ impl SubstrateFile {
         let path = td.path().to_path_buf();
         // Create as usual, then stash the guard so it outlives the handle.
         Self::create(&path)?;
-        Self::open_inner(path, Some(td), true)
+        Self::open_inner(path, Some(td), OuvertureEcriture::Exclusive)
     }
 
     fn open_inner(
         path: PathBuf,
         temp: Option<tempfile_guard::TempDirGuard>,
-        exclusif: bool,
+        mode: OuvertureEcriture,
     ) -> SubstrateResult<Self> {
+        let exclusif = mode != OuvertureEcriture::Partagee;
+        let verrou_path = path.join(zone::DIR_LOCK);
+        // Le checkpoint remplace l'inode de `substrate.meta`. En mode strict,
+        // prendre le verrou AVANT d'ouvrir le meta fixe la version de l'inode
+        // qui sera réellement utilisé, sans créer le fichier de verrou.
+        let verrou_existant = if mode == OuvertureEcriture::FormatCourant {
+            Some(acquerir_verrou_repertoire(
+                &path,
+                &verrou_path,
+                true,
+                false,
+            )?)
+        } else {
+            None
+        };
         let meta_path = path.join(zone::META);
         let meta_file = OpenOptions::new()
             .read(true)
@@ -2394,8 +2425,10 @@ impl SubstrateFile {
         // `substrate.meta` : ce dernier est RENOMMÉ à chaque checkpoint
         // (`atomically_write_meta`), ce qui remplaçait l'inode et invalidait
         // le `flock` (deux écrivains sur deux inodes distincts).
-        let verrou_path = path.join(zone::DIR_LOCK);
-        let verrou = acquerir_verrou_repertoire(&path, &verrou_path, exclusif, true)?;
+        let verrou = match verrou_existant {
+            Some(part) => part,
+            None => acquerir_verrou_repertoire(&path, &verrou_path, exclusif, true)?,
+        };
 
         // SAFETY: we just opened the file and hold an advisory lock on it for
         // the lifetime of the returned `SubstrateFile` — exclusif (`open`) ou
@@ -2425,7 +2458,7 @@ impl SubstrateFile {
         // partagées (read-only, shared-write) ne migrent jamais — le refus
         // propre de `validate_header` reste leur réponse. Une version
         // SUPÉRIEURE au binaire n'entre pas ici : refus propre inchangé.
-        if exclusif {
+        if mode == OuvertureEcriture::Exclusive {
             let header = sf.meta_header();
             if header.is_valid_magic() && header.format_version < SUBSTRATE_FORMAT_VERSION {
                 crate::migration::migrer_repertoire(&sf.path)?;
@@ -3320,6 +3353,89 @@ mod tests {
             verrouiller_fichier(&f, true).is_ok(),
             "verrou tenu par un autre processus"
         );
+    }
+
+    const SONDE_FORMAT_COURANT_ENV: &str = "OBRAIN_SONDE_OUVERTURE_FORMAT_COURANT";
+
+    #[test]
+    #[ignore = "lancé par le test qui possède le répertoire temporaire"]
+    fn sonde_ouverture_format_courant_verrou_occupe() {
+        let Some(chemin) = std::env::var_os(SONDE_FORMAT_COURANT_ENV) else {
+            return;
+        };
+        assert!(matches!(
+            SubstrateFile::open_existing_current_format(Path::new(&chemin)),
+            Err(SubstrateError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock
+        ));
+    }
+
+    #[test]
+    fn ouverture_format_courant_cherche_le_verrou_avant_le_meta() {
+        let td = tempdir().unwrap();
+        let verrou_path = td.path().join(zone::DIR_LOCK);
+        let verrou = acquerir_verrou_repertoire(td.path(), &verrou_path, true, true).unwrap();
+
+        let sortie = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "file::tests::sonde_ouverture_format_courant_verrou_occupe",
+                "--ignored",
+            ])
+            .env(SONDE_FORMAT_COURANT_ENV, td.path())
+            .output()
+            .unwrap();
+        assert!(sortie.status.success(), "{sortie:?}");
+        assert!(String::from_utf8_lossy(&sortie.stdout).contains("1 passed"));
+
+        drop(verrou);
+        assert!(matches!(
+            SubstrateFile::open_existing_current_format(td.path()),
+            Err(SubstrateError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound
+        ));
+        assert_eq!(std::fs::read_dir(td.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn ouverture_format_courant_refuse_une_autre_version_sans_mutation() {
+        let td = tempdir().unwrap();
+        for version in [SUBSTRATE_FORMAT_VERSION - 1, SUBSTRATE_FORMAT_VERSION + 1] {
+            let chemin = td.path().join(format!("v{version}"));
+            let mut sf = SubstrateFile::create(&chemin).unwrap();
+            let mut header = sf.meta_header();
+            header.format_version = version;
+            sf.write_meta_header(&header).unwrap();
+            sf.fsync_meta().unwrap();
+            drop(sf);
+            let lire_fichiers = || {
+                std::fs::read_dir(&chemin)
+                    .unwrap()
+                    .map(|entree| {
+                        let entree = entree.unwrap();
+                        let contenu = std::fs::read(entree.path()).unwrap();
+                        (entree.file_name(), contenu)
+                    })
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            };
+            let avant = lire_fichiers();
+            assert!(matches!(
+                SubstrateFile::open_existing_current_format(&chemin),
+                Err(SubstrateError::UnsupportedVersion(v, SUBSTRATE_FORMAT_VERSION)) if v == version
+            ));
+            assert_eq!(lire_fichiers(), avant);
+        }
+    }
+
+    #[test]
+    fn ouverture_format_courant_tient_le_verrou_jusqua_la_fermeture() {
+        let td = tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        drop(SubstrateFile::create(&chemin).unwrap());
+        let sf = SubstrateFile::open_existing_current_format(&chemin).unwrap();
+        let verrou_path = chemin.join(zone::DIR_LOCK);
+        assert_eq!(sf.meta_header().format_version, SUBSTRATE_FORMAT_VERSION);
+        assert!(!un_autre_detenteur_peut_il_verrouiller(&verrou_path));
+        drop(sf);
+        assert!(un_autre_detenteur_peut_il_verrouiller(&verrou_path));
     }
 
     /// LE CAS QUI A CASSÉ LA PRODUCTION. Le pool d'`obrain-tmn` ouvre une même

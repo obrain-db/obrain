@@ -580,6 +580,9 @@ impl super::Planner {
         )
         .with_transaction_context(self.viewing_epoch, self.transaction_id);
 
+        if let Some(ref tracker) = self.write_tracker {
+            merge_op = merge_op.with_write_tracker(Arc::clone(tracker));
+        }
         if let Some(ref validator) = self.validator {
             merge_op = merge_op.with_validator(Arc::clone(validator));
         }
@@ -694,6 +697,9 @@ impl super::Planner {
             MergeRelationshipOperator::new(Arc::clone(&self.store), input_op, config)
                 .with_transaction_context(self.viewing_epoch, self.transaction_id);
 
+        if let Some(ref tracker) = self.write_tracker {
+            merge_rel_op = merge_rel_op.with_write_tracker(Arc::clone(tracker));
+        }
         if let Some(ref validator) = self.validator {
             merge_rel_op = merge_rel_op.with_validator(Arc::clone(validator));
         }
@@ -963,15 +969,38 @@ impl super::Planner {
 
         // Cognitive procedures (CALL obrain.cognitive.*)
         #[cfg(feature = "cognitive")]
-        if let Some(engine) = &self.cognitive_engine
-            && let Some(result) = crate::cognitive_procedures::try_execute_cognitive_procedure(
-                &resolved_name,
-                &call.arguments,
-                engine,
-                Arc::clone(&self.store) as Arc<dyn GraphStore>,
-            )?
-        {
-            return self.plan_static_result(result, &call.yield_items);
+        if let Some(engine) = &self.cognitive_engine {
+            // Source des candidats vectoriels de `obrain.cognitive.search` : la
+            // MÊME poignée que `db.index.vector.queryNodes`, c'est-à-dire le
+            // chemin d'index existant, avec son autorité (le registre d'index
+            // de la base). Sans la feature `vector-index` le type n'a que
+            // l'état `Absente`, et la procédure refuse en le nommant.
+            let source_candidats = {
+                #[cfg(feature = "vector-index")]
+                {
+                    match self.index_vectoriels_nommes.as_ref() {
+                        Some(poignee) => {
+                            crate::cognitive_procedures::SourceCandidats::IndexVectoriels(poignee)
+                        }
+                        None => crate::cognitive_procedures::SourceCandidats::Absente,
+                    }
+                }
+                #[cfg(not(feature = "vector-index"))]
+                {
+                    crate::cognitive_procedures::SourceCandidats::Absente
+                }
+            };
+            if let Some(result) =
+                crate::cognitive_procedures::try_execute_cognitive_procedure_avec_candidats(
+                    &resolved_name,
+                    &call.arguments,
+                    engine,
+                    Arc::clone(&self.store) as Arc<dyn GraphStore>,
+                    source_candidats,
+                )?
+            {
+                return self.plan_static_result(result, &call.yield_items);
+            }
         }
 
         // Check user-defined procedures first
