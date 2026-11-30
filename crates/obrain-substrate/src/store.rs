@@ -3170,6 +3170,12 @@ pub fn noeuds_hydrates() -> u64 {
     NOEUDS_HYDRATES.with(std::cell::Cell::get)
 }
 
+// Création anonyme préparée (prototype additif) : sous-module de `store`, il lit
+// les champs privés de `SubstrateStore` et de `ReferenceTentative` sans qu'aucune
+// visibilité n'ait à changer.
+mod creation_preparee;
+pub use creation_preparee::{CreationPreparee, EchecCreation};
+
 /// Frontière de commit **par fil**, sans verrou — et **bornée**.
 ///
 /// Un seul `u64` par fil (`Cell<Option<u64>>`), écrasé à chaque scellement : plus de
