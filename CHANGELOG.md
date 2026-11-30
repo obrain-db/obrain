@@ -17,6 +17,36 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - Ni gain de place mesuré sur une base réelle, ni tenue après panne d'un
   carrier ne sont établis par ce changement.
 
+### Composition native : publication explicite (`complete` ≠ publié)
+
+- **Ajouté** : `Composition::publier(id)` (l'hôte écrit ; `ObrainDB` seulement) et
+  `Composition::lire_publie(id)` (lecture pure : aucun octet, aucun `fsync`). Trois
+  nouvelles variantes de `ResolveError`, avec nom stable : `NotPublished(NodeId)`,
+  `NotDurable(String)`, `CommitUncertain(String)` (la table des noms stables en compte 23).
+- **Changement visible** : `construct` refuse un nœud `pending` lisible
+  (`IncompleteConstruction`) au lieu de le réutiliser ; `resolve` refuse un descendant
+  `pending` (`NotPublished`). Un nœud legacy sans marqueur reste réutilisable ;
+  `lire_publie` ne l'admet pas (diagnostic seulement).
+- **Pourquoi** : `complete` était un marqueur logique de construction, lu comme un accusé
+  de publication. Un append WAL de propriété refusé laissait `complete` lisible en mémoire
+  sans trame ; après `flush` puis réouverture l'état revenait à `pending`.
+- **Ne garantit pas** : les refus en amont (garde, validation) ne modifient ni les marqueurs ni la
+  structure et ne compensent rien (le garde peut néanmoins `fsync` le WAL déjà tamponné) ;
+  un `NotDurable` survenu après le début des phases tente de rétablir les marqueurs par des
+  écritures ordinaires (au mieux, sans `flush` final garanti) qui peuvent ajouter des trames
+  WAL — ce n'est pas un rollback durable.
+  `CommitUncertain` (échec après le `fsync` du sceau) signifie « peut-être durable » : en
+  props v2 le sceau peut n'exister qu'en mmap, et un `Err` n'implique pas l'absence de
+  commit. `open_read_only` est une vue `MAP_SHARED`, pas une vue immuable : les écritures d'un pair
+  peuvent y devenir visibles (suspendre les
+  rappels et drainer les lecteurs avant toute écriture sur le même chemin).
+  `relation_occurrence` n'est pas scellée ; aucun verrou ne couvre la publication, l'hôte la
+  sérialise.
+- **Mesuré** : 9 suites natives de composition, 40 tests, sortie 0 sur `4b90ab74`
+  (`--features algos`, requis par `composition_gql`). Les scénarios C, G, H ne sont
+  exécutés qu'en props v1 ; le comportement d'une panne au sceau en props v2 n'est pas
+  mesuré. Contrat de l'hôte : `DESIGN-composition.md`, « Publication explicite ».
+
 ### Écriture partagée : la MÊME entité depuis deux processus (MP-3b)
 
 - **Corrigé, substrat** : deux processus qui écrivaient le même nœud ou la
