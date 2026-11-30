@@ -844,8 +844,7 @@ mod tests {
         );
         let c = store
             .checkpoint()
-            .err()
-            .expect("checkpoint doit être différé");
+            .expect_err("checkpoint doit être différé");
         assert!(
             matches!(c, SubstrateError::CheckpointDiffere { .. }),
             "{c:?}"
@@ -1058,11 +1057,13 @@ mod tests {
         assert_eq!(store.coordination.activites(), 0);
     }
 
+    /// (nom, barrière libre, verrou de nœud libre, activité comptée,
+    /// issue d'un remap lancé DEPUIS le callback).
+    type JournalGardes = Vec<(String, bool, bool, usize, Result<(), String>)>;
+
     struct ObsGardes {
         store: std::sync::OnceLock<Arc<SubstrateStore>>,
-        /// (nom, barrière libre, verrou de nœud libre, activité comptée,
-        /// issue d'un remap lancé DEPUIS le callback).
-        journal: MutexStd<Vec<(String, bool, bool, usize, Result<(), String>)>>,
+        journal: MutexStd<JournalGardes>,
     }
 
     impl ObsGardes {
