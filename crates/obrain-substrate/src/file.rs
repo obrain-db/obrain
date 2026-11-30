@@ -640,15 +640,17 @@ fn detecter_detenteur(_fichier: &Path) -> String {
 
 type TableVerrous = std::sync::Mutex<HashMap<PathBuf, std::sync::Weak<VerrouRepertoire>>>;
 
-/// POINTS D'ARRÊT DE TEST. Un témoin y installe une action qui s'exécute UNE fois, sur
-/// le fil qui atteint le point, pour interleaver deux fils de façon déterministe, sans
-/// course au hasard. Compilés seulement sous `cfg(test)` : en production `point` est
-/// vide et inlinée.
+// POINTS D'ARRÊT DE TEST. Un témoin y installe une action qui s'exécute UNE fois, sur
+// le fil qui atteint le point, pour interleaver deux fils de façon déterministe, sans
+// course au hasard. Compilés seulement sous `cfg(test)` : en production `point` est
+// vide et inlinée.
+#[cfg(test)]
+type PointsDeTest = std::cell::RefCell<std::collections::HashMap<&'static str, Box<dyn FnOnce()>>>;
+
 #[cfg(test)]
 thread_local! {
-    static POINTS_DE_TEST: std::cell::RefCell<
-        std::collections::HashMap<&'static str, Box<dyn FnOnce()>>,
-    > = std::cell::RefCell::new(std::collections::HashMap::new());
+    static POINTS_DE_TEST: PointsDeTest =
+        std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 /// Le refus `AlreadyExists` de `create` : même erreur pour le contrôle précoce et pour
@@ -4751,6 +4753,9 @@ mod creation_preparee_coordination {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    /// Instantané comparé autour d'un point d'arrêt : `(octets META, octets NODES)`.
+    type Instantane = (Vec<u8>, Vec<u8>);
+
     fn ecritures() -> Vec<(&'static str, Value)> {
         vec![("i", Value::Int64(42))]
     }
@@ -4855,7 +4860,7 @@ mod creation_preparee_coordination {
         let td = tempfile::tempdir().unwrap();
         let base = td.path().join("base");
         let b_cell: Rc<RefCell<Option<SubstrateStore>>> = Rc::new(RefCell::new(None));
-        let instantane: Rc<RefCell<Option<(Vec<u8>, Vec<u8>)>>> = Rc::new(RefCell::new(None));
+        let instantane = Rc::new(RefCell::new(None::<Instantane>));
         {
             let (base2, b2, inst2) = (base.clone(), Rc::clone(&b_cell), Rc::clone(&instantane));
             armer_point(
