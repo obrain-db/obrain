@@ -50,6 +50,8 @@ impl Session {
             transaction_start_edge_count: AtomicUsize::new(0),
             #[cfg(feature = "cognitive")]
             cognitive_engine: None,
+            #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
+            ouverture_observee: cfg.ouverture_observee,
             substrate_store: None,
             #[cfg(feature = "hybrid-search")]
             recherche_hybride: None,
