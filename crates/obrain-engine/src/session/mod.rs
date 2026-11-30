@@ -73,6 +73,8 @@ pub(crate) struct SessionConfig {
     pub gc_interval: usize,
     /// When true, the session permanently blocks all mutations.
     pub read_only: bool,
+    #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
+    pub ouverture_observee: Option<Arc<parking_lot::RwLock<bool>>>,
 }
 
 /// Your handle to the database - execute queries and manage transactions.
@@ -102,6 +104,9 @@ pub struct Session {
     /// (`START TRANSACTION`, `COMMIT`, `ROLLBACK`) can manage transactions
     /// from within `execute(&self)`.
     current_transaction: parking_lot::Mutex<Option<TransactionId>>,
+    /// Sérialise un commit observé et le dernier vidage de la base.
+    #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
+    ouverture_observee: Option<Arc<parking_lot::RwLock<bool>>>,
     /// Whether the current transaction is read-only (blocks mutations).
     read_only_tx: parking_lot::Mutex<bool>,
     /// Whether the database itself is read-only (set at open time, never changes).
@@ -333,6 +338,8 @@ impl Session {
             transaction_manager: cfg.transaction_manager,
             query_cache: cfg.query_cache,
             current_transaction: parking_lot::Mutex::new(None),
+            #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
+            ouverture_observee: cfg.ouverture_observee,
             read_only_tx: parking_lot::Mutex::new(cfg.read_only),
             db_read_only: cfg.read_only,
             auto_commit: true,
@@ -740,6 +747,8 @@ impl Session {
             transaction_manager: cfg.transaction_manager,
             query_cache: cfg.query_cache,
             current_transaction: parking_lot::Mutex::new(None),
+            #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
+            ouverture_observee: cfg.ouverture_observee,
             read_only_tx: parking_lot::Mutex::new(cfg.read_only),
             db_read_only: cfg.read_only,
             auto_commit: true,
@@ -4171,6 +4180,18 @@ impl Session {
         self.begin_transaction_inner(false, Some(isolation_level))
     }
 
+    #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
+    fn garder_base_ouverte(&self) -> Result<Option<parking_lot::RwLockReadGuard<'_, bool>>> {
+        let garde = self.ouverture_observee.as_ref().map(|etat| etat.read());
+        if garde.as_ref().is_some_and(|ouverte| !**ouverte) {
+            use obrain_common::utils::error::{Error, TransactionError};
+            return Err(Error::Transaction(TransactionError::InvalidState(
+                "base observée fermée".into(),
+            )));
+        }
+        Ok(garde)
+    }
+
     /// Core transaction begin logic, usable from both `&mut self` and `&self` paths.
     fn begin_transaction_inner(
         &self,
@@ -4178,6 +4199,8 @@ impl Session {
         isolation_level: Option<crate::transaction::IsolationLevel>,
     ) -> Result<()> {
         let _span = tracing::debug_span!("obrain::tx::begin", read_only).entered();
+        #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
+        let _ouverte = self.garder_base_ouverte()?;
         let mut current = self.current_transaction.lock();
         if current.is_some() {
             // Nested transaction: create an auto-savepoint instead of a new tx.
@@ -4238,6 +4261,8 @@ impl Session {
     /// Core commit logic, usable from both `&mut self` and `&self` paths.
     fn commit_inner(&self) -> Result<()> {
         let _span = tracing::debug_span!("obrain::tx::commit").entered();
+        #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
+        let _ouverte = self.garder_base_ouverte()?;
         // Nested transaction: release the auto-savepoint (changes are preserved).
         {
             let mut depth = self.transaction_nesting_depth.lock();
@@ -4327,11 +4352,6 @@ impl Session {
         #[cfg(feature = "rdf")]
         self.commit_rdf_transaction(transaction_id);
 
-        for graph_name in &touched {
-            let store = self.resolve_store(graph_name);
-            store.commit_transaction_properties(transaction_id);
-        }
-
         // Sync epoch for all touched graphs so that convenience lookups
         // (edge_type, get_edge, get_node) can see versions at the latest epoch.
         let current_epoch = self.transaction_manager.current_epoch();
@@ -4349,10 +4369,20 @@ impl Session {
         // qui est visible. En cas d'erreur, l'état est visible en mémoire
         // mais pas garanti sur disque — on le dit à l'appelant plutôt que de
         // rendre un `Ok` faux.
+        let scellement = touched
+            .iter()
+            .try_for_each(|graph_name| self.resolve_store(graph_name).seal_commit(transaction_id));
         for graph_name in &touched {
             let store = self.resolve_store(graph_name);
-            store.seal_commit(transaction_id)?;
+            if scellement.is_ok() {
+                store.commit_transaction_properties_with_observation(transaction_id, commit_epoch);
+            } else {
+                // L'erreur de scellement laisse les écritures visibles en
+                // mémoire. Elle ne doit pas produire de signal cognitif.
+                store.commit_transaction_properties(transaction_id);
+            }
         }
+        scellement?;
 
         // Reset read-only flag, clear savepoints and touched graphs
         *self.read_only_tx.lock() = self.db_read_only;
@@ -4385,6 +4415,10 @@ impl Session {
                 crate::metrics::record_metric!(self.metrics, tx_duration, observe duration_ms);
             }
         }
+
+        // Un hook applicatif peut fermer la base.
+        #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
+        drop(_ouverte);
 
         // Reactive substrate: notify post-commit hook so it can drain pending
         // mutation events from the InstrumentedStore and publish them.

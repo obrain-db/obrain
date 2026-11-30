@@ -1723,6 +1723,43 @@ enum Annulation {
         id: EdgeId,
         props: Option<PropertyMap>,
     },
+    /// Les points de sauvegarde tronquent aussi les observations qui suivent.
+    Observation(MutationObservee),
+}
+
+#[derive(Debug, Clone)]
+enum MutationObservee {
+    NoeudCree(NodeId),
+    NoeudSupprime(NodeId),
+    ProprietePosee(NodeId, String),
+    ProprieteRetiree(NodeId, String),
+    AreteCreee(EdgeId, NodeId, NodeId, String),
+    AreteSupprimee(EdgeId, NodeId, NodeId, String),
+}
+
+impl MutationObservee {
+    fn publier(&self, observer: &dyn StoreMutationObserver, epoch: u64) {
+        match self {
+            Self::NoeudCree(id) => observer.node_created(*id, epoch),
+            Self::NoeudSupprime(id) => observer.node_deleted(*id),
+            Self::ProprietePosee(id, key) => observer.node_property_set(*id, key),
+            Self::ProprieteRetiree(id, key) => observer.node_property_removed(*id, key),
+            Self::AreteCreee(id, src, dst, edge_type) => {
+                observer.edge_created(*id, *src, *dst, epoch);
+                observer.edge_created_typed(*id, *src, *dst, edge_type, epoch);
+            }
+            Self::AreteSupprimee(id, src, dst, edge_type) => {
+                observer.edge_deleted(*id, *src, *dst, edge_type);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AcheminementObservation {
+    Direct,
+    Transaction(TransactionId),
+    Annulation,
 }
 
 thread_local! {
@@ -1730,6 +1767,41 @@ thread_local! {
     /// d'une transaction (`set_*_property_versioned`, annulation, restauration) :
     /// ces écritures ne sont pas des écritures hors transaction.
     static ECRITURE_INTERNE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Transporte le contexte d'un mutateur versionné jusqu'aux notifications
+    /// de son implémentation commune. Un autre store sur ce fil reste indépendant.
+    static CONTEXTE_OBSERVATION: std::cell::Cell<Option<(*const SubstrateStore, AcheminementObservation)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+struct ContexteObservation(Option<(*const SubstrateStore, AcheminementObservation)>);
+
+impl ContexteObservation {
+    fn entrer(store: &SubstrateStore, mode: AcheminementObservation) -> Self {
+        Self(CONTEXTE_OBSERVATION.with(|c| c.replace(Some((store, mode)))))
+    }
+
+    fn transaction(store: &SubstrateStore, tx: TransactionId) -> Self {
+        let mode = if tx == TransactionId::SYSTEM {
+            AcheminementObservation::Direct
+        } else {
+            AcheminementObservation::Transaction(tx)
+        };
+        Self::entrer(store, mode)
+    }
+
+    fn courant(store: &SubstrateStore) -> AcheminementObservation {
+        CONTEXTE_OBSERVATION.with(|c| {
+            c.get()
+                .filter(|(origine, _)| std::ptr::eq(*origine, store))
+                .map_or(AcheminementObservation::Direct, |(_, mode)| mode)
+        })
+    }
+}
+
+impl Drop for ContexteObservation {
+    fn drop(&mut self) {
+        CONTEXTE_OBSERVATION.with(|c| c.set(self.0));
+    }
 }
 
 /// Garde de [`ECRITURE_INTERNE`] : rétablit la valeur précédente en sortie.
@@ -2811,6 +2883,7 @@ pub struct SubstrateStore {
     /// lecteurs concurrents).
     verrou_verification_compteurs: parking_lot::Mutex<()>,
     mutation_observer: parking_lot::RwLock<Vec<Arc<dyn StoreMutationObserver>>>,
+    committed_mutation_observer: RwLock<Vec<Arc<dyn StoreMutationObserver>>>,
     /// D3b (RFC zorder-superposition) — cache zruns par communauté :
     /// `Vec<(zkey, slot)>` trié par zkey sur la colonne Zorder, pour
     /// l'accélération des fenêtres 2D. Une entrée porte la génération du
@@ -8872,6 +8945,7 @@ impl SubstrateStore {
     /// restaurerait une valeur intermediaire. A l'envers, la derniere appliquee
     /// est la premiere enregistree — l'originale.
     fn rejoue_annulations(&self, tx: TransactionId, jusqua: usize) {
+        let _observations = ContexteObservation::entrer(self, AcheminementObservation::Annulation);
         // (obrain#164) Les réécritures d'un rollback ne sont pas des écritures
         // hors transaction.
         let _interne = EcritureInterne::entrer();
@@ -8912,6 +8986,7 @@ impl SubstrateStore {
                 Annulation::AreteSupprimee { id, props } => {
                     self.ressuscite_arete(id, props);
                 }
+                Annulation::Observation(_) => {}
             }
         }
     }
@@ -8957,6 +9032,33 @@ impl SubstrateStore {
         self.mutation_observer.write().push(observer);
     }
 
+    /// Les créations, suppressions et changements de propriétés de nœuds
+    /// ne sont livrés à cet observateur qu'après validation de la transaction.
+    /// Les mutateurs directs sans transaction gardent leur livraison immédiate.
+    pub fn add_committed_mutation_observer(&self, observer: Arc<dyn StoreMutationObserver>) {
+        self.committed_mutation_observer.write().push(observer);
+    }
+
+    fn observer_mutation(&self, creer: impl FnOnce() -> MutationObservee) {
+        if self.committed_mutation_observer.read().is_empty() {
+            return;
+        }
+        match ContexteObservation::courant(self) {
+            AcheminementObservation::Annulation => {}
+            AcheminementObservation::Transaction(tx) => {
+                self.journalise(tx, Annulation::Observation(creer()));
+            }
+            AcheminementObservation::Direct => {
+                let mutation = creer();
+                let epoch = self.epoque_courante.load(Ordering::Acquire);
+                let observateurs = self.committed_mutation_observer.read().clone();
+                for observateur in &observateurs {
+                    mutation.publier(observateur.as_ref(), epoch);
+                }
+            }
+        }
+    }
+
     /// Copie de la liste (clones d'`Arc`) : les observateurs sont appelés HORS
     /// verrou, donc un observateur peut rappeler le store sans interblocage.
     fn observateurs(&self) -> Vec<Arc<dyn StoreMutationObserver>> {
@@ -8968,6 +9070,7 @@ impl SubstrateStore {
         for observer in self.observateurs() {
             observer.node_created(id, epoch);
         }
+        self.observer_mutation(|| MutationObservee::NoeudCree(id));
     }
 
     fn notify_vector_written(&self, id: obrain_common::types::NodeId, key: &str, vector: &[f32]) {
@@ -8980,12 +9083,14 @@ impl SubstrateStore {
         for observer in self.observateurs() {
             observer.node_deleted(id);
         }
+        self.observer_mutation(|| MutationObservee::NoeudSupprime(id));
     }
 
     fn notify_node_property_removed(&self, id: obrain_common::types::NodeId, key: &str) {
         for observer in self.observateurs() {
             observer.node_property_removed(id, key);
         }
+        self.observer_mutation(|| MutationObservee::ProprieteRetiree(id, key.to_owned()));
     }
 
     fn notify_edge_created(
@@ -9000,12 +9105,16 @@ impl SubstrateStore {
             observer.edge_created(eid, src, dst, epoch);
             observer.edge_created_typed(eid, src, dst, edge_type, epoch);
         }
+        self.observer_mutation(|| {
+            MutationObservee::AreteCreee(eid, src, dst, edge_type.to_owned())
+        });
     }
 
     fn notify_node_property_set(&self, id: obrain_common::types::NodeId, key: &str) {
         for observer in self.observateurs() {
             observer.node_property_set(id, key);
         }
+        self.observer_mutation(|| MutationObservee::ProprietePosee(id, key.to_owned()));
     }
 
     fn notify_node_label_added(&self, id: obrain_common::types::NodeId, label: &str) {
@@ -9036,6 +9145,9 @@ impl SubstrateStore {
         for observer in self.observateurs() {
             observer.edge_deleted(eid, src, dst, edge_type);
         }
+        self.observer_mutation(|| {
+            MutationObservee::AreteSupprimee(eid, src, dst, edge_type.to_owned())
+        });
     }
 
     /// Ouvre un substrat existant en LECTURE SEULE.
@@ -10626,6 +10738,7 @@ impl SubstrateStore {
             compteurs_a_verifier: std::sync::atomic::AtomicBool::new(false),
             verrou_verification_compteurs: parking_lot::Mutex::new(()),
             mutation_observer: parking_lot::RwLock::new(Vec::new()),
+            committed_mutation_observer: RwLock::new(Vec::new()),
             zrows_cache: RwLock::new(std::collections::HashMap::new()),
             zrows_gen: std::sync::atomic::AtomicU64::new(0),
             sorted_feature_snapshot: std::sync::atomic::AtomicU64::new(0),
@@ -28722,6 +28835,12 @@ impl SubstrateStore {
 }
 
 impl GraphStoreMut for SubstrateStore {
+    fn edge_created_by_other_transaction(&self, id: EdgeId, tx: TransactionId) -> bool {
+        self.aretes_creees_par_tx
+            .get(&id)
+            .is_some_and(|owner| *owner.value() != tx.0)
+    }
+
     /// Le pont entre le contrat ADDITIF du trait (`valider_etiquettes`) et la
     /// question réelle du registre d'étiquettes (`etiquettes_possibles`).
     ///
@@ -28887,6 +29006,73 @@ impl GraphStoreMut for SubstrateStore {
         // laissent leur marqueur.
     }
 
+    fn commit_transaction_properties_with_observation(
+        &self,
+        transaction_id: TransactionId,
+        commit_epoch: EpochId,
+    ) {
+        use std::collections::HashSet;
+
+        let Some(entrees) = self.tx_undo.write().remove(&transaction_id) else {
+            return;
+        };
+        let observateurs = self.committed_mutation_observer.read().clone();
+        if observateurs.is_empty() {
+            return;
+        }
+
+        // Un objet créé et supprimé dans la même transaction n'a aucun
+        // état publié à apprendre, même si la transaction elle-même valide.
+        let mut noeuds_crees = HashSet::new();
+        let mut aretes_creees = HashSet::new();
+        let mut noeuds_transitoires = HashSet::new();
+        let mut aretes_transitoires = HashSet::new();
+        for entree in &entrees {
+            match entree {
+                Annulation::Observation(MutationObservee::NoeudCree(id)) => {
+                    noeuds_crees.insert(*id);
+                }
+                Annulation::Observation(MutationObservee::AreteCreee(id, ..)) => {
+                    aretes_creees.insert(*id);
+                }
+                Annulation::Observation(MutationObservee::NoeudSupprime(id))
+                    if noeuds_crees.contains(id) =>
+                {
+                    noeuds_transitoires.insert(*id);
+                }
+                Annulation::Observation(MutationObservee::AreteSupprimee(id, ..))
+                    if aretes_creees.contains(id) =>
+                {
+                    aretes_transitoires.insert(*id);
+                }
+                _ => {}
+            }
+        }
+
+        for entree in entrees {
+            let Annulation::Observation(mutation) = entree else {
+                continue;
+            };
+            let transitoire = match &mutation {
+                MutationObservee::NoeudCree(id)
+                | MutationObservee::NoeudSupprime(id)
+                | MutationObservee::ProprietePosee(id, _)
+                | MutationObservee::ProprieteRetiree(id, _) => noeuds_transitoires.contains(id),
+                MutationObservee::AreteCreee(id, src, dst, _)
+                | MutationObservee::AreteSupprimee(id, src, dst, _) => {
+                    aretes_transitoires.contains(id)
+                        || noeuds_transitoires.contains(src)
+                        || noeuds_transitoires.contains(dst)
+                }
+            };
+            if !transitoire {
+                for observateur in &observateurs {
+                    mutation.publier(observateur.as_ref(), commit_epoch.0);
+                }
+            }
+        }
+    }
+
     /// Le commit PUBLIE les noeuds de la transaction : ils cessent d'etre en
     /// attente et prennent l'epoque du commit pour date de naissance.
     ///
@@ -28929,6 +29115,7 @@ impl GraphStoreMut for SubstrateStore {
     }
 
     fn discard_uncommitted_versions(&self, transaction_id: TransactionId) {
+        let _observations = ContexteObservation::entrer(self, AcheminementObservation::Annulation);
         self.rollback_transaction_properties(transaction_id);
         // ── LES CRÉATIONS DE CETTE TRANSACTION, ET SEULEMENT LES SIENNES ──
         //
@@ -28991,6 +29178,7 @@ impl GraphStoreMut for SubstrateStore {
             },
         );
         // `SYSTEM` = pas de transaction : une écriture hors transaction.
+        let _observations = ContexteObservation::transaction(self, transaction_id);
         let _interne = (transaction_id != TransactionId::SYSTEM).then(EcritureInterne::entrer);
         self.set_node_property(id, key, value);
     }
@@ -29034,6 +29222,7 @@ impl GraphStoreMut for SubstrateStore {
             );
         }
         let _interne = (transaction_id != TransactionId::SYSTEM).then(EcritureInterne::entrer);
+        let _observations = ContexteObservation::transaction(self, transaction_id);
         let avant = self.remove_node_property(id, key);
         self.journalise(
             transaction_id,
@@ -29177,6 +29366,7 @@ impl GraphStoreMut for SubstrateStore {
         if transaction_id == TransactionId::SYSTEM {
             return;
         }
+        let _observations = ContexteObservation::entrer(self, AcheminementObservation::Annulation);
         for &id in edge_ids {
             let a_elle = self
                 .aretes_creees_par_tx
@@ -29407,6 +29597,7 @@ impl GraphStoreMut for SubstrateStore {
             // Transaction explicite : le nœud est déjà déclaré en attente
             // (`TxNoeudEnAttente`) ; sans `TxCommit` le rejeu écarte le nœud
             // ET ses propriétés. Rien à ajouter.
+            let _observations = ContexteObservation::transaction(self, transaction_id);
             let id = self.create_node_versioned(labels, epoch, transaction_id);
             obrain_common::utils::panne::point_creation_noeud(0);
             for (rang, (k, v)) in properties.iter().enumerate() {
@@ -29429,6 +29620,7 @@ impl GraphStoreMut for SubstrateStore {
         epoch: EpochId,
         transaction_id: TransactionId,
     ) -> NodeId {
+        let _observations = ContexteObservation::transaction(self, transaction_id);
         // L'epoque du createur prime sur l'epoque courante : une transaction
         // demarree avant un commit concurrent doit dater ses noeuds de SON
         // debut, pas de l'instant ou ils touchent le disque.
@@ -29490,6 +29682,7 @@ impl GraphStoreMut for SubstrateStore {
         epoch: EpochId,
         transaction_id: TransactionId,
     ) -> EdgeId {
+        let _observations = ContexteObservation::transaction(self, transaction_id);
         // Propriété, pas visibilité (voir le champ) : SYSTEM = auto-commit,
         // rien à rembobiner jamais. En transaction explicite, la déclaration
         // `TxAreteEnAttente` précède l'`EdgeInsert` dans le MÊME `write`
@@ -29581,6 +29774,7 @@ impl GraphStoreMut for SubstrateStore {
         // Les proprietes sont capturees AVANT : `delete_node` les retire de la
         // carte, et apres l'appel il n'y a plus rien a lire.
         let props = self.node_properties.get(&id).map(|r| r.value().clone());
+        let _observations = ContexteObservation::transaction(self, transaction_id);
         let supprime = self.delete_node(id);
         if supprime {
             self.journalise(transaction_id, Annulation::NoeudSupprime { id, props });
@@ -29703,6 +29897,7 @@ impl GraphStoreMut for SubstrateStore {
         transaction_id: TransactionId,
     ) -> bool {
         let props = self.edge_properties.get(&id).map(|r| r.value().clone());
+        let _observations = ContexteObservation::transaction(self, transaction_id);
         let supprimee = self.delete_edge(id);
         if supprimee {
             self.journalise(transaction_id, Annulation::AreteSupprimee { id, props });
@@ -47800,7 +47995,13 @@ impl SubstrateStore {
         // ces noeuds sans date, donc reputes nes a l'epoque 0, donc visibles
         // AVANT leur creation.
         self.note_naissance_noeud(id);
-        self.notify_node_created(id);
+        if matches!(en_vol, DeclarationEnVol::CreationAuto) {
+            let _observations =
+                ContexteObservation::transaction(self, TransactionId(Self::tx_creation_auto(id)));
+            self.notify_node_created(id);
+        } else {
+            self.notify_node_created(id);
+        }
         id
     }
 
@@ -48009,6 +48210,8 @@ impl SubstrateStore {
             return self.creer_noeud(labels, DeclarationEnVol::Aucune);
         }
         let id = self.creer_noeud(labels, DeclarationEnVol::CreationAuto);
+        let tx = TransactionId(Self::tx_creation_auto(id));
+        let observations = ContexteObservation::transaction(self, tx);
         obrain_common::utils::panne::point_creation_noeud(0);
         for (rang, (k, v)) in properties.iter().enumerate() {
             self.set_node_property(id, k.as_str(), v.clone());
@@ -48018,12 +48221,15 @@ impl SubstrateStore {
             lsn: 0,
             timestamp: horodatage_micros(),
             flags: 0,
-            payload: WalPayload::TxCommit {
-                tx: Self::tx_creation_auto(id),
-            },
+            payload: WalPayload::TxCommit { tx: tx.0 },
         };
+        drop(observations);
         if let Err(e) = self.writer.wal().append_encoded(&rec) {
+            self.commit_transaction_properties(tx);
             tracing::error!(error = %e, "WAL : impossible de sceller la création du nœud");
+        } else {
+            let epoch = EpochId(self.epoque_courante.load(Ordering::Acquire));
+            self.commit_transaction_properties_with_observation(tx, epoch);
         }
         id
     }
@@ -48654,6 +48860,62 @@ mod wal_erreur_memorisee {
         s.flush().unwrap();
         s.writer.commit().unwrap();
         s.fsync_wal().unwrap();
+    }
+
+    /// (g) Création atomique d'un nœud à propriétés : si la trame qui SCELLE la
+    /// création est refusée, le nœud et ses propriétés restent entiers EN
+    /// MÉMOIRE (les propriétés de la transaction privée sont validées, pas
+    /// défaites), et l'échec n'est pas perdu : le flush WAL suivant rend Err
+    /// jusqu'à un `flush()` complet.
+    #[test]
+    fn echec_du_scellement_d_une_creation_garde_le_noeud_et_memorise_l_erreur() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path().join("kb")).unwrap();
+        s.create_node(&["Amorce"]);
+        s.fsync_wal().unwrap();
+
+        // Assez d'échecs pour que TOUTES les trames de la création, scellement
+        // compris, soient refusées : le chemin d'erreur du scellement est joué.
+        injecter_echecs(64);
+        let n = s.create_node_with_props(
+            &["A"],
+            &[
+                (PropertyKey::new("age"), Value::Int64(42)),
+                (PropertyKey::new("nom"), Value::from("Camille")),
+            ],
+        );
+        let consommes = 64 - echecs_restants();
+        injecter_echecs(0);
+        assert!(
+            consommes >= 1,
+            "au moins la trame de scellement a été refusée ({consommes} échecs consommés)"
+        );
+
+        assert_eq!(
+            s.get_node_property(n, &PropertyKey::new("age")),
+            Some(Value::Int64(42)),
+            "la propriété posée avant le scellement refusé reste lisible"
+        );
+        assert_eq!(
+            s.get_node_property(n, &PropertyKey::new("nom")),
+            Some(Value::from("Camille")),
+        );
+        assert!(
+            s.get_node(n).is_some_and(|noeud| noeud.has_label("A")),
+            "le nœud existe, avec son étiquette"
+        );
+        assert!(
+            s.fsync_wal().is_err(),
+            "la trame refusée est mémorisée : le flush WAL ne l'acquitte pas"
+        );
+        s.flush().unwrap();
+        s.fsync_wal()
+            .expect("un flush complet réussi lève l'erreur mémorisée");
+        assert_eq!(
+            s.get_node_property(n, &PropertyKey::new("age")),
+            Some(Value::Int64(42)),
+            "la propriété survit au flush qui répare"
+        );
     }
 
     /// (c) Chemin sain : sans injection, rien ne change.
