@@ -1838,8 +1838,14 @@ mod tests {
         let s = SubstrateStore::open_read_only(&dir).unwrap();
         assert_eq!(node_curvature(&s, a), None);
         let err = compute_all_node_curvatures(&s).unwrap_err().to_string();
-        assert!(err.contains("écriture exclusive"), "libellé inattendu : {err}");
-        assert!(err.contains("refresh_all_ricci"), "libellé inattendu : {err}");
+        assert!(
+            err.contains("écriture exclusive"),
+            "libellé inattendu : {err}"
+        );
+        assert!(
+            err.contains("refresh_all_ricci"),
+            "libellé inattendu : {err}"
+        );
         assert!(bottleneck_nodes(&s, 1.0).is_empty());
         assert!(matches!(
             refresh_all_ricci(&s),
