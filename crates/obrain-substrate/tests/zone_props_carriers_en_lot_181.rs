@@ -119,7 +119,7 @@ fn proprietes(i: usize) -> Vec<(String, Value)> {
         ],
         Profil::Types => vec![
             ("neg".into(), Value::Int64(-(i as i64) - 1)),
-            ("flag".into(), Value::Bool(i % 3 == 0)),
+            ("flag".into(), Value::Bool(i.is_multiple_of(3))),
             ("ratio".into(), Value::Float64(i as f64 / 7.0)),
             ("vide".into(), s(String::new())),
             ("accent".into(), s(format!("é{i}ü"))),
@@ -268,7 +268,7 @@ fn lire_zone(dir: &Path) -> Zone {
     };
     let mut vides = Vec::new();
     let mut traces: Vec<(u32, u8, u16)> = Vec::new();
-    for (idx, page) in octets.chunks_exact(PAGE).enumerate() {
+    for (idx, page) in octets.as_chunks::<PAGE>().0.iter().enumerate() {
         let magic = u32_le(page);
         if magic == 0 {
             if idx > 0 {

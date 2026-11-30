@@ -339,7 +339,7 @@ fn une_valeur_composite_differee_se_chaine_sur_la_tete_de_slot() {
     };
     let jeu: Jeu = (0..n)
         .map(|i| {
-            let mut l: Vec<(String, Value)> = if i % 2 == 0 {
+            let mut l: Vec<(String, Value)> = if i.is_multiple_of(2) {
                 vec![
                     ("id".into(), Value::String(format!("a{i}").into())),
                     ("kind".into(), Value::String("note".into())),
@@ -381,7 +381,7 @@ fn une_valeur_composite_differee_se_chaine_sur_la_tete_de_slot() {
             ("page4K", Some((1, 0))),
             "mode 0, nœud {i} : une page"
         );
-        let attendu1 = if i % 2 == 0 {
+        let attendu1 = if i.is_multiple_of(2) {
             ("slot512", Some((0, 1)))
         } else {
             ("page4K", Some((1, 1)))
@@ -390,7 +390,7 @@ fn une_valeur_composite_differee_se_chaine_sur_la_tete_de_slot() {
             (g1[i], z1.par_proprietaire.get(&slot).copied()),
             attendu1,
             "mode 1, nœud {i} ({})",
-            if i % 2 == 0 {
+            if i.is_multiple_of(2) {
                 "A : dans le slot"
             } else {
                 "B : page chaînée sur le slot"

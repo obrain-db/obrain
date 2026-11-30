@@ -36,7 +36,7 @@ const NB: usize = 140;
 
 fn proprietes(i: usize) -> Vec<(String, Value)> {
     let s = |v: String| Value::String(v.into());
-    if i % 2 == 0 {
+    if i.is_multiple_of(2) {
         vec![
             ("id".into(), s(format!("e{i:06}"))),
             ("session_id".into(), s(format!("s{}", i % 7))),
@@ -82,7 +82,7 @@ fn relever(dir: &Path, ids: &[NodeId]) -> (u64, usize, usize) {
     let octets = std::fs::read(dir.join("substrate.props.v2")).expect("props.v2");
     let mut traces: Vec<(u32, u32, u16)> = Vec::new();
     let mut carriers = 0;
-    for page in octets.chunks_exact(PAGE) {
+    for page in octets.as_chunks::<PAGE>().0 {
         let magic = u32::from_le_bytes(page[..4].try_into().expect("4 o"));
         if magic == MAGIC_CARRIER {
             carriers += 1;
