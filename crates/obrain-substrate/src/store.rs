@@ -16469,6 +16469,24 @@ impl SubstrateStore {
             .sum()
     }
 
+    /// (obrain#181) Ajoute `entree` au slot du nœud `slot`. Un slot qui la
+    /// refuse alors que [`Self::taille_en_slot_lot`] avait jugé que l'entité
+    /// y tenait est une incohérence de la règle de taille, pas une condition
+    /// d'exécution : erreur interne qui nomme le nœud et la cause. Le slot
+    /// n'est pas modifié par un refus.
+    fn ajouter_au_slot(
+        unite: &mut crate::unite::SlotPage,
+        slot: u32,
+        entree: &PropertyEntry,
+    ) -> SubstrateResult<()> {
+        unite.append_entry(entree).map(|_| ()).map_err(|e| {
+            SubstrateError::Internal(format!(
+                "carriers en lot : entrée refusée par le slot du nœud {slot} \
+                 malgré la répartition ({e:?})"
+            ))
+        })
+    }
+
     /// (obrain#181) Construit EN LOT les carriers packés des entités que
     /// [`Self::taille_en_slot_lot`] fait tenir dans un slot : unité 0 =
     /// `CarrierControl`, unités 1..=7 = un `SlotPage` par entité. Rend
@@ -16526,12 +16544,7 @@ impl SubstrateStore {
                     }
                 };
                 let entree = PropertyEntry::new_stamped(cles[k], pv, self.writer_id, horloge);
-                unite.append_entry(&entree).map_err(|e| {
-                    SubstrateError::Internal(format!(
-                        "carriers en lot : entrée refusée par le slot du nœud {slot} \
-                         malgré la répartition ({e:?})"
-                    ))
-                })?;
+                Self::ajouter_au_slot(&mut unite, slot, &entree)?;
                 ecrites += 1;
             }
             unite.seal_crc32();
@@ -54856,6 +54869,65 @@ mod reserves_naissance_differee_tests {
             journal.contient(tracing::Level::ERROR, "PERTE PROBABLE"),
             "le refus v2 doit être journalisé en ERROR, pas seulement compté : {:?}",
             journal.tout()
+        );
+    }
+}
+
+#[cfg(test)]
+mod ajout_au_slot_181 {
+    use super::*;
+    use crate::page::{OwnerKind, PropertyCodecError, PropertyValue};
+    use crate::unite::{SLOT_PAYLOAD_SIZE, SlotPage};
+
+    /// (obrain#181) TÉMOIN NÉGATIF de la garde de slot du lot de carriers : un
+    /// `SlotPage` EFFECTIVEMENT plein refuse l'entrée suivante, avec l'erreur
+    /// interne qui nomme le nœud et la cause, et sans rien modifier.
+    ///
+    /// Le slot est rempli par la fonction elle-même, entrée après entrée : la
+    /// capacité n'est pas supposée, elle est celle que la fonction accepte
+    /// (`SLOT_PAYLOAD_SIZE / taille d'une entrée`), et le test la compare à
+    /// ce calcul. Le chemin heureux (chaque ajout accepté) est donc exercé par
+    /// le même test que le refus.
+    ///
+    /// Ce que ça garde : un refus qui deviendrait silencieux (entrée perdue),
+    /// qui changerait de type d'erreur, qui perdrait le numéro de nœud ou la
+    /// cause, ou qui laisserait le slot à moitié écrit.
+    #[test]
+    fn un_slot_plein_refuse_l_entree_avec_le_noeud_et_la_cause() {
+        let entree = |cle: u16| PropertyEntry::new_stamped(cle, PropertyValue::I64(7), 1, 2);
+        let taille = entree(0).encoded_len();
+        let capacite = SLOT_PAYLOAD_SIZE / taille;
+        let mut unite = SlotPage::with_owner(42, OwnerKind::Node);
+
+        for cle in 0..capacite {
+            SubstrateStore::ajouter_au_slot(&mut unite, 42, &entree(cle as u16))
+                .unwrap_or_else(|e| panic!("l'entrée {cle} tient dans le slot : {e:?}"));
+        }
+        assert_eq!(
+            unite.header.entry_count as usize, capacite,
+            "le slot porte exactement ce que la fonction a accepté"
+        );
+
+        let avant = unite;
+        let attendu = SubstrateError::Internal(format!(
+            "carriers en lot : entrée refusée par le slot du nœud 42 \
+             malgré la répartition ({:?})",
+            PropertyCodecError::PageFull {
+                needed: taille,
+                available: SLOT_PAYLOAD_SIZE - capacite * taille,
+            }
+        ));
+        let refus = SubstrateStore::ajouter_au_slot(&mut unite, 42, &entree(u16::MAX))
+            .expect_err("un slot plein refuse l'entrée suivante");
+        assert_eq!(
+            format!("{refus:?}"),
+            format!("{attendu:?}"),
+            "même type d'erreur, même message : le nœud et la cause"
+        );
+        assert_eq!(
+            bytemuck::bytes_of(&unite),
+            bytemuck::bytes_of(&avant),
+            "un refus ne modifie pas le slot (en-tête et payload identiques)"
         );
     }
 }

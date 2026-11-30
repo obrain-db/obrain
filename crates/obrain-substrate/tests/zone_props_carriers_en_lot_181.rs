@@ -9,7 +9,7 @@
 //! | Court    | 6 (chaînes et entier)       | 168 o          | slot             |
 //! | Riche    | 61 chaînes                  | 1 708 o        | page 4 Kio       |
 //! | Longue   | 3 + un blob de 700 o (col.) | 84 o           | slot             |
-//! | Types    | entier, bool, flottant, ""  | 133 o          | slot             |
+//! | Types    | entier, bool, flot., "", nul | 153 o         | slot             |
 //! | Bord17   | 17 entiers                  | 476 o ≤ 488    | slot             |
 //! | Bord18   | 18 entiers                  | 504 o > 488    | page 4 Kio       |
 //!
@@ -123,6 +123,10 @@ fn proprietes(i: usize) -> Vec<(String, Value)> {
             ("ratio".into(), Value::Float64(i as f64 / 7.0)),
             ("vide".into(), s(String::new())),
             ("accent".into(), s(format!("é{i}ü"))),
+            // `Value::Null` est une valeur PRÉSENTE, pas une absence ni une
+            // pierre tombale : l'oracle l'exige relue telle quelle par les six
+            // cellules — unitaire, lot sans activation (pages), lot packé.
+            ("nul".into(), Value::Null),
         ],
         Profil::Bord17 => entiers(17),
         Profil::Bord18 => entiers(18),
