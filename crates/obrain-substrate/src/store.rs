@@ -9086,6 +9086,12 @@ impl SubstrateStore {
         Ok(s)
     }
 
+    /// (test) La coordination des slots en vol de ce répertoire.
+    #[cfg(test)]
+    pub(crate) fn coordination_pour_test(&self) -> &std::sync::Arc<crate::file::CoordinationSlots> {
+        &self.coordination
+    }
+
     /// Ce store est-il ouvert en LECTURE SEULE ([`Self::open_read_only`]) ?
     pub fn est_lecture_seule(&self) -> bool {
         self.read_only.load(std::sync::atomic::Ordering::Relaxed)

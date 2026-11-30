@@ -305,8 +305,10 @@ pub struct CreationPreparee<'s> {
     mode: ModePublication,
     etat: Etat,
     /// Activité comptée : libérée APRÈS `publier` (callbacks et retour), l'abandon
-    /// ou le `Drop`. Déclarée en dernier : elle est détruite après le `Drop` ci-dessous.
-    activite: crate::file::Activite,
+    /// ou le `Drop`. Jamais lue : seule sa DURÉE DE VIE compte (d'où le préfixe `_`,
+    /// qui n'en raccourcit aucune). Déclarée en dernier : elle est détruite après le
+    /// `Drop` ci-dessous.
+    _activite: crate::file::Activite,
 }
 
 impl std::fmt::Debug for CreationPreparee<'_> {
@@ -713,7 +715,7 @@ impl SubstrateStore {
             remap,
             mode,
             etat: Etat::Armee,
-            activite,
+            _activite: activite,
         })
     }
 }
