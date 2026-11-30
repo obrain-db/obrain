@@ -907,6 +907,15 @@ impl PropsZone {
             .unwrap_or(true)
     }
 
+    /// (obrain#181) Lecture EXPLICITE de la même variable, pour le seul import
+    /// en lot des nœuds : vraie uniquement si `OBRAIN_PROPS_SLOTS_512` vaut
+    /// exactement `1`. Absente ou `0` : faux, le lot garde ses pages de 4 Kio.
+    /// Ne remplace pas [`Self::slots_512_actifs`], dont le défaut (vrai si la
+    /// variable est absente) reste celui de l'unitaire et du lot d'arêtes.
+    pub fn slots_512_explicites() -> bool {
+        std::env::var("OBRAIN_PROPS_SLOTS_512").is_ok_and(|v| v == "1")
+    }
+
     /// (feat/slots512-wiring, étape 2a) Écrit un DÉBUT de chaîne packé :
     /// crée un carrier 4K neuf à `carrier_idx` (unité 0 = `CarrierControl`
     /// scellé), réserve l'unité 1 pour `owner` et y écrit `entry` (slot

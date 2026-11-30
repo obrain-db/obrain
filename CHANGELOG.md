@@ -6,6 +6,17 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Import en lot des nœuds : carriers packés sur activation explicite (#181)
+
+- **Ajouté, substrat** : avec `OBRAIN_PROPS_SLOTS_512=1`, `bulk_import_node_props`
+  range les nœuds dont les propriétés tiennent en 488 o dans des carriers de
+  4 Kio partagés par 7 nœuds, construits en lot, sans trame WAL par propriété.
+  Les nœuds plus gros restent en pages de 4 Kio.
+- Variable absente ou `0` : l'import en lot garde sa disposition actuelle.
+  Les écritures unitaires et l'import des arêtes ne changent pas.
+- Ni gain de place mesuré sur une base réelle, ni tenue après panne d'un
+  carrier ne sont établis par ce changement.
+
 ### Composition native : publication explicite (`complete` ≠ publié)
 
 - **Ajouté** : `Composition::publier(id)` (l'hôte écrit ; `ObrainDB` seulement) et
