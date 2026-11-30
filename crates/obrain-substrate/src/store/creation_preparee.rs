@@ -60,7 +60,7 @@
 //! * À partir de `sceller_noeud`, aucun nettoyage automatique : l'état engagé
 //!   pourrait être supprimé.
 //!
-//! ## Remap de slots : barrière commune, jamais de garde pendant le journal hôte
+//! ## Remap de slots : coordination native par répertoire, jamais de garde pendant le journal hôte
 //!
 //! `repermuter_par_hilbert` classe tout slot non vivant comme « tombstoné » et le
 //! permute. Sa garde propre (`require_empty_replay_window`) compare une baseline
@@ -69,19 +69,41 @@
 //! nœud. Ce n'est PAS un comportement acceptable pour le contrat, et il n'est pas
 //! toléré ici : il est EMPÊCHÉ par construction.
 //!
-//! * `SubstrateStore::barriere_slots` (`RwLock<()>`, privée, propriétaire natif des
-//!   deux chemins). `repermuter_par_hilbert` la prend en ÉCRITURE de son premier
-//!   geste à la fin de son dernier `flush`.
-//! * Les sections locales `preparer` (de l'internement à la déclaration et à la
-//!   chaîne), `publier`, `abandonner` et `Drop` la prennent en LECTURE, en tête de
-//!   l'ordre des verrous : barrière, puis verrou de nœud, puis domaine, puis zones.
-//! * Entre `preparer` et `publier` (le rendez-vous journal hôte) AUCUNE garde n'est
-//!   tenue. Ce qui interdit alors le remap, c'est la déclaration `TxNoeudEnAttente`
-//!   déjà au WAL : le remap, sous la barrière, refuse tant que
-//!   `plus_ancienne_declaration_en_vol` rend `Some` (le même balayage que le refus
-//!   MP-8 du checkpoint). Aucune création ne peut déclarer un slot entre ce balayage
-//!   et la permutation : sa section tient la barrière en lecture.
-//! * Aucune garde n'est tenue pendant les callbacks d'observateurs.
+//! La coordination (`crate::file::CoordinationSlots`) vit dans `VerrouRepertoire`,
+//! l'unique objet que DEUX `open` du même répertoire canonique partagent dans un
+//! processus (chacun a pourtant son `Writer`, son store et sa barrière : une barrière
+//! par store ne coordonnerait rien). Elle porte :
+//!
+//! * une BARRIÈRE (`RwLock`). `repermuter_par_hilbert` la prend en ÉCRITURE de son
+//!   premier geste à la fin de son dernier `flush`. Les sections locales `preparer`
+//!   (de l'internement à la déclaration et à la chaîne), `publier`, `abandonner` et
+//!   `Drop` la prennent en LECTURE, en tête de l'ordre des verrous : barrière, nœud,
+//!   domaine, zones. Aucune création ne peut donc déclarer un slot entre le balayage
+//!   du WAL et la permutation.
+//! * un COMPTE D'ÉCRIVAINS. Une poignée écrivaine (`open`, `create`,
+//!   `open_shared_write`) est comptée à son ouverture et retirée à sa destruction.
+//!   `preparer` n'est admis que s'il y a EXACTEMENT une poignée écrivaine : sinon refus
+//!   propre, avant toute allocation. Une autre poignée pourrait remapper le slot de la
+//!   préparation, sans que son `Arc` de permutation, propre à son `Writer`, ne change.
+//! * un COMPTE D'ACTIVITÉS : les créations préparées vivantes, de l'admission à la fin
+//!   de `publier` (callbacks et retour compris), à l'abandon ou au `Drop`. Une
+//!   NOUVELLE ouverture écrivaine pendant qu'il est non nul est refusée avant toute
+//!   projection mmap, donc avant tout rejeu de la déclaration de la préparation. Et
+//!   `repermuter_par_hilbert` REFUSE tant qu'il est non nul. C'est ce qui couvre la
+//!   fenêtre entre `TxCommit` et le retour : la déclaration est alors scellée, le
+//!   balayage du WAL ne la voit plus, mais le nœud et sa référence ne doivent pas
+//!   bouger avant d'avoir été rendus.
+//!
+//!   L'admission d'écrivain et l'admission d'activité sont deux décisions croisées,
+//!   rendues atomiques par un petit mutex d'admission, jamais tenu pendant une E/S.
+//!
+//! Entre `preparer` et `publier` (le rendez-vous journal hôte) AUCUNE garde n'est
+//! tenue : ce qui interdit alors le remap, c'est le compte d'activités et, en second
+//! rideau, la déclaration `TxNoeudEnAttente` déjà au WAL (le remap refuse tant que
+//! `plus_ancienne_declaration_en_vol` rend `Some`, le même balayage que le refus MP-8 du
+//! checkpoint). Aucune garde n'est tenue pendant les callbacks d'observateurs : un
+//! observateur peut résoudre la référence, et un remap lancé depuis un callback est
+//! refusé aussitôt, sans attente.
 //!
 //! Portée. Seul `repermuter_par_hilbert` (seul point d'entrée supporté, appelé
 //! notamment par le Warden) est couvert. `Writer::bulk_sort_by_hilbert` et
@@ -94,12 +116,17 @@
 //! de contrat.
 //!
 //! Les créations ORDINAIRES (`create_node`, transactions explicites) ne tiennent pas
-//! la barrière : leur sûreté face à un remap reste l'ancien prérequis de quiescence
-//! de `repermuter_par_hilbert`, qui n'est pas renforcé ici.
+//! la barrière et ne comptent pas comme activité : leur sûreté face à un remap reste
+//! l'ancien prérequis de quiescence de `repermuter_par_hilbert`, qui n'est pas
+//! renforcé ici et n'est pas promis.
 //!
-//! Un remap qui ABOUTIT (aucune préparation en vol) déplace les nœuds vivants : une
-//! [`ReferenceTentative`] porte `cible` = slot et n'est plus résoluble après lui.
-//! Limite préexistante du codec de référence, non traitée par cette tranche.
+//! Un remap qui ABOUTIT (aucune activité, aucune déclaration en vol) déplace les
+//! nœuds vivants. Une [`ReferenceTentative`] porte `cible` = slot, et
+//! `resoudre_reference` la lit SANS translation : après un déplacement, l'ancien OBRT
+//! désigne un autre slot et se résout `Indetermine`, jamais `Engage` pour un autre nœud
+//! (l'estampille `(auteur, horloge)` est introuvable ailleurs). Limite préexistante du
+//! codec de référence, bornée ici et non corrigée ; T11b force un déplacement et le
+//! constate.
 //!
 //! ## Bornes honnêtes
 //!
@@ -242,7 +269,7 @@ fn nettoyer(
     remap: &Remap,
     tetes_admises: &[u64],
 ) -> SubstrateResult<()> {
-    let _barriere = store.barriere_slots.read();
+    let _barriere = store.coordination.lire();
     nettoyer_sous_barriere(store, slot, bitset, remap, tetes_admises)
 }
 
@@ -277,6 +304,9 @@ pub struct CreationPreparee<'s> {
     remap: Remap,
     mode: ModePublication,
     etat: Etat,
+    /// Activité comptée : libérée APRÈS `publier` (callbacks et retour), l'abandon
+    /// ou le `Drop`. Déclarée en dernier : elle est détruite après le `Drop` ci-dessous.
+    activite: crate::file::Activite,
 }
 
 impl std::fmt::Debug for CreationPreparee<'_> {
@@ -375,7 +405,7 @@ impl CreationPreparee<'_> {
         // Ordre des verrous : barrière des slots, puis nœud, puis domaine, puis zones.
         // La barrière interdit tout remap pendant cette section ; elle est relâchée
         // (comme les deux autres gardes) AVANT les callbacks.
-        let barriere = s.barriere_slots.read();
+        let barriere = s.coordination.lire();
         let garde_noeud = s.verrou_ecriture_noeud(id).lock();
         let (est_memoire, chemin_domaine) = {
             let sub = s.substrate.lock();
@@ -573,7 +603,11 @@ impl SubstrateStore {
         // peut s'intercaler entre l'allocation du slot et sa déclaration au WAL.
         // Relâchée au RETOUR, donc jamais tenue pendant le journal hôte : ce qui
         // interdit alors le remap, c'est la déclaration déjà au WAL.
-        let _barriere = self.barriere_slots.read();
+        let _barriere = self.coordination.lire();
+        // ADMISSION : exactement une poignée écrivaine sur ce répertoire, sinon refus
+        // propre AVANT toute allocation. L'activité est comptée jusqu'à la fin de
+        // `publier`, de l'abandon ou du `Drop` de la préparation.
+        let activite = crate::file::CoordinationSlots::admettre_activite(&self.coordination)?;
 
         // Dénominations : internement existant, puis append FALLIBLE de chaque
         // nom. Un doublon est idempotent au rejeu (même id, même nom).
@@ -679,6 +713,7 @@ impl SubstrateStore {
             remap,
             mode,
             etat: Etat::Armee,
+            activite,
         })
     }
 }
@@ -901,36 +936,70 @@ mod tests {
         );
     }
 
-    // ── Barrière des slots : exclusion mutuelle, vérifiée sur les champs privés ──
+    // ── Coordination des slots : exclusion mutuelle, attente OBSERVÉE ──
+    //
+    // Un fil bloqué devant la barrière se déclare dans `en_attente` AVANT de
+    // bloquer. Le témoin attend donc `en_attente == 1` : c'est la preuve que
+    // l'opération a atteint la barrière et y est arrêtée, sans `sleep` ni délai de
+    // « laisser le temps ». Le délai de 120 s n'est qu'une borne d'échec.
 
-    /// Tient la barrière en ÉCRITURE (un remap en cours) pendant que `op` tente de
-    /// la traverser : elle ne doit PAS finir. Négatif à sens unique : sur une
-    /// machine saturée il peut passer sans avoir exercé le blocage, mais il ne peut
-    /// jamais échouer à tort.
-    fn bloque_sous_ecriture<R: Send>(store: &SubstrateStore, op: impl FnOnce() -> R + Send) -> R {
-        std::thread::scope(|sc| {
-            let garde = store.barriere_slots.write();
-            let h = sc.spawn(op);
-            std::thread::sleep(Duration::from_millis(500));
+    fn attendre_un_fil_bloque<T>(
+        store: &SubstrateStore,
+        h: &std::thread::ScopedJoinHandle<'_, T>,
+        sur: &str,
+    ) {
+        let debut = std::time::Instant::now();
+        while store.coordination.en_attente() < 1 {
             assert!(
                 !h.is_finished(),
-                "l'opération a traversé la barrière tenue en écriture"
+                "{sur} : l'opération a terminé SANS attendre la barrière"
             );
+            assert!(
+                debut.elapsed() < Duration::from_secs(120),
+                "{sur} : aucun fil n'est arrivé devant la barrière"
+            );
+            std::thread::yield_now();
+        }
+        assert!(
+            !h.is_finished(),
+            "{sur} : un fil attend mais l'opération a fini"
+        );
+    }
+
+    /// Tient la barrière en ÉCRITURE (un remap en cours) : `op` doit s'y bloquer.
+    fn bloque_sous_ecriture<R: Send>(
+        store: &SubstrateStore,
+        sur: &str,
+        op: impl FnOnce() -> R + Send,
+    ) -> R {
+        std::thread::scope(|sc| {
+            let garde = store.coordination.ecrire();
+            assert!(
+                store.coordination.try_lire().is_none(),
+                "précondition : la lecture doit être refusée sous l'écriture"
+            );
+            let h = sc.spawn(op);
+            attendre_un_fil_bloque(store, &h, sur);
             drop(garde);
             h.join().expect("fil de l'opération")
         })
     }
 
-    /// Idem avec la barrière en LECTURE (une section locale en cours) face au remap.
-    fn bloque_sous_lecture<R: Send>(store: &SubstrateStore, op: impl FnOnce() -> R + Send) -> R {
+    /// Tient la barrière en LECTURE (une section locale en cours) : `op` (le remap)
+    /// doit s'y bloquer.
+    fn bloque_sous_lecture<R: Send>(
+        store: &SubstrateStore,
+        sur: &str,
+        op: impl FnOnce() -> R + Send,
+    ) -> R {
         std::thread::scope(|sc| {
-            let garde = store.barriere_slots.read();
-            let h = sc.spawn(op);
-            std::thread::sleep(Duration::from_millis(500));
+            let garde = store.coordination.lire();
             assert!(
-                !h.is_finished(),
-                "l'opération a traversé la barrière tenue en lecture"
+                store.coordination.try_ecrire().is_none(),
+                "précondition : l'écriture doit être refusée sous la lecture"
             );
+            let h = sc.spawn(op);
+            attendre_un_fil_bloque(store, &h, sur);
             drop(garde);
             h.join().expect("fil de l'opération")
         })
@@ -939,19 +1008,16 @@ mod tests {
     #[test]
     fn la_barriere_exclut_preparer_publier_et_abandonner_d_un_remap_en_cours() {
         let (_td, _chemin, store) = base();
-        // preparer
-        let prep = bloque_sous_ecriture(&store, || {
+        let prep = bloque_sous_ecriture(&store, "preparer", || {
             store.preparer_creation_anonyme(&["T"], &ecritures(), ModePublication::Strict)
         })
         .expect("preparer après libération");
-        // publier
-        let publiee = bloque_sous_ecriture(&store, move || prep.publier());
+        let publiee = bloque_sous_ecriture(&store, "publier", move || prep.publier());
         publiee.expect("publier après libération");
-        // abandonner
         let prep2 = store
             .preparer_creation_anonyme(&["T"], &ecritures(), ModePublication::Strict)
             .expect("preparer 2");
-        bloque_sous_ecriture(&store, move || prep2.abandonner())
+        bloque_sous_ecriture(&store, "abandonner", move || prep2.abandonner())
             .expect("abandonner après libération");
     }
 
@@ -962,8 +1028,7 @@ mod tests {
             let n = store.create_node(&["L"]);
             store.set_node_property(n, "n", Value::Int64(i));
         }
-        // Le remap prend la barrière en écriture : une section locale en cours le retient.
-        bloque_sous_lecture(&store, || store.repermuter_par_hilbert(6, 32))
+        bloque_sous_lecture(&store, "remap", || store.repermuter_par_hilbert(6, 32))
             .expect("le remap doit aboutir une fois la section terminée");
     }
 
@@ -973,9 +1038,10 @@ mod tests {
         let prep = store
             .preparer_creation_anonyme(&["T"], &ecritures(), ModePublication::Strict)
             .unwrap();
-        // Préparée, pas encore publiée : la barrière ET le verrou du nœud sont libres.
+        // Préparée, pas encore publiée : la barrière ET le verrou du nœud sont libres,
+        // alors que l'activité, elle, est bien comptée.
         assert!(
-            store.barriere_slots.try_write().is_some(),
+            store.coordination.try_ecrire().is_some(),
             "la barrière est tenue pendant le rendez-vous hôte"
         );
         assert!(
@@ -985,23 +1051,31 @@ mod tests {
                 .is_some(),
             "le verrou de nœud est tenu pendant le rendez-vous hôte"
         );
+        assert_eq!(store.coordination.activites(), 1);
         prep.abandonner().unwrap();
+        assert_eq!(store.coordination.activites(), 0);
     }
 
     struct ObsGardes {
         store: std::sync::OnceLock<Arc<SubstrateStore>>,
-        libres: MutexStd<Vec<(String, bool, bool)>>,
+        /// (nom, barrière libre, verrou de nœud libre, activité comptée,
+        /// issue d'un remap lancé DEPUIS le callback).
+        journal: MutexStd<Vec<(String, bool, bool, usize, Result<(), String>)>>,
     }
 
     impl ObsGardes {
         fn noter(&self, nom: &str, id: NodeId) {
             let s = self.store.get().expect("store");
-            let barriere = s.barriere_slots.try_write().is_some();
+            let barriere = s.coordination.try_ecrire().is_some();
             let noeud = s.verrou_ecriture_noeud(id).try_lock().is_some();
-            self.libres
+            let activites = s.coordination.activites();
+            // Un remap lancé depuis le callback doit être refusé AUSSITÔT : la
+            // barrière est libre, c'est l'activité comptée qui le refuse.
+            let remap = s.repermuter_par_hilbert(6, 32).map_err(|e| e.to_string());
+            self.journal
                 .lock()
                 .unwrap()
-                .push((nom.to_string(), barriere, noeud));
+                .push((nom.to_string(), barriere, noeud, activites, remap));
         }
     }
 
@@ -1025,35 +1099,89 @@ mod tests {
     }
 
     #[test]
-    fn aucune_garde_n_est_tenue_pendant_les_callbacks() {
+    fn aucune_garde_pendant_les_callbacks_et_le_remap_y_est_refuse_sans_attente() {
         let td = tempfile::tempdir().unwrap();
         let store = Arc::new(SubstrateStore::create(td.path().join("base")).unwrap());
         let obs = Arc::new(ObsGardes {
             store: std::sync::OnceLock::new(),
-            libres: MutexStd::new(Vec::new()),
+            journal: MutexStd::new(Vec::new()),
         });
         obs.store.set(Arc::clone(&store)).ok();
         store.add_mutation_observer(Arc::clone(&obs) as Arc<dyn StoreMutationObserver>);
         let prep = store
             .preparer_creation_anonyme(&["T"], &ecritures(), ModePublication::Strict)
             .unwrap();
+        assert_eq!(store.coordination.activites(), 1);
+
+        // Garde-fou : un interblocage ferait pendre le test. Seul le DÉLAI d'échec est
+        // borné ; la réussite est déterminée par la progression.
+        let (fin, attente) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                attente.recv_timeout(Duration::from_secs(120))
+            {
+                eprintln!("INTERBLOCAGE : publier() ou un remap depuis un callback n'a pas rendu");
+                std::process::abort();
+            }
+        });
         prep.publier().expect("publier");
-        let j = obs.libres.lock().unwrap();
+        fin.send(()).ok();
+
+        // `publier` est fini : l'activité est libérée, la reprise est possible.
+        assert_eq!(store.coordination.activites(), 0);
+        let j = obs.journal.lock().unwrap();
         assert_eq!(
             j.len(),
             1 + ecritures().len(),
             "un callback par notification"
         );
-        for (nom, barriere, noeud) in j.iter() {
+        for (nom, barriere, noeud, activites, remap) in j.iter() {
             assert!(
                 *barriere,
-                "{nom} : la barrière des slots est tenue pendant le callback"
+                "{nom} : la barrière est tenue pendant le callback"
             );
             assert!(
                 *noeud,
                 "{nom} : le verrou du nœud est tenu pendant le callback"
             );
+            assert_eq!(
+                *activites, 1,
+                "{nom} : l'activité doit rester comptée jusqu'au retour"
+            );
+            let e = remap
+                .as_ref()
+                .expect_err("le remap depuis un callback doit être refusé");
+            assert!(
+                e.contains("REFUSÉE") && e.contains("création préparée"),
+                "{nom} : {e}"
+            );
         }
+        drop(j);
+        store
+            .repermuter_par_hilbert(6, 32)
+            .expect("après la fin de publier, le remap doit aboutir");
+    }
+
+    #[test]
+    fn l_activite_suit_la_vie_de_la_preparation() {
+        let (_td, _chemin, store) = base();
+        assert_eq!(store.coordination.activites(), 0);
+        let a = store
+            .preparer_creation_anonyme(&["T"], &ecritures(), ModePublication::Strict)
+            .unwrap();
+        assert_eq!(store.coordination.activites(), 1);
+        drop(a); // Drop : abandon au mieux, activité libérée.
+        assert_eq!(store.coordination.activites(), 0);
+        let b = store
+            .preparer_creation_anonyme(&["T"], &ecritures(), ModePublication::Strict)
+            .unwrap();
+        b.publier().expect("publier");
+        assert_eq!(store.coordination.activites(), 0);
+        // Un refus de validation ne laisse aucune activité.
+        let _ = store
+            .preparer_creation_anonyme(&["T"], &[], ModePublication::Strict)
+            .expect_err("vide");
+        assert_eq!(store.coordination.activites(), 0);
     }
 
     // ── T10 : index CHAUFFÉS, fiables, nourris ET servis (champs privés) ──
@@ -1077,12 +1205,14 @@ mod tests {
             )
         };
         assert_eq!(plage(&store), vec![ancien]);
-        assert!(
-            store
-                .find_nodes_by_property_contains("s", "bonjour")
-                .is_some(),
-            "l'index de trigrammes doit répondre"
-        );
+        // Les trigrammes se construisent à la DEUXIÈME demande (`trigrammes_des_la`
+        // vaut 2) : la première balaie et rend `None` PAR CONSTRUCTION. On chauffe avec
+        // les deux, puis on EXIGE la réponse de l'index et son contenu exact.
+        let _balayage = store.find_nodes_by_property_contains("s", "bonjour");
+        let chaud = store
+            .find_nodes_by_property_contains("s", "bonjour")
+            .expect("la 2e requête doit être servie par l'index de trigrammes");
+        assert_eq!(chaud, vec![ancien], "contenu exact de l'index chauffé");
 
         let pk = store
             .prop_keys

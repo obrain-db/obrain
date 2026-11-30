@@ -894,9 +894,13 @@ fn t10_index_chauffes_retrouvent_la_nouvelle_cible_sans_reouverture() {
         trie(store.find_nodes_by_property("i", &Value::Int64(1))),
         vec![ancien.0]
     );
+    // Les trigrammes se construisent à la DEUXIÈME demande (`trigrammes_des_la` = 2) :
+    // la première balaie et rend `None` PAR CONSTRUCTION. Deux requêtes chauffent, et
+    // l'on EXIGE alors la réponse de l'index et son contenu exact.
+    let _balayage = store.find_nodes_by_property_contains("s", "bonjour");
     let chaud = store
         .find_nodes_by_property_contains("s", "bonjour")
-        .expect("l'index de trigrammes doit répondre sur une chaîne");
+        .expect("la 2e requête doit être servie par l'index de trigrammes");
     assert_eq!(trie(chaud), vec![ancien.0]);
 
     let ecr = ecritures();
@@ -1009,32 +1013,45 @@ fn t11a_remap_refuse_en_vol_puis_aboutit_apres_abandon() {
 }
 
 #[test]
-fn t11b_remap_refuse_en_vol_puis_aboutit_apres_publication() {
+fn t11b_remap_force_un_deplacement_et_l_ancien_obrt_ne_se_resout_pas_ailleurs() {
     let td = tempfile::tempdir().unwrap();
     let base = td.path().join("base");
     let store = SubstrateStore::create(&base).unwrap();
-    vingt_noeuds(&store);
+    // 20 nœuds dont les 10 premiers sont SUPPRIMÉS : le remap repousse les slots
+    // tombstonés en queue, donc les survivants et la naissance publiée reculent.
+    let ids: Vec<NodeId> = (0..20_i64)
+        .map(|i| {
+            let n = store.create_node(&["L"]);
+            store.set_node_property(n, "n", Value::Int64(i));
+            n
+        })
+        .collect();
+    for n in &ids[..10] {
+        assert!(store.delete_node(*n), "suppression de la fixture");
+    }
     let ecr = ecritures();
     let prep = store
         .preparer_creation_anonyme(&[LABEL], &ecr, ModePublication::Strict)
         .expect("preparer");
     let rf = prep.reference_tentative();
+    let ancien_slot = prep.cible();
 
     remap_refuse(&store);
     assert_eq!(
         valeurs_vivantes(&store),
-        (0..20).collect::<Vec<_>>(),
+        (10..20).collect::<Vec<_>>(),
         "après le refus"
     );
 
     prep.publier().expect("publier");
+    verifier_integrale(&store, &rf, &ecr, "avant le remap");
     store
         .repermuter_par_hilbert(6, 32)
         .expect("le remap doit aboutir après la publication");
 
     assert_eq!(
         valeurs_vivantes(&store),
-        (0..20).collect::<Vec<_>>(),
+        (10..20).collect::<Vec<_>>(),
         "nœuds existants"
     );
     let publies = store.nodes_by_label(LABEL);
@@ -1043,20 +1060,109 @@ fn t11b_remap_refuse_en_vol_puis_aboutit_apres_publication() {
         1,
         "la naissance publiée a disparu ou s'est dupliquée"
     );
+    let nouveau_slot = publies[0];
     for (cle, valeur) in &ecr {
         assert_eq!(
-            store.get_node_property(publies[0], &PropertyKey::new(*cle)),
+            store.get_node_property(nouveau_slot, &PropertyKey::new(*cle)),
             Some(valeur.clone()),
             "la valeur de {cle} n'a pas survécu au remap"
         );
     }
-    // Observation, non assertion : une référence porte `cible` = slot, et un remap
-    // abouti déplace les nœuds vivants.
-    match store.resoudre_reference(&rf) {
-        Ok(r) => println!("OBRT_APRES_REMAP integrite={:?}", r.integrite()),
-        Err(e) => println!("OBRT_APRES_REMAP erreur={e}"),
+
+    // Le déplacement est FORCÉ puis CONSTATÉ : sans lui, ce témoin ne prouverait rien.
+    assert_ne!(
+        nouveau_slot, ancien_slot,
+        "la fixture n'a pas déplacé la naissance publiée : le témoin est vide"
+    );
+    println!("DEPLACEMENT slot {} -> {}", ancien_slot.0, nouveau_slot.0);
+
+    // L'ancien OBRT est lu SANS translation : il désigne l'ancien slot, et ne se
+    // résout sur AUCUN autre nœud (l'estampille est introuvable ailleurs).
+    let r = store.resoudre_reference(&rf).expect("resoudre");
+    assert_eq!(
+        r.cible(),
+        ancien_slot,
+        "la référence ne doit pas être translatée"
+    );
+    assert_eq!(r.integrite(), IntegriteTentative::Indeterminee);
+    for i in 0..r.nb_effets() {
+        assert_eq!(
+            r.effet(i).etat(),
+            ResolutionEffet::Indetermine,
+            "effet {i} : l'ancien OBRT s'est résolu sur un autre nœud"
+        );
     }
     store
         .checkpoint()
         .expect("checkpoint réellement libéré après la publication");
+}
+
+// ---------------------------------------------------------------------------
+// T12 — poignées multiples du MÊME répertoire dans ce processus
+// ---------------------------------------------------------------------------
+
+#[test]
+fn t12a_deux_poignees_ecrivaines_refusent_la_preparation_proprement() {
+    let td = tempfile::tempdir().unwrap();
+    let base = td.path().join("base");
+    let a = SubstrateStore::create(&base).unwrap();
+    // Sans préparation, une seconde ouverture écrivaine du même répertoire reste permise
+    // (le pool de tmn le fait) : on ne casse pas les réouvertures ordinaires.
+    let b = SubstrateStore::open(&base)
+        .expect("une 2e ouverture écrivaine doit rester permise sans préparation");
+
+    let (n, w) = (a.node_ids().len(), taille(&wal_de(&base)));
+    for (nom, s) in [("a", &a), ("b", &b)] {
+        let e = s
+            .preparer_creation_anonyme(&[LABEL], &ecritures(), ModePublication::Strict)
+            .expect_err("deux poignées écrivaines : la préparation doit être refusée");
+        assert!(matches!(e, SubstrateError::Internal(_)), "{nom} : {e:?}");
+        assert!(e.to_string().contains("poignée"), "{nom} : {e}");
+    }
+    assert_eq!(
+        (a.node_ids().len(), taille(&wal_de(&base))),
+        (n, w),
+        "un refus de poignées a écrit ou alloué"
+    );
+
+    // Reprise : la seconde poignée disparue, la préparation redevient possible.
+    b.close().unwrap();
+    drop(b);
+    let prep = a
+        .preparer_creation_anonyme(&[LABEL], &ecritures(), ModePublication::Strict)
+        .expect("une seule poignée : la préparation est admise");
+    prep.abandonner().expect("abandonner");
+}
+
+#[test]
+fn t12b_nouvelle_ouverture_ecrivaine_pendant_la_preparation_est_refusee() {
+    let td = tempfile::tempdir().unwrap();
+    let base = td.path().join("base");
+    let a = SubstrateStore::create(&base).unwrap();
+    let ecr = ecritures();
+    let prep = a
+        .preparer_creation_anonyme(&[LABEL], &ecr, ModePublication::Strict)
+        .expect("preparer");
+    let (rf, cible) = (prep.reference_tentative(), prep.cible());
+    let w = taille(&wal_de(&base));
+
+    // La réouverture rejouerait la déclaration de la préparation : refusée AVANT.
+    let e = SubstrateStore::open(&base)
+        .err()
+        .expect("une ouverture écrivaine pendant la préparation doit être refusée");
+    assert!(
+        matches!(&e, SubstrateError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock),
+        "{e:?}"
+    );
+    assert!(e.to_string().contains("création préparée"), "{e}");
+    assert_eq!(taille(&wal_de(&base)), w, "le refus a écrit dans le WAL");
+
+    // La préparation n'a pas été perturbée par la tentative.
+    prep.publier().expect("publier");
+    verifier_integrale(&a, &rf, &ecr, "après le refus d'ouverture");
+
+    // Reprise : la préparation terminée, l'ouverture écrivaine est de nouveau permise.
+    let b = SubstrateStore::open(&base)
+        .expect("après publier, une ouverture écrivaine doit être de nouveau permise");
+    assert!(b.get_node(cible).is_some());
 }

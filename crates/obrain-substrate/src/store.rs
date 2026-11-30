@@ -2406,15 +2406,17 @@ pub struct SubstrateStore {
     /// de l'ancienne. Voir `set_node_property`. Le plus EXTÉRIEUR des
     /// verrous du chemin d'écriture : jamais pris sous un garde de zone.
     verrous_ecriture_noeud: Box<[Mutex<()>]>,
-    /// BARRIÈRE DES SLOTS : exclut une repermutation de slots
-    /// (`repermuter_par_hilbert`, ÉCRITURE, de son premier geste à la fin de son
-    /// dernier `flush`) des sections qui allouent, déclarent, publient ou abandonnent
-    /// un slot « en vol » (`CreationPreparee`, LECTURE). Aucune autre écriture ne la
-    /// prend : les créations ordinaires restent soumises à l'ancien prérequis de
-    /// quiescence du remap. Le PLUS EXTÉRIEUR des verrous (avant les verrous de nœud),
-    /// et jamais tenue pendant un callback d'observateur ni pendant l'attente de
-    /// l'hôte entre `preparer` et `publier`.
-    barriere_slots: RwLock<()>,
+    /// COORDINATION DES SLOTS EN VOL, partagée par TOUTES les poignées de ce
+    /// répertoire canonique dans ce processus (elle vit dans `VerrouRepertoire`, que
+    /// deux `open` du même chemin partagent alors que chacun a son `Writer`). Elle porte
+    /// la barrière (`repermuter_par_hilbert` en ÉCRITURE de son premier geste à la fin de
+    /// son dernier `flush` ; `CreationPreparee` en LECTURE pour ses sections locales),
+    /// le compte de poignées écrivaines et le compte d'activités (créations préparées
+    /// vivantes, jusqu'à la fin de `publier`). Aucune autre écriture ne la prend : les
+    /// créations ordinaires restent soumises à l'ancien prérequis de quiescence du
+    /// remap. La barrière est le PLUS EXTÉRIEUR des verrous (avant les verrous de
+    /// nœud), jamais tenue pendant un callback ni pendant l'attente de l'hôte.
+    coordination: std::sync::Arc<crate::file::CoordinationSlots>,
     /// UNE construction d'index à la fois. Deux requêtes simultanées sur une
     /// clé à bâtir faisaient DEUX passes complètes sur la base ; la seconde
     /// attend désormais la première et réutilise son résultat. Verrou le plus
@@ -10077,6 +10079,8 @@ impl SubstrateStore {
         let lecture_seule = sub.est_lecture_seule();
         // (obrain#164) Écriture partagée : décidée ici, comme la lecture seule.
         let ecriture_partagee = sub.est_ecriture_partagee() && !lecture_seule;
+        // Coordination des slots en vol : celle du RÉPERTOIRE, pas une copie locale.
+        let coordination = sub.coordination_slots();
         let writer_id = crate::writer_id::writer_id(sub.path()).unwrap_or(0);
         // Identité de DOMAINE (#334, protocole TROIS FICHIERS) : `domaine.id`
         // (l'identité) + `domaine.init` (le marqueur d'initialisation), SÉPARÉS
@@ -10589,7 +10593,7 @@ impl SubstrateStore {
             egalite_delta_sale: std::sync::atomic::AtomicBool::new(false),
             epoque_index: AtomicU64::new(0),
             verrous_ecriture_noeud: (0..256).map(|_| Mutex::new(())).collect(),
-            barriere_slots: RwLock::new(()),
+            coordination,
             incarnation: INCARNATION_SUIVANTE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             verrou_evenements: parking_lot::Mutex::new(()),
             #[cfg(test)]
@@ -16110,7 +16114,22 @@ impl SubstrateStore {
         // BARRIÈRE : exclusive de ce point à la fin du dernier `flush`. Aucune
         // création en vol ne peut déclarer un slot entre le balayage ci-dessous et la
         // permutation, et aucune section de publication/abandon ne peut s'y intercaler.
-        let _barriere = self.barriere_slots.write();
+        let _barriere = self.coordination.ecrire();
+        // Une création préparée VIVANTE refuse le remap, de son admission à la fin de
+        // `publier` (callbacks et retour compris) : après `TxCommit` la déclaration est
+        // scellée, donc le balayage du WAL ci-dessous ne la voit plus, mais le nœud et
+        // sa référence ne doivent pas bouger avant d'avoir été rendus. C'est un compte
+        // atomique, lu sous la barrière : aucun mutex n'est tenu pendant le journal hôte
+        // ni pendant les callbacks, et un remap lancé DEPUIS un callback est refusé sans
+        // attendre.
+        if self.coordination.activites() > 0 {
+            return Err(SubstrateError::Internal(
+                "repermuter_par_hilbert REFUSÉE : une création préparée est en vol (en \
+                 attente de l'hôte, ou en cours de publication et de notification) ; \
+                 publier ou abandonner avant de repermuter"
+                    .to_string(),
+            ));
+        }
         // Une déclaration en vol non scellée (transaction ouverte, naissance en vol,
         // `CreationPreparee` en attente de l'hôte) INTERDIT le remap : la fenêtre de
         // rejeu persistée est épinglée sur elle, donc l'invariant « fenêtre vide » que

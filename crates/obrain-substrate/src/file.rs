@@ -79,6 +79,155 @@ pub(crate) struct VerrouRepertoire {
     /// pour que `Drop` puisse le fermer EXPLICITEMENT sous le mutex du registre
     /// (voir `Drop for VerrouRepertoire`) ; `None` seulement après ce `take`.
     fichier: Option<File>,
+    /// Coordination des slots « en vol », PARTAGÉE par toutes les poignées de ce
+    /// répertoire canonique dans ce processus (voir [`CoordinationSlots`]). Elle vit
+    /// ici parce que cette part est l'unique objet que deux `open` du même chemin
+    /// partagent, alors que chacun crée son propre `Writer` et son propre store.
+    slots: std::sync::Arc<CoordinationSlots>,
+}
+
+pub(crate) use coordination_slots::{Activite, CoordinationSlots, JetonEcrivain};
+
+/// Coordination native des slots « en vol » (`CreationPreparee`).
+mod coordination_slots {
+    use super::{SubstrateError, SubstrateResult};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// État partagé par TOUTES les poignées d'un même répertoire canonique, dans ce
+    /// processus. Il porte trois choses, et rien d'autre : une barrière, un
+    /// compte d'écrivains, un compte d'activités. Aucun registre métier, aucun
+    /// format.
+    ///
+    /// * `barriere` : exclut une repermutation de slots (ÉCRITURE) des sections qui
+    ///   allouent, déclarent, publient ou abandonnent un slot en vol (LECTURE). Jamais
+    ///   tenue pendant l'attente de l'hôte ni pendant un callback.
+    /// * `ecrivains` : poignées ÉCRIVAINES (`open`, `create`, `open_shared_write`)
+    ///   vivantes. Les lecteurs (`open_read_only`) n'y comptent pas.
+    /// * `activites` : créations préparées VIVANTES, de leur admission à la fin de
+    ///   `publier` (callbacks et retour compris), à leur abandon ou à leur `Drop`.
+    ///   Un remap la lit et REFUSE si elle est non nulle. C'est un compteur : aucun
+    ///   mutex n'est tenu pendant le journal hôte ni pendant les callbacks.
+    ///
+    /// `admission` ne sert qu'à rendre ATOMIQUES deux décisions croisées : « une
+    /// nouvelle poignée écrivaine entre » (refusée si une activité existe) et « une
+    /// activité naît » (refusée s'il n'y a pas exactement un écrivain). Sans lui, un
+    /// `open` concurrent pourrait passer entre le contrôle et l'incrément et rejouer
+    /// l'attente d'une préparation. Il est pris brièvement, jamais pendant une E/S.
+    #[derive(Debug, Default)]
+    pub(crate) struct CoordinationSlots {
+        barriere: parking_lot::RwLock<()>,
+        admission: parking_lot::Mutex<()>,
+        ecrivains: AtomicUsize,
+        activites: AtomicUsize,
+        /// Fils bloqués devant la barrière : rend l'attente OBSERVABLE, pour qu'un
+        /// témoin sache déterministiquement qu'un fil est arrêté sur elle.
+        en_attente: AtomicUsize,
+    }
+
+    impl CoordinationSlots {
+        /// Barrière en LECTURE (section locale). Se compte en attente tant qu'elle
+        /// n'est pas acquise.
+        pub(crate) fn lire(&self) -> parking_lot::RwLockReadGuard<'_, ()> {
+            self.en_attente.fetch_add(1, Ordering::AcqRel);
+            let garde = self.barriere.read();
+            self.en_attente.fetch_sub(1, Ordering::AcqRel);
+            garde
+        }
+
+        /// Barrière en ÉCRITURE (remap). Se compte en attente tant qu'elle n'est
+        /// pas acquise.
+        pub(crate) fn ecrire(&self) -> parking_lot::RwLockWriteGuard<'_, ()> {
+            self.en_attente.fetch_add(1, Ordering::AcqRel);
+            let garde = self.barriere.write();
+            self.en_attente.fetch_sub(1, Ordering::AcqRel);
+            garde
+        }
+
+        /// Créations préparées vivantes (de l'admission à la fin de `publier`).
+        pub(crate) fn activites(&self) -> usize {
+            self.activites.load(Ordering::Acquire)
+        }
+
+        /// Admet une poignée ÉCRIVAINE. Refusée tant qu'une activité existe : une
+        /// nouvelle ouverture rejouerait la déclaration d'une préparation en vol.
+        /// Rend un jeton dont la destruction retire l'écrivain.
+        pub(crate) fn admettre_ecrivain(this: &Arc<Self>) -> SubstrateResult<JetonEcrivain> {
+            let _a = this.admission.lock();
+            if this.activites.load(Ordering::Acquire) > 0 {
+                return Err(SubstrateError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "ouverture en écriture refusée : une création préparée est en vol sur ce \
+                     répertoire dans ce processus (son rejeu rejouerait sa déclaration). \
+                     Publier ou abandonner la préparation d'abord.",
+                )));
+            }
+            this.ecrivains.fetch_add(1, Ordering::AcqRel);
+            Ok(JetonEcrivain(Arc::clone(this)))
+        }
+
+        /// Admet une activité (création préparée). Refusée sauf s'il y a EXACTEMENT
+        /// une poignée écrivaine sur ce répertoire : une autre poignée a son propre
+        /// `Writer` et pourrait remapper ou rejouer le slot de la préparation.
+        pub(crate) fn admettre_activite(this: &Arc<Self>) -> SubstrateResult<Activite> {
+            let _a = this.admission.lock();
+            let n = this.ecrivains.load(Ordering::Acquire);
+            if n != 1 {
+                return Err(SubstrateError::Internal(format!(
+                    "création préparée refusée : {n} poignée(s) écrivaine(s) ouverte(s) sur ce \
+                     répertoire dans ce processus (une seule est admise : une autre poignée \
+                     pourrait remapper ou rejouer le slot en vol)"
+                )));
+            }
+            this.activites.fetch_add(1, Ordering::AcqRel);
+            Ok(Activite(Arc::clone(this)))
+        }
+
+        /// (test) Fils actuellement bloqués devant la barrière.
+        #[cfg(test)]
+        pub(crate) fn en_attente(&self) -> usize {
+            self.en_attente.load(Ordering::Acquire)
+        }
+
+        /// (test) Poignées écrivaines vivantes.
+        #[cfg(test)]
+        pub(crate) fn ecrivains(&self) -> usize {
+            self.ecrivains.load(Ordering::Acquire)
+        }
+
+        /// (test) Barrière en lecture, sans attendre.
+        #[cfg(test)]
+        pub(crate) fn try_lire(&self) -> Option<parking_lot::RwLockReadGuard<'_, ()>> {
+            self.barriere.try_read()
+        }
+
+        /// (test) Barrière en écriture, sans attendre.
+        #[cfg(test)]
+        pub(crate) fn try_ecrire(&self) -> Option<parking_lot::RwLockWriteGuard<'_, ()>> {
+            self.barriere.try_write()
+        }
+    }
+
+    /// Une poignée écrivaine vivante. Détenue par le `SubstrateFile` écrivain.
+    #[derive(Debug)]
+    pub(crate) struct JetonEcrivain(Arc<CoordinationSlots>);
+
+    impl Drop for JetonEcrivain {
+        fn drop(&mut self) {
+            self.0.ecrivains.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Une création préparée vivante. Détenue par la `CreationPreparee`, donc
+    /// libérée APRÈS `publier` (callbacks et retour compris), l'abandon ou le `Drop`.
+    #[derive(Debug)]
+    pub(crate) struct Activite(Arc<CoordinationSlots>);
+
+    impl Drop for Activite {
+        fn drop(&mut self) {
+            self.0.activites.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 
 /// Verrou OS inter-processus — NATIFS SEULEMENT.
@@ -657,6 +806,7 @@ pub(crate) fn acquerir_verrou_repertoire(
         chemin: cle.clone(),
         exclusif,
         fichier: Some(fichier),
+        slots: std::sync::Arc::new(CoordinationSlots::default()),
     });
     table.insert(cle, std::sync::Arc::downgrade(&part));
     Ok(part)
@@ -2055,6 +2205,10 @@ pub struct SubstrateFile {
     /// `None` en mode mémoire : il n'y a ni répertoire à verrouiller, ni second
     /// processus à en exclure (wasm32 n'a pas de multi-processus).
     _verrou: Option<std::sync::Arc<VerrouRepertoire>>,
+    /// Jeton de poignée ÉCRIVAINE (voir [`CoordinationSlots`]) : `Some` pour les
+    /// ouvertures en écriture (`open`, `create`, `open_shared_write`), `None` pour la
+    /// lecture seule et la mémoire. Sa destruction retire l'écrivain du compte.
+    _ecrivain: Option<JetonEcrivain>,
     /// L'ouverture a-t-elle pris un verrou PARTAGÉ (`open_shared_write`,
     /// `open_read_only`) plutôt qu'EXCLUSIF ?
     ///
@@ -2219,6 +2373,7 @@ impl SubstrateFile {
             _temp: None,
             partage: true,
             _verrou: Some(verrou),
+            _ecrivain: None,
             ram: None,
             prive: Some(std::sync::Arc::new(RegistrePrive::default())),
             feature_epoch: std::sync::atomic::AtomicU64::new(0),
@@ -2363,6 +2518,7 @@ impl SubstrateFile {
             meta: MetaBacking::Ram(meta),
             _temp: None,
             _verrou: None,
+            _ecrivain: None,
             // En mémoire il n'y a pas de second processus : pas de partage.
             partage: false,
             ram: Some(dir),
@@ -2429,6 +2585,12 @@ impl SubstrateFile {
             Some(part) => part,
             None => acquerir_verrou_repertoire(&path, &verrou_path, exclusif, true)?,
         };
+        // ADMISSION D'ÉCRIVAIN : refusée tant qu'une création préparée est en vol sur
+        // ce répertoire, AVANT toute projection mmap et donc avant tout rejeu — une
+        // réouverture rejouerait sa déclaration. Quand aucune préparation n'existe,
+        // rien ne change : les ouvertures multiples du même répertoire (le pool de
+        // tmn) restent permises.
+        let ecrivain = CoordinationSlots::admettre_ecrivain(&verrou.slots)?;
 
         // SAFETY: we just opened the file and hold an advisory lock on it for
         // the lifetime of the returned `SubstrateFile` — exclusif (`open`) ou
@@ -2447,6 +2609,7 @@ impl SubstrateFile {
             _temp: temp,
             partage: !exclusif,
             _verrou: Some(verrou),
+            _ecrivain: Some(ecrivain),
             ram: None,
             prive: None,
             feature_epoch: std::sync::atomic::AtomicU64::new(0),
@@ -2838,6 +3001,17 @@ impl SubstrateFile {
             return Ok(ZoneFile::open_privee(reg.zone(&self.path, filename)?));
         }
         ZoneFile::open_read_only_zone(&path)
+    }
+
+    /// Coordination des slots en vol de ce répertoire (voir [`CoordinationSlots`]) :
+    /// la MÊME instance pour toutes les poignées du répertoire canonique dans ce
+    /// processus. En mémoire (aucune part), une instance PRIVÉE à cette poignée :
+    /// aucun autre processus ni répertoire à coordonner.
+    pub(crate) fn coordination_slots(&self) -> std::sync::Arc<CoordinationSlots> {
+        self._verrou.as_ref().map_or_else(
+            || std::sync::Arc::new(CoordinationSlots::default()),
+            |v| std::sync::Arc::clone(&v.slots),
+        )
     }
 
     /// L'ouverture est-elle PARTAGÉE (verrou `LOCK_SH`) ? Voir le champ.
