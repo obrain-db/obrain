@@ -155,7 +155,7 @@ fn lire_zone(dir: &Path) -> Zone {
     let octets = std::fs::read(dir.join("substrate.props.v2")).expect("props.v2");
     let mut z = Zone::default();
     let (mut vides, mut derniere) = (Vec::new(), 0usize);
-    for (idx, page) in octets.chunks_exact(PAGE).enumerate() {
+    for (idx, page) in octets.as_chunks::<PAGE>().0.iter().enumerate() {
         let magic = u32_le(page);
         if magic == 0 {
             if idx > 0 {
