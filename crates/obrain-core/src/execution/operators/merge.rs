@@ -5,7 +5,10 @@
 //! 2. If found, return existing element (optionally apply ON MATCH SET)
 //! 3. If not found, create the element (optionally apply ON CREATE SET)
 
-use super::{ConstraintValidator, Operator, OperatorResult, PropertySource};
+use super::{
+    ConstraintValidator, Operator, OperatorError, OperatorResult, PropertySource,
+    SharedWriteTracker,
+};
 use crate::execution::chunk::{DataChunk, DataChunkBuilder};
 use crate::graph::{GraphStore, GraphStoreMut};
 use obrain_common::types::{
@@ -57,6 +60,8 @@ pub struct MergeOperator {
     transaction_id: Option<TransactionId>,
     /// Optional constraint validator for schema enforcement.
     validator: Option<Arc<dyn ConstraintValidator>>,
+    /// Optional write tracker for conflict detection.
+    write_tracker: Option<SharedWriteTracker>,
 }
 
 impl MergeOperator {
@@ -74,6 +79,7 @@ impl MergeOperator {
             viewing_epoch: None,
             transaction_id: None,
             validator: None,
+            write_tracker: None,
         }
     }
 
@@ -97,6 +103,12 @@ impl MergeOperator {
     /// Sets the constraint validator for schema enforcement.
     pub fn with_validator(mut self, validator: Arc<dyn ConstraintValidator>) -> Self {
         self.validator = Some(validator);
+        self
+    }
+
+    /// Sets the write tracker for conflict detection.
+    pub fn with_write_tracker(mut self, tracker: SharedWriteTracker) -> Self {
+        self.write_tracker = Some(tracker);
         self
     }
 
@@ -239,7 +251,20 @@ impl MergeOperator {
             .collect();
 
         let labels: Vec<&str> = self.config.labels.iter().map(String::as_str).collect();
-        Ok(self.store.create_node_with_props(&labels, &all_props))
+        if let Some(tx) = self.transaction_id {
+            let epoch = self
+                .viewing_epoch
+                .unwrap_or_else(|| self.store.current_epoch());
+            let id = self
+                .store
+                .create_node_with_props_versioned(&labels, &all_props, epoch, tx);
+            if let Some(ref tracker) = self.write_tracker {
+                tracker.record_node_write(tx, id)?;
+            }
+            Ok(id)
+        } else {
+            Ok(self.store.create_node_with_props(&labels, &all_props))
+        }
     }
 
     /// Finds or creates a matching node for a single row, applying ON MATCH/ON CREATE.
@@ -340,6 +365,23 @@ impl MergeOperator {
         node_id: NodeId,
         resolved_on_match: &[(String, Value)],
     ) -> Result<(), super::OperatorError> {
+        if let Some(tx) = self.transaction_id {
+            let epoch = self
+                .viewing_epoch
+                .unwrap_or_else(|| self.store.current_epoch());
+            // Un porteur concurrent doit empêcher la création d'un doublon.
+            // Le conflit laisse l'auto-commit rejouer après sa validation.
+            if !self.store.is_node_visible_versioned(node_id, epoch, tx) {
+                return Err(OperatorError::WriteConflict(format!(
+                    "MERGE node {node_id:?}"
+                )));
+            }
+            if let Some(ref tracker) = self.write_tracker
+                && !resolved_on_match.is_empty()
+            {
+                tracker.record_node_write(tx, node_id)?;
+            }
+        }
         if let Some(ref validator) = self.validator
             && !resolved_on_match.is_empty()
         {
@@ -501,6 +543,8 @@ pub struct MergeRelationshipOperator {
     transaction_id: Option<TransactionId>,
     /// Optional constraint validator for schema enforcement.
     validator: Option<Arc<dyn ConstraintValidator>>,
+    /// Optional write tracker for conflict detection.
+    write_tracker: Option<SharedWriteTracker>,
 }
 
 impl MergeRelationshipOperator {
@@ -517,6 +561,7 @@ impl MergeRelationshipOperator {
             viewing_epoch: None,
             transaction_id: None,
             validator: None,
+            write_tracker: None,
         }
     }
 
@@ -534,6 +579,12 @@ impl MergeRelationshipOperator {
     /// Sets the constraint validator for schema enforcement.
     pub fn with_validator(mut self, validator: Arc<dyn ConstraintValidator>) -> Self {
         self.validator = Some(validator);
+        self
+    }
+
+    /// Sets the write tracker for conflict detection.
+    pub fn with_write_tracker(mut self, tracker: SharedWriteTracker) -> Self {
+        self.write_tracker = Some(tracker);
         self
     }
 
@@ -605,13 +656,47 @@ impl MergeRelationshipOperator {
             }
         }
 
-        Ok(self
-            .store
-            .create_edge_with_props(src, dst, &self.config.edge_type, &all_props))
+        if let Some(tx) = self.transaction_id {
+            let epoch = self
+                .viewing_epoch
+                .unwrap_or_else(|| self.store.current_epoch());
+            let id = self
+                .store
+                .create_edge_versioned(src, dst, &self.config.edge_type, epoch, tx);
+            if let Some(ref tracker) = self.write_tracker {
+                tracker.record_edge_write(tx, id)?;
+            }
+            for (key, value) in all_props {
+                self.store
+                    .set_edge_property_versioned(id, key.as_str(), value, tx);
+            }
+            Ok(id)
+        } else {
+            Ok(self
+                .store
+                .create_edge_with_props(src, dst, &self.config.edge_type, &all_props))
+        }
     }
 
     /// Applies ON MATCH properties to an existing edge.
-    fn apply_on_match_edge(&self, edge_id: EdgeId, resolved_on_match: &[(String, Value)]) {
+    fn apply_on_match_edge(
+        &self,
+        edge_id: EdgeId,
+        resolved_on_match: &[(String, Value)],
+    ) -> Result<(), OperatorError> {
+        if self.store.edge_created_by_other_transaction(
+            edge_id,
+            self.transaction_id.unwrap_or(TransactionId::SYSTEM),
+        ) {
+            return Err(OperatorError::WriteConflict(format!(
+                "MERGE edge {edge_id:?}"
+            )));
+        }
+        if let (Some(tracker), Some(tx)) = (&self.write_tracker, self.transaction_id)
+            && !resolved_on_match.is_empty()
+        {
+            tracker.record_edge_write(tx, edge_id)?;
+        }
         for (key, value) in resolved_on_match {
             if let Some(tid) = self.transaction_id {
                 self.store
@@ -621,6 +706,7 @@ impl MergeRelationshipOperator {
                     .set_edge_property(edge_id, key.as_str(), value.clone());
             }
         }
+        Ok(())
     }
 }
 
@@ -663,6 +749,12 @@ impl Operator for MergeRelationshipOperator {
                     store_ref,
                 )?;
 
+                let merge_guard = self.store.merge_guard();
+                let _guard = merge_guard.as_ref().map(|guard| {
+                    guard
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                });
                 let edge_id = if let Some(existing) =
                     self.find_matching_edge(src_val, dst_val, &resolved_match)
                 {
@@ -672,7 +764,7 @@ impl Operator for MergeRelationshipOperator {
                         row,
                         store_ref,
                     )?;
-                    self.apply_on_match_edge(existing, &resolved_on_match);
+                    self.apply_on_match_edge(existing, &resolved_on_match)?;
                     existing
                 } else {
                     let resolved_on_create = MergeOperator::resolve_properties(

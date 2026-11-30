@@ -1488,6 +1488,24 @@ impl ZoneFile {
             // Open-or-create semantics: existing contents must be kept.
             .truncate(false)
             .open(path)?;
+        Self::depuis_fichier_ouvert(file, path)
+    }
+
+    /// Ouvre le fichier de zone à `path` S'IL EXISTE, sans jamais le créer :
+    /// `NotFound` rend `Ok(None)`. Un fichier présent (vide compris : mmap
+    /// différé) est projeté exactement comme par [`Self::open_or_create`].
+    /// Pour les LECTURES, qui ne doivent modifier ni le contenu ni l'inventaire
+    /// du répertoire ; toute autre erreur d'ouverture reste une erreur.
+    pub(crate) fn open_existing(path: &Path) -> SubstrateResult<Option<Self>> {
+        match OpenOptions::new().read(true).write(true).open(path) {
+            Ok(file) => Self::depuis_fichier_ouvert(file, path).map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Projection commune de [`Self::open_or_create`] et [`Self::open_existing`].
+    fn depuis_fichier_ouvert(file: File, path: &Path) -> SubstrateResult<Self> {
         let len = file.metadata()?.len();
         let map = if len == 0 {
             None
@@ -2776,6 +2794,27 @@ impl SubstrateFile {
             ));
         }
         ZoneFile::open_or_create(&self.zone_path(zone))
+    }
+
+    /// Comme [`Self::open_zone`], mais SANS créer la zone absente : `Ok(None)`.
+    ///
+    /// - disque en écriture : vraie ouverture sans `create`, seul `NotFound` vaut
+    ///   absence ([`ZoneFile::open_existing`]) ;
+    /// - mémoire (`ram`) : `RamDir::zone_existante`, car `RamDir::zone` enregistrerait
+    ///   une zone vide dans l'inventaire que l'instantané emporte ;
+    /// - lecture seule (`prive`) : INCHANGÉ, `open_zone` par le registre privé, qui
+    ///   ne crée rien sur disque et garde une zone issue du rejeu privé sans fichier
+    ///   physique.
+    pub(crate) fn open_zone_existante(&self, zone: Zone) -> SubstrateResult<Option<ZoneFile>> {
+        if let Some(dir) = &self.ram {
+            return Ok(dir
+                .zone_existante(zone.filename())
+                .map(|z| ZoneFile::open_ram(zone.filename(), z)));
+        }
+        if self.prive.is_some() {
+            return self.open_zone(zone).map(Some);
+        }
+        ZoneFile::open_existing(&self.zone_path(zone))
     }
 
     /// Open a zone file by raw filename inside the substrate directory.

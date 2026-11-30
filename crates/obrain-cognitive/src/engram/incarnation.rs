@@ -382,9 +382,11 @@ impl std::error::Error for ErreurLectureNative {}
 ///   (identité et vie) revalidée : le snapshot appartient bien à la même
 ///   incarnation vivante.
 ///
-/// N'écrit rien, ne charge rien, ne répare rien, ne crée aucune incarnation. À
-/// n'appeler que pour les slots que l'appelant a déjà sélectionnés : chaque appel
-/// relit les nœuds d'incarnation, il ne balaie pas la table des slots.
+/// N'écrit rien, ne charge rien, ne répare rien, ne crée aucune incarnation ni
+/// aucun fichier de zone d'engramme absent (une zone absente vaut `None`, y
+/// compris sur un store ouvert en écriture). À n'appeler que pour les slots que
+/// l'appelant a déjà sélectionnés : chaque appel relit les nœuds d'incarnation, il
+/// ne balaie pas la table des slots.
 pub fn lire_etat_natif_vivant(
     store: &SubstrateStore,
     engram_id: u64,

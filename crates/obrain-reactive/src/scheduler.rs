@@ -73,7 +73,7 @@ pub struct CompteursDispatch {
     /// Événements remis aux listeners, comptés APRÈS le retour de tous les
     /// listeners du lot (l'effet — énergie, synapse — est alors visible).
     dispatches: std::sync::atomic::AtomicU64,
-    /// Événements perdus (`RecvError::Lagged`) : le bus a tourné plus vite
+    /// Lots perdus (`RecvError::Lagged`) : le bus a tourné plus vite
     /// que le dispatch au-delà de la capacité du canal.
     perdus: std::sync::atomic::AtomicU64,
 }
@@ -94,7 +94,7 @@ impl CompteursDispatch {
         self.dispatches.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Événements perdus par retard du dispatch.
+    /// Lots perdus par retard du dispatch.
     pub fn perdus(&self) -> u64 {
         self.perdus.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -171,8 +171,8 @@ mod native {
         /// will not receive events.
         fn ensure_running(&self) {
             let mut handle = self.task_handle.lock();
-            if handle.is_some() {
-                return; // Already running
+            if handle.is_some() || *self.shutdown_tx.borrow() {
+                return;
             }
 
             let rx = self.bus.subscribe();
@@ -227,7 +227,7 @@ mod native {
             self.compteurs.dispatches()
         }
 
-        /// Événements perdus parce que le dispatch a pris du retard au-delà
+        /// Lots perdus parce que le dispatch a pris du retard au-delà
         /// de la capacité du bus (`RecvError::Lagged`).
         pub fn events_lost(&self) -> u64 {
             self.compteurs.perdus()
@@ -242,14 +242,17 @@ mod native {
         /// If the background task was never started (no listeners registered),
         /// this is a no-op.
         pub async fn shutdown(self) {
-            // Signal the task to stop
-            let _ = self.shutdown_tx.send(true);
-            // Take the handle out of the mutex
-            let handle = self.task_handle.lock().take();
-            // Wait for the task to finish draining
-            if let Some(handle) = handle {
+            if let Some(handle) = self.begin_shutdown() {
                 let _ = handle.await;
             }
+        }
+
+        /// Requests a final drain and returns the task to join, if one was started.
+        /// The caller owns the join and can wait from outside the scheduler runtime.
+        pub fn begin_shutdown(&self) -> Option<JoinHandle<()>> {
+            let mut task = self.task_handle.lock();
+            self.shutdown_tx.send_replace(true);
+            task.take()
         }
     }
 
@@ -306,12 +309,17 @@ mod native {
                 result = shutdown_rx.changed() => {
                     if result.is_err() || *shutdown_rx.borrow() {
                         // Drain remaining events from the channel
-                        while let Ok(batch) = rx.try_recv() {
-                            if batch.context.is_some() {
-                                current_context.clone_from(&batch.context);
-                            }
-                            for event in batch.events {
-                                buffer.push(event);
+                        loop {
+                            match rx.try_recv() {
+                                Ok(batch) => {
+                                    if batch.context.is_some() {
+                                        current_context = batch.context;
+                                    }
+                                    buffer.extend(batch.events);
+                                    dispatch_complete_batches(&mut buffer, &listeners, &mut current_context, &config, &compteurs).await;
+                                }
+                                Err(broadcast::error::TryRecvError::Lagged(n)) => compteurs.ajouter_perdus(n),
+                                Err(_) => break,
                             }
                         }
                         // Flush any remaining buffer
@@ -341,17 +349,11 @@ mod native {
                                 flush_deadline = Some(tokio::time::Instant::now() + config.max_delay);
                             }
 
-                            // Flush if buffer is full
-                            while buffer.len() >= config.max_batch_size {
-                                let drain_end = config.max_batch_size.min(buffer.len());
-                                let batch: Vec<MutationEvent> = buffer.drain(..drain_end).collect();
-                                dispatch_batch(&batch, &listeners, current_context.as_ref().map(|c| c.as_ref()), &compteurs).await;
-                            }
+                            dispatch_complete_batches(&mut buffer, &listeners, &mut current_context, &config, &compteurs).await;
 
                             // Reset deadline if buffer is now empty
                             if buffer.is_empty() {
                                 flush_deadline = None;
-                                current_context = None;
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -359,10 +361,8 @@ mod native {
                                 lagged = n,
                                 "scheduler lagged behind bus, some events were dropped"
                             );
-                            // `n` compte des LOTS perdus ; chaque lot publié par
-                            // l'observateur substrat porte un événement. Compté
-                            // comme perdu pour que l'attente de quiescence se
-                            // termine et que la perte soit visible.
+                            // Le canal compte les lots perdus. Le producteur
+                            // peut comparer ses compteurs d'événements après arrêt.
                             compteurs.ajouter_perdus(n);
                             // Continue receiving — we'll get the next available message
                         }
@@ -391,6 +391,23 @@ mod native {
         }
     }
 
+    async fn dispatch_complete_batches(
+        buffer: &mut Vec<MutationEvent>,
+        listeners: &ListenerList,
+        context: &mut Option<Arc<EventContext>>,
+        config: &BatchConfig,
+        compteurs: &CompteursDispatch,
+    ) {
+        let taille = config.max_batch_size.max(1);
+        while buffer.len() >= taille {
+            let batch: Vec<MutationEvent> = buffer.drain(..taille).collect();
+            dispatch_batch(&batch, listeners, context.as_deref(), compteurs).await;
+        }
+        if buffer.is_empty() {
+            *context = None;
+        }
+    }
+
     /// Dispatches a batch of events to all registered listeners **concurrently**.
     ///
     /// Each listener receives its filtered event slice in a separate spawned task
@@ -408,20 +425,21 @@ mod native {
         if events.is_empty() {
             return;
         }
-        dispatch_batch_aux_listeners(events, listeners, context).await;
-        compteurs.ajouter_dispatches(events.len() as u64);
+        if dispatch_batch_aux_listeners(events, listeners, context).await {
+            compteurs.ajouter_dispatches(events.len() as u64);
+        }
     }
 
     async fn dispatch_batch_aux_listeners(
         events: &[MutationEvent],
         listeners: &ListenerList,
         context: Option<&EventContext>,
-    ) {
+    ) -> bool {
         // Snapshot the listener list to avoid holding the lock during async dispatch
         let listener_snapshot: Vec<Arc<dyn MutationListener>> = listeners.read().clone();
 
         if listener_snapshot.is_empty() {
-            return;
+            return true;
         }
 
         tracing::trace!(
@@ -468,7 +486,14 @@ mod native {
         }
 
         // Wait for all listeners to finish processing
-        while join_set.join_next().await.is_some() {}
+        let mut reussi = true;
+        while let Some(resultat) = join_set.join_next().await {
+            if let Err(erreur) = resultat {
+                tracing::error!(%erreur, "mutation listener failed during dispatch");
+                reussi = false;
+            }
+        }
+        reussi
     }
 }
 

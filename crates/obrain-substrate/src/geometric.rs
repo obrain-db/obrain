@@ -659,7 +659,8 @@ fn compute_ricci_from_neighbourhoods(
 /// [`refresh_all_ricci`] or [`refresh_stale_edges`]).
 ///
 /// Returns `None` when the persisted formula still needs a full refresh.
-/// Run `obrain enrich <database> --ricci` before reading an older database.
+/// Reopen the base in exclusive write mode (no concurrent graph edits) and
+/// call [`refresh_all_ricci`] before reading an older database.
 ///
 /// Returns `None` if the node has zero live incident edges (dangling
 /// or removed). On an isolated node `κ(v)` is undefined; returning
@@ -677,7 +678,7 @@ pub fn node_curvature(store: &SubstrateStore, node: NodeId) -> Option<f32> {
     node_curvature_fresh_formula(store, node)
 }
 
-const RICCI_PERIME: &str = "courbure de Ricci périmée : exécutez obrain enrich <base> --ricci";
+const RICCI_PERIME: &str = "courbure de Ricci périmée : rouvrez la base en écriture exclusive (sans édition concurrente) et appelez obrain_substrate::refresh_all_ricci";
 
 fn ricci_formule_lisible(store: &SubstrateStore) -> bool {
     let valide = store.ricci_formule_a_jour();
@@ -1836,11 +1837,14 @@ mod tests {
         std::fs::write(&marqueur, b"version=1\n").unwrap();
         let s = SubstrateStore::open_read_only(&dir).unwrap();
         assert_eq!(node_curvature(&s, a), None);
+        let err = compute_all_node_curvatures(&s).unwrap_err().to_string();
         assert!(
-            compute_all_node_curvatures(&s)
-                .unwrap_err()
-                .to_string()
-                .contains("obrain enrich")
+            err.contains("écriture exclusive"),
+            "libellé inattendu : {err}"
+        );
+        assert!(
+            err.contains("refresh_all_ricci"),
+            "libellé inattendu : {err}"
         );
         assert!(bottleneck_nodes(&s, 1.0).is_empty());
         assert!(matches!(
