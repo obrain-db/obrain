@@ -419,11 +419,11 @@ impl CreationPreparee<'_> {
             )));
         }
         let garde_domaine = crate::domaine_id::verrouiller_domaine_partage(&chemin_domaine)
-            .map_err(EchecCreation::Certain)?;
+            .map_err(|e| EchecCreation::Certain(SubstrateError::from(e)))?;
         // Domaine PERSISTANT relu sous la garde. Son absence est un refus : le
         // cache d'un store ouvert ne prouve rien (il ne voit pas le fork d'un pair).
-        let Some(courant) =
-            crate::domaine_id::lire(&chemin_domaine).map_err(EchecCreation::Certain)?
+        let Some(courant) = crate::domaine_id::lire(&chemin_domaine)
+            .map_err(|e| EchecCreation::Certain(SubstrateError::from(e)))?
         else {
             return Err(EchecCreation::Certain(SubstrateError::Internal(
                 "publier : domaine persistant absent (base héritée ?), repli sur le cache interdit"
