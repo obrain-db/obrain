@@ -738,8 +738,15 @@ fn t5e_domaine_ephemere_refuse_avant_allocation() {
     let s = SubstrateStore::create(&base).unwrap();
     s.close().unwrap();
     drop(s);
+    // Base HÉRITÉE au sens du protocole TROIS FICHIERS : `domaine.id` ET
+    // `domaine.init` absents. Retirer le seul `domaine.id` produit l'état
+    // « identité perdue » que `decider` refuse (`(None, Some(_))`), et `open` a
+    // raison de le refuser : le marqueur atteste l'initialisation. Une base
+    // héritée n'a AUCUN des deux fichiers.
     std::fs::remove_file(base.join(obrain_substrate::FICHIER_DOMAINE_ID))
         .expect("domaine.id présent après create");
+    std::fs::remove_file(base.join(obrain_substrate::FICHIER_DOMAINE_INIT))
+        .expect("domaine.init présent après create");
     let legacy = SubstrateStore::open(&base).unwrap();
     assert!(
         legacy.domaine_est_ephemere(),
