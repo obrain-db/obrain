@@ -1173,3 +1173,171 @@ fn t12b_nouvelle_ouverture_ecrivaine_pendant_la_preparation_est_refusee() {
         .expect("après publier, une ouverture écrivaine doit être de nouveau permise");
     assert!(b.get_node(cible).is_some());
 }
+
+// ---------------------------------------------------------------------------
+// T13 — observateur de mutations COMMISES (#452, `add_committed_mutation_observer`)
+//
+// Contrat lu dans `observer_mutation` : hors contexte de transaction (le cas de
+// `publier`, qui ne pose aucun `ContexteObservation`), l'acheminement est
+// DIRECT : la livraison est immédiate, sur le fil appelant, à l'appel de
+// `notify_*`. Elle n'est donc ni différée ni journalisée dans un undo-log. Ce
+// témoin ne prouve pas que `publier` ignore un contexte de transaction posé par
+// un appelant : `publier` n'est pas appelé depuis un mutateur versionné.
+//
+// Il établit, par l'API publique et un observateur enregistré AVANT la
+// préparation : (1) aucune observation pendant la préparation ni l'abandon ;
+// (2) après `publier`, exactement `node_created` puis un `node_property_set` par
+// clé, dans l'ordre d'écriture ; (3) l'OBRT authentique se résout DANS chaque
+// callback (aucune garde tenue) avec toutes valeurs et estampilles.
+// ---------------------------------------------------------------------------
+
+/// (événement, cible, intégrité résolue dans le callback, complète).
+type ObservationCommise = (String, u64, Option<IntegriteTentative>, bool);
+
+struct ObsCommise {
+    store: OnceLock<Arc<SubstrateStore>>,
+    reference: Mutex<Option<ReferenceTentative>>,
+    journal: Mutex<Vec<ObservationCommise>>,
+}
+
+impl ObsCommise {
+    fn noter(&self, nom: String, id: NodeId) {
+        let reference = self.reference.lock().unwrap().clone();
+        let resolution = match (self.store.get(), reference) {
+            (Some(s), Some(rf)) => {
+                // Reprend le verrou de nœud (non réentrant) : bloque si l'appelant le tient.
+                let r = s
+                    .resoudre_reference(&rf)
+                    .expect("résolution dans le callback");
+                let ecr = ecritures();
+                let complet = r.nb_effets() == ecr.len()
+                    && ecr.iter().enumerate().all(|(i, (cle, valeur))| {
+                        let e = r.effet(i);
+                        e.cle() == *cle
+                            && e.etat() == ResolutionEffet::Engage
+                            && e.valeur_courante() == Some(valeur.clone())
+                            && e.estampille_courante() == Some((rf.auteur(), rf.horloge()))
+                    });
+                Some((r.integrite(), complet))
+            }
+            _ => None,
+        };
+        self.journal.lock().unwrap().push((
+            nom,
+            id.0,
+            resolution.map(|(i, _)| i),
+            resolution.is_some_and(|(_, c)| c),
+        ));
+    }
+}
+
+impl StoreMutationObserver for ObsCommise {
+    fn node_created(&self, id: NodeId, _epoch: u64) {
+        self.noter("node_created".to_string(), id);
+    }
+
+    fn edge_created(&self, _id: EdgeId, _src: NodeId, _dst: NodeId, _epoch: u64) {
+        self.noter("edge_created".to_string(), NodeId(0));
+    }
+
+    fn node_deleted(&self, id: NodeId) {
+        self.noter("node_deleted".to_string(), id);
+    }
+
+    fn node_property_set(&self, id: NodeId, key: &str) {
+        self.noter(format!("node_property_set:{key}"), id);
+    }
+
+    fn node_property_removed(&self, id: NodeId, key: &str) {
+        self.noter(format!("node_property_removed:{key}"), id);
+    }
+
+    fn node_label_added(&self, id: NodeId, label: &str) {
+        self.noter(format!("node_label_added:{label}"), id);
+    }
+}
+
+#[test]
+fn t13_observateur_commis_recoit_les_observations_exactes_apres_scellement() {
+    let td = tempfile::tempdir().unwrap();
+    let store = Arc::new(SubstrateStore::create(td.path().join("base")).unwrap());
+    let ecr = ecritures();
+    let obs = Arc::new(ObsCommise {
+        store: OnceLock::new(),
+        reference: Mutex::new(None),
+        journal: Mutex::new(Vec::new()),
+    });
+    obs.store.set(Arc::clone(&store)).ok();
+    // Enregistré AVANT toute préparation, dans le registre des mutations commises.
+    store.add_committed_mutation_observer(Arc::clone(&obs) as Arc<dyn StoreMutationObserver>);
+
+    // (1a) Préparation puis abandon explicite : aucune observation.
+    let a = store
+        .preparer_creation_anonyme(&[LABEL], &ecr, ModePublication::Strict)
+        .expect("préparer A");
+    *obs.reference.lock().unwrap() = Some(a.reference_tentative().clone());
+    assert!(
+        obs.journal.lock().unwrap().is_empty(),
+        "préparation : aucune observation commise"
+    );
+    a.abandonner().expect("abandonner A");
+    assert!(
+        obs.journal.lock().unwrap().is_empty(),
+        "abandon : aucune observation commise (ni node_deleted)"
+    );
+
+    // (1b) Seconde préparation : toujours rien, et la cible n'est pas vivante.
+    let b = store
+        .preparer_creation_anonyme(&[LABEL], &ecr, ModePublication::Strict)
+        .expect("préparer B");
+    let rf = b.reference_tentative().clone();
+    *obs.reference.lock().unwrap() = Some(rf.clone());
+    assert!(
+        store.get_node(rf.cible()).is_none(),
+        "la cible préparée n'est pas vivante"
+    );
+    assert!(
+        obs.journal.lock().unwrap().is_empty(),
+        "préparation B : aucune observation commise"
+    );
+
+    // Garde-fou : un interblocage ferait pendre le test. Seul le DÉLAI d'échec est
+    // borné ; la réussite est déterminée par la progression, pas par la durée.
+    let (fin, attente) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if let Err(RecvTimeoutError::Timeout) = attente.recv_timeout(Duration::from_secs(120)) {
+            eprintln!("INTERBLOCAGE : publier() n'a pas rendu la main (callback commis)");
+            std::process::abort();
+        }
+    });
+    let id = b.publier().expect("publier B");
+    fin.send(()).ok();
+    assert_eq!(id, rf.cible());
+
+    // (2) + (3) Exactement les observations attendues, dans l'ordre, résolues.
+    let j = obs.journal.lock().unwrap();
+    println!("journal des callbacks commis : {j:?}");
+    let mut attendu: Vec<String> = vec!["node_created".to_string()];
+    attendu.extend(
+        ecr.iter()
+            .map(|(cle, _)| format!("node_property_set:{cle}")),
+    );
+    let observe: Vec<&str> = j.iter().map(|(nom, ..)| nom.as_str()).collect();
+    assert_eq!(
+        observe, attendu,
+        "exactement node_created puis un node_property_set par clé, rien d'autre"
+    );
+    for (nom, cible, integrite, complet) in j.iter() {
+        assert_eq!(*cible, id.0, "{nom} : cible");
+        assert_eq!(
+            *integrite,
+            Some(IntegriteTentative::Integrale),
+            "{nom} : résolue dans le callback"
+        );
+        assert!(*complet, "{nom} : valeurs et estampilles complètes");
+    }
+    drop(j);
+
+    // Et l'état final est celui de la référence (pas seulement vu dans les callbacks).
+    verifier_integrale(&store, &rf, &ecr, "après publication");
+}
