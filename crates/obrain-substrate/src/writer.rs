@@ -2885,8 +2885,15 @@ impl Writer {
     }
 
     /// Read the current membership list for `engram_id`.
+    ///
+    /// Ne CRÉE jamais la zone : une zone absente vaut une zone vide (`None`), et
+    /// cette absence n'est pas mise en cache (une écriture ultérieure la crée).
+    /// Le traitement d'une zone présente est inchangé.
     pub fn engram_members(&self, engram_id: u16) -> SubstrateResult<Option<Vec<u32>>> {
-        self.with_engram_zone(|zf| crate::engram::EngramZone::members(zf, engram_id))
+        self.with_engram_zone_lecture(|zf| match zf {
+            Some(zf) => crate::engram::EngramZone::members(zf, engram_id),
+            None => Ok(None),
+        })
     }
 
     /// Écriture atomique (logique) de l'état d'un engramme : membres ET poids
@@ -3003,14 +3010,25 @@ impl Writer {
     /// Lecture COHÉRENTE membres+poids sous un même verrou : un écrivain
     /// concurrent ne peut pas intercaler une mutation entre les deux lectures
     /// (contrairement à engram_members() puis engram_weights()).
+    ///
+    /// Ne CRÉE jamais de zone : une zone des membres absente vaut `None` ; une
+    /// zone des poids absente est la forme legacy (membres sans poids) ; l'absence
+    /// n'est pas mise en cache. Le traitement d'une zone présente est inchangé.
     pub fn read_engram_state(&self, engram_id: u16) -> SubstrateResult<Option<EngramState>> {
-        self.with_engram_state_zones(|mz, wz| {
+        self.with_engram_state_zones_lecture(|mz, wz| {
+            let Some(mz) = mz else {
+                return Ok(None);
+            };
             let Some(members) = crate::engram::EngramZone::members(mz, engram_id)? else {
                 return Ok(None);
             };
             // Payload brut de la zone des poids (bits u32), PAS les f32 : la
             // forme LIÉE porte une empreinte en tête qu'il faut interpréter.
-            let Some(bits) = crate::engram::EngramZone::members(wz, engram_id)? else {
+            let bits = match wz {
+                Some(wz) => crate::engram::EngramZone::members(wz, engram_id)?,
+                None => None,
+            };
+            let Some(bits) = bits else {
                 // Base legacy : membres présents, zone de poids jamais écrite.
                 return Ok(Some((members, None)));
             };
@@ -3916,6 +3934,52 @@ impl Writer {
             zones.engram_members = Some(sub.open_zone(Zone::EngramMembers)?);
         }
         f(zones.engram_members.as_mut().unwrap())
+    }
+
+    /// Variante LECTURE de [`Self::with_engram_zone`] : une zone absente n'est
+    /// PAS créée (`f` reçoit `None`, rien n'est mis en cache).
+    fn with_engram_zone_lecture<R>(
+        &self,
+        f: impl FnOnce(Option<&ZoneFile>) -> SubstrateResult<R>,
+    ) -> SubstrateResult<R> {
+        let mut zones = self.zones.write();
+        if zones.engram_members.is_none() {
+            let sub = self.substrate.lock();
+            zones.engram_members = sub.open_zone_existante(Zone::EngramMembers)?;
+        }
+        f(zones.engram_members.as_ref())
+    }
+
+    /// Variante LECTURE de [`Self::with_engram_state_zones`] : les zones absentes
+    /// ne sont PAS créées (`f` reçoit `None` pour chacune). Même verrou
+    /// `zones.write()` tenu pendant tout le snapshot membres+poids, même ordre de
+    /// verrous, même motif tout-ou-rien : les zones présentes s'ouvrent dans des
+    /// locales et ne sont publiées qu'une fois toutes les ouvertures réussies.
+    fn with_engram_state_zones_lecture<R>(
+        &self,
+        f: impl FnOnce(Option<&ZoneFile>, Option<&ZoneFile>) -> SubstrateResult<R>,
+    ) -> SubstrateResult<R> {
+        let mut zones = self.zones.write();
+        if zones.engram_members.is_none() || zones.engram_weights.is_none() {
+            let sub = self.substrate.lock();
+            let nouvelle_membres = if zones.engram_members.is_none() {
+                sub.open_zone_existante(Zone::EngramMembers)?
+            } else {
+                None
+            };
+            let nouvelle_poids = if zones.engram_weights.is_none() {
+                sub.open_zone_existante(Zone::EngramWeights)?
+            } else {
+                None
+            };
+            if let Some(m) = nouvelle_membres {
+                zones.engram_members = Some(m);
+            }
+            if let Some(w) = nouvelle_poids {
+                zones.engram_weights = Some(w);
+            }
+        }
+        f(zones.engram_members.as_ref(), zones.engram_weights.as_ref())
     }
 
     fn with_engram_bitset_zone<R>(
