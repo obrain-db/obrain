@@ -324,7 +324,7 @@ fn un_import_en_lot_tient_un_index_d_egalite_deja_declare() {
             );
             assert_eq!(
                 s.find_nodes_by_properties(&[
-                    ("is_exported", Value::Bool(i.is_multiple_of(2))),
+                    ("is_exported", Value::Bool(i % 2 == 0)),
                     ("start_line", Value::Int64(i)),
                 ]),
                 attendu,
