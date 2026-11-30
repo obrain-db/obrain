@@ -16759,13 +16759,16 @@ impl SubstrateStore {
     /// un index d'égalité enregistré, et tout le chemin quand une transaction à
     /// valeur d'avant est en vol.
     ///
-    /// (obrain#181) Si `OBRAIN_PROPS_SLOTS_512` est actif, une entité NEUVE
+    /// (obrain#181) Si `OBRAIN_PROPS_SLOTS_512` vaut EXPLICITEMENT `1`
+    /// (`PropsZone::slots_512_explicites`), une entité NEUVE
     /// dont les entrées en zone tiennent dans un slot de 488 o est posée dans
     /// un carrier packé (7 slots par page de 4 Kio) construit EN LOT
     /// (`construire_carriers_en_lot`) ; les autres gardent les pages
     /// 4 Kio du lot. Même contrat que les pages : aucune trame WAL par entité
     /// ni par propriété, têtes posées sous verrou, CHECKPOINT de l'appelant.
-    /// Mode désactivé : rien ne change.
+    /// Variable absente ou `0` : rien ne change, le lot pose ses pages de
+    /// 4 Kio comme avant. Le défaut des autres chemins (unitaire, lot
+    /// d'arêtes) n'est pas touché : il reste celui de `slots_512_actifs`.
     ///
     /// Les autres valeurs qui ne passent pas par une page (entrées plus grandes
     /// qu'une page) prennent le chemin unitaire `set_node_property`, qui les
@@ -16848,7 +16851,12 @@ impl SubstrateStore {
         // `retenues` reste le périmètre du lot (clés internées, ombre blob,
         // pose des têtes) ; `pour_pages` est ce que voient les constructeurs de
         // pages, les entités en carrier y étant vides.
-        let construire_slots = crate::props_zone::PropsZone::slots_512_actifs();
+        //
+        // ACTIVATION EXPLICITE : seule la valeur `1` de la variable ouvre ce
+        // chemin. Variable absente : le lot garde sa disposition antérieure
+        // (une base importée en bloc ne change pas de format sans geste de
+        // l'appelant), alors que l'unitaire suit son défaut `slots_512_actifs`.
+        let construire_slots = crate::props_zone::PropsZone::slots_512_explicites();
         let mut pour_pages: Vec<&'v [(&'v str, Value)]> = Vec::with_capacity(retenues.len());
         let mut courts: Vec<(u32, &'v [(&'v str, Value)])> = Vec::new();
         for (i, liste) in retenues.iter().copied().enumerate() {
