@@ -29,7 +29,7 @@ use obrain_substrate::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 const LABEL: &str = "Prep";
@@ -1195,15 +1195,20 @@ fn t12b_nouvelle_ouverture_ecrivaine_pendant_la_preparation_est_refusee() {
 type ObservationCommise = (String, u64, Option<IntegriteTentative>, bool);
 
 struct ObsCommise {
-    store: OnceLock<Arc<SubstrateStore>>,
+    /// `Weak` : le store détient l'observateur ; une `Arc` formerait un cycle
+    /// store → observateur → store.
+    store: OnceLock<Weak<SubstrateStore>>,
     reference: Mutex<Option<ReferenceTentative>>,
     journal: Mutex<Vec<ObservationCommise>>,
 }
 
 impl ObsCommise {
     fn noter(&self, nom: String, id: NodeId) {
+        // Toujours enregistrer l'événement ; ne résoudre QUE si une référence est
+        // installée (jamais pendant préparation A, abandon A, préparation B).
         let reference = self.reference.lock().unwrap().clone();
-        let resolution = match (self.store.get(), reference) {
+        let store = self.store.get().and_then(Weak::upgrade);
+        let resolution = match (store, reference) {
             (Some(s), Some(rf)) => {
                 // Reprend le verrou de nœud (non réentrant) : bloque si l'appelant le tient.
                 let r = s
@@ -1267,7 +1272,7 @@ fn t13_observateur_commis_recoit_les_observations_exactes_apres_scellement() {
         reference: Mutex::new(None),
         journal: Mutex::new(Vec::new()),
     });
-    obs.store.set(Arc::clone(&store)).ok();
+    obs.store.set(Arc::downgrade(&store)).ok();
     // Enregistré AVANT toute préparation, dans le registre des mutations commises.
     store.add_committed_mutation_observer(Arc::clone(&obs) as Arc<dyn StoreMutationObserver>);
 
@@ -1275,7 +1280,9 @@ fn t13_observateur_commis_recoit_les_observations_exactes_apres_scellement() {
     let a = store
         .preparer_creation_anonyme(&[LABEL], &ecr, ModePublication::Strict)
         .expect("préparer A");
-    *obs.reference.lock().unwrap() = Some(a.reference_tentative().clone());
+    // Référence NON installée : un callback tardif (ex. `node_deleted` à l'abandon)
+    // est enregistré, donc refusé par l'assertion « journal vide », mais ne
+    // résout rien — sinon il reprendrait le verrou de nœud avant toute borne.
     assert!(
         obs.journal.lock().unwrap().is_empty(),
         "préparation : aucune observation commise"
@@ -1291,7 +1298,6 @@ fn t13_observateur_commis_recoit_les_observations_exactes_apres_scellement() {
         .preparer_creation_anonyme(&[LABEL], &ecr, ModePublication::Strict)
         .expect("préparer B");
     let rf = b.reference_tentative().clone();
-    *obs.reference.lock().unwrap() = Some(rf.clone());
     assert!(
         store.get_node(rf.cible()).is_none(),
         "la cible préparée n'est pas vivante"
@@ -1310,6 +1316,8 @@ fn t13_observateur_commis_recoit_les_observations_exactes_apres_scellement() {
             std::process::abort();
         }
     });
+    // La référence B n'est installée qu'ici, sous la borne anti-interblocage.
+    *obs.reference.lock().unwrap() = Some(rf.clone());
     let id = b.publier().expect("publier B");
     fin.send(()).ok();
     assert_eq!(id, rf.cible());
