@@ -858,6 +858,11 @@ fn t9_observateur_resout_l_obrt_authentique_dans_son_callback() {
 
 // ---------------------------------------------------------------------------
 // T10 — index CHAUFFÉS : la nouvelle cible est trouvée sans réouverture
+//
+// Ce témoin vérifie le comportement observable. Que les index ordonné et de
+// trigrammes soient réellement CHAUFFÉS, fiables et SERVIS (et non contournés par
+// un balayage) est affirmé par le témoin unitaire du module, qui lit leurs champs
+// privés : `t10_index_chauffes_fiables_nourris_et_utilises`.
 // ---------------------------------------------------------------------------
 
 fn trie(mut v: Vec<NodeId>) -> Vec<u64> {
@@ -889,13 +894,10 @@ fn t10_index_chauffes_retrouvent_la_nouvelle_cible_sans_reouverture() {
         trie(store.find_nodes_by_property("i", &Value::Int64(1))),
         vec![ancien.0]
     );
-    let trigrammes_chauds = store.find_nodes_by_property_contains("s", "bonjour");
-    println!(
-        "marqueurs : index ordonné fiable={} entrées={} trigrammes={:?}",
-        store.index_ordonne_fiable(),
-        store.index_ordonne_entrees(),
-        trigrammes_chauds.as_ref().map(|v| v.len())
-    );
+    let chaud = store
+        .find_nodes_by_property_contains("s", "bonjour")
+        .expect("l'index de trigrammes doit répondre sur une chaîne");
+    assert_eq!(trie(chaud), vec![ancien.0]);
 
     let ecr = ecritures();
     let prep = store
@@ -915,20 +917,18 @@ fn t10_index_chauffes_retrouvent_la_nouvelle_cible_sans_reouverture() {
         vec![cible.0],
         "index d'égalité : la nouvelle cible manque"
     );
-    if trigrammes_chauds.is_some() {
-        let apres = store
-            .find_nodes_by_property_contains("s", "bonjour")
-            .expect("l'index de trigrammes répondait avant la publication");
-        assert_eq!(
-            trie(apres),
-            trie(vec![ancien, cible]),
-            "index de trigrammes : la nouvelle cible manque"
-        );
-    }
+    let apres = store
+        .find_nodes_by_property_contains("s", "bonjour")
+        .expect("l'index de trigrammes doit toujours répondre");
+    assert_eq!(
+        trie(apres),
+        trie(vec![ancien, cible]),
+        "index de trigrammes : la nouvelle cible manque"
+    );
 }
 
 // ---------------------------------------------------------------------------
-// T11 — repermutation de Hilbert pendant une préparation en vol
+// T11 — le remap est REFUSÉ tant qu'une préparation est en vol, puis aboutit
 // ---------------------------------------------------------------------------
 
 /// 20 nœuds vivants, chacun portant `n = i`.
@@ -946,7 +946,7 @@ fn valeurs_vivantes(store: &SubstrateStore) -> Vec<i64> {
         .map(
             |n| match store.get_node_property(*n, &PropertyKey::new("n")) {
                 Some(Value::Int64(x)) => x,
-                autre => panic!("propriété n illisible après remap : {autre:?}"),
+                autre => panic!("propriété n illisible : {autre:?}"),
             },
         )
         .collect();
@@ -960,58 +960,17 @@ fn a_node_delete(base: &Path) -> bool {
         .any(|f| matches!(f.payload, WalPayload::NodeDelete { .. }))
 }
 
-#[test]
-fn t11a_remap_pendant_la_preparation_puis_abandon_ne_touche_aucun_autre_noeud() {
-    let td = tempfile::tempdir().unwrap();
-    let base = td.path().join("base");
-    let store = SubstrateStore::create(&base).unwrap();
-    vingt_noeuds(&store);
-    let prep = store
-        .preparer_creation_anonyme(&[LABEL], &ecritures(), ModePublication::Strict)
-        .expect("preparer");
-
-    let remap = store.repermuter_par_hilbert(6, 32);
-    println!(
-        "REMAP_BRANCHE={}",
-        if remap.is_ok() {
-            "effectué"
-        } else {
-            "refusé"
-        }
-    );
-    assert_eq!(
-        valeurs_vivantes(&store),
-        (0..20).collect::<Vec<_>>(),
-        "après remap"
-    );
-
-    match remap {
-        Ok(()) => {
-            let e = prep
-                .abandonner()
-                .expect_err("l'identité du slot est perdue : l'abandon doit être refusé");
-            assert!(e.to_string().contains("repermutation"), "{e}");
-            assert!(
-                !a_node_delete(&base),
-                "un NodeDelete a été écrit : un autre nœud a pu être touché"
-            );
-        }
-        Err(e) => {
-            println!("remap refusé : {e}");
-            prep.abandonner()
-                .expect("sans remap, l'abandon doit réussir");
-        }
-    }
-    assert_eq!(
-        valeurs_vivantes(&store),
-        (0..20).collect::<Vec<_>>(),
-        "après abandon"
-    );
-    assert!(store.nodes_by_label(LABEL).is_empty());
+/// Le remap est refusé POUR LA BONNE RAISON : une transaction en vol.
+fn remap_refuse(store: &SubstrateStore) {
+    let e = store
+        .repermuter_par_hilbert(6, 32)
+        .expect_err("le remap doit être refusé : une préparation est en vol");
+    let m = e.to_string();
+    assert!(m.contains("REFUSÉE") && m.contains("en vol"), "{m}");
 }
 
 #[test]
-fn t11b_remap_pendant_la_preparation_puis_publication_est_refusee_proprement() {
+fn t11a_remap_refuse_en_vol_puis_aboutit_apres_abandon() {
     let td = tempfile::tempdir().unwrap();
     let base = td.path().join("base");
     let store = SubstrateStore::create(&base).unwrap();
@@ -1020,36 +979,84 @@ fn t11b_remap_pendant_la_preparation_puis_publication_est_refusee_proprement() {
         .preparer_creation_anonyme(&[LABEL], &ecritures(), ModePublication::Strict)
         .expect("preparer");
 
-    let remap = store.repermuter_par_hilbert(6, 32);
-    println!(
-        "REMAP_BRANCHE={}",
-        if remap.is_ok() {
-            "effectué"
-        } else {
-            "refusé"
-        }
+    remap_refuse(&store);
+    assert_eq!(
+        valeurs_vivantes(&store),
+        (0..20).collect::<Vec<_>>(),
+        "après le refus"
     );
-    match remap {
-        Ok(()) => {
-            let e = prep.publier().expect_err("l'identité du slot est perdue");
-            assert!(matches!(e, EchecCreation::Certain(_)), "{e:?}");
-            assert!(e.erreur().to_string().contains("repermutation"), "{e:?}");
-            assert!(
-                store.nodes_by_label(LABEL).is_empty(),
-                "une naissance a été publiée"
-            );
-            assert!(!a_node_delete(&base), "un NodeDelete a été écrit");
-        }
-        Err(e) => {
-            println!("remap refusé : {e}");
-            prep.publier()
-                .expect("sans remap, la publication doit réussir");
-            assert_eq!(store.nodes_by_label(LABEL).len(), 1);
-        }
-    }
+    assert!(!a_node_delete(&base), "le refus a écrit un NodeDelete");
+
+    prep.abandonner().expect("abandonner");
+    store.flush().unwrap();
+    assert_eq!(
+        plus_ancienne_declaration_en_vol(&wal_de(&base), 0).unwrap(),
+        None,
+        "la déclaration abandonnée retient encore la fenêtre"
+    );
+    store
+        .repermuter_par_hilbert(6, 32)
+        .expect("le remap doit aboutir après l'abandon");
+    assert_eq!(
+        valeurs_vivantes(&store),
+        (0..20).collect::<Vec<_>>(),
+        "après le remap"
+    );
+    assert!(store.nodes_by_label(LABEL).is_empty());
+    store
+        .checkpoint()
+        .expect("checkpoint réellement libéré après l'abandon");
+}
+
+#[test]
+fn t11b_remap_refuse_en_vol_puis_aboutit_apres_publication() {
+    let td = tempfile::tempdir().unwrap();
+    let base = td.path().join("base");
+    let store = SubstrateStore::create(&base).unwrap();
+    vingt_noeuds(&store);
+    let ecr = ecritures();
+    let prep = store
+        .preparer_creation_anonyme(&[LABEL], &ecr, ModePublication::Strict)
+        .expect("preparer");
+    let rf = prep.reference_tentative();
+
+    remap_refuse(&store);
+    assert_eq!(
+        valeurs_vivantes(&store),
+        (0..20).collect::<Vec<_>>(),
+        "après le refus"
+    );
+
+    prep.publier().expect("publier");
+    store
+        .repermuter_par_hilbert(6, 32)
+        .expect("le remap doit aboutir après la publication");
+
     assert_eq!(
         valeurs_vivantes(&store),
         (0..20).collect::<Vec<_>>(),
         "nœuds existants"
     );
+    let publies = store.nodes_by_label(LABEL);
+    assert_eq!(
+        publies.len(),
+        1,
+        "la naissance publiée a disparu ou s'est dupliquée"
+    );
+    for (cle, valeur) in &ecr {
+        assert_eq!(
+            store.get_node_property(publies[0], &PropertyKey::new(*cle)),
+            Some(valeur.clone()),
+            "la valeur de {cle} n'a pas survécu au remap"
+        );
+    }
+    // Observation, non assertion : une référence porte `cible` = slot, et un remap
+    // abouti déplace les nœuds vivants.
+    match store.resoudre_reference(&rf) {
+        Ok(r) => println!("OBRT_APRES_REMAP integrite={:?}", r.integrite()),
+        Err(e) => println!("OBRT_APRES_REMAP erreur={e}"),
+    }
+    store
+        .checkpoint()
+        .expect("checkpoint réellement libéré après la publication");
 }

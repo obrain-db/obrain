@@ -60,18 +60,46 @@
 //! * À partir de `sceller_noeud`, aucun nettoyage automatique : l'état engagé
 //!   pourrait être supprimé.
 //!
-//! ## Identité du slot et repermutation de Hilbert
+//! ## Remap de slots : barrière commune, jamais de garde pendant le journal hôte
 //!
 //! `repermuter_par_hilbert` classe tout slot non vivant comme « tombstoné » et le
-//! permute ; sa garde (`require_empty_replay_window`) compare une baseline EN
-//! MÉMOIRE qui ignore les déclarations en vol. Une préparation peut donc survivre
-//! à un remap, et son slot n'est alors plus le sien. Ce module ne CORRIGE PAS le
-//! remap : il détecte le changement (la permutation mémorisée par le writer est
-//! comparée par identité de pointeur à celle capturée AVANT l'allocation) et,
-//! s'il a eu lieu, ne touche plus au slot — ni publication, ni `NodeDelete`. Le
-//! nœud pendant déplacé reste alors en vol (invisible) ; c'est une fuite assumée,
-//! pas un effacement d'un autre nœud. La correction de fond est dans la
-//! proposition jointe au candidat, pas ici.
+//! permute. Sa garde propre (`require_empty_replay_window`) compare une baseline
+//! EN MÉMOIRE qui ignore les déclarations en vol : un slot pendant serait déplacé,
+//! et `abandonner`/`Drop` tombstonerait l'ancien slot, désormais celui d'un autre
+//! nœud. Ce n'est PAS un comportement acceptable pour le contrat, et il n'est pas
+//! toléré ici : il est EMPÊCHÉ par construction.
+//!
+//! * `SubstrateStore::barriere_slots` (`RwLock<()>`, privée, propriétaire natif des
+//!   deux chemins). `repermuter_par_hilbert` la prend en ÉCRITURE de son premier
+//!   geste à la fin de son dernier `flush`.
+//! * Les sections locales `preparer` (de l'internement à la déclaration et à la
+//!   chaîne), `publier`, `abandonner` et `Drop` la prennent en LECTURE, en tête de
+//!   l'ordre des verrous : barrière, puis verrou de nœud, puis domaine, puis zones.
+//! * Entre `preparer` et `publier` (le rendez-vous journal hôte) AUCUNE garde n'est
+//!   tenue. Ce qui interdit alors le remap, c'est la déclaration `TxNoeudEnAttente`
+//!   déjà au WAL : le remap, sous la barrière, refuse tant que
+//!   `plus_ancienne_declaration_en_vol` rend `Some` (le même balayage que le refus
+//!   MP-8 du checkpoint). Aucune création ne peut déclarer un slot entre ce balayage
+//!   et la permutation : sa section tient la barrière en lecture.
+//! * Aucune garde n'est tenue pendant les callbacks d'observateurs.
+//!
+//! Portée. Seul `repermuter_par_hilbert` (seul point d'entrée supporté, appelé
+//! notamment par le Warden) est couvert. `Writer::bulk_sort_by_hilbert` et
+//! `Writer::compact_community`, publics mais non supportés hors tests, le contournent :
+//! `bulk_sort_by_hilbert` publie même sa permutation AVANT sa propre garde. La
+//! comparaison de pointeur de permutation faite ici n'est donc qu'un FILET non
+//! destructif (« en cas de doute, ne rien toucher ») : elle ne prouve pas qu'un remap
+//! a abouti, seulement qu'une permutation a été publiée. Elle est inatteignable par
+//! le chemin supporté ; si elle tire, c'est une violation d'invariant, pas une issue
+//! de contrat.
+//!
+//! Les créations ORDINAIRES (`create_node`, transactions explicites) ne tiennent pas
+//! la barrière : leur sûreté face à un remap reste l'ancien prérequis de quiescence
+//! de `repermuter_par_hilbert`, qui n'est pas renforcé ici.
+//!
+//! Un remap qui ABOUTIT (aucune préparation en vol) déplace les nœuds vivants : une
+//! [`ReferenceTentative`] porte `cible` = slot et n'est plus résoluble après lui.
+//! Limite préexistante du codec de référence, non traitée par cette tranche.
 //!
 //! ## Bornes honnêtes
 //!
@@ -157,8 +185,9 @@ fn verifier_slot_propre(
 ) -> SubstrateResult<()> {
     if !meme_remap(remap, &store.writer.derniere_permutation_remap()) {
         return Err(SubstrateError::Internal(
-            "une repermutation de slots est intervenue : l'identité du slot n'est plus \
-             établie, rien n'est touché"
+            "invariant violé : une permutation de slots a été publiée par le writer depuis la \
+             préparation (remap éventuellement inachevé, hors `repermuter_par_hilbert`) : \
+             l'identité du slot n'est plus établie, rien n'est touché"
                 .to_string(),
         ));
     }
@@ -177,8 +206,8 @@ fn verifier_slot_propre(
     Ok(())
 }
 
-/// `NodeDelete` du slot, après vérification d'identité, SANS prendre le verrou de
-/// nœud (l'appelant le tient déjà).
+/// `NodeDelete` du slot, après vérification d'identité, SANS prendre aucun verrou :
+/// l'appelant tient la barrière des slots (lecture) ET le verrou de nœud.
 fn nettoyer_sous_verrou(
     store: &SubstrateStore,
     slot: u32,
@@ -190,8 +219,10 @@ fn nettoyer_sous_verrou(
     store.writer.tombstone_node(slot)
 }
 
-/// Comme [`nettoyer_sous_verrou`], en prenant le verrou de nœud.
-fn nettoyer(
+/// Comme [`nettoyer_sous_verrou`], en prenant le verrou de nœud. L'appelant tient
+/// DÉJÀ la barrière en lecture (section de `preparer`) : la reprendre ici, sur le
+/// même fil, bloquerait derrière un remap en attente.
+fn nettoyer_sous_barriere(
     store: &SubstrateStore,
     slot: u32,
     bitset: u64,
@@ -200,6 +231,19 @@ fn nettoyer(
 ) -> SubstrateResult<()> {
     let _garde = store.verrou_ecriture_noeud(NodeId(u64::from(slot))).lock();
     nettoyer_sous_verrou(store, slot, bitset, remap, tetes_admises)
+}
+
+/// Comme [`nettoyer_sous_barriere`], en prenant d'abord la barrière (lecture) :
+/// pour `abandonner` et `Drop`, qui n'en tiennent aucune.
+fn nettoyer(
+    store: &SubstrateStore,
+    slot: u32,
+    bitset: u64,
+    remap: &Remap,
+    tetes_admises: &[u64],
+) -> SubstrateResult<()> {
+    let _barriere = store.barriere_slots.read();
+    nettoyer_sous_barriere(store, slot, bitset, remap, tetes_admises)
 }
 
 /// Joint l'erreur d'origine et celle d'un nettoyage raté : le diagnostic n'est
@@ -328,6 +372,10 @@ impl CreationPreparee<'_> {
         };
         // Aucun verrou n'a été tenu depuis la préparation : on les prend ICI, dans
         // l'ordre de `publier_si_precondition_intacte` (nœud, puis domaine).
+        // Ordre des verrous : barrière des slots, puis nœud, puis domaine, puis zones.
+        // La barrière interdit tout remap pendant cette section ; elle est relâchée
+        // (comme les deux autres gardes) AVANT les callbacks.
+        let barriere = s.barriere_slots.read();
         let garde_noeud = s.verrou_ecriture_noeud(id).lock();
         let (est_memoire, chemin_domaine) = {
             let sub = s.substrate.lock();
@@ -430,6 +478,7 @@ impl CreationPreparee<'_> {
         // réentrant) : les gardes sont relâchées AVANT tout callback.
         drop(garde_domaine);
         drop(garde_noeud);
+        drop(barriere);
         s.notify_node_created(id);
         for cle in &self.cles {
             s.notify_node_property_set(id, cle);
@@ -520,6 +569,12 @@ impl SubstrateStore {
             }
         }
 
+        // BARRIÈRE (lecture) de l'internement à la fin de la chaîne : aucun remap ne
+        // peut s'intercaler entre l'allocation du slot et sa déclaration au WAL.
+        // Relâchée au RETOUR, donc jamais tenue pendant le journal hôte : ce qui
+        // interdit alors le remap, c'est la déclaration déjà au WAL.
+        let _barriere = self.barriere_slots.read();
+
         // Dénominations : internement existant, puis append FALLIBLE de chaque
         // nom. Un doublon est idempotent au rejeu (même id, même nom).
         let bitset = self.intern_labels_to_bitset(labels)?;
@@ -546,7 +601,7 @@ impl SubstrateStore {
 
         // La permutation courante est capturée AVANT l'allocation : un remap
         // intervenu entre la capture et l'allocation rend la préparation
-        // « inconnue » (fuite), jamais « propre » à tort.
+        // « inconnue » (le filet refuse de toucher), jamais « propre » à tort.
         let remap: Remap = self.writer.derniere_permutation_remap();
 
         // Naissance en vol : déclaration + NodeInsertV3 SANS ALLOCATED.
@@ -604,7 +659,7 @@ impl SubstrateStore {
         let tete_privee = match chaine {
             Ok(t) => t,
             Err(e) => {
-                let nettoyage = nettoyer(self, slot, bitset, &remap, &[0]);
+                let nettoyage = nettoyer_sous_barriere(self, slot, bitset, &remap, &[0]);
                 return Err(combiner(e, &nettoyage));
             }
         };
@@ -634,8 +689,10 @@ impl SubstrateStore {
 mod tests {
     use super::*;
     use crate::wal_io::{WalReader, plus_ancienne_declaration_en_vol};
-    use obrain_core::graph::GraphStore;
+    use obrain_core::graph::{GraphStore, GraphStoreMut};
     use std::path::PathBuf;
+    use std::sync::Mutex as MutexStd;
+    use std::time::Duration;
 
     fn ecritures() -> Vec<(&'static str, Value)> {
         vec![
@@ -842,5 +899,237 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    // ── Barrière des slots : exclusion mutuelle, vérifiée sur les champs privés ──
+
+    /// Tient la barrière en ÉCRITURE (un remap en cours) pendant que `op` tente de
+    /// la traverser : elle ne doit PAS finir. Négatif à sens unique : sur une
+    /// machine saturée il peut passer sans avoir exercé le blocage, mais il ne peut
+    /// jamais échouer à tort.
+    fn bloque_sous_ecriture<R: Send>(store: &SubstrateStore, op: impl FnOnce() -> R + Send) -> R {
+        std::thread::scope(|sc| {
+            let garde = store.barriere_slots.write();
+            let h = sc.spawn(op);
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(
+                !h.is_finished(),
+                "l'opération a traversé la barrière tenue en écriture"
+            );
+            drop(garde);
+            h.join().expect("fil de l'opération")
+        })
+    }
+
+    /// Idem avec la barrière en LECTURE (une section locale en cours) face au remap.
+    fn bloque_sous_lecture<R: Send>(store: &SubstrateStore, op: impl FnOnce() -> R + Send) -> R {
+        std::thread::scope(|sc| {
+            let garde = store.barriere_slots.read();
+            let h = sc.spawn(op);
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(
+                !h.is_finished(),
+                "l'opération a traversé la barrière tenue en lecture"
+            );
+            drop(garde);
+            h.join().expect("fil de l'opération")
+        })
+    }
+
+    #[test]
+    fn la_barriere_exclut_preparer_publier_et_abandonner_d_un_remap_en_cours() {
+        let (_td, _chemin, store) = base();
+        // preparer
+        let prep = bloque_sous_ecriture(&store, || {
+            store.preparer_creation_anonyme(&["T"], &ecritures(), ModePublication::Strict)
+        })
+        .expect("preparer après libération");
+        // publier
+        let publiee = bloque_sous_ecriture(&store, move || prep.publier());
+        publiee.expect("publier après libération");
+        // abandonner
+        let prep2 = store
+            .preparer_creation_anonyme(&["T"], &ecritures(), ModePublication::Strict)
+            .expect("preparer 2");
+        bloque_sous_ecriture(&store, move || prep2.abandonner())
+            .expect("abandonner après libération");
+    }
+
+    #[test]
+    fn la_barriere_en_lecture_bloque_le_remap() {
+        let (_td, _chemin, store) = base();
+        for i in 0..4_i64 {
+            let n = store.create_node(&["L"]);
+            store.set_node_property(n, "n", Value::Int64(i));
+        }
+        // Le remap prend la barrière en écriture : une section locale en cours le retient.
+        bloque_sous_lecture(&store, || store.repermuter_par_hilbert(6, 32))
+            .expect("le remap doit aboutir une fois la section terminée");
+    }
+
+    #[test]
+    fn aucune_garde_n_est_tenue_pendant_le_rendez_vous_hote() {
+        let (_td, _chemin, store) = base();
+        let prep = store
+            .preparer_creation_anonyme(&["T"], &ecritures(), ModePublication::Strict)
+            .unwrap();
+        // Préparée, pas encore publiée : la barrière ET le verrou du nœud sont libres.
+        assert!(
+            store.barriere_slots.try_write().is_some(),
+            "la barrière est tenue pendant le rendez-vous hôte"
+        );
+        assert!(
+            store
+                .verrou_ecriture_noeud(prep.cible())
+                .try_lock()
+                .is_some(),
+            "le verrou de nœud est tenu pendant le rendez-vous hôte"
+        );
+        prep.abandonner().unwrap();
+    }
+
+    struct ObsGardes {
+        store: std::sync::OnceLock<Arc<SubstrateStore>>,
+        libres: MutexStd<Vec<(String, bool, bool)>>,
+    }
+
+    impl ObsGardes {
+        fn noter(&self, nom: &str, id: NodeId) {
+            let s = self.store.get().expect("store");
+            let barriere = s.barriere_slots.try_write().is_some();
+            let noeud = s.verrou_ecriture_noeud(id).try_lock().is_some();
+            self.libres
+                .lock()
+                .unwrap()
+                .push((nom.to_string(), barriere, noeud));
+        }
+    }
+
+    impl StoreMutationObserver for ObsGardes {
+        fn node_created(&self, id: NodeId, _epoch: u64) {
+            self.noter("node_created", id);
+        }
+
+        fn edge_created(
+            &self,
+            _id: obrain_common::types::EdgeId,
+            _src: NodeId,
+            _dst: NodeId,
+            _epoch: u64,
+        ) {
+        }
+
+        fn node_property_set(&self, id: NodeId, _key: &str) {
+            self.noter("node_property_set", id);
+        }
+    }
+
+    #[test]
+    fn aucune_garde_n_est_tenue_pendant_les_callbacks() {
+        let td = tempfile::tempdir().unwrap();
+        let store = Arc::new(SubstrateStore::create(td.path().join("base")).unwrap());
+        let obs = Arc::new(ObsGardes {
+            store: std::sync::OnceLock::new(),
+            libres: MutexStd::new(Vec::new()),
+        });
+        obs.store.set(Arc::clone(&store)).ok();
+        store.add_mutation_observer(Arc::clone(&obs) as Arc<dyn StoreMutationObserver>);
+        let prep = store
+            .preparer_creation_anonyme(&["T"], &ecritures(), ModePublication::Strict)
+            .unwrap();
+        prep.publier().expect("publier");
+        let j = obs.libres.lock().unwrap();
+        assert_eq!(
+            j.len(),
+            1 + ecritures().len(),
+            "un callback par notification"
+        );
+        for (nom, barriere, noeud) in j.iter() {
+            assert!(
+                *barriere,
+                "{nom} : la barrière des slots est tenue pendant le callback"
+            );
+            assert!(
+                *noeud,
+                "{nom} : le verrou du nœud est tenu pendant le callback"
+            );
+        }
+    }
+
+    // ── T10 : index CHAUFFÉS, fiables, nourris ET servis (champs privés) ──
+
+    #[test]
+    fn t10_index_chauffes_fiables_nourris_et_utilises() {
+        let (_td, _chemin, store) = base();
+        store.declarer_index_ordonne("i");
+        let ancien = store.create_node(&["Old"]);
+        store.set_node_property(ancien, "i", Value::Int64(1));
+        store.set_node_property(ancien, "s", Value::String("bonjour ancien".into()));
+
+        // Chauffer : une requête de plage et une requête de sous-chaîne.
+        let plage = |s: &SubstrateStore| {
+            s.find_nodes_in_range(
+                "i",
+                Some(&Value::Int64(0)),
+                Some(&Value::Int64(100)),
+                true,
+                true,
+            )
+        };
+        assert_eq!(plage(&store), vec![ancien]);
+        assert!(
+            store
+                .find_nodes_by_property_contains("s", "bonjour")
+                .is_some(),
+            "l'index de trigrammes doit répondre"
+        );
+
+        let pk = store
+            .prop_keys
+            .read()
+            .lookup("i")
+            .expect("clé `i` internée");
+        let affirme_chauffes = |quand: &str| {
+            assert_eq!(
+                store.assurer_index_ordonne("i"),
+                Some(pk),
+                "{quand} : l'index ordonné ne peut pas répondre (balayage)"
+            );
+            assert!(
+                store.ordonne_complet_en_memoire.contains_key(&pk),
+                "{quand} : l'index ordonné n'est pas complet en mémoire"
+            );
+            assert!(
+                !store.ordonne_deborde.contains_key(&pk),
+                "{quand} : l'index ordonné est marqué débordé"
+            );
+            assert!(
+                store.trigrammes_construits.contains_key("s"),
+                "{quand} : l'index de trigrammes n'est pas construit"
+            );
+        };
+        affirme_chauffes("avant la publication");
+        let avant = store.tampon_ordonne.lock().get(&pk).map_or(0, Vec::len);
+
+        let prep = store
+            .preparer_creation_anonyme(&["T"], &ecritures(), ModePublication::Strict)
+            .unwrap();
+        let cible = prep.cible();
+        prep.publier().expect("publier");
+
+        // Toujours chauffés et fiables : la publication ne les a ni invalidés ni
+        // contournés ; elle les a NOURRIS (une entrée ordonnée pour la cible).
+        affirme_chauffes("après la publication");
+        let apres = store.tampon_ordonne.lock().get(&pk).map_or(0, Vec::len);
+        assert_eq!(apres, avant + 1, "l'index ordonné n'a pas été nourri");
+        // Et SERVIS : les deux index répondent, avec la cible, sans reconstruction.
+        let mut p = plage(&store);
+        p.sort_by_key(|n| n.0);
+        assert_eq!(p, vec![ancien, cible]);
+        let mut t = store
+            .find_nodes_by_property_contains("s", "bonjour")
+            .expect("trigrammes");
+        t.sort_by_key(|n| n.0);
+        assert_eq!(t, vec![ancien, cible]);
     }
 }

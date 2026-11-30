@@ -2406,6 +2406,15 @@ pub struct SubstrateStore {
     /// de l'ancienne. Voir `set_node_property`. Le plus EXTÉRIEUR des
     /// verrous du chemin d'écriture : jamais pris sous un garde de zone.
     verrous_ecriture_noeud: Box<[Mutex<()>]>,
+    /// BARRIÈRE DES SLOTS : exclut une repermutation de slots
+    /// (`repermuter_par_hilbert`, ÉCRITURE, de son premier geste à la fin de son
+    /// dernier `flush`) des sections qui allouent, déclarent, publient ou abandonnent
+    /// un slot « en vol » (`CreationPreparee`, LECTURE). Aucune autre écriture ne la
+    /// prend : les créations ordinaires restent soumises à l'ancien prérequis de
+    /// quiescence du remap. Le PLUS EXTÉRIEUR des verrous (avant les verrous de nœud),
+    /// et jamais tenue pendant un callback d'observateur ni pendant l'attente de
+    /// l'hôte entre `preparer` et `publier`.
+    barriere_slots: RwLock<()>,
     /// UNE construction d'index à la fois. Deux requêtes simultanées sur une
     /// clé à bâtir faisaient DEUX passes complètes sur la base ; la seconde
     /// attend désormais la première et réutilise son résultat. Verrou le plus
@@ -10580,6 +10589,7 @@ impl SubstrateStore {
             egalite_delta_sale: std::sync::atomic::AtomicBool::new(false),
             epoque_index: AtomicU64::new(0),
             verrous_ecriture_noeud: (0..256).map(|_| Mutex::new(())).collect(),
+            barriere_slots: RwLock::new(()),
             incarnation: INCARNATION_SUIVANTE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             verrou_evenements: parking_lot::Mutex::new(()),
             #[cfg(test)]
@@ -16058,6 +16068,20 @@ impl SubstrateStore {
         self.props_lot_poses_perdues.load(Ordering::Acquire)
     }
 
+    /// Plus ancienne déclaration en vol NON SCELLÉE du WAL, `None` si aucune. Le
+    /// tampon du group commit est posé d'abord : le balayage doit voir ce qui n'est
+    /// encore qu'en mémoire (même précaution que `borne_de_fenetre`). Même balayage
+    /// que le refus MP-8 du checkpoint.
+    fn declaration_en_vol_non_scellee(
+        &self,
+    ) -> SubstrateResult<Option<crate::wal_io::DeclarationEnVol>> {
+        let wal = self.writer.wal();
+        if wal.octets_en_tampon() > 0 {
+            wal.fsync()?;
+        }
+        crate::wal_io::plus_ancienne_declaration_en_vol(wal.path(), 0)
+    }
+
     /// Chantier SlotRemappable — SEUL point d'entrée supporté pour une
     /// repermutation Hilbert.
     ///
@@ -16083,6 +16107,23 @@ impl SubstrateStore {
     /// documenté.
     pub fn repermuter_par_hilbert(&self, order: u32, max_degree: u32) -> SubstrateResult<()> {
         self.exiger_ecriture("la repermutation de Hilbert")?;
+        // BARRIÈRE : exclusive de ce point à la fin du dernier `flush`. Aucune
+        // création en vol ne peut déclarer un slot entre le balayage ci-dessous et la
+        // permutation, et aucune section de publication/abandon ne peut s'y intercaler.
+        let _barriere = self.barriere_slots.write();
+        // Une déclaration en vol non scellée (transaction ouverte, naissance en vol,
+        // `CreationPreparee` en attente de l'hôte) INTERDIT le remap : la fenêtre de
+        // rejeu persistée est épinglée sur elle, donc l'invariant « fenêtre vide » que
+        // `Writer::bulk_sort_by_hilbert` croit vérifier (baseline EN MÉMOIRE) serait
+        // faux, et un slot non vivant serait permuté. Refus AVANT tout flush.
+        if let Some(decl) = self.declaration_en_vol_non_scellee()? {
+            return Err(SubstrateError::Internal(format!(
+                "repermuter_par_hilbert REFUSÉE : une transaction en vol non scellée \
+                 (offset {}, tx {}) borne la fenêtre de rejeu ; sceller ou abandonner \
+                 avant de repermuter",
+                decl.offset, decl.tx
+            )));
+        }
         self.flush()?;
         let node_hw = self.slot_high_water();
         let edge_hw = self.edge_slot_high_water();
