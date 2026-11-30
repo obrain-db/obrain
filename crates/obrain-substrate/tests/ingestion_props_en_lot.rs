@@ -21,7 +21,13 @@ type Jeu = (
 fn jeu() -> Jeu {
     let n = 300u32;
     let labels: Vec<&str> = (0..n)
-        .map(|i| if i.is_multiple_of(3) { "Function" } else { "File" })
+        .map(|i| {
+            if i.is_multiple_of(3) {
+                "Function"
+            } else {
+                "File"
+            }
+        })
         .collect();
     let aretes: Vec<(u32, u32, &str)> = (1..n).map(|i| (i, i + 1, "CALLS")).collect();
     let longue = "x".repeat(700); // au-delà du seuil des colonnes blob (256)
