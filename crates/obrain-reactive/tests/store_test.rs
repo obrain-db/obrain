@@ -1,7 +1,7 @@
 //! Comprehensive tests for InstrumentedStore — mutation tracking, event capture,
 //! drain/clear, and delegation of read operations.
 
-use obrain_common::types::{EdgeId, NodeId, PropertyKey, TransactionId, Value};
+use obrain_common::types::{EdgeId, EpochId, NodeId, PropertyKey, TransactionId, Value};
 use obrain_core::graph::traits::{GraphStore, GraphStoreMut};
 use obrain_reactive::{InstrumentedStore, MutationEvent};
 use obrain_substrate::SubstrateStore;
@@ -2011,4 +2011,14 @@ fn find_nodes_by_properties_for_label_delegates_to_inner() {
             .len(),
         0
     );
+}
+
+#[test]
+fn les_defauts_du_trait_graph_store_mut_sont_exerces() {
+    let store = new_store();
+    let tx = TransactionId::SYSTEM;
+    // InstrumentedStore ne surcharge pas ces méthodes : les défauts du trait
+    // doivent être exécutés (retour false / délégation à commit_transaction_properties).
+    assert!(!store.edge_created_by_other_transaction(EdgeId(1), tx));
+    store.commit_transaction_properties_with_observation(tx, EpochId(0));
 }
