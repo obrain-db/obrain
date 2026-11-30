@@ -1158,6 +1158,12 @@ pub trait GraphStoreMut: GraphStore {
         None
     }
 
+    /// Whether an edge is still pending creation by another transaction.
+    fn edge_created_by_other_transaction(&self, id: EdgeId, tx: TransactionId) -> bool {
+        let _ = (id, tx);
+        false
+    }
+
     // --- Node creation ---
 
     /// Creates a new node with the given labels.
@@ -1454,6 +1460,16 @@ pub trait GraphStoreMut: GraphStore {
     /// making the mutations permanent). No-op for backends without MVCC.
     fn commit_transaction_properties(&self, _transaction_id: TransactionId) {}
 
+    /// Discards the undo log and notifies committed-mutation observers.
+    /// Call only after every touched store has accepted its commit marker.
+    fn commit_transaction_properties_with_observation(
+        &self,
+        transaction_id: TransactionId,
+        _commit_epoch: EpochId,
+    ) {
+        self.commit_transaction_properties(transaction_id);
+    }
+
     /// Rolls back property changes from this transaction (replays the undo
     /// log). No-op for backends without MVCC.
     fn rollback_transaction_properties(&self, _transaction_id: TransactionId) {}
@@ -1506,8 +1522,9 @@ pub trait GraphStoreMut: GraphStore {
         0
     }
 
-    /// Returns the current position of the property undo log for the given
-    /// transaction. Used by savepoints. Backends without undo logs return
+    /// Returns the current position of the undo log for the given transaction,
+    /// including pending observations when the backend records them there.
+    /// Used by savepoints. Backends without undo logs return
     /// `0` — callers interpret zero as "no undo log available".
     fn property_undo_log_position(&self, _transaction_id: TransactionId) -> usize {
         0

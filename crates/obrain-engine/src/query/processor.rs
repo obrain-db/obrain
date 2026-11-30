@@ -1385,6 +1385,46 @@ mod tests {
         assert_eq!(store_for_assert.node_count(), 0);
     }
 
+    /// Sans contexte de transaction (`for_lpg`), le planificateur n'a pas de
+    /// traqueur d'écritures : un MERGE de nœud puis de relation doit quand même
+    /// créer une fois, puis retrouver sans doublon au second passage.
+    #[test]
+    fn merge_sans_transaction_cree_une_fois_puis_retrouve() {
+        use obrain_core::graph::{Direction, GraphStore};
+        let store = make_store();
+        let pour_lire = Arc::clone(&store);
+        let processor = QueryProcessor::for_lpg(store);
+
+        for _ in 0..2 {
+            processor
+                .process("MERGE (:Person {name: 'Ada'})", QueryLanguage::Gql, None)
+                .unwrap();
+            processor
+                .process("MERGE (:Person {name: 'Bob'})", QueryLanguage::Gql, None)
+                .unwrap();
+            processor
+                .process(
+                    "MATCH (a:Person {name: 'Ada'}), (b:Person {name: 'Bob'}) \
+                     MERGE (a)-[:KNOWS]->(b)",
+                    QueryLanguage::Gql,
+                    None,
+                )
+                .unwrap();
+        }
+
+        let personnes = pour_lire.nodes_by_label("Person");
+        assert_eq!(
+            personnes.len(),
+            2,
+            "deux MERGE de nœud, deux nœuds, pas de doublon"
+        );
+        let aretes: usize = personnes
+            .iter()
+            .map(|n| pour_lire.edges_from(*n, Direction::Outgoing).len())
+            .sum();
+        assert_eq!(aretes, 1, "le second MERGE de relation retrouve l'arête");
+    }
+
     #[test]
     fn test_process_simple_gql() {
         let store = make_store();
