@@ -651,6 +651,15 @@ thread_local! {
     > = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
+/// Le refus `AlreadyExists` de `create` : même erreur pour le contrôle précoce et pour
+/// `create_new`, afin que l'appelant ne distingue pas les deux chemins.
+fn base_deja_initialisee(meta_path: &Path) -> SubstrateError {
+    SubstrateError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("substrate already initialized: {}", meta_path.display()),
+    ))
+}
+
 /// Arme `action` au point `nom`, pour le fil courant (consommée au premier passage).
 #[cfg(test)]
 pub(crate) fn armer_point(nom: &'static str, action: Box<dyn FnOnce()>) {
@@ -2485,6 +2494,18 @@ impl SubstrateFile {
     pub fn create(path: impl AsRef<Path>) -> SubstrateResult<Self> {
         let path = path.as_ref().to_path_buf();
         std::fs::create_dir_all(&path)?;
+        let meta_path = path.join(zone::META);
+        // REFUS PRÉCOCE : si META est déjà visible, la base existe, et l'ancien contrat
+        // est préservé — `AlreadyExists`, sans prendre de part ni de jeton, sans créer
+        // `substrate.dirlock` (une base héritée n'en a pas), et sans dépendre de l'état
+        // des autres poignées (un lecteur seul ou un écrivain d'un autre processus ne
+        // transforme pas ce refus en `WouldBlock`). Ce contrôle n'AUTORISE aucune
+        // écriture : il ne fait que refuser plus tôt. La SEULE autorisation de créer
+        // reste `create_new` ci-dessous, prise après l'admission ; la course entre deux
+        // créateurs reste donc fermée.
+        if meta_path.exists() {
+            return Err(base_deja_initialisee(&meta_path));
+        }
         // PART + JETON D'ÉCRIVAIN AVANT TOUTE INITIALISATION. Deux `create` du même
         // répertoire pouvaient franchir `exists()` ensemble, puis le second écraser (META
         // et NODES) la base du premier, déjà ouverte voire préparée, avant d'être refusé
@@ -2495,7 +2516,6 @@ impl SubstrateFile {
         let verrou = acquerir_verrou_repertoire(&path, &verrou_path, true, true)?;
         let ecrivain = CoordinationSlots::admettre_ecrivain(&verrou.slots)?;
         point("create_avant_init");
-        let meta_path = path.join(zone::META);
         // `create_new` (O_EXCL) est LE test d'existence, atomique : seul un créateur
         // unique passe, et un refus ne tronque AUCUN octet d'une base existante.
         let mut meta_neuf = match OpenOptions::new()
@@ -2505,10 +2525,7 @@ impl SubstrateFile {
         {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(SubstrateError::Io(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    format!("substrate already initialized: {}", meta_path.display()),
-                )));
+                return Err(base_deja_initialisee(&meta_path));
             }
             Err(e) => return Err(SubstrateError::Io(e)),
         };
@@ -4744,6 +4761,90 @@ mod creation_preparee_coordination {
 
     fn est_wouldblock(e: &SubstrateError) -> bool {
         matches!(e, SubstrateError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock)
+    }
+
+    /// Inventaire exact d'un répertoire : noms et tailles, trié. « Inchangé » veut dire
+    /// qu'aucun fichier n'a été créé, supprimé ou tronqué.
+    fn inventaire(base: &Path) -> Vec<(String, u64)> {
+        let mut v: Vec<(String, u64)> = std::fs::read_dir(base)
+            .expect("read_dir")
+            .map(|e| {
+                let e = e.expect("entrée");
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    e.metadata().expect("metadata").len(),
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn est_already_exists(e: &SubstrateError) -> bool {
+        matches!(e, SubstrateError::Io(io) if io.kind() == std::io::ErrorKind::AlreadyExists)
+    }
+
+    /// `create` et `create_with_mode` sur une base EXISTANTE, avec un lecteur seul vivant
+    /// (part PARTAGÉE) : l'ancien contrat est `AlreadyExists`, pas `WouldBlock`, et
+    /// aucun octet ne bouge.
+    #[test]
+    fn creation_preparee_create_sur_base_existante_avec_lecteur_ro_rend_already_exists() {
+        let td = tempfile::tempdir().unwrap();
+        let base = td.path().join("base");
+        let s = SubstrateStore::create(&base).unwrap();
+        s.close().unwrap();
+        drop(s);
+        let _ro = SubstrateStore::open_read_only(&base).expect("lecteur seul");
+        let (avant, meta) = (inventaire(&base), octets(&base, zone::META));
+
+        let e = SubstrateStore::create(&base)
+            .err()
+            .expect("create sur une base existante doit être refusé");
+        assert!(est_already_exists(&e), "create : {e:?}");
+        let e = SubstrateStore::create_with_mode(&base, crate::wal_io::SyncMode::EveryCommit)
+            .err()
+            .expect("create_with_mode sur une base existante doit être refusé");
+        assert!(est_already_exists(&e), "create_with_mode : {e:?}");
+
+        assert_eq!(
+            inventaire(&base),
+            avant,
+            "un refus a créé ou tronqué un fichier"
+        );
+        assert_eq!(octets(&base, zone::META), meta, "un refus a réécrit META");
+    }
+
+    /// Base HÉRITÉE : META présent, pas de `substrate.dirlock`. Le refus doit précéder
+    /// toute prise de part, sinon `create` fabriquerait un sidecar avant de refuser.
+    #[test]
+    fn creation_preparee_create_sur_base_legacy_sans_dirlock_ne_cree_aucun_sidecar() {
+        let td = tempfile::tempdir().unwrap();
+        let base = td.path().join("base");
+        let s = SubstrateStore::create(&base).unwrap();
+        s.close().unwrap();
+        drop(s);
+        std::fs::remove_file(base.join(zone::DIR_LOCK)).expect("retirer le verrou dédié");
+        let (avant, meta) = (inventaire(&base), octets(&base, zone::META));
+        assert!(
+            !avant.iter().any(|(n, _)| n == zone::DIR_LOCK),
+            "précondition : base sans verrou dédié"
+        );
+
+        let e = SubstrateStore::create(&base)
+            .err()
+            .expect("create sur une base héritée doit être refusé");
+        assert!(est_already_exists(&e), "create : {e:?}");
+        let e = SubstrateStore::create_with_mode(&base, crate::wal_io::SyncMode::EveryCommit)
+            .err()
+            .expect("create_with_mode sur une base héritée doit être refusé");
+        assert!(est_already_exists(&e), "create_with_mode : {e:?}");
+
+        assert_eq!(
+            inventaire(&base),
+            avant,
+            "un refus a créé un sidecar (substrate.dirlock ?) ou tronqué un fichier"
+        );
+        assert_eq!(octets(&base, zone::META), meta, "un refus a réécrit META");
     }
 
     /// A est suspendu APRÈS avoir pris sa part et son jeton, AVANT toute initialisation.
