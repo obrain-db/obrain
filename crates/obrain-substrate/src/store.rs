@@ -4880,6 +4880,14 @@ fn verrou_publication(id: NodeId) -> &'static parking_lot::RwLock<()> {
     &VERROUS_PUBLICATION[(id.0 % 256) as usize]
 }
 
+/// Retour de `construire_carriers_en_lot` : têtes (slot, adresse) des nœuds
+/// packés, propriétés différées vers le chemin de repli, écritures comptées.
+type ResultatCarriersEnLot<'v> = (
+    Vec<(u32, crate::record::U48)>,
+    Vec<(u32, &'v str, &'v Value)>,
+    u64,
+);
+
 impl SubstrateStore {
     /// Chemin du catalogue d'index.
     fn chemin_catalogue(&self) -> std::path::PathBuf {
@@ -16485,18 +16493,13 @@ impl SubstrateStore {
     /// taille : erreur, levée AVANT toute réservation de pages de
     /// propriétés. Après la réservation, seule l'écriture elle-même peut
     /// échouer, comme pour les pages du lot.
-    #[allow(clippy::type_complexity)]
     fn construire_carriers_en_lot<'v>(
         &self,
         pz_lock: &parking_lot::RwLock<crate::props_zone::PropsZone>,
         courts: &[(u32, &'v [(&'v str, Value)])],
         cles: &std::collections::HashMap<&str, u16>,
         horloge: u64,
-    ) -> SubstrateResult<(
-        Vec<(u32, crate::record::U48)>,
-        Vec<(u32, &'v str, &'v Value)>,
-        u64,
-    )> {
+    ) -> SubstrateResult<ResultatCarriersEnLot<'v>> {
         use crate::page::{OwnerKind, PropertyValue as PV};
         use crate::unite::{CarrierControl, SLOTS_UTILISABLES_PAR_CARRIER, SlotPage, UNITE_SIZE};
         let mut differees: Vec<(u32, &'v str, &'v Value)> = Vec::new();
