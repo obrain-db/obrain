@@ -69,6 +69,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use obrain_common::types::NodeId;
+use obrain_cognitive::activation::{SpreadConfig, SynapseActivationSource, spread};
 use obrain_cognitive::{SearchConfig, SearchPipeline, SearchWeights, SynapseConfig, SynapseStore};
 
 // ---------------------------------------------------------------------------
@@ -830,4 +831,246 @@ fn metric_reciprocal_rank_positions() {
     assert!((reciprocal_rank(&ranked, &ids(&[30])) - 1.0 / 3.0).abs() < 1e-9);
     assert!((reciprocal_rank(&ranked, &ids(&[40, 30])) - 1.0 / 3.0).abs() < 1e-9);
     assert_eq!(reciprocal_rank(&ranked, &ids(&[99])), 0.0);
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostic multi-sauts — où la chaîne casse-t-elle ?
+// ---------------------------------------------------------------------------
+
+/// Le gold multi-sauts est-il (a) jamais ATTEINT par l'expansion, ou (b)
+/// atteint puis ÉCRASÉ par la pondération / la normalisation ?
+///
+/// Ne modifie RIEN : appelle le pipeline tel quel et instrumente autour.
+/// Deux variables suffisent à séparer les deux causes :
+///   * `limit` — dans `search.rs`, `limit` sert À LA FOIS de nombre de graines
+///     (`vector_candidates.take(limit.max(5))`) et de taille de sortie. Faire
+///     varier `limit` revient donc à faire varier le nombre de graines.
+///   * les poids — synapse seule (0,0,0,1) dit si le gold serait trouvable
+///     quand le signal synaptique n'est pas noyé par les 0,3 de similarité.
+///
+/// Échantillon : les N premiers multi-sauts (le parcours synaptique est O(S)
+/// par voisin hors substrate ; tout le jeu prendrait des dizaines de minutes).
+#[test]
+fn multihop_chain_diagnostic() {
+    const SAMPLE: usize = 30;
+
+    let Ok(path) = std::env::var("OBRAIN_MEMBENCH_JSONL") else {
+        println!("\n=== multihop diagnostic — OBRAIN_MEMBENCH_JSONL unset, skipping ===");
+        return;
+    };
+    let Some(c) = load_jsonl(&path) else {
+        panic!("failed to load external corpus from {path}");
+    };
+    let n_passages = c.keys.len();
+
+    let passages: Vec<Passage> = c
+        .keys
+        .iter()
+        .zip(&c.texts)
+        .map(|(k, t)| Passage {
+            key: k.as_str(),
+            text: t.as_str(),
+        })
+        .collect();
+    let key_to_node: HashMap<&str, NodeId> = build_key_to_node_from(&passages);
+    let precomputed = Precomputed::build(&c.texts);
+    let bridges: Vec<(&str, &str)> = c
+        .bridges
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let synapse = build_synapse_store_from(&bridges, &key_to_node);
+
+    // Indexes of the sampled multihop queries.
+    let sample: Vec<usize> = c
+        .hops
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| **h >= 2)
+        .map(|(i, _)| i)
+        .take(SAMPLE)
+        .collect();
+
+    println!(
+        "\n=== diagnostic multi-sauts ===\ncorpus: {n_passages} passages | {} multi-sauts échantillonnés sur {}",
+        sample.len(),
+        c.hops.iter().filter(|&&h| h >= 2).count()
+    );
+
+    let rank_of = |ranked: &[NodeId], gold: &[NodeId]| -> (usize, usize) {
+        let in10 = gold.iter().filter(|g| ranked.iter().take(10).any(|r| r == *g)).count();
+        (in10, gold.len())
+    };
+
+    println!(
+        "\n  {:<28} {:>7} {:>9} {:>10} {:>9} {:>9}",
+        "variante", "graines", "activés", "gold atteints", "gold/10", "gold tous"
+    );
+
+    for (label, weights, limit) in [
+        ("composite   (0.3/0.3/0.3/0.1)", SearchWeights::default(), 10usize),
+        ("composite   graines=50", SearchWeights::default(), 50),
+        ("composite   graines=200", SearchWeights::default(), 200),
+        ("synapse-seule (0,0,0,1) g=50", SearchWeights::new(0.0, 0.0, 0.0, 1.0), 50),
+        // Balayage du poids synaptique à graines constantes (50) : la courbe
+        // dit si le levier est une pondération ou l'architecture.
+        ("balayage sim/syn 0.9/0.1", SearchWeights::new(0.9, 0.0, 0.0, 0.1), 50),
+        ("balayage sim/syn 0.7/0.3", SearchWeights::new(0.7, 0.0, 0.0, 0.3), 50),
+        ("balayage sim/syn 0.5/0.5", SearchWeights::new(0.5, 0.0, 0.0, 0.5), 50),
+        ("balayage sim/syn 0.3/0.7", SearchWeights::new(0.3, 0.0, 0.0, 0.7), 50),
+    ] {
+        let mut pipeline = SearchPipeline::new().with_synapse_store(Arc::clone(&synapse));
+        let cfg = SearchConfig {
+            weights,
+            limit,
+            ..Default::default()
+        };
+        let spread_cfg = SpreadConfig::default()
+            .with_max_hops(cfg.synapse_max_hops)
+            .with_decay_factor(cfg.synapse_decay_factor);
+        let source = SynapseActivationSource::new(Arc::clone(&synapse));
+
+        let mut reached_one = 0usize;
+        let mut reached_all = 0usize;
+        let mut act_sizes: Vec<usize> = Vec::new();
+        let mut gold_in10_total = 0usize;
+        let mut gold_total = 0usize;
+        let mut all_in10 = 0usize;
+
+        for &qi in &sample {
+            let gold: Vec<NodeId> = c.gold_key_sets[qi]
+                .iter()
+                .map(|k| key_to_node[k.as_str()])
+                .collect();
+
+            let mut cache = SimCache {
+                pre: &precomputed,
+                last_q: String::new(),
+                last_qtf: HashMap::new(),
+                last_qnorm: 0.0,
+            };
+            let mut candidates: Vec<(NodeId, f64)> = (0..n_passages)
+                .map(|i| (NodeId::new(i as u64), cache.sim(&c.questions[qi], i)))
+                .collect();
+            candidates.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(Ordering::Equal)
+                    .then(a.0.0.cmp(&b.0.0))
+            });
+
+            // (a) ATTEINT ? — expansion seule, depuis les graines que le
+            // pipeline utiliserait, AVANT toute normalisation ou pondération.
+            let sources: Vec<(NodeId, f64)> = candidates
+                .iter()
+                .take(limit.max(5))
+                .map(|&(nid, s)| (nid, s.clamp(0.0, 1.0)))
+                .collect();
+            let act = spread(&sources, &source, &spread_cfg);
+            act_sizes.push(act.len());
+            let hit = gold.iter().filter(|g| act.contains_key(g)).count();
+            if hit > 0 {
+                reached_one += 1;
+            }
+            if hit == gold.len() {
+                reached_all += 1;
+            }
+
+            // (b) CLASSÉ ? — le pipeline complet, tel quel.
+            let results = pipeline.search(&candidates, &cfg);
+            let mut scored: Vec<(f64, NodeId)> =
+                results.iter().map(|r| (r.score, r.node_id)).collect();
+            scored.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(Ordering::Equal)
+                    .then(a.1.0.cmp(&b.1.0))
+            });
+            let ranked: Vec<NodeId> = scored.into_iter().map(|(_, id)| id).collect();
+            let (in10, total) = rank_of(&ranked, &gold);
+            gold_in10_total += in10;
+            gold_total += total;
+            if in10 == total {
+                all_in10 += 1;
+            }
+        }
+
+        let n = sample.len().max(1) as f64;
+        act_sizes.sort_unstable();
+        println!(
+            "  {:<28} {:>7} {:>9} {:>10} {:>9} {:>9}",
+            label,
+            limit.max(5),
+            format!(
+                "{}/{}/{}",
+                act_sizes.first().copied().unwrap_or(0),
+                act_sizes.get(act_sizes.len() / 2).copied().unwrap_or(0),
+                act_sizes.last().copied().unwrap_or(0)
+            ),
+            format!("{:.0}%", 100.0 * reached_one as f64 / n),
+            format!("{:.0}%", 100.0 * gold_in10_total as f64 / gold_total.max(1) as f64),
+            format!("{:.0}%", 100.0 * all_in10 as f64 / n),
+        );
+        println!(
+            "      dont TOUS les gold atteints par l'expansion : {:.0}%",
+            100.0 * reached_all as f64 / n
+        );
+    }
+
+    // (c) Le circuit breaker `max_activated_nodes = 1000` tronque-t-il
+    // l'expansion ? Même graines (50), même profondeur, même décroissance :
+    // seul le plafond change. Si le taux d'atteinte ne bouge pas, le breaker
+    // est un faux coupable.
+    {
+        let mut cfg_unbounded = SpreadConfig::default()
+            .with_max_hops(50u32.min(2))
+            .with_decay_factor(0.5);
+        cfg_unbounded.max_activated_nodes = 100_000;
+        let source = SynapseActivationSource::new(Arc::clone(&synapse));
+        let mut one = 0usize;
+        let mut all = 0usize;
+        let mut sizes: Vec<usize> = Vec::new();
+        for &qi in &sample {
+            let gold: Vec<NodeId> = c.gold_key_sets[qi]
+                .iter()
+                .map(|k| key_to_node[k.as_str()])
+                .collect();
+            let mut cache = SimCache {
+                pre: &precomputed,
+                last_q: String::new(),
+                last_qtf: HashMap::new(),
+                last_qnorm: 0.0,
+            };
+            let mut cands: Vec<(NodeId, f64)> = (0..n_passages)
+                .map(|i| (NodeId::new(i as u64), cache.sim(&c.questions[qi], i)))
+                .collect();
+            cands.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(Ordering::Equal)
+                    .then(a.0.0.cmp(&b.0.0))
+            });
+            let sources: Vec<(NodeId, f64)> = cands
+                .iter()
+                .take(50)
+                .map(|&(nid, s)| (nid, s.clamp(0.0, 1.0)))
+                .collect();
+            let act = spread(&sources, &source, &cfg_unbounded);
+            sizes.push(act.len());
+            let hit = gold.iter().filter(|g| act.contains_key(g)).count();
+            if hit > 0 {
+                one += 1;
+            }
+            if hit == gold.len() {
+                all += 1;
+            }
+        }
+        sizes.sort_unstable();
+        let n = sample.len().max(1) as f64;
+        println!(
+            "\n  expansion SANS plafond (breaker=100k, graines=50) : activés {}/{}/{} | gold atteints {:.0}% | tous {:.0}%",
+            sizes.first().copied().unwrap_or(0),
+            sizes.get(sizes.len() / 2).copied().unwrap_or(0),
+            sizes.last().copied().unwrap_or(0),
+            100.0 * one as f64 / n,
+            100.0 * all as f64 / n
+        );
+    }
 }
