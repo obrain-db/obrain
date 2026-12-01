@@ -1322,6 +1322,23 @@ fn t15d_une_poignee_partagee_ne_rejoint_pas_une_poignee_exclusive_du_processus()
     );
 }
 
+#[test]
+fn t15e_drop_apres_une_permutation_du_writer_ne_panique_pas_et_ne_touche_a_rien() {
+    let td = tempfile::tempdir().unwrap();
+    let base = td.path().join("base");
+    let store = SubstrateStore::create(&base).unwrap();
+    vingt_noeuds_dont_dix_supprimes(&store);
+    let prep = store
+        .preparer_creation_anonyme(&[LABEL], &ecritures(), ModePublication::Strict)
+        .expect("preparer");
+
+    permuter_par_le_writer(&store);
+    // Le nettoyage au `Drop` est REFUSÉ (le slot n'est plus reconnu) : avertissement, jamais
+    // une panique, et rien n'est touché.
+    drop(prep);
+    assert!(store.nodes_by_label(LABEL).is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // T12 — poignées multiples du MÊME répertoire dans ce processus
 // ---------------------------------------------------------------------------
