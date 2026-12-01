@@ -980,7 +980,9 @@ impl super::Planner {
                 {
                     match self.index_vectoriels_nommes.as_ref() {
                         Some(poignee) => {
-                            crate::cognitive_procedures::SourceCandidats::IndexVectoriels(poignee)
+                            crate::cognitive_procedures::SourceCandidats::IndexVectoriels(
+                                Arc::clone(poignee),
+                            )
                         }
                         None => crate::cognitive_procedures::SourceCandidats::Absente,
                     }

@@ -34,10 +34,14 @@ use crate::query::plan::LogicalExpression;
 /// compilée ; sans elle, `Absente` est le seul état constructible, et la
 /// procédure REFUSE en nommant la feature manquante plutôt que de rendre un
 /// résultat vide indiscernable d'« aucun voisin ».
-pub enum SourceCandidats<'a> {
+pub enum SourceCandidats {
     /// Les index vectoriels nommés de la base (feature `vector-index`).
+    ///
+    /// La poignée est POSSÉDÉE (`Arc`), pas empruntée : sans `vector-index`,
+    /// seule `Absente` existe, et un lifetime porté par la seule variante
+    /// conditionnelle ne serait jamais utilisé (E0392).
     #[cfg(feature = "vector-index")]
-    IndexVectoriels(&'a Arc<dyn crate::database::vector_query_nodes::IndexVectorielsNommes>),
+    IndexVectoriels(Arc<dyn crate::database::vector_query_nodes::IndexVectorielsNommes>),
     /// Aucune source disponible : feature absente, ou session sans base.
     Absente,
 }
@@ -81,7 +85,7 @@ pub fn try_execute_cognitive_procedure_avec_candidats(
     arguments: &[LogicalExpression],
     engine: &Arc<dyn CognitiveEngine>,
     store: Arc<dyn GraphStore>,
-    source_candidats: SourceCandidats<'_>,
+    source_candidats: SourceCandidats,
 ) -> Result<Option<AlgorithmResult>> {
     match resolved_name {
         "obrain.cognitive.spread" => {
@@ -630,10 +634,11 @@ fn execute_distill(
 /// d'index disponible (feature `vector-index` non compilée, ou session sans
 /// base) ; nom d'index inconnu ; dimension de vecteur incohérente. Un index
 /// CONNU sans voisin rend zéro ligne — ce n'est pas une erreur.
+#[cfg(feature = "vector-index")]
 fn execute_search(
     arguments: &[LogicalExpression],
     engine: &Arc<dyn CognitiveEngine>,
-    source_candidats: SourceCandidats<'_>,
+    source_candidats: SourceCandidats,
 ) -> Result<AlgorithmResult> {
     use obrain_cognitive::search::{SearchConfig, SearchPipeline, SearchWeights};
 
@@ -667,16 +672,8 @@ fn execute_search(
     };
 
     let poignee = match source_candidats {
-        #[cfg(feature = "vector-index")]
         SourceCandidats::IndexVectoriels(poignee) => poignee,
-        SourceCandidats::Absente => {
-            return Err(Error::Internal(
-                "obrain.cognitive.search(): no vector index source on this session — either \
-                 the 'vector-index' feature is not compiled, or the session is not backed by \
-                 a database with a vector index registry"
-                    .to_string(),
-            ));
-        }
+        SourceCandidats::Absente => return Err(source_absente()),
     };
 
     // La limite est VALIDÉE, pas convertie à l'aveugle : `as usize` sur un
@@ -756,6 +753,35 @@ fn execute_search(
     }
 
     Ok(algo_result)
+}
+
+/// `obrain.cognitive.search` sans la feature `vector-index` : il n'y a aucune
+/// source de candidats possible, donc la procédure REFUSE en nommant la feature
+/// manquante — jamais un résultat vide indiscernable d'« aucun voisin ».
+///
+/// Cette variante existe pour que la combinaison NUE compile : la variante
+/// ci-dessus ne peut pas être rendue inoffensive par un `return` au milieu,
+/// puisque Rust type-checke quand même ce qui suit (et signale alors du code
+/// inatteignable, refusé par `-D warnings`).
+#[cfg(not(feature = "vector-index"))]
+fn execute_search(
+    arguments: &[LogicalExpression],
+    engine: &Arc<dyn CognitiveEngine>,
+    source_candidats: SourceCandidats,
+) -> Result<AlgorithmResult> {
+    let _ = (arguments, engine, source_candidats);
+    Err(source_absente())
+}
+
+/// Le refus de `obrain.cognitive.search` quand aucune source de candidats
+/// vectoriels n'existe pour cette session.
+fn source_absente() -> Error {
+    Error::Internal(
+        "obrain.cognitive.search(): no vector index source on this session — either \
+         the 'vector-index' feature is not compiled, or the session is not backed by \
+         a database with a vector index registry"
+            .to_string(),
+    )
 }
 
 /// `CALL obrain.cognitive.detect_gaps([node1, node2, ...], {top_k: 20}) YIELD kind, node_a, node_b, score, detail`
