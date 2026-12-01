@@ -1357,6 +1357,48 @@ mod gardes_internes {
     }
 
     #[test]
+    fn publier_refuse_un_domaine_id_corrompu() {
+        let td = tempfile::tempdir().unwrap();
+        let store = store_et_preparation(&td);
+        let prep = store
+            .preparer_creation_anonyme(&["G"], &[("i", Value::Int64(1))], ModePublication::Strict)
+            .unwrap();
+        // Un `domaine.id` de longueur inattendue est un refus explicite, jamais une
+        // régénération : la publication échoue AVANT toute écriture.
+        std::fs::write(
+            td.path()
+                .join("base")
+                .join(crate::domaine_id::FICHIER_DOMAINE_ID),
+            b"xyz",
+        )
+        .unwrap();
+        let echec = prep
+            .publier()
+            .expect_err("un domaine.id corrompu refuse la publication");
+        assert!(!echec.est_incertain(), "refus avant écriture : {echec:?}");
+    }
+
+    #[test]
+    fn publier_refuse_quand_le_verrou_de_domaine_est_inouvrable() {
+        let td = tempfile::tempdir().unwrap();
+        let store = store_et_preparation(&td);
+        let prep = store
+            .preparer_creation_anonyme(&["G"], &[("i", Value::Int64(1))], ModePublication::Strict)
+            .unwrap();
+        // Le fichier de verrou est remplacé par un RÉPERTOIRE : l'ouvrir échoue.
+        let verrou = td
+            .path()
+            .join("base")
+            .join(crate::domaine_id::FICHIER_DOMAINE_VERROU);
+        let _ = std::fs::remove_file(&verrou);
+        std::fs::create_dir(&verrou).unwrap();
+        let echec = prep
+            .publier()
+            .expect_err("un verrou de domaine inouvrable refuse la publication");
+        assert!(!echec.est_incertain(), "refus avant écriture : {echec:?}");
+    }
+
+    #[test]
     fn verifier_slot_refuse_un_remap_different_de_la_preparation() {
         let td = tempfile::tempdir().unwrap();
         let store = store_et_preparation(&td);
