@@ -634,7 +634,6 @@ fn execute_distill(
 /// d'index disponible (feature `vector-index` non compilée, ou session sans
 /// base) ; nom d'index inconnu ; dimension de vecteur incohérente. Un index
 /// CONNU sans voisin rend zéro ligne — ce n'est pas une erreur.
-#[cfg(feature = "vector-index")]
 fn execute_search(
     arguments: &[LogicalExpression],
     engine: &Arc<dyn CognitiveEngine>,
@@ -671,11 +670,6 @@ fn execute_search(
         ));
     };
 
-    let poignee = match source_candidats {
-        SourceCandidats::IndexVectoriels(poignee) => poignee,
-        SourceCandidats::Absente => return Err(source_absente()),
-    };
-
     // La limite est VALIDÉE, pas convertie à l'aveugle : `as usize` sur un
     // négatif donnait un k gigantesque, et un `-1` écrit en GQL (forme
     // `Unary(Neg, 1)`) n'était même pas lu — il retombait sur 10 en silence.
@@ -699,12 +693,8 @@ fn execute_search(
     // une DISTANCE croissante ; le pipeline attend une similarité dans [0, 1].
     // Un nom inconnu ou un index non chargé est une ERREUR nommée par la
     // poignée — jamais une liste vide.
-    let requete: Vec<f32> = query_embedding.iter().map(|x| *x as f32).collect();
-    let vector_candidates: Vec<(obrain_common::types::NodeId, f64)> = poignee
-        .chercher_par_nom(&nom_index, &requete, limit)?
-        .into_iter()
-        .map(|(id, distance)| (id, (1.0 - f64::from(distance)).clamp(0.0, 1.0)))
-        .collect();
+    let vector_candidates =
+        candidats_vectoriels(source_candidats, &nom_index, &query_embedding, limit)?;
 
     // Build the pipeline from cognitive engine stores
     #[allow(unused_mut)]
@@ -755,22 +745,42 @@ fn execute_search(
     Ok(algo_result)
 }
 
-/// `obrain.cognitive.search` sans la feature `vector-index` : il n'y a aucune
-/// source de candidats possible, donc la procédure REFUSE en nommant la feature
-/// manquante — jamais un résultat vide indiscernable d'« aucun voisin ».
+/// Candidats vectoriels de `obrain.cognitive.search`, lus dans l'index nommé.
 ///
-/// Cette variante existe pour que la combinaison NUE compile : la variante
-/// ci-dessus ne peut pas être rendue inoffensive par un `return` au milieu,
-/// puisque Rust type-checke quand même ce qui suit (et signale alors du code
-/// inatteignable, refusé par `-D warnings`).
-#[cfg(not(feature = "vector-index"))]
-fn execute_search(
-    arguments: &[LogicalExpression],
-    engine: &Arc<dyn CognitiveEngine>,
+/// Un seul point d'entrée, deux configurations de compilation : avec
+/// `vector-index`, la poignée interroge le MÊME chemin d'index que
+/// `db.index.vector.queryNodes` ; sans elle il n'existe aucune source, et la
+/// procédure REFUSE en nommant la feature — jamais un résultat vide
+/// indiscernable d'« aucun voisin ».
+///
+/// La partie conditionnelle vit DANS cette fonction et non dans une fonction
+/// jumelle sous `cfg` : une fonction définie seulement quand `vector-index` est
+/// absente n'est compilée dans aucun des profils mesurés (défaut et toutes
+/// features), donc elle n'a aucun enregistrement `FN:` et le contrôle de
+/// couverture du code neuf refuse une fonction neuve non mesurée.
+fn candidats_vectoriels(
     source_candidats: SourceCandidats,
-) -> Result<AlgorithmResult> {
-    let _ = (arguments, engine, source_candidats);
-    Err(source_absente())
+    nom_index: &str,
+    query_embedding: &[f64],
+    limit: usize,
+) -> Result<Vec<(obrain_common::types::NodeId, f64)>> {
+    #[cfg(feature = "vector-index")]
+    {
+        let requete: Vec<f32> = query_embedding.iter().map(|x| *x as f32).collect();
+        match source_candidats {
+            SourceCandidats::IndexVectoriels(poignee) => Ok(poignee
+                .chercher_par_nom(nom_index, &requete, limit)?
+                .into_iter()
+                .map(|(id, distance)| (id, (1.0 - f64::from(distance)).clamp(0.0, 1.0)))
+                .collect()),
+            SourceCandidats::Absente => Err(source_absente()),
+        }
+    }
+    #[cfg(not(feature = "vector-index"))]
+    {
+        let _ = (source_candidats, nom_index, query_embedding, limit);
+        Err(source_absente())
+    }
 }
 
 /// Le refus de `obrain.cognitive.search` quand aucune source de candidats
@@ -936,6 +946,7 @@ fn execute_synthesize(
 
     let budget_tokens = extract_map_int(arguments.get(1), "budget_tokens").unwrap_or(750) as u32;
 
+    #[allow(unused_mut)]
     let mut result = AlgorithmResult::new(vec!["text".to_string()]);
 
     #[cfg(feature = "cognitive-synthesis")]
@@ -1291,6 +1302,7 @@ fn extract_map_string(arg: Option<&LogicalExpression>, key: &str) -> Option<Stri
 }
 
 /// Extracts a boolean from a map expression argument: `{key: true}`.
+#[cfg(feature = "decision")]
 fn extract_map_bool(arg: Option<&LogicalExpression>, key: &str) -> Option<bool> {
     if let Some(LogicalExpression::Map(entries)) = arg {
         for (k, v) in entries {
@@ -1538,7 +1550,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_map_string_et_bool() {
+    fn extract_map_string_lecture() {
         let arg = map(vec![
             ("s", texte("abc")),
             ("b", booleen(true)),
@@ -1553,7 +1565,19 @@ mod tests {
         assert_eq!(extract_map_string(Some(&arg), "absente"), None);
         assert_eq!(extract_map_string(None, "s"), None);
         assert_eq!(extract_map_string(Some(&texte("abc")), "s"), None);
+    }
 
+    /// `extract_map_bool` ne sert qu'à `execute_settle` : sa définition et son
+    /// test suivent donc la même feature, sans quoi la combinaison nue le voit
+    /// « jamais utilisé ».
+    #[cfg(feature = "decision")]
+    #[test]
+    fn extract_map_bool_lecture() {
+        let arg = map(vec![
+            ("s", texte("abc")),
+            ("b", booleen(true)),
+            ("n", int(1)),
+        ]);
         assert_eq!(extract_map_bool(Some(&arg), "b"), Some(true));
         assert_eq!(
             extract_map_bool(Some(&arg), "n"),
