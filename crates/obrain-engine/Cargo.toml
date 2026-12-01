@@ -154,6 +154,7 @@ cognitive-gap-detection = ["cognitive-fabric", "obrain-cognitive/gap-detection"]
 cognitive-synthesis = ["cognitive-fabric", "obrain-cognitive/synthesis"]  # + CALL obrain.cognitive.synthesize
 cognitive-full = ["cognitive", "kernel", "obrain-cognitive/cognitive-full", "cognitive-gap-detection", "cognitive-synthesis", "decision", "algos"]  # All cognitive subsystems (algos requis : le dispatch générique des procédures CALL passe par plan_call_procedure, gardé derrière cfg(feature="algos"))
 cognitive-engram = ["cognitive", "obrain-cognitive/engram"]  # Engram subsystem (Layer 0: Hebbian + FSRS)
+cognitive-community = ["cognitive", "obrain-cognitive/community"]  # + CALL obrain.cognitive.leiden_hierarchy / _summary — hiérarchie d'agrégation Leiden (T10)
 # ── IAM, EN OPT-IN EXPRÈS ────────────────────────────────────────────────────
 # `obrain-iam` existait déjà comme dépendance optionnelle de `obrain-cognitive`,
 # mais AUCUNE feature du moteur ne la relayait : la chaîne était complète dans le
