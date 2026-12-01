@@ -78,23 +78,26 @@ use obrain_cognitive::{SearchConfig, SearchPipeline, SearchWeights, SynapseConfi
 // ---------------------------------------------------------------------------
 
 /// One corpus passage: an id (for gold references) and its text.
-struct Passage {
-    key: &'static str,
-    text: &'static str,
+///
+/// Lifetime-generic so the same runner drives both the embedded `'static`
+/// corpus and an external JSONL corpus borrowed from the loader's buffers.
+struct Passage<'a> {
+    key: &'a str,
+    text: &'a str,
 }
 
 /// One evaluation query: the question text, and the keys of the passages
 /// that must be retrieved to answer it (the "gold supporting facts").
-struct EvalQuery {
-    question: &'static str,
-    gold_keys: &'static [&'static str],
+struct EvalQuery<'a> {
+    question: &'a str,
+    gold_keys: &'a [&'a str],
     hops: usize,
 }
 
 /// Self-contained 2-hop corpus (identical to M1). The answer lives in one
 /// passage but is only reachable by first identifying a bridge entity named
 /// in another passage.
-const CORPUS: &[Passage] = &[
+const CORPUS: &[Passage<'static>] = &[
     Passage {
         key: "eiffel",
         text: "The Eiffel Tower is a wrought-iron lattice tower on the Champ de Mars in Paris. It was designed by the engineer Gustave Eiffel.",
@@ -139,7 +142,7 @@ const CORPUS: &[Passage] = &[
 
 /// Evaluation queries (identical to M1). `hops=2` requires chaining two
 /// passages via a bridge entity.
-const QUERIES: &[EvalQuery] = &[
+const QUERIES: &[EvalQuery<'static>] = &[
     EvalQuery {
         question: "Which engineering school did the designer of the Eiffel Tower attend?",
         gold_keys: &["eiffel", "gustave", "ecole"],
@@ -277,38 +280,54 @@ fn lexical_similarity(query: &str, passage: &str) -> f64 {
 // Store mounting
 // ---------------------------------------------------------------------------
 
-fn build_key_to_node() -> HashMap<&'static str, NodeId> {
-    CORPUS
+fn build_key_to_node_from<'a>(passages: &[Passage<'a>]) -> HashMap<&'a str, NodeId> {
+    passages
         .iter()
         .enumerate()
         .map(|(i, p)| (p.key, NodeId::new(i as u64)))
         .collect()
 }
 
-/// Mounts a real `SynapseStore` from the corpus MENTIONS bridges.
+fn build_key_to_node() -> HashMap<&'static str, NodeId> {
+    build_key_to_node_from(CORPUS)
+}
+
+/// Mounts a real `SynapseStore` from a set of bridges.
 ///
 /// `SynapseKey` is canonical ((min,max)), so one `reinforce` per bridge is
 /// enough — `list_synapses` already serves both endpoints.
-fn build_synapse_store(key_to_node: &HashMap<&'static str, NodeId>) -> Arc<SynapseStore> {
+fn build_synapse_store_from<'a>(
+    bridges: &[(&'a str, &'a str)],
+    key_to_node: &HashMap<&'a str, NodeId>,
+) -> Arc<SynapseStore> {
     let store = SynapseStore::new(SynapseConfig::default());
-    for (a, b) in BRIDGES {
+    for (a, b) in bridges {
         store.reinforce(key_to_node[*a], key_to_node[*b], 1.0);
     }
     Arc::new(store)
+}
+
+/// Mounts a real `SynapseStore` from the corpus MENTIONS bridges.
+fn build_synapse_store(key_to_node: &HashMap<&'static str, NodeId>) -> Arc<SynapseStore> {
+    build_synapse_store_from(BRIDGES, key_to_node)
 }
 
 // ---------------------------------------------------------------------------
 // Bench driver
 // ---------------------------------------------------------------------------
 
-fn run_bench(
-    passages: &[Passage],
-    queries: &[EvalQuery],
-    key_to_node: &HashMap<&'static str, NodeId>,
+fn run_bench<'a, F>(
+    n_passages: usize,
+    queries: &[EvalQuery<'a>],
+    key_to_node: &HashMap<&'a str, NodeId>,
     weights: SearchWeights,
     synapse_store: Option<Arc<SynapseStore>>,
     label: &str,
-) -> Metrics {
+    mut sim: F,
+) -> Metrics
+where
+    F: FnMut(&str, usize) -> f64,
+{
     let mut pipeline = SearchPipeline::new();
     if let Some(s) = synapse_store {
         pipeline = pipeline.with_synapse_store(s);
@@ -326,9 +345,9 @@ fn run_bench(
         let gold: Vec<NodeId> = q.gold_keys.iter().map(|k| key_to_node[*k]).collect();
 
         // Feed the candidate seam with the lexical stand-in (HNSW is absent).
-        let mut candidates: Vec<(NodeId, f64)> = passages
-            .iter()
-            .map(|p| (key_to_node[p.key], lexical_similarity(q.question, p.text)))
+        // Passage i is NodeId(i) by construction of `build_key_to_node_from`.
+        let mut candidates: Vec<(NodeId, f64)> = (0..n_passages)
+            .map(|i| (NodeId::new(i as u64), sim(q.question, i)))
             .collect();
         // Deterministic candidate order before feeding (stable tie-break).
         candidates.sort_by(|a, b| {
@@ -396,10 +415,10 @@ fn run_bench(
     m
 }
 
-fn journal(label: &str, variant: &str, m: &Metrics, path: &str) {
+fn journal(corpus: &str, label: &str, variant: &str, m: &Metrics, path: &str) {
     let json = format!(
-        "{{\"bench\":\"membench_search\",\"variant\":\"{}\",\"label\":\"{}\",\"corpus\":\"embedded_2hop\",\"n\":{},\"recall_at_1\":{:.4},\"recall_at_5\":{:.4},\"recall_at_10\":{:.4},\"mrr\":{:.4},\"multihop_success\":{:.4},\"multihop_n\":{}}}",
-        variant, label, m.n, m.recall_at_1, m.recall_at_5, m.recall_at_10, m.mrr, m.multihop_success, m.multihop_n
+        "{{\"bench\":\"membench_search\",\"variant\":\"{}\",\"label\":\"{}\",\"corpus\":\"{}\",\"n\":{},\"recall_at_1\":{:.4},\"recall_at_5\":{:.4},\"recall_at_10\":{:.4},\"mrr\":{:.4},\"multihop_success\":{:.4},\"multihop_n\":{}}}",
+        variant, label, corpus, m.n, m.recall_at_1, m.recall_at_5, m.recall_at_10, m.mrr, m.multihop_success, m.multihop_n
     );
     let _ = std::fs::write(path, &json);
     println!("  report → {path}");
@@ -415,14 +434,16 @@ fn membench_search_similarity_floor() {
     println!("\n=== membench-search — similarity-only floor (weights 1/0/0/0) ===");
     let key_to_node = build_key_to_node();
     let m = run_bench(
-        CORPUS,
+        CORPUS.len(),
         QUERIES,
         &key_to_node,
         SearchWeights::new(1.0, 0.0, 0.0, 0.0),
         None,
         "similarity-only",
+        |q, i| lexical_similarity(q, CORPUS[i].text),
     );
     journal(
+        "embedded_2hop",
         "similarity-only",
         "similarity_floor",
         &m,
@@ -447,14 +468,16 @@ fn membench_search_baseline() {
     let key_to_node = build_key_to_node();
     let synapse = build_synapse_store(&key_to_node);
     let m = run_bench(
-        CORPUS,
+        CORPUS.len(),
         QUERIES,
         &key_to_node,
         SearchWeights::default(),
         Some(synapse),
         "composite",
+        |q, i| lexical_similarity(q, CORPUS[i].text),
     );
     journal(
+        "embedded_2hop",
         "composite",
         "default_composite",
         &m,
@@ -468,6 +491,296 @@ fn membench_search_baseline() {
     assert!(
         m.recall_at_5 >= m.recall_at_1,
         "recall@5 must be >= recall@1 by monotonicity — metric bug"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// External corpus (JSONL) — the scaled measurement
+// ---------------------------------------------------------------------------
+//
+// A corpus produced by `obrain-indexer --example membench_corpus` is a JSONL
+// with three record kinds (see that example for the exact contract):
+//   {"type":"passage","key":..,"text":..}   — one per graph node (the corpus)
+//   {"type":"bridge","a":..,"b":..}         — CALLS/DEFINES/DEFINES_METHOD edges
+//   {"question":..,"gold_keys":[...],"hops":..,"passages":[{key,text}]}
+//
+// When `OBRAIN_MEMBENCH_JSONL` is set, this test loads the corpus and replays
+// BOTH variants on it; when unset, it is a no-op so the embedded 6 tests stay
+// the only thing that runs (and stay green).
+
+/// FNV-1a 64-bit. The lexical surrogate below tokenizes IDENTICALLY to the
+/// embedded `lexical_similarity` (lowercase, split on non-alphanumeric,
+/// stopwords dropped); the only difference is that tokens are represented by
+/// their FNV-1a-64 hash for memory/CPU. The TF-cosine arithmetic is unchanged
+/// and the collision probability (~n²/2⁶⁵ over the corpus) is negligible.
+fn fnv1a(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// TF over stopword-filtered tokens, keyed by FNV-1a hash.
+fn hashed_tf(text: &str) -> HashMap<u64, f64> {
+    let mut tf = HashMap::new();
+    for t in tokenize(text) {
+        *tf.entry(fnv1a(&t)).or_insert(0.0) += 1.0;
+    }
+    tf
+}
+
+/// Per-passage TF + L2 norm, precomputed ONCE (so 748k-passage corpora don't
+/// re-tokenize every passage for every query).
+struct Precomputed {
+    tfs: Vec<HashMap<u64, f64>>,
+    norms: Vec<f64>,
+}
+
+impl Precomputed {
+    fn build(texts: &[String]) -> Self {
+        let mut tfs = Vec::with_capacity(texts.len());
+        let mut norms = Vec::with_capacity(texts.len());
+        for t in texts {
+            let tf = hashed_tf(t);
+            let norm = tf.values().map(|w| w * w).sum::<f64>().sqrt();
+            tfs.push(tf);
+            norms.push(norm);
+        }
+        Self { tfs, norms }
+    }
+}
+
+/// Query-memoizing similarity: the query TF is computed once per question (not
+/// once per passage), then dotted against the precomputed passage TF.
+struct SimCache<'p> {
+    pre: &'p Precomputed,
+    last_q: String,
+    last_qtf: HashMap<u64, f64>,
+    last_qnorm: f64,
+}
+
+impl SimCache<'_> {
+    fn sim(&mut self, q: &str, i: usize) -> f64 {
+        if self.last_q != q {
+            self.last_q.clear();
+            self.last_q.push_str(q);
+            self.last_qtf = hashed_tf(q);
+            self.last_qnorm = self.last_qtf.values().map(|w| w * w).sum::<f64>().sqrt();
+        }
+        let pnorm = self.pre.norms[i];
+        if self.last_qnorm <= 0.0 || pnorm <= 0.0 {
+            return 0.0;
+        }
+        let mut dot = 0.0;
+        for (h, wq) in &self.last_qtf {
+            if let Some(wp) = self.pre.tfs[i].get(h) {
+                dot += wq * wp;
+            }
+        }
+        (dot / (self.last_qnorm * pnorm)).clamp(0.0, 1.0)
+    }
+}
+
+/// Owned, parsed external corpus (the loader's buffers; borrowed views are
+/// built on top of it and live only as long as this struct).
+struct ExternalCorpus {
+    keys: Vec<String>,
+    texts: Vec<String>,
+    bridges: Vec<(String, String)>,
+    questions: Vec<String>,
+    gold_key_sets: Vec<Vec<String>>,
+    hops: Vec<usize>,
+}
+
+fn load_jsonl(path: &str) -> Option<ExternalCorpus> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(path).ok()?;
+    let reader = std::io::BufReader::new(file);
+    let mut keys = Vec::new();
+    let mut texts = Vec::new();
+    let mut bridges = Vec::new();
+    let mut questions = Vec::new();
+    let mut gold_key_sets = Vec::new();
+    let mut hops = Vec::new();
+    for line in reader.lines() {
+        let line = line.ok()?;
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_str(line).ok()?;
+        if v.get("question").is_some() {
+            let q = v.get("question")?.as_str()?.to_string();
+            let gk: Vec<String> = v
+                .get("gold_keys")?
+                .as_array()?
+                .iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect();
+            let h = v.get("hops").and_then(|x| x.as_u64()).unwrap_or(1) as usize;
+            questions.push(q);
+            gold_key_sets.push(gk);
+            hops.push(h);
+        } else {
+            match v.get("type").and_then(|t| t.as_str()) {
+                Some("passage") => {
+                    let k = v.get("key")?.as_str()?.to_string();
+                    let t = v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    keys.push(k);
+                    texts.push(t);
+                }
+                Some("bridge") => {
+                    let a = v.get("a")?.as_str()?.to_string();
+                    let b = v.get("b")?.as_str()?.to_string();
+                    bridges.push((a, b));
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(ExternalCorpus {
+        keys,
+        texts,
+        bridges,
+        questions,
+        gold_key_sets,
+        hops,
+    })
+}
+
+/// External corpus bench. Driven by `OBRAIN_MEMBENCH_JSONL`; no-op otherwise.
+#[test]
+fn membench_search_external_jsonl() {
+    let Ok(path) = std::env::var("OBRAIN_MEMBENCH_JSONL") else {
+        println!(
+            "\n=== membench-search external — OBRAIN_MEMBENCH_JSONL unset, skipping (embedded mode covers the machinery) ==="
+        );
+        return;
+    };
+
+    let Some(c) = load_jsonl(&path) else {
+        panic!("failed to load external corpus from {path}");
+    };
+    let n_passages = c.keys.len();
+    let n_queries = c.questions.len();
+    let n_bridges = c.bridges.len();
+
+    // Borrowed views over the loader's buffers.
+    let passages: Vec<Passage> = c
+        .keys
+        .iter()
+        .zip(&c.texts)
+        .map(|(k, t)| Passage {
+            key: k.as_str(),
+            text: t.as_str(),
+        })
+        .collect();
+    let key_to_node: HashMap<&str, NodeId> = build_key_to_node_from(&passages);
+    let gold_slices: Vec<Vec<&str>> = c
+        .gold_key_sets
+        .iter()
+        .map(|g| g.iter().map(|s| s.as_str()).collect())
+        .collect();
+    let queries: Vec<EvalQuery> = c
+        .questions
+        .iter()
+        .zip(gold_slices.iter())
+        .zip(c.hops.iter())
+        .map(|((q, g), &h)| EvalQuery {
+            question: q.as_str(),
+            gold_keys: g.as_slice(),
+            hops: h,
+        })
+        .collect();
+    let bridges: Vec<(&str, &str)> = c
+        .bridges
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+
+    let precomputed = Precomputed::build(&c.texts);
+
+    println!(
+        "\n=== membench-search external ===\ncorpus: {n_passages} passages | {n_queries} queries | {n_bridges} bridges | file: {path}"
+    );
+
+    // Variant 1 — similarity floor.
+    let mut floor_cache = SimCache {
+        pre: &precomputed,
+        last_q: String::new(),
+        last_qtf: HashMap::new(),
+        last_qnorm: 0.0,
+    };
+    let m_floor = run_bench(
+        n_passages,
+        &queries,
+        &key_to_node,
+        SearchWeights::new(1.0, 0.0, 0.0, 0.0),
+        None,
+        "similarity-only",
+        |q, i| floor_cache.sim(q, i),
+    );
+
+    // Variant 2 — composite (default weights, synapse mounted from CALLS/
+    // DEFINES/DEFINES_METHOD bridges).
+    let synapse = build_synapse_store_from(&bridges, &key_to_node);
+    let mut comp_cache = SimCache {
+        pre: &precomputed,
+        last_q: String::new(),
+        last_qtf: HashMap::new(),
+        last_qnorm: 0.0,
+    };
+    let m_comp = run_bench(
+        n_passages,
+        &queries,
+        &key_to_node,
+        SearchWeights::default(),
+        Some(synapse),
+        "composite",
+        |q, i| comp_cache.sim(q, i),
+    );
+
+    // Delta (composite − floor), the discriminality question.
+    let d = Metrics {
+        n: m_comp.n,
+        recall_at_1: m_comp.recall_at_1 - m_floor.recall_at_1,
+        recall_at_5: m_comp.recall_at_5 - m_floor.recall_at_5,
+        recall_at_10: m_comp.recall_at_10 - m_floor.recall_at_10,
+        mrr: m_comp.mrr - m_floor.mrr,
+        multihop_success: m_comp.multihop_success - m_floor.multihop_success,
+        multihop_n: m_comp.multihop_n,
+    };
+    println!(
+        "\n  DELTA (composite - floor): recall@1={:+.4} recall@5={:+.4} recall@10={:+.4} MRR={:+.4} multihop={:+.4}",
+        d.recall_at_1, d.recall_at_5, d.recall_at_10, d.mrr, d.multihop_success
+    );
+
+    journal(
+        "external",
+        "similarity-only",
+        "similarity_floor",
+        &m_floor,
+        "/tmp/membench-search-external-similarity.json",
+    );
+    journal(
+        "external",
+        "composite",
+        "default_composite",
+        &m_comp,
+        "/tmp/membench-search-external-baseline.json",
+    );
+
+    // Monotonicity sanity on the real corpus (the only structural assertion:
+    // the numbers themselves are reported, not asserted).
+    assert!(
+        m_floor.recall_at_10 >= m_floor.recall_at_5 && m_floor.recall_at_5 >= m_floor.recall_at_1,
+        "floor recall not monotone"
+    );
+    assert!(
+        m_comp.recall_at_10 >= m_comp.recall_at_5 && m_comp.recall_at_5 >= m_comp.recall_at_1,
+        "composite recall not monotone"
     );
 }
 
