@@ -1335,7 +1335,11 @@ fn t15e_drop_apres_une_permutation_du_writer_ne_panique_pas_et_ne_touche_a_rien(
     permuter_par_le_writer(&store);
     // Le nettoyage au `Drop` est REFUSÉ (le slot n'est plus reconnu) : avertissement, jamais
     // une panique, et rien n'est touché.
-    drop(prep);
+    // Un abonné actif : sans lui, les champs de l'avertissement ne sont jamais évalués.
+    let abonne = tracing_subscriber::fmt()
+        .with_writer(std::io::sink)
+        .finish();
+    tracing::subscriber::with_default(abonne, || drop(prep));
     assert!(store.nodes_by_label(LABEL).is_empty());
 }
 

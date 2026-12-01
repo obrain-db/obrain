@@ -1393,4 +1393,46 @@ mod gardes_internes {
             "{erreur}"
         );
     }
+
+    /// Une panne pendant la préparation nettoie le slot déclaré et rend l'erreur d'origine :
+    /// `ensure_room` des enregistrements de nœuds échoue à la déclaration du slot.
+    #[test]
+    fn preparer_nettoie_et_rend_l_erreur_quand_la_declaration_du_slot_echoue() {
+        let td = tempfile::tempdir().unwrap();
+        let store = store_et_preparation(&td);
+        crate::writer::armer_echec_ensure_room("substrate.nodes", 0);
+        let resultat = store.preparer_creation_anonyme(
+            &["G"],
+            &[("i", Value::Int64(1))],
+            ModePublication::Strict,
+        );
+        assert!(
+            crate::writer::echec_ensure_room_a_tire(),
+            "l'injection n'a pas tiré : le test ne prouverait rien"
+        );
+        let erreur = resultat.expect_err("la préparation doit échouer");
+        assert!(
+            !erreur.to_string().is_empty(),
+            "l'erreur d'origine est rendue"
+        );
+        assert_eq!(
+            store.nodes_by_label("G").len(),
+            3,
+            "seuls les 3 nœuds de la fixture sont visibles : aucune naissance"
+        );
+        // Le slot déclaré a été nettoyé : un remap n'est plus refusé pour une déclaration en vol.
+        store
+            .repermuter_par_hilbert(6, 32)
+            .expect("aucune déclaration ne doit rester en vol après le nettoyage");
+    }
+
+    /// Un store en mémoire ne prépare pas de création durable : refus avant toute allocation.
+    #[test]
+    fn preparer_refuse_un_store_en_memoire() {
+        let store = SubstrateStore::open_memory().unwrap();
+        let erreur = store
+            .preparer_creation_anonyme(&["G"], &[("i", Value::Int64(1))], ModePublication::Strict)
+            .expect_err("un store en mémoire ne prépare pas de création durable");
+        assert!(!erreur.to_string().is_empty(), "{erreur}");
+    }
 }
