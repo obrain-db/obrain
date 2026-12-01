@@ -1329,6 +1329,34 @@ mod gardes_internes {
     }
 
     #[test]
+    fn publier_refuse_un_domaine_persistant_absent() {
+        let td = tempfile::tempdir().unwrap();
+        let store = store_et_preparation(&td);
+        let prep = store
+            .preparer_creation_anonyme(&["G"], &[("i", Value::Int64(1))], ModePublication::Strict)
+            .unwrap();
+        // Une base héritée n'a pas d'identité de domaine : le cache d'un store ouvert ne
+        // prouve rien, la publication est refusée AVANT toute écriture.
+        std::fs::remove_file(
+            td.path()
+                .join("base")
+                .join(crate::domaine_id::FICHIER_DOMAINE_ID),
+        )
+        .expect("le domaine.id d'une base fraîche existe");
+        let echec = prep
+            .publier()
+            .expect_err("sans domaine persistant, la publication est refusée");
+        assert!(!echec.est_incertain(), "refus avant écriture : {echec:?}");
+        assert!(
+            echec
+                .erreur()
+                .to_string()
+                .contains("domaine persistant absent"),
+            "{echec:?}"
+        );
+    }
+
+    #[test]
     fn verifier_slot_refuse_un_remap_different_de_la_preparation() {
         let td = tempfile::tempdir().unwrap();
         let store = store_et_preparation(&td);
