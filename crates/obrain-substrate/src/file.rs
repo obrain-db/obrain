@@ -745,6 +745,42 @@ pub(crate) fn acquerir_verrou_repertoire(
     exclusif: bool,
     creer: bool,
 ) -> SubstrateResult<std::sync::Arc<VerrouRepertoire>> {
+    // R7 (revue indépendante) : une ouverture qui croise la fermeture du dernier
+    // `Arc` d'un AUTRE fil — micro-fenêtre entre `Arc::drop` (compteur à 0) et le
+    // `Drop` qui, sous le mutex du registre, retire l'entrée ET ferme le
+    // descripteur — reçoit un `WouldBlock` TRANSITOIRE. On réessaie BORNÉ ici, le
+    // temps que ce `Drop` retire l'entrée : ainsi les appelants (moteur, PO,
+    // this-rs, tests) n'ont pas à gérer ce cas chacun de leur côté. Les conflits
+    // PERMANENTS (exclusif/partagé déjà ouvert) portent un message différent et ne
+    // sont PAS réessayés : ils échouent comme avant, immédiatement.
+    const ESSAIS: u32 = 1000; // × 1 ms ⇒ 1 s au plus, le `Drop` aboutit en µs
+    let mut essai = 0u32;
+    loop {
+        match acquerir_verrou_repertoire_tentative(chemin, verrou_path, exclusif, creer) {
+            Ok(part) => return Ok(part),
+            Err(e) => {
+                let transitoire = matches!(
+                    &e,
+                    SubstrateError::Io(io)
+                        if io.kind() == std::io::ErrorKind::WouldBlock
+                            && io.to_string().contains("is being closed")
+                );
+                if !transitoire || essai + 1 >= ESSAIS {
+                    return Err(e);
+                }
+                essai += 1;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+fn acquerir_verrou_repertoire_tentative(
+    chemin: &Path,
+    verrou_path: &Path,
+    exclusif: bool,
+    creer: bool,
+) -> SubstrateResult<std::sync::Arc<VerrouRepertoire>> {
     let cle = std::fs::canonicalize(chemin).unwrap_or_else(|_| chemin.to_path_buf());
     let mut table = registre_verrous()
         .lock()
@@ -760,8 +796,9 @@ pub(crate) fn acquerir_verrou_repertoire(
             // descripteur du fichier, la nouvelle part perdrait donc son verrou, et une
             // troisième ouverture obtiendrait une coordination neuve qui contournerait
             // l'activité de la précédente. Seul `Drop` retire l'entrée et ferme, sous
-            // ce mutex ; ici on REFUSE, une seule fois, sans réessai automatique : à
-            // l'appelant de rouvrir quand la fermeture aura fini.
+            // ce mutex ; ici on REFUSE cette tentative. Le wrapper
+            // `acquerir_verrou_repertoire` réessaie BORNÉ (1 s max) le temps que ce
+            // `Drop` retire l'entrée, puis crée une coordination fraîche.
             return Err(SubstrateError::Io(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 format!(
@@ -5052,5 +5089,41 @@ mod creation_preparee_coordination {
         );
         // La part est morte proprement : une ouverture écrivaine réussit.
         SubstrateStore::open(&base).expect("après la disparition de la part");
+    }
+}
+
+#[cfg(test)]
+mod tests_retry_fermeture {
+    use super::*;
+
+    /// R7 (revue indépendante) — une ouverture qui croise une entrée PRÉSENTE mais
+    /// EXPIRÉE (le `Drop` d'un autre fil n'a pas encore retiré l'entrée sous le
+    /// mutex) reçoit d'abord un `WouldBlock` TRANSITOIRE. Le wrapper
+    /// `acquerir_verrou_repertoire` doit RÉESSAYER et aboutir, pas rendre ce
+    /// `WouldBlock` à l'appelant. ROUGE sans le retry (premier `WouldBlock`
+    /// remonté), VERT avec.
+    #[test]
+    fn ouverture_retente_une_entree_expiree_puis_reussit() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().to_path_buf();
+        let cle = std::fs::canonicalize(&chemin).unwrap_or_else(|_| chemin.clone());
+        let verrou_path = chemin.join("substrate.dirlock");
+        // Entrée PRÉSENTE mais EXPIRÉE : simule la micro-fenêtre entre `Arc::drop`
+        // (compteur à 0) et le `Drop` qui, sous le mutex, retire l'entrée et ferme.
+        {
+            let mut t = registre_verrous().lock().unwrap();
+            t.insert(cle.clone(), std::sync::Weak::<VerrouRepertoire>::new());
+        }
+        // Un fil retire l'entrée après quelques ms, comme le `Drop` qui aboutit.
+        let c2 = cle.clone();
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            registre_verrous().lock().unwrap().remove(&c2);
+        });
+        // Sans retry : `WouldBlock` immédiat (test rouge). Avec retry : aboutit.
+        let part = acquerir_verrou_repertoire(&chemin, &verrou_path, true, true)
+            .expect("le retry doit aboutir après l'expiration de l'ancienne part");
+        assert!(part.exclusif, "part exclusive obtenue");
+        h.join().unwrap();
     }
 }
