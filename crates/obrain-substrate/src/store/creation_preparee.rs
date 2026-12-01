@@ -495,6 +495,16 @@ impl CreationPreparee<'_> {
             .map_err(EchecCreation::Incertain)?;
         self.etat = Etat::Close;
 
+        // Durabilité (décision produit 01/12) : `publier` n'acquitte qu'après un
+        // fsync couvrant le TxCommit. `sceller_noeud` écrit ce TxCommit avec
+        // `flags: 0` (durabilité reportée au `flush`/`close`, comme `creer_noeud`) ;
+        // la publication PROMET la durabilité : `commit_durable` pose un NoOp
+        // `FLAG_COMMIT | FLAG_SYNC_ATTENDU`, fsync immédiat quel que soit le group
+        // commit. Un échec ici est `Incertain` (le scellement a déjà eu lieu).
+        s.writer
+            .commit_durable()
+            .map_err(EchecCreation::Incertain)?;
+
         // Cohérence mémoire, SOUS les gardes : compteurs, cache de naissance,
         // marqueurs d'index d'égalité (les entrées sont écrites directement en
         // PropsZone, sans `prop_index_insert`). Le corps de

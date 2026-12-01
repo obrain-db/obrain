@@ -1588,3 +1588,29 @@ fn t13_observateur_commis_recoit_les_observations_exactes_apres_scellement() {
     // Et l'état final est celui de la référence (pas seulement vu dans les callbacks).
     verifier_integrale(&store, &rf, &ecr, "après publication");
 }
+
+// ---------------------------------------------------------------------------
+// Durabilité : `publier` acquitte APRÈS un fsync (décision produit 01/12)
+// ---------------------------------------------------------------------------
+
+/// Oracle de fsync : après `publier` Ok, la ligne durable du WAL
+/// (`wal_octets_durables`, l'offset couvert par un `fsync` terminé) couvre la
+/// fin du journal. Sans `commit_durable`, le TxCommit de `sceller_noeud`
+/// (flags:0) restait en cache de pages : ROUGE sans le correctif, VERT avec.
+#[test]
+fn publier_acquitte_apres_fsync_du_wal() {
+    let td = tempfile::tempdir().unwrap();
+    let base = td.path().join("base");
+    let store = SubstrateStore::create(&base).unwrap();
+    let prep = store
+        .preparer_creation_anonyme(&[LABEL], &ecritures(), ModePublication::Strict)
+        .expect("preparer");
+    let _id = prep.publier().expect("publier");
+
+    let durable = store.wal_octets_durables();
+    let fin = taille(&wal_de(&base));
+    assert!(
+        durable >= fin,
+        "publier a acquitté AVANT son fsync : ligne durable={durable} < fin du WAL={fin}"
+    );
+}
