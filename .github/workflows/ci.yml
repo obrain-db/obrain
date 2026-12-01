@@ -1369,6 +1369,15 @@ jobs:
           ulimit -n 8192
           cargo test -p obrain-substrate --test verrou_apres_drop --test crash_safety --test wal_recovery_reelle --test migration_versionnee --test reprojection_zone --no-fail-fast
           cargo test -p obrain-engine --test durabilite_commit_kill9 --test echec_commit_rembobinage --test format_fige_v3 --no-fail-fast
+      - name: Provisionnement exclusif et réouverture stricte
+        run: |
+          ulimit -n 8192
+          cargo test --locked -p obrain-engine --features text-index --lib -- \
+            --test-threads=1 database::creation::tests:: database::tests::ouverture_format_courant_
+          cargo test --locked -p obrain-substrate --lib -- \
+            --test-threads=1 ouverture_format_courant_cherche_le_verrou_avant_le_meta \
+            ouverture_format_courant_refuse_une_autre_version_sans_mutation \
+            ouverture_format_courant_tient_le_verrou_jusqua_la_fermeture
       - name: Nettoyage du répertoire temporaire du job
         if: always()
         run: |
