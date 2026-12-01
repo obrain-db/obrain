@@ -1163,6 +1163,11 @@ mod tests {
         store
             .repermuter_par_hilbert(6, 32)
             .expect("après la fin de publier, le remap doit aboutir");
+
+        // Une arête créée ensuite notifie `edge_created` : l'observateur la reçoit.
+        let a = store.create_node(&["T"]);
+        let b = store.create_node(&["T"]);
+        store.create_edge(a, b, "E");
     }
 
     #[test]

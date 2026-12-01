@@ -1240,6 +1240,89 @@ fn t14c_remap_anterieur_inchange_la_publication_aboutit() {
 }
 
 // ---------------------------------------------------------------------------
+// T15 — accesseurs, abandon refusé, domaine persistant absent, poignée partagée
+// ---------------------------------------------------------------------------
+
+#[test]
+fn t15a_debug_et_mode_de_la_preparation() {
+    let td = tempfile::tempdir().unwrap();
+    let store = SubstrateStore::create(td.path().join("base")).unwrap();
+    let prep = store
+        .preparer_creation_anonyme(&[LABEL], &ecritures(), ModePublication::Lww)
+        .expect("preparer");
+    assert_eq!(
+        prep.mode(),
+        ModePublication::Lww,
+        "le mode est conservé tel quel"
+    );
+    let texte = format!("{prep:?}");
+    assert!(
+        texte.contains("CreationPreparee") && texte.contains("slot"),
+        "{texte}"
+    );
+    prep.abandonner().expect("abandonner");
+}
+
+#[test]
+fn t15b_abandon_apres_une_permutation_du_writer_est_refuse() {
+    let td = tempfile::tempdir().unwrap();
+    let base = td.path().join("base");
+    let store = SubstrateStore::create(&base).unwrap();
+    vingt_noeuds_dont_dix_supprimes(&store);
+    let prep = store
+        .preparer_creation_anonyme(&[LABEL], &ecritures(), ModePublication::Strict)
+        .expect("preparer");
+
+    permuter_par_le_writer(&store);
+    // L'identité du slot n'est plus établie : l'abandon REFUSE de toucher au slot.
+    let erreur = prep
+        .abandonner()
+        .expect_err("l'abandon doit être refusé après une permutation du writer");
+    assert!(
+        erreur.to_string().contains("permutation de slots"),
+        "refus pour une autre raison : {erreur}"
+    );
+    assert!(store.nodes_by_label(LABEL).is_empty());
+}
+
+#[test]
+fn t15c_domaine_persistant_absent_refuse_la_publication() {
+    let td = tempfile::tempdir().unwrap();
+    let base = td.path().join("base");
+    let store = SubstrateStore::create(&base).unwrap();
+    let prep = store
+        .preparer_creation_anonyme(&[LABEL], &ecritures(), ModePublication::Strict)
+        .expect("preparer");
+
+    // Le domaine persistant disparaît APRÈS la préparation : aucun repli sur le cache.
+    std::fs::remove_file(base.join("domaine.id")).expect("domaine.id existe après create");
+    let echec = prep
+        .publier()
+        .expect_err("sans domaine persistant la publication doit être refusée");
+    assert!(!echec.est_incertain(), "aucun TxCommit tenté : {echec:?}");
+    let message = echec.erreur().to_string();
+    assert!(
+        message.contains("domaine persistant absent"),
+        "refus pour une autre raison : {message}"
+    );
+    assert!(store.nodes_by_label(LABEL).is_empty());
+}
+
+#[test]
+fn t15d_une_poignee_partagee_ne_rejoint_pas_une_poignee_exclusive_du_processus() {
+    let td = tempfile::tempdir().unwrap();
+    let base = td.path().join("base");
+    let _exclusive = SubstrateStore::create(&base).unwrap();
+    let erreur = SubstrateStore::open_shared_write(&base)
+        .err()
+        .expect("une poignée partagée ne peut pas rejoindre l'exclusive de ce processus");
+    assert!(
+        erreur.to_string().contains("already open for writing"),
+        "refus pour une autre raison : {erreur}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // T12 — poignées multiples du MÊME répertoire dans ce processus
 // ---------------------------------------------------------------------------
 
