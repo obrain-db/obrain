@@ -53,10 +53,15 @@
 //!
 //! * Avant `sceller_noeud` (flush, tête, relecture) aucun `TxCommit` n'a été
 //!   tenté : l'échec est [`EchecCreation::Certain`] et la déclaration est
-//!   nettoyée (`NodeDelete`) si le slot est reconnu comme propre. Si ce nettoyage
-//!   échoue, l'erreur le DIT, et la déclaration reste en vol : la borne de
-//!   checkpoint reste retenue (`CheckpointDiffere`) jusqu'à son abandon ou au
-//!   rejeu.
+//!   nettoyée (`NodeDelete`) si le slot est reconnu comme propre. Le nettoyage
+//!   est fait INLINE pour la branche de la tête (et, s'il échoue, l'erreur le
+//!   DIT, via `combiner`) ; pour les sorties plus précoces (store en mémoire,
+//!   verrou de domaine inouvrable, domaine absent ou forké, slot non propre,
+//!   échec de `flush`), il est confié au `Drop` (best effort, journalisé en
+//!   `warn` si le nettoyage échoue) — l'erreur rendue ne porte alors PAS l'échec
+//!   de nettoyage. Dans tous les cas où le nettoyage n'a pas abouti, la
+//!   déclaration peut rester en vol : la borne de checkpoint reste retenue
+//!   (`CheckpointDiffere`) jusqu'à son abandon ou au rejeu.
 //! * À partir de `sceller_noeud`, aucun nettoyage automatique : l'état engagé
 //!   pourrait être supprimé.
 //!
@@ -116,9 +121,13 @@
 //! de contrat.
 //!
 //! Les créations ORDINAIRES (`create_node`, transactions explicites) ne tiennent pas
-//! la barrière et ne comptent pas comme activité : leur sûreté face à un remap reste
-//! l'ancien prérequis de quiescence de `repermuter_par_hilbert`, qui n'est pas
-//! renforcé ici et n'est pas promis.
+//! la barrière et ne comptent pas comme activité. Une naissance ATOMIQUE ordinaire
+//! (`creer_noeud_atomique`, donc AVEC propriétés) reste néanmoins protégée : tant
+//! que son `TxNoeudEnAttente` est non scellé au WAL, `repermuter_par_hilbert`
+//! REFUSE (le balayage `declaration_en_vol_non_scellee` ci-dessus). Une création
+//! SANS déclaration (bare `create_node`, ou `create_node` sans propriétés) et une
+//! transaction explicite encore ouverte restent couvertes par l'ancien prérequis
+//! de quiescence de `repermuter_par_hilbert`, non renforcé ici et non promis.
 //!
 //! Un remap qui ABOUTIT (aucune activité, aucune déclaration en vol) déplace les
 //! nœuds vivants. Une [`ReferenceTentative`] porte `cible` = slot, et
