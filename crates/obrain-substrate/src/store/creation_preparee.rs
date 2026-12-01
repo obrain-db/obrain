@@ -1271,3 +1271,126 @@ mod tests {
         assert_eq!(t, vec![ancien, cible]);
     }
 }
+
+/// Gardes de cohérence internes : exercées directement, sur l'état privé de la préparation.
+/// L'API publique consomme `self` et ne peut pas atteindre ces branches ; elles restent
+/// des refus défensifs, et chaque test vérifie qu'elles refusent pour la bonne raison.
+#[cfg(test)]
+mod gardes_internes {
+    use super::*;
+    use crate::wal::WalPayload;
+    use obrain_common::types::Value;
+
+    fn store_et_preparation(td: &tempfile::TempDir) -> SubstrateStore {
+        let store = SubstrateStore::create(td.path().join("base")).unwrap();
+        for i in 0..3_i64 {
+            let n = store.create_node(&["G"]);
+            store.set_node_property(n, "n", Value::Int64(i));
+        }
+        store
+    }
+
+    #[test]
+    fn abandonner_refuse_une_preparation_deja_close() {
+        let td = tempfile::tempdir().unwrap();
+        let store = store_et_preparation(&td);
+        let mut prep = store
+            .preparer_creation_anonyme(&["G"], &[("i", Value::Int64(1))], ModePublication::Strict)
+            .unwrap();
+        prep.etat = Etat::Close;
+        let erreur = prep
+            .abandonner()
+            .expect_err("une préparation close ne s'abandonne pas");
+        assert!(
+            erreur.to_string().contains("déjà engagée ou close"),
+            "{erreur}"
+        );
+    }
+
+    #[test]
+    fn publier_refuse_une_preparation_d_un_autre_store() {
+        let td = tempfile::tempdir().unwrap();
+        let store = store_et_preparation(&td);
+        let mut prep = store
+            .preparer_creation_anonyme(&["G"], &[("i", Value::Int64(1))], ModePublication::Strict)
+            .unwrap();
+        prep.incarnation = prep.incarnation.wrapping_add(1);
+        let echec = prep
+            .publier()
+            .expect_err("une préparation d'un autre store est refusée");
+        assert!(
+            !echec.est_incertain(),
+            "refus avant toute écriture : {echec:?}"
+        );
+        assert!(
+            echec.erreur().to_string().contains("d'un autre store"),
+            "{echec:?}"
+        );
+    }
+
+    #[test]
+    fn verifier_slot_refuse_un_remap_different_de_la_preparation() {
+        let td = tempfile::tempdir().unwrap();
+        let store = store_et_preparation(&td);
+        let prep = store
+            .preparer_creation_anonyme(&["G"], &[("i", Value::Int64(1))], ModePublication::Strict)
+            .unwrap();
+        // Le writer n'a publié aucune permutation : `None`. Un remap différent est refusé.
+        let autre: Remap = Some(Arc::new(vec![0_u32]));
+        let erreur = verifier_slot_propre(&store, prep.slot, prep.bitset, &autre, &[0])
+            .expect_err("un remap différent de celui de la préparation est refusé");
+        assert!(erreur.to_string().contains("invariant violé"), "{erreur}");
+    }
+
+    #[test]
+    fn verifier_slot_refuse_un_bitset_d_etiquettes_different() {
+        let td = tempfile::tempdir().unwrap();
+        let store = store_et_preparation(&td);
+        let prep = store
+            .preparer_creation_anonyme(&["G"], &[("i", Value::Int64(1))], ModePublication::Strict)
+            .unwrap();
+        let erreur = verifier_slot_propre(&store, prep.slot, prep.bitset ^ 1, &prep.remap, &[0])
+            .expect_err("un slot dont les étiquettes ne sont pas les nôtres est refusé");
+        assert!(
+            erreur.to_string().contains("n'est plus la naissance"),
+            "{erreur}"
+        );
+    }
+
+    #[test]
+    fn verifier_slot_refuse_un_slot_hors_des_enregistrements() {
+        let td = tempfile::tempdir().unwrap();
+        let store = store_et_preparation(&td);
+        let prep = store
+            .preparer_creation_anonyme(&["G"], &[("i", Value::Int64(1))], ModePublication::Strict)
+            .unwrap();
+        // Un slot bien au-delà de la fin : aucun record, rien n'est touché.
+        let erreur = verifier_slot_propre(&store, 9_000_000, prep.bitset, &prep.remap, &[0])
+            .expect_err("un slot sans record est refusé");
+        assert!(erreur.to_string().contains("record absent"), "{erreur}");
+    }
+
+    #[test]
+    fn repermuter_refuse_une_declaration_non_scellee_sans_creation_en_vol() {
+        let td = tempfile::tempdir().unwrap();
+        let store = store_et_preparation(&td);
+        // Une déclaration de transaction restée ouverte, sans `CreationPreparee` vivante :
+        // l'activité est nulle, donc c'est la garde de déclaration non scellée qui refuse.
+        store
+            .writer
+            .append_payload(WalPayload::TxNoeudEnAttente {
+                tx: 999,
+                node_id: 7,
+            })
+            .unwrap();
+        let erreur = store
+            .repermuter_par_hilbert(6, 32)
+            .expect_err("une déclaration non scellée interdit le remap");
+        assert!(
+            erreur
+                .to_string()
+                .contains("transaction en vol non scellée"),
+            "{erreur}"
+        );
+    }
+}
