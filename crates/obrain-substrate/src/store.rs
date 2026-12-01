@@ -16239,8 +16239,10 @@ impl SubstrateStore {
     pub fn repermuter_par_hilbert(&self, order: u32, max_degree: u32) -> SubstrateResult<()> {
         self.exiger_ecriture("la repermutation de Hilbert")?;
         // BARRIÈRE : exclusive de ce point à la fin du dernier `flush`. Aucune
-        // création en vol ne peut déclarer un slot entre le balayage ci-dessous et la
-        // permutation, et aucune section de publication/abandon ne peut s'y intercaler.
+        // création PRÉPARÉE ne peut déclarer un slot entre le balayage ci-dessous et
+        // la permutation, et aucune section de publication/abandon ne peut s'y
+        // intercaler (les créations ORDINAIRES ne prennent pas la barrière : voir la
+        // doc du module `creation_preparee`).
         let _barriere = self.coordination.ecrire();
         // Une création préparée VIVANTE refuse le remap, de son admission à la fin de
         // `publier` (callbacks et retour compris) : après `TxCommit` la déclaration est

@@ -33,7 +33,7 @@
 //! 4. index ordonné et trigrammes nourris (additif, faux positifs seulement) ;
 //! 5. `Writer::sceller_noeud` : voir « Ordre réel du scellement » ;
 //! 6. compteurs, cache de naissance et marqueurs d'index d'égalité, SOUS les
-//!    gardes ; puis relâchement EXPLICITE des deux gardes ;
+//!    gardes ; puis relâchement EXPLICITE des trois gardes (domaine, nœud, barrière) ;
 //! 7. seulement alors, notifications aux observateurs.
 //!
 //! ## Ordre réel du scellement (à ne pas confondre)
@@ -56,10 +56,12 @@
 //!   nettoyée (`NodeDelete`) si le slot est reconnu comme propre. Le nettoyage
 //!   est fait INLINE pour la branche de la tête (et, s'il échoue, l'erreur le
 //!   DIT, via `combiner`) ; pour les sorties plus précoces (store en mémoire,
-//!   verrou de domaine inouvrable, domaine absent ou forké, slot non propre,
-//!   échec de `flush`), il est confié au `Drop` (best effort, journalisé en
-//!   `warn` si le nettoyage échoue) — l'erreur rendue ne porte alors PAS l'échec
-//!   de nettoyage. Dans tous les cas où le nettoyage n'a pas abouti, la
+//!   verrou de domaine inouvrable, domaine absent ou forké, échec de `flush`),
+//!   il est confié au `Drop` (best effort, journalisé en `warn` si le nettoyage
+//!   échoue) — l'erreur rendue ne porte alors PAS l'échec de nettoyage. Le cas
+//!   « slot non propre » est distinct : la préparation est DÉSARMÉE, rien n'est
+//!   nettoyé ni journalisé (le slot n'est plus reconnu comme nôtre). Dans tous
+//!   les cas où le nettoyage n'a pas abouti, la
 //!   déclaration peut rester en vol : la borne de checkpoint reste retenue
 //!   (`CheckpointDiffere`) jusqu'à son abandon ou au rejeu.
 //! * À partir de `sceller_noeud`, aucun nettoyage automatique : l'état engagé
@@ -122,12 +124,15 @@
 //!
 //! Les créations ORDINAIRES (`create_node`, transactions explicites) ne tiennent pas
 //! la barrière et ne comptent pas comme activité. Une naissance ATOMIQUE ordinaire
-//! (`creer_noeud_atomique`, donc AVEC propriétés) reste néanmoins protégée : tant
-//! que son `TxNoeudEnAttente` est non scellé au WAL, `repermuter_par_hilbert`
-//! REFUSE (le balayage `declaration_en_vol_non_scellee` ci-dessus). Une création
-//! SANS déclaration (bare `create_node`, ou `create_node` sans propriétés) et une
-//! transaction explicite encore ouverte restent couvertes par l'ancien prérequis
-//! de quiescence de `repermuter_par_hilbert`, non renforcé ici et non promis.
+//! (`creer_noeud_atomique`, donc AVEC propriétés) déclare un `TxNoeudEnAttente` ;
+//! tant qu'il est non scellé au WAL, `repermuter_par_hilbert` REFUSE (le balayage
+//! `declaration_en_vol_non_scellee` ci-dessus). C'est un balayage À L'ENTRÉE, pas
+//! une exclusion : deux fenêtres subsistent (allocation → append de la déclaration,
+//! et balayage → `bulk_sort_by_hilbert`), couvertes par l'ancien prérequis de
+//! quiescence, non renforcé. Une transaction explicite ouverte (son
+//! `TxNoeudEnAttente` non scellé) est également refusée, et `creer_noeud_scelle`
+//! avec propriétés est protégé comme `creer_noeud_atomique`. Une création SANS
+//! déclaration (bare `create_node`, ou sans propriétés) reste à l'ancien prérequis.
 //!
 //! Un remap qui ABOUTIT (aucune activité, aucune déclaration en vol) déplace les
 //! nœuds vivants. Une [`ReferenceTentative`] porte `cible` = slot, et
@@ -170,8 +175,12 @@ enum Etat {
 /// [`SubstrateError`].
 #[derive(Debug)]
 pub enum EchecCreation {
-    /// Aucun `TxCommit` n'a été tenté. Le nettoyage (`NodeDelete`) a été essayé si
-    /// le slot était reconnu ; s'il a échoué, l'erreur le dit.
+    /// Aucun `TxCommit` n'a été tenté. Le nettoyage (`NodeDelete`) a été tenté
+    /// INLINE si le slot était reconnu comme propre — cas de la branche de la
+    /// tête, où, s'il échoue, l'erreur le dit (via `combiner`). Pour les sorties
+    /// plus précoces (mémoire, verrou/domaine, échec de `flush`), le nettoyage est
+    /// confié au `Drop` (best effort, `warn`) et l'erreur rendue ne porte pas son
+    /// échec ; le cas « slot non propre » désarme sans rien nettoyer.
     Certain(SubstrateError),
     /// `sceller_noeud` a été appelé : le nœud a pu devenir visible en mmap et le
     /// lot WAL a pu atteindre le fichier. Rien n'est nettoyé. Résoudre la
@@ -508,8 +517,10 @@ impl CreationPreparee<'_> {
         // fsync couvrant le TxCommit. `sceller_noeud` écrit ce TxCommit avec
         // `flags: 0` (durabilité reportée au `flush`/`close`, comme `creer_noeud`) ;
         // la publication PROMET la durabilité : `commit_durable` pose un NoOp
-        // `FLAG_COMMIT | FLAG_SYNC_ATTENDU`, fsync immédiat quel que soit le group
-        // commit. Un échec ici est `Incertain` (le scellement a déjà eu lieu).
+        // `FLAG_COMMIT | FLAG_SYNC_ATTENDU`, fsync immédiat sous `EveryCommit`
+        // (défaut) ou avec le group commit armé. Sous `SyncMode::Group` SANS needle
+        // armée, aucun fsync n'est émis (contrat « l'appelant possède le fsync »,
+        // comme partout dans le store). Un échec ici est `Incertain`.
         s.writer
             .commit_durable()
             .map_err(EchecCreation::Incertain)?;
