@@ -152,7 +152,7 @@ cognitive-fabric = ["cognitive", "obrain-cognitive/cognitive-fabric"]  # + fabri
 decision = ["cognitive", "obrain-cognitive/decision"]  # + CALL obrain.decide / obrain.settle (DEC-P1)
 cognitive-gap-detection = ["cognitive-fabric", "obrain-cognitive/gap-detection"]  # + CALL obrain.cognitive.detect_gaps
 cognitive-synthesis = ["cognitive-fabric", "obrain-cognitive/synthesis"]  # + CALL obrain.cognitive.synthesize
-cognitive-full = ["cognitive", "kernel", "obrain-cognitive/cognitive-full", "cognitive-gap-detection", "cognitive-synthesis", "decision", "algos"]  # All cognitive subsystems (algos requis : le dispatch générique des procédures CALL passe par plan_call_procedure, gardé derrière cfg(feature="algos"))
+cognitive-full = ["cognitive", "kernel", "obrain-cognitive/cognitive-full", "cognitive-gap-detection", "cognitive-synthesis", "cognitive-community", "decision", "algos"]  # All cognitive subsystems (algos requis : le dispatch générique des procédures CALL passe par plan_call_procedure, gardé derrière cfg(feature="algos")). `cognitive-community` est inclus : sans lui le profil « tous les sous-systèmes » ne compilait pas la surface CALL obrain.cognitive.leiden_hierarchy*, exactement le défaut de câblage qu'on a corrigé ailleurs. `cognitive-engram` reste HORS de ce groupe : l'activer change le contrat de la couche mémoire (FSRS, persistance d'engrammes) — décision séparée.
 cognitive-engram = ["cognitive", "obrain-cognitive/engram"]  # Engram subsystem (Layer 0: Hebbian + FSRS)
 cognitive-community = ["cognitive", "obrain-cognitive/community"]  # + CALL obrain.cognitive.leiden_hierarchy / _summary — hiérarchie d'agrégation Leiden (T10)
 # ── IAM, EN OPT-IN EXPRÈS ────────────────────────────────────────────────────
