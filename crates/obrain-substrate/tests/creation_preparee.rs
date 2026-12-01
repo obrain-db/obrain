@@ -1105,6 +1105,141 @@ fn t11b_remap_force_un_deplacement_et_l_ancien_obrt_ne_se_resout_pas_ailleurs() 
 }
 
 // ---------------------------------------------------------------------------
+// T14 — une permutation publiée par le writer HORS `repermuter_par_hilbert`
+// ---------------------------------------------------------------------------
+//
+// `repermuter_par_hilbert` refuse tant qu'une préparation est en vol (T11). La garde
+// de `publier` couvre le cas que ce refus ne couvre pas : un remap publié par le
+// writer lui-même (`bulk_sort_by_hilbert`, API publique du writer) entre la
+// préparation et la publication. L'identité du slot n'est alors plus établie :
+// la publication est REFUSÉE AVANT toute écriture de tête, et rien n'est publié.
+
+/// 20 nœuds dont les 10 premiers sont supprimés : un remap déplace des slots.
+fn vingt_noeuds_dont_dix_supprimes(store: &SubstrateStore) {
+    let ids: Vec<NodeId> = (0..20_i64)
+        .map(|i| {
+            let n = store.create_node(&["L"]);
+            store.set_node_property(n, "n", Value::Int64(i));
+            n
+        })
+        .collect();
+    for n in &ids[..10] {
+        assert!(store.delete_node(*n), "suppression de la fixture");
+    }
+}
+
+/// Publie une permutation par le WRITER, en contournant les gardes du store.
+///
+/// Le writer exige une fenêtre de rejeu vide (« flush AVANT »). Un agencement déjà trié
+/// n'installe aucun nouveau remap : l'appelant doit donc avoir créé du mouvement
+/// (nœuds ajoutés puis supprimés) entre deux permutations.
+fn permuter_par_le_writer(store: &SubstrateStore) {
+    store.flush().expect("flush avant la permutation du writer");
+    // Un agencement marqué trié rend `bulk_sort_by_hilbert` idempotent (retour sans
+    // remap) : on force la reprise du tri pour que le témoin soit discriminant.
+    store.invalidate_layout_flag();
+    store
+        .writer()
+        .bulk_sort_by_hilbert(store.slot_high_water(), store.edge_slot_high_water(), 6, 32)
+        .expect("la permutation du writer doit aboutir pour que le témoin soit discriminant");
+    store.flush().expect("flush après la permutation du writer");
+}
+
+/// Ajoute des nœuds puis en supprime la moitié : le prochain remap déplace des slots.
+fn remuer_les_slots(store: &SubstrateStore) {
+    let ids: Vec<NodeId> = (0..20_i64)
+        .map(|i| {
+            let n = store.create_node(&["L"]);
+            store.set_node_property(n, "n", Value::Int64(100 + i));
+            n
+        })
+        .collect();
+    for n in ids.iter().step_by(2) {
+        assert!(store.delete_node(*n), "suppression de la fixture");
+    }
+}
+
+/// La publication est refusée (échec CERTAIN), pour la bonne raison, sans publier.
+fn publication_refusee_apres_permutation(prep: obrain_substrate::store::CreationPreparee<'_>) {
+    let echec = prep
+        .publier()
+        .expect_err("la publication doit être refusée après une permutation du writer");
+    assert!(
+        !echec.est_incertain(),
+        "aucun TxCommit n'a été tenté : l'échec est certain : {echec:?}"
+    );
+    let message = echec.erreur().to_string();
+    assert!(
+        message.contains("permutation de slots"),
+        "refus pour une autre raison : {message}"
+    );
+}
+
+#[test]
+fn t14a_permutation_du_writer_sans_remap_anterieur_refuse_la_publication() {
+    let td = tempfile::tempdir().unwrap();
+    let base = td.path().join("base");
+    let store = SubstrateStore::create(&base).unwrap();
+    vingt_noeuds_dont_dix_supprimes(&store);
+    let prep = store
+        .preparer_creation_anonyme(&[LABEL], &ecritures(), ModePublication::Strict)
+        .expect("preparer");
+
+    // Aucune permutation n'existait à la préparation : elle capture `None`, et le
+    // writer en publie une (`Some`) avant la publication.
+    permuter_par_le_writer(&store);
+    publication_refusee_apres_permutation(prep);
+
+    assert!(
+        store.nodes_by_label(LABEL).is_empty(),
+        "une naissance refusée ne doit pas être visible"
+    );
+}
+
+#[test]
+fn t14b_permutation_du_writer_apres_un_remap_anterieur_refuse_la_publication() {
+    let td = tempfile::tempdir().unwrap();
+    let base = td.path().join("base");
+    let store = SubstrateStore::create(&base).unwrap();
+    vingt_noeuds_dont_dix_supprimes(&store);
+    // Un remap PAR L'API existe déjà à la préparation : elle capture `Some`.
+    store
+        .repermuter_par_hilbert(6, 32)
+        .expect("remap préalable, sans préparation en vol");
+    let prep = store
+        .preparer_creation_anonyme(&[LABEL], &ecritures(), ModePublication::Strict)
+        .expect("preparer");
+
+    // Une AUTRE permutation (autre `Arc`) est publiée par le writer, après du mouvement.
+    remuer_les_slots(&store);
+    permuter_par_le_writer(&store);
+    publication_refusee_apres_permutation(prep);
+
+    assert!(store.nodes_by_label(LABEL).is_empty());
+}
+
+#[test]
+fn t14c_remap_anterieur_inchange_la_publication_aboutit() {
+    let td = tempfile::tempdir().unwrap();
+    let base = td.path().join("base");
+    let store = SubstrateStore::create(&base).unwrap();
+    vingt_noeuds_dont_dix_supprimes(&store);
+    store
+        .repermuter_par_hilbert(6, 32)
+        .expect("remap préalable, sans préparation en vol");
+    let ecr = ecritures();
+    let prep = store
+        .preparer_creation_anonyme(&[LABEL], &ecr, ModePublication::Strict)
+        .expect("preparer");
+    let rf = prep.reference_tentative();
+
+    // Même permutation à la publication qu'à la préparation (même `Arc`) : rien à refuser.
+    prep.publier().expect("publier");
+    verifier_integrale(&store, &rf, &ecr, "après un remap antérieur inchangé");
+    assert_eq!(store.nodes_by_label(LABEL).len(), 1);
+}
+
+// ---------------------------------------------------------------------------
 // T12 — poignées multiples du MÊME répertoire dans ce processus
 // ---------------------------------------------------------------------------
 
