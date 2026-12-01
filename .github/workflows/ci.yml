@@ -270,6 +270,8 @@ jobs:
         run: python3 scripts/test_couverture_code_neuf.py
       - name: Le badge de couverture est lui-même testé (valeurs et refus)
         run: python3 scripts/test_couverture_badge.py
+      - name: Le sélecteur de périmètre est lui-même testé (cas négatifs compris)
+        run: python3 scripts/test_perimetre_couverture.py
       - name: Répertoire temporaire du job (balayage, espace, TMPDIR)
         run: |
           # Runner hébergé (ubuntu-latest) : ~14 Go libres d'origine. On rend les
@@ -301,14 +303,29 @@ jobs:
       # debug/deps et échouait sur « not found object files » (runner n1, 22/11/2026).
       - name: Outil (cargo-llvm-cov, version épinglée)
         run: cargo install cargo-llvm-cov --locked --version 0.9.1
+      # PÉRIMÈTRE MESURÉ = les crates qui ALIMENTENT le rapport, pas tout le
+      # workspace. Le rapport exclut déjà `/bindings/` et `/obrain-web/`
+      # (COUVERTURE_EXCLUS) ; `--workspace` les compilait et les testait pour
+      # rien (web wasm + 4 bindings FFI : napi, pyo3, wasm-bindgen — les plus
+      # chères), deux fois. On mesure donc uniquement `scripts/perimetre_couverture.py`,
+      # ce qui garde le rapport BIT-À-BIT identique (mêmes fichiers) tout en
+      # retirant ces 5 crates de la compilation instrumentée. Le plancher global,
+      # les sentinelles et le code neuf s'appliquent sur ce même périmètre.
+      - name: Périmètre de mesure (crates qui alimentent le rapport)
+        id: perimetre
+        run: |
+          SCOPE=$(python3 scripts/perimetre_couverture.py Cargo.toml)
+          if [ -z "$SCOPE" ]; then SCOPE="--workspace"; fi
+          echo "scope=$SCOPE" >> "$GITHUB_OUTPUT"
+          echo "périmètre de mesure : $SCOPE"
       - name: Mesure, profil 1/2 — features par défaut
         run: |
           ulimit -n 8192
-          cargo llvm-cov --no-report --workspace --ignore-run-fail
+          cargo llvm-cov --no-report ${{ steps.perimetre.outputs.scope }} --ignore-run-fail
       - name: Mesure, profil 2/2 — toutes les features
         run: |
           ulimit -n 8192
-          cargo llvm-cov --no-report --workspace --all-features --ignore-run-fail
+          cargo llvm-cov --no-report ${{ steps.perimetre.outputs.scope }} --all-features --ignore-run-fail
       - name: Rapport fusionné (lcov)
         run: |
           cargo llvm-cov report --ignore-filename-regex "$COUVERTURE_EXCLUS" \
