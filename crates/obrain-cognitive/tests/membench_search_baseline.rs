@@ -68,9 +68,9 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use obrain_common::types::NodeId;
 use obrain_cognitive::activation::{SpreadConfig, SynapseActivationSource, spread};
 use obrain_cognitive::{SearchConfig, SearchPipeline, SearchWeights, SynapseConfig, SynapseStore};
+use obrain_common::types::NodeId;
 
 // ---------------------------------------------------------------------------
 // Corpus & queries (copied verbatim from the M1 membench harness so the
@@ -224,9 +224,9 @@ fn reciprocal_rank(ranked: &[NodeId], gold: &[NodeId]) -> f64 {
 /// Stopwords dropped from tokens so the lexical surrogate isn't swamped by
 /// function words.
 const STOPWORDS: &[&str] = &[
-    "the", "a", "an", "of", "and", "in", "is", "was", "were", "by", "to", "for",
-    "with", "at", "on", "did", "who", "what", "which", "his", "her", "their",
-    "he", "she", "it", "its", "from", "as", "that", "this", "into", "later",
+    "the", "a", "an", "of", "and", "in", "is", "was", "were", "by", "to", "for", "with", "at",
+    "on", "did", "who", "what", "which", "his", "her", "their", "he", "she", "it", "its", "from",
+    "as", "that", "this", "into", "later",
 ];
 
 fn tokenize(text: &str) -> Vec<String> {
@@ -363,8 +363,7 @@ where
         // equal-score ties would resolve in HashMap iteration order and make
         // recall@k flap between runs. Re-sort with a stable secondary key
         // (node_id ascending) — same convention as the M1 harness.
-        let mut scored: Vec<(f64, NodeId)> =
-            results.iter().map(|r| (r.score, r.node_id)).collect();
+        let mut scored: Vec<(f64, NodeId)> = results.iter().map(|r| (r.score, r.node_id)).collect();
         scored.sort_by(|a, b| {
             b.0.partial_cmp(&a.0)
                 .unwrap_or(Ordering::Equal)
@@ -411,7 +410,14 @@ where
 
     println!(
         "\n  [{}] AGGREGATE (n={}): recall@1={:.3} recall@5={:.3} recall@10={:.3} MRR={:.3} multihop_success={:.3} (of {} multihop)",
-        label, m.n, m.recall_at_1, m.recall_at_5, m.recall_at_10, m.mrr, m.multihop_success, m.multihop_n
+        label,
+        m.n,
+        m.recall_at_1,
+        m.recall_at_5,
+        m.recall_at_10,
+        m.mrr,
+        m.multihop_success,
+        m.multihop_n
     );
     m
 }
@@ -419,7 +425,16 @@ where
 fn journal(corpus: &str, label: &str, variant: &str, m: &Metrics, path: &str) {
     let json = format!(
         "{{\"bench\":\"membench_search\",\"variant\":\"{}\",\"label\":\"{}\",\"corpus\":\"{}\",\"n\":{},\"recall_at_1\":{:.4},\"recall_at_5\":{:.4},\"recall_at_10\":{:.4},\"mrr\":{:.4},\"multihop_success\":{:.4},\"multihop_n\":{}}}",
-        variant, label, corpus, m.n, m.recall_at_1, m.recall_at_5, m.recall_at_10, m.mrr, m.multihop_success, m.multihop_n
+        variant,
+        label,
+        corpus,
+        m.n,
+        m.recall_at_1,
+        m.recall_at_5,
+        m.recall_at_10,
+        m.mrr,
+        m.multihop_success,
+        m.multihop_n
     );
     let _ = std::fs::write(path, &json);
     println!("  report → {path}");
@@ -628,7 +643,11 @@ fn load_jsonl(path: &str) -> Option<ExternalCorpus> {
             match v.get("type").and_then(|t| t.as_str()) {
                 Some("passage") => {
                     let k = v.get("key")?.as_str()?.to_string();
-                    let t = v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let t = v
+                        .get("text")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     keys.push(k);
                     texts.push(t);
                 }
@@ -905,7 +924,10 @@ fn multihop_chain_diagnostic() {
     );
 
     let rank_of = |ranked: &[NodeId], gold: &[NodeId]| -> (usize, usize) {
-        let in10 = gold.iter().filter(|g| ranked.iter().take(10).any(|r| r == *g)).count();
+        let in10 = gold
+            .iter()
+            .filter(|g| ranked.iter().take(10).any(|r| r == *g))
+            .count();
         (in10, gold.len())
     };
 
@@ -915,10 +937,18 @@ fn multihop_chain_diagnostic() {
     );
 
     for (label, weights, limit) in [
-        ("composite   (0.3/0.3/0.3/0.1)", SearchWeights::default(), 10usize),
+        (
+            "composite   (0.3/0.3/0.3/0.1)",
+            SearchWeights::default(),
+            10usize,
+        ),
         ("composite   graines=50", SearchWeights::default(), 50),
         ("composite   graines=200", SearchWeights::default(), 200),
-        ("synapse-seule (0,0,0,1) g=50", SearchWeights::new(0.0, 0.0, 0.0, 1.0), 50),
+        (
+            "synapse-seule (0,0,0,1) g=50",
+            SearchWeights::new(0.0, 0.0, 0.0, 1.0),
+            50,
+        ),
         // Balayage du poids synaptique à graines constantes (50) : la courbe
         // dit si le levier est une pondération ou l'architecture.
     ]
@@ -931,17 +961,32 @@ fn multihop_chain_diagnostic() {
     .chain(
         if std::env::var("OBRAIN_DIAG_SWEEP").is_ok() {
             vec![
-                ("balayage sim/syn 0.9/0.1", SearchWeights::new(0.9, 0.0, 0.0, 0.1), 50usize),
-                ("balayage sim/syn 0.7/0.3", SearchWeights::new(0.7, 0.0, 0.0, 0.3), 50),
-                ("balayage sim/syn 0.5/0.5", SearchWeights::new(0.5, 0.0, 0.0, 0.5), 50),
-                ("balayage sim/syn 0.3/0.7", SearchWeights::new(0.3, 0.0, 0.0, 0.7), 50),
+                (
+                    "balayage sim/syn 0.9/0.1",
+                    SearchWeights::new(0.9, 0.0, 0.0, 0.1),
+                    50usize,
+                ),
+                (
+                    "balayage sim/syn 0.7/0.3",
+                    SearchWeights::new(0.7, 0.0, 0.0, 0.3),
+                    50,
+                ),
+                (
+                    "balayage sim/syn 0.5/0.5",
+                    SearchWeights::new(0.5, 0.0, 0.0, 0.5),
+                    50,
+                ),
+                (
+                    "balayage sim/syn 0.3/0.7",
+                    SearchWeights::new(0.3, 0.0, 0.0, 0.7),
+                    50,
+                ),
             ]
         } else {
             vec![]
         }
         .into_iter(),
-    )
-    {
+    ) {
         let mut pipeline = SearchPipeline::new().with_synapse_store(Arc::clone(&synapse));
         let cfg = SearchConfig {
             weights,
@@ -1029,7 +1074,10 @@ fn multihop_chain_diagnostic() {
                 act_sizes.last().copied().unwrap_or(0)
             ),
             format!("{:.0}%", 100.0 * reached_one as f64 / n),
-            format!("{:.0}%", 100.0 * gold_in10_total as f64 / gold_total.max(1) as f64),
+            format!(
+                "{:.0}%",
+                100.0 * gold_in10_total as f64 / gold_total.max(1) as f64
+            ),
             format!("{:.0}%", 100.0 * all_in10 as f64 / n),
         );
         println!(
@@ -1120,9 +1168,9 @@ fn multihop_chain_diagnostic() {
             .with_decay_factor(cfg.synapse_decay_factor);
         let source = SynapseActivationSource::new(Arc::clone(&synapse));
 
-        let mut buried = 0usize;      // gold atteint mais hors top-10
+        let mut buried = 0usize; // gold atteint mais hors top-10
         let mut would_enter = 0usize; // ... qui rentrerait avec sim héritée (borne haute)
-        let mut already = 0usize;     // gold déjà dans le top-10
+        let mut already = 0usize; // gold déjà dans le top-10
         let mut never_reached = 0usize;
 
         for &qi in &sample {
@@ -1187,7 +1235,11 @@ fn multihop_chain_diagnostic() {
 
         println!(
             "\n  (c) similarité héritée — BORNE HAUTE (meilleure similarité de graine) :\n      gold déjà en top-10 : {already} | atteints mais enterrés : {buried} | jamais atteints : {never_reached}\n      dont rentreraient en top-10 avec sim héritée : {would_enter}/{buried} ({:.0}% des enterrés)",
-            if buried > 0 { 100.0 * would_enter as f64 / buried as f64 } else { 0.0 }
+            if buried > 0 {
+                100.0 * would_enter as f64 / buried as f64
+            } else {
+                0.0
+            }
         );
     }
 }

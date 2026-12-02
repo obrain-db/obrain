@@ -415,8 +415,22 @@ fn hierarchy_depth_report() {
     let cfg = LeidenConfig::default();
 
     for (label, n, k, avg_deg, mu, seed0) in [
-        ("SBM μ=0.1 (n=1000, k=10, avg_deg=20)", 1000u32, 10u32, 20.0, 0.1, 0xC0DE_0000u64),
-        ("LFR-like μ=0.3 (n=400, k=8, avg_deg=16)", 400, 8, 16.0, 0.3, 0xBEEF_0000),
+        (
+            "SBM μ=0.1 (n=1000, k=10, avg_deg=20)",
+            1000u32,
+            10u32,
+            20.0,
+            0.1,
+            0xC0DE_0000u64,
+        ),
+        (
+            "LFR-like μ=0.3 (n=400, k=8, avg_deg=16)",
+            400,
+            8,
+            16.0,
+            0.3,
+            0xBEEF_0000,
+        ),
     ] {
         eprintln!("\n=== {label} — hiérarchie d'agrégation ===");
         let mut depths = Vec::new();
@@ -441,7 +455,9 @@ fn hierarchy_depth_report() {
                 .iter()
                 .map(|p| modularity(&g, p, cfg.resolution))
                 .collect();
-            let round3 = |v: &[f64]| -> Vec<f64> { v.iter().map(|x| (x * 1000.0).round() / 1000.0).collect() };
+            let round3 = |v: &[f64]| -> Vec<f64> {
+                v.iter().map(|x| (x * 1000.0).round() / 1000.0).collect()
+            };
 
             eprintln!(
                 "  seed={seed}: depth={} communities={:?} NMI={:?} Q={:?}",

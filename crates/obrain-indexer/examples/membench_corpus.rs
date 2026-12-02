@@ -23,7 +23,7 @@
 //! banc re-numérote les passages dans l'ordre du fichier (key → NodeId(i)),
 //! exactement comme le mode embarqué.
 
-use obrain_indexer::index::{index_repository, IndexOptions};
+use obrain_indexer::index::{IndexOptions, index_repository};
 use obrain_indexer::schema::{EdgeKind, NodeKind};
 use std::collections::{HashMap, HashSet};
 use std::io::BufWriter;
@@ -50,9 +50,9 @@ const SYMBOL_KINDS: &[NodeKind] = &[
 /// nom qui est un mot vide ne matche jamais lexicalement (le banc le filtre) ;
 /// l'exclure évite de générer un gold introuvable.
 const STOPWORDS: &[&str] = &[
-    "the", "a", "an", "of", "and", "in", "is", "was", "were", "by", "to", "for",
-    "with", "at", "on", "did", "who", "what", "which", "his", "her", "their",
-    "he", "she", "it", "its", "from", "as", "that", "this", "into", "later",
+    "the", "a", "an", "of", "and", "in", "is", "was", "were", "by", "to", "for", "with", "at",
+    "on", "did", "who", "what", "which", "his", "her", "their", "he", "she", "it", "its", "from",
+    "as", "that", "this", "into", "later",
 ];
 
 /// Tokenise en minuscules sur les frontières non alphanumériques (sans filtre
@@ -89,17 +89,17 @@ fn node_text(n: &obrain_indexer::graph::Node) -> String {
 }
 
 struct Generated {
-    passages: Vec<(String, String)>,       // (key, text) — tous les nœuds
-    bridges: Vec<(String, String)>,        // arêtes CALLS/DEFINES/DEFINES_METHOD
-    queries: Vec<Query>,                   // requêtes
-    counts: HashMap<String, usize>,        // stats par type de requête
+    passages: Vec<(String, String)>, // (key, text) — tous les nœuds
+    bridges: Vec<(String, String)>,  // arêtes CALLS/DEFINES/DEFINES_METHOD
+    queries: Vec<Query>,             // requêtes
+    counts: HashMap<String, usize>,  // stats par type de requête
 }
 
 struct Query {
     question: String,
     gold_keys: Vec<String>,
     hops: usize,
-    gold_texts: Vec<(String, String)>,     // key + text inline (spec)
+    gold_texts: Vec<(String, String)>, // key + text inline (spec)
 }
 
 fn main() {
@@ -296,7 +296,8 @@ fn generate(g: &obrain_indexer::graph::CodeGraph, target_queries: usize) -> Gene
 
     // 1. Multi-sauts : « quels symboles {name} appelle-t-il ? » — gold = callees.
     for id in strided_sample(&multihop_cands, multihop_target) {
-        let name = g.node(obrain_indexer::graph::NodeId(id))
+        let name = g
+            .node(obrain_indexer::graph::NodeId(id))
             .and_then(|n| n.props.name.clone())
             .unwrap_or_default();
         let mut uniq: Vec<u64> = Vec::new();
@@ -323,7 +324,8 @@ fn generate(g: &obrain_indexer::graph::CodeGraph, target_queries: usize) -> Gene
 
     // 2. Nom de symbole.
     for id in strided_sample(&symbol_cands, sym_target) {
-        let name = g.node(obrain_indexer::graph::NodeId(id))
+        let name = g
+            .node(obrain_indexer::graph::NodeId(id))
             .and_then(|n| n.props.name.clone())
             .unwrap_or_default();
         queries.push(Query {
@@ -337,7 +339,8 @@ fn generate(g: &obrain_indexer::graph::CodeGraph, target_queries: usize) -> Gene
 
     // 3. Chemin de fichier.
     for id in strided_sample(&file_cands, file_target) {
-        let fp = g.node(obrain_indexer::graph::NodeId(id))
+        let fp = g
+            .node(obrain_indexer::graph::NodeId(id))
             .and_then(|n| n.props.file_path.clone())
             .unwrap_or_default();
         queries.push(Query {
@@ -351,7 +354,8 @@ fn generate(g: &obrain_indexer::graph::CodeGraph, target_queries: usize) -> Gene
 
     // 4. « Où est défini X ? » — gold = fichier contenant la définition.
     for id in strided_sample(&defined_cands, def_target) {
-        let name = g.node(obrain_indexer::graph::NodeId(id))
+        let name = g
+            .node(obrain_indexer::graph::NodeId(id))
             .and_then(|n| n.props.name.clone())
             .unwrap_or_default();
         let file_id = def_file.get(&id).copied().unwrap_or(id);
@@ -359,7 +363,10 @@ fn generate(g: &obrain_indexer::graph::CodeGraph, target_queries: usize) -> Gene
             question: format!("In which file is {name} defined?"),
             gold_keys: vec![keys[file_id as usize].clone()],
             hops: 1,
-            gold_texts: vec![(keys[file_id as usize].clone(), texts[file_id as usize].clone())],
+            gold_texts: vec![(
+                keys[file_id as usize].clone(),
+                texts[file_id as usize].clone(),
+            )],
         });
         *counts.entry("defined-in".into()).or_default() += 1;
     }
@@ -401,4 +408,3 @@ fn document_frequency(texts: &[String]) -> HashMap<String, usize> {
     }
     df
 }
-

@@ -1211,7 +1211,10 @@ fn procedure_result_to_algorithm_result(
 fn build_community_graph(
     store: &dyn GraphStore,
     edge_types: &HashSet<String>,
-) -> (obrain_cognitive::community::Graph, Vec<obrain_common::types::NodeId>) {
+) -> (
+    obrain_cognitive::community::Graph,
+    Vec<obrain_common::types::NodeId>,
+) {
     use obrain_common::types::NodeId;
     use obrain_core::graph::Direction;
     use std::collections::HashMap;
@@ -1258,7 +1261,9 @@ fn build_community_graph(
 /// `resolution` (float, default 1.0; non-finite or negative values fall back to
 /// the default). `refinement_gamma` keeps its default (1.0).
 #[cfg(feature = "cognitive-community")]
-fn leiden_config_from(arguments: &[LogicalExpression]) -> obrain_cognitive::community::LeidenConfig {
+fn leiden_config_from(
+    arguments: &[LogicalExpression],
+) -> obrain_cognitive::community::LeidenConfig {
     let mut cfg = obrain_cognitive::community::LeidenConfig::default();
     if let Some(max_levels) = extract_map_int(arguments.first(), "max_levels") {
         cfg.max_levels = max_levels.max(0) as usize;

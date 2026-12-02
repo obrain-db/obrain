@@ -162,7 +162,12 @@ fn report(path: &Path) -> Result<(), String> {
     let leiden_elapsed = t_leiden.elapsed();
 
     let counts = h.num_communities();
-    println!("Leiden: depth={} communities={:?} ({:.2?})", h.depth(), counts, leiden_elapsed);
+    println!(
+        "Leiden: depth={} communities={:?} ({:.2?})",
+        h.depth(),
+        counts,
+        leiden_elapsed
+    );
 
     if h.levels.is_empty() {
         println!("  (aucun niveau — graphe vide)");
@@ -173,7 +178,11 @@ fn report(path: &Path) -> Result<(), String> {
         let sizes = community_sizes(level);
         let (min, med, max, top10) = summarize(&sizes);
         let fin = if i == 0 { "  ← le plus fin" } else { "" };
-        let grossier = if i + 1 == h.levels.len() { "  ← le plus grossier" } else { "" };
+        let grossier = if i + 1 == h.levels.len() {
+            "  ← le plus grossier"
+        } else {
+            ""
+        };
         println!(
             "  niveau {i}: K={:<8} tailles min={} médiane={} max={} top10={:?}{fin}{grossier}",
             counts[i], min, med, max, top10,
@@ -195,9 +204,9 @@ fn realgraph_hierarchy_report() {
                 eprintln!("  ERREUR graphe de validation: {e}");
             }
         }
-        Err(_) => eprintln!(
-            "OBRAIN_REALGRAPH_DB_SMALL non défini : validation petit graphe sautée"
-        ),
+        Err(_) => {
+            eprintln!("OBRAIN_REALGRAPH_DB_SMALL non défini : validation petit graphe sautée")
+        }
     }
 
     match std::env::var("OBRAIN_REALGRAPH_DB") {
@@ -236,8 +245,8 @@ fn bridge_handles_empty_store() {
 /// et Leiden n'y panique pas non plus.
 #[test]
 fn bridge_handles_edgeless_graph() {
-    use obrain_substrate::{NodeRecord, SubstrateFile, Writer};
     use obrain_substrate::wal_io::SyncMode;
+    use obrain_substrate::{NodeRecord, SubstrateFile, Writer};
 
     let td = tempfile::tempdir().unwrap();
     let sub_path = td.path().join("kb");

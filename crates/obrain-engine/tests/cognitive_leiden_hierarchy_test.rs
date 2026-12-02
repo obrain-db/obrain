@@ -28,8 +28,10 @@ fn id_of(db: &obrain_engine::ObrainDB, name: &str) -> i64 {
 fn two_disjoint_edges() -> obrain_engine::ObrainDB {
     let db = obrain_engine::ObrainDB::new_in_memory();
     let s = db.session();
-    s.execute("CREATE (:Node {name:'a'}), (:Node {name:'b'}), (:Node {name:'c'}), (:Node {name:'d'})")
-        .expect("create nodes");
+    s.execute(
+        "CREATE (:Node {name:'a'}), (:Node {name:'b'}), (:Node {name:'c'}), (:Node {name:'d'})",
+    )
+    .expect("create nodes");
     s.execute("MATCH (a:Node {name:'a'}), (b:Node {name:'b'}) CREATE (a)-[:E]->(b)")
         .expect("edge a-b");
     s.execute("MATCH (c:Node {name:'c'}), (d:Node {name:'d'}) CREATE (c)-[:E]->(d)")
@@ -76,15 +78,30 @@ fn hierarchy_two_disjoint_edges_is_predictable() {
 
     // Both levels: A and B in one community, C and D in the other.
     for level in 0..2i64 {
-        assert_eq!(map.get(&(level, a)), map.get(&(level, b)), "level {level}: A/B together");
-        assert_eq!(map.get(&(level, c)), map.get(&(level, d)), "level {level}: C/D together");
-        assert_ne!(map.get(&(level, a)), map.get(&(level, c)), "level {level}: A≠C");
+        assert_eq!(
+            map.get(&(level, a)),
+            map.get(&(level, b)),
+            "level {level}: A/B together"
+        );
+        assert_eq!(
+            map.get(&(level, c)),
+            map.get(&(level, d)),
+            "level {level}: C/D together"
+        );
+        assert_ne!(
+            map.get(&(level, a)),
+            map.get(&(level, c)),
+            "level {level}: A≠C"
+        );
     }
 
     // Community ids are normalized per level to 0..num_communities.
     let level0_communities: std::collections::HashSet<i64> =
         (0..2).filter_map(|l| map.get(&(l, a)).copied()).collect();
-    assert!(level0_communities.iter().all(|&c| c >= 0), "communities normalized ≥ 0");
+    assert!(
+        level0_communities.iter().all(|&c| c >= 0),
+        "communities normalized ≥ 0"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -124,8 +141,7 @@ fn summary_two_disjoint_edges_reports_levels_and_sizes() {
         .collect();
 
     for level in 0..2i64 {
-        let (num_communities, min_size, median_size, max_size, modularity) =
-            by_level[&level];
+        let (num_communities, min_size, median_size, max_size, modularity) = by_level[&level];
         assert_eq!(num_communities, 2, "level {level}: 2 components");
         assert_eq!(min_size, 2, "level {level}: smallest community has 2 nodes");
         assert_eq!(median_size, 2, "level {level}: median size 2");
@@ -177,7 +193,11 @@ fn single_node_yields_one_level_one_community() {
 
     let map = hierarchy_map(&db, "{max_levels: 16}");
     assert_eq!(map.len(), 1, "single node → exactly one (level, node) row");
-    assert_eq!(map.get(&(0, solo)), Some(&0), "the single node is community 0 at level 0");
+    assert_eq!(
+        map.get(&(0, solo)),
+        Some(&0),
+        "the single node is community 0 at level 0"
+    );
 
     let r = db
         .session()
@@ -205,8 +225,10 @@ fn edge_types_filter_restricts_the_graph() {
     // isolated singletons — 3 communities at level 0 (A/B together, C, D).
     let db = obrain_engine::ObrainDB::new_in_memory();
     let s = db.session();
-    s.execute("CREATE (:Node {name:'a'}), (:Node {name:'b'}), (:Node {name:'c'}), (:Node {name:'d'})")
-        .expect("create nodes");
+    s.execute(
+        "CREATE (:Node {name:'a'}), (:Node {name:'b'}), (:Node {name:'c'}), (:Node {name:'d'})",
+    )
+    .expect("create nodes");
     s.execute("MATCH (a:Node {name:'a'}), (b:Node {name:'b'}) CREATE (a)-[:E]->(b)")
         .expect("edge a-b E");
     s.execute("MATCH (c:Node {name:'c'}), (d:Node {name:'d'}) CREATE (c)-[:F]->(d)")
