@@ -852,7 +852,14 @@ fn metric_reciprocal_rank_positions() {
 /// par voisin hors substrate ; tout le jeu prendrait des dizaines de minutes).
 #[test]
 fn multihop_chain_diagnostic() {
-    const SAMPLE: usize = 30;
+    // 30 par défaut (parcours synaptique O(S) par voisin hors substrate).
+    // OBRAIN_DIAG_ALL=1 passe les 333 multi-sauts — le calcul passe de ~90 s
+    // à ~15 min, à lancer en tâche de fond.
+    let sample_size: usize = if std::env::var("OBRAIN_DIAG_ALL").is_ok() {
+        usize::MAX
+    } else {
+        30
+    };
 
     let Ok(path) = std::env::var("OBRAIN_MEMBENCH_JSONL") else {
         println!("\n=== multihop diagnostic — OBRAIN_MEMBENCH_JSONL unset, skipping ===");
@@ -888,7 +895,7 @@ fn multihop_chain_diagnostic() {
         .enumerate()
         .filter(|(_, h)| **h >= 2)
         .map(|(i, _)| i)
-        .take(SAMPLE)
+        .take(sample_size)
         .collect();
 
     println!(
@@ -914,11 +921,27 @@ fn multihop_chain_diagnostic() {
         ("synapse-seule (0,0,0,1) g=50", SearchWeights::new(0.0, 0.0, 0.0, 1.0), 50),
         // Balayage du poids synaptique à graines constantes (50) : la courbe
         // dit si le levier est une pondération ou l'architecture.
-        ("balayage sim/syn 0.9/0.1", SearchWeights::new(0.9, 0.0, 0.0, 0.1), 50),
-        ("balayage sim/syn 0.7/0.3", SearchWeights::new(0.7, 0.0, 0.0, 0.3), 50),
-        ("balayage sim/syn 0.5/0.5", SearchWeights::new(0.5, 0.0, 0.0, 0.5), 50),
-        ("balayage sim/syn 0.3/0.7", SearchWeights::new(0.3, 0.0, 0.0, 0.7), 50),
-    ] {
+    ]
+    .into_iter()
+    .filter(|(label, _, _)| {
+        // Les balayages coûtent un parcours synaptique complet par requête :
+        // sur 333 requêtes ils sont réservés au mode complet.
+        !label.starts_with("balayage") || std::env::var("OBRAIN_DIAG_ALL").is_err()
+    })
+    .chain(
+        if std::env::var("OBRAIN_DIAG_SWEEP").is_ok() {
+            vec![
+                ("balayage sim/syn 0.9/0.1", SearchWeights::new(0.9, 0.0, 0.0, 0.1), 50usize),
+                ("balayage sim/syn 0.7/0.3", SearchWeights::new(0.7, 0.0, 0.0, 0.3), 50),
+                ("balayage sim/syn 0.5/0.5", SearchWeights::new(0.5, 0.0, 0.0, 0.5), 50),
+                ("balayage sim/syn 0.3/0.7", SearchWeights::new(0.3, 0.0, 0.0, 0.7), 50),
+            ]
+        } else {
+            vec![]
+        }
+        .into_iter(),
+    )
+    {
         let mut pipeline = SearchPipeline::new().with_synapse_store(Arc::clone(&synapse));
         let cfg = SearchConfig {
             weights,
@@ -1019,7 +1042,7 @@ fn multihop_chain_diagnostic() {
     // l'expansion ? Même graines (50), même profondeur, même décroissance :
     // seul le plafond change. Si le taux d'atteinte ne bouge pas, le breaker
     // est un faux coupable.
-    {
+    if std::env::var("OBRAIN_DIAG_UNBOUNDED").is_ok() {
         let mut cfg_unbounded = SpreadConfig::default()
             .with_max_hops(50u32.min(2))
             .with_decay_factor(0.5);
@@ -1071,6 +1094,100 @@ fn multihop_chain_diagnostic() {
             sizes.last().copied().unwrap_or(0),
             100.0 * one as f64 / n,
             100.0 * all as f64 / n
+        );
+    }
+
+    // (c) SIMILARITÉ HÉRITÉE — borne haute.
+    //
+    // `compute_synapse_signal` insère les nœuds découverts avec sim = 0.0 :
+    // leur terme de similarité est structurellement absent. On ne peut pas
+    // mesurer « ce qui se passerait si on l'héritait » sans toucher au
+    // pipeline — mais on peut calculer une BORNE HAUTE : donner à chaque
+    // nœud découvert la MEILLEURE similarité de graine de la requête. Aucune
+    // règle d'héritage réaliste ne fera mieux. Si même cette borne n'améliore
+    // rien, l'héritage est mort et la cause est ailleurs (normalisation,
+    // ou absence de signal).
+    {
+        let limit = 50usize;
+        let mut pipeline = SearchPipeline::new().with_synapse_store(Arc::clone(&synapse));
+        let cfg = SearchConfig {
+            weights: SearchWeights::default(),
+            limit,
+            ..Default::default()
+        };
+        let spread_cfg = SpreadConfig::default()
+            .with_max_hops(cfg.synapse_max_hops)
+            .with_decay_factor(cfg.synapse_decay_factor);
+        let source = SynapseActivationSource::new(Arc::clone(&synapse));
+
+        let mut buried = 0usize;      // gold atteint mais hors top-10
+        let mut would_enter = 0usize; // ... qui rentrerait avec sim héritée (borne haute)
+        let mut already = 0usize;     // gold déjà dans le top-10
+        let mut never_reached = 0usize;
+
+        for &qi in &sample {
+            let gold: Vec<NodeId> = c.gold_key_sets[qi]
+                .iter()
+                .map(|k| key_to_node[k.as_str()])
+                .collect();
+            let mut cache = SimCache {
+                pre: &precomputed,
+                last_q: String::new(),
+                last_qtf: HashMap::new(),
+                last_qnorm: 0.0,
+            };
+            let mut cands: Vec<(NodeId, f64)> = (0..n_passages)
+                .map(|i| (NodeId::new(i as u64), cache.sim(&c.questions[qi], i)))
+                .collect();
+            cands.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(Ordering::Equal)
+                    .then(a.0.0.cmp(&b.0.0))
+            });
+            let seeds: Vec<(NodeId, f64)> = cands
+                .iter()
+                .take(limit.max(5))
+                .map(|&(nid, s)| (nid, s.clamp(0.0, 1.0)))
+                .collect();
+            let best_seed_sim = seeds.first().map(|&(_, s)| s).unwrap_or(0.0);
+            let act = spread(&seeds, &source, &spread_cfg);
+            let max_act = act.values().copied().fold(0.0_f64, f64::max);
+
+            let results = pipeline.search(&cands, &cfg);
+            let mut scored: Vec<(f64, NodeId)> =
+                results.iter().map(|r| (r.score, r.node_id)).collect();
+            scored.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(Ordering::Equal)
+                    .then(a.1.0.cmp(&b.1.0))
+            });
+            let threshold = scored.get(9).map(|x| x.0).unwrap_or(f64::INFINITY);
+
+            for g in &gold {
+                if scored.iter().take(10).any(|(_, id)| id == g) {
+                    already += 1;
+                    continue;
+                }
+                let Some(&a) = act.get(g) else {
+                    never_reached += 1;
+                    continue;
+                };
+                buried += 1;
+                if max_act <= 0.0 {
+                    continue;
+                }
+                let syn = (a / max_act).clamp(0.0, 1.0);
+                // Poids par défaut normalisés : 0.3 / 0.3 / 0.3 / 0.1.
+                let cf = 0.3 * best_seed_sim + 0.1 * syn;
+                if cf > threshold {
+                    would_enter += 1;
+                }
+            }
+        }
+
+        println!(
+            "\n  (c) similarité héritée — BORNE HAUTE (meilleure similarité de graine) :\n      gold déjà en top-10 : {already} | atteints mais enterrés : {buried} | jamais atteints : {never_reached}\n      dont rentreraient en top-10 avec sim héritée : {would_enter}/{buried} ({:.0}% des enterrés)",
+            if buried > 0 { 100.0 * would_enter as f64 / buried as f64 } else { 0.0 }
         );
     }
 }
