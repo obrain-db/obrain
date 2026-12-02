@@ -23,10 +23,29 @@ use std::time::{Duration, Instant};
 
 use obrain_common::types::{NodeId, PropertyKey, Value};
 use obrain_core::graph::traits::{GraphStore, GraphStoreMut};
+use obrain_substrate::store::EcrivainOuverture;
 use obrain_substrate::{
     IntegriteTentative, IssuePublication, ModePublication, ReferenceTentative, ResolutionEffet,
     ResolutionTentative, SubstrateStore,
 };
+
+/// L'identité d'écrivain PARTAGÉE par l'enfant et le parent : le child écrit,
+/// le parent résout, et `ResolutionTentative::auteur_resolvant()` est le
+/// `writer_id` du store QUI RÉSOUT. Depuis #334 (pièce 0) un store ne déduit
+/// plus son identité du répertoire de la base : sans cette déclaration
+/// commune, l'enfant et le parent seraient deux écrivains distincts et
+/// l'assertion « autorité résolvante = auteur de la référence » ne mesurerait
+/// plus la même chose des deux côtés. Le répertoire d'état est dans le
+/// répertoire du test, que l'enfant reçoit par `H3_RES_DIR`.
+///
+/// Le répertoire est CRÉÉ ici : `writer_id::writer_id(dir)` n'invente jamais un
+/// répertoire absent (il rend `NotFound`), et c'est voulu — une identité qu'on
+/// ne sait pas où persister ne doit pas être fabriquée en silence.
+fn etat_ecrivain(dir: &Path) -> EcrivainOuverture {
+    let chemin = dir.join("etat_ecrivain");
+    std::fs::create_dir_all(&chemin).expect("répertoire d'état de l'écrivain");
+    EcrivainOuverture::Etat(chemin)
+}
 
 const ENV_DIR: &str = "H3_RES_DIR";
 const ENV_PHASE: &str = "H3_RES_PHASE";
@@ -91,7 +110,7 @@ fn enfant_h3_resolution() {
     let dir = PathBuf::from(dir);
     let phase = std::env::var(ENV_PHASE).unwrap_or_default();
 
-    let store = SubstrateStore::create(dir.join("kb")).unwrap();
+    let store = SubstrateStore::create_pour_ecrivain(dir.join("kb"), etat_ecrivain(&dir)).unwrap();
     let id = store.create_node(&["ressource"]);
     store.set_node_property(id, "a", Value::Int64(1));
     store.set_node_property(id, "b", Value::Int64(2));
@@ -230,7 +249,8 @@ fn h3_kill9_avant_publication() {
     attendre_marqueur(td.path(), MARQUEUR_BOUCLE, &mut child);
     tuer_9(&mut child);
 
-    let store = SubstrateStore::open(td.path().join("kb")).unwrap();
+    let store =
+        SubstrateStore::open_pour_ecrivain(td.path().join("kb"), etat_ecrivain(td.path())).unwrap();
     let id = node_id(td.path());
     let (reference, res) = reference_et_resolution(&store, td.path());
     assert_eq!(res.cible(), id);
@@ -299,7 +319,8 @@ fn h3_kill9_apres_publication() {
     attendre_marqueur(td.path(), MARQUEUR_BOUCLE, &mut child);
     tuer_9(&mut child);
 
-    let store = SubstrateStore::open(td.path().join("kb")).unwrap();
+    let store =
+        SubstrateStore::open_pour_ecrivain(td.path().join("kb"), etat_ecrivain(td.path())).unwrap();
     let id = node_id(td.path());
     let (reference, res) = reference_et_resolution(&store, td.path());
     assert_eq!(res.cible(), id);

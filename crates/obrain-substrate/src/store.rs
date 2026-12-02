@@ -211,6 +211,10 @@ use crate::vec_column_registry::VecColumnRegistry;
 use crate::wal::{WalPayload, WalRecord};
 use crate::wal_io::SyncMode;
 use crate::writer::Writer;
+/// Ré-exporté : c'est l'entrée d'ouverture qui porte l'identité de l'écrivain
+/// ([`SubstrateStore::open_pour_ecrivain`], [`SubstrateStore::create_pour_ecrivain`],
+/// [`SubstrateStore::open_shared_write_pour_ecrivain`]).
+pub use crate::writer_id::EcrivainOuverture;
 
 /// Dict side-car filename relative to the substrate directory.
 const DICT_FILENAME: &str = "substrate.dict";
@@ -2973,7 +2977,11 @@ pub struct SubstrateStore {
     /// [`Self::persist_properties`] bincode sidecar path is the only
     /// property storage in play.
     props_zone: Option<RwLock<PropsZone>>,
-    /// Identité stable de l'écrivain (writer.id, #343) — auteur des estampilles.
+    /// Identité de l'ÉCRIVAIN (#343) — auteur des estampilles, INJECTÉE à
+    /// l'ouverture par [`EcrivainOuverture`] et résolue une seule fois dans
+    /// `from_substrate_partage`. Jamais déduite du répertoire du store, jamais
+    /// 0 (valeur réservée = « aucun écrivain ») : voir le PIÈGE de
+    /// `writer_id.rs`. Lue par [`SubstrateStore::writer_id`].
     writer_id: u64,
     /// Identité persistante de DOMAINE (`domaine.id`, #334) — identifie la BASE
     /// (le répertoire de stockage), distincte de `writer_id` (un écrivain) et
@@ -2986,7 +2994,7 @@ pub struct SubstrateStore {
     /// [`Self::preparer_transformation`] (`None` en production — le chemin
     /// chaud ne paie qu'une lecture). `Some(h)` estampille `h` au lieu de
     /// l'horloge murale : c'est ce qui permet une COLLISION CONTRÔLÉE entre
-    /// deux bases indépendantes partageant `writer.id`, sans temporisation
+    /// deux bases indépendantes au même ÉCRIVAIN DÉCLARÉ, sans temporisation
     /// ni hasard. Voir [`Self::forcer_horloge_pour_test`].
     #[cfg(test)]
     horloge_forcee: Mutex<Option<u64>>,
@@ -3445,7 +3453,7 @@ pub enum VerdictEffet {
 /// Référence OPAQUE d'une tentative de publication, obtenue AVANT publication.
 ///
 /// Elle lie ce qui est réellement persisté au moment de la préparation :
-/// l'auteur effectif de la tentative (`writer.id` du répertoire de la base),
+/// l'auteur effectif de la tentative (`writer_id` DÉCLARÉ à l'ouverture),
 /// l'estampille HLC attribuée à toutes ses écritures, la cible et l'ensemble des
 /// clés écrites. Elle ne porte AUCUNE donnée de session : l'`incarnation` du
 /// store n'est pas persistée, et une référence qui la contiendrait ne
@@ -3453,8 +3461,8 @@ pub enum VerdictEffet {
 ///
 /// IDENTITÉ DE DOMAINE (#334). Depuis le codec v2, la référence porte le
 /// `domaine_id` de la base qui l'a émise (`domaine.id`, u128). C'est LUI — et
-/// non `writer.id` — qui distingue deux bases INDÉPENDANTES : deux bases qui
-/// partagent `writer.id` (copie du fichier) restent distinguables par leur
+/// non l'écrivain — qui distingue deux bases INDÉPENDANTES : deux bases qui
+/// déclarent le même écrivain restent distinguables par leur
 /// domaine, sauf copie intégrale NON déclarée (qui partage aussi `domaine.id`,
 /// limite assumée du fork — voir `domaine_id.rs`). `domaine == 0` signifie
 /// « domaine non spécifié » : c'est le cas d'une référence v1 décodée (legacy).
@@ -3911,8 +3919,9 @@ pub struct TransformationPrete {
     /// Identité de DOMAINE de la base au moment de la préparation
     /// (`domaine_id`, #334). Inscrite dans la référence v2 pour rendre la
     /// collision inter-domaines DÉTECTABLE : contrairement à `auteur`
-    /// (`writer.id`), le domaine distingue deux bases INDÉPENDANTES même
-    /// quand elles partagent `writer.id` par copie du fichier.
+    /// (l'écrivain, déclaré à l'ouverture), le domaine distingue deux bases
+    /// INDÉPENDANTES même
+    /// quand elles DÉCLARENT le même écrivain.
     domaine: u128,
     /// Précondition CAPTURÉE qui a servi à calculer la transformation — LIÉE
     /// à la préparation : `publier_si_precondition_intacte` la relit telle
@@ -4324,7 +4333,7 @@ impl SubstrateStore {
     /// Force la PROCHAINE [`Self::preparer_transformation`] à estampiller
     /// `horloge` au lieu de l'horloge murale (consommé à la première
     /// préparation : one-shot). Permet une COLLISION CONTRÔLÉE entre deux
-    /// bases indépendantes partageant `writer.id` — la MÊME `(auteur,
+    /// bases indépendantes au même écrivain déclaré — la MÊME `(auteur,
     /// horloge)` — sans temporisation ni hasard : c'est la démonstration
     /// déterministe de l'ambiguïté d'une [`ReferenceTentative`] hors de son
     /// domaine de stockage.
@@ -9017,8 +9026,39 @@ impl SubstrateStore {
     }
 
     /// Open an existing substrate at `path`, journaling in `EveryCommit` mode.
+    ///
+    /// Identité d'écrivain : [`EcrivainOuverture::Implicite`] (une par
+    /// processus, fixable par `OBRAIN_WRITER_ID`). Pour la DÉCLARER, voir
+    /// [`Self::open_pour_ecrivain`].
     pub fn open(path: impl AsRef<Path>) -> SubstrateResult<Self> {
         Self::open_with_mode(path, SyncMode::EveryCommit)
+    }
+
+    /// Ouvre un substrat existant avec une identité d'écrivain INJECTÉE.
+    ///
+    /// C'est la voie qui rend l'auteur d'une écriture décidable en écriture
+    /// partagée : deux processus qui ouvrent la MÊME base avec deux
+    /// [`EcrivainOuverture::Etat`] distincts (ou deux
+    /// [`EcrivainOuverture::Id`] distincts) signent leurs estampilles de deux
+    /// auteurs différents. Le répertoire de la base n'est JAMAIS consulté pour
+    /// cela.
+    ///
+    /// # Errors
+    ///
+    /// Les erreurs d'ouverture habituelles, plus le refus d'une identité
+    /// réservée (0, 1, `u64::MAX`) ou d'un répertoire d'état illisible.
+    pub fn open_pour_ecrivain(
+        path: impl AsRef<Path>,
+        ecrivain: EcrivainOuverture,
+    ) -> SubstrateResult<Self> {
+        let sub = SubstrateFile::open(path.as_ref())?;
+        Self::from_substrate_partage(
+            sub,
+            SyncMode::EveryCommit,
+            true,
+            DomaineOuverture::Reouverture,
+            ecrivain,
+        )
     }
 
     /// Rouvre en écriture exclusive un substrat monographe au format courant.
@@ -9043,6 +9083,7 @@ impl SubstrateStore {
             SyncMode::EveryCommit,
             true,
             DomaineOuverture::Reouverture,
+            EcrivainOuverture::Implicite,
         )
     }
 
@@ -9198,6 +9239,7 @@ impl SubstrateStore {
             SyncMode::EveryCommit,
             false,
             DomaineOuverture::Reouverture,
+            EcrivainOuverture::Implicite,
         )?;
         // Le drapeau `read_only` est posé DANS `from_substrate_partage`, dès la
         // construction du store (il est lu de `SubstrateFile::est_lecture_seule`) :
@@ -9249,6 +9291,18 @@ impl SubstrateStore {
         }
         let chemin_id = sub.path().join(crate::domaine_id::FICHIER_DOMAINE_ID);
         !chemin_id.exists()
+    }
+
+    /// L'identité d'ÉCRIVAIN de ce store, telle que RÉSOLUE à l'ouverture
+    /// ([`EcrivainOuverture::resoudre`]) : l'auteur que portent toutes les
+    /// estampilles de cette session.
+    ///
+    /// Observabilité PURE (aucune écriture). Elle n'est pas persistée dans la
+    /// base : un écrivain durable se déclare à l'ouverture
+    /// ([`Self::open_pour_ecrivain`] avec [`EcrivainOuverture::Etat`]), et
+    /// c'est alors son répertoire d'état qui porte l'identité.
+    pub fn writer_id(&self) -> u64 {
+        self.writer_id
     }
 
     /// Fork DÉCLARÉ du domaine : tire et persiste un NOUVEAU `domaine_id`
@@ -9342,19 +9396,78 @@ impl SubstrateStore {
             SyncMode::EveryCommit,
             true,
             DomaineOuverture::Reouverture,
+            EcrivainOuverture::Implicite,
+        )
+    }
+
+    /// Ouvre en écriture PARTAGÉE avec une identité d'écrivain INJECTÉE — le
+    /// cas pour lequel l'injection existe : plusieurs processus sur la même
+    /// base, chacun avec SON identité ([`EcrivainOuverture::Etat`] sur le
+    /// répertoire d'état du processus, ou un `Id` déclaré).
+    ///
+    /// # Errors
+    ///
+    /// Celles de [`Self::open_shared_write`], plus le refus d'une identité
+    /// réservée ou d'un répertoire d'état illisible.
+    pub fn open_shared_write_pour_ecrivain(
+        path: impl AsRef<Path>,
+        ecrivain: EcrivainOuverture,
+    ) -> SubstrateResult<Self> {
+        let sub = SubstrateFile::open_shared_write(path.as_ref())?;
+        Self::from_substrate_partage(
+            sub,
+            SyncMode::EveryCommit,
+            true,
+            DomaineOuverture::Reouverture,
+            ecrivain,
         )
     }
 
     /// Create a new substrate at `path` and open it in `EveryCommit` mode.
+    ///
+    /// Identité d'écrivain : [`EcrivainOuverture::Implicite`]. Pour la
+    /// DÉCLARER, voir [`Self::create_pour_ecrivain`].
     pub fn create(path: impl AsRef<Path>) -> SubstrateResult<Self> {
         let sub = SubstrateFile::create(path.as_ref())?;
-        Self::from_substrate_partage(sub, SyncMode::EveryCommit, true, DomaineOuverture::Creation)
+        Self::from_substrate_partage(
+            sub,
+            SyncMode::EveryCommit,
+            true,
+            DomaineOuverture::Creation,
+            EcrivainOuverture::Implicite,
+        )
+    }
+
+    /// Crée un substrat neuf avec une identité d'écrivain INJECTÉE.
+    ///
+    /// # Errors
+    ///
+    /// Les erreurs de création habituelles, plus le refus d'une identité
+    /// réservée (0, 1, `u64::MAX`) ou d'un répertoire d'état illisible.
+    pub fn create_pour_ecrivain(
+        path: impl AsRef<Path>,
+        ecrivain: EcrivainOuverture,
+    ) -> SubstrateResult<Self> {
+        let sub = SubstrateFile::create(path.as_ref())?;
+        Self::from_substrate_partage(
+            sub,
+            SyncMode::EveryCommit,
+            true,
+            DomaineOuverture::Creation,
+            ecrivain,
+        )
     }
 
     /// Open with an explicit sync mode — useful in benches.
     pub fn open_with_mode(path: impl AsRef<Path>, sync_mode: SyncMode) -> SubstrateResult<Self> {
         let sub = SubstrateFile::open(path.as_ref())?;
-        Self::from_substrate_partage(sub, sync_mode, true, DomaineOuverture::Reouverture)
+        Self::from_substrate_partage(
+            sub,
+            sync_mode,
+            true,
+            DomaineOuverture::Reouverture,
+            EcrivainOuverture::Implicite,
+        )
     }
 
     /// Create a new substrate at `path` with an explicit sync mode (T5 batch-WAL,
@@ -9365,7 +9478,13 @@ impl SubstrateStore {
     /// `EveryCommit` — this is opt-in only.
     pub fn create_with_mode(path: impl AsRef<Path>, sync_mode: SyncMode) -> SubstrateResult<Self> {
         let sub = SubstrateFile::create(path.as_ref())?;
-        Self::from_substrate_partage(sub, sync_mode, true, DomaineOuverture::Creation)
+        Self::from_substrate_partage(
+            sub,
+            sync_mode,
+            true,
+            DomaineOuverture::Creation,
+            EcrivainOuverture::Implicite,
+        )
     }
 
     /// Explicit WAL fsync — see [`Writer::fsync_wal`]. Cheap durability
@@ -9534,7 +9653,13 @@ impl SubstrateStore {
     /// concerne que `open()` sur un chemin.
     pub fn open_tempfile() -> SubstrateResult<Self> {
         let sub = SubstrateFile::open_tempfile()?;
-        Self::from_substrate_partage(sub, SyncMode::Never, true, DomaineOuverture::Creation)
+        Self::from_substrate_partage(
+            sub,
+            SyncMode::Never,
+            true,
+            DomaineOuverture::Creation,
+            EcrivainOuverture::Implicite,
+        )
     }
 
     /// Exécute `f` avec un accès VERROUILLÉ au substrat sous-jacent.
@@ -9555,7 +9680,13 @@ impl SubstrateStore {
     /// temps de la session de l'hôte JS.
     pub fn open_memory() -> SubstrateResult<Self> {
         let sub = SubstrateFile::open_memory()?;
-        Self::from_substrate_partage(sub, SyncMode::EveryCommit, true, DomaineOuverture::Creation)
+        Self::from_substrate_partage(
+            sub,
+            SyncMode::EveryCommit,
+            true,
+            DomaineOuverture::Creation,
+            EcrivainOuverture::Implicite,
+        )
     }
 
     // ── GARANTIE MEMOIRE (2026-07-25) : proprietes scalaires dans le WAL ──
@@ -10195,6 +10326,7 @@ impl SubstrateStore {
         sync_mode: SyncMode,
         partage: bool,
         domaine: DomaineOuverture,
+        ecrivain: EcrivainOuverture,
     ) -> SubstrateResult<Self> {
         // ── LECTURE SEULE : DÉCIDÉE ICI, AVANT TOUT LE RESTE ─────────────────
         // Le drapeau vient du `SubstrateFile` (ouvert sans droit d'écriture,
@@ -10207,7 +10339,24 @@ impl SubstrateStore {
         let ecriture_partagee = sub.est_ecriture_partagee() && !lecture_seule;
         // Coordination des slots en vol : celle du RÉPERTOIRE, pas une copie locale.
         let coordination = sub.coordination_slots();
-        let writer_id = crate::writer_id::writer_id(sub.path()).unwrap_or(0);
+        // ── IDENTITÉ DE L'ÉCRIVAIN : INJECTÉE À L'OUVERTURE, JAMAIS DÉDUITE ──
+        // Le `writer_id` est l'AUTEUR des estampilles (`new_stamped`,
+        // `tombstone_stamped`) et le tie-break `(horloge, auteur)` de
+        // `preparer_transformation`. Il vient de l'appelant — un paramètre
+        // d'ouverture, comme `domaine` juste en dessous — et n'est jamais
+        // dérivé de `sub.path()` (voir le PIÈGE de `writer_id.rs`).
+        //
+        // Ce que la dérivation depuis le répertoire de la BASE cassait : deux
+        // processus qui écrivent la MÊME base y lisaient le même `writer.id`,
+        // donc signaient du même auteur — l'auteur d'une écriture était
+        // indécidable, et une règle de convergence ne pouvait rien en tirer.
+        // Tout store sans répertoire (mémoire, instantané restauré) recevait en
+        // plus 0, c'est-à-dire « aucun écrivain ».
+        //
+        // Pas de repli : une identité non résoluble FAIT ÉCHOUER l'ouverture
+        // (`?`). `unwrap_or(0)` transformait un store muet en store qui signe
+        // « aucun écrivain » — la panne la plus difficile à voir.
+        let writer_id = ecrivain.resoudre()?;
         // Identité de DOMAINE (#334, protocole TROIS FICHIERS) : `domaine.id`
         // (l'identité) + `domaine.init` (le marqueur d'initialisation), SÉPARÉS
         // de tout format persisté, + `domaine.fork` (journal de fork transitoire).
@@ -12635,6 +12784,7 @@ impl SubstrateStore {
             SyncMode::EveryCommit,
             true,
             DomaineOuverture::Creation,
+            EcrivainOuverture::Implicite,
         )?;
         store.appliquer_proprietes_logiques(PropertiesSnapshotV1::from_bytes(proprietes)?);
         Ok(store)
@@ -53391,20 +53541,22 @@ mod cout_conflictuel_10000 {
 
 #[cfg(test)]
 mod collision_hlc_controlee {
-    //! ── COLLISION HLC CONTRÔLÉE — deux bases, même `writer.id`, même horloge ──
+    //! ── COLLISION HLC CONTRÔLÉE — deux bases, même ÉCRIVAIN, même horloge ──
     //!
     //! Démonstration DÉTERMINISTE (sans temporisation) de ce que change le DOMAINE
-    //! (codec v2, #334) quand deux bases INDÉPENDANTES partagent le même `writer.id`
-    //! (copie du fichier) et produisent la MÊME estampille `(auteur, horloge)` via
-    //! le seam [`SubstrateStore::forcer_horloge_pour_test`].
+    //! (codec v2, #334) quand deux bases INDÉPENDANTES partagent le même
+    //! `writer_id` — DÉCLARÉ à l'ouverture, `EcrivainOuverture::Id` — et
+    //! produisent la MÊME estampille `(auteur, horloge)` via le seam
+    //! [`SubstrateStore::forcer_horloge_pour_test`].
     //!
     //! Les cinq identités à distinguer (contrat d'identité backend) :
     //!   * DOMAINE DE STOCKAGE  = la base (répertoire). DEPUIS la v2, PORTÉ par la
     //!     référence (`domaine()`, u128) : c'est lui qui rend la collision
     //!     DÉTECTABLE.
-    //!   * ÉCRIVAIN             = `writer_id` persisté dans `writer.id` (auteur).
-    //!     N'est PAS une identité de base : deux bases peuvent le partager par
-    //!     copie du fichier, et il ne garantit PAS l'unicité inter-bases.
+    //!   * ÉCRIVAIN             = `writer_id` DÉCLARÉ à l'ouverture (auteur des
+    //!     estampilles). N'est PAS une identité de base : deux bases peuvent
+    //!     déclarer le même écrivain. Il n'est JAMAIS déduit du répertoire de la
+    //!     base — il n'y a plus de `writer.id` dans une base (voir `writer_id.rs`).
     //!   * INCARNATION DE RESSOURCE = `cible` (NodeId, alloué monotone LOCALEMENT).
     //!     Deux bases allouent chacune leur premier nœud à `NodeId(1)`.
     //!   * OPÉRATION LOGIQUE    = l'intention du consommateur (la transformation
@@ -53420,7 +53572,6 @@ mod collision_hlc_controlee {
     //! éprouvée par `*_v1_legacy_*` ci-dessous.
 
     use super::*;
-    use crate::writer_id::FICHIER_WRITER_ID;
 
     /// Estampille HLC forcée, identique dans les deux bases : `physique = 2^44`
     /// (au-delà de toute horloge murale plausible ; le champ physique tient sur
@@ -53428,20 +53579,28 @@ mod collision_hlc_controlee {
     /// déterministe sans temporisation.
     const HORLOGE_FORCEE: u64 = (1u64 << 44) << 16 | 0x42;
 
-    /// Lit `writer.id` (8 octets LE) — observation directe du writer_id persisté.
-    fn lire_writer_id(base: &std::path::Path) -> u64 {
-        let octets =
-            std::fs::read(base.join(FICHIER_WRITER_ID)).expect("writer.id présent dans la base");
-        u64::from_le_bytes(octets.as_slice().try_into().expect("8 octets"))
+    /// L'ÉCRIVAIN PARTAGÉ de ce module : les deux bases le DÉCLARENT à
+    /// l'ouverture. Le montage d'origine obtenait le partage en copiant le
+    /// fichier `writer.id` d'une base dans l'autre — c'est exactement la dérive
+    /// que #334 ferme : le store ne lit plus son PROPRE répertoire pour
+    /// s'identifier. Conséquence directe : deux écrivains distincts peuvent
+    /// enfin écrire la même base sans se confondre.
+    const ECRIVAIN_PARTAGE: u64 = 0x5EED_0000_0000_0002;
+
+    /// Crée `base` en déclarant l'écrivain partagé.
+    fn creer(base: &std::path::Path) -> SubstrateStore {
+        SubstrateStore::create_pour_ecrivain(base, EcrivainOuverture::Id(ECRIVAIN_PARTAGE))
+            .expect("création avec writer_id déclaré")
     }
 
-    /// Écrase le `writer.id` de `dst` par celui de `src` (partage d'identité).
-    fn copier_writer_id(src: &std::path::Path, dst: &std::path::Path) {
-        std::fs::copy(src.join(FICHIER_WRITER_ID), dst.join(FICHIER_WRITER_ID)).unwrap();
+    /// Rouvre `base` en déclarant l'écrivain partagé.
+    fn ouvrir(base: &std::path::Path) -> SubstrateStore {
+        SubstrateStore::open_pour_ecrivain(base, EcrivainOuverture::Id(ECRIVAIN_PARTAGE))
+            .expect("ouverture avec writer_id déclaré")
     }
 
     /// Copie byte-à-byte du CONTENU d'un répertoire de base (tous les fichiers de
-    /// premier niveau, y compris `writer.id` et `substrate.meta`).
+    /// premier niveau, y compris `domaine.id` et `substrate.meta`).
     fn copier_base(src: &std::path::Path, dst: &std::path::Path) {
         std::fs::create_dir_all(dst).unwrap();
         for entree in std::fs::read_dir(src).unwrap() {
@@ -53503,7 +53662,7 @@ mod collision_hlc_controlee {
 
     // ── Scénario 1 : la collision contrôlée devient DÉTECTABLE (v2) ────────────
     //
-    // Deux bases indépendantes, même `writer.id` (copie), même horloge FORCÉE :
+    // Deux bases indépendantes, même ÉCRIVAIN DÉCLARÉ, même horloge FORCÉE :
     // deux tentatives physiques distinctes (a=10 dans A, a=20 dans B) portent
     // désormais des DOMAINES distincts. Les références ne sont plus byte-identiques,
     // et le résolveur REFUSE le domaine étranger : la référence de A résout
@@ -53514,36 +53673,34 @@ mod collision_hlc_controlee {
         let base_a = td.path().join("a");
         let base_b = td.path().join("b");
 
-        // base A : writer.id propre, premier nœud, propriété initiale.
+        // base A : premier nœud, propriété initiale.
         let cible_a = {
-            let store = SubstrateStore::create(&base_a).unwrap();
+            let store = creer(&base_a);
             let id = store.create_node(&["n"]);
             store.set_node_property(id, "a", Value::Int64(1));
             store.close().unwrap();
             id
         };
 
-        // base B : neuve, puis ÉCRASER son writer.id par celui de A (partage).
+        // base B : neuve, MÊME écrivain déclaré (partage d'auteur entre bases).
         {
-            let store = SubstrateStore::create(&base_b).unwrap();
+            let store = creer(&base_b);
             store.close().unwrap();
         }
-        copier_writer_id(&base_a, &base_b);
-        assert_eq!(
-            lire_writer_id(&base_a),
-            lire_writer_id(&base_b),
-            "writer.id partagé byte-à-byte"
-        );
+        // Les deux bases DÉCLARENT le même écrivain (ECRIVAIN_PARTAGE) : le
+        // partage n'est plus un fichier copié dans le répertoire de la base, que
+        // le store ne lit plus. Ce que le scénario éprouve — deux bases, un même
+        // AUTEUR — est vérifié sur les références elles-mêmes, plus bas.
 
         // Dans CHAQUE base : une écriture d'estampille HLC FORCÉE (même horloge).
         let ref_a = {
-            let store = SubstrateStore::open(&base_a).unwrap();
+            let store = ouvrir(&base_a);
             let r = publier_avec_horloge_forcee(&store, cible_a, "a", 10);
             store.close().unwrap();
             r
         };
         let (ref_b, cible_b) = {
-            let store = SubstrateStore::open(&base_b).unwrap();
+            let store = ouvrir(&base_b);
             let id = store.create_node(&["n"]);
             store.set_node_property(id, "a", Value::Int64(5));
             let r = publier_avec_horloge_forcee(&store, id, "a", 20);
@@ -53553,7 +53710,7 @@ mod collision_hlc_controlee {
 
         // mêmes (auteur, horloge, cible, effets) MAIS domaines DISTINCTS → les
         // références ne sont plus byte-identiques : le domaine les sépare.
-        assert_eq!(ref_a.auteur(), ref_b.auteur(), "writer.id partagé");
+        assert_eq!(ref_a.auteur(), ref_b.auteur(), "même écrivain déclaré");
         assert_eq!(ref_a.horloge(), ref_b.horloge(), "horloge forcée identique");
         assert_eq!(
             ref_a.horloge(),
@@ -53583,8 +53740,8 @@ mod collision_hlc_controlee {
         );
 
         // résolution dans chaque base
-        let store_a = SubstrateStore::open(&base_a).unwrap();
-        let store_b = SubstrateStore::open(&base_b).unwrap();
+        let store_a = ouvrir(&base_a);
+        let store_b = ouvrir(&base_b);
         let r_aa = store_a.resoudre_reference(&ref_a).unwrap();
         let r_ab = store_b.resoudre_reference(&ref_a).unwrap();
 
@@ -53606,7 +53763,7 @@ mod collision_hlc_controlee {
             autre => panic!("base B : attendu 20, lu {autre:?}"),
         }
 
-        // (3) auteur_resolvant identique : writer.id ne discrimine PAS les bases.
+        // (3) auteur_resolvant identique : l'écrivain déclaré ne discrimine PAS les bases.
         assert_eq!(r_aa.auteur_resolvant(), r_ab.auteur_resolvant());
 
         // (4) la résolution dans SON domaine observe la valeur courante (a=10) ;
@@ -53628,7 +53785,7 @@ mod collision_hlc_controlee {
     //
     // Éprouvé via une référence v1 LEGACY (sans domaine, `domaine == 0`) : la
     // garde de domaine ne court-circuite pas, et la résolution procède par
-    // (cible, clé, auteur, horloge). Même `writer.id`, même horloge forcée, même
+    // (cible, clé, auteur, horloge). Même écrivain déclaré, même horloge forcée, même
     // cible — mais la base B écrit `b` au lieu de `a` : la référence de A (clé
     // `a`) reste Indetermine en B. C'est la limite v1 documentée : sans domaine,
     // seule la correspondance (cible, clé, auteur, horloge) discrimine.
@@ -53639,7 +53796,7 @@ mod collision_hlc_controlee {
         let base_b = td.path().join("b");
 
         let ref_a = {
-            let store = SubstrateStore::create(&base_a).unwrap();
+            let store = creer(&base_a);
             let id = store.create_node(&["n"]);
             store.set_node_property(id, "a", Value::Int64(1));
             let r = publier_avec_horloge_forcee(&store, id, "a", 10);
@@ -53650,22 +53807,22 @@ mod collision_hlc_controlee {
             reference_v1_legacy(r.auteur(), r.horloge(), r.cible(), &["a"])
         };
 
-        // base B : writer.id partagé, même horloge forcée, mais on écrit "b".
+        // base B : même écrivain déclaré, même horloge forcée, mais on écrit "b".
         {
-            let store = SubstrateStore::create(&base_b).unwrap();
+            let store = creer(&base_b);
             store.close().unwrap();
         }
-        copier_writer_id(&base_a, &base_b);
+        // Même écrivain DÉCLARÉ dans les deux bases (voir ECRIVAIN_PARTAGE).
         {
-            let store = SubstrateStore::open(&base_b).unwrap();
+            let store = ouvrir(&base_b);
             let id = store.create_node(&["n"]);
             store.set_node_property(id, "b", Value::Int64(5));
             let _ = publier_avec_horloge_forcee(&store, id, "b", 50);
             store.close().unwrap();
         }
 
-        let store_a = SubstrateStore::open(&base_a).unwrap();
-        let store_b = SubstrateStore::open(&base_b).unwrap();
+        let store_a = ouvrir(&base_a);
+        let store_b = ouvrir(&base_b);
 
         let r_aa = store_a.resoudre_reference(&ref_a).unwrap();
         let r_ab = store_b.resoudre_reference(&ref_a).unwrap();
@@ -53684,9 +53841,11 @@ mod collision_hlc_controlee {
 
     // ── Scénario 3 : déplacement du répertoire ─────────────────────────────────
     //
-    // `writer.id` est un FICHIER DANS le répertoire : déplacer le répertoire le
-    // déplace avec lui. L'auteur est donc stable, et une référence émise avant le
-    // déplacement résout après — le chemin n'appartient pas à l'identité.
+    // L'identité de l'ÉCRIVAIN ne vit PAS dans le répertoire de la base (plus
+    // de `writer.id` : elle est déclarée à l'ouverture). Déplacer la base ne peut
+    // donc pas la changer ; l'auteur reste stable, et une référence émise avant
+    // le déplacement résout après — ni le domaine (qui suit les fichiers) ni
+    // l'écrivain n'appartiennent au chemin.
     #[test]
     fn deplacement_du_repertoire_preserve_l_identite_et_la_resolution() {
         let td = tempfile::tempdir().unwrap();
@@ -53694,7 +53853,7 @@ mod collision_hlc_controlee {
         let deplacee = td.path().join("apres");
 
         let (octets, auteur) = {
-            let store = SubstrateStore::create(&origine).unwrap();
+            let store = creer(&origine);
             let id = store.create_node(&["n"]);
             store.set_node_property(id, "a", Value::Int64(1));
             let pre = store.capturer_precondition(id, &["a"]).unwrap();
@@ -53717,14 +53876,14 @@ mod collision_hlc_controlee {
         std::fs::rename(&origine, &deplacee).unwrap();
         assert!(!origine.exists() && deplacee.exists());
 
-        let store = SubstrateStore::open(&deplacee).unwrap();
+        let store = ouvrir(&deplacee);
         let reference = ReferenceTentative::from_bytes(&octets).unwrap();
         let res = store.resoudre_reference(&reference).unwrap();
         assert_eq!(res.integrite(), IntegriteTentative::Integrale);
         assert_eq!(
             res.auteur_resolvant(),
             auteur,
-            "writer.id a suivi le répertoire"
+            "l'identité de l'écrivain ne dépend pas du chemin de la base"
         );
 
         eprintln!("DEPLACEMENT_OK : auteur stable après rename du répertoire ; référence Engage");
@@ -53732,10 +53891,10 @@ mod collision_hlc_controlee {
 
     // ── Scénario 4 : restauration depuis sauvegarde ────────────────────────────
     //
-    // Une sauvegarde est une copie du répertoire (writer.id compris). Restaurer
+    // Une sauvegarde est une copie du répertoire (domaine.id compris). Restaurer
     // revient à écraser la base par la copie : l'écriture ANTÉRIEURE à la
     // sauvegarde résout, celle POSTÉRIEURE est perdue (Indetermine). L'auteur
-    // reste identique : writer.id ne porte aucune notion de « fraîcheur ».
+    // reste identique : l'écrivain déclaré ne porte aucune notion de « fraîcheur ».
     #[test]
     fn restauration_depuis_sauvegarde_perd_les_ecritures_posterieures() {
         let td = tempfile::tempdir().unwrap();
@@ -53743,7 +53902,7 @@ mod collision_hlc_controlee {
         let sauvegarde = td.path().join("sauvegarde");
 
         let (ref_pre, cible, auteur) = {
-            let store = SubstrateStore::create(&base).unwrap();
+            let store = creer(&base);
             let id = store.create_node(&["n"]);
             store.set_node_property(id, "a", Value::Int64(1));
             let pre = store.capturer_precondition(id, &["a"]).unwrap();
@@ -53762,12 +53921,12 @@ mod collision_hlc_controlee {
             t
         };
 
-        // sauvegarde (copie du répertoire entier, writer.id compris)
+        // sauvegarde (copie du répertoire entier ; aucun writer.id : il n'y en a pas)
         copier_base(&base, &sauvegarde);
 
         // écriture POSTÉRIEURE à la sauvegarde (même nœud, valeur 99)
         let ref_post = {
-            let store = SubstrateStore::open(&base).unwrap();
+            let store = ouvrir(&base);
             let pre = store.capturer_precondition(cible, &["a"]).unwrap();
             let prep = store
                 .preparer_transformation(
@@ -53788,7 +53947,7 @@ mod collision_hlc_controlee {
         std::fs::remove_dir_all(&base).unwrap();
         copier_base(&sauvegarde, &base);
 
-        let store = SubstrateStore::open(&base).unwrap();
+        let store = ouvrir(&base);
         let r_pre = store
             .resoudre_reference(&ReferenceTentative::from_bytes(&ref_pre).unwrap())
             .unwrap();
@@ -53809,7 +53968,7 @@ mod collision_hlc_controlee {
         assert_eq!(
             r_pre.auteur_resolvant(),
             auteur,
-            "writer.id restauré est identique"
+            "l'écrivain déclaré est identique (il ne vient pas de la base)"
         );
 
         eprintln!(
@@ -53819,7 +53978,7 @@ mod collision_hlc_controlee {
 
     // ── Scénario 5 : CONTENU IDENTIQUE — la collision reste DÉTECTABLE ─────────
     //
-    // La contre-épreuve décisive : deux bases INDÉPENDANTES partageant `writer.id`
+    // La contre-épreuve décisive : deux bases INDÉPENDANTES au même ÉCRIVAIN déclaré
     // publient le MÊME contenu (la MÊME valeur 42) sous la MÊME horloge forcée.
     // AVANT le domaine, ce cas était le faux positif TOTALEMENT indétectable (octets
     // identiques, valeurs identiques, auteur identique). AVEC la v2, les références
@@ -53832,36 +53991,34 @@ mod collision_hlc_controlee {
         let base_a = td.path().join("a");
         let base_b = td.path().join("b");
 
-        // base A : writer.id propre, premier nœud, propriété initiale.
+        // base A : premier nœud, propriété initiale.
         let cible_a = {
-            let store = SubstrateStore::create(&base_a).unwrap();
+            let store = creer(&base_a);
             let id = store.create_node(&["n"]);
             store.set_node_property(id, "a", Value::Int64(1));
             store.close().unwrap();
             id
         };
 
-        // base B : neuve, puis ÉCRASER son writer.id par celui de A (partage).
+        // base B : neuve, MÊME écrivain déclaré (partage d'auteur entre bases).
         {
-            let store = SubstrateStore::create(&base_b).unwrap();
+            let store = creer(&base_b);
             store.close().unwrap();
         }
-        copier_writer_id(&base_a, &base_b);
-        assert_eq!(
-            lire_writer_id(&base_a),
-            lire_writer_id(&base_b),
-            "writer.id partagé byte-à-byte"
-        );
+        // Les deux bases DÉCLARENT le même écrivain (ECRIVAIN_PARTAGE) : le
+        // partage n'est plus un fichier copié dans le répertoire de la base, que
+        // le store ne lit plus. Ce que le scénario éprouve — deux bases, un même
+        // AUTEUR — est vérifié sur les références elles-mêmes, plus bas.
 
         // Dans CHAQUE base : MÊME contenu (valeur 42), MÊME horloge forcée.
         let ref_a = {
-            let store = SubstrateStore::open(&base_a).unwrap();
+            let store = ouvrir(&base_a);
             let r = publier_avec_horloge_forcee(&store, cible_a, "a", 42);
             store.close().unwrap();
             r
         };
         let (ref_b, cible_b) = {
-            let store = SubstrateStore::open(&base_b).unwrap();
+            let store = ouvrir(&base_b);
             let id = store.create_node(&["n"]);
             store.set_node_property(id, "a", Value::Int64(1));
             let r = publier_avec_horloge_forcee(&store, id, "a", 42);
@@ -53888,8 +54045,8 @@ mod collision_hlc_controlee {
         );
 
         // résolution dans chaque base
-        let store_a = SubstrateStore::open(&base_a).unwrap();
-        let store_b = SubstrateStore::open(&base_b).unwrap();
+        let store_a = ouvrir(&base_a);
+        let store_b = ouvrir(&base_b);
         let r_aa = store_a.resoudre_reference(&ref_a).unwrap();
         let r_ab = store_b.resoudre_reference(&ref_a).unwrap();
 
@@ -53906,7 +54063,7 @@ mod collision_hlc_controlee {
         assert_eq!(r_aa.effet(0).valeur_courante(), Some(Value::Int64(42)));
         assert_eq!(r_ab.effet(0).valeur_courante(), None);
 
-        // (3) auteur_resolvant identique : writer.id ne discrimine PAS les bases —
+        // (3) auteur_resolvant identique : l'écrivain déclaré ne discrimine PAS les bases —
         //     la détection repose sur le domaine, pas sur l'auteur.
         assert_eq!(r_aa.auteur_resolvant(), r_ab.auteur_resolvant());
 
@@ -53924,7 +54081,7 @@ mod collision_hlc_controlee {
     //
     // Documente la limite historique : une référence v1 (SANS domaine, `domaine ==
     // 0`) n'est pas refusée par la garde de domaine et résout par (cible, clé,
-    // auteur, horloge) seul. Deux bases INDÉPENDANTES partageant `writer.id`,
+    // auteur, horloge) seul. Deux bases INDÉPENDANTES au même écrivain déclaré,
     // même contenu, même horloge forcée : une référence v1 forgée résout `Engage`
     // dans les DEUX bases — le faux positif persiste pour les références ANCIENNES.
     // Ce n'est JAMAIS une confirmation fictive (l'entrée est réellement présente
@@ -53935,32 +54092,32 @@ mod collision_hlc_controlee {
         let base_a = td.path().join("a");
         let base_b = td.path().join("b");
 
-        // base A : writer.id propre, premier nœud, contenu identique à B.
+        // base A : premier nœud, contenu identique à B.
         let cible_a = {
-            let store = SubstrateStore::create(&base_a).unwrap();
+            let store = creer(&base_a);
             let id = store.create_node(&["n"]);
             store.set_node_property(id, "a", Value::Int64(42));
             store.close().unwrap();
             id
         };
 
-        // base B : neuve, puis writer.id partagé.
+        // base B : neuve, même écrivain déclaré.
         {
-            let store = SubstrateStore::create(&base_b).unwrap();
+            let store = creer(&base_b);
             store.close().unwrap();
         }
-        copier_writer_id(&base_a, &base_b);
+        // Même écrivain DÉCLARÉ dans les deux bases (voir ECRIVAIN_PARTAGE).
 
         // Dans CHAQUE base : même contenu 42, même horloge forcée.
         let (auteur, horloge, cible) = {
-            let store = SubstrateStore::open(&base_a).unwrap();
+            let store = ouvrir(&base_a);
             let r = publier_avec_horloge_forcee(&store, cible_a, "a", 42);
             let t = (r.auteur(), r.horloge(), r.cible());
             store.close().unwrap();
             t
         };
         {
-            let store = SubstrateStore::open(&base_b).unwrap();
+            let store = ouvrir(&base_b);
             let id = store.create_node(&["n"]);
             store.set_node_property(id, "a", Value::Int64(42));
             let _ = publier_avec_horloge_forcee(&store, id, "a", 42);
@@ -53971,8 +54128,8 @@ mod collision_hlc_controlee {
         // porte PAS le domaine, donc la garde de domaine ne la refuse pas.
         let legacy = reference_v1_legacy(auteur, horloge, cible, &["a"]);
 
-        let store_a = SubstrateStore::open(&base_a).unwrap();
-        let store_b = SubstrateStore::open(&base_b).unwrap();
+        let store_a = ouvrir(&base_a);
+        let store_b = ouvrir(&base_b);
         let r_aa = store_a.resoudre_reference(&legacy).unwrap();
         let r_ab = store_b.resoudre_reference(&legacy).unwrap();
 
