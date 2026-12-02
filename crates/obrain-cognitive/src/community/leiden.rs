@@ -520,17 +520,19 @@ pub fn leiden_batch_hierarchical(graph: &Graph, config: LeidenConfig) -> LeidenH
         levels.push(normalize(&acc).0);
     }
 
+    let hierarchy = LeidenHierarchy { levels, n };
+    // Valeurs calculées HORS du macro `tracing` : les arguments d'un macro de
+    // log sont évalués paresseusement (jamais sous test), donc jamais couverts.
+    let depth = hierarchy.depth();
+    let communities_per_level = hierarchy.num_communities();
     tracing::info!(
         target: "obrain_cognitive::leiden",
         "leiden_batch_hierarchical: {} levels, communities per level {:?}",
-        levels.len(),
-        levels
-            .iter()
-            .map(|p| p.iter().copied().max().map_or(0, |m| m as usize + 1))
-            .collect::<Vec<_>>()
+        depth,
+        communities_per_level
     );
 
-    LeidenHierarchy { levels, n }
+    hierarchy
 }
 
 /// Phase 1 — local moving. Returns `true` if any node moved from its

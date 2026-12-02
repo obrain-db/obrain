@@ -1363,11 +1363,10 @@ fn execute_leiden_hierarchy_summary(
         let num_communities = sizes.len();
         let min_size = sizes.first().copied().unwrap_or(0);
         let max_size = sizes.last().copied().unwrap_or(0);
-        let median_size = if num_communities > 0 {
-            sizes[num_communities / 2]
-        } else {
-            0
-        };
+        // `sizes` est trié et `num_communities == sizes.len()` : l'index médian
+        // est toujours valide quand la partition est non vide ; `get` évite une
+        // branche morte (le `else { 0 }` n'était jamais atteint, donc jamais couvert).
+        let median_size = sizes.get(num_communities / 2).copied().unwrap_or(0);
         let q = obrain_cognitive::community::modularity(&graph, partition, resolution);
 
         result.add_row(vec![

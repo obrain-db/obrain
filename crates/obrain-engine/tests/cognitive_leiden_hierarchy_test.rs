@@ -104,6 +104,17 @@ fn hierarchy_two_disjoint_edges_is_predictable() {
     );
 }
 
+#[test]
+fn hierarchy_accepts_resolution_config() {
+    // `resolution` fourni → exerce le parsing de cette clé dans
+    // `leiden_config_from` (même chemin que `max_levels`), gardes `is_finite`
+    // et `>= 0.0` comprises.
+    let db = two_disjoint_edges();
+    let map = hierarchy_map(&db, "{resolution: 1.5}");
+    // Deux arêtes disjointes restent deux communautés : 4 nœuds × 2 niveaux.
+    assert_eq!(map.len(), 8, "expected 8 rows, got {map:?}");
+}
+
 // ---------------------------------------------------------------------------
 // CALL obrain.cognitive.leiden_hierarchy_summary — récapitulatif par niveau
 // ---------------------------------------------------------------------------
