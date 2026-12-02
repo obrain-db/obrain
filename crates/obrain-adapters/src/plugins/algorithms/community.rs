@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::sync::OnceLock;
 
 use obrain_common::types::{NodeId, Value};
-use obrain_common::utils::error::Result;
+use obrain_common::utils::error::{Error, Result};
 use obrain_common::utils::hash::{FxHashMap, FxHashSet};
 use obrain_core::graph::Direction;
 use obrain_core::graph::GraphStore;
@@ -17,6 +17,7 @@ use obrain_core::graph::GraphStoreMut;
 use obrain_substrate::SubstrateStore;
 
 use super::super::{AlgorithmResult, ParameterDef, ParameterType, Parameters};
+use super::spectral::spectral_eigenpairs;
 use super::traits::{ComponentResultBuilder, GraphAlgorithm};
 
 // ============================================================================
@@ -259,6 +260,119 @@ pub fn conductances(
     out
 }
 
+/// Second eigenvalue of the normalized Laplacian of each induced community,
+/// sorted by community ID. Edge direction is ignored, each edge counts once,
+/// and self-loops and edges leaving the community are excluded.
+/// Disconnected communities have λ₂ = 0 exactly. Singletons have no second
+/// eigenvalue and are omitted. Nodes outside the current store are ignored.
+pub fn lambda2_interne(
+    store: &dyn GraphStore,
+    partition: &FxHashMap<NodeId, u64>,
+) -> Vec<(u64, f64)> {
+    let nodes: Vec<_> = store
+        .node_ids()
+        .into_iter()
+        .filter(|node| partition.contains_key(node))
+        .collect();
+    let index: FxHashMap<_, _> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, &node)| (node, i))
+        .collect();
+    let mut groups: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
+    let mut weights = vec![FxHashMap::default(); nodes.len()];
+    for (i, node) in nodes.into_iter().enumerate() {
+        let id = partition[&node];
+        groups.entry(id).or_default().push(i);
+        for (neighbor, _) in store.edges_from(node, Direction::Outgoing) {
+            if let Some(&j) = index.get(&neighbor)
+                && j != i
+                && partition[&neighbor] == id
+            {
+                *weights[i].entry(j).or_insert(0.0) += 1.0;
+                *weights[j].entry(i).or_insert(0.0) += 1.0;
+            }
+        }
+    }
+
+    let mut result: Vec<_> = groups
+        .into_iter()
+        .filter(|(_, members)| members.len() > 1)
+        .map(|(id, members)| (id, spectre_interne(&weights, &members, 0.0).0))
+        .collect();
+    result.sort_unstable_by_key(|&(id, _)| id);
+    result
+}
+
+/// Returns λ₂ and, when below the threshold, the groups to evaluate next.
+fn spectre_interne(
+    weights: &[FxHashMap<usize, f64>],
+    members: &[usize],
+    threshold: f64,
+) -> (f64, Vec<Vec<usize>>) {
+    let member_set = members.iter().copied().collect();
+    let components = bfs_connected_components(weights, &member_set);
+    if components.len() > 1 {
+        return (0.0, components);
+    }
+
+    let local_index: FxHashMap<_, _> = members.iter().enumerate().map(|(i, &n)| (n, i)).collect();
+    let adjacency: Vec<_> = members
+        .iter()
+        .map(|&node| {
+            weights[node]
+                .iter()
+                .filter(|&(&neighbor, _)| neighbor != node)
+                .filter_map(|(neighbor, &weight)| Some((*local_index.get(neighbor)?, weight)))
+                .collect()
+        })
+        .collect();
+    let (values, vectors, active) = spectral_eigenpairs(&adjacency, 1);
+    let lambda2 = (1.0 - values[0]).clamp(0.0, 2.0);
+    if lambda2 >= threshold {
+        return (lambda2, Vec::new());
+    }
+    let (negative, positive): (Vec<_>, Vec<_>) = active
+        .into_iter()
+        .zip(&vectors[0])
+        .map(|(i, &v)| (members[i], v))
+        .partition(|&(_, v)| v < 0.0);
+    let groups = [negative, positive]
+        .into_iter()
+        .map(|side| side.into_iter().map(|(node, _)| node).collect())
+        .collect();
+    (lambda2, groups)
+}
+
+fn refine_lambda2(weights: &[FxHashMap<usize, f64>], partition: &mut [usize], threshold: f64) {
+    if threshold == 0.0 {
+        return;
+    }
+    let mut groups: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+    for (node, &id) in partition.iter().enumerate() {
+        groups.entry(id).or_default().push(node);
+    }
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    let mut next_id = partition.iter().copied().max().unwrap_or(0) + 1;
+    while let Some((id, members)) = groups.pop() {
+        if members.len() > 1 {
+            let (_, children) = spectre_interne(weights, &members, threshold);
+            let mut children = children.into_iter().filter(|side| !side.is_empty());
+            if let (Some(first), Some(second)) = (children.next(), children.next()) {
+                groups.push((id, first));
+                for side in std::iter::once(second).chain(children) {
+                    groups.push((next_id, side));
+                    next_id += 1;
+                }
+                continue;
+            }
+        }
+        for node in members {
+            partition[node] = id;
+        }
+    }
+}
+
 /// Detects communities using the Louvain algorithm.
 ///
 /// The Louvain algorithm optimizes modularity through a greedy approach,
@@ -279,6 +393,10 @@ pub fn conductances(
 ///
 /// O(V log V) on average for sparse graphs
 pub fn louvain(store: &dyn GraphStore, resolution: f64) -> LouvainResult {
+    louvain_inner(store, resolution, 0.0)
+}
+
+fn louvain_inner(store: &dyn GraphStore, resolution: f64, min_lambda2: f64) -> LouvainResult {
     let nodes = store.node_ids();
     let n = nodes.len();
 
@@ -411,6 +529,8 @@ pub fn louvain(store: &dyn GraphStore, resolution: f64) -> LouvainResult {
         }
     }
 
+    refine_lambda2(&weights, &mut community, min_lambda2);
+
     // Normalize community IDs
     let unique_comms: FxHashSet<usize> = community.iter().copied().collect();
     let mut comm_map: FxHashMap<usize, u64> = FxHashMap::default();
@@ -531,6 +651,15 @@ pub fn community_count(communities: &FxHashMap<NodeId, u64>) -> usize {
 /// assert!(result.num_communities >= 1);
 /// ```
 pub fn leiden(store: &dyn GraphStore, resolution: f64, gamma: f64) -> LouvainResult {
+    leiden_inner(store, resolution, gamma, 0.0)
+}
+
+fn leiden_inner(
+    store: &dyn GraphStore,
+    resolution: f64,
+    gamma: f64,
+    min_lambda2: f64,
+) -> LouvainResult {
     let nodes = store.node_ids();
     let n = nodes.len();
 
@@ -604,6 +733,8 @@ pub fn leiden(store: &dyn GraphStore, resolution: f64, gamma: f64) -> LouvainRes
             break;
         }
     }
+
+    refine_lambda2(&weights, &mut community, min_lambda2);
 
     // Normalize community IDs
     let unique_comms: FxHashSet<usize> = community.iter().copied().collect();
@@ -1011,14 +1142,44 @@ static LOUVAIN_PARAMS: OnceLock<Vec<ParameterDef>> = OnceLock::new();
 
 fn louvain_params() -> &'static [ParameterDef] {
     LOUVAIN_PARAMS.get_or_init(|| {
-        vec![ParameterDef {
-            name: "resolution".to_string(),
-            description: "Resolution parameter (default: 1.0)".to_string(),
-            param_type: ParameterType::Float,
-            required: false,
-            default: Some("1.0".to_string()),
-        }]
+        vec![
+            ParameterDef {
+                name: "resolution".to_string(),
+                description: "Resolution parameter (default: 1.0)".to_string(),
+                param_type: ParameterType::Float,
+                required: false,
+                default: Some("1.0".to_string()),
+            },
+            min_lambda2_param(),
+        ]
     })
+}
+
+fn min_lambda2_param() -> ParameterDef {
+    ParameterDef {
+        name: "min_lambda2".to_string(),
+        description: "Split communities below this internal spectral gap, in [0, 2] (default: 0)"
+            .to_string(),
+        param_type: ParameterType::Float,
+        required: false,
+        default: Some("0".to_string()),
+    }
+}
+
+fn read_min_lambda2(params: &Parameters) -> Result<f64> {
+    let value = params
+        .get_float("min_lambda2")
+        .or_else(|| params.get_int("min_lambda2").map(|value| value as f64))
+        .unwrap_or_default();
+    if !(0.0..=2.0).contains(&value)
+        || params.get_string("min_lambda2").is_some()
+        || params.get_bool("min_lambda2").is_some()
+    {
+        return Err(Error::InvalidValue(
+            "min_lambda2 must be a number in [0, 2]".into(),
+        ));
+    }
+    Ok(value)
 }
 
 /// Louvain algorithm wrapper.
@@ -1040,7 +1201,7 @@ impl GraphAlgorithm for LouvainAlgorithm {
     fn execute(&self, store: &dyn GraphStore, params: &Parameters) -> Result<AlgorithmResult> {
         let resolution = params.get_float("resolution").unwrap_or(1.0);
 
-        let result = louvain(store, resolution);
+        let result = louvain_inner(store, resolution, read_min_lambda2(params)?);
 
         let mut output = AlgorithmResult::new(vec![
             "node_id".to_string(),
@@ -1080,6 +1241,7 @@ fn leiden_params() -> &'static [ParameterDef] {
                 required: false,
                 default: Some("0.01".to_string()),
             },
+            min_lambda2_param(),
         ]
     })
 }
@@ -1109,7 +1271,7 @@ impl GraphAlgorithm for LeidenAlgorithm {
         let resolution = params.get_float("resolution").unwrap_or(1.0);
         let gamma = params.get_float("gamma").unwrap_or(0.01);
 
-        let result = leiden(store, resolution, gamma);
+        let result = leiden_inner(store, resolution, gamma, read_min_lambda2(params)?);
 
         let mut output = AlgorithmResult::new(vec![
             "node_id".to_string(),
@@ -1167,6 +1329,205 @@ mod tests {
         store.create_edge(nodes[4], nodes[3], "EDGE");
 
         store
+    }
+
+    #[test]
+    fn lambda2_est_exactement_nul_pour_une_communaute_induite_deconnectee() {
+        let store = SubstrateStore::open_tempfile().unwrap();
+        let [a, b, c, d, outside] = std::array::from_fn(|_| store.create_node(&["N"]));
+        for (src, dst) in [(a, b), (c, d), (b, outside), (outside, c)] {
+            store.create_edge(src, dst, "E");
+        }
+        let partition = [(a, 5), (b, 5), (c, 5), (d, 5), (outside, 6)]
+            .into_iter()
+            .collect();
+        assert_eq!(lambda2_interne(&store, &partition), vec![(5, 0.0)]);
+    }
+
+    #[test]
+    fn fiedler_retrouve_deux_cliques_relies_par_un_pont() {
+        let store = create_two_cliques_graph();
+        let mut nodes = store.node_ids();
+        nodes.sort_unstable_by_key(|node| node.0);
+        for node in [nodes[0], nodes[7]] {
+            let outside = store.create_node(&["N"]);
+            store.create_edge(node, outside, "E");
+        }
+        let combined = nodes.iter().map(|&node| (node, 0)).collect();
+        let lambda2 = lambda2_interne(&store, &combined)[0].1;
+        assert!(lambda2 > 0.0 && lambda2 < 0.2, "{lambda2}");
+
+        let index: FxHashMap<_, _> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, &node)| (node, i))
+            .collect();
+        let mut weights = vec![FxHashMap::default(); nodes.len()];
+        for (i, &node) in nodes.iter().enumerate() {
+            for (neighbor, _) in store.edges_from(node, Direction::Outgoing) {
+                if let Some(&j) = index.get(&neighbor) {
+                    *weights[i].entry(j).or_insert(0.0) += 1.0;
+                    *weights[j].entry(i).or_insert(0.0) += 1.0;
+                }
+            }
+        }
+        let mut ids = vec![0; nodes.len()];
+        refine_lambda2(&weights, &mut ids, 0.5);
+        // Comparaison par ENSEMBLES : ni l'ordre des nœuds, ni l'identifiant
+        // attribué à chaque côté, ni le signe global du vecteur n'interviennent.
+        let attendus = ensembles(
+            [&nodes[..4], &nodes[4..]]
+                .into_iter()
+                .enumerate()
+                .flat_map(|(c, side)| side.iter().map(move |&node| (node, c as u64))),
+        );
+        let obtenus = ensembles(nodes.iter().copied().zip(ids.iter().map(|&id| id as u64)));
+        assert_eq!(obtenus, attendus);
+
+        let cut = conductances(&store, &combined)[0].conductance.unwrap();
+        let refined = nodes
+            .into_iter()
+            .zip(ids.into_iter().map(|id| id as u64))
+            .collect();
+        assert!(
+            conductances(&store, &refined)
+                .iter()
+                .all(|c| c.conductance.unwrap() < cut)
+        );
+        assert!(
+            lambda2_interne(&store, &refined)
+                .iter()
+                .all(|&(_, value)| value > 0.5)
+        );
+    }
+
+    /// Partition → ensemble de ses communautés (chacune un ensemble de nœuds) :
+    /// invariant par renumérotation des communautés et par ordre des nœuds.
+    fn ensembles(
+        partition: impl IntoIterator<Item = (NodeId, u64)>,
+    ) -> std::collections::BTreeSet<std::collections::BTreeSet<NodeId>> {
+        let mut groupes: std::collections::BTreeMap<u64, std::collections::BTreeSet<NodeId>> =
+            std::collections::BTreeMap::new();
+        for (node, id) in partition {
+            groupes.entry(id).or_default().insert(node);
+        }
+        groupes.into_values().collect()
+    }
+
+    /// Oracles fermés du laplacien normalisé : Kₙ a λ₂ = n/(n−1), le chemin
+    /// P₃ a le spectre {0, 1, 2}. Une arête doublée dans les deux sens ne
+    /// change pas λ₂ (mise à l'échelle uniforme des poids).
+    #[test]
+    fn lambda2_vaut_l_oracle_ferme_sur_communautes_connexes() {
+        let store = SubstrateStore::open_tempfile().unwrap();
+        let k4: [NodeId; 4] = std::array::from_fn(|_| store.create_node(&["N"]));
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                store.create_edge(k4[i], k4[j], "E");
+                store.create_edge(k4[j], k4[i], "E");
+            }
+        }
+        let p3: [NodeId; 3] = std::array::from_fn(|_| store.create_node(&["N"]));
+        store.create_edge(p3[0], p3[1], "E");
+        store.create_edge(p3[2], p3[1], "E");
+        // Arête sortante : exclue du sous-graphe induit, ne doit rien changer.
+        store.create_edge(p3[0], k4[0], "E");
+
+        let partition: FxHashMap<_, _> = k4
+            .iter()
+            .map(|&n| (n, 1))
+            .chain(p3.iter().map(|&n| (n, 2)))
+            .collect();
+        let valeurs = lambda2_interne(&store, &partition);
+        assert_eq!(valeurs.len(), 2, "{valeurs:?}");
+        assert_eq!(valeurs[0].0, 1);
+        assert!((valeurs[0].1 - 4.0 / 3.0).abs() < 1e-9, "{valeurs:?}");
+        assert_eq!(valeurs[1].0, 2);
+        assert!((valeurs[1].1 - 1.0).abs() < 1e-9, "{valeurs:?}");
+    }
+
+    /// Partition PARTIELLE : un nœud absent de la partition ne relie pas la
+    /// communauté. Ici les deux cliques ne sont jointes QUE par `hors`, absent
+    /// de la partition : le sous-graphe induit est déconnecté (λ₂ = 0 exact),
+    /// le redécoupage conserve exactement les membres et ne touche pas `hors`.
+    #[test]
+    fn partition_partielle_un_absent_ne_connecte_pas_la_communaute() {
+        let store = SubstrateStore::open_tempfile().unwrap();
+        let nodes: Vec<NodeId> = (0..8).map(|_| store.create_node(&["N"])).collect();
+        for side in [&nodes[..4], &nodes[4..]] {
+            for i in 0..4 {
+                for j in (i + 1)..4 {
+                    store.create_edge(side[i], side[j], "E");
+                }
+            }
+        }
+        let hors = store.create_node(&["N"]);
+        for &node in &nodes {
+            store.create_edge(node, hors, "E");
+        }
+        let combined: FxHashMap<_, _> = nodes.iter().map(|&n| (n, 3)).collect();
+        assert_eq!(lambda2_interne(&store, &combined), vec![(3, 0.0)]);
+
+        // Le même groupe AVEC `hors` est connexe : λ₂ > 0. Le cas précédent
+        // ne vaut donc 0 que parce que l'absent est exclu.
+        let mut avec_hors = combined.clone();
+        avec_hors.insert(hors, 3);
+        assert!(lambda2_interne(&store, &avec_hors)[0].1 > 0.0);
+
+        // Redécoupage par la procédure sur le même graphe : chaque nœud reste
+        // présent une fois, et aucune communauté rendue n'a λ₂ sous le seuil.
+        let mut params = Parameters::new();
+        params.set_float("min_lambda2", 0.5);
+        let result = LouvainAlgorithm.execute(&store, &params).unwrap();
+        let partition: FxHashMap<_, _> = result
+            .rows
+            .into_iter()
+            .map(|row| {
+                (
+                    NodeId(row[0].as_int64().unwrap() as u64),
+                    row[1].as_int64().unwrap() as u64,
+                )
+            })
+            .collect();
+        let mut attendu: Vec<_> = nodes.iter().copied().chain([hors]).collect();
+        let mut obtenu: Vec<_> = partition.keys().copied().collect();
+        attendu.sort_unstable();
+        obtenu.sort_unstable();
+        assert_eq!(obtenu, attendu);
+        assert!(
+            lambda2_interne(&store, &partition)
+                .iter()
+                .all(|&(_, value)| value >= 0.5)
+        );
+    }
+
+    #[test]
+    fn les_procedures_redecoupent_jusqu_au_seuil_demande() {
+        let store = create_two_cliques_graph();
+        let mut params = Parameters::new();
+        params.set_float("min_lambda2", 1.8);
+        let procedures: [&dyn GraphAlgorithm; 2] = [&LouvainAlgorithm, &LeidenAlgorithm];
+        for algorithm in procedures {
+            let result = algorithm.execute(&store, &params).unwrap();
+            let partition: FxHashMap<_, _> = result
+                .rows
+                .into_iter()
+                .map(|row| {
+                    (
+                        NodeId(row[0].as_int64().unwrap() as u64),
+                        row[1].as_int64().unwrap() as u64,
+                    )
+                })
+                .collect();
+            assert_eq!(partition.len(), 8);
+            assert!(
+                lambda2_interne(&store, &partition)
+                    .iter()
+                    .all(|&(_, value)| value >= 1.8)
+            );
+        }
+        params.set_float("min_lambda2", f64::NAN);
+        assert!(LouvainAlgorithm.execute(&store, &params).is_err());
     }
 
     fn create_simple_graph() -> SubstrateStore {
@@ -1870,7 +2231,7 @@ mod tests {
 
         assert_eq!(algo.name(), "leiden");
         assert!(!algo.description().is_empty(), "résultat attendu non vide");
-        assert_eq!(algo.parameters().len(), 2);
+        assert_eq!(algo.parameters().len(), 3);
 
         let params = Parameters::new();
         let result = algo.execute(&store, &params).unwrap();
@@ -1947,7 +2308,7 @@ mod tests {
 
         assert_eq!(algo.name(), "louvain");
         assert!(!algo.description().is_empty(), "résultat attendu non vide");
-        assert_eq!(algo.parameters().len(), 1);
+        assert_eq!(algo.parameters().len(), 2);
 
         let params = Parameters::new();
         let result = algo.execute(&store, &params).unwrap();

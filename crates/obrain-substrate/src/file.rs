@@ -79,6 +79,155 @@ pub(crate) struct VerrouRepertoire {
     /// pour que `Drop` puisse le fermer EXPLICITEMENT sous le mutex du registre
     /// (voir `Drop for VerrouRepertoire`) ; `None` seulement après ce `take`.
     fichier: Option<File>,
+    /// Coordination des slots « en vol », PARTAGÉE par toutes les poignées de ce
+    /// répertoire canonique dans ce processus (voir [`CoordinationSlots`]). Elle vit
+    /// ici parce que cette part est l'unique objet que deux `open` du même chemin
+    /// partagent, alors que chacun crée son propre `Writer` et son propre store.
+    slots: std::sync::Arc<CoordinationSlots>,
+}
+
+pub(crate) use coordination_slots::{Activite, CoordinationSlots, JetonEcrivain};
+
+/// Coordination native des slots « en vol » (`CreationPreparee`).
+mod coordination_slots {
+    use super::{SubstrateError, SubstrateResult};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// État partagé par TOUTES les poignées d'un même répertoire canonique, dans ce
+    /// processus. Il porte trois choses, et rien d'autre : une barrière, un
+    /// compte d'écrivains, un compte d'activités. Aucun registre métier, aucun
+    /// format.
+    ///
+    /// * `barriere` : exclut une repermutation de slots (ÉCRITURE) des sections qui
+    ///   allouent, déclarent, publient ou abandonnent un slot en vol (LECTURE). Jamais
+    ///   tenue pendant l'attente de l'hôte ni pendant un callback.
+    /// * `ecrivains` : poignées ÉCRIVAINES (`open`, `create`, `open_shared_write`)
+    ///   vivantes. Les lecteurs (`open_read_only`) n'y comptent pas.
+    /// * `activites` : créations préparées VIVANTES, de leur admission à la fin de
+    ///   `publier` (callbacks et retour compris), à leur abandon ou à leur `Drop`.
+    ///   Un remap la lit et REFUSE si elle est non nulle. C'est un compteur : aucun
+    ///   mutex n'est tenu pendant le journal hôte ni pendant les callbacks.
+    ///
+    /// `admission` ne sert qu'à rendre ATOMIQUES deux décisions croisées : « une
+    /// nouvelle poignée écrivaine entre » (refusée si une activité existe) et « une
+    /// activité naît » (refusée s'il n'y a pas exactement un écrivain). Sans lui, un
+    /// `open` concurrent pourrait passer entre le contrôle et l'incrément et rejouer
+    /// l'attente d'une préparation. Il est pris brièvement, jamais pendant une E/S.
+    #[derive(Debug, Default)]
+    pub(crate) struct CoordinationSlots {
+        barriere: parking_lot::RwLock<()>,
+        admission: parking_lot::Mutex<()>,
+        ecrivains: AtomicUsize,
+        activites: AtomicUsize,
+        /// Fils bloqués devant la barrière : rend l'attente OBSERVABLE, pour qu'un
+        /// témoin sache déterministiquement qu'un fil est arrêté sur elle.
+        en_attente: AtomicUsize,
+    }
+
+    impl CoordinationSlots {
+        /// Barrière en LECTURE (section locale). Se compte en attente tant qu'elle
+        /// n'est pas acquise.
+        pub(crate) fn lire(&self) -> parking_lot::RwLockReadGuard<'_, ()> {
+            self.en_attente.fetch_add(1, Ordering::AcqRel);
+            let garde = self.barriere.read();
+            self.en_attente.fetch_sub(1, Ordering::AcqRel);
+            garde
+        }
+
+        /// Barrière en ÉCRITURE (remap). Se compte en attente tant qu'elle n'est
+        /// pas acquise.
+        pub(crate) fn ecrire(&self) -> parking_lot::RwLockWriteGuard<'_, ()> {
+            self.en_attente.fetch_add(1, Ordering::AcqRel);
+            let garde = self.barriere.write();
+            self.en_attente.fetch_sub(1, Ordering::AcqRel);
+            garde
+        }
+
+        /// Créations préparées vivantes (de l'admission à la fin de `publier`).
+        pub(crate) fn activites(&self) -> usize {
+            self.activites.load(Ordering::Acquire)
+        }
+
+        /// Admet une poignée ÉCRIVAINE. Refusée tant qu'une activité existe : une
+        /// nouvelle ouverture rejouerait la déclaration d'une préparation en vol.
+        /// Rend un jeton dont la destruction retire l'écrivain.
+        pub(crate) fn admettre_ecrivain(this: &Arc<Self>) -> SubstrateResult<JetonEcrivain> {
+            let _a = this.admission.lock();
+            if this.activites.load(Ordering::Acquire) > 0 {
+                return Err(SubstrateError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "ouverture en écriture refusée : une création préparée est en vol sur ce \
+                     répertoire dans ce processus (son rejeu rejouerait sa déclaration). \
+                     Publier ou abandonner la préparation d'abord.",
+                )));
+            }
+            this.ecrivains.fetch_add(1, Ordering::AcqRel);
+            Ok(JetonEcrivain(Arc::clone(this)))
+        }
+
+        /// Admet une activité (création préparée). Refusée sauf s'il y a EXACTEMENT
+        /// une poignée écrivaine sur ce répertoire : une autre poignée a son propre
+        /// `Writer` et pourrait remapper ou rejouer le slot de la préparation.
+        pub(crate) fn admettre_activite(this: &Arc<Self>) -> SubstrateResult<Activite> {
+            let _a = this.admission.lock();
+            let n = this.ecrivains.load(Ordering::Acquire);
+            if n != 1 {
+                return Err(SubstrateError::Internal(format!(
+                    "création préparée refusée : {n} poignée(s) écrivaine(s) ouverte(s) sur ce \
+                     répertoire dans ce processus (une seule est admise : une autre poignée \
+                     pourrait remapper ou rejouer le slot en vol)"
+                )));
+            }
+            this.activites.fetch_add(1, Ordering::AcqRel);
+            Ok(Activite(Arc::clone(this)))
+        }
+
+        /// (test) Fils actuellement bloqués devant la barrière.
+        #[cfg(test)]
+        pub(crate) fn en_attente(&self) -> usize {
+            self.en_attente.load(Ordering::Acquire)
+        }
+
+        /// (test) Poignées écrivaines vivantes.
+        #[cfg(test)]
+        pub(crate) fn ecrivains(&self) -> usize {
+            self.ecrivains.load(Ordering::Acquire)
+        }
+
+        /// (test) Barrière en lecture, sans attendre.
+        #[cfg(test)]
+        pub(crate) fn try_lire(&self) -> Option<parking_lot::RwLockReadGuard<'_, ()>> {
+            self.barriere.try_read()
+        }
+
+        /// (test) Barrière en écriture, sans attendre.
+        #[cfg(test)]
+        pub(crate) fn try_ecrire(&self) -> Option<parking_lot::RwLockWriteGuard<'_, ()>> {
+            self.barriere.try_write()
+        }
+    }
+
+    /// Une poignée écrivaine vivante. Détenue par le `SubstrateFile` écrivain.
+    #[derive(Debug)]
+    pub(crate) struct JetonEcrivain(Arc<CoordinationSlots>);
+
+    impl Drop for JetonEcrivain {
+        fn drop(&mut self) {
+            self.0.ecrivains.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Une création préparée vivante. Détenue par la `CreationPreparee`, donc
+    /// libérée APRÈS `publier` (callbacks et retour compris), l'abandon ou le `Drop`.
+    #[derive(Debug)]
+    pub(crate) struct Activite(Arc<CoordinationSlots>);
+
+    impl Drop for Activite {
+        fn drop(&mut self) {
+            self.0.activites.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 
 /// Verrou OS inter-processus — NATIFS SEULEMENT.
@@ -373,6 +522,9 @@ pub(crate) fn deverrouiller_fichier(_fichier: &File) -> std::io::Result<()> {
 
 impl Drop for VerrouRepertoire {
     fn drop(&mut self) {
+        // Fenêtre de test : le compte d'Arc est TOMBÉ à zéro (`Weak::upgrade` rend
+        // `None`) mais ni l'entrée n'est retirée ni le descripteur fermé.
+        point("drop_verrou_avant_mutex");
         let mut table = registre_verrous()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -488,6 +640,48 @@ fn detecter_detenteur(_fichier: &Path) -> String {
 
 type TableVerrous = std::sync::Mutex<HashMap<PathBuf, std::sync::Weak<VerrouRepertoire>>>;
 
+// POINTS D'ARRÊT DE TEST. Un témoin y installe une action qui s'exécute UNE fois, sur
+// le fil qui atteint le point, pour interleaver deux fils de façon déterministe, sans
+// course au hasard. Compilés seulement sous `cfg(test)` : en production `point` est
+// vide et inlinée.
+#[cfg(test)]
+type PointsDeTest = std::cell::RefCell<std::collections::HashMap<&'static str, Box<dyn FnOnce()>>>;
+
+#[cfg(test)]
+thread_local! {
+    static POINTS_DE_TEST: PointsDeTest =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Le refus `AlreadyExists` de `create` : même erreur pour le contrôle précoce et pour
+/// `create_new`, afin que l'appelant ne distingue pas les deux chemins.
+fn base_deja_initialisee(meta_path: &Path) -> SubstrateError {
+    SubstrateError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("substrate already initialized: {}", meta_path.display()),
+    ))
+}
+
+/// Arme `action` au point `nom`, pour le fil courant (consommée au premier passage).
+#[cfg(test)]
+pub(crate) fn armer_point(nom: &'static str, action: Box<dyn FnOnce()>) {
+    POINTS_DE_TEST.with(|p| p.borrow_mut().insert(nom, action));
+}
+
+#[cfg(test)]
+fn point(nom: &'static str) {
+    // L'action est RETIRÉE avant d'être exécutée : elle peut elle-même repasser par ce
+    // point (un `create` imbriqué) sans se redéclencher, et sans tenir l'emprunt.
+    let action = POINTS_DE_TEST.with(|p| p.borrow_mut().remove(nom));
+    if let Some(action) = action {
+        action();
+    }
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn point(_nom: &'static str) {}
+
 fn registre_verrous() -> &'static TableVerrous {
     static TABLE: std::sync::OnceLock<TableVerrous> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
@@ -543,11 +737,45 @@ fn registre_verrous() -> &'static TableVerrous {
 /// * dans un même processus, les ouvertures PARTAGENT la part : rien n'y est
 ///   exclu, sauf une demande exclusive sur une part partagée.
 ///
-/// `creer = false` (lecture seule) : le fichier de verrou est ouvert SANS droit
-/// d'écriture et n'est PAS créé. Une base qui ne l'a pas (antérieure au verrou
-/// dédié) ne peut pas être protégée d'un écrivain exclusif : l'ouverture en
-/// lecture seule est refusée, en disant quoi faire.
+/// `creer = false` exige un verrou déjà présent. Le lecteur l'ouvre en lecture
+/// seule et l'écrivain exclusif en lecture/écriture, exigé par `F_WRLCK`.
 pub(crate) fn acquerir_verrou_repertoire(
+    chemin: &Path,
+    verrou_path: &Path,
+    exclusif: bool,
+    creer: bool,
+) -> SubstrateResult<std::sync::Arc<VerrouRepertoire>> {
+    // R7 (revue indépendante) : une ouverture qui croise la fermeture du dernier
+    // `Arc` d'un AUTRE fil — micro-fenêtre entre `Arc::drop` (compteur à 0) et le
+    // `Drop` qui, sous le mutex du registre, retire l'entrée ET ferme le
+    // descripteur — reçoit un `WouldBlock` TRANSITOIRE. On réessaie BORNÉ ici, le
+    // temps que ce `Drop` retire l'entrée : ainsi les appelants (moteur, PO,
+    // this-rs, tests) n'ont pas à gérer ce cas chacun de leur côté. Les conflits
+    // PERMANENTS (exclusif/partagé déjà ouvert) portent un message différent et ne
+    // sont PAS réessayés : ils échouent comme avant, immédiatement.
+    const ESSAIS: u32 = 1000; // × 1 ms ⇒ 1 s au plus, le `Drop` aboutit en µs
+    let mut essai = 0u32;
+    loop {
+        match acquerir_verrou_repertoire_tentative(chemin, verrou_path, exclusif, creer) {
+            Ok(part) => return Ok(part),
+            Err(e) => {
+                let transitoire = matches!(
+                    &e,
+                    SubstrateError::Io(io)
+                        if io.kind() == std::io::ErrorKind::WouldBlock
+                            && io.to_string().contains("is being closed")
+                );
+                if !transitoire || essai + 1 >= ESSAIS {
+                    return Err(e);
+                }
+                essai += 1;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+fn acquerir_verrou_repertoire_tentative(
     chemin: &Path,
     verrou_path: &Path,
     exclusif: bool,
@@ -559,30 +787,51 @@ pub(crate) fn acquerir_verrou_repertoire(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     if let Some(faible) = table.get(&cle) {
-        if let Some(part) = faible.upgrade() {
-            // Même processus : on partage — SAUF demande exclusive sur une
-            // part partagée existante (un écrivain à côté de lecteurs = viol).
-            if !exclusif || part.exclusif {
-                // (obrain#171) Un ÉCRIVAIN PARTAGÉ ne rejoint pas une part
-                // EXCLUSIVE vivante du même processus : le verrou inter-processus
-                // l'interdit déjà (`flock` exclusif contre partagé), et sans cette
-                // règle le partagé lirait les écritures en vol de l'exclusif
-                // (mesuré : `sonde_meme_processus.rs`) et pourrait restaurer ses
-                // déclarations. Les lecteurs (`creer = false`) restent permis.
-                if !exclusif && creer && part.exclusif {
-                    return Err(SubstrateError::Io(std::io::Error::new(
-                        std::io::ErrorKind::WouldBlock,
-                        format!(
-                            "substrate {} is already open for writing (exclusive) in this \
-                             process — a shared-write handle cannot join it. Close the \
-                             exclusive handle first.",
-                            chemin.display()
-                        ),
-                    )));
-                }
-                return Ok(part);
-            }
+        let Some(part) = faible.upgrade() else {
+            // Entrée PRÉSENTE mais part EXPIRÉE : le dernier `Arc` est tombé, son `Drop`
+            // a commencé, mais il attend CE mutex pour retirer l'entrée ET fermer le
+            // descripteur. La remplacer ici (ancien comportement) laisserait ce `Drop`
+            // retirer l'entrée d'une AUTRE part, puis fermer son descripteur : un
+            // verrou de processus (`fcntl`) tombe à la fermeture de N'IMPORTE QUEL
+            // descripteur du fichier, la nouvelle part perdrait donc son verrou, et une
+            // troisième ouverture obtiendrait une coordination neuve qui contournerait
+            // l'activité de la précédente. Seul `Drop` retire l'entrée et ferme, sous
+            // ce mutex ; ici on REFUSE cette tentative. Le wrapper
+            // `acquerir_verrou_repertoire` réessaie BORNÉ (1 s max) le temps que ce
+            // `Drop` retire l'entrée, puis crée une coordination fraîche.
             return Err(SubstrateError::Io(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!(
+                    "substrate {} is being closed in this process (its directory lock is \
+                     still being released) — retry once the closing handle has finished.",
+                    chemin.display()
+                ),
+            )));
+        };
+        // Même processus : on partage — SAUF demande exclusive sur une part partagée
+        // existante (un écrivain à côté de lecteurs = viol).
+        //
+        // (obrain#171) Un ÉCRIVAIN PARTAGÉ ne rejoint pas une part EXCLUSIVE vivante
+        // du même processus : le verrou inter-processus l'interdit déjà (`flock`
+        // exclusif contre partagé), et sans cette règle le partagé lirait les écritures
+        // en vol de l'exclusif (mesuré : `sonde_meme_processus.rs`) et pourrait
+        // restaurer ses déclarations. Les lecteurs (`creer = false`) restent permis.
+        let decision: SubstrateResult<()> = if !exclusif || part.exclusif {
+            if !exclusif && creer && part.exclusif {
+                Err(SubstrateError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    format!(
+                        "substrate {} is already open for writing (exclusive) in this \
+                         process — a shared-write handle cannot join it. Close the \
+                         exclusive handle first.",
+                        chemin.display()
+                    ),
+                )))
+            } else {
+                Ok(())
+            }
+        } else {
+            Err(SubstrateError::Io(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 format!(
                     "substrate {} is already open read-only in this process — cannot \
@@ -590,9 +839,15 @@ pub(crate) fn acquerir_verrou_repertoire(
                      first.",
                     chemin.display()
                 ),
-            )));
-        }
-        table.remove(&cle); // part expirée entre son Drop et son retrait
+            )))
+        };
+        // Le mutex du registre est RELÂCHÉ AVANT de rendre la part OU d'échouer : `part`
+        // peut être le DERNIER `Arc` (les autres détenteurs ont pu disparaître depuis
+        // l'`upgrade`), et son `Drop` reprend ce même mutex, non réentrant. Détruite
+        // sous le mutex, elle s'interbloquerait elle-même.
+        drop(table);
+        point("acquerir_apres_upgrade");
+        return decision.map(|()| part);
     }
 
     // `.create(true)` : les stores antérieurs à ce verrou dédié n'ont pas encore
@@ -606,8 +861,12 @@ pub(crate) fn acquerir_verrou_repertoire(
             .truncate(false)
             .open(verrou_path)
             .map_err(SubstrateError::Io)?
+    } else if exclusif {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(verrou_path)?
     } else {
-        debug_assert!(!exclusif, "une ouverture sans création est un lecteur");
         match File::open(verrou_path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -655,6 +914,7 @@ pub(crate) fn acquerir_verrou_repertoire(
         chemin: cle.clone(),
         exclusif,
         fichier: Some(fichier),
+        slots: std::sync::Arc::new(CoordinationSlots::default()),
     });
     table.insert(cle, std::sync::Arc::downgrade(&part));
     Ok(part)
@@ -810,6 +1070,8 @@ pub mod zone {
     /// efface HILBERT_SORTED et ne met donc pas ce fichier à jour).
     pub const ZGRID: &str = "substrate.zgrid";
     pub const ENGRAM_MEMBERS: &str = "substrate.engram_members";
+    /// Poids par membre d'engramme (f32, même ordre que engram_members).
+    pub const ENGRAM_WEIGHTS: &str = "substrate.engram_weights";
     pub const ENGRAM_BITSET: &str = "substrate.engram_bitset";
     /// Répertoire des simplexes — records fixes 32 B (T4, décision 2d461b89).
     pub const SIMPLEX_DIR: &str = "substrate.simplex_dir";
@@ -879,6 +1141,9 @@ pub enum Zone {
     /// Per-node 64-bit engram signature (T7 Step 1). One u64 per node slot,
     /// used as a Bloom-filter-like candidate prune for Hopfield recall.
     EngramBitset,
+    /// Poids par membre d'engramme (f32), même ordre et même géométrie que
+    /// `EngramMembers` — l'état dynamique du membre, pas son identité.
+    EngramWeights,
     /// Répertoire des simplexes (T4, décision 2d461b89 option B) :
     /// `SimplexRecord` fixes 32 B, `simplex_id` = index. Les membres et
     /// propriétés des hyperarêtes vivent dans le side-car nommé
@@ -906,6 +1171,7 @@ impl Zone {
             Zone::Zorder => zone::ZORDER,
             Zone::EngramMembers => zone::ENGRAM_MEMBERS,
             Zone::EngramBitset => zone::ENGRAM_BITSET,
+            Zone::EngramWeights => zone::ENGRAM_WEIGHTS,
             Zone::SimplexDir => zone::SIMPLEX_DIR,
             Zone::SimplexIncidence => zone::SIMPLEX_INCIDENCE,
         }
@@ -1480,6 +1746,24 @@ impl ZoneFile {
             // Open-or-create semantics: existing contents must be kept.
             .truncate(false)
             .open(path)?;
+        Self::depuis_fichier_ouvert(file, path)
+    }
+
+    /// Ouvre le fichier de zone à `path` S'IL EXISTE, sans jamais le créer :
+    /// `NotFound` rend `Ok(None)`. Un fichier présent (vide compris : mmap
+    /// différé) est projeté exactement comme par [`Self::open_or_create`].
+    /// Pour les LECTURES, qui ne doivent modifier ni le contenu ni l'inventaire
+    /// du répertoire ; toute autre erreur d'ouverture reste une erreur.
+    pub(crate) fn open_existing(path: &Path) -> SubstrateResult<Option<Self>> {
+        match OpenOptions::new().read(true).write(true).open(path) {
+            Ok(file) => Self::depuis_fichier_ouvert(file, path).map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Projection commune de [`Self::open_or_create`] et [`Self::open_existing`].
+    fn depuis_fichier_ouvert(file: File, path: &Path) -> SubstrateResult<Self> {
         let len = file.metadata()?.len();
         let map = if len == 0 {
             None
@@ -2047,6 +2331,10 @@ pub struct SubstrateFile {
     /// `None` en mode mémoire : il n'y a ni répertoire à verrouiller, ni second
     /// processus à en exclure (wasm32 n'a pas de multi-processus).
     _verrou: Option<std::sync::Arc<VerrouRepertoire>>,
+    /// Jeton de poignée ÉCRIVAINE (voir [`CoordinationSlots`]) : `Some` pour les
+    /// ouvertures en écriture (`open`, `create`, `open_shared_write`), `None` pour la
+    /// lecture seule et la mémoire. Sa destruction retire l'écrivain du compte.
+    _ecrivain: Option<JetonEcrivain>,
     /// L'ouverture a-t-elle pris un verrou PARTAGÉ (`open_shared_write`,
     /// `open_read_only`) plutôt qu'EXCLUSIF ?
     ///
@@ -2077,6 +2365,13 @@ pub struct SubstrateFile {
     pub(crate) feature_epoch: std::sync::atomic::AtomicU64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OuvertureEcriture {
+    Exclusive,
+    Partagee,
+    FormatCourant,
+}
+
 impl SubstrateFile {
     /// Open an existing substrate at `path`. Fails if the directory does not
     /// exist or the meta file has an invalid magic / unsupported version.
@@ -2088,7 +2383,19 @@ impl SubstrateFile {
                 format!("substrate directory does not exist: {}", path.display()),
             )));
         }
-        Self::open_inner(path.to_path_buf(), None, true)
+        Self::open_inner(path.to_path_buf(), None, OuvertureEcriture::Exclusive, None)
+    }
+
+    /// Ouvre en écriture exclusive un substrat déjà au format courant.
+    /// Le fichier de verrou doit déjà exister. La version est lue sous ce
+    /// verrou et tout autre format est refusé sans lancer de migration.
+    pub(crate) fn open_existing_current_format(path: &Path) -> SubstrateResult<Self> {
+        Self::open_inner(
+            path.to_path_buf(),
+            None,
+            OuvertureEcriture::FormatCourant,
+            None,
+        )
     }
 
     /// Open an existing substrate in SHARED-WRITE mode : verrou PARTAGÉ
@@ -2121,7 +2428,7 @@ impl SubstrateFile {
                 sidecar: sidecar.to_string(),
             });
         }
-        Self::open_inner(path.to_path_buf(), None, false)
+        Self::open_inner(path.to_path_buf(), None, OuvertureEcriture::Partagee, None)
     }
 
     /// Ouvre un substrat existant en LECTURE SEULE.
@@ -2197,6 +2504,7 @@ impl SubstrateFile {
             _temp: None,
             partage: true,
             _verrou: Some(verrou),
+            _ecrivain: None,
             ram: None,
             prive: Some(std::sync::Arc::new(RegistrePrive::default())),
             feature_epoch: std::sync::atomic::AtomicU64::new(0),
@@ -2244,17 +2552,46 @@ impl SubstrateFile {
         let path = path.as_ref().to_path_buf();
         std::fs::create_dir_all(&path)?;
         let meta_path = path.join(zone::META);
+        // REFUS PRÉCOCE : si META est déjà visible, la base existe, et l'ancien contrat
+        // est préservé — `AlreadyExists`, sans prendre de part ni de jeton, sans créer
+        // `substrate.dirlock` (une base héritée n'en a pas), et sans dépendre de l'état
+        // des autres poignées (un lecteur seul ou un écrivain d'un autre processus ne
+        // transforme pas ce refus en `WouldBlock`). Ce contrôle n'AUTORISE aucune
+        // écriture : il ne fait que refuser plus tôt. La SEULE autorisation de créer
+        // reste `create_new` ci-dessous, prise après l'admission ; la course entre deux
+        // créateurs reste donc fermée.
         if meta_path.exists() {
-            return Err(SubstrateError::Io(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                format!("substrate already initialized: {}", meta_path.display()),
-            )));
+            return Err(base_deja_initialisee(&meta_path));
         }
+        // PART + JETON D'ÉCRIVAIN AVANT TOUTE INITIALISATION. Deux `create` du même
+        // répertoire pouvaient franchir `exists()` ensemble, puis le second écraser (META
+        // et NODES) la base du premier, déjà ouverte voire préparée, avant d'être refusé
+        // à l'ouverture. Prendre ici la part et le jeton refuse AVANT d'écrire un octet
+        // si une préparation est vivante ; ce MÊME couple est transféré à `open_inner`,
+        // qui ne compte donc pas deux fois.
+        let verrou_path = path.join(zone::DIR_LOCK);
+        let verrou = acquerir_verrou_repertoire(&path, &verrou_path, true, true)?;
+        let ecrivain = CoordinationSlots::admettre_ecrivain(&verrou.slots)?;
+        point("create_avant_init");
+        // `create_new` (O_EXCL) est LE test d'existence, atomique : seul un créateur
+        // unique passe, et un refus ne tronque AUCUN octet d'une base existante.
+        let mut meta_neuf = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&meta_path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(base_deja_initialisee(&meta_path));
+            }
+            Err(e) => return Err(SubstrateError::Io(e)),
+        };
         // Pre-write a blank 4 KiB meta file.
         let header = MetaHeader::new_blank();
         let mut buf = vec![0u8; META_FILE_SIZE];
         buf[..core::mem::size_of::<MetaHeader>()].copy_from_slice(bytemuck::bytes_of(&header));
-        std::fs::write(&meta_path, &buf)?;
+        std::io::Write::write_all(&mut meta_neuf, &buf)?;
+        drop(meta_neuf);
 
         // Pre-create empty zone files so later opens don't need to special-case
         // "missing file". The WAL file is append-only and lives outside the
@@ -2290,7 +2627,12 @@ impl SubstrateFile {
                 .open(&wal_path)?;
         }
 
-        Self::open_inner(path, None, true)
+        Self::open_inner(
+            path,
+            None,
+            OuvertureEcriture::Exclusive,
+            Some((verrou, ecrivain)),
+        )
     }
 
     /// Crée un substrat EN MÉMOIRE : aucun répertoire, aucun mmap, aucune E/S.
@@ -2341,6 +2683,7 @@ impl SubstrateFile {
             meta: MetaBacking::Ram(meta),
             _temp: None,
             _verrou: None,
+            _ecrivain: None,
             // En mémoire il n'y a pas de second processus : pas de partage.
             partage: false,
             ram: Some(dir),
@@ -2358,14 +2701,30 @@ impl SubstrateFile {
         let path = td.path().to_path_buf();
         // Create as usual, then stash the guard so it outlives the handle.
         Self::create(&path)?;
-        Self::open_inner(path, Some(td), true)
+        Self::open_inner(path, Some(td), OuvertureEcriture::Exclusive, None)
     }
 
     fn open_inner(
         path: PathBuf,
         temp: Option<tempfile_guard::TempDirGuard>,
-        exclusif: bool,
+        mode: OuvertureEcriture,
+        preacquis: Option<(std::sync::Arc<VerrouRepertoire>, JetonEcrivain)>,
     ) -> SubstrateResult<Self> {
+        let exclusif = mode != OuvertureEcriture::Partagee;
+        let verrou_path = path.join(zone::DIR_LOCK);
+        // Le checkpoint remplace l'inode de `substrate.meta`. En mode strict,
+        // prendre le verrou AVANT d'ouvrir le meta fixe la version de l'inode
+        // qui sera réellement utilisé, sans créer le fichier de verrou.
+        let verrou_existant = if preacquis.is_none() && mode == OuvertureEcriture::FormatCourant {
+            Some(acquerir_verrou_repertoire(
+                &path,
+                &verrou_path,
+                true,
+                false,
+            )?)
+        } else {
+            None
+        };
         let meta_path = path.join(zone::META);
         let meta_file = OpenOptions::new()
             .read(true)
@@ -2388,8 +2747,24 @@ impl SubstrateFile {
         // `substrate.meta` : ce dernier est RENOMMÉ à chaque checkpoint
         // (`atomically_write_meta`), ce qui remplaçait l'inode et invalidait
         // le `flock` (deux écrivains sur deux inodes distincts).
-        let verrou_path = path.join(zone::DIR_LOCK);
-        let verrou = acquerir_verrou_repertoire(&path, &verrou_path, exclusif, true)?;
+        let (verrou, ecrivain) = match preacquis {
+            // `create` a déjà pris la part ET le jeton avant d'initialiser : même couple,
+            // jamais compté deux fois.
+            Some(couple) => couple,
+            None => {
+                let verrou = match verrou_existant {
+                    Some(part) => part,
+                    None => acquerir_verrou_repertoire(&path, &verrou_path, exclusif, true)?,
+                };
+                // ADMISSION D'ÉCRIVAIN : refusée tant qu'une création préparée est en vol
+                // sur ce répertoire, AVANT toute projection mmap et donc avant tout rejeu
+                // — une réouverture rejouerait sa déclaration. Quand aucune préparation
+                // n'existe, rien ne change : les ouvertures multiples du même répertoire
+                // (le pool de tmn) restent permises.
+                let ecrivain = CoordinationSlots::admettre_ecrivain(&verrou.slots)?;
+                (verrou, ecrivain)
+            }
+        };
 
         // SAFETY: we just opened the file and hold an advisory lock on it for
         // the lifetime of the returned `SubstrateFile` — exclusif (`open`) ou
@@ -2408,6 +2783,7 @@ impl SubstrateFile {
             _temp: temp,
             partage: !exclusif,
             _verrou: Some(verrou),
+            _ecrivain: Some(ecrivain),
             ram: None,
             prive: None,
             feature_epoch: std::sync::atomic::AtomicU64::new(0),
@@ -2419,7 +2795,7 @@ impl SubstrateFile {
         // partagées (read-only, shared-write) ne migrent jamais — le refus
         // propre de `validate_header` reste leur réponse. Une version
         // SUPÉRIEURE au binaire n'entre pas ici : refus propre inchangé.
-        if exclusif {
+        if mode == OuvertureEcriture::Exclusive {
             let header = sf.meta_header();
             if header.is_valid_magic() && header.format_version < SUBSTRATE_FORMAT_VERSION {
                 crate::migration::migrer_repertoire(&sf.path)?;
@@ -2565,6 +2941,41 @@ impl SubstrateFile {
             crate::store::SUFFIXE_FENCE_DICTIONNAIRE
         );
         noms.retain(|n| n != &fence_dict);
+        // ── LE VERROU ET LE JOURNAL DU DOMAINE NE SONT PAS DES ZONES ─────────
+        // `substrate.domaine.lock` (verrou `flock`) et `domaine.fork` (journal de
+        // fork transitoire) ne portent AUCUN octet de données persistées : l'un
+        // sérialise les écrivains du domaine, l'autre rend un fork interrompu
+        // récupérable. Les transporter dans l'instantané recréerait un verrou ou
+        // un fork fantôme sur le store restauré. `domaine.id` et `domaine.init`,
+        // EUX, restent transportés : ce sont les fichiers persistants de
+        // l'identité (contrat de continuité — une restauration écrase la base
+        // par la copie, identité comprise). Les `.tmp` de la publication
+        // atomique sont transitoires, comme les autres temporaires.
+        // ── UNE PAIRE D'IDENTITÉ EN COURS DE RÉÉCRITURE N'EST PAS UN INSTANTANÉ ──
+        // `domaine.fork` présent = fork en cours OU interrompu : `domaine.id` et
+        // `domaine.init` sont alors POTENTIELLEMENT discordants (réécrits l'un
+        // après l'autre, chacun atomiquement). Les transporter SANS le journal
+        // (exclu ci-dessus) mettrait l'instantané dans un état qu'aucune
+        // réouverture ne peut résoudre (empreinte discordante) et SANS contexte
+        // de récupération : c'est exactement la paire intermédiaire incohérente
+        // que le contrat de continuité interdit. On les exclut donc AUSSI — un
+        // instantané pris pendant un fork ne porte pas l'identité (la base
+        // restaurée sera éphémère, migrable explicitement), jamais une paire
+        // incohérente. Hors fork (journal absent), la paire reste transportée :
+        // la continuité d'une restauration DÉCLARÉE est préservée.
+        let fork_en_cours = self.ram.is_none()
+            && self
+                .path
+                .join(crate::domaine_id::FICHIER_DOMAINE_FORK)
+                .exists();
+        noms.retain(|n| {
+            n != crate::domaine_id::FICHIER_DOMAINE_VERROU
+                && n != crate::domaine_id::FICHIER_DOMAINE_FORK
+                && !(n.starts_with("domaine.") && n.ends_with(".tmp"))
+                && !(fork_en_cours
+                    && (n == crate::domaine_id::FICHIER_DOMAINE_ID
+                        || n == crate::domaine_id::FICHIER_DOMAINE_INIT))
+        });
         noms.sort();
         noms.dedup();
         Ok(noms)
@@ -2704,6 +3115,27 @@ impl SubstrateFile {
         ZoneFile::open_or_create(&self.zone_path(zone))
     }
 
+    /// Comme [`Self::open_zone`], mais SANS créer la zone absente : `Ok(None)`.
+    ///
+    /// - disque en écriture : vraie ouverture sans `create`, seul `NotFound` vaut
+    ///   absence ([`ZoneFile::open_existing`]) ;
+    /// - mémoire (`ram`) : `RamDir::zone_existante`, car `RamDir::zone` enregistrerait
+    ///   une zone vide dans l'inventaire que l'instantané emporte ;
+    /// - lecture seule (`prive`) : INCHANGÉ, `open_zone` par le registre privé, qui
+    ///   ne crée rien sur disque et garde une zone issue du rejeu privé sans fichier
+    ///   physique.
+    pub(crate) fn open_zone_existante(&self, zone: Zone) -> SubstrateResult<Option<ZoneFile>> {
+        if let Some(dir) = &self.ram {
+            return Ok(dir
+                .zone_existante(zone.filename())
+                .map(|z| ZoneFile::open_ram(zone.filename(), z)));
+        }
+        if self.prive.is_some() {
+            return self.open_zone(zone).map(Some);
+        }
+        ZoneFile::open_existing(&self.zone_path(zone))
+    }
+
     /// Open a zone file by raw filename inside the substrate directory.
     ///
     /// This is the escape hatch for zones whose filenames are built
@@ -2764,6 +3196,17 @@ impl SubstrateFile {
             return Ok(ZoneFile::open_privee(reg.zone(&self.path, filename)?));
         }
         ZoneFile::open_read_only_zone(&path)
+    }
+
+    /// Coordination des slots en vol de ce répertoire (voir [`CoordinationSlots`]) :
+    /// la MÊME instance pour toutes les poignées du répertoire canonique dans ce
+    /// processus. En mémoire (aucune part), une instance PRIVÉE à cette poignée :
+    /// aucun autre processus ni répertoire à coordonner.
+    pub(crate) fn coordination_slots(&self) -> std::sync::Arc<CoordinationSlots> {
+        self._verrou.as_ref().map_or_else(
+            || std::sync::Arc::new(CoordinationSlots::default()),
+            |v| std::sync::Arc::clone(&v.slots),
+        )
     }
 
     /// L'ouverture est-elle PARTAGÉE (verrou `LOCK_SH`) ? Voir le champ.
@@ -3279,6 +3722,89 @@ mod tests {
             verrouiller_fichier(&f, true).is_ok(),
             "verrou tenu par un autre processus"
         );
+    }
+
+    const SONDE_FORMAT_COURANT_ENV: &str = "OBRAIN_SONDE_OUVERTURE_FORMAT_COURANT";
+
+    #[test]
+    #[ignore = "lancé par le test qui possède le répertoire temporaire"]
+    fn sonde_ouverture_format_courant_verrou_occupe() {
+        let Some(chemin) = std::env::var_os(SONDE_FORMAT_COURANT_ENV) else {
+            return;
+        };
+        assert!(matches!(
+            SubstrateFile::open_existing_current_format(Path::new(&chemin)),
+            Err(SubstrateError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock
+        ));
+    }
+
+    #[test]
+    fn ouverture_format_courant_cherche_le_verrou_avant_le_meta() {
+        let td = tempdir().unwrap();
+        let verrou_path = td.path().join(zone::DIR_LOCK);
+        let verrou = acquerir_verrou_repertoire(td.path(), &verrou_path, true, true).unwrap();
+
+        let sortie = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "file::tests::sonde_ouverture_format_courant_verrou_occupe",
+                "--ignored",
+            ])
+            .env(SONDE_FORMAT_COURANT_ENV, td.path())
+            .output()
+            .unwrap();
+        assert!(sortie.status.success(), "{sortie:?}");
+        assert!(String::from_utf8_lossy(&sortie.stdout).contains("1 passed"));
+
+        drop(verrou);
+        assert!(matches!(
+            SubstrateFile::open_existing_current_format(td.path()),
+            Err(SubstrateError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound
+        ));
+        assert_eq!(std::fs::read_dir(td.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn ouverture_format_courant_refuse_une_autre_version_sans_mutation() {
+        let td = tempdir().unwrap();
+        for version in [SUBSTRATE_FORMAT_VERSION - 1, SUBSTRATE_FORMAT_VERSION + 1] {
+            let chemin = td.path().join(format!("v{version}"));
+            let mut sf = SubstrateFile::create(&chemin).unwrap();
+            let mut header = sf.meta_header();
+            header.format_version = version;
+            sf.write_meta_header(&header).unwrap();
+            sf.fsync_meta().unwrap();
+            drop(sf);
+            let lire_fichiers = || {
+                std::fs::read_dir(&chemin)
+                    .unwrap()
+                    .map(|entree| {
+                        let entree = entree.unwrap();
+                        let contenu = std::fs::read(entree.path()).unwrap();
+                        (entree.file_name(), contenu)
+                    })
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            };
+            let avant = lire_fichiers();
+            assert!(matches!(
+                SubstrateFile::open_existing_current_format(&chemin),
+                Err(SubstrateError::UnsupportedVersion(v, SUBSTRATE_FORMAT_VERSION)) if v == version
+            ));
+            assert_eq!(lire_fichiers(), avant);
+        }
+    }
+
+    #[test]
+    fn ouverture_format_courant_tient_le_verrou_jusqua_la_fermeture() {
+        let td = tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        drop(SubstrateFile::create(&chemin).unwrap());
+        let sf = SubstrateFile::open_existing_current_format(&chemin).unwrap();
+        let verrou_path = chemin.join(zone::DIR_LOCK);
+        assert_eq!(sf.meta_header().format_version, SUBSTRATE_FORMAT_VERSION);
+        assert!(!un_autre_detenteur_peut_il_verrouiller(&verrou_path));
+        drop(sf);
+        assert!(un_autre_detenteur_peut_il_verrouiller(&verrou_path));
     }
 
     /// LE CAS QUI A CASSÉ LA PRODUCTION. Le pool d'`obrain-tmn` ouvre une même
@@ -4284,5 +4810,320 @@ mod tests_verrou_rejeu {
             Some(libc::EBADF),
             "erreur inattendue : {e}"
         );
+    }
+}
+
+/// Témoins de la coordination des slots en vol côté `file.rs` : `create` atomique et
+/// registre des parts. Chaque interleaving est posé à un POINT D'ARRÊT nommé
+/// (`armer_point`), jamais laissé à une course au hasard. Les noms portent
+/// `creation_preparee` pour que le filtre du premier lot les sélectionne.
+#[cfg(test)]
+mod creation_preparee_coordination {
+    use super::{armer_point, zone};
+    use crate::error::SubstrateError;
+    use crate::store::{IntegriteTentative, ModePublication, SubstrateStore};
+    use obrain_common::types::Value;
+    use std::cell::RefCell;
+    use std::path::Path;
+    use std::rc::Rc;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// Instantané comparé autour d'un point d'arrêt : `(octets META, octets NODES)`.
+    type Instantane = (Vec<u8>, Vec<u8>);
+
+    fn ecritures() -> Vec<(&'static str, Value)> {
+        vec![("i", Value::Int64(42))]
+    }
+
+    fn octets(base: &Path, nom: &str) -> Vec<u8> {
+        std::fs::read(base.join(nom)).expect("lecture d'une zone")
+    }
+
+    fn est_wouldblock(e: &SubstrateError) -> bool {
+        matches!(e, SubstrateError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock)
+    }
+
+    /// Inventaire exact d'un répertoire : noms et tailles, trié. « Inchangé » veut dire
+    /// qu'aucun fichier n'a été créé, supprimé ou tronqué.
+    fn inventaire(base: &Path) -> Vec<(String, u64)> {
+        let mut v: Vec<(String, u64)> = std::fs::read_dir(base)
+            .expect("read_dir")
+            .map(|e| {
+                let e = e.expect("entrée");
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    e.metadata().expect("metadata").len(),
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn est_already_exists(e: &SubstrateError) -> bool {
+        matches!(e, SubstrateError::Io(io) if io.kind() == std::io::ErrorKind::AlreadyExists)
+    }
+
+    /// `create` et `create_with_mode` sur une base EXISTANTE, avec un lecteur seul vivant
+    /// (part PARTAGÉE) : l'ancien contrat est `AlreadyExists`, pas `WouldBlock`, et
+    /// aucun octet ne bouge.
+    #[test]
+    fn creation_preparee_create_sur_base_existante_avec_lecteur_ro_rend_already_exists() {
+        let td = tempfile::tempdir().unwrap();
+        let base = td.path().join("base");
+        let s = SubstrateStore::create(&base).unwrap();
+        s.close().unwrap();
+        drop(s);
+        let _ro = SubstrateStore::open_read_only(&base).expect("lecteur seul");
+        let (avant, meta) = (inventaire(&base), octets(&base, zone::META));
+
+        let e = SubstrateStore::create(&base)
+            .err()
+            .expect("create sur une base existante doit être refusé");
+        assert!(est_already_exists(&e), "create : {e:?}");
+        let e = SubstrateStore::create_with_mode(&base, crate::wal_io::SyncMode::EveryCommit)
+            .err()
+            .expect("create_with_mode sur une base existante doit être refusé");
+        assert!(est_already_exists(&e), "create_with_mode : {e:?}");
+
+        assert_eq!(
+            inventaire(&base),
+            avant,
+            "un refus a créé ou tronqué un fichier"
+        );
+        assert_eq!(octets(&base, zone::META), meta, "un refus a réécrit META");
+    }
+
+    /// Base HÉRITÉE : META présent, pas de `substrate.dirlock`. Le refus doit précéder
+    /// toute prise de part, sinon `create` fabriquerait un sidecar avant de refuser.
+    #[test]
+    fn creation_preparee_create_sur_base_legacy_sans_dirlock_ne_cree_aucun_sidecar() {
+        let td = tempfile::tempdir().unwrap();
+        let base = td.path().join("base");
+        let s = SubstrateStore::create(&base).unwrap();
+        s.close().unwrap();
+        drop(s);
+        std::fs::remove_file(base.join(zone::DIR_LOCK)).expect("retirer le verrou dédié");
+        let (avant, meta) = (inventaire(&base), octets(&base, zone::META));
+        assert!(
+            !avant.iter().any(|(n, _)| n == zone::DIR_LOCK),
+            "précondition : base sans verrou dédié"
+        );
+
+        let e = SubstrateStore::create(&base)
+            .err()
+            .expect("create sur une base héritée doit être refusé");
+        assert!(est_already_exists(&e), "create : {e:?}");
+        let e = SubstrateStore::create_with_mode(&base, crate::wal_io::SyncMode::EveryCommit)
+            .err()
+            .expect("create_with_mode sur une base héritée doit être refusé");
+        assert!(est_already_exists(&e), "create_with_mode : {e:?}");
+
+        assert_eq!(
+            inventaire(&base),
+            avant,
+            "un refus a créé un sidecar (substrate.dirlock ?) ou tronqué un fichier"
+        );
+        assert_eq!(octets(&base, zone::META), meta, "un refus a réécrit META");
+    }
+
+    /// A est suspendu APRÈS avoir pris sa part et son jeton, AVANT toute initialisation.
+    /// B crée alors la base. Le refus de A ne doit tronquer ni réécrire aucun octet de
+    /// B, et tant que A tient son jeton, aucune préparation n'est admise sur B.
+    #[test]
+    fn creation_preparee_create_interleave_ne_tronque_aucune_base() {
+        let td = tempfile::tempdir().unwrap();
+        let base = td.path().join("base");
+        let b_cell: Rc<RefCell<Option<SubstrateStore>>> = Rc::new(RefCell::new(None));
+        let instantane = Rc::new(RefCell::new(None::<Instantane>));
+        {
+            let (base2, b2, inst2) = (base.clone(), Rc::clone(&b_cell), Rc::clone(&instantane));
+            armer_point(
+                "create_avant_init",
+                Box::new(move || {
+                    let b = SubstrateStore::create(&base2)
+                        .expect("B crée la base pendant que A est suspendu");
+                    let e = b
+                        .preparer_creation_anonyme(&["T"], &ecritures(), ModePublication::Strict)
+                        .expect_err("A tient encore son jeton : aucune préparation n'est admise");
+                    assert!(e.to_string().contains("poignée"), "{e}");
+                    *inst2.borrow_mut() =
+                        Some((octets(&base2, zone::META), octets(&base2, zone::NODES)));
+                    *b2.borrow_mut() = Some(b);
+                }),
+            );
+        }
+        let e = SubstrateStore::create(&base)
+            .err()
+            .expect("A doit être refusé : la base existe désormais");
+        assert!(
+            matches!(&e, SubstrateError::Io(io) if io.kind() == std::io::ErrorKind::AlreadyExists),
+            "{e:?}"
+        );
+        let (meta_avant, nodes_avant) = instantane
+            .borrow_mut()
+            .take()
+            .expect("le point d'arrêt n'a pas été atteint");
+        assert_eq!(
+            octets(&base, zone::META),
+            meta_avant,
+            "le refus de A a réécrit META"
+        );
+        assert_eq!(
+            octets(&base, zone::NODES),
+            nodes_avant,
+            "le refus de A a tronqué ou réécrit NODES"
+        );
+
+        // A parti, son jeton aussi : B est seul, et sa base fonctionne.
+        let b = b_cell.borrow_mut().take().expect("B");
+        assert_eq!(b.coordination_pour_test().ecrivains(), 1);
+        let prep = b
+            .preparer_creation_anonyme(&["T"], &ecritures(), ModePublication::Strict)
+            .expect("B seul : la préparation est admise");
+        let rf = prep.reference_tentative();
+        prep.publier().expect("publier");
+        let r = b.resoudre_reference(&rf).expect("resoudre");
+        assert_eq!(r.integrite(), IntegriteTentative::Integrale);
+    }
+
+    /// Le dernier détenteur de la part tombe : son `Drop` est suspendu AVANT de prendre
+    /// le mutex du registre (compte d'`Arc` à zéro, entrée encore présente, descripteur
+    /// encore ouvert). Une ouverture est alors REFUSÉE, sans remplacer l'entrée ni
+    /// réessayer ; une fois la fermeture finie, la réouverture réussit sur une part
+    /// unique dont la coordination est partagée.
+    #[test]
+    fn creation_preparee_part_expiree_refusee_tant_que_le_drop_n_a_pas_ferme() {
+        let td = tempfile::tempdir().unwrap();
+        let base = td.path().join("base");
+        let (demarre_tx, demarre_rx) = mpsc::channel::<()>();
+        let (libere_tx, libere_rx) = mpsc::channel::<()>();
+        let base2 = base.clone();
+        let t1 = std::thread::spawn(move || {
+            let s = SubstrateStore::create(&base2).expect("créer");
+            s.close().expect("close");
+            armer_point(
+                "drop_verrou_avant_mutex",
+                Box::new(move || {
+                    demarre_tx.send(()).ok();
+                    // Borne d'échec seulement : la libération est un événement.
+                    let _ = libere_rx.recv_timeout(Duration::from_secs(120));
+                }),
+            );
+            drop(s);
+        });
+        demarre_rx.recv_timeout(Duration::from_secs(120)).expect(
+            "le Drop du dernier détenteur n'a pas atteint son point : un autre Arc tient la part ?",
+        );
+
+        // Part expirée, entrée présente, Drop pas fini : refus nommé, sans réessai.
+        for tentative in 1..=2 {
+            let e = SubstrateStore::open(&base)
+                .err()
+                .expect("l'ouverture doit être refusée tant que la fermeture n'est pas finie");
+            assert!(est_wouldblock(&e), "tentative {tentative} : {e:?}");
+            assert!(
+                e.to_string().contains("being closed"),
+                "tentative {tentative} : {e}"
+            );
+        }
+
+        libere_tx.send(()).unwrap();
+        t1.join().expect("fil de fermeture");
+
+        // Fermeture finie : une SEULE part neuve, une coordination unique.
+        let b = SubstrateStore::open(&base).expect("après la fermeture, l'ouverture réussit");
+        assert_eq!(b.coordination_pour_test().ecrivains(), 1);
+        let prep = b
+            .preparer_creation_anonyme(&["T"], &ecritures(), ModePublication::Strict)
+            .expect("une poignée écrivaine : la préparation est admise");
+        let e = SubstrateStore::open(&base)
+            .err()
+            .expect("coordination unique : l'activité de la préparation doit refuser l'ouverture");
+        assert!(e.to_string().contains("création préparée"), "{e}");
+        prep.abandonner().expect("abandonner");
+    }
+
+    /// Après un `upgrade` réussi, le mutex du registre est relâché AVANT l'erreur de mode.
+    /// Ici le seul autre détenteur disparaît pile après l'`upgrade` : la part devient le
+    /// DERNIER `Arc`, et son `Drop` reprend ce mutex. Détruite sous le mutex, elle
+    /// s'interbloquerait elle-même.
+    #[test]
+    fn creation_preparee_erreur_de_mode_apres_relachement_du_registre() {
+        let td = tempfile::tempdir().unwrap();
+        let base = td.path().join("base");
+        let s = SubstrateStore::create(&base).unwrap();
+        s.close().unwrap();
+        drop(s);
+        let ro = SubstrateStore::open_read_only(&base).expect("lecteur seul (part partagée)");
+        let cellule = Rc::new(RefCell::new(Some(ro)));
+        let c2 = Rc::clone(&cellule);
+        armer_point(
+            "acquerir_apres_upgrade",
+            Box::new(move || {
+                drop(c2.borrow_mut().take());
+            }),
+        );
+        // Garde-fou : l'interblocage ferait pendre le test. Seul le DÉLAI d'échec est borné.
+        let (fin, attente) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if let Err(mpsc::RecvTimeoutError::Timeout) =
+                attente.recv_timeout(Duration::from_secs(120))
+            {
+                eprintln!(
+                    "INTERBLOCAGE : l'erreur de mode a détruit la part sous le mutex du registre"
+                );
+                std::process::abort();
+            }
+        });
+        let e = SubstrateStore::open(&base)
+            .err()
+            .expect("une demande exclusive sur une part partagée est refusée");
+        fin.send(()).ok();
+        assert!(est_wouldblock(&e), "{e:?}");
+        assert!(e.to_string().contains("read-only"), "{e}");
+        assert!(
+            cellule.borrow().is_none(),
+            "le point d'arrêt n'a pas été atteint"
+        );
+        // La part est morte proprement : une ouverture écrivaine réussit.
+        SubstrateStore::open(&base).expect("après la disparition de la part");
+    }
+}
+
+#[cfg(test)]
+mod tests_retry_fermeture {
+    use super::*;
+
+    /// R7 (revue indépendante) — une ouverture qui croise une entrée PRÉSENTE mais
+    /// EXPIRÉE (le `Drop` d'un autre fil n'a pas encore retiré l'entrée sous le
+    /// mutex) reçoit d'abord un `WouldBlock` TRANSITOIRE. Le wrapper
+    /// `acquerir_verrou_repertoire` doit RÉESSAYER et aboutir, pas rendre ce
+    /// `WouldBlock` à l'appelant. ROUGE sans le retry (premier `WouldBlock`
+    /// remonté), VERT avec.
+    #[test]
+    fn ouverture_retente_une_entree_expiree_puis_reussit() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().to_path_buf();
+        let cle = std::fs::canonicalize(&chemin).unwrap_or_else(|_| chemin.clone());
+        let verrou_path = chemin.join("substrate.dirlock");
+        // Entrée PRÉSENTE mais EXPIRÉE : simule la micro-fenêtre entre `Arc::drop`
+        // (compteur à 0) et le `Drop` qui, sous le mutex, retire l'entrée et ferme.
+        {
+            let mut t = registre_verrous().lock().unwrap();
+            t.insert(cle.clone(), std::sync::Weak::<VerrouRepertoire>::new());
+        }
+        // Un fil retire l'entrée après quelques ms, comme le `Drop` qui aboutit.
+        let c2 = cle.clone();
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            registre_verrous().lock().unwrap().remove(&c2);
+        });
+        // Sans retry : `WouldBlock` immédiat (test rouge). Avec retry : aboutit.
+        let part = acquerir_verrou_repertoire(&chemin, &verrou_path, true, true)
+            .expect("le retry doit aboutir après l'expiration de l'ancienne part");
+        assert!(part.exclusif, "part exclusive obtenue");
+        h.join().unwrap();
     }
 }

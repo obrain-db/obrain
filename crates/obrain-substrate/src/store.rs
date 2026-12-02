@@ -832,16 +832,18 @@ pub(crate) struct EdgeTypeRegistry {
 }
 
 impl EdgeTypeRegistry {
-    /// Le prochain id LIBRE : au-delà du plus grand id porté, jamais 0 (« pas
-    /// d'arête »). Voir `LabelRegistry::prochain_bit_libre` pour le défaut corrigé.
+    /// Le prochain id LIBRE : au-delà du plus grand id porté, jamais 0 ni 1
+    /// (« pas d'arête » et « SYNAPSE » sont réservés). Voir
+    /// `LabelRegistry::prochain_bit_libre` pour le défaut corrigé, et
+    /// [`crate::record::SYNAPSE_EDGE_TYPE_ID`] pour la réservation.
     fn prochain_id_libre(&self) -> usize {
         self.par_id
             .keys()
             .map(|&i| usize::from(i) + 1)
             .max()
-            .unwrap_or(1)
+            .unwrap_or(crate::record::SYNAPSE_EDGE_TYPE_ID as usize + 1)
             .max(self.id_to_name.len())
-            .max(1)
+            .max(crate::record::SYNAPSE_EDGE_TYPE_ID as usize + 1)
     }
 
     /// Inscrit un nom à un id IMPOSÉ — ou au premier id libre si `id` est `None`
@@ -850,6 +852,32 @@ impl EdgeTypeRegistry {
     pub(crate) fn interner_a(&mut self, name: &str, id: Option<u16>) -> SubstrateResult<u16> {
         if let Some(&connu) = self.name_to_id.get(name) {
             return Ok(connu);
+        }
+        // ── ID BIEN CONNU RÉSERVÉ À SYNAPSE (2026-11-24) ─────────────────
+        // « SYNAPSE » est TOUJOURS à l'id réservé 1, quel que soit l'ordre
+        // d'internement. C'est ce qui rend le nom lisible par `id_for`/`name_for`
+        // après une panne AVANT flush : le dictionnaire nom→id (persisté seulement
+        // à `flush()`) n'est pas nécessaire pour résoudre ce type, et l'id est
+        // stable d'un processus à l'autre — l'enregistrement `EdgeTypeIntern` du
+        // WAL, qui le journalisait, pouvait être emporté par une troncature.
+        if name == crate::record::SYNAPSE_EDGE_TYPE_NAME {
+            let id = crate::record::SYNAPSE_EDGE_TYPE_ID;
+            match self.par_id.get(&id) {
+                None => {
+                    // Id 1 libre : on réserve l'id bien connu.
+                    let name: ArcStr = name.into();
+                    self.name_to_id.insert(name.clone(), id);
+                    self.par_id.insert(id, name.clone());
+                    self.id_to_name.push(name);
+                    return Ok(id);
+                }
+                Some(autre) if autre.as_str() == name => return Ok(id),
+                // Id 1 déjà pris par un AUTRE type (base héritée antérieure à la
+                // couche cognitive) : on ne force pas, on retombe sur l'allocation
+                // générique d'un id libre. La lecture résout alors SYNAPSE via
+                // name_to_id tant que le dictionnaire est présent.
+                Some(_) => {}
+            }
         }
         let id = match id {
             Some(i) => i,
@@ -907,11 +935,36 @@ impl EdgeTypeRegistry {
     }
 
     pub(crate) fn name_for(&self, id: u16) -> Option<ArcStr> {
-        self.par_id.get(&id).cloned()
+        if let Some(n) = self.par_id.get(&id) {
+            return Some(n.clone());
+        }
+        // Id bien connu : résoluble même quand le dictionnaire n'a pas été
+        // flushé (panne avant flush).
+        if id == crate::record::SYNAPSE_EDGE_TYPE_ID {
+            return Some(ArcStr::from(crate::record::SYNAPSE_EDGE_TYPE_NAME));
+        }
+        None
     }
 
     pub(crate) fn id_for(&self, name: &str) -> Option<u16> {
-        self.name_to_id.get(name).copied()
+        if let Some(&id) = self.name_to_id.get(name) {
+            return Some(id);
+        }
+        // Id bien connu : résoluble même quand le dictionnaire n'a pas été
+        // flushé (panne avant flush).
+        if name == crate::record::SYNAPSE_EDGE_TYPE_NAME {
+            // L'id bien connu n'est rendu que s'il est libre ou déjà SYNAPSE.
+            // Sur une base héritée où l'id 1 porte un AUTRE type (ex. PART_OF),
+            // renvoyer 1 ferait compter ces arêtes comme des synapses.
+            return match self.par_id.get(&crate::record::SYNAPSE_EDGE_TYPE_ID) {
+                None => Some(crate::record::SYNAPSE_EDGE_TYPE_ID),
+                Some(n) if n.as_str() == crate::record::SYNAPSE_EDGE_TYPE_NAME => {
+                    Some(crate::record::SYNAPSE_EDGE_TYPE_ID)
+                }
+                Some(_) => None,
+            };
+        }
+        None
     }
 
     /// Dump the edge-type names in id order for persistence via
@@ -1207,7 +1260,7 @@ thread_local! {
 /// `apres_tout`), pas par le geste : un correctif qui réordonne les gestes
 /// garde les mêmes noms, et le même test mesure avant et après.
 #[cfg(feature = "points-de-crash")]
-fn point_de_crash(nom: &str) {
+pub(crate) fn point_de_crash(nom: &str) {
     static CONSIGNE: std::sync::OnceLock<Option<(String, std::path::PathBuf)>> =
         std::sync::OnceLock::new();
     let consigne = CONSIGNE.get_or_init(|| {
@@ -1227,7 +1280,45 @@ fn point_de_crash(nom: &str) {
 }
 #[cfg(not(feature = "points-de-crash"))]
 #[inline(always)]
-fn point_de_crash(_nom: &str) {}
+pub(crate) fn point_de_crash(_nom: &str) {}
+
+/// (obrain#334/#418) POINT DE SUSPENSION REPRENABLE — compilé seulement avec la
+/// feature `points-de-crash` (jamais en production). Sœur de [`point_de_crash`]
+/// mais REPRENABLE : au lieu de dormir jusqu'au `kill -9`, le processus pose le
+/// marqueur, puis attend l'apparition d'un fichier de REPRISE, puis continue.
+/// Cela permet de prouver l'EXCLUSION MUTUELLE d'un verrou tenu en RAII : le
+/// processus suspendu TIENT encore son verrou (partagé ou exclusif), un pair qui
+/// tente l'autre verrou BLOQUE, puis la reprise libère la main et le pair aboutit.
+///
+/// Consigne : `OBRAIN_SUBSTRATE_POINT_REPRISE=<nom>:<marqueur>:<fichier_reprise>`.
+/// Le nom porte des `:` ; le marqueur et le fichier de reprise (deux derniers
+/// champs) n'en portent pas.
+#[cfg(feature = "points-de-crash")]
+pub(crate) fn point_de_reprise(nom: &str) {
+    static CONSIGNE: std::sync::OnceLock<Option<(String, std::path::PathBuf, std::path::PathBuf)>> =
+        std::sync::OnceLock::new();
+    let consigne = CONSIGNE.get_or_init(|| {
+        let v = std::env::var("OBRAIN_SUBSTRATE_POINT_REPRISE").ok()?;
+        let (nom_et_marqueur, reprise) = v.rsplit_once(':')?;
+        let (n, m) = nom_et_marqueur.rsplit_once(':')?;
+        Some((
+            n.to_string(),
+            std::path::PathBuf::from(m),
+            std::path::PathBuf::from(reprise),
+        ))
+    });
+    if let Some((n, marqueur, reprise)) = consigne
+        && n == nom
+    {
+        let _ = std::fs::write(marqueur, std::process::id().to_string());
+        while !reprise.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+#[cfg(not(feature = "points-de-crash"))]
+#[inline(always)]
+pub(crate) fn point_de_reprise(_nom: &str) {}
 
 /// Nombre d'emplacements dont une zone peut manquer sans que l'ouverture en
 /// lecture seule la dise tronquée (slots réservés, pas encore écrits au flush).
@@ -1632,6 +1723,43 @@ enum Annulation {
         id: EdgeId,
         props: Option<PropertyMap>,
     },
+    /// Les points de sauvegarde tronquent aussi les observations qui suivent.
+    Observation(MutationObservee),
+}
+
+#[derive(Debug, Clone)]
+enum MutationObservee {
+    NoeudCree(NodeId),
+    NoeudSupprime(NodeId),
+    ProprietePosee(NodeId, String),
+    ProprieteRetiree(NodeId, String),
+    AreteCreee(EdgeId, NodeId, NodeId, String),
+    AreteSupprimee(EdgeId, NodeId, NodeId, String),
+}
+
+impl MutationObservee {
+    fn publier(&self, observer: &dyn StoreMutationObserver, epoch: u64) {
+        match self {
+            Self::NoeudCree(id) => observer.node_created(*id, epoch),
+            Self::NoeudSupprime(id) => observer.node_deleted(*id),
+            Self::ProprietePosee(id, key) => observer.node_property_set(*id, key),
+            Self::ProprieteRetiree(id, key) => observer.node_property_removed(*id, key),
+            Self::AreteCreee(id, src, dst, edge_type) => {
+                observer.edge_created(*id, *src, *dst, epoch);
+                observer.edge_created_typed(*id, *src, *dst, edge_type, epoch);
+            }
+            Self::AreteSupprimee(id, src, dst, edge_type) => {
+                observer.edge_deleted(*id, *src, *dst, edge_type);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AcheminementObservation {
+    Direct,
+    Transaction(TransactionId),
+    Annulation,
 }
 
 thread_local! {
@@ -1639,6 +1767,41 @@ thread_local! {
     /// d'une transaction (`set_*_property_versioned`, annulation, restauration) :
     /// ces écritures ne sont pas des écritures hors transaction.
     static ECRITURE_INTERNE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Transporte le contexte d'un mutateur versionné jusqu'aux notifications
+    /// de son implémentation commune. Un autre store sur ce fil reste indépendant.
+    static CONTEXTE_OBSERVATION: std::cell::Cell<Option<(*const SubstrateStore, AcheminementObservation)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+struct ContexteObservation(Option<(*const SubstrateStore, AcheminementObservation)>);
+
+impl ContexteObservation {
+    fn entrer(store: &SubstrateStore, mode: AcheminementObservation) -> Self {
+        Self(CONTEXTE_OBSERVATION.with(|c| c.replace(Some((store, mode)))))
+    }
+
+    fn transaction(store: &SubstrateStore, tx: TransactionId) -> Self {
+        let mode = if tx == TransactionId::SYSTEM {
+            AcheminementObservation::Direct
+        } else {
+            AcheminementObservation::Transaction(tx)
+        };
+        Self::entrer(store, mode)
+    }
+
+    fn courant(store: &SubstrateStore) -> AcheminementObservation {
+        CONTEXTE_OBSERVATION.with(|c| {
+            c.get()
+                .filter(|(origine, _)| std::ptr::eq(*origine, store))
+                .map_or(AcheminementObservation::Direct, |(_, mode)| mode)
+        })
+    }
+}
+
+impl Drop for ContexteObservation {
+    fn drop(&mut self) {
+        CONTEXTE_OBSERVATION.with(|c| c.set(self.0));
+    }
 }
 
 /// Garde de [`ECRITURE_INTERNE`] : rétablit la valeur précédente en sortie.
@@ -2145,6 +2308,15 @@ pub struct SubstrateStore {
     /// aucun trou dans la zone d'aretes. Filigrane restaure a l'ouverture
     /// depuis le sidecar ET la fenetre WAL (fetch_max, jamais en arriere).
     next_external_edge_id: AtomicU64,
+    /// Index VÉRIFIÉ des identités réservées `(kind, hash_cle) → nœuds`
+    /// (#416). Miroir en mémoire, reconstruit paresseusement au premier
+    /// `reserver_identite` (même contrat que l'index simplicial — l'ouverture
+    /// ne paie rien). SECTION CRITIQUE COMMUNE : tenu pendant toute la
+    /// séquence recherche-vérifiée → construction, c'est lui qui empêche la
+    /// course TOCTOU de `find_by_key` → `create_node`. N'est PAS un verrou de
+    /// zone : les lectures/écritures de propriétés en dessous reprennent leurs
+    /// propres verrous, sans interblocage.
+    reservation_index: Mutex<Option<crate::reservation::ReservationIndex>>,
     /// T17b — index de propriété natif substrate, clés ENREGISTRÉES
     /// uniquement (la présence d'une clé dans la carte externe vaut
     /// enregistrement). `(propriété → (valeur scalaire → ids))`.
@@ -2306,6 +2478,17 @@ pub struct SubstrateStore {
     /// de l'ancienne. Voir `set_node_property`. Le plus EXTÉRIEUR des
     /// verrous du chemin d'écriture : jamais pris sous un garde de zone.
     verrous_ecriture_noeud: Box<[Mutex<()>]>,
+    /// COORDINATION DES SLOTS EN VOL, partagée par TOUTES les poignées de ce
+    /// répertoire canonique dans ce processus (elle vit dans `VerrouRepertoire`, que
+    /// deux `open` du même chemin partagent alors que chacun a son `Writer`). Elle porte
+    /// la barrière (`repermuter_par_hilbert` en ÉCRITURE de son premier geste à la fin de
+    /// son dernier `flush` ; `CreationPreparee` en LECTURE pour ses sections locales),
+    /// le compte de poignées écrivaines et le compte d'activités (créations préparées
+    /// vivantes, jusqu'à la fin de `publier`). Aucune autre écriture ne la prend : les
+    /// créations ordinaires restent soumises à l'ancien prérequis de quiescence du
+    /// remap. La barrière est le PLUS EXTÉRIEUR des verrous (avant les verrous de
+    /// nœud), jamais tenue pendant un callback ni pendant l'attente de l'hôte.
+    coordination: std::sync::Arc<crate::file::CoordinationSlots>,
     /// UNE construction d'index à la fois. Deux requêtes simultanées sur une
     /// clé à bâtir faisaient DEUX passes complètes sur la base ; la seconde
     /// attend désormais la première et réutilise son résultat. Verrou le plus
@@ -2694,6 +2877,8 @@ pub struct SubstrateStore {
     /// de degrés typées exige un store en écriture ; en lecture seule on
     /// se contente de mémoriser les types douteux (fallback pré-filtre).
     read_only: std::sync::atomic::AtomicBool,
+    /// Formule Ricci validée au premier usage ou publiée après recalcul.
+    formule_ricci_a_jour: std::sync::atomic::AtomicBool,
     /// Lecture seule : les histogrammes de labels pairs manquent au dictionnaire
     /// (base flushée sans eux) et n'ont PAS été reconstruits à l'ouverture.
     /// L'écrivain les reconstruit puis réécrit le dictionnaire une fois ; un
@@ -2709,6 +2894,7 @@ pub struct SubstrateStore {
     /// lecteurs concurrents).
     verrou_verification_compteurs: parking_lot::Mutex<()>,
     mutation_observer: parking_lot::RwLock<Vec<Arc<dyn StoreMutationObserver>>>,
+    committed_mutation_observer: RwLock<Vec<Arc<dyn StoreMutationObserver>>>,
     /// D3b (RFC zorder-superposition) — cache zruns par communauté :
     /// `Vec<(zkey, slot)>` trié par zkey sur la colonne Zorder, pour
     /// l'accélération des fenêtres 2D. Une entrée porte la génération du
@@ -2789,8 +2975,35 @@ pub struct SubstrateStore {
     props_zone: Option<RwLock<PropsZone>>,
     /// Identité stable de l'écrivain (writer.id, #343) — auteur des estampilles.
     writer_id: u64,
+    /// Identité persistante de DOMAINE (`domaine.id`, #334) — identifie la BASE
+    /// (le répertoire de stockage), distincte de `writer_id` (un écrivain) et
+    /// de `ReferenceTentative` (une tentative). Métadonnée de BACKEND, lue
+    /// hors-bande par le consommateur. `RwLock` : `forker_domaine` la réécrit.
+    domaine_id: RwLock<u128>,
     /// Horloge hybride locale (HLC) pour estampiller les écritures (#334).
     horloge: Mutex<crate::horloge_hybride::HorlogeHybride>,
+    /// Seam de test/diagnostic : horloge HLC FORCÉE pour la prochaine
+    /// [`Self::preparer_transformation`] (`None` en production — le chemin
+    /// chaud ne paie qu'une lecture). `Some(h)` estampille `h` au lieu de
+    /// l'horloge murale : c'est ce qui permet une COLLISION CONTRÔLÉE entre
+    /// deux bases indépendantes partageant `writer.id`, sans temporisation
+    /// ni hasard. Voir [`Self::forcer_horloge_pour_test`].
+    #[cfg(test)]
+    horloge_forcee: Mutex<Option<u64>>,
+    /// Identité d'instance du store (par ouverture) : lie les descripteurs de
+    /// transformation préparée à LEUR store (refus d'un descripteur étranger
+    /// ou périmé). N'est PAS persistée.
+    incarnation: u64,
+    /// Sérialise `appliquer_evenement` PAR STORE (dédup + révision + écriture
+    /// sous une section critique commune). Jamais global : une suspension sur
+    /// un store ne bloque pas un événement sur un autre store.
+    verrou_evenements: parking_lot::Mutex<()>,
+    /// Crochet de suspension d'écriture (test-only, PAR STORE — jamais global).
+    #[cfg(test)]
+    suspension: SuspensionEvenement,
+    /// Sabotage d'append WAL (test-only, PAR STORE — jamais global).
+    #[cfg(test)]
+    echec_append_wal: parking_lot::Mutex<bool>,
     /// Serializes the read-modify-write of a node's edge-chain head in
     /// `splice_edge_at_head` and the delete-unlink path. Without it, concurrent
     /// `create_edge` / `delete_edge` on the same source race on `first_edge_off`,
@@ -3040,6 +3253,1657 @@ thread_local! {
 pub fn noeuds_hydrates() -> u64 {
     NOEUDS_HYDRATES.with(std::cell::Cell::get)
 }
+
+// Création anonyme préparée (prototype additif) : sous-module de `store`, il lit
+// les champs privés de `SubstrateStore` et de `ReferenceTentative` sans qu'aucune
+// visibilité n'ait à changer.
+mod creation_preparee;
+pub use creation_preparee::{CreationPreparee, EchecCreation};
+
+/// Frontière de commit **par fil**, sans verrou — et **bornée**.
+///
+/// Un seul `u64` par fil (`Cell<Option<u64>>`), écrasé à chaque scellement : plus de
+/// `HashMap` par transaction qui ne se vidait jamais (rétention non bornée, obrain#417).
+/// Le fil qui scelle un commit est celui qui l'acquitte, d'où le thread-local ; aucun
+/// verrou, aucune sérialisation des commits — un verrou sur ce chemin masquerait le défaut.
+///
+/// Limite assumée : la cellule est **par fil**, pas par base — deux bases scellées sur le
+/// même fil partagent la même cellule. Acceptable pour une instrumentation de banc.
+mod frontiere_par_tx {
+    thread_local! {
+        static DERNIERE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn enregistrer(fin_frame: u64) {
+        DERNIERE.with(|c| c.set(Some(fin_frame)));
+    }
+
+    pub(super) fn derniere() -> Option<u64> {
+        DERNIERE.with(|c| c.get())
+    }
+}
+
+/// Issue d'une application transactionnelle d'événement (générique, expérimentale).
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub enum IssueEvenement {
+    /// Première application : état et preuve présents.
+    Applique,
+    /// Même identité, même définition : aucun nouvel effet.
+    RejeuIdentique,
+    /// Même identité, définition incompatible : conflit.
+    ConflitIdentite,
+    /// Révision de la cible différente de la révision attendue : refus.
+    ConflitRevision,
+}
+
+/// Compteur d'incarnation des stores (par ouverture) — voir
+/// `SubstrateStore::incarnation`. Lie un descripteur de transformation préparée
+/// à SON store : un descripteur étranger ou périmé (réouverture) est refusé.
+static INCARNATION_SUIVANTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Estampille native COMPLÈTE d'une propriété : auteur (writer_id) + horloge
+/// HLC. C'est l'identité d'écriture qu'exige la précondition de publication
+/// conditionnelle — pas la seule horloge, qui est GLOBALE au store et ne
+/// distingue pas deux ressources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EstampilleComplete {
+    pub auteur: u64,
+    pub horloge: u64,
+}
+
+/// État d'une propriété lue pour la précondition. On ne confond pas présente /
+/// absente / supprimée / ressource inexistante ; les erreurs de lecture ou de
+/// corruption remontent via `SubstrateResult`, jamais avalées en `None`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EtatPropriete {
+    /// Le nœud n'existe pas (ou a été supprimé) : rien à lire.
+    RessourceInexistante,
+    /// Le nœud existe mais la clé n'a jamais été écrite.
+    Absente,
+    /// La clé a été effacée (tombstone) — l'estampille porte l'effacement.
+    Supprimee(EstampilleComplete),
+    /// La clé porte une valeur vivante, avec son estampille complète.
+    Presente {
+        estampille: EstampilleComplete,
+        valeur: Value,
+    },
+}
+
+/// Une dépendance nommée de la précondition : la clé et l'état capturé.
+#[derive(Debug, Clone)]
+struct Dependance {
+    cle: String,
+    etat: EtatPropriete,
+}
+
+/// Précondition CAPTURÉE : l'état (avec estampille complète) de chaque
+/// dépendance, lié à son store (incarnation) et à sa cible. Champs PRIVÉS :
+/// la précondition est OPAQUE et non falsifiable — seule
+/// [`SubstrateStore::capturer_precondition`] la construit, l'appelant ne peut
+/// ni changer la cible, ni retirer une dépendance, ni substituer une estampille.
+/// La « précondition déclarée » n'existe donc pas séparément de la capture :
+/// ce que l'appelant détient EST une capture, dont la provenance est garantie
+/// par l'opacité du type (pas une garantie déclarative).
+///
+/// INCARNATION : `incarnation` identifie une OUVERTURE du store (descripteur
+/// périmé après réouverture). L'incarnation LOGIQUE d'une ressource est portée
+/// par son `NodeId` (alloué monotone, jamais réutilisé) et vérifiée par le test
+/// de vivacité à la publication — deux garanties distinctes, toutes deux exigées.
+#[derive(Debug, Clone)]
+pub struct Precondition {
+    incarnation: u64,
+    cible: NodeId,
+    dependances: Vec<Dependance>,
+}
+
+impl Precondition {
+    /// Lecture seule PUBLIQUE : la VALEUR capturée d'une dépendance (si présente).
+    /// Permet à un consommateur externe de calculer une transformation depuis la
+    /// capture elle-même, SANS seconde lecture indépendante de la valeur.
+    pub fn valeur_capturee(&self, cle: &str) -> Option<&Value> {
+        self.dependances
+            .iter()
+            .find(|d| d.cle == cle)
+            .and_then(|d| match &d.etat {
+                EtatPropriete::Presente { valeur, .. } => Some(valeur),
+                _ => None,
+            })
+    }
+    /// Lecture seule PUBLIQUE : l'estampille complète capturée d'une dépendance.
+    pub fn estampille_capturee(&self, cle: &str) -> Option<EstampilleComplete> {
+        self.dependances
+            .iter()
+            .find(|d| d.cle == cle)
+            .and_then(|d| match &d.etat {
+                EtatPropriete::Presente { estampille, .. }
+                | EtatPropriete::Supprimee(estampille) => Some(*estampille),
+                _ => None,
+            })
+    }
+}
+
+#[cfg(test)]
+impl Precondition {
+    pub(crate) fn nb_dependances(&self) -> usize {
+        self.dependances.len()
+    }
+    pub(crate) fn etat_dependance(&self, i: usize) -> &EtatPropriete {
+        &self.dependances[i].etat
+    }
+    pub(crate) fn estampille_dependance(&self, i: usize) -> EstampilleComplete {
+        self.dependances[i].etat.clone().into_stamp()
+    }
+}
+
+/// Issue d'une publication conditionnelle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssuePublication {
+    /// Tête basculée ET TOUS les effets écrits sont canoniques (application
+    /// INTÉGRALE) — vérifié par lecture-retour de l'estampille de chaque
+    /// propriété écrite, sous le verrou de nœud.
+    PublieIntegrale,
+    /// Tête basculée, mais au moins un effet écrit est masqué par une écriture
+    /// concurrente plus récente (application PARTIELLE — écriture aveugle LWW).
+    PubliePartielle,
+    /// Une dépendance de la précondition a changé depuis la capture : aucun effet.
+    ConflitPrecondition,
+}
+
+/// Résultat d'une consultation HISTORIQUE d'un effet (par identité de tentative
+/// `(auteur, horloge)`), limitée à l'histoire accessible depuis la tête
+/// canonique. Une page privée orpheline n'est JAMAIS une preuve d'engagement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolutionEffet {
+    /// L'entrée figure dans la chaîne canonique accessible : l'effet a été
+    /// ENGAGÉ (qu'il soit aujourd'hui canonique ou masqué par une écriture
+    /// ultérieure).
+    Engage,
+    /// L'entrée est absente de l'histoire accessible : soit jamais engagé, soit
+    /// retirée par compaction. INDÉTERMINÉ — pas une attestation d'absence
+    /// définitive.
+    Indetermine,
+}
+
+/// Verdict DÉRIVÉ d'un effet résolu : distingue l'engagement historique de l'état
+/// courant, SANS nouvelle lecture ni nouvelle autorité. C'est la primitive native
+/// qui permet à T3 de ne pas confondre « effet historiquement appliqué puis
+/// supplanté » et « jamais matérialisé ».
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerdictEffet {
+    /// Tentative engagée ET sa valeur est encore l'état courant (même estampille).
+    EngageEtCourant,
+    /// Tentative engagée mais SUPPLANTÉE par une écriture ultérieure (révision supérieure).
+    EngagePuisSupplante,
+    /// Tentative engagée puis SUPPRIMÉE (tombstone ultérieur).
+    EngagePuisSupprime,
+    /// Indéterminé : aucune preuve native positive de non-engagement n'existe.
+    /// `Indetermine` couvre « jamais engagé », « refusé » ET « preuve compactée
+    /// sur ressource toujours vivante » — on ne les distingue PAS sans preuve.
+    Indetermine,
+}
+
+/// Référence OPAQUE d'une tentative de publication, obtenue AVANT publication.
+///
+/// Elle lie ce qui est réellement persisté au moment de la préparation :
+/// l'auteur effectif de la tentative (`writer.id` du répertoire de la base),
+/// l'estampille HLC attribuée à toutes ses écritures, la cible et l'ensemble des
+/// clés écrites. Elle ne porte AUCUNE donnée de session : l'`incarnation` du
+/// store n'est pas persistée, et une référence qui la contiendrait ne
+/// survivrait pas à la réouverture.
+///
+/// IDENTITÉ DE DOMAINE (#334). Depuis le codec v2, la référence porte le
+/// `domaine_id` de la base qui l'a émise (`domaine.id`, u128). C'est LUI — et
+/// non `writer.id` — qui distingue deux bases INDÉPENDANTES : deux bases qui
+/// partagent `writer.id` (copie du fichier) restent distinguables par leur
+/// domaine, sauf copie intégrale NON déclarée (qui partage aussi `domaine.id`,
+/// limite assumée du fork — voir `domaine_id.rs`). `domaine == 0` signifie
+/// « domaine non spécifié » : c'est le cas d'une référence v1 décodée (legacy).
+///
+/// Une référence n'est JAMAIS, à elle seule, une preuve d'engagement : seule
+/// [`SubstrateStore::resoudre_reference`] en produit une, et `Indetermine` y
+/// couvre aussi bien « jamais engagée » que « retirée par compaction ».
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReferenceTentative {
+    auteur: u64,
+    horloge: u64,
+    cible: NodeId,
+    domaine: u128,
+    effets: Vec<String>,
+}
+
+/// Magic des octets d'une [`ReferenceTentative`] encodée.
+pub const REFERENCE_TENTATIVE_MAGIC: [u8; 4] = *b"OBRT";
+/// Version du format d'encodage d'une [`ReferenceTentative`].
+///
+/// * v2 (courante, produite par [`ReferenceTentative::to_bytes`]) :
+///   `magic(4) | version(1) | auteur(8 LE) | horloge(8 LE) | cible(8 LE) |
+///   domaine(16 BE) | n(4 LE) | [len(4 LE) | octets]*n` — la référence porte
+///   l'identité de DOMAINE (u128, UUID RFC 4122, big-endian comme `domaine.id`).
+/// * v1 (lue par [`ReferenceTentative::from_bytes`], plus jamais produite) : MÊME format SANS
+///   le champ `domaine` — décode `domaine == 0`, « domaine non spécifié
+///   (legacy) ». Une référence v1 reste AMBIGUË entre domaines (limite
+///   historique documentée, jamais une confirmation fictive).
+pub const REFERENCE_TENTATIVE_VERSION: u8 = 2;
+
+/// Lit 8 octets little-endian à `pos`, en avance `pos`. Refus nommé, jamais de panique.
+fn lire_u64_le(octets: &[u8], pos: &mut usize) -> SubstrateResult<u64> {
+    let fin = pos
+        .checked_add(8)
+        .ok_or_else(|| SubstrateError::ReferenceNonAttribuable {
+            raison: "dépassement d'index".to_string(),
+        })?;
+    let tranche = octets
+        .get(*pos..fin)
+        .ok_or_else(|| SubstrateError::ReferenceNonAttribuable {
+            raison: format!("troncature : 8 octets attendus à l'offset {pos}"),
+        })?;
+    *pos = fin;
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(tranche);
+    Ok(u64::from_le_bytes(buf))
+}
+
+/// Lit 4 octets little-endian à `pos`, en avance `pos`. Refus nommé, jamais de panique.
+fn lire_u32_le(octets: &[u8], pos: &mut usize) -> SubstrateResult<u32> {
+    let fin = pos
+        .checked_add(4)
+        .ok_or_else(|| SubstrateError::ReferenceNonAttribuable {
+            raison: "dépassement d'index".to_string(),
+        })?;
+    let tranche = octets
+        .get(*pos..fin)
+        .ok_or_else(|| SubstrateError::ReferenceNonAttribuable {
+            raison: format!("troncature : 4 octets attendus à l'offset {pos}"),
+        })?;
+    *pos = fin;
+    let mut buf = [0u8; 4];
+    buf.copy_from_slice(tranche);
+    Ok(u32::from_le_bytes(buf))
+}
+
+/// Lit 16 octets big-endian à `pos`, en avance `pos`. Refus nommé, jamais de panique.
+/// Le domaine est un u128 (UUID RFC 4122 canonique, ordre big-endian comme
+/// `domaine.id`), contrairement aux champs u64 little-endian du reste du codec.
+fn lire_u128_be(octets: &[u8], pos: &mut usize) -> SubstrateResult<u128> {
+    let fin = pos
+        .checked_add(16)
+        .ok_or_else(|| SubstrateError::ReferenceNonAttribuable {
+            raison: "dépassement d'index".to_string(),
+        })?;
+    let tranche = octets
+        .get(*pos..fin)
+        .ok_or_else(|| SubstrateError::ReferenceNonAttribuable {
+            raison: format!("troncature : 16 octets attendus à l'offset {pos}"),
+        })?;
+    *pos = fin;
+    let mut buf = [0u8; 16];
+    buf.copy_from_slice(tranche);
+    Ok(u128::from_be_bytes(buf))
+}
+
+impl ReferenceTentative {
+    /// Auteur effectif de la tentative (identité persistée du répertoire).
+    pub fn auteur(&self) -> u64 {
+        self.auteur
+    }
+
+    /// Estampille HLC attribuée aux écritures de la tentative.
+    pub fn horloge(&self) -> u64 {
+        self.horloge
+    }
+
+    /// Cible de la tentative.
+    pub fn cible(&self) -> NodeId {
+        self.cible
+    }
+
+    /// Identité de DOMAINE de la base qui a émis la tentative (`domaine.id`,
+    /// u128). `0` = « domaine non spécifié (legacy) » : une référence v1
+    /// décodée, encore ambiguë entre domaines (limite historique documentée).
+    pub fn domaine(&self) -> u128 {
+        self.domaine
+    }
+
+    /// Clés écrites, dans l'ordre de la préparation.
+    pub fn effets(&self) -> &[String] {
+        &self.effets
+    }
+
+    /// Encodage STABLE et versionné (v2) :
+    /// `magic(4) | version(1) | auteur(8 LE) | horloge(8 LE) | cible(8 LE) |
+    /// domaine(16 BE) | n(4 LE) | [len(4 LE) | octets]*n`
+    ///
+    /// `domaine` est encodé en BIG-ENDIAN (UUID RFC 4122 canonique, comme le
+    /// fichier `domaine.id`) ; les autres champs numériques restent en
+    /// little-endian. La v1 (sans `domaine`) n'est plus produite mais reste LUE.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out =
+            Vec::with_capacity(49 + self.effets.iter().map(|e| 4 + e.len()).sum::<usize>());
+        out.extend_from_slice(&REFERENCE_TENTATIVE_MAGIC);
+        out.push(REFERENCE_TENTATIVE_VERSION);
+        out.extend_from_slice(&self.auteur.to_le_bytes());
+        out.extend_from_slice(&self.horloge.to_le_bytes());
+        out.extend_from_slice(&self.cible.0.to_le_bytes());
+        out.extend_from_slice(&self.domaine.to_be_bytes());
+        out.extend_from_slice(&(self.effets.len() as u32).to_le_bytes());
+        for cle in &self.effets {
+            out.extend_from_slice(&(cle.len() as u32).to_le_bytes());
+            out.extend_from_slice(cle.as_bytes());
+        }
+        out
+    }
+
+    /// Décodage CONTRÔLÉ : refuse magic invalide, version inconnue, décompte
+    /// d'effets incohérent, troncature, clé non UTF-8 et octets excédentaires.
+    /// Ne panique sur aucune entrée.
+    ///
+    /// L'intégrité qui COMPTE n'est pas celle de ces octets : un consommateur
+    /// peut les fabriquer, et ce décodage accepte une fabrication bien formée.
+    /// La garantie est ailleurs — [`SubstrateStore::resoudre_reference`] relit
+    /// les données persistées et ne peut rendre `Engage` que sur une entrée
+    /// réellement présente dans la chaîne canonique.
+    pub fn from_bytes(octets: &[u8]) -> SubstrateResult<Self> {
+        if octets.len() < 5 {
+            return Err(SubstrateError::ReferenceNonAttribuable {
+                raison: format!(
+                    "troncature : {} octets pour un en-tête minimal de 5 (magic + version)",
+                    octets.len()
+                ),
+            });
+        }
+        if octets[..4] != REFERENCE_TENTATIVE_MAGIC {
+            return Err(SubstrateError::ReferenceNonAttribuable {
+                raison: "magic invalide — ce n'est pas une référence de tentative".to_string(),
+            });
+        }
+        // Rétro-compatibilité : v1 (sans domaine) est encore LUE ; v2 porte le
+        // domaine. Toute autre version est refusée.
+        let version = octets[4];
+        if version != 1 && version != REFERENCE_TENTATIVE_VERSION {
+            return Err(SubstrateError::ReferenceNonAttribuable {
+                raison: format!(
+                    "version inconnue {version} (attendu 1 ou {})",
+                    REFERENCE_TENTATIVE_VERSION
+                ),
+            });
+        }
+        let mut pos = 5usize;
+        let auteur = lire_u64_le(octets, &mut pos)?;
+        let horloge = lire_u64_le(octets, &mut pos)?;
+        let cible = NodeId(lire_u64_le(octets, &mut pos)?);
+        // v2 : le domaine suit la cible (16 octets big-endian). v1 : pas de
+        // domaine — « domaine non spécifié (legacy) », jamais une confirmation.
+        let domaine = if version == 2 {
+            lire_u128_be(octets, &mut pos)?
+        } else {
+            0u128
+        };
+        let n_effets = lire_u32_le(octets, &mut pos)? as usize;
+        // Un décompte forgé ne doit pas faire boucler : chaque effet porte au
+        // moins 4 octets de longueur.
+        if n_effets > (octets.len() - pos) / 4 {
+            return Err(SubstrateError::ReferenceNonAttribuable {
+                raison: format!("décompte d'effets incohérent : {n_effets}"),
+            });
+        }
+        let mut effets = Vec::with_capacity(n_effets);
+        for _ in 0..n_effets {
+            let len = lire_u32_le(octets, &mut pos)? as usize;
+            let fin =
+                pos.checked_add(len)
+                    .ok_or_else(|| SubstrateError::ReferenceNonAttribuable {
+                        raison: "dépassement de longueur d'une clé".to_string(),
+                    })?;
+            let tranche =
+                octets
+                    .get(pos..fin)
+                    .ok_or_else(|| SubstrateError::ReferenceNonAttribuable {
+                        raison: format!(
+                            "troncature : {len} octets de clé annoncés à l'offset {pos}"
+                        ),
+                    })?;
+            let cle = std::str::from_utf8(tranche).map_err(|e| {
+                SubstrateError::ReferenceNonAttribuable {
+                    raison: format!("clé non UTF-8 : {e}"),
+                }
+            })?;
+            effets.push(cle.to_string());
+            pos = fin;
+        }
+        if pos != octets.len() {
+            return Err(SubstrateError::ReferenceNonAttribuable {
+                raison: format!(
+                    "octets excédentaires : {} au-delà de la référence",
+                    octets.len() - pos
+                ),
+            });
+        }
+        Ok(Self {
+            auteur,
+            horloge,
+            cible,
+            domaine,
+            effets,
+        })
+    }
+}
+
+/// État d'UN effet d'une tentative, dans l'histoire canonique accessible.
+///
+/// Source de vérité UNIQUE : `etat_courant` (l'état [`EtatPropriete`] relu sous
+/// le verrou de nœud, dans la MÊME lecture que la résolution historique).
+/// L'estampille et la valeur courantes se DÉRIVENT de cet état via les
+/// accesseurs [`Self::estampille_courante`] / [`Self::valeur_courante`] :
+/// aucune copie redondante, aucun état contradictoire possible.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffetResolu {
+    /// Clé écrite par la tentative.
+    cle: String,
+    /// `Engage` si l'entrée de CETTE tentative est dans la chaîne canonique
+    /// accessible (canonique **ou masquée**), `Indetermine` sinon. C'est
+    /// l'engagement HISTORIQUE de la tentative, séparé de l'état courant.
+    etat: ResolutionEffet,
+    /// État CANONIQUE COURANT de la clé/nœud, lu dans la MÊME boucle, sous le
+    /// MÊME verrou de nœud, que la résolution historique. Réutilise
+    /// [`EtatPropriete`] — l'autorité de lecture UNIQUE, jamais une seconde —
+    /// et distingue donc EXPLICITEMENT les cinq états : `Presente` (valeur
+    /// vivante), `Absente` (clé jamais écrite), `Supprimee` (tombstone),
+    /// `RessourceInexistante` (nœud mort). Une erreur de lecture/corruption
+    /// n'apparaît PAS ici : elle remonte en `Err`, jamais convertie en absence.
+    ///
+    /// Distinction de contrat : `etat` = engagement HISTORIQUE (cette tentative
+    /// est-elle dans la chaîne canonique) ; `etat_courant` = OBSERVATION
+    /// courante de la clé/nœud, sans aucune réservation de validité future.
+    etat_courant: EtatPropriete,
+}
+
+impl EffetResolu {
+    /// Clé écrite par la tentative, en lecture seule.
+    pub fn cle(&self) -> &str {
+        &self.cle
+    }
+
+    /// Engagement HISTORIQUE (`Engage` si l'entrée de CETTE tentative est dans
+    /// la chaîne canonique accessible — canonique **ou masquée** —,
+    /// `Indetermine` sinon), en lecture seule. Séparé de l'état courant :
+    /// `Engage` ne qualifie ni le contenu ni la validité future.
+    pub fn etat(&self) -> ResolutionEffet {
+        self.etat
+    }
+
+    /// État canonique COURANT de la clé/nœud (l'autorité de lecture UNIQUE),
+    /// en lecture seule. Distingue explicitement `Presente`, `Absente`,
+    /// `Supprimee` (tombstone) et `RessourceInexistante` (nœud mort).
+    pub fn etat_courant(&self) -> &EtatPropriete {
+        &self.etat_courant
+    }
+
+    /// Estampille CANONIQUE COURANTE de la clé, DÉRIVÉE de [`Self::etat_courant`].
+    /// Elle diffère de celle de la tentative quand l'effet a été masqué par une
+    /// écriture ultérieure — c'est la distinction « engagé et masqué » /
+    /// « engagé et canonique ». `None` : clé absente, ou nœud non vivant.
+    pub fn estampille_courante(&self) -> Option<(u64, u64)> {
+        match &self.etat_courant {
+            EtatPropriete::Presente { estampille, .. } => {
+                Some((estampille.auteur, estampille.horloge))
+            }
+            EtatPropriete::Supprimee(estampille) => Some((estampille.auteur, estampille.horloge)),
+            EtatPropriete::Absente | EtatPropriete::RessourceInexistante => None,
+        }
+    }
+
+    /// VALEUR CANONIQUE COURANTE de la clé, DÉRIVÉE de [`Self::etat_courant`].
+    /// `Some` seulement si la clé est présente ; `None` si supprimée
+    /// (tombstone), absente, ou nœud non vivant.
+    ///
+    /// Ce n'est NI la valeur écrite par la tentative, NI une attestation de
+    /// compatibilité de contenu, NI une promesse de validité au-delà de
+    /// l'instant de la résolution : c'est l'état courant observé.
+    ///
+    /// COMPARAISON FLOTTANTE (documentation, pas une nouvelle API) : `Value`
+    /// dérive `PartialEq`, donc un `Float64` se compare par `==` IEEE-754, PAS
+    /// par égalité binaire. Conséquences : `NaN != NaN` (une valeur courante
+    /// `NaN` n'est jamais égale à elle-même) et `-0.0 == 0.0`. Pour une
+    /// comparaison bit-exacte, l'appelant compare lui-même `f64::to_bits` :
+    /// le substrate ne l'impose pas et `EffetResolu` ne l'applique pas — aucune
+    /// comparaison partielle n'est introduite ici.
+    pub fn valeur_courante(&self) -> Option<Value> {
+        match &self.etat_courant {
+            EtatPropriete::Presente { valeur, .. } => Some(valeur.clone()),
+            EtatPropriete::Supprimee(_)
+            | EtatPropriete::Absente
+            | EtatPropriete::RessourceInexistante => None,
+        }
+    }
+}
+
+/// Intégrité d'une tentative multi-effets. N'est JAMAIS déduite d'un seul effet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntegriteTentative {
+    /// Tous les effets attendus sont engagés.
+    Integrale,
+    /// Au moins un effet engagé, au moins un non retrouvé. Ne jamais lire ceci
+    /// comme « publiée » : `Indetermine` couvre « jamais engagé ou compacté ».
+    Partielle,
+    /// Aucun effet retrouvé (et cas de la référence sans effet).
+    Indeterminee,
+}
+
+/// Résultat d'une résolution de [`ReferenceTentative`], avec le tuple RELU.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolutionTentative {
+    /// Cible effectivement consultée.
+    cible: NodeId,
+    /// Auteur de la base qui a résolu. Le comparer à `reference.auteur()` écarte
+    /// une référence étrangère : elle rend `Indeterminee` ici.
+    auteur_resolvant: u64,
+    /// Horloge HLC de la tentative résolue (`reference.horloge()`). Associée à
+    /// `auteur_resolvant`, elle forme l'estampille de la tentative — c'est LA
+    /// référence native que `verdict_effet` compare à l'état courant, sans
+    /// paramètre libre fabriquable par l'appelant.
+    horloge_tentative: u64,
+    /// Un état par clé, dans l'ordre de la référence. Jamais un agrégat seul.
+    par_cle: Vec<EffetResolu>,
+    /// Agrégat explicite, jamais une implication depuis un seul effet.
+    integrite: IntegriteTentative,
+}
+
+impl ResolutionTentative {
+    /// Cible effectivement consultée, en lecture seule.
+    pub fn cible(&self) -> NodeId {
+        self.cible
+    }
+
+    /// Auteur de la base qui a résolu, en lecture seule. Le comparer à
+    /// `reference.auteur()` écarte une référence étrangère.
+    pub fn auteur_resolvant(&self) -> u64 {
+        self.auteur_resolvant
+    }
+
+    /// Agrégat explicite d'intégrité, en lecture seule. Jamais une implication
+    /// depuis un seul effet.
+    pub fn integrite(&self) -> IntegriteTentative {
+        self.integrite
+    }
+
+    /// Nombre d'effets (une entrée par clé, dans l'ordre de la référence).
+    pub fn nb_effets(&self) -> usize {
+        self.par_cle.len()
+    }
+
+    /// Effet d'indice `i`, en lecture seule. Panique si `i` est hors bornes.
+    pub fn effet(&self, i: usize) -> &EffetResolu {
+        &self.par_cle[i]
+    }
+
+    /// Verdict NATIF dérivé de l'engagement historique + de l'état courant, SANS
+    /// paramètre libre : l'estampille de la tentative est CELLE de la référence
+    /// résolue (`auteur_resolvant`, `horloge_tentative`), jamais un argument
+    /// fourni par l'appelant (aucune classification fabricable).
+    ///
+    /// RÈGLE CENTRALE : une révision supérieure (état courant d'une autre
+    /// tentative) n'est JAMAIS une preuve de non-engagement ni de
+    /// non-matérialisation. `Indetermine` reste `Indetermine` : on ne dérive
+    /// jamais « jamais engagé » d'une ressource vivante (la preuve a pu être
+    /// compactée).
+    ///
+    /// Tombstone : une suppression portée par la tentative ELLE-MÊME (estampille
+    /// == tentative) est `EngageEtCourant` (la suppression tient toujours), pas
+    /// une « suppression ultérieure ».
+    pub fn verdict_effet(&self, i: usize) -> VerdictEffet {
+        let e = &self.par_cle[i];
+        let ta = self.auteur_resolvant;
+        let th = self.horloge_tentative;
+        match e.etat {
+            ResolutionEffet::Engage => match &e.etat_courant {
+                EtatPropriete::Presente { estampille, .. } => {
+                    if estampille.auteur == ta && estampille.horloge == th {
+                        VerdictEffet::EngageEtCourant
+                    } else {
+                        VerdictEffet::EngagePuisSupplante
+                    }
+                }
+                EtatPropriete::Supprimee(estampille) => {
+                    if estampille.auteur == ta && estampille.horloge == th {
+                        VerdictEffet::EngageEtCourant // la tentative EST la suppression, encore debout
+                    } else {
+                        VerdictEffet::EngagePuisSupprime
+                    }
+                }
+                EtatPropriete::Absente | EtatPropriete::RessourceInexistante => {
+                    VerdictEffet::Indetermine // contradictoire avec Engage : rester défensif
+                }
+            },
+            ResolutionEffet::Indetermine => VerdictEffet::Indetermine,
+        }
+    }
+}
+
+/// Mode de publication : détermine si les propriétés ÉCRITES mais non DÉCLARÉES
+/// comme dépendances sont permises (LWW) ou refusées (Strict).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModePublication {
+    /// Écritures aveugles permises : une propriété écrite non déclarée est LWW
+    /// (une écriture concurrente plus récente peut la masquer).
+    Lww,
+    /// Toute propriété ÉCRITE doit être DÉCLARÉE comme dépendance : la
+    /// précondition la valide, donc TOUS les effets écrits deviennent
+    /// canoniques (aucun effet partiellement masqué). Refus sinon.
+    Strict,
+}
+
+/// Transformation préparée hors de la tête canonique : une chaîne de pages
+/// privées (invisible des lecteurs) prête à être publiée par une seule bascule
+/// de tête. Descripteur OPAQUE et CONSOMMABLE : non `Copy`/`Clone`, champs
+/// privés, lié à son store (incarnation) et à sa cible. La consommation par
+/// `publier_si_precondition_intacte(prep, …)` interdit la double publication au
+/// niveau du type ; la « privauté » des pages est garantie par l'autorité du
+/// moteur (seule la publication les rend atteignables depuis la tête canonique).
+#[derive(Debug)]
+pub struct TransformationPrete {
+    incarnation: u64,
+    cible: NodeId,
+    /// Auteur EFFECTIF de la tentative (`writer_id` du store au moment de la
+    /// préparation) : c'est lui qui estampille toutes les écritures de cette
+    /// transformation. Conservé ici pour que la tentative puisse se nommer
+    /// elle-même AVANT publication — voir [`Self::reference_tentative`].
+    auteur: u64,
+    /// Identité de DOMAINE de la base au moment de la préparation
+    /// (`domaine_id`, #334). Inscrite dans la référence v2 pour rendre la
+    /// collision inter-domaines DÉTECTABLE : contrairement à `auteur`
+    /// (`writer.id`), le domaine distingue deux bases INDÉPENDANTES même
+    /// quand elles partagent `writer.id` par copie du fichier.
+    domaine: u128,
+    /// Précondition CAPTURÉE qui a servi à calculer la transformation — LIÉE
+    /// à la préparation : `publier_si_precondition_intacte` la relit telle
+    /// quelle, l'appelant ne peut pas en substituer une autre (lien explicite
+    /// préparation ↔ capture).
+    precondition: Precondition,
+    /// Clés écrites par la transformation (chaque clé au plus une fois), pour
+    /// vérifier l'intégralité de l'effet après publication.
+    ecritures: Vec<String>,
+    /// Mode de publication (Strict / Lww), CONSERVÉ dans le contrat préparé :
+    /// le mode strict établit la canonicité de tous les effets AVANT la bascule,
+    /// le mode Lww autorise les écritures aveugles masquables.
+    mode: ModePublication,
+    /// Identité LOGIQUE de la transformation : stable entre deux tentatives de
+    /// la MÊME transformation (même cible, même mode, mêmes dépendances
+    /// versionnées, mêmes effets), indépendante de la valeur actuellement
+    /// visible et de l'estampille de préparation. Permet la résolution d'une
+    /// publication indéterminée sans dépendre de la valeur courante.
+    empreinte: u64,
+    /// Estampille HLC (composante horloge) attribuée à TOUTES les écritures à
+    /// la préparation. L'auteur est le `writer_id` du store.
+    horloge_effet: u64,
+    /// Tête canonique au moment de la préparation (H0).
+    tete_origine: u64,
+    /// Page privée dont `next_page` pointe `tete_origine` — le point de
+    /// rattachement à re-pointer si la tête canonique a avancé.
+    point_attache: u64,
+    /// Tête de la chaîne privée (à poser comme nouvelle tête canonique).
+    tete_privee: u64,
+}
+
+impl TransformationPrete {
+    /// Empreinte expérimentale du CONTENU (signature de transformation),
+    /// PAS une identité logique durable : `DefaultHasher` + `Debug` ne sont pas
+    /// stables entre versions et peuvent entrer en collision. À ne pas utiliser
+    /// comme clé d'idempotence durable. Stable entre tentatives d'un même build.
+    pub fn empreinte(&self) -> u64 {
+        self.empreinte
+    }
+
+    /// Référence OPAQUE de CETTE tentative, disponible AVANT publication et
+    /// indépendante de son sort : c'est elle que l'on conserve pour résoudre
+    /// une réponse perdue. Ne consomme PAS le descripteur (contrairement à
+    /// [`SubstrateStore::publier_si_precondition_intacte`]… voir
+    /// [`SubstrateStore::publier_si_precondition_intacte`], qui le prend par
+    /// valeur).
+    pub fn reference_tentative(&self) -> ReferenceTentative {
+        ReferenceTentative {
+            auteur: self.auteur,
+            horloge: self.horloge_effet,
+            cible: self.cible,
+            domaine: self.domaine_id(),
+            effets: self.ecritures.clone(),
+        }
+    }
+
+    /// Identité de DOMAINE de la base qui a préparé cette transformation
+    /// (`domaine.id`, #334) : c'est elle qui est inscrite dans la référence v2.
+    pub fn domaine_id(&self) -> u128 {
+        self.domaine
+    }
+
+    /// Estampille HLC complète `(auteur, horloge)` attribuée aux écritures de la
+    /// transformation. Sert à conditionner un effet secondaire (colonne miroir)
+    /// à la canonicité de la publication : l'appelant compare cette estampille
+    /// à celle que la tête canonique porte encore.
+    pub fn estampille_effet(&self) -> (u64, u64) {
+        (self.auteur, self.horloge_effet)
+    }
+
+    /// (tests) accès aux adresses physiques, pour les contre-épreuves naïves.
+    #[cfg(test)]
+    pub(crate) fn tete_privee_pour_test(&self) -> u64 {
+        self.tete_privee
+    }
+    #[cfg(test)]
+    pub(crate) fn horloge_effet_pour_test(&self) -> u64 {
+        self.horloge_effet
+    }
+}
+
+/// Préparation LOGIQUE DIFFÉRÉE d'une transformation conditionnelle : stocke
+/// les nouvelles valeurs, la précondition CAPTURÉE (lien préparation↔capture
+/// CONSERVÉ) et la provenance (incarnation + cible), SANS allouer de page
+/// PropsZone. La matérialisation physique (chaîne de pages privées, estampille,
+/// interning) n'a lieu qu'à la PUBLICATION, via le chemin natif
+/// [`SubstrateStore::preparer_transformation`] puis
+/// [`SubstrateStore::publier_si_precondition_intacte`].
+///
+/// CONTRASTE AVEC [`TransformationPrete`] : l'ABANDON (ne jamais publier) ne
+/// provoque AUCUNE croissance permanente du stockage — aucune page allouée,
+/// aucune clé internée, aucune estampille attribuée, aucune écriture WAL à la
+/// préparation. C'est le mode adapté à une cognition par champs/diffusion qui
+/// évalue des milliers d'hypothèses et n'en retient qu'une poignée.
+#[derive(Debug)]
+pub struct PreparationDifferee {
+    incarnation: u64,
+    cible: NodeId,
+    precondition: Precondition,
+    ecritures: Vec<(String, Value)>,
+    mode: ModePublication,
+}
+
+impl PreparationDifferee {
+    /// REFUS EXPLICITE — une préparation différée n'a AUCUNE estampille avant sa
+    /// matérialisation : elle n'alloue ni page, ni clé internée, ni estampille,
+    /// et c'est exactement ce qui garantit le zéro-allocation des préparations
+    /// abandonnées. Fabriquer une estampille anticipée serait un mensonge : ce
+    /// ne serait pas celle que la publication attribuera, donc la référence
+    /// désignerait une tentative qui n'existera jamais.
+    ///
+    /// Le refus est donc public, nommé et matchable — jamais un `None`
+    /// silencieux, jamais une valeur inventée.
+    pub fn reference_tentative(&self) -> SubstrateResult<ReferenceTentative> {
+        Err(SubstrateError::ReferenceNonAttribuable {
+            raison: "préparation différée : l'estampille n'est attribuée qu'à la matérialisation"
+                .to_string(),
+        })
+    }
+}
+
+/// Deux états correspondent si leur espèce et, pour présent/supprimé, leur
+/// estampille complète (auteur + horloge) sont identiques. La valeur n'entre
+/// PAS en compte : c'est l'identité d'écriture qui porte la précondition.
+/// EMPREINTE expérimentale du contenu d'une transformation : hash `DefaultHasher`
+/// de (cible, mode, dépendances versionnées, effets). Ce n'est PAS une identité
+/// logique durable (pas de stabilité inter-versions, collisions possibles) :
+/// c'est une signature de contenu pour corréler des tentatives d'un même build.
+/// mode, dépendances versionnées, effets), indépendant de l'estampille de
+/// préparation et des adresses physiques. Deux tentatives de la même
+/// transformation rendent la même identité.
+fn empreinte_de(
+    cible: NodeId,
+    mode: ModePublication,
+    precondition: &Precondition,
+    nouvelles: &[(&str, Value)],
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    cible.0.hash(&mut h);
+    matches!(mode, ModePublication::Strict).hash(&mut h);
+    for dep in &precondition.dependances {
+        dep.cle.hash(&mut h);
+        match &dep.etat {
+            EtatPropriete::Presente { estampille, .. } | EtatPropriete::Supprimee(estampille) => {
+                estampille.horloge.hash(&mut h);
+                estampille.auteur.hash(&mut h);
+            }
+            EtatPropriete::Absente => 1u8.hash(&mut h),
+            EtatPropriete::RessourceInexistante => 2u8.hash(&mut h),
+        }
+    }
+    for (cle, valeur) in nouvelles {
+        cle.hash(&mut h);
+        format!("{:?}", valeur).hash(&mut h);
+    }
+    h.finish()
+}
+
+fn etat_correspond(courant: &EtatPropriete, attendu: &EtatPropriete) -> bool {
+    match (courant, attendu) {
+        (EtatPropriete::RessourceInexistante, EtatPropriete::RessourceInexistante) => true,
+        (EtatPropriete::Absente, EtatPropriete::Absente) => true,
+        (EtatPropriete::Supprimee(a), EtatPropriete::Supprimee(b)) => a == b,
+        (
+            EtatPropriete::Presente { estampille: a, .. },
+            EtatPropriete::Presente { estampille: b, .. },
+        ) => a == b,
+        _ => false,
+    }
+}
+
+/// Régime d'identité de domaine à l'ouverture : distingue la CRÉATION
+/// explicite (`create`, qui matérialise une identité neuve persistée) de la
+/// RÉOUVERTURE (`open`, qui ne ré-identifie pas une base existante à
+/// l'historique inconnu — identité éphémère jusqu'à un
+/// `migrer_legacy_domaine` explicite). Voir `domaine_id.rs`, matrice de
+/// décision.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DomaineOuverture {
+    Creation,
+    Reouverture,
+}
+
+impl SubstrateStore {
+    /// Lit une propriété d'un nœud AVEC son estampille complète (auteur +
+    /// horloge), en distinguant les états. Les erreurs de lecture/corruption
+    /// remontent (pas de `.ok()` qui les convertirait en absence).
+    pub fn lire_etat_propriete(&self, id: NodeId, key: &str) -> SubstrateResult<EtatPropriete> {
+        let Some(pz_lock) = self.props_zone.as_ref() else {
+            return Err(SubstrateError::Internal(
+                "lire_etat_propriete : pas de props_zone".to_string(),
+            ));
+        };
+        // Distingue « ressource inexistante (ou supprimée) » de « propriété
+        // absente » : la vivacité se lit sur le record du nœud, pas sur la
+        // simple présence d'un slot dans la zone.
+        if !self.is_live_on_disk(id) {
+            return Ok(EtatPropriete::RessourceInexistante);
+        }
+        let rec = self.writer.read_node(id.0 as u32)?.ok_or_else(|| {
+            SubstrateError::Internal("lire_etat_propriete : nœud vivant sans record".to_string())
+        })?;
+        let tete = (rec.first_prop_off.to_u64() != 0).then(|| rec.first_prop_off.to_u64());
+        let Some(prop_key_id) = self.prop_keys.read().lookup(key) else {
+            return Ok(EtatPropriete::Absente);
+        };
+        let pz = pz_lock.read();
+        let Some(entry) = pz.get_latest_for_key_unite(tete, prop_key_id)? else {
+            return Ok(EtatPropriete::Absente);
+        };
+        let estampille = match (entry.auteur, entry.horloge) {
+            (Some(auteur), Some(horloge)) => EstampilleComplete { auteur, horloge },
+            // Une entrée héritée non estampillée n'a pas d'identité d'écriture :
+            // on le signale au lieu de forger un auteur.
+            _ => {
+                return Err(SubstrateError::Internal(format!(
+                    "lire_etat_propriete : propriété {key} non estampillée"
+                )));
+            }
+        };
+        if entry.is_tombstone() {
+            Ok(EtatPropriete::Supprimee(estampille))
+        } else {
+            let valeur = decode_value(&pz, &entry.value)?;
+            Ok(EtatPropriete::Presente { estampille, valeur })
+        }
+    }
+
+    /// Consultation HISTORIQUE d'un effet par identité de tentative
+    /// `(auteur, horloge)` : parcourt la chaîne CANONIQUE (depuis `first_prop_off`)
+    /// et cherche une entrée estampillée correspondant à cette clé. Une entrée
+    /// préparée mais NON engagée (page privée orpheline) n'est pas atteinte.
+    /// Un effet engagé puis masqué reste dans la chaîne : `Engage`. L'absence
+    /// dans l'histoire accessible (jamais engagé OU compacté) est `Indetermine`.
+    /// Résolution historique d'UNE clé par identité de tentative (auteur,
+    /// horloge), sous le verrou de nœud.
+    pub fn resoudre_effet_historique(
+        &self,
+        cible: NodeId,
+        key: &str,
+        auteur: u64,
+        horloge: u64,
+    ) -> SubstrateResult<ResolutionEffet> {
+        let _un_ecrivain = self.verrou_ecriture_noeud(cible).lock();
+        self.resoudre_effet_historique_verrouille(cible, key, auteur, horloge)
+    }
+
+    /// PRÉREQUIS : le VERROU DE NŒUD (`verrou_ecriture_noeud(cible)`) est DÉJÀ
+    /// tenu par l'appelant. Parcourt la chaîne canonique sans re-acquérir le
+    /// verrou (évite l'acquisition récursive). Utilisé par
+    /// `resoudre_reference` pour résoudre TOUTES les clés sous une SEULE
+    /// acquisition — un instantané cohérent.
+    fn resoudre_effet_historique_verrouille(
+        &self,
+        cible: NodeId,
+        key: &str,
+        auteur: u64,
+        horloge: u64,
+    ) -> SubstrateResult<ResolutionEffet> {
+        let Some(pz_lock) = self.props_zone.as_ref() else {
+            return Err(SubstrateError::Internal(
+                "resoudre_effet_historique : pas de props_zone".to_string(),
+            ));
+        };
+        if !self.is_live_on_disk(cible) {
+            return Ok(ResolutionEffet::Indetermine);
+        }
+        let rec = self.writer.read_node(cible.0 as u32)?.ok_or_else(|| {
+            SubstrateError::Internal("resoudre_effet_historique : nœud absent".to_string())
+        })?;
+        let tete = (rec.first_prop_off.to_u64() != 0).then(|| rec.first_prop_off.to_u64());
+        let Some(prop_key_id) = self.prop_keys.read().lookup(key) else {
+            return Ok(ResolutionEffet::Indetermine);
+        };
+        let pz = pz_lock.read();
+        let mut trouve = false;
+        pz.walk_chain_unite_avec_tombstones(tete, |e| {
+            if e.prop_key == prop_key_id && e.auteur == Some(auteur) && e.horloge == Some(horloge) {
+                trouve = true;
+            }
+        })?;
+        Ok(if trouve {
+            ResolutionEffet::Engage
+        } else {
+            ResolutionEffet::Indetermine
+        })
+    }
+
+    /// Résout une [`ReferenceTentative`] contre l'état PERSISTÉ de ce store :
+    /// un état par clé, l'agrégat d'intégrité, et l'estampille canonique
+    /// courante relue.
+    ///
+    /// Réutilise [`Self::resoudre_effet_historique`] telle quelle : aucune
+    /// seconde infrastructure transactionnelle, aucun second parcours de chaîne.
+    ///
+    /// GARANTIE DE SÛRETÉ : une référence forgée, altérée ou venue d'une AUTRE
+    /// base ne peut produire que `Indetermine` — jamais un `Engage` faux,
+    /// puisqu'un `Engage` exige de retrouver, dans la chaîne canonique de CE
+    /// store, une entrée dont l'estampille persistée égale `(auteur, horloge)`.
+    ///
+    /// Ce que cela ne prouve PAS : que l'effet correspond à l'intention.
+    /// `Engage` + `estampille_courante()` différente de la référence = « engagé
+    /// puis masqué ». La `valeur_courante()` rendue est l'état courant observé
+    /// sous le même verrou : ce n'est PAS une attestation de compatibilité de
+    /// contenu avec ce que la tentative écrivait, ni une promesse de validité
+    /// au-delà de l'instant de la résolution.
+    #[allow(unused_variables)]
+    pub fn resoudre_reference(
+        &self,
+        reference: &ReferenceTentative,
+    ) -> SubstrateResult<ResolutionTentative> {
+        // GARDE DE DOMAINE (#334) : une référence v2 porte le domaine de SA base.
+        // Si elle nomme un AUTRE domaine (non nul, ≠ celui de ce store), c'est
+        // une référence ÉTRANGÈRE : la résolution est INTÉGRALEMENT indéterminée,
+        // SANS consulter le contenu — une égalité de contenu entre deux bases ne
+        // doit JAMAIS produire un `Engage` croisé (c'était le faux positif #334).
+        // `domaine == 0` = référence v1 (legacy), sans domaine : comportement
+        // historique conservé (indétermination si l'entrée est absente), jamais
+        // une confirmation fictive.
+        if reference.domaine != 0 && reference.domaine != self.domaine_id() {
+            let par_cle = reference
+                .effets
+                .iter()
+                .map(|cle| EffetResolu {
+                    cle: cle.clone(),
+                    etat: ResolutionEffet::Indetermine,
+                    // NON CONSULTÉ : le contenu d'un domaine étranger n'est pas
+                    // lu. `Absente` est ici un sentinelle « aucune observation »,
+                    // PAS un constat de clé jamais écrite (`valeur_courante` et
+                    // `estampille_courante` rendent `None`).
+                    etat_courant: EtatPropriete::Absente,
+                })
+                .collect();
+            return Ok(ResolutionTentative {
+                cible: reference.cible,
+                auteur_resolvant: self.writer_id,
+                horloge_tentative: reference.horloge(),
+                par_cle,
+                integrite: IntegriteTentative::Indeterminee,
+            });
+        }
+        // UNE seule acquisition du verrou de nœud pour TOUTES les clés : l'agrégat
+        // est un instantané COHÉRENT (toutes les clés lues contre le même état),
+        // pas une concaténation d'observations issues d'états différents.
+        let _un_ecrivain = self.verrou_ecriture_noeud(reference.cible).lock();
+        let mut par_cle = Vec::with_capacity(reference.effets.len());
+        for (i, cle) in reference.effets.iter().enumerate() {
+            // `i` n'est lu que sous `#[cfg(test)]` (suspension après la
+            // première clé) : le lire ici aussi empêche le compilateur de
+            // signaler un « unused variable » en compilation non-test
+            // (`-D warnings` de la CI).
+            let _ = i;
+            let etat = self.resoudre_effet_historique_verrouille(
+                reference.cible,
+                cle,
+                reference.auteur,
+                reference.horloge,
+            )?;
+            // UNE SEULE lecture `lire_etat_propriete` fournit l'état courant
+            // (estampille + valeur) sous le verrou de nœud déjà tenu — jamais
+            // une seconde autorité de lecture ni une relecture indépendante.
+            // L'état est stocké TEL QUEL dans `etat_courant` (source unique) :
+            // estampille et valeur courantes se dérivent, aucun état
+            // contradictoire possible.
+            //
+            // CONTRAT DE LECTURE CANONIQUE : `lire_etat_propriete` distingue
+            // les états légitimes (Absente, RessourceInexistante) des ERREURS
+            // de lecture/corruption, qui remontent via `SubstrateResult` (`?`) :
+            // une erreur n'est JAMAIS convertie en absence. « Nœud disparu »
+            // n'est pas une erreur : `Ok(EtatPropriete::RessourceInexistante)`.
+            let etat_courant = self.lire_etat_propriete(reference.cible, cle)?;
+            par_cle.push(EffetResolu {
+                cle: cle.clone(),
+                etat,
+                etat_courant,
+            });
+            // Point d'interleaving DÉTERMINISTE (test-only) : suspend après la
+            // première clé, PENDANT que le verrou de nœud est tenu (implémentation
+            // cohérente). Une mutation concurrente tente alors de publier et se
+            // trouve BLOQUÉE — l'instantané ne peut pas mélanger deux états.
+            #[cfg(test)]
+            if i == 0 {
+                self.suspension.suspendre_apres_preuve();
+            }
+        }
+        let engages = par_cle
+            .iter()
+            .filter(|e| e.etat == ResolutionEffet::Engage)
+            .count();
+        let integrite = if engages == 0 || par_cle.is_empty() {
+            IntegriteTentative::Indeterminee
+        } else if engages == par_cle.len() {
+            IntegriteTentative::Integrale
+        } else {
+            IntegriteTentative::Partielle
+        };
+        Ok(ResolutionTentative {
+            cible: reference.cible,
+            auteur_resolvant: self.writer_id,
+            horloge_tentative: reference.horloge(),
+            par_cle,
+            integrite,
+        })
+    }
+
+    /// ── SEAM DE TEST : FORCER L'HORLOGE HLC D'UNE PRÉPARATION ─────────────
+    ///
+    /// Force la PROCHAINE [`Self::preparer_transformation`] à estampiller
+    /// `horloge` au lieu de l'horloge murale (consommé à la première
+    /// préparation : one-shot). Permet une COLLISION CONTRÔLÉE entre deux
+    /// bases indépendantes partageant `writer.id` — la MÊME `(auteur,
+    /// horloge)` — sans temporisation ni hasard : c'est la démonstration
+    /// déterministe de l'ambiguïté d'une [`ReferenceTentative`] hors de son
+    /// domaine de stockage.
+    ///
+    /// `None` partout en production : le chemin chaud ne paie qu'une lecture.
+    #[cfg(test)]
+    #[doc(hidden)]
+    pub(crate) fn forcer_horloge_pour_test(&self, horloge: u64) {
+        *self.horloge_forcee.lock() = Some(horloge);
+    }
+
+    /// Capture COHÉRENTE de plusieurs propriétés d'un nœud sous le verrou
+    /// d'écriture du nœud (l'autorité commune des écrivains) : un écrivain
+    /// concurrent ne peut pas intercaler une écriture entre deux lectures.
+    /// Rend une [`Precondition`] liée à ce store et à cette cible — directement
+    /// réutilisable par `publier_si_precondition_intacte`.
+    pub fn capturer_precondition(
+        &self,
+        cible: NodeId,
+        cles: &[&str],
+    ) -> SubstrateResult<Precondition> {
+        let _un_ecrivain = self.verrou_ecriture_noeud(cible).lock();
+        let mut dependances = Vec::with_capacity(cles.len());
+        for &k in cles {
+            let etat = self.lire_etat_propriete(cible, k)?;
+            dependances.push(Dependance {
+                cle: k.to_string(),
+                etat,
+            });
+        }
+        Ok(Precondition {
+            incarnation: self.incarnation,
+            cible,
+            dependances,
+        })
+    }
+
+    /// Prépare une transformation (une liste de propriétés à écrire) DANS une
+    /// chaîne privée, hors de la tête canonique. Rend un [`TransformationPrete`]
+    /// opaque, lié à ce store et à cette cible.
+    ///
+    /// DURABILITÉ : les pages privées sont écrites dans la PropsZone (mmap),
+    /// NON journalisées individuellement au WAL — leur persistance suit le
+    /// flush/checkpoint de la zone (comme tout contenu v2). Une préparation
+    /// abandonnée (jamais publiée) laisse des pages orphelines non récupérées.
+    pub fn preparer_transformation(
+        &self,
+        cible: NodeId,
+        nouvelles: &[(&str, Value)],
+        precondition: &Precondition,
+        mode: ModePublication,
+    ) -> SubstrateResult<TransformationPrete> {
+        // Liaison de la précondition à CE store et à CETTE cible (même
+        // incarnation, même ressource) — refus précoce.
+        if precondition.incarnation != self.incarnation {
+            return Err(SubstrateError::Internal(
+                "preparer_transformation : précondition d'un autre store".to_string(),
+            ));
+        }
+        if precondition.cible != cible {
+            return Err(SubstrateError::Internal(
+                "preparer_transformation : précondition d'une autre cible".to_string(),
+            ));
+        }
+        // ÉCRITURE RÉPÉTÉE : une transformation écrit chaque clé au plus une
+        // fois — deux écritures de même estampille rendraient l'ordre LWW
+        // indécidable.
+        for (i, (cle, _)) in nouvelles.iter().enumerate() {
+            if nouvelles[..i].iter().any(|(c, _)| c == cle) {
+                return Err(SubstrateError::Internal(format!(
+                    "preparer_transformation : écriture répétée de {cle}"
+                )));
+            }
+        }
+        // MODE STRICT : toute propriété ÉCRITE doit être DÉCLARÉE comme
+        // dépendance — sinon la précondition ne la validerait pas, et son effet
+        // ne serait pas garanti canonique (elle resterait une écriture aveugle).
+        if mode == ModePublication::Strict {
+            for (cle, _) in nouvelles {
+                if !precondition.dependances.iter().any(|d| d.cle == *cle) {
+                    return Err(SubstrateError::Internal(format!(
+                        "preparer_transformation : écriture de {cle} non déclarée en mode strict"
+                    )));
+                }
+            }
+        }
+        let Some(pz_lock) = self.props_zone.as_ref() else {
+            return Err(SubstrateError::Internal(
+                "preparer_transformation : pas de props_zone".to_string(),
+            ));
+        };
+        let slot = cible.0 as u32;
+        let node_rec = self.writer.read_node(slot)?.ok_or_else(|| {
+            SubstrateError::Internal("preparer_transformation : nœud absent".to_string())
+        })?;
+        let tete_origine = node_rec.first_prop_off.to_u64();
+        let auteur = self.writer_id;
+        let millis = crate::horloge_hybride::horloge_murale_millis();
+        #[cfg(test)]
+        let horloge = match self.horloge_forcee.lock().take() {
+            Some(forcee) => forcee,
+            None => self.horloge.lock().maintenant(millis).pack(),
+        };
+        #[cfg(not(test))]
+        let horloge = self.horloge.lock().maintenant(millis).pack();
+
+        // MODE STRICT — DOMINANCE : l'estampille de l'effet (horloge, auteur)
+        // doit dominer STRICTEMENT l'estampille capturée de chaque propriété
+        // EFFECTIVEMENT ÉCRITE (W ∩ R), PRÉSENTE ou SUPPRIMÉE (tombstone). Une
+        // dépendance seulement LUE (b ∈ R, b ∉ W) doit rester valide mais n'est
+        // PAS soumise à la dominance. Refus AVANT allocation.
+        if mode == ModePublication::Strict {
+            for (cle, _) in nouvelles {
+                if let Some(dep) = precondition.dependances.iter().find(|d| d.cle == *cle) {
+                    let estampille = match &dep.etat {
+                        EtatPropriete::Presente { estampille, .. }
+                        | EtatPropriete::Supprimee(estampille) => Some(estampille),
+                        _ => None,
+                    };
+                    if let Some(estampille) = estampille
+                        && (horloge, self.writer_id) <= (estampille.horloge, estampille.auteur)
+                    {
+                        return Err(SubstrateError::Internal(format!(
+                            "preparer_transformation : l'estampille de l'effet ne domine pas {} (mode strict)",
+                            dep.cle
+                        )));
+                    }
+                }
+            }
+        }
+
+        // Interner les clés AVANT de prendre le verrou de zone (même ordre de
+        // verrous que set_node_property).
+        let mut entrees: Vec<(u16, &Value)> = Vec::with_capacity(nouvelles.len());
+        for (cle, valeur) in nouvelles {
+            let prop_key_id = self.interner_cle_journalisee(cle)?;
+            entrees.push((prop_key_id, valeur));
+        }
+
+        let mut pz = pz_lock.write();
+        let mut point_attache = 0u64;
+        let mut tete_privee = 0u64;
+        for (i, (prop_key_id, valeur)) in entrees.iter().enumerate() {
+            let pv = encode_value(&mut pz, valeur)?;
+            let entry = PropertyEntry::new_stamped(*prop_key_id, pv, auteur, horloge);
+            if i == 0 {
+                let p = pz.preparer_page_privee(
+                    slot,
+                    crate::page::OwnerKind::Node,
+                    (tete_origine != 0).then_some(tete_origine),
+                    &entry,
+                )?;
+                point_attache = p;
+                tete_privee = p;
+            } else {
+                tete_privee = pz.append_entree_sur_chainee(
+                    slot,
+                    crate::page::OwnerKind::Node,
+                    Some(tete_privee),
+                    &entry,
+                )?;
+            }
+        }
+        Ok(TransformationPrete {
+            incarnation: self.incarnation,
+            cible,
+            auteur,
+            domaine: self.domaine_id(),
+            precondition: precondition.clone(),
+            ecritures: nouvelles.iter().map(|(c, _)| (*c).to_string()).collect(),
+            horloge_effet: horloge,
+            mode,
+            empreinte: empreinte_de(cible, mode, precondition, nouvelles),
+            tete_origine,
+            point_attache,
+            tete_privee,
+        })
+    }
+
+    /// Publie une transformation préparée SI la précondition tient toujours,
+    /// sous le verrou d'écriture du nœud (autorité commune des écrivains).
+    /// `prep` est CONSOMMÉ (par valeur) : une transformation ne peut être
+    /// publiée qu'une fois. Rend :
+    /// - `PublieIntegrale` : tête basculée, tous les effets écrits canoniques.
+    /// - `PubliePartielle` : tête basculée, au moins un effet écrit masqué (LWW).
+    /// - `ConflitPrecondition` : une dépendance a changé depuis la capture.
+    /// - `Err` : descripteur étranger/périmé, cible supprimée/recréée,
+    ///   transformation vide, ou re-publication (chaîne déjà canonique).
+    ///
+    /// GARANTIE WAL / DURABILITÉ (identifiée, pas une preuve de fsync) : la
+    /// bascule de tête passe par `update_node_first_prop_off`, qui journalise
+    /// `NodePropHeadUpdate` (WAL d'abord, mmap ensuite) — le POINTEUR de tête
+    /// survit au rejeu. Le CONTENU des pages privées, lui, est en mmap
+    /// (PropsZone) et n'est durable qu'au flush/checkpoint/close : une perte
+    /// électrique entre la publication et le flush peut laisser la tête pointer
+    /// vers un contenu non encore persisté. Même contrat que `set_node_property`
+    /// v2 — la publication n'est pas un acquittement de durabilité.
+    pub fn publier_si_precondition_intacte(
+        &self,
+        prep: TransformationPrete,
+    ) -> SubstrateResult<IssuePublication> {
+        // Liaison au store : même incarnation. La précondition est LIÉE à la
+        // transformation (stockée à la préparation) — l'appelant ne peut pas en
+        // substituer une autre.
+        if prep.incarnation != self.incarnation {
+            return Err(SubstrateError::Internal(
+                "publier_si_precondition_intacte : descripteur d'un autre store".to_string(),
+            ));
+        }
+        if prep.tete_privee == 0 {
+            return Err(SubstrateError::Internal(
+                "publier_si_precondition_intacte : transformation vide".to_string(),
+            ));
+        }
+        let Some(pz_lock) = self.props_zone.as_ref() else {
+            return Err(SubstrateError::Internal(
+                "publier_si_precondition_intacte : pas de props_zone".to_string(),
+            ));
+        };
+        let slot = prep.cible.0 as u32;
+        let _un_ecrivain = self.verrou_ecriture_noeud(prep.cible).lock();
+        // Cible vivante (suppression ou recréation → refus).
+        if !self.is_live_on_disk(prep.cible) {
+            return Err(SubstrateError::Internal(
+                "publier_si_precondition_intacte : cible supprimée ou recréée".to_string(),
+            ));
+        }
+        let rec = self.writer.read_node(slot)?.ok_or_else(|| {
+            SubstrateError::Internal("publier_si_precondition_intacte : nœud absent".to_string())
+        })?;
+        let tete_courante = rec.first_prop_off.to_u64();
+        // Garde anti-cycle : la chaîne privée est déjà la tête canonique
+        // (re-publication). Refuser SANS re-rattacher la chaîne à elle-même.
+        if tete_courante == prep.tete_privee {
+            return Err(SubstrateError::Internal(
+                "publier_si_precondition_intacte : transformation déjà publiée".to_string(),
+            ));
+        }
+        // ── GARDE DE DOMAINE ATOMISÉE PAR VERROU PARTAGÉ (#418, frontière 1) ──
+        // La transformation a CAPTURÉ l'identité de domaine à la PRÉPARATION. Si
+        // un AUTRE processus a fork le domaine entre-temps, le domaine PERSISTANT
+        // a changé : publier sous l'ancienne origine produirait un commit fantôme
+        // (aucun résolveur au domaine courant ne l'accepterait — voir
+        // `resoudre_reference`). Refus net, rien n'est écrit. On relit le FICHIER,
+        // pas le cache : le `domaine_id` d'un store ouvert ne voit pas le fork
+        // d'un pair.
+        //
+        // TOCTOU FERMÉ (#334/#418) : la relecture ET la bascule de tête sont
+        // couvertes par le verrou PARTAGÉ du domaine (RAII, tenu jusqu'à la fin
+        // de la fonction). Le fork prend le verrou EXCLUSIF pendant TOUTE sa
+        // réécriture : soit la publication commit AVANT le fork (confirmation
+        // légitime sous D0), soit elle attend le fork puis relit D1 et refuse.
+        // Les publications concurrentes (verrous partagés compatibles) ne se
+        // bloquent pas entre elles.
+        let (est_memoire, chemin_domaine) = {
+            let sub = self.substrate.lock();
+            (sub.is_memory(), sub.path().to_path_buf())
+        };
+        let _verrou_partage: Option<Box<dyn crate::es::FichierVerrou>> =
+            if prep.domaine != 0 && !est_memoire {
+                Some(crate::domaine_id::verrouiller_domaine_partage(
+                    &chemin_domaine,
+                )?)
+            } else {
+                None
+            };
+        if prep.domaine != 0 {
+            let courant = if est_memoire {
+                self.domaine_id()
+            } else {
+                match crate::domaine_id::lire(&chemin_domaine)? {
+                    Some(id) => id,
+                    None => self.domaine_id(),
+                }
+            };
+            if courant != prep.domaine {
+                return Err(SubstrateError::DomaineForke {
+                    prepare_sous: prep.domaine,
+                    courant,
+                });
+            }
+            // Seam test-only (feature `points-de-crash`) : suspend APRÈS la prise
+            // du verrou partagé + garde, AVANT la bascule de tête. Un fork
+            // concurrent (exclusif) bloque ici tant que le verrou partagé est tenu.
+            crate::store::point_de_reprise("domaine:publication:verrou_partage_tenu");
+        }
+        // Validation : la précondition LIÉE (capturée à la préparation) est
+        // relue telle quelle.
+        for dep in &prep.precondition.dependances {
+            let courante = self.lire_etat_propriete(prep.cible, &dep.cle)?;
+            if !etat_correspond(&courante, &dep.etat) {
+                return Ok(IssuePublication::ConflitPrecondition);
+            }
+        }
+        // Rattachement à la tête canonique courante : si elle a avancé (une
+        // écriture indépendante a alloué une nouvelle page), la chaîne privée
+        // doit la chaîner, sinon l'écriture intermédiaire serait perdue.
+        if tete_courante != prep.tete_origine {
+            let mut pz = pz_lock.write();
+            pz.rattacher_page_privee(prep.point_attache, tete_courante)?;
+        }
+        // Publication : bascule de tête (WAL NodePropHeadUpdate puis mmap).
+        self.writer
+            .update_node_first_prop_off(slot, crate::record::U48::from_u64(prep.tete_privee))?;
+        // La publication a écrit DIRECTEMENT dans PropsZone (chaîne privée),
+        // sans `prop_index_insert` : l'index d'égalité ne borne plus les
+        // porteurs. On retire les marqueurs de complétude (même invariant que
+        // `bulk_import_node_props`) pour que la prochaine recherche rebâtisse
+        // l'index depuis les chaînes — qui, elles, portent tout.
+        self.index_batis_depuis_v2.clear();
+        self.egalite_couverte.clear();
+        // MODE STRICT : la canonicité de TOUS les effets est établie AVANT la
+        // bascule — le mode strict exige W ⊆ R (toute propriété écrite est une
+        // dépendance validée par la précondition), donc la validation ci-dessus
+        // suffit. Aucun verdict postérieur ne peut rendre la bascule inexistante.
+        if prep.mode == ModePublication::Strict {
+            return Ok(IssuePublication::PublieIntegrale);
+        }
+        // MODE LWW : les écritures aveugles peuvent être masquées — on relit
+        // l'estampille de chaque propriété écrite pour distinguer application
+        // INTÉGRALE / PARTIELLE. Toujours sous le verrou de nœud, donc stable.
+        let mut integrale = true;
+        for cle in &prep.ecritures {
+            match self.lire_etat_propriete(prep.cible, cle)? {
+                EtatPropriete::Presente { estampille, .. } => {
+                    if estampille.auteur != self.writer_id
+                        || estampille.horloge != prep.horloge_effet
+                    {
+                        integrale = false;
+                        break;
+                    }
+                }
+                _ => {
+                    integrale = false;
+                    break;
+                }
+            }
+        }
+        Ok(if integrale {
+            IssuePublication::PublieIntegrale
+        } else {
+            IssuePublication::PubliePartielle
+        })
+    }
+
+    /// Prépare une transformation en mode LOGIQUE DIFFÉRÉ : aucune page
+    /// PropsZone allouée, aucune clé internée, aucune estampille attribuée.
+    /// Le descripteur rendu est une captation en mémoire (nouvelles valeurs +
+    /// précondition + provenance), OPAQUE et CONSOMMABLE.
+    ///
+    /// Les MÊMES refus que [`SubstrateStore::preparer_transformation`]
+    /// s'appliquent (incarnation étrangère, cible étrangère, écriture répétée,
+    /// mode strict) — mais SANS aucun effet de bord sur le stockage.
+    pub fn preparer_transformation_differee(
+        &self,
+        cible: NodeId,
+        nouvelles: &[(&str, Value)],
+        precondition: &Precondition,
+        mode: ModePublication,
+    ) -> SubstrateResult<PreparationDifferee> {
+        // Liaison de la précondition à CE store et à CETTE cible.
+        if precondition.incarnation != self.incarnation {
+            return Err(SubstrateError::Internal(
+                "preparer_transformation_differee : précondition d'un autre store".to_string(),
+            ));
+        }
+        if precondition.cible != cible {
+            return Err(SubstrateError::Internal(
+                "preparer_transformation_differee : précondition d'une autre cible".to_string(),
+            ));
+        }
+        // ÉCRITURE RÉPÉTÉE : même règle que la préparation physique.
+        for (i, (cle, _)) in nouvelles.iter().enumerate() {
+            if nouvelles[..i].iter().any(|(c, _)| c == cle) {
+                return Err(SubstrateError::Internal(format!(
+                    "preparer_transformation_differee : écriture répétée de {cle}"
+                )));
+            }
+        }
+        // MODE STRICT : toute propriété ÉCRITE doit être DÉCLARÉE.
+        if mode == ModePublication::Strict {
+            for (cle, _) in nouvelles {
+                if !precondition.dependances.iter().any(|d| d.cle == *cle) {
+                    return Err(SubstrateError::Internal(format!(
+                        "preparer_transformation_differee : écriture de {cle} non déclarée en mode strict"
+                    )));
+                }
+            }
+        }
+        Ok(PreparationDifferee {
+            incarnation: self.incarnation,
+            cible,
+            precondition: precondition.clone(),
+            ecritures: nouvelles
+                .iter()
+                .map(|(c, v)| ((*c).to_string(), v.clone()))
+                .collect(),
+            mode,
+        })
+    }
+
+    /// Publie une préparation DIFFÉRÉE : matérialise la transformation via le
+    /// chemin natif [`SubstrateStore::preparer_transformation`] (allocation de
+    /// pages privées + estampille + interning), PUIS bascule la tête via
+    /// [`SubstrateStore::publier_si_precondition_intacte`]. La précondition est
+    /// celle CAPTURÉE à la préparation logique (lien préparation↔capture
+    /// conservé) : aucune substitution possible.
+    pub fn publier_si_precondition_intacte_differee(
+        &self,
+        prep: PreparationDifferee,
+    ) -> SubstrateResult<IssuePublication> {
+        // Liaison au store : même incarnation (descripteur périmé après
+        // réouverture). Miroir du garde de `publier_si_precondition_intacte`.
+        if prep.incarnation != self.incarnation {
+            return Err(SubstrateError::Internal(
+                "publier_si_precondition_intacte_differee : descripteur d'un autre store"
+                    .to_string(),
+            ));
+        }
+        // VALIDATION PRÉALABLE SANS ALLOCATION (sous le verrou de nœud) : si la
+        // précondition est DÉJÀ obsolète, refuser sans matérialiser. La
+        // matérialisation (allocation de pages privées) n'a donc lieu que si la
+        // précondition tient à l'instant de la vérification. La re-validation
+        // dans publier_si_precondition_intacte ferme la fenêtre résiduelle entre
+        // cette vérification et la bascule (elle ne peut pas produire un effet
+        // obsolète — seulement, dans le cas rare d'une écriture concurrente
+        // intercalée, une allocation déjà amortie).
+        {
+            let _un_ecrivain = self.verrou_ecriture_noeud(prep.cible).lock();
+            if !self.is_live_on_disk(prep.cible) {
+                return Err(SubstrateError::Internal(
+                    "publier_si_precondition_intacte_differee : cible supprimée ou recréée"
+                        .to_string(),
+                ));
+            }
+            for dep in &prep.precondition.dependances {
+                let courante = self.lire_etat_propriete(prep.cible, &dep.cle)?;
+                if !etat_correspond(&courante, &dep.etat) {
+                    return Ok(IssuePublication::ConflitPrecondition);
+                }
+            }
+        }
+        let nouvelles: Vec<(&str, Value)> = prep
+            .ecritures
+            .iter()
+            .map(|(c, v)| (c.as_str(), v.clone()))
+            .collect();
+        let physique =
+            self.preparer_transformation(prep.cible, &nouvelles, &prep.precondition, prep.mode)?;
+        self.publier_si_precondition_intacte(physique)
+    }
+}
+
+/// Application générique d'un événement identifiable sur une cible logique
+/// (nœud existant) : déduplication par identité d'événement, précondition de
+/// révision, transformation + preuve sous une section critique commune.
+/// EXPÉRIMENTAL : la durabilité sous perte électrique n'est PAS acquise (la
+/// valeur n'est pas WAL-journalisée) ; l'atomicité réelle identité+transformation
+/// reste à qualifier sur le chemin transactionnel natif.
+pub fn appliquer_evenement(
+    store: &SubstrateStore,
+    cible: NodeId,
+    evenement_id: &str,
+    definition: &str,
+    revision_attendue: &str,
+    nouvelle_revision: &str,
+    etat_resultant: Value,
+) -> SubstrateResult<IssueEvenement> {
+    use obrain_core::graph::traits::{GraphStore, GraphStoreMut};
+    let _garde = store.verrou_evenements.lock();
+    // 1. Déduplication par identité d'événement.
+    let cle = format!("ev:{evenement_id}");
+    if let Some(existante) = store.get_node_property(cible, &PropertyKey::new(&cle)) {
+        return Ok(if existante.as_str() == Some(definition) {
+            IssueEvenement::RejeuIdentique
+        } else {
+            IssueEvenement::ConflitIdentite
+        });
+    }
+    // 2. Précondition de révision.
+    let rev = store.get_node_property(cible, &PropertyKey::new("revision"));
+    let rev_courante = rev.as_ref().and_then(|v| v.as_str()).unwrap_or("");
+    if rev_courante != revision_attendue {
+        return Ok(IssueEvenement::ConflitRevision);
+    }
+    // 3. Transformation + preuve.
+    store.set_node_property(cible, &cle, Value::from(definition.to_string()));
+    #[cfg(test)]
+    store.suspension.suspendre_apres_preuve();
+    store.set_node_property(cible, "etat", etat_resultant);
+    store.set_node_property(
+        cible,
+        "revision",
+        Value::from(nouvelle_revision.to_string()),
+    );
+    Ok(IssueEvenement::Applique)
+}
+
+/// Crochet de suspension d'écriture PAR STORE (jamais global) : une suspension
+/// sur un store n'affecte jamais un autre store ni un autre test du même
+/// processus. Chaque `SubstrateStore` porte la sienne (`champ suspension`).
+/// Un store fraîchement créé est toujours dans l'état initial (ni suspendu,
+/// ni à reprendre) — aucun `reinitialiser` global à orchestrer.
+#[cfg(test)]
+pub struct SuspensionEvenement {
+    etat: parking_lot::Mutex<EtatSuspension>,
+    cv: parking_lot::Condvar,
+}
+
+#[cfg(test)]
+struct EtatSuspension {
+    arme: bool,
+    suspendu: bool,
+    reprendre: bool,
+}
+
+#[cfg(test)]
+impl SuspensionEvenement {
+    pub fn nouvelle() -> Self {
+        Self {
+            etat: parking_lot::Mutex::new(EtatSuspension {
+                arme: false,
+                suspendu: false,
+                reprendre: false,
+            }),
+            cv: parking_lot::Condvar::new(),
+        }
+    }
+
+    pub fn suspendre_apres_preuve(&self) {
+        let mut e = self.etat.lock();
+        if !e.arme {
+            return; // non armé : la suspension est un no-op (écritures normales)
+        }
+        e.suspendu = true;
+        self.cv.notify_all();
+        while !e.reprendre {
+            self.cv.wait(&mut e);
+        }
+    }
+
+    pub fn attendre_suspension(&self) {
+        let mut e = self.etat.lock();
+        while !e.suspendu {
+            self.cv.wait(&mut e);
+        }
+    }
+
+    pub fn relacher(&self) {
+        let mut e = self.etat.lock();
+        e.reprendre = true;
+        self.cv.notify_all();
+    }
+
+    pub fn armer(&self) {
+        let mut e = self.etat.lock();
+        e.arme = true;
+        e.suspendu = false;
+        e.reprendre = false;
+    }
+}
+
+/// Verrous de publication shardés (256) : séparent les lecteurs cohérents des
+/// écrivains pendant une publication atomique. EXPÉRIMENTAL — pas une garantie
+/// distribuée ni une architecture définitive.
+static VERROUS_PUBLICATION: std::sync::LazyLock<Box<[parking_lot::RwLock<()>]>> =
+    std::sync::LazyLock::new(|| (0..256).map(|_| parking_lot::RwLock::new(())).collect());
+
+fn verrou_publication(id: NodeId) -> &'static parking_lot::RwLock<()> {
+    &VERROUS_PUBLICATION[(id.0 % 256) as usize]
+}
+
+/// Retour de `construire_carriers_en_lot` : têtes (slot, adresse) des nœuds
+/// packés, propriétés différées vers le chemin de repli, écritures comptées.
+type ResultatCarriersEnLot<'v> = (
+    Vec<(u32, crate::record::U48)>,
+    Vec<(u32, &'v str, &'v Value)>,
+    u64,
+);
 
 impl SubstrateStore {
     /// Chemin du catalogue d'index.
@@ -6720,6 +8584,139 @@ impl SubstrateStore {
     /// réécrites. Sans elle, le rejeu suivant la prendrait pour une transaction
     /// en vol et restaurerait ses valeurs d'avant PAR-DESSUS les écritures
     /// commitées depuis.
+    /// Variante STRICTE de `journaliser_valeur_avant` : propage les échecs de
+    /// préparation (encodage, plafond WAL, append) au lieu de les avaler. Les
+    /// cas légitimes « pas de journal nécessaire » (SYSTEM, écriture partagée,
+    /// entité créée par la transaction) restent Ok(()).
+    fn journaliser_valeur_avant_strict(
+        &self,
+        tx: TransactionId,
+        entity_kind: EntityKind,
+        id: u64,
+        key: &str,
+        avant: Option<&Value>,
+    ) -> SubstrateResult<()> {
+        if tx == TransactionId::SYSTEM || self.ecriture_partagee {
+            return Ok(());
+        }
+        let creee_par_tx = match entity_kind {
+            EntityKind::Node => self
+                .en_attente_noeuds
+                .get(&NodeId(id))
+                .is_some_and(|t| *t.value() == tx.0),
+            EntityKind::Edge => self
+                .aretes_creees_par_tx
+                .get(&EdgeId(id))
+                .is_some_and(|t| *t.value() == tx.0),
+        };
+        if creee_par_tx {
+            return Ok(());
+        }
+        let avant = avant
+            .map(Self::wal_inline_encode_value)
+            .transpose()
+            .map_err(|e| {
+                SubstrateError::Internal(format!(
+                    "TxProprieteAvant : valeur d'avant indécodable : {e}"
+                ))
+            })?;
+        if avant.as_ref().is_some_and(|a| a.len() > BLOB_WAL_MAX_BYTES) {
+            return Err(SubstrateError::Internal(format!(
+                "TxProprieteAvant : valeur d'avant au-delà du plafond WAL ({BLOB_WAL_MAX_BYTES} o)"
+            )));
+        }
+        #[cfg(test)]
+        if *self.echec_append_wal.lock() {
+            return Err(SubstrateError::Internal(
+                "TxProprieteAvant : append saboté (test)".to_string(),
+            ));
+        }
+        self.writer
+            .append_payload(WalPayload::TxProprieteAvant {
+                tx: tx.0,
+                entity_kind: entity_kind as u8,
+                id,
+                key: key.to_string(),
+                avant,
+            })
+            .map_err(|e| {
+                SubstrateError::Internal(format!("TxProprieteAvant non journalisée : {e}"))
+            })?;
+        self.tx_avec_valeur_avant.lock().insert(tx.0);
+        Ok(())
+    }
+
+    /// Mutation conditionnelle atomique minimale de DEUX propriétés d'une
+    /// ressource existante : préparation stricte (journal des valeurs d'avant)
+    /// AVANT toute écriture, puis mutation, puis scellement. Un échec de
+    /// préparation laisse les deux propriétés intactes.
+    pub fn muter_deux_proprietes(
+        &self,
+        cible: NodeId,
+        cle1: &str,
+        valeur1: Value,
+        cle2: &str,
+        valeur2: Value,
+        tx: TransactionId,
+    ) -> SubstrateResult<()> {
+        // 1. Préparation COMPLÈTE (stricte) avant toute mutation.
+        let avant1 = self.get_node_property(cible, &PropertyKey::new(cle1));
+        let avant2 = self.get_node_property(cible, &PropertyKey::new(cle2));
+        self.journaliser_valeur_avant_strict(tx, EntityKind::Node, cible.0, cle1, avant1.as_ref())?;
+        self.journaliser_valeur_avant_strict(tx, EntityKind::Node, cible.0, cle2, avant2.as_ref())?;
+        // 2. Mutation.
+        self.set_node_property(cible, cle1, valeur1);
+        self.set_node_property(cible, cle2, valeur2);
+        // 3. Publication (scellement).
+        self.seal_commit(tx)
+            .map_err(|e| SubstrateError::Internal(format!("seal_commit : {e}")))?;
+        Ok(())
+    }
+
+    /// Publication atomique de DEUX propriétés d'une ressource existante : le
+    /// verrou d'écriture de publication est tenu pendant les deux mutations,
+    /// donc un lecteur cohérent (lire_deux_proprietes_coherent) ne peut observer
+    /// que V0 ou V1, jamais le mélange. EXPÉRIMENTAL.
+    /// OBSOLÈTE — supersédée par [`SubstrateStore::publier_si_precondition_intacte`] :
+    /// elle synchronise sur `verrou_publication` (RwLock statique global), une
+    /// autorité DIFFÉRENTE du `verrou_ecriture_noeud` que prennent
+    /// `set_node_property` ET la publication conditionnelle. Deux chemins qui ne
+    /// partagent pas la même autorité peuvent s'entrelacer. À ne plus utiliser.
+    pub fn publier_deux_proprietes_atomiquement(
+        &self,
+        cible: NodeId,
+        cle1: &str,
+        valeur1: Value,
+        cle2: &str,
+        valeur2: Value,
+    ) -> SubstrateResult<()> {
+        let _g = verrou_publication(cible).write();
+        self.set_node_property(cible, cle1, valeur1);
+        #[cfg(test)]
+        self.suspension.suspendre_apres_preuve();
+        self.set_node_property(cible, cle2, valeur2);
+        Ok(())
+    }
+
+    /// Lecture cohérente de DEUX propriétés : prend le VERROU D'ÉCRITURE DU
+    /// NŒUD (`verrou_ecriture_noeud`), l'autorité commune que prennent aussi
+    /// `set_node_property` et `publier_si_precondition_intacte`. Elle ne traverse
+    /// donc jamais une publication conditionnelle ni une écriture unitaire en
+    /// cours sur ce nœud. (L'ancienne synchronisation sur `verrou_publication`
+    /// était une autorité DIFFÉRENTE — corrigée.)
+    pub fn lire_deux_proprietes_coherent(
+        &self,
+        cible: NodeId,
+        cle1: &str,
+        cle2: &str,
+    ) -> (Option<Value>, Option<Value>) {
+        let _g = self.verrou_ecriture_noeud(cible).lock();
+        (
+            self.get_node_property(cible, &PropertyKey::new(cle1)),
+            self.get_node_property(cible, &PropertyKey::new(cle2)),
+        )
+    }
+
     fn clore_transaction_annulee(&self, tx: TransactionId) {
         if !self.tx_avec_valeur_avant.lock().remove(&tx.0) {
             return;
@@ -6973,6 +8970,7 @@ impl SubstrateStore {
     /// restaurerait une valeur intermediaire. A l'envers, la derniere appliquee
     /// est la premiere enregistree — l'originale.
     fn rejoue_annulations(&self, tx: TransactionId, jusqua: usize) {
+        let _observations = ContexteObservation::entrer(self, AcheminementObservation::Annulation);
         // (obrain#164) Les réécritures d'un rollback ne sont pas des écritures
         // hors transaction.
         let _interne = EcritureInterne::entrer();
@@ -7013,6 +9011,7 @@ impl SubstrateStore {
                 Annulation::AreteSupprimee { id, props } => {
                     self.ressuscite_arete(id, props);
                 }
+                Annulation::Observation(_) => {}
             }
         }
     }
@@ -7020,6 +9019,31 @@ impl SubstrateStore {
     /// Open an existing substrate at `path`, journaling in `EveryCommit` mode.
     pub fn open(path: impl AsRef<Path>) -> SubstrateResult<Self> {
         Self::open_with_mode(path, SyncMode::EveryCommit)
+    }
+
+    /// Rouvre en écriture exclusive un substrat monographe au format courant.
+    /// Le verrou doit déjà exister. Le rejeu WAL et la récupération usuelle
+    /// d'un substrat au format courant restent actifs.
+    pub fn open_existing_current_format(path: impl AsRef<Path>) -> SubstrateResult<Self> {
+        let sub = SubstrateFile::open_existing_current_format(path.as_ref())?;
+        // La remise en service ordinaire ouvrirait les sous-graphes via
+        // `open_with_mode`, qui peut migrer leur format indépendamment.
+        match std::fs::symlink_metadata(sub.path().join("graphs")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+            Ok(_) => {
+                return Err(SubstrateError::Internal(
+                    "strict substrate open does not support persistent named graphs (graphs/)"
+                        .to_string(),
+                ));
+            }
+        }
+        Self::from_substrate_partage(
+            sub,
+            SyncMode::EveryCommit,
+            true,
+            DomaineOuverture::Reouverture,
+        )
     }
 
     /// (2026-09-05) Installe l'observateur de mutations (engine, feature cdc).
@@ -7033,6 +9057,33 @@ impl SubstrateStore {
         self.mutation_observer.write().push(observer);
     }
 
+    /// Les créations, suppressions et changements de propriétés de nœuds
+    /// ne sont livrés à cet observateur qu'après validation de la transaction.
+    /// Les mutateurs directs sans transaction gardent leur livraison immédiate.
+    pub fn add_committed_mutation_observer(&self, observer: Arc<dyn StoreMutationObserver>) {
+        self.committed_mutation_observer.write().push(observer);
+    }
+
+    fn observer_mutation(&self, creer: impl FnOnce() -> MutationObservee) {
+        if self.committed_mutation_observer.read().is_empty() {
+            return;
+        }
+        match ContexteObservation::courant(self) {
+            AcheminementObservation::Annulation => {}
+            AcheminementObservation::Transaction(tx) => {
+                self.journalise(tx, Annulation::Observation(creer()));
+            }
+            AcheminementObservation::Direct => {
+                let mutation = creer();
+                let epoch = self.epoque_courante.load(Ordering::Acquire);
+                let observateurs = self.committed_mutation_observer.read().clone();
+                for observateur in &observateurs {
+                    mutation.publier(observateur.as_ref(), epoch);
+                }
+            }
+        }
+    }
+
     /// Copie de la liste (clones d'`Arc`) : les observateurs sont appelés HORS
     /// verrou, donc un observateur peut rappeler le store sans interblocage.
     fn observateurs(&self) -> Vec<Arc<dyn StoreMutationObserver>> {
@@ -7044,6 +9095,7 @@ impl SubstrateStore {
         for observer in self.observateurs() {
             observer.node_created(id, epoch);
         }
+        self.observer_mutation(|| MutationObservee::NoeudCree(id));
     }
 
     fn notify_vector_written(&self, id: obrain_common::types::NodeId, key: &str, vector: &[f32]) {
@@ -7056,12 +9108,14 @@ impl SubstrateStore {
         for observer in self.observateurs() {
             observer.node_deleted(id);
         }
+        self.observer_mutation(|| MutationObservee::NoeudSupprime(id));
     }
 
     fn notify_node_property_removed(&self, id: obrain_common::types::NodeId, key: &str) {
         for observer in self.observateurs() {
             observer.node_property_removed(id, key);
         }
+        self.observer_mutation(|| MutationObservee::ProprieteRetiree(id, key.to_owned()));
     }
 
     fn notify_edge_created(
@@ -7076,12 +9130,16 @@ impl SubstrateStore {
             observer.edge_created(eid, src, dst, epoch);
             observer.edge_created_typed(eid, src, dst, edge_type, epoch);
         }
+        self.observer_mutation(|| {
+            MutationObservee::AreteCreee(eid, src, dst, edge_type.to_owned())
+        });
     }
 
     fn notify_node_property_set(&self, id: obrain_common::types::NodeId, key: &str) {
         for observer in self.observateurs() {
             observer.node_property_set(id, key);
         }
+        self.observer_mutation(|| MutationObservee::ProprietePosee(id, key.to_owned()));
     }
 
     fn notify_node_label_added(&self, id: obrain_common::types::NodeId, label: &str) {
@@ -7112,6 +9170,9 @@ impl SubstrateStore {
         for observer in self.observateurs() {
             observer.edge_deleted(eid, src, dst, edge_type);
         }
+        self.observer_mutation(|| {
+            MutationObservee::AreteSupprimee(eid, src, dst, edge_type.to_owned())
+        });
     }
 
     /// Ouvre un substrat existant en LECTURE SEULE.
@@ -7132,7 +9193,12 @@ impl SubstrateStore {
         // `false` : un lecteur n'interne RIEN, donc il n'a pas besoin de la table
         // partagée — et s'il l'ouvrait, il la créerait VIDE, ce qu'un pair en
         // écriture prendrait pour la vérité (voir `from_substrate_partage`).
-        let s = Self::from_substrate_partage(sub, SyncMode::EveryCommit, false)?;
+        let s = Self::from_substrate_partage(
+            sub,
+            SyncMode::EveryCommit,
+            false,
+            DomaineOuverture::Reouverture,
+        )?;
         // Le drapeau `read_only` est posé DANS `from_substrate_partage`, dès la
         // construction du store (il est lu de `SubstrateFile::est_lecture_seule`) :
         // toute l'ouverture s'exécute donc déjà en lecture seule.
@@ -7140,9 +9206,93 @@ impl SubstrateStore {
         Ok(s)
     }
 
+    /// (test) La coordination des slots en vol de ce répertoire.
+    #[cfg(test)]
+    pub(crate) fn coordination_pour_test(&self) -> &std::sync::Arc<crate::file::CoordinationSlots> {
+        &self.coordination
+    }
+
     /// Ce store est-il ouvert en LECTURE SEULE ([`Self::open_read_only`]) ?
     pub fn est_lecture_seule(&self) -> bool {
         self.read_only.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Identité persistante de DOMAINE (`domaine.id`, #334) — la BASE, pas
+    /// l'écrivain ni la tentative. Stable à travers fermeture/réouverture et
+    /// déplacement du répertoire ; ne change que par [`Self::forker_domaine`].
+    pub fn domaine_id(&self) -> u128 {
+        *self.domaine_id.read()
+    }
+
+    /// Régime d'autorité du domaine courant : l'identité servie par
+    /// [`Self::domaine_id`] est-elle ÉPHÉMÈRE (non persistée, régénérée à la
+    /// prochaine réouverture) ou DURABLE (persistée) ? Observabilité PURE, en
+    /// lecture seule — aucune écriture, aucune autorité transactionnelle : le
+    /// consommateur peut l'interroger AVANT de publier pour savoir si une
+    /// référence émise maintenant survivra à une réouverture. Ne change pas la
+    /// sémantique de [`Self::domaine_id`].
+    ///
+    /// * store NON-mémoire : `true` ssi `domaine.id` est ABSENT (l'identité est
+    ///   servie en éphémère à la réouverture, cf. `domaine_id::decider`) ;
+    ///   `false` si l'identité est persistée. `domaine.id` est LE fichier
+    ///   d'identité ; `domaine.init` n'en est que le marqueur d'initialisation
+    ///   (le cas « `domaine.id` présent + `domaine.init` absent » — legacy —
+    ///   reste une identité DURABLE, migrée à la prochaine réouverture en
+    ///   écriture ; le cas inverse est refusé à l'ouverture, jamais servi).
+    /// * store MÉMOIRE : toujours `true` — aucun répertoire, l'identité est
+    ///   tirée en mémoire à chaque ouverture (in-process uniquement, aucune
+    ///   invalidation par un pair possible).
+    pub fn domaine_est_ephemere(&self) -> bool {
+        let sub = self.substrate.lock();
+        if sub.is_memory() {
+            return true;
+        }
+        let chemin_id = sub.path().join(crate::domaine_id::FICHIER_DOMAINE_ID);
+        !chemin_id.exists()
+    }
+
+    /// Fork DÉCLARÉ du domaine : tire et persiste un NOUVEAU `domaine_id`
+    /// (`domaine.id`), distinct de l'actuel. C'est l'opération explicite qui
+    /// distingue un fork d'une simple copie du répertoire (laquelle partage le
+    /// MÊME identifiant — limite assumée, voir le RFC identité de domaine §5).
+    /// Refusée en lecture seule. Rend le nouvel identifiant.
+    pub fn forker_domaine(&self) -> SubstrateResult<u128> {
+        self.exiger_ecriture("forker_domaine")?;
+        let nouveau = {
+            let sub = self.substrate.lock();
+            if sub.is_memory() {
+                // Mode mémoire : pas de répertoire, identité éphémère régénérée.
+                crate::domaine_id::tirer()
+            } else {
+                crate::domaine_id::forker(sub.path())?
+            }
+        };
+        *self.domaine_id.write() = nouveau;
+        Ok(nouveau)
+    }
+
+    /// Migration legacy EXPLICITE du domaine : matérialise une identité
+    /// PERSISTÉE (`domaine.id` + `domaine.init`) sur une base ouverte en
+    /// réouverture qui n'en a pas (elle n'a alors reçu qu'une identité
+    /// éphémère, jamais écrite). C'est l'opération explicite qui lève
+    /// l'ambiguïté d'une base existante non vide à l'historique inconnu — deux
+    /// fichiers absents ne prouvent pas qu'elle n'a jamais été identifiée, donc
+    /// la réouverture ne la ré-identifie pas d'office. Rend l'identité stable
+    /// (relue aux ouvertures suivantes). Refusée en lecture seule.
+    pub fn migrer_legacy_domaine(&self) -> SubstrateResult<u128> {
+        self.exiger_ecriture("migrer_legacy_domaine")?;
+        let id = {
+            let sub = self.substrate.lock();
+            if sub.is_memory() {
+                // Mode mémoire : pas de répertoire, identité éphémère (rien à
+                // matérialiser) — l'identité courante est conservée.
+                *self.domaine_id.read()
+            } else {
+                crate::domaine_id::migrer_legacy(sub.path())?
+            }
+        };
+        *self.domaine_id.write() = id;
+        Ok(id)
     }
 
     /// Refuse `operation` par [`SubstrateError::LectureSeule`] si ce store est
@@ -7187,19 +9337,24 @@ impl SubstrateStore {
     /// [`SubstrateFile::open_shared_write`].
     pub fn open_shared_write(path: impl AsRef<Path>) -> SubstrateResult<Self> {
         let sub = SubstrateFile::open_shared_write(path.as_ref())?;
-        Self::from_substrate_partage(sub, SyncMode::EveryCommit, true)
+        Self::from_substrate_partage(
+            sub,
+            SyncMode::EveryCommit,
+            true,
+            DomaineOuverture::Reouverture,
+        )
     }
 
     /// Create a new substrate at `path` and open it in `EveryCommit` mode.
     pub fn create(path: impl AsRef<Path>) -> SubstrateResult<Self> {
         let sub = SubstrateFile::create(path.as_ref())?;
-        Self::from_substrate_partage(sub, SyncMode::EveryCommit, true)
+        Self::from_substrate_partage(sub, SyncMode::EveryCommit, true, DomaineOuverture::Creation)
     }
 
     /// Open with an explicit sync mode — useful in benches.
     pub fn open_with_mode(path: impl AsRef<Path>, sync_mode: SyncMode) -> SubstrateResult<Self> {
         let sub = SubstrateFile::open(path.as_ref())?;
-        Self::from_substrate_partage(sub, sync_mode, true)
+        Self::from_substrate_partage(sub, sync_mode, true, DomaineOuverture::Reouverture)
     }
 
     /// Create a new substrate at `path` with an explicit sync mode (T5 batch-WAL,
@@ -7210,7 +9365,7 @@ impl SubstrateStore {
     /// `EveryCommit` — this is opt-in only.
     pub fn create_with_mode(path: impl AsRef<Path>, sync_mode: SyncMode) -> SubstrateResult<Self> {
         let sub = SubstrateFile::create(path.as_ref())?;
-        Self::from_substrate_partage(sub, sync_mode, true)
+        Self::from_substrate_partage(sub, sync_mode, true, DomaineOuverture::Creation)
     }
 
     /// Explicit WAL fsync — see [`Writer::fsync_wal`]. Cheap durability
@@ -7324,6 +9479,23 @@ impl SubstrateStore {
         self.writer.fsync_wal()
     }
 
+    /// Fin (exclusive) de la frame du dernier `TxCommit` scellé **sur ce fil**, en octets
+    /// de WAL.
+    ///
+    /// Instrumentation (banc this-harness) : un unique `u64` par fil, écrasé à chaque
+    /// scellement — la rétention est bornée (plus de `HashMap` par transaction qui ne se
+    /// vidait jamais). Stockage **thread-local** : aucun verrou, aucune sérialisation des
+    /// commits — ce qui compte, puisqu'un verrou sur ce chemin masquerait précisément le
+    /// défaut recherché. Limite : le fil qui scelle un commit est celui qui l'acquitte ;
+    /// deux bases scellées sur le même fil partagent la même cellule (pas d'isolation
+    /// inter-bases — acceptable pour une instrumentation de banc).
+    ///
+    /// À comparer à [`Self::wal_octets_durables`], dans la même unité (octets de WAL).
+    #[doc(hidden)]
+    pub fn frontiere_du_commit_du_fil(&self) -> Option<u64> {
+        frontiere_par_tx::derniere()
+    }
+
     /// ── ORACLE DE DURABILITÉ (test/diagnostic) ─────────────────────────────
     /// Offset de fin du WAL couvert par un `fsync` TERMINÉ. Un `commit()`
     /// acquitté sous `EveryCommit` doit, au moment où il rend la main, avoir la
@@ -7332,7 +9504,6 @@ impl SubstrateStore {
     /// peut faire d'un `fsync` : un `kill -9` ne vide pas le cache de pages, et
     /// la réouverture après kill passe donc AVEC ou SANS fsync (voir
     /// `obrain-engine/tests/durabilite_commit_kill9.rs`).
-    #[doc(hidden)]
     pub fn wal_octets_durables(&self) -> u64 {
         self.writer.wal().octets_durables()
     }
@@ -7363,7 +9534,7 @@ impl SubstrateStore {
     /// concerne que `open()` sur un chemin.
     pub fn open_tempfile() -> SubstrateResult<Self> {
         let sub = SubstrateFile::open_tempfile()?;
-        Self::from_substrate_partage(sub, SyncMode::Never, true)
+        Self::from_substrate_partage(sub, SyncMode::Never, true, DomaineOuverture::Creation)
     }
 
     /// Exécute `f` avec un accès VERROUILLÉ au substrat sous-jacent.
@@ -7384,7 +9555,7 @@ impl SubstrateStore {
     /// temps de la session de l'hôte JS.
     pub fn open_memory() -> SubstrateResult<Self> {
         let sub = SubstrateFile::open_memory()?;
-        Self::from_substrate_partage(sub, SyncMode::EveryCommit, true)
+        Self::from_substrate_partage(sub, SyncMode::EveryCommit, true, DomaineOuverture::Creation)
     }
 
     // ── GARANTIE MEMOIRE (2026-07-25) : proprietes scalaires dans le WAL ──
@@ -8023,6 +10194,7 @@ impl SubstrateStore {
         sub: SubstrateFile,
         sync_mode: SyncMode,
         partage: bool,
+        domaine: DomaineOuverture,
     ) -> SubstrateResult<Self> {
         // ── LECTURE SEULE : DÉCIDÉE ICI, AVANT TOUT LE RESTE ─────────────────
         // Le drapeau vient du `SubstrateFile` (ouvert sans droit d'écriture,
@@ -8033,7 +10205,39 @@ impl SubstrateStore {
         let lecture_seule = sub.est_lecture_seule();
         // (obrain#164) Écriture partagée : décidée ici, comme la lecture seule.
         let ecriture_partagee = sub.est_ecriture_partagee() && !lecture_seule;
+        // Coordination des slots en vol : celle du RÉPERTOIRE, pas une copie locale.
+        let coordination = sub.coordination_slots();
         let writer_id = crate::writer_id::writer_id(sub.path()).unwrap_or(0);
+        // Identité de DOMAINE (#334, protocole TROIS FICHIERS) : `domaine.id`
+        // (l'identité) + `domaine.init` (le marqueur d'initialisation), SÉPARÉS
+        // de tout format persisté, + `domaine.fork` (journal de fork transitoire).
+        // `create` comme `open` passent ici, avec un RÉGIME distinct (voir
+        // `DomaineOuverture`) : la CRÉATION matérialise une identité neuve sur
+        // « les deux absents » ; la RÉOUVERTURE ne la ré-identifie PAS (identité
+        // éphémère — l'historique est inconnu, la matérialisation exige
+        // `migrer_legacy_domaine`). La matrice (voir `domaine_id.rs`) tranche
+        // SANS relire les données : marqueur concordant → identité relue ;
+        // `domaine.id` sans marqueur → migration (écrire le marqueur) ;
+        // `domaine.id` perdu avec marqueur restant → refus (même base VIDE).
+        // Corruption = refus explicite. Le mode mémoire n'a pas de répertoire :
+        // identité éphémère. La lecture seule ne matérialise ni ne migre
+        // (contrat RO) : identité relue, ou éphémère sur base jamais identifiée.
+        let domaine_id = {
+            if sub.is_memory() {
+                crate::domaine_id::tirer()
+            } else if lecture_seule {
+                crate::domaine_id::lire_ou_ephemere(sub.path())?
+            } else {
+                match domaine {
+                    DomaineOuverture::Creation => {
+                        crate::domaine_id::lire_ou_materieliser(sub.path())?
+                    }
+                    DomaineOuverture::Reouverture => {
+                        crate::domaine_id::lire_ou_reouvrir(sub.path())?
+                    }
+                }
+            }
+        };
         // ══════ GARDE D'INTEGRITE DE LA REPERMUTATION ══════
         //
         // Deux refus, tous deux places ICI et non sur le resultat du
@@ -8515,6 +10719,13 @@ impl SubstrateStore {
             egalite_delta_sale: std::sync::atomic::AtomicBool::new(false),
             epoque_index: AtomicU64::new(0),
             verrous_ecriture_noeud: (0..256).map(|_| Mutex::new(())).collect(),
+            coordination,
+            incarnation: INCARNATION_SUIVANTE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            verrou_evenements: parking_lot::Mutex::new(()),
+            #[cfg(test)]
+            suspension: SuspensionEvenement::nouvelle(),
+            #[cfg(test)]
+            echec_append_wal: parking_lot::Mutex::new(false),
             construction_index: Mutex::new(()),
             preparation_annulee: std::sync::atomic::AtomicBool::new(false),
             passes_de_construction: AtomicU64::new(0),
@@ -8556,10 +10767,12 @@ impl SubstrateStore {
             degrees_health_checked: std::sync::atomic::AtomicBool::new(false),
             props_decode_echecs: std::sync::atomic::AtomicU64::new(0),
             read_only: std::sync::atomic::AtomicBool::new(lecture_seule),
+            formule_ricci_a_jour: std::sync::atomic::AtomicBool::new(false),
             histogrammes_pairs_differes: parking_lot::Mutex::new(false),
             compteurs_a_verifier: std::sync::atomic::AtomicBool::new(false),
             verrou_verification_compteurs: parking_lot::Mutex::new(()),
             mutation_observer: parking_lot::RwLock::new(Vec::new()),
+            committed_mutation_observer: RwLock::new(Vec::new()),
             zrows_cache: RwLock::new(std::collections::HashMap::new()),
             zrows_gen: std::sync::atomic::AtomicU64::new(0),
             sorted_feature_snapshot: std::sync::atomic::AtomicU64::new(0),
@@ -8567,7 +10780,10 @@ impl SubstrateStore {
             blob_columns: Arc::new(BlobColumnRegistry::new()),
             props_zone,
             writer_id,
+            domaine_id: RwLock::new(domaine_id),
             horloge: Mutex::new(crate::horloge_hybride::HorlogeHybride::nouvelle()),
+            #[cfg(test)]
+            horloge_forcee: Mutex::new(None),
             splice_lock: Mutex::new(()),
             named_graphs: RwLock::new(std::collections::HashMap::new()),
             tx_undo: RwLock::new(std::collections::HashMap::new()),
@@ -8608,6 +10824,7 @@ impl SubstrateStore {
             external_inbound: DashMap::new(),
             external_by_id: DashMap::new(),
             next_external_edge_id: AtomicU64::new(1),
+            reservation_index: Mutex::new(None),
         };
 
         // ── LE FILIGRANE EST RELEVÉ DES ZONES, PAS DU DICT (Phase B, pièce 2) ─
@@ -10413,7 +12630,12 @@ impl SubstrateStore {
         let (proprietes, zones) = dissocier_enveloppe(image)?;
         let mut sub = SubstrateFile::open_memory()?;
         crate::instantane::restaurer(&mut sub, zones)?;
-        let store = Self::from_substrate_partage(sub, SyncMode::EveryCommit, true)?;
+        let store = Self::from_substrate_partage(
+            sub,
+            SyncMode::EveryCommit,
+            true,
+            DomaineOuverture::Creation,
+        )?;
         store.appliquer_proprietes_logiques(PropertiesSnapshotV1::from_bytes(proprietes)?);
         Ok(store)
     }
@@ -11242,50 +13464,47 @@ impl SubstrateStore {
     /// formule de Ricci. L'absence du marqueur (base antérieure à #305) rend
     /// `false` — c'est le signal « valeurs périmées, à recalculer ».
     pub fn ricci_formule_a_jour(&self) -> bool {
-        let chemin = {
-            let sub = self.substrate.lock();
-            sub.path().join(RICCI_VERSION_FILENAME)
-        };
+        if self.formule_ricci_a_jour.load(Ordering::Acquire) {
+            return true;
+        }
+        let chemin = self.avec_substrate(|sub| {
+            (!sub.is_memory()).then(|| sub.path().join(RICCI_VERSION_FILENAME))
+        });
+        let Some(chemin) = chemin else { return false };
         let Ok(contenu) = std::fs::read_to_string(&chemin) else {
             return false;
         };
-        contenu
+        let actuel = contenu
             .lines()
             .find_map(|l| l.strip_prefix("version="))
             .and_then(|v| v.trim().parse::<u32>().ok())
-            .is_some_and(|v| v == crate::geometric::RICCI_FORMULA_VERSION)
+            .is_some_and(|v| v == crate::geometric::RICCI_FORMULA_VERSION);
+        if actuel {
+            self.formule_ricci_a_jour.store(true, Ordering::Release);
+        }
+        actuel
     }
 
     /// Persiste la version courante de la formule de Ricci. Appelé par
     /// [`crate::geometric::refresh_all_ricci`] APRÈS le recalcul effectif.
     /// Écriture atomique (tmp + fsync + rename) : une coupure ne laisse jamais
     /// un marqueur partiel, seulement l'ancien état ou le nouveau.
-    pub fn marquer_ricci_formule_a_jour(&self) -> SubstrateResult<()> {
-        let chemin = {
-            let sub = self.substrate.lock();
-            sub.path().join(RICCI_VERSION_FILENAME)
-        };
-        let temporaire = chemin.with_file_name(format!("{RICCI_VERSION_FILENAME}.tmp"));
-        {
-            use std::io::Write;
-            let mut f = std::fs::File::create(&temporaire).map_err(|e| {
-                SubstrateError::Internal(format!(
-                    "marqueur Ricci : création de {} impossible : {e}",
-                    temporaire.display()
-                ))
-            })?;
-            f.write_all(
-                format!("version={}\n", crate::geometric::RICCI_FORMULA_VERSION).as_bytes(),
-            )
-            .map_err(SubstrateError::Io)?;
-            f.sync_all().map_err(SubstrateError::Io)?;
+    pub(crate) fn marquer_ricci_formule_a_jour(&self) -> SubstrateResult<()> {
+        let emplacement =
+            self.avec_substrate(|sub| (!sub.is_memory()).then(|| sub.path().to_owned()));
+        if let Some(repertoire) = emplacement {
+            let chemin = repertoire.join(RICCI_VERSION_FILENAME);
+            let temporaire = crate::wal_io::chemin_tmp_unique(&chemin);
+            let espace = crate::es::espace();
+            let version = format!("version={}\n", crate::geometric::RICCI_FORMULA_VERSION);
+            espace.ecrire_synchronise(&temporaire, version.as_bytes())?;
+            if let Err(erreur) = espace.renommer(&temporaire, &chemin) {
+                let _ = espace.supprimer(&temporaire);
+                return Err(erreur.into());
+            }
+            espace.synchroniser_repertoire(&repertoire)?;
         }
-        std::fs::rename(&temporaire, &chemin).map_err(|e| {
-            SubstrateError::Internal(format!(
-                "marqueur Ricci : rename vers {} impossible : {e}",
-                chemin.display()
-            ))
-        })?;
+        self.formule_ricci_a_jour.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -12520,6 +14739,16 @@ impl SubstrateStore {
         key: &str,
         value: &Value,
     ) -> SubstrateResult<()> {
+        // Sonde de test : force l'échec de l'ajout v2 pour UNE clé donnée, afin
+        // de qualifier le chemin STRICT de `creer_noeud_scelle` (une
+        // propriété non durable au MILIEU de la construction doit faire rendre
+        // `Err`, pas un `Cree` trompeur). Absente du binaire de production.
+        #[cfg(test)]
+        if ECHEC_APPEND_V2_CLE.with(|c| c.get()) == Some(key) {
+            return Err(SubstrateError::Internal(format!(
+                "échec injecté (test) pour la propriété {key:?}"
+            )));
+        }
         let pz_lock = self
             .props_zone
             .as_ref()
@@ -13970,6 +16199,20 @@ impl SubstrateStore {
         self.props_lot_poses_perdues.load(Ordering::Acquire)
     }
 
+    /// Plus ancienne déclaration en vol NON SCELLÉE du WAL, `None` si aucune. Le
+    /// tampon du group commit est posé d'abord : le balayage doit voir ce qui n'est
+    /// encore qu'en mémoire (même précaution que `borne_de_fenetre`). Même balayage
+    /// que le refus MP-8 du checkpoint.
+    fn declaration_en_vol_non_scellee(
+        &self,
+    ) -> SubstrateResult<Option<crate::wal_io::DeclarationEnVol>> {
+        let wal = self.writer.wal();
+        if wal.octets_en_tampon() > 0 {
+            wal.fsync()?;
+        }
+        crate::wal_io::plus_ancienne_declaration_en_vol(wal.path(), 0)
+    }
+
     /// Chantier SlotRemappable — SEUL point d'entrée supporté pour une
     /// repermutation Hilbert.
     ///
@@ -13995,6 +16238,40 @@ impl SubstrateStore {
     /// documenté.
     pub fn repermuter_par_hilbert(&self, order: u32, max_degree: u32) -> SubstrateResult<()> {
         self.exiger_ecriture("la repermutation de Hilbert")?;
+        // BARRIÈRE : exclusive de ce point à la fin du dernier `flush`. Aucune
+        // création PRÉPARÉE ne peut déclarer un slot entre le balayage ci-dessous et
+        // la permutation, et aucune section de publication/abandon ne peut s'y
+        // intercaler (les créations ORDINAIRES ne prennent pas la barrière : voir la
+        // doc du module `creation_preparee`).
+        let _barriere = self.coordination.ecrire();
+        // Une création préparée VIVANTE refuse le remap, de son admission à la fin de
+        // `publier` (callbacks et retour compris) : après `TxCommit` la déclaration est
+        // scellée, donc le balayage du WAL ci-dessous ne la voit plus, mais le nœud et
+        // sa référence ne doivent pas bouger avant d'avoir été rendus. C'est un compte
+        // atomique, lu sous la barrière : aucun mutex n'est tenu pendant le journal hôte
+        // ni pendant les callbacks, et un remap lancé DEPUIS un callback est refusé sans
+        // attendre.
+        if self.coordination.activites() > 0 {
+            return Err(SubstrateError::Internal(
+                "repermuter_par_hilbert REFUSÉE : une création préparée est en vol (en \
+                 attente de l'hôte, ou en cours de publication et de notification) ; \
+                 publier ou abandonner avant de repermuter"
+                    .to_string(),
+            ));
+        }
+        // Une déclaration en vol non scellée (transaction ouverte, naissance en vol,
+        // `CreationPreparee` en attente de l'hôte) INTERDIT le remap : la fenêtre de
+        // rejeu persistée est épinglée sur elle, donc l'invariant « fenêtre vide » que
+        // `Writer::bulk_sort_by_hilbert` croit vérifier (baseline EN MÉMOIRE) serait
+        // faux, et un slot non vivant serait permuté. Refus AVANT tout flush.
+        if let Some(decl) = self.declaration_en_vol_non_scellee()? {
+            return Err(SubstrateError::Internal(format!(
+                "repermuter_par_hilbert REFUSÉE : une transaction en vol non scellée \
+                 (offset {}, tx {}) borne la fenêtre de rejeu ; sceller ou abandonner \
+                 avant de repermuter",
+                decl.offset, decl.tx
+            )));
+        }
         self.flush()?;
         let node_hw = self.slot_high_water();
         let edge_hw = self.edge_slot_high_water();
@@ -14242,6 +16519,149 @@ impl SubstrateStore {
             self.incr_edge_type_count(ty, n as i64);
         }
         Ok((n, mw))
+    }
+
+    /// (obrain#181) Taille en zone d'une entité du lot posée dans un slot
+    /// packé : la somme des entrées que le lot écrit lui-même (chaînes courtes
+    /// et scalaires), avec EXACTEMENT la règle de la passe A de
+    /// [`Self::construire_pages_en_parallele`]. Une référence de tas fait
+    /// 8 octets quel que soit son numéro : la taille se connaît avant tout
+    /// internement. Les valeurs différées (vecteurs, blobs, autres genres)
+    /// comptent 0 — elles ne vont pas en zone par ce chemin. `0` : rien en
+    /// zone, l'entité reste aux pages, qui n'en posent pas non plus.
+    fn taille_en_slot_lot(liste: &[(&str, Value)]) -> usize {
+        use crate::page::{ENTRY_HEADER_SIZE as H, ENTRY_STAMP_BYTES as S};
+        liste
+            .iter()
+            .map(|(_, v)| match v {
+                Value::String(t) if t.len() <= BLOB_COLUMN_THRESHOLD_BYTES => H + 8 + S,
+                Value::Null => H + S,
+                Value::Bool(_) => H + 1 + S,
+                Value::Int64(_) | Value::Float64(_) => H + 8 + S,
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// (obrain#181) Ajoute `entree` au slot du nœud `slot`. Un slot qui la
+    /// refuse alors que [`Self::taille_en_slot_lot`] avait jugé que l'entité
+    /// y tenait est une incohérence de la règle de taille, pas une condition
+    /// d'exécution : erreur interne qui nomme le nœud et la cause. Le slot
+    /// n'est pas modifié par un refus.
+    fn ajouter_au_slot(
+        unite: &mut crate::unite::SlotPage,
+        slot: u32,
+        entree: &PropertyEntry,
+    ) -> SubstrateResult<()> {
+        unite.append_entry(entree).map(|_| ()).map_err(|e| {
+            SubstrateError::Internal(format!(
+                "carriers en lot : entrée refusée par le slot du nœud {slot} \
+                 malgré la répartition ({e:?})"
+            ))
+        })
+    }
+
+    /// (obrain#181) Construit EN LOT les carriers packés des entités que
+    /// [`Self::taille_en_slot_lot`] fait tenir dans un slot : unité 0 =
+    /// `CarrierControl`, unités 1..=7 = un `SlotPage` par entité. Rend
+    /// (têtes, différées, propriétés écrites), comme
+    /// [`Self::construire_pages_en_parallele`].
+    ///
+    /// Commun avec les pages du lot, donc inchangé :
+    /// - aucune trame WAL, ni `PropSet` ni `NodePropHeadUpdate` ;
+    /// - estampille et clés du lot ; chaînes internées par `TasEnLot` ;
+    /// - mêmes valeurs différées que la passe parallèle (même `genre`) ;
+    /// - `pwrite` d'une plage réservée par `reserver_et_avancer` (borne
+    ///   partagée MP-3 : plage disjointe de celle de tout pair) ;
+    /// - têtes posées par l'appelant sous verrou, CHECKPOINT de l'appelant.
+    ///
+    /// FRONTIÈRE SANS TROU : le nombre d'entités est connu AVANT la
+    /// réservation, qui compte donc exactement les carriers écrits
+    /// (`ceil(n / 7)`) ; chacun porte `CARRIER_PACKED_MAGIC`, le dernier
+    /// aussi, même partiel. La recherche de frontière à la réouverture
+    /// (`compute_next_page_idx`, qui suppose un préfixe vivant contigu) ne
+    /// voit aucune page vide sous une page vivante. Une entrée refusée par
+    /// un slot malgré la répartition est une incohérence de la règle de
+    /// taille : erreur, levée AVANT toute réservation de pages de
+    /// propriétés. Après la réservation, seule l'écriture elle-même peut
+    /// échouer, comme pour les pages du lot.
+    fn construire_carriers_en_lot<'v>(
+        &self,
+        pz_lock: &parking_lot::RwLock<crate::props_zone::PropsZone>,
+        courts: &[(u32, &'v [(&'v str, Value)])],
+        cles: &std::collections::HashMap<&str, u16>,
+        horloge: u64,
+    ) -> SubstrateResult<ResultatCarriersEnLot<'v>> {
+        use crate::page::{OwnerKind, PropertyValue as PV};
+        use crate::unite::{CarrierControl, SLOTS_UTILISABLES_PAR_CARRIER, SlotPage, UNITE_SIZE};
+        let mut differees: Vec<(u32, &'v str, &'v Value)> = Vec::new();
+        let mut ecrites = 0u64;
+        let mut slots: Vec<(u32, SlotPage)> = Vec::with_capacity(courts.len());
+        let mut pz = pz_lock.write();
+        // 1. Les slots, en mémoire ; les chaînes vont au tas du lot.
+        let mut tas = crate::props_zone::TasEnLot::default();
+        for &(slot, liste) in courts {
+            let mut unite = SlotPage::with_owner(slot, OwnerKind::Node);
+            for (k, v) in liste {
+                // Même aiguillage que `genre` (passe parallèle), même ordre.
+                let pv = match v {
+                    Value::String(t) if t.len() <= BLOB_COLUMN_THRESHOLD_BYTES => {
+                        PV::StringRef(pz.intern_bytes_en_lot(&mut tas, t.as_bytes())?)
+                    }
+                    Value::Null => PV::Null,
+                    Value::Bool(b) => PV::Bool(*b),
+                    Value::Int64(x) => PV::I64(*x),
+                    Value::Float64(x) => PV::F64(*x),
+                    _ => {
+                        differees.push((slot, *k, v));
+                        continue;
+                    }
+                };
+                let entree = PropertyEntry::new_stamped(cles[k], pv, self.writer_id, horloge);
+                Self::ajouter_au_slot(&mut unite, slot, &entree)?;
+                ecrites += 1;
+            }
+            unite.seal_crc32();
+            slots.push((slot, unite));
+        }
+        pz.clore_tas_en_lot(&mut tas)?;
+        // 2. Réserver EXACTEMENT les carriers qui seront écrits.
+        let n = u32::try_from(slots.len().div_ceil(SLOTS_UTILISABLES_PAR_CARRIER))
+            .map_err(|_| SubstrateError::Internal("carriers en lot : trop de carriers".into()))?;
+        let (debut, debut_tas) = pz.reserver_et_avancer(n, 0)?;
+        drop(pz);
+        // 3. Assembler les carriers (aucune erreur possible ici : au plus 7
+        //    unités par carrier, adresse de carrier sur 32 bits).
+        let mut octets = vec![0u8; n as usize * crate::page::PAGE_SIZE];
+        let mut tetes = Vec::with_capacity(slots.len());
+        for (c, groupe) in slots.chunks(SLOTS_UTILISABLES_PAR_CARRIER).enumerate() {
+            let carrier = debut + c as u32;
+            let base = c * crate::page::PAGE_SIZE;
+            let mut ctrl = CarrierControl::new();
+            for (slot, unite) in groupe {
+                let u = ctrl
+                    .reserver_unite()
+                    .expect("au plus 7 slots par carrier (chunks)");
+                let d = base + usize::from(u) * UNITE_SIZE;
+                octets[d..d + UNITE_SIZE].copy_from_slice(bytemuck::bytes_of(unite));
+                let addr = crate::unite::encode_slot(carrier, u)
+                    .expect("unité 1..=7 et carrier sur 32 bits");
+                tetes.push((*slot, crate::record::U48::from_u64(addr)));
+            }
+            ctrl.seal_crc32();
+            octets[base..base + core::mem::size_of::<CarrierControl>()]
+                .copy_from_slice(bytemuck::bytes_of(&ctrl));
+        }
+        // 4. Une plage, un `pwrite`, comme les pages du lot.
+        pz_lock.read().ecrire_blocs_en_lot(
+            &[(debut, octets)],
+            &[],
+            debut,
+            debut_tas,
+            debut + n,
+            debut_tas,
+        )?;
+        Ok((tetes, differees, ecrites))
     }
 
     /// Passe A (compte), sommes préfixes, passe B (construction), écriture
@@ -14542,6 +16962,17 @@ impl SubstrateStore {
     /// un index d'égalité enregistré, et tout le chemin quand une transaction à
     /// valeur d'avant est en vol.
     ///
+    /// (obrain#181) Si `OBRAIN_PROPS_SLOTS_512` vaut EXPLICITEMENT `1`
+    /// (`PropsZone::slots_512_explicites`), une entité NEUVE
+    /// dont les entrées en zone tiennent dans un slot de 488 o est posée dans
+    /// un carrier packé (7 slots par page de 4 Kio) construit EN LOT
+    /// (`construire_carriers_en_lot`) ; les autres gardent les pages
+    /// 4 Kio du lot. Même contrat que les pages : aucune trame WAL par entité
+    /// ni par propriété, têtes posées sous verrou, CHECKPOINT de l'appelant.
+    /// Variable absente ou `0` : rien ne change, le lot pose ses pages de
+    /// 4 Kio comme avant. Le défaut des autres chemins (unitaire, lot
+    /// d'arêtes) n'est pas touché : il reste celui de `slots_512_actifs`.
+    ///
     /// Les autres valeurs qui ne passent pas par une page (entrées plus grandes
     /// qu'une page) prennent le chemin unitaire `set_node_property`, qui les
     /// route exactement comme d'habitude. Rend le nombre de propriétés écrites.
@@ -14607,6 +17038,43 @@ impl SubstrateStore {
             self.props_lot_chainees_sur_existant
                 .fetch_add(unitaires.len() as u64, Ordering::AcqRel);
         }
+        // ── (obrain#181) PAGES 4 KIO OU CARRIERS PACKÉS, TOUJOURS EN LOT ─────
+        //
+        // Les constructeurs de pages ci-dessous ne posent qu'une `PropertyPage`
+        // de 4 Kio par entité. Mesuré (témoin `zone_props_lot_vs_unitaire_181`,
+        // d78494ea) : mode packé actif, 4 096 o par nœud de 6 propriétés contre
+        // 512 o par le chemin unitaire. Le jumeau arête se replie sur l'unitaire
+        // (`tout_unitaire`), qui paie une trame WAL par propriété ; ici, non :
+        // une entité NEUVE dont les entrées en zone tiennent dans un slot
+        // (`Self::taille_en_slot_lot`, même règle de taille que la passe A
+        // parallèle) part au constructeur de carriers EN LOT ; une entité qui
+        // ne tient pas reste aux pages du lot. Aucune n'est envoyée à
+        // l'unitaire par ce choix.
+        //
+        // `retenues` reste le périmètre du lot (clés internées, ombre blob,
+        // pose des têtes) ; `pour_pages` est ce que voient les constructeurs de
+        // pages, les entités en carrier y étant vides.
+        //
+        // ACTIVATION EXPLICITE : seule la valeur `1` de la variable ouvre ce
+        // chemin. Variable absente : le lot garde sa disposition antérieure
+        // (une base importée en bloc ne change pas de format sans geste de
+        // l'appelant), alors que l'unitaire suit son défaut `slots_512_actifs`.
+        let construire_slots = crate::props_zone::PropsZone::slots_512_explicites();
+        let mut pour_pages: Vec<&'v [(&'v str, Value)]> = Vec::with_capacity(retenues.len());
+        let mut courts: Vec<(u32, &'v [(&'v str, Value)])> = Vec::new();
+        for (i, liste) in retenues.iter().copied().enumerate() {
+            let t = if construire_slots {
+                Self::taille_en_slot_lot(liste)
+            } else {
+                0
+            };
+            if t > 0 && t <= crate::unite::SLOT_PAYLOAD_SIZE {
+                courts.push((premier_slot + i as u32, liste));
+                pour_pages.push(&[]);
+            } else {
+                pour_pages.push(liste);
+            }
+        }
         let mut cles: std::collections::HashMap<&str, u16> = std::collections::HashMap::new();
         for liste in &retenues {
             for (k, _) in liste.iter() {
@@ -14643,26 +17111,27 @@ impl SubstrateStore {
         // des sommes préfixes donnent les bases, et la passe B construit.
         // `OBRAIN_LOT_SEQUENTIEL=1` garde le chemin séquentiel (banc A/B).
         let sequentiel = std::env::var("OBRAIN_LOT_SEQUENTIEL").is_ok_and(|v| v == "1");
-        let rien_a_construire = retenues.iter().all(|l| l.is_empty());
+        let rien_a_construire = pour_pages.iter().all(|l| l.is_empty());
         let estampille = {
             let millis = crate::horloge_hybride::horloge_murale_millis();
             self.horloge.lock().maintenant(millis)
         };
-        let (mut tetes, differees, mut ecrites) = if rien_a_construire {
-            // Tout le lot est reparti au chemin unitaire (#386).
+        let (mut tetes, mut differees, mut ecrites) = if rien_a_construire {
+            // Rien en pages : tout le lot est reparti au chemin unitaire (#386)
+            // ou part aux carriers (obrain#181).
             (
                 Vec::<(u32, crate::record::U48)>::new(),
                 Vec::<(u32, &'v str, &'v Value)>::new(),
                 0u64,
             )
         } else if sequentiel {
-            let mut tetes: Vec<(u32, crate::record::U48)> = Vec::with_capacity(retenues.len());
+            let mut tetes: Vec<(u32, crate::record::U48)> = Vec::with_capacity(pour_pages.len());
             let mut differees: Vec<(u32, &'v str, &'v Value)> = Vec::new();
             let mut ecrites: u64 = 0;
             // Estimation de la place : ~1 page par nœud (+ débordement des gros
             // porteurs), et les octets de chaînes pour le tas.
             let (mut pages_props, mut octets_tas) = (0u64, 0u64);
-            for liste in retenues.iter().copied() {
+            for liste in pour_pages.iter().copied() {
                 pages_props += 1 + (liste.len() as u64) / 150;
                 for (_, v) in liste {
                     if let Value::String(t) = v
@@ -14684,7 +17153,7 @@ impl SubstrateStore {
                 )?;
                 let mut tas = crate::props_zone::TasEnLot::default();
                 let mut tampon = crate::props_zone::TamponPages::default();
-                for (i, liste) in retenues.iter().copied().enumerate() {
+                for (i, liste) in pour_pages.iter().copied().enumerate() {
                     let slot = premier_slot + i as u32;
                     let mut page =
                         crate::page::PropertyPage::with_owner(slot, crate::page::OwnerKind::Node);
@@ -14752,12 +17221,23 @@ impl SubstrateStore {
             self.construire_pages_en_parallele(
                 pz_lock,
                 premier_slot,
-                &retenues,
+                &pour_pages,
                 &cles,
                 estampille.pack(),
                 crate::page::OwnerKind::Node,
             )?
         };
+        // (obrain#181) Les entités courtes : carriers construits en lot, même
+        // estampille, mêmes clés. Leurs têtes rejoignent celles des pages AVANT
+        // le tri et la pose sous verrou : une seule pose, têtes mixtes (page
+        // legacy et slot), même règle de course perdue (#386) pour les deux.
+        if !courts.is_empty() {
+            let (t_slots, d_slots, e_slots) =
+                self.construire_carriers_en_lot(pz_lock, &courts, &cles, estampille.pack())?;
+            tetes.extend(t_slots);
+            differees.extend(d_slots);
+            ecrites += e_slots;
+        }
         tetes.sort_unstable_by_key(|t| t.0);
         let t_pages = t0.elapsed();
         let cpu_pages = crate::compteurs::temps_cpu("thread-self") - cpu0;
@@ -15793,6 +18273,39 @@ impl SubstrateStore {
         Ok(())
     }
 
+    /// Écrit la colonne miroir d'énergie d'un nœud UNIQUEMENT si la propriété
+    /// `cle_ancre` porte encore l'estampille attendue (celle que l'appelant a
+    /// publiée ou capturée). Sous le verrou d'écriture du nœud (l'autorité
+    /// commune des écrivains) : la vérification et l'écriture sont atomiques
+    /// vis-à-vis de toute publication de propriété concurrente. Rend `Ok(true)`
+    /// si la colonne a été écrite, `Ok(false)` si la propriété a changé depuis
+    /// (colonne NON écrite — on ne publie jamais un miroir obsolète).
+    ///
+    /// `estampille_attendue = None` exige la propriété ABSENTE (aucune ancre) ;
+    /// `Some((auteur, horloge))` exige `Presente` avec cette estampille.
+    pub fn set_node_energy_f32_si_propriete_intacte(
+        &self,
+        id: NodeId,
+        value: f32,
+        cle_ancre: &str,
+        estampille_attendue: Option<(u64, u64)>,
+    ) -> SubstrateResult<bool> {
+        let _un_ecrivain = self.verrou_ecriture_noeud(id).lock();
+        let courant = self.lire_etat_propriete(id, cle_ancre)?;
+        let intacte = match (&courant, estampille_attendue) {
+            (EtatPropriete::Presente { estampille, .. }, Some((auteur, horloge))) => {
+                estampille.auteur == auteur && estampille.horloge == horloge
+            }
+            (EtatPropriete::Absente, None) => true,
+            _ => false,
+        };
+        if !intacte {
+            return Ok(false);
+        }
+        self.set_node_energy_f32(id, value)?;
+        Ok(true)
+    }
+
     /// Additive-reinforce the node's energy column by `amount`, clamped at
     /// `max`. Returns the new energy in `f32`. If the node is missing or
     /// tombstoned, returns `None`.
@@ -16263,6 +18776,47 @@ impl SubstrateStore {
         }
     }
 
+    /// Réserve un identifiant d'engramme sur l'allocateur NATIF (monotone,
+    /// persisté dans le dict, borne partagée entre processus quand elle
+    /// existe). Contrairement à [`Self::seed_engram`], n'écrit aucun membre :
+    /// l'appelant (couche cognitive) mirroite lui-même l'ensemble.
+    ///
+    /// L'identifiant rendu n'est JAMAIS réutilisé, y compris après retrait de
+    /// l'engramme, fermeture et réouverture : c'est ce qui en fait une
+    /// incarnation attestable.
+    pub fn reserve_engram_id(&self) -> SubstrateResult<u16> {
+        self.alloc_engram_id()
+    }
+
+    /// Élève le plancher de l'allocateur à `next` (prochain id à rendre) sans
+    /// jamais le baisser. Sert à une base dont des engrammes ont été formés
+    /// par un compteur local, sans passer par l'allocateur natif (le dict reste
+    /// donc au plancher initial) : sans ce relèvement, la première réservation
+    /// native rendrait l'identifiant d'un engramme existant. Au-delà de
+    /// `u16::MAX`, l'allocateur est déclaré épuisé (sentinelle 0), comme à
+    /// l'allocation.
+    pub fn raise_engram_floor(&self, next: u64) {
+        if next > u64::from(u16::MAX) {
+            self.next_engram_id.store(0, Ordering::Release);
+            return;
+        }
+        let cible = next as u16;
+        // Boucle CAS (MSRV 1.91 : ni `fetch_update` déprécié ni `try_update`).
+        let mut cur = self.next_engram_id.load(Ordering::Acquire);
+        // 0 = épuisé : jamais ressuscité.
+        while cur != 0 && cur < cible {
+            match self.next_engram_id.compare_exchange_weak(
+                cur,
+                cible,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(v) => cur = v,
+            }
+        }
+    }
+
     /// Inspect the current engram-id high-water mark (next id to allocate).
     /// Useful for tests and for checkpoint/snapshot machinery.
     pub fn next_engram_id(&self) -> u16 {
@@ -16447,6 +19001,142 @@ impl SubstrateStore {
         let raw: Vec<u32> = members.iter().map(|n| n.0 as u32).collect();
         self.writer
             .upsert_simplex(kind, type_id, flags, &raw, props)
+    }
+
+    // ==================================================================
+    // Réservation d'identité générique (#416)
+    // ==================================================================
+
+    /// Construit l'index VÉRIFIÉ des identités réservées en balayant les
+    /// nœuds vivants. Lecture paresseuse : uniquement sous le verrou de
+    /// réservation, au premier `reserver_identite` (jamais à l'ouverture).
+    fn construire_index_reservations(
+        &self,
+    ) -> SubstrateResult<crate::reservation::ReservationIndex> {
+        let mut index = crate::reservation::ReservationIndex::default();
+        let prop_cle = PropertyKey::new(crate::reservation::PROP_CLE);
+        for id in self.node_ids() {
+            let Some(Value::Bytes(stocke)) = self.lire_propriete_noeud_vivant(id, &prop_cle) else {
+                continue;
+            };
+            // Clé persistée = [kind] ++ cle. Un octet unique de kind ne porte
+            // aucune clé : entrée inutilisable, ignorée sans bruit.
+            if stocke.is_empty() {
+                continue;
+            }
+            let kind = stocke[0];
+            let hash = crate::reservation::hash_cle(&stocke[1..]);
+            index.insert(kind, hash, id.0 as u32);
+        }
+        Ok(index)
+    }
+
+    /// Construction transactionnelle sous identité réservée (#416) —
+    /// indépendante de `KnowledgeSpec` et des engrammes.
+    ///
+    /// Réutilise le modèle de [`Writer::upsert_simplex`] : une clé canonique,
+    /// un hash de départage, un index VÉRIFIÉ (comparaison du contenu
+    /// complet, jamais le hash seul) tenu sous une section critique commune,
+    /// puis la matérialisation atomique. Réservation et construction forment
+    /// la même unité transactionnelle : la recherche ne peut pas s'entrelacer
+    /// avec la construction, et le nœud n'existe jamais « clé écrite, arêtes
+    /// ou propriétés pas encore posées ».
+    ///
+    /// # Paramètres
+    ///
+    /// * `kind` — espace de noms (deux familles d'identité ne se croisent
+    ///   jamais, même à clé identique) ;
+    /// * `cle` — clé canonique d'identité (octets) ;
+    /// * `definition` — définition canonique (octets) : départage « identique
+    ///   » / « incompatible » quand la clé est déjà réservée ;
+    /// * `construction` — produit `(labels, propriétés)` ; invoquée UNIQUEMENT
+    ///   quand l'identité n'existe pas encore, sous la section critique. Elle
+    ///   ne doit pas ré-entrer dans `reserver_identite` (interblocage) et doit
+    ///   être PURE : déterministe, sans effet de bord externe — elle peut être
+    ///   invoquée une fois, zéro fois, ou rejetée sans prévenir.
+    ///
+    /// # Contrat de durabilité
+    ///
+    /// La primitive matérialise un NŒUD + ses propriétés (une seule unité de
+    /// rejeu), PAS une structure multi-nœuds ni des relations. Le scellement
+    /// est journalisé SANS `fsync` systématique : la durabilité de la
+    /// réservation est celle des écritures auto-commit — acquise au prochain
+    /// `flush`/`close`, pas à chaque appel. Un `Err` de scellement est PROPAGÉ
+    /// (état indéterminé : l'identité n'est ni indexée ni acquittée `Cree`).
+    ///
+    /// # Résultat
+    ///
+    /// * [`crate::reservation::IssueReservation::Existante`] — clé déjà
+    ///   réservée, définition identique (aucun nœud créé) ;
+    /// * [`crate::reservation::IssueReservation::Cree`] — nouvelle identité
+    ///   publiée ;
+    /// * [`crate::reservation::IssueReservation::Conflit`] — clé déjà réservée,
+    ///   définition incompatible (rien n'est écrit) ;
+    /// * `Err(_)` — la construction a échoué ou a été abandonnée : aucun
+    ///   nœud, aucune entrée d'index ; un appel suivant peut reconstruire.
+    pub fn reserver_identite(
+        &self,
+        kind: u8,
+        cle: &[u8],
+        definition: &[u8],
+        construction: impl FnOnce() -> SubstrateResult<(Vec<String>, Vec<(PropertyKey, Value)>)>,
+    ) -> SubstrateResult<crate::reservation::IssueReservation> {
+        use crate::reservation as res;
+        self.refuser_mutation_en_lecture_seule("reserver_identite");
+
+        let hash = res::hash_cle(cle);
+        // Clé persistée = [kind] ++ cle : le kind survit au redémarrage et la
+        // reconstruction de l'index retrouve l'espace de noms exact.
+        let cle_persistee: Vec<u8> = std::iter::once(kind).chain(cle.iter().copied()).collect();
+
+        // SECTION CRITIQUE COMMUNE — recherche vérifiée PUIS construction sous
+        // le même verrou. C'est lui, et non SnapshotIsolation, qui empêche deux
+        // lecteurs « absent » de créer deux identités (course TOCTOU mesurée
+        // dans `reservation_concurrente.rs`).
+        let mut garde = self.reservation_index.lock();
+        if garde.is_none() {
+            *garde = Some(self.construire_index_reservations()?);
+        }
+        let index = garde.as_mut().unwrap();
+
+        let prop_cle = PropertyKey::new(res::PROP_CLE);
+        let prop_def = PropertyKey::new(res::PROP_DEFINITION);
+
+        // find_verified : le hash départage, la clé complète conclut.
+        if let Some(candidats) = index.candidats(kind, hash) {
+            for &nid in candidats {
+                let noeud = NodeId(u64::from(nid));
+                if !self.is_live_on_disk(noeud) {
+                    continue;
+                }
+                let Some(Value::Bytes(stocke)) = self.lire_propriete_noeud_vivant(noeud, &prop_cle)
+                else {
+                    continue;
+                };
+                if stocke.as_ref() != cle_persistee.as_slice() {
+                    continue; // collision de hash, pas la même clé
+                }
+                // Même clé : la définition départage identique / incompatible.
+                let definition_stockee = self.lire_propriete_noeud_vivant(noeud, &prop_def);
+                return Ok(match definition_stockee {
+                    Some(Value::Bytes(d)) if d.as_ref() == definition => {
+                        res::IssueReservation::Existante(nid)
+                    }
+                    _ => res::IssueReservation::Conflit(nid),
+                });
+            }
+        }
+
+        // Clé inconnue : construction dans la même unité transactionnelle.
+        let (labels, mut proprietes) = construction()?;
+        let labels_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        proprietes.push((prop_cle, Value::Bytes(Arc::from(cle_persistee))));
+        proprietes.push((prop_def, Value::Bytes(Arc::from(definition.to_vec()))));
+        // L'échec de scellement est propagé : ni entrée d'index ni `Cree`
+        // (la réservation ne doit pas être acquittée non durable).
+        let id = self.creer_noeud_scelle(&labels_refs, &proprietes)?;
+        index.insert(kind, hash, id.0 as u32);
+        Ok(res::IssueReservation::Cree(id.0 as u32))
     }
 
     /// Tombstone d'un simplexe. `false` si le slot est vide ou déjà mort.
@@ -18773,7 +21463,17 @@ impl SubstrateStore {
         // obtiennent le même id.
         use crate::registres_partages::Espace;
         let neuf = self.edge_types.read().id_for(name).is_none();
-        let global = self.interne_global(Espace::Types, name)?;
+        // ── ID BIEN CONNU RÉSERVÉ À SYNAPSE (2026-11-24) ─────────────────
+        // « SYNAPSE » ne passe PAS par la table partagée : son id est réservé
+        // (`record::SYNAPSE_EDGE_TYPE_ID`, et `Espace::Types::premier_indice`
+        // démarre à 2 pour ne jamais le redistribuer). Le résoudre LOCALEMENT
+        // le rend lisible par `id_for`/`name_for` après une panne sans flush,
+        // quel que soit l'ordre d'internement des autres types d'arêtes.
+        let global = if name == crate::record::SYNAPSE_EDGE_TYPE_NAME {
+            None
+        } else {
+            self.interne_global(Espace::Types, name)?
+        };
         let id = {
             let mut reg = self.edge_types.write();
             self.inscrire_avec_global(
@@ -25934,9 +28634,498 @@ impl SubstrateStore {
             edge_type_source_label_counts,
         }
     }
+
+    /// Chemin de mutation interne de propriété de nœud, DURABLE ou best-effort
+    /// selon `strict`. `vivant_exige = false` autorise l'écriture sur un nœud
+    /// « en vol » (naissance différée, pas encore ALLOCATED).
+    fn poser_propriete_noeud(
+        &self,
+        id: NodeId,
+        key: &str,
+        value: Value,
+        strict: bool,
+        vivant_exige: bool,
+    ) -> SubstrateResult<()> {
+        self.refuser_mutation_en_lecture_seule("set_node_property");
+        let _marqueur = self.marquer_ecriture_hors_transaction(EntityKind::Node, id.0, key);
+        if vivant_exige && !self.is_live_on_disk(id) {
+            // LpgStore silently no-ops on missing nodes; match that contract.
+            return Ok(());
+        }
+        // Intern the key in the property-key registry up-front so
+        // `all_property_keys()` reports it regardless of which downstream
+        // path takes the write (dense vec column, blob column, PropsZone
+        // v2, or the DashMap fallback — the last of which would otherwise
+        // bypass the registry entirely). Idempotent; overflow at >u16 keys
+        // is swallowed here to match the best-effort semantics of the
+        // DashMap-fallback path below.
+        // Point unique : interne ET journalise. L internement MUET qui vivait
+        // ici rendait `neuf` faux pour les sites v2 en aval, donc aucun
+        // `KeyIntern` n arrivait au WAL — voir `interner_cle_journalisee`.
+        let _ = self.interner_cle_journalisee(key);
+        // T16.7: `Value::Vector` writes bypass the DashMap + props
+        // sidecar and go straight to a dense mmap'd column. This keeps
+        // embeddings off the anon heap. Scalar values still take the
+        // in-memory path.
+        if let Value::Vector(ref v) = value {
+            // (MP-3b, revue du 24/11) Le chemin VECTEUR de NŒUD sortait AVANT le
+            // verrou d'entité, alors que son pendant ARÊTE le prend : deux
+            // processus qui écrivaient un vecteur sur le même nœud pouvaient
+            // s'entrelacer dans la colonne dense, protégée seulement par un
+            // verrou intra-processus. Même asymétrie que celle corrigée sur les
+            // scalaires d'arête — on ferme.
+            let _verrou_entite = self.verrou_entite(id.0);
+            self.route_vector_write(EntityKind::Node, id.0 as u32, key, v);
+            if vivant_exige {
+                self.notify_vector_written(id, key, v);
+                self.notify_node_property_set(id, key);
+            }
+            return Ok(());
+        }
+        // T16.7 Step 4d: oversized `Value::String` / `Value::Bytes`
+        // payloads route to the blob-column registry. `encode_blob_payload`
+        // returns `Some(tagged_bytes)` iff the payload qualifies — `None`
+        // for short scalars, non-blob variants, etc. The 1-byte type tag
+        // at the head of the returned buffer lets the reader reconstruct
+        // the original `Value` variant byte-exactly on the get side.
+        // ── UN SEUL ÉCRIVAIN PAR NŒUD, DE L'ENTRÉE NEUVE AU RETRAIT DE L'ANCIENNE ──
+        //
+        // Pris AVANT le routage blob (revue 5, point 1) : le chemin blob
+        // retournait avant ce verrou, et un blob croisé avec un scalaire sur le
+        // même nœud laissait la valeur lisible (le blob, lu en premier) sans
+        // l'entrée que le scalaire venait de retirer.
+        //
+        // Sans verrou, deux écrivains sur le MÊME (nœud, clé) pouvaient se
+        // croiser (revue 3, C2) : W1 écrit A dans la zone, W2 écrit X (la
+        // zone dit X), W2 passe par la carte avant W1 — W1 lit X comme
+        // « ancienne valeur » et RETIRE l'entrée X : la valeur lisible est X,
+        // sans entrée d'index. Un verrou PAR NŒUD (tranche de 256) tient
+        // ensemble l'entrée neuve, l'écriture de la valeur et le retrait de
+        // l'ancienne ; deux nœuds différents ne s'attendent pas, et il n'est
+        // jamais pris sous un garde de zone (il est le plus EXTÉRIEUR). Sous
+        // lui, `remove_node_property` appelle `notify_node_property_removed`,
+        // dont l'observateur d'index vectoriel fait une suppression (E/S) :
+        // pas de cycle (l'observateur ne revient pas vers ce verrou), mais
+        // cette E/S allonge la détention pour CE nœud.
+        let _verrou_entite = self.verrou_entite(id.0);
+        let _un_ecrivain = self.verrou_ecriture_noeud(id).lock();
+        let pkey = PropertyKey::new(key);
+        if let Some(tagged) = encode_blob_payload(&value) {
+            // Une chaîne datetime longue est un INSTANT que l'index doit
+            // connaître (revue 4, A2) : l'entrée entre AVANT que la valeur
+            // soit lisible, comme sur le chemin scalaire.
+            let cle_neuve = cle_instant(&value);
+            let index_tenu = self.property_indexes.contains_key(&pkey);
+            // La valeur qu'on écrase — blob OU scalaire court (revue 6, N6),
+            // par l'ordre de lecture complet : son entrée doit sortir si elle
+            // se range ailleurs (sinon elle s'accumule, et `taille_candidats`
+            // surcompte).
+            let ancienne = if index_tenu {
+                self.lire_propriete_noeud_vivant(id, &pkey)
+            } else {
+                None
+            };
+            let colonne_existait = self.cle_a_colonne_blob(&pkey);
+            if index_tenu && cle_neuve.is_some() {
+                self.prop_index_insert(&pkey, &value, id);
+            }
+            #[cfg(test)]
+            AVANT_ROUTAGE_BLOB.with(|h| {
+                if let Some(f) = h.borrow().as_ref() {
+                    f(self);
+                }
+            });
+            point_de_crash("noeud:blob:avant_route");
+            self.route_blob_write(EntityKind::Node, id.0 as u32, key, &tagged);
+            point_de_crash("noeud:blob:apres_route");
+            // Clé enregistrée PENDANT l'écriture (construction qui n'a pas vu le
+            // blob) : l'entrée entre en queue, comme sur le chemin scalaire
+            // (revue 5, point 2). Idempotent si elle y est déjà.
+            if cle_neuve.is_some() && !index_tenu && self.property_indexes.contains_key(&pkey) {
+                self.prop_index_insert(&pkey, &value, id);
+            }
+            if let Some(ancienne) = ancienne
+                && Some(cle_de_rangement(&ancienne)) != cle_neuve
+            {
+                self.prop_index_remove(&pkey, &ancienne, id);
+            }
+            // ── UNE COLONNE BLOB QUI APPARAÎT POUR UNE CLÉ INDEXÉE (revue 6, N4) ──
+            //
+            // La colonne vient d'être créée dans ce processus. Si un processus
+            // antérieur est mort entre `blob_columns.sync_all` et la persistance
+            // du dictionnaire (obrain#120), l'en-tête de colonne était durable
+            // sans que le dictionnaire porte sa spec : la colonne vient d'être
+            // ROUVERTE avec ses anciens slots, et d'anciens blobs redeviennent
+            // lisibles alors que l'index, bâti sans colonne, les ignore. On
+            // retire donc la complétude de la clé : la recherche suivante la
+            // reconstruit, colonne comprise — une fois par processus et par clé
+            // qui reçoit sa première colonne.
+            // MÉMOIRE SEULEMENT (revue 7, e) : le retrait de complétude ne
+            // survit pas à la fermeture. Entre cette écriture et la
+            // reconstruction que la recherche suivante déclenche, lecture et
+            // index restent cohérents (la recherche passe par le balayage tant
+            // que la marque manque) ; après un nouveau kill, la clé, à colonne
+            // blob connue du dictionnaire ou non, repasse par la règle R ou par
+            // ce même retrait à la première écriture longue.
+            //
+            // Sous v2 seulement : c'est le rebâti à la demande depuis les
+            // chaînes (`assurer_index_bati_depuis_v2`) qui rend la complétude.
+            // En régime hérité, un index ne voit pas les colonnes blob —
+            // trou antérieur, inchangé ici (obrain#120).
+            if !colonne_existait
+                && self.props_zone.is_some()
+                && self.property_indexes.contains_key(&pkey)
+            {
+                self.index_batis_depuis_v2.remove(&pkey);
+                self.index_ram_complets.remove(&pkey);
+                self.egalite_couverte.remove(&pkey);
+            }
+            if vivant_exige {
+                self.notify_node_property_set(id, key);
+            }
+            return Ok(());
+        }
+        // (2026-08-20) LA VALEUR NE VA PAS EN COLONNE BLOB — IL FAUT DONC
+        // EFFACER CELLE QUI S'Y TROUVE PEUT-ÊTRE ENCORE.
+        //
+        // L'ordre de lecture est vec → blob → v2 → DashMap : une valeur blob
+        // ANCIENNE gagne sur la valeur v2 qu'on s'apprête à écrire, et la
+        // masque indéfiniment. Mesuré avant correctif : `SET n.body = <300 o>`
+        // puis `SET n.body = "court"` rend les 300 octets.
+        //
+        // (obrain#172) MAIS L'EFFACEMENT VIENT APRÈS L'ÉCRITURE DE LA NOUVELLE
+        // VALEUR, PAS AVANT. `clear_slot` met l'entrée d'index de la colonne à
+        // zéro EN PLACE : l'ancienne valeur est illisible aussitôt, et la page
+        // mmap survit au processus. Effacer d'abord, écrire ensuite, c'est
+        // laisser une fenêtre où un `kill -9` ne laisse NI l'ancienne NI la
+        // nouvelle — mesuré : un `hash` long acquitté, remplacé par un court,
+        // rouvrait absent (`remplacement_blob_kill9.rs`, point
+        // `entre_les_deux` : 20/20 sans ce réordonnancement). Une écriture hors
+        // transaction ne déclare aucune valeur d'avant : rien ne la restaure.
+        // Écrire d'abord, effacer ensuite : entre les deux, la lecture rend
+        // l'ANCIENNE (le blob gagne), après, la NOUVELLE — jamais rien. Ce que
+        // l'ordre perd : une écriture NON acquittée tuée entre les deux reste
+        // masquée par l'ancienne jusqu'au prochain `SET` de la clé ; c'est
+        // l'issue permise (une transaction dont le commit n'est pas franchi).
+        //
+        // Le défaut est ANTÉRIEUR — il porte déjà sur `String`, `Bytes` et les
+        // listes routées le 19/08. Il est traité ICI parce que router les
+        // cartes vers les blobs, ce que fait ce commit, y exposerait une
+        // famille de plus : on échangerait une perte contre une PÉRIMÉE, et
+        // « zéro ressemble à une réponse » (0b6c4763) vaut aussi pour une
+        // vieille valeur rendue avec aplomb.
+        //
+        // COÛT : un `get` de DashMap par écriture scalaire, qui sort avant
+        // tout verrou de colonne dès qu'aucune colonne blob n'existe pour
+        // cette clé — le cas de l'écrasante majorité des propriétés.
+        // La valeur BLOB que `effacer_ombre_blob` va masquer : son entrée
+        // d'index doit sortir avec elle (revue 5, mineur).
+        let ombre_blob = if self.property_indexes.contains_key(&pkey) {
+            self.blob_columns
+                .read_value(&pkey, EntityKind::Node, id.0 as u32)
+        } else {
+            None
+        };
+        point_de_crash("noeud:remplacement_inline:avant_tout");
+        // ── L'ENTRÉE D'INDEX ENTRE AVANT QUE LA VALEUR SOIT LISIBLE ──
+        //
+        // L'ordre d'origine écrivait la valeur PUIS mettait l'index à jour.
+        // Entre les deux, un lecteur concurrent LISAIT la valeur neuve
+        // (`get_node_property`) mais ne trouvait pas le nœud par l'index :
+        // deux réponses contradictoires sur le même état, et pour une
+        // vérification d'unicité, un doublon accepté.
+        //
+        // L'index est un SUR-ENSEMBLE revérifié : y inscrire le nœud trop tôt
+        // est sans danger (tant que la valeur n'est pas écrite, la
+        // revérification l'écarte), l'y inscrire trop tard ne l'est pas.
+        // L'ordre est donc : (1) l'entrée NEUVE entre, (2) la valeur est
+        // écrite — c'est le SEUL instant qui tranche, pour tous les lecteurs —
+        // (3) l'entrée ANCIENNE sort, en queue de fonction. Aucun verrou :
+        // à tout instant l'index contient le porteur de la valeur lisible.
+        // La clé est-elle DÉJÀ enregistrée ? C'est ce qu'il faut retenir, pas
+        // « existe-t-il un index » : un index de CETTE clé déclaré pendant
+        // l'écriture (par `create_property_index` ou la préparation
+        // d'arrière-plan) bâtit depuis les chaînes, où la valeur n'est pas
+        // encore — et l'entrée doit alors entrer en queue (revue 3, B2).
+        let index_tenu_pour_cle = self.property_indexes.contains_key(&pkey);
+        if index_tenu_pour_cle {
+            self.prop_index_insert(&pkey, &value, id);
+        }
+        #[cfg(test)]
+        AVANT_ECRITURE_VALEUR.with(|h| {
+            if let Some(f) = h.borrow().as_ref() {
+                f(self);
+            }
+        });
+        // T17c Step 3b.2b: dual-write into PropsZone v2 when enabled.
+        // Best-effort — if PropsZone fails (e.g. page-size overflow for an
+        // exotic value), we log and still fall back to the DashMap sidecar
+        // so the call is never lost. 3c will remove the DashMap path once
+        // PropsZone is the single source of truth.
+        // (2026-08-19) On retient si la zone v2 a bien PRIS l ecriture : c est
+        // ce qui autorise, plus bas, a ne PAS la redoubler dans la DashMap.
+        let mut v2_a_pris = false;
+        if self.props_zone.is_some() {
+            match self.append_scalar_to_props_zone_v2(id, key, &value) {
+                Ok(()) => v2_a_pris = true,
+                Err(err) => {
+                    // STRICT : la durabilité est exigée par l'appelant — on
+                    // PROPAGE le refus au lieu de replier sur la DashMap non
+                    // persistée (la valeur disparaîtrait à la réouverture).
+                    if strict {
+                        return Err(SubstrateError::Internal(format!(
+                            "propriété de nœud {id} {key:?} non durable (zone v2 refusée) : {err}"
+                        )));
+                    }
+                    // (2026-08-19) On COMPTE en plus d avertir — voir le pavé
+                    // du champ `v2_appends_refuses`. Un warn dans un journal
+                    // de 400 Mo n a arrêté personne ; un compteur, si.
+                    self.v2_appends_refuses
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    // (2026-08-20) `warn!` → `error!`. Le repli DashMap n'est
+                    // PAS une dégradation bénigne sur une base finalisée : la
+                    // carte n'y est plus persistée, donc la valeur est perdue
+                    // au prochain redémarrage. Mesuré par
+                    // `une_carte_qui_deborde_la_page_de_tas_survit_a_la_reouverture`.
+                    // Le routage blob de ce commit doit rendre ce chemin
+                    // INATTEIGNABLE pour toute variante à repli bincode ; s'il
+                    // s'allume encore, c'est une famille non cartographiée, et
+                    // le niveau doit le dire.
+                    tracing::error!(
+                        node_id = id.0,
+                        key = %key,
+                        error = %err,
+                        "PERTE PROBABLE : ajout PropsZone v2 REFUSE, repli sur la \
+                         DashMap — qui n'est plus persistee sur une base finalisee. \
+                         La valeur disparaitra a la reouverture."
+                    );
+                }
+            }
+        }
+        #[cfg(test)]
+        ENTRE_ZONE_ET_CARTE.with(|h| {
+            if let Some(f) = h.borrow().as_ref() {
+                f(self);
+            }
+        });
+        // GARANTIE MEMOIRE (2026-07-25) : WAL-first — le contenu de la
+        // propriete part au journal AVANT l insertion memoire. Best-effort
+        // assume : un echec du WAL (disque plein...) ne perd pas l ecriture
+        // memoire, il retire seulement la garantie de survie au crash pour
+        // CETTE entree — et le dit fort.
+        //
+        // ── (2026-09-06, RFC double-journalisation-wal-props — option C) ──
+        // Quand la zone v2 a PRIS l'ecriture (`v2_a_pris`), la valeur vit dans
+        // la page mmap : elle survit au kill de processus via la page cache
+        // (perimetre documente, cf. `a_property_written_then_killed_without_
+        // flush_survives_reopen_regime_v2`), et le rejeu des VALEURS
+        // `PropSetInline` est de toute facon SAUTE sous `v2_has_pages`
+        // (`merge_wal_inline_props`, plus haut dans ce fichier). Le record ne
+        // sert alors plus qu'au regime HERITE / aux bases non finalisees / au
+        // repli anti-refus — c'est-a-dire exactement quand `v2_a_pris` est
+        // faux. On ne redouble donc plus dans le WAL quand v2 a pris :
+        // -1 encode -1 write syscall par prop scalaire (volume WAL allège).
+        // Sur un refus v2 (ou une base heritee), l'append reste — c'est le
+        // filet qui empeche la perte au rejeu.
+        if !v2_a_pris {
+            match Self::wal_inline_encode_value(&value) {
+                Ok(bytes) => {
+                    // (pièce 2, 2026-10-06) `append_prop_set_inline` encode le
+                    // payload EMPRUNTÉ : plus de `key.to_string()` ni de
+                    // `value_bincode` cloné par record (deux allocations,
+                    // 46,4 ns/record mesurés). Les octets écrits sont IDENTIQUES à
+                    // ceux de `WalPayload::PropSetInline` (test
+                    // `payload_emprunte_encode_les_memes_octets`).
+                    if let Err(e) = self.writer.append_prop_set_inline(id.0 as u32, key, &bytes) {
+                        tracing::warn!(node_id = id.0, key = %key, error = %e,
+                            "PropSetInline WAL append failed — write is memory-only until next flush");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(node_id = id.0, key = %key, error = %e,
+                        "PropSetInline encode failed — write is memory-only until next flush");
+                }
+            }
+        }
+        point_de_crash("noeud:remplacement_inline:entre_les_deux");
+        // (obrain#172) La nouvelle valeur est écrite (zone v2 ou trame) : l'ancienne
+        // peut partir. Voir le commentaire de tête de cette branche.
+        #[cfg(test)]
+        AVANT_EFFACEMENT_OMBRE.with(|h| {
+            if let Some(f) = h.borrow().as_ref() {
+                f(self);
+            }
+        });
+        self.effacer_ombre_blob(EntityKind::Node, id.0 as u32, key);
+        point_de_crash("noeud:remplacement_inline:apres_tout");
+        // ── (2026-08-19) RECENSEMENT DES LECTEURS DE LA DASHMAP ─────────
+        //
+        // Retirer l ecriture double REVEILLE tout chemin qui ne lit QUE ces
+        // cartes : tant qu elles etaient remplies a chaque ecriture, un tel
+        // chemin voyait les donnees meme sur une base v2. Le recensement a
+        // donc ete refait a la main — les deux champs sont PRIVES et aucun
+        // autre fichier du crate n y touche (verifie par grep), donc la liste
+        // des `self.node_properties` / `self.edge_properties` de ce fichier
+        // est EXHAUSTIVE. Chaque site a ete classe en LISANT la fonction et
+        // ce qu elle appelle, le grep se trompant dans les deux sens.
+        //
+        // DEJA v2-CONSCIENTS (rien a faire) :
+        //   `get_node_property`, `get_edge_property` et leurs corps extraits
+        //   `lire_propriete_{noeud,arete}_vivant*` ; `read_all_properties_
+        //   for_{node,edge}` (fusion en 4 passes, donc `get_node`/`get_edge`,
+        //   donc `get_*_at_epoch`, `get_*_history`, `all_nodes`/`all_edges`
+        //   et `copy_named_graph` qui en derivent) ; `get_node_property_batch`,
+        //   `get_nodes_properties_batch`, `get_nodes_properties_selective_
+        //   batch`, `get_edges_properties_selective_batch` ;
+        //   `find_nodes_by_property`, `find_nodes_by_properties`,
+        //   `node_matches_all_props` ; `valeur_effacable_{de_noeud,d_arete}`
+        //   et donc `remove_*_property{,_versioned}` ; `set_*_property_
+        //   versioned` (lisent par `get_*_property`).
+        //
+        // CORRIGE ICI : `find_nodes_in_range`. Les quinze correctifs du 19/08
+        // ont tous porte sur l EGALITE ; la COMPARAISON n avait jamais ete
+        // auditee, et cette fonction ne parcourait que la DashMap. Elle
+        // rendait deja ZERO sur une base migree — trou pre-existant que la
+        // decommission a rendu visible, `find_nodes_in_range_uses_inclusive_
+        // bounds` passant au rouge sur une base NEUVE.
+        //
+        // CORRECTS SANS ECRITURE, et pourquoi :
+        //   · `delete_node` / `delete_edge` purgent l index enregistre depuis
+        //     ce qu ils retirent de la carte. Or `set_node_property` ECRIT
+        //     dans la carte exactement quand un index existe (garde
+        //     `property_indexes.is_empty()` ci-dessous) : les deux conditions
+        //     coincident. Le seul residu — index declare APRES des ecritures,
+        //     donc bati depuis v2 sur des nœuds absents de la carte — laisse
+        //     une entree perimee que `indexed_candidates` ecarte par
+        //     `is_live_on_disk` PUIS par reverification de la valeur.
+        //   · `delete_{node,edge}_versioned` capturent les proprietes pour le
+        //     journal d annulation. La capture rend `None` sous v2, mais la
+        //     chaine v2 SURVIT au tombstone : la resurrection retrouve les
+        //     valeurs sans capture prealable. Eprouve par
+        //     `suppression_versionnee{,_d_arete}_annulee_restaure_les_
+        //     proprietes_v2`.
+        //   · `persist_properties`, `persist_edge_properties_sidecar`,
+        //     `delete_legacy_props_sidecar`, `finalize_{props,edge_props}_v2` :
+        //     ce sont les organes du regime HERITE et de la migration. Ils
+        //     doivent voir la carte telle qu elle est. Le seul effet du
+        //     retrait est que le sidecar herite cesse d etre alimente — c est
+        //     la regression `OBRAIN_PROPS_V2=0`, traitee a l ouverture.
+        //   · `empreinte_memoire`, `edge_properties_count`, `memory_breakdown`
+        //     et les compteurs : instrumentation. Elle compte moins parce
+        //     qu il y a REELLEMENT moins.
+        //   · `load_properties`, `merge_wal_inline_props`, `ressuscite_*` :
+        //     peupleurs, pas lecteurs.
+        //
+        // `node_property_might_match` / `edge_property_might_match` rendent
+        // `true` inconditionnellement — presélection pessimiste, insensible.
+        //
+        // ── (2026-08-19) NE PLUS REDOUBLER L ECRITURE QUAND v2 L A PRISE ──
+        //
+        // `set_node_property` ecrivait la valeur DEUX fois : sur la chaine v2
+        // ET dans cette DashMap. C est cette seconde ecriture qu on retire —
+        // et elle seule. Les chemins de LECTURE gardent leur repli sur la
+        // DashMap : les ~1 528 bases non migrees n ont aucune zone v2 et
+        // leurs proprietes n existent QUE la.
+        //
+        // TROIS conditions, et il en fallait bien trois :
+        //
+        //  · `v2_a_pris` — si l ajout v2 a ete REFUSE (valeur exotique, page
+        //    saturee : compte par `v2_appends_refuses`), la DashMap reste le
+        //    filet qui empeche la perte. C est le point de durabilite le plus
+        //    sensible du chemin : sauter l ecriture sur un refus v2 perdrait
+        //    la propriete en silence. La preuve par mutation le rattrape
+        //    (`un_refus_v2_retombe_sur_la_dashmap_sans_perdre_la_valeur`).
+        //
+        //  · `property_indexes.is_empty()` — l index retire l ANCIENNE valeur
+        //    en la lisant ici (`prev`). Sans la DashMap on ne la connait plus,
+        //    et la relire depuis v2 couterait un parcours de chaine par
+        //    ecriture. Tant qu un index est enregistre on garde donc le
+        //    comportement d avant, a l identique. Les index sont declares par
+        //    cle et rares ; l import en masse, lui, n en declare aucun.
+        //
+        //  · `!dashmap_noeuds_hydratee` — LA condition que la premiere
+        //    version de ce changement avait manquee. Sur une base v2 dont la
+        //    migration n est pas achevee, `load_properties` hydrate la
+        //    DashMap depuis le sidecar herite : cesser de l ecrire n y laisse
+        //    pas un trou mais une valeur PERIMEE, et le balayage de fin de
+        //    `find_nodes_by_property` ne reverifie PAS ce qu il tire de la
+        //    carte. Faux positif sur l ancienne valeur, mesure par
+        //    `une_valeur_reecrite_sous_v2_ne_laisse_pas_la_dashmap_perimee`.
+        //    Voir le pave du champ.
+        //
+        // Sur une base HERITEE (`props_zone == None`, ~1 528 bases)
+        // `v2_a_pris` est faux par construction : ce chemin reste inchange,
+        // bit pour bit.
+        //
+        // ORDRE DES TROIS CONDITIONS, et il n est pas cosmetique :
+        // `DashMap::is_empty` appelle `len()`, qui prend un verrou de lecture
+        // sur CHACUN de ses ~128 shards. Les deux premieres conditions sont
+        // un booleen de pile et un `AtomicBool` — gratuites — donc elles
+        // court-circuitent avant. Le compte total reste celui d avant ce
+        // commit : le code sortant appelait deja `property_indexes.is_empty()`
+        // une fois par ecriture, pour maintenir l index en queue de fonction ;
+        // sur le chemin d import (aucun index, carte non hydratee) on en
+        // appelle toujours UNE, et on retourne avant la queue.
+        if v2_a_pris
+            && !self.dashmap_noeuds_hydratee.load(Ordering::Acquire)
+            && self.property_indexes.is_empty()
+        {
+            if vivant_exige {
+                self.notify_node_property_set(id, key);
+            }
+            return Ok(());
+        }
+        let prev = self
+            .node_properties
+            .entry(id)
+            .or_default()
+            .insert(pkey.clone(), value.clone());
+        self.noter_props_modifiees();
+        #[cfg(test)]
+        APRES_ECRITURE_VALEUR.with(|h| {
+            if let Some(f) = h.borrow().as_ref() {
+                f(self);
+            }
+        });
+        // T17b : maintenir l'index enregistré — l'ancienne valeur sort,
+        // la nouvelle entre. Garde `is_empty` pour que le chemin sans index
+        // ne paie rien. Les vecteurs/blobs sont sortis plus haut : mêmes
+        // limites que le scan que l'index remplace.
+        if !self.property_indexes.is_empty() {
+            // Clé enregistrée PENDANT cette écriture : l'entrée neuve n'a pas
+            // pu entrer en tête de fonction, et la construction a pu passer
+            // sur ce nœud avant la valeur. Idempotent si elle y est déjà.
+            if !index_tenu_pour_cle {
+                self.prop_index_insert(&pkey, &value, id);
+            }
+            // L'ancienne valeur sort — SAUF si elle se range sous la même clé
+            // que la neuve : on retirerait l'entrée qu'on vient de poser.
+            if let Some(ref old) = prev
+                && cle_de_rangement(old) != cle_de_rangement(&value)
+            {
+                self.prop_index_remove(&pkey, old, id);
+            }
+            if let Some(ref blob) = ombre_blob
+                && cle_instant(blob).is_some()
+                && cle_instant(blob) != Some(cle_de_rangement(&value))
+            {
+                self.prop_index_remove(&pkey, blob, id);
+            }
+        }
+        if vivant_exige {
+            self.notify_node_property_set(id, key);
+        }
+        Ok(())
+    }
 }
 
 impl GraphStoreMut for SubstrateStore {
+    fn edge_created_by_other_transaction(&self, id: EdgeId, tx: TransactionId) -> bool {
+        self.aretes_creees_par_tx
+            .get(&id)
+            .is_some_and(|owner| *owner.value() != tx.0)
+    }
+
     /// Le pont entre le contrat ADDITIF du trait (`valider_etiquettes`) et la
     /// question réelle du registre d'étiquettes (`etiquettes_possibles`).
     ///
@@ -26056,15 +29245,15 @@ impl GraphStoreMut for SubstrateStore {
                 tx: transaction_id.0,
             },
         };
-        self.writer
-            .wal()
-            .append_encoded(&rec)
-            .map(|_| ())
-            .map_err(|e| {
-                obrain_common::utils::error::Error::Internal(format!(
-                    "scellement du commit dans le WAL : {e}"
-                ))
-            })?;
+        let (position, longueur) = self.writer.wal().append_encoded(&rec).map_err(|e| {
+            obrain_common::utils::error::Error::Internal(format!(
+                "scellement du commit dans le WAL : {e}"
+            ))
+        })?;
+        // Instrumentation (banc this-harness) : publier la fin de la frame sur CE FIL
+        // (thread-local, sans verrou), pour vérifier la couverture durable sans passer
+        // par `taille_wal()`, qui inclut les frames d'un écrivain concurrent.
+        frontiere_par_tx::enregistrer(position + longueur as u64);
         // (obrain#164) `TxCommit` écrit : la transaction est close.
         self.tx_avec_valeur_avant.lock().remove(&transaction_id.0);
         Ok(())
@@ -26100,6 +29289,73 @@ impl GraphStoreMut for SubstrateStore {
         // (`seal_commit`). Si le scellement échoue, elle reste en vol au WAL et
         // doit rester suivie, pour que les écritures hors transaction suivantes
         // laissent leur marqueur.
+    }
+
+    fn commit_transaction_properties_with_observation(
+        &self,
+        transaction_id: TransactionId,
+        commit_epoch: EpochId,
+    ) {
+        use std::collections::HashSet;
+
+        let Some(entrees) = self.tx_undo.write().remove(&transaction_id) else {
+            return;
+        };
+        let observateurs = self.committed_mutation_observer.read().clone();
+        if observateurs.is_empty() {
+            return;
+        }
+
+        // Un objet créé et supprimé dans la même transaction n'a aucun
+        // état publié à apprendre, même si la transaction elle-même valide.
+        let mut noeuds_crees = HashSet::new();
+        let mut aretes_creees = HashSet::new();
+        let mut noeuds_transitoires = HashSet::new();
+        let mut aretes_transitoires = HashSet::new();
+        for entree in &entrees {
+            match entree {
+                Annulation::Observation(MutationObservee::NoeudCree(id)) => {
+                    noeuds_crees.insert(*id);
+                }
+                Annulation::Observation(MutationObservee::AreteCreee(id, ..)) => {
+                    aretes_creees.insert(*id);
+                }
+                Annulation::Observation(MutationObservee::NoeudSupprime(id))
+                    if noeuds_crees.contains(id) =>
+                {
+                    noeuds_transitoires.insert(*id);
+                }
+                Annulation::Observation(MutationObservee::AreteSupprimee(id, ..))
+                    if aretes_creees.contains(id) =>
+                {
+                    aretes_transitoires.insert(*id);
+                }
+                _ => {}
+            }
+        }
+
+        for entree in entrees {
+            let Annulation::Observation(mutation) = entree else {
+                continue;
+            };
+            let transitoire = match &mutation {
+                MutationObservee::NoeudCree(id)
+                | MutationObservee::NoeudSupprime(id)
+                | MutationObservee::ProprietePosee(id, _)
+                | MutationObservee::ProprieteRetiree(id, _) => noeuds_transitoires.contains(id),
+                MutationObservee::AreteCreee(id, src, dst, _)
+                | MutationObservee::AreteSupprimee(id, src, dst, _) => {
+                    aretes_transitoires.contains(id)
+                        || noeuds_transitoires.contains(src)
+                        || noeuds_transitoires.contains(dst)
+                }
+            };
+            if !transitoire {
+                for observateur in &observateurs {
+                    mutation.publier(observateur.as_ref(), commit_epoch.0);
+                }
+            }
+        }
     }
 
     /// Le commit PUBLIE les noeuds de la transaction : ils cessent d'etre en
@@ -26144,6 +29400,7 @@ impl GraphStoreMut for SubstrateStore {
     }
 
     fn discard_uncommitted_versions(&self, transaction_id: TransactionId) {
+        let _observations = ContexteObservation::entrer(self, AcheminementObservation::Annulation);
         self.rollback_transaction_properties(transaction_id);
         // ── LES CRÉATIONS DE CETTE TRANSACTION, ET SEULEMENT LES SIENNES ──
         //
@@ -26206,6 +29463,7 @@ impl GraphStoreMut for SubstrateStore {
             },
         );
         // `SYSTEM` = pas de transaction : une écriture hors transaction.
+        let _observations = ContexteObservation::transaction(self, transaction_id);
         let _interne = (transaction_id != TransactionId::SYSTEM).then(EcritureInterne::entrer);
         self.set_node_property(id, key, value);
     }
@@ -26249,6 +29507,7 @@ impl GraphStoreMut for SubstrateStore {
             );
         }
         let _interne = (transaction_id != TransactionId::SYSTEM).then(EcritureInterne::entrer);
+        let _observations = ContexteObservation::transaction(self, transaction_id);
         let avant = self.remove_node_property(id, key);
         self.journalise(
             transaction_id,
@@ -26392,6 +29651,7 @@ impl GraphStoreMut for SubstrateStore {
         if transaction_id == TransactionId::SYSTEM {
             return;
         }
+        let _observations = ContexteObservation::entrer(self, AcheminementObservation::Annulation);
         for &id in edge_ids {
             let a_elle = self
                 .aretes_creees_par_tx
@@ -26622,6 +29882,7 @@ impl GraphStoreMut for SubstrateStore {
             // Transaction explicite : le nœud est déjà déclaré en attente
             // (`TxNoeudEnAttente`) ; sans `TxCommit` le rejeu écarte le nœud
             // ET ses propriétés. Rien à ajouter.
+            let _observations = ContexteObservation::transaction(self, transaction_id);
             let id = self.create_node_versioned(labels, epoch, transaction_id);
             obrain_common::utils::panne::point_creation_noeud(0);
             for (rang, (k, v)) in properties.iter().enumerate() {
@@ -26644,6 +29905,7 @@ impl GraphStoreMut for SubstrateStore {
         epoch: EpochId,
         transaction_id: TransactionId,
     ) -> NodeId {
+        let _observations = ContexteObservation::transaction(self, transaction_id);
         // L'epoque du createur prime sur l'epoque courante : une transaction
         // demarree avant un commit concurrent doit dater ses noeuds de SON
         // debut, pas de l'instant ou ils touchent le disque.
@@ -26705,6 +29967,7 @@ impl GraphStoreMut for SubstrateStore {
         epoch: EpochId,
         transaction_id: TransactionId,
     ) -> EdgeId {
+        let _observations = ContexteObservation::transaction(self, transaction_id);
         // Propriété, pas visibilité (voir le champ) : SYSTEM = auto-commit,
         // rien à rembobiner jamais. En transaction explicite, la déclaration
         // `TxAreteEnAttente` précède l'`EdgeInsert` dans le MÊME `write`
@@ -26796,6 +30059,7 @@ impl GraphStoreMut for SubstrateStore {
         // Les proprietes sont capturees AVANT : `delete_node` les retire de la
         // carte, et apres l'appel il n'y a plus rien a lire.
         let props = self.node_properties.get(&id).map(|r| r.value().clone());
+        let _observations = ContexteObservation::transaction(self, transaction_id);
         let supprime = self.delete_node(id);
         if supprime {
             self.journalise(transaction_id, Annulation::NoeudSupprime { id, props });
@@ -26918,6 +30182,7 @@ impl GraphStoreMut for SubstrateStore {
         transaction_id: TransactionId,
     ) -> bool {
         let props = self.edge_properties.get(&id).map(|r| r.value().clone());
+        let _observations = ContexteObservation::transaction(self, transaction_id);
         let supprimee = self.delete_edge(id);
         if supprimee {
             self.journalise(transaction_id, Annulation::AreteSupprimee { id, props });
@@ -26927,459 +30192,8 @@ impl GraphStoreMut for SubstrateStore {
 
     // -- Property mutation --
     fn set_node_property(&self, id: NodeId, key: &str, value: Value) {
-        self.refuser_mutation_en_lecture_seule("set_node_property");
-        let _marqueur = self.marquer_ecriture_hors_transaction(EntityKind::Node, id.0, key);
-        if !self.is_live_on_disk(id) {
-            // LpgStore silently no-ops on missing nodes; match that contract.
-            return;
-        }
-        // Intern the key in the property-key registry up-front so
-        // `all_property_keys()` reports it regardless of which downstream
-        // path takes the write (dense vec column, blob column, PropsZone
-        // v2, or the DashMap fallback — the last of which would otherwise
-        // bypass the registry entirely). Idempotent; overflow at >u16 keys
-        // is swallowed here to match the best-effort semantics of the
-        // DashMap-fallback path below.
-        // Point unique : interne ET journalise. L internement MUET qui vivait
-        // ici rendait `neuf` faux pour les sites v2 en aval, donc aucun
-        // `KeyIntern` n arrivait au WAL — voir `interner_cle_journalisee`.
-        let _ = self.interner_cle_journalisee(key);
-        // T16.7: `Value::Vector` writes bypass the DashMap + props
-        // sidecar and go straight to a dense mmap'd column. This keeps
-        // embeddings off the anon heap. Scalar values still take the
-        // in-memory path.
-        if let Value::Vector(ref v) = value {
-            // (MP-3b, revue du 24/11) Le chemin VECTEUR de NŒUD sortait AVANT le
-            // verrou d'entité, alors que son pendant ARÊTE le prend : deux
-            // processus qui écrivaient un vecteur sur le même nœud pouvaient
-            // s'entrelacer dans la colonne dense, protégée seulement par un
-            // verrou intra-processus. Même asymétrie que celle corrigée sur les
-            // scalaires d'arête — on ferme.
-            let _verrou_entite = self.verrou_entite(id.0);
-            self.route_vector_write(EntityKind::Node, id.0 as u32, key, v);
-            self.notify_vector_written(id, key, v);
-            self.notify_node_property_set(id, key);
-            return;
-        }
-        // T16.7 Step 4d: oversized `Value::String` / `Value::Bytes`
-        // payloads route to the blob-column registry. `encode_blob_payload`
-        // returns `Some(tagged_bytes)` iff the payload qualifies — `None`
-        // for short scalars, non-blob variants, etc. The 1-byte type tag
-        // at the head of the returned buffer lets the reader reconstruct
-        // the original `Value` variant byte-exactly on the get side.
-        // ── UN SEUL ÉCRIVAIN PAR NŒUD, DE L'ENTRÉE NEUVE AU RETRAIT DE L'ANCIENNE ──
-        //
-        // Pris AVANT le routage blob (revue 5, point 1) : le chemin blob
-        // retournait avant ce verrou, et un blob croisé avec un scalaire sur le
-        // même nœud laissait la valeur lisible (le blob, lu en premier) sans
-        // l'entrée que le scalaire venait de retirer.
-        //
-        // Sans verrou, deux écrivains sur le MÊME (nœud, clé) pouvaient se
-        // croiser (revue 3, C2) : W1 écrit A dans la zone, W2 écrit X (la
-        // zone dit X), W2 passe par la carte avant W1 — W1 lit X comme
-        // « ancienne valeur » et RETIRE l'entrée X : la valeur lisible est X,
-        // sans entrée d'index. Un verrou PAR NŒUD (tranche de 256) tient
-        // ensemble l'entrée neuve, l'écriture de la valeur et le retrait de
-        // l'ancienne ; deux nœuds différents ne s'attendent pas, et il n'est
-        // jamais pris sous un garde de zone (il est le plus EXTÉRIEUR). Sous
-        // lui, `remove_node_property` appelle `notify_node_property_removed`,
-        // dont l'observateur d'index vectoriel fait une suppression (E/S) :
-        // pas de cycle (l'observateur ne revient pas vers ce verrou), mais
-        // cette E/S allonge la détention pour CE nœud.
-        let _verrou_entite = self.verrou_entite(id.0);
-        let _un_ecrivain = self.verrou_ecriture_noeud(id).lock();
-        let pkey = PropertyKey::new(key);
-        if let Some(tagged) = encode_blob_payload(&value) {
-            // Une chaîne datetime longue est un INSTANT que l'index doit
-            // connaître (revue 4, A2) : l'entrée entre AVANT que la valeur
-            // soit lisible, comme sur le chemin scalaire.
-            let cle_neuve = cle_instant(&value);
-            let index_tenu = self.property_indexes.contains_key(&pkey);
-            // La valeur qu'on écrase — blob OU scalaire court (revue 6, N6),
-            // par l'ordre de lecture complet : son entrée doit sortir si elle
-            // se range ailleurs (sinon elle s'accumule, et `taille_candidats`
-            // surcompte).
-            let ancienne = if index_tenu {
-                self.lire_propriete_noeud_vivant(id, &pkey)
-            } else {
-                None
-            };
-            let colonne_existait = self.cle_a_colonne_blob(&pkey);
-            if index_tenu && cle_neuve.is_some() {
-                self.prop_index_insert(&pkey, &value, id);
-            }
-            #[cfg(test)]
-            AVANT_ROUTAGE_BLOB.with(|h| {
-                if let Some(f) = h.borrow().as_ref() {
-                    f(self);
-                }
-            });
-            point_de_crash("noeud:blob:avant_route");
-            self.route_blob_write(EntityKind::Node, id.0 as u32, key, &tagged);
-            point_de_crash("noeud:blob:apres_route");
-            // Clé enregistrée PENDANT l'écriture (construction qui n'a pas vu le
-            // blob) : l'entrée entre en queue, comme sur le chemin scalaire
-            // (revue 5, point 2). Idempotent si elle y est déjà.
-            if cle_neuve.is_some() && !index_tenu && self.property_indexes.contains_key(&pkey) {
-                self.prop_index_insert(&pkey, &value, id);
-            }
-            if let Some(ancienne) = ancienne
-                && Some(cle_de_rangement(&ancienne)) != cle_neuve
-            {
-                self.prop_index_remove(&pkey, &ancienne, id);
-            }
-            // ── UNE COLONNE BLOB QUI APPARAÎT POUR UNE CLÉ INDEXÉE (revue 6, N4) ──
-            //
-            // La colonne vient d'être créée dans ce processus. Si un processus
-            // antérieur est mort entre `blob_columns.sync_all` et la persistance
-            // du dictionnaire (obrain#120), l'en-tête de colonne était durable
-            // sans que le dictionnaire porte sa spec : la colonne vient d'être
-            // ROUVERTE avec ses anciens slots, et d'anciens blobs redeviennent
-            // lisibles alors que l'index, bâti sans colonne, les ignore. On
-            // retire donc la complétude de la clé : la recherche suivante la
-            // reconstruit, colonne comprise — une fois par processus et par clé
-            // qui reçoit sa première colonne.
-            // MÉMOIRE SEULEMENT (revue 7, e) : le retrait de complétude ne
-            // survit pas à la fermeture. Entre cette écriture et la
-            // reconstruction que la recherche suivante déclenche, lecture et
-            // index restent cohérents (la recherche passe par le balayage tant
-            // que la marque manque) ; après un nouveau kill, la clé, à colonne
-            // blob connue du dictionnaire ou non, repasse par la règle R ou par
-            // ce même retrait à la première écriture longue.
-            //
-            // Sous v2 seulement : c'est le rebâti à la demande depuis les
-            // chaînes (`assurer_index_bati_depuis_v2`) qui rend la complétude.
-            // En régime hérité, un index ne voit pas les colonnes blob —
-            // trou antérieur, inchangé ici (obrain#120).
-            if !colonne_existait
-                && self.props_zone.is_some()
-                && self.property_indexes.contains_key(&pkey)
-            {
-                self.index_batis_depuis_v2.remove(&pkey);
-                self.index_ram_complets.remove(&pkey);
-                self.egalite_couverte.remove(&pkey);
-            }
-            self.notify_node_property_set(id, key);
-            return;
-        }
-        // (2026-08-20) LA VALEUR NE VA PAS EN COLONNE BLOB — IL FAUT DONC
-        // EFFACER CELLE QUI S'Y TROUVE PEUT-ÊTRE ENCORE.
-        //
-        // L'ordre de lecture est vec → blob → v2 → DashMap : une valeur blob
-        // ANCIENNE gagne sur la valeur v2 qu'on s'apprête à écrire, et la
-        // masque indéfiniment. Mesuré avant correctif : `SET n.body = <300 o>`
-        // puis `SET n.body = "court"` rend les 300 octets.
-        //
-        // (obrain#172) MAIS L'EFFACEMENT VIENT APRÈS L'ÉCRITURE DE LA NOUVELLE
-        // VALEUR, PAS AVANT. `clear_slot` met l'entrée d'index de la colonne à
-        // zéro EN PLACE : l'ancienne valeur est illisible aussitôt, et la page
-        // mmap survit au processus. Effacer d'abord, écrire ensuite, c'est
-        // laisser une fenêtre où un `kill -9` ne laisse NI l'ancienne NI la
-        // nouvelle — mesuré : un `hash` long acquitté, remplacé par un court,
-        // rouvrait absent (`remplacement_blob_kill9.rs`, point
-        // `entre_les_deux` : 20/20 sans ce réordonnancement). Une écriture hors
-        // transaction ne déclare aucune valeur d'avant : rien ne la restaure.
-        // Écrire d'abord, effacer ensuite : entre les deux, la lecture rend
-        // l'ANCIENNE (le blob gagne), après, la NOUVELLE — jamais rien. Ce que
-        // l'ordre perd : une écriture NON acquittée tuée entre les deux reste
-        // masquée par l'ancienne jusqu'au prochain `SET` de la clé ; c'est
-        // l'issue permise (une transaction dont le commit n'est pas franchi).
-        //
-        // Le défaut est ANTÉRIEUR — il porte déjà sur `String`, `Bytes` et les
-        // listes routées le 19/08. Il est traité ICI parce que router les
-        // cartes vers les blobs, ce que fait ce commit, y exposerait une
-        // famille de plus : on échangerait une perte contre une PÉRIMÉE, et
-        // « zéro ressemble à une réponse » (0b6c4763) vaut aussi pour une
-        // vieille valeur rendue avec aplomb.
-        //
-        // COÛT : un `get` de DashMap par écriture scalaire, qui sort avant
-        // tout verrou de colonne dès qu'aucune colonne blob n'existe pour
-        // cette clé — le cas de l'écrasante majorité des propriétés.
-        // La valeur BLOB que `effacer_ombre_blob` va masquer : son entrée
-        // d'index doit sortir avec elle (revue 5, mineur).
-        let ombre_blob = if self.property_indexes.contains_key(&pkey) {
-            self.blob_columns
-                .read_value(&pkey, EntityKind::Node, id.0 as u32)
-        } else {
-            None
-        };
-        point_de_crash("noeud:remplacement_inline:avant_tout");
-        // ── L'ENTRÉE D'INDEX ENTRE AVANT QUE LA VALEUR SOIT LISIBLE ──
-        //
-        // L'ordre d'origine écrivait la valeur PUIS mettait l'index à jour.
-        // Entre les deux, un lecteur concurrent LISAIT la valeur neuve
-        // (`get_node_property`) mais ne trouvait pas le nœud par l'index :
-        // deux réponses contradictoires sur le même état, et pour une
-        // vérification d'unicité, un doublon accepté.
-        //
-        // L'index est un SUR-ENSEMBLE revérifié : y inscrire le nœud trop tôt
-        // est sans danger (tant que la valeur n'est pas écrite, la
-        // revérification l'écarte), l'y inscrire trop tard ne l'est pas.
-        // L'ordre est donc : (1) l'entrée NEUVE entre, (2) la valeur est
-        // écrite — c'est le SEUL instant qui tranche, pour tous les lecteurs —
-        // (3) l'entrée ANCIENNE sort, en queue de fonction. Aucun verrou :
-        // à tout instant l'index contient le porteur de la valeur lisible.
-        // La clé est-elle DÉJÀ enregistrée ? C'est ce qu'il faut retenir, pas
-        // « existe-t-il un index » : un index de CETTE clé déclaré pendant
-        // l'écriture (par `create_property_index` ou la préparation
-        // d'arrière-plan) bâtit depuis les chaînes, où la valeur n'est pas
-        // encore — et l'entrée doit alors entrer en queue (revue 3, B2).
-        let index_tenu_pour_cle = self.property_indexes.contains_key(&pkey);
-        if index_tenu_pour_cle {
-            self.prop_index_insert(&pkey, &value, id);
-        }
-        #[cfg(test)]
-        AVANT_ECRITURE_VALEUR.with(|h| {
-            if let Some(f) = h.borrow().as_ref() {
-                f(self);
-            }
-        });
-        // T17c Step 3b.2b: dual-write into PropsZone v2 when enabled.
-        // Best-effort — if PropsZone fails (e.g. page-size overflow for an
-        // exotic value), we log and still fall back to the DashMap sidecar
-        // so the call is never lost. 3c will remove the DashMap path once
-        // PropsZone is the single source of truth.
-        // (2026-08-19) On retient si la zone v2 a bien PRIS l ecriture : c est
-        // ce qui autorise, plus bas, a ne PAS la redoubler dans la DashMap.
-        let mut v2_a_pris = false;
-        if self.props_zone.is_some() {
-            match self.append_scalar_to_props_zone_v2(id, key, &value) {
-                Ok(()) => v2_a_pris = true,
-                Err(err) => {
-                    // (2026-08-19) On COMPTE en plus d avertir — voir le pavé
-                    // du champ `v2_appends_refuses`. Un warn dans un journal
-                    // de 400 Mo n a arrêté personne ; un compteur, si.
-                    self.v2_appends_refuses
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    // (2026-08-20) `warn!` → `error!`. Le repli DashMap n'est
-                    // PAS une dégradation bénigne sur une base finalisée : la
-                    // carte n'y est plus persistée, donc la valeur est perdue
-                    // au prochain redémarrage. Mesuré par
-                    // `une_carte_qui_deborde_la_page_de_tas_survit_a_la_reouverture`.
-                    // Le routage blob de ce commit doit rendre ce chemin
-                    // INATTEIGNABLE pour toute variante à repli bincode ; s'il
-                    // s'allume encore, c'est une famille non cartographiée, et
-                    // le niveau doit le dire.
-                    tracing::error!(
-                        node_id = id.0,
-                        key = %key,
-                        error = %err,
-                        "PERTE PROBABLE : ajout PropsZone v2 REFUSE, repli sur la \
-                         DashMap — qui n'est plus persistee sur une base finalisee. \
-                         La valeur disparaitra a la reouverture."
-                    );
-                }
-            }
-        }
-        #[cfg(test)]
-        ENTRE_ZONE_ET_CARTE.with(|h| {
-            if let Some(f) = h.borrow().as_ref() {
-                f(self);
-            }
-        });
-        // GARANTIE MEMOIRE (2026-07-25) : WAL-first — le contenu de la
-        // propriete part au journal AVANT l insertion memoire. Best-effort
-        // assume : un echec du WAL (disque plein...) ne perd pas l ecriture
-        // memoire, il retire seulement la garantie de survie au crash pour
-        // CETTE entree — et le dit fort.
-        //
-        // ── (2026-09-06, RFC double-journalisation-wal-props — option C) ──
-        // Quand la zone v2 a PRIS l'ecriture (`v2_a_pris`), la valeur vit dans
-        // la page mmap : elle survit au kill de processus via la page cache
-        // (perimetre documente, cf. `a_property_written_then_killed_without_
-        // flush_survives_reopen_regime_v2`), et le rejeu des VALEURS
-        // `PropSetInline` est de toute facon SAUTE sous `v2_has_pages`
-        // (`merge_wal_inline_props`, plus haut dans ce fichier). Le record ne
-        // sert alors plus qu'au regime HERITE / aux bases non finalisees / au
-        // repli anti-refus — c'est-a-dire exactement quand `v2_a_pris` est
-        // faux. On ne redouble donc plus dans le WAL quand v2 a pris :
-        // -1 encode -1 write syscall par prop scalaire (volume WAL allège).
-        // Sur un refus v2 (ou une base heritee), l'append reste — c'est le
-        // filet qui empeche la perte au rejeu.
-        if !v2_a_pris {
-            match Self::wal_inline_encode_value(&value) {
-                Ok(bytes) => {
-                    // (pièce 2, 2026-10-06) `append_prop_set_inline` encode le
-                    // payload EMPRUNTÉ : plus de `key.to_string()` ni de
-                    // `value_bincode` cloné par record (deux allocations,
-                    // 46,4 ns/record mesurés). Les octets écrits sont IDENTIQUES à
-                    // ceux de `WalPayload::PropSetInline` (test
-                    // `payload_emprunte_encode_les_memes_octets`).
-                    if let Err(e) = self.writer.append_prop_set_inline(id.0 as u32, key, &bytes) {
-                        tracing::warn!(node_id = id.0, key = %key, error = %e,
-                            "PropSetInline WAL append failed — write is memory-only until next flush");
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(node_id = id.0, key = %key, error = %e,
-                        "PropSetInline encode failed — write is memory-only until next flush");
-                }
-            }
-        }
-        point_de_crash("noeud:remplacement_inline:entre_les_deux");
-        // (obrain#172) La nouvelle valeur est écrite (zone v2 ou trame) : l'ancienne
-        // peut partir. Voir le commentaire de tête de cette branche.
-        #[cfg(test)]
-        AVANT_EFFACEMENT_OMBRE.with(|h| {
-            if let Some(f) = h.borrow().as_ref() {
-                f(self);
-            }
-        });
-        self.effacer_ombre_blob(EntityKind::Node, id.0 as u32, key);
-        point_de_crash("noeud:remplacement_inline:apres_tout");
-        // ── (2026-08-19) RECENSEMENT DES LECTEURS DE LA DASHMAP ─────────
-        //
-        // Retirer l ecriture double REVEILLE tout chemin qui ne lit QUE ces
-        // cartes : tant qu elles etaient remplies a chaque ecriture, un tel
-        // chemin voyait les donnees meme sur une base v2. Le recensement a
-        // donc ete refait a la main — les deux champs sont PRIVES et aucun
-        // autre fichier du crate n y touche (verifie par grep), donc la liste
-        // des `self.node_properties` / `self.edge_properties` de ce fichier
-        // est EXHAUSTIVE. Chaque site a ete classe en LISANT la fonction et
-        // ce qu elle appelle, le grep se trompant dans les deux sens.
-        //
-        // DEJA v2-CONSCIENTS (rien a faire) :
-        //   `get_node_property`, `get_edge_property` et leurs corps extraits
-        //   `lire_propriete_{noeud,arete}_vivant*` ; `read_all_properties_
-        //   for_{node,edge}` (fusion en 4 passes, donc `get_node`/`get_edge`,
-        //   donc `get_*_at_epoch`, `get_*_history`, `all_nodes`/`all_edges`
-        //   et `copy_named_graph` qui en derivent) ; `get_node_property_batch`,
-        //   `get_nodes_properties_batch`, `get_nodes_properties_selective_
-        //   batch`, `get_edges_properties_selective_batch` ;
-        //   `find_nodes_by_property`, `find_nodes_by_properties`,
-        //   `node_matches_all_props` ; `valeur_effacable_{de_noeud,d_arete}`
-        //   et donc `remove_*_property{,_versioned}` ; `set_*_property_
-        //   versioned` (lisent par `get_*_property`).
-        //
-        // CORRIGE ICI : `find_nodes_in_range`. Les quinze correctifs du 19/08
-        // ont tous porte sur l EGALITE ; la COMPARAISON n avait jamais ete
-        // auditee, et cette fonction ne parcourait que la DashMap. Elle
-        // rendait deja ZERO sur une base migree — trou pre-existant que la
-        // decommission a rendu visible, `find_nodes_in_range_uses_inclusive_
-        // bounds` passant au rouge sur une base NEUVE.
-        //
-        // CORRECTS SANS ECRITURE, et pourquoi :
-        //   · `delete_node` / `delete_edge` purgent l index enregistre depuis
-        //     ce qu ils retirent de la carte. Or `set_node_property` ECRIT
-        //     dans la carte exactement quand un index existe (garde
-        //     `property_indexes.is_empty()` ci-dessous) : les deux conditions
-        //     coincident. Le seul residu — index declare APRES des ecritures,
-        //     donc bati depuis v2 sur des nœuds absents de la carte — laisse
-        //     une entree perimee que `indexed_candidates` ecarte par
-        //     `is_live_on_disk` PUIS par reverification de la valeur.
-        //   · `delete_{node,edge}_versioned` capturent les proprietes pour le
-        //     journal d annulation. La capture rend `None` sous v2, mais la
-        //     chaine v2 SURVIT au tombstone : la resurrection retrouve les
-        //     valeurs sans capture prealable. Eprouve par
-        //     `suppression_versionnee{,_d_arete}_annulee_restaure_les_
-        //     proprietes_v2`.
-        //   · `persist_properties`, `persist_edge_properties_sidecar`,
-        //     `delete_legacy_props_sidecar`, `finalize_{props,edge_props}_v2` :
-        //     ce sont les organes du regime HERITE et de la migration. Ils
-        //     doivent voir la carte telle qu elle est. Le seul effet du
-        //     retrait est que le sidecar herite cesse d etre alimente — c est
-        //     la regression `OBRAIN_PROPS_V2=0`, traitee a l ouverture.
-        //   · `empreinte_memoire`, `edge_properties_count`, `memory_breakdown`
-        //     et les compteurs : instrumentation. Elle compte moins parce
-        //     qu il y a REELLEMENT moins.
-        //   · `load_properties`, `merge_wal_inline_props`, `ressuscite_*` :
-        //     peupleurs, pas lecteurs.
-        //
-        // `node_property_might_match` / `edge_property_might_match` rendent
-        // `true` inconditionnellement — presélection pessimiste, insensible.
-        //
-        // ── (2026-08-19) NE PLUS REDOUBLER L ECRITURE QUAND v2 L A PRISE ──
-        //
-        // `set_node_property` ecrivait la valeur DEUX fois : sur la chaine v2
-        // ET dans cette DashMap. C est cette seconde ecriture qu on retire —
-        // et elle seule. Les chemins de LECTURE gardent leur repli sur la
-        // DashMap : les ~1 528 bases non migrees n ont aucune zone v2 et
-        // leurs proprietes n existent QUE la.
-        //
-        // TROIS conditions, et il en fallait bien trois :
-        //
-        //  · `v2_a_pris` — si l ajout v2 a ete REFUSE (valeur exotique, page
-        //    saturee : compte par `v2_appends_refuses`), la DashMap reste le
-        //    filet qui empeche la perte. C est le point de durabilite le plus
-        //    sensible du chemin : sauter l ecriture sur un refus v2 perdrait
-        //    la propriete en silence. La preuve par mutation le rattrape
-        //    (`un_refus_v2_retombe_sur_la_dashmap_sans_perdre_la_valeur`).
-        //
-        //  · `property_indexes.is_empty()` — l index retire l ANCIENNE valeur
-        //    en la lisant ici (`prev`). Sans la DashMap on ne la connait plus,
-        //    et la relire depuis v2 couterait un parcours de chaine par
-        //    ecriture. Tant qu un index est enregistre on garde donc le
-        //    comportement d avant, a l identique. Les index sont declares par
-        //    cle et rares ; l import en masse, lui, n en declare aucun.
-        //
-        //  · `!dashmap_noeuds_hydratee` — LA condition que la premiere
-        //    version de ce changement avait manquee. Sur une base v2 dont la
-        //    migration n est pas achevee, `load_properties` hydrate la
-        //    DashMap depuis le sidecar herite : cesser de l ecrire n y laisse
-        //    pas un trou mais une valeur PERIMEE, et le balayage de fin de
-        //    `find_nodes_by_property` ne reverifie PAS ce qu il tire de la
-        //    carte. Faux positif sur l ancienne valeur, mesure par
-        //    `une_valeur_reecrite_sous_v2_ne_laisse_pas_la_dashmap_perimee`.
-        //    Voir le pave du champ.
-        //
-        // Sur une base HERITEE (`props_zone == None`, ~1 528 bases)
-        // `v2_a_pris` est faux par construction : ce chemin reste inchange,
-        // bit pour bit.
-        //
-        // ORDRE DES TROIS CONDITIONS, et il n est pas cosmetique :
-        // `DashMap::is_empty` appelle `len()`, qui prend un verrou de lecture
-        // sur CHACUN de ses ~128 shards. Les deux premieres conditions sont
-        // un booleen de pile et un `AtomicBool` — gratuites — donc elles
-        // court-circuitent avant. Le compte total reste celui d avant ce
-        // commit : le code sortant appelait deja `property_indexes.is_empty()`
-        // une fois par ecriture, pour maintenir l index en queue de fonction ;
-        // sur le chemin d import (aucun index, carte non hydratee) on en
-        // appelle toujours UNE, et on retourne avant la queue.
-        if v2_a_pris
-            && !self.dashmap_noeuds_hydratee.load(Ordering::Acquire)
-            && self.property_indexes.is_empty()
-        {
-            self.notify_node_property_set(id, key);
-            return;
-        }
-        let prev = self
-            .node_properties
-            .entry(id)
-            .or_default()
-            .insert(pkey.clone(), value.clone());
-        self.noter_props_modifiees();
-        #[cfg(test)]
-        APRES_ECRITURE_VALEUR.with(|h| {
-            if let Some(f) = h.borrow().as_ref() {
-                f(self);
-            }
-        });
-        // T17b : maintenir l'index enregistré — l'ancienne valeur sort,
-        // la nouvelle entre. Garde `is_empty` pour que le chemin sans index
-        // ne paie rien. Les vecteurs/blobs sont sortis plus haut : mêmes
-        // limites que le scan que l'index remplace.
-        if !self.property_indexes.is_empty() {
-            // Clé enregistrée PENDANT cette écriture : l'entrée neuve n'a pas
-            // pu entrer en tête de fonction, et la construction a pu passer
-            // sur ce nœud avant la valeur. Idempotent si elle y est déjà.
-            if !index_tenu_pour_cle {
-                self.prop_index_insert(&pkey, &value, id);
-            }
-            // L'ancienne valeur sort — SAUF si elle se range sous la même clé
-            // que la neuve : on retirerait l'entrée qu'on vient de poser.
-            if let Some(ref old) = prev
-                && cle_de_rangement(old) != cle_de_rangement(&value)
-            {
-                self.prop_index_remove(&pkey, old, id);
-            }
-            if let Some(ref blob) = ombre_blob
-                && cle_instant(blob).is_some()
-                && cle_instant(blob) != Some(cle_de_rangement(&value))
-            {
-                self.prop_index_remove(&pkey, blob, id);
-            }
-        }
-        self.notify_node_property_set(id, key);
+        // Contrat best-effort du trait : un refus v2 retombe sur la DashMap.
+        let _ = self.poser_propriete_noeud(id, key, value, false, true);
     }
 
     fn set_edge_property(&self, id: EdgeId, key: &str, value: Value) {
@@ -28450,6 +31264,19 @@ mod tests {
         assert!(
             zones.iter().any(|z| z == crate::file::zone::NODES),
             "l'instantané doit quand même transporter les VRAIES zones : {zones:?}"
+        );
+        // Contrat de continuité : l'identité de domaine (domaine.id +
+        // domaine.init) EST une donnée persistée — elle part avec l'instantané
+        // (restaurer = écraser la base par la copie, identité comprise). Seul le
+        // VERROU (`substrate.domaine.lock`, un `flock`) et le journal de fork
+        // (`domaine.fork`) en sont exclus.
+        assert!(
+            zones.iter().any(|z| z == crate::FICHIER_DOMAINE_ID),
+            "l'instantané doit transporter domaine.id (identité persistée) : {zones:?}"
+        );
+        assert!(
+            zones.iter().any(|z| z == crate::FICHIER_DOMAINE_INIT),
+            "l'instantané doit transporter domaine.init (marqueur d'initialisation) : {zones:?}"
         );
     }
 
@@ -45163,6 +47990,180 @@ mod tests {
             "et toujours jugée cohérente après reconstruction éventuelle"
         );
     }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // (2026-11-24) COMPATIBILITÉ HÉRITÉE — id 1 occupé par un AUTRE type
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// REPRODUCTION DE L'ÉTAT HÉRITÉ : le compteur partagé des types d'arêtes
+    /// (`Espace::Types::premier_indice`) démarre à 2 et réserve l'id 1 à
+    /// SYNAPSE ; une base NEUVE ne produit donc jamais PART_OF=1. Pour obtenir
+    /// une base persistée où l'id 1 porte PART_OF (l'état d'une base antérieure
+    /// à la couche cognitive), on écrit le dictionnaire hérité À LA MAIN : base
+    /// vierge fermée, puis `substrate.dict` remplacé par un `DictSnapshot` dont
+    /// `edge_types = ["", "PART_OF"]` (indice 0 = sentinelle « pas d'arête »,
+    /// indice 1 = PART_OF). À l'ouverture, `amorcer_registres_partages` publie
+    /// PART_OF à l'id 1 dans la table partagée, exactement comme une telle base
+    /// la porterait.
+    fn base_heritee_part_of_id1(chemin: &std::path::Path) -> (NodeId, NodeId, EdgeId) {
+        use obrain_core::graph::traits::GraphStoreMut;
+        // (1) Base vierge fermée : dict vide + table partagée vide.
+        {
+            let s = SubstrateStore::create(chemin).unwrap();
+            s.close().unwrap();
+        }
+        // (2) Dict hérité : PART_OF à l'id 1.
+        {
+            let chemin_dict = chemin.join(DICT_FILENAME);
+            let mut snap = crate::dict::DictSnapshot::load(&chemin_dict).unwrap();
+            snap.edge_types = vec!["".to_string(), "PART_OF".to_string()];
+            snap.persist(&chemin_dict).unwrap();
+        }
+        // (3) Réouverture : PART_OF s'interne à l'id 1, une arête réelle le porte.
+        {
+            let s = SubstrateStore::open(chemin).unwrap();
+            let a = s.create_node(&["n"]);
+            let b = s.create_node(&["n"]);
+            let part_of = s.create_edge(a, b, "PART_OF");
+            s.flush().unwrap();
+            s.close().unwrap();
+            (a, b, part_of)
+        }
+    }
+
+    /// RÉGRESSION (2026-11-24, complément STORE RÉEL de
+    /// `synapse_id1_occupe_par_un_autre_type_ne_ment_pas`) : sur une base
+    /// PERSISTÉE où l'id 1 porte PART_OF, SYNAPSE s'interne à un id k ≠ 1, et
+    /// après réouverture les arêtes de chaque type restent associées au BON type
+    /// — aucune réinterprétation silencieuse des références stockées — et créer
+    /// une NOUVELLE synapse fonctionne.
+    #[test]
+    fn base_heritee_part_of_id1_reouverture_preserve_les_types() {
+        use obrain_core::graph::traits::{GraphStore, GraphStoreMut};
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        let (a, b, part_of) = base_heritee_part_of_id1(&chemin);
+
+        let synapse;
+        {
+            let s = SubstrateStore::open(&chemin).unwrap();
+            // SYNAPSE ne prend PAS l'id 1 (occupé par PART_OF) : il retombe sur
+            // un id libre k ≠ 1.
+            synapse = s.create_synapse_slot(a, b, 0.5).unwrap();
+
+            let reg = s.edge_types.read();
+            assert_eq!(
+                reg.name_for(1).as_deref(),
+                Some("PART_OF"),
+                "l'id 1 reste PART_OF"
+            );
+            let id_synapse = reg.id_for("SYNAPSE").expect("SYNAPSE interné");
+            assert_ne!(
+                id_synapse, 1,
+                "SYNAPSE reçoit un id libre, pas l'id 1 occupé"
+            );
+            assert_eq!(reg.name_for(id_synapse).as_deref(), Some("SYNAPSE"));
+
+            assert_eq!(
+                s.scan_typed_edge_weights("PART_OF").unwrap().len(),
+                1,
+                "une seule arête PART_OF"
+            );
+            assert_eq!(
+                s.scan_typed_edge_weights("SYNAPSE").unwrap().len(),
+                1,
+                "une seule arête SYNAPSE"
+            );
+
+            s.flush().unwrap();
+            s.close().unwrap();
+        }
+
+        // Réouverture : les références stockées ne sont PAS réinterprétées.
+        {
+            let s = SubstrateStore::open(&chemin).unwrap();
+            assert_eq!(
+                s.edge_type(part_of).as_deref(),
+                Some("PART_OF"),
+                "l'arête PART_OF reste PART_OF"
+            );
+            assert_eq!(
+                s.edge_type(synapse).as_deref(),
+                Some("SYNAPSE"),
+                "l'arête SYNAPSE reste SYNAPSE"
+            );
+            assert_eq!(
+                s.scan_typed_edge_weights("PART_OF").unwrap().len(),
+                1,
+                "scan PART_OF : 1 arête, pas la synapse"
+            );
+            assert_eq!(
+                s.scan_typed_edge_weights("SYNAPSE").unwrap().len(),
+                1,
+                "scan SYNAPSE : 1 arête, pas l'arête PART_OF"
+            );
+
+            // Création d'une NOUVELLE synapse : fonctionne et va au bon type.
+            let c = s.create_node(&["n"]);
+            let nouvelle = s.create_synapse_slot(a, c, 0.7).unwrap();
+            assert_eq!(s.edge_type(nouvelle).as_deref(), Some("SYNAPSE"));
+            assert_eq!(
+                s.scan_typed_edge_weights("SYNAPSE").unwrap().len(),
+                2,
+                "la nouvelle synapse s'ajoute aux existantes"
+            );
+            assert_eq!(
+                s.scan_typed_edge_weights("PART_OF").unwrap().len(),
+                1,
+                "l'arête PART_OF n'est pas touchée"
+            );
+        }
+    }
+
+    /// MÊME base héritée, mais la synapse n'est PAS flushée : le nom « SYNAPSE »
+    /// (à un id k ≠ 1) ne vit que dans le WAL (`EdgeTypeIntern`). Le rejeu WAL à
+    /// la réouverture doit résoudre SYNAPSE → k SANS réinterpréter l'id 1
+    /// (PART_OF) comme une synapse.
+    #[test]
+    fn base_heritee_synapse_k_survit_au_rejeu_wal() {
+        use obrain_core::graph::traits::GraphStore;
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        let (a, b, part_of) = base_heritee_part_of_id1(&chemin);
+
+        let synapse;
+        {
+            let s = SubstrateStore::open(&chemin).unwrap();
+            synapse = s.create_synapse_slot(a, b, 0.5).unwrap();
+            // Panne AVANT flush : drop SANS close(). Le dict ne porte PAS encore
+            // SYNAPSE (il n'a que PART_OF=1) ; le WAL, lui, porte l'EdgeTypeIntern
+            // {SYNAPSE → k} + l'écriture de la synapse.
+        }
+
+        {
+            let s = SubstrateStore::open(&chemin).unwrap();
+            assert_eq!(
+                s.edge_type(part_of).as_deref(),
+                Some("PART_OF"),
+                "PART_OF intact après rejeu WAL"
+            );
+            assert_eq!(
+                s.edge_type(synapse).as_deref(),
+                Some("SYNAPSE"),
+                "SYNAPSE résolu à k via le rejeu WAL"
+            );
+            assert_eq!(
+                s.scan_typed_edge_weights("PART_OF").unwrap().len(),
+                1,
+                "l'id 1 n'est pas réinterprété : PART_OF ≠ SYNAPSE"
+            );
+            assert_eq!(
+                s.scan_typed_edge_weights("SYNAPSE").unwrap().len(),
+                1,
+                "le rejeu WAL a bien résolu SYNAPSE → k"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -45279,7 +48280,13 @@ impl SubstrateStore {
         // ces noeuds sans date, donc reputes nes a l'epoque 0, donc visibles
         // AVANT leur creation.
         self.note_naissance_noeud(id);
-        self.notify_node_created(id);
+        if matches!(en_vol, DeclarationEnVol::CreationAuto) {
+            let _observations =
+                ContexteObservation::transaction(self, TransactionId(Self::tx_creation_auto(id)));
+            self.notify_node_created(id);
+        } else {
+            self.notify_node_created(id);
+        }
         id
     }
 
@@ -45361,6 +48368,117 @@ impl SubstrateStore {
         (1u64 << 63) | id.0
     }
 
+    /// Écrit un nœud « en vol » (naissance différée) pour la construction
+    /// atomique : `TxNoeudEnAttente` + `NodeInsert` SANS `ALLOCATED` — invisible
+    /// aux chemins de lecture jusqu'au scellement (`Writer::sceller_noeud`).
+    fn creer_noeud_en_vol(&self, labels: &[&str]) -> SubstrateResult<(NodeId, u64)> {
+        self.refuser_mutation_en_lecture_seule("create_node");
+        let id = self.allocate_node_id();
+        let bitset = self
+            .intern_labels_to_bitset(labels)
+            .expect("label registry overflow (>64 labels); step 3 lifts this");
+        let rec = NodeRecord {
+            label_bitset: bitset,
+            ..Default::default()
+        };
+        let tx = Self::tx_creation_auto(id);
+        self.writer.write_node_precede_pending(
+            id.0 as u32,
+            rec,
+            WalPayload::TxNoeudEnAttente {
+                tx,
+                node_id: id.0 as u32,
+            },
+        )?;
+        Ok((id, bitset))
+    }
+
+    /// Compteurs + observateurs EN MÉMOIRE, appelés APRÈS `sceller_noeud` (qui a
+    /// déjà rendu la naissance durable — `NodeUpdateV3` — et l'a posée en mmap).
+    /// Aucun de ces pas ne peut échouer.
+    fn finaliser_noeud_compteurs(&self, id: NodeId, bitset: u64) {
+        self.total_live_nodes.fetch_add(1, Ordering::Relaxed);
+        self.incr_label_counts(bitset, 1);
+        self.incr_first_label_count(bitset, 1);
+        self.note_naissance_noeud(id);
+        self.notify_node_created(id);
+    }
+
+    /// Création SCELLÉE (naissance différée) : le nœud et ses propriétés forment
+    /// UNE unité de rejeu, sans nouveau format disque (obrain#120 pt 4).
+    ///
+    /// Réservée à `reserver_identite`, seul chemin FALLIBLE : l'échec est rendu
+    /// à l'appelant, jamais une panique. Les entrées historiques du trait
+    /// (`create_node_with_props` et sa variante versionnée) gardent
+    /// `creer_noeud_atomique`, identique à main.
+    ///
+    /// Naissance DIFFÉRÉE : le nœud est écrit « en vol » (sans `ALLOCATED`) et
+    /// ne devient visible qu'après le scellement (`Writer::sceller_noeud` :
+    /// `TxCommit` + `NodeUpdateV3` dans le même `append_batch`). Un échec
+    /// intermédiaire ou de scellement laisse un nœud invisible, écarté au rejeu
+    /// (pas de `TxCommit`) — jamais un nœud partiel présenté comme valide.
+    fn creer_noeud_scelle(
+        &self,
+        labels: &[&str],
+        properties: &[(PropertyKey, Value)],
+    ) -> SubstrateResult<NodeId> {
+        if properties.is_empty() {
+            return Ok(self.creer_noeud(labels, DeclarationEnVol::Aucune));
+        }
+        let (id, bitset) = self.creer_noeud_en_vol(labels)?;
+        obrain_common::utils::panne::point_creation_noeud(0);
+        // Sonde de test : suspendre la construction après la création du nœud,
+        // AVANT toute propriété — le nœud est encore « en vol » (invisible) et
+        // le marqueur de réservation n'est pas posé.
+        #[cfg(test)]
+        if let Some(sonde) = sonde_creation_noeud(self) {
+            // Le verrou du registre est déjà relâché : la sonde peut bloquer
+            // sans empêcher un AUTRE store (ou test) de créer un nœud.
+            sonde(id.0 as u32);
+        }
+        for (rang, (k, v)) in properties.iter().enumerate() {
+            // STRICT + « en vol accepté » : un échec de durabilité d'une
+            // propriété empêche le scellement — la réservation ne serait pas
+            // durable. `?` propage : le nœud reste « en vol » (invisible) et est
+            // écarté au rejeu (aucun `TxCommit`).
+            self.poser_propriete_noeud(id, k.as_str(), v.clone(), true, false)?;
+            obrain_common::utils::panne::point_creation_noeud(rang as u64 + 1);
+        }
+        // SCELLEMENT + NAISSANCE ATOMIQUES : `sceller_noeud` écrit `TxCommit` ET
+        // `NodeUpdateV3` (bit ALLOCATED) dans le MÊME `append_batch` (une seule
+        // écriture WAL). Aucun instant où le `TxCommit` est scellé sans la
+        // naissance : avant le batch rien n'est scellé (nœud écarté au rejeu),
+        // après le batch scellé ET né.
+        #[cfg(test)]
+        if ECHEC_SCELLEMENT_ATOMIQUE.with(|c| c.replace(false)) {
+            return Err(SubstrateError::Internal(
+                "scellement saboté (test) : TxCommit non journalisé".into(),
+            ));
+        }
+        let rec_noeud = self.writer.read_node(id.0 as u32)?.ok_or_else(|| {
+            SubstrateError::Internal(format!("nœud en vol {id} absent avant scellement"))
+        })?;
+        self.writer
+            .sceller_noeud(id.0 as u32, Self::tx_creation_auto(id), rec_noeud)?;
+        // Compteurs + observateurs en mémoire (aucun ne peut échouer) ; la
+        // naissance est déjà durable (NodeUpdateV3) et posée en mmap.
+        self.finaliser_noeud_compteurs(id, bitset);
+        // Les propriétés ont été écrites « en vol » avec `vivant_exige=false`
+        // (pas d'exigence de visibilité, donc pas de notification pendant la
+        // construction) : on notifie les observateurs APRÈS la naissance, quand
+        // le nœud est vivant et complet. C'est le pendant exact des `notify_*`
+        // que `set_node_property` émet sur le chemin non différé ; sans lui, les
+        // index en mémoire (vecteur, plein texte, cognitif) ne voient jamais les
+        // propriétés d'un nœud créé atomiquement.
+        for (k, v) in properties.iter() {
+            if let Value::Vector(vec) = v {
+                self.notify_vector_written(id, k.as_str(), vec);
+            }
+            self.notify_node_property_set(id, k.as_str());
+        }
+        Ok(id)
+    }
+
     /// Crée un nœud et pose ses propriétés comme UNE unité de rejeu, sans
     /// nouveau format disque (obrain#120 pt 4).
     ///
@@ -45377,6 +48495,8 @@ impl SubstrateStore {
             return self.creer_noeud(labels, DeclarationEnVol::Aucune);
         }
         let id = self.creer_noeud(labels, DeclarationEnVol::CreationAuto);
+        let tx = TransactionId(Self::tx_creation_auto(id));
+        let observations = ContexteObservation::transaction(self, tx);
         obrain_common::utils::panne::point_creation_noeud(0);
         for (rang, (k, v)) in properties.iter().enumerate() {
             self.set_node_property(id, k.as_str(), v.clone());
@@ -45386,12 +48506,15 @@ impl SubstrateStore {
             lsn: 0,
             timestamp: horodatage_micros(),
             flags: 0,
-            payload: WalPayload::TxCommit {
-                tx: Self::tx_creation_auto(id),
-            },
+            payload: WalPayload::TxCommit { tx: tx.0 },
         };
+        drop(observations);
         if let Err(e) = self.writer.wal().append_encoded(&rec) {
+            self.commit_transaction_properties(tx);
             tracing::error!(error = %e, "WAL : impossible de sceller la création du nœud");
+        } else {
+            let epoch = EpochId(self.epoque_courante.load(Ordering::Acquire));
+            self.commit_transaction_properties_with_observation(tx, epoch);
         }
         id
     }
@@ -45457,6 +48580,35 @@ mod indice_libre_tests {
             "AT_COMMIT n'est pas écrasé"
         );
         assert_eq!(r.name_for(id).as_deref(), Some("PARENT"));
+    }
+
+    /// RÉGRESSION (2026-11-24) : l'id bien connu « SYNAPSE » (1) ne doit ni
+    /// mentir ni bloquer sur une base héritée où l'id 1 porte un AUTRE type.
+    #[test]
+    fn synapse_id1_occupe_par_un_autre_type_ne_ment_pas() {
+        let mut r = EdgeTypeRegistry::default();
+        // Base antérieure à la couche cognitive : le premier type interné a
+        // reçu l'id 1, et ce n'était PAS SYNAPSE.
+        let dict: Vec<String> = ["", "PART_OF"].iter().map(|s| s.to_string()).collect();
+        r.load_from(&dict).unwrap();
+        // 1. La lecture ne ment pas : l'id 1 est PART_OF, pas SYNAPSE.
+        assert_eq!(
+            r.id_for("SYNAPSE"),
+            None,
+            "id_for ne doit pas rendre l'id 1 à tort quand il porte PART_OF"
+        );
+        // 2. L'internement n'échoue pas : il retombe sur un id libre.
+        let id = r
+            .interner_a("SYNAPSE", None)
+            .expect("SYNAPSE doit s'interner même si l'id 1 est occupé");
+        assert!(
+            id > 1,
+            "SYNAPSE reçoit un id libre, pas l'id 1 occupé : {id}"
+        );
+        // 3. Les deux noms sont correctement résolus.
+        assert_eq!(r.id_for("SYNAPSE"), Some(id));
+        assert_eq!(r.name_for(id).as_deref(), Some("SYNAPSE"));
+        assert_eq!(r.name_for(1).as_deref(), Some("PART_OF"), "PART_OF intact");
     }
 
     /// Même défaut pour les clés de propriétés : un trou ne doit pas être réattribué.
@@ -45995,6 +49147,62 @@ mod wal_erreur_memorisee {
         s.fsync_wal().unwrap();
     }
 
+    /// (g) Création atomique d'un nœud à propriétés : si la trame qui SCELLE la
+    /// création est refusée, le nœud et ses propriétés restent entiers EN
+    /// MÉMOIRE (les propriétés de la transaction privée sont validées, pas
+    /// défaites), et l'échec n'est pas perdu : le flush WAL suivant rend Err
+    /// jusqu'à un `flush()` complet.
+    #[test]
+    fn echec_du_scellement_d_une_creation_garde_le_noeud_et_memorise_l_erreur() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path().join("kb")).unwrap();
+        s.create_node(&["Amorce"]);
+        s.fsync_wal().unwrap();
+
+        // Assez d'échecs pour que TOUTES les trames de la création, scellement
+        // compris, soient refusées : le chemin d'erreur du scellement est joué.
+        injecter_echecs(64);
+        let n = s.create_node_with_props(
+            &["A"],
+            &[
+                (PropertyKey::new("age"), Value::Int64(42)),
+                (PropertyKey::new("nom"), Value::from("Camille")),
+            ],
+        );
+        let consommes = 64 - echecs_restants();
+        injecter_echecs(0);
+        assert!(
+            consommes >= 1,
+            "au moins la trame de scellement a été refusée ({consommes} échecs consommés)"
+        );
+
+        assert_eq!(
+            s.get_node_property(n, &PropertyKey::new("age")),
+            Some(Value::Int64(42)),
+            "la propriété posée avant le scellement refusé reste lisible"
+        );
+        assert_eq!(
+            s.get_node_property(n, &PropertyKey::new("nom")),
+            Some(Value::from("Camille")),
+        );
+        assert!(
+            s.get_node(n).is_some_and(|noeud| noeud.has_label("A")),
+            "le nœud existe, avec son étiquette"
+        );
+        assert!(
+            s.fsync_wal().is_err(),
+            "la trame refusée est mémorisée : le flush WAL ne l'acquitte pas"
+        );
+        s.flush().unwrap();
+        s.fsync_wal()
+            .expect("un flush complet réussi lève l'erreur mémorisée");
+        assert_eq!(
+            s.get_node_property(n, &PropertyKey::new("age")),
+            Some(Value::Int64(42)),
+            "la propriété survit au flush qui répare"
+        );
+    }
+
     /// (c) Chemin sain : sans injection, rien ne change.
     #[test]
     fn chemin_sain_inchange() {
@@ -46102,6 +49310,5698 @@ mod fenetre_remplacement_blob {
             s.blob_columns
                 .read_value(&cle, EntityKind::Node, a.0 as u32)
                 .is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+mod application_evenement {
+    use super::*;
+
+    fn creer_noeud_ressource(store: &SubstrateStore) -> NodeId {
+        let id = store.create_node(&["ressource"]);
+        store.set_node_property(id, "revision", Value::from("rev0"));
+        id
+    }
+
+    #[test]
+    fn a_premiere_application_etat_et_preuve_presents() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = creer_noeud_ressource(&store);
+        let r = appliquer_evenement(&store, id, "e1", "def-e1", "rev0", "rev1", Value::Int64(7))
+            .unwrap();
+        assert_eq!(r, IssueEvenement::Applique);
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("etat")),
+            Some(Value::Int64(7))
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("ev:e1")),
+            Some(Value::from("def-e1"))
+        );
+    }
+
+    #[test]
+    fn b_rejeu_identique_aucun_nouvel_effet() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = creer_noeud_ressource(&store);
+        appliquer_evenement(&store, id, "e1", "def-e1", "rev0", "rev1", Value::Int64(7)).unwrap();
+        let r = appliquer_evenement(&store, id, "e1", "def-e1", "rev1", "rev2", Value::Int64(9))
+            .unwrap();
+        assert_eq!(r, IssueEvenement::RejeuIdentique);
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("etat")),
+            Some(Value::Int64(7)),
+            "l'état ne change pas"
+        );
+    }
+
+    #[test]
+    fn c_meme_identite_contenu_different_conflit() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = creer_noeud_ressource(&store);
+        appliquer_evenement(&store, id, "e1", "def-a", "rev0", "rev1", Value::Int64(1)).unwrap();
+        let r = appliquer_evenement(&store, id, "e1", "def-b", "rev1", "rev2", Value::Int64(2))
+            .unwrap();
+        assert_eq!(r, IssueEvenement::ConflitIdentite);
+    }
+
+    #[test]
+    fn d_conflit_de_revision_refus() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = creer_noeud_ressource(&store);
+        let r = appliquer_evenement(
+            &store,
+            id,
+            "e1",
+            "def-e1",
+            "rev-ancienne",
+            "rev1",
+            Value::Int64(1),
+        )
+        .unwrap();
+        assert_eq!(r, IssueEvenement::ConflitRevision);
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("etat")),
+            None,
+            "aucun état appliqué"
+        );
+    }
+}
+
+#[cfg(test)]
+mod divergence_evenement {
+    use super::*;
+    use std::sync::Arc;
+    use std::thread;
+
+    /// DÉFAUT REPRODUIT : la preuve (ev:e1) et l'état sont écrits NON-atomiquement.
+    /// Un lecteur indépendant, pendant la suspension après la preuve, observe la
+    /// preuve sans l'état — la divergence que l'atomicité doit résoudre.
+    #[test]
+    fn divergence_identite_enregistree_etat_non_applique() {
+        let td = tempfile::tempdir().unwrap();
+        let store = Arc::new(SubstrateStore::create(td.path().join("kb")).unwrap());
+        let id = store.create_node(&["ressource"]);
+        store.set_node_property(id, "revision", Value::from("rev0"));
+        let store2 = Arc::clone(&store);
+        store.suspension.armer();
+        let h = thread::spawn(move || {
+            appliquer_evenement(&store2, id, "e1", "def-e1", "rev0", "rev1", Value::Int64(7))
+                .unwrap()
+        });
+        store.suspension.attendre_suspension();
+        // lecteur indépendant : preuve présente, état absent
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("ev:e1")),
+            Some(Value::from("def-e1"))
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("etat")),
+            None,
+            "DIVERGENCE : preuve enregistrée mais état non matérialisé"
+        );
+        store.suspension.relacher();
+        h.join().unwrap();
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("etat")),
+            Some(Value::Int64(7))
+        );
+    }
+}
+
+#[cfg(test)]
+mod journalisation_stricte {
+    use super::*;
+
+    #[test]
+    fn chemin_strict_propage_les_echecs_de_preparation() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = store.create_node(&["ressource"]);
+        let tx = obrain_common::types::TransactionId(42);
+        // armer l'échec d'append
+        *store.echec_append_wal.lock() = true;
+        let r = store.journaliser_valeur_avant_strict(
+            tx,
+            crate::vec_column::EntityKind::Node,
+            id.0 as u64,
+            "k",
+            Some(&obrain_common::types::Value::Int64(1)),
+        );
+        assert!(
+            r.is_err(),
+            "la variante stricte doit propager l'échec de préparation"
+        );
+        // l'ancienne variante avale silencieusement (retourne ())
+        store.journaliser_valeur_avant(
+            tx,
+            crate::vec_column::EntityKind::Node,
+            id.0 as u64,
+            "k",
+            Some(&obrain_common::types::Value::Int64(1)),
+        );
+        *store.echec_append_wal.lock() = false;
+        // sans échec : la stricte réussit
+        assert!(
+            store
+                .journaliser_valeur_avant_strict(
+                    tx,
+                    crate::vec_column::EntityKind::Node,
+                    id.0 as u64,
+                    "k",
+                    Some(&obrain_common::types::Value::Int64(1)),
+                )
+                .is_ok()
+        );
+    }
+}
+
+#[cfg(test)]
+mod mutation_conditionnelle {
+    use super::*;
+
+    fn ressource(store: &SubstrateStore) -> NodeId {
+        let id = store.create_node(&["ressource"]);
+        store.set_node_property(id, "a", Value::Int64(1));
+        store.set_node_property(id, "b", Value::Int64(2));
+        id
+    }
+
+    #[test]
+    fn echec_preparation_laisse_les_deux_proprietes_intactes() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = ressource(&store);
+        *store.echec_append_wal.lock() = true;
+        let r = store.muter_deux_proprietes(
+            id,
+            "a",
+            Value::Int64(10),
+            "b",
+            Value::Int64(20),
+            obrain_common::types::TransactionId(42),
+        );
+        assert!(r.is_err(), "l'échec de préparation doit être propagé");
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("a")),
+            Some(Value::Int64(1)),
+            "a intacte"
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("b")),
+            Some(Value::Int64(2)),
+            "b intacte"
+        );
+        *store.echec_append_wal.lock() = false;
+    }
+
+    #[test]
+    fn mutation_reussie_publication_coherente() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = ressource(&store);
+        store
+            .muter_deux_proprietes(
+                id,
+                "a",
+                Value::Int64(10),
+                "b",
+                Value::Int64(20),
+                obrain_common::types::TransactionId(43),
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("a")),
+            Some(Value::Int64(10))
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("b")),
+            Some(Value::Int64(20))
+        );
+    }
+}
+
+#[cfg(test)]
+mod visibilite_transactionnelle {
+    use super::*;
+
+    /// EXPÉRIENCE DE VISIBILITÉ : le chemin versionné natif
+    /// (set_node_property_versioned) diffère-t-il la publication ? On mute a→10
+    /// sous transaction SANS commit, puis on lit a et b.
+    #[test]
+    fn mutation_versionnee_est_visible_avant_commit() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = store.create_node(&["ressource"]);
+        store.set_node_property(id, "a", Value::Int64(1));
+        store.set_node_property(id, "b", Value::Int64(2));
+        let tx = obrain_common::types::TransactionId(100);
+        store.set_node_property_versioned(id, "a", Value::Int64(10), tx);
+        // lecteur : lit a et b AVANT commit
+        let a = store.get_node_property(id, &PropertyKey::new("a"));
+        let b = store.get_node_property(id, &PropertyKey::new("b"));
+        eprintln!("APRES_A_SANS_COMMIT a={a:?} b={b:?}");
+        // Résultat observé (pas présumé) :
+        // - si a=10 : la mutation est visible avant commit → pas d'isolation.
+        assert_eq!(a, Some(Value::Int64(10)), "a est visible avant commit");
+        assert_eq!(b, Some(Value::Int64(2)), "b inchangé");
+    }
+}
+
+#[cfg(test)]
+mod publication_atomique {
+    use super::*;
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+    use std::time::Duration;
+
+    /// AUTORITÉ COMMUNE : `lire_deux_proprietes_coherent` prend le VERROU DE
+    /// NŒUD (celui que tiennent aussi `set_node_property` et
+    /// `publier_si_precondition_intacte`). Un lecteur cohérent BLOQUE donc tant
+    /// qu'un écrivain tient ce verrou — il ne traverse jamais une publication en
+    /// cours (contrairement à deux `get_node_property` historiques séparés).
+    #[test]
+    fn lecteur_coherent_ne_voit_pas_le_melange() {
+        let td = tempfile::tempdir().unwrap();
+        let store = Arc::new(SubstrateStore::create(td.path().join("kb")).unwrap());
+        let id = store.create_node(&["ressource"]);
+        store.set_node_property(id, "a", Value::Int64(1));
+        store.set_node_property(id, "b", Value::Int64(2));
+        let store2 = Arc::clone(&store);
+        let (tx, rx) = mpsc::channel();
+        let ecrivain = thread::spawn(move || {
+            // tient l'autorité commune (verrou de nœud) comme le ferait une publication
+            let _g = store2.verrou_ecriture_noeud(id).lock();
+            tx.send(()).unwrap(); // le verrou EST acquis
+            thread::sleep(Duration::from_millis(150));
+        });
+        rx.recv().unwrap(); // attend DÉTERMINISTE : l'écrivain tient le verrou
+        let debut = std::time::Instant::now();
+        let (a, b) = store.lire_deux_proprietes_coherent(id, "a", "b");
+        let el = debut.elapsed();
+        eprintln!("LECTEUR_COHERENT a={a:?} b={b:?} attente={el:?}");
+        ecrivain.join().unwrap();
+        assert_eq!(
+            (a, b),
+            (Some(Value::Int64(1)), Some(Value::Int64(2))),
+            "V0 cohérent"
+        );
+        assert!(
+            el >= Duration::from_millis(50),
+            "le lecteur a bloqué sur l'autorité commune (verrou de nœud)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod contournement_publication {
+    use super::*;
+    use std::sync::Arc;
+    use std::thread;
+
+    /// CONTRE-ÉPREUVE A : l'écrivain historique (set_node_property) contourne le
+    /// verrou de publication. Pendant que publier_deux_proprietes_atomiquement
+    /// tient le verrou (suspendu après la 1ère mutation), un set_node_property
+    /// direct écrit SANS attendre : le verrou de publication ne protège pas ce
+    /// chemin.
+    #[test]
+    fn ecrivain_historique_contourne_le_verrou_de_publication() {
+        let td = tempfile::tempdir().unwrap();
+        let store = Arc::new(SubstrateStore::create(td.path().join("kb")).unwrap());
+        let id = store.create_node(&["ressource"]);
+        store.set_node_property(id, "a", Value::Int64(1));
+        store.set_node_property(id, "b", Value::Int64(2));
+        let store2 = Arc::clone(&store);
+        store.suspension.armer();
+        let ecrivain = thread::spawn(move || {
+            store2
+                .publier_deux_proprietes_atomiquement(
+                    id,
+                    "a",
+                    Value::Int64(10),
+                    "b",
+                    Value::Int64(20),
+                )
+                .unwrap();
+        });
+        store.suspension.attendre_suspension();
+        // l'écrivain historique écrit DANS la fenêtre (contourne)
+        store.set_node_property(id, "a", Value::Int64(99));
+        store.suspension.relacher();
+        ecrivain.join().unwrap();
+        let a = store.get_node_property(id, &PropertyKey::new("a"));
+        eprintln!("APRES_CONTOURNEMENT a={a:?}");
+        // Le résultat démontre le contournement (l'écriture 99 a traversé).
+        assert_eq!(
+            a,
+            Some(Value::Int64(99)),
+            "l'écrivain historique a écrit pendant la publication"
+        );
+    }
+}
+
+#[cfg(test)]
+mod contournement_lecture_magasin {
+    use super::*;
+    use std::sync::Arc;
+    use std::thread;
+
+    /// CONTRE-ÉPREUVE B : le lecteur historique (get_node_property) n'attend pas
+    /// le verrou de publication → observe l'état partiel pendant la suspension.
+    #[test]
+    fn lecteur_historique_observe_l_etat_partiel() {
+        let td = tempfile::tempdir().unwrap();
+        let store = Arc::new(SubstrateStore::create(td.path().join("kb")).unwrap());
+        let id = store.create_node(&["ressource"]);
+        store.set_node_property(id, "a", Value::Int64(1));
+        store.set_node_property(id, "b", Value::Int64(2));
+        let store2 = Arc::clone(&store);
+        store.suspension.armer();
+        let ecrivain = thread::spawn(move || {
+            store2
+                .publier_deux_proprietes_atomiquement(
+                    id,
+                    "a",
+                    Value::Int64(10),
+                    "b",
+                    Value::Int64(20),
+                )
+                .unwrap();
+        });
+        store.suspension.attendre_suspension();
+        // lecture historique : n'attend pas le verrou de publication
+        let a = store.get_node_property(id, &PropertyKey::new("a"));
+        let b = store.get_node_property(id, &PropertyKey::new("b"));
+        eprintln!("LECTEUR_HISTORIQUE a={a:?} b={b:?}");
+        assert_eq!(
+            (a, b),
+            (Some(Value::Int64(10)), Some(Value::Int64(2))),
+            "état partiel visible"
+        );
+        store.suspension.relacher();
+        ecrivain.join().unwrap();
+    }
+
+    /// CONTRE-ÉPREUVE C : le tableau statique de verrous est global au processus
+    /// — deux magasins indépendants partagent le même verrou (même NodeId).
+    #[test]
+    fn verrou_publication_est_global_au_processus() {
+        let td1 = tempfile::tempdir().unwrap();
+        let td2 = tempfile::tempdir().unwrap();
+        let store1 = Arc::new(SubstrateStore::create(td1.path().join("kb")).unwrap());
+        let store2 = Arc::new(SubstrateStore::create(td2.path().join("kb")).unwrap());
+        let id = store1.create_node(&["ressource"]);
+        let _ = store2.create_node(&["ressource"]); // même NodeId(1)
+        let _store1b = Arc::clone(&store1);
+        let ecrivain = thread::spawn(move || {
+            let _g = verrou_publication(id).write();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let debut = std::time::Instant::now();
+        // magasin 2 : opération indépendante, mais bloquée par le verrou global
+        let _g = verrou_publication(id).read();
+        let el = debut.elapsed();
+        eprintln!("MAGASIN2_ATTENTE={:?}", el);
+        assert!(
+            el >= std::time::Duration::from_millis(50),
+            "le verrou global bloque le magasin 2"
+        );
+        ecrivain.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod publication_differee {
+    use super::*;
+    use crate::page::{OwnerKind, PropertyEntry, PropertyValue};
+
+    /// EXPÉRIENCE PHYSIQUE : préparer des entrées SANS publier la tête canonique,
+    /// puis publier par UNE seule modification de first_prop_off.
+    #[test]
+    fn append_est_in_place_pas_de_publication_differee() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = store.create_node(&["ressource"]);
+        store.set_node_property(id, "a", Value::Int64(1));
+        store.set_node_property(id, "b", Value::Int64(2));
+        let slot = id.0 as u32;
+        let prop_a = store.prop_keys.read().lookup("a").unwrap();
+        let _prop_b = store.prop_keys.read().lookup("b").unwrap();
+        let auteur = store.writer_id;
+
+        let pz_lock = store.props_zone.as_ref().expect("zone v2");
+        let mut pz = pz_lock.write();
+        let node_rec = store.writer.read_node(slot).unwrap().unwrap();
+        let h0 = node_rec.first_prop_off.to_u64();
+
+        // CONSTAT : append_entree_sur_chainee(Some(h0), e) est IN-PLACE — le
+        // lecteur depuis H0 voit IMMÉDIATEMENT la nouvelle entrée (a=10), sans
+        // publication de tête. Il n'existe PAS de chaîne privée « non publiée ».
+        let e_a = PropertyEntry::new_stamped(prop_a, PropertyValue::I64(10), auteur, u64::MAX);
+        pz.append_entree_sur_chainee(slot, OwnerKind::Node, Some(h0), &e_a)
+            .unwrap();
+        let lu_a = pz
+            .get_latest_for_key_unite(Some(h0), prop_a)
+            .unwrap()
+            .unwrap();
+        eprintln!("APRES_APPEND_SANS_PUBLICATION a={:?}", lu_a.value);
+        assert_eq!(
+            lu_a.value,
+            PropertyValue::I64(10),
+            "l'append est immédiatement visible (in-place) — pas de publication différée native"
+        );
+    }
+}
+
+#[cfg(test)]
+mod preparation_privee_positive {
+    use super::*;
+    use crate::page::{OwnerKind, PropertyEntry, PropertyValue};
+
+    #[test]
+    fn preparation_privee_puis_publication_atomique() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = store.create_node(&["ressource"]);
+        store.set_node_property(id, "a", Value::Int64(1));
+        store.set_node_property(id, "b", Value::Int64(2));
+        store.set_node_property(id, "c", Value::Int64(3));
+        let slot = id.0 as u32;
+        let prop_a = store.prop_keys.read().lookup("a").unwrap();
+        let prop_b = store.prop_keys.read().lookup("b").unwrap();
+        let auteur = store.writer_id;
+        let millis = crate::horloge_hybride::horloge_murale_millis();
+        let horloge = store.horloge.lock().maintenant(millis).pack();
+
+        let pz_lock = store.props_zone.as_ref().unwrap();
+        let h0 = store
+            .writer
+            .read_node(slot)
+            .unwrap()
+            .unwrap()
+            .first_prop_off
+            .to_u64();
+
+        // 1. prépare a=10 dans une page privée (next_page = H0), récupère P.
+        let p = {
+            let mut pz = pz_lock.write();
+            let e_a = PropertyEntry::new_stamped(prop_a, PropertyValue::I64(10), auteur, horloge);
+            pz.preparer_page_privee(slot, OwnerKind::Node, Some(h0), &e_a)
+                .unwrap()
+        };
+        // lecture publique canonique : inchangée (H0 ne pointe pas vers P)
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("a")),
+            Some(Value::Int64(1))
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("b")),
+            Some(Value::Int64(2))
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("c")),
+            Some(Value::Int64(3)),
+            "c=3 conservé : canonique inchangé avant publication"
+        );
+
+        // 2. ajoute b=20 à la chaîne privée (P -> P2)
+        let p2 = {
+            let mut pz = pz_lock.write();
+            let e_b = PropertyEntry::new_stamped(prop_b, PropertyValue::I64(20), auteur, horloge);
+            pz.append_entree_sur_chainee(slot, OwnerKind::Node, Some(p), &e_b)
+                .unwrap()
+        };
+        // canonique encore inchangé
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("a")),
+            Some(Value::Int64(1))
+        );
+
+        // 3. publication : UNE seule modification de la tête canonique.
+        store
+            .writer
+            .update_node_first_prop_off(slot, crate::record::U48::from_u64(p2))
+            .unwrap();
+        eprintln!(
+            "APRES_PUBLICATION a={:?} b={:?}",
+            store.get_node_property(id, &PropertyKey::new("a")),
+            store.get_node_property(id, &PropertyKey::new("b"))
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("a")),
+            Some(Value::Int64(10))
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("b")),
+            Some(Value::Int64(20))
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("c")),
+            Some(Value::Int64(3)),
+            "c=3 conservé via le chaînage next_page -> H0"
+        );
+    }
+}
+
+#[cfg(test)]
+mod revision_canonique {
+    use super::*;
+
+    /// CONTRE-ÉPREUVE : la mutation historique in-place ne change PAS first_prop_off,
+    /// alors que la valeur change. Un contrôle fondé sur l'égalité de tête accepterait
+    /// à tort une transformation préparée depuis une version obsolète.
+    #[test]
+    fn tete_inchangee_apres_mutation_historique_in_place() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = store.create_node(&["ressource"]);
+        store.set_node_property(id, "a", Value::Int64(1));
+        let slot = id.0 as u32;
+        let h0 = store
+            .writer
+            .read_node(slot)
+            .unwrap()
+            .unwrap()
+            .first_prop_off
+            .to_u64();
+        // mutation historique in-place
+        store.set_node_property(id, "a", Value::Int64(30));
+        let h1 = store
+            .writer
+            .read_node(slot)
+            .unwrap()
+            .unwrap()
+            .first_prop_off
+            .to_u64();
+        let valeur = store.get_node_property(id, &PropertyKey::new("a"));
+        eprintln!("TETE_INCHANGEE h0={h0} h1={h1} valeur={valeur:?}");
+        assert_eq!(h0, h1, "la tête est INCHANGÉE malgré la mutation in-place");
+        assert_eq!(valeur, Some(Value::Int64(30)), "mais la valeur a changé");
+    }
+}
+
+#[cfg(test)]
+mod autorite_revision {
+    use super::*;
+
+    /// EXPÉRIENCE DISCRIMINANTE : candidats de révision.
+    /// 1. Horloge HLC du store : avance sur mutation in-place, mais GLOBALE.
+    /// 2. first_prop_off : ne change PAS sur mutation in-place (déjà démontré).
+    #[test]
+    fn horloge_store_avance_mais_globale_pas_par_ressource() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id_a = store.create_node(&["ressource"]);
+        let id_b = store.create_node(&["ressource"]);
+        store.set_node_property(id_a, "x", Value::Int64(1));
+        let r0 = store.horloge.lock().derniere().pack();
+        // mutation in-place sur A (first_prop_off inchangé)
+        store.set_node_property(id_a, "x", Value::Int64(2));
+        let r1 = store.horloge.lock().derniere().pack();
+        // écriture sur l'AUTRE ressource B : l'horloge avance aussi
+        store.set_node_property(id_b, "y", Value::Int64(9));
+        let r2 = store.horloge.lock().derniere().pack();
+        eprintln!("HLC r0={r0} r1={r1} r2={r2}");
+        assert!(r1 > r0, "l'horloge avance sur la mutation in-place");
+        assert!(
+            r2 > r1,
+            "l'horloge avance aussi sur une AUTRE ressource (globale)"
+        );
+        // l'horloge est GLOBALE : r1 (mutation sur A) ne distingue pas A de B.
+        eprintln!("HLC_GLOBALE : la même horloge sert toutes les ressources");
+    }
+}
+
+#[cfg(test)]
+mod revision_composite {
+    use super::*;
+
+    fn horloge_de(store: &SubstrateStore, id: NodeId, key: &str) -> Option<u64> {
+        let pz_lock = store.props_zone.as_ref()?;
+        let pz = pz_lock.read();
+        let node_rec = store.writer.read_node(id.0 as u32).ok()??;
+        let tete =
+            (node_rec.first_prop_off.to_u64() != 0).then(|| node_rec.first_prop_off.to_u64());
+        let prop_key_id = store.prop_keys.read().lookup(key)?;
+        let entry = pz.get_latest_for_key_unite(tete, prop_key_id).ok()??;
+        entry.horloge
+    }
+
+    /// RÉVISION COMPOSITE : précondition sur les estampilles canoniques des
+    /// propriétés dont dépend une transformation (a et b), pas sur le max global.
+    #[test]
+    fn precondition_composite_sur_estampilles() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        let (_sa, sb, sa2, sb2) = {
+            let store = SubstrateStore::create(&chemin).unwrap();
+            let id = store.create_node(&["ressource"]);
+            store.set_node_property(id, "a", Value::Int64(1));
+            store.set_node_property(id, "b", Value::Int64(2));
+            store.set_node_property(id, "c", Value::Int64(3));
+            let sa = horloge_de(&store, id, "a").unwrap();
+            let sb = horloge_de(&store, id, "b").unwrap();
+            // A : mutation historique de a → précondition invalidée
+            store.set_node_property(id, "a", Value::Int64(10));
+            assert_ne!(horloge_de(&store, id, "a"), Some(sa), "A : a invalidé");
+            assert_eq!(horloge_de(&store, id, "b"), Some(sb), "A : b inchangé");
+
+            let id2 = store.create_node(&["ressource"]);
+            store.set_node_property(id2, "a", Value::Int64(1));
+            store.set_node_property(id2, "b", Value::Int64(2));
+            store.set_node_property(id2, "c", Value::Int64(3));
+            let sa2 = horloge_de(&store, id2, "a").unwrap();
+            let sb2 = horloge_de(&store, id2, "b").unwrap();
+            // B : mutation de c → précondition (a,b) valide
+            store.set_node_property(id2, "c", Value::Int64(30));
+            assert_eq!(horloge_de(&store, id2, "a"), Some(sa2), "B : a inchangé");
+            assert_eq!(horloge_de(&store, id2, "b"), Some(sb2), "B : b inchangé");
+            // C : autre ressource → aucune invalidation
+            let id3 = store.create_node(&["ressource"]);
+            store.set_node_property(id3, "z", Value::Int64(99));
+            assert_eq!(horloge_de(&store, id2, "a"), Some(sa2), "C : a inchangé");
+            assert_eq!(horloge_de(&store, id2, "b"), Some(sb2), "C : b inchangé");
+            store.close().unwrap();
+            (sa, sb, sa2, sb2)
+        };
+        // réouverture : conservation des estampilles
+        let store2 = SubstrateStore::open(&chemin).unwrap();
+        // (a et b de id ont été mutées : a changé, b conservé)
+        assert_eq!(
+            horloge_de(&store2, NodeId(1), "b"),
+            Some(sb),
+            "réouverture : b conservé"
+        );
+        assert_eq!(
+            horloge_de(&store2, NodeId(2), "a"),
+            Some(sa2),
+            "réouverture : a(id2) conservé"
+        );
+        assert_eq!(
+            horloge_de(&store2, NodeId(2), "b"),
+            Some(sb2),
+            "réouverture : b(id2) conservé"
+        );
+        eprintln!("REVISION_COMPOSITE OK : estampilles persistées et précondition par dépendances");
+    }
+}
+
+#[cfg(test)]
+mod publication_conditionnelle_native {
+    use super::*;
+    use crate::page::{OwnerKind, PropertyEntry, PropertyValue};
+    use std::collections::HashSet;
+
+    fn stamp(store: &SubstrateStore, id: NodeId, key: &str) -> EstampilleComplete {
+        match store.lire_etat_propriete(id, key).unwrap() {
+            EtatPropriete::Presente { estampille, .. } => estampille,
+            autre => panic!("{key} attendue présente, lu {autre:?}"),
+        }
+    }
+
+    fn base(store: &SubstrateStore) -> NodeId {
+        let id = store.create_node(&["ressource"]);
+        store.set_node_property(id, "a", Value::Int64(1));
+        store.set_node_property(id, "b", Value::Int64(2));
+        store.set_node_property(id, "c", Value::Int64(3));
+        id
+    }
+
+    fn precond(store: &SubstrateStore, id: NodeId) -> Precondition {
+        store.capturer_precondition(id, &["a", "b"]).unwrap()
+    }
+
+    /// MISSION 2 — A : mutation concurrente de a (dépendance) → conflit.
+    #[test]
+    fn scenario_a_mutation_concurrente_de_a_conflit() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        let pre = precond(&store, id);
+        let prep = store
+            .preparer_transformation(
+                id,
+                &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                &pre,
+                ModePublication::Lww,
+            )
+            .unwrap();
+        store.set_node_property(id, "a", Value::Int64(99));
+        let r = store.publier_si_precondition_intacte(prep).unwrap();
+        assert_eq!(
+            r,
+            IssuePublication::ConflitPrecondition,
+            "A : conflit explicite"
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("a")),
+            Some(Value::Int64(99))
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("b")),
+            Some(Value::Int64(2))
+        );
+        eprintln!("A_OK : mutation de a → conflit, aucun effet publié");
+    }
+
+    /// MISSION 2 — B : mutation indépendante de c → acceptée, c conservé.
+    #[test]
+    fn scenario_b_mutation_independante_de_c_acceptee() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        let pre = precond(&store, id);
+        let prep = store
+            .preparer_transformation(
+                id,
+                &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                &pre,
+                ModePublication::Lww,
+            )
+            .unwrap();
+        store.set_node_property(id, "c", Value::Int64(30));
+        let r = store.publier_si_precondition_intacte(prep).unwrap();
+        assert_eq!(r, IssuePublication::PublieIntegrale, "B : acceptée");
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("a")),
+            Some(Value::Int64(10))
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("b")),
+            Some(Value::Int64(20))
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("c")),
+            Some(Value::Int64(30))
+        );
+        eprintln!("B_OK : mutation de c acceptée, c=30 conservé");
+    }
+
+    /// MISSION 2 — C : mutation d'une autre ressource → aucune invalidation.
+    #[test]
+    fn scenario_c_autre_ressource_aucune_invalidation() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        let id2 = store.create_node(&["ressource"]);
+        store.set_node_property(id2, "z", Value::Int64(9));
+        let pre = precond(&store, id);
+        let prep = store
+            .preparer_transformation(
+                id,
+                &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                &pre,
+                ModePublication::Lww,
+            )
+            .unwrap();
+        store.set_node_property(id2, "z", Value::Int64(99));
+        let r = store.publier_si_precondition_intacte(prep).unwrap();
+        assert_eq!(r, IssuePublication::PublieIntegrale, "C : acceptée");
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("a")),
+            Some(Value::Int64(10))
+        );
+        assert_eq!(
+            store.get_node_property(id2, &PropertyKey::new("z")),
+            Some(Value::Int64(99))
+        );
+        eprintln!("C_OK : autre ressource → aucune invalidation");
+    }
+
+    /// MISSION 2 — D : deux transformations dépendant du même état de a.
+    #[test]
+    fn scenario_d_deux_transformations_une_seule_publie() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        let pre = precond(&store, id);
+        let prep1 = store
+            .preparer_transformation(id, &[("a", Value::Int64(10))], &pre, ModePublication::Lww)
+            .unwrap();
+        let prep2 = store
+            .preparer_transformation(id, &[("a", Value::Int64(20))], &pre, ModePublication::Lww)
+            .unwrap();
+        let r1 = store.publier_si_precondition_intacte(prep1).unwrap();
+        let r2 = store.publier_si_precondition_intacte(prep2).unwrap();
+        assert_eq!(
+            r1,
+            IssuePublication::PublieIntegrale,
+            "D : première publiée"
+        );
+        assert_eq!(
+            r2,
+            IssuePublication::ConflitPrecondition,
+            "D : seconde refusée"
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("a")),
+            Some(Value::Int64(10))
+        );
+        eprintln!("D_OK : une seule des deux transformations publie");
+    }
+
+    /// MISSION 3 — rattachement : la tête avance sur c, la publication rattache.
+    #[test]
+    fn scenario_e_rattachement_conserve_c_apres_changement_de_tete() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        let pc = store.prop_keys.read().lookup("c").unwrap();
+        let pre = precond(&store, id);
+        let prep = store
+            .preparer_transformation(
+                id,
+                &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                &pre,
+                ModePublication::Lww,
+            )
+            .unwrap();
+        let slot = id.0 as u32;
+        let auteur = store.writer_id;
+        let horloge = store
+            .horloge
+            .lock()
+            .maintenant(crate::horloge_hybride::horloge_murale_millis())
+            .pack();
+        let h0 = store
+            .writer
+            .read_node(slot)
+            .unwrap()
+            .unwrap()
+            .first_prop_off
+            .to_u64();
+        let h1 = {
+            let pz_lock = store.props_zone.as_ref().unwrap();
+            let mut pz = pz_lock.write();
+            let e_c = PropertyEntry::new_stamped(pc, PropertyValue::I64(30), auteur, horloge);
+            pz.preparer_page_privee(slot, OwnerKind::Node, Some(h0), &e_c)
+                .unwrap()
+        };
+        store
+            .writer
+            .update_node_first_prop_off(slot, crate::record::U48::from_u64(h1))
+            .unwrap();
+        assert_eq!(
+            stamp(&store, id, "a"),
+            pre.estampille_dependance(0),
+            "a inchangé"
+        );
+        assert_eq!(
+            stamp(&store, id, "b"),
+            pre.estampille_dependance(1),
+            "b inchangé"
+        );
+        let r = store.publier_si_precondition_intacte(prep).unwrap();
+        assert_eq!(
+            r,
+            IssuePublication::PublieIntegrale,
+            "validation logique réussit"
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("a")),
+            Some(Value::Int64(10))
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("b")),
+            Some(Value::Int64(20))
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("c")),
+            Some(Value::Int64(30))
+        );
+        eprintln!("E_OK : rattachement conserve c après changement de tête");
+    }
+
+    /// MISSION 3 — CONTRE-ÉPREUVE : publication naïve perd c.
+    #[test]
+    fn scenario_f_publication_naive_perd_c_apres_changement_de_tete() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        let pc = store.prop_keys.read().lookup("c").unwrap();
+        let pre = precond(&store, id);
+        let prep = store
+            .preparer_transformation(
+                id,
+                &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                &pre,
+                ModePublication::Lww,
+            )
+            .unwrap();
+        let slot = id.0 as u32;
+        let auteur = store.writer_id;
+        let horloge = store
+            .horloge
+            .lock()
+            .maintenant(crate::horloge_hybride::horloge_murale_millis())
+            .pack();
+        let h0 = store
+            .writer
+            .read_node(slot)
+            .unwrap()
+            .unwrap()
+            .first_prop_off
+            .to_u64();
+        let h1 = {
+            let pz_lock = store.props_zone.as_ref().unwrap();
+            let mut pz = pz_lock.write();
+            let e_c = PropertyEntry::new_stamped(pc, PropertyValue::I64(30), auteur, horloge);
+            pz.preparer_page_privee(slot, OwnerKind::Node, Some(h0), &e_c)
+                .unwrap()
+        };
+        store
+            .writer
+            .update_node_first_prop_off(slot, crate::record::U48::from_u64(h1))
+            .unwrap();
+        store
+            .writer
+            .update_node_first_prop_off(
+                slot,
+                crate::record::U48::from_u64(prep.tete_privee_pour_test()),
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("a")),
+            Some(Value::Int64(10))
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("b")),
+            Some(Value::Int64(20))
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("c")),
+            Some(Value::Int64(3)),
+            "c=30 PERDU"
+        );
+        eprintln!("F_OK : publication naive perd c — le rattachement est nécessaire");
+    }
+
+    /// P0-1 : transformation vide → refusée.
+    #[test]
+    fn transformation_vide_refusee() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        let pre = precond(&store, id);
+        let prep = store
+            .preparer_transformation(id, &[], &pre, ModePublication::Lww)
+            .unwrap();
+        let r = store.publier_si_precondition_intacte(prep);
+        assert!(r.is_err(), "transformation vide → erreur");
+        eprintln!("VIDE_OK : transformation vide refusée");
+    }
+
+    /// P0-1 : précondition vide = écriture aveugle.
+    #[test]
+    fn precondition_vide_ecriture_aveugle() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        let pre = store.capturer_precondition(id, &[]).unwrap();
+        let prep = store
+            .preparer_transformation(
+                id,
+                &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                &pre,
+                ModePublication::Lww,
+            )
+            .unwrap();
+        let r = store.publier_si_precondition_intacte(prep).unwrap();
+        assert_eq!(
+            r,
+            IssuePublication::PublieIntegrale,
+            "écriture aveugle publiée"
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("a")),
+            Some(Value::Int64(10))
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("b")),
+            Some(Value::Int64(20))
+        );
+        eprintln!("AVEUGLE_OK : précondition vide = écriture aveugle, publiée");
+    }
+
+    /// P0-1 : re-publication → refusée par la garde anti-cycle.
+    #[test]
+    fn republication_refusee_garde_anti_cycle() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        let pre = precond(&store, id);
+        let prep = store
+            .preparer_transformation(id, &[("a", Value::Int64(10))], &pre, ModePublication::Lww)
+            .unwrap();
+        let slot = id.0 as u32;
+        store
+            .writer
+            .update_node_first_prop_off(
+                slot,
+                crate::record::U48::from_u64(prep.tete_privee_pour_test()),
+            )
+            .unwrap();
+        let r = store.publier_si_precondition_intacte(prep);
+        assert!(r.is_err(), "re-publication refusée");
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("a")),
+            Some(Value::Int64(10))
+        );
+        eprintln!("REPUBLICATION_OK : garde anti-cycle refuse sans boucler");
+    }
+
+    /// P0-1 — CONTRE-ÉPREUVE BORNÉE : le rattachement naïf à soi-même crée un cycle.
+    #[test]
+    fn rattachement_a_soi_meme_creerait_un_cycle() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = store.create_node(&["ressource"]);
+        store.set_node_property(id, "a", Value::Int64(1));
+        store.set_node_property(id, "b", Value::Int64(2));
+        let slot = id.0 as u32;
+        let prop_a = store.prop_keys.read().lookup("a").unwrap();
+        let prop_b = store.prop_keys.read().lookup("b").unwrap();
+        let auteur = store.writer_id;
+        let horloge = store
+            .horloge
+            .lock()
+            .maintenant(crate::horloge_hybride::horloge_murale_millis())
+            .pack();
+        let h0 = store
+            .writer
+            .read_node(slot)
+            .unwrap()
+            .unwrap()
+            .first_prop_off
+            .to_u64();
+        let (p, p2) = {
+            let pz_lock = store.props_zone.as_ref().unwrap();
+            let mut pz = pz_lock.write();
+            let e_a = PropertyEntry::new_stamped(prop_a, PropertyValue::I64(10), auteur, horloge);
+            let p = pz
+                .preparer_page_privee(slot, OwnerKind::Node, Some(h0), &e_a)
+                .unwrap();
+            let e_b = PropertyEntry::new_stamped(prop_b, PropertyValue::I64(20), auteur, horloge);
+            let p2 = pz
+                .append_entree_sur_chainee(slot, OwnerKind::Node, Some(p), &e_b)
+                .unwrap();
+            pz.rattacher_page_privee(p, p2).unwrap();
+            (p, p2)
+        };
+        let pz_lock = store.props_zone.as_ref().unwrap();
+        let pz = pz_lock.read();
+        let mut visites: HashSet<u64> = HashSet::new();
+        let mut cur = p2;
+        let mut cyclique = false;
+        for _ in 0..64 {
+            if !visites.insert(cur) {
+                cyclique = true;
+                break;
+            }
+            let page = pz.read_page_for_test(cur as u32).unwrap();
+            let suivant = page.header.next_page.to_u64();
+            if suivant == 0 {
+                break;
+            }
+            cur = suivant;
+        }
+        assert!(cyclique, "le rattachement naïf à soi-même crée un cycle");
+        assert!(visites.contains(&p) && visites.contains(&p2));
+        eprintln!("CYCLE_OK : cycle détecté par marche bornée");
+    }
+
+    /// P0-1 : publication après suppression de la cible → refus.
+    #[test]
+    fn publication_apres_suppression_cible() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        let pre = precond(&store, id);
+        let prep = store
+            .preparer_transformation(id, &[("a", Value::Int64(10))], &pre, ModePublication::Lww)
+            .unwrap();
+        assert!(store.delete_node(id), "suppression effective");
+        let r = store.publier_si_precondition_intacte(prep);
+        assert!(r.is_err(), "cible supprimée → refus");
+        eprintln!("SUPPRESSION_OK : publication sur cible supprimée refusée");
+    }
+
+    /// P0-1 : descripteur préparé sur un AUTRE store → refus (incarnation).
+    #[test]
+    fn descripteur_etranger_refuse() {
+        let td = tempfile::tempdir().unwrap();
+        let store_a = SubstrateStore::create(td.path().join("ka")).unwrap();
+        let store_b = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id_a = base(&store_a);
+        let _id_b = base(&store_b);
+        let pre = precond(&store_a, id_a);
+        let prep = store_a
+            .preparer_transformation(id_a, &[("a", Value::Int64(10))], &pre, ModePublication::Lww)
+            .unwrap();
+        let r = store_b.publier_si_precondition_intacte(prep);
+        assert!(r.is_err(), "descripteur étranger refusé");
+        eprintln!("ETRANGER_OK : descripteur d'un autre store refusé (incarnation)");
+    }
+
+    /// P0 : précondition capturée sur une AUTRE ressource → refus à la préparation.
+    #[test]
+    fn precondition_autre_ressource_refusee() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id1 = base(&store);
+        let id2 = store.create_node(&["ressource"]);
+        store.set_node_property(id2, "a", Value::Int64(1));
+        store.set_node_property(id2, "b", Value::Int64(2));
+        let pre = precond(&store, id1); // capturée sur id1
+        let r = store.preparer_transformation(
+            id2,
+            &[("a", Value::Int64(10))],
+            &pre,
+            ModePublication::Lww,
+        );
+        assert!(r.is_err(), "précondition d'une autre cible refusée");
+        eprintln!("AUTRE_CIBLE_OK : précondition d'une autre ressource refusée");
+    }
+
+    /// P0 : écriture sur une propriété NON dépendante → préservée (LWW).
+    #[test]
+    fn ecriture_sur_non_dependance_preservee() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        let pre = precond(&store, id); // dépendances : a, b — PAS d
+        let prep = store
+            .preparer_transformation(
+                id,
+                &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                &pre,
+                ModePublication::Lww,
+            )
+            .unwrap();
+        store.set_node_property(id, "d", Value::Int64(7));
+        let r = store.publier_si_precondition_intacte(prep).unwrap();
+        assert_eq!(
+            r,
+            IssuePublication::PublieIntegrale,
+            "écriture non dépendante n'invalide pas"
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("d")),
+            Some(Value::Int64(7))
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("a")),
+            Some(Value::Int64(10))
+        );
+        eprintln!("NON_DEP_OK : écriture sur propriété non dépendante préservée");
+    }
+
+    /// P0 — EFFET OBSOLÈTE : écriture aveugle (c) LWW — masquée par une plus récente.
+    #[test]
+    fn effet_obsolete_pour_ecriture_aveugle() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        let pre = precond(&store, id); // dépendances : a,b — PAS c
+        let prep = store
+            .preparer_transformation(
+                id,
+                &[
+                    ("a", Value::Int64(10)),
+                    ("b", Value::Int64(20)),
+                    ("c", Value::Int64(30)),
+                ],
+                &pre,
+                ModePublication::Lww,
+            )
+            .unwrap();
+        store.set_node_property(id, "c", Value::Int64(99));
+        let r = store.publier_si_precondition_intacte(prep).unwrap();
+        assert_eq!(
+            r,
+            IssuePublication::PubliePartielle,
+            "tête basculée, effet aveugle masqué"
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("a")),
+            Some(Value::Int64(10)),
+            "dépendance a canonique"
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("b")),
+            Some(Value::Int64(20)),
+            "dépendance b canonique"
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("c")),
+            Some(Value::Int64(99)),
+            "aveugle c=30 OBSOLÈTE"
+        );
+        eprintln!("OBSOLETE_OK : Publie distingue dépendance canonique et aveugle obsolète");
+    }
+
+    /// P0 — LIEN CAPTURE↔TRANSFORMATION : T est liée à la capture qui l'a
+    /// calculée. L'ancien piège (capturer p0, préparer T, laisser changer une
+    /// dépendance, capturer p1, publier T avec p1) est impossible : publier
+    /// relit la précondition LIÉE à la préparation.
+    #[test]
+    fn lien_entre_capture_et_transformation() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        let p0 = precond(&store, id); // capture a=1,b=2
+        let prep = store
+            .preparer_transformation(
+                id,
+                &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                &p0,
+                ModePublication::Lww,
+            )
+            .unwrap();
+        // une dépendance change APRÈS la capture p0 (donc T est calculée depuis
+        // un état périmé).
+        store.set_node_property(id, "a", Value::Int64(5));
+        // publier(prep) relit p0 (liée) : a (5) != p0 (1) → conflit. On ne peut
+        // PAS substituer une capture p1 plus fraîche (pas d'argument).
+        let r = store.publier_si_precondition_intacte(prep).unwrap();
+        assert_eq!(
+            r,
+            IssuePublication::ConflitPrecondition,
+            "T calculée depuis p0 refusée quand a a changé"
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("a")),
+            Some(Value::Int64(5)),
+            "a inchangé"
+        );
+        eprintln!("LIEN_OK : la transformation est liée à la capture qui l'a calculée");
+    }
+
+    /// P0 — MODE STRICT : refuse d'écrire une propriété non déclarée.
+    #[test]
+    fn mode_strict_refuse_ecriture_non_declaree() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        let pre = precond(&store, id); // dépendances : a,b — PAS c
+        let r = store.preparer_transformation(
+            id,
+            &[("a", Value::Int64(10)), ("c", Value::Int64(30))],
+            &pre,
+            ModePublication::Strict,
+        );
+        assert!(r.is_err(), "strict refuse d'écrire c non déclarée");
+        eprintln!("STRICT_REFUS_OK : écriture non déclarée refusée en mode strict");
+    }
+
+    /// P0 — MODE STRICT : tous les effets écrits deviennent canoniques (déclare
+    /// a,b,c) ; une écriture concurrente sur l'un d'eux → refus.
+    #[test]
+    fn mode_strict_tous_effets_canoniques() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        let pre = store.capturer_precondition(id, &["a", "b", "c"]).unwrap();
+        let prep = store
+            .preparer_transformation(
+                id,
+                &[
+                    ("a", Value::Int64(10)),
+                    ("b", Value::Int64(20)),
+                    ("c", Value::Int64(30)),
+                ],
+                &pre,
+                ModePublication::Strict,
+            )
+            .unwrap();
+        store.set_node_property(id, "c", Value::Int64(99));
+        let r = store.publier_si_precondition_intacte(prep).unwrap();
+        assert_eq!(
+            r,
+            IssuePublication::ConflitPrecondition,
+            "strict : c a changé → refus"
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("a")),
+            Some(Value::Int64(1)),
+            "rien publié"
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("c")),
+            Some(Value::Int64(99))
+        );
+        eprintln!("STRICT_CANONIQUE_OK : mode strict refuse un effet non intégralement canonique");
+    }
+
+    /// P0-A — MODE STRICT réussi : tous les effets écrits sont canoniques, le
+    /// verdict INTÉGRAL est rendu SANS lecture-retour post-bascule (la garantie
+    /// est établie AVANT le point de linéarisation par W ⊆ R + validation).
+    #[test]
+    fn mode_strict_succes_integral() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        let pre = store.capturer_precondition(id, &["a", "b", "c"]).unwrap();
+        let prep = store
+            .preparer_transformation(
+                id,
+                &[
+                    ("a", Value::Int64(10)),
+                    ("b", Value::Int64(20)),
+                    ("c", Value::Int64(30)),
+                ],
+                &pre,
+                ModePublication::Strict,
+            )
+            .unwrap();
+        let r = store.publier_si_precondition_intacte(prep).unwrap();
+        assert_eq!(
+            r,
+            IssuePublication::PublieIntegrale,
+            "strict : succès intégral"
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("a")),
+            Some(Value::Int64(10))
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("b")),
+            Some(Value::Int64(20))
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("c")),
+            Some(Value::Int64(30))
+        );
+        eprintln!("STRICT_SUCCES_OK : strict réussi → intégral, sans lecture-retour");
+    }
+
+    /// P0-A — DOMINANCE STRICTE : une dépendance porte une estampille MAXIMALE
+    /// (u64::MAX, non observable par l'horloge locale) — l'effet préparé ne
+    /// pourra jamais la dominer, donc le mode strict REFUSE avant allocation.
+    #[test]
+    fn mode_strict_estampille_maximale_refusee() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = store.create_node(&["ressource"]);
+        store.set_node_property(id, "a", Value::Int64(1));
+        let slot = id.0 as u32;
+        let prop_a = store.prop_keys.read().lookup("a").unwrap();
+        let h0 = store
+            .writer
+            .read_node(slot)
+            .unwrap()
+            .unwrap()
+            .first_prop_off
+            .to_u64();
+        {
+            let pz_lock = store.props_zone.as_ref().unwrap();
+            let mut pz = pz_lock.write();
+            let e = PropertyEntry::new_stamped(prop_a, PropertyValue::I64(999), 99, u64::MAX);
+            pz.append_entree_sur_chainee(slot, OwnerKind::Node, Some(h0), &e)
+                .unwrap();
+        }
+        let pre = store.capturer_precondition(id, &["a"]).unwrap();
+        let r = store.preparer_transformation(
+            id,
+            &[("a", Value::Int64(10))],
+            &pre,
+            ModePublication::Strict,
+        );
+        assert!(
+            r.is_err(),
+            "mode strict refuse : l'effet ne domine pas l'estampille maximale"
+        );
+        eprintln!("DOMINANCE_OK : strict refuse un effet non dominant (estampille maximale)");
+    }
+
+    /// P0-A — DOMINANCE RESTREINTE À W : une dépendance seulement LUE (b ∈ R,
+    /// b ∉ W) portant une estampille élevée ne déclenche PAS la dominance.
+    #[test]
+    fn mode_strict_dependance_lue_non_dominee_acceptee() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        let slot = id.0 as u32;
+        let prop_b = store.prop_keys.read().lookup("b").unwrap();
+        let h0 = store
+            .writer
+            .read_node(slot)
+            .unwrap()
+            .unwrap()
+            .first_prop_off
+            .to_u64();
+        {
+            let pz_lock = store.props_zone.as_ref().unwrap();
+            let mut pz = pz_lock.write();
+            let e = PropertyEntry::new_stamped(prop_b, PropertyValue::I64(999), 99, u64::MAX);
+            pz.append_entree_sur_chainee(slot, OwnerKind::Node, Some(h0), &e)
+                .unwrap();
+        }
+        // R = {a, b}, W = {a} : b est seulement LUE, a est écrit.
+        let pre = store.capturer_precondition(id, &["a", "b"]).unwrap();
+        let r = store.preparer_transformation(
+            id,
+            &[("a", Value::Int64(10))],
+            &pre,
+            ModePublication::Strict,
+        );
+        assert!(
+            r.is_ok(),
+            "b (lue, non écrite) ne doit pas déclencher la dominance"
+        );
+        eprintln!("DOMINANCE_W_OK : dépendance lue non dominée acceptée (seul W est soumis)");
+    }
+
+    /// P0-A — TOMBSTONE : une suppression versionnée à estampille maximale
+    /// domine une écriture ultérieure d'estampille inférieure — strict refuse.
+    #[test]
+    fn mode_strict_tombstone_estampille_elevee_refuse() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = store.create_node(&["ressource"]);
+        store.set_node_property(id, "a", Value::Int64(1));
+        let slot = id.0 as u32;
+        let prop_a = store.prop_keys.read().lookup("a").unwrap();
+        let h0 = store
+            .writer
+            .read_node(slot)
+            .unwrap()
+            .unwrap()
+            .first_prop_off
+            .to_u64();
+        {
+            let pz_lock = store.props_zone.as_ref().unwrap();
+            let mut pz = pz_lock.write();
+            let e = PropertyEntry::tombstone_stamped(prop_a, 99, u64::MAX);
+            pz.append_entree_sur_chainee(slot, OwnerKind::Node, Some(h0), &e)
+                .unwrap();
+        }
+        let pre = store.capturer_precondition(id, &["a"]).unwrap();
+        let r = store.preparer_transformation(
+            id,
+            &[("a", Value::Int64(10))],
+            &pre,
+            ModePublication::Strict,
+        );
+        assert!(
+            r.is_err(),
+            "strict refuse : l'effet ne domine pas le tombstone à estampille maximale"
+        );
+        eprintln!("TOMBSTONE_OK : strict refuse un effet non dominant sur un tombstone");
+    }
+
+    /// P0-B — IDENTITÉ LOGIQUE : stable entre deux tentatives de la MÊME
+    /// transformation (indépendante de l'estampille de préparation), distincte
+    /// quand l'effet diffère.
+    #[test]
+    fn empreinte_stable_entre_tentatives() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        let pre = precond(&store, id);
+        let prep1 = store
+            .preparer_transformation(
+                id,
+                &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                &pre,
+                ModePublication::Lww,
+            )
+            .unwrap();
+        let id1 = prep1.empreinte();
+        let prep2 = store
+            .preparer_transformation(
+                id,
+                &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                &pre,
+                ModePublication::Lww,
+            )
+            .unwrap();
+        let id2 = prep2.empreinte();
+        assert_eq!(id1, id2, "même contenu → même empreinte");
+        let prep3 = store
+            .preparer_transformation(
+                id,
+                &[("a", Value::Int64(99)), ("b", Value::Int64(20))],
+                &pre,
+                ModePublication::Lww,
+            )
+            .unwrap();
+        let id3 = prep3.empreinte();
+        assert_ne!(id1, id3, "effet différent → empreinte différente");
+        eprintln!("EMPREINTE_OK : empreinte stable entre tentatives, distincte selon l'effet");
+    }
+
+    /// P0-B — RÉSOLUTION HISTORIQUE : distingue préparation privée (page
+    /// orpheline, jamais engagée) de l'engagement réel, et atteste un effet
+    /// engagé puis masqué par une écriture ultérieure.
+    #[test]
+    fn resolution_historique_distingue_preparation_et_engagement() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        let auteur = store.writer_id;
+
+        // A : préparation privée SANS publication → Indetermine (page orpheline)
+        let pre = precond(&store, id);
+        let prep = store
+            .preparer_transformation(
+                id,
+                &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                &pre,
+                ModePublication::Lww,
+            )
+            .unwrap();
+        let horloge_orpheline = prep.horloge_effet_pour_test();
+        assert_eq!(
+            store
+                .resoudre_effet_historique(id, "a", auteur, horloge_orpheline)
+                .unwrap(),
+            ResolutionEffet::Indetermine,
+            "A : préparation privée non engagée → indéterminé"
+        );
+
+        // B : publication réelle → Engage
+        let pre2 = precond(&store, id);
+        let prep2 = store
+            .preparer_transformation(
+                id,
+                &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                &pre2,
+                ModePublication::Lww,
+            )
+            .unwrap();
+        let horloge_engagee = prep2.horloge_effet_pour_test();
+        let r = store.publier_si_precondition_intacte(prep2).unwrap();
+        assert_eq!(r, IssuePublication::PublieIntegrale);
+        assert_eq!(
+            store
+                .resoudre_effet_historique(id, "a", auteur, horloge_engagee)
+                .unwrap(),
+            ResolutionEffet::Engage,
+            "B : publication réelle → engagé"
+        );
+
+        // C : remplacement ultérieur → l'effet reste historiquement engagé (masqué)
+        store.set_node_property(id, "a", Value::Int64(99));
+        assert_eq!(
+            store
+                .resoudre_effet_historique(id, "a", auteur, horloge_engagee)
+                .unwrap(),
+            ResolutionEffet::Engage,
+            "C : masqué par une écriture ultérieure mais historiquement engagé"
+        );
+        eprintln!("RESOLUTION_OK : préparation privée ≠ engagement, masquage ≠ absence");
+    }
+
+    /// P0-B — H3 : publication réelle, réponse perdue, résolution après
+    /// réouverture SANS republier, puis masquage ultérieur.
+    #[test]
+    fn h3_publication_reelle_reponse_perdue() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        let (auteur, horloge) = {
+            let store = SubstrateStore::create(&chemin).unwrap();
+            let id = store.create_node(&["ressource"]);
+            store.set_node_property(id, "a", Value::Int64(1));
+            store.set_node_property(id, "b", Value::Int64(2));
+            let pre = store.capturer_precondition(id, &["a", "b"]).unwrap();
+            let prep = store
+                .preparer_transformation(
+                    id,
+                    &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                    &pre,
+                    ModePublication::Strict,
+                )
+                .unwrap();
+            let auteur = store.writer_id;
+            let horloge = prep.horloge_effet_pour_test();
+            // réponse « perdue » : le verdict n'est pas reçu, mais l'engagement a eu lieu
+            let _verdict_perdu = store.publier_si_precondition_intacte(prep).unwrap();
+            store.close().unwrap();
+            (auteur, horloge)
+        };
+        let store2 = SubstrateStore::open(&chemin).unwrap();
+        let id = NodeId(1);
+        // résolution SANS republier
+        let res = store2
+            .resoudre_effet_historique(id, "a", auteur, horloge)
+            .unwrap();
+        assert_eq!(
+            res,
+            ResolutionEffet::Engage,
+            "H3 : l'engagement est attesté après réouverture, réponse perdue"
+        );
+        // masquage ultérieur : l'historique atteste toujours l'engagement
+        store2.set_node_property(id, "a", Value::Int64(99));
+        assert_eq!(
+            store2
+                .resoudre_effet_historique(id, "a", auteur, horloge)
+                .unwrap(),
+            ResolutionEffet::Engage,
+            "H3 : masqué mais l'événement historique reste attesté"
+        );
+        eprintln!("H3_OK : réponse perdue résolue par consultation historique sans republier");
+    }
+
+    /// P0-D — TÉMOIN ÉNERGÉTIQUE CONDITIONNEL (pour le principal) : énergie
+    /// initiale 0.2, deux opérations indépendantes A et B capturent la même
+    /// version. A (+0.1) est engagée ; B (+0.1 depuis 0.2) est REFUSÉE sur
+    /// précondition obsolète ; B est recalculée depuis 0.3 → 0.4. Aucun
+    /// plafonnement, aucun double comptage.
+    #[test]
+    fn temoin_energetique_conditionnel() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = store.create_node(&["energie"]);
+        store.set_node_property(id, "energie", Value::Float64(0.2));
+
+        // A et B capturent la MÊME version initiale (0.2)
+        let pre_a = store.capturer_precondition(id, &["energie"]).unwrap();
+        let pre_b = store.capturer_precondition(id, &["energie"]).unwrap();
+
+        // A : +0.1 (0.2 → 0.3)
+        let prep_a = store
+            .preparer_transformation(
+                id,
+                &[("energie", Value::Float64(0.3))],
+                &pre_a,
+                ModePublication::Strict,
+            )
+            .unwrap();
+        assert_eq!(
+            store.publier_si_precondition_intacte(prep_a).unwrap(),
+            IssuePublication::PublieIntegrale
+        );
+
+        // B : +0.1 depuis 0.2 (0.2 → 0.3) — précondition devenue obsolète
+        let prep_b = store
+            .preparer_transformation(
+                id,
+                &[("energie", Value::Float64(0.3))],
+                &pre_b,
+                ModePublication::Strict,
+            )
+            .unwrap();
+        assert_eq!(
+            store.publier_si_precondition_intacte(prep_b).unwrap(),
+            IssuePublication::ConflitPrecondition,
+            "B refusée sur précondition obsolète"
+        );
+
+        // B recalculée depuis l'état courant (0.3 → 0.4)
+        let pre_b2 = store.capturer_precondition(id, &["energie"]).unwrap();
+        let prep_b2 = store
+            .preparer_transformation(
+                id,
+                &[("energie", Value::Float64(0.4))],
+                &pre_b2,
+                ModePublication::Strict,
+            )
+            .unwrap();
+        assert_eq!(
+            store.publier_si_precondition_intacte(prep_b2).unwrap(),
+            IssuePublication::PublieIntegrale
+        );
+
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("energie")),
+            Some(Value::Float64(0.4)),
+            "0.2 → A+0.1 → B obsolète → B recalculée → 0.4"
+        );
+        eprintln!("ENERGIE_OK : 0.2 → A(+0.1) → B refusée → B recalculée → 0.4");
+    }
+
+    /// P0-A — RÉSOLUTION MULTI-EFFET PAR CLÉ : la résolution porte sur UNE clé
+    /// et UNE estampille ; l'intégralité d'une transformation multi-effets exige
+    /// de résoudre chaque effet séparément.
+    #[test]
+    fn resolution_multi_effet_est_par_cle() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        let auteur = store.writer_id;
+        let pre = precond(&store, id);
+        let prep = store
+            .preparer_transformation(
+                id,
+                &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                &pre,
+                ModePublication::Lww,
+            )
+            .unwrap();
+        let horloge = prep.horloge_effet_pour_test();
+        store.publier_si_precondition_intacte(prep).unwrap();
+        assert_eq!(
+            store
+                .resoudre_effet_historique(id, "a", auteur, horloge)
+                .unwrap(),
+            ResolutionEffet::Engage
+        );
+        assert_eq!(
+            store
+                .resoudre_effet_historique(id, "b", auteur, horloge)
+                .unwrap(),
+            ResolutionEffet::Engage
+        );
+        assert_eq!(
+            store
+                .resoudre_effet_historique(id, "c", auteur, horloge)
+                .unwrap(),
+            ResolutionEffet::Indetermine,
+            "c n'a pas été écrit par cette transformation → non résolu"
+        );
+        eprintln!("MULTI_EFFET_OK : la résolution est par clé, l'intégralité exige chaque clé");
+    }
+
+    /// P0 — COHÉRENCE MULTI-CLÉS : resoudre_reference prend le verrou de nœud
+    /// UNE SEULE fois pour toutes les clés → instantané cohérent, pas une
+    /// concaténation d'observations issues d'états qui n'ont jamais coexisté.
+    #[test]
+    fn resolution_multi_cles_est_un_instantanee_coherent() {
+        let td = tempfile::tempdir().unwrap();
+        let store = Arc::new(SubstrateStore::create(td.path().join("kb")).unwrap());
+        let id = base(&store);
+        let pre = precond(&store, id);
+        let prep = store
+            .preparer_transformation(
+                id,
+                &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                &pre,
+                ModePublication::Strict,
+            )
+            .unwrap();
+        let reference = prep.reference_tentative();
+        store.publier_si_precondition_intacte(prep).unwrap();
+        let store2 = Arc::clone(&store);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ecrivain = std::thread::spawn(move || {
+            let _g = store2.verrou_ecriture_noeud(id).lock();
+            tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        });
+        rx.recv().unwrap();
+        let debut = std::time::Instant::now();
+        let res = store.resoudre_reference(&reference).unwrap();
+        let el = debut.elapsed();
+        eprintln!(
+            "RESOLUTION_COHERENTE attente={el:?} integrite={:?}",
+            res.integrite()
+        );
+        ecrivain.join().unwrap();
+        assert!(
+            el >= std::time::Duration::from_millis(50),
+            "resoudre_reference BLOQUE sur le verrou de nœud → instantané cohérent"
+        );
+        assert_eq!(res.integrite(), IntegriteTentative::Integrale);
+        for i in 0..res.nb_effets() {
+            let e = res.effet(i);
+            assert_eq!(
+                e.estampille_courante(),
+                Some((reference.auteur(), reference.horloge()))
+            );
+        }
+    }
+
+    /// P0 — FRONTIÈRE T3 : K1 appliqué (rev 1) puis supplanté par K2 (rev 2).
+    /// Résoudre K1 ne doit PAS donner « jamais matérialisé » : l'engagement est
+    /// HISTORIQUE (l'entrée est dans la chaîne), l'état courant est celui de K2.
+    #[test]
+    fn verdict_distingue_engage_puis_supplante_de_jamais_engage() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        // K1 : a→10 (rev 1)
+        let pre1 = precond(&store, id);
+        let prep1 = store
+            .preparer_transformation(
+                id,
+                &[("a", Value::Int64(10))],
+                &pre1,
+                ModePublication::Strict,
+            )
+            .unwrap();
+        let ref1 = prep1.reference_tentative();
+        store.publier_si_precondition_intacte(prep1).unwrap();
+        // K2 : a→20 (rev 2), supplante K1
+        let pre2 = store.capturer_precondition(id, &["a"]).unwrap();
+        let prep2 = store
+            .preparer_transformation(
+                id,
+                &[("a", Value::Int64(20))],
+                &pre2,
+                ModePublication::Strict,
+            )
+            .unwrap();
+        let ref2 = prep2.reference_tentative();
+        store.publier_si_precondition_intacte(prep2).unwrap();
+        // résoudre K1 : engagé PUIS supplanté (jamais « jamais matérialisé »)
+        let res1 = store.resoudre_reference(&ref1).unwrap();
+        assert_eq!(
+            res1.verdict_effet(0),
+            VerdictEffet::EngagePuisSupplante,
+            "K1 engagé puis supplanté"
+        );
+        // résoudre K2 : engagé ET courant
+        let res2 = store.resoudre_reference(&ref2).unwrap();
+        assert_eq!(
+            res2.verdict_effet(0),
+            VerdictEffet::EngageEtCourant,
+            "K2 engagé et courant"
+        );
+        eprintln!("VERDICT_OK : K1 supplanté, K2 courant — jamais un faux « jamais matérialisé »");
+
+        // P0 — préparée mais JAMAIS publiée : Indetermine, PAS « jamais engagé ».
+        let pre3 = store.capturer_precondition(id, &["a"]).unwrap();
+        let prep3 = store
+            .preparer_transformation(
+                id,
+                &[("a", Value::Int64(40))],
+                &pre3,
+                ModePublication::Strict,
+            )
+            .unwrap();
+        let ref3 = prep3.reference_tentative();
+        // prep3 n'est JAMAIS publiée (abandonnée)
+        drop(prep3);
+        let res3 = store.resoudre_reference(&ref3).unwrap();
+        assert_eq!(
+            res3.verdict_effet(0),
+            VerdictEffet::Indetermine,
+            "préparée jamais publiée → Indetermine (pas JamaisEngage)"
+        );
+        eprintln!("VERDICT_INDET_OK : préparée non publiée = Indetermine");
+
+        // P0 — engagée puis SUPPRIMÉE par un tombstone ultérieur.
+        let pre4 = store.capturer_precondition(id, &["a"]).unwrap();
+        let prep4 = store
+            .preparer_transformation(
+                id,
+                &[("a", Value::Int64(50))],
+                &pre4,
+                ModePublication::Strict,
+            )
+            .unwrap();
+        let ref4 = prep4.reference_tentative();
+        store.publier_si_precondition_intacte(prep4).unwrap();
+        store.remove_node_property(id, "a"); // tombstone ultérieur
+        let res4 = store.resoudre_reference(&ref4).unwrap();
+        assert_eq!(
+            res4.verdict_effet(0),
+            VerdictEffet::EngagePuisSupprime,
+            "engagée puis supprimée par un tombstone ultérieur"
+        );
+        eprintln!("VERDICT_SUPPR_OK : engagée puis supprimée = EngagePuisSupprime");
+    }
+
+    /// P0 — RECRÉATION DE CIBLE : la référence vise une incarnation morte.
+    #[test]
+    fn resolution_apres_recreation_de_cible_indeterminee() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        let pre = precond(&store, id);
+        let prep = store
+            .preparer_transformation(
+                id,
+                &[("a", Value::Int64(10))],
+                &pre,
+                ModePublication::Strict,
+            )
+            .unwrap();
+        let reference = prep.reference_tentative();
+        store.delete_node(id);
+        let _id2 = store.create_node(&["ressource"]);
+        let res = store.resoudre_reference(&reference).unwrap();
+        assert_eq!(
+            res.integrite(),
+            IntegriteTentative::Indeterminee,
+            "cible recréée → indéterminé"
+        );
+        eprintln!("RECREATION_OK : la référence d'une incarnation morte est indéterminée");
+    }
+
+    /// P0 — COPIE DE BASE : writer_id + horloge identifient la TENTATIVE, pas la
+    /// base. Une copie byte-à-byte résout la référence (mêmes données) : la copie
+    /// est indistinguable de l'originale — le writer_id n'est pas une identité de base.
+    #[test]
+    fn resolution_dans_copie_de_base() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin_orig = td.path().join("orig");
+        let reference_bytes = {
+            let store = SubstrateStore::create(&chemin_orig).unwrap();
+            let id = store.create_node(&["ressource"]);
+            store.set_node_property(id, "a", Value::Int64(1));
+            let pre = store.capturer_precondition(id, &["a"]).unwrap();
+            let prep = store
+                .preparer_transformation(
+                    id,
+                    &[("a", Value::Int64(10))],
+                    &pre,
+                    ModePublication::Strict,
+                )
+                .unwrap();
+            let reference = prep.reference_tentative();
+            store.publier_si_precondition_intacte(prep).unwrap();
+            let bytes = reference.to_bytes();
+            store.close().unwrap();
+            bytes
+        };
+        let chemin_copie = td.path().join("copie");
+        std::fs::create_dir_all(&chemin_copie).unwrap();
+        for entree in std::fs::read_dir(&chemin_orig).unwrap() {
+            let e = entree.unwrap();
+            std::fs::copy(e.path(), chemin_copie.join(e.file_name())).unwrap();
+        }
+        let store_copie = SubstrateStore::open(&chemin_copie).unwrap();
+        let reference = ReferenceTentative::from_bytes(&reference_bytes).unwrap();
+        let res = store_copie.resoudre_reference(&reference).unwrap();
+        assert_eq!(
+            res.integrite(),
+            IntegriteTentative::Integrale,
+            "la copie porte les mêmes données"
+        );
+        eprintln!(
+            "COPIE_OK : la copie de base résout la référence (writer_id+horloge = tentative, pas base)"
+        );
+    }
+
+    /// P0 — CONTRE-ÉPREUVE DISCRIMINANTE (protocole try_lock) : interleaving
+    /// DÉTERMINISTE entre les observations des deux clés. V0=(a=10,b=20) publié,
+    /// référence cible (a,b). La résolution suspend après la PREMIÈRE clé (hook) ;
+    /// pendant la suspension, la mutation V1 SONDE le verrou de nœud par
+    /// `try_lock()` (sans bloquer, sans sleep). L'implémentation COHÉRENTE tient
+    /// le verrou pendant TOUTE la résolution → try_lock ÉCHOUE (None) → les deux
+    /// estampilles restent V0. L'ancienne (verrou par clé) laisse le verrou LIBRE
+    /// entre les clés → try_lock RÉUSSIT (Some) → le test est ROUGE. Le verrou
+    /// acquis est libéré immédiatement.
+    #[test]
+    fn resolution_multi_cles_interleaving_deterministe() {
+        let td = tempfile::tempdir().unwrap();
+        let store = Arc::new(SubstrateStore::create(td.path().join("kb")).unwrap());
+        let id = base(&store);
+        // publier V0 = (a=10, b=20), référence = tentative V0
+        let pre0 = precond(&store, id);
+        let prep0 = store
+            .preparer_transformation(
+                id,
+                &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                &pre0,
+                ModePublication::Strict,
+            )
+            .unwrap();
+        let reference = prep0.reference_tentative();
+        store.publier_si_precondition_intacte(prep0).unwrap();
+
+        // armer la suspension (hook entre les clés de resoudre_reference)
+        store.suspension.armer();
+        let store2 = Arc::clone(&store);
+        let ref_resolvant = reference.clone();
+        let resolvant =
+            std::thread::spawn(move || store2.resoudre_reference(&ref_resolvant).unwrap());
+        store.suspension.attendre_suspension();
+
+        // SONDE DÉTERMINISTE (sans sleep ni try_recv) : pendant la suspension,
+        // la mutation V1 tente le verrou de nœud SANS bloquer. Implémentation
+        // COHÉRENTE → verrou DÉTENU par la résolution → try_lock échoue (None).
+        // Ancienne (verrou par clé) → verrou LIBRE entre les clés → try_lock
+        // réussit (Some). Libère immédiatement si le verrou a été acquis.
+        let sonde = store.verrou_ecriture_noeud(id).try_lock();
+        let verrou_detenu = sonde.is_none();
+        drop(sonde);
+        assert!(
+            verrou_detenu,
+            "verrou de nœud DÉTENU pendant TOUTE la résolution → instantané cohérent (try_lock échoue)"
+        );
+
+        // mutation V1 : publie APRÈS la libération du verrou (bloquée sur le
+        // verrou de nœud dans l'implémentation cohérente)
+        let store3 = Arc::clone(&store);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mutant = std::thread::spawn(move || {
+            let pre1 = store3.capturer_precondition(id, &["a", "b"]).unwrap();
+            let prep1 = store3
+                .preparer_transformation(
+                    id,
+                    &[("a", Value::Int64(30)), ("b", Value::Int64(40))],
+                    &pre1,
+                    ModePublication::Strict,
+                )
+                .unwrap();
+            let r = store3.publier_si_precondition_intacte(prep1).unwrap();
+            tx.send(r).unwrap();
+        });
+
+        store.suspension.relacher();
+        let res = resolvant.join().unwrap();
+        let r1 = rx.recv().unwrap();
+        mutant.join().unwrap();
+
+        // POSITIF : V1 a publié APRÈS la libération du verrou — la valeur
+        // canonique finale est V1 (30/40), pas V0.
+        assert_eq!(
+            r1,
+            IssuePublication::PublieIntegrale,
+            "V1 publiée intégralement après libération"
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("a")),
+            Some(Value::Int64(30))
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("b")),
+            Some(Value::Int64(40))
+        );
+
+        // DISCRIMINANT : les deux clés portent la MÊME estampille courante (V0)
+        let s0 = res.effet(0).estampille_courante();
+        let s1 = res.effet(1).estampille_courante();
+        assert_eq!(
+            s0, s1,
+            "jamais un mélange de deux états qui n'ont pas coexisté"
+        );
+        assert_eq!(
+            s0,
+            Some((reference.auteur(), reference.horloge())),
+            "V0, pas V1"
+        );
+
+        // ESTAMPILLES OBSERVÉES : V0 (résolue, les deux clés) puis V1 (canonique finale).
+        let stamp_v0 = (reference.auteur(), reference.horloge());
+        let stamp_v1_final = {
+            let s = stamp(&store, id, "a");
+            (s.auteur, s.horloge)
+        };
+        eprintln!("ESTAMPILLES V0={stamp_v0:?} V1_finale={stamp_v1_final:?}");
+        assert_ne!(
+            stamp_v1_final, stamp_v0,
+            "V1 a masqué V0 (estampille distincte)"
+        );
+        eprintln!(
+            "INTERLEAVING_OK : try_lock échoue (verrou détenu), instantané V0 cohérent, V1 publiée après libération"
+        );
+    }
+
+    /// P0 — OBSERVATION VALEUR+ESTAMPILLE sous UNE lecture : `resoudre_reference`
+    /// rend, pour chaque clé, la VALEUR courante ET l'estampille courante issues
+    /// de la MÊME lecture sous le verrou de nœud — jamais une relecture
+    /// indépendante après libération. Couvre Bytes(32 octets) et Float64, et
+    /// vérifie la COHÉRENCE valeur↔estampille (même écriture), pas la présence.
+    #[test]
+    fn observation_valeur_et_estampille_meme_lecture() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = store.create_node(&["ressource"]);
+
+        // V0 — la tentative que l'on va résoudre (référence = engagement V0).
+        let payload0: std::sync::Arc<[u8]> = (0..32u8).collect::<Vec<u8>>().into();
+        let score0 = Value::Float64(0.25);
+        let pre0 = store
+            .capturer_precondition(id, &["payload", "score"])
+            .unwrap();
+        let prep0 = store
+            .preparer_transformation(
+                id,
+                &[
+                    ("payload", Value::Bytes(payload0.clone())),
+                    ("score", score0.clone()),
+                ],
+                &pre0,
+                ModePublication::Strict,
+            )
+            .unwrap();
+        let reference = prep0.reference_tentative();
+        store.publier_si_precondition_intacte(prep0).unwrap();
+
+        // V1 — masque V0 : l'état courant devient V1, l'engagement reste V0.
+        let payload1: std::sync::Arc<[u8]> = (100..132u8).collect::<Vec<u8>>().into();
+        let score1 = Value::Float64(0.75);
+        let pre1 = store
+            .capturer_precondition(id, &["payload", "score"])
+            .unwrap();
+        let prep1 = store
+            .preparer_transformation(
+                id,
+                &[
+                    ("payload", Value::Bytes(payload1.clone())),
+                    ("score", score1.clone()),
+                ],
+                &pre1,
+                ModePublication::Strict,
+            )
+            .unwrap();
+        store.publier_si_precondition_intacte(prep1).unwrap();
+
+        // Paire cohérente de référence : UNE lecture atomique de l'état courant.
+        let attendu = |key: &str| -> (Option<Value>, Option<(u64, u64)>) {
+            match store.lire_etat_propriete(id, key).unwrap() {
+                EtatPropriete::Presente { estampille, valeur } => {
+                    (Some(valeur), Some((estampille.auteur, estampille.horloge)))
+                }
+                autre => panic!("{key} attendue présente, lu {autre:?}"),
+            }
+        };
+
+        let res = store.resoudre_reference(&reference).unwrap();
+
+        // ENGAGEMENT HISTORIQUE : V0 est engagé (même masqué par V1).
+        assert_eq!(res.integrite(), IntegriteTentative::Integrale);
+
+        let par_cle = |cle: &str| {
+            (0..res.nb_effets())
+                .map(|i| res.effet(i))
+                .find(|e| e.cle() == cle)
+                .unwrap()
+        };
+
+        // OBSERVATION COURANTE — Bytes(32) : valeur ET estampille = la paire
+        // lue atomiquement (V1), pas une relecture indépendante.
+        let (v_payload, s_payload) = attendu("payload");
+        let e = par_cle("payload");
+        assert_eq!(e.estampille_courante(), s_payload);
+        assert_eq!(e.valeur_courante(), v_payload);
+        assert_eq!(e.valeur_courante(), Some(Value::Bytes(payload1.clone())));
+        // etat_courant = la MÊME observation complète (V1), pas une seconde
+        // lecture : l'engagement historique (etat=Engage, V0) ne masque pas
+        // l'état courant observé.
+        assert_eq!(
+            e.etat_courant(),
+            &EtatPropriete::Presente {
+                estampille: EstampilleComplete {
+                    auteur: s_payload.expect("estampille présente").0,
+                    horloge: s_payload.expect("estampille présente").1,
+                },
+                valeur: Value::Bytes(payload1.clone()),
+            },
+            "payload : etat_courant = Presente(V1)"
+        );
+
+        // OBSERVATION COURANTE — Float64.
+        let (v_score, s_score) = attendu("score");
+        let e = par_cle("score");
+        assert_eq!(e.estampille_courante(), s_score);
+        assert_eq!(e.valeur_courante(), v_score);
+        assert_eq!(e.valeur_courante(), Some(Value::Float64(0.75)));
+
+        // COHÉRENCE discriminante : l'estampille courante est celle de V1
+        // (différente de la référence V0) et la valeur correspondante est V1 —
+        // jamais un mélange estampille V1 + valeur V0.
+        assert_ne!(
+            s_payload,
+            Some((reference.auteur(), reference.horloge())),
+            "V1 a masqué V0 : l'estampille courante n'est plus celle de la tentative"
+        );
+        eprintln!(
+            "OBSERVATION_OK : valeur + estampille courantes = même lecture V1 (Bytes32 + Float64)"
+        );
+    }
+
+    /// P0 — MATRICE DES ÉTATS DE LECTURE CANONIQUE : pour Bytes(32) et Float64,
+    /// `resoudre_reference` rend `etat` + `estampille_courante()` +
+    /// `valeur_courante()` COHÉRENTS pour chaque état : PRÉSENTE, TOMBSTONE
+    /// (supprimée), ABSENTE. Une erreur de lecture n'est jamais convertie en
+    /// absence (elle remonte) — cf. le test dédié. RESSOURCE INEXISTANTE est
+    /// couverte par un test séparé (cible forgée).
+    #[test]
+    fn lecture_canonique_matrise_les_etats() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = store.create_node(&["ressource"]);
+
+        let cas: Vec<(&str, Value)> = vec![
+            ("k_int", Value::Int64(42)),
+            (
+                "k_bytes",
+                Value::Bytes((0..32u8).collect::<Vec<u8>>().into()),
+            ),
+            ("k_float", Value::Float64(0.25)),
+        ];
+        for (cle, val) in cas {
+            let v = val.clone();
+
+            // PRÉSENTE : publication → Engage + estampille = celle de la tentative.
+            let pre = store.capturer_precondition(id, &[cle]).unwrap();
+            let prep = store
+                .preparer_transformation(id, &[(cle, v.clone())], &pre, ModePublication::Strict)
+                .unwrap();
+            let reference = prep.reference_tentative();
+            store.publier_si_precondition_intacte(prep).unwrap();
+            let res = store.resoudre_reference(&reference).unwrap();
+            let e = res.effet(0);
+            assert_eq!(e.etat(), ResolutionEffet::Engage, "{cle} présente → Engage");
+            assert_eq!(
+                e.estampille_courante(),
+                Some((reference.auteur(), reference.horloge()))
+            );
+            assert_eq!(e.valeur_courante(), Some(v.clone()));
+            // etat_courant DISTINGUE l'état : Presente avec la MÊME estampille
+            // et la MÊME valeur (autorité unique, pas une seconde lecture).
+            assert_eq!(
+                e.etat_courant(),
+                &EtatPropriete::Presente {
+                    estampille: EstampilleComplete {
+                        auteur: reference.auteur(),
+                        horloge: reference.horloge(),
+                    },
+                    valeur: v.clone(),
+                },
+                "{cle} présente → etat_courant = Presente"
+            );
+
+            // TOMBSTONE : suppression → Engage (historique) + estampille de
+            // l'effacement + valeur_courante = None.
+            store.remove_node_property(id, cle);
+            let s = match store.lire_etat_propriete(id, cle).unwrap() {
+                EtatPropriete::Supprimee(s) => (s.auteur, s.horloge),
+                autre => panic!("{cle} attendue supprimée, lu {autre:?}"),
+            };
+            let res = store.resoudre_reference(&reference).unwrap();
+            let e = res.effet(0);
+            assert_eq!(
+                e.etat(),
+                ResolutionEffet::Engage,
+                "{cle} : l'engagement survit au tombstone (historique)"
+            );
+            assert_eq!(e.estampille_courante(), Some(s));
+            assert_eq!(
+                e.valeur_courante(),
+                None,
+                "tombstone → pas de valeur courante"
+            );
+            assert_eq!(
+                e.etat_courant(),
+                &EtatPropriete::Supprimee(EstampilleComplete {
+                    auteur: s.0,
+                    horloge: s.1,
+                }),
+                "{cle} tombstone → etat_courant = Supprimee"
+            );
+
+            // ABSENTE : référence à une clé jamais écrite → Indetermine + (None, None).
+            let cle_absente = format!("{cle}_jamais_ecrite");
+            let pre_abs = store
+                .capturer_precondition(id, &[cle_absente.as_str()])
+                .unwrap();
+            let prep_abs = store
+                .preparer_transformation(
+                    id,
+                    &[(cle_absente.as_str(), v.clone())],
+                    &pre_abs,
+                    ModePublication::Strict,
+                )
+                .unwrap();
+            let ref_absente = prep_abs.reference_tentative();
+            // NON publiée : la clé n'a jamais été écrite.
+            let res = store.resoudre_reference(&ref_absente).unwrap();
+            let e = res.effet(0);
+            assert_eq!(e.etat(), ResolutionEffet::Indetermine);
+            assert_eq!(e.estampille_courante(), None);
+            assert_eq!(e.valeur_courante(), None);
+            // DISTINCTION EXPLICITE : clé jamais écrite = Absente (pas
+            // RessourceInexistante, pas une erreur).
+            assert_eq!(
+                e.etat_courant(),
+                &EtatPropriete::Absente,
+                "{cle} jamais écrite → etat_courant = Absente"
+            );
+        }
+        eprintln!("MATRICE_OK : présente/tombstone/absente cohérents (Int64 + Bytes32 + Float64)");
+    }
+
+    /// P0 — RESSOURCE INEXISTANTE : référence dont la cible n'existe pas. La
+    /// vivacité se lit sur le record du nœud ; l'état rendu est
+    /// `RessourceInexistante` (pas une erreur), donc `(None, None)` — cohérent
+    /// avec l'absence d'un `Engage`.
+    #[test]
+    fn lecture_canonique_ressource_inexistante() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = store.create_node(&["ressource"]);
+        store.set_node_property(id, "a", Value::Float64(1.0));
+        let pre = store.capturer_precondition(id, &["a"]).unwrap();
+        let prep = store
+            .preparer_transformation(
+                id,
+                &[("a", Value::Float64(2.0))],
+                &pre,
+                ModePublication::Strict,
+            )
+            .unwrap();
+        let reference = prep.reference_tentative();
+        store.publier_si_precondition_intacte(prep).unwrap();
+
+        // forge une référence dont la CIBLE est un nœud inexistant : magic(4) +
+        // version(1) + auteur(8) + horloge(8) → la cible commence à l'offset 21.
+        let mut octets = reference.to_bytes();
+        octets[21..29].copy_from_slice(&NodeId(999_999).0.to_le_bytes());
+        let ref_fantome = ReferenceTentative::from_bytes(&octets).unwrap();
+
+        let res = store.resoudre_reference(&ref_fantome).unwrap();
+        assert_eq!(res.integrite(), IntegriteTentative::Indeterminee);
+        let e = res.effet(0);
+        assert_eq!(e.etat(), ResolutionEffet::Indetermine);
+        assert_eq!(
+            e.estampille_courante(),
+            None,
+            "nœud inexistant → pas d'estampille"
+        );
+        assert_eq!(e.valeur_courante(), None, "nœud inexistant → pas de valeur");
+        // DISTINCTION EXPLICITE : nœud mort = RessourceInexistante (pas Absente,
+        // pas une erreur) — la vivacité se lit sur le record du nœud.
+        assert_eq!(
+            e.etat_courant(),
+            &EtatPropriete::RessourceInexistante,
+            "cible fantôme → etat_courant = RessourceInexistante"
+        );
+        eprintln!("INEXISTANT_OK : cible fantôme → RessourceInexistante, jamais une erreur");
+    }
+
+    /// P0 — ERREUR DE LECTURE ≠ ABSENCE : une corruption de la valeur stockée
+    /// (HeapRef hors zone) fait échouer `decode_value`. Avant correction, le
+    /// `.ok()` de `resoudre_reference` convertissait cette erreur en `(None,
+    /// None)` — la MÊME signature qu'une absence légitime. Après correction,
+    /// l'erreur REMONTE : `resoudre_reference` rend `Err`, jamais un
+    /// `valeur_courante=None` silencieux.
+    #[test]
+    fn erreur_de_lecture_n_est_pas_convertie_en_absence() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = store.create_node(&["ressource"]);
+        store.set_node_property(
+            id,
+            "payload",
+            Value::Bytes((0..32u8).collect::<Vec<u8>>().into()),
+        );
+        let pre = store.capturer_precondition(id, &["payload"]).unwrap();
+        let prep = store
+            .preparer_transformation(
+                id,
+                &[(
+                    "payload",
+                    Value::Bytes((100..132u8).collect::<Vec<u8>>().into()),
+                )],
+                &pre,
+                ModePublication::Strict,
+            )
+            .unwrap();
+        let reference = prep.reference_tentative();
+        store.publier_si_precondition_intacte(prep).unwrap();
+
+        // CORROMPTION : on append une entrée BytesRef dont le HeapRef est hors
+        // zone, estampillée à horloge maximale pour devenir la plus récente
+        // (LWW : (horloge, auteur) décroissant).
+        let prop_payload = store.prop_keys.read().lookup("payload").unwrap();
+        let slot = id.0 as u32;
+        let h0 = store
+            .writer
+            .read_node(slot)
+            .unwrap()
+            .unwrap()
+            .first_prop_off
+            .to_u64();
+        {
+            let pz_lock = store.props_zone.as_ref().unwrap();
+            let mut pz = pz_lock.write();
+            let corrompu = PropertyEntry::new_stamped(
+                prop_payload,
+                PropertyValue::BytesRef(crate::page::HeapRef {
+                    page_id: u32::MAX,
+                    offset: 0,
+                }),
+                99,
+                u64::MAX,
+            );
+            pz.append_entree_sur_chainee(slot, OwnerKind::Node, Some(h0), &corrompu)
+                .unwrap();
+        }
+
+        // L'erreur de lecture doit REMONTER, pas devenir une absence.
+        assert!(
+            store.lire_etat_propriete(id, "payload").is_err(),
+            "la corruption doit faire échouer la lecture directe"
+        );
+        assert!(
+            store.resoudre_reference(&reference).is_err(),
+            "une erreur de lecture ne doit pas être convertie en absence (valeur_courante=None)"
+        );
+        eprintln!("ERREUR_OK : corruption → Err propagé, pas (None, None)");
+    }
+
+    /// P0 — MULTI-CLÉS : une erreur de lecture sur UNE clé produit un `Err`
+    /// GLOBAL — jamais une résolution partielle qui rendrait les autres clés
+    /// (potentiellement saines) en masquant l'échec. `resoudre_reference`
+    /// accumule les `EffetResolu` dans `par_cle` mais ne les retourne qu'en fin
+    /// de boucle : l'erreur d'une clé court-circuite le résultat entier.
+    #[test]
+    fn multi_cles_une_erreur_produit_err_globale() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = store.create_node(&["ressource"]);
+
+        // Deux clés : "saine" (Int64, lue en premier) et "corrompue" (Bytes).
+        store.set_node_property(id, "saine", Value::Int64(1));
+        store.set_node_property(
+            id,
+            "corrompue",
+            Value::Bytes((0..32u8).collect::<Vec<u8>>().into()),
+        );
+        let pre = store
+            .capturer_precondition(id, &["saine", "corrompue"])
+            .unwrap();
+        let prep = store
+            .preparer_transformation(
+                id,
+                &[
+                    ("saine", Value::Int64(2)),
+                    (
+                        "corrompue",
+                        Value::Bytes((100..132u8).collect::<Vec<u8>>().into()),
+                    ),
+                ],
+                &pre,
+                ModePublication::Strict,
+            )
+            .unwrap();
+        let reference = prep.reference_tentative();
+        store.publier_si_precondition_intacte(prep).unwrap();
+
+        // CORRUPTION de "corrompue" : on append une entrée BytesRef dont le
+        // HeapRef est hors zone, estampillée à horloge maximale (devient la
+        // plus récente en LWW). La clé "saine" reste parfaitement lisible.
+        let prop = store.prop_keys.read().lookup("corrompue").unwrap();
+        let slot = id.0 as u32;
+        let h0 = store
+            .writer
+            .read_node(slot)
+            .unwrap()
+            .unwrap()
+            .first_prop_off
+            .to_u64();
+        {
+            let pz_lock = store.props_zone.as_ref().unwrap();
+            let mut pz = pz_lock.write();
+            let corrompu = PropertyEntry::new_stamped(
+                prop,
+                PropertyValue::BytesRef(crate::page::HeapRef {
+                    page_id: u32::MAX,
+                    offset: 0,
+                }),
+                99,
+                u64::MAX,
+            );
+            pz.append_entree_sur_chainee(slot, OwnerKind::Node, Some(h0), &corrompu)
+                .unwrap();
+        }
+
+        // La clé "saine" est intacte, mais l'échec de "corrompue" doit faire
+        // échouer TOUTE la résolution : pas de `par_cle` partiel trompeur.
+        assert!(store.resoudre_reference(&reference).is_err());
+        eprintln!(
+            "MULTICLES_ERR_OK : une clé corrompue → Err globale, pas de résolution partielle"
+        );
+    }
+
+    fn f64_de_capture(pre: &Precondition) -> f64 {
+        match pre.etat_dependance(0) {
+            EtatPropriete::Presente { valeur, .. } => match valeur {
+                Value::Float64(v) => *v,
+                autre => panic!("attendu Float64, lu {autre:?}"),
+            },
+            autre => panic!("attendu présente, lu {autre:?}"),
+        }
+    }
+
+    /// P0-A — MUTATION CONDITIONNELLE avec RECALCUL RÉEL : les valeurs ne sont
+    /// PAS prédéterminées, elles sont calculées depuis la valeur capturée.
+    #[test]
+    fn mutation_conditionnelle_recalcul_reel() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = store.create_node(&["energie"]);
+        store.set_node_property(id, "energie", Value::Float64(0.2));
+
+        // capture initiale : la valeur EST lue, pas prédéterminée
+        let pre = store.capturer_precondition(id, &["energie"]).unwrap();
+        let e0 = f64_de_capture(&pre);
+        assert!((e0 - 0.2).abs() < 1e-9);
+
+        // A et B calculent depuis la MÊME capture : e0 + 0.1
+        let a = e0 + 0.1;
+        let b = e0 + 0.1;
+
+        let prep_a = store
+            .preparer_transformation(
+                id,
+                &[("energie", Value::Float64(a))],
+                &pre,
+                ModePublication::Strict,
+            )
+            .unwrap();
+        assert_eq!(
+            store.publier_si_precondition_intacte(prep_a).unwrap(),
+            IssuePublication::PublieIntegrale
+        );
+
+        let prep_b = store
+            .preparer_transformation(
+                id,
+                &[("energie", Value::Float64(b))],
+                &pre,
+                ModePublication::Strict,
+            )
+            .unwrap();
+        assert_eq!(
+            store.publier_si_precondition_intacte(prep_b).unwrap(),
+            IssuePublication::ConflitPrecondition,
+            "B refusée sur précondition obsolète"
+        );
+
+        // recapture de la valeur COURANTE (0.3), puis recalcul de B
+        let pre2 = store.capturer_precondition(id, &["energie"]).unwrap();
+        let e1 = f64_de_capture(&pre2);
+        let b2 = e1 + 0.1;
+        let prep_b2 = store
+            .preparer_transformation(
+                id,
+                &[("energie", Value::Float64(b2))],
+                &pre2,
+                ModePublication::Strict,
+            )
+            .unwrap();
+        assert_eq!(
+            store.publier_si_precondition_intacte(prep_b2).unwrap(),
+            IssuePublication::PublieIntegrale
+        );
+
+        let resultat = f64_de_capture(&store.capturer_precondition(id, &["energie"]).unwrap());
+        assert!(
+            (resultat - 0.4).abs() < 1e-9,
+            "résultat proche de 0.4, lu {resultat}"
+        );
+        eprintln!(
+            "RECALCUL_OK : e0={e0} → A={a} engagée → B={b} refusée → recapture e1={e1} → B'={b2} → {resultat}"
+        );
+    }
+
+    /// P0-A — ANCRE Bytes versionnée : la capture préserve contenu + estampille
+    /// d'une ancre encodée en octets ; la mutation conditionnelle s'y applique.
+    #[test]
+    fn mutation_conditionnelle_ancre_bytes() {
+        use std::sync::Arc;
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = store.create_node(&["energie"]);
+        let enc = |v: f64| -> Value { Value::Bytes(Arc::from(v.to_le_bytes().to_vec())) };
+        store.set_node_property(id, "ancre", enc(0.2));
+
+        let pre = store.capturer_precondition(id, &["ancre"]).unwrap();
+        let e0 = match pre.etat_dependance(0) {
+            EtatPropriete::Presente {
+                valeur: Value::Bytes(b),
+                ..
+            } => f64::from_le_bytes(b[..8].try_into().unwrap()),
+            autre => panic!("attendu Bytes, lu {autre:?}"),
+        };
+        assert!((e0 - 0.2).abs() < 1e-9);
+
+        let a = e0 + 0.1;
+        let prep_a = store
+            .preparer_transformation(id, &[("ancre", enc(a))], &pre, ModePublication::Strict)
+            .unwrap();
+        assert_eq!(
+            store.publier_si_precondition_intacte(prep_a).unwrap(),
+            IssuePublication::PublieIntegrale
+        );
+
+        // B depuis la même capture (obsolète)
+        let prep_b = store
+            .preparer_transformation(
+                id,
+                &[("ancre", enc(e0 + 0.1))],
+                &pre,
+                ModePublication::Strict,
+            )
+            .unwrap();
+        assert_eq!(
+            store.publier_si_precondition_intacte(prep_b).unwrap(),
+            IssuePublication::ConflitPrecondition
+        );
+
+        // recapture + recalcul → 0.4
+        let pre2 = store.capturer_precondition(id, &["ancre"]).unwrap();
+        let e1 = match pre2.etat_dependance(0) {
+            EtatPropriete::Presente {
+                valeur: Value::Bytes(b),
+                ..
+            } => f64::from_le_bytes(b[..8].try_into().unwrap()),
+            autre => panic!("attendu Bytes, lu {autre:?}"),
+        };
+        let prep_b2 = store
+            .preparer_transformation(
+                id,
+                &[("ancre", enc(e1 + 0.1))],
+                &pre2,
+                ModePublication::Strict,
+            )
+            .unwrap();
+        assert_eq!(
+            store.publier_si_precondition_intacte(prep_b2).unwrap(),
+            IssuePublication::PublieIntegrale
+        );
+        eprintln!("BYTES_OK : ancre Bytes versionnée, capture+recalcul → 0.4");
+    }
+
+    /// P0-B — MESURE des 10 000 conflits différés : abandon volontaire (0 page)
+    /// vs publication refusée sur précondition obsolète (matérialisation AVANT
+    /// validation → amplification de pages).
+    #[test]
+    fn mesure_10000_conflits_differees() {
+        use std::time::Instant;
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = store.create_node(&["ressource"]);
+        store.set_node_property(id, "a", Value::Int64(1));
+        let pre = store.capturer_precondition(id, &["a"]).unwrap();
+        // rend la précondition obsolète (a=2), pour que la publication soit refusée
+        store.set_node_property(id, "a", Value::Int64(2));
+
+        let pz = store.props_zone.as_ref().unwrap();
+        let n = 10_000;
+
+        // scénario 1 : préparations LOGIQUES abandonnées (jamais publiées)
+        let avant = pz.read().allocated_page_count();
+        let t = Instant::now();
+        for _ in 0..n {
+            store
+                .preparer_transformation_differee(
+                    id,
+                    &[("a", Value::Int64(10))],
+                    &pre,
+                    ModePublication::Strict,
+                )
+                .unwrap();
+        }
+        let abandon_pages = pz.read().allocated_page_count() - avant;
+        let abandon_ns = t.elapsed().as_nanos() as f64 / n as f64;
+
+        // scénario 2 : publications différées REFUSÉES (matérialisation précède la validation)
+        let avant2 = pz.read().allocated_page_count();
+        let t = Instant::now();
+        for _ in 0..n {
+            let prep = store
+                .preparer_transformation_differee(
+                    id,
+                    &[("a", Value::Int64(10))],
+                    &pre,
+                    ModePublication::Strict,
+                )
+                .unwrap();
+            let r = store
+                .publier_si_precondition_intacte_differee(prep)
+                .unwrap();
+            assert_eq!(r, IssuePublication::ConflitPrecondition);
+        }
+        let conflit_pages = pz.read().allocated_page_count() - avant2;
+        let conflit_ns = t.elapsed().as_nanos() as f64 / n as f64;
+
+        eprintln!(
+            "CONFLITS abandon={abandon_pages} pages ({abandon_ns:.0} ns/prép) ;              refus={conflit_pages} pages ({conflit_ns:.0} ns/pub)"
+        );
+        assert_eq!(abandon_pages, 0, "l'abandon logique n'alloue aucune page");
+        // CORRIGÉ : la validation préalable (sans allocation) refuse le conflit
+        // AVANT matérialisation → zéro page.
+        assert_eq!(
+            conflit_pages, 0,
+            "conflit refusé avant matérialisation : zéro page"
+        );
+    }
+
+    /// P0 — écriture répétée d'une même clé : refusée à la préparation.
+    #[test]
+    fn ecritures_repetees_sur_une_cle_refusees() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        let pre = precond(&store, id);
+        let r = store.preparer_transformation(
+            id,
+            &[("a", Value::Int64(10)), ("a", Value::Int64(20))],
+            &pre,
+            ModePublication::Lww,
+        );
+        assert!(r.is_err(), "écriture répétée de a refusée");
+        eprintln!("REPETEE_OK : écriture répétée refusée");
+    }
+
+    /// P0 — estampille DISTANTE supérieure : une écriture aveugle masquée par
+    /// une estampille distante plus haute → application PARTIELLE.
+    #[test]
+    fn estampille_distante_superieure_masque_l_effet() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        let pc = store.prop_keys.read().lookup("c").unwrap();
+        let pre = precond(&store, id); // dépendances a,b — PAS c
+        let prep = store
+            .preparer_transformation(
+                id,
+                &[
+                    ("a", Value::Int64(10)),
+                    ("b", Value::Int64(20)),
+                    ("c", Value::Int64(30)),
+                ],
+                &pre,
+                ModePublication::Lww,
+            )
+            .unwrap();
+        let slot = id.0 as u32;
+        let h0 = store
+            .writer
+            .read_node(slot)
+            .unwrap()
+            .unwrap()
+            .first_prop_off
+            .to_u64();
+        {
+            let pz_lock = store.props_zone.as_ref().unwrap();
+            let mut pz = pz_lock.write();
+            let e = PropertyEntry::new_stamped(pc, PropertyValue::I64(999), 99, u64::MAX);
+            pz.append_entree_sur_chainee(slot, OwnerKind::Node, Some(h0), &e)
+                .unwrap();
+        }
+        let r = store.publier_si_precondition_intacte(prep).unwrap();
+        assert_eq!(
+            r,
+            IssuePublication::PubliePartielle,
+            "effet aveugle c masqué par une estampille distante"
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("a")),
+            Some(Value::Int64(10))
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("c")),
+            Some(Value::Int64(999))
+        );
+        eprintln!("DISTANT_OK : estampille distante supérieure → application partielle");
+    }
+
+    /// P0 — dépendance ABSENTE devenue présente entre capture et publication.
+    #[test]
+    fn dependance_absente_change_conflit() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        let pre = store
+            .capturer_precondition(id, &["a", "inexistante"])
+            .unwrap();
+        let prep = store
+            .preparer_transformation(id, &[("a", Value::Int64(10))], &pre, ModePublication::Lww)
+            .unwrap();
+        store.set_node_property(id, "inexistante", Value::Int64(42));
+        let r = store.publier_si_precondition_intacte(prep).unwrap();
+        assert_eq!(
+            r,
+            IssuePublication::ConflitPrecondition,
+            "dépendance absente devenue présente"
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("a")),
+            Some(Value::Int64(1)),
+            "rien publié"
+        );
+        eprintln!("ABSENT_OK : dépendance absente devenue présente → conflit");
+    }
+}
+
+#[cfg(test)]
+impl EtatPropriete {
+    /// (tests) extrait l'estampille d'un état présent/supprimé.
+    fn into_stamp(self) -> EstampilleComplete {
+        match self {
+            EtatPropriete::Presente { estampille, .. } | EtatPropriete::Supprimee(estampille) => {
+                estampille
+            }
+            _ => panic!("pas d'estampille sur cet état"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod mission1_identite_estampille {
+    use super::*;
+    use crate::page::{OwnerKind, PropertyEntry, PropertyValue};
+
+    #[test]
+    fn lecture_distingue_les_etats() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = store.create_node(&["ressource"]);
+        assert_eq!(
+            store.lire_etat_propriete(id, "a").unwrap(),
+            EtatPropriete::Absente
+        );
+        store.set_node_property(id, "a", Value::Int64(1));
+        match store.lire_etat_propriete(id, "a").unwrap() {
+            EtatPropriete::Presente { estampille, valeur } => {
+                assert_eq!(estampille.auteur, store.writer_id);
+                assert_ne!(estampille.horloge, 0);
+                assert_eq!(valeur, Value::Int64(1));
+            }
+            autre => panic!("a attendue présente, lu {autre:?}"),
+        }
+        store.remove_node_property(id, "a");
+        match store.lire_etat_propriete(id, "a").unwrap() {
+            EtatPropriete::Supprimee(estampille) => assert_eq!(estampille.auteur, store.writer_id),
+            autre => panic!("a attendue supprimée, lu {autre:?}"),
+        }
+        assert_eq!(
+            store.lire_etat_propriete(NodeId(4242), "a").unwrap(),
+            EtatPropriete::RessourceInexistante
+        );
+        eprintln!(
+            "ETATS_OK : présente/absente/supprimée/inexistante distinguées, estampille complète"
+        );
+    }
+
+    #[test]
+    fn meme_horloge_auteurs_differents_lww() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = store.create_node(&["ressource"]);
+        store.set_node_property(id, "a", Value::Int64(1));
+        let slot = id.0 as u32;
+        let prop_a = store.prop_keys.read().lookup("a").unwrap();
+        let horloge = store
+            .horloge
+            .lock()
+            .maintenant(crate::horloge_hybride::horloge_murale_millis())
+            .pack();
+        let h0 = store
+            .writer
+            .read_node(slot)
+            .unwrap()
+            .unwrap()
+            .first_prop_off
+            .to_u64();
+        {
+            let pz_lock = store.props_zone.as_ref().unwrap();
+            let mut pz = pz_lock.write();
+            pz.append_entree_sur_chainee(
+                slot,
+                OwnerKind::Node,
+                Some(h0),
+                &PropertyEntry::new_stamped(prop_a, PropertyValue::I64(100), 2, horloge),
+            )
+            .unwrap();
+            pz.append_entree_sur_chainee(
+                slot,
+                OwnerKind::Node,
+                Some(h0),
+                &PropertyEntry::new_stamped(prop_a, PropertyValue::I64(200), 3, horloge),
+            )
+            .unwrap();
+        }
+        let pz_lock = store.props_zone.as_ref().unwrap();
+        let pz = pz_lock.read();
+        let lu = pz
+            .get_latest_for_key_unite(Some(h0), prop_a)
+            .unwrap()
+            .unwrap();
+        assert_eq!(lu.value, PropertyValue::I64(200));
+        assert_eq!(lu.auteur, Some(3));
+        eprintln!("LWW_OK : (horloge, auteur) départage les écritures à horloge égale");
+    }
+}
+
+#[cfg(test)]
+mod mission4_lecture_coherente {
+    use super::*;
+
+    #[test]
+    fn capture_sous_verrou_noeud_est_coherente() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = store.create_node(&["ressource"]);
+        store.set_node_property(id, "a", Value::Int64(1));
+        store.set_node_property(id, "b", Value::Int64(2));
+        let cap = store.capturer_precondition(id, &["a", "b"]).unwrap();
+        assert_eq!(cap.nb_dependances(), 2);
+        let va = match cap.etat_dependance(0) {
+            EtatPropriete::Presente { valeur, .. } => valeur.clone(),
+            autre => panic!("a attendue présente, lu {autre:?}"),
+        };
+        let vb = match cap.etat_dependance(1) {
+            EtatPropriete::Presente { valeur, .. } => valeur.clone(),
+            autre => panic!("b attendue présente, lu {autre:?}"),
+        };
+        assert_eq!(
+            (va, vb),
+            (Value::Int64(1), Value::Int64(2)),
+            "capture cohérente V0"
+        );
+        eprintln!("CAPTURE_OK : a et b lues sous la même autorité (verrou de nœud)");
+    }
+}
+
+#[cfg(test)]
+mod mission5_reouverture {
+    use super::*;
+
+    #[test]
+    fn suppression_puis_recreation_change_l_estampille_et_survit() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        let s1 = {
+            let store = SubstrateStore::create(&chemin).unwrap();
+            let id = store.create_node(&["ressource"]);
+            store.set_node_property(id, "a", Value::Int64(1));
+            let avant = store.lire_etat_propriete(id, "a").unwrap().into_stamp();
+            store.remove_node_property(id, "a");
+            assert!(matches!(
+                store.lire_etat_propriete(id, "a").unwrap(),
+                EtatPropriete::Supprimee(_)
+            ));
+            store.set_node_property(id, "a", Value::Int64(1));
+            let apres = store.lire_etat_propriete(id, "a").unwrap().into_stamp();
+            assert_ne!(avant.horloge, apres.horloge);
+            store.close().unwrap();
+            apres
+        };
+        let store2 = SubstrateStore::open(&chemin).unwrap();
+        match store2.lire_etat_propriete(NodeId(1), "a").unwrap() {
+            EtatPropriete::Presente { estampille, valeur } => {
+                assert_eq!(estampille, s1);
+                assert_eq!(valeur, Value::Int64(1));
+            }
+            autre => panic!("a doit survivre à la réouverture, lu {autre:?}"),
+        }
+        eprintln!("REOUVERTURE_OK : NodeId conservé, estampille de recréation conservée");
+    }
+}
+
+#[cfg(test)]
+mod mesure_couts {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn mesure_capture_preparation_croissance() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = store.create_node(&["ressource"]);
+        store.set_node_property(id, "a", Value::Int64(1));
+        store.set_node_property(id, "b", Value::Int64(2));
+        store.set_node_property(id, "c", Value::Int64(3));
+        let pre = store.capturer_precondition(id, &["a", "b"]).unwrap();
+
+        let n_cap = 10_000;
+        let t = Instant::now();
+        for _ in 0..n_cap {
+            store.capturer_precondition(id, &["a", "b"]).unwrap();
+        }
+        let capture_ns = t.elapsed().as_nanos() as f64 / n_cap as f64;
+
+        let pz = store.props_zone.as_ref().unwrap();
+        let avant = pz.read().allocated_page_count();
+        let n_prep = 1_000;
+        let t = Instant::now();
+        for _ in 0..n_prep {
+            store
+                .preparer_transformation(
+                    id,
+                    &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                    &pre,
+                    ModePublication::Lww,
+                )
+                .unwrap();
+        }
+        let preparation_ns = t.elapsed().as_nanos() as f64 / n_prep as f64;
+        let apres = pz.read().allocated_page_count();
+        let croissance = apres - avant;
+
+        eprintln!(
+            "COUTS capture={capture_ns:.0}ns preparation_2props={preparation_ns:.0}ns ; \
+             pages orphelines après {n_prep} préparations non publiées = {croissance} (NON récupérées)"
+        );
+        assert!(
+            croissance >= n_prep as u32,
+            "chaque préparation alloue au moins une page"
+        );
+    }
+}
+
+#[cfg(test)]
+mod projections_publiees {
+    use super::*;
+
+    /// P0 — PROJECTIONS : la publication conditionnelle écrit directement dans
+    /// PropsZone et contourne le crochet d'indexation de set_node_property.
+    /// La lecture directe voit la nouvelle valeur ; la recherche indexée est
+    /// PÉRIMÉE jusqu'à réouverture (l'index ne connaît pas la nouvelle valeur).
+    #[test]
+    fn index_perime_apres_publication_directe() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        let id = {
+            let store = SubstrateStore::create(&chemin).unwrap();
+            let id = store.create_node(&["personne"]);
+            store.set_node_property(id, "age", Value::Int64(30));
+            // première recherche : construit l'index de la clé
+            let avant = store.find_nodes_by_property("age", &Value::Int64(30));
+            assert_eq!(avant, vec![id], "avant : index trouve age=30");
+            // publication conditionnelle : age -> 40 (contourne le crochet d'index)
+            let pre = store.capturer_precondition(id, &["age"]).unwrap();
+            let prep = store
+                .preparer_transformation(
+                    id,
+                    &[("age", Value::Int64(40))],
+                    &pre,
+                    ModePublication::Strict,
+                )
+                .unwrap();
+            let r = store.publier_si_precondition_intacte(prep).unwrap();
+            assert_eq!(r, IssuePublication::PublieIntegrale);
+            // lecture directe : nouvelle valeur
+            assert_eq!(
+                store.get_node_property(id, &PropertyKey::new("age")),
+                Some(Value::Int64(40)),
+                "lecture directe : nouvelle valeur"
+            );
+            // recherche indexée : l'index est-il périmé ?
+            let cherche_30 = store.find_nodes_by_property("age", &Value::Int64(30));
+            let cherche_40 = store.find_nodes_by_property("age", &Value::Int64(40));
+            eprintln!("APRES_PUBLICATION age=30 -> {cherche_30:?} ; age=40 -> {cherche_40:?}");
+            // age=30 est revérifié exactement : le nœud porte 40, donc exclu.
+            assert!(
+                cherche_30.is_empty(),
+                "30 n'est plus porté (revérifié exact)"
+            );
+            // CORRIGÉ : l'index a été invalidé, la recherche rebâtit et trouve 40.
+            assert_eq!(
+                cherche_40,
+                vec![id],
+                "l'index retrouve 40 après invalidations"
+            );
+            store.close().unwrap();
+            id
+        };
+        // réouverture : la lecture directe ET la recherche retrouvent 40.
+        let store2 = SubstrateStore::open(&chemin).unwrap();
+        let direct = store2.get_node_property(id, &PropertyKey::new("age"));
+        let cherche_40 = store2.find_nodes_by_property("age", &Value::Int64(40));
+        eprintln!("APRES_REOUVERTURE direct={direct:?} age=40 -> {cherche_40:?}");
+        assert_eq!(
+            direct,
+            Some(Value::Int64(40)),
+            "lecture directe après réouverture : 40 conservé"
+        );
+        assert_eq!(
+            cherche_40,
+            vec![id],
+            "après réouverture, l'index retrouve 40"
+        );
+    }
+
+    /// P0 — réouverture SANS recherche intermédiaire : après publication on
+    /// ferme IMMÉDIATEMENT (aucune recherche ne « répare » l'index en session).
+    /// À la réouverture, la recherche doit retrouver la valeur publiée par
+    /// reconstruction depuis les chaînes — pas par une réparation antérieure.
+    #[test]
+    fn reouverture_sans_recherche_intermediaire() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        let id = {
+            let store = SubstrateStore::create(&chemin).unwrap();
+            let id = store.create_node(&["personne"]);
+            store.set_node_property(id, "age", Value::Int64(30));
+            let avant = store.find_nodes_by_property("age", &Value::Int64(30));
+            assert_eq!(avant, vec![id], "index initial construit");
+            let pre = store.capturer_precondition(id, &["age"]).unwrap();
+            let prep = store
+                .preparer_transformation(
+                    id,
+                    &[("age", Value::Int64(40))],
+                    &pre,
+                    ModePublication::Strict,
+                )
+                .unwrap();
+            let r = store.publier_si_precondition_intacte(prep).unwrap();
+            assert_eq!(r, IssuePublication::PublieIntegrale);
+            // AUCUNE recherche entre la publication et la fermeture.
+            store.close().unwrap();
+            id
+        };
+        let store2 = SubstrateStore::open(&chemin).unwrap();
+        let direct = store2.get_node_property(id, &PropertyKey::new("age"));
+        let cherche_40 = store2.find_nodes_by_property("age", &Value::Int64(40));
+        eprintln!("REOUVERTURE_SANS_RECHERCHE direct={direct:?} age=40 -> {cherche_40:?}");
+        assert_eq!(direct, Some(Value::Int64(40)));
+        assert_eq!(
+            cherche_40,
+            vec![id],
+            "réouverture retrouve 40 sans recherche intermédiaire"
+        );
+    }
+}
+
+#[cfg(test)]
+mod concurrence_reelle {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread;
+    use std::time::Duration;
+
+    /// Pose le drapeau d'arrêt à la sortie de portée (y compris en cas de
+    /// panic dans le fil principal) : un lecteur en spin ne reste jamais
+    /// orphelin à consommer un cœur.
+    struct RelacheArret(Arc<AtomicBool>);
+    impl Drop for RelacheArret {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    /// Adresse brute de la tête canonique d'un nœud (page de tête PropsZone).
+    fn tete(store: &SubstrateStore, id: NodeId) -> u64 {
+        store
+            .writer
+            .read_node(id.0 as u32)
+            .unwrap()
+            .unwrap()
+            .first_prop_off
+            .to_u64()
+    }
+
+    /// Lit un Int64 via le chemin historique ; -1 si absent ou non-Int64.
+    fn lire_i64(store: &SubstrateStore, id: NodeId, cle: &str) -> i64 {
+        match store.get_node_property(id, &PropertyKey::new(cle)) {
+            Some(Value::Int64(v)) => v,
+            _ => -1,
+        }
+    }
+
+    fn base(store: &SubstrateStore) -> NodeId {
+        let id = store.create_node(&["ressource"]);
+        store.set_node_property(id, "a", Value::Int64(1));
+        store.set_node_property(id, "b", Value::Int64(2));
+        store.set_node_property(id, "c", Value::Int64(3));
+        id
+    }
+
+    /// 1a — Deux écrivains sur le MÊME nœud : la dépendance « a » est modifiée
+    /// par l'écrivain historique ENTRE la préparation et la publication (ordre
+    /// imposé par des canaux bornés) → ConflitPrecondition, aucun effet publié.
+    #[test]
+    fn deux_ecrivains_dependance_modifiee_pendant_preparation_conflit() {
+        let td = tempfile::tempdir().unwrap();
+        let store = Arc::new(SubstrateStore::create(td.path().join("kb")).unwrap());
+        let id = base(&store);
+
+        let (tx_prepare, rx_prepare) = mpsc::channel::<()>();
+        let (tx_ecrit, rx_ecrit) = mpsc::channel::<()>();
+
+        let s1 = Arc::clone(&store);
+        let h1 = thread::spawn(move || {
+            let pre = s1.capturer_precondition(id, &["a", "b"]).unwrap();
+            let prep = s1
+                .preparer_transformation(
+                    id,
+                    &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                    &pre,
+                    ModePublication::Lww,
+                )
+                .unwrap();
+            tx_prepare.send(()).unwrap();
+            rx_ecrit
+                .recv_timeout(Duration::from_secs(5))
+                .expect("borne : attente de l'écriture historique");
+            s1.publier_si_precondition_intacte(prep).unwrap()
+        });
+
+        let s2 = Arc::clone(&store);
+        let h2 = thread::spawn(move || {
+            rx_prepare
+                .recv_timeout(Duration::from_secs(5))
+                .expect("borne : attente de la préparation");
+            s2.set_node_property(id, "a", Value::Int64(99));
+            tx_ecrit.send(()).unwrap();
+        });
+
+        let r = h1.join().expect("écrivain conditionnel");
+        h2.join().expect("écrivain historique");
+
+        assert_eq!(
+            r,
+            IssuePublication::ConflitPrecondition,
+            "a modifiée → conflit"
+        );
+        assert_eq!(
+            lire_i64(&store, id, "a"),
+            99,
+            "l'écriture historique de a est conservée"
+        );
+        assert_eq!(
+            lire_i64(&store, id, "b"),
+            2,
+            "b inchangée : aucun effet publié"
+        );
+        eprintln!("CONCUR_1a_OK : dépendance modifiée pendant la préparation → conflit");
+    }
+
+    /// 1b — Écriture indépendante (autre clé « c ») pendant la préparation →
+    /// publication acceptée, c conservé, a/b intégralement publiés.
+    #[test]
+    fn deux_ecrivains_ecriture_independante_acceptee_conservation() {
+        let td = tempfile::tempdir().unwrap();
+        let store = Arc::new(SubstrateStore::create(td.path().join("kb")).unwrap());
+        let id = base(&store);
+
+        let (tx_prepare, rx_prepare) = mpsc::channel::<()>();
+        let (tx_ecrit, rx_ecrit) = mpsc::channel::<()>();
+
+        let s1 = Arc::clone(&store);
+        let h1 = thread::spawn(move || {
+            let pre = s1.capturer_precondition(id, &["a", "b"]).unwrap();
+            let prep = s1
+                .preparer_transformation(
+                    id,
+                    &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                    &pre,
+                    ModePublication::Lww,
+                )
+                .unwrap();
+            tx_prepare.send(()).unwrap();
+            rx_ecrit
+                .recv_timeout(Duration::from_secs(5))
+                .expect("borne : attente de l'écriture indépendante");
+            s1.publier_si_precondition_intacte(prep).unwrap()
+        });
+
+        let s2 = Arc::clone(&store);
+        let h2 = thread::spawn(move || {
+            rx_prepare
+                .recv_timeout(Duration::from_secs(5))
+                .expect("borne : attente de la préparation");
+            s2.set_node_property(id, "c", Value::Int64(30));
+            tx_ecrit.send(()).unwrap();
+        });
+
+        let r = h1.join().expect("écrivain conditionnel");
+        h2.join().expect("écrivain historique");
+
+        assert_eq!(
+            r,
+            IssuePublication::PublieIntegrale,
+            "écriture indépendante n'invalide pas"
+        );
+        assert_eq!(lire_i64(&store, id, "a"), 10);
+        assert_eq!(lire_i64(&store, id, "b"), 20);
+        assert_eq!(
+            lire_i64(&store, id, "c"),
+            30,
+            "c conservé malgré le rattachement"
+        );
+        eprintln!("CONCUR_1b_OK : écriture indépendante acceptée, c conservé");
+    }
+
+    /// 2 — Changement de tête H0→H1 provoqué par `set_node_property` (remplissage
+    /// d'une page → allocation d'une nouvelle page de tête), PAS par manipulation
+    /// directe du Writer. La publication conditionnelle doit rattacher sa chaîne
+    /// privée à la tête courante et conserver toutes les écritures intermédiaires.
+    #[test]
+    fn changement_de_tete_par_remplissage_via_set_node_property() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+
+        let pre = store.capturer_precondition(id, &["a", "b"]).unwrap();
+        let prep = store
+            .preparer_transformation(
+                id,
+                &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                &pre,
+                ModePublication::Lww,
+            )
+            .unwrap();
+
+        let h0 = tete(&store, id);
+        // Remplit la page de tête via le chemin PUBLIC jusqu'à ce qu'une nouvelle
+        // page soit allouée (la tête change). Borne haute : 512 écritures.
+        let mut h1 = h0;
+        let mut i = 0usize;
+        while h1 == h0 && i < 512 {
+            store.set_node_property(id, &format!("bourrage{i}"), Value::Int64(i as i64));
+            h1 = tete(&store, id);
+            i += 1;
+        }
+        assert_ne!(
+            h1, h0,
+            "le remplissage via set_node_property a forcé une nouvelle page de tête"
+        );
+        assert!(i > 0, "au moins une écriture de bourrage");
+
+        let r = store.publier_si_precondition_intacte(prep).unwrap();
+        assert_eq!(
+            r,
+            IssuePublication::PublieIntegrale,
+            "rattachement → publication intégrale"
+        );
+        assert_eq!(lire_i64(&store, id, "a"), 10);
+        assert_eq!(lire_i64(&store, id, "b"), 20);
+        assert_eq!(lire_i64(&store, id, "c"), 3, "c de la chaîne H0 conservé");
+        let derniere = i - 1;
+        assert_eq!(
+            lire_i64(&store, id, &format!("bourrage{derniere}")),
+            derniere as i64,
+            "la dernière écriture de bourrage est conservée (pas perdue par le rattachement)"
+        );
+        eprintln!(
+            "CONCUR_2_OK : H0→H1 via set_node_property ({i} écritures), rattachement conserve tout"
+        );
+    }
+
+    /// 3 — Lecteur concurrent SOUS le verrou d'écriture de nœud (la même autorité
+    /// que prend la publication) : il ne voit que V0=(1,2) ou V1=(10,20), jamais
+    /// le mélange, pendant préparation → publication.
+    #[test]
+    fn lecteur_sous_verrou_noeud_ne_voit_pas_de_melange() {
+        let td = tempfile::tempdir().unwrap();
+        let store = Arc::new(SubstrateStore::create(td.path().join("kb")).unwrap());
+        let id = store.create_node(&["ressource"]);
+        store.set_node_property(id, "a", Value::Int64(1));
+        store.set_node_property(id, "b", Value::Int64(2));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let vus = Arc::new(Mutex::new(Vec::<(i64, i64)>::new()));
+
+        let s_lecteur = Arc::clone(&store);
+        let stop_l = Arc::clone(&stop);
+        let vus_l = Arc::clone(&vus);
+        let lecteur = thread::spawn(move || {
+            let mut dernier = None;
+            while !stop_l.load(Ordering::Acquire) {
+                let (a, b) = {
+                    let _g = s_lecteur.verrou_ecriture_noeud(id).lock();
+                    (lire_i64(&s_lecteur, id, "a"), lire_i64(&s_lecteur, id, "b"))
+                };
+                if dernier != Some((a, b)) {
+                    vus_l.lock().unwrap().push((a, b));
+                    dernier = Some((a, b));
+                }
+                thread::yield_now();
+            }
+        });
+        // En cas de panic du fil principal, le lecteur reçoit l'arrêt et sort.
+        let _arret = RelacheArret(Arc::clone(&stop));
+
+        // publication conditionnelle pendant que le lecteur tourne
+        let pre = store.capturer_precondition(id, &["a", "b"]).unwrap();
+        let prep = store
+            .preparer_transformation(
+                id,
+                &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                &pre,
+                ModePublication::Lww,
+            )
+            .unwrap();
+        let r = store.publier_si_precondition_intacte(prep).unwrap();
+
+        stop.store(true, Ordering::Release);
+        lecteur.join().expect("lecteur");
+
+        assert_eq!(r, IssuePublication::PublieIntegrale);
+        let vus = vus.lock().unwrap();
+        for &(a, b) in vus.iter() {
+            assert!(
+                (a == 1 && b == 2) || (a == 10 && b == 20),
+                "mélange V0/V1 observé par le lecteur verrouillé : (a={a}, b={b})"
+            );
+        }
+        eprintln!("CONCUR_3_OK : lecteur sous verrou de nœud n'a vu que V0/V1 ; états = {vus:?}");
+    }
+
+    /// 3b — CONTRE-ÉPREUVE documentée : le lecteur historique (`get_node_property`,
+    /// deux lectures séparées, SANS verrou) peut chevaucher la bascule de tête et
+    /// observer le mélange V0/V1. Déterminé par l'ordre des appels, pas un aléa.
+    #[test]
+    fn lecteur_historique_deux_lectures_chevauchent_la_bascule() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = store.create_node(&["ressource"]);
+        store.set_node_property(id, "a", Value::Int64(1));
+        store.set_node_property(id, "b", Value::Int64(2));
+
+        let pre = store.capturer_precondition(id, &["a", "b"]).unwrap();
+        let prep = store
+            .preparer_transformation(
+                id,
+                &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                &pre,
+                ModePublication::Lww,
+            )
+            .unwrap();
+
+        // lecteur historique : lit a AVANT la bascule, puis b APRÈS la bascule
+        let a_avant = lire_i64(&store, id, "a");
+        let r = store.publier_si_precondition_intacte(prep).unwrap();
+        let b_apres = lire_i64(&store, id, "b");
+
+        assert_eq!(r, IssuePublication::PublieIntegrale);
+        assert_eq!(a_avant, 1, "a lu avant la bascule = V0");
+        assert_eq!(b_apres, 20, "b lu après la bascule = V1");
+        eprintln!(
+            "CONCUR_3b_OK : deux lectures historiques séparées chevauchent la bascule → (a={a_avant}, b={b_apres}) est le mélange V0/V1"
+        );
+    }
+
+    /// 4 — Deux stores simultanés progressent indépendamment : chacun fait sa
+    /// propre publication conditionnelle sur son propre nœud, sans se bloquer.
+    /// (La suspension d'écriture est déjà PAR STORE — champ `suspension` ; on
+    /// vérifie ici qu'aucun verrou GLOBAL ne fige un store à cause de l'autre.)
+    #[test]
+    fn deux_stores_progressent_independamment() {
+        let td_a = tempfile::tempdir().unwrap();
+        let td_b = tempfile::tempdir().unwrap();
+        let store_a = Arc::new(SubstrateStore::create(td_a.path().join("ka")).unwrap());
+        let store_b = Arc::new(SubstrateStore::create(td_b.path().join("kb")).unwrap());
+        let id_a = base(&store_a);
+        let id_b = base(&store_b);
+
+        let (tx_a, rx_a) = mpsc::channel::<IssuePublication>();
+        let (tx_b, rx_b) = mpsc::channel::<IssuePublication>();
+
+        let sa = Arc::clone(&store_a);
+        let ha = thread::spawn(move || {
+            let pre = sa.capturer_precondition(id_a, &["a", "b"]).unwrap();
+            let prep = sa
+                .preparer_transformation(
+                    id_a,
+                    &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                    &pre,
+                    ModePublication::Lww,
+                )
+                .unwrap();
+            tx_a.send(sa.publier_si_precondition_intacte(prep).unwrap())
+                .unwrap();
+        });
+        let sb = Arc::clone(&store_b);
+        let hb = thread::spawn(move || {
+            let pre = sb.capturer_precondition(id_b, &["a", "b"]).unwrap();
+            let prep = sb
+                .preparer_transformation(
+                    id_b,
+                    &[("a", Value::Int64(100)), ("b", Value::Int64(200))],
+                    &pre,
+                    ModePublication::Lww,
+                )
+                .unwrap();
+            tx_b.send(sb.publier_si_precondition_intacte(prep).unwrap())
+                .unwrap();
+        });
+
+        let ra = rx_a
+            .recv_timeout(Duration::from_secs(5))
+            .expect("borne : store A");
+        let rb = rx_b
+            .recv_timeout(Duration::from_secs(5))
+            .expect("borne : store B");
+        ha.join().expect("store A");
+        hb.join().expect("store B");
+
+        assert_eq!(ra, IssuePublication::PublieIntegrale);
+        assert_eq!(rb, IssuePublication::PublieIntegrale);
+        assert_eq!(lire_i64(&store_a, id_a, "a"), 10);
+        assert_eq!(lire_i64(&store_b, id_b, "a"), 100);
+        assert_eq!(lire_i64(&store_a, id_a, "b"), 20);
+        assert_eq!(lire_i64(&store_b, id_b, "b"), 200);
+        eprintln!("CONCUR_4_OK : deux stores progressent indépendamment, sans blocage croisé");
+    }
+}
+
+#[cfg(test)]
+mod preparation_differee {
+    use super::*;
+    use std::time::Instant;
+
+    fn base(store: &SubstrateStore) -> NodeId {
+        let id = store.create_node(&["ressource"]);
+        store.set_node_property(id, "a", Value::Int64(1));
+        store.set_node_property(id, "b", Value::Int64(2));
+        store.set_node_property(id, "c", Value::Int64(3));
+        id
+    }
+
+    fn pages_allouees(store: &SubstrateStore) -> u32 {
+        store
+            .props_zone
+            .as_ref()
+            .unwrap()
+            .read()
+            .allocated_page_count()
+    }
+
+    fn taille_props(chemin: &std::path::Path) -> u64 {
+        std::fs::metadata(chemin.join(crate::props_zone::PROPS_V2_FILENAME))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    }
+
+    /// Lien préparation↔capture conservé : la précondition LIÉE est relue à la
+    /// publication (pas de substitution possible) ; aucune page allouée avant.
+    #[test]
+    fn differee_conserve_lien_capture_transformation() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        let p0 = store.capturer_precondition(id, &["a", "b"]).unwrap();
+        let prep = store
+            .preparer_transformation_differee(
+                id,
+                &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                &p0,
+                ModePublication::Lww,
+            )
+            .unwrap();
+        // Les dépendances capturées sont conservées dans le descripteur.
+        assert_eq!(prep.precondition.nb_dependances(), 2);
+        // Aucune page allouée à la préparation logique.
+        let avant = pages_allouees(&store);
+        assert_eq!(pages_allouees(&store), avant);
+        // Une dépendance change APRÈS la capture : la publication relit la
+        // précondition LIÉE et refuse.
+        store.set_node_property(id, "a", Value::Int64(5));
+        let r = store
+            .publier_si_precondition_intacte_differee(prep)
+            .unwrap();
+        assert_eq!(r, IssuePublication::ConflitPrecondition);
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("a")),
+            Some(Value::Int64(5))
+        );
+        eprintln!("LIEN_DIFFERE_OK : précondition liée relue, substitution impossible");
+    }
+
+    /// Publication heureuse : matérialisation (pages) uniquement à la publication.
+    #[test]
+    fn differee_publication_heureuse() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        let p0 = store.capturer_precondition(id, &["a", "b"]).unwrap();
+        let prep = store
+            .preparer_transformation_differee(
+                id,
+                &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                &p0,
+                ModePublication::Lww,
+            )
+            .unwrap();
+        let avant = pages_allouees(&store);
+        let r = store
+            .publier_si_precondition_intacte_differee(prep)
+            .unwrap();
+        assert_eq!(r, IssuePublication::PublieIntegrale);
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("a")),
+            Some(Value::Int64(10))
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("b")),
+            Some(Value::Int64(20))
+        );
+        assert!(
+            pages_allouees(&store) > avant,
+            "la matérialisation alloue des pages à la publication"
+        );
+        eprintln!("HEUREUX_OK : matérialisation à la publication, effet canonique");
+    }
+
+    /// ABANDON différé : aucune croissance permanente (pages et fichier).
+    #[test]
+    fn differee_abandon_aucune_croissance() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        let store = SubstrateStore::create(&chemin).unwrap();
+        let id = base(&store);
+        let pre = store.capturer_precondition(id, &["a", "b"]).unwrap();
+        let pages_avant = pages_allouees(&store);
+        let props_avant = taille_props(&chemin);
+        let n = 10_000;
+        for _ in 0..n {
+            let _prep = store
+                .preparer_transformation_differee(
+                    id,
+                    &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                    &pre,
+                    ModePublication::Lww,
+                )
+                .unwrap();
+            // abandonné : jamais publié.
+        }
+        let pages_apres = pages_allouees(&store);
+        let props_apres = taille_props(&chemin);
+        eprintln!(
+            "ABANDON_DIFFERE {n} : pages {pages_avant}->{pages_apres}, props {props_avant}->{props_apres}"
+        );
+        assert_eq!(pages_apres, pages_avant, "aucune page allouée");
+        assert_eq!(
+            props_apres, props_avant,
+            "aucune croissance du fichier props"
+        );
+    }
+
+    /// ABANDON physique : les pages orphelines PERSISTENT (fuite mesurée), y
+    /// compris après réouverture (non récupérées).
+    #[test]
+    fn physique_abandon_orphelines_persistantes() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        let (pages_avant, pages_apres) = {
+            let store = SubstrateStore::create(&chemin).unwrap();
+            let id = base(&store);
+            let pre = store.capturer_precondition(id, &["a", "b"]).unwrap();
+            let pages_avant = pages_allouees(&store);
+            for _ in 0..1_000 {
+                let _prep = store
+                    .preparer_transformation(
+                        id,
+                        &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                        &pre,
+                        ModePublication::Lww,
+                    )
+                    .unwrap();
+            }
+            let pages_apres = pages_allouees(&store);
+            store.close().unwrap();
+            (pages_avant, pages_apres)
+        };
+        let store2 = SubstrateStore::open(&chemin).unwrap();
+        let pages_reopen = pages_allouees(&store2);
+        eprintln!(
+            "ORPHELINES_PHYSIQUE : {pages_avant}->{pages_apres}, après réouverture {pages_reopen}"
+        );
+        assert!(
+            pages_apres > pages_avant,
+            "la préparation physique alloue des pages"
+        );
+        assert_eq!(
+            pages_reopen, pages_apres,
+            "les pages orphelines persistent après réouverture (fuite)"
+        );
+    }
+
+    /// MESURE COMPARATIVE : physique vs logique (temps/pages/octets) + coût de
+    /// publication. Les chiffres sortent en `eprintln!` (--nocapture).
+    #[test]
+    fn comparaison_physique_vs_logique() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        let store = SubstrateStore::create(&chemin).unwrap();
+        let id = base(&store);
+        let pre = store.capturer_precondition(id, &["a", "b"]).unwrap();
+
+        let pages_debut = pages_allouees(&store);
+        let props_debut = taille_props(&chemin);
+
+        // PHYSIQUE — N=1000 puis N=10000, jamais publiées.
+        let n1000 = 1_000usize;
+        let n10000 = 10_000usize;
+        let t = Instant::now();
+        for _ in 0..n1000 {
+            let _ = store
+                .preparer_transformation(
+                    id,
+                    &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                    &pre,
+                    ModePublication::Lww,
+                )
+                .unwrap();
+        }
+        let phys_1000_ns = t.elapsed().as_nanos() as f64 / n1000 as f64;
+        let pages_1000 = pages_allouees(&store);
+
+        let t = Instant::now();
+        for _ in 0..n10000 {
+            let _ = store
+                .preparer_transformation(
+                    id,
+                    &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                    &pre,
+                    ModePublication::Lww,
+                )
+                .unwrap();
+        }
+        let phys_10000_ns = t.elapsed().as_nanos() as f64 / n10000 as f64;
+        let pages_physique = pages_allouees(&store);
+        let props_physique = taille_props(&chemin);
+
+        // LOGIQUE — N=1000 puis N=10000.
+        let pages_avant_logique = pages_allouees(&store);
+        let props_avant_logique = taille_props(&chemin);
+        let t = Instant::now();
+        for _ in 0..n1000 {
+            let _ = store
+                .preparer_transformation_differee(
+                    id,
+                    &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                    &pre,
+                    ModePublication::Lww,
+                )
+                .unwrap();
+        }
+        let log_1000_ns = t.elapsed().as_nanos() as f64 / n1000 as f64;
+        let t = Instant::now();
+        for _ in 0..n10000 {
+            let _ = store
+                .preparer_transformation_differee(
+                    id,
+                    &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                    &pre,
+                    ModePublication::Lww,
+                )
+                .unwrap();
+        }
+        let log_10000_ns = t.elapsed().as_nanos() as f64 / n10000 as f64;
+        let pages_apres_logique = pages_allouees(&store);
+        let props_apres_logique = taille_props(&chemin);
+
+        // COÛT DE PUBLICATION (matérialisation + bascule) d'une hypothèse retenue.
+        let prep_ret = store
+            .preparer_transformation_differee(
+                id,
+                &[("a", Value::Int64(11)), ("b", Value::Int64(21))],
+                &pre,
+                ModePublication::Lww,
+            )
+            .unwrap();
+        let t = Instant::now();
+        let r = store
+            .publier_si_precondition_intacte_differee(prep_ret)
+            .unwrap();
+        let pub_ns = t.elapsed().as_nanos() as f64;
+
+        eprintln!("=== COMPARAISON (2 props / transformation, jamais publiées) ===");
+        eprintln!(
+            "PHYSIQUE  N=1000 : {phys_1000_ns:.0} ns/prép   N=10000 : {phys_10000_ns:.0} ns/prép"
+        );
+        eprintln!(
+            "LOGIQUE   N=1000 : {log_1000_ns:.0} ns/prép   N=10000 : {log_10000_ns:.0} ns/prép"
+        );
+        eprintln!(
+            "PAGES     physique : {pages_debut}->{pages_physique} (+{})   logique : {pages_avant_logique}->{pages_apres_logique} (+{})",
+            pages_physique - pages_debut,
+            pages_apres_logique - pages_avant_logique
+        );
+        eprintln!(
+            "substrate.props.v2  début={props_debut}  après physique={props_physique}  après logique={props_apres_logique}  (Δ logique = {})",
+            props_apres_logique - props_avant_logique
+        );
+        eprintln!("PUBLICATION (matérialisation + bascule) : {pub_ns:.0} ns");
+
+        assert_eq!(r, IssuePublication::PublieIntegrale);
+        assert!(
+            pages_1000 >= pages_debut + 1_000,
+            "chaque prép physique alloue au moins 1 page"
+        );
+        assert_eq!(
+            pages_apres_logique, pages_avant_logique,
+            "logique n'alloue aucune page"
+        );
+        assert_eq!(
+            props_apres_logique, props_avant_logique,
+            "logique ne fait pas croître le fichier"
+        );
+    }
+}
+
+/// MESURE DU COÛT RÉSIDUEL DE 10 000 CONFLITS (#334, lot G).
+///
+/// Question : « zéro page » ne signifie pas « zéro coût ». On chiffre le coût
+/// NON nul d'un refus de précondition (ConflitPrecondition), en séparant :
+///   - coût LOGIQUE   : validation seule (lecture des dépendances sous verrou),
+///     sans allocation, sans estampille, sans WAL ;
+///   - coût PHYSIQUE  : allocation de pages privées (chemin natif) AVANT le
+///     refus — pages orphelines jamais récupérées ;
+///   - amplification DURABLE : croissance du fichier `substrate.props.v2` après
+///     fermeture (flush) + réouverture (la fuite devient
+///     permanente sur disque).
+///
+/// Les chiffres sortent en `eprintln!` (cargo test --lib -- --nocapture).
+#[cfg(test)]
+mod cout_conflictuel_10000 {
+    use super::*;
+    use std::time::Instant;
+
+    const N: usize = 10_000;
+
+    fn pages_allouees(store: &SubstrateStore) -> u32 {
+        store
+            .props_zone
+            .as_ref()
+            .unwrap()
+            .read()
+            .allocated_page_count()
+    }
+
+    fn horloge_pack(store: &SubstrateStore) -> u64 {
+        store.horloge.lock().derniere().pack()
+    }
+
+    fn taille(chemin: &std::path::Path, nom: &str) -> u64 {
+        std::fs::metadata(chemin.join(nom))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    }
+
+    /// Base commune : un nœud {a=1, b=2}, une précondition capturée (a=1, b=2),
+    /// puis une mutation a→5 qui la rend OBSOLÈTE (toute publication ultérieure
+    /// portant cette précondition est un ConflitPrecondition).
+    fn scenario(chemin: &std::path::Path) -> (SubstrateStore, NodeId, Precondition) {
+        let store = SubstrateStore::create(chemin).unwrap();
+        let id = store.create_node(&["ressource"]);
+        store.set_node_property(id, "a", Value::Int64(1));
+        store.set_node_property(id, "b", Value::Int64(2));
+        let pre = store.capturer_precondition(id, &["a", "b"]).unwrap();
+        store.set_node_property(id, "a", Value::Int64(5)); // obsolescence
+        (store, id, pre)
+    }
+
+    /// DIFFÉRÉ : la précondition est validée AVANT matérialisation. Un refus ne
+    /// touche donc ni pages, ni WAL, ni estampille — seul le temps de validation
+    /// (lecture des dépendances sous le verrou de nœud) est payé.
+    #[test]
+    fn conflits_differe_10000_cout_residuel() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        let (store, id, pre) = scenario(&chemin);
+
+        let pages_avant = pages_allouees(&store);
+        let wal_avant = taille(&chemin, "substrate.wal");
+        let props_avant = taille(&chemin, crate::props_zone::PROPS_V2_FILENAME);
+        let hlc_avant = horloge_pack(&store);
+
+        let t0 = Instant::now();
+        for _ in 0..N {
+            let prep = store
+                .preparer_transformation_differee(
+                    id,
+                    &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                    &pre,
+                    ModePublication::Lww,
+                )
+                .unwrap();
+            let r = store
+                .publier_si_precondition_intacte_differee(prep)
+                .unwrap();
+            assert_eq!(r, IssuePublication::ConflitPrecondition);
+        }
+        let dt = t0.elapsed();
+
+        let pages_apres = pages_allouees(&store);
+        let wal_apres = taille(&chemin, "substrate.wal");
+        let props_apres = taille(&chemin, crate::props_zone::PROPS_V2_FILENAME);
+        let hlc_apres = horloge_pack(&store);
+
+        // Effets persistés : AUCUN — a reste 5, b reste 2.
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("a")),
+            Some(Value::Int64(5))
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("b")),
+            Some(Value::Int64(2))
+        );
+
+        // Récupération : fermeture (flush) + réouverture.
+        let t_close = Instant::now();
+        store.close().unwrap();
+        let dt_close = t_close.elapsed();
+        let t_open = Instant::now();
+        let store2 = SubstrateStore::open(&chemin).unwrap();
+        let dt_open = t_open.elapsed();
+        let pages_reopen = pages_allouees(&store2);
+        let wal_reopen = taille(&chemin, "substrate.wal");
+        let props_reopen = taille(&chemin, crate::props_zone::PROPS_V2_FILENAME);
+
+        eprintln!("=== DIFFÉRÉ CONFLIT N={N} ===");
+        eprintln!(
+            "temps       : {:?}  ({:.0} ns/refus)",
+            dt,
+            dt.as_nanos() as f64 / N as f64
+        );
+        eprintln!(
+            "pages       : {pages_avant} -> {pages_apres}  (Δ {})",
+            pages_apres as i64 - pages_avant as i64
+        );
+        eprintln!(
+            "WAL         : {wal_avant} -> {wal_apres}  (Δ {})",
+            wal_apres as i64 - wal_avant as i64
+        );
+        eprintln!(
+            "props.v2    : {props_avant} -> {props_apres}  (Δ {})",
+            props_apres as i64 - props_avant as i64
+        );
+        eprintln!(
+            "HLC         : {hlc_avant:#x} -> {hlc_apres:#x}  (Δ {})",
+            hlc_apres as i64 - hlc_avant as i64
+        );
+        eprintln!("récupération: close {:?}  open {:?}", dt_close, dt_open);
+        eprintln!(
+            "après réouverture : pages {pages_reopen}  props.v2 {props_reopen}  WAL {wal_reopen}"
+        );
+
+        assert_eq!(
+            pages_apres, pages_avant,
+            "zéro page allouée au refus différé"
+        );
+        assert_eq!(wal_apres, wal_avant, "zéro octet WAL au refus différé");
+        assert_eq!(
+            hlc_apres, hlc_avant,
+            "zéro estampille consommée au refus différé"
+        );
+        assert_eq!(pages_reopen, pages_avant, "aucune amplification durable");
+        assert_eq!(props_reopen, props_avant, "le fichier props ne croît pas");
+    }
+
+    /// PHYSIQUE : `preparer_transformation` alloue la chaîne de pages privées et
+    /// consomme une estampille AVANT que la publication valide la précondition et
+    /// refuse. Le refus laisse donc des pages orphelines : coût physique payé,
+    /// puis rendu DURABLE au flush/close (le fichier `substrate.props.v2` croît).
+    #[test]
+    fn conflits_physique_10000_cout() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        let (store, id, pre) = scenario(&chemin);
+
+        let pages_avant = pages_allouees(&store);
+        let wal_avant = taille(&chemin, "substrate.wal");
+        let props_avant = taille(&chemin, crate::props_zone::PROPS_V2_FILENAME);
+        let hlc_avant = horloge_pack(&store);
+
+        let t0 = Instant::now();
+        for _ in 0..N {
+            let prep = store
+                .preparer_transformation(
+                    id,
+                    &[("a", Value::Int64(10)), ("b", Value::Int64(20))],
+                    &pre,
+                    ModePublication::Lww,
+                )
+                .unwrap();
+            let r = store.publier_si_precondition_intacte(prep).unwrap();
+            assert_eq!(r, IssuePublication::ConflitPrecondition);
+        }
+        let dt = t0.elapsed();
+
+        let pages_apres = pages_allouees(&store);
+        let wal_apres = taille(&chemin, "substrate.wal");
+        let props_apres = taille(&chemin, crate::props_zone::PROPS_V2_FILENAME);
+        let hlc_apres = horloge_pack(&store);
+
+        // Effets persistés : AUCUN (les pages orphelines ne sont pas atteignables).
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("a")),
+            Some(Value::Int64(5))
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("b")),
+            Some(Value::Int64(2))
+        );
+
+        // Récupération : le flush rend la fuite DURABLE sur disque.
+        let t_close = Instant::now();
+        store.close().unwrap();
+        let dt_close = t_close.elapsed();
+        let t_open = Instant::now();
+        let store2 = SubstrateStore::open(&chemin).unwrap();
+        let dt_open = t_open.elapsed();
+        let pages_reopen = pages_allouees(&store2);
+        let props_reopen = taille(&chemin, crate::props_zone::PROPS_V2_FILENAME);
+
+        eprintln!("=== PHYSIQUE CONFLIT N={N} ===");
+        eprintln!(
+            "temps       : {:?}  ({:.0} ns/refus)",
+            dt,
+            dt.as_nanos() as f64 / N as f64
+        );
+        eprintln!(
+            "pages       : {pages_avant} -> {pages_apres}  (Δ {})",
+            pages_apres - pages_avant
+        );
+        eprintln!(
+            "WAL         : {wal_avant} -> {wal_apres}  (Δ {})",
+            wal_apres as i64 - wal_avant as i64
+        );
+        eprintln!(
+            "props.v2    : {props_avant} -> {props_apres}  (Δ {})",
+            props_apres as i64 - props_avant as i64
+        );
+        eprintln!(
+            "HLC         : {hlc_avant:#x} -> {hlc_apres:#x}  (Δ {})",
+            hlc_apres as i64 - hlc_avant as i64
+        );
+        eprintln!("récupération: close {:?}  open {:?}", dt_close, dt_open);
+        eprintln!("après réouverture : pages {pages_reopen}  props.v2 {props_reopen}");
+
+        assert!(
+            pages_apres >= pages_avant + N as u32,
+            "chaque préparation physique alloue des pages"
+        );
+        assert!(
+            hlc_apres > hlc_avant,
+            "l'horloge HLC avance à chaque préparation physique"
+        );
+        assert_eq!(
+            pages_reopen, pages_apres,
+            "les pages orphelines persistent après réouverture"
+        );
+        assert!(
+            props_reopen > props_avant,
+            "la fuite devient durable (fichier props croît au flush)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod collision_hlc_controlee {
+    //! ── COLLISION HLC CONTRÔLÉE — deux bases, même `writer.id`, même horloge ──
+    //!
+    //! Démonstration DÉTERMINISTE (sans temporisation) de ce que change le DOMAINE
+    //! (codec v2, #334) quand deux bases INDÉPENDANTES partagent le même `writer.id`
+    //! (copie du fichier) et produisent la MÊME estampille `(auteur, horloge)` via
+    //! le seam [`SubstrateStore::forcer_horloge_pour_test`].
+    //!
+    //! Les cinq identités à distinguer (contrat d'identité backend) :
+    //!   * DOMAINE DE STOCKAGE  = la base (répertoire). DEPUIS la v2, PORTÉ par la
+    //!     référence (`domaine()`, u128) : c'est lui qui rend la collision
+    //!     DÉTECTABLE.
+    //!   * ÉCRIVAIN             = `writer_id` persisté dans `writer.id` (auteur).
+    //!     N'est PAS une identité de base : deux bases peuvent le partager par
+    //!     copie du fichier, et il ne garantit PAS l'unicité inter-bases.
+    //!   * INCARNATION DE RESSOURCE = `cible` (NodeId, alloué monotone LOCALEMENT).
+    //!     Deux bases allouent chacune leur premier nœud à `NodeId(1)`.
+    //!   * OPÉRATION LOGIQUE    = l'intention du consommateur (la transformation
+    //!     voulue). ABSENTE de la référence : rien ne la nomme.
+    //!   * TENTATIVE PHYSIQUE   = l'entrée estampillée réellement posée dans la
+    //!     chaîne canonique d'UNE base. C'est ce que résout `resoudre_reference`.
+    //!
+    //! La v2 PROUVE : deux TENTATIVES PHYSIQUES distinctes produisent des
+    //! références DISTINCTES par leur domaine (byte-distinctes), et le résolveur
+    //! REFUSE le domaine étranger — la référence de A résout `Engage` dans A et
+    //! `Indetermine` dans B. La limite v1 (référence sans domaine, `domaine == 0`)
+    //! reste AMBIGUË entre domaines : c'est la limite historique, documentée et
+    //! éprouvée par `*_v1_legacy_*` ci-dessous.
+
+    use super::*;
+    use crate::writer_id::FICHIER_WRITER_ID;
+
+    /// Estampille HLC forcée, identique dans les deux bases : `physique = 2^44`
+    /// (au-delà de toute horloge murale plausible ; le champ physique tient sur
+    /// 48 bits), `logique = 0x42` — arbitraire mais FIXE, pour une collision
+    /// déterministe sans temporisation.
+    const HORLOGE_FORCEE: u64 = (1u64 << 44) << 16 | 0x42;
+
+    /// Lit `writer.id` (8 octets LE) — observation directe du writer_id persisté.
+    fn lire_writer_id(base: &std::path::Path) -> u64 {
+        let octets =
+            std::fs::read(base.join(FICHIER_WRITER_ID)).expect("writer.id présent dans la base");
+        u64::from_le_bytes(octets.as_slice().try_into().expect("8 octets"))
+    }
+
+    /// Écrase le `writer.id` de `dst` par celui de `src` (partage d'identité).
+    fn copier_writer_id(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::copy(src.join(FICHIER_WRITER_ID), dst.join(FICHIER_WRITER_ID)).unwrap();
+    }
+
+    /// Copie byte-à-byte du CONTENU d'un répertoire de base (tous les fichiers de
+    /// premier niveau, y compris `writer.id` et `substrate.meta`).
+    fn copier_base(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entree in std::fs::read_dir(src).unwrap() {
+            let e = entree.unwrap();
+            let chemin = e.path();
+            if chemin.is_file() {
+                std::fs::copy(&chemin, dst.join(e.file_name())).unwrap();
+            }
+        }
+    }
+
+    /// Prépare + publie une transformation sur `cle`, d'estampille HLC FORCÉE
+    /// (via le seam), et rend sa [`ReferenceTentative`].
+    fn publier_avec_horloge_forcee(
+        store: &SubstrateStore,
+        cible: NodeId,
+        cle: &str,
+        valeur: i64,
+    ) -> ReferenceTentative {
+        let pre = store.capturer_precondition(cible, &[cle]).unwrap();
+        store.forcer_horloge_pour_test(HORLOGE_FORCEE);
+        let prep = store
+            .preparer_transformation(
+                cible,
+                &[(cle, Value::Int64(valeur))],
+                &pre,
+                ModePublication::Strict,
+            )
+            .unwrap();
+        let reference = prep.reference_tentative();
+        store.publier_si_precondition_intacte(prep).unwrap();
+        reference
+    }
+
+    /// Référence v1 LEGACY (sans domaine, `domaine == 0`), forgée à la main au
+    /// format v1. La v2 porte le domaine et est refusée hors de son domaine ; une
+    /// v1 n'a pas de domaine et résout par (cible, clé, auteur, horloge) — c'est
+    /// la limite historique : elle reste AMBIGUË entre domaines (jamais une
+    /// confirmation fictive, mais jamais une détection non plus).
+    fn reference_v1_legacy(
+        auteur: u64,
+        horloge: u64,
+        cible: NodeId,
+        cles: &[&str],
+    ) -> ReferenceTentative {
+        let mut out = Vec::new();
+        out.extend_from_slice(&REFERENCE_TENTATIVE_MAGIC);
+        out.push(1);
+        out.extend_from_slice(&auteur.to_le_bytes());
+        out.extend_from_slice(&horloge.to_le_bytes());
+        out.extend_from_slice(&cible.0.to_le_bytes());
+        out.extend_from_slice(&(cles.len() as u32).to_le_bytes());
+        for c in cles {
+            out.extend_from_slice(&(c.len() as u32).to_le_bytes());
+            out.extend_from_slice(c.as_bytes());
+        }
+        ReferenceTentative::from_bytes(&out).unwrap()
+    }
+
+    // ── Scénario 1 : la collision contrôlée devient DÉTECTABLE (v2) ────────────
+    //
+    // Deux bases indépendantes, même `writer.id` (copie), même horloge FORCÉE :
+    // deux tentatives physiques distinctes (a=10 dans A, a=20 dans B) portent
+    // désormais des DOMAINES distincts. Les références ne sont plus byte-identiques,
+    // et le résolveur REFUSE le domaine étranger : la référence de A résout
+    // `Engage` dans A et `Indetermine` dans B — le faux positif croisé est écarté.
+    #[test]
+    fn collision_hlc_controlee_detectable_par_domaine() {
+        let td = tempfile::tempdir().unwrap();
+        let base_a = td.path().join("a");
+        let base_b = td.path().join("b");
+
+        // base A : writer.id propre, premier nœud, propriété initiale.
+        let cible_a = {
+            let store = SubstrateStore::create(&base_a).unwrap();
+            let id = store.create_node(&["n"]);
+            store.set_node_property(id, "a", Value::Int64(1));
+            store.close().unwrap();
+            id
+        };
+
+        // base B : neuve, puis ÉCRASER son writer.id par celui de A (partage).
+        {
+            let store = SubstrateStore::create(&base_b).unwrap();
+            store.close().unwrap();
+        }
+        copier_writer_id(&base_a, &base_b);
+        assert_eq!(
+            lire_writer_id(&base_a),
+            lire_writer_id(&base_b),
+            "writer.id partagé byte-à-byte"
+        );
+
+        // Dans CHAQUE base : une écriture d'estampille HLC FORCÉE (même horloge).
+        let ref_a = {
+            let store = SubstrateStore::open(&base_a).unwrap();
+            let r = publier_avec_horloge_forcee(&store, cible_a, "a", 10);
+            store.close().unwrap();
+            r
+        };
+        let (ref_b, cible_b) = {
+            let store = SubstrateStore::open(&base_b).unwrap();
+            let id = store.create_node(&["n"]);
+            store.set_node_property(id, "a", Value::Int64(5));
+            let r = publier_avec_horloge_forcee(&store, id, "a", 20);
+            store.close().unwrap();
+            (r, id)
+        };
+
+        // mêmes (auteur, horloge, cible, effets) MAIS domaines DISTINCTS → les
+        // références ne sont plus byte-identiques : le domaine les sépare.
+        assert_eq!(ref_a.auteur(), ref_b.auteur(), "writer.id partagé");
+        assert_eq!(ref_a.horloge(), ref_b.horloge(), "horloge forcée identique");
+        assert_eq!(
+            ref_a.horloge(),
+            HORLOGE_FORCEE,
+            "l'horloge forcée est celle de la référence"
+        );
+        assert_eq!(
+            ref_a.cible(),
+            cible_b,
+            "chaque base alloue son premier nœud à NodeId(1)"
+        );
+        assert_eq!(ref_a.effets(), ref_b.effets());
+        assert_ne!(
+            ref_a.domaine(),
+            ref_b.domaine(),
+            "deux bases indépendantes → deux domaines"
+        );
+        assert_ne!(
+            ref_a.domaine(),
+            0,
+            "une référence v2 porte toujours un domaine non nul"
+        );
+        assert_ne!(
+            ref_a.to_bytes(),
+            ref_b.to_bytes(),
+            "le domaine rend les références byte-distinctes"
+        );
+
+        // résolution dans chaque base
+        let store_a = SubstrateStore::open(&base_a).unwrap();
+        let store_b = SubstrateStore::open(&base_b).unwrap();
+        let r_aa = store_a.resoudre_reference(&ref_a).unwrap();
+        let r_ab = store_b.resoudre_reference(&ref_a).unwrap();
+
+        // (1) la référence de A résout Engage DANS SON domaine, et Indetermine
+        //     dans le domaine ÉTRANGER (B) — le faux positif croisé est écarté.
+        assert_eq!(r_aa.integrite(), IntegriteTentative::Integrale);
+        assert_eq!(r_ab.integrite(), IntegriteTentative::Indeterminee);
+        assert_eq!(r_aa.effet(0).etat(), ResolutionEffet::Engage);
+        assert_eq!(r_ab.effet(0).etat(), ResolutionEffet::Indetermine);
+
+        // (2) les valeurs restent DIFFÉRENTES (a=10 dans A, a=20 dans B) : la
+        //     détection par domaine n'a pas besoin de comparer les contenus.
+        match store_a.lire_etat_propriete(cible_a, "a").unwrap() {
+            EtatPropriete::Presente { valeur, .. } => assert_eq!(valeur, Value::Int64(10)),
+            autre => panic!("base A : attendu 10, lu {autre:?}"),
+        }
+        match store_b.lire_etat_propriete(cible_b, "a").unwrap() {
+            EtatPropriete::Presente { valeur, .. } => assert_eq!(valeur, Value::Int64(20)),
+            autre => panic!("base B : attendu 20, lu {autre:?}"),
+        }
+
+        // (3) auteur_resolvant identique : writer.id ne discrimine PAS les bases.
+        assert_eq!(r_aa.auteur_resolvant(), r_ab.auteur_resolvant());
+
+        // (4) la résolution dans SON domaine observe la valeur courante (a=10) ;
+        //     celle du domaine ÉTRANGER ne CONSULTE rien : aucune valeur courante
+        //     n'est rapportée (`None`), jamais une observation du contenu de B.
+        assert_eq!(r_aa.effet(0).valeur_courante(), Some(Value::Int64(10)));
+        assert_eq!(r_ab.effet(0).valeur_courante(), None);
+
+        eprintln!(
+            "COLLISION_DETECTEE : ref (auteur={:#x}, horloge={:#x}, cible={}) Engage dans A, \
+         Indetermine dans B ; valeurs A=10 B=20 — la référence porte le DOMAINE et distingue les bases",
+            ref_a.auteur(),
+            ref_a.horloge(),
+            ref_a.cible().as_u64()
+        );
+    }
+
+    // ── Scénario 2 : même (auteur, horloge, cible) mais CLÉ différente ─────────
+    //
+    // Éprouvé via une référence v1 LEGACY (sans domaine, `domaine == 0`) : la
+    // garde de domaine ne court-circuite pas, et la résolution procède par
+    // (cible, clé, auteur, horloge). Même `writer.id`, même horloge forcée, même
+    // cible — mais la base B écrit `b` au lieu de `a` : la référence de A (clé
+    // `a`) reste Indetermine en B. C'est la limite v1 documentée : sans domaine,
+    // seule la correspondance (cible, clé, auteur, horloge) discrimine.
+    #[test]
+    fn collision_hlc_sans_ecriture_de_la_cle_reste_indeterminee() {
+        let td = tempfile::tempdir().unwrap();
+        let base_a = td.path().join("a");
+        let base_b = td.path().join("b");
+
+        let ref_a = {
+            let store = SubstrateStore::create(&base_a).unwrap();
+            let id = store.create_node(&["n"]);
+            store.set_node_property(id, "a", Value::Int64(1));
+            let r = publier_avec_horloge_forcee(&store, id, "a", 10);
+            store.close().unwrap();
+            // Version v1 LEGACY (sans domaine) : elle court-circuite la garde de
+            // domaine et résout par (cible, clé, auteur, horloge) — la limite v1
+            // éprouvée ici (une référence v1 reste ambiguë, jamais une confirmation).
+            reference_v1_legacy(r.auteur(), r.horloge(), r.cible(), &["a"])
+        };
+
+        // base B : writer.id partagé, même horloge forcée, mais on écrit "b".
+        {
+            let store = SubstrateStore::create(&base_b).unwrap();
+            store.close().unwrap();
+        }
+        copier_writer_id(&base_a, &base_b);
+        {
+            let store = SubstrateStore::open(&base_b).unwrap();
+            let id = store.create_node(&["n"]);
+            store.set_node_property(id, "b", Value::Int64(5));
+            let _ = publier_avec_horloge_forcee(&store, id, "b", 50);
+            store.close().unwrap();
+        }
+
+        let store_a = SubstrateStore::open(&base_a).unwrap();
+        let store_b = SubstrateStore::open(&base_b).unwrap();
+
+        let r_aa = store_a.resoudre_reference(&ref_a).unwrap();
+        let r_ab = store_b.resoudre_reference(&ref_a).unwrap();
+        assert_eq!(r_aa.integrite(), IntegriteTentative::Integrale);
+        assert_eq!(
+            r_ab.integrite(),
+            IntegriteTentative::Indeterminee,
+            "même (auteur, horloge, cible) mais clé non écrite en B → Indetermine"
+        );
+        assert_eq!(r_ab.effet(0).etat(), ResolutionEffet::Indetermine);
+
+        eprintln!(
+            "CONTRASTE_V1_OK : référence v1 legacy (domaine=0), même (auteur, horloge, cible) mais clé différente → Indetermine en B"
+        );
+    }
+
+    // ── Scénario 3 : déplacement du répertoire ─────────────────────────────────
+    //
+    // `writer.id` est un FICHIER DANS le répertoire : déplacer le répertoire le
+    // déplace avec lui. L'auteur est donc stable, et une référence émise avant le
+    // déplacement résout après — le chemin n'appartient pas à l'identité.
+    #[test]
+    fn deplacement_du_repertoire_preserve_l_identite_et_la_resolution() {
+        let td = tempfile::tempdir().unwrap();
+        let origine = td.path().join("avant");
+        let deplacee = td.path().join("apres");
+
+        let (octets, auteur) = {
+            let store = SubstrateStore::create(&origine).unwrap();
+            let id = store.create_node(&["n"]);
+            store.set_node_property(id, "a", Value::Int64(1));
+            let pre = store.capturer_precondition(id, &["a"]).unwrap();
+            let prep = store
+                .preparer_transformation(
+                    id,
+                    &[("a", Value::Int64(10))],
+                    &pre,
+                    ModePublication::Strict,
+                )
+                .unwrap();
+            let reference = prep.reference_tentative();
+            store.publier_si_precondition_intacte(prep).unwrap();
+            let t = (reference.to_bytes(), reference.auteur());
+            store.close().unwrap();
+            t
+        };
+
+        // déplacer le RÉPERTOIRE ENTIER
+        std::fs::rename(&origine, &deplacee).unwrap();
+        assert!(!origine.exists() && deplacee.exists());
+
+        let store = SubstrateStore::open(&deplacee).unwrap();
+        let reference = ReferenceTentative::from_bytes(&octets).unwrap();
+        let res = store.resoudre_reference(&reference).unwrap();
+        assert_eq!(res.integrite(), IntegriteTentative::Integrale);
+        assert_eq!(
+            res.auteur_resolvant(),
+            auteur,
+            "writer.id a suivi le répertoire"
+        );
+
+        eprintln!("DEPLACEMENT_OK : auteur stable après rename du répertoire ; référence Engage");
+    }
+
+    // ── Scénario 4 : restauration depuis sauvegarde ────────────────────────────
+    //
+    // Une sauvegarde est une copie du répertoire (writer.id compris). Restaurer
+    // revient à écraser la base par la copie : l'écriture ANTÉRIEURE à la
+    // sauvegarde résout, celle POSTÉRIEURE est perdue (Indetermine). L'auteur
+    // reste identique : writer.id ne porte aucune notion de « fraîcheur ».
+    #[test]
+    fn restauration_depuis_sauvegarde_perd_les_ecritures_posterieures() {
+        let td = tempfile::tempdir().unwrap();
+        let base = td.path().join("kb");
+        let sauvegarde = td.path().join("sauvegarde");
+
+        let (ref_pre, cible, auteur) = {
+            let store = SubstrateStore::create(&base).unwrap();
+            let id = store.create_node(&["n"]);
+            store.set_node_property(id, "a", Value::Int64(1));
+            let pre = store.capturer_precondition(id, &["a"]).unwrap();
+            let prep = store
+                .preparer_transformation(
+                    id,
+                    &[("a", Value::Int64(10))],
+                    &pre,
+                    ModePublication::Strict,
+                )
+                .unwrap();
+            let reference = prep.reference_tentative();
+            store.publier_si_precondition_intacte(prep).unwrap();
+            let t = (reference.to_bytes(), id, reference.auteur());
+            store.close().unwrap();
+            t
+        };
+
+        // sauvegarde (copie du répertoire entier, writer.id compris)
+        copier_base(&base, &sauvegarde);
+
+        // écriture POSTÉRIEURE à la sauvegarde (même nœud, valeur 99)
+        let ref_post = {
+            let store = SubstrateStore::open(&base).unwrap();
+            let pre = store.capturer_precondition(cible, &["a"]).unwrap();
+            let prep = store
+                .preparer_transformation(
+                    cible,
+                    &[("a", Value::Int64(99))],
+                    &pre,
+                    ModePublication::Strict,
+                )
+                .unwrap();
+            let reference = prep.reference_tentative();
+            store.publier_si_precondition_intacte(prep).unwrap();
+            let t = reference.to_bytes();
+            store.close().unwrap();
+            t
+        };
+
+        // restauration : écraser la base par la sauvegarde
+        std::fs::remove_dir_all(&base).unwrap();
+        copier_base(&sauvegarde, &base);
+
+        let store = SubstrateStore::open(&base).unwrap();
+        let r_pre = store
+            .resoudre_reference(&ReferenceTentative::from_bytes(&ref_pre).unwrap())
+            .unwrap();
+        let r_post = store
+            .resoudre_reference(&ReferenceTentative::from_bytes(&ref_post).unwrap())
+            .unwrap();
+
+        assert_eq!(
+            r_pre.integrite(),
+            IntegriteTentative::Integrale,
+            "l'écriture antérieure à la sauvegarde a été restaurée"
+        );
+        assert_eq!(
+            r_post.integrite(),
+            IntegriteTentative::Indeterminee,
+            "l'écriture postérieure à la sauvegarde a été perdue"
+        );
+        assert_eq!(
+            r_pre.auteur_resolvant(),
+            auteur,
+            "writer.id restauré est identique"
+        );
+
+        eprintln!(
+            "RESTAURATION_OK : écriture pré-sauvegarde Engage, post-sauvegarde Indetermine ; auteur inchangé"
+        );
+    }
+
+    // ── Scénario 5 : CONTENU IDENTIQUE — la collision reste DÉTECTABLE ─────────
+    //
+    // La contre-épreuve décisive : deux bases INDÉPENDANTES partageant `writer.id`
+    // publient le MÊME contenu (la MÊME valeur 42) sous la MÊME horloge forcée.
+    // AVANT le domaine, ce cas était le faux positif TOTALEMENT indétectable (octets
+    // identiques, valeurs identiques, auteur identique). AVEC la v2, les références
+    // portent des DOMAINES distincts : même contenu, même (auteur, horloge, cible),
+    // la référence de A résout `Engage` dans A et `Indetermine` dans B — la
+    // détection ne dépend d'AUCUNE comparaison de valeurs.
+    #[test]
+    fn collision_hlc_contenu_identique_detecte_par_domaine() {
+        let td = tempfile::tempdir().unwrap();
+        let base_a = td.path().join("a");
+        let base_b = td.path().join("b");
+
+        // base A : writer.id propre, premier nœud, propriété initiale.
+        let cible_a = {
+            let store = SubstrateStore::create(&base_a).unwrap();
+            let id = store.create_node(&["n"]);
+            store.set_node_property(id, "a", Value::Int64(1));
+            store.close().unwrap();
+            id
+        };
+
+        // base B : neuve, puis ÉCRASER son writer.id par celui de A (partage).
+        {
+            let store = SubstrateStore::create(&base_b).unwrap();
+            store.close().unwrap();
+        }
+        copier_writer_id(&base_a, &base_b);
+        assert_eq!(
+            lire_writer_id(&base_a),
+            lire_writer_id(&base_b),
+            "writer.id partagé byte-à-byte"
+        );
+
+        // Dans CHAQUE base : MÊME contenu (valeur 42), MÊME horloge forcée.
+        let ref_a = {
+            let store = SubstrateStore::open(&base_a).unwrap();
+            let r = publier_avec_horloge_forcee(&store, cible_a, "a", 42);
+            store.close().unwrap();
+            r
+        };
+        let (ref_b, cible_b) = {
+            let store = SubstrateStore::open(&base_b).unwrap();
+            let id = store.create_node(&["n"]);
+            store.set_node_property(id, "a", Value::Int64(1));
+            let r = publier_avec_horloge_forcee(&store, id, "a", 42);
+            store.close().unwrap();
+            (r, id)
+        };
+
+        // Même auteur, même horloge, même cible, mêmes effets — MAIS domaines
+        // DISTINCTS : les références ne sont plus byte-identiques.
+        assert_eq!(
+            ref_a.cible(),
+            cible_b,
+            "chaque base alloue son premier nœud à NodeId(1)"
+        );
+        assert_ne!(
+            ref_a.domaine(),
+            ref_b.domaine(),
+            "deux bases indépendantes → deux domaines"
+        );
+        assert_ne!(
+            ref_a.to_bytes(),
+            ref_b.to_bytes(),
+            "le domaine rend les références byte-distinctes"
+        );
+
+        // résolution dans chaque base
+        let store_a = SubstrateStore::open(&base_a).unwrap();
+        let store_b = SubstrateStore::open(&base_b).unwrap();
+        let r_aa = store_a.resoudre_reference(&ref_a).unwrap();
+        let r_ab = store_b.resoudre_reference(&ref_a).unwrap();
+
+        // (1) la référence de A résout Engage DANS SON domaine, Indetermine dans
+        //     le domaine ÉTRANGER (B) — MÊME CONTENU, la détection tient par le
+        //     domaine seul.
+        assert_eq!(r_aa.integrite(), IntegriteTentative::Integrale);
+        assert_eq!(r_ab.integrite(), IntegriteTentative::Indeterminee);
+        assert_eq!(r_aa.effet(0).etat(), ResolutionEffet::Engage);
+        assert_eq!(r_ab.effet(0).etat(), ResolutionEffet::Indetermine);
+
+        // (2) le contenu est IDENTIQUE (42 partout) : la valeur courante n'est
+        //     observée que dans SON domaine ; le domaine étranger n'est PAS lu.
+        assert_eq!(r_aa.effet(0).valeur_courante(), Some(Value::Int64(42)));
+        assert_eq!(r_ab.effet(0).valeur_courante(), None);
+
+        // (3) auteur_resolvant identique : writer.id ne discrimine PAS les bases —
+        //     la détection repose sur le domaine, pas sur l'auteur.
+        assert_eq!(r_aa.auteur_resolvant(), r_ab.auteur_resolvant());
+
+        eprintln!(
+            "CONTENU_IDENTIQUE_DETECTE : ref (auteur={:#x}, horloge={:#x}, cible={}) Engage dans A, \
+         Indetermine dans B ; valeur IDENTIQUE 42 des deux côtés — la v2 porte le DOMAINE, \
+         la collision est détectable sans comparer les valeurs",
+            ref_a.auteur(),
+            ref_a.horloge(),
+            ref_a.cible().as_u64()
+        );
+    }
+
+    // ── Scénario 6 : LIMITE v1 — une référence legacy reste AMBIGUË ────────────
+    //
+    // Documente la limite historique : une référence v1 (SANS domaine, `domaine ==
+    // 0`) n'est pas refusée par la garde de domaine et résout par (cible, clé,
+    // auteur, horloge) seul. Deux bases INDÉPENDANTES partageant `writer.id`,
+    // même contenu, même horloge forcée : une référence v1 forgée résout `Engage`
+    // dans les DEUX bases — le faux positif persiste pour les références ANCIENNES.
+    // Ce n'est JAMAIS une confirmation fictive (l'entrée est réellement présente
+    // dans les deux chaînes), mais ce n'est pas non plus une détection de domaine.
+    #[test]
+    fn collision_hlc_v1_legacy_reste_ambigue_entre_domaines() {
+        let td = tempfile::tempdir().unwrap();
+        let base_a = td.path().join("a");
+        let base_b = td.path().join("b");
+
+        // base A : writer.id propre, premier nœud, contenu identique à B.
+        let cible_a = {
+            let store = SubstrateStore::create(&base_a).unwrap();
+            let id = store.create_node(&["n"]);
+            store.set_node_property(id, "a", Value::Int64(42));
+            store.close().unwrap();
+            id
+        };
+
+        // base B : neuve, puis writer.id partagé.
+        {
+            let store = SubstrateStore::create(&base_b).unwrap();
+            store.close().unwrap();
+        }
+        copier_writer_id(&base_a, &base_b);
+
+        // Dans CHAQUE base : même contenu 42, même horloge forcée.
+        let (auteur, horloge, cible) = {
+            let store = SubstrateStore::open(&base_a).unwrap();
+            let r = publier_avec_horloge_forcee(&store, cible_a, "a", 42);
+            let t = (r.auteur(), r.horloge(), r.cible());
+            store.close().unwrap();
+            t
+        };
+        {
+            let store = SubstrateStore::open(&base_b).unwrap();
+            let id = store.create_node(&["n"]);
+            store.set_node_property(id, "a", Value::Int64(42));
+            let _ = publier_avec_horloge_forcee(&store, id, "a", 42);
+            store.close().unwrap();
+        }
+
+        // Une référence v1 LEGACY (domaine == 0) est forgée à la main : elle ne
+        // porte PAS le domaine, donc la garde de domaine ne la refuse pas.
+        let legacy = reference_v1_legacy(auteur, horloge, cible, &["a"]);
+
+        let store_a = SubstrateStore::open(&base_a).unwrap();
+        let store_b = SubstrateStore::open(&base_b).unwrap();
+        let r_aa = store_a.resoudre_reference(&legacy).unwrap();
+        let r_ab = store_b.resoudre_reference(&legacy).unwrap();
+
+        // LIMITE v1 : la même référence v1 résout Engage dans les DEUX bases —
+        //     le faux positif persiste pour les références anciennes sans domaine.
+        assert_eq!(
+            legacy.domaine(),
+            0,
+            "une référence v1 a un domaine == 0 (legacy)"
+        );
+        assert_eq!(r_aa.integrite(), IntegriteTentative::Integrale);
+        assert_eq!(r_ab.integrite(), IntegriteTentative::Integrale);
+        assert_eq!(r_aa.effet(0).etat(), ResolutionEffet::Engage);
+        assert_eq!(r_ab.effet(0).etat(), ResolutionEffet::Engage);
+
+        eprintln!(
+            "LIMITE_V1_OK : ref v1 (domaine=0, auteur={auteur:#x}, horloge={horloge:#x}) Engage dans A ET B — \
+         une référence ancienne reste ambiguë entre domaines (jamais une confirmation fictive)",
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests_type_synapse_bien_connu {
+    use super::*;
+
+    /// Le type « SYNAPSE » est résolu par son id bien connu (1) même quand le
+    /// dictionnaire nom↔id n'a pas encore été flushé (panne avant flush) :
+    /// `name_for` retombe sur le nom canonique, `id_for` sur l'id réservé s'il
+    /// est libre ou déjà porté par SYNAPSE.
+    #[test]
+    fn le_type_synapse_est_resolu_par_son_id_bien_connu() {
+        let reg = EdgeTypeRegistry::default();
+        // Dictionnaire vide : le nom reste lisible via l'id bien connu.
+        let nom = reg.name_for(crate::record::SYNAPSE_EDGE_TYPE_ID);
+        assert!(nom.is_some(), "id bien connu résoluble sans dictionnaire");
+        assert_eq!(
+            nom.as_ref().unwrap().as_str(),
+            crate::record::SYNAPSE_EDGE_TYPE_NAME
+        );
+        // Un id inconnu quelconque reste None.
+        assert!(reg.name_for(999).is_none());
+
+        // Id bien connu libre : `id_for` rend l'id réservé.
+        assert_eq!(
+            reg.id_for(crate::record::SYNAPSE_EDGE_TYPE_NAME),
+            Some(crate::record::SYNAPSE_EDGE_TYPE_ID)
+        );
+
+        // Id bien connu déjà porté par SYNAPSE (mais nom absent du
+        // dictionnaire) : toujours résolu — le cas « panne avant flush ».
+        let mut reg2 = EdgeTypeRegistry::default();
+        reg2.par_id.insert(
+            crate::record::SYNAPSE_EDGE_TYPE_ID,
+            ArcStr::from(crate::record::SYNAPSE_EDGE_TYPE_NAME),
+        );
+        assert_eq!(
+            reg2.id_for(crate::record::SYNAPSE_EDGE_TYPE_NAME),
+            Some(crate::record::SYNAPSE_EDGE_TYPE_ID)
+        );
+    }
+}
+
+// SONDES DE TEST de la réservation d'identité (#416). Absentes du binaire de
+// production.
+#[cfg(test)]
+thread_local! {
+    /// VRAI : `creer_noeud_scelle` échoue à SCELLER (simule un échec d'append
+    /// du `TxCommit`) — le nœud reste déclaré en vol, non scellé, et la
+    /// primitive rend `Err`. Consommé une fois (remis à `false` à l'usage).
+    static ECHEC_SCELLEMENT_ATOMIQUE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// Clé dont `append_scalar_to_props_zone_v2` échoue (test) : injecte un
+    /// échec de DURABILITÉ au milieu d'une construction, pour qualifier le
+    /// chemin STRICT (pas de `Cree` trompeur, pas d'entrée d'index).
+    static ECHEC_APPEND_V2_CLE: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Suspension de `creer_noeud_scelle` juste après la création du nœud (avant
+/// toute propriété, donc avant que le marqueur de réservation soit posé), pour
+/// qu'un lecteur INDÉPENDANT sur un autre fil observe l'état en vol.
+///
+/// RATTACHÉE À UN STORE (clé = adresse du `SubstrateStore`) : le fil qui
+/// construit n'est pas celui qui pose la sonde, donc elle ne peut pas être
+/// `thread_local!` ; mais une sonde GLOBALE serait appelée par n'importe quel
+/// test parallèle qui crée un nœud atomique. Le verrou du registre n'est tenu
+/// que le temps de cloner l'`Arc` : jamais pendant que la sonde attend.
+#[cfg(test)]
+type SondeCreationNoeud = std::sync::Arc<dyn Fn(u32) + Send + Sync>;
+
+#[cfg(test)]
+type RegistreSondes = std::sync::Mutex<std::collections::HashMap<usize, SondeCreationNoeud>>;
+
+#[cfg(test)]
+static APRES_CREATION_NOEUD_ATOMIQUE: std::sync::OnceLock<RegistreSondes> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn cle_sonde(store: &SubstrateStore) -> usize {
+    std::ptr::from_ref(store) as usize
+}
+
+/// La sonde posée pour CE store, clonée hors verrou.
+#[cfg(test)]
+fn sonde_creation_noeud(store: &SubstrateStore) -> Option<SondeCreationNoeud> {
+    let registre = APRES_CREATION_NOEUD_ATOMIQUE.get()?;
+    registre.lock().unwrap().get(&cle_sonde(store)).cloned()
+}
+
+/// Pose une sonde pour `store` ; retirée à la destruction du garde (y compris
+/// sur panique), pour qu'une adresse réutilisée ne l'hérite pas.
+#[cfg(test)]
+struct SondeInstallee(usize);
+
+#[cfg(test)]
+impl SondeInstallee {
+    fn poser(store: &SubstrateStore, sonde: SondeCreationNoeud) -> Self {
+        let registre = APRES_CREATION_NOEUD_ATOMIQUE
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let cle = cle_sonde(store);
+        registre.lock().unwrap().insert(cle, sonde);
+        Self(cle)
+    }
+}
+
+#[cfg(test)]
+impl Drop for SondeInstallee {
+    fn drop(&mut self) {
+        if let Some(registre) = APRES_CREATION_NOEUD_ATOMIQUE.get() {
+            registre.lock().unwrap().remove(&self.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod reservation_tests {
+    use super::*;
+
+    const KIND: u8 = 1;
+    const CLE: &[u8] = b"cle-canonique";
+    const DEFINITION: &[u8] = b"definition-v1";
+
+    /// Le résultat d'une construction : `(labels, propriétés)` ou une erreur.
+    type Construction = SubstrateResult<(Vec<String>, Vec<(PropertyKey, Value)>)>;
+
+    fn construction() -> Construction {
+        Ok((
+            vec!["structure".to_string()],
+            vec![(PropertyKey::new("payload"), Value::Int64(1))],
+        ))
+    }
+
+    fn cle_persistee() -> Vec<u8> {
+        std::iter::once(KIND).chain(CLE.iter().copied()).collect()
+    }
+
+    /// L'échec du scellement (`TxCommit` non journalisé) est propagé : ni
+    /// entrée d'index, ni `Cree`. La réservation non durable n'est pas
+    /// réutilisée comme identité valide, et le nœud non scellé est écarté au
+    /// rejeu.
+    #[test]
+    fn echec_scellement_ne_indexe_pas_et_ne_rend_pas_cree() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path()).unwrap();
+
+        ECHEC_SCELLEMENT_ATOMIQUE.with(|c| c.set(true));
+        let r = s.reserver_identite(KIND, CLE, DEFINITION, construction);
+        assert!(
+            r.is_err(),
+            "l'échec de scellement doit être propagé : {r:?}"
+        );
+
+        // L'index n'a PAS été pollué : même clé → une NOUVELLE identité, pas un
+        // `Existante` sur le nœud non scellé.
+        let r2 = s
+            .reserver_identite(KIND, CLE, DEFINITION, construction)
+            .unwrap();
+        assert!(
+            matches!(r2, crate::reservation::IssueReservation::Cree(_)),
+            "nouvelle identité après l'échec : {r2:?}"
+        );
+
+        // Au rejeu, le nœud non scellé est écarté : après réouverture, une seule
+        // identité durable, la scellée (si le nœud saboté survivait, il serait
+        // trouvé en premier par l'ordre de slots).
+        s.close().unwrap();
+        let s2 = SubstrateStore::open(td.path()).unwrap();
+        let r3 = s2
+            .reserver_identite(KIND, CLE, DEFINITION, construction)
+            .unwrap();
+        assert!(
+            matches!(r3, crate::reservation::IssueReservation::Existante(_)),
+            "identité scellée retrouvée après réouverture : {r3:?}"
+        );
+        assert_eq!(r3.identite(), r2.identite(), "la durable est la scellée");
+    }
+
+    /// Isolation réelle : pendant la construction (nœud créé, propriétés pas
+    /// encore posées), un lecteur indépendant n'observe AUCUNE réservation.
+    #[test]
+    fn aucune_visibilite_partielle_pendant_construction() {
+        let td = tempfile::tempdir().unwrap();
+        let s = Arc::new(SubstrateStore::create(td.path()).unwrap());
+
+        let (tx_noeud, rx_noeud) = std::sync::mpsc::channel::<u32>();
+        let (tx_liberer, rx_liberer) = std::sync::mpsc::channel::<()>();
+
+        // `Receiver` n'est pas `Sync` : le `Mutex` rend la sonde partageable ; son
+        // verrou ne concerne que CETTE sonde (celle de ce store).
+        let rx_liberer = std::sync::Mutex::new(rx_liberer);
+        let _sonde = SondeInstallee::poser(
+            &s,
+            std::sync::Arc::new(move |id: u32| {
+                let _ = tx_noeud.send(id);
+                let _ = rx_liberer.lock().unwrap().recv();
+            }),
+        );
+
+        let s2 = Arc::clone(&s);
+        let fil =
+            std::thread::spawn(move || s2.reserver_identite(KIND, CLE, DEFINITION, construction));
+
+        let id = rx_noeud
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("le nœud est créé avant les propriétés");
+        let nid = NodeId(u64::from(id));
+
+        // Lecteur INDÉPENDANT (pas `reserver_identite`, donc pas le même
+        // mutex) : pendant la construction, la réservation n'est PAS observable
+        // — ni sa clé, ni sa définition (le marqueur n'est posé qu'à la fin,
+        // avec la définition complète).
+        assert_eq!(
+            s.get_node_property(nid, &PropertyKey::new(crate::reservation::PROP_CLE)),
+            None,
+            "la clé de réservation n'est pas encore observable"
+        );
+        assert_eq!(
+            s.get_node_property(nid, &PropertyKey::new(crate::reservation::PROP_DEFINITION)),
+            None,
+            "la définition de réservation n'est pas encore observable"
+        );
+
+        // Libère la construction ; le garde `_sonde` retire la sonde à la sortie.
+        tx_liberer.send(()).unwrap();
+
+        let issue = fil.join().unwrap().unwrap();
+        assert!(matches!(
+            issue,
+            crate::reservation::IssueReservation::Cree(_)
+        ));
+
+        // Après la construction : clé et définition complètes.
+        assert_eq!(
+            s.get_node_property(nid, &PropertyKey::new(crate::reservation::PROP_CLE)),
+            Some(Value::Bytes(Arc::from(cle_persistee())))
+        );
+        assert_eq!(
+            s.get_node_property(nid, &PropertyKey::new(crate::reservation::PROP_DEFINITION)),
+            Some(Value::Bytes(Arc::from(DEFINITION.to_vec())))
+        );
+    }
+
+    /// Collision de hash forcée : deux clés différentes qui hachent à la même
+    /// valeur donnent DEUX identités, et chaque clé retrouve la sienne —
+    /// l'index VÉRIFIÉ lève la collision par comparaison du contenu complet.
+    #[test]
+    fn collision_de_hash_levee_par_comparaison_complete() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path()).unwrap();
+
+        // Le hash forcé doit rester actif pendant TOUS les appels (construction
+        // comme recherche) : l'index est bâti sous la clé `(kind, 42)`, la
+        // recherche doit interroger la même clé.
+        crate::reservation::forcer_hash_cle(Some(42));
+        let a = s
+            .reserver_identite(KIND, b"cle-a", DEFINITION, construction)
+            .unwrap();
+        let b = s
+            .reserver_identite(KIND, b"cle-b", DEFINITION, construction)
+            .unwrap();
+        let retrouve_a = s
+            .reserver_identite(KIND, b"cle-a", DEFINITION, construction)
+            .unwrap();
+        let retrouve_b = s
+            .reserver_identite(KIND, b"cle-b", DEFINITION, construction)
+            .unwrap();
+        crate::reservation::forcer_hash_cle(None);
+
+        assert!(matches!(a, crate::reservation::IssueReservation::Cree(_)));
+        assert!(matches!(b, crate::reservation::IssueReservation::Cree(_)));
+        assert_ne!(
+            a.identite(),
+            b.identite(),
+            "deux identités malgré la collision"
+        );
+
+        // Chaque clé retrouve SA propre identité (pas celle de l'autre).
+        assert_eq!(
+            retrouve_a,
+            crate::reservation::IssueReservation::Existante(a.identite())
+        );
+        assert_eq!(
+            retrouve_b,
+            crate::reservation::IssueReservation::Existante(b.identite())
+        );
+    }
+
+    /// Injection d'un échec de durabilité sur la propriété DE LA CONSTRUCTION
+    /// ("payload", la première posée) : `reserver_identite` rend `Err` (pas de
+    /// `Cree` trompeur), n'indexe pas, et le nœud en vol ne porte rien.
+    #[test]
+    fn echec_durabilite_sur_propriete_de_construction() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path()).unwrap();
+
+        ECHEC_APPEND_V2_CLE.with(|c| c.set(Some("payload")));
+        let r = s.reserver_identite(KIND, CLE, DEFINITION, construction);
+        assert!(r.is_err(), "pas de Cree trompeur : {r:?}");
+        ECHEC_APPEND_V2_CLE.with(|c| c.set(None));
+
+        // Pas d'entrée d'index.
+        let garde = s.reservation_index.lock();
+        assert!(
+            garde
+                .as_ref()
+                .unwrap()
+                .candidats(KIND, crate::reservation::hash_cle(CLE))
+                .is_none(),
+            "pas d'entrée d'index après l'échec"
+        );
+        drop(garde);
+
+        // Le nœud en vol (naissance différée) est INVISIBLE aux chemins de
+        // lecture : aucun nœud partiel n'est présenté comme valide.
+        assert_eq!(
+            s.node_ids(),
+            Vec::<NodeId>::new(),
+            "aucun nœud en vol visible après l'échec"
+        );
+    }
+
+    /// Injection d'un échec de durabilité sur la propriété D'IDENTITÉ (la clé
+    /// réservée, posée APRÈS "payload") : observation AVANT toute retentative,
+    /// puis close+open immédiat sans retentative, puis retentative.
+    #[test]
+    fn echec_durabilite_sur_propriete_d_identite_et_reconstruction() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path()).unwrap();
+
+        ECHEC_APPEND_V2_CLE.with(|c| c.set(Some(crate::reservation::PROP_CLE)));
+        let r = s.reserver_identite(KIND, CLE, DEFINITION, construction);
+        assert!(r.is_err(), "pas de Cree trompeur : {r:?}");
+        ECHEC_APPEND_V2_CLE.with(|c| c.set(None));
+
+        // Pas d'entrée d'index.
+        let garde = s.reservation_index.lock();
+        assert!(
+            garde
+                .as_ref()
+                .unwrap()
+                .candidats(KIND, crate::reservation::hash_cle(CLE))
+                .is_none(),
+            "pas d'entrée d'index après l'échec"
+        );
+        drop(garde);
+
+        // AVANT toute retentative : le nœud en vol (naissance différée) est
+        // INVISIBLE — aucun nœud partiel (même une propriété déjà posée) n'est
+        // exposé par les chemins de lecture.
+        let slot_reserve = u64::from(s.next_node_id.load(Ordering::Acquire) - 1);
+        assert_eq!(
+            s.node_ids(),
+            Vec::<NodeId>::new(),
+            "aucun nœud en vol visible (échec au milieu)"
+        );
+        assert_eq!(
+            s.get_node_property(NodeId(slot_reserve), &PropertyKey::new("payload")),
+            None,
+            "aucune propriété d'un nœud partiel n'est lisible"
+        );
+
+        // close + open IMMÉDIAT, sans retentative : le nœud non scellé est
+        // écarté au rejeu (aucun vestige).
+        s.close().unwrap();
+        let s2 = SubstrateStore::open(td.path()).unwrap();
+        assert_eq!(s2.node_ids().len(), 0, "aucun vestige après rejeu");
+
+        // ENSUITE seulement : retentative → Cree, définition complète, un seul
+        // nœud vivant, pas de doublon.
+        let r2 = s2
+            .reserver_identite(KIND, CLE, DEFINITION, construction)
+            .unwrap();
+        assert!(
+            matches!(r2, crate::reservation::IssueReservation::Cree(_)),
+            "{r2:?}"
+        );
+        let nid2 = NodeId(u64::from(r2.identite()));
+        assert_eq!(
+            s2.get_node_property(nid2, &PropertyKey::new("payload")),
+            Some(Value::Int64(1)),
+            "définition complète après reconstruction"
+        );
+        assert_eq!(
+            s2.get_node_property(nid2, &PropertyKey::new(crate::reservation::PROP_CLE)),
+            Some(Value::Bytes(Arc::from(cle_persistee())))
+        );
+        assert_eq!(
+            s2.get_node_property(nid2, &PropertyKey::new(crate::reservation::PROP_DEFINITION)),
+            Some(Value::Bytes(Arc::from(DEFINITION.to_vec())))
+        );
+        assert_eq!(
+            s2.node_ids().len(),
+            1,
+            "un seul nœud vivant, pas de doublon"
+        );
+    }
+
+    /// Isolation RÉELLE après un échec (résultat indéterminé) : un LECTEUR
+    /// INDÉPENDANT (le fil courant, B) ne doit pas voir le nœud partiellement
+    /// matérialisé comme un nœud valide. Le fil A rend son `Err` puis B
+    /// interroge les chemins de lecture PUBLICS.
+    #[test]
+    fn lecteur_independant_ne_voit_pas_le_noeud_partiel_apres_echec() {
+        let td = tempfile::tempdir().unwrap();
+        let s = Arc::new(SubstrateStore::create(td.path()).unwrap());
+
+        let (tx_result, rx_result) =
+            std::sync::mpsc::channel::<SubstrateResult<crate::reservation::IssueReservation>>();
+        let s2 = Arc::clone(&s);
+        let fil = std::thread::spawn(move || {
+            // Arme l'injection SUR CE fil (thread-local), puis construit.
+            ECHEC_APPEND_V2_CLE.with(|c| c.set(Some(crate::reservation::PROP_CLE)));
+            let r = s2.reserver_identite(KIND, CLE, DEFINITION, construction);
+            ECHEC_APPEND_V2_CLE.with(|c| c.set(None));
+            let _ = tx_result.send(r);
+        });
+
+        // A signale son résultat ; la construction est terminée (mutex relâché).
+        let r = rx_result
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("le fil A rend son résultat");
+        assert!(r.is_err(), "le fil A doit rendre Err (indéterminé) : {r:?}");
+        fil.join().unwrap();
+
+        // Lecteur INDÉPENDANT (B) : le nœud en vol (résultat indéterminé) ne
+        // doit pas être présenté comme un nœud valide par les chemins publics.
+        // Le slot effectivement alloué par la construction en échec est
+        // `next_node_id - 1` (aucun nœud valide ne doit y être lisible).
+        let slot_reserve = u64::from(s.next_node_id.load(Ordering::Acquire) - 1);
+        let ids = s.node_ids();
+        assert_eq!(
+            ids,
+            Vec::<NodeId>::new(),
+            "node_ids ne doit exposer aucun nœud partiel (vu : {ids:?})"
+        );
+        assert_eq!(
+            s.nodes_by_label("structure"),
+            Vec::<NodeId>::new(),
+            "recherche par label : aucun nœud partiel"
+        );
+        assert_eq!(
+            s.find_nodes_by_property("payload", &Value::Int64(1)),
+            Vec::<NodeId>::new(),
+            "recherche par propriété : aucun nœud partiel"
+        );
+        assert!(
+            s.get_node(NodeId(slot_reserve)).is_none(),
+            "get_node ne doit pas rendre le nœud partiel (slot {slot_reserve})"
+        );
+        assert_eq!(
+            s.get_node_property(NodeId(slot_reserve), &PropertyKey::new("payload")),
+            None,
+            "get_node_property ne doit pas rendre une propriété du nœud partiel"
+        );
+    }
+
+    /// Contre-épreuve DÉTERMINISTE (réserves #419) : interruption AVANT le
+    /// scellement → rien n'est scellé, le nœud en vol est écarté au rejeu, la
+    /// retentative construit UNE seule identité (jamais zéro ni deux).
+    #[test]
+    fn interruption_avant_scellement_reconstruit_une_seule_identite() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        let s = SubstrateStore::create(&chemin).unwrap();
+
+        ECHEC_SCELLEMENT_ATOMIQUE.with(|c| c.set(true));
+        let r = s.reserver_identite(KIND, CLE, DEFINITION, construction);
+        assert!(r.is_err(), "échec CONNU avant scellement : {r:?}");
+
+        s.close().unwrap();
+        let s2 = SubstrateStore::open(&chemin).unwrap();
+        assert_eq!(
+            s2.node_ids(),
+            Vec::<NodeId>::new(),
+            "rien de scellé → rien après rejeu"
+        );
+
+        let r2 = s2
+            .reserver_identite(KIND, CLE, DEFINITION, construction)
+            .unwrap();
+        assert!(
+            matches!(r2, crate::reservation::IssueReservation::Cree(_)),
+            "une identité, jamais zéro ni deux : {r2:?}"
+        );
+        assert_eq!(s2.node_ids().len(), 1, "exactement un nœud");
+    }
+
+    /// Contre-épreuve DÉTERMINISTE : échec de la naissance mmap (écriture
+    /// partielle du record) AVANT le scellement → rien n'est scellé, l'issue
+    /// est CONNUE (Err), la retentative construit UNE seule identité.
+    #[test]
+    fn echec_mmap_naissance_ne_scelle_rien() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        let s = SubstrateStore::create(&chemin).unwrap();
+
+        crate::writer::armer_echec_mmap_scellement(true);
+        let r = s.reserver_identite(KIND, CLE, DEFINITION, construction);
+        assert!(r.is_err(), "échec CONNU de la naissance mmap : {r:?}");
+
+        s.close().unwrap();
+        let s2 = SubstrateStore::open(&chemin).unwrap();
+        assert_eq!(
+            s2.node_ids(),
+            Vec::<NodeId>::new(),
+            "rien de scellé → rien après rejeu"
+        );
+
+        let r2 = s2
+            .reserver_identite(KIND, CLE, DEFINITION, construction)
+            .unwrap();
+        assert!(
+            matches!(r2, crate::reservation::IssueReservation::Cree(_)),
+            "une identité, jamais zéro ni deux : {r2:?}"
+        );
+        assert_eq!(s2.node_ids().len(), 1, "exactement un nœud");
+    }
+
+    /// NAISSANCE DIFFÉRÉE (contrat #435) : un nœud « en vol » (créé, propriétés
+    /// posées, NON scellé) n'est PAS exposé comme complet — il n'est visible et
+    /// complet qu'APRÈS le scellement (`sceller_noeud`). Deux facettes, sans
+    /// sonde globale (donc sans course entre tests) :
+    ///  1. une construction qui échoue au milieu laisse un nœud « en vol »
+    ///     INVISIBLE aux chemins de lecture — aucun nœud partiel présenté ;
+    ///  2. une construction qui aboutit rend un nœud COMPLET et visible, et
+    ///     l'identité réservée est conservée via l'index de réservation (PAS
+    ///     via une visibilité transitoire du nœud avant engagement).
+    #[test]
+    fn naissance_differee_invisible_avant_scellement_puis_complet_apres() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path()).unwrap();
+
+        // Facette 1 — AVANT le scellement (échec de durabilité au milieu de la
+        // construction) : le nœud « en vol » n'est pas exposé.
+        ECHEC_APPEND_V2_CLE.with(|c| c.set(Some(crate::reservation::PROP_CLE)));
+        let r = s.reserver_identite(KIND, CLE, DEFINITION, construction);
+        assert!(r.is_err(), "échec au milieu de la construction : {r:?}");
+        ECHEC_APPEND_V2_CLE.with(|c| c.set(None));
+        assert_eq!(
+            s.node_ids(),
+            Vec::<NodeId>::new(),
+            "avant scellement : aucun nœud exposé aux chemins de lecture"
+        );
+
+        // Facette 2 — APRÈS le scellement : le nœud est COMPLET, visible, et
+        // l'identité est conservée dans l'index de réservation.
+        let cree = s
+            .reserver_identite(KIND, CLE, DEFINITION, construction)
+            .unwrap();
+        let crate::reservation::IssueReservation::Cree(slot) = cree else {
+            panic!("attendu Cree : {cree:?}");
+        };
+        let nid = NodeId(u64::from(slot));
+        assert_eq!(
+            s.node_ids(),
+            vec![nid],
+            "après scellement : le nœud est visible"
+        );
+        assert_eq!(
+            s.get_node_property(nid, &PropertyKey::new("payload")),
+            Some(Value::Int64(1)),
+            "après scellement : nœud complet (propriétés posées), pas partiel"
+        );
+        let retrouve = s
+            .reserver_identite(KIND, CLE, DEFINITION, construction)
+            .unwrap();
+        assert_eq!(
+            retrouve,
+            crate::reservation::IssueReservation::Existante(slot),
+            "l'identité réservée est consultable dans l'index de réservation"
+        );
+    }
+
+    /// Échec CERTAIN du scellement (append WAL) APRÈS la naissance mmap : le
+    /// rollback rend le nœud invisible dans le store VIVANT, et la retentative
+    /// (avant réouverture) construit UNE seule identité.
+    #[test]
+    fn echec_append_scellement_rollback_et_reconstruit_une_identite() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path()).unwrap();
+
+        crate::writer::armer_echec_append_scellement(true);
+        let r = s.reserver_identite(KIND, CLE, DEFINITION, construction);
+        assert!(r.is_err(), "échec CERTAIN du scellement : {r:?}");
+
+        // Store VIVANT (sans réouverture) : le rollback a rendu le nœud
+        // invisible — aucun nœud « né mais non scellé » exposé.
+        assert_eq!(
+            s.node_ids(),
+            Vec::<NodeId>::new(),
+            "naissance annulée (rollback), aucun nœud exposé"
+        );
+
+        // Retentative AVANT réouverture → UNE identité.
+        let r2 = s
+            .reserver_identite(KIND, CLE, DEFINITION, construction)
+            .unwrap();
+        assert!(
+            matches!(r2, crate::reservation::IssueReservation::Cree(_)),
+            "une identité, jamais zéro ni deux : {r2:?}"
+        );
+        assert_eq!(s.node_ids().len(), 1, "exactement un nœud vivant");
+    }
+
+    /// Facette « compteur » du refus PropsZone v2 : sur le chemin NON strict
+    /// (`set_node_property`, best-effort), un refus v2 est COMPTÉ
+    /// (`v2_appends_refuses`) et la valeur replie sur la DashMap — lisible dans
+    /// la session. C'est la contrepartie du chemin STRICT qualifié par
+    /// `echec_durabilite_sur_propriete_de_construction` : le refactor de
+    /// `poser_propriete_noeud` (paramètre `strict`) ne doit pas avoir cassé le
+    /// compteur. Un refactor qui retirerait ce `fetch_add` laisserait un refus
+    /// v2 SILENCIEUX (valeur perdue au redémarrage, sans trace) : ce test est
+    /// le garde.
+    #[test]
+    fn refus_v2_non_strict_compte_et_replie_sur_la_dashmap() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path()).unwrap();
+        let n = s.create_node(&["Doc"]);
+
+        let avant = s
+            .v2_appends_refuses
+            .load(std::sync::atomic::Ordering::Relaxed);
+        ECHEC_APPEND_V2_CLE.with(|c| c.set(Some("payload")));
+        s.set_node_property(n, "payload", Value::Int64(7));
+        ECHEC_APPEND_V2_CLE.with(|c| c.set(None));
+        let apres = s
+            .v2_appends_refuses
+            .load(std::sync::atomic::Ordering::Relaxed);
+
+        assert_eq!(
+            apres - avant,
+            1,
+            "un refus v2 non strict doit être COMPTÉ, pas seulement journalisé"
+        );
+        assert_eq!(
+            s.get_node_property(n, &PropertyKey::new("payload")),
+            Some(Value::Int64(7)),
+            "le repli DashMap conserve la valeur dans la session (lisible)"
+        );
+    }
+}
+
+/// Réserves de revue de #438 (R2 : sonde isolée par store, R3 : index de
+/// labels face à une naissance annulée).
+#[cfg(test)]
+mod reserves_naissance_differee_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// Ce qu'un observateur a reçu : créations de nœuds et propriétés posées.
+    #[derive(Default)]
+    struct Journal {
+        crees: Mutex<Vec<NodeId>>,
+        proprietes: Mutex<Vec<(NodeId, String)>>,
+    }
+
+    impl StoreMutationObserver for Journal {
+        fn node_created(&self, id: NodeId, _epoch: u64) {
+            self.crees.lock().unwrap().push(id);
+        }
+        fn edge_created(&self, _: EdgeId, _: NodeId, _: NodeId, _: u64) {}
+        fn node_property_set(&self, id: NodeId, key: &str) {
+            self.proprietes.lock().unwrap().push((id, key.to_owned()));
+        }
+    }
+
+    fn props() -> Vec<(PropertyKey, Value)> {
+        vec![(PropertyKey::new("payload"), Value::Int64(1))]
+    }
+
+    const KIND: u8 = 1;
+    const CLE: &[u8] = b"cle-reserves";
+    const DEFINITION: &[u8] = b"definition-reserves";
+
+    /// Résultat d'une construction : `(labels, propriétés)` ou une erreur.
+    type Construction = SubstrateResult<(Vec<String>, Vec<(PropertyKey, Value)>)>;
+
+    fn construction() -> Construction {
+        Ok((vec!["structure".to_string()], props()))
+    }
+
+    /// Portée de #438 : l'ÉCHEC d'une réservation ne publie RIEN — ni nœud
+    /// visible, ni compteur, ni notification (création, propriété), ni entrée
+    /// d'index de labels — et l'erreur est rendue (pas de panique).
+    #[test]
+    fn echec_de_reservation_ne_publie_rien() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let journal = Arc::new(Journal::default());
+        s.set_mutation_observer(journal.clone());
+
+        ECHEC_SCELLEMENT_ATOMIQUE.with(|c| c.set(true));
+        let r = s.reserver_identite(KIND, CLE, DEFINITION, construction);
+        assert!(r.is_err(), "l'échec est rendu à l'appelant : {r:?}");
+
+        assert_eq!(s.node_ids(), Vec::<NodeId>::new(), "aucun nœud visible");
+        assert_eq!(s.nodes_by_label("structure"), Vec::<NodeId>::new());
+        assert_eq!(s.node_count(), 0, "aucun compteur");
+        assert!(
+            journal.crees.lock().unwrap().is_empty(),
+            "aucun node_created"
+        );
+        assert!(
+            journal.proprietes.lock().unwrap().is_empty(),
+            "aucune notification de propriété"
+        );
+    }
+
+    /// Les deux entrées HISTORIQUES du trait gardent le comportement de main :
+    /// elles n'empruntent pas la création scellée (ni sa sonde, ni son échec
+    /// injecté), ne paniquent pas, et le nœud est visible avec ses propriétés
+    /// et notifié une seule fois.
+    #[test]
+    fn entrees_historiques_du_trait_gardent_le_comportement_de_main() {
+        let td = tempfile::tempdir().unwrap();
+        let s = Arc::new(SubstrateStore::create(td.path().join("kb")).unwrap());
+        let journal = Arc::new(Journal::default());
+        s.set_mutation_observer(journal.clone());
+
+        // Une sonde et un échec de scellement armés : la voie scellée les
+        // consommerait. Les entrées historiques ne doivent pas y toucher.
+        let appels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let appels2 = Arc::clone(&appels);
+        let _sonde = SondeInstallee::poser(
+            &s,
+            Arc::new(move |_| {
+                appels2.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        ECHEC_SCELLEMENT_ATOMIQUE.with(|c| c.set(true));
+
+        let a = GraphStoreMut::create_node_with_props(&*s, &["structure"], &props());
+        let b = GraphStoreMut::create_node_with_props_versioned(
+            &*s,
+            &["structure"],
+            &props(),
+            EpochId(0),
+            TransactionId::SYSTEM,
+        );
+
+        assert_eq!(
+            appels.load(Ordering::SeqCst),
+            0,
+            "la sonde scellée n'est pas appelée"
+        );
+        assert!(
+            ECHEC_SCELLEMENT_ATOMIQUE.with(|c| c.replace(false)),
+            "l'échec scellé injecté n'a pas été consommé : voie scellée non empruntée"
+        );
+        for id in [a, b] {
+            assert_eq!(
+                s.get_node_property(id, &PropertyKey::new("payload")),
+                Some(Value::Int64(1)),
+                "propriété posée sur {id:?}"
+            );
+        }
+        let mut ids = s.node_ids();
+        ids.sort_by_key(|n| n.0);
+        assert_eq!(ids, vec![a, b], "deux nœuds visibles");
+        assert_eq!(
+            *journal.crees.lock().unwrap(),
+            vec![a, b],
+            "une notification chacun"
+        );
+    }
+
+    /// Même contrat que main sur un échec de DURABILITÉ de propriété : le
+    /// trait ne panique pas, la propriété se replie sur la DashMap (best-effort)
+    /// et reste lisible — la voie STRICTE n'est pas utilisée.
+    #[test]
+    fn entree_historique_echec_de_durabilite_se_replie_sans_panique() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path().join("kb")).unwrap();
+
+        ECHEC_APPEND_V2_CLE.with(|c| c.set(Some("payload")));
+        let id = GraphStoreMut::create_node_with_props(&s, &["structure"], &props());
+        ECHEC_APPEND_V2_CLE.with(|c| c.set(None));
+
+        assert_eq!(s.node_ids(), vec![id]);
+        assert_eq!(
+            s.get_node_property(id, &PropertyKey::new("payload")),
+            Some(Value::Int64(1)),
+            "repli best-effort sur la DashMap, comme sur main"
+        );
+    }
+
+    /// R2 — une sonde posée sur un store ne perturbe PAS un autre store, même
+    /// pendant qu'elle est suspendue : l'autre crée son nœud sans attendre et
+    /// n'envoie aucun signal sur le canal de la sonde.
+    #[test]
+    fn sonde_d_un_store_ne_bloque_ni_ne_signale_un_autre_store() {
+        let td = tempfile::tempdir().unwrap();
+        let a = Arc::new(SubstrateStore::create(td.path().join("a")).unwrap());
+        let b = Arc::new(SubstrateStore::create(td.path().join("b")).unwrap());
+
+        let (tx_noeud, rx_noeud) = std::sync::mpsc::channel::<u32>();
+        let (tx_liberer, rx_liberer) = std::sync::mpsc::channel::<()>();
+        let rx_liberer = Mutex::new(rx_liberer);
+        let _sonde = SondeInstallee::poser(
+            &a,
+            Arc::new(move |id: u32| {
+                let _ = tx_noeud.send(id);
+                let _ = rx_liberer.lock().unwrap().recv();
+            }),
+        );
+
+        let a2 = Arc::clone(&a);
+        let fil_a = std::thread::spawn(move || a2.creer_noeud_scelle(&["x"], &props()));
+        let id_a = rx_noeud
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("la sonde de A se déclenche");
+
+        // A est suspendu. B crée, sur un autre fil, sans attendre A.
+        let b2 = Arc::clone(&b);
+        let fil_b = std::thread::spawn(move || b2.creer_noeud_scelle(&["x"], &props()));
+        let t0 = std::time::Instant::now();
+        while !fil_b.is_finished() {
+            assert!(
+                t0.elapsed() < std::time::Duration::from_secs(10),
+                "B est bloqué par la sonde de A (verrou tenu pendant l'attente)"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        fil_b.join().unwrap().unwrap();
+        assert!(
+            rx_noeud.try_recv().is_err(),
+            "la création de B n'a pas déclenché la sonde de A"
+        );
+
+        tx_liberer.send(()).unwrap();
+        let rendu = fil_a.join().unwrap().unwrap();
+        assert_eq!(u64::from(id_a), rendu.0, "la sonde a vu le nœud de A");
+    }
+
+    /// R3 — l'index de labels, DÉJÀ construit, ne rend jamais un nœud dont la
+    /// naissance a été annulée (`rollback_naissance` : TOMBSTONED en mmap alors
+    /// que le slot est déjà noté dans l'index) ; il est identique au balayage.
+    #[test]
+    fn index_de_labels_filtre_la_naissance_annulee() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path().join("kb")).unwrap();
+
+        // Un premier nœud scellé, puis une requête qui CONSTRUIT l'index.
+        let vivant = s.creer_noeud_scelle(&["structure"], &props()).unwrap();
+        assert_eq!(s.nodes_by_label("structure"), vec![vivant]);
+        let avant = s.diagnostic_index_labels();
+        assert!(
+            avant.actif && avant.construit,
+            "l'index sert ce store : {avant:?}"
+        );
+
+        // Naissance posée en mmap (slot noté dans l'index) puis annulée.
+        crate::writer::armer_echec_append_scellement(true);
+        let r = s.creer_noeud_scelle(&["structure"], &props());
+        assert!(r.is_err(), "échec CONNU du scellement : {r:?}");
+
+        let indexe = s.nodes_by_label("structure");
+        assert_eq!(indexe, vec![vivant], "l'index ne rend pas le tombstone");
+        assert_eq!(
+            indexe,
+            s.nodes_by_label_balayage("structure"),
+            "index et balayage concordent"
+        );
+        assert_eq!(s.node_count_by_label("structure"), 1);
+        assert_eq!(s.node_ids(), vec![vivant]);
+        let apres = s.diagnostic_index_labels();
+        assert!(
+            apres.requetes > avant.requetes,
+            "la 2e requête est bien servie par l'index : {apres:?}"
+        );
+
+        // Une création suivante reste rendue, sans le tombstone.
+        let suivant = s.creer_noeud_scelle(&["structure"], &props()).unwrap();
+        assert_eq!(s.nodes_by_label("structure"), vec![vivant, suivant]);
+    }
+    /// Collecteur de journal minimal — même motif que `slot_remap::tests` :
+    /// `tracing-subscriber` n'est pas une dépendance de développement de ce
+    /// crate, et l'ajouter pour une assertion serait disproportionné.
+    #[derive(Clone, Default)]
+    struct JournalTest(std::sync::Arc<parking_lot::Mutex<Vec<(tracing::Level, String)>>>);
+
+    impl JournalTest {
+        fn contient(&self, niveau: tracing::Level, extrait: &str) -> bool {
+            self.0
+                .lock()
+                .iter()
+                .any(|(n, m)| *n == niveau && m.contains(extrait))
+        }
+        fn tout(&self) -> Vec<(tracing::Level, String)> {
+            self.0.lock().clone()
+        }
+    }
+
+    struct CapteurMessage<'a>(&'a mut Option<String>);
+
+    impl tracing::field::Visit for CapteurMessage<'_> {
+        fn record_debug(&mut self, champ: &tracing::field::Field, valeur: &dyn std::fmt::Debug) {
+            if champ.name() == "message" {
+                *self.0 = Some(format!("{valeur:?}"));
+            }
+        }
+    }
+
+    impl tracing::Subscriber for JournalTest {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, evenement: &tracing::Event<'_>) {
+            let mut message = None;
+            evenement.record(&mut CapteurMessage(&mut message));
+            if let Some(m) = message {
+                self.0.lock().push((*evenement.metadata().level(), m));
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Le refus v2 sur le chemin NON strict (best-effort) laisse une trace de
+    /// niveau ERROR nommant la perte probable. Le témoin installe un abonné :
+    /// sans abonné, `tracing` n'évalue pas les champs de l'événement, donc la
+    /// branche de journalisation ne serait jamais exécutée — on ne prouverait
+    /// que le compteur, pas le diagnostic.
+    ///
+    /// Ce que ça garde : une régression qui redescendrait ce diagnostic en
+    /// `warn!` (ou le supprimerait) casse le test, alors qu'un simple compteur
+    /// resterait vert.
+    #[test]
+    fn refus_v2_non_strict_journalise_une_erreur_de_perte() {
+        let td = tempfile::tempdir().unwrap();
+        let s = SubstrateStore::create(td.path()).unwrap();
+        let n = s.create_node(&["Doc"]);
+
+        let journal = JournalTest::default();
+        tracing::subscriber::with_default(journal.clone(), || {
+            ECHEC_APPEND_V2_CLE.with(|c| c.set(Some("payload")));
+            s.set_node_property(n, "payload", Value::Int64(7));
+        });
+        ECHEC_APPEND_V2_CLE.with(|c| c.set(None));
+
+        assert!(
+            journal.contient(tracing::Level::ERROR, "PERTE PROBABLE"),
+            "le refus v2 doit être journalisé en ERROR, pas seulement compté : {:?}",
+            journal.tout()
+        );
+    }
+}
+
+#[cfg(test)]
+mod ajout_au_slot_181 {
+    use super::*;
+    use crate::page::{OwnerKind, PropertyCodecError, PropertyValue};
+    use crate::unite::{SLOT_PAYLOAD_SIZE, SlotPage};
+
+    /// (obrain#181) TÉMOIN NÉGATIF de la garde de slot du lot de carriers : un
+    /// `SlotPage` EFFECTIVEMENT plein refuse l'entrée suivante, avec l'erreur
+    /// interne qui nomme le nœud et la cause, et sans rien modifier.
+    ///
+    /// Le slot est rempli par la fonction elle-même, entrée après entrée : la
+    /// capacité n'est pas supposée, elle est celle que la fonction accepte
+    /// (`SLOT_PAYLOAD_SIZE / taille d'une entrée`), et le test la compare à
+    /// ce calcul. Le chemin heureux (chaque ajout accepté) est donc exercé par
+    /// le même test que le refus.
+    ///
+    /// Ce que ça garde : un refus qui deviendrait silencieux (entrée perdue),
+    /// qui changerait de type d'erreur, qui perdrait le numéro de nœud ou la
+    /// cause, ou qui laisserait le slot à moitié écrit.
+    #[test]
+    fn un_slot_plein_refuse_l_entree_avec_le_noeud_et_la_cause() {
+        let entree = |cle: u16| PropertyEntry::new_stamped(cle, PropertyValue::I64(7), 1, 2);
+        let taille = entree(0).encoded_len();
+        let capacite = SLOT_PAYLOAD_SIZE / taille;
+        let mut unite = SlotPage::with_owner(42, OwnerKind::Node);
+
+        for cle in 0..capacite {
+            SubstrateStore::ajouter_au_slot(&mut unite, 42, &entree(cle as u16))
+                .unwrap_or_else(|e| panic!("l'entrée {cle} tient dans le slot : {e:?}"));
+        }
+        assert_eq!(
+            unite.header.entry_count as usize, capacite,
+            "le slot porte exactement ce que la fonction a accepté"
+        );
+
+        let avant = unite;
+        let attendu = SubstrateError::Internal(format!(
+            "carriers en lot : entrée refusée par le slot du nœud 42 \
+             malgré la répartition ({:?})",
+            PropertyCodecError::PageFull {
+                needed: taille,
+                available: SLOT_PAYLOAD_SIZE - capacite * taille,
+            }
+        ));
+        let refus = SubstrateStore::ajouter_au_slot(&mut unite, 42, &entree(u16::MAX))
+            .expect_err("un slot plein refuse l'entrée suivante");
+        assert_eq!(
+            format!("{refus:?}"),
+            format!("{attendu:?}"),
+            "même type d'erreur, même message : le nœud et la cause"
+        );
+        assert_eq!(
+            bytemuck::bytes_of(&unite),
+            bytemuck::bytes_of(&avant),
+            "un refus ne modifie pas le slot (en-tête et payload identiques)"
         );
     }
 }

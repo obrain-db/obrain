@@ -907,6 +907,15 @@ impl PropsZone {
             .unwrap_or(true)
     }
 
+    /// (obrain#181) Lecture EXPLICITE de la même variable, pour le seul import
+    /// en lot des nœuds : vraie uniquement si `OBRAIN_PROPS_SLOTS_512` vaut
+    /// exactement `1`. Absente ou `0` : faux, le lot garde ses pages de 4 Kio.
+    /// Ne remplace pas [`Self::slots_512_actifs`], dont le défaut (vrai si la
+    /// variable est absente) reste celui de l'unitaire et du lot d'arêtes.
+    pub fn slots_512_explicites() -> bool {
+        std::env::var("OBRAIN_PROPS_SLOTS_512").is_ok_and(|v| v == "1")
+    }
+
     /// (feat/slots512-wiring, étape 2a) Écrit un DÉBUT de chaîne packé :
     /// crée un carrier 4K neuf à `carrier_idx` (unité 0 = `CarrierControl`
     /// scellé), réserve l'unité 1 pour `owner` et y écrit `entry` (slot
@@ -1388,6 +1397,36 @@ impl PropsZone {
 
     /// Append a node-owned property entry. See [`append_entry_inner`](Self::append_entry_inner)
     /// for full semantics.
+    /// Prépare une NOUVELLE page privée (inaccessible depuis la tête canonique),
+    /// dont `next_page` référence `head`. Utilisée pour une publication différée.
+    pub fn preparer_page_privee(
+        &mut self,
+        owner_id: u32,
+        kind: OwnerKind,
+        head: Option<u64>,
+        entry: &PropertyEntry,
+    ) -> SubstrateResult<u64> {
+        self.allouer_page_neuve_sur(owner_id, kind, head, entry)
+            .map(u64::from)
+    }
+
+    /// Rattache une page privée (préparée par [`Self::preparer_page_privee`])
+    /// à un nouveau successeur `nouveau_suivant`. Nécessaire quand la tête
+    /// canonique a avancé entre la préparation et la publication : la chaîne
+    /// privée doit alors pointer la tête COURANTE, pas celle de la préparation,
+    /// sous peine de perdre les écritures intermédiaires.
+    pub fn rattacher_page_privee(
+        &mut self,
+        page: u64,
+        nouveau_suivant: u64,
+    ) -> SubstrateResult<()> {
+        let idx = page as u32;
+        let mut p = self.read_page(idx)?;
+        p.header.next_page = crate::record::U48::from_u64(nouveau_suivant);
+        p.seal_crc32();
+        self.write_page(idx, &p)
+    }
+
     #[inline]
     pub fn append_entry_node(
         &mut self,

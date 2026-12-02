@@ -15,6 +15,10 @@
 mod admin;
 #[cfg(feature = "cognitive")]
 pub(crate) mod annotator;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod creation;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use creation::ErreurCreationBase;
 mod crud;
 #[cfg(feature = "embed")]
 mod embed;
@@ -105,6 +109,13 @@ use crate::query::cache::QueryCache;
 use crate::session::Session;
 use crate::transaction::TransactionManager;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OuvertureSubstrat {
+    OuCreer,
+    LectureSeule,
+    FormatCourant,
+}
+
 /// Your handle to a Obrain database.
 ///
 /// Start here. Create one with [`new_in_memory()`](Self::new_in_memory) for
@@ -167,7 +178,7 @@ pub struct ObrainDB {
     /// Shared commit counter for auto-GC across sessions.
     pub(super) commit_counter: Arc<AtomicUsize>,
     /// Whether the database is open.
-    pub(super) is_open: RwLock<bool>,
+    pub(super) is_open: Arc<RwLock<bool>>,
     /// Change data capture log for tracking mutations.
     #[cfg(feature = "cdc")]
     pub(super) cdc_log: Arc<crate::cdc::CdcLog>,
@@ -380,11 +391,8 @@ pub struct ObrainDB {
     /// listeners écoutaient un canal que personne n'alimentait.
     #[cfg(feature = "cognitive")]
     cognitive_bus: Option<Arc<obrain_reactive::MutationBus>>,
-    /// Runtime tokio DÉDIÉ (1 worker), créé seulement si aucun runtime n'est
-    /// courant à la construction : le `Scheduler` ne lance sa tâche de
-    /// dispatch que sous un runtime (`Handle::try_current`), donc une base
-    /// ouverte depuis du code synchrone (CLI, tests) n'avait aucun listener
-    /// actif. Arrêté par `shutdown_background` (jamais bloquant) à `close()`.
+    /// Runtime dédié au dispatch observé. Son worker reste disponible même
+    /// lorsque `close()` attend depuis le runtime de l'appelant.
     #[cfg(feature = "cognitive")]
     cognitive_runtime: parking_lot::Mutex<Option<RuntimeCognitif>>,
     /// L'observateur substrat → bus, gardé pour vider son tampon à la
@@ -396,6 +404,13 @@ pub struct ObrainDB {
     /// événements à l'import (canal de 16 384 lots). Annulée à `close()`.
     #[cfg(feature = "cognitive")]
     cognitive_flusher: parking_lot::Mutex<Option<FlusherCognitif>>,
+    /// Flotte de thinkers (T13) — OPT-IN via `open_substrate_with_thinkers`.
+    /// `None` pour toute ouverture ordinaire : aucune tâche de fond ambiante.
+    /// `Mutex` (et non `Option` nu) : `shutdown` consomme le runtime, et
+    /// `close(&self)` doit pouvoir l'extraire. Arrêté AVANT le flush du
+    /// substrat dans `close()` (les tiques lisent/écrivent le store).
+    #[cfg(feature = "thinker")]
+    thinker_runtime: parking_lot::Mutex<Option<obrain_cognitive::thinker::ThinkerRuntime>>,
 }
 
 /// Poignée de la tâche de vidage (native) — rien sous wasm.
@@ -437,8 +452,6 @@ fn observateur_cognitif(
 fn arreter_flusher_cognitif(f: FlusherCognitif) {
     f.abort();
 }
-#[cfg(all(feature = "cognitive", target_arch = "wasm32"))]
-fn arreter_flusher_cognitif(_f: FlusherCognitif) {}
 
 /// Configuration du moteur cognitif : les défauts, ou le fichier TOML désigné
 /// par `OBRAIN_COGNITIVE_CONFIG` (2026-11-12, plan 808fa9a7). Un fichier
@@ -480,40 +493,35 @@ fn config_cognitive() -> obrain_cognitive::CognitiveConfig {
     }
 }
 
-/// Runtime porteur du dispatch cognitif quand l'appelant n'en a pas.
+/// Runtime porteur du dispatch cognitif des bases observées.
 #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
 type RuntimeCognitif = tokio::runtime::Runtime;
 /// Sous wasm32 le scheduler est synchrone : rien à porter.
 #[cfg(all(feature = "cognitive", target_arch = "wasm32"))]
 type RuntimeCognitif = ();
 
-/// Crée un runtime dédié SEULEMENT si aucun runtime tokio n'est courant.
-/// Un worker suffit : le dispatch est par lots et ne doit jamais rivaliser
-/// avec le plan chaud (plan b30650e2 : « plan cognitif asynchrone, batché »).
-#[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
-fn runtime_cognitif_dedie() -> Option<RuntimeCognitif> {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        return None;
-    }
-    match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .thread_name("obrain-cognitif")
-        .enable_all()
-        .build()
+/// Le worker dédié traite les lots hors du plan chaud et permet de les vider
+/// au cours d'une fermeture synchrone, même sous un runtime monothread.
+#[cfg(feature = "cognitive")]
+fn runtime_cognitif_dedie() -> Result<Option<RuntimeCognitif>> {
+    #[cfg(not(target_arch = "wasm32"))]
     {
-        Ok(rt) => Some(rt),
-        Err(e) => {
-            tracing::warn!(
-                error = %e,
-                "runtime cognitif dédié impossible : les listeners cognitifs resteront inactifs"
-            );
-            None
-        }
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("obrain-cognitif")
+            .enable_all()
+            .build()
+            .map(Some)
+            .map_err(|e| {
+                obrain_common::utils::error::Error::Internal(format!(
+                    "démarrage du runtime cognitif : {e}"
+                ))
+            })
     }
-}
-#[cfg(all(feature = "cognitive", target_arch = "wasm32"))]
-fn runtime_cognitif_dedie() -> Option<RuntimeCognitif> {
-    None
+    #[cfg(target_arch = "wasm32")]
+    {
+        Ok(None)
+    }
 }
 
 /// Entre dans le runtime dédié (s'il existe) le temps de construire le
@@ -527,15 +535,12 @@ fn entrer_runtime_cognitif(_rt: &Option<RuntimeCognitif>) -> Option<()> {
     None
 }
 
-/// Arrêt NON bloquant : `Runtime::drop` bloquerait (et paniquerait depuis un
-/// contexte async) en attendant les tâches ; `shutdown_background` les
-/// abandonne et rend la main.
+/// Libère le runtime une fois le scheduler arrêté. Cet appel est aussi valide
+/// depuis un contexte async.
 #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
 fn arreter_runtime_cognitif(rt: RuntimeCognitif) {
     rt.shutdown_background();
 }
-#[cfg(all(feature = "cognitive", target_arch = "wasm32"))]
-fn arreter_runtime_cognitif(_rt: RuntimeCognitif) {}
 
 // ---------------------------------------------------------------------------
 // (V3, parade p8) Registre PROCESSUS des substrats vivants
@@ -689,13 +694,79 @@ impl ObrainDB {
     ///
     /// [`with_store`]: Self::with_store
     pub fn open_substrate(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        Self::open_substrate_inner(path, false, false)
+        Self::open_substrate_inner(path, OuvertureSubstrat::OuCreer, false)
+    }
+
+    /// Rouvre en écriture exclusive une base existante au format courant.
+    /// Une base absente, une version différente, un verrou manquant ou des
+    /// graphes nommés persistants sont refusés. La récupération WAL normale
+    /// d'une base au format courant reste active.
+    pub fn open_existing_current_format(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        Self::open_substrate_inner(path, OuvertureSubstrat::FormatCourant, false)
     }
 
     /// Comme [`open_substrate`](Self::open_substrate), avec la cognition
     /// OBSERVÉE (voir [`new_in_memory_observed`](Self::new_in_memory_observed)).
     pub fn open_substrate_observed(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        Self::open_substrate_inner(path, false, true)
+        Self::open_substrate_inner(path, OuvertureSubstrat::OuCreer, true)
+    }
+
+    /// Ouvre une base substrat ET démarre la flotte de thinkers (T13) en
+    /// OPT-IN explicite : c'est la SEULE voie qui lance des tâches de fond.
+    ///
+    /// `open_substrate` / `open` / `new_in_memory` ne démarrent RIEN : la
+    /// maintenance d'arrière-plan (décroissance d'énergie, élagage,
+    /// prédiction, propositions de rêve) ne s'active que si l'appelant le
+    /// demande ici.
+    ///
+    /// `thinkers_config` pilote quels thinkers sont lancés
+    /// ([`ThinkersConfig::default()`](obrain_cognitive::thinker::ThinkersConfig::default)
+    /// active Consolidator + Warden + Predictor + Dreamer). Le capteur de
+    /// pression est `NeverOverloadedSensor` (toujours « pas surchargé ») ;
+    /// câbler un vrai capteur reste un suivi (T13 S8).
+    ///
+    /// # Errors
+    ///
+    /// Comme [`open_substrate`](Self::open_substrate) : échoue si le store ne
+    /// peut être ouvert/créé à `path`.
+    #[cfg(feature = "thinker")]
+    pub fn open_substrate_with_thinkers(
+        path: impl AsRef<std::path::Path>,
+        thinkers_config: obrain_cognitive::thinker::ThinkersConfig,
+    ) -> Result<Self> {
+        let db = Self::open_substrate(path)?;
+        // Les tiques s'appliquent au store SUBSTRAT typé ; toute base ouverte
+        // par `open_substrate` en possède un. Garde-fou : sans store, on ne
+        // démarre rien (ne devrait pas arriver ici).
+        let Some(store) = db.substrate_store.clone() else {
+            return Ok(db);
+        };
+        let sensor: Arc<dyn obrain_cognitive::thinker::PressureSensor> =
+            Arc::new(obrain_cognitive::thinker::NeverOverloadedSensor);
+        let runtime =
+            obrain_cognitive::thinker::spawn_standard_fleet(store, &thinkers_config, sensor);
+        *db.thinker_runtime.lock() = Some(runtime);
+        Ok(db)
+    }
+
+    /// Statistiques agrégées de la flotte de thinkers (opt-in). `None` si la
+    /// base a été ouverte sans thinkers.
+    #[cfg(feature = "thinker")]
+    #[must_use]
+    pub fn thinker_stats(&self) -> Option<obrain_cognitive::thinker::ThinkerRuntimeStats> {
+        self.thinker_runtime.lock().as_ref().map(|rt| rt.stats())
+    }
+
+    /// Les kinds des thinkers vivants, dans l'ordre d'enregistrement. `None`
+    /// (rendu `[]`) si la base a été ouverte sans thinkers.
+    #[cfg(feature = "thinker")]
+    #[must_use]
+    pub fn thinker_kinds(&self) -> Vec<obrain_cognitive::thinker::ThinkerKind> {
+        self.thinker_runtime
+            .lock()
+            .as_ref()
+            .map(|rt| rt.handles().iter().map(|h| h.kind).collect())
+            .unwrap_or_default()
     }
 
     /// Ouvre le store en READ-ONLY (verrou partagé) quand `read_only=true`.
@@ -704,15 +775,16 @@ impl ObrainDB {
     /// store simultanément (contrat promis par `Config::read_only`, tenu
     /// depuis 2026-08-31).
     pub(crate) fn open_substrate_read_only(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        Self::open_substrate_inner(path, true, false)
+        Self::open_substrate_inner(path, OuvertureSubstrat::LectureSeule, false)
     }
 
     fn open_substrate_inner(
         path: impl AsRef<std::path::Path>,
-        read_only: bool,
+        mode: OuvertureSubstrat,
         observe: bool,
     ) -> Result<Self> {
         let path_ref = path.as_ref();
+        let read_only = mode == OuvertureSubstrat::LectureSeule;
         // ── UNE BASE, UNE INSTANCE PAR PROCESSUS (V1-EXHAUSTIF, 2026-11-01) ──
         // Le verrou de répertoire est PARTAGÉ entre les ouvertures d'un même
         // processus (`acquerir_verrou_repertoire` : « même processus : on
@@ -739,7 +811,16 @@ impl ObrainDB {
         // otherwise create. This mirrors the semantics of ObrainDB::open(path)
         // on the legacy path (open-or-create idempotent).
         let meta_path = path_ref.join("substrate.meta");
-        let store = if meta_path.is_file() {
+        let store = if mode == OuvertureSubstrat::FormatCourant {
+            obrain_substrate::SubstrateStore::open_existing_current_format(path_ref).map_err(
+                |e| {
+                    obrain_common::utils::error::Error::Internal(format!(
+                        "substrate: failed to open existing store at current format at {}: {e}",
+                        path_ref.display()
+                    ))
+                },
+            )?
+        } else if meta_path.is_file() {
             if read_only {
                 obrain_substrate::SubstrateStore::open_read_only(path_ref).map_err(|e| {
                     obrain_common::utils::error::Error::Internal(format!(
@@ -1188,10 +1269,8 @@ impl ObrainDB {
         // Energy/Synapse stores pick up the column-native constructors.
         #[cfg(feature = "cognitive")]
         {
-            // (2026-11-12) Runtime dédié si l'appelant n'en a pas, sinon le
-            // scheduler s'accroche au runtime courant (cas du hub).
             let runtime = if observe {
-                runtime_cognitif_dedie()
+                runtime_cognitif_dedie()?
             } else {
                 None
             };
@@ -1264,7 +1343,7 @@ impl ObrainDB {
             if observe {
                 let (observateur, flusher) = observateur_cognitif(&bus);
                 typed
-                    .add_mutation_observer(Arc::clone(&observateur)
+                    .add_committed_mutation_observer(Arc::clone(&observateur)
                         as Arc<dyn obrain_substrate::StoreMutationObserver>);
                 db.cognitive_observer = Some(observateur);
                 *db.cognitive_flusher.lock() = flusher;
@@ -1400,7 +1479,7 @@ impl ObrainDB {
             let db = if is_read_only {
                 Self::open_substrate_read_only(db_path)?
             } else {
-                Self::open_substrate(db_path)?
+                Self::open_substrate_inner(db_path, OuvertureSubstrat::OuCreer, observe)?
             };
             // (2026-08-31) FIX READ-ONLY PERDU SUR LE CHEMIN SUBSTRATE.
             //
@@ -1540,10 +1619,8 @@ impl ObrainDB {
             cognitive_observer,
             cognitive_flusher,
         ) = {
-            // (2026-11-12) Même câblage que `with_substrate_store` : runtime
-            // dédié hors runtime courant, bus conservé, observateur substrat.
             let runtime = if observe {
-                runtime_cognitif_dedie()
+                runtime_cognitif_dedie()?
             } else {
                 None
             };
@@ -1593,7 +1670,7 @@ impl ObrainDB {
             );
             let (observateur, flusher) = if observe {
                 let (o, f) = observateur_cognitif(&bus);
-                typed.add_mutation_observer(
+                typed.add_committed_mutation_observer(
                     Arc::clone(&o) as Arc<dyn obrain_substrate::StoreMutationObserver>
                 );
                 (Some(o), parking_lot::Mutex::new(f))
@@ -1627,7 +1704,7 @@ impl ObrainDB {
             rdf_wal: None,
             query_cache,
             commit_counter: Arc::new(AtomicUsize::new(0)),
-            is_open: RwLock::new(true),
+            is_open: Arc::new(RwLock::new(true)),
             #[cfg(feature = "cdc")]
             cdc_log: Arc::new(crate::cdc::CdcLog::new()),
             cdc_observer_active: std::sync::atomic::AtomicBool::new(false),
@@ -1713,6 +1790,8 @@ impl ObrainDB {
             cognitive_observer,
             #[cfg(feature = "cognitive")]
             cognitive_flusher,
+            #[cfg(feature = "thinker")]
+            thinker_runtime: parking_lot::Mutex::new(None),
         };
         // (T5) Meme observateur d'index vectoriels que le chemin fichier : une base en
         // memoire doit entretenir ses index pour TOUT chemin d'ecriture (GQL compris).
@@ -1806,7 +1885,7 @@ impl ObrainDB {
             rdf_wal: None,
             query_cache,
             commit_counter: Arc::new(AtomicUsize::new(0)),
-            is_open: RwLock::new(true),
+            is_open: Arc::new(RwLock::new(true)),
             #[cfg(feature = "cdc")]
             cdc_log: Arc::new(crate::cdc::CdcLog::new()),
             cdc_observer_active: std::sync::atomic::AtomicBool::new(false),
@@ -1866,6 +1945,8 @@ impl ObrainDB {
             cognitive_observer: None,
             #[cfg(feature = "cognitive")]
             cognitive_flusher: parking_lot::Mutex::new(None),
+            #[cfg(feature = "thinker")]
+            thinker_runtime: parking_lot::Mutex::new(None),
         })
     }
 
@@ -1979,6 +2060,11 @@ impl ObrainDB {
             commit_counter: Arc::clone(&self.commit_counter),
             gc_interval: self.config.gc_interval,
             read_only: self.read_only,
+            #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
+            ouverture_observee: self
+                .cognitive_observer
+                .as_ref()
+                .map(|_| Arc::clone(&self.is_open)),
         };
 
         if let Some(ref ext_store) = self.external_store {
@@ -2174,9 +2260,9 @@ impl ObrainDB {
             .map_or(0, obrain_reactive::Scheduler::events_dispatched)
     }
 
-    /// Événements perdus parce que le dispatch a pris du retard au-delà de
-    /// la capacité du bus. Non nul = la cognition a manqué des mutations ;
-    /// l'écrivain, lui, n'a jamais attendu.
+    /// Lots de mutations perdus à cause d'un retard sur le bus. La taille
+    /// des lots varie. Le nombre exact de mutations non traitées se mesure
+    /// après fermeture en comparant les compteurs publiés et dispatchés.
     #[cfg(feature = "cognitive")]
     #[must_use]
     pub fn cognitive_events_lost(&self) -> u64 {
@@ -2185,8 +2271,8 @@ impl ObrainDB {
             .map_or(0, obrain_reactive::Scheduler::events_lost)
     }
 
-    /// Attend (au plus `timeout`) que tout événement publié ait été traité
-    /// ou compté perdu. Rend `true` si la cognition est à jour.
+    /// Attend (au plus `timeout`) que tous les événements publiés aient été
+    /// traités. Une perte constatée rend `false` immédiatement.
     ///
     /// Attente par sondage avec sommeil de 2 ms : prévue pour les tests et
     /// les imports (après un lot, avant de lire énergie ou synapses), pas
@@ -2201,8 +2287,11 @@ impl ObrainDB {
             if let Some(obs) = &self.cognitive_observer {
                 obs.vider();
             }
+            if self.cognitive_events_lost() != 0 {
+                return false;
+            }
             let publies = self.cognitive_events_published();
-            let traites = self.cognitive_events_dispatched() + self.cognitive_events_lost();
+            let traites = self.cognitive_events_dispatched();
             if traites >= publies {
                 return true;
             }
@@ -2432,15 +2521,62 @@ impl ObrainDB {
     // Lifecycle
     // =========================================================================
 
+    #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
+    fn clore_cognition(&self) -> Result<()> {
+        use obrain_common::utils::error::Error;
+
+        let Some(runtime) = self.cognitive_runtime.lock().take() else {
+            return Ok(());
+        };
+        if let Some(observateur) = &self.cognitive_observer {
+            observateur.fermer();
+        }
+        if let Some(flusher) = self.cognitive_flusher.lock().take() {
+            arreter_flusher_cognitif(flusher);
+        }
+        let drainage = self
+            ._cognitive_scheduler
+            .as_ref()
+            .and_then(|scheduler| scheduler.begin_shutdown());
+        let resultat = if let Some(tache) = drainage {
+            let (signaler, attendre) = std::sync::mpsc::channel();
+            runtime.spawn(async move {
+                let _ = signaler.send(tache.await);
+            });
+            // Le runtime dédié reste en service même lorsque l'appelant ferme
+            // la base depuis une tâche de son propre runtime monothread.
+            attendre
+                .recv()
+                .map_err(|e| Error::Internal(format!("arrêt du runtime cognitif : {e}")))
+                .and_then(|r| r.map_err(|e| Error::Internal(format!("vidage cognitif : {e}"))))
+        } else {
+            Ok(())
+        };
+        arreter_runtime_cognitif(runtime);
+        resultat?;
+
+        let publies = self.cognitive_events_published();
+        let traites = self.cognitive_events_dispatched();
+        if traites != publies {
+            return Err(Error::Internal(format!(
+                "fermeture cognitive incomplète : {traites} événements traités sur {publies} publiés"
+            )));
+        }
+        Ok(())
+    }
+
     /// Closes the database, flushing all pending writes.
     ///
     /// For persistent databases, this ensures everything is safely on disk.
     /// Called automatically when the database is dropped, but you can call
     /// it explicitly if you need to guarantee durability at a specific point.
+    /// On an observed database, close waits for commits already being
+    /// finalized. Complete direct writes through raw graph handles first.
     ///
     /// # Errors
     ///
-    /// Returns an error if the WAL can't be flushed (check disk space/permissions).
+    /// Returns an error if the WAL can't be flushed or if an observed database
+    /// closes with incompletely processed cognitive events.
     pub fn close(&self) -> Result<()> {
         let mut is_open = self.is_open.write();
         if !*is_open {
@@ -2455,22 +2591,20 @@ impl ObrainDB {
             }
             let _ = fil.join();
         }
+        // (2026-11-25) Thinkers : arrêt AVANT toute fermeture du substrat.
+        // Les tiques lisent/écrivent le store ; on les joint avant le flush /
+        // la désinscription, pour qu'aucune tâche ne survive à la fermeture.
+        #[cfg(feature = "thinker")]
+        if let Some(rt) = self.thinker_runtime.lock().take() {
+            rt.shutdown();
+        }
+        // Persiste les effets des listeners au même flush que le graphe.
+        #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
+        let fermeture_cognitive = self.clore_cognition();
         // Une base fermée cesse d'être « vivante » pour l'ouvreur (voir
         // `open_substrate_inner`) : la rouvrir après `close()` est permis.
         if let Some(ref p) = self.config.path {
             desinscrire_substrat_vivant(p);
-        }
-
-        // (2026-11-12) Runtime cognitif dédié : arrêt non bloquant. Les
-        // événements encore en vol sont abandonnés — la cognition est
-        // « eventually consistent », jamais une condition de fermeture.
-        #[cfg(feature = "cognitive")]
-        if let Some(f) = self.cognitive_flusher.lock().take() {
-            arreter_flusher_cognitif(f);
-        }
-        #[cfg(feature = "cognitive")]
-        if let Some(rt) = self.cognitive_runtime.lock().take() {
-            arreter_runtime_cognitif(rt);
         }
 
         // Read-only databases: just release the shared lock, no checkpointing
@@ -2520,9 +2654,11 @@ impl ObrainDB {
         // marking the database closed. Without this, reopen sees an empty
         // or stale dict and treats all previously allocated nodes/edges as
         // non-live (is_live_on_disk → false).
-        if let Some(ref sub) = self.substrate_store
-            && let Err(e) = sub.flush()
-        {
+        let flush = self
+            .substrate_store
+            .as_ref()
+            .map_or(Ok(()), |sub| sub.flush());
+        if let Err(ref e) = flush {
             tracing::error!("substrate flush during close failed: {e}");
         }
 
@@ -2545,6 +2681,17 @@ impl ObrainDB {
         self.repersister_index_vectoriels();
 
         *is_open = false;
+        #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
+        {
+            fermeture_cognitive?;
+            if self.cognitive_observer.is_some() {
+                return flush.map_err(|e| {
+                    obrain_common::utils::error::Error::Internal(format!(
+                        "flush du substrat à la fermeture : {e}"
+                    ))
+                });
+            }
+        }
         Ok(())
     }
 
@@ -3019,6 +3166,215 @@ impl FromValue for bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn quiescence_refuse_un_evenement_perdu() {
+        use obrain_cognitive::energy::{EnergyConfig, EnergyListener, EnergyStore};
+        use obrain_common::types::NodeId;
+        use obrain_reactive::{BatchConfig, MutationBus, MutationEvent, NodeSnapshot, Scheduler};
+
+        let bus = Arc::new(MutationBus::with_capacity(1));
+        let scheduler = Scheduler::new(&bus, BatchConfig::default());
+        let energie = Arc::new(EnergyStore::new(EnergyConfig::default()));
+        scheduler.register_listener(Arc::new(EnergyListener::new(energie)));
+        for id in 1..=3 {
+            assert!(bus.publish(MutationEvent::NodeCreated {
+                node: NodeSnapshot {
+                    id: NodeId(id),
+                    labels: Default::default(),
+                    properties: Vec::new()
+                },
+            }));
+        }
+        scheduler.begin_shutdown().unwrap().await.unwrap();
+
+        let mut db = ObrainDB::new_in_memory();
+        db.cognitive_bus = Some(bus);
+        db._cognitive_scheduler = Some(scheduler);
+        assert_eq!(db.cognitive_events_published(), 3);
+        assert_eq!(db.cognitive_events_dispatched(), 1);
+        assert_eq!(db.cognitive_events_lost(), 2);
+        assert!(!db.cognitive_quiesce(std::time::Duration::ZERO));
+    }
+
+    /// `close()` d'une base OBSERVÉE refuse la fermeture quand le bus a réellement
+    /// perdu des événements : compteurs publiés ≠ traités, erreur nommée.
+    ///
+    /// Le sens négatif du contrat « `close` rend `Ok` ⇔ publiés == traités »
+    /// (`tests/fermeture_observee_test.rs` n'asserte que le sens positif).
+    ///
+    /// Déterminisme, sans sommeil dont dépendrait le verdict :
+    /// 1. un écouteur de test retient le dispatch sur son premier événement
+    ///    (barrière `entree`), le temps de publier `PUBLIES_PENDANT_LA_RETENUE`
+    ///    messages sur le VRAI bus de la base ;
+    /// 2. ce volume dépasse la capacité du canal (`DEFAULT_CAPACITY` = 16 384,
+    ///    constante privée de `obrain-reactive/src/bus.rs`) : le récepteur du
+    ///    scheduler reçoit `Lagged` à la reprise, le scheduler compte la perte ;
+    /// 3. la perte est CONSTATÉE (`cognitive_events_lost() > 0`, attente bornée)
+    ///    avant d'appeler le vrai `close()` public ;
+    /// 4. le test est synchrone : `close()` bloque son `recv()` sur le fil de
+    ///    test, et le scheduler tourne sur le runtime dédié de la base.
+    ///
+    /// Si la capacité du bus dépassait un jour le volume publié, la perte
+    /// n'aurait pas lieu et l'assertion de l'étape 3 échouerait bruyamment.
+    #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
+    #[test]
+    fn close_refuse_une_fermeture_observee_quand_le_bus_a_perdu_des_evenements() {
+        use obrain_reactive::{MutationEvent, MutationListener, NodeSnapshot};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::{Receiver, Sender, channel};
+        use std::time::{Duration, Instant};
+
+        /// Borne de CHAQUE attente : un échec la franchit, jamais un succès.
+        const ATTENTE: Duration = Duration::from_secs(30);
+        /// Supérieur à la capacité documentée du bus (16 384), borné.
+        const PUBLIES_PENDANT_LA_RETENUE: u64 = 20_000;
+
+        /// Retient le dispatch sur son premier événement, jusqu'à libération.
+        struct Retenue {
+            entree: std::sync::Mutex<Sender<()>>,
+            liberation: std::sync::Mutex<Receiver<()>>,
+            deja_pris: AtomicBool,
+        }
+
+        // Signature développée de `#[async_trait]` : `obrain-engine` ne dépend
+        // pas de `async-trait`, et aucune dépendance n'est ajoutée pour un test.
+        impl MutationListener for Retenue {
+            fn name(&self) -> &str {
+                "retenue-de-test"
+            }
+
+            fn on_event<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _event: &'life1 MutationEvent,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'async_trait>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    if !self.deja_pris.swap(true, Ordering::SeqCst) {
+                        let _ = self.entree.lock().unwrap().send(());
+                        // Attente bornée : libérée par le test, jamais infinie.
+                        let _ = self.liberation.lock().unwrap().recv_timeout(ATTENTE);
+                    }
+                })
+            }
+        }
+
+        let db = ObrainDB::new_in_memory_observed();
+        // Un vrai nœud : les écouteurs réels traitent des événements sur un id existant.
+        let noeud = db.create_node(&["Retenue"]);
+        assert!(
+            db.cognitive_quiesce(ATTENTE),
+            "la création initiale doit être drainée avant la retenue"
+        );
+        assert_eq!(db.cognitive_events_lost(), 0, "aucune perte au départ");
+
+        let (entree_tx, entree_rx) = channel();
+        let (liberation_tx, liberation_rx) = channel();
+        let retenue = Arc::new(Retenue {
+            entree: std::sync::Mutex::new(entree_tx),
+            liberation: std::sync::Mutex::new(liberation_rx),
+            deja_pris: AtomicBool::new(false),
+        });
+        db._cognitive_scheduler
+            .as_ref()
+            .expect("une base observée porte son scheduler")
+            .register_listener(retenue);
+
+        let bus = db
+            .cognitive_bus
+            .as_ref()
+            .expect("une base observée porte son bus");
+        let evenement = || MutationEvent::NodeCreated {
+            node: NodeSnapshot {
+                id: noeud,
+                labels: Default::default(),
+                properties: Vec::new(),
+            },
+        };
+
+        // Premier événement : le dispatch s'arrête dans l'écouteur de test.
+        assert!(bus.publish(evenement()));
+        entree_rx
+            .recv_timeout(ATTENTE)
+            .expect("l'écouteur de test doit recevoir le premier événement");
+
+        // Le récepteur du scheduler est retenu : on dépasse la capacité du canal.
+        for _ in 0..PUBLIES_PENDANT_LA_RETENUE {
+            assert!(bus.publish(evenement()));
+        }
+        liberation_tx
+            .send(())
+            .expect("l'écouteur de test attend encore sa libération");
+
+        // La perte doit être CONSTATÉE avant de fermer (attente bornée).
+        let fin = Instant::now() + ATTENTE;
+        while db.cognitive_events_lost() == 0 && Instant::now() < fin {
+            std::thread::yield_now();
+        }
+        assert!(
+            db.cognitive_events_lost() > 0,
+            "le bus doit avoir perdu des lots : volume publié au-delà de sa capacité"
+        );
+
+        let erreur = db
+            .close()
+            .expect_err("close doit refuser une fermeture observée avec des événements perdus");
+        assert!(
+            erreur
+                .to_string()
+                .contains("fermeture cognitive incomplète"),
+            "erreur attendue nommée, reçu : {erreur}"
+        );
+        assert!(
+            db.cognitive_events_dispatched() < db.cognitive_events_published(),
+            "compteurs cohérents avec l'erreur : traités < publiés"
+        );
+    }
+
+    #[test]
+    fn ouverture_format_courant_ne_cree_pas_de_base_ni_de_verrou() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("base");
+        assert!(ObrainDB::open_existing_current_format(&chemin).is_err());
+        assert!(!chemin.exists());
+        std::fs::create_dir(&chemin).unwrap();
+        assert!(ObrainDB::open_existing_current_format(&chemin).is_err());
+        assert_eq!(std::fs::read_dir(&chemin).unwrap().count(), 0);
+
+        drop(ObrainDB::open_substrate(&chemin).unwrap());
+        let verrou = chemin.join("substrate.dirlock");
+        std::fs::remove_file(&verrou).unwrap();
+        assert!(ObrainDB::open_existing_current_format(&chemin).is_err());
+        assert!(!verrou.exists());
+    }
+
+    #[test]
+    fn ouverture_format_courant_relit_une_base_monographe() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("base");
+        {
+            let db = ObrainDB::open_substrate(&chemin).unwrap();
+            db.create_node(&["Person"]);
+            db.close().unwrap();
+        }
+        let db = ObrainDB::open_existing_current_format(&chemin).unwrap();
+        assert_eq!(db.node_count(), 1);
+        assert!(ObrainDB::open_existing_current_format(&chemin).is_err());
+        drop(db);
+
+        let graphes = chemin.join("graphs");
+        std::fs::create_dir(&graphes).unwrap();
+        match ObrainDB::open_existing_current_format(&chemin) {
+            Err(e) => assert!(e.to_string().contains("persistent named graphs"), "{e}"),
+            Ok(_) => panic!("les graphes nommés doivent être explicitement refusés"),
+        }
+        assert_eq!(std::fs::read_dir(graphes).unwrap().count(), 0);
+    }
 
     #[test]
     fn test_create_in_memory_database() {

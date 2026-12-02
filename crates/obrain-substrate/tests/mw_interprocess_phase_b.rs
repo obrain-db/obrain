@@ -216,13 +216,20 @@ fn enfant_ecrivain(dir: &Path, n: u64) -> ! {
 /// lesquels `append` a rendu `Ok`. C'est le certificat de non-perte : « Ok » est
 /// la promesse que le substrat fait à son appelant, et rien ne doit pouvoir
 /// l'annuler après coup.
-fn enfant_rafale(wal: &Path, sortie: &Path, arret: &Path, drapeau: &Path) -> ! {
+fn enfant_rafale(wal: &Path, sortie: &Path, arret: &Path, drapeau: &Path, derniere: &Path) -> ! {
     let w = WalWriter::open(wal, SyncMode::Never, ANCRE_INITIALE).expect("ouvrir le WAL");
     w.coordination(CoordinationAppend::OAppend);
     let mut ok: Vec<u64> = Vec::new();
     let _ = std::fs::write(drapeau, b"go");
     let debut = Instant::now();
     let mut i: u64 = 0;
+    // Compte des appends RÉUSSIS depuis que le parent a SIGNALÉ la fin de sa
+    // dernière troncature (`derniere`) : c'est le suffixe qui survivra à l'audit.
+    // On ne compte que les appends POSTÉRIEURS au signal — ceux d'avant sont déjà
+    // emportés par la dernière troncature, et les dépiler ici satisferait la garde
+    // `>50` sans garantir un suffixe substantiel.
+    let mut depuis_derniere: u64 = 0;
+    let mut acquitte = false;
     // Borne de sécurité (30 s) : une rafale ne doit jamais bloquer la suite de
     // tests si le parent meurt avant d'écrire le drapeau d'arrêt.
     while !arret.exists() && debut.elapsed() < Duration::from_secs(30) {
@@ -238,6 +245,13 @@ fn enfant_rafale(wal: &Path, sortie: &Path, arret: &Path, drapeau: &Path) -> ! {
         };
         if w.append(rec).is_ok() {
             ok.push(i);
+            if derniere.exists() {
+                depuis_derniere += 1;
+                if !acquitte && depuis_derniere > 50 {
+                    annoncer(&format!("ACK {}", depuis_derniere));
+                    acquitte = true;
+                }
+            }
         }
         i += 1;
     }
@@ -727,8 +741,9 @@ fn t7_checkpoint_concurrent_ne_laisse_ni_trou_ni_frame_illisible() {
         let sortie = PathBuf::from(env_obligatoire("MWB_SORTIE"));
         let arret = PathBuf::from(env_obligatoire("MWB_ARRET"));
         let drapeau = PathBuf::from(env_obligatoire("MWB_DRAPEAU"));
+        let derniere = PathBuf::from(env_obligatoire("MWB_DERNIERE"));
         match r.as_str() {
-            "rafale" => enfant_rafale(&wal, &sortie, &arret, &drapeau),
+            "rafale" => enfant_rafale(&wal, &sortie, &arret, &drapeau, &derniere),
             autre => panic!("rôle inconnu {autre}"),
         }
     }
@@ -737,6 +752,7 @@ fn t7_checkpoint_concurrent_ne_laisse_ni_trou_ni_frame_illisible() {
     let sortie = td.path().join("certificat-ok");
     let arret = td.path().join("arret");
     let drapeau = td.path().join("rafale-partie");
+    let derniere = td.path().join("derniere-troncature");
 
     let mut enfant = Enfant::lancer(
         "t7_checkpoint_concurrent_ne_laisse_ni_trou_ni_frame_illisible",
@@ -746,6 +762,7 @@ fn t7_checkpoint_concurrent_ne_laisse_ni_trou_ni_frame_illisible() {
             ("MWB_SORTIE", sortie.display().to_string()),
             ("MWB_ARRET", arret.display().to_string()),
             ("MWB_DRAPEAU", drapeau.display().to_string()),
+            ("MWB_DERNIERE", derniere.display().to_string()),
         ],
     );
     attendre_fichier(&drapeau, "la rafale");
@@ -772,8 +789,12 @@ fn t7_checkpoint_concurrent_ne_laisse_ni_trou_ni_frame_illisible() {
         std::thread::sleep(Duration::from_micros(200));
     }
     // La rafale continue APRÈS la dernière troncature : c'est elle qui donne le
-    // suffixe contigu auditable.
-    std::thread::sleep(Duration::from_millis(40));
+    // suffixe contigu auditable. Au lieu d'un sommeil calendaire (40 ms) qui
+    // dépend de la vitesse de la machine, on SIGNALE la fin de la dernière
+    // troncature puis on attend l'ACQUITTEMENT de l'enfant — au moins 51 appends
+    // réussis POSTÉRIEURS à ce signal, donc un suffixe substantiel garanti.
+    std::fs::write(&derniere, b"go").expect("signaler la fin des troncatures");
+    enfant.attendre_ligne("ACK ");
     std::fs::write(&arret, b"stop").expect("signaler l'arrêt");
 
     let n_ok: u64 = enfant.attendre_ligne("OK ").parse().expect("compte Ok");
@@ -1036,7 +1057,10 @@ fn t8b_les_pages_d_un_ecrivain_tue_restent_reservees_et_un_troisieme_alloue_au_d
     }
     const TEST: &str =
         "t8b_les_pages_d_un_ecrivain_tue_restent_reservees_et_un_troisieme_alloue_au_dela";
-    let td = tempfile::tempdir().unwrap();
+    let mut td = tempfile::Builder::new()
+        .prefix("obrain-t8b-")
+        .tempdir()
+        .unwrap();
     let dir = td.path().join("store-t8b");
     creer_store(&dir);
     let lancer = |role: &str, tag: &str, n: u64| {
@@ -1059,6 +1083,29 @@ fn t8b_les_pages_d_un_ecrivain_tue_restent_reservees_et_un_troisieme_alloue_au_d
     a.terminer();
     assert_eq!(ids_a.len(), 200);
     assert_eq!(ids_d.len(), 100);
+
+    // #439 : la première ouverture rejoue le WAL et peut modifier le store.
+    // Capturer l'état brut seulement quand la campagne le demande, après la
+    // fin des deux enfants pour ne pas modifier leur ordonnancement.
+    let capturer = std::env::var("OBRAIN_T8B_CAPTURE").as_deref() == Ok("1");
+    if capturer {
+        td.disable_cleanup(true);
+        eprintln!("T8b, preuve en cas d’échec : {}", td.path().display());
+        let avant = td.path().join("avant-ouverture");
+        std::fs::create_dir(&avant).expect("répertoire de capture T8b");
+        for entree in std::fs::read_dir(&dir).expect("fichiers du store T8b") {
+            let entree = entree.expect("fichier du store T8b");
+            if entree.file_type().expect("type du fichier T8b").is_file() {
+                std::fs::copy(entree.path(), avant.join(entree.file_name()))
+                    .expect("copie avant rejeu du WAL");
+            }
+        }
+        std::fs::write(
+            td.path().join("ids.txt"),
+            format!("A {ids_a:?}\nD {ids_d:?}\n"),
+        )
+        .expect("identifiants annoncés par les écrivains");
+    }
 
     {
         let s = SubstrateStore::open(&dir).expect("réouverture exclusive après le mort");
@@ -1092,6 +1139,71 @@ fn t8b_les_pages_d_un_ecrivain_tue_restent_reservees_et_un_troisieme_alloue_au_d
          (premiers écarts : {:#?})",
         &ecarts[..ecarts.len().min(6)]
     );
+    td.disable_cleanup(false);
+}
+
+/// #439 : le rejeu d'une insertion ne doit pas effacer une tête de propriétés
+/// qu'un pair publie PENDANT la fenêtre lecture→écriture du rejeu.
+///
+/// Séquence forcée, sans dépendre de l'ordonnancement : le rejeu s'arrête au
+/// seam `rejeu:insertion:noeud:avant_ecriture` — le DERNIER point avant qu'il
+/// n'écrive le record de nœud —, le pair publie `alpha`, puis le rejeu reprend
+/// et écrit le record. Le seam n'existe qu'à cet endroit du code : il ne peut
+/// pas se déclencher après l'écriture, et le pair n'écrit qu'une fois le
+/// marqueur de pause vu.
+///
+/// Les deux logiques s'opposent sur la MÊME fenêtre :
+/// - `main` relit le record entier puis réécrit ses 40 octets ; le seam y est
+///   posé juste avant le `copy_from_slice`, donc APRÈS la lecture : la tête
+///   publiée pendant la pause est écrasée → `alpha` perdu (`None`) ;
+/// - corrigé : seuls `label_bitset`/`tenant_id`/`flags` sont écrits, la tête
+///   survit → `alpha` présent.
+#[cfg(feature = "points-de-crash")]
+#[test]
+fn t8d_le_rejeu_d_une_insertion_nefface_pas_une_tete_de_proprietes_publiee() {
+    if role().is_some() {
+        SubstrateStore::open_shared_write(env_obligatoire("MWB_DIR"))
+            .expect("ouverture partagée du pair");
+        return;
+    }
+    let td = tempfile::tempdir().expect("tempdir");
+    let dir = td.path().join("store");
+    creer_store(&dir);
+    let a = SubstrateStore::open_shared_write(&dir).expect("premier écrivain");
+    let n = a.create_node(&["MW"]);
+    let pause = td.path().join("pause");
+    let reprise = td.path().join("reprise");
+    let b = Enfant::lancer(
+        "t8d_le_rejeu_d_une_insertion_nefface_pas_une_tete_de_proprietes_publiee",
+        &[
+            ("MWB_ROLE", "rejoue".into()),
+            ("MWB_DIR", dir.display().to_string()),
+            (
+                "OBRAIN_SUBSTRATE_POINT_REPRISE",
+                format!(
+                    "rejeu:insertion:noeud:avant_ecriture:{}:{}",
+                    pause.display(),
+                    reprise.display()
+                ),
+            ),
+        ],
+    );
+    attendre_fichier(&pause, "la fenêtre lecture→écriture du rejeu");
+    let cles = ["alpha", "beta", "gamma"];
+    // `alpha` est publié DANS la fenêtre : c'est la valeur que la réécriture
+    // du record entier effaçait. `beta`/`gamma` sont posées après la reprise
+    // et servent de témoins que la propriété reste utilisable ensuite.
+    a.set_node_property(n, cles[0], Value::String(valeur_t8("A", 0, cles[0]).into()));
+    std::fs::write(&reprise, b"ok").expect("reprendre le rejeu");
+    b.terminer();
+    for cle in &cles[1..] {
+        a.set_node_property(n, cle, Value::String(valeur_t8("A", 0, cle).into()));
+    }
+    drop(a);
+
+    let s = SubstrateStore::open(&dir).expect("réouverture exclusive");
+    let ecarts = ecarts_t8(&s, "A", &[n.0]);
+    assert!(ecarts.is_empty(), "{ecarts:?}");
 }
 
 // ===========================================================================
@@ -1545,6 +1657,10 @@ fn t9c_un_detenteur_tue_est_vole_par_son_pair() {
                 "apres_mort",
                 Value::String(format!("pair-{tour}").into()),
             );
+            // Relâcher le store AVANT le signal : la fermeture — et son éventuel
+            // blocage — reste ainsi couverte par le `recv_timeout` du parent. Un
+            // `join` après le signal, lui, attendrait SANS borne si `Drop` bloque.
+            drop(s);
             let _ = tx.send(());
         });
         assert!(

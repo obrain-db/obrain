@@ -174,6 +174,16 @@ pub mod engine;
 pub mod error;
 pub mod store_trait;
 
+/// Loi de décroissance `E(t) = E_ref · 2^(-Δt / H)` et horloge PHYSIQUE
+/// (epoch Unix, persistable). Zéro dépendance : compilé dès que l'énergie ou
+/// un penseur en a besoin.
+pub mod decay_law;
+
+/// Matérialisation de la décroissance sur la colonne d'énergie du substrat
+/// (ancre lue/écrite dans la zone de propriétés).
+#[cfg(feature = "substrate")]
+pub mod decay_clock;
+
 // ---------------------------------------------------------------------------
 // Re-exports
 // ---------------------------------------------------------------------------
@@ -333,14 +343,16 @@ pub use stigmergy::{
 
 #[cfg(feature = "engram")]
 pub use engram::{
-    ActivatedEngram, CoActivationDetector, CognitiveMetrics, CompetitionResult,
+    ActivatedEngram, AmbiguiteImbriquee, CoActivationDetector, CognitiveMetrics, CompetitionResult,
     CrystallizationConfig, CrystallizationDetector, CrystallizationProposal, CrystallizationResult,
     DetailLevel, EngramFormationTrigger, EngramManager, EngramMetricsCollector, EngramStore,
     FormationConfig, FsrsConfig, FsrsScheduler, HebbianWithSurprise, HomeostasisConfig,
-    HomeostasisEngine, HomeostasisSignal, IMMUNE_FP_RATE_THRESHOLD, LABEL_CRYSTALLIZED_NOTE,
+    HomeostasisEngine, HomeostasisSignal, HybridHit, HybridOutcome, HybridRecallConfig,
+    HybridRecallError, HybridStats, IMMUNE_FP_RATE_THRESHOLD, LABEL_CRYSTALLIZED_NOTE,
     LOW_PRECISION_BETA_THRESHOLD, MmrResult, REL_CRYSTALLIZED_IN, RecallEngine, RecallResult,
-    ReviewRating, SpectralEncoder, WarmupConfig, WarmupSelector, crystallize, generate_summary,
-    hopfield_retrieve, max_marginal_relevance, softmax_compete,
+    RecallVariant, ReviewRating, SpectralEncoder, WarmupConfig, WarmupSelector, crystallize,
+    diagnostiquer_imbrications, generate_summary, hopfield_retrieve, max_marginal_relevance,
+    softmax_compete,
 };
 
 #[cfg(feature = "immune")]

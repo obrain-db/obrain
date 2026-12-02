@@ -21,7 +21,13 @@ type Jeu = (
 fn jeu() -> Jeu {
     let n = 300u32;
     let labels: Vec<&str> = (0..n)
-        .map(|i| if i % 3 == 0 { "Function" } else { "File" })
+        .map(|i| {
+            if i.is_multiple_of(3) {
+                "Function"
+            } else {
+                "File"
+            }
+        })
         .collect();
     let aretes: Vec<(u32, u32, &str)> = (1..n).map(|i| (i, i + 1, "CALLS")).collect();
     let longue = "x".repeat(700); // au-delà du seuil des colonnes blob (256)
@@ -39,10 +45,10 @@ fn jeu() -> Jeu {
             ),
             ("start_line".into(), Value::Int64(i as i64)),
             ("end_line".into(), Value::Int64(i as i64 + 10)),
-            ("is_exported".into(), Value::Bool(i % 2 == 0)),
+            ("is_exported".into(), Value::Bool(i.is_multiple_of(2))),
             ("ratio".into(), Value::Float64(i as f64 / 7.0)),
         ];
-        if i % 5 == 0 {
+        if i.is_multiple_of(5) {
             l.push(("text".into(), Value::String(longue.clone().into())));
         }
         if i == 42 {
@@ -221,9 +227,12 @@ fn apres_un_lot_une_ecriture_ordinaire_n_ecrase_rien() {
     }
 }
 
-/// Les pages partent par blocs de 64 Mo : ce test en écrit ≈ 80 Mo de pages
-/// de propriétés (20 000 nœuds) pour que le vidage INTERMÉDIAIRE ait lieu, puis
-/// relit tout à froid.
+/// Gros lot (20 000 nœuds) relu à froid. Le vidage INTERMÉDIAIRE par blocs de
+/// 64 Mo n'existe que dans le constructeur séquentiel (`poser_page_remplie`) :
+/// le chemin par défaut (parallèle) ne le traverse pas, et en mode packé
+/// (obrain#181) ces nœuds vont en carriers (≈ 11,7 Mo). La preuve explicite
+/// du vidage, voie legacy séquentielle forcée, est dans
+/// `zone_props_carriers_en_lot_181_bords.rs`.
 #[test]
 fn le_vidage_par_blocs_des_pages_ne_perd_rien() {
     let d = tempfile::tempdir().unwrap();
@@ -548,7 +557,7 @@ fn une_cle_blob_indexee_garde_le_chemin_unitaire() {
     let (labels, aretes, props) = jeu();
     let longue = Value::String("x".repeat(700).into());
     let porteurs: Vec<NodeId> = (0..300u64)
-        .filter(|i| i % 5 == 0)
+        .filter(|i| i.is_multiple_of(5))
         .map(|i| NodeId(i + 1))
         .collect();
     let d = tempfile::tempdir().unwrap();

@@ -65,6 +65,110 @@ pub struct RecallResult {
 }
 
 // ---------------------------------------------------------------------------
+// Diagnostic d'ambiguïté : ensemble imbriqué expliquant les mêmes indices
+// ---------------------------------------------------------------------------
+
+/// Deux candidats dont l'un contient l'autre et qui expliquent **exactement les
+/// mêmes indices observés**.
+///
+/// # Ce que ce diagnostic dit, et ce qu'il ne dit pas
+///
+/// Il dit : « pour ces indices-là, un ensemble IMBRIQUÉ rend le même compte que
+/// l'ensemble plus large — les deux sont compatibles avec ce qui a été observé ».
+/// Il ne dit **pas** lequel est la bonne réponse, et il ne modifie ni le
+/// classement ni la liste rendue.
+///
+/// # Pourquoi aucune fusion n'est appliquée
+///
+/// Décider que le petit est une version ANTÉRIEURE du grand demande une preuve
+/// de filiation ORIENTÉE. Le chemin de formation observé n'en produit pas : des
+/// `source_episodes` identiques indiqueraient seulement des sources communes,
+/// ce qui n'atteste pas l'antériorité, et le renseignement de ce champ n'est pas
+/// fait par le producteur actuel (mesuré : vide sur tous les engrammes formés
+/// par `open_substrate_observed`). Effondrer le fragment sur un score, une
+/// inclusion d'ensembles ou une provenance non produite serait une inférence
+/// déguisée en preuve ; le diagnostic la laisse donc visible au lieu de la
+/// masquer.
+///
+/// Le diagnostic est VOLONTAIREMENT agnostique de la provenance : il signale
+/// toute paire imbriquée expliquant les mêmes indices, qu'elle soit une étape ou
+/// une mémoire réellement indépendante — précisément parce que le signal ne peut
+/// pas les distinguer. L'indépendance, elle, est préservée par le fait qu'il ne
+/// RETIRE jamais un candidat : la liste rendue est intacte.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AmbiguiteImbriquee {
+    /// Le plus PETIT des deux ensembles (celui qui gagne aujourd'hui sur un
+    /// indice partiel à cause du biais `recouvrement / |ensemble|`).
+    pub fragment: EngramId,
+    /// Le plus GRAND, qui explique les mêmes indices.
+    pub complet: EngramId,
+    /// Les indices observés que les DEUX ensembles contiennent (non vide).
+    pub indices_communs: Vec<NodeId>,
+    /// Rang du fragment dans la liste rendue (0 = premier).
+    pub rang_fragment: usize,
+    /// Rang du complet dans la liste rendue.
+    pub rang_complet: usize,
+}
+
+/// Repère, dans une liste de résultats DÉJÀ bornée, les paires imbriquées qui
+/// expliquent exactement les mêmes indices.
+///
+/// Coût : un PRÉCALCUL `O(k · (|ensemble| + |indices|))` — un ensemble de
+/// membres puis son intersection avec les indices, PAR candidat — puis
+/// `O(k² · (|ensemble| + |indices|))` de comparaisons paires sur ces ensembles
+/// déjà construits (`is_subset` + comparaison d'intersections). Aucun accès au
+/// store, aucun clone d'engramme, aucune modification du classement. Les
+/// anciennes API sont inchangées : ce diagnostic est un appel SÉPARÉ sur les
+/// résultats obtenus.
+pub fn diagnostiquer_imbrications(
+    cues: &[NodeId],
+    resultats: &[RecallResult],
+) -> Vec<AmbiguiteImbriquee> {
+    let indices: HashSet<NodeId> = cues.iter().copied().collect();
+
+    // PRÉCALCUL — une fois par candidat, pas par paire. Ce sont ces constructions
+    // (ensembles de membres, puis intersection avec les indices) qui dominent le
+    // coût réel ; les décrire « O(k² · |indices|) » les omettait.
+    let membres: Vec<HashSet<NodeId>> = resultats
+        .iter()
+        .map(|r| r.engram.node_ids().into_iter().collect())
+        .collect();
+    let expliques: Vec<HashSet<NodeId>> = membres
+        .iter()
+        .map(|m| m.intersection(&indices).copied().collect())
+        .collect();
+
+    let mut ambiguites: Vec<AmbiguiteImbriquee> = Vec::new();
+    for i in 0..resultats.len() {
+        for j in (i + 1)..resultats.len() {
+            let (petit, grand, rang_petit, rang_grand) =
+                if membres[i].len() < membres[j].len() && membres[i].is_subset(&membres[j]) {
+                    (i, j, i, j)
+                } else if membres[j].len() < membres[i].len() && membres[j].is_subset(&membres[i]) {
+                    (j, i, j, i)
+                } else {
+                    continue;
+                };
+            // Le signal ne vaut que si les deux expliquent EXACTEMENT la même
+            // chose : sur un indice que seul le grand contient, il n'y a pas
+            // d'ambiguïté — le grand est simplement mieux informé.
+            if expliques[petit].is_empty() || expliques[petit] != expliques[grand] {
+                continue;
+            }
+            let mut communs: Vec<NodeId> = expliques[petit].iter().copied().collect();
+            communs.sort_unstable();
+            ambiguites.push(AmbiguiteImbriquee {
+                fragment: resultats[petit].engram.id,
+                complet: resultats[grand].engram.id,
+                indices_communs: communs,
+                rang_fragment: rang_petit,
+                rang_complet: rang_grand,
+            });
+        }
+    }
+    ambiguites
+}
+// ---------------------------------------------------------------------------
 // RecallEngine
 // ---------------------------------------------------------------------------
 
@@ -633,25 +737,27 @@ pub fn reconsolidate(engram: &mut Engram, new_nodes: &[NodeId], prediction_error
     const MAX_NEW_WEIGHT: f64 = 0.8;
     const STRENGTH_BOOST: f64 = 0.05;
 
+    if !prediction_error.is_finite() || prediction_error < 0.0 {
+        // Observation invalide : ne PAS transformer en état cognitif persistant.
+        return;
+    }
     if prediction_error <= RECONSOLIDATION_THRESHOLD {
         // Sub-threshold: just boost strength for successful recall.
         engram.strength = (engram.strength + STRENGTH_BOOST).min(1.0);
         return;
     }
 
-    // Collect existing node IDs for fast lookup.
-    let existing: HashSet<NodeId> = engram.ensemble.iter().map(|(nid, _)| *nid).collect();
-
     // Decay existing weights to make room for new information.
     for (_nid, weight) in &mut engram.ensemble {
         *weight *= DECAY_FACTOR;
     }
 
-    // Add new nodes that are not already in the ensemble.
-    // Weight is proportional to prediction error, clamped to MAX_NEW_WEIGHT.
+    // Add new nodes that are not already in the ensemble. On vérifie l'ensemble
+    // COURANT (pas un HashSet précalculé) : une observation [C, C] n'ajoute C
+    // qu'une seule fois.
     let new_weight = (prediction_error * 0.5).min(MAX_NEW_WEIGHT);
     for &node_id in new_nodes {
-        if !existing.contains(&node_id) {
+        if !engram.ensemble.iter().any(|(n, _)| *n == node_id) {
             engram.ensemble.push((node_id, new_weight));
         }
     }
@@ -660,6 +766,60 @@ pub fn reconsolidate(engram: &mut Engram, new_nodes: &[NodeId], prediction_error
     engram.strength = (engram.strength + STRENGTH_BOOST).min(1.0);
 
     // Increment recall count (reconsolidation counts as a recall).
+    engram.recall_count += 1;
+}
+
+/// Revision NON MONOTONE d un engramme a partir d une observation independante.
+///
+/// Contrairement a `reconsolidate` (purement ADDITIVE), cette revision ALIGNE
+/// l ensemble sur l observation : les noeuds ABSENTS sont decroisses (puis
+/// RETIRES sous un plancher), les noeuds observes sont renforces. La vitesse
+/// d alignement suit l erreur de prediction (erreur forte = adaptation forte).
+/// L historique (strength, recall_count) est preserve ; aucune categorie fixe.
+/// BRIQUE INTERNE : suppose des parametres deja valides (voir
+/// `EngramManager::revise_adaptive_with`). Non re-exportee publiquement.
+#[allow(dead_code)]
+pub(crate) fn reconsolidate_adaptive(
+    engram: &mut Engram,
+    observed: &[NodeId],
+    prediction_error: f64,
+    scope: super::types::ObservationScope,
+    params: super::types::AdaptiveRevisionParams,
+) {
+    use super::types::ObservationScope;
+    if !prediction_error.is_finite() || prediction_error < 0.0 {
+        return;
+    }
+    let lr = (params.lr_base + prediction_error * params.lr_error_gain).clamp(0.0, params.lr_max);
+    // DEDUPLICATION de l observation : deux occurrences du MEME NodeId ne
+    // doivent pas provoquer un DOUBLE renforcement des poids.
+    let mut observed_uniq: Vec<NodeId> = Vec::new();
+    for &n in observed {
+        if !observed_uniq.contains(&n) {
+            observed_uniq.push(n);
+        }
+    }
+    // DECROISSANCE seulement si l observation est COMPLETE. Sous observation
+    // PARTIELLE, l absence n est PAS une preuve de disparition : on PRESERVE.
+    if scope == ObservationScope::DeclaredComplete {
+        for (nid, w) in &mut engram.ensemble {
+            if !observed_uniq.contains(nid) {
+                *w *= 1.0 - lr;
+            }
+        }
+    }
+    // Renforcement / ajout des noeuds OBSERVES (dans les deux portees).
+    for &nid in &observed_uniq {
+        match engram.ensemble.iter_mut().find(|(n, _)| *n == nid) {
+            Some((_, w)) => *w = (*w * (1.0 - lr) + lr).min(1.0),
+            None => engram.ensemble.push((nid, lr.max(0.1))),
+        }
+    }
+    // RETRAIT sous plancher : seulement quand l absence est une PREUVE.
+    if scope == ObservationScope::DeclaredComplete {
+        engram.ensemble.retain(|(_, w)| *w >= params.floor);
+    }
+    engram.strength = (engram.strength + 0.05).min(1.0);
     engram.recall_count += 1;
 }
 
@@ -687,10 +847,21 @@ fn cosine_similarity(a: &[f64], b: &[f64]) -> f64 {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+#[cfg(test)]
+impl RecallEngine {
+    fn with_direct_weight(mut self, w: f64) -> Self {
+        self.direct_weight = w;
+        self
+    }
+}
+
 mod tests {
+    // Module de test : import global idiomatique.
+    #[allow(clippy::wildcard_imports)]
     use super::*;
     use crate::engram::traits::InMemoryVectorIndex;
 
+    #[allow(dead_code)]
     fn make_store_and_index() -> (EngramStore, InMemoryVectorIndex, SpectralEncoder) {
         let store = EngramStore::new(None);
         let index = InMemoryVectorIndex::new();
@@ -706,7 +877,7 @@ mod tests {
 
             // Index the spectral signature.
             let sig = spectral.encode(&nodes);
-            engram.spectral_signature = sig.clone();
+            engram.spectral_signature.clone_from(&sig);
             index.upsert(&id.0.to_string(), &sig);
 
             store.insert(engram);
@@ -827,6 +998,38 @@ mod tests {
             .filter(|(nid, _)| *nid == NodeId(1))
             .count();
         assert_eq!(count_node1, 1); // Not duplicated.
+    }
+
+    #[test]
+    fn reconsolidate_observation_invalide_ne_modifie_pas_l_etat() {
+        let id = EngramId(1);
+        let original = Engram::new(id, vec![(NodeId(1), 1.0), (NodeId(2), 0.5)]);
+
+        // Erreur de prédiction NaN : observation invalide, AUCUNE transformation.
+        let mut nan = original.clone();
+        reconsolidate(&mut nan, &[NodeId(99)], f64::NAN);
+        assert_eq!(nan.ensemble, original.ensemble, "NaN : ensemble inchangé");
+        assert_eq!(nan.strength, original.strength, "NaN : force inchangée");
+        assert_eq!(
+            nan.recall_count, original.recall_count,
+            "NaN : compteur inchangé"
+        );
+
+        // Erreur de prédiction négative : même garde, aucune transformation.
+        let mut neg = original.clone();
+        reconsolidate(&mut neg, &[NodeId(99)], -0.5);
+        assert_eq!(
+            neg.ensemble, original.ensemble,
+            "négative : ensemble inchangé"
+        );
+        assert_eq!(
+            neg.strength, original.strength,
+            "négative : force inchangée"
+        );
+        assert_eq!(
+            neg.recall_count, original.recall_count,
+            "négative : compteur inchangé"
+        );
     }
 
     #[test]
@@ -1006,5 +1209,217 @@ mod tests {
         // Should still work via fallback.
         // (May be empty if VectorIndex returns no results, but should not panic.)
         assert!(results.len() <= 3);
+    }
+
+    // --- E3 : ablation réelle des chemins ---
+    #[test]
+    fn e3_ablation_direct_vs_spectral() {
+        let (store, index, spectral) = make_store_and_index();
+        let cue = [NodeId(2)];
+        let direct = RecallEngine::new()
+            .with_direct_weight(1.0)
+            .recall(&store, &cue, &index, &spectral, 10);
+        let spectral_only = RecallEngine::new()
+            .with_direct_weight(0.0)
+            .recall(&store, &cue, &index, &spectral, 10);
+        let hybrid = RecallEngine::new().recall(&store, &cue, &index, &spectral, 10);
+        let f = |rs: &[RecallResult]| {
+            rs.iter()
+                .map(|r| (r.engram_id.0, r.confidence))
+                .collect::<Vec<_>>()
+        };
+        eprintln!("E3 direct-only = {:?}", f(&direct));
+        eprintln!("E3 spectral-only = {:?}", f(&spectral_only));
+        eprintln!("E3 hybrid = {:?}", f(&hybrid));
+    }
+
+    // --- E4 : stabilité d'un engramme fixe sous accumulation ---
+    #[test]
+    fn e4_stabilite_sous_accumulation() {
+        let (store, index, spectral) = make_store_and_index();
+        let cue = [NodeId(2)];
+        let engine = RecallEngine::new();
+        let base = engine.recall(&store, &cue, &index, &spectral, 10);
+        let top_id = base[0].engram_id.0;
+        let top_conf_base = base[0].confidence;
+        // Ajoute 30 engrammes disjoints.
+        for i in 100..130u64 {
+            let id = store.next_id();
+            let nodes: Vec<(NodeId, f64)> = (i..i + 3).map(|n| (NodeId(n), 1.0)).collect();
+            let mut e = Engram::new(id, nodes.clone());
+            let sig = spectral.encode(&nodes);
+            e.spectral_signature = sig.clone();
+            index.upsert(&id.0.to_string(), &sig);
+            store.insert(e);
+        }
+        let after = engine.recall(&store, &cue, &index, &spectral, 30);
+        let (pos, conf_after) = after
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.engram_id.0 == top_id)
+            .map_or((usize::MAX, 0.0), |(i, r)| (i, r.confidence));
+        eprintln!(
+            "E4 top_id={top_id} conf_base={top_conf_base:.6} conf_apres={conf_after:.6} rang={pos}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostic d'imbrication : la fonction seule, sans moteur
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod imbrication {
+    use super::*;
+
+    fn resultat(id: u64, noeuds: &[u64], confiance: f64) -> RecallResult {
+        RecallResult {
+            engram_id: EngramId(id),
+            confidence: confiance,
+            engram: Engram::new(
+                EngramId(id),
+                noeuds.iter().map(|n| (NodeId(*n), 1.0)).collect(),
+            ),
+        }
+    }
+
+    /// Imbriqué ET mêmes indices expliqués → signalé.
+    #[test]
+    fn imbrique_avec_les_memes_indices_est_signale() {
+        let resultats = vec![resultat(1, &[1, 2], 0.5), resultat(2, &[1, 2, 3], 0.333)];
+        let ambiguites = diagnostiquer_imbrications(&[NodeId(1)], &resultats);
+        assert_eq!(ambiguites.len(), 1);
+        assert_eq!(ambiguites[0].fragment, EngramId(1));
+        assert_eq!(ambiguites[0].complet, EngramId(2));
+        assert_eq!(ambiguites[0].indices_communs, vec![NodeId(1)]);
+    }
+
+    /// Imbriqué mais le grand explique un indice de plus → PAS d'ambiguïté.
+    #[test]
+    fn imbrique_avec_un_indice_de_plus_n_est_pas_ambigu() {
+        let resultats = vec![resultat(1, &[1, 2], 0.5), resultat(2, &[1, 2, 3], 0.666)];
+        let ambiguites = diagnostiquer_imbrications(&[NodeId(1), NodeId(3)], &resultats);
+        assert!(
+            ambiguites.is_empty(),
+            "le grand est simplement mieux informé, pas ambigu : {ambiguites:?}"
+        );
+    }
+
+    /// Deux ensembles NON imbriqués ne sont jamais signalés, même partageant
+    /// des nœuds et les mêmes indices.
+    #[test]
+    fn ensembles_non_imbriques_ne_sont_pas_signales() {
+        let resultats = vec![resultat(1, &[1, 2], 0.5), resultat(2, &[1, 3], 0.5)];
+        assert_eq!(
+            diagnostiquer_imbrications(&[NodeId(1)], &resultats),
+            Vec::new(),
+            "aucune ambiguïté attendue"
+        );
+    }
+
+    /// Un seul candidat : rien à comparer.
+    #[test]
+    fn un_seul_candidat_ne_produit_rien() {
+        let resultats = vec![resultat(1, &[1, 2, 3], 0.9)];
+        assert_eq!(
+            diagnostiquer_imbrications(&[NodeId(1)], &resultats),
+            Vec::new(),
+            "un seul candidat : rien à comparer"
+        );
+    }
+
+    /// Aucun indice commun : l'imbrication existe mais n'explique rien.
+    #[test]
+    fn sans_indice_commun_rien_n_est_signale() {
+        let resultats = vec![resultat(1, &[1, 2], 0.5), resultat(2, &[1, 2, 3], 0.4)];
+        assert_eq!(
+            diagnostiquer_imbrications(&[NodeId(9)], &resultats),
+            Vec::new(),
+            "aucun indice commun"
+        );
+    }
+
+    /// CONFIRMATION DU COÛT sur la profondeur top-k RÉELLEMENT utilisée.
+    ///
+    /// La fonction est appelée sur la liste rendue par `recall(cues, k)`. Aux
+    /// profondeurs usuelles (k = 5 dans les tests, k <= 20 en pratique) le nombre
+    /// de paires examinees est `k*(k-1)/2` : 10 a k = 5, 190 a k = 20 — trivial.
+    /// La croissance quadratique ne devient materielle qu'a grand k (k = 200 ->
+    /// 19 900 paires).
+    ///
+    /// Ce test MESURE (affichage avec `--nocapture`) et verifie la justesse ; il
+    /// n'assert AUCUN temps : une machine chargee n'est pas une regression.
+    #[test]
+    fn cout_au_top_k_utilise() {
+        let cinq: Vec<RecallResult> = (0..5).map(|i| resultat(i + 1, &[1, 2, 3], 0.5)).collect();
+        let debut = std::time::Instant::now();
+        for _ in 0..1000 {
+            let _ = diagnostiquer_imbrications(&[NodeId(1)], &cinq);
+        }
+        let micros = debut.elapsed().as_secs_f64() * 1e6 / 1000.0;
+        println!("k=5 (10 paires) : {micros:.3} us/appel");
+        // 5 ensembles IDENTIQUES : aucun n'est un sous-ensemble STRICT d'un autre,
+        // donc AUCUNE ambiguite (egalite != imbrication). Le cout est pourtant
+        // paye : les 10 paires sont examinees.
+        assert_eq!(
+            diagnostiquer_imbrications(&[NodeId(1)], &cinq).len(),
+            0,
+            "ensembles identiques : pas d'imbrication STRICTE"
+        );
+    }
+
+    /// Le diagnostic ne modifie pas la liste reçue (aucun retrait, aucun tri).
+    #[test]
+    fn le_diagnostic_ne_modifie_pas_les_resultats() {
+        let resultats = vec![resultat(1, &[1, 2], 0.5), resultat(2, &[1, 2, 3], 0.333)];
+        let copie = resultats.clone();
+        let _ = diagnostiquer_imbrications(&[NodeId(1)], &resultats);
+        assert_eq!(
+            resultats.iter().map(|r| r.engram_id).collect::<Vec<_>>(),
+            copie.iter().map(|r| r.engram_id).collect::<Vec<_>>(),
+            "l'ordre et le contenu rendus sont intacts"
+        );
+    }
+}
+
+#[cfg(test)]
+mod independance {
+    use super::*;
+    use crate::engram::types::EpisodeId;
+
+    fn resultat(id: u64, noeuds: &[u64], episodes: &[u64]) -> RecallResult {
+        let mut e = Engram::new(
+            EngramId(id),
+            noeuds.iter().map(|n| (NodeId(*n), 1.0)).collect(),
+        );
+        e.source_episodes = episodes.iter().map(|x| EpisodeId(*x)).collect();
+        RecallResult {
+            engram_id: EngramId(id),
+            confidence: 0.5,
+            engram: e,
+        }
+    }
+
+    /// Une paire imbriquée mais RÉELLEMENT indépendante (provenance distincte)
+    /// est quand même signalée comme ambiguë — c'est le contrat : le signal ne
+    /// peut pas les distinguer. Et surtout : elle n'est PAS retirée.
+    #[test]
+    fn imbrique_independant_est_signale_mais_preserve() {
+        let resultats = vec![
+            resultat(1, &[1, 2], &[100, 101, 102]),
+            resultat(2, &[1, 2, 3], &[200, 201, 202, 203]),
+        ];
+        let avant = resultats.iter().map(|r| r.engram_id).collect::<Vec<_>>();
+        let ambiguites = diagnostiquer_imbrications(&[NodeId(1)], &resultats);
+        assert_eq!(
+            ambiguites.len(),
+            1,
+            "l'ambiguïté est signalée : {ambiguites:?}"
+        );
+        let apres = resultats.iter().map(|r| r.engram_id).collect::<Vec<_>>();
+        assert_eq!(
+            avant, apres,
+            "la liste est INTACTE : un petit engramme indépendant n'est jamais retiré"
+        );
     }
 }

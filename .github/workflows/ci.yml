@@ -10,7 +10,13 @@ name: CI
 on:
   push:
     branches: [main]
+  # `ready_for_review` : une PR ouverte en brouillon ne lance AUCUN job (#141,
+  # garde `draft == false` ci-dessous) ; sans ce type, la passer « prête »
+  # ne déclenchait rien — le contrôle du code neuf (réservé aux runs
+  # `pull_request`) n'avait lieu qu'au prochain push. opened / synchronize /
+  # reopened sont les types par défaut, conservés à l'identique.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   # ── DÉCLENCHEMENT MANUEL (2026-11-13) ────────────────────────────────────
   # #141 fait qu'une PR en draft ne lance plus aucun job : une PR draft n'a donc
   # aucune couverture CI. Ce déclenchement rend la CI lançable à la main sur une
@@ -225,6 +231,19 @@ jobs:
   # faite par couverture-badge.yml (workflow_run), pas ici : ce workflow reste en
   # `contents: read` et n'a aucun droit d'écriture, y compris quand release.yml
   # l'appelle.
+  performance:
+    name: Performance (Hilbert — seuil 5 s, sans instrumentation)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      # Les tests perf sont #[ignore] : ils doivent être exécutés EXPLICITEMENT
+      # ici, sans instrumentation, pour ne pas être désactivés silencieusement.
+      - name: Hilbert — borne de latence (sans instrumentation)
+        run: cargo test -p obrain-adapters --lib test_hilbert_features_perf_1000_nodes --features full -- --ignored --nocapture
+      - name: Position — latence à l'échelle (sans instrumentation)
+        run: cargo test -p obrain-cognitive --lib latency_at_scale_on_both_regimes --features substrate -- --ignored --nocapture
+
   couverture:
     name: Couverture (code neuf ≥ 95 %, plancher global)
     if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
@@ -251,6 +270,8 @@ jobs:
         run: python3 scripts/test_couverture_code_neuf.py
       - name: Le badge de couverture est lui-même testé (valeurs et refus)
         run: python3 scripts/test_couverture_badge.py
+      - name: Le sélecteur de périmètre est lui-même testé (cas négatifs compris)
+        run: python3 scripts/test_perimetre_couverture.py
       - name: Répertoire temporaire du job (balayage, espace, TMPDIR)
         run: |
           # Runner hébergé (ubuntu-latest) : ~14 Go libres d'origine. On rend les
@@ -282,14 +303,29 @@ jobs:
       # debug/deps et échouait sur « not found object files » (runner n1, 22/11/2026).
       - name: Outil (cargo-llvm-cov, version épinglée)
         run: cargo install cargo-llvm-cov --locked --version 0.9.1
+      # PÉRIMÈTRE MESURÉ = les crates qui ALIMENTENT le rapport, pas tout le
+      # workspace. Le rapport exclut déjà `/bindings/` et `/obrain-web/`
+      # (COUVERTURE_EXCLUS) ; `--workspace` les compilait et les testait pour
+      # rien (web wasm + 4 bindings FFI : napi, pyo3, wasm-bindgen — les plus
+      # chères), deux fois. On mesure donc uniquement `scripts/perimetre_couverture.py`,
+      # ce qui garde le rapport BIT-À-BIT identique (mêmes fichiers) tout en
+      # retirant ces 5 crates de la compilation instrumentée. Le plancher global,
+      # les sentinelles et le code neuf s'appliquent sur ce même périmètre.
+      - name: Périmètre de mesure (crates qui alimentent le rapport)
+        id: perimetre
+        run: |
+          SCOPE=$(python3 scripts/perimetre_couverture.py Cargo.toml)
+          if [ -z "$SCOPE" ]; then SCOPE="--workspace"; fi
+          echo "scope=$SCOPE" >> "$GITHUB_OUTPUT"
+          echo "périmètre de mesure : $SCOPE"
       - name: Mesure, profil 1/2 — features par défaut
         run: |
           ulimit -n 8192
-          cargo llvm-cov --no-report --workspace --ignore-run-fail
+          cargo llvm-cov --no-report ${{ steps.perimetre.outputs.scope }} --ignore-run-fail
       - name: Mesure, profil 2/2 — toutes les features
         run: |
           ulimit -n 8192
-          cargo llvm-cov --no-report --workspace --all-features --ignore-run-fail
+          cargo llvm-cov --no-report ${{ steps.perimetre.outputs.scope }} --all-features --ignore-run-fail
       - name: Rapport fusionné (lcov)
         run: |
           cargo llvm-cov report --ignore-filename-regex "$COUVERTURE_EXCLUS" \
@@ -1225,7 +1261,7 @@ jobs:
               echo "SCCACHE_CACHE_SIZE=30G"
             } >> "$GITHUB_ENV"
           fi
-      - uses: EmbarkStudios/cargo-deny-action@70f81531115945ba6eb6b941ec9d39d063438eb9 # v2.1.2
+      - uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
         with:
           command: check
       - name: Nettoyage du répertoire temporaire du job
@@ -1317,7 +1353,9 @@ jobs:
           if [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ]; then
             find "$TMPDIR" -mindepth 1 -maxdepth 1 -mmin +360 -exec rm -rf {} + 2>/dev/null || true
           fi
-          libre=$(df -BG --output=avail "$RUNNER_TEMP" | tail -1 | tr -dc '0-9')
+          # Le df BSD de macOS expose les blocs libres (1 Kio) en colonne 4
+          # dans la sortie POSIX, y compris si le montage contient des espaces.
+          libre=$(LC_ALL=C df -Pk "$RUNNER_TEMP" | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print int($4 / 1048576) }')
           echo "espace libre sur $RUNNER_TEMP : ${libre:-?} Go"
           seuil=20; [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ] && seuil=10
           if [ "${libre:-0}" -lt "$seuil" ]; then echo "::error::moins de $seuil Go libres (${libre:-?} Go) : la CI s'arrête avant de remplir le disque"; exit 1; fi
@@ -1348,6 +1386,15 @@ jobs:
           ulimit -n 8192
           cargo test -p obrain-substrate --test verrou_apres_drop --test crash_safety --test wal_recovery_reelle --test migration_versionnee --test reprojection_zone --no-fail-fast
           cargo test -p obrain-engine --test durabilite_commit_kill9 --test echec_commit_rembobinage --test format_fige_v3 --no-fail-fast
+      - name: Provisionnement exclusif et réouverture stricte
+        run: |
+          ulimit -n 8192
+          cargo test --locked -p obrain-engine --features text-index --lib -- \
+            --test-threads=1 database::creation::tests:: database::tests::ouverture_format_courant_
+          cargo test --locked -p obrain-substrate --lib -- \
+            --test-threads=1 ouverture_format_courant_cherche_le_verrou_avant_le_meta \
+            ouverture_format_courant_refuse_une_autre_version_sans_mutation \
+            ouverture_format_courant_tient_le_verrou_jusqua_la_fermeture
       - name: Nettoyage du répertoire temporaire du job
         if: always()
         run: |

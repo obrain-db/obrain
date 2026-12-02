@@ -1,0 +1,14 @@
+date: 2026-11-29T00:38:40Z
+sha: f381252763e6d4ece9f339e9ce334f3791437352
+hote: dgx-aarch64 Linux 6.17.0-1029-nvidia aarch64 stable=non-declare
+rustc: rustc 1.100.0 (0ef1bc386 2026-11-09)
+features: cdc,algos,hybrid-search
+familles_chrono: delta_parite role_parite causalite_chaine reachable_oracle_match window_parite spatial_bornes procedures_export hybride::hybrid_ablations hybride::vecteur_recall_oracle ouverture_froide_chaude
+charge_avant: 1.49
+2026-11-29T00:38:40Z
+
+               total       utilisé      libre     partagé tamp/cache   disponible
+Mem:             121          85           9           1          29          36
+admission: cargo/rustc/clippy=0 libre=143G charge1=1.49
+charge_apres: 1.97
+classe: exploratoire (seuil comparable: non défini; hôte stable: non-declare)

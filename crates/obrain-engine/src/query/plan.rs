@@ -320,24 +320,18 @@ const PROCEDURES_DE_LECTURE: &[&str] = &[
     // ecrivent, et leur absence d'ici est ce qui les protege.
     "obrain.projection.list",
     "projection.list",
-    // Famille 4 — cognitives : AUCUNE n'est listee, deliberement. Deux
-    // ecrivent de facon prouvee (`reinforce`, `engrams.forget`) et je ne
-    // peux pas DEMONTRER que les autres lisent : `CognitiveEngine` est un
-    // trait a mutabilite interieure, sa signature ne prouve rien. Le prix
-    // est que trois procedures d'introspection (`engrams.list`,
-    // `engrams.inspect`, `cognitive.metrics`) perdent l'annulation et
-    // paient une transaction — elles rendent quelques lignes, c'est sans
-    // consequence. Le prix inverse serait un effacement RGPD a moitie fait.
-    //
-    // (2026-08-31) EXCEPTION PROUVEE : `obrain.cognitive.spread`. Le code
-    // (verifie au bench) ne fait QUE lire : `execute_spread` → `spread()` →
-    // `for_each_synapse` → `synapse_edges_of` (colonne) + DashMap, aucune
-    // mutation. Sans cette entree, une session `open_read_only` (le mode
-    // serveur/www de lecture) refusait le spread avec `Transaction(ReadOnly)`
-    // alors que c'est la projection cognitive par excellence. `reinforce` et
-    // `engrams.forget` restent ABSENTS — ils ecrivent, prouve.
+    // Famille 4 — cognition. `spread` lit la colonne d'incidence des synapses.
+    // `list` et `inspect` lisent les engrammes du cache, et `metrics` charge
+    // les compteurs atomiques. Le test `lecture_seule_cognitive` vérifie
+    // l'absence de changement de fichiers et le refus de `reinforce` et `forget`.
     "obrain.cognitive.spread",
     "cognitive.spread",
+    "obrain.engrams.list",
+    "engrams.list",
+    "obrain.engrams.inspect",
+    "engrams.inspect",
+    "obrain.cognitive.metrics",
+    "cognitive.metrics",
     // (DEC-P1) EXCEPTION PROUVÉE : `obrain.decide`. Lecture pure — la
     // distribution calibrée est recalculée depuis des comptes lus dans le
     // cache chaud, aucune mutation (voir `execute_decide`). Sans cette entrée,
@@ -398,6 +392,21 @@ const PROCEDURES_DE_LECTURE: &[&str] = &[
     // hybrid_search, aucune reconstruction sur ce chemin (le préchargement des
     // index nommés se fait à la création de la session, hors plan).
     "db.index.vector.queryNodes",
+    // Composition native (`obrain.composition.*`, PR #416) : lecture pure
+    // PROUVÉE par la signature — les trois procédures passent par
+    // `composition::GrapheComposition`, qui n'expose que `noeud`, `arete`,
+    // `aretes` et `ids_noeuds` (aucun create/set/delete). `construct` et
+    // `abandon_incomplete` ne sont PAS exposés en `CALL` : sans cette entrée,
+    // une session `open_read_only` refuserait la LECTURE d'une composition —
+    // le même piège que `spread` et `decide`.
+    "obrain.composition.definition",
+    "composition.definition",
+    "obrain.composition.resolve",
+    "composition.resolve",
+    "obrain.composition.key",
+    "composition.key",
+    "obrain.composition.list",
+    "composition.list",
 ];
 
 impl LogicalOperator {

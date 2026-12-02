@@ -32,7 +32,29 @@ pub use types::*;
 #[cfg(feature = "engram")]
 mod store;
 #[cfg(feature = "engram")]
-pub use store::EngramStore;
+pub use store::{EngramStore, LoadReport, RejectCause, StoreError};
+
+#[cfg(feature = "engram")]
+mod observation;
+#[cfg(feature = "engram")]
+pub use observation::{
+    AbandonOutcome, AtomicEventLedger, CognitiveObservationAdapter, FormationNativeEtat,
+    FormationNativeLecture, InMemoryAtomicEventLedger, LedgerOutcome, ObservationDefinition,
+    ObservationId, ObservationOutcome, ResolvedState, ResultingState, SourceRevision,
+};
+
+#[cfg(all(feature = "engram", feature = "substrate"))]
+mod formation_native;
+#[cfg(feature = "substrate")]
+mod incarnation;
+#[cfg(all(feature = "engram", feature = "substrate"))]
+pub use formation_native::{FormationNative, FormationNativeError};
+#[cfg(feature = "substrate")]
+pub use incarnation::{ErreurLectureNative, EtatNatifVivant, lire_etat_natif_vivant};
+#[cfg(all(feature = "engram", feature = "substrate"))]
+mod observation_substrate;
+#[cfg(all(feature = "engram", feature = "substrate"))]
+pub use observation_substrate::SubstrateAtomicEventLedger;
 
 #[cfg(feature = "engram")]
 mod formation;
@@ -55,11 +77,23 @@ mod spectral;
 pub use spectral::SpectralEncoder;
 
 #[cfg(feature = "engram")]
+mod hybrid_recall;
+#[cfg(feature = "engram")]
+pub use hybrid_recall::{
+    DEFAULT_N_PROBE, HybridHit, HybridOutcome, HybridRecallConfig, HybridRecallError, HybridStats,
+    RecallVariant, STRUCTURAL_CLOSURE_CAP, parse_engram_id,
+};
+
+#[cfg(feature = "engram")]
 mod recall;
 #[cfg(feature = "engram")]
 pub use recall::{
-    ActivatedEngram, DetailLevel, RecallEngine, RecallResult, WarmupConfig, WarmupSelector,
+    ActivatedEngram, AmbiguiteImbriquee, DetailLevel, RecallEngine, RecallResult, WarmupConfig,
+    WarmupSelector, diagnostiquer_imbrications, reconsolidate,
 };
+// NOTE : `reconsolidate_adaptive` n'est PAS re-exporte. C'est une brique interne
+// qui suppose des parametres DEJA valides ; le point d'entree public est
+// `EngramManager::revise_adaptive_with` (valide les parametres avant tout calcul).
 
 #[cfg(feature = "engram")]
 mod hopfield;
@@ -95,7 +129,16 @@ pub use crystallization::{
 #[cfg(feature = "engram")]
 mod manager;
 #[cfg(feature = "engram")]
-pub use manager::{EngramManager, EngramManagerConfig};
+pub use manager::{
+    EngramManager, EngramManagerConfig, EngramRevision, NodeSelector, PredictiveAction,
+    PredictivePolicy, PredictiveStep, PredictiveStepError, ReconsolidationStrategy,
+    RevisionApplyError, RevisionError, RevisionOp, RevisionStep, RevisionTarget,
+};
+
+#[cfg(feature = "engram")]
+mod bridge;
+#[cfg(feature = "engram")]
+pub use bridge::EngramObservationBridge;
 
 #[cfg(feature = "substrate")]
 pub mod substrate_adapter;

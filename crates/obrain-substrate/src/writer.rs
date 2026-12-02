@@ -133,6 +133,7 @@ struct ZoneCache {
     edges: Option<ZoneFile>,
     engram_members: Option<ZoneFile>,
     engram_bitset: Option<ZoneFile>,
+    engram_weights: Option<ZoneFile>,
     /// Zones simpliciales (T4, décision 2d461b89) — toujours manipulées
     /// ENSEMBLE sous le même verrou d'écriture : répertoire + heap des
     /// hyperarêtes + incidence + pages de postings.
@@ -154,6 +155,7 @@ struct ZoneCache {
     edges_fsync_rc: std::sync::atomic::AtomicU64,
     engram_members_fsync_rc: std::sync::atomic::AtomicU64,
     engram_bitset_fsync_rc: std::sync::atomic::AtomicU64,
+    engram_weights_fsync_rc: std::sync::atomic::AtomicU64,
     simplex_dir_fsync_rc: std::sync::atomic::AtomicU64,
     simplex_heap_fsync_rc: std::sync::atomic::AtomicU64,
     simplex_incidence_fsync_rc: std::sync::atomic::AtomicU64,
@@ -167,6 +169,71 @@ pub(crate) struct SimplexZones<'a> {
     pub heap: &'a mut ZoneFile,
     pub incidence: &'a mut ZoneFile,
     pub postings: &'a mut ZoneFile,
+}
+
+/// État cohérent d'un engramme : membres (u32) + poids optionnels (f32).
+pub type EngramState = (Vec<u32>, Option<Vec<f32>>);
+
+/// Interprète le payload brut de la zone des poids pour un engramme dont les
+/// membres sont connus. Deux formes coexistent, distinguées par la LONGUEUR :
+///
+///  - LIÉE (`set_engram_state` 0x77) : `[fp_lo, fp_hi, w1..wN]`,
+///    `len == membres.len() + 2`. L'empreinte est vérifiée contre les membres
+///    courants : une mutation des membres SANS réécriture des poids (chemin
+///    « membres seuls ») laisse une empreinte périmée, donc un refus.
+///  - NON LIÉE (legacy, `set_engram_weights_legacy` 0x76) : `[w1..wN]`,
+///    `len == membres.len()`. C'est un état pondéré NON QUALIFIÉ (aucune
+///    identité enregistrée) : réassocier par position ferait hériter
+///    silencieusement à un membre nouveau le poids d'un membre disparu. Refus
+///    nommé [`crate::SubstrateError::EngramIncoherent`] — distinct d'une
+///    ABSENCE legacy légitime (`None`, zone de poids jamais écrite), qui est
+///    la seule lecture sans poids.
+///
+/// Toute autre longueur (cardinalité incohérente) est un refus nommé.
+fn interpret_engram_weights(
+    engram_id: u16,
+    members: &[u32],
+    bits: &[u32],
+) -> SubstrateResult<Vec<f32>> {
+    use crate::engram::EngramZone;
+    use crate::error::EngramIncoherence;
+    let m = members.len();
+    if bits.len() == m {
+        // NON LIÉ (legacy, `set_engram_weights_legacy` 0x76) : état pondéré NON
+        // QUALIFIÉ. La cardinalité coïncide avec celle des membres, mais
+        // AUCUNE identité n'est enregistrée : réassocier par position ferait
+        // hériter silencieusement à un membre nouveau le poids d'un membre
+        // disparu. Refus nommé — jamais de fallback positionnel silencieux.
+        return Err(crate::SubstrateError::EngramIncoherent {
+            engram_id,
+            incoherence: EngramIncoherence::PoidsNonLies { membres: m },
+        });
+    }
+    if bits.len() == m + EngramZone::WEIGHTS_FP_U32S {
+        // Lié : vérifie l'IDENTITÉ (empreinte), pas seulement la position.
+        let stored = (bits[0] as u64) | ((bits[1] as u64) << 32);
+        let actual = EngramZone::fingerprint_members(members);
+        if stored == actual {
+            return Ok(bits[EngramZone::WEIGHTS_FP_U32S..]
+                .iter()
+                .map(|b| f32::from_bits(*b))
+                .collect());
+        }
+        return Err(crate::SubstrateError::EngramIncoherent {
+            engram_id,
+            incoherence: EngramIncoherence::EmpreinteDivergente {
+                empreinte_stockee: stored,
+                empreinte_attendue: actual,
+            },
+        });
+    }
+    Err(crate::SubstrateError::EngramIncoherent {
+        engram_id,
+        incoherence: EngramIncoherence::CardinaliteIncoherente {
+            membres: m,
+            poids: bits.len(),
+        },
+    })
 }
 
 impl Writer {
@@ -396,7 +463,7 @@ impl Writer {
 
     #[tracing::instrument(level = "trace", skip(self, node))]
     pub fn write_node(&self, idx: u32, node: NodeRecord) -> SubstrateResult<()> {
-        self.ecrire_node(idx, node, None)
+        self.ecrire_node(idx, node, None, true)
     }
 
     /// Comme [`Writer::write_node`], mais la déclaration `precede` (un record
@@ -409,7 +476,118 @@ impl Writer {
         node: NodeRecord,
         precede: WalPayload,
     ) -> SubstrateResult<()> {
-        self.ecrire_node(idx, node, Some(precede))
+        self.ecrire_node(idx, node, Some(precede), true)
+    }
+
+    /// Comme [`Writer::write_node_precede`], mais SANS poser `ALLOCATED` : le
+    /// nœud est écrit « en vol », invisible aux chemins de lecture (naissance
+    /// différée), jusqu'à [`Writer::sceller_noeud`]. Réservé à la
+    /// construction atomique de nœud+propriétés (`creer_noeud_atomique`), qui
+    /// ne veut pas exposer un nœud partiellement matérialisé à un lecteur
+    /// concurrent.
+    pub fn write_node_precede_pending(
+        &self,
+        idx: u32,
+        node: NodeRecord,
+        precede: WalPayload,
+    ) -> SubstrateResult<()> {
+        self.ecrire_node(idx, node, Some(precede), false)
+    }
+
+    /// Fait naître (bit `ALLOCATED` en mmap) PUIS scelle (`TxCommit` + `NodeUpdateV3`
+    /// dans le même `append_batch`) un nœud « en vol ». Cet ORDRE supprime
+    /// l'issue INDÉTERMINÉE : si la naissance mmap échoue, rien n'est scellé
+    /// (nœud en vol écarté au rejeu) ; si le scellement échoue, le nœud est né
+    /// mais non scellé (écarté au rejeu). Dans AUCUN cas un `TxCommit` scellé
+    /// sans naissance ne peut laisser une identité fantôme — donc jamais deux
+    /// identités logiques pour la même clé.
+    ///
+    /// Trois issues :
+    ///  - CONNU : `Err` (naissance mmap impossible, ou append échoué) → rien de
+    ///    scellé, l'appelant renonce ou retente ;
+    ///  - (fenêtre étroite) né mais non scellé : visible complet en mémoire,
+    ///    écarté au rejeu si le processus disparaît avant le `TxCommit` ;
+    ///  - DURABLE : acquise au `flush`/`close` (`flags: 0` = aucun fsync ici).
+    pub fn sceller_noeud(&self, idx: u32, tx: u64, node: NodeRecord) -> SubstrateResult<()> {
+        let node = NodeRecord {
+            flags: node.flags | crate::record::node_flags::ALLOCATED,
+            ..node
+        };
+        // 1. NAISSANCE (mmap) — le nœud devient visible, complet. Un échec ici
+        //    est CONNU : rien n'est scellé.
+        #[cfg(test)]
+        if ECHEC_MMAP_SCELLEMENT.with(|c| c.replace(false)) {
+            return Err(crate::error::SubstrateError::Internal(
+                "échec mmap scellement (test) : naissance non posée".into(),
+            ));
+        }
+        let bits = self.with_node_zone(|zf| {
+            let offset = idx as usize * NodeRecord::SIZE;
+            ensure_room(zf, offset + NodeRecord::SIZE, self.min_headroom)?;
+            let bits = bits_a_noter_sur(zf.as_slice(), offset, &node);
+            let bytes = bytemuck::bytes_of(&node);
+            zf.as_slice_mut()[offset..offset + NodeRecord::SIZE].copy_from_slice(bytes);
+            Ok(bits)
+        })?;
+        self.index_labels.noter(idx, bits);
+
+        // 2. SCELLEMENT + naissance durable — UNE écriture atomique : TxCommit et
+        //    NodeUpdateV3 (ALLOCATED) partent ensemble, jamais l'un sans l'autre.
+        let txcommit = WalRecord {
+            lsn: 0,
+            timestamp: unix_micros(),
+            flags: 0,
+            payload: WalPayload::TxCommit { tx },
+        };
+        let nodeupdate = WalRecord {
+            lsn: 0,
+            timestamp: unix_micros(),
+            flags: 0,
+            payload: WalPayload::NodeUpdateV3 {
+                node_id: idx,
+                label_bitset: node.label_bitset,
+                energy: node.energy,
+                scar_util_affinity: node.scar_util_affinity,
+                centrality_cached: node.centrality_cached,
+                flags: node.flags,
+                community_id: node.community_id,
+                tenant_id: node.tenant_id,
+            },
+        };
+        #[cfg(test)]
+        if ECHEC_APPEND_SCELLEMENT.with(|c| c.replace(false)) {
+            self.rollback_naissance(idx);
+            return Err(crate::error::SubstrateError::Internal(
+                "échec append scellement (test) : naissance annulée".into(),
+            ));
+        }
+        if let Err(e) = self.wal.append_batch([txcommit, nodeupdate]) {
+            // ROLLBACK (échec CERTAIN du scellement) : le nœud est né (mmap) mais
+            // le TxCommit n'est PAS journalisé — il sera écarté au rejeu. On le
+            // rend invisible pour ne pas exposer un nœud « né mais non scellé »
+            // aux lecteurs vivants.
+            self.rollback_naissance(idx);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Annule la naissance d'un nœud (pose `TOMBSTONED`, retire la visibilité),
+    /// best-effort : appelé quand le scellement a échoué. Le rejeu écartera de
+    /// toute façon ce nœud (déclaration jamais scellée) — ce rollback ne sert
+    /// qu'à la cohérence EN MÉMOIRE.
+    fn rollback_naissance(&self, idx: u32) {
+        let _ = self.with_node_zone(|zf| {
+            let offset = idx as usize * NodeRecord::SIZE;
+            let slice = zf.as_slice_mut();
+            if offset + NodeRecord::SIZE > slice.len() {
+                return Ok(());
+            }
+            let rec: &mut NodeRecord =
+                bytemuck::from_bytes_mut(&mut slice[offset..offset + NodeRecord::SIZE]);
+            rec.flags |= crate::record::node_flags::TOMBSTONED;
+            Ok(())
+        });
     }
 
     fn ecrire_node(
@@ -417,11 +595,18 @@ impl Writer {
         idx: u32,
         node: NodeRecord,
         precede: Option<WalPayload>,
+        allocated: bool,
     ) -> SubstrateResult<()> {
         // (jalon 1) TOUT record reellement ecrit porte ALLOCATED — pose ici,
         // au seul point d'ecriture, jamais laisse au choix de l'appelant.
+        // Exception : la construction atomique écrit « en vol » (allocated=false)
+        // pour ne pas exposer un nœud partiel ; la finalisation pose le bit.
         let node = NodeRecord {
-            flags: node.flags | crate::record::node_flags::ALLOCATED,
+            flags: if allocated {
+                node.flags | crate::record::node_flags::ALLOCATED
+            } else {
+                node.flags
+            },
             ..node
         };
         self.note_feature_mutation();
@@ -2267,9 +2452,19 @@ impl Writer {
         bitset_updates: &[(u32, u64)],
     ) -> SubstrateResult<()> {
         if !member_updates.is_empty() {
-            self.with_engram_zone(|zf| {
+            self.with_engram_state_zones(|mz, wz| {
                 for (engram_id, members) in member_updates {
-                    crate::engram::EngramZone::set_members_raw(zf, *engram_id, members)?;
+                    // (V4) Lire les membres PRÉ-remap AVANT de les réécrire :
+                    // le ré-attachement vérifie l'empreinte stockée contre
+                    // cette identité (jamais contre la seule cardinalité).
+                    let old_members = crate::engram::EngramZone::members(mz, *engram_id)?;
+                    crate::engram::EngramZone::set_members_raw(mz, *engram_id, members)?;
+                    crate::engram::EngramZone::rebind_weights_after_remap(
+                        wz,
+                        *engram_id,
+                        old_members.as_deref().unwrap_or(&[]),
+                        members,
+                    )?;
                 }
                 Ok(())
             })?;
@@ -2655,6 +2850,10 @@ impl Writer {
     /// (no payload bytes written). `engram_id = 0` is reserved and rejected.
     #[tracing::instrument(level = "trace", skip(self, members))]
     pub fn set_engram_members(&self, engram_id: u16, members: Vec<u32>) -> SubstrateResult<()> {
+        // (#414) L'identifiant nul est refusé AVANT le journal : un record pour
+        // l'engramme 0 n'est pas rejouable (le rejeu le refuse), donc le
+        // journaliser rendrait la base inouvrable pour une mutation refusée.
+        crate::engram::EngramZone::verifier_engram_id(engram_id)?;
         // (1) WAL first — payload carries full state for idempotent replay.
         let rec = WalRecord {
             lsn: 0,
@@ -2667,15 +2866,198 @@ impl Writer {
         };
         self.wal.append(rec)?;
 
-        // (2) Side-table mutation.
-        self.with_engram_zone(|zf| {
-            crate::engram::EngramZone::set_members_raw(zf, engram_id, &members)
-        })
+        // (2) Side-table mutation. Une suppression LOGIQUE (membres vides)
+        // invalide AUSSI les poids : le lien membre/poids est structurel, et
+        // laisser des poids périmés permettrait leur résurgence après un
+        // vidage/repeuplement (mêmes membres re-créés → même empreinte →
+        // anciens poids re-servis). Le rejeu de ce record vide les DEUX zones.
+        if members.is_empty() {
+            self.with_engram_state_zones(|mz, wz| {
+                crate::engram::EngramZone::set_members_raw(mz, engram_id, &[])?;
+                crate::engram::EngramZone::set_members_raw(wz, engram_id, &[])?;
+                Ok(())
+            })
+        } else {
+            self.with_engram_zone(|zf| {
+                crate::engram::EngramZone::set_members_raw(zf, engram_id, &members)
+            })
+        }
     }
 
     /// Read the current membership list for `engram_id`.
+    ///
+    /// Ne CRÉE jamais la zone : une zone absente vaut une zone vide (`None`), et
+    /// cette absence n'est pas mise en cache (une écriture ultérieure la crée).
+    /// Le traitement d'une zone présente est inchangé.
     pub fn engram_members(&self, engram_id: u16) -> SubstrateResult<Option<Vec<u32>>> {
-        self.with_engram_zone(|zf| crate::engram::EngramZone::members(zf, engram_id))
+        self.with_engram_zone_lecture(|zf| match zf {
+            Some(zf) => crate::engram::EngramZone::members(zf, engram_id),
+            None => Ok(None),
+        })
+    }
+
+    /// Écriture atomique (logique) de l'état d'un engramme : membres ET poids
+    /// sous le même verrou. Deux records WAL (historiques, non modifiés), mais
+    /// publiés ensemble pour les lecteurs.
+    pub fn set_engram_state(
+        &self,
+        engram_id: u16,
+        members: Vec<u32>,
+        weights: Vec<f32>,
+    ) -> SubstrateResult<()> {
+        // (#414) Refus AVANT toute écriture : l'identifiant réservé, puis la
+        // forme du couple. Un refus ne laisse ni record ni mutation.
+        crate::engram::EngramZone::verifier_engram_id(engram_id)?;
+        if members.len() != weights.len() {
+            return Err(crate::SubstrateError::Internal(format!(
+                "engram {engram_id}: membres({}) != poids({})",
+                members.len(),
+                weights.len()
+            )));
+        }
+        let bits: Vec<u32> = weights.iter().map(|w| w.to_bits()).collect();
+        // WAL-first SOUS le même verrou que l'application des zones : l'ordre
+        // du WAL suit l'ordre d'application, donc le rejeu reproduit le même
+        // état final que la mémoire, même sous écritures concurrentes.
+        self.with_engram_state_zones(|mz, wz| {
+            // UN record combiné membres+poids : le rejeu applique le couple
+            // indivisiblement (plus de demi-état possible entre deux records).
+            self.wal.append(WalRecord {
+                lsn: 0,
+                timestamp: unix_micros(),
+                flags: 0,
+                payload: WalPayload::EngramStateSet {
+                    engram_id,
+                    members: members.clone(),
+                    weights: bits.clone(),
+                },
+            })?;
+            // (#414, périmètre B) Points d'arrêt : la fenêtre entre l'AUTORITÉ
+            // (le record, déjà journalisé) et le DÉRIVÉ (les zones), puis entre
+            // les DEUX zones. Un rejeu doit rendre le couple COMPLET quelle que
+            // soit la zone où la panne tombe — jamais membres neufs + poids
+            // anciens. Mesuré par `tests/autorite_etat_engram.rs`.
+            obrain_common::utils::panne::point_etat_engram(0);
+            crate::engram::EngramZone::set_members_raw(mz, engram_id, &members)?;
+            obrain_common::utils::panne::point_etat_engram(1);
+            crate::engram::EngramZone::set_weights_bound(wz, engram_id, &members, &weights)
+        })
+    }
+
+    /// Écrire les poids d'engramme (f32) SEULS — IMPOSSIBLE en V4.
+    ///
+    /// Les poids sont liés à l'IDENTITÉ des membres (empreinte 64 bits) ;
+    /// écrire des poids sans membres recréerait un état pondéré NON QUALIFIÉ
+    /// (legacy 0x76) que la lecture V4 refuse ensuite. Cette porte REFUSE donc
+    /// (erreur nommée [`crate::SubstrateError::PoidsNonLiesImpossiblesEnV4`]),
+    /// au lieu d'écrire en silence un état non lié. Utiliser
+    /// [`Self::set_engram_state`] (membres + poids liés) pour écrire un état
+    /// pondéré cohérent.
+    pub fn set_engram_weights(&self, engram_id: u16, _weights: Vec<f32>) -> SubstrateResult<()> {
+        // (#414) Garde d'identifiant AVANT le refus V4 : l'engramme 0 est
+        // réservé et reste un `WalBadFrame`, distinct du refus des poids seuls.
+        crate::engram::EngramZone::verifier_engram_id(engram_id)?;
+        Err(crate::SubstrateError::PoidsNonLiesImpossiblesEnV4 { engram_id })
+    }
+
+    /// Fabrication LEGACY UNIQUEMENT (tests de migration V3→V4, remap, rejeu) :
+    /// écrit des poids NON LIÉS (0x76) comme le faisait l'API V3, via
+    /// [`crate::engram::EngramZone::set_weights_raw`] (sans empreinte
+    /// d'identité).
+    ///
+    /// ⚠️ NE PAS utiliser en production : sous V4, cette forme n'est plus
+    /// lisible (`read_engram_state` la classe `PoidsNonLies` et la refuse, ou
+    /// rend `None` sans membres). Elle n'existe que pour FABRIQUER un état
+    /// legacy à des fins de test (migration, non-recertification au remap,
+    /// reconstruction au rejeu).
+    #[cfg(test)]
+    pub(crate) fn set_engram_weights_legacy(
+        &self,
+        engram_id: u16,
+        weights: Vec<f32>,
+    ) -> SubstrateResult<()> {
+        // (#414) Même garde que les deux autres portes : refus avant le journal.
+        crate::engram::EngramZone::verifier_engram_id(engram_id)?;
+        let bits: Vec<u32> = weights.iter().map(|w| w.to_bits()).collect();
+        let rec = WalRecord {
+            lsn: 0,
+            timestamp: unix_micros(),
+            flags: 0,
+            payload: WalPayload::EngramWeightsSet {
+                engram_id,
+                weights: bits,
+            },
+        };
+        self.wal.append(rec)?;
+        self.with_engram_weights_zone(|zf| {
+            crate::engram::EngramZone::set_weights_raw(zf, engram_id, &weights)
+        })
+    }
+
+    /// Lire les poids d'engramme, dans le même ordre que les membres.
+    ///
+    /// Lecture COHÉRENTE sous le même verrou que les membres : l'empreinte en
+    /// tête d'un snapshot LIÉ n'est JAMAIS interprétée comme un poids (la
+    /// forme brute n'est pas exposée). `None` = absence légitime (pas de
+    /// membres, ou membres sans zone de poids) ; `Err(EngramIncoherent)` =
+    /// état pondéré non qualifié ou incohérent (pas de réassociation).
+    pub fn engram_weights(&self, engram_id: u16) -> SubstrateResult<Option<Vec<f32>>> {
+        Ok(self
+            .read_engram_state(engram_id)?
+            .and_then(|(_, poids)| poids))
+    }
+
+    /// Lecture COHÉRENTE membres+poids sous un même verrou : un écrivain
+    /// concurrent ne peut pas intercaler une mutation entre les deux lectures
+    /// (contrairement à engram_members() puis engram_weights()).
+    ///
+    /// Ne CRÉE jamais de zone : une zone des membres absente vaut `None` ; une
+    /// zone des poids absente est la forme legacy (membres sans poids) ; l'absence
+    /// n'est pas mise en cache. Le traitement d'une zone présente est inchangé.
+    pub fn read_engram_state(&self, engram_id: u16) -> SubstrateResult<Option<EngramState>> {
+        self.with_engram_state_zones_lecture(|mz, wz| {
+            let Some(mz) = mz else {
+                return Ok(None);
+            };
+            let Some(members) = crate::engram::EngramZone::members(mz, engram_id)? else {
+                return Ok(None);
+            };
+            // Payload brut de la zone des poids (bits u32), PAS les f32 : la
+            // forme LIÉE porte une empreinte en tête qu'il faut interpréter.
+            let bits = match wz {
+                Some(wz) => crate::engram::EngramZone::members(wz, engram_id)?,
+                None => None,
+            };
+            let Some(bits) = bits else {
+                // Base legacy : membres présents, zone de poids jamais écrite.
+                return Ok(Some((members, None)));
+            };
+            let weights = interpret_engram_weights(engram_id, &members, &bits)?;
+            Ok(Some((members, Some(weights))))
+        })
+    }
+
+    /// Contrôle de santé STRUCTUREL des zones d'engrammes (magic + version),
+    /// SANS balayer les 65 535 identifiants. Une zone vide (base legacy sans
+    /// cette colonne) est une ABSENCE légitime, pas une corruption : Ok(()).
+    ///
+    /// Destiné au chargement cognitif : distinguer une défaillance GLOBALE de
+    /// la zone (magic/version/taille invalides — refuser le chargement) d'une
+    /// corruption LOCALE (une entrée de répertoire qui pointe hors zone —
+    /// réserver l'identifiant et continuer). Un balayage naïf transformerait
+    /// une zone morte en 65 535 rejets artificiels et épuiserait l'espace
+    /// d'identifiants.
+    pub fn validate_engram_zones(&self) -> SubstrateResult<()> {
+        self.with_engram_state_zones(|mz, wz| {
+            if mz.is_empty() {
+                return Ok(());
+            }
+            crate::engram::EngramZone::validate_header(mz)?;
+            if !wz.is_empty() {
+                crate::engram::EngramZone::validate_header(wz)?;
+            }
+            Ok(())
+        })
     }
 
     // ==================================================================
@@ -2723,6 +3105,34 @@ impl Writer {
             };
             self.wal.append(rec)?;
             crate::engram_bitset::EngramBitsetColumn::set_raw(zf, node_id, new_bits)
+        })
+    }
+
+    /// Ensure `engram_id`'s bit is set in `node_id`'s bitset, WITHOUT any WAL
+    /// nor zone write when the bit is already present. The check-and-set is
+    /// atomic under the zone lock. Returns `Ok(true)` when a write happened,
+    /// `Ok(false)` when the bit was already present.
+    pub fn ensure_engram_bit(&self, node_id: u32, engram_id: u16) -> SubstrateResult<bool> {
+        crate::engram_bitset::check_nonzero_engram_id(engram_id)?;
+        let mask = crate::engram_bitset::engram_bit_mask(engram_id);
+        self.with_engram_bitset_zone(|zf| {
+            let current = crate::engram_bitset::EngramBitsetColumn::get(zf, node_id);
+            if current & mask != 0 {
+                return Ok(false); // déjà présent : aucune écriture
+            }
+            let new_bits = current | mask;
+            let rec = WalRecord {
+                lsn: 0,
+                timestamp: unix_micros(),
+                flags: 0,
+                payload: WalPayload::EngramBitsetSet {
+                    node_id,
+                    bitset: new_bits,
+                },
+            };
+            self.wal.append(rec)?;
+            crate::engram_bitset::EngramBitsetColumn::set_raw(zf, node_id, new_bits)?;
+            Ok(true)
         })
     }
 
@@ -3333,6 +3743,9 @@ impl Writer {
         if let Some(z) = zones.engram_bitset.as_ref() {
             msync_zone_si_etendu(z, &zones.engram_bitset_fsync_rc)?;
         }
+        if let Some(z) = zones.engram_weights.as_ref() {
+            msync_zone_si_etendu(z, &zones.engram_weights_fsync_rc)?;
+        }
         for (z, last_rc) in [
             (zones.simplex_dir.as_ref(), &zones.simplex_dir_fsync_rc),
             (zones.simplex_heap.as_ref(), &zones.simplex_heap_fsync_rc),
@@ -3378,6 +3791,9 @@ impl Writer {
             Zone::EngramMembers => self.with_engram_zone(|zf| zf.advise_willneed(offset, len)),
             Zone::EngramBitset => {
                 self.with_engram_bitset_zone(|zf| zf.advise_willneed(offset, len))
+            }
+            Zone::EngramWeights => {
+                self.with_engram_weights_zone(|zf| zf.advise_willneed(offset, len))
             }
             // One-shot zones: open a fresh handle, advise, drop. These
             // zones are not writer-managed in the ZoneCache because
@@ -3520,6 +3936,52 @@ impl Writer {
         f(zones.engram_members.as_mut().unwrap())
     }
 
+    /// Variante LECTURE de [`Self::with_engram_zone`] : une zone absente n'est
+    /// PAS créée (`f` reçoit `None`, rien n'est mis en cache).
+    fn with_engram_zone_lecture<R>(
+        &self,
+        f: impl FnOnce(Option<&ZoneFile>) -> SubstrateResult<R>,
+    ) -> SubstrateResult<R> {
+        let mut zones = self.zones.write();
+        if zones.engram_members.is_none() {
+            let sub = self.substrate.lock();
+            zones.engram_members = sub.open_zone_existante(Zone::EngramMembers)?;
+        }
+        f(zones.engram_members.as_ref())
+    }
+
+    /// Variante LECTURE de [`Self::with_engram_state_zones`] : les zones absentes
+    /// ne sont PAS créées (`f` reçoit `None` pour chacune). Même verrou
+    /// `zones.write()` tenu pendant tout le snapshot membres+poids, même ordre de
+    /// verrous, même motif tout-ou-rien : les zones présentes s'ouvrent dans des
+    /// locales et ne sont publiées qu'une fois toutes les ouvertures réussies.
+    fn with_engram_state_zones_lecture<R>(
+        &self,
+        f: impl FnOnce(Option<&ZoneFile>, Option<&ZoneFile>) -> SubstrateResult<R>,
+    ) -> SubstrateResult<R> {
+        let mut zones = self.zones.write();
+        if zones.engram_members.is_none() || zones.engram_weights.is_none() {
+            let sub = self.substrate.lock();
+            let nouvelle_membres = if zones.engram_members.is_none() {
+                sub.open_zone_existante(Zone::EngramMembers)?
+            } else {
+                None
+            };
+            let nouvelle_poids = if zones.engram_weights.is_none() {
+                sub.open_zone_existante(Zone::EngramWeights)?
+            } else {
+                None
+            };
+            if let Some(m) = nouvelle_membres {
+                zones.engram_members = Some(m);
+            }
+            if let Some(w) = nouvelle_poids {
+                zones.engram_weights = Some(w);
+            }
+        }
+        f(zones.engram_members.as_ref(), zones.engram_weights.as_ref())
+    }
+
     fn with_engram_bitset_zone<R>(
         &self,
         f: impl FnOnce(&mut ZoneFile) -> SubstrateResult<R>,
@@ -3530,6 +3992,56 @@ impl Writer {
             zones.engram_bitset = Some(sub.open_zone(Zone::EngramBitset)?);
         }
         f(zones.engram_bitset.as_mut().unwrap())
+    }
+
+    fn with_engram_weights_zone<R>(
+        &self,
+        f: impl FnOnce(&mut ZoneFile) -> SubstrateResult<R>,
+    ) -> SubstrateResult<R> {
+        let mut zones = self.zones.write();
+        if zones.engram_weights.is_none() {
+            let sub = self.substrate.lock();
+            zones.engram_weights = Some(sub.open_zone(Zone::EngramWeights)?);
+        }
+        f(zones.engram_weights.as_mut().unwrap())
+    }
+
+    /// Atomicité LOGIQUE membres+poids : les deux zones sont acquises sous le
+    /// MÊME verrou `zones.write()` (motif `with_simplex_zones`, tout-ou-rien) —
+    /// un lecteur concurrent ne peut jamais observer les membres mis à jour
+    /// avec des poids périmés. Le stockage physique reste deux zones séparées.
+    fn with_engram_state_zones<R>(
+        &self,
+        f: impl FnOnce(&mut ZoneFile, &mut ZoneFile) -> SubstrateResult<R>,
+    ) -> SubstrateResult<R> {
+        let mut zones = self.zones.write();
+        // TOUT OU RIEN (motif with_simplex_zones, obrain#238) : les zones
+        // MANQUANTES s'ouvrent dans des locales et ne sont publiées qu'une fois
+        // TOUTES les ouvertures réussies. Une ouverture partielle ne laisse
+        // jamais le cache avec membres publiés et poids absents.
+        if zones.engram_members.is_none() || zones.engram_weights.is_none() {
+            let sub = self.substrate.lock();
+            let new_members = if zones.engram_members.is_none() {
+                Some(sub.open_zone(Zone::EngramMembers)?)
+            } else {
+                None
+            };
+            let new_weights = if zones.engram_weights.is_none() {
+                Some(sub.open_zone(Zone::EngramWeights)?)
+            } else {
+                None
+            };
+            if let Some(m) = new_members {
+                zones.engram_members = Some(m);
+            }
+            if let Some(w) = new_weights {
+                zones.engram_weights = Some(w);
+            }
+        }
+        let cache = &mut *zones;
+        let mz = cache.engram_members.as_mut().unwrap();
+        let wz = cache.engram_weights.as_mut().unwrap();
+        f(mz, wz)
     }
 
     /// Emprunte les QUATRE zones simpliciales sous le verrou d'écriture —
@@ -3897,6 +4409,33 @@ pub(crate) fn armer_echec_ensure_room(suffixe: &str, sauts: u32) {
 #[cfg(test)]
 pub(crate) fn echec_ensure_room_a_tire() -> bool {
     ECHEC_ENSURE_ROOM.with(|c| c.borrow().is_none())
+}
+
+// Failpoint : `sceller_noeud` rend `Err` AVANT la mutation mmap — simule
+// l'échec de la naissance (rien n'est scellé).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ECHEC_MMAP_SCELLEMENT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn armer_echec_mmap_scellement(v: bool) {
+    ECHEC_MMAP_SCELLEMENT.with(|c| c.set(v));
+}
+
+// Failpoint : `sceller_noeud` rend `Err` à l'APPEND WAL (TxCommit + NodeUpdateV3)
+// — simule l'échec du scellement APRÈS la naissance mmap (le nœud est né mais
+// non scellé ; `sceller_noeud` doit ROLLBACK la naissance).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ECHEC_APPEND_SCELLEMENT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn armer_echec_append_scellement(v: bool) {
+    ECHEC_APPEND_SCELLEMENT.with(|c| c.set(v));
 }
 
 /// Bits que l'écriture de `nouveau` à `offset` doit noter dans l'index de
@@ -4738,6 +5277,55 @@ mod tests {
     }
 
     #[test]
+    fn engram_members_sans_poids_legacy_se_recharge_sans_erreur() {
+        // Base LEGACY : membres écrits SANS zone de poids (ancien code). La
+        // zone de poids absente doit être lue comme None, PAS comme une erreur
+        // de validation (sinon les engrammes d'une vraie base historique
+        // seraient ignorés au chargement).
+        let td = tempfile::tempdir().unwrap();
+        let sub_path = td.path().join("kb");
+        {
+            let sub = SubstrateFile::create(&sub_path).unwrap();
+            let w = Writer::new(sub, SyncMode::EveryCommit).unwrap();
+            w.set_engram_members(1234, vec![1, 2, 3]).unwrap();
+            w.commit().unwrap();
+            w.msync_zones().unwrap();
+            w.wal().fsync().unwrap();
+        }
+        let sub2 = SubstrateFile::open(&sub_path).unwrap();
+        let w2 = Writer::new(sub2, SyncMode::Never).unwrap();
+        let state = w2.read_engram_state(1234).unwrap();
+        assert_eq!(
+            state,
+            Some((vec![1, 2, 3], None)),
+            "legacy : membres présents, poids None (pas d'erreur)"
+        );
+    }
+
+    #[test]
+    fn set_engram_weights_close_reopen_roundtrip() {
+        // Même invariant que les membres, pour les poids LIÉS (f32) : close →
+        // reopen → les poids sont relus intacts depuis la zone mmap.
+        let td = tempfile::tempdir().unwrap();
+        let sub_path = td.path().join("kb");
+        let members: Vec<u32> = vec![10, 20, 30];
+        let weights: Vec<f32> = vec![0.75, 0.625, 0.625];
+        {
+            let sub = SubstrateFile::create(&sub_path).unwrap();
+            let w = Writer::new(sub, SyncMode::EveryCommit).unwrap();
+            w.set_engram_state(999, members.clone(), weights.clone())
+                .unwrap();
+            w.commit().unwrap();
+            w.msync_zones().unwrap();
+            w.wal().fsync().unwrap();
+        }
+        let sub2 = SubstrateFile::open(&sub_path).unwrap();
+        let w2 = Writer::new(sub2, SyncMode::Never).unwrap();
+        let got = w2.engram_weights(999).unwrap().unwrap();
+        assert_eq!(got, weights);
+    }
+
+    #[test]
     fn engram_members_rebuild_from_wal_after_zone_wipe() {
         // Simulate a crash that destroys the side-table zone file but keeps
         // the WAL durable. Replay must reconstruct the membership exactly.
@@ -4772,6 +5360,81 @@ mod tests {
         assert_eq!(got, members);
         let got1 = w2.engram_members(1).unwrap().unwrap();
         assert_eq!(got1, vec![1u32, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn engram_state_wal_rebuild_atomic() {
+        // Atomicité du couple : UN record EngramStateSet. Efface les DEUX zones
+        // (membres ET poids), rejoue le WAL, vérifie que le couple est restauré
+        // indivisiblement (pas de demi-état membres seuls / poids seuls).
+        let td = tempfile::tempdir().unwrap();
+        let sub_path = td.path().join("kb");
+        let members = vec![10u32, 20, 30];
+        let weights = vec![0.2f32, 0.8, 0.5];
+        {
+            let sub = SubstrateFile::create(&sub_path).unwrap();
+            let w = Writer::new(sub, SyncMode::EveryCommit).unwrap();
+            w.set_engram_state(4321, members.clone(), weights.clone())
+                .unwrap();
+            w.commit().unwrap();
+            w.wal().fsync().unwrap();
+            // pas de msync_zones : les mmap n'atteignent pas le disque.
+        }
+        std::fs::write(
+            sub_path.join(crate::file::zone::ENGRAM_MEMBERS),
+            Vec::<u8>::new(),
+        )
+        .unwrap();
+        std::fs::write(
+            sub_path.join(crate::file::zone::ENGRAM_WEIGHTS),
+            Vec::<u8>::new(),
+        )
+        .unwrap();
+        let sub2 = SubstrateFile::open(&sub_path).unwrap();
+        let stats = crate::replay::replay_from(&sub2, 0).unwrap();
+        assert_eq!(stats.decode_errors, 0);
+        let w2 = Writer::new(sub2, SyncMode::Never).unwrap();
+        let state = w2.read_engram_state(4321).unwrap();
+        assert_eq!(
+            state,
+            Some((members, Some(weights))),
+            "couple restauré atomiquement"
+        );
+    }
+
+    #[test]
+    fn engram_weights_wal_rebuild_after_zone_wipe() {
+        // Crash-safety : efface les DEUX zones (membres+poids), le rejeu
+        // reconstruit le couple LIÉ — `engram_weights` rend les poids.
+        let td = tempfile::tempdir().unwrap();
+        let sub_path = td.path().join("kb");
+        let members: Vec<u32> = vec![10, 20, 30, 40];
+        let weights: Vec<f32> = vec![0.2, 0.8, 0.5, 0.75];
+        {
+            let sub = SubstrateFile::create(&sub_path).unwrap();
+            let w = Writer::new(sub, SyncMode::EveryCommit).unwrap();
+            w.set_engram_state(1234, members.clone(), weights.clone())
+                .unwrap();
+            w.commit().unwrap();
+            w.wal().fsync().unwrap();
+            // Pas de msync_zones : les mmap n'atteignent pas le disque.
+        }
+        std::fs::write(
+            sub_path.join(crate::file::zone::ENGRAM_MEMBERS),
+            Vec::<u8>::new(),
+        )
+        .unwrap();
+        std::fs::write(
+            sub_path.join(crate::file::zone::ENGRAM_WEIGHTS),
+            Vec::<u8>::new(),
+        )
+        .unwrap();
+        let sub2 = SubstrateFile::open(&sub_path).unwrap();
+        let stats = crate::replay::replay_from(&sub2, 0).unwrap();
+        assert_eq!(stats.decode_errors, 0);
+        let w2 = Writer::new(sub2, SyncMode::Never).unwrap();
+        let got = w2.engram_weights(1234).unwrap().unwrap();
+        assert_eq!(got, weights);
     }
 
     // =====================================================================
@@ -5255,5 +5918,101 @@ mod offset_arete_tests {
         // Produit exactement représentable, fin qui dépasse la zone.
         let idx = (usize::MAX / T) as u64;
         assert_eq!(offset_arete_dans_zone(idx, T, usize::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod tests_engram_etat_atomique {
+    use super::*;
+
+    /// L'écriture ATOMIQUE membres+poids refuse une incohérence de longueur
+    /// (corruption impossible à rejouer proprement) au lieu de la persister.
+    #[test]
+    fn set_engram_state_refuse_des_longueurs_incoherentes() {
+        let sub = SubstrateFile::open_tempfile().unwrap();
+        let w = Writer::new(sub, SyncMode::Never).unwrap();
+        let err = w.set_engram_state(1, vec![10, 20], vec![1.0]).unwrap_err();
+        assert!(
+            err.to_string().contains("membres"),
+            "le diagnostic doit nommer l'incohérence : {err}"
+        );
+    }
+
+    /// L'état complet (membres+poids) s'écrit puis se relit, en ouvrant les
+    /// DEUX zones à la première utilisation.
+    #[test]
+    fn set_engram_state_ecrit_et_relit_membres_et_poids() {
+        let sub = SubstrateFile::open_tempfile().unwrap();
+        let w = Writer::new(sub, SyncMode::Never).unwrap();
+        w.set_engram_state(1, vec![10, 20], vec![0.5, 0.75])
+            .unwrap();
+        let (members, weights) = w.read_engram_state(1).unwrap().unwrap();
+        assert_eq!(members, vec![10, 20]);
+        assert_eq!(weights, Some(vec![0.5, 0.75]));
+    }
+
+    /// La porte « poids seuls » (`set_engram_weights`) est IMPOSSIBLE en V4 :
+    /// elle REFUSE (erreur nommée) au lieu d'écrire un état pondéré non lié.
+    /// L'état complet (`set_engram_state`) reste le chemin d'écriture des poids.
+    #[test]
+    fn set_engram_weights_refuse_en_v4() {
+        let sub = SubstrateFile::open_tempfile().unwrap();
+        let w = Writer::new(sub, SyncMode::Never).unwrap();
+        let err = w.set_engram_weights(2, vec![0.25, 0.5]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::SubstrateError::PoidsNonLiesImpossiblesEnV4 { engram_id: 2 }
+            ),
+            "refus nommé attendu, obtenu {err:?}"
+        );
+        // Aucun état pondéré non lié n'a été créé : la lecture rend l'absence.
+        assert_eq!(w.engram_weights(2).unwrap(), None);
+        // Le chemin complet (membres + poids liés) reste opérant.
+        w.set_engram_state(2, vec![30, 40], vec![0.25, 0.5])
+            .unwrap();
+        let (m, wts) = w.read_engram_state(2).unwrap().unwrap();
+        assert_eq!(m, vec![30, 40]);
+        assert_eq!(wts, Some(vec![0.25, 0.5]));
+    }
+
+    /// La zone MEMBRES ouverte seule (via `engram_members`) reste cohérente,
+    /// puis l'état complet n'ouvre que la zone POIDS (membres déjà publiée).
+    #[test]
+    fn engram_members_ouvre_la_zone_membres_avant_l_etat() {
+        let sub = SubstrateFile::open_tempfile().unwrap();
+        let w = Writer::new(sub, SyncMode::Never).unwrap();
+        assert!(w.engram_members(3).unwrap().is_none());
+        w.set_engram_state(3, vec![50], vec![0.9]).unwrap();
+        let (m, wts) = w.read_engram_state(3).unwrap().unwrap();
+        assert_eq!(m, vec![50]);
+        assert_eq!(wts, Some(vec![0.9]));
+    }
+
+    /// Le `madvise` de pré-chargement couvre la zone POIDS d'engramme, qui
+    /// s'ouvre paresseusement comme les autres zones gérées par le writer.
+    #[test]
+    fn advise_zone_willneed_couvre_la_zone_poids_d_engramme() {
+        let sub = SubstrateFile::open_tempfile().unwrap();
+        let w = Writer::new(sub, SyncMode::Never).unwrap();
+        w.advise_zone_willneed(Zone::EngramWeights, 0, 0).unwrap();
+    }
+}
+
+/// Garde de [`Writer::rollback_naissance`] : un indice hors bornes (zone
+/// tronquée, index corrompu) ne doit ni paniquer ni écrire hors zone. Le
+/// rollback est best-effort ; il ne peut pas devenir la cause d'un second
+/// incident pendant qu'il répare le premier.
+#[cfg(test)]
+mod rollback_naissance_garde_tests {
+    use super::*;
+
+    #[test]
+    fn indice_hors_bornes_rend_la_main_sans_ecrire() {
+        let sub = SubstrateFile::open_tempfile().unwrap();
+        let w = Writer::new(sub, SyncMode::Never).unwrap();
+        // `u32::MAX` : l'offset dépasse la zone des nœuds quelle que soit sa
+        // croissance — le garde doit rendre la main sans toucher au mmap.
+        w.rollback_naissance(u32::MAX);
     }
 }

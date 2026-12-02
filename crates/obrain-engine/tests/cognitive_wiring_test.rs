@@ -94,14 +94,141 @@ fn creation_gql_alimente_energie_et_synapses_sur_substrat_fichier() {
     verifie_energie_et_synapses(&db);
 }
 
-/// Dans un runtime tokio déjà présent (cas du hub) : pas de runtime dédié,
-/// le scheduler s'accroche au runtime courant ; et le drop de la base dans
-/// un contexte async ne doit ni bloquer ni paniquer.
+/// Dans un runtime Tokio déjà présent (cas du hub), le moteur observé
+/// fonctionne et la fermeture peut attendre son worker indépendant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn creation_gql_alimente_energie_dans_un_runtime_tokio_existant() {
     let db = ObrainDB::new_in_memory_observed();
     verifie_energie_et_synapses(&db);
     drop(db);
+}
+
+fn fermeture_immediate_preserve_les_associations(fermer: impl FnOnce(ObrainDB)) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let chemin = dir.path().join("base");
+    let db = ObrainDB::open_substrate_observed(&chemin).expect("open");
+    let session = db.session();
+    for indice in 0..8 {
+        session
+            .execute(&format!(
+                "CREATE (:Chantier {{indice:{indice}}}), (:Relais {{indice:{indice}}})"
+            ))
+            .expect("créer chantier et relais");
+        session
+            .execute(&format!(
+                "MATCH (c:Chantier {{indice:{indice}}}), (r:Relais {{indice:{indice}}}) \
+                 MERGE (c)-[:A_RELAIS]->(r)"
+            ))
+            .expect("valider le relais");
+    }
+    drop(session);
+    fermer(db);
+
+    let lecture = ObrainDB::open_read_only(&chemin).expect("rouvrir en lecture seule");
+    let session = lecture.session();
+    let ids_chantiers = ids_des_noeuds(&session, "Chantier");
+    let ids_relais = ids_des_noeuds(&session, "Relais");
+    assert_eq!(
+        session
+            .execute("MATCH (:Chantier)-[l:A_RELAIS]->(:Relais) RETURN id(l)")
+            .expect("relire les liens")
+            .row_count(),
+        8
+    );
+    let moteur = lecture.cognitive_engine().expect("moteur");
+    let synapses = moteur.synapse_store().expect("synapses");
+    assert_eq!(synapses.len(), 8);
+    for (chantier, relais) in ids_chantiers.into_iter().zip(ids_relais) {
+        assert!(synapses.get_synapse(chantier, relais).is_some());
+    }
+}
+
+fn verifier_vidage(db: ObrainDB) {
+    db.close().expect("vider et fermer la base immédiatement");
+    assert_eq!(db.cognitive_events_published(), 40);
+    assert_eq!(db.cognitive_events_dispatched(), 40);
+    assert_eq!(db.cognitive_events_lost(), 0);
+}
+
+#[test]
+fn ferme_et_retrouve_les_synapses_sans_attente_explicite() {
+    fermeture_immediate_preserve_les_associations(verifier_vidage);
+}
+
+#[test]
+fn la_configuration_persistante_observee_draine_a_la_fermeture() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = obrain_engine::Config::persistent(dir.path().join("base"));
+    let db = ObrainDB::with_config_observed(config).expect("ouvrir la base observée");
+    db.session()
+        .execute("CREATE (:Doc)-[:CONCERNE]->(:Doc)")
+        .unwrap();
+    db.close().unwrap();
+    assert_eq!(db.cognitive_events_dispatched(), 3);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ferme_et_retrouve_les_synapses_dans_tokio_monothread() {
+    fermeture_immediate_preserve_les_associations(verifier_vidage);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn drop_retrouve_les_synapses_dans_tokio_monothread() {
+    fermeture_immediate_preserve_les_associations(drop);
+}
+
+#[test]
+fn une_session_gardee_ouverte_ne_valide_plus_apres_la_fermeture() {
+    let db = ObrainDB::new_in_memory_observed();
+    let mut session = db.session();
+    session.begin_transaction().unwrap();
+    session
+        .execute("CREATE (:Doc)-[:CONCERNE]->(:Doc)")
+        .unwrap();
+    db.close().unwrap();
+    assert!(
+        session
+            .commit()
+            .unwrap_err()
+            .to_string()
+            .contains("base observée fermée")
+    );
+    session.rollback().unwrap();
+    assert!(session.execute("CREATE (:Doc)").is_err());
+    assert_eq!(db.cognitive_events_published(), 0);
+}
+
+#[test]
+fn un_commit_en_course_avec_la_fermeture_est_draine_ou_refuse() {
+    for _ in 0..8 {
+        let db = ObrainDB::new_in_memory_observed();
+        let mut session = db.session();
+        session.begin_transaction().unwrap();
+        session
+            .execute("CREATE (:Doc)-[:CONCERNE]->(:Doc)")
+            .unwrap();
+        let depart = std::sync::Barrier::new(2);
+        let commit = std::thread::scope(|scope| {
+            let depart_commit = &depart;
+            let commit = scope.spawn(move || {
+                depart_commit.wait();
+                session.commit()
+            });
+            depart.wait();
+            db.close().unwrap();
+            commit.join().unwrap()
+        });
+
+        let attends = match commit {
+            Ok(()) => 3,
+            Err(e) => {
+                assert!(e.to_string().contains("base observée fermée"));
+                0
+            }
+        };
+        assert_eq!(db.cognitive_events_published(), attends);
+        assert_eq!(db.cognitive_events_dispatched(), attends);
+    }
 }
 
 /// Le plan chaud n'attend jamais la cognition : 200 CREATE successifs ne
@@ -130,4 +257,27 @@ fn le_commit_n_attend_pas_le_dispatch_des_listeners() {
         200,
         "200 nœuds énergisés"
     );
+}
+
+/// Une base cognitive NON observée (`open_substrate`) a son moteur et son
+/// runtime, mais ni observateur ni tâche de vidage : sa fermeture n'a rien à
+/// fermer de ce côté, ne publie rien, et rend `Ok`.
+#[test]
+fn une_base_cognitive_non_observee_se_ferme_sans_observateur_ni_vidage() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let db = ObrainDB::open_substrate(td.path().join("kb")).expect("ouverture non observée");
+    assert!(
+        db.cognitive_engine().is_some(),
+        "le moteur cognitif existe aussi sans observation"
+    );
+    db.session()
+        .execute("CREATE (:Fermee {nom:'a'})-[:LIEN]->(:Fermee {nom:'b'})")
+        .expect("écriture");
+    assert_eq!(
+        db.cognitive_events_published(),
+        0,
+        "sans observateur, aucune mutation n'est publiée sur le bus"
+    );
+    db.close().expect("fermeture sans observateur ni vidage");
+    assert_eq!(db.cognitive_events_dispatched(), 0, "rien à traiter");
 }
