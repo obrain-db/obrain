@@ -2599,6 +2599,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
+ "tracing-subscriber",
  "twox-hash",
  "wasm-bindgen",
  "wasm-bindgen-futures",

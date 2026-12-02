@@ -2478,6 +2478,17 @@ pub struct SubstrateStore {
     /// de l'ancienne. Voir `set_node_property`. Le plus EXTÉRIEUR des
     /// verrous du chemin d'écriture : jamais pris sous un garde de zone.
     verrous_ecriture_noeud: Box<[Mutex<()>]>,
+    /// COORDINATION DES SLOTS EN VOL, partagée par TOUTES les poignées de ce
+    /// répertoire canonique dans ce processus (elle vit dans `VerrouRepertoire`, que
+    /// deux `open` du même chemin partagent alors que chacun a son `Writer`). Elle porte
+    /// la barrière (`repermuter_par_hilbert` en ÉCRITURE de son premier geste à la fin de
+    /// son dernier `flush` ; `CreationPreparee` en LECTURE pour ses sections locales),
+    /// le compte de poignées écrivaines et le compte d'activités (créations préparées
+    /// vivantes, jusqu'à la fin de `publier`). Aucune autre écriture ne la prend : les
+    /// créations ordinaires restent soumises à l'ancien prérequis de quiescence du
+    /// remap. La barrière est le PLUS EXTÉRIEUR des verrous (avant les verrous de
+    /// nœud), jamais tenue pendant un callback ni pendant l'attente de l'hôte.
+    coordination: std::sync::Arc<crate::file::CoordinationSlots>,
     /// UNE construction d'index à la fois. Deux requêtes simultanées sur une
     /// clé à bâtir faisaient DEUX passes complètes sur la base ; la seconde
     /// attend désormais la première et réutilise son résultat. Verrou le plus
@@ -3242,6 +3253,12 @@ thread_local! {
 pub fn noeuds_hydrates() -> u64 {
     NOEUDS_HYDRATES.with(std::cell::Cell::get)
 }
+
+// Création anonyme préparée (prototype additif) : sous-module de `store`, il lit
+// les champs privés de `SubstrateStore` et de `ReferenceTentative` sans qu'aucune
+// visibilité n'ait à changer.
+mod creation_preparee;
+pub use creation_preparee::{CreationPreparee, EchecCreation};
 
 /// Frontière de commit **par fil**, sans verrou — et **bornée**.
 ///
@@ -9189,6 +9206,12 @@ impl SubstrateStore {
         Ok(s)
     }
 
+    /// (test) La coordination des slots en vol de ce répertoire.
+    #[cfg(test)]
+    pub(crate) fn coordination_pour_test(&self) -> &std::sync::Arc<crate::file::CoordinationSlots> {
+        &self.coordination
+    }
+
     /// Ce store est-il ouvert en LECTURE SEULE ([`Self::open_read_only`]) ?
     pub fn est_lecture_seule(&self) -> bool {
         self.read_only.load(std::sync::atomic::Ordering::Relaxed)
@@ -10182,6 +10205,8 @@ impl SubstrateStore {
         let lecture_seule = sub.est_lecture_seule();
         // (obrain#164) Écriture partagée : décidée ici, comme la lecture seule.
         let ecriture_partagee = sub.est_ecriture_partagee() && !lecture_seule;
+        // Coordination des slots en vol : celle du RÉPERTOIRE, pas une copie locale.
+        let coordination = sub.coordination_slots();
         let writer_id = crate::writer_id::writer_id(sub.path()).unwrap_or(0);
         // Identité de DOMAINE (#334, protocole TROIS FICHIERS) : `domaine.id`
         // (l'identité) + `domaine.init` (le marqueur d'initialisation), SÉPARÉS
@@ -10694,6 +10719,7 @@ impl SubstrateStore {
             egalite_delta_sale: std::sync::atomic::AtomicBool::new(false),
             epoque_index: AtomicU64::new(0),
             verrous_ecriture_noeud: (0..256).map(|_| Mutex::new(())).collect(),
+            coordination,
             incarnation: INCARNATION_SUIVANTE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             verrou_evenements: parking_lot::Mutex::new(()),
             #[cfg(test)]
@@ -16173,6 +16199,20 @@ impl SubstrateStore {
         self.props_lot_poses_perdues.load(Ordering::Acquire)
     }
 
+    /// Plus ancienne déclaration en vol NON SCELLÉE du WAL, `None` si aucune. Le
+    /// tampon du group commit est posé d'abord : le balayage doit voir ce qui n'est
+    /// encore qu'en mémoire (même précaution que `borne_de_fenetre`). Même balayage
+    /// que le refus MP-8 du checkpoint.
+    fn declaration_en_vol_non_scellee(
+        &self,
+    ) -> SubstrateResult<Option<crate::wal_io::DeclarationEnVol>> {
+        let wal = self.writer.wal();
+        if wal.octets_en_tampon() > 0 {
+            wal.fsync()?;
+        }
+        crate::wal_io::plus_ancienne_declaration_en_vol(wal.path(), 0)
+    }
+
     /// Chantier SlotRemappable — SEUL point d'entrée supporté pour une
     /// repermutation Hilbert.
     ///
@@ -16198,6 +16238,40 @@ impl SubstrateStore {
     /// documenté.
     pub fn repermuter_par_hilbert(&self, order: u32, max_degree: u32) -> SubstrateResult<()> {
         self.exiger_ecriture("la repermutation de Hilbert")?;
+        // BARRIÈRE : exclusive de ce point à la fin du dernier `flush`. Aucune
+        // création PRÉPARÉE ne peut déclarer un slot entre le balayage ci-dessous et
+        // la permutation, et aucune section de publication/abandon ne peut s'y
+        // intercaler (les créations ORDINAIRES ne prennent pas la barrière : voir la
+        // doc du module `creation_preparee`).
+        let _barriere = self.coordination.ecrire();
+        // Une création préparée VIVANTE refuse le remap, de son admission à la fin de
+        // `publier` (callbacks et retour compris) : après `TxCommit` la déclaration est
+        // scellée, donc le balayage du WAL ci-dessous ne la voit plus, mais le nœud et
+        // sa référence ne doivent pas bouger avant d'avoir été rendus. C'est un compte
+        // atomique, lu sous la barrière : aucun mutex n'est tenu pendant le journal hôte
+        // ni pendant les callbacks, et un remap lancé DEPUIS un callback est refusé sans
+        // attendre.
+        if self.coordination.activites() > 0 {
+            return Err(SubstrateError::Internal(
+                "repermuter_par_hilbert REFUSÉE : une création préparée est en vol (en \
+                 attente de l'hôte, ou en cours de publication et de notification) ; \
+                 publier ou abandonner avant de repermuter"
+                    .to_string(),
+            ));
+        }
+        // Une déclaration en vol non scellée (transaction ouverte, naissance en vol,
+        // `CreationPreparee` en attente de l'hôte) INTERDIT le remap : la fenêtre de
+        // rejeu persistée est épinglée sur elle, donc l'invariant « fenêtre vide » que
+        // `Writer::bulk_sort_by_hilbert` croit vérifier (baseline EN MÉMOIRE) serait
+        // faux, et un slot non vivant serait permuté. Refus AVANT tout flush.
+        if let Some(decl) = self.declaration_en_vol_non_scellee()? {
+            return Err(SubstrateError::Internal(format!(
+                "repermuter_par_hilbert REFUSÉE : une transaction en vol non scellée \
+                 (offset {}, tx {}) borne la fenêtre de rejeu ; sceller ou abandonner \
+                 avant de repermuter",
+                decl.offset, decl.tx
+            )));
+        }
         self.flush()?;
         let node_hw = self.slot_high_water();
         let edge_hw = self.edge_slot_high_water();
