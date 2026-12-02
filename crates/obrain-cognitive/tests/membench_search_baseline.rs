@@ -11,6 +11,7 @@
 //!   2. energy / recency    (`EnergyStore` + `energy_score`)
 //!   3. topology            (`FabricStore`, PageRank + betweenness)
 //!   4. synapse traversal   (`SynapseStore` + spreading activation)
+//!
 //! plus an optional `Reranker`. Comparing `EngramRetriever` numbers to this
 //! pipeline proves nothing — the baseline must be taken ON the retriever we
 //! are going to modify (a composite salience score will later be added to
@@ -40,6 +41,7 @@
 //!     explicit MENTIONS bridge edges, and `SynapseStore` + spreading
 //!     activation are real in-crate mechanisms. The composite variant below
 //!     mounts them.
+//!
 //! Energy/topology are therefore constant 0.0 in the composite; the
 //! composite score reduces to `w_sim * sim + w_syn * syn`.
 //!
@@ -265,7 +267,7 @@ fn lexical_similarity(query: &str, passage: &str) -> f64 {
         }
     }
     let mut norm_p = 0.0;
-    for (_, wp) in &p {
+    for wp in p.values() {
         norm_p += wp * wp;
     }
 
@@ -958,36 +960,33 @@ fn multihop_chain_diagnostic() {
         // sur 333 requêtes ils sont réservés au mode complet.
         !label.starts_with("balayage") || std::env::var("OBRAIN_DIAG_ALL").is_err()
     })
-    .chain(
-        if std::env::var("OBRAIN_DIAG_SWEEP").is_ok() {
-            vec![
-                (
-                    "balayage sim/syn 0.9/0.1",
-                    SearchWeights::new(0.9, 0.0, 0.0, 0.1),
-                    50usize,
-                ),
-                (
-                    "balayage sim/syn 0.7/0.3",
-                    SearchWeights::new(0.7, 0.0, 0.0, 0.3),
-                    50,
-                ),
-                (
-                    "balayage sim/syn 0.5/0.5",
-                    SearchWeights::new(0.5, 0.0, 0.0, 0.5),
-                    50,
-                ),
-                (
-                    "balayage sim/syn 0.3/0.7",
-                    SearchWeights::new(0.3, 0.0, 0.0, 0.7),
-                    50,
-                ),
-            ]
-        } else {
-            vec![]
-        }
-        .into_iter(),
-    ) {
-        let mut pipeline = SearchPipeline::new().with_synapse_store(Arc::clone(&synapse));
+    .chain(if std::env::var("OBRAIN_DIAG_SWEEP").is_ok() {
+        vec![
+            (
+                "balayage sim/syn 0.9/0.1",
+                SearchWeights::new(0.9, 0.0, 0.0, 0.1),
+                50usize,
+            ),
+            (
+                "balayage sim/syn 0.7/0.3",
+                SearchWeights::new(0.7, 0.0, 0.0, 0.3),
+                50,
+            ),
+            (
+                "balayage sim/syn 0.5/0.5",
+                SearchWeights::new(0.5, 0.0, 0.0, 0.5),
+                50,
+            ),
+            (
+                "balayage sim/syn 0.3/0.7",
+                SearchWeights::new(0.3, 0.0, 0.0, 0.7),
+                50,
+            ),
+        ]
+    } else {
+        vec![]
+    }) {
+        let pipeline = SearchPipeline::new().with_synapse_store(Arc::clone(&synapse));
         let cfg = SearchConfig {
             weights,
             limit,
@@ -1092,7 +1091,7 @@ fn multihop_chain_diagnostic() {
     // est un faux coupable.
     if std::env::var("OBRAIN_DIAG_UNBOUNDED").is_ok() {
         let mut cfg_unbounded = SpreadConfig::default()
-            .with_max_hops(50u32.min(2))
+            .with_max_hops(2)
             .with_decay_factor(0.5);
         cfg_unbounded.max_activated_nodes = 100_000;
         let source = SynapseActivationSource::new(Arc::clone(&synapse));
@@ -1157,7 +1156,7 @@ fn multihop_chain_diagnostic() {
     // ou absence de signal).
     {
         let limit = 50usize;
-        let mut pipeline = SearchPipeline::new().with_synapse_store(Arc::clone(&synapse));
+        let pipeline = SearchPipeline::new().with_synapse_store(Arc::clone(&synapse));
         let cfg = SearchConfig {
             weights: SearchWeights::default(),
             limit,
@@ -1197,7 +1196,7 @@ fn multihop_chain_diagnostic() {
                 .take(limit.max(5))
                 .map(|&(nid, s)| (nid, s.clamp(0.0, 1.0)))
                 .collect();
-            let best_seed_sim = seeds.first().map(|&(_, s)| s).unwrap_or(0.0);
+            let best_seed_sim = seeds.first().map_or(0.0, |&(_, s)| s);
             let act = spread(&seeds, &source, &spread_cfg);
             let max_act = act.values().copied().fold(0.0_f64, f64::max);
 
@@ -1209,7 +1208,7 @@ fn multihop_chain_diagnostic() {
                     .unwrap_or(Ordering::Equal)
                     .then(a.1.0.cmp(&b.1.0))
             });
-            let threshold = scored.get(9).map(|x| x.0).unwrap_or(f64::INFINITY);
+            let threshold = scored.get(9).map_or(f64::INFINITY, |x| x.0);
 
             for g in &gold {
                 if scored.iter().take(10).any(|(_, id)| id == g) {

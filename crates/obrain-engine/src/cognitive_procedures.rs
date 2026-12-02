@@ -1355,7 +1355,7 @@ fn execute_leiden_hierarchy_summary(
 
     for (level, partition) in hierarchy.levels.iter().enumerate() {
         let mut counts: HashMap<u32, usize> = HashMap::new();
-        for &c in partition.iter() {
+        for &c in partition {
             *counts.entry(c).or_default() += 1;
         }
         let mut sizes: Vec<usize> = counts.values().copied().collect();

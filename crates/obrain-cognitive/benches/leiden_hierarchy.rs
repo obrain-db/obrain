@@ -7,8 +7,9 @@
 //!
 //! Run with: cargo bench -p obrain-cognitive --features community --bench leiden_hierarchy
 
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use obrain_cognitive::community::{Graph, LeidenConfig, leiden_batch, leiden_batch_hierarchical};
+use std::hint::black_box;
 
 // ---------------------------------------------------------------------------
 // SBM generator (mirror of tests/ldleiden_quality.rs `sbm_with_mu`)
@@ -95,11 +96,11 @@ fn bench_leiden(c: &mut Criterion) {
 
     // --- Time ----------------------------------------------------------------
     c.bench_function("leiden_batch_hierarchical", |b| {
-        b.iter(|| black_box(leiden_batch_hierarchical(&graph, cfg)))
+        b.iter(|| black_box(leiden_batch_hierarchical(&graph, cfg)));
     });
 
     c.bench_function("leiden_batch_flat", |b| {
-        b.iter(|| black_box(leiden_batch(&graph, cfg)))
+        b.iter(|| black_box(leiden_batch(&graph, cfg)));
     });
 }
 

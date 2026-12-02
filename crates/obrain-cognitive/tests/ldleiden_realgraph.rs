@@ -205,7 +205,7 @@ fn realgraph_hierarchy_report() {
             }
         }
         Err(_) => {
-            eprintln!("OBRAIN_REALGRAPH_DB_SMALL non défini : validation petit graphe sautée")
+            eprintln!("OBRAIN_REALGRAPH_DB_SMALL non défini : validation petit graphe sautée");
         }
     }
 
@@ -228,7 +228,7 @@ fn bridge_handles_empty_store() {
     let store = SubstrateStore::open_memory().unwrap();
     let g = load_from_store(&store).unwrap();
     assert_eq!(g.n, 1, "un store vide n'a que le slot sentinelle");
-    assert!(g.edges.is_empty());
+    assert_eq!(g.edges, [] as [(u32, u32, f64); 0]);
 
     let graph = Graph::from_edges(g.n, g.edges.clone());
     let h = leiden_batch_hierarchical(&graph, LeidenConfig::default());
@@ -268,7 +268,7 @@ fn bridge_handles_edgeless_graph() {
     let store = SubstrateStore::open_read_only(&sub_path).unwrap();
     let g = load_from_store(&store).unwrap();
     assert_eq!(g.n, 6, "5 nœuds + slot sentinelle");
-    assert!(g.edges.is_empty());
+    assert_eq!(g.edges, [] as [(u32, u32, f64); 0]);
 
     let n = g.n;
     let n_edges = g.edges.len();

@@ -11,13 +11,16 @@
 //! requêtes sont dérivées du graphe lui-même.
 //!
 //! Format JSONL (auto-descriptif, une ligne = un enregistrement) :
-//!   1. Passage — un par nœud du graphe (LE corpus complet) :
-//!        {"type":"passage","key":"<qualified_name>","text":"<name file_path docstring/signature, ≤ ~500 car.>"}
-//!   2. Pont synapse — les arêtes CALLS/DEFINES/DEFINES_METHOD du graphe,
-//!      montées telles quelles dans le SynapseStore du banc :
-//!        {"type":"bridge","a":"<key>","b":"<key>"}
-//!   3. Requête — gold inline (key+text) pour l'auto-contenance :
-//!        {"question":"...","gold_keys":["<key>",...],"hops":1,"passages":[{"key":"...","text":"..."}]}
+//!
+//! ```text
+//! 1. Passage — un par nœud du graphe (LE corpus complet) :
+//!    {"type":"passage","key":"<qualified_name>","text":"<name file_path docstring/signature, ≤ ~500 car.>"}
+//! 2. Pont synapse — les arêtes CALLS/DEFINES/DEFINES_METHOD du graphe,
+//!    montées telles quelles dans le SynapseStore du banc :
+//!    {"type":"bridge","a":"<key>","b":"<key>"}
+//! 3. Requête — gold inline (key+text) pour l'auto-contenance :
+//!    {"question":"...","gold_keys":["<key>",...],"hops":1,"passages":[{"key":"...","text":"..."}]}
+//! ```
 //!
 //! La clé d'un passage est son `qualified_name` (unique dans le graphe). Le
 //! banc re-numérote les passages dans l'ordre du fichier (key → NodeId(i)),
@@ -114,13 +117,10 @@ fn main() {
     };
     let mut target_queries: usize = 1000;
     while let Some(a) = args.next() {
-        match a.as_str() {
-            "--queries" => {
-                if let Some(v) = args.next() {
-                    target_queries = v.parse().unwrap_or(1000);
-                }
-            }
-            _ => {}
+        if a.as_str() == "--queries"
+            && let Some(v) = args.next()
+        {
+            target_queries = v.parse().unwrap_or(1000);
         }
     }
 
