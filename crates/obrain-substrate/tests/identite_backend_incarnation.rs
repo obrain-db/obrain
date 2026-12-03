@@ -5,11 +5,11 @@
 //! vaille comme contrat pour un consommateur (this-harness).
 //!
 //! Les trois identités à distinguer :
-//!   * ÉCRIVAIN           = `ReferenceTentative.auteur()` (writer_id persisté
-//!     dans `writer.id`). N'est PAS une identité de base : deux bases peuvent
-//!     le partager (copie du fichier).
+//!   * ÉCRIVAIN           = `ReferenceTentative.auteur()` (le `writer_id` DÉCLARÉ
+//!     à l'ouverture, `EcrivainOuverture`). N'est PAS une identité de base :
+//!     deux bases peuvent déclarer le même écrivain.
 //!   * DOMAINE DE STOCKAGE = la base (répertoire), porté par la référence v2
-//!     (`domaine()`), u128 — distinct d'`auteur` (writer.id) et de `cible`.
+//!     (`domaine()`), u128 — distinct de l'auteur (l'écrivain DÉCLARÉ) et de `cible`.
 //!   * INCARNATION DE RESSOURCE = `ReferenceTentative.cible()` (NodeId,
 //!     alloué monotone, jamais réutilisé). Un NodeId vivant ne prouve pas la
 //!     même incarnation.
@@ -17,12 +17,21 @@
 use obrain_common::types::Value;
 use obrain_core::graph::GraphStoreMut as _;
 use obrain_substrate::store::{
-    EtatPropriete, IntegriteTentative, ModePublication, ResolutionEffet,
+    EcrivainOuverture, EtatPropriete, IntegriteTentative, ModePublication, ResolutionEffet,
 };
 use obrain_substrate::{ReferenceTentative, SubstrateStore};
 
+/// L'identité d'écrivain DÉCLARÉE par deux bases indépendantes quand un
+/// scénario veut leur donner le MÊME auteur. Le montage d'origine obtenait ce
+/// partage en copiant le fichier `writer.id` d'un répertoire de base à l'autre ;
+/// le store ne lit plus son propre répertoire pour s'identifier (voir
+/// `writer_id.rs`), donc le partage se DÉCLARE — et deux écrivains distincts
+/// peuvent enfin écrire la même base sans se confondre.
+const ECRIVAIN_PARTAGE: u64 = 0x5EED_0000_0000_0001;
+
 /// Copie byte-à-byte du CONTENU d'un répertoire de base (tous les fichiers,
-/// y compris `writer.id` et `substrate.meta`).
+/// y compris `domaine.id` et `substrate.meta` — aucun `writer.id` : l'identité
+/// de l'écrivain ne vit pas dans la base).
 fn copier_base(src: &std::path::Path, dst: &std::path::Path) {
     std::fs::create_dir_all(dst).unwrap();
     for entree in std::fs::read_dir(src).unwrap() {
@@ -32,13 +41,6 @@ fn copier_base(src: &std::path::Path, dst: &std::path::Path) {
             std::fs::copy(&chemin, dst.join(e.file_name())).unwrap();
         }
     }
-}
-
-/// Lit `writer.id` (8 octets LE) — observation directe du writer_id persisté.
-fn lire_writer_id(base: &std::path::Path) -> u64 {
-    let octets = std::fs::read(base.join(obrain_substrate::writer_id::FICHIER_WRITER_ID))
-        .expect("writer.id présent dans la base");
-    u64::from_le_bytes(octets.as_slice().try_into().expect("8 octets"))
 }
 
 // ── Scénario 1 : copie puis DIVERGENCE ─────────────────────────────────────
@@ -78,7 +80,7 @@ fn copie_puis_divergence_resout_selon_les_donnees_reelles() {
         t
     };
 
-    // ── copie byte-à-byte de A vers B (inclut writer.id) ──────────────────
+    // ── copie byte-à-byte de A vers B (le domaine suit les fichiers) ────
     copier_base(&base_a, &base_b);
 
     // ── divergence : valeurs DIFFÉRENTES dans l'original et la copie ─────
@@ -178,11 +180,12 @@ fn copie_puis_divergence_resout_selon_les_donnees_reelles() {
     );
 }
 
-// ── Scénario 2 : deux bases INDÉPENDANTES partageant writer.id ─────────────
+// ── Scénario 2 : deux bases INDÉPENDANTES au même écrivain DÉCLARÉ ─────────
 //
-// Copier le fichier writer.id d'une base neuve à l'autre : les deux bases ont
-// le MÊME auteur. Après divergence, les estampilles HLC ne se rejoignent pas,
-// et l'engagement n'est JAMAIS déduit d'une base à l'autre.
+// Les deux bases déclarent le MÊME `writer_id` à l'ouverture
+// (`EcrivainOuverture::Id`) : elles ont le MÊME auteur. Après divergence, les
+// estampilles HLC ne se rejoignent pas, et l'engagement n'est JAMAIS déduit
+// d'une base à l'autre.
 #[test]
 fn deux_bases_independantes_partageant_writer_id() {
     let td = tempfile::tempdir().unwrap();
@@ -191,7 +194,9 @@ fn deux_bases_independantes_partageant_writer_id() {
 
     // ── base A : nœud + publication a=10, référence ref_A ─────────────────
     let (ref_a, cible_a, auteur_a) = {
-        let store = SubstrateStore::create(&base_a).unwrap();
+        let store =
+            SubstrateStore::create_pour_ecrivain(&base_a, EcrivainOuverture::Id(ECRIVAIN_PARTAGE))
+                .unwrap();
         let id = store.create_node(&["n"]);
         store.set_node_property(id, "a", Value::Int64(1));
         let pre = store.capturer_precondition(id, &["a"]).unwrap();
@@ -210,26 +215,21 @@ fn deux_bases_independantes_partageant_writer_id() {
         t
     };
 
-    // ── base B neuve : on pose son writer.id, puis on l'ÉCRASE par celui de A ──
+    // ── base B neuve : le MÊME écrivain DÉCLARÉ (l'ancien montage copiait le
+    //    fichier `writer.id` d'une base dans l'autre : le store ne le lit plus) ──
     {
-        let store = SubstrateStore::create(&base_b).unwrap();
+        let store =
+            SubstrateStore::create_pour_ecrivain(&base_b, EcrivainOuverture::Id(ECRIVAIN_PARTAGE))
+                .unwrap();
         store.close().unwrap();
     }
-    std::fs::copy(
-        base_a.join(obrain_substrate::writer_id::FICHIER_WRITER_ID),
-        base_b.join(obrain_substrate::writer_id::FICHIER_WRITER_ID),
-    )
-    .unwrap();
-    assert_eq!(
-        lire_writer_id(&base_a),
-        lire_writer_id(&base_b),
-        "le fichier writer.id est partagé byte-à-byte"
-    );
 
-    // ── base B (writer.id = celui de A) : nœud + publication a=100 ────────
+    // ── base B (même écrivain déclaré) : nœud + publication a=100 ────────
     std::thread::sleep(std::time::Duration::from_millis(20));
     let (ref_b, cible_b, auteur_b) = {
-        let store = SubstrateStore::open(&base_b).unwrap();
+        let store =
+            SubstrateStore::open_pour_ecrivain(&base_b, EcrivainOuverture::Id(ECRIVAIN_PARTAGE))
+                .unwrap();
         let id = store.create_node(&["n"]);
         store.set_node_property(id, "a", Value::Int64(50));
         let pre = store.capturer_precondition(id, &["a"]).unwrap();
@@ -251,7 +251,7 @@ fn deux_bases_independantes_partageant_writer_id() {
     // ── identité partagée, incarnation distincte par horloge ──────────────
     assert_eq!(
         auteur_a, auteur_b,
-        "les deux bases partagent le writer.id copié"
+        "les deux bases DÉCLARENT le même écrivain"
     );
     assert_eq!(
         cible_a, cible_b,
@@ -266,8 +266,17 @@ fn deux_bases_independantes_partageant_writer_id() {
         "après divergence, les estampilles HLC diffèrent (non-collision)"
     );
 
-    let store_a = SubstrateStore::open(&base_a).unwrap();
-    let store_b = SubstrateStore::open(&base_b).unwrap();
+    // Les stores de RÉSOLUTION déclarent eux aussi l'écrivain partagé :
+    // `auteur_resolvant` est le `writer_id` du store QUI RÉSOUT, pas celui de la
+    // référence. Sans cette déclaration, les deux résolveurs auraient leur
+    // identité implicite et l'assertion « auteur_resolvant identique » ne
+    // comparerait plus ce qu'elle prétend comparer.
+    let store_a =
+        SubstrateStore::open_pour_ecrivain(&base_a, EcrivainOuverture::Id(ECRIVAIN_PARTAGE))
+            .unwrap();
+    let store_b =
+        SubstrateStore::open_pour_ecrivain(&base_b, EcrivainOuverture::Id(ECRIVAIN_PARTAGE))
+            .unwrap();
 
     let res_aa = store_a.resoudre_reference(&ref_a).unwrap();
     let res_ab = store_b.resoudre_reference(&ref_a).unwrap();
@@ -294,11 +303,11 @@ fn deux_bases_independantes_partageant_writer_id() {
     assert_eq!(
         res_aa.auteur_resolvant(),
         res_bb.auteur_resolvant(),
-        "writer.id partagé → auteur_resolvant identique : l'auteur n'est pas une identité de base"
+        "écrivain déclaré identique → auteur_resolvant identique : l'auteur n'est pas une identité de base"
     );
 
     eprintln!(
-        "PARTAGE_OK : auteur identique (writer.id copié), cible identique (NodeId 1) ; \
+        "PARTAGE_OK : auteur identique (écrivain DÉCLARÉ), cible identique (NodeId 1) ; \
          domaines DISTINCTS (v2) → ref_A Indetermine en B, ref_B Indetermine en A ; \
          auteur_resolvant identique dans les deux bases"
     );

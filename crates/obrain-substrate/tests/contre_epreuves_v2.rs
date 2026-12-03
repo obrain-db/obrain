@@ -24,9 +24,13 @@
 use obrain_common::types::{NodeId, Value};
 use obrain_core::graph::GraphStoreMut as _;
 use obrain_substrate::store::{
-    EtatPropriete, IntegriteTentative, ModePublication, ResolutionEffet,
+    EcrivainOuverture, EtatPropriete, IntegriteTentative, ModePublication, ResolutionEffet,
 };
 use obrain_substrate::{ReferenceTentative, SubstrateError, SubstrateStore};
+
+/// Un second écrivain, déclaré : sert à éprouver que deux ÉCRIVAINS distincts
+/// (et non deux répertoires) portent deux autorités distinctes.
+const AUTRE_ECRIVAIN: u64 = 0x5EED_0000_0000_0003;
 
 /// Encode une référence « à la main » selon le format documenté. C'est ce que
 /// ferait un adversaire A2 : le décodage DOIT l'accepter, la résolution ne doit
@@ -74,7 +78,18 @@ fn valeur_courante(store: &SubstrateStore, id: NodeId, cle: &str) -> Option<Valu
 
 /// Prépare un nœud avec deux clés, publie, et rend (store, id, enregistrement).
 fn banc_deux_cles(chemin: &std::path::Path) -> (SubstrateStore, NodeId, Enregistrement) {
-    let store = SubstrateStore::create(chemin).unwrap();
+    banc_deux_cles_pour_ecrivain(chemin, EcrivainOuverture::Implicite)
+}
+
+/// Le même banc, avec une identité d'écrivain DÉCLARÉE. Depuis #334 (pièce 0)
+/// le `writer_id` est INJECTÉ à l'ouverture : deux BASES ne se distinguent donc
+/// plus par leur répertoire — ce qui distingue deux AUTORITÉS, c'est deux
+/// ÉCRIVAINS. Un test qui veut deux autorités distinctes doit en déclarer deux.
+fn banc_deux_cles_pour_ecrivain(
+    chemin: &std::path::Path,
+    ecrivain: EcrivainOuverture,
+) -> (SubstrateStore, NodeId, Enregistrement) {
+    let store = SubstrateStore::create_pour_ecrivain(chemin, ecrivain).unwrap();
     let id = store.create_node(&["ressource"]);
     store.set_node_property(id, "a", Value::Int64(1));
     store.set_node_property(id, "b", Value::Int64(2));
@@ -311,12 +326,18 @@ fn l_autorite_backend_est_l_auteur_persiste() {
         (a, id)
     };
 
-    // deuxième base, même construction, autre autorité
-    let (_, _, enr2) = banc_deux_cles(&td.path().join("kb2"));
+    // deuxième écrivain DÉCLARÉ, deuxième base : deux autorités distinctes.
+    // Ce n'est plus le RÉPERTOIRE qui les distingue (le `writer_id` est injecté
+    // à l'ouverture, jamais déduit du chemin) ; deux bases écrites par le MÊME
+    // processus portent au contraire le même auteur, ce qui est le contrat.
+    let (_, _, enr2) = banc_deux_cles_pour_ecrivain(
+        &td.path().join("kb2"),
+        EcrivainOuverture::Id(AUTRE_ECRIVAIN),
+    );
     assert_ne!(
         auteur_avant,
         enr2.reference.auteur(),
-        "deux bases ⇒ deux autorités persistées distinctes"
+        "deux écrivains déclarés ⇒ deux autorités distinctes"
     );
 
     // après réouverture, l'autorité est la même et la résolution la rapporte

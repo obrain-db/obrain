@@ -15,9 +15,16 @@
 use obrain_common::types::{NodeId, Value};
 use obrain_core::graph::GraphStoreMut as _;
 use obrain_substrate::store::{
-    EtatPropriete, IntegriteTentative, ModePublication, ResolutionEffet,
+    EcrivainOuverture, EtatPropriete, IntegriteTentative, ModePublication, ResolutionEffet,
 };
 use obrain_substrate::{ReferenceTentative, SubstrateError, SubstrateStore};
+
+/// Deux ÉCRIVAINS distincts, déclarés à l'ouverture. Depuis #334 (pièce 0) le
+/// `writer_id` est INJECTÉ : deux bases créées par le MÊME processus portent le
+/// même auteur (c'est le contrat — l'écrivain est le processus, pas la base).
+/// Un test qui veut deux autorités doit donc déclarer deux écrivains.
+const ECRIVAIN_A: u64 = 0x5EED_0000_0000_0011;
+const ECRIVAIN_B: u64 = 0x5EED_0000_0000_0012;
 
 /// Encode une référence « à la main », selon le format documenté. Un attaquant
 /// ferait exactement cela : le décodage DOIT l'accepter, et la résolution ne
@@ -131,7 +138,8 @@ fn reference_etrangere_ne_produit_jamais_engage() {
     let base_a = td.path().join("a");
     let base_b = td.path().join("b");
 
-    let store_a = SubstrateStore::create(&base_a).unwrap();
+    let store_a =
+        SubstrateStore::create_pour_ecrivain(&base_a, EcrivainOuverture::Id(ECRIVAIN_A)).unwrap();
     let id_a = store_a.create_node(&["n"]);
     store_a.set_node_property(id_a, "x", Value::Int64(1));
     let pre = store_a.capturer_precondition(id_a, &["x"]).unwrap();
@@ -146,7 +154,8 @@ fn reference_etrangere_ne_produit_jamais_engage() {
     let etrangere = prep.reference_tentative();
     let _ = store_a.publier_si_precondition_intacte(prep).unwrap();
 
-    let store_b = SubstrateStore::create(&base_b).unwrap();
+    let store_b =
+        SubstrateStore::create_pour_ecrivain(&base_b, EcrivainOuverture::Id(ECRIVAIN_B)).unwrap();
     let id_b = store_b.create_node(&["n"]);
     store_b.set_node_property(id_b, "x", Value::Int64(1));
 
@@ -160,7 +169,9 @@ fn reference_etrangere_ne_produit_jamais_engage() {
     assert_ne!(
         res.auteur_resolvant(),
         etrangere.auteur(),
-        "les deux bases ont des identités persistées distinctes"
+        "deux ÉCRIVAINS déclarés distincts : le résolveur n'est pas l'auteur de la référence \
+         étrangère (l'ancienne formulation parlait de « deux bases », ce qui n'est plus la \
+         source de l'identité)"
     );
 }
 
