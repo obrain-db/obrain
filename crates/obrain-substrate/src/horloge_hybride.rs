@@ -141,6 +141,26 @@ mod tests {
     }
 
     #[test]
+    fn observer_puis_maintenant_domine_une_estampille_en_avance() {
+        // Racine du flake #452 : une estampille persistée EN AVANCE (pair au
+        // clock plus rapide, ou horloge murale reculée) doit être OBSERVÉE
+        // avant la prochaine écriture pour que l'effet la domine strictement.
+        let distant = Estampille {
+            physique: 5_000,
+            logique: 3,
+        };
+        let mut h = HorlogeHybride::nouvelle();
+        // Horloge murale reculée (0) : sans observation, `maintenant(0)`
+        // rendrait (0, 0), inférieur au distant.
+        h.observer(distant, 0);
+        let effet = h.maintenant(0);
+        assert!(
+            effet > distant,
+            "l'observation doit faire dominer {distant:?}, reçu {effet:?}"
+        );
+    }
+
+    #[test]
     fn debordement_logique_reporte_sur_la_physique() {
         let mut h = HorlogeHybride::nouvelle();
         h.maintenant(1_000);

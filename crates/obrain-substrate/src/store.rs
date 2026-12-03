@@ -4432,6 +4432,32 @@ impl SubstrateStore {
         let tete_origine = node_rec.first_prop_off.to_u64();
         let auteur = self.writer_id;
         let millis = crate::horloge_hybride::horloge_murale_millis();
+
+        // MODE STRICT — DOMINANCE (pré-observation) : l'estampille de l'effet
+        // doit dominer chaque propriété qu'on RÉÉCRIT (W ∩ R) déjà présente ou
+        // supprimée. On OBSERVE ces estampilles dans l'horloge locale AVANT de
+        // calculer l'effet — règle HLC « une écriture qui a observé une
+        // estampille distante en porte une strictement supérieure ». Sans cela,
+        // une réouverture (horloge fraîche), une horloge murale reculée, ou une
+        // estampille distante en avance font échouer la dominance et
+        // transforment l'écriture en no-op — flake #452.
+        if mode == ModePublication::Strict {
+            for (cle, _) in nouvelles {
+                if let Some(dep) = precondition.dependances.iter().find(|d| d.cle == *cle) {
+                    if let Some(estampille) = match &dep.etat {
+                        EtatPropriete::Presente { estampille, .. }
+                        | EtatPropriete::Supprimee(estampille) => Some(estampille),
+                        _ => None,
+                    } {
+                        self.horloge.lock().observer(
+                            crate::horloge_hybride::Estampille::depaqueter(estampille.horloge),
+                            millis,
+                        );
+                    }
+                }
+            }
+        }
+
         #[cfg(test)]
         let horloge = match self.horloge_forcee.lock().take() {
             Some(forcee) => forcee,
@@ -50888,6 +50914,50 @@ mod publication_conditionnelle_native {
             "mode strict refuse : l'effet ne domine pas l'estampille maximale"
         );
         eprintln!("DOMINANCE_OK : strict refuse un effet non dominant (estampille maximale)");
+    }
+
+    /// #452 — réouverture puis réécriture : une estampille persistée EN AVANCE
+    /// (forcée) doit être OBSERVÉE par la réécriture stricte ; sinon l'effet
+    /// frais (horloge murale) ne la domine pas et l'écriture devient un no-op.
+    /// Déterministe : aucune dépendance à l'horloge murale.
+    #[test]
+    fn reouverture_puis_ecriture_domine_l_estampille_persistee() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        let id;
+
+        // Session 1 : écrit « a » avec une estampille en avance (forcée), puis ferme.
+        {
+            let store = SubstrateStore::create(&chemin).unwrap();
+            id = store.create_node(&["ressource"]);
+            // Estampille EN AVANCE sur l'horloge murale (murale + 1000 ms) : sans
+            // observation, la seconde session ne la dominerait pas → le test
+            // échoue sur le parent et passe avec la pré-observation (discriminant).
+            let en_avance = {
+                let murale = crate::horloge_hybride::horloge_murale_millis();
+                ((murale.saturating_add(1000) as u64) << 16) | 3
+            };
+            store.forcer_horloge_pour_test(en_avance);
+            store.set_node_property(id, "a", Value::Int64(1));
+            store.flush().unwrap();
+        }
+
+        // Session 2 (réouverture) : horloge fraîche (0,0). La réécriture stricte
+        // doit dominer l'estampille persistée en l'observant.
+        let store = SubstrateStore::open(&chemin).unwrap();
+        let pre = store.capturer_precondition(id, &["a"]).unwrap();
+        let prep = store
+            .preparer_transformation(id, &[("a", Value::Int64(2))], &pre, ModePublication::Strict)
+            .expect("réécriture après réouverture : l'effet doit dominer l'estampille observée");
+        assert_eq!(
+            store.publier_si_precondition_intacte(prep).unwrap(),
+            IssuePublication::PublieIntegrale
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("a")),
+            Some(Value::Int64(2)),
+            "« a » doit être réécrit, pas laissé en no-op"
+        );
     }
 
     /// P0-A — DOMINANCE RESTREINTE À W : une dépendance seulement LUE (b ∈ R,
