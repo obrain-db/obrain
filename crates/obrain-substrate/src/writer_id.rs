@@ -382,4 +382,15 @@ mod tests {
         assert_eq!(premier, second);
         assert!(!valeur_reservee(premier));
     }
+
+    /// Le chemin de tirage aléatoire (`tirer`) rend une valeur hors des
+    /// réservées. Le `OnceCell` — et `VAR_ENV_WRITER_ID` lorsqu'il est
+    /// renseigné — court-circuitent ce chemin dès qu'un autre test a initialisé
+    /// l'identité implicite ; on l'exerce donc directement, ce qui couvre le
+    /// `return id` du tirage (dernière ligne du code neuf non couverte de #481).
+    #[test]
+    fn tirer_rend_un_id_hors_des_reservees() {
+        let id = tirer();
+        assert!(!valeur_reservee(id));
+    }
 }
