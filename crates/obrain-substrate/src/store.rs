@@ -4443,17 +4443,17 @@ impl SubstrateStore {
         // transforment l'écriture en no-op — flake #452.
         if mode == ModePublication::Strict {
             for (cle, _) in nouvelles {
-                if let Some(dep) = precondition.dependances.iter().find(|d| d.cle == *cle) {
-                    if let Some(estampille) = match &dep.etat {
+                if let Some(dep) = precondition.dependances.iter().find(|d| d.cle == *cle)
+                    && let Some(estampille) = match &dep.etat {
                         EtatPropriete::Presente { estampille, .. }
                         | EtatPropriete::Supprimee(estampille) => Some(estampille),
                         _ => None,
-                    } {
-                        self.horloge.lock().observer(
-                            crate::horloge_hybride::Estampille::depaqueter(estampille.horloge),
-                            millis,
-                        );
                     }
+                {
+                    self.horloge.lock().observer(
+                        crate::horloge_hybride::Estampille::depaqueter(estampille.horloge),
+                        millis,
+                    );
                 }
             }
         }
