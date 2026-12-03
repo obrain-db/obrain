@@ -35,4 +35,7 @@ pub mod ldleiden;
 pub mod leiden;
 
 pub use ldleiden::{LDleiden, LDleidenStats};
-pub use leiden::{Graph, LeidenConfig, Partition, leiden_batch, modularity};
+pub use leiden::{
+    Graph, LeidenConfig, LeidenHierarchy, Partition, leiden_batch, leiden_batch_hierarchical,
+    modularity,
+};

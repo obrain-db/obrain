@@ -183,3 +183,8 @@ required-features = ["cognitive"]
 name = "hopfield_bench"
 harness = false
 required-features = ["hopfield"]
+
+[[bench]]
+name = "leiden_hierarchy"
+harness = false
+required-features = ["community"]

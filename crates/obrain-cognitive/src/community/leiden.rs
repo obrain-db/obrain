@@ -346,20 +346,76 @@ pub fn modularity(graph: &Graph, partition: &Partition, resolution: f64) -> f64 
 // Batch Leiden
 // ---------------------------------------------------------------------------
 
+/// One batch-Leiden run, keeping every aggregation level instead of
+/// collapsing the stack.
+///
+/// The flat [`Partition`] that [`leiden_batch`] returns is a *lossy* view:
+/// Leiden computes a whole hierarchy — the aggregation stack — and the
+/// intermediate scales are exactly what a coarse→fine ("two-speed")
+/// retrieval would route on. This type is the lossless entry point;
+/// `leiden_batch` is now `leiden_batch_hierarchical(..).flat()` and stays
+/// bit-identical to its historical output.
+#[derive(Debug, Clone)]
+pub struct LeidenHierarchy {
+    /// `levels[k]` is the partition of the **original** nodes after
+    /// `k + 1` aggregation rounds, ids normalized to
+    /// `0..num_communities` in first-occurrence order.
+    /// `levels.last()` equals what [`leiden_batch`] returns.
+    pub levels: Vec<Partition>,
+    /// Number of nodes of the original graph.
+    pub n: u32,
+}
+
+impl LeidenHierarchy {
+    /// Number of scales computed. `0` for an empty graph, or when
+    /// `LeidenConfig::max_levels == 0`.
+    ///
+    /// Read [`Self::num_communities`] alongside it: a level whose count
+    /// equals the previous one is the fixpoint iteration, not a new scale.
+    pub fn depth(&self) -> usize {
+        self.levels.len()
+    }
+
+    /// Community count per level, finest (level 0) to coarsest.
+    pub fn num_communities(&self) -> Vec<usize> {
+        self.levels
+            .iter()
+            .map(|p| p.iter().copied().max().map_or(0, |m| m as usize + 1))
+            .collect()
+    }
+
+    /// The flat partition — identical to [`leiden_batch`].
+    pub fn flat(&self) -> Partition {
+        match self.levels.last() {
+            Some(p) => p.clone(),
+            None => (0..self.n).collect(),
+        }
+    }
+}
+
 /// Run batch Leiden on `graph`. Returns a [`Partition`] where each
 /// entry is the final community id for the corresponding node.
 ///
 /// Community ids are normalized to `0..num_communities` with stable
 /// ordering: the first occurrence of each community in ascending node
 /// order receives the next available id.
+///
+/// This is `leiden_batch_hierarchical(graph, config).flat()`; use the
+/// hierarchical entry point when the intermediate scales matter.
 pub fn leiden_batch(graph: &Graph, config: LeidenConfig) -> Partition {
+    leiden_batch_hierarchical(graph, config).flat()
+}
+
+/// Run batch Leiden, keeping every aggregation level — see
+/// [`LeidenHierarchy`] for why the flat partition is not enough.
+pub fn leiden_batch_hierarchical(graph: &Graph, config: LeidenConfig) -> LeidenHierarchy {
     let n = graph.n;
     if n == 0 {
-        return Vec::new();
+        return LeidenHierarchy {
+            levels: Vec::new(),
+            n: 0,
+        };
     }
-    // Level 0: each node in its own community.
-    let mut partition: Vec<u32> = (0..n).collect();
-
     // The aggregation loop works on a stack of graphs; the "current"
     // graph is `working` and each level's community assignment maps
     // super-nodes (of `working`) to community ids at the level above.
@@ -440,26 +496,43 @@ pub fn leiden_batch(graph: &Graph, config: LeidenConfig) -> Partition {
         level_maps.len()
     );
 
-    // Unfold the stack of level maps to compute the final partition for
-    // the original nodes.
-    // Start from the top map (deepest): its domain size is n_top.
-    // Build `current[i]` = community id at the top level for the node
-    // whose id is `i` at the current level. We walk from top down.
-    if level_maps.is_empty() {
-        return partition;
+    // Compose the stack level by level, keeping every intermediate scale.
+    //
+    // `level_maps[k]` maps a node of the level-`k` graph (whose node count
+    // is the level-`k − 1` community count) to its community at level
+    // `k + 1`. Its domain is the *already normalized* id range that
+    // `normalize(&refined)` produced inside the loop, so the running
+    // accumulator must stay **un-normalized** — renumbering it would break
+    // the alignment with the next map's domain. Only the copy published in
+    // `levels` is normalized.
+    //
+    // Composing the whole stack reproduces exactly the partition the
+    // previous top-down unfolding produced, so `levels.last()` (and thus
+    // `leiden_batch`) is bit-identical to the historical output.
+    let mut levels: Vec<Partition> = Vec::with_capacity(level_maps.len());
+    let mut acc: Partition = Vec::new();
+    for map in &level_maps {
+        acc = if acc.is_empty() {
+            map.clone()
+        } else {
+            acc.iter().map(|&c| map[c as usize]).collect()
+        };
+        levels.push(normalize(&acc).0);
     }
-    let top_len = *level_maps.last().unwrap().iter().max().unwrap_or(&0) + 1;
-    let mut current: Vec<u32> = (0..top_len).collect();
-    for map in level_maps.iter().rev() {
-        let mut next = Vec::with_capacity(map.len());
-        for &super_id in map {
-            next.push(current[super_id as usize]);
-        }
-        current = next;
-    }
-    partition = current;
-    // Final normalization for stable ids.
-    normalize(&partition).0
+
+    let hierarchy = LeidenHierarchy { levels, n };
+    // Valeurs calculées HORS du macro `tracing` : les arguments d'un macro de
+    // log sont évalués paresseusement (jamais sous test), donc jamais couverts.
+    let depth = hierarchy.depth();
+    let communities_per_level = hierarchy.num_communities();
+    tracing::info!(
+        target: "obrain_cognitive::leiden",
+        "leiden_batch_hierarchical: {} levels, communities per level {:?}",
+        depth,
+        communities_per_level
+    );
+
+    hierarchy
 }
 
 /// Phase 1 — local moving. Returns `true` if any node moved from its

@@ -48,7 +48,7 @@
 #![cfg(feature = "community")]
 
 use obrain_cognitive::community::{
-    Graph, LDleiden, LeidenConfig, Partition, leiden_batch, modularity,
+    Graph, LDleiden, LeidenConfig, Partition, leiden_batch, leiden_batch_hierarchical, modularity,
 };
 
 // ---------------------------------------------------------------------------
@@ -393,4 +393,85 @@ fn nmi_permutation_invariance_and_zero_baseline() {
         nmi_rand < 0.25,
         "random labels vs planted should score low, got {nmi_rand}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Hierarchy measurement — how many usable scales does Leiden actually produce?
+// ---------------------------------------------------------------------------
+
+/// **Report, not a gate.** Measures the aggregation hierarchy that
+/// `leiden_batch` used to throw away.
+///
+/// The question it answers: does the graph have scales at all? A coarse→fine
+/// ("two-speed") retrieval has nothing to route on if the finest level is
+/// already the planted partition and no coarser level adds information. In
+/// that case the external critique's "structure trop homogène" is confirmed
+/// by measurement, and adding a hierarchy would be building on nothing.
+///
+/// It also pins the refactor: `leiden_batch` must keep returning exactly
+/// `LeidenHierarchy::flat()`.
+#[test]
+fn hierarchy_depth_report() {
+    let cfg = LeidenConfig::default();
+
+    for (label, n, k, avg_deg, mu, seed0) in [
+        (
+            "SBM μ=0.1 (n=1000, k=10, avg_deg=20)",
+            1000u32,
+            10u32,
+            20.0,
+            0.1,
+            0xC0DE_0000u64,
+        ),
+        (
+            "LFR-like μ=0.3 (n=400, k=8, avg_deg=16)",
+            400,
+            8,
+            16.0,
+            0.3,
+            0xBEEF_0000,
+        ),
+    ] {
+        eprintln!("\n=== {label} — hiérarchie d'agrégation ===");
+        let mut depths = Vec::new();
+
+        for s in 0..10u64 {
+            let seed = seed0 ^ s;
+            let (edges, planted) = sbm_with_mu(n, k, avg_deg, mu, seed);
+            let g = Graph::from_edges(n, edges.clone());
+            let h = leiden_batch_hierarchical(&g, cfg);
+
+            // The flat partition must be unchanged by the refactor.
+            assert_eq!(
+                h.flat(),
+                leiden_batch(&g, cfg),
+                "seed={seed}: flat() diverge de leiden_batch"
+            );
+
+            let counts = h.num_communities();
+            let nmis: Vec<f64> = h.levels.iter().map(|p| nmi(p, &planted)).collect();
+            let qs: Vec<f64> = h
+                .levels
+                .iter()
+                .map(|p| modularity(&g, p, cfg.resolution))
+                .collect();
+            let round3 = |v: &[f64]| -> Vec<f64> {
+                v.iter().map(|x| (x * 1000.0).round() / 1000.0).collect()
+            };
+
+            eprintln!(
+                "  seed={seed}: depth={} communities={:?} NMI={:?} Q={:?}",
+                h.depth(),
+                counts,
+                round3(&nmis),
+                round3(&qs),
+            );
+            depths.push(h.depth());
+        }
+
+        let min = depths.iter().copied().min().unwrap_or(0);
+        let max = depths.iter().copied().max().unwrap_or(0);
+        let avg = depths.iter().sum::<usize>() as f64 / depths.len().max(1) as f64;
+        eprintln!("  → profondeur: min={min} max={max} moyenne={avg:.2}");
+    }
 }

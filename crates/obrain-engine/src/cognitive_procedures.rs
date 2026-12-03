@@ -157,6 +157,20 @@ pub fn try_execute_cognitive_procedure_avec_candidats(
             let result = execute_cognitive_metrics(engine)?;
             Ok(Some(result))
         }
+        // T10 — hiérarchie d'agrégation Leiden. `leiden_batch_hierarchical`
+        // garde CHAQUE niveau d'agrégation (le plat est une vue lossy) ; ces
+        // deux procédures la remontent en GQL, en suivant la convention des
+        // procédures `obrain.cognitive.*` (AlgorithmResult typé + YIELD).
+        #[cfg(feature = "cognitive-community")]
+        "obrain.cognitive.leiden_hierarchy" => {
+            let result = execute_leiden_hierarchy(arguments, store.as_ref())?;
+            Ok(Some(result))
+        }
+        #[cfg(feature = "cognitive-community")]
+        "obrain.cognitive.leiden_hierarchy_summary" => {
+            let result = execute_leiden_hierarchy_summary(arguments, store.as_ref())?;
+            Ok(Some(result))
+        }
         _ => Ok(None),
     }
 }
@@ -1182,6 +1196,190 @@ fn procedure_result_to_algorithm_result(
         result.add_row(row);
     }
     result
+}
+
+// ---------------------------------------------------------------------------
+// CALL obrain.cognitive.leiden_hierarchy (+ _summary) — T10
+// ---------------------------------------------------------------------------
+
+/// Builds an [`obrain_cognitive::community::Graph`] from the store's nodes and
+/// edges, plus the ordered list of original node ids (`graph` node `i` is
+/// `nodes[i]`). Edges are undirected and unweighted (weight 1.0), mirroring
+/// the historical `obrain.leiden` surface. When `edge_types` is non-empty, only
+/// edges whose type is listed are kept.
+#[cfg(feature = "cognitive-community")]
+fn build_community_graph(
+    store: &dyn GraphStore,
+    edge_types: &HashSet<String>,
+) -> (
+    obrain_cognitive::community::Graph,
+    Vec<obrain_common::types::NodeId>,
+) {
+    use obrain_common::types::NodeId;
+    use obrain_core::graph::Direction;
+    use std::collections::HashMap;
+
+    let nodes = store.node_ids();
+    let n = nodes.len() as u32;
+    let mut node_to_idx: HashMap<NodeId, u32> = HashMap::with_capacity(nodes.len());
+    for (idx, &node) in nodes.iter().enumerate() {
+        node_to_idx.insert(node, idx as u32);
+    }
+
+    let mut edges: Vec<(u32, u32, f64)> = Vec::new();
+    let mut seen: HashSet<(u32, u32)> = HashSet::new();
+    for &node in &nodes {
+        let i = *node_to_idx.get(&node).expect("node was just indexed");
+        for (neighbor, edge_id) in store.edges_from(node, Direction::Outgoing) {
+            let Some(&j) = node_to_idx.get(&neighbor) else {
+                continue;
+            };
+            if !edge_types.is_empty()
+                && !store
+                    .edge_type(edge_id)
+                    .as_ref()
+                    .is_some_and(|t| edge_types.contains(t.as_str()))
+            {
+                continue;
+            }
+            let (a, b) = if i <= j { (i, j) } else { (j, i) };
+            if seen.insert((a, b)) {
+                edges.push((a, b, 1.0));
+            }
+        }
+    }
+
+    (
+        obrain_cognitive::community::Graph::from_edges(n, edges),
+        nodes,
+    )
+}
+
+/// Builds a [`LeidenConfig`] from the procedure's optional config-map argument.
+///
+/// Recognized keys: `max_levels` (int, clamped to `≥ 0`, default 16) and
+/// `resolution` (float, default 1.0; non-finite or negative values fall back to
+/// the default). `refinement_gamma` keeps its default (1.0).
+#[cfg(feature = "cognitive-community")]
+fn leiden_config_from(
+    arguments: &[LogicalExpression],
+) -> obrain_cognitive::community::LeidenConfig {
+    let mut cfg = obrain_cognitive::community::LeidenConfig::default();
+    if let Some(max_levels) = extract_map_int(arguments.first(), "max_levels") {
+        cfg.max_levels = max_levels.max(0) as usize;
+    }
+    if let Some(resolution) = extract_map_float(arguments.first(), "resolution")
+        && resolution.is_finite()
+        && resolution >= 0.0
+    {
+        cfg.resolution = resolution;
+    }
+    cfg
+}
+
+/// `CALL obrain.cognitive.leiden_hierarchy({max_levels: N, resolution: γ, edge_types: [...]}) YIELD level, node_id, community_id`
+///
+/// Runs batch Leiden and returns EVERY aggregation level of the hierarchy, one
+/// row per `(level, original node)`: `node_id` is the node's id in the graph,
+/// `community_id` its community at that level (ids normalized to
+/// `0..num_communities` per level, in first-occurrence order). Level 0 is the
+/// finest scale; `level = depth-1` is the coarsest (equal to `leiden_batch`).
+///
+/// Edge cases return an empty result (no rows), never a panic:
+/// - empty graph (no nodes) → no levels ;
+/// - `max_levels: 0` → no levels ;
+/// - a single node → one level, one community.
+#[cfg(feature = "cognitive-community")]
+fn execute_leiden_hierarchy(
+    arguments: &[LogicalExpression],
+    store: &dyn GraphStore,
+) -> Result<AlgorithmResult> {
+    let cfg = leiden_config_from(arguments);
+    let edge_types: HashSet<String> = extract_map_string_list(arguments.first(), "edge_types")
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+
+    let (graph, nodes) = build_community_graph(store, &edge_types);
+    let hierarchy = obrain_cognitive::community::leiden_batch_hierarchical(&graph, cfg);
+
+    let mut result = AlgorithmResult::new(vec![
+        "level".to_string(),
+        "node_id".to_string(),
+        "community_id".to_string(),
+    ]);
+
+    for (level, partition) in hierarchy.levels.iter().enumerate() {
+        for (idx, &community) in partition.iter().enumerate() {
+            result.add_row(vec![
+                Value::Int64(level as i64),
+                Value::Int64(nodes[idx].0 as i64),
+                Value::Int64(community as i64),
+            ]);
+        }
+    }
+
+    Ok(result)
+}
+
+/// `CALL obrain.cognitive.leiden_hierarchy_summary({...}) YIELD level, num_communities, min_size, median_size, max_size, modularity`
+///
+/// One row per aggregation level with the community count, the community-size
+/// distribution (min/median/max) and the level's modularity under the
+/// configured resolution. Same edge-case behavior as `leiden_hierarchy`.
+#[cfg(feature = "cognitive-community")]
+fn execute_leiden_hierarchy_summary(
+    arguments: &[LogicalExpression],
+    store: &dyn GraphStore,
+) -> Result<AlgorithmResult> {
+    use std::collections::HashMap;
+
+    let cfg = leiden_config_from(arguments);
+    let resolution = cfg.resolution;
+    let edge_types: HashSet<String> = extract_map_string_list(arguments.first(), "edge_types")
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+
+    let (graph, _nodes) = build_community_graph(store, &edge_types);
+    let hierarchy = obrain_cognitive::community::leiden_batch_hierarchical(&graph, cfg);
+
+    let mut result = AlgorithmResult::new(vec![
+        "level".to_string(),
+        "num_communities".to_string(),
+        "min_size".to_string(),
+        "median_size".to_string(),
+        "max_size".to_string(),
+        "modularity".to_string(),
+    ]);
+
+    for (level, partition) in hierarchy.levels.iter().enumerate() {
+        let mut counts: HashMap<u32, usize> = HashMap::new();
+        for &c in partition {
+            *counts.entry(c).or_default() += 1;
+        }
+        let mut sizes: Vec<usize> = counts.values().copied().collect();
+        sizes.sort_unstable();
+        let num_communities = sizes.len();
+        let min_size = sizes.first().copied().unwrap_or(0);
+        let max_size = sizes.last().copied().unwrap_or(0);
+        // `sizes` est trié et `num_communities == sizes.len()` : l'index médian
+        // est toujours valide quand la partition est non vide ; `get` évite une
+        // branche morte (le `else { 0 }` n'était jamais atteint, donc jamais couvert).
+        let median_size = sizes.get(num_communities / 2).copied().unwrap_or(0);
+        let q = obrain_cognitive::community::modularity(&graph, partition, resolution);
+
+        result.add_row(vec![
+            Value::Int64(level as i64),
+            Value::Int64(num_communities as i64),
+            Value::Int64(min_size as i64),
+            Value::Int64(median_size as i64),
+            Value::Int64(max_size as i64),
+            Value::Float64(q),
+        ]);
+    }
+
+    Ok(result)
 }
 
 /// Cherche l'entrée `key` d'un argument-map `{key: value}` et rend son
