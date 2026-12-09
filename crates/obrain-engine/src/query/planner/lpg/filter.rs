@@ -2522,6 +2522,7 @@ impl super::Planner {
             matching_nodes.retain(|id| self.store.is_node_visible_at_epoch(*id, epoch));
         }
 
+        let matching_nodes_len = matching_nodes.len() as u128;
         let node_list_op: Box<dyn Operator> = Box::new(NodeListOperator::new(matching_nodes, 2048));
 
         // Le cas avec input : on plane l'input et on le CROISE avec la
@@ -2535,6 +2536,21 @@ impl super::Planner {
                 if input_columns.contains(&scan_variable) {
                     return Ok(None);
                 }
+                // ── LE GARDE, ICI AUSSI (#482, cas M4) ─────────────────────
+                //
+                // Ce chemin planifie son scan imbriqué sans repasser par
+                // `plan_operator` : le garde d'explosion ne le voyait jamais.
+                // Mesuré le 09/12/2026 sur main dba3313d : `MATCH (a:File
+                // {project_id:'q'}), (b:File {project_id:'q'})`, 59 × 60
+                // lignes, n'était pas refusé sous un plafond de 50. Le
+                // produit croise l'entrée avec les k candidats EXACTS
+                // ci-dessus ; l'entrée vaut sa borne inférieure, exacte quand
+                // c'est un `Filter` matérialisé par ce même chemin.
+                Self::refuser_si_explosion(
+                    self.borne_inferieure(input),
+                    matching_nodes_len,
+                    "scan imbriqué filtré (produit cartésien)",
+                )?;
                 let mut output_schema: Vec<LogicalType> =
                     input_columns.iter().map(|_| LogicalType::Any).collect();
                 output_schema.push(LogicalType::Node);
@@ -2574,6 +2590,15 @@ impl super::Planner {
             let filtered = Box::new(FilterOperator::new(node_list_op, Box::new(predicate)));
             Ok(Some((filtered, columns)))
         } else {
+            // Liste exacte, sans prédicat résiduel ni entrée : son nombre de
+            // lignes est connu. `borne_inferieure` le relit si ce `Filter`
+            // devient l'entrée d'un produit (#482, cas M4).
+            if scan_input.is_none() {
+                self.cardinalite_exacte.set(Some((
+                    std::ptr::from_ref(filter) as usize,
+                    matching_nodes_len,
+                )));
+            }
             Ok(Some((node_list_op, columns)))
         }
     }
