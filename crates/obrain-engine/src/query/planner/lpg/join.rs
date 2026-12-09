@@ -55,6 +55,16 @@ impl super::Planner {
             ),
             _ => return Ok(()),
         };
+        Self::refuser_si_explosion(gauche, droite, forme)
+    }
+
+    /// Refuse un produit de `gauche` × `droite` paires au-delà du plafond.
+    ///
+    /// Partagé par `garde_explosion` (passage par `plan_operator`) et par le
+    /// chemin de `try_plan_filter_with_property_index`, qui planifie lui-même
+    /// son scan imbriqué sans repasser par `plan_operator` (#482, cas M4 : un
+    /// vrai produit caché derrière un `Filter` échappait au garde).
+    pub(super) fn refuser_si_explosion(gauche: u128, droite: u128, forme: &str) -> Result<()> {
         let paires = gauche.saturating_mul(droite);
         let plafond = Self::plafond_produit();
         if paires <= plafond {
@@ -120,7 +130,23 @@ impl super::Planner {
                 }
                 _ => 1,
             },
+            // Un `Filter` dont `try_plan_filter_with_property_index` vient de
+            // matérialiser la liste EXACTE (aucun prédicat résiduel) : son
+            // nombre de lignes est connu, pas estimé (#482, cas M4).
+            LogicalOperator::Filter(filter) => self.cardinalite_exacte_de(filter).unwrap_or(1),
             _ => 1,
+        }
+    }
+
+    /// Nombre de lignes EXACT d'un `Filter` déjà planifié par
+    /// `try_plan_filter_with_property_index`, si c'est bien CE `Filter` (même
+    /// adresse) qui l'a posé. Toute autre forme rend `None` : on n'affirme rien.
+    pub(super) fn cardinalite_exacte_de(&self, filter: &super::FilterOp) -> Option<u128> {
+        match self.cardinalite_exacte.get() {
+            Some((adresse, lignes)) if adresse == std::ptr::from_ref(filter) as usize => {
+                Some(lignes)
+            }
+            _ => None,
         }
     }
 

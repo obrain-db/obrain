@@ -77,6 +77,11 @@ pub struct Planner {
     pub(super) viewing_epoch: EpochId,
     /// Counter for generating unique anonymous edge column names.
     pub(super) anon_edge_counter: std::cell::Cell<u32>,
+    /// (#482, cas M4) Nombre de lignes EXACT du dernier `Filter` dont
+    /// `try_plan_filter_with_property_index` a matérialisé la liste sans
+    /// prédicat résiduel, avec l'ADRESSE de ce `FilterOp`. Lu par
+    /// `borne_inferieure` : une adresse différente ne vaut rien.
+    pub(super) cardinalite_exacte: std::cell::Cell<Option<(usize, u128)>>,
     /// Whether to use factorized execution for multi-hop queries.
     pub(super) factorized_execution: bool,
     /// Variables that hold scalar values (from UNWIND/FOR), not node/edge IDs.
@@ -180,6 +185,7 @@ impl Planner {
             transaction_id: None,
             viewing_epoch: epoch,
             anon_edge_counter: std::cell::Cell::new(0),
+            cardinalite_exacte: std::cell::Cell::new(None),
             factorized_execution: true,
             scalar_columns: std::cell::RefCell::new(std::collections::HashSet::new()),
             edge_columns: std::cell::RefCell::new(std::collections::HashSet::new()),
@@ -243,6 +249,7 @@ impl Planner {
             transaction_id,
             viewing_epoch,
             anon_edge_counter: std::cell::Cell::new(0),
+            cardinalite_exacte: std::cell::Cell::new(None),
             factorized_execution: true,
             scalar_columns: std::cell::RefCell::new(std::collections::HashSet::new()),
             edge_columns: std::cell::RefCell::new(std::collections::HashSet::new()),
