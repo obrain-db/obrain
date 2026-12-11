@@ -16,10 +16,15 @@
 
 use std::path::PathBuf;
 
+#[path = "caracteriser_queue/exclusion.rs"]
+mod exclusion;
+
 use obrain_common::{PropertyKey, Value};
 use obrain_core::graph::traits::GraphStore;
 use obrain_substrate::SubstrateStore;
 use obrain_substrate::retrieval::{LargeursCascade, NodeOffset};
+
+use exclusion::{evaluer, offset_de};
 
 type BoxErr = Box<dyn std::error::Error + Send + Sync>;
 
@@ -52,14 +57,16 @@ fn main() -> Result<(), BoxErr> {
         }
     }
     let pas = (tous.len() / n_req).max(1);
-    let mut requetes: Vec<Vec<f32>> = Vec::new();
+    // (offset d'identité du nœud échantillonné, vecteur) : l'identité est CONSERVÉE.
+    let mut requetes: Vec<(NodeOffset, Vec<f32>)> = Vec::new();
     for i in (0..tous.len()).step_by(pas) {
         if requetes.len() >= n_req {
             break;
         }
         let id = tous[i];
         if let Some(Value::Vector(v)) = store.get_node_property(id, &cle) {
-            requetes.push(v.to_vec());
+            let soi: NodeOffset = offset_de(id.as_u64())?;
+            requetes.push((soi, v.to_vec()));
         }
     }
     eprintln!(
@@ -73,25 +80,14 @@ fn main() -> Result<(), BoxErr> {
     let mesure = LargeursCascade { k0, k1 };
 
     println!("offset,norme,rappel,cos1,cos10,ecart");
-    for q in &requetes {
+    for (soi, q) in &requetes {
+        let soi = *soi;
         let norme = q.iter().map(|x| x * x).sum::<f32>().sqrt();
-        // k+1 puis on retire le nœud lui-même (cosinus ~1,0) : sans ça, le self
-        // gonfle le rappel de 1/k et cos1 vaut toujours 1,0.
-        let ref_plein: Vec<(NodeOffset, f32)> = index.chercher(q, k + 1, exact);
-        let soi: NodeOffset = ref_plein.first().map(|(o, _)| *o).unwrap_or(0);
-        let reference: Vec<(NodeOffset, f32)> = ref_plein.into_iter().skip(1).collect();
-        let ref_offsets: Vec<NodeOffset> = reference.iter().map(|(o, _)| *o).collect();
-        let obtenu: Vec<NodeOffset> = index
-            .chercher(q, k + 1, mesure)
-            .into_iter()
-            .map(|(o, _)| o)
-            .filter(|o| *o != soi)
-            .take(k)
-            .collect();
-        let inter = obtenu.iter().filter(|o| ref_offsets.contains(o)).count();
-        let rappel = inter as f64 / k as f64;
-        let cos1 = reference.first().map(|(_, c)| *c).unwrap_or(0.0);
-        let cos10 = reference.last().map(|(_, c)| *c).unwrap_or(0.0);
+        // k+1 demandés, puis le nœud échantillonné est retiré PAR IDENTITÉ des deux
+        // listes avant de garder k (le self n'est pas forcément 1er : ex aequo, ou absent).
+        let mut reference = index.chercher(q, k + 1, exact);
+        let mut obtenu = index.chercher(q, k + 1, mesure);
+        let (rappel, cos1, cos10) = evaluer(&mut reference, &mut obtenu, soi, k);
         let ecart = cos1 - cos10;
         println!("{soi},{norme:.6},{rappel:.4},{cos1:.6},{cos10:.6},{ecart:.6}");
     }
