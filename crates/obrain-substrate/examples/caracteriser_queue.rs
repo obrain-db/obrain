@@ -9,13 +9,16 @@
 //!
 //! Usage : `caracteriser_queue <base> [requetes] [k0] [k1]`  (k = 10 fixe)
 //!
-//! La base est ouverte en LECTURE SEULE. L'échantillonnage est UNIFORME sur tous
+//! La base est ouverte en LECTURE SEULE. La sélection est SYSTÉMATIQUE (positions `floor(i*N/min(k,N))`, couverture déterministe
+//! du cadre, non aléatoire) sur tous
 //! les nœuds porteurs d'un embedding de 384 dimensions, `self` exclu : prendre les
 //! `n` premiers biaise la mesure (premiers 500 : 0,886 de rappel moyen ; uniforme :
 //! 0,981, sur la copie PO, 24/11/2026 — voir l'issue #347).
 
 use std::path::PathBuf;
 
+#[path = "caracteriser_queue/echantillon.rs"]
+mod echantillon;
 #[path = "caracteriser_queue/exclusion.rs"]
 mod exclusion;
 
@@ -24,6 +27,7 @@ use obrain_core::graph::traits::GraphStore;
 use obrain_substrate::SubstrateStore;
 use obrain_substrate::retrieval::{LargeursCascade, NodeOffset};
 
+use echantillon::{choisir, valider_demande};
 use exclusion::{evaluer, offset_de};
 
 type BoxErr = Box<dyn std::error::Error + Send + Sync>;
@@ -37,6 +41,8 @@ fn main() -> Result<(), BoxErr> {
     let k0: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(4000);
     let k1: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(400);
     let k: usize = 10;
+    // Demande nulle refusée AVANT toute ouverture de la base.
+    valider_demande(n_req)?;
 
     // Lecture seule : l'outil mesure, il n'écrit jamais dans la base examinée.
     let store = SubstrateStore::open_read_only(PathBuf::from(base))?;
@@ -45,8 +51,8 @@ fn main() -> Result<(), BoxErr> {
         .ok_or("no tier index on this base")?;
 
     let cle = PropertyKey::new("_st_embedding");
-    // Échantillonnage UNIFORME : on collecte d'abord tous les ids qui portent
-    // un embedding, puis on en prend n_req régulièrement espacés. Prendre les
+    // Sélection SYSTÉMATIQUE : on collecte d'abord tous les ids qui portent
+    // un embedding, puis on retient min(n_req,N) positions réparties sur toute la séquence. Prendre les
     // n_req PREMIERS biaise la mesure (les bas ids ne sont pas représentatifs).
     let mut tous: Vec<obrain_common::types::NodeId> = Vec::new();
     for id in store.node_ids() {
@@ -56,21 +62,19 @@ fn main() -> Result<(), BoxErr> {
             tous.push(id);
         }
     }
-    let pas = (tous.len() / n_req).max(1);
+    // Positions systématiques floor(i*N/min(n_req,N)) sur tout le cadre : couverture
+    // déterministe, PAS un tirage aléatoire ni un échantillon représentatif.
+    let choisis = choisir(&tous, n_req)?;
     // (offset d'identité du nœud échantillonné, vecteur) : l'identité est CONSERVÉE.
     let mut requetes: Vec<(NodeOffset, Vec<f32>)> = Vec::new();
-    for i in (0..tous.len()).step_by(pas) {
-        if requetes.len() >= n_req {
-            break;
-        }
-        let id = tous[i];
+    for id in choisis {
         if let Some(Value::Vector(v)) = store.get_node_property(id, &cle) {
             let soi: NodeOffset = offset_de(id.as_u64())?;
             requetes.push((soi, v.to_vec()));
         }
     }
     eprintln!(
-        "{} requêtes sur {} nœuds porteurs (pas={pas}) (k0={k0}, k1={k1})",
+        "{} requêtes sur {} nœuds porteurs (positions systématiques floor(i*N/min(k,N)), couverture du cadre, non aléatoire) (k0={k0}, k1={k1})",
         requetes.len(),
         tous.len()
     );
