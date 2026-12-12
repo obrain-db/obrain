@@ -1,19 +1,16 @@
 //! # `caracteriser_queue` — caractériser la queue de rappel p05 (#347)
 //!
-//! Sort, par requête, les grandeurs qui séparent le BRUIT du DÉFAUT :
-//! `norme,rappel,cos1,cos10,ecart`. `cos1`/`cos10` sont les cosinus exacts
-//! (L2 f16) du 1er et du 10e voisin ; `ecart = cos1 - cos10`. Un `ecart`
-//! faible (voisinage « plat ») signifie que la requête n'a pas de vrais
-//! voisins : son rappel bas ne prouve rien (bruit). Un `ecart` fort avec un
-//! rappel bas est un vrai défaut de la cascade.
+//! Sort par requête : norme, rappel, cosinus exacts des voisins de rang 1 et 10,
+//! et écart entre ces cosinus. Un écart faible peut signaler des voisins
+//! difficiles à départager ; il ne suffit pas à attribuer un rappel bas au bruit.
 //!
-//! Usage : `caracteriser_queue <base> [requetes] [k0] [k1]`  (k = 10 fixe)
+//! Usage : `caracteriser_queue <base> [requetes] [k0] [k1]` (rappel à 10).
 //!
-//! La base est ouverte en LECTURE SEULE. La sélection est SYSTÉMATIQUE (positions `floor(i*N/min(k,N))`, couverture déterministe
-//! du cadre, non aléatoire) sur tous
-//! les nœuds porteurs d'un embedding de 384 dimensions, `self` exclu : prendre les
-//! `n` premiers biaise la mesure (premiers 500 : 0,886 de rappel moyen ; uniforme :
-//! 0,981, sur la copie PO, 24/11/2026 — voir l'issue #347).
+//! Ouvre la base en lecture seule. Pour N nœuds porteurs d'un vecteur de
+//! dimension 384 et m requêtes (au plus N), retient les positions
+//! `floor(i*N/m)`, i de 0 à m-1, dans l'ordre des nœuds éligibles.
+//! C'est une sélection systématique, pas un tirage aléatoire. La cohorte peut
+//! différer des anciens relevés au pas entier. Le nœud interrogé est exclu.
 
 use std::path::PathBuf;
 

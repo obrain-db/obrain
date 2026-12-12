@@ -40,6 +40,13 @@ impl Iterator for Positions {
         self.i += 1;
         Some(p as usize)
     }
+    // Jump to a stratum without walking the intervening positions. In
+    // particular, boundary checks must also be bounded in debug builds.
+    fn nth(&mut self, n: usize) -> Option<usize> {
+        self.i += (n as u128).min(self.m - self.i);
+        self.next()
+    }
+
     fn size_hint(&self) -> (usize, Option<usize>) {
         let r = (self.m - self.i) as usize; // m <= usize::MAX
         (r, Some(r))
@@ -47,10 +54,13 @@ impl Iterator for Positions {
 }
 
 /// Sélection des éléments de `tous` aux positions systématiques : aucune lecture
-/// supplémentaire, aucun tri, une allocation de taille min(k, N) pour le résultat.
-pub(super) fn choisir<T: Copy>(tous: &[T], k: usize) -> Result<Vec<T>, String> {
+/// supplémentaire, aucun tri et aucune copie intermédiaire de la liste des ids.
+pub(super) fn choisir<T: Copy>(
+    tous: &[T],
+    k: usize,
+) -> Result<impl Iterator<Item = T> + '_, String> {
     valider_demande(k)?;
-    Ok(positions(tous.len(), k).map(|p| tous[p]).collect())
+    Ok(positions(tous.len(), k).map(|p| tous[p]))
 }
 
 #[cfg(test)]
@@ -125,8 +135,11 @@ mod tests {
         assert_eq!(positions(1000, 1).collect::<Vec<_>>(), [0]);
         assert_eq!(positions(7, 3).collect::<Vec<_>>(), [0, 2, 4]);
         assert!(choisir::<u32>(&[1, 2], 0).is_err());
-        assert_eq!(choisir::<u32>(&[], 3).unwrap(), Vec::<u32>::new());
-        assert_eq!(choisir(&[10u32, 20, 30], 1).unwrap(), [10]);
+        assert_eq!(choisir::<u32>(&[], 3).unwrap().next(), None);
+        assert_eq!(
+            choisir(&[10u32, 20, 30], 1).unwrap().collect::<Vec<_>>(),
+            [10]
+        );
     }
 
     #[test]
@@ -147,6 +160,18 @@ mod tests {
                 assert!(*got.last().unwrap() < n);
             }
         }
+    }
+
+    #[test]
+    fn skipping_strata_respects_remaining_length() {
+        let mut it = positions(17, 7);
+        assert_eq!(it.nth(1), Some(2));
+        assert_eq!(it.size_hint(), (5, Some(5)));
+        assert_eq!(it.nth(2), Some(9));
+        assert_eq!(it.next(), Some(12));
+        assert_eq!(it.nth(usize::MAX), None);
+        assert_eq!(it.size_hint(), (0, Some(0)));
+        assert_eq!(it.next(), None);
     }
 
     #[test]
