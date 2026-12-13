@@ -778,10 +778,48 @@ impl ObrainDB {
         Self::open_substrate_inner(path, OuvertureSubstrat::LectureSeule, false)
     }
 
+    /// Comme [`open_substrate`](Self::open_substrate), avec une identité
+    /// d'écrivain DÉCLARÉE par l'appelant (#334).
+    ///
+    /// [`open`](Self::open) ne déclare rien : l'identité est alors
+    /// [`EcrivainOuverture::Implicite`](obrain_substrate::writer_id::EcrivainOuverture),
+    /// une par PROCESSUS, donc différente après un redémarrage. Un écrivain qui
+    /// doit rester le même d'une exécution à l'autre — une application qui
+    /// relit ce qu'elle a écrit avant de s'arrêter — déclare
+    /// [`Etat`](obrain_substrate::writer_id::EcrivainOuverture::Etat) (répertoire d'état
+    /// de l'ÉCRIVAIN, qui doit exister) ou
+    /// [`Id`](obrain_substrate::writer_id::EcrivainOuverture::Id).
+    ///
+    /// # Errors
+    ///
+    /// Comme [`open_substrate`](Self::open_substrate), plus le refus d'une
+    /// identité réservée ou d'un répertoire d'état illisible : l'ouverture
+    /// échoue plutôt que de retomber sur une identité tirée au hasard.
+    pub fn open_substrate_pour_ecrivain(
+        path: impl AsRef<std::path::Path>,
+        ecrivain: obrain_substrate::writer_id::EcrivainOuverture,
+    ) -> Result<Self> {
+        Self::open_substrate_inner_pour_ecrivain(path, OuvertureSubstrat::OuCreer, false, ecrivain)
+    }
+
     fn open_substrate_inner(
         path: impl AsRef<std::path::Path>,
         mode: OuvertureSubstrat,
         observe: bool,
+    ) -> Result<Self> {
+        Self::open_substrate_inner_pour_ecrivain(
+            path,
+            mode,
+            observe,
+            obrain_substrate::writer_id::EcrivainOuverture::Implicite,
+        )
+    }
+
+    fn open_substrate_inner_pour_ecrivain(
+        path: impl AsRef<std::path::Path>,
+        mode: OuvertureSubstrat,
+        observe: bool,
+        ecrivain: obrain_substrate::writer_id::EcrivainOuverture,
     ) -> Result<Self> {
         let path_ref = path.as_ref();
         let read_only = mode == OuvertureSubstrat::LectureSeule;
@@ -829,7 +867,7 @@ impl ObrainDB {
                     ))
                 })?
             } else {
-                obrain_substrate::SubstrateStore::open(path_ref).map_err(|e| {
+                obrain_substrate::SubstrateStore::open_pour_ecrivain(path_ref, ecrivain).map_err(|e| {
                     obrain_common::utils::error::Error::Internal(format!(
                         "substrate: failed to open existing store at {}: {e}",
                         path_ref.display()
@@ -850,7 +888,7 @@ impl ObrainDB {
                 path_ref.display()
             )));
         } else {
-            obrain_substrate::SubstrateStore::create(path_ref).map_err(|e| {
+            obrain_substrate::SubstrateStore::create_pour_ecrivain(path_ref, ecrivain).map_err(|e| {
                 obrain_common::utils::error::Error::Internal(format!(
                     "substrate: failed to create store at {}: {e}",
                     path_ref.display()
