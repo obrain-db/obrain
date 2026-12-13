@@ -11,6 +11,13 @@
 //! `floor(i*N/m)`, i de 0 à m-1, dans l'ordre des nœuds éligibles.
 //! C'est une sélection systématique, pas un tirage aléatoire. La cohorte peut
 //! différer des anciens relevés au pas entier. Le nœud interrogé est exclu.
+//!
+//! Rappel au sens strict de rappel@10 : une requête dont la référence compte
+//! moins de dix voisins après exclusion (index plus petit que k+1) n'écrit
+//! aucune ligne ; elle est comptée et signalée sur stderr. Une référence
+//! incomplète n'est pas un mauvais rappel. La référence est exhaustive sur les
+//! scores de l'index (vecteurs projetés), ce n'est pas un oracle sur les
+//! vecteurs natifs.
 
 use std::path::PathBuf;
 
@@ -25,7 +32,7 @@ use obrain_substrate::SubstrateStore;
 use obrain_substrate::retrieval::{LargeursCascade, NodeOffset};
 
 use echantillon::{choisir, valider_demande};
-use exclusion::{evaluer, offset_de};
+use exclusion::{Mesure, evaluer, offset_de};
 
 type BoxErr = Box<dyn std::error::Error + Send + Sync>;
 
@@ -81,6 +88,8 @@ fn main() -> Result<(), BoxErr> {
     let mesure = LargeursCascade { k0, k1 };
 
     println!("offset,norme,rappel,cos1,cos10,ecart");
+    // Lignes écartées : référence de moins de k voisins (rien n'a pu être raté).
+    let mut references_incompletes = 0usize;
     for (soi, q) in &requetes {
         let soi = *soi;
         let norme = q.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -88,9 +97,26 @@ fn main() -> Result<(), BoxErr> {
         // listes avant de garder k (le self n'est pas forcément 1er : ex aequo, ou absent).
         let mut reference = index.chercher(q, k + 1, exact);
         let mut obtenu = index.chercher(q, k + 1, mesure);
-        let (rappel, cos1, cos10) = evaluer(&mut reference, &mut obtenu, soi, k);
-        let ecart = cos1 - cos10;
-        println!("{soi},{norme:.6},{rappel:.4},{cos1:.6},{cos10:.6},{ecart:.6}");
+        match evaluer(&mut reference, &mut obtenu, soi, k) {
+            Mesure::Complete {
+                rappel,
+                cos1,
+                cos_k: cos10,
+            } => {
+                let ecart = cos1 - cos10;
+                println!("{soi},{norme:.6},{rappel:.4},{cos1:.6},{cos10:.6},{ecart:.6}");
+            }
+            Mesure::ReferenceIncomplete { disponibles } => {
+                references_incompletes += 1;
+                eprintln!(
+                    "offset {soi} écarté : {disponibles} voisin(s) disponible(s) sur {k}, référence incomplète"
+                );
+            }
+        }
     }
+    eprintln!(
+        "{} lignes écrites, {references_incompletes} requête(s) écartée(s) pour référence incomplète (< {k} voisins)",
+        requetes.len() - references_incompletes
+    );
     Ok(())
 }
