@@ -867,12 +867,14 @@ impl ObrainDB {
                     ))
                 })?
             } else {
-                obrain_substrate::SubstrateStore::open_pour_ecrivain(path_ref, ecrivain).map_err(|e| {
-                    obrain_common::utils::error::Error::Internal(format!(
-                        "substrate: failed to open existing store at {}: {e}",
-                        path_ref.display()
-                    ))
-                })?
+                obrain_substrate::SubstrateStore::open_pour_ecrivain(path_ref, ecrivain).map_err(
+                    |e| {
+                        obrain_common::utils::error::Error::Internal(format!(
+                            "substrate: failed to open existing store at {}: {e}",
+                            path_ref.display()
+                        ))
+                    },
+                )?
             }
         } else if read_only {
             // ── LECTURE SEULE : ON N'INVENTE PAS UNE BASE ────────────────────
@@ -888,12 +890,14 @@ impl ObrainDB {
                 path_ref.display()
             )));
         } else {
-            obrain_substrate::SubstrateStore::create_pour_ecrivain(path_ref, ecrivain).map_err(|e| {
-                obrain_common::utils::error::Error::Internal(format!(
-                    "substrate: failed to create store at {}: {e}",
-                    path_ref.display()
-                ))
-            })?
+            obrain_substrate::SubstrateStore::create_pour_ecrivain(path_ref, ecrivain).map_err(
+                |e| {
+                    obrain_common::utils::error::Error::Internal(format!(
+                        "substrate: failed to create store at {}: {e}",
+                        path_ref.display()
+                    ))
+                },
+            )?
         };
         Self::with_substrate_store(store, Some(path_ref), read_only, observe)
     }

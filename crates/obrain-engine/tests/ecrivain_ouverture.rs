@@ -40,7 +40,8 @@ fn un_ecrivain_d_etat_reste_le_meme_d_une_ouverture_a_l_autre() {
 #[test]
 fn une_identite_fournie_est_celle_des_estampilles() {
     let base = tempfile::tempdir().unwrap();
-    let db = ObrainDB::open_substrate_pour_ecrivain(base.path(), EcrivainOuverture::Id(4242)).unwrap();
+    let db =
+        ObrainDB::open_substrate_pour_ecrivain(base.path(), EcrivainOuverture::Id(4242)).unwrap();
     assert_eq!(ecrivain_de(&db), 4242);
 }
 
@@ -72,18 +73,26 @@ fn une_identite_reservee_ou_un_etat_absent_font_echouer_l_ouverture() {
     let base = tempfile::tempdir().unwrap();
     for reservee in [0, 1, u64::MAX] {
         assert!(
-            ObrainDB::open_substrate_pour_ecrivain(base.path(), EcrivainOuverture::Id(reservee)).is_err(),
+            ObrainDB::open_substrate_pour_ecrivain(base.path(), EcrivainOuverture::Id(reservee))
+                .is_err(),
             "{reservee} est réservée"
         );
     }
     // Pas de repli sur une identité tirée au hasard : un état illisible refuse l'ouverture.
     let absent = base.path().join("n-existe-pas");
-    assert!(ObrainDB::open_substrate_pour_ecrivain(base.path(), EcrivainOuverture::Etat(absent)).is_err());
+    assert!(
+        ObrainDB::open_substrate_pour_ecrivain(base.path(), EcrivainOuverture::Etat(absent))
+            .is_err()
+    );
 }
 
 #[test]
 fn l_ouverture_sans_declaration_ne_change_pas() {
     let base = tempfile::tempdir().unwrap();
     let db = ObrainDB::open_substrate(base.path()).unwrap();
-    assert_ne!(ecrivain_de(&db), 0, "« aucun écrivain » n'est jamais une identité");
+    assert_ne!(
+        ecrivain_de(&db),
+        0,
+        "« aucun écrivain » n'est jamais une identité"
+    );
 }
