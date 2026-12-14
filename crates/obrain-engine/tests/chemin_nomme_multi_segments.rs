@@ -123,6 +123,17 @@ fn le_chemin_traverse_un_with() {
     assert_eq!(texte(&r[1][0]), "3");
 }
 
+/// `WITH p AS q` : le chemin renommé garde longueur, nœuds et arêtes.
+#[test]
+fn le_chemin_renomme_par_with_garde_ses_colonnes() {
+    let q = |m: &str| rows(&base(), m);
+    let r = q("MATCH p = (a:N {id:'a'})-[:T]->(b)-[:T]->(c) \
+               WITH p AS q RETURN length(q), [n IN nodes(q) | n.id]");
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(texte(&r[0][0]), "2");
+    assert_eq!(texte(&r[0][1]), "[a,b,c]");
+}
+
 /// Contrôle : une variable qui n'est pas un chemin n'acquiert aucune colonne cachée.
 #[test]
 fn with_d_un_noeud_inchange() {

@@ -386,9 +386,9 @@ impl super::Planner {
         let mut output_columns = Vec::with_capacity(capacity);
         // (obrain#189, T8) Variables recopiées SOUS LEUR NOM (`WITH p`). Si l'une d'elles
         // est un alias de chemin, ses colonnes cachées doivent la suivre, sinon
-        // `length(p)` après le `WITH` ne trouve plus `_path_length_p`. Le renommage
-        // (`WITH p AS q`) est refusé plus tôt, par le binder : hors de cette correction.
-        let mut variables_recopiees: Vec<String> = Vec::new();
+        // `length(p)` après le `WITH` ne trouve plus `_path_length_p`. Paires
+        // (source, sortie) : `WITH p AS q` reporte `_path_length_p` sous `_path_length_q`.
+        let mut variables_recopiees: Vec<(String, String)> = Vec::new();
 
         // When pass_through_input is set (e.g. LET clause), first pass through
         // all existing input columns so they remain accessible to downstream
@@ -507,9 +507,8 @@ impl super::Planner {
                 }
             }
 
-            if matches!(&projection.expression, LogicalExpression::Variable(source) if *source == col_name)
-            {
-                variables_recopiees.push(col_name.clone());
+            if let LogicalExpression::Variable(source) = &projection.expression {
+                variables_recopiees.push((source.clone(), col_name.clone()));
             }
             output_columns.push(col_name);
         }
@@ -518,13 +517,13 @@ impl super::Planner {
         // colonnes cachées. Rien n'est ajouté pour une variable qui n'est pas un chemin
         // (aucune colonne `_path_*_<nom>` en entrée), ni si la colonne existe déjà
         // (`pass_through_input`).
-        for nom in &variables_recopiees {
+        for (source, sortie) in &variables_recopiees {
             for prefixe in ["_path_length_", "_path_nodes_", "_path_edges_"] {
-                let cachee = format!("{prefixe}{nom}");
+                let cachee = format!("{prefixe}{sortie}");
                 if output_columns.contains(&cachee) {
                     continue;
                 }
-                if let Some(&idx) = variable_columns.get(&cachee) {
+                if let Some(&idx) = variable_columns.get(&format!("{prefixe}{source}")) {
                     projections.push(ProjectExpr::Column(idx));
                     output_types.push(LogicalType::Any);
                     output_columns.push(cachee);
