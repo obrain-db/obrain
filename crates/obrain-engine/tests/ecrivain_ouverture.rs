@@ -104,15 +104,19 @@ fn l_ouverture_sans_declaration_ne_change_pas() {
 /// chaque réouverture.
 #[test]
 fn un_refus_ne_laisse_aucune_base_derriere_lui() {
-    let base = tempfile::tempdir().unwrap();
-    assert!(ObrainDB::open_substrate_pour_ecrivain(base.path(), EcrivainOuverture::Id(0)).is_err());
+    // Chemin enfant ABSENT au départ : un `substrate.dirlock`, un `substrate.meta` ou
+    // le dossier lui-même oubliés par le refus seraient vus (un tempdir existant les
+    // masquerait).
+    let racine = tempfile::tempdir().unwrap();
+    let base = racine.path().join("neuve");
+    assert!(ObrainDB::open_substrate_pour_ecrivain(&base, EcrivainOuverture::Id(0)).is_err());
     assert!(
-        !base.path().join("substrate.meta").exists(),
-        "une identité refusée n'a pas créé la base"
+        !base.exists(),
+        "une identité refusée n'a rien créé : ni dossier, ni substrate.meta, ni verrou"
     );
     let domaine = || {
-        let db = ObrainDB::open_substrate_pour_ecrivain(base.path(), EcrivainOuverture::Id(4242))
-            .unwrap();
+        let db =
+            ObrainDB::open_substrate_pour_ecrivain(&base, EcrivainOuverture::Id(4242)).unwrap();
         db.substrate_handle().unwrap().domaine_id()
     };
     let (premier, second) = (domaine(), domaine());
