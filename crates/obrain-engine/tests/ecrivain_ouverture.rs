@@ -5,6 +5,7 @@
 //! s'arrêter doit pouvoir rester le même écrivain ; ces tests tiennent cette promesse au
 //! niveau du moteur, sans passer par le substrat.
 
+use obrain_core::graph::traits::GraphStoreMut;
 use obrain_engine::ObrainDB;
 use obrain_substrate::writer_id::EcrivainOuverture;
 
@@ -95,4 +96,59 @@ fn l_ouverture_sans_declaration_ne_change_pas() {
         0,
         "« aucun écrivain » n'est jamais une identité"
     );
+}
+
+/// Revue #494, défaut 1 : un refus ne doit laisser AUCUNE base derrière lui.
+/// Sinon `substrate.meta` existe déjà quand l'appelant corrige son identifiant,
+/// la base est rouverte comme ancienne, et son identité de domaine change à
+/// chaque réouverture.
+#[test]
+fn un_refus_ne_laisse_aucune_base_derriere_lui() {
+    // Chemin enfant ABSENT au départ : un `substrate.dirlock`, un `substrate.meta` ou
+    // le dossier lui-même oubliés par le refus seraient vus (un tempdir existant les
+    // masquerait).
+    let racine = tempfile::tempdir().unwrap();
+    let base = racine.path().join("neuve");
+    assert!(ObrainDB::open_substrate_pour_ecrivain(&base, EcrivainOuverture::Id(0)).is_err());
+    assert!(
+        !base.exists(),
+        "une identité refusée n'a rien créé : ni dossier, ni substrate.meta, ni verrou"
+    );
+    let domaine = || {
+        let db =
+            ObrainDB::open_substrate_pour_ecrivain(&base, EcrivainOuverture::Id(4242)).unwrap();
+        db.substrate_handle().unwrap().domaine_id()
+    };
+    let (premier, second) = (domaine(), domaine());
+    assert_eq!(
+        premier, second,
+        "la base créée après le refus a une identité de domaine DURABLE"
+    );
+}
+
+/// Revue #494, défaut 2 : un graphe nommé hérite de l'écrivain déclaré à
+/// l'ouverture de la racine — à sa création comme à sa réouverture — et non de
+/// l'identité implicite du processus.
+#[test]
+fn un_graphe_nomme_herite_de_l_ecrivain_declare() {
+    let base = tempfile::tempdir().unwrap();
+    let ouvrir = || {
+        ObrainDB::open_substrate_pour_ecrivain(base.path(), EcrivainOuverture::Id(4242)).unwrap()
+    };
+    {
+        let db = ouvrir();
+        let racine = db.substrate_handle().unwrap();
+        assert!(racine.create_named_graph("g").unwrap());
+        let enfant = racine.substrat_du_graphe_nomme("g").unwrap();
+        assert_eq!(enfant.writer_id(), 4242, "à la création du graphe nommé");
+    }
+    {
+        let db = ouvrir();
+        let enfant = db
+            .substrate_handle()
+            .unwrap()
+            .substrat_du_graphe_nomme("g")
+            .expect("le graphe nommé est rechargé à la réouverture");
+        assert_eq!(enfant.writer_id(), 4242, "à la réouverture du graphe nommé");
+    }
 }

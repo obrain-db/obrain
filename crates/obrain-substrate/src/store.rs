@@ -9331,6 +9331,17 @@ impl SubstrateStore {
         self.writer_id
     }
 
+    /// Le [`SubstrateStore`] d'un graphe nommé, s'il est chargé.
+    ///
+    /// Observabilité PURE (aucune écriture) : le trait ne rend qu'un
+    /// `dyn GraphStoreMut`, ce qui ne permet pas de lire l'identité
+    /// d'écrivain ou de domaine de l'enfant ([`Self::writer_id`],
+    /// [`Self::domaine_id`]).
+    #[must_use]
+    pub fn substrat_du_graphe_nomme(&self, name: &str) -> Option<Arc<SubstrateStore>> {
+        self.named_graphs.read().get(name).map(Arc::clone)
+    }
+
     /// Fork DÉCLARÉ du domaine : tire et persiste un NOUVEAU `domaine_id`
     /// (`domaine.id`), distinct de l'actuel. C'est l'opération explicite qui
     /// distingue un fork d'une simple copie du répertoire (laquelle partage le
@@ -9454,14 +9465,7 @@ impl SubstrateStore {
     /// Identité d'écrivain : [`EcrivainOuverture::Implicite`]. Pour la
     /// DÉCLARER, voir [`Self::create_pour_ecrivain`].
     pub fn create(path: impl AsRef<Path>) -> SubstrateResult<Self> {
-        let sub = SubstrateFile::create(path.as_ref())?;
-        Self::from_substrate_partage(
-            sub,
-            SyncMode::EveryCommit,
-            true,
-            DomaineOuverture::Creation,
-            EcrivainOuverture::Implicite,
-        )
+        Self::creer(path, SyncMode::EveryCommit, EcrivainOuverture::Implicite)
     }
 
     /// Crée un substrat neuf avec une identité d'écrivain INJECTÉE.
@@ -9474,25 +9478,53 @@ impl SubstrateStore {
         path: impl AsRef<Path>,
         ecrivain: EcrivainOuverture,
     ) -> SubstrateResult<Self> {
+        Self::creer(path, SyncMode::EveryCommit, ecrivain)
+    }
+
+    /// Point unique de CRÉATION : l'écrivain est résolu AVANT que le premier
+    /// fichier ne soit écrit.
+    ///
+    /// Pourquoi cet ordre (revue #494) : `SubstrateFile::create` pose
+    /// `substrate.meta`. Si l'identité était refusée APRÈS, le refus laissait
+    /// une base à moitié créée ; l'appelant corrigeait son identifiant, et la
+    /// base — désormais « existante » — se rouvrait en régime `Reouverture`,
+    /// sans `domaine.id` matérialisé : son identité de domaine changeait à
+    /// chaque réouverture. Un refus ne doit rien laisser derrière lui.
+    fn creer(
+        path: impl AsRef<Path>,
+        sync_mode: SyncMode,
+        ecrivain: EcrivainOuverture,
+    ) -> SubstrateResult<Self> {
+        let writer_id = ecrivain.resoudre()?;
         let sub = SubstrateFile::create(path.as_ref())?;
         Self::from_substrate_partage(
             sub,
-            SyncMode::EveryCommit,
+            sync_mode,
             true,
             DomaineOuverture::Creation,
-            ecrivain,
+            EcrivainOuverture::Id(writer_id),
         )
     }
 
     /// Open with an explicit sync mode — useful in benches.
     pub fn open_with_mode(path: impl AsRef<Path>, sync_mode: SyncMode) -> SubstrateResult<Self> {
+        Self::open_with_mode_pour_ecrivain(path, sync_mode, EcrivainOuverture::Implicite)
+    }
+
+    /// [`Self::open_with_mode`] avec une identité d'écrivain INJECTÉE — ce
+    /// qu'un store parent transmet à ses graphes nommés à la réouverture.
+    fn open_with_mode_pour_ecrivain(
+        path: impl AsRef<Path>,
+        sync_mode: SyncMode,
+        ecrivain: EcrivainOuverture,
+    ) -> SubstrateResult<Self> {
         let sub = SubstrateFile::open(path.as_ref())?;
         Self::from_substrate_partage(
             sub,
             sync_mode,
             true,
             DomaineOuverture::Reouverture,
-            EcrivainOuverture::Implicite,
+            ecrivain,
         )
     }
 
@@ -9503,14 +9535,7 @@ impl SubstrateStore {
     /// commit. Default user-facing entry points (`create`/`open`) keep
     /// `EveryCommit` — this is opt-in only.
     pub fn create_with_mode(path: impl AsRef<Path>, sync_mode: SyncMode) -> SubstrateResult<Self> {
-        let sub = SubstrateFile::create(path.as_ref())?;
-        Self::from_substrate_partage(
-            sub,
-            sync_mode,
-            true,
-            DomaineOuverture::Creation,
-            EcrivainOuverture::Implicite,
-        )
+        Self::creer(path, sync_mode, EcrivainOuverture::Implicite)
     }
 
     /// Explicit WAL fsync — see [`Writer::fsync_wal`]. Cheap durability
@@ -11228,10 +11253,16 @@ impl SubstrateStore {
                     };
                     // Lecture seule : l'enfant s'ouvre lui aussi en lecture seule —
                     // ni verrou exclusif, ni migration, ni tombstones chez lui.
+                    // En ecriture, l'enfant HERITE de l'ecrivain resolu pour
+                    // la racine (revue #494) — pas de l'identite du processus.
                     let ouverture = if lecture_seule {
                         SubstrateStore::open_read_only(&chemin)
                     } else {
-                        SubstrateStore::open_with_mode(&chemin, sync_mode)
+                        SubstrateStore::open_with_mode_pour_ecrivain(
+                            &chemin,
+                            sync_mode,
+                            EcrivainOuverture::Id(store.writer_id),
+                        )
                     };
                     match ouverture {
                         Ok(enfant) => {
@@ -29924,11 +29955,15 @@ impl GraphStoreMut for SubstrateStore {
             return Err(obrain_common::memory::arena::AllocError::OutOfMemory);
         }
         // Un repertoire deja peuple (graphe recree apres un drop interrompu)
-        // se rouvre ; sinon on cree.
+        // se rouvre ; sinon on cree. Dans les deux cas l'enfant HERITE de
+        // l'ecrivain du parent (revue #494) : ouvert `Implicite`, il signait
+        // ses estampilles de l'identite du PROCESSUS, pas de celle que
+        // l'appelant avait declaree a l'ouverture de la racine.
+        let ecrivain = EcrivainOuverture::Id(self.writer_id);
         let enfant = if chemin.join("substrate.meta").exists() {
-            SubstrateStore::open(&chemin)
+            SubstrateStore::open_pour_ecrivain(&chemin, ecrivain)
         } else {
-            SubstrateStore::create(&chemin)
+            SubstrateStore::create_pour_ecrivain(&chemin, ecrivain)
         };
         match enfant {
             Ok(enfant) => {
