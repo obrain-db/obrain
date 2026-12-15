@@ -113,6 +113,12 @@ libc = "0.2"
 # Abonné actif pour exécuter les avertissements `tracing` des chemins de nettoyage (Drop).
 tracing-subscriber.workspace = true
 
+# Diagnostic #347 : ses tests vivent dans la cible example. Sans `test = true`,
+# `cargo test --workspace` compile l'exemple mais ne lance pas ses tests.
+[[example]]
+name = "caracteriser_queue"
+test = true
+
 [[bench]]
 name = "wal_append"
 harness = false
