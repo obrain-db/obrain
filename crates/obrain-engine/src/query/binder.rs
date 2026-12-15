@@ -187,6 +187,28 @@ impl Binder {
                                 is_edge,
                             },
                         );
+                        // `WITH p AS q` : un chemin nommé garde ses colonnes cachées
+                        // (longueur, nœuds, arêtes) sous le nouvel alias.
+                        if let LogicalExpression::Variable(source) = &projection.expression {
+                            for (prefixe, type_cachee) in [
+                                ("_path_length_", LogicalType::Int64),
+                                ("_path_nodes_", LogicalType::Any),
+                                ("_path_edges_", LogicalType::Any),
+                            ] {
+                                if self.context.get(&format!("{prefixe}{source}")).is_some() {
+                                    let nom = format!("{prefixe}{alias}");
+                                    self.context.add_variable(
+                                        nom.clone(),
+                                        VariableInfo {
+                                            name: nom,
+                                            data_type: type_cachee,
+                                            is_node: false,
+                                            is_edge: false,
+                                        },
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
                 Ok(())
