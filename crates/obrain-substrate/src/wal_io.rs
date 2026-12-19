@@ -4482,11 +4482,27 @@ impl WalWriter {
         // No production wait, format change, or change to append coordination.
         #[cfg(feature = "points-de-crash")]
         crate::store::point_de_reprise("wal:truncate:after_size");
-        if matches!(guard.medium, WalMedium::File(_)) {
-            publier_ancre_sur(&self.ancre_path, nouvelle, 0)?;
+        // ── #499 : FERMER LA CHAÎNE AVANT DE JETER LE SEGMENT ───────────────
+        // `taille` est périmée dès qu'un pair publie. Sans exclusion PROUVÉE, un
+        // commit acquitté entre la mesure et `tronquer()` serait jeté hors de
+        // l'ancre (`base + taille`). Rend `None` si aucun pair ne peut exister.
+        let cloture = self.fermer_la_chaine_avant_troncature(&mut guard, taille)?;
+        #[cfg(feature = "points-de-crash")]
+        crate::store::point_de_reprise("wal:truncate:after_closure");
+        let jeter = (|| -> SubstrateResult<()> {
+            if matches!(guard.medium, WalMedium::File(_)) {
+                publier_ancre_sur(&self.ancre_path, nouvelle, 0)?;
+            }
+            self.rendre_durable_avant_troncature(&mut guard)?;
+            guard.tronquer()?;
+            Ok(())
+        })();
+        if let Err(e) = jeter {
+            if let Some((reg, i)) = cloture {
+                self.rouvrir_la_chaine(reg, i, taille);
+            }
+            return Err(e);
         }
-        self.rendre_durable_avant_troncature(&mut guard)?;
-        guard.tronquer()?;
         self.ancre.store(nouvelle, Ordering::Release);
         self.offset.store(0, Ordering::Release);
         // ── LA TRONCATURE EST ANNONCÉE (pièce 7) ────────────────────────────
@@ -4514,11 +4530,104 @@ impl WalWriter {
         {
             reg.fin_publiee().store(0, Ordering::Release);
             reg.ancre_partagee().fetch_max(nouvelle, Ordering::AcqRel);
+            if let Some((_, i)) = cloture {
+                // La tête reprend la valeur qu'elle avait sans fermeture ; les pairs
+                // réservés pendant la fermeture verront la génération changer et se
+                // ré-ancreront dans le nouveau segment (`attendre_la_publication`).
+                reg.tete_reservee().store(taille, Ordering::Release);
+                reg.effacer_reservation(i);
+            }
             let generation = reg.generation().fetch_add(1, Ordering::AcqRel) + 1;
             self.reg_generation_vue.store(generation, Ordering::Release);
             self.reg_fin_connue.store(0, Ordering::Release);
         }
         Ok(nouvelle)
+    }
+
+    /// ── #499 : LA SEULE EXCLUSION QUE LA TRONCATURE PUISSE PROUVER ──────────
+    ///
+    /// Le fence d'élection n'exclut que les AUTRES checkpointeurs ; un écrivain
+    /// pair n'écrit qu'après avoir RÉSERVÉ sa plage par un CAS sur `tete_reservee`
+    /// et vu `fin_publiee` atteindre son début. Fermer la chaîne, c'est donc
+    /// réserver nous-mêmes, par le même CAS, une plage démesurée qui commence
+    /// EXACTEMENT à `taille` :
+    /// * si le CAS réussit, aucune réservation n'existe au-delà de la taille
+    ///   mesurée, et toute réservation ultérieure commence au-delà de la clôture :
+    ///   son écrivain attend une publication qui ne viendra qu'avec la génération
+    ///   suivante, donc il écrira dans le NOUVEAU segment ;
+    /// * si le CAS échoue, un pair a réservé après la mesure : son commit peut
+    ///   être acquitté, la troncature est DIFFÉRÉE.
+    ///
+    /// La clôture est ANNONCÉE dans notre emplacement de présence : un pair qui
+    /// attend plus que `DELAI_TETE_BLOQUEE` nous trouve VIVANT et ne ré-ancre pas
+    /// la chaîne sous nous (sans annonce, il la ré-ancrerait et écrirait dans
+    /// l'ancien segment).
+    ///
+    /// ── CE QUI N'EST PAS COUVERT, ET EST REFUSÉ PLUTÔT QUE SUPPOSÉ ─────────
+    /// Registre indisponible, table de présence pleine, tête différente de la
+    /// taille (écriture hors chaîne, réservation orpheline), ou octets apparus
+    /// après la fermeture : `TroncatureDifferee`. Un écrivain qui IGNORE la
+    /// chaîne (binaire antérieur au registre, ou repli `statx` d'un pair dont le
+    /// registre a échoué) n'est vu que s'il a écrit avant la seconde mesure : ce
+    /// cas reste NON prouvé, et c'est une limite déclarée.
+    fn fermer_la_chaine_avant_troncature<'r>(
+        &'r self,
+        guard: &mut WriterInner,
+        taille: u64,
+    ) -> SubstrateResult<Option<(&'r RegistreAppend, usize)>> {
+        /// Plage de clôture : assez grande pour qu'aucune réservation ultérieure
+        /// ne puisse retomber dans l'ancien segment, assez petite pour que
+        /// `tete + len` ne déborde jamais.
+        const CLOTURE: u64 = 1 << 62;
+        if guard.coordination == CoordinationAppend::Aucune
+            || !matches!(guard.medium, WalMedium::File(_))
+        {
+            // Verrou de répertoire EXCLUSIF, ou WAL en mémoire : pas de pair.
+            return Ok(None);
+        }
+        let refus = |tete: u64, raison: &'static str| SubstrateError::TroncatureDifferee {
+            taille,
+            tete,
+            raison,
+        };
+        let Some(reg) = self.registre(guard) else {
+            return Err(refus(u64::MAX, "registre d'append partagé indisponible"));
+        };
+        let i = self.emplacement_registre.load(Ordering::Acquire);
+        if i == usize::MAX {
+            return Err(refus(
+                reg.tete_reservee().load(Ordering::Acquire),
+                "aucun emplacement de présence pour annoncer la clôture",
+            ));
+        }
+        reg.annoncer_reservation(i, taille);
+        if let Err(tete) = reg.tete_reservee().compare_exchange(
+            taille,
+            taille + CLOTURE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            reg.effacer_reservation(i);
+            return Err(refus(tete, "un pair a réservé après la mesure de taille"));
+        }
+        // Seconde mesure : des octets apparus depuis la première viennent d'un
+        // écrivain hors chaîne. Ils ne sont pas couverts par l'ancre : on rouvre.
+        let apres = guard.taille_reelle()?;
+        if apres != taille {
+            self.rouvrir_la_chaine(reg, i, taille);
+            return Err(refus(apres, "octets écrits hors chaîne après la mesure"));
+        }
+        Ok(Some((reg, i)))
+    }
+
+    /// Rouvre une chaîne fermée SANS troncature (refus ou échec d'E/S) : la tête
+    /// revient à `taille`, et la génération est annoncée pour que les pairs
+    /// réservés au-delà de la clôture se ré-ancrent sur la taille réelle au lieu
+    /// d'attendre une publication qui ne viendra jamais.
+    fn rouvrir_la_chaine(&self, reg: &RegistreAppend, i: usize, taille: u64) {
+        reg.tete_reservee().store(taille, Ordering::Release);
+        reg.effacer_reservation(i);
+        self.annoncer_reancrage(reg);
     }
 
     /// Relève le PLANCHER du segment courant à sa taille réelle.

@@ -263,7 +263,27 @@ fn checkpoint_sous_fence(
     // LSN, et `at_lsn` ci-dessous mentirait.
     let ancienne_ancre = wal.ancre();
     let taille_segment = wal.offset();
-    wal.truncate()?;
+    // #499 : une troncature dont l'exclusion des écrivains n'est pas prouvée est
+    // DIFFÉRÉE comme MP-8 (`tx = 0` : aucune transaction ne borne, c'est la chaîne
+    // de réservation qui n'a pas pu être fermée). Le méta écrit en (2) annonce
+    // `last_wal_offset = 0` sur un WAL intact : c'est l'état d'un arrêt entre (2)
+    // et (3), que le rejeu idempotent couvre déjà.
+    match wal.truncate() {
+        Ok(_) => {}
+        Err(SubstrateError::TroncatureDifferee { taille, tete, raison }) => {
+            tracing::warn!(
+                taille,
+                tete,
+                raison,
+                "checkpoint DIFFÉRÉ : la troncature n'a pas pu exclure les écrivains"
+            );
+            return Err(SubstrateError::CheckpointDiffere {
+                offset: taille,
+                tx: 0,
+            });
+        }
+        Err(e) => return Err(e),
+    }
     // ── SOUS GROUP COMMIT, LE SEGMENT ABANDONNÉ EST PLUS GRAND QUE `offset()` ──
     // `truncate` VIDE d'abord le tampon du group commit (sinon l'ancre avancerait
     // d'une taille qui ne compte pas les frames en attente, et leurs LSN seraient
