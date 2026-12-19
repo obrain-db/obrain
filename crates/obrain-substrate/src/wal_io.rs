@@ -5967,6 +5967,27 @@ mod tests {
         verifier_e5("E5", &r);
     }
 
+    /// #499 E5, voie RESTAURATION : après le refus du raccourcissement, l'ancre
+    /// disque doit revenir à l'ancienne (B, P), et les appends suivants doivent
+    /// rester contigus et croissants. ROUGE ATTENDU sur cde422d (aucune restauration :
+    /// l'ancre reste N = 133). Ce témoin ne prouve PAS la durabilité de la
+    /// restauration (il faudrait une injection d'échec de la synchronisation du
+    /// répertoire, non disponible en processus) ; il ne couvre ni E6 ni le crash.
+    #[test]
+    fn e5_restauration_retablit_l_ancienne_ancre() {
+        let r = scenario_e5(true);
+        assert!(r.troncature.starts_with("Err"), "{}", r.troncature);
+        assert_eq!(
+            r.ancre_disque,
+            Some(AncreDurable {
+                ancre: ANCRE_INITIALE,
+                plancher: 0,
+            }),
+            "l'ancienne ancre (B, P) n'est pas restaurée"
+        );
+        verifier_e5("restauration", &r);
+    }
+
     #[test]
     fn truncate_resets_offset() {
         let dir = tempdir().unwrap();
