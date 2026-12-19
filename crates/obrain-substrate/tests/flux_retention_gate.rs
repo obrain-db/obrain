@@ -79,8 +79,8 @@ fn child_entry() {
             }
             "CHECKPOINT" => {
                 assert_eq!(role, "checkpoint");
+                // The parent asserts the outcome: Fait or Differe are both legal.
                 let outcome = store.as_ref().unwrap().checkpoint_elu().unwrap();
-                assert!(outcome.fait(), "{outcome:?}");
                 reply(format!("CHECKPOINT {outcome:?}"));
             }
             "READ" => reply(format!(
@@ -291,32 +291,12 @@ fn allocation_a_b_ack_b_a_and_real_subscriber_restart() {
     b.stop();
 }
 
-#[test]
-fn checkpoint_size_boundary_can_erase_a_later_ack() {
-    checkpoint_race(false);
-}
-
-/// Red contract gate, explicitly invoked when collecting the blocker receipt.
-#[test]
-#[ignore = "known checkpoint/append race on #499; run explicitly to qualify the contract"]
-fn checkpoint_boundary_must_not_silently_drop_ack() {
-    checkpoint_race(true);
-}
-
-fn checkpoint_race(require_safe: bool) {
-    let temp = fixture();
-    let wal = temp.path().join("substrate.wal");
-    let marker = temp.path().join("paused");
-    let resume = temp.path().join("resume");
-    let pause = format!(
-        "wal:truncate:after_size:{}:{}",
-        marker.display(),
-        resume.display()
-    );
-    let mut writer = Peer::spawn(temp.path(), "writer", 3, None);
-    writer.ids("BEGIN");
-    writer.ids("COMMIT");
-    let mut checkpointer = Peer::spawn(temp.path(), "checkpoint", 0, Some(&pause));
+/// Paused checkpoint child plus the rendezvous files. Holds the fence.
+fn paused_checkpoint(temp: &Path, point: &str) -> (Peer, std::path::PathBuf) {
+    let marker = temp.join(format!("paused-{}", point.replace(':', "_")));
+    let resume = temp.join(format!("resume-{}", point.replace(':', "_")));
+    let pause = format!("{point}:{}:{}", marker.display(), resume.display());
+    let mut checkpointer = Peer::spawn(temp, "checkpoint", 0, Some(&pause));
     checkpointer.send("CHECKPOINT");
     let deadline = Instant::now() + TIMEOUT;
     while !marker.exists() {
@@ -328,89 +308,122 @@ fn checkpoint_race(require_safe: bool) {
         checkpointer.process.id().to_string()
     );
     assert!(
-        ElectionCheckpoint::tenter(&wal).is_none(),
+        ElectionCheckpoint::tenter(&temp.join("substrate.wal")).is_none(),
         "native election is held"
     );
+    (checkpointer, resume)
+}
 
-    // Candidate copy is complete and durable up to the exact sampled boundary.
-    let bytes = std::fs::read(&wal).unwrap();
-    assert!(bytes.len() < 65_536, "bounded fixture");
-    let archive = temp.path().join("candidate.wal");
-    std::fs::write(&archive, &bytes).unwrap();
-    std::fs::File::open(&archive).unwrap().sync_all().unwrap();
-    std::fs::File::open(temp.path())
-        .unwrap()
-        .sync_all()
-        .unwrap();
+/// Durable cursor at the current end of the stream, confirmed by a subscriber.
+fn confirm_current_end(temp: &Path) -> obrain_substrate::flux_commits::CurseurFlux {
+    let wal = temp.join("substrate.wal");
     let captured = lot(FluxCommits::new(&wal).lire(None).unwrap()).suivant;
-    let base_before = lire_ancre_durable(&wal).unwrap().ancre;
-    AbonneDurable::ouvrir(&wal, temp.path().join("consumer.cursor"))
+    AbonneDurable::ouvrir(&wal, temp.join("consumer.cursor"))
         .unwrap()
         .confirmer(captured)
         .unwrap();
+    captured
+}
 
-    // The checkpoint fence must NOT be assumed to exclude this peer.
+/// #499 red/green. A peer acknowledges a commit after the elected checkpoint
+/// measured the segment and before it truncates. Before the fix the commit is
+/// discarded and the durable cursor reads an empty `AJour` batch (5de43c5,
+/// exit 101). The checkpoint must instead be deferred, leaving the commit
+/// readable from the same cursor, also after a real process restart.
+#[test]
+fn ack_after_size_defers_truncation_and_stays_readable() {
+    let temp = fixture();
+    let wal = temp.path().join("substrate.wal");
+    let mut writer = Peer::spawn(temp.path(), "writer", 3, None);
+    writer.ids("BEGIN");
+    writer.ids("COMMIT");
+    let (mut checkpointer, resume) = paused_checkpoint(temp.path(), "wal:truncate:after_size");
+    let captured = confirm_current_end(temp.path());
+    let base_before = lire_ancre_durable(&wal).unwrap().ancre;
+
     let ids = writer.ids("BEGIN");
     assert_eq!(writer.ids("COMMIT"), ids);
-    let committed = lot(FluxCommits::new(&wal).lire(Some(captured)).unwrap());
-    assert_eq!(committed.commits.len(), 1);
-    assert_eq!(committed.commits[0].tx, ids[0]);
     let size_after_ack = std::fs::metadata(&wal).unwrap().len();
-    eprintln!(
-        "[gate] elected pid={} writer pid={} sampled={} after_ack={} base_before={} cursor={captured:?} ACK={:?}",
-        checkpointer.process.id(),
-        writer.process.id(),
-        bytes.len(),
-        size_after_ack,
-        base_before,
-        committed.commits
-    );
 
     std::fs::write(&resume, b"resume").unwrap();
-    eprintln!("[gate] {}", checkpointer.receive("CHECKPOINT"));
+    let outcome = checkpointer.receive("CHECKPOINT");
     let size_after_checkpoint = std::fs::metadata(&wal).unwrap().len();
     let base_after = lire_ancre_durable(&wal).unwrap().ancre;
-    assert!(size_after_checkpoint < size_after_ack);
-    assert_eq!(
-        base_after, captured.lsn,
-        "anchor used the sampled size, not the later ACK"
-    );
-    assert_eq!(std::fs::read(&archive).unwrap(), bytes);
-    assert!(
-        lot(FluxCommits::new(&archive).lire(None).unwrap())
-            .commits
-            .iter()
-            .all(|c| c.tx != ids[0])
-    );
     let after = FluxCommits::new(&wal).lire(Some(captured)).unwrap();
-    let continuity_safe = match &after {
-        Lecture::Resync(_) => true,
-        Lecture::Lot(batch) => batch.commits.iter().any(|event| event.tx == ids[0]),
-    };
     eprintln!(
-        "[gate] truncated_to={size_after_checkpoint} base_after={base_after} after={after:?}"
+        "[gate] outcome={outcome} size {size_after_ack}->{size_after_checkpoint} base {base_before}->{base_after} after={after:?}"
     );
-    // This asserts the observed defect, not the desired retention contract.
-    // A proposed archive+boundary would silently skip this acknowledged commit.
     assert!(
-        lot(after).commits.is_empty(),
-        "the acknowledged event disappeared"
+        outcome.starts_with("Differe"),
+        "truncation without proven writer exclusion: {outcome}"
     );
-    // Kill and wait, not mere handle recreation. No process destructor flush.
+    assert_eq!(size_after_checkpoint, size_after_ack, "nothing truncated");
+    assert_eq!(base_after, base_before, "no anchor published");
+    let batch = lot(after);
+    assert!(
+        batch.commits.iter().any(|event| event.tx == ids[0]),
+        "ACK tx={} must stay readable from durable cursor {captured:?}",
+        ids[0]
+    );
+
     drop(writer);
     drop(checkpointer);
     let reopened_writer = Peer::spawn(temp.path(), "writer", 4, None);
     let mut restarted_subscriber = Peer::spawn(temp.path(), "subscriber", 0, None);
     let persisted = restarted_subscriber.command("READ");
     eprintln!("[gate] after real writer/subscriber restart: {persisted}");
-    assert!(persisted.contains("commits: []"));
+    assert!(
+        persisted.contains(&format!("tx: {}", ids[0])),
+        "after restart: {persisted}"
+    );
     restarted_subscriber.stop();
     reopened_writer.stop();
-    if require_safe {
-        assert!(
-            continuity_safe,
-            "retention contract violated: ACK tx={} LSN={} disappeared; durable cursor {} resumed AJour without Resync, also after process restart",
-            ids[0], committed.commits[0].lsn, captured.lsn
-        );
-    }
+}
+
+/// Once the chain is closed, a peer commit is held (not written into the
+/// segment about to be discarded) and lands in the new segment after the
+/// truncation: readable from the cursor confirmed before the checkpoint.
+#[test]
+fn closed_chain_holds_peer_then_relocates_it_after_truncation() {
+    let temp = fixture();
+    let wal = temp.path().join("substrate.wal");
+    let mut writer = Peer::spawn(temp.path(), "writer", 3, None);
+    writer.ids("BEGIN");
+    writer.ids("COMMIT");
+    let (mut checkpointer, resume) =
+        paused_checkpoint(temp.path(), "wal:truncate:after_closure");
+    let captured = confirm_current_end(temp.path());
+    let size_closed = std::fs::metadata(&wal).unwrap().len();
+
+    // BEGIN appends its pending declaration: it must wait for the new segment.
+    writer.send("BEGIN");
+    // Well beyond DELAI_TETE_BLOQUEE: a live closure must not be re-anchored.
+    assert!(
+        writer.output.recv_timeout(Duration::from_millis(500)).is_err(),
+        "peer appended through a closed chain"
+    );
+    assert_eq!(std::fs::metadata(&wal).unwrap().len(), size_closed);
+
+    std::fs::write(&resume, b"resume").unwrap();
+    let outcome = checkpointer.receive("CHECKPOINT");
+    assert!(outcome.starts_with("Fait"), "{outcome}");
+    let ids: Vec<u64> = writer
+        .receive("BEGIN")
+        .split_whitespace()
+        .map(|n| n.parse().unwrap())
+        .collect();
+    assert_eq!(writer.ids("COMMIT"), ids);
+    let base_after = lire_ancre_durable(&wal).unwrap().ancre;
+    assert_eq!(base_after, captured.lsn, "anchor covers exactly the closed segment");
+    let after = FluxCommits::new(&wal).lire(Some(captured)).unwrap();
+    eprintln!("[gate] outcome={outcome} base_after={base_after} after={after:?}");
+    let batch = lot(after);
+    let event = batch
+        .commits
+        .iter()
+        .find(|event| event.tx == ids[0])
+        .expect("held commit readable after truncation");
+    assert!(event.lsn >= base_after, "held commit lands in the new segment");
+    writer.stop();
+    checkpointer.stop();
 }
