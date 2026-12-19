@@ -390,8 +390,7 @@ fn closed_chain_holds_peer_then_relocates_it_after_truncation() {
     let mut writer = Peer::spawn(temp.path(), "writer", 3, None);
     writer.ids("BEGIN");
     writer.ids("COMMIT");
-    let (mut checkpointer, resume) =
-        paused_checkpoint(temp.path(), "wal:truncate:after_closure");
+    let (mut checkpointer, resume) = paused_checkpoint(temp.path(), "wal:truncate:after_closure");
     let captured = confirm_current_end(temp.path());
     let size_closed = std::fs::metadata(&wal).unwrap().len();
 
@@ -399,7 +398,10 @@ fn closed_chain_holds_peer_then_relocates_it_after_truncation() {
     writer.send("BEGIN");
     // Well beyond DELAI_TETE_BLOQUEE: a live closure must not be re-anchored.
     assert!(
-        writer.output.recv_timeout(Duration::from_millis(500)).is_err(),
+        writer
+            .output
+            .recv_timeout(Duration::from_millis(500))
+            .is_err(),
         "peer appended through a closed chain"
     );
     assert_eq!(std::fs::metadata(&wal).unwrap().len(), size_closed);
@@ -414,7 +416,10 @@ fn closed_chain_holds_peer_then_relocates_it_after_truncation() {
         .collect();
     assert_eq!(writer.ids("COMMIT"), ids);
     let base_after = lire_ancre_durable(&wal).unwrap().ancre;
-    assert_eq!(base_after, captured.lsn, "anchor covers exactly the closed segment");
+    assert_eq!(
+        base_after, captured.lsn,
+        "anchor covers exactly the closed segment"
+    );
     let after = FluxCommits::new(&wal).lire(Some(captured)).unwrap();
     eprintln!("[gate] outcome={outcome} base_after={base_after} after={after:?}");
     let batch = lot(after);
@@ -423,7 +428,10 @@ fn closed_chain_holds_peer_then_relocates_it_after_truncation() {
         .iter()
         .find(|event| event.tx == ids[0])
         .expect("held commit readable after truncation");
-    assert!(event.lsn >= base_after, "held commit lands in the new segment");
+    assert!(
+        event.lsn >= base_after,
+        "held commit lands in the new segment"
+    );
     writer.stop();
     checkpointer.stop();
 }

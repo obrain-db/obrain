@@ -270,7 +270,11 @@ fn checkpoint_sous_fence(
     // et (3), que le rejeu idempotent couvre déjà.
     match wal.truncate() {
         Ok(_) => {}
-        Err(SubstrateError::TroncatureDifferee { taille, tete, raison }) => {
+        Err(SubstrateError::TroncatureDifferee {
+            taille,
+            tete,
+            raison,
+        }) => {
             tracing::warn!(
                 taille,
                 tete,
