@@ -1,0 +1,833 @@
+//! # Flux de commits durables inter-processus (PROTOTYPE BORNÉ)
+//!
+//! Donne à un processus qui n'écrit pas (un « résolveur » coopérant) la liste
+//! ORDONNÉE des transactions COMMITÉES et DURABLES d'un WAL partagé, avec un
+//! curseur qui survit à son propre redémarrage.
+//!
+//! ## Ce que ce module N'EST PAS
+//!
+//! * Ce n'est PAS le `MutationBus` (obrain-reactive) : celui-ci est un bus
+//!   local au processus, émis à l'écriture, AVANT le commit — une transaction
+//!   annulée y produit `NodeCreated` puis `NodeDeleted`, et un pair d'un autre
+//!   processus n'y envoie rien. Sa sémantique n'est pas touchée.
+//! * Ce n'est PAS le CDC d'audit (`obrain-engine::cdc`) : journal en mémoire,
+//!   par processus.
+//! * Ce n'est PAS un contenu de mutation. Un événement dit « la transaction à
+//!   ce LSN est commitée et durable » ; le résolveur RELIT l'état dans la base.
+//!   Les listes `noeuds` / `aretes` / `proprietes` sont des INDICES (voir
+//!   [`CommitDurable`]).
+//!
+//! ## Autorité
+//!
+//! Le WAL durable EST l'autorité. Un événement est un `TxCommit` (opcode 0x58)
+//! lu dans le fichier. Aucun fichier de notification, aucun signal, n'est une
+//! source de vérité : le réveil (voir [`FluxCommits::attendre`]) est un simple
+//! sondage de la taille du fichier, et un réveil perdu ne perd rien puisque le
+//! curseur, lui, dit où reprendre.
+//!
+//! ## Frontière durable
+//!
+//! Un lecteur d'un autre processus peut voir une trame ÉCRITE mais pas encore
+//! `fsync`ée (le pair l'acquittera un instant plus tard). Publier à ce moment
+//! serait annoncer un commit qu'une coupure de courant pourrait reprendre. Le
+//! flux fait donc, APRÈS avoir lu les octets et AVANT de rien publier, un
+//! `sync_all` sur le fichier du WAL (même inode que celui des écrivains : le
+//! `fsync` couvre toutes les pages sales du fichier, quel que soit le
+//! descripteur qui les a écrites ; sur macOS `sync_all` est `F_FULLFSYNC`).
+//! Tout ce qui est publié est donc ≤ la frontière durable. Le chemin chaud des
+//! écrivains n'est pas modifié.
+//!
+//! ## Curseur : un LSN, jamais un offset
+//!
+//! `lsn = ancre + position` ; l'ancre survit à la troncature d'un checkpoint
+//! (`WalWriter::truncate` : `nouvelle = base + taille`). Le LSN est donc
+//! monotone d'un segment à l'autre, alors que l'OFFSET repart de 0 après chaque
+//! checkpoint (un curseur en octets serait réutilisé et saute en silence).
+//! Le curseur porte aussi l'EMPREINTE (CRC) de la trame qui le précède, pour
+//! refuser un curseur qui viendrait d'un autre journal ou d'un journal recréé.
+//!
+//! ## Ordre et absence de trou
+//!
+//! Les événements sortent dans l'ordre des LSN. La lecture S'ARRÊTE à la
+//! première anomalie (queue incomplète, trou de zéros, trame illisible) et ne
+//! l'enjambe JAMAIS : un trou peut être la plage réservée d'un pair qui n'a
+//! pas encore écrit — la sauter perdrait son commit. (Le rejeu du store, lui,
+//! saute les trous : c'est correct à l'ouverture, faux pour un flux vivant.)
+//!
+//! ## Historique non retenu : resynchronisation EXPLICITE
+//!
+//! Un checkpoint tronque le WAL. Un curseur plus ancien que le segment retenu
+//! ne peut pas dire si des commits ont disparu : [`Lecture::Resync`], jamais un
+//! saut silencieux. Le résolveur se réconcilie alors sur l'état de la base,
+//! en capturant [`Resync::reprise`] AVANT de relire l'état.
+//!
+//! ## Livraison : au moins une fois, identité = LSN du `TxCommit`
+//!
+//! [`AbonneDurable::confirmer`] persiste le curseur APRÈS traitement. Un crash
+//! entre le traitement et la confirmation réémet : l'identité
+//! [`CommitDurable::lsn`] sert de clé d'idempotence. L'identifiant `tx` n'est
+//! PAS une identité (hors écriture partagée il repart à 2 à chaque démarrage).
+//!
+//! ## Limites connues (non testées ou hors périmètre)
+//!
+//! * Seuls les `TxCommit` sont des événements. Les commits d'écriture non
+//!   transactionnelle (`FLAG_COMMIT` d'autres opcodes, `flush`) n'en sont pas.
+//! * Chaque lecture relit le segment retenu depuis son début (≤ taille d'un
+//!   checkpoint) : correct, pas optimisé.
+//! * Un trou permanent (pair mort après réservation) bloque le flux sur
+//!   [`Arret::TrouEnAttente`] ; il n'y a pas de saut explicite dans ce lot.
+//! * Les blobs / vecteurs de l'écriture multi-écrivain ne sont pas qualifiés
+//!   ici ; un événement n'en dit rien.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::wal::{WAL_HEADER_SIZE, WalPayload, WalRecord};
+use crate::wal_io::lire_ancre_durable;
+
+/// Position dans le flux logique des LSN, plus l'empreinte de la trame qui
+/// la précède. `Eq` sur les deux champs : deux curseurs égaux désignent le
+/// même point du MÊME journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CurseurFlux {
+    /// Premier LSN pas encore consommé : tout `TxCommit` dont la trame
+    /// commence avant lui a été livré.
+    pub lsn: u64,
+    /// CRC (champ de la trame) de la trame qui se termine exactement à `lsn`,
+    /// ou 0 si on ne la connaît pas (curseur au début du segment retenu).
+    pub empreinte: u32,
+}
+
+/// Un commit durable, tel que lu dans le WAL.
+///
+/// `lsn` et `fin` sont AUTORITAIRES. `noeuds`, `aretes` et `proprietes` sont
+/// des INDICES : ce que le segment retenu montrait déclaré en attente par
+/// `tx` avant ce commit. Ils peuvent être incomplets (déclaration emportée par
+/// un checkpoint ; propriété écrite sans `TxProprieteAvant`) ou, si un même
+/// numéro `tx` a été réutilisé après un redémarrage hors écriture partagée,
+/// trop larges. Le résolveur relit l'état ; il ne s'y fie pas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitDurable {
+    /// LSN de la trame `TxCommit` : l'IDENTITÉ de l'événement (clé d'idempotence).
+    pub lsn: u64,
+    /// LSN qui suit la trame : le curseur à confirmer après traitement.
+    pub fin: u64,
+    /// Numéro de transaction (informatif, pas une identité).
+    pub tx: u64,
+    /// Nœuds déclarés en attente puis publiés par ce commit (indice).
+    pub noeuds: Vec<u32>,
+    /// Arêtes déclarées en attente puis publiées par ce commit (indice).
+    pub aretes: Vec<u64>,
+    /// `(entity_kind, id, clé)` des propriétés dont la valeur d'avant a été
+    /// journalisée par `tx` (indice).
+    pub proprietes: Vec<(u8, u64, String)>,
+}
+
+/// Pourquoi une lecture s'est arrêtée avant la fin du fichier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arret {
+    /// Fin propre : tout ce que le fichier contient est lu.
+    AJour,
+    /// Le fichier s'arrête au milieu d'une trame (écriture en vol ou crash).
+    QueueIncomplete { lsn: u64 },
+    /// Plage de zéros suivie de données : un pair a réservé sans avoir écrit
+    /// (ou est mort). Le flux n'avance pas au-delà.
+    TrouEnAttente { lsn: u64, octets: u64 },
+    /// Trame entière mais illisible (CRC) : jamais enjambée.
+    TrameIllisible { lsn: u64 },
+}
+
+/// Un lot de commits, dans l'ordre des LSN, tous ≤ la frontière durable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LotFlux {
+    pub commits: Vec<CommitDurable>,
+    /// Où reprendre : tout `TxCommit` futur commence à ou après ce LSN.
+    pub suivant: CurseurFlux,
+    pub arret: Arret,
+}
+
+/// Pourquoi le curseur demandé ne peut pas être honoré.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RaisonResync {
+    /// Le segment retenu commence après le curseur : un checkpoint a tronqué
+    /// l'historique, des commits ont pu disparaître sans trace.
+    HistoriqueNonRetenu,
+    /// Le curseur dépasse la fin du journal (journal recréé ou raccourci).
+    CurseurAuDelaDeLaFin,
+    /// Le curseur tombe au milieu d'une trame : il ne vient pas de ce journal.
+    CurseurNonAligne,
+    /// La trame qui précède le curseur n'est plus celle que le curseur a vue.
+    CurseurPerime,
+}
+
+/// Réponse « je ne peux pas continuer sans que tu te réconcilies ».
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Resync {
+    pub raison: RaisonResync,
+    pub demande: CurseurFlux,
+    /// Premier LSN retenu par le segment courant.
+    pub plus_ancien_retenu: u64,
+    /// Point de reprise APRÈS réconciliation. À capturer AVANT de relire l'état
+    /// de la base : un commit entre les deux est alors relu deux fois
+    /// (idempotent), jamais zéro.
+    pub reprise: CurseurFlux,
+}
+
+/// Résultat d'une lecture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lecture {
+    Lot(LotFlux),
+    Resync(Resync),
+}
+
+/// Erreurs qui ne sont PAS des conditions du flux (E/S, format).
+#[derive(Debug, thiserror::Error)]
+pub enum ErreurFlux {
+    #[error("flux de commits : E/S sur {chemin:?} : {source}")]
+    Es {
+        chemin: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    /// Trame d'un binaire plus récent : on refuse de la deviner.
+    #[error("flux de commits : opcode WAL inconnu 0x{kind:02X} au LSN {lsn}")]
+    OpcodeInconnu { kind: u8, lsn: u64 },
+    /// Le LSN écrit dans la trame n'est pas `base + position` : le journal ne
+    /// ressemble pas à ce que le format promet.
+    #[error("flux de commits : LSN incohérent (attendu {attendu}, lu {lu})")]
+    LsnIncoherent { attendu: u64, lu: u64 },
+    /// Journal vide ou commençant par un trou, et pas d'ancre lisible.
+    #[error(
+        "flux de commits : base du segment indéterminable (journal sans première trame ni ancre)"
+    )]
+    BaseIndeterminable,
+    #[error("flux de commits : fichier de curseur illisible ({0})")]
+    CurseurIllisible(String),
+}
+
+/// Lecteur du flux d'un WAL. Sans état : le curseur est dans l'appel.
+#[derive(Debug, Clone)]
+pub struct FluxCommits {
+    wal: PathBuf,
+}
+
+fn err_es(chemin: &Path) -> impl FnOnce(std::io::Error) -> ErreurFlux + '_ {
+    move |source| ErreurFlux::Es {
+        chemin: chemin.to_path_buf(),
+        source,
+    }
+}
+
+/// En-tête entièrement nul = trou, pas une trame (le `kind` 0 n'existe pas).
+fn debut_de_trou(o: &[u8]) -> bool {
+    o.len() >= WAL_HEADER_SIZE && o[0..5] == [0; 5] && o[24..28] == [0; 4]
+}
+
+fn crc_de_trame(trame: &[u8]) -> u32 {
+    u32::from_le_bytes([trame[24], trame[25], trame[26], trame[27]])
+}
+
+impl FluxCommits {
+    /// `wal` : chemin du fichier `substrate.wal`. Ne crée rien, n'ouvre rien en
+    /// écriture.
+    #[must_use]
+    pub fn new(wal: impl Into<PathBuf>) -> Self {
+        Self { wal: wal.into() }
+    }
+
+    /// Chemin du WAL suivi.
+    #[must_use]
+    pub fn wal(&self) -> &Path {
+        &self.wal
+    }
+
+    /// Taille actuelle du fichier (0 s'il n'existe pas). Sert au réveil.
+    fn taille(&self) -> u64 {
+        std::fs::metadata(&self.wal).map_or(0, |m| m.len())
+    }
+
+    /// Lit les commits durables à partir de `depuis`.
+    ///
+    /// `None` : premier abonné, « tout ce qui est retenu » — aucune continuité
+    /// n'est revendiquée. `Some(c)` : continuité depuis `c` ; si le journal ne
+    /// peut pas la garantir, [`Lecture::Resync`].
+    pub fn lire(&self, depuis: Option<CurseurFlux>) -> Result<Lecture, ErreurFlux> {
+        // 1. Les octets, puis 2. leur durabilité, DANS CET ORDRE : tout octet
+        //    lu a été écrit avant le `sync_all`, donc est couvert par lui.
+        let mut octets = Vec::new();
+        match File::open(&self.wal) {
+            Ok(mut f) => {
+                f.read_to_end(&mut octets).map_err(err_es(&self.wal))?;
+                f.sync_all().map_err(err_es(&self.wal))?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(err_es(&self.wal)(e)),
+        }
+
+        // 3. La base du segment : le LSN de la première trame (auto-décrit,
+        //    sans course avec le side-car d'ancre qu'une troncature publie
+        //    AVANT de tronquer) ; à défaut, l'ancre.
+        let base = if octets.len() >= WAL_HEADER_SIZE && !debut_de_trou(&octets) {
+            match WalRecord::decode(&octets) {
+                Ok((rec, _)) => rec.lsn,
+                Err(crate::SubstrateError::WalOpcodeInconnu { kind, .. }) => {
+                    // Le LSN est dans l'en-tête, lisible sans décoder.
+                    let lsn = u64::from_le_bytes(octets[8..16].try_into().expect("8 octets"));
+                    return Err(ErreurFlux::OpcodeInconnu { kind, lsn });
+                }
+                Err(_) => self.base_depuis_ancre()?,
+            }
+        } else {
+            self.base_depuis_ancre()?
+        };
+
+        // 4. Balayage séquentiel, sans jamais enjamber une anomalie.
+        let mut pos: usize = 0;
+        let mut commits = Vec::new();
+        let mut en_attente: HashMap<u64, Hints> = HashMap::new();
+        let mut arret = Arret::AJour;
+        let mut crc_precedent: u32 = 0;
+        // Le curseur est-il tombé sur une frontière de trame ?
+        let mut frontiere_trouvee = depuis.is_none();
+        let mut empreinte_vue: Option<u32> = None;
+
+        loop {
+            let lsn_courant = base + pos as u64;
+            if let Some(c) = depuis
+                && c.lsn == lsn_courant
+            {
+                frontiere_trouvee = true;
+                empreinte_vue = Some(crc_precedent);
+            }
+            let reste = &octets[pos..];
+            if reste.is_empty() {
+                break;
+            }
+            if reste.len() < WAL_HEADER_SIZE {
+                if reste.iter().any(|b| *b != 0) {
+                    arret = Arret::QueueIncomplete { lsn: lsn_courant };
+                }
+                break;
+            }
+            if debut_de_trou(reste) {
+                let zeros = reste.iter().position(|b| *b != 0);
+                match zeros {
+                    // Zéros jusqu'au bout : pré-allocation, fin normale.
+                    None => {}
+                    Some(n) => {
+                        arret = Arret::TrouEnAttente {
+                            lsn: lsn_courant,
+                            octets: n as u64,
+                        };
+                    }
+                }
+                break;
+            }
+            match WalRecord::decode(reste) {
+                Ok((rec, utilise)) => {
+                    if rec.lsn != lsn_courant {
+                        return Err(ErreurFlux::LsnIncoherent {
+                            attendu: lsn_courant,
+                            lu: rec.lsn,
+                        });
+                    }
+                    let fin = lsn_courant + utilise as u64;
+                    // Un curseur strictement à l'intérieur de cette trame.
+                    if let Some(c) = depuis
+                        && c.lsn > lsn_courant
+                        && c.lsn < fin
+                    {
+                        return Ok(Lecture::Resync(self.resync(
+                            RaisonResync::CurseurNonAligne,
+                            c,
+                            base,
+                            lsn_courant,
+                            crc_precedent,
+                        )));
+                    }
+                    let crc = crc_de_trame(&reste[..utilise]);
+                    match rec.payload {
+                        WalPayload::TxNoeudEnAttente { tx, node_id } => {
+                            en_attente.entry(tx).or_default().noeuds.push(node_id);
+                        }
+                        WalPayload::TxAreteEnAttente { tx, edge_id } => {
+                            en_attente.entry(tx).or_default().aretes.push(edge_id);
+                        }
+                        WalPayload::TxProprieteAvant {
+                            tx,
+                            entity_kind,
+                            id,
+                            key,
+                            ..
+                        } if tx != obrain_common::types::TransactionId::SYSTEM.0 => {
+                            en_attente.entry(tx).or_default().proprietes.push((
+                                entity_kind,
+                                id,
+                                key,
+                            ));
+                        }
+                        WalPayload::NodeDelete { node_id } => {
+                            for h in en_attente.values_mut() {
+                                h.noeuds.retain(|n| *n != node_id);
+                            }
+                        }
+                        WalPayload::EdgeDelete { edge_id } => {
+                            for h in en_attente.values_mut() {
+                                h.aretes.retain(|a| *a != edge_id);
+                            }
+                        }
+                        WalPayload::TxAnnulee { tx } => {
+                            en_attente.remove(&tx);
+                        }
+                        WalPayload::TxCommit { tx } => {
+                            let h = en_attente.remove(&tx).unwrap_or_default();
+                            // Livré seulement si la trame commence au curseur ou après.
+                            if depuis.is_none_or(|c| lsn_courant >= c.lsn) {
+                                commits.push(CommitDurable {
+                                    lsn: lsn_courant,
+                                    fin,
+                                    tx,
+                                    noeuds: h.noeuds,
+                                    aretes: h.aretes,
+                                    proprietes: h.proprietes,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                    crc_precedent = crc;
+                    pos += utilise;
+                }
+                Err(crate::SubstrateError::WalShortRead { .. }) => {
+                    arret = Arret::QueueIncomplete { lsn: lsn_courant };
+                    break;
+                }
+                Err(crate::SubstrateError::WalOpcodeInconnu { kind, .. }) => {
+                    return Err(ErreurFlux::OpcodeInconnu {
+                        kind,
+                        lsn: lsn_courant,
+                    });
+                }
+                Err(_) => {
+                    arret = Arret::TrameIllisible { lsn: lsn_courant };
+                    break;
+                }
+            }
+        }
+
+        // 5. Le curseur demandé est-il honorable ?
+        let fin_lue = base + pos as u64;
+        if let Some(c) = depuis {
+            let raison = if c.lsn < base {
+                Some(RaisonResync::HistoriqueNonRetenu)
+            } else if c.lsn > fin_lue {
+                Some(RaisonResync::CurseurAuDelaDeLaFin)
+            } else if !frontiere_trouvee {
+                Some(RaisonResync::CurseurNonAligne)
+            } else if c.lsn > base
+                && c.empreinte != 0
+                && empreinte_vue.is_some_and(|e| e != c.empreinte)
+            {
+                Some(RaisonResync::CurseurPerime)
+            } else {
+                None
+            };
+            if let Some(raison) = raison {
+                return Ok(Lecture::Resync(self.resync(
+                    raison,
+                    c,
+                    base,
+                    fin_lue,
+                    crc_precedent,
+                )));
+            }
+        }
+        Ok(Lecture::Lot(LotFlux {
+            commits,
+            suivant: CurseurFlux {
+                lsn: fin_lue,
+                empreinte: if pos == 0 { 0 } else { crc_precedent },
+            },
+            arret,
+        }))
+    }
+
+    fn resync(
+        &self,
+        raison: RaisonResync,
+        demande: CurseurFlux,
+        base: u64,
+        fin_lue: u64,
+        crc_precedent: u32,
+    ) -> Resync {
+        Resync {
+            raison,
+            demande,
+            plus_ancien_retenu: base,
+            reprise: CurseurFlux {
+                lsn: fin_lue,
+                empreinte: if fin_lue == base { 0 } else { crc_precedent },
+            },
+        }
+    }
+
+    fn base_depuis_ancre(&self) -> Result<u64, ErreurFlux> {
+        lire_ancre_durable(&self.wal)
+            .map(|a| a.ancre)
+            .ok_or(ErreurFlux::BaseIndeterminable)
+    }
+
+    /// Réveil par sondage : rend la main dès que la taille du WAL change par
+    /// rapport à `taille_vue`, ou après `delai`. Rend la taille observée. Un
+    /// réveil n'est qu'une invitation à appeler [`FluxCommits::lire`] ; ne pas
+    /// l'appeler, ou le manquer, ne perd rien.
+    pub fn attendre(&self, taille_vue: u64, delai: Duration, pas: Duration) -> u64 {
+        let debut = Instant::now();
+        loop {
+            let t = self.taille();
+            if t != taille_vue || debut.elapsed() >= delai {
+                return t;
+            }
+            std::thread::sleep(pas);
+        }
+    }
+
+    /// Taille courante du WAL, à passer à [`FluxCommits::attendre`].
+    #[must_use]
+    pub fn taille_observee(&self) -> u64 {
+        self.taille()
+    }
+}
+
+#[derive(Debug, Default)]
+struct Hints {
+    noeuds: Vec<u32>,
+    aretes: Vec<u64>,
+    proprietes: Vec<(u8, u64, String)>,
+}
+
+/// Abonné PERSISTANT : le curseur confirmé vit dans un fichier, remplacé
+/// atomiquement (tmp + `fsync` + `rename` + `fsync` du répertoire).
+///
+/// Livraison au moins une fois : `prochain` ne fait JAMAIS avancer le curseur
+/// persisté ; seul [`AbonneDurable::confirmer`] le fait.
+#[derive(Debug)]
+pub struct AbonneDurable {
+    flux: FluxCommits,
+    fichier_curseur: PathBuf,
+    confirme: Option<CurseurFlux>,
+}
+
+const MAGIE_CURSEUR: &str = "OBFC1";
+
+impl AbonneDurable {
+    /// Ouvre l'abonné ; relit le curseur confirmé s'il existe.
+    pub fn ouvrir(
+        wal: impl Into<PathBuf>,
+        fichier_curseur: impl Into<PathBuf>,
+    ) -> Result<Self, ErreurFlux> {
+        let fichier_curseur = fichier_curseur.into();
+        let confirme = match std::fs::read_to_string(&fichier_curseur) {
+            Ok(s) => Some(Self::analyser(&s)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(err_es(&fichier_curseur)(e)),
+        };
+        Ok(Self {
+            flux: FluxCommits::new(wal),
+            fichier_curseur,
+            confirme,
+        })
+    }
+
+    fn analyser(s: &str) -> Result<CurseurFlux, ErreurFlux> {
+        let mut it = s.split_whitespace();
+        let ko = || ErreurFlux::CurseurIllisible(s.trim().to_string());
+        if it.next() != Some(MAGIE_CURSEUR) {
+            return Err(ko());
+        }
+        let lsn = it.next().and_then(|x| x.parse().ok()).ok_or_else(ko)?;
+        let empreinte = it
+            .next()
+            .and_then(|x| u32::from_str_radix(x, 16).ok())
+            .ok_or_else(ko)?;
+        if it.next().is_some() {
+            return Err(ko());
+        }
+        Ok(CurseurFlux { lsn, empreinte })
+    }
+
+    /// Curseur confirmé (`None` : jamais rien confirmé).
+    #[must_use]
+    pub fn curseur(&self) -> Option<CurseurFlux> {
+        self.confirme
+    }
+
+    /// Le flux sous-jacent (réveil, taille).
+    #[must_use]
+    pub fn flux(&self) -> &FluxCommits {
+        &self.flux
+    }
+
+    /// Lit à partir du curseur CONFIRMÉ. N'avance rien.
+    pub fn prochain(&self) -> Result<Lecture, ErreurFlux> {
+        self.flux.lire(self.confirme)
+    }
+
+    /// Persiste `curseur` comme confirmé (à appeler après traitement du lot, ou
+    /// avec [`Resync::reprise`] après réconciliation). Le curseur ne recule pas :
+    /// un curseur plus ancien que le confirmé est refusé silencieusement SANS
+    /// écriture, et rendu `false`.
+    pub fn confirmer(&mut self, curseur: CurseurFlux) -> Result<bool, ErreurFlux> {
+        if let Some(c) = self.confirme
+            && curseur.lsn < c.lsn
+        {
+            return Ok(false);
+        }
+        let tmp = self.fichier_curseur.with_extension("tmp");
+        {
+            let mut f = File::create(&tmp).map_err(err_es(&tmp))?;
+            writeln!(
+                f,
+                "{MAGIE_CURSEUR} {} {:08x}",
+                curseur.lsn, curseur.empreinte
+            )
+            .map_err(err_es(&tmp))?;
+            f.sync_all().map_err(err_es(&tmp))?;
+        }
+        std::fs::rename(&tmp, &self.fichier_curseur).map_err(err_es(&self.fichier_curseur))?;
+        if let Some(dir) = self.fichier_curseur.parent() {
+            // Durabilité du rename lui-même.
+            if let Ok(d) = File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+        self.confirme = Some(curseur);
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wal::WalRecord;
+
+    fn trame(lsn: u64, payload: WalPayload) -> Vec<u8> {
+        WalRecord {
+            lsn,
+            timestamp: 0,
+            flags: WalRecord::FLAG_COMMIT,
+            payload,
+        }
+        .encode()
+        .unwrap()
+    }
+
+    /// Construit un WAL à partir de payloads, base 1, LSN = base + position.
+    fn ecrire(dir: &Path, base: u64, payloads: Vec<WalPayload>) -> PathBuf {
+        let wal = dir.join("substrate.wal");
+        let mut tout = Vec::new();
+        for p in payloads {
+            tout.extend(trame(base + tout.len() as u64, p));
+        }
+        std::fs::write(&wal, tout).unwrap();
+        wal
+    }
+
+    fn lot(l: Lecture) -> LotFlux {
+        match l {
+            Lecture::Lot(l) => l,
+            Lecture::Resync(r) => panic!("resync inattendu : {r:?}"),
+        }
+    }
+
+    #[test]
+    fn commit_apres_declaration_annulation_et_inachevee() {
+        let td = tempfile::tempdir().unwrap();
+        let wal = ecrire(
+            td.path(),
+            1,
+            vec![
+                WalPayload::TxNoeudEnAttente { tx: 10, node_id: 1 },
+                WalPayload::TxNoeudEnAttente { tx: 11, node_id: 2 },
+                WalPayload::TxNoeudEnAttente { tx: 12, node_id: 3 },
+                WalPayload::NodeDelete { node_id: 2 },
+                WalPayload::TxCommit { tx: 10 },
+                // tx 11 : annulée (jamais de TxCommit) ; tx 12 : inachevée.
+                WalPayload::TxAnnulee { tx: 11 },
+            ],
+        );
+        let l = lot(FluxCommits::new(&wal).lire(None).unwrap());
+        assert_eq!(l.commits.len(), 1, "seule tx 10 est commitée");
+        assert_eq!(l.commits[0].tx, 10);
+        assert_eq!(l.commits[0].noeuds, vec![1]);
+        assert_eq!(l.arret, Arret::AJour);
+        // Suivant = fin de tout ce qui est lu ; rien de plus à livrer.
+        let l2 = lot(FluxCommits::new(&wal).lire(Some(l.suivant)).unwrap());
+        assert!(l2.commits.is_empty());
+        assert_eq!(l2.suivant, l.suivant);
+    }
+
+    #[test]
+    fn la_lecture_s_arrete_sur_un_trou_et_ne_l_enjambe_pas() {
+        let td = tempfile::tempdir().unwrap();
+        let wal = ecrire(td.path(), 1, vec![WalPayload::TxCommit { tx: 5 }]);
+        let mut o = std::fs::read(&wal).unwrap();
+        let fin_premiere = o.len() as u64;
+        o.extend(std::iter::repeat_n(0u8, 128)); // trou réservé par un pair
+        o.extend(trame(1 + o.len() as u64, WalPayload::TxCommit { tx: 6 }));
+        std::fs::write(&wal, &o).unwrap();
+        let l = lot(FluxCommits::new(&wal).lire(None).unwrap());
+        assert_eq!(
+            l.commits.len(),
+            1,
+            "le commit derrière le trou n'est PAS livré"
+        );
+        assert_eq!(
+            l.arret,
+            Arret::TrouEnAttente {
+                lsn: 1 + fin_premiere,
+                octets: 128
+            }
+        );
+        assert_eq!(l.suivant.lsn, 1 + fin_premiere);
+        // Le pair remplit son trou : le commit est livré, une seule fois.
+        let mut o2 = std::fs::read(&wal).unwrap();
+        let trou_debut = fin_premiere as usize;
+        let t = trame(1 + trou_debut as u64, WalPayload::TxCommit { tx: 7 });
+        assert!(t.len() <= 128);
+        o2[trou_debut..trou_debut + t.len()].copy_from_slice(&t);
+        // le reste du trou reste à zéro : l'ancienne trame après lui est
+        // alors précédée de zéros — qui SONT un trou, toujours en attente.
+        std::fs::write(&wal, &o2).unwrap();
+        let l2 = lot(FluxCommits::new(&wal).lire(Some(l.suivant)).unwrap());
+        assert_eq!(l2.commits.iter().map(|c| c.tx).collect::<Vec<_>>(), vec![7]);
+    }
+
+    #[test]
+    fn queue_incomplete_n_avance_pas() {
+        let td = tempfile::tempdir().unwrap();
+        let wal = ecrire(td.path(), 1, vec![WalPayload::TxCommit { tx: 5 }]);
+        let mut o = std::fs::read(&wal).unwrap();
+        let t = trame(1 + o.len() as u64, WalPayload::TxCommit { tx: 6 });
+        o.extend_from_slice(&t[..t.len() - 3]);
+        std::fs::write(&wal, &o).unwrap();
+        let l = lot(FluxCommits::new(&wal).lire(None).unwrap());
+        assert_eq!(l.commits.len(), 1);
+        assert!(matches!(l.arret, Arret::QueueIncomplete { .. }));
+    }
+
+    #[test]
+    fn historique_tronque_est_une_resync_pas_un_saut() {
+        let td = tempfile::tempdir().unwrap();
+        let wal = ecrire(td.path(), 1, vec![WalPayload::TxCommit { tx: 5 }]);
+        let l = lot(FluxCommits::new(&wal).lire(None).unwrap());
+        let vieux = l.suivant;
+        // Checkpoint : nouveau segment, base bien au-delà du curseur.
+        let base2 = vieux.lsn + 4096;
+        ecrire(td.path(), base2, vec![WalPayload::TxCommit { tx: 9 }]);
+        match FluxCommits::new(&wal).lire(Some(vieux)).unwrap() {
+            Lecture::Resync(r) => {
+                assert_eq!(r.raison, RaisonResync::HistoriqueNonRetenu);
+                assert_eq!(r.plus_ancien_retenu, base2);
+            }
+            autre => panic!("{autre:?}"),
+        }
+        // Segment contigu (base == curseur) : continuité, rien de perdu.
+        ecrire(td.path(), vieux.lsn, vec![WalPayload::TxCommit { tx: 9 }]);
+        let l3 = lot(FluxCommits::new(&wal).lire(Some(vieux)).unwrap());
+        assert_eq!(l3.commits.len(), 1);
+    }
+
+    #[test]
+    fn curseur_d_un_autre_journal_est_refuse() {
+        let td = tempfile::tempdir().unwrap();
+        let wal = ecrire(
+            td.path(),
+            1,
+            vec![
+                WalPayload::TxCommit { tx: 5 },
+                WalPayload::TxCommit { tx: 6 },
+            ],
+        );
+        let l = lot(FluxCommits::new(&wal).lire(None).unwrap());
+        // Au-delà de la fin.
+        let loin = CurseurFlux {
+            lsn: l.suivant.lsn + 1000,
+            empreinte: 1,
+        };
+        assert!(matches!(
+            FluxCommits::new(&wal).lire(Some(loin)).unwrap(),
+            Lecture::Resync(Resync {
+                raison: RaisonResync::CurseurAuDelaDeLaFin,
+                ..
+            })
+        ));
+        // Au milieu d'une trame.
+        let milieu = CurseurFlux {
+            lsn: 1 + 10,
+            empreinte: 0,
+        };
+        assert!(matches!(
+            FluxCommits::new(&wal).lire(Some(milieu)).unwrap(),
+            Lecture::Resync(Resync {
+                raison: RaisonResync::CurseurNonAligne,
+                ..
+            })
+        ));
+        // Frontière valide mais empreinte d'une autre trame.
+        let premier_fin = l.commits[0].fin;
+        let faux = CurseurFlux {
+            lsn: premier_fin,
+            empreinte: 0xDEAD_BEEF,
+        };
+        assert!(matches!(
+            FluxCommits::new(&wal).lire(Some(faux)).unwrap(),
+            Lecture::Resync(Resync {
+                raison: RaisonResync::CurseurPerime,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn abonne_confirme_apres_traitement_et_reemet_sinon() {
+        let td = tempfile::tempdir().unwrap();
+        let wal = ecrire(
+            td.path(),
+            1,
+            vec![
+                WalPayload::TxCommit { tx: 5 },
+                WalPayload::TxCommit { tx: 6 },
+            ],
+        );
+        let cur = td.path().join("abonne.cur");
+        let mut a = AbonneDurable::ouvrir(&wal, &cur).unwrap();
+        let l = lot(a.prochain().unwrap());
+        assert_eq!(l.commits.len(), 2);
+        // Crash avant confirmation : un nouvel abonné relit les deux.
+        let b = AbonneDurable::ouvrir(&wal, &cur).unwrap();
+        assert_eq!(lot(b.prochain().unwrap()).commits, l.commits);
+        // Confirmation du premier seulement.
+        let c0 = CurseurFlux {
+            lsn: l.commits[0].fin,
+            empreinte: 0,
+        };
+        // (l'empreinte exacte vient du lot : on confirme via `suivant` ci-dessous)
+        let _ = c0;
+        assert!(a.confirmer(l.suivant).unwrap());
+        let c = AbonneDurable::ouvrir(&wal, &cur).unwrap();
+        assert_eq!(c.curseur(), Some(l.suivant));
+        assert!(lot(c.prochain().unwrap()).commits.is_empty());
+        // Un curseur ne recule pas.
+        assert!(
+            !a.confirmer(CurseurFlux {
+                lsn: 1,
+                empreinte: 0
+            })
+            .unwrap()
+        );
+    }
+}
