@@ -4628,7 +4628,16 @@ impl WalWriter {
         };
         #[cfg(not(test))]
         let mesure = guard.taille_reelle();
-        let apres = mesure?;
+        // Une erreur ICI survient après le CAS et avant que `truncate` ne détienne la
+        // clôture : sans ce nettoyage, la tête resterait à `taille + 2^62` et notre
+        // annonce vivante, et un pair attendrait notre pid tant qu'il vit.
+        let apres = match mesure {
+            Ok(apres) => apres,
+            Err(e) => {
+                self.rouvrir_la_chaine(reg, i, taille);
+                return Err(e.into());
+            }
+        };
         if apres != taille {
             self.rouvrir_la_chaine(reg, i, taille);
             return Err(refus(apres, "octets écrits hors chaîne après la mesure"));
