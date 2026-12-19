@@ -1860,6 +1860,14 @@ pub enum CoordinationAppend {
     VerrouExact,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Sonde de test (#499) : fait échouer UNE fois la seconde mesure de taille de
+    /// `fermer_la_chaine_avant_troncature`, juste après le CAS de clôture. Locale au
+    /// thread : aucun autre test ne peut la consommer.
+    static ECHEC_TAILLE_APRES_CLOTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl WalWriter {
     /// Open or create the WAL file at `path`.
     ///
@@ -4612,7 +4620,15 @@ impl WalWriter {
         }
         // Seconde mesure : des octets apparus depuis la première viennent d'un
         // écrivain hors chaîne. Ils ne sont pas couverts par l'ancre : on rouvre.
-        let apres = guard.taille_reelle()?;
+        #[cfg(test)]
+        let mesure = if ECHEC_TAILLE_APRES_CLOTURE.with(|f| f.replace(false)) {
+            Err(std::io::Error::other("échec injecté après la clôture"))
+        } else {
+            guard.taille_reelle()
+        };
+        #[cfg(not(test))]
+        let mesure = guard.taille_reelle();
+        let apres = mesure?;
         if apres != taille {
             self.rouvrir_la_chaine(reg, i, taille);
             return Err(refus(apres, "octets écrits hors chaîne après la mesure"));
@@ -5743,6 +5759,70 @@ mod tests {
     /// Le LSN attendu d'une frame d'un WAL neuf, à l'offset `off` (ancre = 1).
     fn w_lsn_ref(off: u64) -> u64 {
         ANCRE_INITIALE + off
+    }
+
+    /// #499 — une erreur de la seconde mesure, APRÈS le CAS de clôture et AVANT que
+    /// `truncate` ne détienne la clôture, ne doit laisser ni tête fermée ni annonce
+    /// de présence. Un vrai pair (second `WalWriter`, même fichier) doit pouvoir
+    /// appender, sous un délai borné. Ne couvre PAS l'échec après publication de
+    /// l'ancre, ni crash, ni écrivain hors chaîne.
+    #[test]
+    fn erreur_apres_cloture_ne_laisse_ni_tete_fermee_ni_annonce() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        const CLOTURE: u64 = 1 << 62;
+        let dir = tempdir().unwrap();
+        let wal = dir.path().join("w.wal");
+        let w = WalWriter::open(&wal, SyncMode::Never, ANCRE_INITIALE).unwrap();
+        w.coordination(CoordinationAppend::OAppend);
+        for i in 1..=3u64 {
+            w.append(sample(i, true)).unwrap();
+        }
+        let taille = w.offset();
+        let ancre_avant = w.ancre();
+
+        ECHEC_TAILLE_APRES_CLOTURE.with(|f| f.set(true));
+        let err = w.truncate().expect_err("l'échec injecté doit remonter");
+        assert!(matches!(err, SubstrateError::Io(_)), "{err:?}");
+        // La sonde a bien servi (sinon le test ne prouve rien) et rien n'est publié.
+        assert!(!ECHEC_TAILLE_APRES_CLOTURE.with(std::cell::Cell::get));
+        assert_eq!(w.ancre(), ancre_avant);
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), taille);
+
+        // Un VRAI pair : second écrivain, même fichier, thread à part, attente bornée.
+        let (tx, rx) = mpsc::channel();
+        let wal_pair = wal.clone();
+        let pair = std::thread::spawn(move || {
+            let p = WalWriter::open(&wal_pair, SyncMode::Never, ANCRE_INITIALE).unwrap();
+            p.coordination(CoordinationAppend::OAppend);
+            let _ = tx.send(p.append(sample(99, true)).is_ok());
+        });
+        let pair_a_ecrit = rx.recv_timeout(Duration::from_secs(2));
+
+        let reg = w
+            .registre_existant()
+            .expect("registre créé par les appends");
+        let tete = reg.tete_reservee().load(Ordering::Acquire);
+        let fin = reg.fin_publiee().load(Ordering::Acquire);
+        let annonce_vivante = reg.predecesseur_vivant(fin);
+        // Arrêt borné : si le pair attend encore, on publie la fin de SA plage pour
+        // le libérer avant de le joindre (il n'écrit alors qu'à la fin réelle).
+        if pair_a_ecrit.is_err() {
+            reg.publier_la_fin(taille + CLOTURE);
+        }
+        pair.join().unwrap();
+
+        assert_eq!(
+            tete, fin,
+            "tête de réservation fermée (tête {tete}, fin {fin})"
+        );
+        assert_eq!(fin, taille);
+        assert!(!annonce_vivante, "annonce de clôture encore vivante");
+        assert_eq!(
+            pair_a_ecrit,
+            Ok(true),
+            "le pair n'a pas pu appender sous 2 s : {pair_a_ecrit:?}"
+        );
     }
 
     #[test]
