@@ -706,6 +706,80 @@ mod tests {
         assert_eq!(l2.commits.iter().map(|c| c.tx).collect::<Vec<_>>(), vec![7]);
     }
 
+    /// Écrivain LENT : le trou reste ouvert pendant plusieurs lectures, puis le
+    /// pair écrit sa trame. Le commit est livré UNE SEULE fois, et la lecture
+    /// suivante est AJour (aucun saut, aucune perte, aucune réémission).
+    #[test]
+    fn ecrivain_lent_son_commit_est_livre_une_fois_apres_le_trou() {
+        let td = tempfile::tempdir().unwrap();
+        let wal = ecrire(td.path(), 1, vec![WalPayload::TxCommit { tx: 5 }]);
+        let mut o = std::fs::read(&wal).unwrap();
+        let fin_premiere = o.len();
+        o.extend(std::iter::repeat_n(0u8, 128));
+        std::fs::write(&wal, &o).unwrap();
+        let flux = FluxCommits::new(&wal);
+        let mut suivant = None;
+        let mut fixe = None;
+        for _ in 0..3 {
+            let l = lot(flux.lire(suivant).unwrap());
+            assert!(l.commits.is_empty() || l.commits.len() == 1);
+            assert!(matches!(l.arret, Arret::TrouEnAttente { .. }));
+            // curseur immobile pendant l'attente
+            let s = *fixe.get_or_insert(l.suivant);
+            assert_eq!(
+                l.suivant, s,
+                "le curseur ne bouge pas tant que le trou est ouvert"
+            );
+            suivant = Some(l.suivant);
+        }
+        let mut o2 = std::fs::read(&wal).unwrap();
+        let t = trame(1 + fin_premiere as u64, WalPayload::TxCommit { tx: 7 });
+        assert!(t.len() <= 128);
+        o2[fin_premiere..fin_premiere + t.len()].copy_from_slice(&t);
+        std::fs::write(&wal, &o2).unwrap();
+        let l = lot(flux.lire(suivant).unwrap());
+        assert_eq!(
+            l.commits.iter().map(|c| c.tx).collect::<Vec<_>>(),
+            vec![7],
+            "livré une fois"
+        );
+        let l2 = lot(flux.lire(Some(l.suivant)).unwrap());
+        assert!(l2.commits.is_empty(), "pas de réémission");
+        assert_eq!(l2.arret, Arret::AJour);
+    }
+
+    /// Écrivain MORT après réservation : le trou ne se referme jamais. Le lecteur
+    /// rend, à chaque appel, le MÊME arrêt, sans erreur ni délai, et ne livre
+    /// jamais le commit placé derrière le trou. C'est le comportement actuel :
+    /// aucun budget n'est appliqué côté lecteur (voir le rapport).
+    #[test]
+    fn ecrivain_mort_retour_observable_et_stable_sans_livraison_derriere() {
+        let td = tempfile::tempdir().unwrap();
+        let wal = ecrire(td.path(), 1, vec![WalPayload::TxCommit { tx: 5 }]);
+        let mut o = std::fs::read(&wal).unwrap();
+        let fin_premiere = o.len() as u64;
+        o.extend(std::iter::repeat_n(0u8, 128));
+        o.extend(trame(1 + o.len() as u64, WalPayload::TxCommit { tx: 6 }));
+        std::fs::write(&wal, &o).unwrap();
+        let flux = FluxCommits::new(&wal);
+        let premier = lot(flux.lire(None).unwrap());
+        for _ in 0..5 {
+            let l = lot(flux.lire(Some(premier.suivant)).unwrap());
+            assert_eq!(
+                l.commits.iter().map(|c| c.tx).collect::<Vec<_>>(),
+                Vec::<u64>::new()
+            );
+            assert_eq!(
+                l.arret,
+                Arret::TrouEnAttente {
+                    lsn: 1 + fin_premiere,
+                    octets: 128
+                }
+            );
+            assert_eq!(l.suivant, premier.suivant, "curseur figé avant le trou");
+        }
+    }
+
     #[test]
     fn queue_incomplete_n_avance_pas() {
         let td = tempfile::tempdir().unwrap();
