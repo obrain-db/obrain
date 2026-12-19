@@ -5798,6 +5798,15 @@ mod tests {
         assert_eq!(w.ancre(), ancre_avant);
         assert_eq!(std::fs::metadata(&wal).unwrap().len(), taille);
 
+        // État juste après l'erreur, AVANT tout pair : la tête a repris la fin, et
+        // aucune annonce de présence ne désigne plus la fin publiée.
+        let reg = w
+            .registre_existant()
+            .expect("registre créé par les appends");
+        let tete = reg.tete_reservee().load(Ordering::Acquire);
+        let fin = reg.fin_publiee().load(Ordering::Acquire);
+        let annonce_vivante = reg.predecesseur_vivant(fin);
+
         // Un VRAI pair : second écrivain, même fichier, thread à part, attente bornée.
         let (tx, rx) = mpsc::channel();
         let wal_pair = wal.clone();
@@ -5807,13 +5816,6 @@ mod tests {
             let _ = tx.send(p.append(sample(99, true)).is_ok());
         });
         let pair_a_ecrit = rx.recv_timeout(Duration::from_secs(2));
-
-        let reg = w
-            .registre_existant()
-            .expect("registre créé par les appends");
-        let tete = reg.tete_reservee().load(Ordering::Acquire);
-        let fin = reg.fin_publiee().load(Ordering::Acquire);
-        let annonce_vivante = reg.predecesseur_vivant(fin);
         // Arrêt borné : si le pair attend encore, on publie la fin de SA plage pour
         // le libérer avant de le joindre (il n'écrit alors qu'à la fin réelle).
         if pair_a_ecrit.is_err() {
@@ -5823,7 +5825,7 @@ mod tests {
 
         assert_eq!(
             tete, fin,
-            "tête de réservation fermée (tête {tete}, fin {fin})"
+            "tête fermée après l'erreur (tête {tete}, fin {fin})"
         );
         assert_eq!(fin, taille);
         assert!(!annonce_vivante, "annonce de clôture encore vivante");
