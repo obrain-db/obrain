@@ -1868,6 +1868,13 @@ thread_local! {
     static ECHEC_TAILLE_APRES_CLOTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Sonde de test (#499, E5) : refuse UNE fois le raccourcissement du WAL, APRÈS
+    /// la publication de l'ancre et AVANT tout changement de taille.
+    static ECHEC_RACCOURCISSEMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl WalWriter {
     /// Open or create the WAL file at `path`.
     ///
@@ -4502,6 +4509,10 @@ impl WalWriter {
                 publier_ancre_sur(&self.ancre_path, nouvelle, 0)?;
             }
             self.rendre_durable_avant_troncature(&mut guard)?;
+            #[cfg(test)]
+            if ECHEC_RACCOURCISSEMENT.with(|f| f.replace(false)) {
+                return Err(std::io::Error::other("raccourcissement refusé (sonde E5)").into());
+            }
             guard.tronquer()?;
             Ok(())
         })();
@@ -5834,6 +5845,126 @@ mod tests {
             Ok(true),
             "le pair n'a pas pu appender sous 2 s : {pair_a_ecrit:?}"
         );
+    }
+
+    /// Append exécuté dans un thread, borné à 2 s : `None` = bloqué.
+    fn append_borne(w: &std::sync::Arc<WalWriter>, rec: WalRecord) -> Option<(u64, usize)> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let w = std::sync::Arc::clone(w);
+        std::thread::spawn(move || {
+            let _ = tx.send(w.append(rec).ok());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .ok()
+            .flatten()
+    }
+
+    struct RapportE5 {
+        troncature: String,
+        ancre_disque: Option<AncreDurable>,
+        appends: Vec<(&'static str, Option<(u64, usize)>)>,
+        /// (lsn, décalage, longueur) dans l'ordre PHYSIQUE.
+        trames: Vec<(u64, u64, usize)>,
+        flux: String,
+        strictement_croissants: bool,
+        contigus: bool,
+        flux_ok: bool,
+    }
+
+    /// #499 E5 : deux instances (W tronque, P est un pair déjà actif), puis
+    /// X (W), Y (P), Z (W). `echec` refuse le raccourcissement après publication
+    /// de l'ancre ; sans échec, c'est le témoin de contrôle.
+    fn scenario_e5(echec: bool) -> RapportE5 {
+        use std::sync::Arc;
+        let dir = tempdir().unwrap();
+        let wal = dir.path().join("w.wal");
+        let w = Arc::new(WalWriter::open(&wal, SyncMode::Never, ANCRE_INITIALE).unwrap());
+        w.coordination(CoordinationAppend::OAppend);
+        let p = Arc::new(WalWriter::open(&wal, SyncMode::Never, ANCRE_INITIALE).unwrap());
+        p.coordination(CoordinationAppend::OAppend);
+        let mut appends = vec![
+            ("W avant", append_borne(&w, sample(1, true))),
+            ("P avant", append_borne(&p, sample(2, true))),
+            ("W avant", append_borne(&w, sample(3, true))),
+        ];
+        ECHEC_RACCOURCISSEMENT.with(|f| f.set(echec));
+        let troncature = format!("{:?}", w.truncate());
+        assert!(
+            !ECHEC_RACCOURCISSEMENT.with(std::cell::Cell::get),
+            "la sonde n'a pas servi : le test ne prouverait rien"
+        );
+        let ancre_disque = lire_ancre_durable(&wal);
+        appends.push(("W X", append_borne(&w, sample(10, true))));
+        appends.push(("P Y", append_borne(&p, sample(11, true))));
+        appends.push(("W Z", append_borne(&w, sample(12, true))));
+
+        let reader = WalReader::open(&wal).unwrap();
+        let trames: Vec<(u64, u64, usize)> = reader
+            .iter_from(0)
+            .map_while(Result::ok)
+            .map(|(rec, off, len)| (rec.lsn, off, len))
+            .collect();
+        let strictement_croissants = trames.windows(2).all(|t| t[0].0 < t[1].0);
+        let contigus = trames
+            .first()
+            .is_some_and(|&(base, _, _)| trames.iter().all(|&(lsn, off, _)| lsn == base + off));
+        let lecture = crate::flux_commits::FluxCommits::new(&wal).lire(None);
+        let flux_ok = lecture.is_ok();
+        RapportE5 {
+            troncature,
+            ancre_disque,
+            appends,
+            trames,
+            flux: format!("{lecture:?}"),
+            strictement_croissants,
+            contigus,
+            flux_ok,
+        }
+    }
+
+    fn verifier_e5(nom: &str, r: &RapportE5) {
+        eprintln!("[{nom}] troncature = {}", r.troncature);
+        eprintln!("[{nom}] ancre disque = {:?}", r.ancre_disque);
+        for (qui, res) in &r.appends {
+            eprintln!("[{nom}] append {qui} -> {res:?}");
+        }
+        for (lsn, off, len) in &r.trames {
+            eprintln!("[{nom}] trame décalage {off} longueur {len} lsn {lsn}");
+        }
+        eprintln!("[{nom}] flux = {}", r.flux);
+        let bloques: Vec<_> = r.appends.iter().filter(|(_, a)| a.is_none()).collect();
+        eprintln!(
+            "[{nom}] bloqués/échoués = {} ; LSN strictement croissants = {} ; contigus = {} ; flux Ok = {}",
+            bloques.len(),
+            r.strictement_croissants,
+            r.contigus,
+            r.flux_ok
+        );
+        assert!(
+            bloques.is_empty() && r.strictement_croissants && r.contigus && r.flux_ok,
+            "[{nom}] bloqués={} croissants={} contigus={} flux_ok={}",
+            bloques.len(),
+            r.strictement_croissants,
+            r.contigus,
+            r.flux_ok
+        );
+    }
+
+    /// Contrôle : troncature réussie, mêmes instances et mêmes appends.
+    #[test]
+    fn e5_temoin_sans_echec_lsn_contigus_et_flux_ok() {
+        let r = scenario_e5(false);
+        assert!(r.troncature.starts_with("Ok"), "{}", r.troncature);
+        verifier_e5("témoin", &r);
+    }
+
+    /// #499 E5 : raccourcissement refusé APRÈS publication de l'ancre. ROUGE
+    /// ATTENDU sur cb5d98fc (relecture : W garde B, P adopte N). Pas de correctif.
+    #[test]
+    fn e5_refus_du_raccourcissement_lsn_contigus_et_flux_ok() {
+        let r = scenario_e5(true);
+        assert!(r.troncature.starts_with("Err"), "{}", r.troncature);
+        verifier_e5("E5", &r);
     }
 
     #[test]
