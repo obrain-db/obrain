@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use obrain_common::types::{EpochId, TransactionId};
 use obrain_core::graph::GraphStoreMut as _;
 use obrain_substrate::SubstrateStore;
-use obrain_substrate::flux_commits::{AbonneDurable, FluxCommits, Lecture, LotFlux};
+use obrain_substrate::flux_commits::{AbonneDurable, FluxCommits, Lecture, LotFlux, RaisonResync};
 use obrain_substrate::wal_io::{ElectionCheckpoint, lire_ancre_durable};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -295,11 +295,14 @@ fn allocation_a_b_ack_b_a_and_real_subscriber_restart() {
 fn paused_checkpoint(temp: &Path, point: &str) -> (Peer, std::path::PathBuf) {
     let marker = temp.join(format!("paused-{}", point.replace(':', "_")));
     let resume = temp.join(format!("resume-{}", point.replace(':', "_")));
+    // Un même point peut être rejoué (plusieurs refus) : jamais de marqueur périmé.
+    let _ = std::fs::remove_file(&marker);
+    let _ = std::fs::remove_file(&resume);
     let pause = format!("{point}:{}:{}", marker.display(), resume.display());
     let mut checkpointer = Peer::spawn(temp, "checkpoint", 0, Some(&pause));
     checkpointer.send("CHECKPOINT");
     let deadline = Instant::now() + TIMEOUT;
-    while !marker.exists() {
+    while std::fs::read_to_string(&marker).map_or(true, |pid| pid.is_empty()) {
         assert!(Instant::now() < deadline, "checkpoint rendezvous timeout");
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -432,6 +435,109 @@ fn closed_chain_holds_peer_then_relocates_it_after_truncation() {
         event.lsn >= base_after,
         "held commit lands in the new segment"
     );
+    writer.stop();
+    checkpointer.stop();
+}
+
+/// #499 : l'exclusion des écrivains est REFUSÉE trois fois de suite (un pair
+/// acquitte un commit entre la mesure et la troncature). À chaque refus : rien
+/// n'est tronqué, l'ancre ne bouge pas, la tête n'est pas fermée (le pair commit
+/// aussitôt), et tout ce qui est acquitté reste lisible depuis le curseur confirmé
+/// avant le premier refus, une fois chacun et dans l'ordre. Le WAL ne fait que
+/// GRANDIR tant que la fenêtre ne revient pas. Dès qu'un checkpoint trouve une
+/// fenêtre sûre (aucun pair en train de réserver), il aboutit : un curseur À JOUR
+/// continue sans perte, et le curseur EN RETARD reçoit un `Resync` EXPLICITE —
+/// c'est la seule réponse de cette PR à un historique tronqué (pas de rétention
+/// fine), jamais un `AJour`.
+#[test]
+fn repeated_refusals_lose_nothing_keep_head_open_then_checkpoint_completes() {
+    let temp = fixture();
+    let wal = temp.path().join("substrate.wal");
+    let mut writer = Peer::spawn(temp.path(), "writer", 3, None);
+    writer.ids("BEGIN");
+    writer.ids("COMMIT");
+    let lagging = confirm_current_end(temp.path());
+    let base_before = lire_ancre_durable(&wal).unwrap().ancre;
+    let mut txs = Vec::new();
+    let mut sizes = vec![std::fs::metadata(&wal).unwrap().len()];
+    for round in 1..=3 {
+        let (mut checkpointer, resume) = paused_checkpoint(temp.path(), "wal:truncate:after_size");
+        let ids = writer.ids("BEGIN");
+        assert_eq!(writer.ids("COMMIT"), ids);
+        txs.push(ids[0]);
+        let size_after_ack = std::fs::metadata(&wal).unwrap().len();
+        std::fs::write(&resume, b"resume").unwrap();
+        let outcome = checkpointer.receive("CHECKPOINT");
+        assert!(outcome.starts_with("Differe"), "round {round}: {outcome}");
+        assert_eq!(
+            std::fs::metadata(&wal).unwrap().len(),
+            size_after_ack,
+            "round {round}: nothing truncated"
+        );
+        assert_eq!(
+            lire_ancre_durable(&wal).unwrap().ancre,
+            base_before,
+            "round {round}: no anchor published"
+        );
+        checkpointer.stop();
+        // La tête n'est PAS fermée : le pair commit tout de suite après le refus.
+        let started = Instant::now();
+        let ids = writer.ids("BEGIN");
+        assert_eq!(writer.ids("COMMIT"), ids);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "round {round}: peer held after a deferral ({:?})",
+            started.elapsed()
+        );
+        txs.push(ids[0]);
+        sizes.push(std::fs::metadata(&wal).unwrap().len());
+    }
+    eprintln!("[gate] sizes across 3 refusals (window never returns): {sizes:?}");
+    assert!(
+        sizes.windows(2).all(|w| w[1] > w[0]),
+        "without a safe window the WAL only grows: {sizes:?}"
+    );
+    let delivered = lot(FluxCommits::new(&wal).lire(Some(lagging)).unwrap());
+    assert_eq!(
+        delivered.commits.iter().map(|c| c.tx).collect::<Vec<_>>(),
+        txs,
+        "every acknowledged commit, once each, in order"
+    );
+
+    // La fenêtre sûre revient : le checkpoint mesure puis PAUSE, et AUCUN pair
+    // n'écrit pendant la pause. Le curseur à jour est lu à ce point, comme dans les
+    // autres témoins : le checkpoint écrit sa propre trame AVANT de mesurer (le WAL
+    // passe de 1201 à 1233 octets), donc un curseur confirmé AVANT le checkpoint
+    // serait en retard sur l'ancre.
+    let size_before_final = std::fs::metadata(&wal).unwrap().len();
+    let (mut checkpointer, resume) = paused_checkpoint(temp.path(), "wal:truncate:after_size");
+    let caught_up = confirm_current_end(temp.path());
+    std::fs::write(&resume, b"resume").unwrap();
+    let outcome = checkpointer.receive("CHECKPOINT");
+    let size_after_final = std::fs::metadata(&wal).unwrap().len();
+    eprintln!("[gate] safe window: {outcome} size {size_before_final}->{size_after_final}");
+    assert!(outcome.starts_with("Fait"), "safe window: {outcome}");
+    assert!(
+        size_after_final < size_before_final,
+        "the WAL shrinks again"
+    );
+    assert_eq!(
+        lire_ancre_durable(&wal).unwrap().ancre,
+        caught_up.lsn,
+        "anchor published at the confirmed end"
+    );
+    let next = writer.ids("BEGIN");
+    assert_eq!(writer.ids("COMMIT"), next);
+    let up_to_date = lot(FluxCommits::new(&wal).lire(Some(caught_up)).unwrap());
+    assert_eq!(
+        up_to_date.commits.iter().map(|c| c.tx).collect::<Vec<_>>(),
+        vec![next[0]],
+        "an up-to-date cursor continues with the next commit, once"
+    );
+    match FluxCommits::new(&wal).lire(Some(lagging)).unwrap() {
+        Lecture::Resync(r) => assert_eq!(r.raison, RaisonResync::HistoriqueNonRetenu),
+        other => panic!("a lagging cursor must get an explicit Resync, got {other:?}"),
+    }
     writer.stop();
     checkpointer.stop();
 }
