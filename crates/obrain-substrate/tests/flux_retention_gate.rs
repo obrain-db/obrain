@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 use obrain_common::types::{EpochId, TransactionId};
 use obrain_core::graph::GraphStoreMut as _;
 use obrain_substrate::SubstrateStore;
-use obrain_substrate::flux_commits::{AbonneDurable, FluxCommits, Lecture, LotFlux, RaisonResync};
+use obrain_substrate::flux_commits::{
+    AbonneDurable, CurseurFlux, FluxCommits, Lecture, LotFlux, RaisonResync,
+};
 use obrain_substrate::wal_io::{ElectionCheckpoint, lire_ancre_durable};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -86,6 +88,11 @@ fn child_entry() {
             "READ" => reply(format!(
                 "READ {:?}",
                 subscriber.as_ref().unwrap().prochain().unwrap()
+            )),
+            // Lecture qui REND l'erreur au lieu de paniquer dans l'enfant.
+            "TRYREAD" => reply(format!(
+                "TRYREAD {:?}",
+                subscriber.as_ref().unwrap().prochain()
             )),
             "ACK" => {
                 let subscriber = subscriber.as_mut().unwrap();
@@ -590,6 +597,92 @@ fn sigkill_between_anchor_publication_and_truncation_resumes_coherently() {
         vec![b[0], c[0]],
         "every acknowledged commit, once each, in order"
     );
+    writer.stop();
+    reopened.stop();
+}
+
+/// Contrat de lecture après une fenêtre SIGKILL : rattrapage exact et ordonné,
+/// ou `Resync` explicite. Jamais une erreur qui fige le flux, jamais un lot
+/// partiel rendu `AJour`.
+fn assert_catch_up_or_resync(label: &str, wal: &Path, from: CurseurFlux, expected: &[u64]) {
+    let reading = FluxCommits::new(wal).lire(Some(from));
+    eprintln!("[gate] double sigkill, read from {label} {from:?}: {reading:?}");
+    match reading {
+        Ok(Lecture::Lot(batch)) => {
+            assert_eq!(
+                batch.commits.iter().map(|e| e.tx).collect::<Vec<_>>(),
+                expected,
+                "{label}: every acknowledged commit, once each, in order"
+            );
+            assert!(batch.commits.windows(2).all(|w| w[0].lsn < w[1].lsn));
+        }
+        Ok(Lecture::Resync(r)) => eprintln!("[gate] {label}: explicit Resync {r:?}"),
+        other => panic!("{label}: the stream is frozen after two SIGKILL windows: {other:?}"),
+    }
+}
+
+/// #499 E5, contre-témoin : DEUX SIGKILL entre ancre publiée et raccourcissement
+/// sur le même WAL, avec des commits acquittés entre les deux arrêts. Le second
+/// side-car remplace la preuve du premier saut alors que ses trames sont encore
+/// dans le fichier.
+#[test]
+fn two_sigkill_windows_keep_the_first_jump_readable() {
+    let temp = fixture();
+    let wal = temp.path().join("substrate.wal");
+    let mut writer = Peer::spawn(temp.path(), "writer", 3, None);
+    let a = writer.ids("BEGIN");
+    assert_eq!(writer.ids("COMMIT"), a);
+    let before_first = confirm_current_end(temp.path());
+
+    let (mut first, _r1) = paused_checkpoint(temp.path(), "wal:truncate:after_anchor");
+    let n1 = lire_ancre_durable(&wal).unwrap();
+    let t1 = std::fs::metadata(&wal).unwrap().len();
+    first.process.kill().unwrap();
+    first.process.wait().unwrap();
+    // Curseur exactement sur la frontière du premier saut (empreinte réelle).
+    let at_first_jump = lot(FluxCommits::new(&wal).lire(Some(before_first)).unwrap()).suivant;
+    let b = writer.ids("BEGIN");
+    assert_eq!(writer.ids("COMMIT"), b);
+    let after_first_jump = {
+        let batch = lot(FluxCommits::new(&wal).lire(Some(at_first_jump)).unwrap());
+        assert_eq!(
+            batch.commits.iter().map(|e| e.tx).collect::<Vec<_>>(),
+            vec![b[0]]
+        );
+        batch.suivant
+    };
+
+    let (mut second, _r2) = paused_checkpoint(temp.path(), "wal:truncate:after_anchor");
+    let n2 = lire_ancre_durable(&wal).unwrap();
+    let t2 = std::fs::metadata(&wal).unwrap().len();
+    second.process.kill().unwrap();
+    second.process.wait().unwrap();
+    eprintln!(
+        "[gate] double sigkill: anchor {n1:?} at {t1} bytes, then {n2:?} at {t2} bytes, file never truncated"
+    );
+    assert!(
+        n2.ancre > n1.ancre && t2 > t1,
+        "the second window really happened"
+    );
+
+    let c = writer.ids("BEGIN");
+    assert_eq!(writer.ids("COMMIT"), c);
+    let mut reopened = Peer::spawn(temp.path(), "writer", 4, None);
+    let d = reopened.ids("BEGIN");
+    assert_eq!(reopened.ids("COMMIT"), d);
+
+    // Un NOUVEAU processus lecteur, curseur durable d'avant le premier saut.
+    let mut subscriber = Peer::spawn(temp.path(), "subscriber", 0, None);
+    let child = subscriber.command("TRYREAD");
+    eprintln!("[gate] double sigkill, new subscriber process: {child}");
+    assert!(
+        !child.starts_with("Err"),
+        "new subscriber process: the stream is frozen: {child}"
+    );
+    assert_catch_up_or_resync("before first jump", &wal, before_first, &[b[0], c[0], d[0]]);
+    assert_catch_up_or_resync("at first jump", &wal, at_first_jump, &[b[0], c[0], d[0]]);
+    assert_catch_up_or_resync("after first jump", &wal, after_first_jump, &[c[0], d[0]]);
+    subscriber.stop();
     writer.stop();
     reopened.stop();
 }
