@@ -410,6 +410,11 @@ jobs:
         run: |
           ulimit -n 8192
           cargo test -p obrain-engine --test ecriture_multi_processus --no-fail-fast
+      - name: Substrat — flux de commits (trou durable, consommateur SIGKILL + deux checkpoints, #499)
+        run: |
+          ulimit -n 8192
+          cargo test -p obrain-substrate --lib flux_commits --no-fail-fast -- --nocapture
+          cargo test -p obrain-substrate --test flux_consommateur_store --no-fail-fast -- --nocapture
 
   # (2026-11-11, suite de #110/#113) BANCS SUR BASES FABRIQUÉES : les cibles
   # qui exigent une base réelle (`CORPUS_*`, `OBRAIN_SONDE_STORE`,
