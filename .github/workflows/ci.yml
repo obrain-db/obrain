@@ -410,10 +410,17 @@ jobs:
         run: |
           ulimit -n 8192
           cargo test -p obrain-engine --test ecriture_multi_processus --no-fail-fast
-      - name: Substrat — flux de commits (trou durable, consommateur SIGKILL + deux checkpoints, #499)
+      # #499 : deux étapes séparées, chacune lancée même si une étape
+      # précédente échoue, pour qu'un premier échec n'en masque pas un autre.
+      - name: Substrat — flux de commits, lecteur (trou durable, #499)
+        if: ${{ !cancelled() }}
         run: |
           ulimit -n 8192
           cargo test -p obrain-substrate --lib flux_commits --no-fail-fast -- --nocapture
+      - name: Substrat — consommateur (SIGKILL + deux checkpoints élus, #499)
+        if: ${{ !cancelled() }}
+        run: |
+          ulimit -n 8192
           cargo test -p obrain-substrate --test flux_consommateur_store --no-fail-fast -- --nocapture
 
   # (2026-11-11, suite de #110/#113) BANCS SUR BASES FABRIQUÉES : les cibles

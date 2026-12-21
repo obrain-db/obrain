@@ -706,46 +706,76 @@ mod tests {
         assert_eq!(l2.commits.iter().map(|c| c.tx).collect::<Vec<_>>(), vec![7]);
     }
 
-    /// Écrivain LENT : le trou reste ouvert pendant plusieurs lectures, puis le
-    /// pair écrit sa trame. Le commit est livré UNE SEULE fois, et la lecture
-    /// suivante est AJour (aucun saut, aucune perte, aucune réémission).
+    fn txs(l: &LotFlux) -> Vec<u64> {
+        l.commits.iter().map(|c| c.tx).collect()
+    }
+
+    /// Contrôle séparé : des zéros en QUEUE de fichier, sans aucune donnée
+    /// derrière, sont une fin de pré-allocation normale (`AJour`), PAS un trou
+    /// prouvé. Rien ne permet d'y voir une réservation en attente.
     #[test]
-    fn ecrivain_lent_son_commit_est_livre_une_fois_apres_le_trou() {
+    fn zeros_en_queue_sont_une_fin_normale_pas_un_trou() {
         let td = tempfile::tempdir().unwrap();
         let wal = ecrire(td.path(), 1, vec![WalPayload::TxCommit { tx: 5 }]);
         let mut o = std::fs::read(&wal).unwrap();
-        let fin_premiere = o.len();
+        let fin = o.len() as u64;
         o.extend(std::iter::repeat_n(0u8, 128));
         std::fs::write(&wal, &o).unwrap();
-        let flux = FluxCommits::new(&wal);
-        let mut suivant = None;
-        let mut fixe = None;
-        for _ in 0..3 {
-            let l = lot(flux.lire(suivant).unwrap());
-            assert!(l.commits.is_empty() || l.commits.len() == 1);
-            assert!(matches!(l.arret, Arret::TrouEnAttente { .. }));
-            // curseur immobile pendant l'attente
-            let s = *fixe.get_or_insert(l.suivant);
-            assert_eq!(
-                l.suivant, s,
-                "le curseur ne bouge pas tant que le trou est ouvert"
-            );
-            suivant = Some(l.suivant);
-        }
-        let mut o2 = std::fs::read(&wal).unwrap();
-        let t = trame(1 + fin_premiere as u64, WalPayload::TxCommit { tx: 7 });
-        assert!(t.len() <= 128);
-        o2[fin_premiere..fin_premiere + t.len()].copy_from_slice(&t);
-        std::fs::write(&wal, &o2).unwrap();
-        let l = lot(flux.lire(suivant).unwrap());
-        assert_eq!(
-            l.commits.iter().map(|c| c.tx).collect::<Vec<_>>(),
-            vec![7],
-            "livré une fois"
+        let l = lot(FluxCommits::new(&wal).lire(None).unwrap());
+        assert_eq!(txs(&l), vec![5]);
+        assert_eq!(l.arret, Arret::AJour);
+        assert_eq!(l.suivant.lsn, 1 + fin);
+    }
+
+    /// Écrivain LENT : il a réservé EXACTEMENT la taille de sa future trame, et
+    /// un commit aval valide (LSN calculé = base + position) suit la réserve.
+    /// Trois lectures à curseur fixe rendent `TrouEnAttente` sans rien livrer
+    /// derrière ; puis le pair remplit exactement sa réserve : les deux commits
+    /// sont livrés dans l'ordre des LSN, une fois chacun, et la lecture
+    /// suivante est `AJour` sans réémission.
+    #[test]
+    fn ecrivain_lent_reserve_exacte_puis_remplie_ordre_et_livraison_unique() {
+        let td = tempfile::tempdir().unwrap();
+        let wal = ecrire(td.path(), 1, vec![WalPayload::TxCommit { tx: 5 }]);
+        let mut o = std::fs::read(&wal).unwrap();
+        let debut_reserve = o.len();
+        let lent = trame(1 + debut_reserve as u64, WalPayload::TxCommit { tx: 7 });
+        let taille = lent.len();
+        o.extend(std::iter::repeat_n(0u8, taille));
+        let aval = trame(
+            1 + (debut_reserve + taille) as u64,
+            WalPayload::TxCommit { tx: 6 },
         );
+        o.extend(&aval);
+        std::fs::write(&wal, &o).unwrap();
+
+        let flux = FluxCommits::new(&wal);
+        let attendu = Arret::TrouEnAttente {
+            lsn: 1 + debut_reserve as u64,
+            octets: taille as u64,
+        };
+        let premier = lot(flux.lire(None).unwrap());
+        assert_eq!(txs(&premier), vec![5]);
+        assert_eq!(premier.arret, attendu);
+        assert_eq!(premier.suivant.lsn, 1 + debut_reserve as u64);
+        for _ in 0..3 {
+            let l = lot(flux.lire(Some(premier.suivant)).unwrap());
+            assert!(l.commits.is_empty(), "rien derrière la réserve n'est livré");
+            assert_eq!(l.arret, attendu);
+            assert_eq!(l.suivant, premier.suivant, "curseur fixe pendant l'attente");
+        }
+
+        // Le pair remplit EXACTEMENT sa réserve.
+        let mut o2 = std::fs::read(&wal).unwrap();
+        o2[debut_reserve..debut_reserve + taille].copy_from_slice(&lent);
+        std::fs::write(&wal, &o2).unwrap();
+        let l = lot(flux.lire(Some(premier.suivant)).unwrap());
+        assert_eq!(txs(&l), vec![7, 6], "ordre des LSN, une livraison chacun");
+        assert_eq!(l.arret, Arret::AJour);
         let l2 = lot(flux.lire(Some(l.suivant)).unwrap());
-        assert!(l2.commits.is_empty(), "pas de réémission");
+        assert!(l2.commits.is_empty(), "aucune réémission");
         assert_eq!(l2.arret, Arret::AJour);
+        assert_eq!(l2.suivant, l.suivant);
     }
 
     /// Écrivain MORT après réservation : le trou ne se referme jamais. Le lecteur
