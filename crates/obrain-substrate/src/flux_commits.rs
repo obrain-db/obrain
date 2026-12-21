@@ -961,7 +961,7 @@ mod tests {
     #[test]
     fn saut_d_ancre_justifie_par_le_side_car_est_lu_sans_perte() {
         let td = tempfile::tempdir().unwrap();
-        let (wal, n, lsn_saut) = wal_avec_saut(td.path(), Some(1 + 0), None);
+        let (wal, n, lsn_saut) = wal_avec_saut(td.path(), Some(1), None);
         // L'ancre publiée vaut le LSN attendu à la frontière, pas la base du fichier.
         crate::wal_io::publier_ancre_sur(&crate::wal_io::chemin_ancre(&wal), n, 0).unwrap();
         let flux = FluxCommits::new(&wal);
