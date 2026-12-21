@@ -501,14 +501,21 @@ impl FluxCommits {
     /// Une troncature publie son ancre `N = base + taille` AVANT de raccourcir le
     /// fichier ; si elle n'aboutit pas (échec, SIGKILL), les écrivains adoptent `N`
     /// et les trames suivantes portent `N + position`. Les OCTETS restent
-    /// contigus : aucune trame ne manque, seul le LSN saute. On ne l'accepte que si
-    /// TOUT concorde : (1) l'ancre du side-car vaut exactement le LSN attendu à
-    /// cette frontière — elle a été publiée à la fin des trames déjà écrites — et
-    /// (2) la trame lue porte exactement `ancre + position`. Deux bases qui se
-    /// mélangent (ex. 133, 309, 221) ne satisfont pas (1) : elles restent une erreur.
+    /// contigus : aucune trame ne manque, seul le LSN saute. Comme `N` vaut le LSN
+    /// attendu à la frontière, la trame lue porte `attendu + position`. On ne
+    /// l'accepte que si les DEUX tiennent : (1) la trame lue porte exactement
+    /// `attendu + position` ; (2) le side-car courant vaut AU MOINS `attendu`.
+    ///
+    /// (2) est `>=` et non `==` : un second SIGKILL dans la même fenêtre publie
+    /// `N2 > N1` alors que les trames du premier saut sont encore dans le fichier
+    /// (contre-témoin `two_sigkill_windows_keep_the_first_jump_readable`). Le
+    /// side-car ne descend qu'en restaurant l'ancre LUE avant la publication
+    /// refusée (`restaurer_l_ancre`), qui couvre déjà tout saut présent. Deux bases
+    /// qui se mélangent (133 puis 309 à la position 176, attendu 177) violent (1) :
+    /// elles restent `LsnIncoherent`, comme un fichier sans side-car.
     fn reancrage_justifie(&self, attendu: u64, position: u64, lu: u64) -> bool {
-        lire_ancre_durable(&self.wal)
-            .is_some_and(|a| a.ancre == attendu && lu == a.ancre.saturating_add(position))
+        attendu.checked_add(position) == Some(lu)
+            && lire_ancre_durable(&self.wal).is_some_and(|a| a.ancre >= attendu)
     }
 
     fn base_depuis_ancre(&self) -> Result<u64, ErreurFlux> {
@@ -954,6 +961,56 @@ mod tests {
         let td = tempfile::tempdir().unwrap();
         let (wal, n, _) = wal_avec_saut(td.path(), None, Some(1 + 345 + 3));
         crate::wal_io::publier_ancre_sur(&crate::wal_io::chemin_ancre(&wal), n, 0).unwrap();
+        assert!(matches!(
+            FluxCommits::new(&wal).lire(None),
+            Err(ErreurFlux::LsnIncoherent { .. })
+        ));
+    }
+
+    /// Deux sauts dans le même fichier (deux SIGKILL entre ancre publiée et
+    /// raccourcissement) : le side-car ne prouve plus que le DERNIER, il vaut plus
+    /// que le premier attendu. Les deux sauts restent lus sans perte ; un side-car
+    /// plus grand n'ouvre pas la porte à un LSN étranger.
+    #[test]
+    fn deux_sauts_le_side_car_du_second_couvre_le_premier() {
+        let td = tempfile::tempdir().unwrap();
+        let (wal, n1, lsn1) = wal_avec_saut(td.path(), None, None);
+        let mut o = std::fs::read(&wal).unwrap();
+        let t2 = o.len() as u64;
+        // Fin attendue du 2e segment, puis la trame du second saut.
+        let n2 = n1 + t2;
+        o.extend(trame(n2 + t2, WalPayload::TxCommit { tx: 7 }));
+        std::fs::write(&wal, &o).unwrap();
+        let ancre = crate::wal_io::chemin_ancre(&wal);
+        crate::wal_io::publier_ancre_sur(&ancre, n2, 0).unwrap();
+        let flux = FluxCommits::new(&wal);
+        let tout = lot(flux.lire(None).unwrap());
+        assert_eq!(
+            tout.commits.iter().map(|c| c.tx).collect::<Vec<_>>(),
+            vec![5, 6, 7]
+        );
+        assert_eq!(tout.commits[1].lsn, lsn1);
+        assert_eq!(tout.commits[2].lsn, n2 + t2);
+        assert_eq!(tout.arret, Arret::AJour);
+        let depuis_premier = lot(flux
+            .lire(Some(CurseurFlux {
+                lsn: n1,
+                empreinte: 0,
+            }))
+            .unwrap());
+        assert_eq!(
+            depuis_premier
+                .commits
+                .iter()
+                .map(|c| c.tx)
+                .collect::<Vec<_>>(),
+            vec![6, 7]
+        );
+        // Négatif : side-car très au-delà, mais la trame ne porte pas `attendu + position`.
+        let td = tempfile::tempdir().unwrap();
+        let (wal, n, _) = wal_avec_saut(td.path(), None, Some(1 + 345 + 3));
+        crate::wal_io::publier_ancre_sur(&crate::wal_io::chemin_ancre(&wal), n + 1_000_000, 0)
+            .unwrap();
         assert!(matches!(
             FluxCommits::new(&wal).lire(None),
             Err(ErreurFlux::LsnIncoherent { .. })
