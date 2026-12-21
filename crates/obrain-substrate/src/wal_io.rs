@@ -4478,6 +4478,10 @@ impl WalWriter {
         let durable = lire_ancre_sur(&self.ancre_path).map_or(0, |a| a.ancre);
         let base = notre.max(durable);
         let nouvelle = base.saturating_add(taille);
+        // Test-only rendezvous: preserve the real size-to-truncate window.
+        // No production wait, format change, or change to append coordination.
+        #[cfg(feature = "points-de-crash")]
+        crate::store::point_de_reprise("wal:truncate:after_size");
         if matches!(guard.medium, WalMedium::File(_)) {
             publier_ancre_sur(&self.ancre_path, nouvelle, 0)?;
         }
