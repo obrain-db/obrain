@@ -1065,7 +1065,17 @@ fn publier_ancre_sur(chemin: &Path, ancre: u64, plancher: u64) -> SubstrateResul
         let _ = es.supprimer(&tmp);
         return Err(e.into());
     }
-    if let Err(e) = es.renommer(&tmp, chemin) {
+    #[cfg(test)]
+    let renomme = if ECHEC_RENOMMAGE_ANCRE.with(|f| f.replace(false)) {
+        Err(std::io::Error::other(
+            "renommage d'ancre refusé (sonde #499)",
+        ))
+    } else {
+        es.renommer(&tmp, chemin)
+    };
+    #[cfg(not(test))]
+    let renomme = es.renommer(&tmp, chemin);
+    if let Err(e) = renomme {
         // ── LA COURSE À LA PUBLICATION N'A PAS DE PERDANT ────────────────────
         // MESURÉ : six processus ouvrant un WAL VIDE en même temps publient tous
         // la même ancre. Avec un nom de temporaire PARTAGÉ (`<ancre>.tmp`), le
@@ -1866,6 +1876,13 @@ thread_local! {
     /// `fermer_la_chaine_avant_troncature`, juste après le CAS de clôture. Locale au
     /// thread : aucun autre test ne peut la consommer.
     static ECHEC_TAILLE_APRES_CLOTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Sonde de test (#499) : refuse UNE fois le `rename` de l'ancre, alors qu'une
+    /// ancre plus ancienne reste lisible dans le side-car.
+    static ECHEC_RENOMMAGE_ANCRE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -5986,6 +6003,45 @@ mod tests {
             "l'ancienne ancre (B, P) n'est pas restaurée"
         );
         verifier_e5("restauration", &r);
+    }
+
+    /// #499 : un `rename` d'ancre REFUSÉ, alors qu'une ancre plus ancienne reste
+    /// lisible, n'est PAS une publication. La troncature ne doit pas avoir lieu :
+    /// fichier intact, side-car inchangé, appends suivants contigus. ROUGE ATTENDU
+    /// avant la publication exacte (la version tolérante compte l'ancre ancienne
+    /// comme une publication faite et la troncature continue).
+    #[test]
+    fn rename_d_ancre_refuse_n_est_pas_un_succes_la_troncature_n_a_pas_lieu() {
+        let dir = tempdir().unwrap();
+        let wal = dir.path().join("w.wal");
+        let w = WalWriter::open(&wal, SyncMode::Never, ANCRE_INITIALE).unwrap();
+        for n in 1..=3 {
+            w.append(sample(n, true)).unwrap();
+        }
+        let taille_avant = std::fs::metadata(&wal).unwrap().len();
+        let ancre_avant = lire_ancre_durable(&wal);
+        ECHEC_RENOMMAGE_ANCRE.with(|f| f.set(true));
+        let r = w.truncate();
+        assert!(
+            !ECHEC_RENOMMAGE_ANCRE.with(std::cell::Cell::get),
+            "la sonde n'a pas servi : le test ne prouverait rien"
+        );
+        assert!(
+            r.is_err(),
+            "troncature réussie sous une ancre refusée : {r:?}"
+        );
+        assert_eq!(
+            std::fs::metadata(&wal).unwrap().len(),
+            taille_avant,
+            "le fichier ne doit pas être tronqué"
+        );
+        assert_eq!(lire_ancre_durable(&wal), ancre_avant, "side-car inchangé");
+        let (lsn, _) = w.append(sample(10, true)).unwrap();
+        assert_eq!(
+            lsn,
+            ANCRE_INITIALE + taille_avant,
+            "LSN contigu après le refus"
+        );
     }
 
     #[test]
