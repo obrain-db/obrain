@@ -422,6 +422,16 @@ jobs:
         run: |
           ulimit -n 8192
           cargo test -p obrain-substrate --test flux_consommateur_store --no-fail-fast -- --nocapture
+      - name: Substrat — #499-R rétention : porte de la troncature différée
+        if: ${{ !cancelled() }}
+        run: |
+          ulimit -n 8192
+          cargo test -p obrain-substrate --features points-de-crash --test flux_retention_gate --no-fail-fast -- --nocapture
+      - name: Substrat — #499-R erreur après clôture (chaîne rouverte)
+        if: ${{ !cancelled() }}
+        run: |
+          ulimit -n 8192
+          cargo test -p obrain-substrate --features points-de-crash --lib erreur_apres_cloture --no-fail-fast -- --nocapture
 
   # (2026-11-11, suite de #110/#113) BANCS SUR BASES FABRIQUÉES : les cibles
   # qui exigent une base réelle (`CORPUS_*`, `OBRAIN_SONDE_STORE`,
