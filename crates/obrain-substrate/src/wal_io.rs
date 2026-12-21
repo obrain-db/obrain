@@ -1051,6 +1051,26 @@ pub fn lire_ancre_sur(chemin: &Path) -> Option<AncreDurable> {
 /// jamais un mélange — ce qui compte, parce qu'une ancre MÉLANGÉE serait
 /// silencieusement plausible.
 fn publier_ancre_sur(chemin: &Path, ancre: u64, plancher: u64) -> SubstrateResult<()> {
+    publier_ancre_impl(chemin, ancre, plancher, false)
+}
+
+/// Publication EXACTE de l'ancre (#499, E5) : rend `Ok` SEULEMENT si le side-car se
+/// relit, après coup, avec EXACTEMENT `(ancre, plancher)`. Un `rename` refusé
+/// n'est plus compté comme une publication parce qu'une ancre — peut-être plus
+/// ancienne — se relit : c'est précisément ce qui laissait la troncature
+/// continuer sous une ancre qui n'était pas la nôtre. Réservée à la troncature et à
+/// la restauration de l'ancienne ancre ; l'ouverture garde la version tolérante,
+/// car six processus qui ouvrent un WAL vide publient la MÊME ancre en concurrence.
+fn publier_ancre_exacte(chemin: &Path, ancre: u64, plancher: u64) -> SubstrateResult<()> {
+    publier_ancre_impl(chemin, ancre, plancher, true)
+}
+
+fn publier_ancre_impl(
+    chemin: &Path,
+    ancre: u64,
+    plancher: u64,
+    exacte: bool,
+) -> SubstrateResult<()> {
     let mut buf = [0u8; TAILLE_ANCRE];
     buf[0..4].copy_from_slice(&MAGIE_ANCRE);
     buf[4..6].copy_from_slice(&VERSION_ANCRE.to_le_bytes());
@@ -1084,7 +1104,11 @@ fn publier_ancre_sur(chemin: &Path, ancre: u64, plancher: u64) -> SubstrateResul
         // unique par publication ; et si le rename échoue quand même, on relit :
         // une ancre LISIBLE vaut publication faite.
         let _ = es.supprimer(&tmp);
-        if lire_ancre_sur(chemin).is_none() {
+        if exacte {
+            if lire_ancre_sur(chemin) != Some(AncreDurable { ancre, plancher }) {
+                return Err(e.into());
+            }
+        } else if lire_ancre_sur(chemin).is_none() {
             return Err(e.into());
         }
     }
@@ -1093,6 +1117,12 @@ fn publier_ancre_sur(chemin: &Path, ancre: u64, plancher: u64) -> SubstrateResul
     let dir = chemin.parent().filter(|p| !p.as_os_str().is_empty());
     let dir = dir.unwrap_or_else(|| Path::new("."));
     let _ = es.synchroniser_repertoire(dir);
+    if exacte && lire_ancre_sur(chemin) != Some(AncreDurable { ancre, plancher }) {
+        return Err(std::io::Error::other(format!(
+            "ancre publiée ({ancre}, {plancher}) mais relue différente : publication non exacte"
+        ))
+        .into());
+    }
     Ok(())
 }
 
@@ -4507,7 +4537,10 @@ impl WalWriter {
         self.poser_le_tampon(&mut guard, PoseTampon::VidageSansFsync)?;
         let taille = guard.taille_reelle()?;
         let notre = self.ancre.load(Ordering::Acquire);
-        let durable = lire_ancre_sur(&self.ancre_path).map_or(0, |a| a.ancre);
+        // L'ancre antérieure EXACTE : c'est elle qu'une troncature qui échoue après
+        // sa propre publication doit rétablir (#499, E5).
+        let ancienne = lire_ancre_sur(&self.ancre_path);
+        let durable = ancienne.map_or(0, |a| a.ancre);
         let base = notre.max(durable);
         let nouvelle = base.saturating_add(taille);
         // Test-only rendezvous: preserve the real size-to-truncate window.
@@ -4523,8 +4556,11 @@ impl WalWriter {
         crate::store::point_de_reprise("wal:truncate:after_closure");
         let jeter = (|| -> SubstrateResult<()> {
             if matches!(guard.medium, WalMedium::File(_)) {
-                publier_ancre_sur(&self.ancre_path, nouvelle, 0)?;
+                // EXACTE : un `rename` refusé n'est pas une publication (E5).
+                publier_ancre_exacte(&self.ancre_path, nouvelle, 0)?;
             }
+            #[cfg(feature = "points-de-crash")]
+            crate::store::point_de_reprise("wal:truncate:after_anchor");
             self.rendre_durable_avant_troncature(&mut guard)?;
             #[cfg(test)]
             if ECHEC_RACCOURCISSEMENT.with(|f| f.replace(false)) {
@@ -4534,10 +4570,41 @@ impl WalWriter {
             Ok(())
         })();
         if let Err(e) = jeter {
+            // ── #499, E5 : LE SIDE-CAR NE DOIT PAS RESTER EN AVANCE SUR LE FICHIER ─
+            // L'ancre `nouvelle` a pu être publiée alors que le fichier n'a pas été
+            // raccourci. Les pairs adoptent une ancre qui avance (`rafraichir_ancre_
+            // durable`), et l'écrivain qui échoue gardait l'ancienne : deux bases de
+            // LSN dans le même fichier (mesuré : 133, 309, 221). On rétablit donc
+            // l'ancienne ancre EXACTE AVANT d'annoncer le ré-ancrage : les pairs la
+            // relisent et ne changent pas de base.
+            //
+            // Si la restauration échoue elle aussi, l'état est AMBIGU et on ne le
+            // nie pas : on SUIT les pairs vers `nouvelle` (mémoire et registre), de
+            // sorte que tous les écrivains partagent UNE base — LSN uniques et
+            // croissants, avec un saut — et l'erreur le dit.
+            let restauration = if matches!(guard.medium, WalMedium::File(_)) {
+                self.restaurer_l_ancre(ancienne)
+            } else {
+                Ok(())
+            };
+            let restauree = restauration.is_ok();
+            if !restauree {
+                self.ancre.store(nouvelle, Ordering::Release);
+            }
             if let Some((reg, i)) = cloture {
+                if !restauree {
+                    reg.ancre_partagee().fetch_max(nouvelle, Ordering::AcqRel);
+                }
                 self.rouvrir_la_chaine(reg, i, taille);
             }
-            return Err(e);
+            return match restauration {
+                Ok(()) => Err(e),
+                Err(r) => Err(std::io::Error::other(format!(
+                    "troncature échouée ({e}) puis restauration de l'ancre échouée ({r}) : \
+                     le side-car est en avance sur le fichier, état ambigu"
+                ))
+                .into()),
+            };
         }
         self.ancre.store(nouvelle, Ordering::Release);
         self.offset.store(0, Ordering::Release);
@@ -4671,6 +4738,19 @@ impl WalWriter {
             return Err(refus(apres, "octets écrits hors chaîne après la mesure"));
         }
         Ok(Some((reg, i)))
+    }
+
+    /// Rétablit l'ancre du side-car telle qu'elle était AVANT la troncature, en
+    /// publication EXACTE (relue). Rien à faire si elle y est déjà ; sans ancre
+    /// antérieure, il n'y a rien à rétablir et on le dit.
+    fn restaurer_l_ancre(&self, ancienne: Option<AncreDurable>) -> SubstrateResult<()> {
+        let Some(a) = ancienne else {
+            return Err(std::io::Error::other("aucune ancre antérieure à rétablir").into());
+        };
+        if lire_ancre_sur(&self.ancre_path) == Some(a) {
+            return Ok(());
+        }
+        publier_ancre_exacte(&self.ancre_path, a.ancre, a.plancher)
     }
 
     /// Rouvre une chaîne fermée SANS troncature (refus ou échec d'E/S) : la tête
@@ -6036,11 +6116,57 @@ mod tests {
             "le fichier ne doit pas être tronqué"
         );
         assert_eq!(lire_ancre_durable(&wal), ancre_avant, "side-car inchangé");
-        let (lsn, _) = w.append(sample(10, true)).unwrap();
+        w.append(sample(10, true)).unwrap();
+        let trames: Vec<(u64, u64)> = WalReader::open(&wal)
+            .unwrap()
+            .iter_from(0)
+            .map_while(Result::ok)
+            .map(|(rec, off, _)| (rec.lsn, off))
+            .collect();
+        assert_eq!(trames.len(), 4, "trois trames d'avant et celle d'après");
+        assert!(
+            trames.iter().all(|&(lsn, off)| lsn == ANCRE_INITIALE + off),
+            "LSN contigus après le refus : {trames:?}"
+        );
+    }
+
+    /// La publication EXACTE refuse un rename refusé même si une ancre se relit ;
+    /// la publication tolérante de l'ouverture garde son contrat (six processus qui
+    /// publient la MÊME ancre en concurrence). Une publication exacte réussie se
+    /// relit à l'identique, et la restauration d'une ancre antérieure est exacte.
+    #[test]
+    fn publication_exacte_refuse_un_rename_refuse_la_tolerante_l_accepte() {
+        let dir = tempdir().unwrap();
+        let chemin = dir.path().join("w.wal.lsn");
+        publier_ancre_exacte(&chemin, 1, 0).unwrap();
+        ECHEC_RENOMMAGE_ANCRE.with(|f| f.set(true));
+        assert!(publier_ancre_exacte(&chemin, 133, 0).is_err());
         assert_eq!(
-            lsn,
-            ANCRE_INITIALE + taille_avant,
-            "LSN contigu après le refus"
+            lire_ancre_sur(&chemin),
+            Some(AncreDurable {
+                ancre: 1,
+                plancher: 0
+            }),
+            "l'ancre ancienne reste en place"
+        );
+        ECHEC_RENOMMAGE_ANCRE.with(|f| f.set(true));
+        publier_ancre_sur(&chemin, 133, 0).expect("la version tolérante garde son contrat");
+        publier_ancre_exacte(&chemin, 133, 0).unwrap();
+        assert_eq!(
+            lire_ancre_sur(&chemin),
+            Some(AncreDurable {
+                ancre: 133,
+                plancher: 0
+            })
+        );
+        publier_ancre_exacte(&chemin, 1, 0).unwrap();
+        assert_eq!(
+            lire_ancre_sur(&chemin),
+            Some(AncreDurable {
+                ancre: 1,
+                plancher: 0
+            }),
+            "restauration exacte d'une ancre antérieure"
         );
     }
 
