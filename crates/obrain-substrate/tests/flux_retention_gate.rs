@@ -686,3 +686,88 @@ fn two_sigkill_windows_keep_the_first_jump_readable() {
     writer.stop();
     reopened.stop();
 }
+
+/// #499 E5, borne haute : lire PENDANT une extension légitime. Un saut existe
+/// déjà dans le fichier (premier SIGKILL), un writer réel acquitte en continu,
+/// puis une seconde ancre est publiée et son checkpointer tué. Aucune lecture ne
+/// doit rendre un refus d'incohérence ; chaque lot prolonge le précédent.
+#[test]
+fn reads_during_legitimate_extension_never_refuse() {
+    const COMMITS: usize = 40;
+    let temp = fixture();
+    let wal = temp.path().join("substrate.wal");
+    let mut writer = Peer::spawn(temp.path(), "writer", 3, None);
+    writer.ids("BEGIN");
+    writer.ids("COMMIT");
+    let from = confirm_current_end(temp.path());
+    let (mut first, _r1) = paused_checkpoint(temp.path(), "wal:truncate:after_anchor");
+    first.process.kill().unwrap();
+    first.process.wait().unwrap();
+
+    let extension = std::thread::spawn(move || {
+        let mut acknowledged = Vec::new();
+        for _ in 0..COMMITS {
+            let tx = writer.ids("BEGIN");
+            assert_eq!(writer.ids("COMMIT"), tx);
+            acknowledged.push(tx[0]);
+        }
+        (writer, acknowledged)
+    });
+    let (mut readings, mut unstable, mut longest) = (0_u32, 0_u32, Vec::<u64>::new());
+    let read_once = |longest: &mut Vec<u64>| -> bool {
+        match FluxCommits::new(&wal).lire(Some(from)) {
+            Ok(Lecture::Lot(batch)) => {
+                let seen: Vec<u64> = batch.commits.iter().map(|e| e.tx).collect();
+                assert!(batch.commits.windows(2).all(|w| w[0].lsn < w[1].lsn));
+                assert!(
+                    seen.starts_with(longest),
+                    "a later reading lost or reordered commits: {longest:?} then {seen:?}"
+                );
+                *longest = seen;
+                true
+            }
+            Err(obrain_substrate::flux_commits::ErreurFlux::ObservationInstable { .. }) => false,
+            other => panic!("reading during a legitimate extension: {other:?}"),
+        }
+    };
+    let mut second_window = false;
+    while !extension.is_finished() && readings < 200 {
+        if read_once(&mut longest) {
+            readings += 1;
+        } else {
+            unstable += 1;
+        }
+        if readings >= 2 && !second_window {
+            second_window = true;
+            // Seconde ancre publiée pendant que le writer étend le fichier.
+            let (mut second, _r2) = paused_checkpoint(temp.path(), "wal:truncate:after_anchor");
+            if read_once(&mut longest) {
+                readings += 1;
+            } else {
+                unstable += 1;
+            }
+            second.process.kill().unwrap();
+            second.process.wait().unwrap();
+        }
+    }
+    let (writer, acknowledged) = extension.join().unwrap();
+    if read_once(&mut longest) {
+        readings += 1;
+    } else {
+        unstable += 1;
+    }
+    eprintln!(
+        "[gate] extension: {readings} readings, {unstable} unstable, anchor {:?}, file {} bytes",
+        lire_ancre_durable(&wal),
+        std::fs::metadata(&wal).unwrap().len()
+    );
+    assert!(
+        second_window,
+        "the second anchor was published during the extension"
+    );
+    assert_eq!(
+        longest, acknowledged,
+        "every acknowledged commit, once, in order"
+    );
+    writer.stop();
+}

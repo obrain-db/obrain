@@ -204,9 +204,17 @@ pub enum ErreurFlux {
         "flux de commits : base du segment indéterminable (journal sans première trame ni ancre)"
     )]
     BaseIndeterminable,
+    /// Le side-car d'ancre ou la taille du WAL ont changé pendant la lecture, à
+    /// chaque essai : un saut d'ancre n'a pas pu être jugé sur un instant
+    /// cohérent. Rien n'est livré, le curseur n'avance pas ; relire plus tard.
+    #[error("flux de commits : observation instable après {essais} essais (écriture concurrente)")]
+    ObservationInstable { essais: u32 },
     #[error("flux de commits : fichier de curseur illisible ({0})")]
     CurseurIllisible(String),
 }
+
+/// Essais d'une lecture dont l'observation (side-car, taille) bouge.
+const ESSAIS_OBSERVATION: u32 = 4;
 
 /// Lecteur du flux d'un WAL. Sans état : le curseur est dans l'appel.
 #[derive(Debug, Clone)]
@@ -255,6 +263,27 @@ impl FluxCommits {
     /// n'est revendiquée. `Some(c)` : continuité depuis `c` ; si le journal ne
     /// peut pas la garantir, [`Lecture::Resync`].
     pub fn lire(&self, depuis: Option<CurseurFlux>) -> Result<Lecture, ErreurFlux> {
+        // Un saut d'ancre ne se juge que sur une observation STABLE (side-car
+        // identique avant et après la lecture du fichier, taille inchangée). Une
+        // écriture concurrente n'est pas une incohérence : réessai borné, puis
+        // réponse explicite — jamais un refus définitif ni un `AJour` trompeur.
+        let mut essais = 0;
+        loop {
+            essais += 1;
+            match self.lire_instantane(depuis) {
+                Err(ErreurFlux::ObservationInstable { .. }) if essais < ESSAIS_OBSERVATION => {
+                    std::thread::sleep(Duration::from_millis(2 * u64::from(essais)));
+                }
+                Err(ErreurFlux::ObservationInstable { .. }) => {
+                    return Err(ErreurFlux::ObservationInstable { essais });
+                }
+                autre => return autre,
+            }
+        }
+    }
+
+    fn lire_instantane(&self, depuis: Option<CurseurFlux>) -> Result<Lecture, ErreurFlux> {
+        let ancre_avant = lire_ancre_durable(&self.wal);
         // 1. Les octets, puis 2. leur durabilité, DANS CET ORDRE : tout octet
         //    lu a été écrit avant le `sync_all`, donc est couvert par lui.
         let mut octets = Vec::new();
@@ -266,6 +295,12 @@ impl FluxCommits {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(err_es(&self.wal)(e)),
         }
+
+        // Le side-car du MÊME instant que les octets : relu après eux. S'il a
+        // changé pendant la lecture, aucun saut n'est jugé sur cette passe.
+        let ancre = lire_ancre_durable(&self.wal);
+        let stable = ancre == ancre_avant;
+        let mut saut_accepte = false;
 
         // 3. La base du segment : le LSN de la première trame (auto-décrit,
         //    sans course avec le side-car d'ancre qu'une troncature publie
@@ -333,7 +368,10 @@ impl FluxCommits {
                 Ok((rec, utilise)) => {
                     let lsn_courant = if rec.lsn == lsn_courant {
                         lsn_courant
-                    } else if self.reancrage_justifie(lsn_courant, pos as u64, rec.lsn) {
+                    } else if !stable {
+                        return Err(ErreurFlux::ObservationInstable { essais: 1 });
+                    } else if Self::reancrage_justifie(ancre, lsn_courant, pos as u64, rec.lsn) {
+                        saut_accepte = true;
                         tracing::warn!(
                             attendu = lsn_courant,
                             lu = rec.lsn,
@@ -439,6 +477,24 @@ impl FluxCommits {
             }
         }
 
+        // BORNE HAUTE (#499 E5) : un writer publie `ancre = base + taille` avec la
+        // taille réelle du fichier ; son side-car ne dépasse donc jamais le LSN de
+        // la fin PHYSIQUE du fichier lu au même instant. Au-delà : side-car d'un
+        // autre fichier (copie, restauration) — refus, pas `AJour`. Si la taille a
+        // bougé depuis la lecture, ce n'est pas une preuve : on réessaie.
+        if saut_accepte && let Some(a) = ancre {
+            let fin_physique = base + decalage + octets.len() as u64;
+            if a.ancre > fin_physique {
+                if self.taille() != octets.len() as u64 {
+                    return Err(ErreurFlux::ObservationInstable { essais: 1 });
+                }
+                return Err(ErreurFlux::LsnIncoherent {
+                    attendu: fin_physique,
+                    lu: a.ancre,
+                });
+            }
+        }
+
         // 5. Le curseur demandé est-il honorable ?
         let fin_lue = base + decalage + pos as u64;
         if let Some(c) = depuis {
@@ -513,9 +569,16 @@ impl FluxCommits {
     /// refusée (`restaurer_l_ancre`), qui couvre déjà tout saut présent. Deux bases
     /// qui se mélangent (133 puis 309 à la position 176, attendu 177) violent (1) :
     /// elles restent `LsnIncoherent`, comme un fichier sans side-car.
-    fn reancrage_justifie(&self, attendu: u64, position: u64, lu: u64) -> bool {
-        attendu.checked_add(position) == Some(lu)
-            && lire_ancre_durable(&self.wal).is_some_and(|a| a.ancre >= attendu)
+    ///
+    /// `ancre` est le side-car du même instant que les octets (voir `lire`) ; sa
+    /// borne HAUTE (fin physique du fichier) est vérifiée après le balayage.
+    fn reancrage_justifie(
+        ancre: Option<crate::wal_io::AncreDurable>,
+        attendu: u64,
+        position: u64,
+        lu: u64,
+    ) -> bool {
+        attendu.checked_add(position) == Some(lu) && ancre.is_some_and(|a| a.ancre >= attendu)
     }
 
     fn base_depuis_ancre(&self) -> Result<u64, ErreurFlux> {
@@ -1015,6 +1078,29 @@ mod tests {
             FluxCommits::new(&wal).lire(None),
             Err(ErreurFlux::LsnIncoherent { .. })
         ));
+    }
+
+    /// Témoin (copie jetable) : un side-car AU-DELÀ de la fin du flux, avec une
+    /// trame dont le LSN vaut `attendu + position`. Le writer ne publie jamais une
+    /// ancre au-delà du LSN de fin de son fichier : cet état n'est pas atteignable
+    /// par un writer, seulement par une restauration ou une copie mal appariée.
+    /// Attendu contractuel : refus (`LsnIncoherent`), jamais `AJour` livrant.
+    #[test]
+    fn side_car_au_dela_de_la_fin_n_est_pas_un_ajour() {
+        let td = tempfile::tempdir().unwrap();
+        let (wal, n, _lsn_saut) = wal_avec_saut(td.path(), None, None);
+        let fin_attendue_approx = n + 1_000_000;
+        crate::wal_io::publier_ancre_sur(
+            &crate::wal_io::chemin_ancre(&wal),
+            fin_attendue_approx,
+            0,
+        )
+        .unwrap();
+        let lecture = FluxCommits::new(&wal).lire(None);
+        assert!(
+            matches!(lecture, Err(ErreurFlux::LsnIncoherent { .. })),
+            "side-car au-delà de la fin : refus attendu, obtenu {lecture:?}"
+        );
     }
 
     #[test]
