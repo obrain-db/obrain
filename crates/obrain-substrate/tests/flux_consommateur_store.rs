@@ -323,6 +323,7 @@ const VAR_ETAPE: &str = "OBRAIN499_ETAPE";
 /// Corps du processus consommateur. Sans variable d'environnement : no-op.
 /// - rôle `barriere` : applique le lot, persiste l'effet (fsync), signale, puis attend d'être tué ;
 /// - rôle `ordinaire` : applique le lot, confirme, sort.
+///
 /// Écrit le lot reçu dans `lot_<etape>.txt` (lignes `tx noeud`).
 #[test]
 fn zz_enfant_consommateur() {
@@ -340,7 +341,7 @@ fn zz_enfant_consommateur() {
         return;
     }
     let mut ab =
-        AbonneDurable::ouvrir(&dir.join("substrate.wal"), &dir.join("consumer.cursor")).unwrap();
+        AbonneDurable::ouvrir(dir.join("substrate.wal"), dir.join("consumer.cursor")).unwrap();
     let l = lot(ab.prochain().unwrap(), "enfant");
     let mut texte = String::new();
     for c in &l.commits {
@@ -392,10 +393,12 @@ fn paires_du_lot(dir: &Path, etape: &str) -> Vec<(u64, u32)> {
 
 /// A confirmé ; B persisté puis consommateur tué avant confirmation ; C committé ;
 /// rattrapage par un NOUVEAU processus. `dedup_rattrapage = false` = négatif.
-fn scenario_multiprocessus(
-    dir: &Path,
-    dedup_rattrapage: bool,
-) -> (Rapport, (u64, u32), (u64, u32), (u64, u32)) {
+/// Paire (transaction, nœud) d'un commit.
+type Paire = (u64, u32);
+/// Rapport final et les paires A, B, C du scénario multiprocessus.
+type ScenarioMulti = (Rapport, Paire, Paire, Paire);
+
+fn scenario_multiprocessus(dir: &Path, dedup_rattrapage: bool) -> ScenarioMulti {
     drop(SubstrateStore::create(dir).unwrap());
     let w = SubstrateStore::open_shared_write(dir).unwrap();
 
@@ -524,7 +527,7 @@ fn ecrire_signal(p: &Path, contenu: &str) {
 fn enfant_compose(dir: &Path, reconstruit: bool) {
     let proj = dir.join("projection.txt");
     let mut ab =
-        AbonneDurable::ouvrir(&dir.join("substrate.wal"), &dir.join("consumer.cursor")).unwrap();
+        AbonneDurable::ouvrir(dir.join("substrate.wal"), dir.join("consumer.cursor")).unwrap();
 
     // Rotation 1 : Resync explicite ; reprise capturée AVANT toute relecture.
     let r1 = resync(ab.prochain().unwrap(), "compose rotation 1");
