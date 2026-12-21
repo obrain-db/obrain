@@ -1050,7 +1050,7 @@ pub fn lire_ancre_sur(chemin: &Path) -> Option<AncreDurable> {
 /// lui, est atomique sur POSIX : l'ancre est soit l'ancienne, soit la nouvelle,
 /// jamais un mélange — ce qui compte, parce qu'une ancre MÉLANGÉE serait
 /// silencieusement plausible.
-fn publier_ancre_sur(chemin: &Path, ancre: u64, plancher: u64) -> SubstrateResult<()> {
+pub(crate) fn publier_ancre_sur(chemin: &Path, ancre: u64, plancher: u64) -> SubstrateResult<()> {
     publier_ancre_impl(chemin, ancre, plancher, false)
 }
 

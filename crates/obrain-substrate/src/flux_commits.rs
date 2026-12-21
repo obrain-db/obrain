@@ -293,9 +293,12 @@ impl FluxCommits {
         // Le curseur est-il tombé sur une frontière de trame ?
         let mut frontiere_trouvee = depuis.is_none();
         let mut empreinte_vue: Option<u32> = None;
+        // Saut d'ancre justifié par le side-car (voir `reancrage_justifie`) : les
+        // octets restent contigus, seul le LSN estampillé repart d'une base neuve.
+        let mut decalage: u64 = 0;
 
         loop {
-            let lsn_courant = base + pos as u64;
+            let lsn_courant = base + decalage + pos as u64;
             if let Some(c) = depuis
                 && c.lsn == lsn_courant
             {
@@ -328,12 +331,30 @@ impl FluxCommits {
             }
             match WalRecord::decode(reste) {
                 Ok((rec, utilise)) => {
-                    if rec.lsn != lsn_courant {
+                    let lsn_courant = if rec.lsn == lsn_courant {
+                        lsn_courant
+                    } else if self.reancrage_justifie(lsn_courant, pos as u64, rec.lsn) {
+                        tracing::warn!(
+                            attendu = lsn_courant,
+                            lu = rec.lsn,
+                            "flux de commits : ancre avancée sans troncature du fichier \
+                             (saut de LSN justifié par le side-car, aucune trame manquante)"
+                        );
+                        decalage += rec.lsn - lsn_courant;
+                        // Un curseur peut tomber sur la 1re trame du nouveau segment.
+                        if let Some(c) = depuis
+                            && c.lsn == rec.lsn
+                        {
+                            frontiere_trouvee = true;
+                            empreinte_vue = Some(crc_precedent);
+                        }
+                        rec.lsn
+                    } else {
                         return Err(ErreurFlux::LsnIncoherent {
                             attendu: lsn_courant,
                             lu: rec.lsn,
                         });
-                    }
+                    };
                     let fin = lsn_courant + utilise as u64;
                     // Un curseur strictement à l'intérieur de cette trame.
                     if let Some(c) = depuis
@@ -419,7 +440,7 @@ impl FluxCommits {
         }
 
         // 5. Le curseur demandé est-il honorable ?
-        let fin_lue = base + pos as u64;
+        let fin_lue = base + decalage + pos as u64;
         if let Some(c) = depuis {
             let raison = if c.lsn < base {
                 Some(RaisonResync::HistoriqueNonRetenu)
@@ -472,6 +493,22 @@ impl FluxCommits {
                 empreinte: if fin_lue == base { 0 } else { crc_precedent },
             },
         }
+    }
+
+    /// Un LSN qui ne suit pas la trame précédente est-il un RÉ-ANCRAGE SANS
+    /// TRONCATURE que le side-car justifie ? (#499, E5)
+    ///
+    /// Une troncature publie son ancre `N = base + taille` AVANT de raccourcir le
+    /// fichier ; si elle n'aboutit pas (échec, SIGKILL), les écrivains adoptent `N`
+    /// et les trames suivantes portent `N + position`. Les OCTETS restent
+    /// contigus : aucune trame ne manque, seul le LSN saute. On ne l'accepte que si
+    /// TOUT concorde : (1) l'ancre du side-car vaut exactement le LSN attendu à
+    /// cette frontière — elle a été publiée à la fin des trames déjà écrites — et
+    /// (2) la trame lue porte exactement `ancre + position`. Deux bases qui se
+    /// mélangent (ex. 133, 309, 221) ne satisfont pas (1) : elles restent une erreur.
+    fn reancrage_justifie(&self, attendu: u64, position: u64, lu: u64) -> bool {
+        lire_ancre_durable(&self.wal)
+            .is_some_and(|a| a.ancre == attendu && lu == a.ancre.saturating_add(position))
     }
 
     fn base_depuis_ancre(&self) -> Result<u64, ErreurFlux> {
@@ -808,6 +845,119 @@ mod tests {
             );
             assert_eq!(l.suivant, premier.suivant, "curseur figé avant le trou");
         }
+    }
+
+    /// WAL dont la 2e trame suit un ré-ancrage SANS troncature : l'ancre `n` a été
+    /// publiée à la fin de la 1re trame, puis une trame porte `n + position`.
+    fn wal_avec_saut(
+        dir: &Path,
+        ancre_publiee: Option<u64>,
+        lsn_lu: Option<u64>,
+    ) -> (PathBuf, u64, u64) {
+        let wal = ecrire(dir, 1, vec![WalPayload::TxCommit { tx: 5 }]);
+        let mut o = std::fs::read(&wal).unwrap();
+        let position = o.len() as u64;
+        let n = 1 + position;
+        let lsn_saut = lsn_lu.unwrap_or(n + position);
+        o.extend(trame(lsn_saut, WalPayload::TxCommit { tx: 6 }));
+        std::fs::write(&wal, &o).unwrap();
+        if let Some(a) = ancre_publiee {
+            crate::wal_io::publier_ancre_sur(&crate::wal_io::chemin_ancre(&wal), a, 0).unwrap();
+        }
+        (wal, n, lsn_saut)
+    }
+
+    /// #499 E5 : un saut de LSN que le side-car justifie (ancre = LSN attendu à la
+    /// frontière, trame = ancre + position) est lu sans perte ni réémission ;
+    /// un curseur sur la frontière, ou sur la 1re trame du nouveau segment, est
+    /// honoré ; un curseur DANS la zone sautée est un Resync explicite.
+    #[test]
+    fn saut_d_ancre_justifie_par_le_side_car_est_lu_sans_perte() {
+        let td = tempfile::tempdir().unwrap();
+        let (wal, n, lsn_saut) = wal_avec_saut(td.path(), Some(1 + 0), None);
+        // L'ancre publiée vaut le LSN attendu à la frontière, pas la base du fichier.
+        crate::wal_io::publier_ancre_sur(&crate::wal_io::chemin_ancre(&wal), n, 0).unwrap();
+        let flux = FluxCommits::new(&wal);
+        let tout = lot(flux.lire(None).unwrap());
+        assert_eq!(
+            tout.commits.iter().map(|c| c.tx).collect::<Vec<_>>(),
+            vec![5, 6]
+        );
+        assert_eq!(tout.commits[1].lsn, lsn_saut);
+        assert_eq!(tout.arret, Arret::AJour);
+        // Curseur sur la frontière : seule la 2e trame est livrée, une fois.
+        let depuis_frontiere = lot(flux
+            .lire(Some(CurseurFlux {
+                lsn: n,
+                empreinte: 0,
+            }))
+            .unwrap());
+        assert_eq!(
+            depuis_frontiere
+                .commits
+                .iter()
+                .map(|c| c.tx)
+                .collect::<Vec<_>>(),
+            vec![6]
+        );
+        // Curseur sur la 1re trame du nouveau segment.
+        let depuis_saut = lot(flux
+            .lire(Some(CurseurFlux {
+                lsn: lsn_saut,
+                empreinte: 0,
+            }))
+            .unwrap());
+        assert_eq!(
+            depuis_saut.commits.iter().map(|c| c.tx).collect::<Vec<_>>(),
+            vec![6]
+        );
+        // Rien de plus à livrer depuis la fin lue.
+        let suite = lot(flux.lire(Some(tout.suivant)).unwrap());
+        assert!(suite.commits.is_empty());
+        // Un curseur DANS la zone sautée ne tombe sur aucune frontière : explicite.
+        match flux
+            .lire(Some(CurseurFlux {
+                lsn: n + 7,
+                empreinte: 0,
+            }))
+            .unwrap()
+        {
+            Lecture::Resync(r) => assert_eq!(r.raison, RaisonResync::CurseurNonAligne),
+            autre => panic!("Resync attendu pour un curseur dans la zone sautée : {autre:?}"),
+        }
+    }
+
+    /// Le même saut SANS justification reste une erreur : pas de side-car, side-car
+    /// qui ne vaut pas le LSN attendu, ou trame qui ne porte pas `ancre + position`
+    /// (deux bases mélangées).
+    #[test]
+    fn saut_de_lsn_non_justifie_reste_incoherent() {
+        // Sans side-car.
+        let td = tempfile::tempdir().unwrap();
+        let (wal, n, lsn_saut) = wal_avec_saut(td.path(), None, None);
+        let _ = std::fs::remove_file(crate::wal_io::chemin_ancre(&wal));
+        match FluxCommits::new(&wal).lire(None) {
+            Err(ErreurFlux::LsnIncoherent { attendu, lu }) => {
+                assert_eq!((attendu, lu), (n, lsn_saut));
+            }
+            autre => panic!("LsnIncoherent attendu sans side-car : {autre:?}"),
+        }
+        // Side-car qui ne vaut pas le LSN attendu à la frontière.
+        let td = tempfile::tempdir().unwrap();
+        let (wal, n, _) = wal_avec_saut(td.path(), Some(1), None);
+        assert_ne!(n, 1);
+        assert!(matches!(
+            FluxCommits::new(&wal).lire(None),
+            Err(ErreurFlux::LsnIncoherent { .. })
+        ));
+        // Trame qui ne porte pas `ancre + position` : bases mélangées.
+        let td = tempfile::tempdir().unwrap();
+        let (wal, n, _) = wal_avec_saut(td.path(), None, Some(1 + 345 + 3));
+        crate::wal_io::publier_ancre_sur(&crate::wal_io::chemin_ancre(&wal), n, 0).unwrap();
+        assert!(matches!(
+            FluxCommits::new(&wal).lire(None),
+            Err(ErreurFlux::LsnIncoherent { .. })
+        ));
     }
 
     #[test]
