@@ -50952,34 +50952,70 @@ mod publication_conditionnelle_native {
     }
 
     /// #452 — réouverture puis réécriture : une estampille persistée EN AVANCE
-    /// (forcée) doit être OBSERVÉE par la réécriture stricte ; sinon l'effet
-    /// frais (horloge murale) ne la domine pas et l'écriture devient un no-op.
-    /// Déterministe : aucune dépendance à l'horloge murale.
+    /// sur l'horloge murale doit être OBSERVÉE par la réécriture stricte ; sinon
+    /// l'effet frais (horloge murale) ne la domine pas et l'écriture est refusée.
+    ///
+    /// MONTAGE. L'horloge locale de la session 1 est portée une heure au-delà
+    /// du mur par `observer` — ce que fait un écrivain qui a vu une estampille
+    /// distante en avance — puis « a » est écrit par le chemin ordinaire.
+    /// `forcer_horloge_pour_test` ne convient pas ici : il n'est lu que par
+    /// `preparer_transformation`, jamais par `set_node_property`. La version
+    /// précédente de ce test persistait donc l'heure murale, et restait verte
+    /// une fois le bloc d'observation retiré (mesuré le 21/12/2026 sur
+    /// `fc29796c`). Celle-ci est rouge sans ce bloc (« l'estampille de l'effet
+    /// ne domine pas a »), verte avec.
+    ///
+    /// Les deux assertions de montage interdisent le passage à vide : si
+    /// l'estampille persistée ne devance pas le mur, le test échoue. L'avance
+    /// d'une heure rend le test indépendant de sa propre durée.
     #[test]
     fn reouverture_puis_ecriture_domine_l_estampille_persistee() {
+        use crate::horloge_hybride::{Estampille, horloge_murale_millis};
+        const AVANCE_MS: i64 = 3_600_000;
+
+        let horloge_de_a = |store: &SubstrateStore, id: NodeId| -> Estampille {
+            let pre = store.capturer_precondition(id, &["a"]).unwrap();
+            match &pre.dependances[0].etat {
+                EtatPropriete::Presente { estampille, .. } => {
+                    Estampille::depaqueter(estampille.horloge)
+                }
+                autre => panic!("« a » devrait être présente : {autre:?}"),
+            }
+        };
+
         let td = tempfile::tempdir().unwrap();
         let chemin = td.path().join("kb");
         let id;
 
-        // Session 1 : écrit « a » avec une estampille en avance (forcée), puis ferme.
+        // Session 1 : horloge locale en avance d'une heure, puis écriture
+        // ordinaire de « a ». L'estampille persistée devance donc le mur.
         {
             let store = SubstrateStore::create(&chemin).unwrap();
             id = store.create_node(&["ressource"]);
-            // Estampille EN AVANCE sur l'horloge murale (murale + 1000 ms) : sans
-            // observation, la seconde session ne la dominerait pas → le test
-            // échoue sur le parent et passe avec la pré-observation (discriminant).
-            let en_avance = {
-                let murale = crate::horloge_hybride::horloge_murale_millis();
-                ((murale.saturating_add(1000) as u64) << 16) | 3
-            };
-            store.forcer_horloge_pour_test(en_avance);
+            let murale = horloge_murale_millis();
+            store.horloge.lock().observer(
+                Estampille {
+                    physique: murale + AVANCE_MS,
+                    logique: 0,
+                },
+                murale,
+            );
             store.set_node_property(id, "a", Value::Int64(1));
+            assert!(
+                horloge_de_a(&store, id).physique >= murale + AVANCE_MS,
+                "montage : l'estampille de « a » doit devancer le mur d'une heure"
+            );
             store.flush().unwrap();
         }
 
         // Session 2 (réouverture) : horloge fraîche (0,0). La réécriture stricte
         // doit dominer l'estampille persistée en l'observant.
         let store = SubstrateStore::open(&chemin).unwrap();
+        assert!(
+            horloge_de_a(&store, id).physique > horloge_murale_millis(),
+            "montage : l'estampille relue doit encore devancer le mur, sinon la \
+             réécriture la dominerait sans rien observer"
+        );
         let pre = store.capturer_precondition(id, &["a"]).unwrap();
         let prep = store
             .preparer_transformation(id, &[("a", Value::Int64(2))], &pre, ModePublication::Strict)
