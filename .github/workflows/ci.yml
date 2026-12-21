@@ -432,6 +432,13 @@ jobs:
         run: |
           ulimit -n 8192
           cargo test -p obrain-substrate --features points-de-crash --lib erreur_apres_cloture --no-fail-fast -- --nocapture
+      - name: Substrat — #499 E5 : ancre exacte, restauration avant annonce, refus de raccourcissement
+        if: ${{ !cancelled() }}
+        run: |
+          ulimit -n 8192
+          cargo test -p obrain-substrate --features points-de-crash --lib e5_ --no-fail-fast -- --nocapture
+          cargo test -p obrain-substrate --features points-de-crash --lib rename_d_ancre --no-fail-fast -- --nocapture
+          cargo test -p obrain-substrate --features points-de-crash --lib publication_exacte --no-fail-fast -- --nocapture
 
   # (2026-11-11, suite de #110/#113) BANCS SUR BASES FABRIQUÉES : les cibles
   # qui exigent une base réelle (`CORPUS_*`, `OBRAIN_SONDE_STORE`,

@@ -541,3 +541,55 @@ fn repeated_refusals_lose_nothing_keep_head_open_then_checkpoint_completes() {
     writer.stop();
     checkpointer.stop();
 }
+
+/// #499 E5, fenêtre SIGKILL : le checkpointeur est tué entre la publication de
+/// l'ancre et la troncature (`wal:truncate:after_anchor`). L'ancre du side-car est
+/// alors déjà celle du segment SUIVANT alors que le fichier n'a pas été raccourci.
+/// Le pair vivant et un NOUVEAU processus doivent pouvoir écrire sans attente
+/// démesurée, et le flux doit livrer tous les commits acquittés depuis le curseur
+/// confirmé avant le checkpoint. Un SIGKILL ne prouve rien sur une coupure de
+/// courant ; ce test n'établit PAS l'atomicité d'un rollback.
+#[test]
+fn sigkill_between_anchor_publication_and_truncation_resumes_coherently() {
+    let temp = fixture();
+    let wal = temp.path().join("substrate.wal");
+    let mut writer = Peer::spawn(temp.path(), "writer", 3, None);
+    writer.ids("BEGIN");
+    writer.ids("COMMIT");
+    let captured = confirm_current_end(temp.path());
+    let anchor_before = lire_ancre_durable(&wal).unwrap();
+    let (mut checkpointer, _resume) = paused_checkpoint(temp.path(), "wal:truncate:after_anchor");
+    let size_at_pause = std::fs::metadata(&wal).unwrap().len();
+    let anchor_at_pause = lire_ancre_durable(&wal).unwrap();
+    eprintln!(
+        "[gate] sigkill window: anchor {anchor_before:?} -> {anchor_at_pause:?}, file {size_at_pause} bytes (not truncated), checkpointer pid {}",
+        checkpointer.process.id()
+    );
+    checkpointer.process.kill().unwrap();
+    checkpointer.process.wait().unwrap();
+
+    // Le pair vivant retrouve la tête sans attendre indéfiniment.
+    let started = Instant::now();
+    let b = writer.ids("BEGIN");
+    assert_eq!(writer.ids("COMMIT"), b);
+    eprintln!("[gate] live peer resumed after {:?}", started.elapsed());
+    // Un NOUVEAU processus reprend lui aussi.
+    let mut reopened = Peer::spawn(temp.path(), "writer", 4, None);
+    let c = reopened.ids("BEGIN");
+    assert_eq!(reopened.ids("COMMIT"), c);
+
+    let reading = FluxCommits::new(&wal).lire(Some(captured));
+    eprintln!(
+        "[gate] sigkill window: anchor now {:?}, file {} bytes, flux = {reading:?}",
+        lire_ancre_durable(&wal),
+        std::fs::metadata(&wal).unwrap().len()
+    );
+    let batch = lot(reading.expect("the stream must stay readable after a SIGKILL window"));
+    assert_eq!(
+        batch.commits.iter().map(|e| e.tx).collect::<Vec<_>>(),
+        vec![b[0], c[0]],
+        "every acknowledged commit, once each, in order"
+    );
+    writer.stop();
+    reopened.stop();
+}
