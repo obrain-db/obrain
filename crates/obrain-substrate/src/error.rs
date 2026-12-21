@@ -240,6 +240,25 @@ pub enum SubstrateError {
     )]
     CheckpointDiffere { offset: u64, tx: u64 },
 
+    /// ── #499 : LA TRONCATURE NE PASSE PAS UN ÉCRIVAIN NON EXCLU ─────────────
+    ///
+    /// `WalWriter::truncate` mesure la taille du segment, puis le jette. Entre les
+    /// deux, un écrivain d'un AUTRE processus peut appender et ACQUITTER un
+    /// commit : sa frame serait jetée avec le segment alors que l'ancre publiée
+    /// (`base + taille mesurée`) ne la couvre pas — le flux de commits répondrait
+    /// « à jour » sans `Resync` (mesuré, `flux_retention_gate`). Tant que la chaîne
+    /// de réservation partagée n'a pas été FERMÉE à exactement la taille mesurée,
+    /// l'exclusion n'est pas prouvée : rien n'est publié, rien n'est tronqué.
+    #[error(
+        "troncature du WAL DIFFÉRÉE : exclusion des écrivains non prouvée ({raison}) — \
+         taille mesurée {taille}, tête de réservation {tete}. Rien n'a été tronqué"
+    )]
+    TroncatureDifferee {
+        taille: u64,
+        tete: u64,
+        raison: &'static str,
+    },
+
     /// ── PHASE B, PIÈCE 1 : LA FRAME A ÉTÉ DÉTRUITE, PUIS ENCORE ───────────
     ///
     /// Un checkpoint d'un AUTRE processus a tronqué le WAL entre notre lecture de

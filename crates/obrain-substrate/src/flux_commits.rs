@@ -204,9 +204,17 @@ pub enum ErreurFlux {
         "flux de commits : base du segment indéterminable (journal sans première trame ni ancre)"
     )]
     BaseIndeterminable,
+    /// Le side-car d'ancre ou la taille du WAL ont changé pendant la lecture, à
+    /// chaque essai : un saut d'ancre n'a pas pu être jugé sur un instant
+    /// cohérent. Rien n'est livré, le curseur n'avance pas ; relire plus tard.
+    #[error("flux de commits : observation instable après {essais} essais (écriture concurrente)")]
+    ObservationInstable { essais: u32 },
     #[error("flux de commits : fichier de curseur illisible ({0})")]
     CurseurIllisible(String),
 }
+
+/// Essais d'une lecture dont l'observation (side-car, taille) bouge.
+const ESSAIS_OBSERVATION: u32 = 4;
 
 /// Lecteur du flux d'un WAL. Sans état : le curseur est dans l'appel.
 #[derive(Debug, Clone)]
@@ -255,6 +263,43 @@ impl FluxCommits {
     /// n'est revendiquée. `Some(c)` : continuité depuis `c` ; si le journal ne
     /// peut pas la garantir, [`Lecture::Resync`].
     pub fn lire(&self, depuis: Option<CurseurFlux>) -> Result<Lecture, ErreurFlux> {
+        self.lire_observe(depuis, &mut |_| {})
+    }
+
+    /// `lire` avec un POINT DE SYNCHRO : `entre_octets_et_ancre(essai)` est appelé
+    /// entre la lecture des octets et la relecture du side-car. Production : sans
+    /// effet. Un test y fait bouger le side-car ou la taille de façon déterministe.
+    fn lire_observe(
+        &self,
+        depuis: Option<CurseurFlux>,
+        entre_octets_et_ancre: &mut dyn FnMut(u32),
+    ) -> Result<Lecture, ErreurFlux> {
+        // Un saut d'ancre ne se juge que sur une observation STABLE (side-car
+        // identique avant et après la lecture du fichier, taille inchangée). Une
+        // écriture concurrente n'est pas une incohérence : réessai borné, puis
+        // réponse explicite — jamais un refus définitif ni un `AJour` trompeur.
+        let mut essais = 0;
+        loop {
+            essais += 1;
+            match self.lire_instantane(depuis, essais, entre_octets_et_ancre) {
+                Err(ErreurFlux::ObservationInstable { .. }) if essais < ESSAIS_OBSERVATION => {
+                    std::thread::sleep(Duration::from_millis(2 * u64::from(essais)));
+                }
+                Err(ErreurFlux::ObservationInstable { .. }) => {
+                    return Err(ErreurFlux::ObservationInstable { essais });
+                }
+                autre => return autre,
+            }
+        }
+    }
+
+    fn lire_instantane(
+        &self,
+        depuis: Option<CurseurFlux>,
+        essai: u32,
+        entre_octets_et_ancre: &mut dyn FnMut(u32),
+    ) -> Result<Lecture, ErreurFlux> {
+        let ancre_avant = lire_ancre_durable(&self.wal);
         // 1. Les octets, puis 2. leur durabilité, DANS CET ORDRE : tout octet
         //    lu a été écrit avant le `sync_all`, donc est couvert par lui.
         let mut octets = Vec::new();
@@ -266,6 +311,13 @@ impl FluxCommits {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(err_es(&self.wal)(e)),
         }
+
+        entre_octets_et_ancre(essai);
+        // Le side-car du MÊME instant que les octets : relu après eux. S'il a
+        // changé pendant la lecture, aucun saut n'est jugé sur cette passe.
+        let ancre = lire_ancre_durable(&self.wal);
+        let stable = ancre == ancre_avant;
+        let mut saut_accepte = false;
 
         // 3. La base du segment : le LSN de la première trame (auto-décrit,
         //    sans course avec le side-car d'ancre qu'une troncature publie
@@ -293,9 +345,12 @@ impl FluxCommits {
         // Le curseur est-il tombé sur une frontière de trame ?
         let mut frontiere_trouvee = depuis.is_none();
         let mut empreinte_vue: Option<u32> = None;
+        // Saut d'ancre justifié par le side-car (voir `reancrage_justifie`) : les
+        // octets restent contigus, seul le LSN estampillé repart d'une base neuve.
+        let mut decalage: u64 = 0;
 
         loop {
-            let lsn_courant = base + pos as u64;
+            let lsn_courant = base + decalage + pos as u64;
             if let Some(c) = depuis
                 && c.lsn == lsn_courant
             {
@@ -328,12 +383,33 @@ impl FluxCommits {
             }
             match WalRecord::decode(reste) {
                 Ok((rec, utilise)) => {
-                    if rec.lsn != lsn_courant {
+                    let lsn_courant = if rec.lsn == lsn_courant {
+                        lsn_courant
+                    } else if !stable {
+                        return Err(ErreurFlux::ObservationInstable { essais: 1 });
+                    } else if Self::reancrage_justifie(ancre, lsn_courant, pos as u64, rec.lsn) {
+                        saut_accepte = true;
+                        tracing::warn!(
+                            attendu = lsn_courant,
+                            lu = rec.lsn,
+                            "flux de commits : ancre avancée sans troncature du fichier \
+                             (saut de LSN justifié par le side-car, aucune trame manquante)"
+                        );
+                        decalage += rec.lsn - lsn_courant;
+                        // Un curseur peut tomber sur la 1re trame du nouveau segment.
+                        if let Some(c) = depuis
+                            && c.lsn == rec.lsn
+                        {
+                            frontiere_trouvee = true;
+                            empreinte_vue = Some(crc_precedent);
+                        }
+                        rec.lsn
+                    } else {
                         return Err(ErreurFlux::LsnIncoherent {
                             attendu: lsn_courant,
                             lu: rec.lsn,
                         });
-                    }
+                    };
                     let fin = lsn_courant + utilise as u64;
                     // Un curseur strictement à l'intérieur de cette trame.
                     if let Some(c) = depuis
@@ -418,8 +494,26 @@ impl FluxCommits {
             }
         }
 
+        // BORNE HAUTE (#499 E5) : un writer publie `ancre = base + taille` avec la
+        // taille réelle du fichier ; son side-car ne dépasse donc jamais le LSN de
+        // la fin PHYSIQUE du fichier lu au même instant. Au-delà : side-car d'un
+        // autre fichier (copie, restauration) — refus, pas `AJour`. Si la taille a
+        // bougé depuis la lecture, ce n'est pas une preuve : on réessaie.
+        if saut_accepte && let Some(a) = ancre {
+            let fin_physique = base + decalage + octets.len() as u64;
+            if a.ancre > fin_physique {
+                if self.taille() != octets.len() as u64 {
+                    return Err(ErreurFlux::ObservationInstable { essais: 1 });
+                }
+                return Err(ErreurFlux::LsnIncoherent {
+                    attendu: fin_physique,
+                    lu: a.ancre,
+                });
+            }
+        }
+
         // 5. Le curseur demandé est-il honorable ?
-        let fin_lue = base + pos as u64;
+        let fin_lue = base + decalage + pos as u64;
         if let Some(c) = depuis {
             let raison = if c.lsn < base {
                 Some(RaisonResync::HistoriqueNonRetenu)
@@ -472,6 +566,36 @@ impl FluxCommits {
                 empreinte: if fin_lue == base { 0 } else { crc_precedent },
             },
         }
+    }
+
+    /// Un LSN qui ne suit pas la trame précédente est-il un RÉ-ANCRAGE SANS
+    /// TRONCATURE que le side-car justifie ? (#499, E5)
+    ///
+    /// Une troncature publie son ancre `N = base + taille` AVANT de raccourcir le
+    /// fichier ; si elle n'aboutit pas (échec, SIGKILL), les écrivains adoptent `N`
+    /// et les trames suivantes portent `N + position`. Les OCTETS restent
+    /// contigus : aucune trame ne manque, seul le LSN saute. Comme `N` vaut le LSN
+    /// attendu à la frontière, la trame lue porte `attendu + position`. On ne
+    /// l'accepte que si les DEUX tiennent : (1) la trame lue porte exactement
+    /// `attendu + position` ; (2) le side-car courant vaut AU MOINS `attendu`.
+    ///
+    /// (2) est `>=` et non `==` : un second SIGKILL dans la même fenêtre publie
+    /// `N2 > N1` alors que les trames du premier saut sont encore dans le fichier
+    /// (contre-témoin `two_sigkill_windows_keep_the_first_jump_readable`). Le
+    /// side-car ne descend qu'en restaurant l'ancre LUE avant la publication
+    /// refusée (`restaurer_l_ancre`), qui couvre déjà tout saut présent. Deux bases
+    /// qui se mélangent (133 puis 309 à la position 176, attendu 177) violent (1) :
+    /// elles restent `LsnIncoherent`, comme un fichier sans side-car.
+    ///
+    /// `ancre` est le side-car du même instant que les octets (voir `lire`) ; sa
+    /// borne HAUTE (fin physique du fichier) est vérifiée après le balayage.
+    fn reancrage_justifie(
+        ancre: Option<crate::wal_io::AncreDurable>,
+        attendu: u64,
+        position: u64,
+        lu: u64,
+    ) -> bool {
+        attendu.checked_add(position) == Some(lu) && ancre.is_some_and(|a| a.ancre >= attendu)
     }
 
     fn base_depuis_ancre(&self) -> Result<u64, ErreurFlux> {
@@ -704,6 +828,378 @@ mod tests {
         std::fs::write(&wal, &o2).unwrap();
         let l2 = lot(FluxCommits::new(&wal).lire(Some(l.suivant)).unwrap());
         assert_eq!(l2.commits.iter().map(|c| c.tx).collect::<Vec<_>>(), vec![7]);
+    }
+
+    fn txs(l: &LotFlux) -> Vec<u64> {
+        l.commits.iter().map(|c| c.tx).collect()
+    }
+
+    /// Contrôle séparé : des zéros en QUEUE de fichier, sans aucune donnée
+    /// derrière, sont une fin de pré-allocation normale (`AJour`), PAS un trou
+    /// prouvé. Rien ne permet d'y voir une réservation en attente.
+    #[test]
+    fn zeros_en_queue_sont_une_fin_normale_pas_un_trou() {
+        let td = tempfile::tempdir().unwrap();
+        let wal = ecrire(td.path(), 1, vec![WalPayload::TxCommit { tx: 5 }]);
+        let mut o = std::fs::read(&wal).unwrap();
+        let fin = o.len() as u64;
+        o.extend(std::iter::repeat_n(0u8, 128));
+        std::fs::write(&wal, &o).unwrap();
+        let l = lot(FluxCommits::new(&wal).lire(None).unwrap());
+        assert_eq!(txs(&l), vec![5]);
+        assert_eq!(l.arret, Arret::AJour);
+        assert_eq!(l.suivant.lsn, 1 + fin);
+    }
+
+    /// Écrivain LENT : il a réservé EXACTEMENT la taille de sa future trame, et
+    /// un commit aval valide (LSN calculé = base + position) suit la réserve.
+    /// Trois lectures à curseur fixe rendent `TrouEnAttente` sans rien livrer
+    /// derrière ; puis le pair remplit exactement sa réserve : les deux commits
+    /// sont livrés dans l'ordre des LSN, une fois chacun, et la lecture
+    /// suivante est `AJour` sans réémission.
+    #[test]
+    fn ecrivain_lent_reserve_exacte_puis_remplie_ordre_et_livraison_unique() {
+        let td = tempfile::tempdir().unwrap();
+        let wal = ecrire(td.path(), 1, vec![WalPayload::TxCommit { tx: 5 }]);
+        let mut o = std::fs::read(&wal).unwrap();
+        let debut_reserve = o.len();
+        let lent = trame(1 + debut_reserve as u64, WalPayload::TxCommit { tx: 7 });
+        let taille = lent.len();
+        o.extend(std::iter::repeat_n(0u8, taille));
+        let aval = trame(
+            1 + (debut_reserve + taille) as u64,
+            WalPayload::TxCommit { tx: 6 },
+        );
+        o.extend(&aval);
+        std::fs::write(&wal, &o).unwrap();
+
+        let flux = FluxCommits::new(&wal);
+        let attendu = Arret::TrouEnAttente {
+            lsn: 1 + debut_reserve as u64,
+            octets: taille as u64,
+        };
+        let premier = lot(flux.lire(None).unwrap());
+        assert_eq!(txs(&premier), vec![5]);
+        assert_eq!(premier.arret, attendu);
+        assert_eq!(premier.suivant.lsn, 1 + debut_reserve as u64);
+        for _ in 0..3 {
+            let l = lot(flux.lire(Some(premier.suivant)).unwrap());
+            assert!(l.commits.is_empty(), "rien derrière la réserve n'est livré");
+            assert_eq!(l.arret, attendu);
+            assert_eq!(l.suivant, premier.suivant, "curseur fixe pendant l'attente");
+        }
+
+        // Le pair remplit EXACTEMENT sa réserve.
+        let mut o2 = std::fs::read(&wal).unwrap();
+        o2[debut_reserve..debut_reserve + taille].copy_from_slice(&lent);
+        std::fs::write(&wal, &o2).unwrap();
+        let l = lot(flux.lire(Some(premier.suivant)).unwrap());
+        assert_eq!(txs(&l), vec![7, 6], "ordre des LSN, une livraison chacun");
+        assert_eq!(l.arret, Arret::AJour);
+        let l2 = lot(flux.lire(Some(l.suivant)).unwrap());
+        assert!(l2.commits.is_empty(), "aucune réémission");
+        assert_eq!(l2.arret, Arret::AJour);
+        assert_eq!(l2.suivant, l.suivant);
+    }
+
+    /// Écrivain MORT après réservation : le trou ne se referme jamais. Le lecteur
+    /// rend, à chaque appel, le MÊME arrêt, sans erreur ni délai, et ne livre
+    /// jamais le commit placé derrière le trou. C'est le comportement actuel :
+    /// aucun budget n'est appliqué côté lecteur (voir le rapport).
+    #[test]
+    fn ecrivain_mort_retour_observable_et_stable_sans_livraison_derriere() {
+        let td = tempfile::tempdir().unwrap();
+        let wal = ecrire(td.path(), 1, vec![WalPayload::TxCommit { tx: 5 }]);
+        let mut o = std::fs::read(&wal).unwrap();
+        let fin_premiere = o.len() as u64;
+        o.extend(std::iter::repeat_n(0u8, 128));
+        o.extend(trame(1 + o.len() as u64, WalPayload::TxCommit { tx: 6 }));
+        std::fs::write(&wal, &o).unwrap();
+        let flux = FluxCommits::new(&wal);
+        let premier = lot(flux.lire(None).unwrap());
+        for _ in 0..5 {
+            let l = lot(flux.lire(Some(premier.suivant)).unwrap());
+            assert_eq!(
+                l.commits.iter().map(|c| c.tx).collect::<Vec<_>>(),
+                Vec::<u64>::new()
+            );
+            assert_eq!(
+                l.arret,
+                Arret::TrouEnAttente {
+                    lsn: 1 + fin_premiere,
+                    octets: 128
+                }
+            );
+            assert_eq!(l.suivant, premier.suivant, "curseur figé avant le trou");
+        }
+    }
+
+    /// WAL dont la 2e trame suit un ré-ancrage SANS troncature : l'ancre `n` a été
+    /// publiée à la fin de la 1re trame, puis une trame porte `n + position`.
+    fn wal_avec_saut(
+        dir: &Path,
+        ancre_publiee: Option<u64>,
+        lsn_lu: Option<u64>,
+    ) -> (PathBuf, u64, u64) {
+        let wal = ecrire(dir, 1, vec![WalPayload::TxCommit { tx: 5 }]);
+        let mut o = std::fs::read(&wal).unwrap();
+        let position = o.len() as u64;
+        let n = 1 + position;
+        let lsn_saut = lsn_lu.unwrap_or(n + position);
+        o.extend(trame(lsn_saut, WalPayload::TxCommit { tx: 6 }));
+        std::fs::write(&wal, &o).unwrap();
+        if let Some(a) = ancre_publiee {
+            crate::wal_io::publier_ancre_sur(&crate::wal_io::chemin_ancre(&wal), a, 0).unwrap();
+        }
+        (wal, n, lsn_saut)
+    }
+
+    /// #499 E5 : un saut de LSN que le side-car justifie (ancre = LSN attendu à la
+    /// frontière, trame = ancre + position) est lu sans perte ni réémission ;
+    /// un curseur sur la frontière, ou sur la 1re trame du nouveau segment, est
+    /// honoré ; un curseur DANS la zone sautée est un Resync explicite.
+    #[test]
+    fn saut_d_ancre_justifie_par_le_side_car_est_lu_sans_perte() {
+        let td = tempfile::tempdir().unwrap();
+        let (wal, n, lsn_saut) = wal_avec_saut(td.path(), Some(1), None);
+        // L'ancre publiée vaut le LSN attendu à la frontière, pas la base du fichier.
+        crate::wal_io::publier_ancre_sur(&crate::wal_io::chemin_ancre(&wal), n, 0).unwrap();
+        let flux = FluxCommits::new(&wal);
+        let tout = lot(flux.lire(None).unwrap());
+        assert_eq!(
+            tout.commits.iter().map(|c| c.tx).collect::<Vec<_>>(),
+            vec![5, 6]
+        );
+        assert_eq!(tout.commits[1].lsn, lsn_saut);
+        assert_eq!(tout.arret, Arret::AJour);
+        // Curseur sur la frontière : seule la 2e trame est livrée, une fois.
+        let depuis_frontiere = lot(flux
+            .lire(Some(CurseurFlux {
+                lsn: n,
+                empreinte: 0,
+            }))
+            .unwrap());
+        assert_eq!(
+            depuis_frontiere
+                .commits
+                .iter()
+                .map(|c| c.tx)
+                .collect::<Vec<_>>(),
+            vec![6]
+        );
+        // Curseur sur la 1re trame du nouveau segment.
+        let depuis_saut = lot(flux
+            .lire(Some(CurseurFlux {
+                lsn: lsn_saut,
+                empreinte: 0,
+            }))
+            .unwrap());
+        assert_eq!(
+            depuis_saut.commits.iter().map(|c| c.tx).collect::<Vec<_>>(),
+            vec![6]
+        );
+        // Rien de plus à livrer depuis la fin lue.
+        let suite = lot(flux.lire(Some(tout.suivant)).unwrap());
+        assert!(suite.commits.is_empty());
+        // Un curseur DANS la zone sautée ne tombe sur aucune frontière : explicite.
+        match flux
+            .lire(Some(CurseurFlux {
+                lsn: n + 7,
+                empreinte: 0,
+            }))
+            .unwrap()
+        {
+            Lecture::Resync(r) => assert_eq!(r.raison, RaisonResync::CurseurNonAligne),
+            autre => panic!("Resync attendu pour un curseur dans la zone sautée : {autre:?}"),
+        }
+    }
+
+    /// Le même saut SANS justification reste une erreur : pas de side-car, side-car
+    /// qui ne vaut pas le LSN attendu, ou trame qui ne porte pas `ancre + position`
+    /// (deux bases mélangées).
+    #[test]
+    fn saut_de_lsn_non_justifie_reste_incoherent() {
+        // Sans side-car.
+        let td = tempfile::tempdir().unwrap();
+        let (wal, n, lsn_saut) = wal_avec_saut(td.path(), None, None);
+        let _ = std::fs::remove_file(crate::wal_io::chemin_ancre(&wal));
+        match FluxCommits::new(&wal).lire(None) {
+            Err(ErreurFlux::LsnIncoherent { attendu, lu }) => {
+                assert_eq!((attendu, lu), (n, lsn_saut));
+            }
+            autre => panic!("LsnIncoherent attendu sans side-car : {autre:?}"),
+        }
+        // Side-car qui ne vaut pas le LSN attendu à la frontière.
+        let td = tempfile::tempdir().unwrap();
+        let (wal, n, _) = wal_avec_saut(td.path(), Some(1), None);
+        assert_ne!(n, 1);
+        assert!(matches!(
+            FluxCommits::new(&wal).lire(None),
+            Err(ErreurFlux::LsnIncoherent { .. })
+        ));
+        // Trame qui ne porte pas `ancre + position` : bases mélangées.
+        let td = tempfile::tempdir().unwrap();
+        let (wal, n, _) = wal_avec_saut(td.path(), None, Some(1 + 345 + 3));
+        crate::wal_io::publier_ancre_sur(&crate::wal_io::chemin_ancre(&wal), n, 0).unwrap();
+        assert!(matches!(
+            FluxCommits::new(&wal).lire(None),
+            Err(ErreurFlux::LsnIncoherent { .. })
+        ));
+    }
+
+    /// Deux sauts dans le même fichier (deux SIGKILL entre ancre publiée et
+    /// raccourcissement) : le side-car ne prouve plus que le DERNIER, il vaut plus
+    /// que le premier attendu. Les deux sauts restent lus sans perte ; un side-car
+    /// plus grand n'ouvre pas la porte à un LSN étranger.
+    #[test]
+    fn deux_sauts_le_side_car_du_second_couvre_le_premier() {
+        let td = tempfile::tempdir().unwrap();
+        let (wal, n1, lsn1) = wal_avec_saut(td.path(), None, None);
+        let mut o = std::fs::read(&wal).unwrap();
+        let t2 = o.len() as u64;
+        // Fin attendue du 2e segment, puis la trame du second saut.
+        let n2 = n1 + t2;
+        o.extend(trame(n2 + t2, WalPayload::TxCommit { tx: 7 }));
+        std::fs::write(&wal, &o).unwrap();
+        let ancre = crate::wal_io::chemin_ancre(&wal);
+        crate::wal_io::publier_ancre_sur(&ancre, n2, 0).unwrap();
+        let flux = FluxCommits::new(&wal);
+        let tout = lot(flux.lire(None).unwrap());
+        assert_eq!(
+            tout.commits.iter().map(|c| c.tx).collect::<Vec<_>>(),
+            vec![5, 6, 7]
+        );
+        assert_eq!(tout.commits[1].lsn, lsn1);
+        assert_eq!(tout.commits[2].lsn, n2 + t2);
+        assert_eq!(tout.arret, Arret::AJour);
+        let depuis_premier = lot(flux
+            .lire(Some(CurseurFlux {
+                lsn: n1,
+                empreinte: 0,
+            }))
+            .unwrap());
+        assert_eq!(
+            depuis_premier
+                .commits
+                .iter()
+                .map(|c| c.tx)
+                .collect::<Vec<_>>(),
+            vec![6, 7]
+        );
+        // Négatif : side-car très au-delà, mais la trame ne porte pas `attendu + position`.
+        let td = tempfile::tempdir().unwrap();
+        let (wal, n, _) = wal_avec_saut(td.path(), None, Some(1 + 345 + 3));
+        crate::wal_io::publier_ancre_sur(&crate::wal_io::chemin_ancre(&wal), n + 1_000_000, 0)
+            .unwrap();
+        assert!(matches!(
+            FluxCommits::new(&wal).lire(None),
+            Err(ErreurFlux::LsnIncoherent { .. })
+        ));
+    }
+
+    /// Témoin (copie jetable) : un side-car AU-DELÀ de la fin du flux, avec une
+    /// trame dont le LSN vaut `attendu + position`. Le writer ne publie jamais une
+    /// ancre au-delà du LSN de fin de son fichier : cet état n'est pas atteignable
+    /// par un writer, seulement par une restauration ou une copie mal appariée.
+    /// Attendu contractuel : refus (`LsnIncoherent`), jamais `AJour` livrant.
+    #[test]
+    fn side_car_au_dela_de_la_fin_n_est_pas_un_ajour() {
+        let td = tempfile::tempdir().unwrap();
+        let (wal, n, _lsn_saut) = wal_avec_saut(td.path(), None, None);
+        let fin_attendue_approx = n + 1_000_000;
+        crate::wal_io::publier_ancre_sur(
+            &crate::wal_io::chemin_ancre(&wal),
+            fin_attendue_approx,
+            0,
+        )
+        .unwrap();
+        let lecture = FluxCommits::new(&wal).lire(None);
+        assert!(
+            matches!(lecture, Err(ErreurFlux::LsnIncoherent { .. })),
+            "side-car au-delà de la fin : refus attendu, obtenu {lecture:?}"
+        );
+    }
+
+    /// `ObservationInstable`, DÉTERMINISTE : le point de synchro fait bouger le
+    /// side-car (ou la taille) entre la lecture des octets et celle de l'ancre.
+    /// 1 changement : réessai puis succès, chaque commit une fois. 4 changements :
+    /// erreur explicite, rien livré, et la relecture sans perturbation depuis le
+    /// MÊME curseur livre exactement la même chose (le curseur n'a pas avancé).
+    #[test]
+    fn observation_instable_un_changement_puis_succes_quatre_puis_erreur() {
+        let td = tempfile::tempdir().unwrap();
+        let (wal, n, _) = wal_avec_saut(td.path(), Some(1), None);
+        let ancre = crate::wal_io::chemin_ancre(&wal);
+        let depart = CurseurFlux {
+            lsn: n,
+            empreinte: 0,
+        };
+        crate::wal_io::publier_ancre_sur(&ancre, n, 0).unwrap();
+        let flux = FluxCommits::new(&wal);
+        let reference = lot(flux.lire(Some(depart)).unwrap());
+        assert_eq!(
+            reference.commits.iter().map(|c| c.tx).collect::<Vec<_>>(),
+            vec![6]
+        );
+
+        // 1 changement (essai 1 seulement) : l'ancre vaut n + 1 puis reste stable.
+        let mut appels = Vec::new();
+        let un = flux
+            .lire_observe(Some(depart), &mut |essai| {
+                appels.push(essai);
+                if essai == 1 {
+                    crate::wal_io::publier_ancre_sur(&ancre, n + 1, 0).unwrap();
+                }
+            })
+            .unwrap();
+        assert_eq!(appels, vec![1, 2], "un échec instable, un succès");
+        assert_eq!(
+            lot(un),
+            reference,
+            "même lot, une seule livraison du commit 6"
+        );
+
+        // 4 changements : chaque essai déplace l'ancre ; erreur, rien livré.
+        let mut appels = Vec::new();
+        let quatre = flux.lire_observe(Some(depart), &mut |essai| {
+            appels.push(essai);
+            crate::wal_io::publier_ancre_sur(&ancre, n + 10 + u64::from(essai), 0).unwrap();
+        });
+        assert_eq!(appels, vec![1, 2, 3, 4], "exactement 4 observations");
+        assert!(
+            matches!(quatre, Err(ErreurFlux::ObservationInstable { essais: 4 })),
+            "{quatre:?}"
+        );
+        // Aucune progression : même curseur, même lot, ancre rétablie.
+        crate::wal_io::publier_ancre_sur(&ancre, n, 0).unwrap();
+        assert_eq!(lot(flux.lire(Some(depart)).unwrap()), reference);
+    }
+
+    /// Même instabilité par la TAILLE : side-car au-delà de la fin, mais le fichier
+    /// grandit pendant la lecture. Pas de refus sur une fin périmée : réessai, puis
+    /// (fin stable) `LsnIncoherent` — jamais `AJour`.
+    #[test]
+    fn side_car_au_dela_de_la_fin_avec_fichier_qui_grandit_reessaie_puis_refuse() {
+        let td = tempfile::tempdir().unwrap();
+        let (wal, n, _) = wal_avec_saut(td.path(), None, None);
+        crate::wal_io::publier_ancre_sur(&crate::wal_io::chemin_ancre(&wal), n + 1_000_000, 0)
+            .unwrap();
+        let flux = FluxCommits::new(&wal);
+        let mut appels = Vec::new();
+        let r = flux.lire_observe(None, &mut |essai| {
+            appels.push(essai);
+            if essai == 1 {
+                use std::io::Write as _;
+                let mut f = std::fs::OpenOptions::new().append(true).open(&wal).unwrap();
+                f.write_all(&[0u8; 8]).unwrap();
+            }
+        });
+        assert_eq!(
+            appels,
+            vec![1, 2],
+            "la taille a bougé une fois, puis stable"
+        );
+        assert!(matches!(r, Err(ErreurFlux::LsnIncoherent { .. })), "{r:?}");
     }
 
     #[test]

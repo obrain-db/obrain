@@ -11,6 +11,9 @@
 use std::io::{BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use obrain_common::types::{EpochId, TransactionId};
 use obrain_core::graph::GraphStoreMut as _;
@@ -33,7 +36,7 @@ fn enfant_ecrivain(dir: &Path, identite: u64) -> ! {
         n += 1;
         TransactionId::new(tx)
     };
-    println!("PRET");
+    println!("\nPRET {}", std::process::id());
     std::io::stdout().flush().ok();
     let epoque = EpochId::new(1);
     for ligne in std::io::stdin().lock().lines() {
@@ -71,13 +74,21 @@ fn enfant_ecrivain(dir: &Path, identite: u64) -> ! {
 struct Enfant {
     process: Child,
     stdin: ChildStdin,
-    lignes: std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
+    lignes: Receiver<std::io::Result<String>>,
+    lecteur: Option<JoinHandle<()>>,
 }
 
 impl Enfant {
     fn lancer(test: &str, dir: &Path, identite: u64) -> Self {
+        assert!(role().is_none(), "a child must never spawn children");
         let mut process = Command::new(std::env::current_exe().expect("current_exe"))
-            .args(["--exact", test, "--nocapture"])
+            .args([
+                "--exact",
+                test,
+                "--nocapture",
+                "--quiet",
+                "--test-threads=1",
+            ])
             .env("FLUX_ROLE", "ecrivain")
             .env("FLUX_DIR", dir)
             .env("FLUX_IDENTITE", identite.to_string())
@@ -87,20 +98,34 @@ impl Enfant {
             .spawn()
             .expect("lancer l'enfant");
         let stdin = process.stdin.take().expect("stdin");
-        let lignes = std::io::BufReader::new(process.stdout.take().expect("stdout")).lines();
+        let stdout = process.stdout.take().expect("stdout");
+        let (sender, lignes) = mpsc::channel();
+        let lecteur = std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines() {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
         let mut e = Self {
             process,
             stdin,
             lignes,
+            lecteur: Some(lecteur),
         };
-        e.attendre("PRET");
+        let pid: u32 = e.attendre("PRET").parse().expect("child PID");
+        assert_eq!(pid, e.process.id());
         e
     }
 
     fn attendre(&mut self, prefixe: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            match self.lignes.next() {
-                Some(Ok(l)) => {
+            match self
+                .lignes
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(Ok(l)) => {
                     if let Some(reste) = l.strip_prefix(prefixe) {
                         return reste.trim().to_string();
                     }
@@ -124,6 +149,16 @@ impl Enfant {
     fn tuer(mut self) {
         let _ = self.process.kill();
         let _ = self.process.wait();
+    }
+}
+
+impl Drop for Enfant {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+        if let Some(reader) = self.lecteur.take() {
+            reader.join().expect("stdout reader");
+        }
     }
 }
 
@@ -225,7 +260,15 @@ fn deux_ecrivains_exactement_les_commits_annulee_et_inachevee_absentes() {
 impl Enfant {
     fn cmd_fin(mut self) {
         writeln!(self.stdin, "FIN").ok();
-        let _ = self.process.wait();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(status) = self.process.try_wait().expect("wait child") {
+                assert!(status.success(), "{status}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "child exit timeout");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 

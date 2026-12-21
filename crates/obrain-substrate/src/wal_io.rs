@@ -1050,7 +1050,27 @@ pub fn lire_ancre_sur(chemin: &Path) -> Option<AncreDurable> {
 /// lui, est atomique sur POSIX : l'ancre est soit l'ancienne, soit la nouvelle,
 /// jamais un mélange — ce qui compte, parce qu'une ancre MÉLANGÉE serait
 /// silencieusement plausible.
-fn publier_ancre_sur(chemin: &Path, ancre: u64, plancher: u64) -> SubstrateResult<()> {
+pub(crate) fn publier_ancre_sur(chemin: &Path, ancre: u64, plancher: u64) -> SubstrateResult<()> {
+    publier_ancre_impl(chemin, ancre, plancher, false)
+}
+
+/// Publication EXACTE de l'ancre (#499, E5) : rend `Ok` SEULEMENT si le side-car se
+/// relit, après coup, avec EXACTEMENT `(ancre, plancher)`. Un `rename` refusé
+/// n'est plus compté comme une publication parce qu'une ancre — peut-être plus
+/// ancienne — se relit : c'est précisément ce qui laissait la troncature
+/// continuer sous une ancre qui n'était pas la nôtre. Réservée à la troncature et à
+/// la restauration de l'ancienne ancre ; l'ouverture garde la version tolérante,
+/// car six processus qui ouvrent un WAL vide publient la MÊME ancre en concurrence.
+fn publier_ancre_exacte(chemin: &Path, ancre: u64, plancher: u64) -> SubstrateResult<()> {
+    publier_ancre_impl(chemin, ancre, plancher, true)
+}
+
+fn publier_ancre_impl(
+    chemin: &Path,
+    ancre: u64,
+    plancher: u64,
+    exacte: bool,
+) -> SubstrateResult<()> {
     let mut buf = [0u8; TAILLE_ANCRE];
     buf[0..4].copy_from_slice(&MAGIE_ANCRE);
     buf[4..6].copy_from_slice(&VERSION_ANCRE.to_le_bytes());
@@ -1065,7 +1085,17 @@ fn publier_ancre_sur(chemin: &Path, ancre: u64, plancher: u64) -> SubstrateResul
         let _ = es.supprimer(&tmp);
         return Err(e.into());
     }
-    if let Err(e) = es.renommer(&tmp, chemin) {
+    #[cfg(test)]
+    let renomme = if ECHEC_RENOMMAGE_ANCRE.with(|f| f.replace(false)) {
+        Err(std::io::Error::other(
+            "renommage d'ancre refusé (sonde #499)",
+        ))
+    } else {
+        es.renommer(&tmp, chemin)
+    };
+    #[cfg(not(test))]
+    let renomme = es.renommer(&tmp, chemin);
+    if let Err(e) = renomme {
         // ── LA COURSE À LA PUBLICATION N'A PAS DE PERDANT ────────────────────
         // MESURÉ : six processus ouvrant un WAL VIDE en même temps publient tous
         // la même ancre. Avec un nom de temporaire PARTAGÉ (`<ancre>.tmp`), le
@@ -1074,7 +1104,11 @@ fn publier_ancre_sur(chemin: &Path, ancre: u64, plancher: u64) -> SubstrateResul
         // unique par publication ; et si le rename échoue quand même, on relit :
         // une ancre LISIBLE vaut publication faite.
         let _ = es.supprimer(&tmp);
-        if lire_ancre_sur(chemin).is_none() {
+        if exacte {
+            if lire_ancre_sur(chemin) != Some(AncreDurable { ancre, plancher }) {
+                return Err(e.into());
+            }
+        } else if lire_ancre_sur(chemin).is_none() {
             return Err(e.into());
         }
     }
@@ -1083,6 +1117,12 @@ fn publier_ancre_sur(chemin: &Path, ancre: u64, plancher: u64) -> SubstrateResul
     let dir = chemin.parent().filter(|p| !p.as_os_str().is_empty());
     let dir = dir.unwrap_or_else(|| Path::new("."));
     let _ = es.synchroniser_repertoire(dir);
+    if exacte && lire_ancre_sur(chemin) != Some(AncreDurable { ancre, plancher }) {
+        return Err(std::io::Error::other(format!(
+            "ancre publiée ({ancre}, {plancher}) mais relue différente : publication non exacte"
+        ))
+        .into());
+    }
     Ok(())
 }
 
@@ -1858,6 +1898,28 @@ pub enum CoordinationAppend {
     /// LSN exact, vérifié par les tests), pas pour ce qu'il coûtait. Il est
     /// désormais indiscernable de [`OAppend`](Self::OAppend), qui l'offre aussi.
     VerrouExact,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Sonde de test (#499) : fait échouer UNE fois la seconde mesure de taille de
+    /// `fermer_la_chaine_avant_troncature`, juste après le CAS de clôture. Locale au
+    /// thread : aucun autre test ne peut la consommer.
+    static ECHEC_TAILLE_APRES_CLOTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Sonde de test (#499) : refuse UNE fois le `rename` de l'ancre, alors qu'une
+    /// ancre plus ancienne reste lisible dans le side-car.
+    static ECHEC_RENOMMAGE_ANCRE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Sonde de test (#499, E5) : refuse UNE fois le raccourcissement du WAL, APRÈS
+    /// la publication de l'ancre et AVANT tout changement de taille.
+    static ECHEC_RACCOURCISSEMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl WalWriter {
@@ -4475,14 +4537,75 @@ impl WalWriter {
         self.poser_le_tampon(&mut guard, PoseTampon::VidageSansFsync)?;
         let taille = guard.taille_reelle()?;
         let notre = self.ancre.load(Ordering::Acquire);
-        let durable = lire_ancre_sur(&self.ancre_path).map_or(0, |a| a.ancre);
+        // L'ancre antérieure EXACTE : c'est elle qu'une troncature qui échoue après
+        // sa propre publication doit rétablir (#499, E5).
+        let ancienne = lire_ancre_sur(&self.ancre_path);
+        let durable = ancienne.map_or(0, |a| a.ancre);
         let base = notre.max(durable);
         let nouvelle = base.saturating_add(taille);
-        if matches!(guard.medium, WalMedium::File(_)) {
-            publier_ancre_sur(&self.ancre_path, nouvelle, 0)?;
+        // Test-only rendezvous: preserve the real size-to-truncate window.
+        // No production wait, format change, or change to append coordination.
+        #[cfg(feature = "points-de-crash")]
+        crate::store::point_de_reprise("wal:truncate:after_size");
+        // ── #499 : FERMER LA CHAÎNE AVANT DE JETER LE SEGMENT ───────────────
+        // `taille` est périmée dès qu'un pair publie. Sans exclusion PROUVÉE, un
+        // commit acquitté entre la mesure et `tronquer()` serait jeté hors de
+        // l'ancre (`base + taille`). Rend `None` si aucun pair ne peut exister.
+        let cloture = self.fermer_la_chaine_avant_troncature(&mut guard, taille)?;
+        #[cfg(feature = "points-de-crash")]
+        crate::store::point_de_reprise("wal:truncate:after_closure");
+        let jeter = (|| -> SubstrateResult<()> {
+            if matches!(guard.medium, WalMedium::File(_)) {
+                // EXACTE : un `rename` refusé n'est pas une publication (E5).
+                publier_ancre_exacte(&self.ancre_path, nouvelle, 0)?;
+            }
+            #[cfg(feature = "points-de-crash")]
+            crate::store::point_de_reprise("wal:truncate:after_anchor");
+            self.rendre_durable_avant_troncature(&mut guard)?;
+            #[cfg(test)]
+            if ECHEC_RACCOURCISSEMENT.with(|f| f.replace(false)) {
+                return Err(std::io::Error::other("raccourcissement refusé (sonde E5)").into());
+            }
+            guard.tronquer()?;
+            Ok(())
+        })();
+        if let Err(e) = jeter {
+            // ── #499, E5 : LE SIDE-CAR NE DOIT PAS RESTER EN AVANCE SUR LE FICHIER ─
+            // L'ancre `nouvelle` a pu être publiée alors que le fichier n'a pas été
+            // raccourci. Les pairs adoptent une ancre qui avance (`rafraichir_ancre_
+            // durable`), et l'écrivain qui échoue gardait l'ancienne : deux bases de
+            // LSN dans le même fichier (mesuré : 133, 309, 221). On rétablit donc
+            // l'ancienne ancre EXACTE AVANT d'annoncer le ré-ancrage : les pairs la
+            // relisent et ne changent pas de base.
+            //
+            // Si la restauration échoue elle aussi, l'état est AMBIGU et on ne le
+            // nie pas : on SUIT les pairs vers `nouvelle` (mémoire et registre), de
+            // sorte que tous les écrivains partagent UNE base — LSN uniques et
+            // croissants, avec un saut — et l'erreur le dit.
+            let restauration = if matches!(guard.medium, WalMedium::File(_)) {
+                self.restaurer_l_ancre(ancienne)
+            } else {
+                Ok(())
+            };
+            let restauree = restauration.is_ok();
+            if !restauree {
+                self.ancre.store(nouvelle, Ordering::Release);
+            }
+            if let Some((reg, i)) = cloture {
+                if !restauree {
+                    reg.ancre_partagee().fetch_max(nouvelle, Ordering::AcqRel);
+                }
+                self.rouvrir_la_chaine(reg, i, taille);
+            }
+            return match restauration {
+                Ok(()) => Err(e),
+                Err(r) => Err(std::io::Error::other(format!(
+                    "troncature échouée ({e}) puis restauration de l'ancre échouée ({r}) : \
+                     le side-car est en avance sur le fichier, état ambigu"
+                ))
+                .into()),
+            };
         }
-        self.rendre_durable_avant_troncature(&mut guard)?;
-        guard.tronquer()?;
         self.ancre.store(nouvelle, Ordering::Release);
         self.offset.store(0, Ordering::Release);
         // ── LA TRONCATURE EST ANNONCÉE (pièce 7) ────────────────────────────
@@ -4510,11 +4633,134 @@ impl WalWriter {
         {
             reg.fin_publiee().store(0, Ordering::Release);
             reg.ancre_partagee().fetch_max(nouvelle, Ordering::AcqRel);
+            if let Some((_, i)) = cloture {
+                // La tête reprend la valeur qu'elle avait sans fermeture ; les pairs
+                // réservés pendant la fermeture verront la génération changer et se
+                // ré-ancreront dans le nouveau segment (`attendre_la_publication`).
+                reg.tete_reservee().store(taille, Ordering::Release);
+                reg.effacer_reservation(i);
+            }
             let generation = reg.generation().fetch_add(1, Ordering::AcqRel) + 1;
             self.reg_generation_vue.store(generation, Ordering::Release);
             self.reg_fin_connue.store(0, Ordering::Release);
         }
         Ok(nouvelle)
+    }
+
+    /// ── #499 : LA SEULE EXCLUSION QUE LA TRONCATURE PUISSE PROUVER ──────────
+    ///
+    /// Le fence d'élection n'exclut que les AUTRES checkpointeurs ; un écrivain
+    /// pair n'écrit qu'après avoir RÉSERVÉ sa plage par un CAS sur `tete_reservee`
+    /// et vu `fin_publiee` atteindre son début. Fermer la chaîne, c'est donc
+    /// réserver nous-mêmes, par le même CAS, une plage démesurée qui commence
+    /// EXACTEMENT à `taille` :
+    /// * si le CAS réussit, aucune réservation n'existe au-delà de la taille
+    ///   mesurée, et toute réservation ultérieure commence au-delà de la clôture :
+    ///   son écrivain attend une publication qui ne viendra qu'avec la génération
+    ///   suivante, donc il écrira dans le NOUVEAU segment ;
+    /// * si le CAS échoue, un pair a réservé après la mesure : son commit peut
+    ///   être acquitté, la troncature est DIFFÉRÉE.
+    ///
+    /// La clôture est ANNONCÉE dans notre emplacement de présence : un pair qui
+    /// attend plus que `DELAI_TETE_BLOQUEE` nous trouve VIVANT et ne ré-ancre pas
+    /// la chaîne sous nous (sans annonce, il la ré-ancrerait et écrirait dans
+    /// l'ancien segment).
+    ///
+    /// ── CE QUI N'EST PAS COUVERT, ET EST REFUSÉ PLUTÔT QUE SUPPOSÉ ─────────
+    /// Registre indisponible, table de présence pleine, tête différente de la
+    /// taille (écriture hors chaîne, réservation orpheline), ou octets apparus
+    /// après la fermeture : `TroncatureDifferee`. Un écrivain qui IGNORE la
+    /// chaîne (binaire antérieur au registre, ou repli `statx` d'un pair dont le
+    /// registre a échoué) n'est vu que s'il a écrit avant la seconde mesure : ce
+    /// cas reste NON prouvé, et c'est une limite déclarée.
+    fn fermer_la_chaine_avant_troncature<'r>(
+        &'r self,
+        guard: &mut WriterInner,
+        taille: u64,
+    ) -> SubstrateResult<Option<(&'r RegistreAppend, usize)>> {
+        /// Plage de clôture : assez grande pour qu'aucune réservation ultérieure
+        /// ne puisse retomber dans l'ancien segment, assez petite pour que
+        /// `tete + len` ne déborde jamais.
+        const CLOTURE: u64 = 1 << 62;
+        if guard.coordination == CoordinationAppend::Aucune
+            || !matches!(guard.medium, WalMedium::File(_))
+        {
+            // Verrou de répertoire EXCLUSIF, ou WAL en mémoire : pas de pair.
+            return Ok(None);
+        }
+        let refus = |tete: u64, raison: &'static str| SubstrateError::TroncatureDifferee {
+            taille,
+            tete,
+            raison,
+        };
+        let Some(reg) = self.registre(guard) else {
+            return Err(refus(u64::MAX, "registre d'append partagé indisponible"));
+        };
+        let i = self.emplacement_registre.load(Ordering::Acquire);
+        if i == usize::MAX {
+            return Err(refus(
+                reg.tete_reservee().load(Ordering::Acquire),
+                "aucun emplacement de présence pour annoncer la clôture",
+            ));
+        }
+        reg.annoncer_reservation(i, taille);
+        if let Err(tete) = reg.tete_reservee().compare_exchange(
+            taille,
+            taille + CLOTURE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            reg.effacer_reservation(i);
+            return Err(refus(tete, "un pair a réservé après la mesure de taille"));
+        }
+        // Seconde mesure : des octets apparus depuis la première viennent d'un
+        // écrivain hors chaîne. Ils ne sont pas couverts par l'ancre : on rouvre.
+        #[cfg(test)]
+        let mesure = if ECHEC_TAILLE_APRES_CLOTURE.with(|f| f.replace(false)) {
+            Err(std::io::Error::other("échec injecté après la clôture"))
+        } else {
+            guard.taille_reelle()
+        };
+        #[cfg(not(test))]
+        let mesure = guard.taille_reelle();
+        // Une erreur ICI survient après le CAS et avant que `truncate` ne détienne la
+        // clôture : sans ce nettoyage, la tête resterait à `taille + 2^62` et notre
+        // annonce vivante, et un pair attendrait notre pid tant qu'il vit.
+        let apres = match mesure {
+            Ok(apres) => apres,
+            Err(e) => {
+                self.rouvrir_la_chaine(reg, i, taille);
+                return Err(e.into());
+            }
+        };
+        if apres != taille {
+            self.rouvrir_la_chaine(reg, i, taille);
+            return Err(refus(apres, "octets écrits hors chaîne après la mesure"));
+        }
+        Ok(Some((reg, i)))
+    }
+
+    /// Rétablit l'ancre du side-car telle qu'elle était AVANT la troncature, en
+    /// publication EXACTE (relue). Rien à faire si elle y est déjà ; sans ancre
+    /// antérieure, il n'y a rien à rétablir et on le dit.
+    fn restaurer_l_ancre(&self, ancienne: Option<AncreDurable>) -> SubstrateResult<()> {
+        let Some(a) = ancienne else {
+            return Err(std::io::Error::other("aucune ancre antérieure à rétablir").into());
+        };
+        if lire_ancre_sur(&self.ancre_path) == Some(a) {
+            return Ok(());
+        }
+        publier_ancre_exacte(&self.ancre_path, a.ancre, a.plancher)
+    }
+
+    /// Rouvre une chaîne fermée SANS troncature (refus ou échec d'E/S) : la tête
+    /// revient à `taille`, et la génération est annoncée pour que les pairs
+    /// réservés au-delà de la clôture se ré-ancrent sur la taille réelle au lieu
+    /// d'attendre une publication qui ne viendra jamais.
+    fn rouvrir_la_chaine(&self, reg: &RegistreAppend, i: usize, taille: u64) {
+        reg.tete_reservee().store(taille, Ordering::Release);
+        reg.effacer_reservation(i);
+        self.annoncer_reancrage(reg);
     }
 
     /// Relève le PLANCHER du segment courant à sa taille réelle.
@@ -5630,6 +5876,298 @@ mod tests {
     /// Le LSN attendu d'une frame d'un WAL neuf, à l'offset `off` (ancre = 1).
     fn w_lsn_ref(off: u64) -> u64 {
         ANCRE_INITIALE + off
+    }
+
+    /// #499 — une erreur de la seconde mesure, APRÈS le CAS de clôture et AVANT que
+    /// `truncate` ne détienne la clôture, ne doit laisser ni tête fermée ni annonce
+    /// de présence. Un vrai pair (second `WalWriter`, même fichier) doit pouvoir
+    /// appender, sous un délai borné. Ne couvre PAS l'échec après publication de
+    /// l'ancre, ni crash, ni écrivain hors chaîne.
+    #[test]
+    fn erreur_apres_cloture_ne_laisse_ni_tete_fermee_ni_annonce() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        const CLOTURE: u64 = 1 << 62;
+        let dir = tempdir().unwrap();
+        let wal = dir.path().join("w.wal");
+        let w = WalWriter::open(&wal, SyncMode::Never, ANCRE_INITIALE).unwrap();
+        w.coordination(CoordinationAppend::OAppend);
+        for i in 1..=3u64 {
+            w.append(sample(i, true)).unwrap();
+        }
+        let taille = w.offset();
+        let ancre_avant = w.ancre();
+
+        ECHEC_TAILLE_APRES_CLOTURE.with(|f| f.set(true));
+        let err = w.truncate().expect_err("l'échec injecté doit remonter");
+        assert!(matches!(err, SubstrateError::Io(_)), "{err:?}");
+        // La sonde a bien servi (sinon le test ne prouve rien) et rien n'est publié.
+        assert!(!ECHEC_TAILLE_APRES_CLOTURE.with(std::cell::Cell::get));
+        assert_eq!(w.ancre(), ancre_avant);
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), taille);
+
+        // État juste après l'erreur, AVANT tout pair : la tête a repris la fin, et
+        // aucune annonce de présence ne désigne plus la fin publiée.
+        let reg = w
+            .registre_existant()
+            .expect("registre créé par les appends");
+        let tete = reg.tete_reservee().load(Ordering::Acquire);
+        let fin = reg.fin_publiee().load(Ordering::Acquire);
+        let annonce_vivante = reg.predecesseur_vivant(fin);
+
+        // Un VRAI pair : second écrivain, même fichier, thread à part, attente bornée.
+        let (tx, rx) = mpsc::channel();
+        let wal_pair = wal.clone();
+        let pair = std::thread::spawn(move || {
+            let p = WalWriter::open(&wal_pair, SyncMode::Never, ANCRE_INITIALE).unwrap();
+            p.coordination(CoordinationAppend::OAppend);
+            let _ = tx.send(p.append(sample(99, true)).is_ok());
+        });
+        let pair_a_ecrit = rx.recv_timeout(Duration::from_secs(2));
+        // Arrêt borné : si le pair attend encore, on publie la fin de SA plage pour
+        // le libérer avant de le joindre (il n'écrit alors qu'à la fin réelle).
+        if pair_a_ecrit.is_err() {
+            reg.publier_la_fin(taille + CLOTURE);
+        }
+        pair.join().unwrap();
+
+        assert_eq!(
+            tete, fin,
+            "tête fermée après l'erreur (tête {tete}, fin {fin})"
+        );
+        assert_eq!(fin, taille);
+        assert!(!annonce_vivante, "annonce de clôture encore vivante");
+        assert_eq!(
+            pair_a_ecrit,
+            Ok(true),
+            "le pair n'a pas pu appender sous 2 s : {pair_a_ecrit:?}"
+        );
+    }
+
+    /// Append exécuté dans un thread, borné à 2 s : `None` = bloqué.
+    fn append_borne(w: &std::sync::Arc<WalWriter>, rec: WalRecord) -> Option<(u64, usize)> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let w = std::sync::Arc::clone(w);
+        std::thread::spawn(move || {
+            let _ = tx.send(w.append(rec).ok());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .ok()
+            .flatten()
+    }
+
+    struct RapportE5 {
+        troncature: String,
+        ancre_disque: Option<AncreDurable>,
+        appends: Vec<(&'static str, Option<(u64, usize)>)>,
+        /// (lsn, décalage, longueur) dans l'ordre PHYSIQUE.
+        trames: Vec<(u64, u64, usize)>,
+        flux: String,
+        strictement_croissants: bool,
+        contigus: bool,
+        flux_ok: bool,
+    }
+
+    /// #499 E5 : deux instances (W tronque, P est un pair déjà actif), puis
+    /// X (W), Y (P), Z (W). `echec` refuse le raccourcissement après publication
+    /// de l'ancre ; sans échec, c'est le témoin de contrôle.
+    fn scenario_e5(echec: bool) -> RapportE5 {
+        use std::sync::Arc;
+        let dir = tempdir().unwrap();
+        let wal = dir.path().join("w.wal");
+        let w = Arc::new(WalWriter::open(&wal, SyncMode::Never, ANCRE_INITIALE).unwrap());
+        w.coordination(CoordinationAppend::OAppend);
+        let p = Arc::new(WalWriter::open(&wal, SyncMode::Never, ANCRE_INITIALE).unwrap());
+        p.coordination(CoordinationAppend::OAppend);
+        let mut appends = vec![
+            ("W avant", append_borne(&w, sample(1, true))),
+            ("P avant", append_borne(&p, sample(2, true))),
+            ("W avant", append_borne(&w, sample(3, true))),
+        ];
+        ECHEC_RACCOURCISSEMENT.with(|f| f.set(echec));
+        let troncature = format!("{:?}", w.truncate());
+        assert!(
+            !ECHEC_RACCOURCISSEMENT.with(std::cell::Cell::get),
+            "la sonde n'a pas servi : le test ne prouverait rien"
+        );
+        let ancre_disque = lire_ancre_durable(&wal);
+        appends.push(("W X", append_borne(&w, sample(10, true))));
+        appends.push(("P Y", append_borne(&p, sample(11, true))));
+        appends.push(("W Z", append_borne(&w, sample(12, true))));
+
+        let reader = WalReader::open(&wal).unwrap();
+        let trames: Vec<(u64, u64, usize)> = reader
+            .iter_from(0)
+            .map_while(Result::ok)
+            .map(|(rec, off, len)| (rec.lsn, off, len))
+            .collect();
+        let strictement_croissants = trames.windows(2).all(|t| t[0].0 < t[1].0);
+        let contigus = trames
+            .first()
+            .is_some_and(|&(base, _, _)| trames.iter().all(|&(lsn, off, _)| lsn == base + off));
+        let lecture = crate::flux_commits::FluxCommits::new(&wal).lire(None);
+        let flux_ok = lecture.is_ok();
+        RapportE5 {
+            troncature,
+            ancre_disque,
+            appends,
+            trames,
+            flux: format!("{lecture:?}"),
+            strictement_croissants,
+            contigus,
+            flux_ok,
+        }
+    }
+
+    fn verifier_e5(nom: &str, r: &RapportE5) {
+        eprintln!("[{nom}] troncature = {}", r.troncature);
+        eprintln!("[{nom}] ancre disque = {:?}", r.ancre_disque);
+        for (qui, res) in &r.appends {
+            eprintln!("[{nom}] append {qui} -> {res:?}");
+        }
+        for (lsn, off, len) in &r.trames {
+            eprintln!("[{nom}] trame décalage {off} longueur {len} lsn {lsn}");
+        }
+        eprintln!("[{nom}] flux = {}", r.flux);
+        let bloques: Vec<_> = r.appends.iter().filter(|(_, a)| a.is_none()).collect();
+        eprintln!(
+            "[{nom}] bloqués/échoués = {} ; LSN strictement croissants = {} ; contigus = {} ; flux Ok = {}",
+            bloques.len(),
+            r.strictement_croissants,
+            r.contigus,
+            r.flux_ok
+        );
+        assert!(
+            bloques.is_empty() && r.strictement_croissants && r.contigus && r.flux_ok,
+            "[{nom}] bloqués={} croissants={} contigus={} flux_ok={}",
+            bloques.len(),
+            r.strictement_croissants,
+            r.contigus,
+            r.flux_ok
+        );
+    }
+
+    /// Contrôle : troncature réussie, mêmes instances et mêmes appends.
+    #[test]
+    fn e5_temoin_sans_echec_lsn_contigus_et_flux_ok() {
+        let r = scenario_e5(false);
+        assert!(r.troncature.starts_with("Ok"), "{}", r.troncature);
+        verifier_e5("témoin", &r);
+    }
+
+    /// #499 E5 : raccourcissement refusé APRÈS publication de l'ancre. ROUGE
+    /// ATTENDU sur cb5d98fc (relecture : W garde B, P adopte N). Pas de correctif.
+    #[test]
+    fn e5_refus_du_raccourcissement_lsn_contigus_et_flux_ok() {
+        let r = scenario_e5(true);
+        assert!(r.troncature.starts_with("Err"), "{}", r.troncature);
+        verifier_e5("E5", &r);
+    }
+
+    /// #499 E5, voie RESTAURATION : après le refus du raccourcissement, l'ancre
+    /// disque doit revenir à l'ancienne (B, P), et les appends suivants doivent
+    /// rester contigus et croissants. ROUGE ATTENDU sur cde422d (aucune restauration :
+    /// l'ancre reste N = 133). Ce témoin ne prouve PAS la durabilité de la
+    /// restauration (il faudrait une injection d'échec de la synchronisation du
+    /// répertoire, non disponible en processus) ; il ne couvre ni E6 ni le crash.
+    #[test]
+    fn e5_restauration_retablit_l_ancienne_ancre() {
+        let r = scenario_e5(true);
+        assert!(r.troncature.starts_with("Err"), "{}", r.troncature);
+        assert_eq!(
+            r.ancre_disque,
+            Some(AncreDurable {
+                ancre: ANCRE_INITIALE,
+                plancher: 0,
+            }),
+            "l'ancienne ancre (B, P) n'est pas restaurée"
+        );
+        verifier_e5("restauration", &r);
+    }
+
+    /// #499 : un `rename` d'ancre REFUSÉ, alors qu'une ancre plus ancienne reste
+    /// lisible, n'est PAS une publication. La troncature ne doit pas avoir lieu :
+    /// fichier intact, side-car inchangé, appends suivants contigus. ROUGE ATTENDU
+    /// avant la publication exacte (la version tolérante compte l'ancre ancienne
+    /// comme une publication faite et la troncature continue).
+    #[test]
+    fn rename_d_ancre_refuse_n_est_pas_un_succes_la_troncature_n_a_pas_lieu() {
+        let dir = tempdir().unwrap();
+        let wal = dir.path().join("w.wal");
+        let w = WalWriter::open(&wal, SyncMode::Never, ANCRE_INITIALE).unwrap();
+        for n in 1..=3 {
+            w.append(sample(n, true)).unwrap();
+        }
+        let taille_avant = std::fs::metadata(&wal).unwrap().len();
+        let ancre_avant = lire_ancre_durable(&wal);
+        ECHEC_RENOMMAGE_ANCRE.with(|f| f.set(true));
+        let r = w.truncate();
+        assert!(
+            !ECHEC_RENOMMAGE_ANCRE.with(std::cell::Cell::get),
+            "la sonde n'a pas servi : le test ne prouverait rien"
+        );
+        assert!(
+            r.is_err(),
+            "troncature réussie sous une ancre refusée : {r:?}"
+        );
+        assert_eq!(
+            std::fs::metadata(&wal).unwrap().len(),
+            taille_avant,
+            "le fichier ne doit pas être tronqué"
+        );
+        assert_eq!(lire_ancre_durable(&wal), ancre_avant, "side-car inchangé");
+        w.append(sample(10, true)).unwrap();
+        let trames: Vec<(u64, u64)> = WalReader::open(&wal)
+            .unwrap()
+            .iter_from(0)
+            .map_while(Result::ok)
+            .map(|(rec, off, _)| (rec.lsn, off))
+            .collect();
+        assert_eq!(trames.len(), 4, "trois trames d'avant et celle d'après");
+        assert!(
+            trames.iter().all(|&(lsn, off)| lsn == ANCRE_INITIALE + off),
+            "LSN contigus après le refus : {trames:?}"
+        );
+    }
+
+    /// La publication EXACTE refuse un rename refusé même si une ancre se relit ;
+    /// la publication tolérante de l'ouverture garde son contrat (six processus qui
+    /// publient la MÊME ancre en concurrence). Une publication exacte réussie se
+    /// relit à l'identique, et la restauration d'une ancre antérieure est exacte.
+    #[test]
+    fn publication_exacte_refuse_un_rename_refuse_la_tolerante_l_accepte() {
+        let dir = tempdir().unwrap();
+        let chemin = dir.path().join("w.wal.lsn");
+        publier_ancre_exacte(&chemin, 1, 0).unwrap();
+        ECHEC_RENOMMAGE_ANCRE.with(|f| f.set(true));
+        assert!(publier_ancre_exacte(&chemin, 133, 0).is_err());
+        assert_eq!(
+            lire_ancre_sur(&chemin),
+            Some(AncreDurable {
+                ancre: 1,
+                plancher: 0
+            }),
+            "l'ancre ancienne reste en place"
+        );
+        ECHEC_RENOMMAGE_ANCRE.with(|f| f.set(true));
+        publier_ancre_sur(&chemin, 133, 0).expect("la version tolérante garde son contrat");
+        publier_ancre_exacte(&chemin, 133, 0).unwrap();
+        assert_eq!(
+            lire_ancre_sur(&chemin),
+            Some(AncreDurable {
+                ancre: 133,
+                plancher: 0
+            })
+        );
+        publier_ancre_exacte(&chemin, 1, 0).unwrap();
+        assert_eq!(
+            lire_ancre_sur(&chemin),
+            Some(AncreDurable {
+                ancre: 1,
+                plancher: 0
+            }),
+            "restauration exacte d'une ancre antérieure"
+        );
     }
 
     #[test]
