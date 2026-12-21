@@ -263,6 +263,17 @@ impl FluxCommits {
     /// n'est revendiquée. `Some(c)` : continuité depuis `c` ; si le journal ne
     /// peut pas la garantir, [`Lecture::Resync`].
     pub fn lire(&self, depuis: Option<CurseurFlux>) -> Result<Lecture, ErreurFlux> {
+        self.lire_observe(depuis, &mut |_| {})
+    }
+
+    /// `lire` avec un POINT DE SYNCHRO : `entre_octets_et_ancre(essai)` est appelé
+    /// entre la lecture des octets et la relecture du side-car. Production : sans
+    /// effet. Un test y fait bouger le side-car ou la taille de façon déterministe.
+    fn lire_observe(
+        &self,
+        depuis: Option<CurseurFlux>,
+        entre_octets_et_ancre: &mut dyn FnMut(u32),
+    ) -> Result<Lecture, ErreurFlux> {
         // Un saut d'ancre ne se juge que sur une observation STABLE (side-car
         // identique avant et après la lecture du fichier, taille inchangée). Une
         // écriture concurrente n'est pas une incohérence : réessai borné, puis
@@ -270,7 +281,7 @@ impl FluxCommits {
         let mut essais = 0;
         loop {
             essais += 1;
-            match self.lire_instantane(depuis) {
+            match self.lire_instantane(depuis, essais, entre_octets_et_ancre) {
                 Err(ErreurFlux::ObservationInstable { .. }) if essais < ESSAIS_OBSERVATION => {
                     std::thread::sleep(Duration::from_millis(2 * u64::from(essais)));
                 }
@@ -282,7 +293,12 @@ impl FluxCommits {
         }
     }
 
-    fn lire_instantane(&self, depuis: Option<CurseurFlux>) -> Result<Lecture, ErreurFlux> {
+    fn lire_instantane(
+        &self,
+        depuis: Option<CurseurFlux>,
+        essai: u32,
+        entre_octets_et_ancre: &mut dyn FnMut(u32),
+    ) -> Result<Lecture, ErreurFlux> {
         let ancre_avant = lire_ancre_durable(&self.wal);
         // 1. Les octets, puis 2. leur durabilité, DANS CET ORDRE : tout octet
         //    lu a été écrit avant le `sync_all`, donc est couvert par lui.
@@ -296,6 +312,7 @@ impl FluxCommits {
             Err(e) => return Err(err_es(&self.wal)(e)),
         }
 
+        entre_octets_et_ancre(essai);
         // Le side-car du MÊME instant que les octets : relu après eux. S'il a
         // changé pendant la lecture, aucun saut n'est jugé sur cette passe.
         let ancre = lire_ancre_durable(&self.wal);
@@ -1101,6 +1118,88 @@ mod tests {
             matches!(lecture, Err(ErreurFlux::LsnIncoherent { .. })),
             "side-car au-delà de la fin : refus attendu, obtenu {lecture:?}"
         );
+    }
+
+    /// `ObservationInstable`, DÉTERMINISTE : le point de synchro fait bouger le
+    /// side-car (ou la taille) entre la lecture des octets et celle de l'ancre.
+    /// 1 changement : réessai puis succès, chaque commit une fois. 4 changements :
+    /// erreur explicite, rien livré, et la relecture sans perturbation depuis le
+    /// MÊME curseur livre exactement la même chose (le curseur n'a pas avancé).
+    #[test]
+    fn observation_instable_un_changement_puis_succes_quatre_puis_erreur() {
+        let td = tempfile::tempdir().unwrap();
+        let (wal, n, _) = wal_avec_saut(td.path(), Some(1), None);
+        let ancre = crate::wal_io::chemin_ancre(&wal);
+        let depart = CurseurFlux {
+            lsn: n,
+            empreinte: 0,
+        };
+        crate::wal_io::publier_ancre_sur(&ancre, n, 0).unwrap();
+        let flux = FluxCommits::new(&wal);
+        let reference = lot(flux.lire(Some(depart)).unwrap());
+        assert_eq!(
+            reference.commits.iter().map(|c| c.tx).collect::<Vec<_>>(),
+            vec![6]
+        );
+
+        // 1 changement (essai 1 seulement) : l'ancre vaut n + 1 puis reste stable.
+        let mut appels = Vec::new();
+        let un = flux
+            .lire_observe(Some(depart), &mut |essai| {
+                appels.push(essai);
+                if essai == 1 {
+                    crate::wal_io::publier_ancre_sur(&ancre, n + 1, 0).unwrap();
+                }
+            })
+            .unwrap();
+        assert_eq!(appels, vec![1, 2], "un échec instable, un succès");
+        assert_eq!(
+            lot(un),
+            reference,
+            "même lot, une seule livraison du commit 6"
+        );
+
+        // 4 changements : chaque essai déplace l'ancre ; erreur, rien livré.
+        let mut appels = Vec::new();
+        let quatre = flux.lire_observe(Some(depart), &mut |essai| {
+            appels.push(essai);
+            crate::wal_io::publier_ancre_sur(&ancre, n + 10 + u64::from(essai), 0).unwrap();
+        });
+        assert_eq!(appels, vec![1, 2, 3, 4], "exactement 4 observations");
+        assert!(
+            matches!(quatre, Err(ErreurFlux::ObservationInstable { essais: 4 })),
+            "{quatre:?}"
+        );
+        // Aucune progression : même curseur, même lot, ancre rétablie.
+        crate::wal_io::publier_ancre_sur(&ancre, n, 0).unwrap();
+        assert_eq!(lot(flux.lire(Some(depart)).unwrap()), reference);
+    }
+
+    /// Même instabilité par la TAILLE : side-car au-delà de la fin, mais le fichier
+    /// grandit pendant la lecture. Pas de refus sur une fin périmée : réessai, puis
+    /// (fin stable) `LsnIncoherent` — jamais `AJour`.
+    #[test]
+    fn side_car_au_dela_de_la_fin_avec_fichier_qui_grandit_reessaie_puis_refuse() {
+        let td = tempfile::tempdir().unwrap();
+        let (wal, n, _) = wal_avec_saut(td.path(), None, None);
+        crate::wal_io::publier_ancre_sur(&crate::wal_io::chemin_ancre(&wal), n + 1_000_000, 0)
+            .unwrap();
+        let flux = FluxCommits::new(&wal);
+        let mut appels = Vec::new();
+        let r = flux.lire_observe(None, &mut |essai| {
+            appels.push(essai);
+            if essai == 1 {
+                use std::io::Write as _;
+                let mut f = std::fs::OpenOptions::new().append(true).open(&wal).unwrap();
+                f.write_all(&[0u8; 8]).unwrap();
+            }
+        });
+        assert_eq!(
+            appels,
+            vec![1, 2],
+            "la taille a bougé une fois, puis stable"
+        );
+        assert!(matches!(r, Err(ErreurFlux::LsnIncoherent { .. })), "{r:?}");
     }
 
     #[test]
