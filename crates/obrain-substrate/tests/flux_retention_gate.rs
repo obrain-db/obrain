@@ -310,7 +310,17 @@ fn paused_checkpoint(temp: &Path, point: &str) -> (Peer, std::path::PathBuf) {
     checkpointer.send("CHECKPOINT");
     let deadline = Instant::now() + TIMEOUT;
     while std::fs::read_to_string(&marker).map_or(true, |pid| pid.is_empty()) {
-        assert!(Instant::now() < deadline, "checkpoint rendezvous timeout");
+        if Instant::now() >= deadline {
+            // Un checkpoint qui REFUSE de tronquer sous activité n'atteint jamais ce
+            // point : on nomme ce que l'enfant a répondu au lieu d'un timeout muet.
+            let reponse = checkpointer.output.try_recv().ok();
+            let statut = checkpointer.process.try_wait().ok().flatten();
+            panic!(
+                "checkpoint rendezvous timeout au point {point}: réponse de l'enfant \
+                 {reponse:?}, statut {statut:?} (un `Differe` sous écrivain actif est le \
+                 protocole, pas un point de crash)"
+            );
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(
@@ -704,12 +714,24 @@ fn reads_during_legitimate_extension_never_refuse() {
     first.process.kill().unwrap();
     first.process.wait().unwrap();
 
+    // BARRIÈRE : la seconde fenêtre exige un écrivain INACTIF. Sous commits continus
+    // la fermeture de chaîne est refusée (`Differe`) et le point `after_anchor` n'est
+    // jamais atteint : c'est le protocole, pas un délai à rallonger. L'écrivain
+    // acquitte donc COMMITS/2, SIGNALE son silence, attend la reprise, puis finit.
+    let (quiet_tx, quiet_rx) = mpsc::channel::<()>();
+    let (resume_tx, resume_rx) = mpsc::channel::<()>();
     let extension = std::thread::spawn(move || {
         let mut acknowledged = Vec::new();
-        for _ in 0..COMMITS {
-            let tx = writer.ids("BEGIN");
-            assert_eq!(writer.ids("COMMIT"), tx);
-            acknowledged.push(tx[0]);
+        for phase in 0..2 {
+            for _ in 0..COMMITS / 2 {
+                let tx = writer.ids("BEGIN");
+                assert_eq!(writer.ids("COMMIT"), tx);
+                acknowledged.push(tx[0]);
+            }
+            if phase == 0 {
+                quiet_tx.send(()).unwrap();
+                resume_rx.recv_timeout(TIMEOUT).expect("reprise du parent");
+            }
         }
         (writer, acknowledged)
     });
@@ -730,40 +752,39 @@ fn reads_during_legitimate_extension_never_refuse() {
             other => panic!("reading during a legitimate extension: {other:?}"),
         }
     };
-    let mut second_window = false;
-    while !extension.is_finished() && readings < 200 {
-        if read_once(&mut longest) {
+    let mut tally = |ok: bool| {
+        if ok {
             readings += 1;
         } else {
             unstable += 1;
         }
-        if readings >= 2 && !second_window {
-            second_window = true;
-            // Seconde ancre publiée pendant que le writer étend le fichier.
-            let (mut second, _r2) = paused_checkpoint(temp.path(), "wal:truncate:after_anchor");
-            if read_once(&mut longest) {
-                readings += 1;
-            } else {
-                unstable += 1;
-            }
-            second.process.kill().unwrap();
-            second.process.wait().unwrap();
+    };
+    // Phase 1 : lectures PENDANT l'extension, jusqu'au silence signalé du writer.
+    loop {
+        tally(read_once(&mut longest));
+        match quiet_rx.try_recv() {
+            Ok(()) => break,
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => panic!("writer thread ended early"),
         }
     }
-    let (writer, acknowledged) = extension.join().unwrap();
-    if read_once(&mut longest) {
-        readings += 1;
-    } else {
-        unstable += 1;
+    // Fenêtre sûre (writer inactif, commits acquittés) : seconde ancre publiée,
+    // lecture pendant la pause, puis SIGKILL du checkpointer.
+    let (mut second, _r2) = paused_checkpoint(temp.path(), "wal:truncate:after_anchor");
+    tally(read_once(&mut longest));
+    second.process.kill().unwrap();
+    second.process.wait().unwrap();
+    // Phase 2 : le writer reprend ; lectures pendant l'extension après DEUX sauts.
+    resume_tx.send(()).unwrap();
+    while !extension.is_finished() {
+        tally(read_once(&mut longest));
     }
+    let (writer, acknowledged) = extension.join().unwrap();
+    tally(read_once(&mut longest));
     eprintln!(
         "[gate] extension: {readings} readings, {unstable} unstable, anchor {:?}, file {} bytes",
         lire_ancre_durable(&wal),
         std::fs::metadata(&wal).unwrap().len()
-    );
-    assert!(
-        second_window,
-        "the second anchor was published during the extension"
     );
     assert_eq!(
         longest, acknowledged,
