@@ -44,6 +44,16 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - Non traité : la lecture d'une clé très souvent réécrite parcourt toute sa
   chaîne, avant comme après ce changement.
 
+### GQL : un chemin créé après une autre clause garde sa forme (#526)
+
+- **Corrigé, GQL** : `MATCH (a) CREATE (a)-[:S]->(b)-[:T]->(c)` créait `(a)-[:T]->(c)` :
+  toutes les relations partaient du premier nœud, sans erreur. Chacune part maintenant de
+  l'arrivée de la précédente. `INSERT`, `WITH … CREATE` et `FOREACH (… | CREATE …)`
+  avaient le même défaut ; un `CREATE` en tête de requête, non.
+- **Corrigé, GQL** : `MATCH (a) CREATE (a)<-[:S]-(:V)` était refusé (« Undefined
+  variable »).
+- Une base déjà remplie par cette forme garde ses mauvaises relations.
+
 ### Import en lot des nœuds : carriers packés sur activation explicite (#181)
 
 - **Ajouté, substrat** : avec `OBRAIN_PROPS_SLOTS_512=1`, `bulk_import_node_props`
@@ -269,6 +279,19 @@ retenues ou non. Le nombre de lignes était juste, les valeurs non.
 - **Contrat** : `crates/obrain-substrate/tests/operators_lignes_retenues.rs` joue
   chaque opérateur sur un lot filtré et sur sa copie compacte, et compare les lignes
   et le store.
+
+### Un filtre reste au-dessus de la clause qui lie ses variables (obrain#528)
+
+- **Corrigé, optimiseur** : `MATCH p = … WHERE length(p) …` rendait presque toujours zéro
+  ligne, en Cypher et en GQL, sans erreur. `length(p)` se lit dans une colonne que le
+  déplacement des filtres ne rattachait pas au chemin `p` : le filtre descendait sous la
+  clause qui la pose.
+- **Corrigé, optimiseur** : un `MATCH` sur une clé posé après un `UNWIND`, un `OPTIONAL
+  MATCH`, un `CALL { }` ou un `shortestPath` devient une jointure. Un `WHERE` qui compare
+  les deux côtés (`WHERE d.x = u`) descendait dans le second, où la valeur du premier
+  n'existe pas, et la requête ne rendait rien. Un côté ne reçoit plus un filtre que s'il
+  lie toutes ses variables.
+- **Changement visible** : ces requêtes rendent désormais leurs lignes.
 
 ### Index spatial en GQL (PR #282)
 
