@@ -92,6 +92,11 @@ fn unwind_deroule_les_lignes_que_le_filtre_retient() {
         "MATCH (n:X) WITH n.k AS k, n.l AS l WHERE size(l) = 2 UNWIND l AS i RETURN k, i",
         &["a 1", "a 2", "c 4", "c 5"],
     );
+    // La liste reste entière sur chaque ligne retenue.
+    rend(
+        "MATCH (n:X) WITH n, [1, 2] AS l WHERE n.x > 2 UNWIND l AS i RETURN n.k, i, size(l)",
+        &["b 1 2", "b 2 2", "c 1 2", "c 2 2"],
+    );
     // Le filtre écarte tout.
     rend(
         "MATCH (n:X) WITH n, [1, 2] AS l WHERE n.x > 100 UNWIND l AS i RETURN n.k, i",
@@ -126,7 +131,12 @@ fn la_liste_deroulee_reste_lisible() {
         "MATCH (n:X) WHERE n.x < 9 WITH collect(n.k) AS ks UNWIND ks AS k RETURN k, size(ks)",
         &["a 2", "b 2"],
     );
-    // La façon usuelle d'énumérer des paires.
+    // La façon usuelle d'énumérer des paires, ici de nœuds que le filtre retient.
+    rend(
+        "MATCH (n:X) WHERE n.x > 2 WITH collect(n) AS ns UNWIND ns AS a UNWIND ns AS b \
+         RETURN a.k, b.k",
+        &["b b", "b c", "c b", "c c"],
+    );
     rend(
         "MATCH (n:X) WHERE n.x < 9 WITH collect(n) AS ns UNWIND ns AS a UNWIND ns AS b \
          RETURN a.k, b.k",
@@ -235,6 +245,8 @@ mod sparql {
                 vec!["n1", "n2", "n3"],
                 vec!["n4", "n5"],
             ),
+            // La forme courte, dont le motif est aussi ce qui est supprimé.
+            (format!("DELETE WHERE {{ {AGE} }}"), vec![], vec![]),
         ] {
             let db = base();
             db.session().execute_sparql(&requete).unwrap();
