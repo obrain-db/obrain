@@ -428,6 +428,40 @@ mod tests {
         }
     }
 
+    /// #499, couverture ciblée (branche « DIFFÉRÉ » de `checkpoint`). Registre
+    /// d'append indisponible (`<wal>.reg` occupé par un répertoire) : la fermeture
+    /// de chaîne est refusée, `truncate` rend `TroncatureDifferee`, le checkpoint
+    /// rend `CheckpointDiffere` au décalage mesuré, et le WAL n'est PAS raccourci.
+    #[test]
+    fn checkpoint_differe_quand_le_registre_est_indisponible_sans_raccourcir() {
+        let dir = tempdir().unwrap();
+        let sub_path = dir.path().join("kb");
+        let sub = SubstrateFile::create(&sub_path).unwrap();
+        let wal_path = sub.wal_path();
+        let w = Writer::new(sub, SyncMode::EveryCommit).unwrap();
+        for i in 0..5u32 {
+            w.write_node(i, n(i)).unwrap();
+        }
+        w.commit().unwrap();
+        let wal_writer = w.wal();
+        drop(w);
+        wal_writer.coordination(crate::wal_io::CoordinationAppend::OAppend);
+        std::fs::create_dir(crate::wal_registre::chemin_registre(&wal_path)).unwrap();
+        let taille = std::fs::metadata(&wal_path).unwrap().len();
+        let mut sub2 = SubstrateFile::open(&sub_path).unwrap();
+        match checkpoint(&mut sub2, &wal_writer) {
+            Err(SubstrateError::CheckpointDiffere { offset, .. }) => {
+                assert_eq!(offset, taille, "décalage mesuré = taille du segment");
+            }
+            autre => panic!("CheckpointDiffere attendu : {autre:?}"),
+        }
+        assert_eq!(
+            std::fs::metadata(&wal_path).unwrap().len(),
+            taille,
+            "rien n'est raccourci"
+        );
+    }
+
     #[test]
     fn checkpoint_resets_wal() {
         let dir = tempdir().unwrap();
