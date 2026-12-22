@@ -9,12 +9,33 @@
 //! - Pattern comprehensions (with a Collect aggregate wrapper)
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use obrain_common::types::{LogicalType, Value};
 
 use super::parameter_scan::ParameterState;
 use super::{DataChunk, Operator, OperatorResult};
 use crate::execution::vector::ValueVector;
+
+/// Lignes de gauche rejouées par un `Apply` OPTIONNEL corrélé.
+static REJEUX_OPTIONNELS: AtomicU64 = AtomicU64::new(0);
+/// Lignes internes rendues par ces rejeux.
+static LIGNES_OPTIONNELLES: AtomicU64 = AtomicU64::new(0);
+
+/// Travail des `Apply` optionnels corrélés depuis le démarrage du processus :
+/// `(lignes de gauche rejouées, lignes internes rendues)`.
+///
+/// C'est la mesure du côté optionnel d'un `OPTIONAL MATCH` corrélé
+/// (obrain#189) : elle suit le voisinage de la variable liée, pas la taille du
+/// graphe. Compteur de PROCESSUS, lu par les tests et les sondes.
+#[doc(hidden)]
+#[must_use]
+pub fn travail_des_apply_optionnels() -> (u64, u64) {
+    (
+        REJEUX_OPTIONNELS.load(Ordering::Relaxed),
+        LIGNES_OPTIONNELLES.load(Ordering::Relaxed),
+    )
+}
 
 /// Apply (lateral join) operator.
 ///
@@ -40,6 +61,10 @@ pub struct ApplyOperator {
     /// Some(false) = anti-join (keep if inner has NO rows).
     /// Inner columns are NOT appended in EXISTS mode.
     exists_mode: Option<bool>,
+    /// Types de sortie, colonne par colonne (externes puis internes). `None` :
+    /// tout sort en `Any`, le comportement d'origine. Voir
+    /// [`ApplyOperator::with_output_schema`].
+    output_schema: Option<Vec<LogicalType>>,
     /// Buffered outer rows waiting to be combined with inner results.
     state: ApplyState,
 }
@@ -70,6 +95,7 @@ impl ApplyOperator {
             optional: false,
             inner_column_count: 0,
             exists_mode: None,
+            output_schema: None,
             state: ApplyState::Init,
         }
     }
@@ -92,6 +118,7 @@ impl ApplyOperator {
             optional: false,
             inner_column_count: 0,
             exists_mode: None,
+            output_schema: None,
             state: ApplyState::Init,
         }
     }
@@ -113,6 +140,20 @@ impl ApplyOperator {
         self
     }
 
+    /// Fixe le type de chaque colonne de sortie (externes puis internes).
+    ///
+    /// Sans schéma, la sortie est reconstruite en `Any` : un identifiant d'arête
+    /// y devient un `Int64` générique, que la lecture de propriété prend ensuite
+    /// pour un identifiant de NŒUD (obrain#184). Un appelant dont les colonnes
+    /// portent des arêtes — le côté optionnel d'un `OPTIONAL MATCH` corrélé, par
+    /// exemple — déclare donc `Edge` pour elles : `push_value` range alors
+    /// l'entier dans un vecteur d'identifiants d'arête. Une colonne absente du
+    /// schéma reste `Any`.
+    pub fn with_output_schema(mut self, schema: Vec<LogicalType>) -> Self {
+        self.output_schema = Some(schema);
+        self
+    }
+
     /// Extracts all values from a single row of a DataChunk.
     fn extract_row(chunk: &DataChunk, row: usize) -> Vec<Value> {
         let mut values = Vec::with_capacity(chunk.num_columns());
@@ -127,13 +168,19 @@ impl ApplyOperator {
     }
 
     /// Builds a DataChunk from accumulated rows.
-    fn build_chunk(rows: &[Vec<Value>]) -> DataChunk {
+    fn build_chunk(rows: &[Vec<Value>], schema: Option<&[LogicalType]>) -> DataChunk {
         if rows.is_empty() {
             return DataChunk::empty();
         }
         let num_cols = rows[0].len();
         let mut columns: Vec<ValueVector> = (0..num_cols)
-            .map(|_| ValueVector::with_capacity(LogicalType::Any, rows.len()))
+            .map(|i| {
+                let ty = schema
+                    .and_then(|s| s.get(i))
+                    .cloned()
+                    .unwrap_or(LogicalType::Any);
+                ValueVector::with_capacity(ty, rows.len())
+            })
             .collect();
 
         for row in rows {
@@ -149,6 +196,7 @@ impl ApplyOperator {
 
 impl Operator for ApplyOperator {
     fn next(&mut self) -> OperatorResult {
+        let schema = self.output_schema.as_deref();
         loop {
             super::verifier_annulation()?;
             match &mut self.state {
@@ -205,6 +253,12 @@ impl Operator for ApplyOperator {
                                 }
                             }
 
+                            if self.optional && self.param_state.is_some() {
+                                REJEUX_OPTIONNELS.fetch_add(1, Ordering::Relaxed);
+                                LIGNES_OPTIONNELLES
+                                    .fetch_add((output.len() - pre_len) as u64, Ordering::Relaxed);
+                            }
+
                             // OPTIONAL: emit outer row with NULLs when inner produced nothing
                             if self.optional && output.len() == pre_len {
                                 let mut combined = outer_values;
@@ -220,7 +274,7 @@ impl Operator for ApplyOperator {
 
                         // Flush when we have enough rows
                         if output.len() >= 1024 {
-                            let chunk = Self::build_chunk(output);
+                            let chunk = Self::build_chunk(output, schema);
                             output.clear();
                             return Ok(Some(chunk));
                         }
@@ -228,7 +282,7 @@ impl Operator for ApplyOperator {
 
                     // Finished this outer chunk; flush any remaining output
                     if !output.is_empty() {
-                        let chunk = Self::build_chunk(output);
+                        let chunk = Self::build_chunk(output, schema);
                         output.clear();
                         self.state = ApplyState::Init;
                         return Ok(Some(chunk));

@@ -6,6 +6,24 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### `OPTIONAL MATCH` part de la variable déjà liée (#189)
+
+- **Changé, planificateur** : quand une variable de nœud du motif optionnel est
+  déjà liée, le motif s'étend depuis elle, une fois par ligne de gauche, au lieu
+  d'être énuméré sur tout le graphe puis joint par hachage. Mesuré sur un graphe
+  synthétique, résultat inchangé : `MATCH (f:Function {name: …}) OPTIONAL MATCH
+  (caller:Function)-[:CALLS]->(f)` passe de 10 → 45 → 225 ms à 0,1 ms, à 2 000,
+  8 000 et 32 000 fichiers.
+- Deux formes : variable liée au départ du motif, ou à l'arrivée d'un chemin de
+  sauts simples (le chemin est alors retourné). Les autres gardent la jointure.
+- Le planificateur garde aussi la jointure quand elle est le petit côté : départ
+  du motif fixé par une égalité, ou gauche aussi large que le scan évité.
+- `OBRAIN_OPTIONAL_CORRELE=0` coupe la réécriture, `=1` la force dès que la forme
+  le permet ; `OBRAIN_DEBUG_OPTIONNEL=1` imprime le choix et la raison d'un refus.
+- Sous `PROFILE`, la jointure par hachage reste en place pour l'instant.
+- Non mesuré sur une base réelle. La sémantique d'un `WHERE` d'`OPTIONAL MATCH`
+  ne change pas.
+
 ### `OPTIONAL MATCH` : une valeur portée à travers la jointure ne ressort plus NULL
 
 - **Corrigé, moteur** : après un `OPTIONAL MATCH`, un agrégat porté par un `WITH`

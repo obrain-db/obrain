@@ -3170,7 +3170,10 @@ impl super::Planner {
 
     /// Collecte les variables referencees par une expression logique
     /// (recursif, conservateur : toute variable rencontree est retenue).
-    fn collect_expression_variables(expr: &LogicalExpression, vars: &mut HashSet<String>) {
+    pub(super) fn collect_expression_variables(
+        expr: &LogicalExpression,
+        vars: &mut HashSet<String>,
+    ) {
         match expr {
             LogicalExpression::Variable(name) => {
                 vars.insert(name.clone());

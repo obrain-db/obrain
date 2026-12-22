@@ -779,6 +779,49 @@ Sur la base PO (4,3 M de nœuds, 130 fois le plus grand graphe ci-dessus), un
 surcoût de 91 ms à 32 000 fichiers donne un ordre de grandeur de 10 s, compatible
 avec les 4,5 à 6,4 s observés : une cohérence, pas une preuve.
 
+**Mise à jour du 22/12 — la même reproduction rejouée sur `main` `fc29796c`, et
+la cause des formes C, D, E.** Même commande, autre machine (2 vCPU, bruyante),
+donc seules les croissances se comparent au tableau ci-dessus :
+
+| Forme | 2 000 | 8 000 | 32 000 | Suit le graphe ? |
+|---|---:|---:|---:|---|
+| A | 0,24 | 0,24 | 0,24 ms | non |
+| B | 0,24 | 0,21 | 0,19 ms | **non** : réparée depuis le 23/11, par une PR que je n'ai pas identifiée |
+| C | 12,3 | 51,2 | 226 ms | oui |
+| D | 11,2 | 52,3 | 229 ms | oui |
+| E (D sans `EXISTS`) | 11,4 | 52,6 | 221 ms | oui |
+
+D et E ne se distinguent plus : l'`EXISTS` ne coûte rien de mesurable, et le
+témoin E porte tout. Son coût n'est pas le balayage des fonctions, contrairement à
+ce qui est écrit plus haut : le même `MATCH` de départ, seul, coûte 0,10 à 0,16 ms
+à 2 000 comme à 32 000 fichiers, et les formes A et B, qui commencent par lui, sont
+plates. C'est l'`OPTIONAL MATCH` lui-même. `EXPLAIN` :
+
+```text
+LeftJoin
+  Filter (f.name Eq fn0_0)
+    NodeScan (f:Function)
+  Expand (caller)->[:CALLS]->(f)
+    NodeScan (caller:Function)
+```
+
+Le côté optionnel est planifié seul — toutes les fonctions, toutes leurs arêtes
+`CALLS` — puis joint par hachage sur `f`. Le même motif sans `OPTIONAL` part de
+`f` et coûte moins de 0,1 ms. Toute clause `OPTIONAL MATCH` dont une variable est
+déjà liée payait donc le graphe ; c'est la forme D, celle de `code_33`.
+
+Avec le plan corrélé (le motif part de la variable liée, une fois par ligne de
+gauche ; `examples/mesure_optional_lie.rs`), mêmes résultats :
+
+| Forme | 2 000 | 8 000 | 32 000 |
+|---|---:|---:|---:|
+| C | 0,24 | 0,19 | 0,25 ms |
+| D | 0,24 | 0,23 | 0,23 ms |
+| E | 0,14 | 0,13 | 0,14 ms |
+
+**Non établi** : l'effet sur la base PO (non rejouée) ; et `code_40`, dont
+l'`OPTIONAL MATCH … WHERE … OR EXISTS` n'est pas reproduit ici.
+
 **Ressources** : obrain, processus unique, **RSS max 86,1 Go** avec index
 (81,1 Go sans), ~100 % d'un cœur, 34 min 01 s pour les 325 requêtes ; Neo4j
 **16,2 Gio** et jusqu'à 448 % CPU dans le conteneur, 6 min 21 s. Le pic de RAM

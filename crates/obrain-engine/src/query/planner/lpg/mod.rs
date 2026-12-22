@@ -9,6 +9,7 @@ mod expression;
 mod filter;
 mod join;
 mod mutation;
+mod optionnel_correle;
 mod prefix_range;
 mod project;
 mod reachable_pushdown;
