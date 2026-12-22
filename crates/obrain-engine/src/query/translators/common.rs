@@ -8,10 +8,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::query::plan::{
-    AggregateFunction, BinaryOp, CountExpr, DistinctOp, FilterOp, LeftJoinOp, LimitOp,
-    LogicalExpression, LogicalOperator, ReturnItem, ReturnOp, SkipOp, SortKey, SortOp,
+    AggregateFunction, AggregateOp, ApplyOp, BinaryOp, CountExpr, DistinctOp, FilterOp, LeftJoinOp,
+    LimitOp, LogicalExpression, LogicalOperator, ParameterScanOp, ReturnItem, ReturnOp, SkipOp,
+    SortKey, SortOp,
 };
 use obrain_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
+use obrain_core::execution::operators::AggregateSemantics;
 
 /// Returns true if the function name is a recognized aggregate function.
 pub(crate) fn is_aggregate_function(name: &str) -> bool {
@@ -544,6 +546,52 @@ pub(crate) fn build_left_join_with_predicates(
     };
 
     (join, post_filter)
+}
+
+// ---------------------------------------------------------------------------
+// FOREACH
+// ---------------------------------------------------------------------------
+
+/// Départ du corps d'un `FOREACH` posé sur `entree` : la ligne en cours, importée
+/// en entier dans le sous-plan, ou rien s'il ouvre la requête.
+///
+/// Les noms listés donnent leur portée aux clauses du corps ; les colonnes, elles,
+/// sont toutes celles de l'entrée ([`fermer_foreach`] importe `*`), y compris les
+/// colonnes cachées d'un chemin nommé.
+pub(crate) fn ouvrir_foreach(entree: &LogicalOperator) -> LogicalOperator {
+    if matches!(entree, LogicalOperator::Empty) {
+        return LogicalOperator::Empty;
+    }
+    let mut columns: Vec<String> = visible_variables(entree).into_keys().collect();
+    columns.sort_unstable();
+    LogicalOperator::ParameterScan(ParameterScanOp { columns })
+}
+
+/// Pose un `FOREACH` sur `entree` : `corps` est joué pour ses écritures, une fois
+/// par ligne, et la ligne ressort telle quelle, UNE fois.
+///
+/// Le corps déroule une liste : il rend autant de lignes qu'elle a d'éléments.
+/// Chaîné tel quel, il changeait le nombre de lignes de tout ce qui suit : une
+/// liste vide faisait disparaître la ligne, avec les écritures suivantes. Un
+/// agrégat sans clé ni fonction le ferme : il lit tout le corps et rend une ligne
+/// sans colonne, même quand le corps n'en rend aucune.
+pub(crate) fn fermer_foreach(entree: LogicalOperator, corps: LogicalOperator) -> LogicalOperator {
+    let ferme = LogicalOperator::Aggregate(AggregateOp {
+        group_by: Vec::new(),
+        aggregates: Vec::new(),
+        input: Box::new(corps),
+        having: None,
+        semantics: AggregateSemantics::default(),
+    });
+    if matches!(entree, LogicalOperator::Empty) {
+        return ferme;
+    }
+    LogicalOperator::Apply(ApplyOp {
+        input: Box::new(entree),
+        subplan: Box::new(ferme),
+        shared_variables: vec!["*".to_string()],
+        optional: false,
+    })
 }
 
 // ---------------------------------------------------------------------------

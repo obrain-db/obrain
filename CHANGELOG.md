@@ -302,6 +302,24 @@ retenues ou non. Le nombre de lignes était juste, les valeurs non.
   `m4max` à charge inférieure à 2 ; les chiffres obtenus sur dgx sont provisoires et
   antérieurs aux correctifs de revue.
 
+### `FOREACH` rend chaque ligne telle quelle (#517)
+
+`FOREACH` se comportait comme un `UNWIND` : une liste de *n* éléments répétait la
+ligne *n* fois, une liste vide la faisait disparaître avec les écritures suivantes.
+
+- **Corrigé, Cypher et GQL** : le corps est joué une fois par ligne, et la ligne
+  ressort une fois, inchangée. `FOREACH (_ IN CASE WHEN … THEN [1] ELSE [] END | …)`
+  ne retire plus de la requête les nœuds qui ne remplissent pas la condition, et deux
+  `FOREACH` à la suite sont indépendants.
+- **Changement visible** : une requête qui comptait sur les lignes répétées
+  (`FOREACH (x IN [1, 2] | …) RETURN count(*)`) rend maintenant le nombre de lignes
+  d'avant le `FOREACH`. La variable de boucle ne se lit plus après lui.
+- **Corrigé, GQL** : dans un `FOREACH`, `SET q += {…}`, `SET q = {…}` et
+  `SET q:Etiquette` étaient ignorés sans erreur.
+- **Corrigé, moteur** : un sous-plan corrélé qui en contient un autre (compréhension
+  de motif dans une branche d'un `CALL { … UNION … }`) ne perd plus la ligne importée.
+  C'était une erreur interne.
+
 ### Atomicité des propriétés sous `kill -9` (obrain#164)
 
 - Un `SET` / `REMOVE` sur un nœud ou une arête EXISTANT, fait dans une
