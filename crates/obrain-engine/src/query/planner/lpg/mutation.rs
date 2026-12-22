@@ -321,6 +321,12 @@ impl super::Planner {
             } else {
                 self.plan_operator(&left_join.left)?
             };
+        // Une variable de nœud du motif déjà liée à gauche : le motif part
+        // d'elle, ligne de gauche par ligne de gauche, au lieu d'être énuméré
+        // sur tout le graphe puis joint (obrain#189).
+        if let Some((correle, indices)) = self.optionnel_correle_pour(left_join, &left_columns) {
+            return self.plan_optionnel_correle(left_op, left_columns, &correle, indices);
+        }
         let (right_op, right_columns) = self.plan_operator(&left_join.right)?;
         // Schéma de JOINTURE : une colonne d'arête garde son type, sinon une
         // expression sur sa propriété lit le nœud de même identifiant (#184).
@@ -332,6 +338,137 @@ impl super::Planner {
             &right_columns,
             schema_fn,
         ))
+    }
+
+    /// Le sous-plan corrélé du côté optionnel et l'indice, dans les colonnes
+    /// de gauche, de chaque variable qu'il importe ; ou `None` pour garder la
+    /// jointure externe par hachage. Voir [`super::optionnel_correle`].
+    fn optionnel_correle_pour(
+        &self,
+        left_join: &LeftJoinOp,
+        left_columns: &[String],
+    ) -> Option<(super::optionnel_correle::OptionnelCorrele, Vec<usize>)> {
+        let bavard = std::env::var_os("OBRAIN_DEBUG_OPTIONNEL").is_some();
+        let refuser = |raison: &str| {
+            if bavard {
+                eprintln!("[optionnel] jointure externe gardée — {raison}");
+            }
+            None
+        };
+        // `0` : jamais ; `1` : dès que la forme le permet, sans regarder la
+        // taille de la gauche ; absente : le choix ci-dessous.
+        let reglage = std::env::var("OBRAIN_OPTIONAL_CORRELE").ok();
+        if reglage.as_deref() == Some("0") {
+            return refuser("OBRAIN_OPTIONAL_CORRELE=0");
+        }
+        if left_join.condition.is_some() {
+            return refuser("condition de jointure explicite");
+        }
+        // Le profil de `main` attend un opérateur physique par nœud du plan
+        // logique : le sous-plan réécrit n'a pas la même forme. Sous PROFILE,
+        // la jointure externe reste donc en place.
+        if self.profiling.get() {
+            return refuser("PROFILE en cours");
+        }
+        let correle = match Self::reancrer_optionnel(
+            &left_join.right,
+            left_columns,
+            &self.scalar_columns.borrow(),
+        ) {
+            Ok(correle) => correle,
+            Err(raison) => return refuser(raison),
+        };
+        // Rejouer le sous-plan coûte par LIGNE de gauche ; la jointure par
+        // hachage balaie le scan de départ une fois, puis sonde. Le plan corrélé
+        // n'est donc pris que pour une gauche ANCRÉE (partie d'un scan fixé par
+        // une égalité) : c'est là qu'il gagne trois ordres de grandeur. Une
+        // gauche de taille inconnue garde la jointure — mesuré sur un label
+        // entier, 96 000 lignes : 322 ms contre 427 ms corrélé de force
+        // (`examples/mesure_optional_lie.rs`, minima de cinq tours), et l'écart
+        // grandit avec la gauche. Même ancrée, une gauche que
+        // `borne_inferieure` sait plus large que la moitié du scan évité la
+        // garde aussi.
+        if reglage.as_deref() != Some("1") {
+            if !super::optionnel_correle::gauche_ancree(&left_join.left) {
+                return refuser("gauche sans ancre : sa taille est inconnue");
+            }
+            let balayees = match &correle.label_du_scan {
+                Some(label) => self.store.node_count_by_label(label),
+                None => self.store.node_count(),
+            } as u128;
+            if self.borne_inferieure(&left_join.left).saturating_mul(2) > balayees {
+                return refuser("gauche aussi large que le scan évité");
+            }
+        }
+        // Un chemin retourné se parcourt en ENTRANT pour un saut écrit en
+        // sortant : on ne s'y engage que sur une adjacence entrante constatée.
+        // Demandé en dernier : la vérification peut construire l'index.
+        if correle.retourne && !self.store.has_backward_adjacency() {
+            return refuser("adjacence entrante non vérifiée sur cette base");
+        }
+        let indices: Option<Vec<usize>> = correle
+            .importees
+            .iter()
+            .map(|variable| left_columns.iter().position(|c| c == variable))
+            .collect();
+        let Some(indices) = indices else {
+            return refuser("variable importée absente des colonnes de gauche");
+        };
+        if bavard {
+            eprintln!(
+                "[optionnel] corrélé sur {:?}, chemin retourné : {}",
+                correle.importees, correle.retourne
+            );
+        }
+        Some((correle, indices))
+    }
+
+    /// Planifie le côté optionnel corrélé : un `Apply` optionnel qui rejoue le
+    /// sous-plan pour chaque ligne de gauche, puis ne garde que les colonnes de
+    /// la jointure externe (celles de gauche, puis les nouvelles du motif).
+    fn plan_optionnel_correle(
+        &self,
+        left_op: Box<dyn Operator>,
+        left_columns: Vec<String>,
+        correle: &super::optionnel_correle::OptionnelCorrele,
+        indices: Vec<usize>,
+    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        let etat = Arc::new(obrain_core::execution::operators::ParameterState::new(
+            correle.importees.clone(),
+        ));
+        // L'état précédent est RESTAURÉ, pas effacé : ce sous-plan peut lui-même
+        // se trouver dans un sous-plan corrélé.
+        let precedent = self.correlated_param_state.replace(Some(Arc::clone(&etat)));
+        let planifie = self.plan_operator(&correle.sous_plan);
+        *self.correlated_param_state.borrow_mut() = precedent;
+        let (inner_op, inner_columns) = planifie?;
+
+        let mut toutes = left_columns.clone();
+        toutes.extend(inner_columns.iter().cloned());
+        let apply = obrain_core::execution::operators::ApplyOperator::new_correlated(
+            left_op, inner_op, etat, indices,
+        )
+        .with_optional(inner_columns.len())
+        .with_output_schema(self.derive_schema_joint(&toutes));
+
+        // Colonnes de sortie de la jointure externe : la gauche, puis ce que le
+        // motif apporte de NEUF. Les variables importées (déjà à gauche) et
+        // leurs copies de travail renommées ne sortent pas.
+        let mut garder: Vec<usize> = (0..left_columns.len()).collect();
+        let mut sortie = left_columns.clone();
+        for (i, colonne) in inner_columns.iter().enumerate() {
+            if !left_columns.contains(colonne) && !correle.renommees.contains(colonne) {
+                garder.push(left_columns.len() + i);
+                sortie.push(colonne.clone());
+            }
+        }
+        let types = self.derive_schema_joint(&sortie);
+        let projete = ProjectOperator::new(
+            Box::new(apply),
+            garder.into_iter().map(ProjectExpr::Column).collect(),
+            types,
+        );
+        Ok((Box::new(projete), sortie))
     }
 
     /// Plans an ANTI JOIN operator (for WHERE NOT EXISTS patterns).
