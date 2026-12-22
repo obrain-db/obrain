@@ -11,7 +11,7 @@ use super::common::{
     wrap_skip, wrap_sort,
 };
 use super::sous_requetes::{
-    Releveur, a_relever, contient_une_comprehension, variables_a_importer,
+    Releveur, a_relever, contient_une_comprehension, partir_de_la_ligne, variables_a_importer,
     variables_des_sous_requetes,
 };
 use crate::query::plan::{
@@ -3359,13 +3359,9 @@ impl CypherTranslator {
         corps: &LogicalOperator,
         resultat: Option<&LogicalExpression>,
     ) -> Option<LogicalOperator> {
-        let columns = variables_a_importer(
-            corps,
-            resultat,
-            &self.scope_kinds.borrow(),
-            self.releve.get(),
-        )?;
-        Some(LogicalOperator::ParameterScan(ParameterScanOp { columns }))
+        let portee = self.scope_kinds.borrow();
+        let importees = variables_a_importer(corps, resultat, &portee, self.releve.get())?;
+        Some(partir_de_la_ligne(importees, &portee))
     }
 
     /// Traduit un élément de `RETURN` ou de `WITH`.

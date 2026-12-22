@@ -174,6 +174,31 @@ pub(crate) fn variables_a_importer(
     Some(importees)
 }
 
+/// Le départ d'une sous-requête jouée pour chaque ligne externe : les variables qu'elle en
+/// importe.
+///
+/// Un `NodeScan` redéclare chaque nœud, et le planificateur ne le joue pas : il réutilise la
+/// variable. Sans lui, un motif qui FINIT sur un nœud de la ligne (`(c)-[:APPELLE]->(f)`) ne
+/// saurait pas qu'il peut en repartir, et balaierait tous les `c` à chaque ligne.
+pub(crate) fn partir_de_la_ligne(
+    importees: Vec<String>,
+    portee: &HashMap<String, VariableKind>,
+) -> LogicalOperator {
+    let noeuds: Vec<String> = (importees.iter())
+        .filter(|nom| portee.get(*nom) == Some(&VariableKind::Node))
+        .cloned()
+        .collect();
+    let ligne = LogicalOperator::ParameterScan(ParameterScanOp { columns: importees });
+    noeuds.into_iter().fold(ligne, |entree, variable| {
+        LogicalOperator::NodeScan(NodeScanOp {
+            variable,
+            label: None,
+            input: Some(Box::new(entree)),
+            pushdown_hint: None,
+        })
+    })
+}
+
 /// Les variables que la sous-requête `corps` importe de la ligne externe, si elle en part.
 pub(crate) fn variables_importees(corps: &LogicalOperator) -> Option<&[String]> {
     match corps {
@@ -531,6 +556,57 @@ mod tests {
             let plan = crate::query::translators::cypher::translate(requete)
                 .unwrap_or_else(|e| panic!("{requete} : {e}"));
             assert!(cites(&plan.root).contains(&"f".to_string()), "{requete}");
+        }
+    }
+
+    /// Les nœuds que `plan` balaie, sous-requêtes comprises.
+    #[cfg(all(feature = "cypher", feature = "gql"))]
+    fn balayes(plan: &LogicalOperator) -> Vec<String> {
+        fn dans(expression: &LogicalExpression) -> Vec<String> {
+            use LogicalExpression as Ex;
+            let mut noms: Vec<String> = match expression {
+                Ex::ExistsSubquery(corps) | Ex::CountSubquery(corps) => balayes(corps),
+                Ex::PatternComprehension { subplan, .. } => balayes(subplan),
+                _ => Vec::new(),
+            };
+            noms.extend(expression.sur_la_ligne().into_iter().flat_map(dans));
+            noms
+        }
+        let mut noms: Vec<String> = match plan {
+            // Une variable que l'entrée lie déjà est réutilisée.
+            LogicalOperator::NodeScan(scan)
+                if !(scan.input.as_ref()).is_some_and(|entree| {
+                    visible_variables(entree).contains_key(&scan.variable)
+                }) =>
+            {
+                vec![scan.variable.clone()]
+            }
+            _ => Vec::new(),
+        };
+        noms.extend(plan.children().into_iter().flat_map(balayes));
+        noms.extend(plan.expressions().into_iter().flat_map(dans));
+        noms.sort_unstable();
+        noms
+    }
+
+    /// Un motif qui FINIT sur un nœud de la ligne en repart à rebours : ni `c` ni `d` n'est
+    /// balayé.
+    #[cfg(all(feature = "cypher", feature = "gql"))]
+    #[test]
+    fn un_motif_qui_finit_sur_un_noeud_de_la_ligne_en_repart() {
+        for requete in [
+            "MATCH (f:F), (p:P) WHERE EXISTS { MATCH (c:F)-[:A]->(f) WHERE c.v = p.v } RETURN f",
+            "MATCH (f:F), (p:P) WHERE COUNT { MATCH (c)-[:A]->(f) WHERE c.v = p.v } > 1 RETURN f",
+            "MATCH (f:F), (p:P) RETURN COUNT { MATCH (c)<-[:A]-(d)-[:B]->(f) WHERE c.v = p.v }",
+            "MATCH (f:F), (p:P) RETURN [(c:F)-[:A]->(f) WHERE c.v = p.v | c.k] AS l",
+        ] {
+            for traduit in [
+                crate::query::translators::cypher::translate(requete),
+                crate::query::translators::gql::translate(requete),
+            ] {
+                let plan = traduit.unwrap_or_else(|e| panic!("{requete} : {e}"));
+                assert_eq!(balayes(&plan.root), ["f", "p"], "{requete}");
+            }
         }
     }
 

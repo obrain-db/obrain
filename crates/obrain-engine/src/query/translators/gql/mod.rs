@@ -16,7 +16,9 @@ use super::common::{
     unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter, wrap_limit, wrap_return,
     wrap_skip, wrap_sort,
 };
-use super::sous_requetes::{Releveur, a_relever, contient_une_comprehension, variables_a_importer};
+use super::sous_requetes::{
+    Releveur, a_relever, contient_une_comprehension, partir_de_la_ligne, variables_a_importer,
+};
 use crate::query::plan::{
     self as plan, AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp,
     CallProcedureOp, CreateEdgeOp, CreateExternalEdgeOp, CreateNodeOp, DeleteNodeOp, EntityKind,
@@ -2532,9 +2534,9 @@ impl GqlTranslator {
         corps: &LogicalOperator,
         resultat: Option<&LogicalExpression>,
     ) -> Option<LogicalOperator> {
-        let columns =
-            variables_a_importer(corps, resultat, &self.portee.borrow(), self.releve.get())?;
-        Some(LogicalOperator::ParameterScan(ParameterScanOp { columns }))
+        let portee = self.portee.borrow();
+        let importees = variables_a_importer(corps, resultat, &portee, self.releve.get())?;
+        Some(partir_de_la_ligne(importees, &portee))
     }
 
     /// Le plan et la projection d'une compréhension de motif, à partir de `depart`.

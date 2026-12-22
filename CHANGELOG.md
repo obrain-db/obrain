@@ -334,7 +334,9 @@ EXISTS { MATCH (a)-[:R]->(b) WHERE b.x = c.x }` ne trouvait rien, sans erreur.
 
 - **Corrigé, Cypher et GQL** : une sous-requête qui lit une telle variable part de la
   ligne externe, dans un `WHERE`, un `WITH` ou un `RETURN`, emboîtée ou non. Une
-  compréhension dont plusieurs nœuds viennent de la ligne n'est plus refusée (#368).
+  compréhension dont plusieurs nœuds viennent de la ligne n'est plus refusée (#368). Un
+  motif qui finit sur un nœud de la ligne (`(c)-[:R]->(a)`) en repart à rebours : il ne
+  balaie pas tous les `c` à chaque ligne.
 - **Corrigé, optimiseur** : un `WHERE` à sous-requête reste au-dessus de la clause qui lie
   ses variables (`MATCH (a)-[:R]->(b) WHERE EXISTS { (b)-[:S]->() }`).
 - **Corrigé, planificateur** : `WHERE COUNT { … }` confondait deux lignes externes
