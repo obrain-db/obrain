@@ -3,9 +3,9 @@
 //! survit.
 //!
 //! L'échec est réel : un processus ENFANT (ce même binaire, relancé sur `enfant_echec_520`)
-//! fixe sa limite de taille de fichier (`RLIMIT_FSIZE`) à la taille du journal ; toute
-//! trame de plus est refusée par le système (`EFBIG`). La limite ne touche jamais le
-//! processus de test, et l'enfant est le seul à l'avoir.
+//! fixe sa limite de taille de fichier (`RLIMIT_FSIZE`) à ZÉRO une fois le jeu de données
+//! semé : toute écriture sur disque est refusée par le système (`EFBIG`). La limite ne
+//! touche jamais le processus de test, et l'enfant est le seul à l'avoir.
 //!
 //! L'enfant sort par `std::process::exit`, sans `close`, sans `Drop` et SANS lever la
 //! limite. Les trames refusées étaient restées dans le tampon du journal et n'arrivent
@@ -49,28 +49,6 @@ fn ecrire(db: &ObrainDB, q: &str) -> Result<(), String> {
         .execute_sparql(q)
         .map(|_| ())
         .map_err(|e| e.to_string())
-}
-
-/// La taille du fichier de journal le plus récemment écrit sous `dossier` : le journal
-/// ACTIF de cette ouverture.
-fn taille_du_journal_actif(dossier: &Path) -> u64 {
-    let mut recent: Option<(std::time::SystemTime, u64)> = None;
-    let mut pile = vec![dossier.to_path_buf()];
-    while let Some(d) = pile.pop() {
-        for e in std::fs::read_dir(&d).expect("dossier") {
-            let e = e.expect("entrée");
-            let m = e.metadata().expect("métadonnées");
-            if m.is_dir() {
-                pile.push(e.path());
-            } else if e.file_name().to_string_lossy().contains("wal") {
-                let t = m.modified().expect("date");
-                if recent.is_none_or(|(r, _)| t >= r) {
-                    recent = Some((t, m.len()));
-                }
-            }
-        }
-    }
-    recent.map_or(0, |(_, taille)| taille)
 }
 
 /// Fixe la limite de taille de fichier du processus COURANT (l'enfant), signal compris.
@@ -125,14 +103,11 @@ fn refusees() -> Vec<String> {
     ]
 }
 
-/// Corps de l'enfant : joue les refus, vérifie chacun, puis sort selon le scénario.
+/// Corps de l'enfant : limite nulle, refus vérifiés un à un, puis sortie brutale.
 fn enfant(chemin: &Path) -> ! {
     let db = ouvrir(chemin);
-    // Cette ouverture n'a encore écrit aucune trame : une première écriture ACQUITTÉE
-    // crée son journal actif, dont la taille fixera la limite.
-    ecrire(&db, &format!("INSERT DATA {{ <{P}s4> <{P}age> 4 . }}")).expect("écriture acquittée");
     let acquitte = contenu(&db);
-    assert_eq!(acquitte.len(), 5, "base de départ");
+    assert_eq!(acquitte.len(), 4, "base de départ");
 
     // Une transaction préparée AVANT la limite, validée APRÈS.
     let mut tx = db.session();
@@ -140,9 +115,7 @@ fn enfant(chemin: &Path) -> ! {
     tx.execute_sparql(&format!("INSERT DATA {{ <{P}tx> <{P}age> 50 . }}"))
         .unwrap();
 
-    let limite = taille_du_journal_actif(chemin);
-    assert!(limite > 0, "journal introuvable sous {}", chemin.display());
-    limiter_les_fichiers(limite);
+    limiter_les_fichiers(0);
 
     for q in refusees() {
         let erreur = ecrire(&db, &q).expect_err(&format!("`{q}` devait être refusée"));
@@ -155,8 +128,11 @@ fn enfant(chemin: &Path) -> ! {
     let erreur = tx
         .commit()
         .expect_err("un commit sans journal ne peut pas réussir");
+    // Avec une limite nulle, le commit échoue soit au journal RDF, soit au scellement du
+    // WAL qui le précède : dans les deux cas par le refus d'écrire du système.
+    let texte = erreur.to_string();
     assert!(
-        erreur.to_string().contains("journal RDF"),
+        texte.contains("journal RDF") || texte.contains("File too large"),
         "commit : {erreur}"
     );
     assert_eq!(
@@ -180,10 +156,7 @@ fn enfant_echec_520() {
 fn jouer() -> (Vec<String>, Vec<String>) {
     let dir = tempfile::tempdir().expect("tempdir");
     let chemin = dir.path().join("t.obrain");
-    let mut acquitte = semer(&chemin);
-    // L'enfant acquitte `s4` avant la panne.
-    acquitte.push(format!("defaut:[String(\"{P}s4\"), String(\"4\")]"));
-    acquitte.sort();
+    let acquitte = semer(&chemin);
     let sortie = Command::new(std::env::current_exe().expect("exe"))
         .args([
             "enfant_echec_520",
@@ -214,4 +187,95 @@ fn un_journal_qui_refuse_ne_perd_pas_l_acquitte_et_ne_laisse_rien_de_refuse() {
         rouvert, acquitte,
         "la réouverture relit exactement l'acquitté"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Un SEUL `DELETE DATA` refusé, puis la panne levée (incident du journal refusé).
+// ---------------------------------------------------------------------------
+
+/// L'enfant a acquitté l'écriture qui suit la panne.
+const ECRITURE_SUIVANTE_ACQUITTEE: i32 = 87;
+/// Le journal a refusé l'écriture qui suit la panne, avec son erreur explicite.
+const ECRITURE_SUIVANTE_REFUSEE: i32 = 88;
+
+/// Corps de l'enfant : la limite de fichier est NULLE, un `DELETE DATA` est refusé, la
+/// limite est levée, puis une écriture sur un sujet neuf est tentée et la base fermée.
+fn enfant_un_seul_delete(chemin: &Path) -> ! {
+    let db = ouvrir(chemin);
+    let depart = contenu(&db);
+    assert_eq!(depart.len(), 4, "jeu de départ");
+
+    limiter_les_fichiers(0);
+    let erreur = ecrire(&db, &format!("DELETE DATA {{ <{P}s1> <{P}age> 1 . }}"))
+        .expect_err("le DELETE DATA devait être refusé par le journal");
+    assert!(erreur.contains("journal RDF"), "erreur du refus : {erreur}");
+    assert_eq!(contenu(&db), depart, "la mémoire a changé malgré le refus");
+
+    limiter_les_fichiers(libc::RLIM_INFINITY);
+    let suite = ecrire(&db, &format!("INSERT DATA {{ <{P}z> <{P}age> 77 . }}"));
+    let code = match suite {
+        Ok(()) => ECRITURE_SUIVANTE_ACQUITTEE,
+        Err(erreur) => {
+            assert!(
+                erreur.contains("journal RDF"),
+                "l'écriture suivante ne peut échouer que par une erreur de journal : {erreur}"
+            );
+            ECRITURE_SUIVANTE_REFUSEE
+        }
+    };
+    // Fermeture normale : son résultat dépend du correctif et n'est pas l'objet du test.
+    let _ = db.close();
+    std::process::exit(code)
+}
+
+#[test]
+fn enfant_un_seul_delete_520() {
+    let Ok(chemin) = std::env::var("OBRAIN520_INCIDENT_CHEMIN") else {
+        return; // lancé comme test ordinaire : rien à faire
+    };
+    enfant_un_seul_delete(Path::new(&chemin));
+}
+
+#[test]
+fn un_delete_data_refuse_ne_disparait_pas_apres_une_ecriture_suivante_et_la_reouverture() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let chemin = dir.path().join("t.obrain");
+    let depart = semer(&chemin);
+    let sortie = Command::new(std::env::current_exe().expect("exe"))
+        .args([
+            "enfant_un_seul_delete_520",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("OBRAIN520_INCIDENT_CHEMIN", &chemin)
+        .env("LLVM_PROFILE_FILE", "/dev/null")
+        .output()
+        .expect("lancement de l'enfant");
+    let code = sortie.status.code();
+    assert!(
+        matches!(
+            code,
+            Some(ECRITURE_SUIVANTE_ACQUITTEE | ECRITURE_SUIVANTE_REFUSEE)
+        ),
+        "l'enfant a échoué hors du scénario ({code:?}) : {}\n{}",
+        String::from_utf8_lossy(&sortie.stdout),
+        String::from_utf8_lossy(&sortie.stderr)
+    );
+    let rouvert = contenu(&ouvrir(&chemin));
+    // Le sujet que le DELETE DATA refusé visait est toujours là.
+    assert!(
+        rouvert.iter().any(|l| l.contains(&format!("{P}s1\""))),
+        "`s1` a disparu alors que son DELETE DATA a été refusé : {rouvert:?}"
+    );
+    if code == Some(ECRITURE_SUIVANTE_ACQUITTEE) {
+        // Toute écriture ultérieure confirmée est présente, et rien d'autre n'a bougé.
+        let mut attendu = depart;
+        attendu.push(format!("defaut:[String(\"{P}z\"), String(\"77\")]"));
+        attendu.sort();
+        assert_eq!(rouvert, attendu, "jeu initial plus l'écriture confirmée");
+    } else {
+        // Le journal a refusé la suite : on exige le jeu initial exact.
+        assert_eq!(rouvert, depart, "jeu initial exact");
+    }
 }

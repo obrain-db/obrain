@@ -334,6 +334,7 @@ ligne *n* fois, une liste vide la faisait disparaître avec les écritures suiva
 - Quand une clause lit ce que l'autre modifie, le moteur sépare leur exécution pour éviter que les lots interfèrent. Il peut alors conserver des lignes en mémoire. Les balayages d'arêtes avec entrée et les chaînes d'expansions factorisées restent hors de cette correction (#522).
 - Dans une base RDF persistante dotée d'un journal, les écritures SPARQL en validation automatique synchronisent le journal avant de modifier la mémoire. En transaction, les changements de triplets restent en attente jusqu'à la validation et sont visibles par la transaction elle-même. Le moteur signale les erreurs de journalisation (#520).
 - Le moteur refuse les mises à jour SPARQL avec `WITH <g>`, `USING` ou un graphe variable dans un gabarit. Il refuse aussi `CREATE GRAPH`, `DROP` et `CLEAR ALL` en transaction explicite. Pour `COPY`, `MOVE` et `ADD`, la source et la destination doivent être sans changements en attente (#520).
+- Après une erreur d'écriture ou de synchronisation, le journal abandonne les octets encore en tampon et refuse toute écriture jusqu'à la réouverture. Les octets déjà transmis au système peuvent avoir atteint le disque (#520).
 
 ### Atomicité des propriétés sous `kill -9` (obrain#164)
 
