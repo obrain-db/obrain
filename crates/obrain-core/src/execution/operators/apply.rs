@@ -78,11 +78,74 @@ enum ApplyState {
         outer_chunk: DataChunk,
         outer_row: usize,
         /// Accumulated output rows (combined outer + inner).
-        output: Vec<Vec<Value>>,
+        output: Sortie,
     },
     /// All outer input exhausted.
     Done,
 }
+
+/// Les lignes de sortie accumulées, rangées en COLONNES.
+///
+/// Elles l'étaient en `Vec<Value>` par ligne : un identifiant d'arête y devenait
+/// un entier quelconque, relu ensuite comme un identifiant de nœud (obrain#507).
+/// Recopiées de colonne à colonne, les lignes externes et internes gardent la
+/// nature de leurs identifiants.
+#[derive(Default)]
+struct Sortie {
+    colonnes: Vec<ValueVector>,
+    lignes: usize,
+}
+
+impl Sortie {
+    /// Ajoute `ligne externe ++ ligne interne`. Sans ligne interne, `largeur`
+    /// colonnes NULL prennent sa place (`largeur` = 0 : ligne externe seule).
+    fn ajouter(
+        &mut self,
+        externe: (&DataChunk, usize),
+        interne: Option<(&DataChunk, usize)>,
+        largeur: usize,
+        schema: Option<&[LogicalType]>,
+    ) {
+        let (lot, ligne) = externe;
+        let depart = lot.num_columns();
+        let total = depart + interne.map_or(largeur, |(lot, _)| lot.num_columns());
+        // La largeur est celle de la première ligne ; une ligne plus large
+        // qu'elle (branches internes de largeurs différentes) complète les
+        // précédentes par des NULL au lieu de perdre ses colonnes.
+        while self.colonnes.len() < total {
+            let ty = schema
+                .and_then(|s| s.get(self.colonnes.len()))
+                .cloned()
+                .unwrap_or(LogicalType::Any);
+            let mut colonne = ValueVector::with_capacity(ty, LIGNES_PAR_LOT);
+            for _ in 0..self.lignes {
+                colonne.push_value(Value::Null);
+            }
+            self.colonnes.push(colonne);
+        }
+        for (i, colonne) in self.colonnes.iter_mut().enumerate() {
+            let source = if i < depart {
+                lot.column(i).map(|c| (c, ligne))
+            } else {
+                interne.and_then(|(lot, ligne)| lot.column(i - depart).map(|c| (c, ligne)))
+            };
+            match source {
+                Some((source, ligne)) => source.copy_row_to(ligne, colonne),
+                None => colonne.push_value(Value::Null),
+            }
+        }
+        self.lignes += 1;
+    }
+
+    /// Rend les lignes accumulées et repart de zéro.
+    fn vider(&mut self) -> DataChunk {
+        self.lignes = 0;
+        DataChunk::new(std::mem::take(&mut self.colonnes))
+    }
+}
+
+/// Au-delà de ce nombre de lignes accumulées, l'opérateur rend un lot.
+const LIGNES_PAR_LOT: usize = 1024;
 
 impl ApplyOperator {
     /// Creates a new Apply operator (uncorrelated: no parameter injection).
@@ -142,55 +205,15 @@ impl ApplyOperator {
 
     /// Fixe le type de chaque colonne de sortie (externes puis internes).
     ///
-    /// Sans schéma, la sortie est reconstruite en `Any` : un identifiant d'arête
-    /// y devient un `Int64` générique, que la lecture de propriété prend ensuite
-    /// pour un identifiant de NŒUD (obrain#184). Un appelant dont les colonnes
-    /// portent des arêtes — le côté optionnel d'un `OPTIONAL MATCH` corrélé, par
-    /// exemple — déclare donc `Edge` pour elles : `push_value` range alors
-    /// l'entier dans un vecteur d'identifiants d'arête. Une colonne absente du
-    /// schéma reste `Any`.
+    /// Un identifiant recopié d'une colonne typée garde sa nature sans qu'on la
+    /// déclare (obrain#507). Le schéma sert aux colonnes dont la SOURCE l'a déjà
+    /// perdue — un identifiant sorti d'une liste, par exemple : déclarée `Edge`,
+    /// la colonne range l'entier comme un identifiant d'arête au lieu de le
+    /// laisser passer pour un nœud (obrain#184). Une colonne absente du schéma
+    /// reste `Any`.
     pub fn with_output_schema(mut self, schema: Vec<LogicalType>) -> Self {
         self.output_schema = Some(schema);
         self
-    }
-
-    /// Extracts all values from a single row of a DataChunk.
-    fn extract_row(chunk: &DataChunk, row: usize) -> Vec<Value> {
-        let mut values = Vec::with_capacity(chunk.num_columns());
-        for col_idx in 0..chunk.num_columns() {
-            let val = chunk
-                .column(col_idx)
-                .and_then(|col| col.get_value(row))
-                .unwrap_or(Value::Null);
-            values.push(val);
-        }
-        values
-    }
-
-    /// Builds a DataChunk from accumulated rows.
-    fn build_chunk(rows: &[Vec<Value>], schema: Option<&[LogicalType]>) -> DataChunk {
-        if rows.is_empty() {
-            return DataChunk::empty();
-        }
-        let num_cols = rows[0].len();
-        let mut columns: Vec<ValueVector> = (0..num_cols)
-            .map(|i| {
-                let ty = schema
-                    .and_then(|s| s.get(i))
-                    .cloned()
-                    .unwrap_or(LogicalType::Any);
-                ValueVector::with_capacity(ty, rows.len())
-            })
-            .collect();
-
-        for row in rows {
-            for (col_idx, val) in row.iter().enumerate() {
-                if col_idx < columns.len() {
-                    columns[col_idx].push_value(val.clone());
-                }
-            }
-        }
-        DataChunk::new(columns)
     }
 }
 
@@ -205,7 +228,7 @@ impl Operator for ApplyOperator {
                         self.state = ApplyState::Processing {
                             outer_chunk: chunk,
                             outer_row: 0,
-                            output: Vec::new(),
+                            output: Sortie::default(),
                         };
                     }
                     None => {
@@ -221,16 +244,11 @@ impl Operator for ApplyOperator {
                     let selected: Vec<usize> = outer_chunk.selected_indices().collect();
                     while *outer_row < selected.len() {
                         let row = selected[*outer_row];
-                        let outer_values = Self::extract_row(outer_chunk, row);
+                        let externe = (&*outer_chunk, row);
 
-                        // Inject outer values into the inner plan's parameter state
+                        // Inject the outer row into the inner plan's parameter state
                         if let Some(ref param_state) = self.param_state {
-                            let injected: Vec<Value> = self
-                                .param_col_indices
-                                .iter()
-                                .map(|&idx| outer_values.get(idx).cloned().unwrap_or(Value::Null))
-                                .collect();
-                            param_state.set_values(injected);
+                            param_state.set_row(outer_chunk, row, &self.param_col_indices);
                         }
 
                         // Reset and run inner plan for this outer row
@@ -240,50 +258,40 @@ impl Operator for ApplyOperator {
                         if let Some(keep_matches) = self.exists_mode {
                             let has_results = self.inner.next()?.is_some();
                             if has_results == keep_matches {
-                                output.push(outer_values);
+                                output.ajouter(externe, None, 0, schema);
                             }
                         } else {
-                            let pre_len = output.len();
+                            let pre_len = output.lignes;
                             while let Some(inner_chunk) = self.inner.next()? {
                                 for inner_row in inner_chunk.selected_indices() {
-                                    let inner_values = Self::extract_row(&inner_chunk, inner_row);
-                                    let mut combined = outer_values.clone();
-                                    combined.extend(inner_values);
-                                    output.push(combined);
+                                    let interne = Some((&inner_chunk, inner_row));
+                                    output.ajouter(externe, interne, 0, schema);
                                 }
                             }
 
                             if self.optional && self.param_state.is_some() {
                                 REJEUX_OPTIONNELS.fetch_add(1, Ordering::Relaxed);
                                 LIGNES_OPTIONNELLES
-                                    .fetch_add((output.len() - pre_len) as u64, Ordering::Relaxed);
+                                    .fetch_add((output.lignes - pre_len) as u64, Ordering::Relaxed);
                             }
 
                             // OPTIONAL: emit outer row with NULLs when inner produced nothing
-                            if self.optional && output.len() == pre_len {
-                                let mut combined = outer_values;
-                                combined.extend(std::iter::repeat_n(
-                                    Value::Null,
-                                    self.inner_column_count,
-                                ));
-                                output.push(combined);
+                            if self.optional && output.lignes == pre_len {
+                                output.ajouter(externe, None, self.inner_column_count, schema);
                             }
                         }
 
                         *outer_row += 1;
 
                         // Flush when we have enough rows
-                        if output.len() >= 1024 {
-                            let chunk = Self::build_chunk(output, schema);
-                            output.clear();
-                            return Ok(Some(chunk));
+                        if output.lignes >= LIGNES_PAR_LOT {
+                            return Ok(Some(output.vider()));
                         }
                     }
 
                     // Finished this outer chunk; flush any remaining output
-                    if !output.is_empty() {
-                        let chunk = Self::build_chunk(output, schema);
-                        output.clear();
+                    if output.lignes > 0 {
+                        let chunk = output.vider();
                         self.state = ApplyState::Init;
                         return Ok(Some(chunk));
                     }

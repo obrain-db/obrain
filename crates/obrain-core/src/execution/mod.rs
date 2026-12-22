@@ -70,7 +70,7 @@ pub use sink::{CollectorSink, CountingSink, LimitingSink, MaterializingSink, Nul
 pub use source::{ChunkSource, EmptySource, GeneratorSource, OperatorSource, VectorSource};
 #[cfg(feature = "spill")]
 pub use spill::{SpillFile, SpillFileReader, SpillManager};
-pub use vector::ValueVector;
+pub use vector::{NatureId, ValueVector};
 
 // Factorized execution types
 pub use chunk_state::{ChunkState, FactorizationState, FactorizedSelection, LevelSelection};

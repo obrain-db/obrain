@@ -408,9 +408,7 @@ impl FactorizedExpandChain {
                 if let Some(src_col) = chunk.column(col_idx) {
                     let dst_col = &mut merged_cols[col_idx];
                     for row_idx in 0..chunk.row_count() {
-                        if let Some(value) = src_col.get_value(row_idx) {
-                            dst_col.push_value(value);
-                        }
+                        src_col.copy_row_to(row_idx, dst_col);
                     }
                 }
             }

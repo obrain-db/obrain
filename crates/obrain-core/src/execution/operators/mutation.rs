@@ -522,17 +522,13 @@ impl Operator for CreateNodeOperator {
                             && let (Some(src), Some(dst)) =
                                 (chunk.column(col_idx), builder.column_mut(col_idx))
                         {
-                            if let Some(val) = src.get_value(row) {
-                                dst.push_value(val);
-                            } else {
-                                dst.push_value(Value::Null);
-                            }
+                            src.copy_row_to(row, dst);
                         }
                     }
 
                     // Add the new node ID
                     if let Some(dst) = builder.column_mut(self.output_column) {
-                        dst.push_value(Value::Int64(node_id.0 as i64));
+                        dst.push_node_id(node_id);
                     }
 
                     builder.advance_row();
@@ -579,7 +575,7 @@ impl Operator for CreateNodeOperator {
             // Build output chunk with just the node ID
             let mut builder = DataChunkBuilder::with_capacity(&self.output_schema, 1);
             if let Some(dst) = builder.column_mut(self.output_column) {
-                dst.push_value(Value::Int64(node_id.0 as i64));
+                dst.push_node_id(node_id);
             }
             builder.advance_row();
 
@@ -820,11 +816,7 @@ impl Operator for CreateEdgeOperator {
                     if let (Some(src), Some(dst)) =
                         (chunk.column(col_idx), builder.column_mut(col_idx))
                     {
-                        if let Some(val) = src.get_value(row) {
-                            dst.push_value(val);
-                        } else {
-                            dst.push_value(Value::Null);
-                        }
+                        src.copy_row_to(row, dst);
                     }
                 }
 
@@ -832,7 +824,7 @@ impl Operator for CreateEdgeOperator {
                 if let Some(out_col) = self.output_column
                     && let Some(dst) = builder.column_mut(out_col)
                 {
-                    dst.push_value(Value::Int64(edge_id.0 as i64));
+                    dst.push_edge_id(edge_id);
                 }
 
                 builder.advance_row();
@@ -1021,11 +1013,7 @@ impl Operator for DeleteNodeOperator {
                     if let (Some(src), Some(dst)) =
                         (chunk.column(col_idx), builder.column_mut(col_idx))
                     {
-                        if let Some(val) = src.get_value(row) {
-                            dst.push_value(val);
-                        } else {
-                            dst.push_value(Value::Null);
-                        }
+                        src.copy_row_to(row, dst);
                     }
                 }
                 builder.advance_row();
@@ -1143,11 +1131,7 @@ impl Operator for DeleteEdgeOperator {
                     if let (Some(src), Some(dst)) =
                         (chunk.column(col_idx), builder.column_mut(col_idx))
                     {
-                        if let Some(val) = src.get_value(row) {
-                            dst.push_value(val);
-                        } else {
-                            dst.push_value(Value::Null);
-                        }
+                        src.copy_row_to(row, dst);
                     }
                 }
                 builder.advance_row();
@@ -1306,11 +1290,7 @@ impl Operator for AddLabelOperator {
                     if let (Some(src), Some(dst)) =
                         (chunk.column(col_idx), builder.column_mut(col_idx))
                     {
-                        if let Some(val) = src.get_value(row) {
-                            dst.push_value(val);
-                        } else {
-                            dst.push_value(Value::Null);
-                        }
+                        src.copy_row_to(row, dst);
                     }
                 }
 
@@ -1433,11 +1413,7 @@ impl Operator for RemoveLabelOperator {
                     if let (Some(src), Some(dst)) =
                         (chunk.column(col_idx), builder.column_mut(col_idx))
                     {
-                        if let Some(val) = src.get_value(row) {
-                            dst.push_value(val);
-                        } else {
-                            dst.push_value(Value::Null);
-                        }
+                        src.copy_row_to(row, dst);
                     }
                 }
 
@@ -1673,11 +1649,7 @@ impl Operator for SetPropertyOperator {
                         if let (Some(src), Some(dst)) =
                             (chunk.column(col_idx), builder.column_mut(col_idx))
                         {
-                            if let Some(val) = src.get_value(row) {
-                                dst.push_value(val);
-                            } else {
-                                dst.push_value(Value::Null);
-                            }
+                            src.copy_row_to(row, dst);
                         }
                     }
                     builder.advance_row();
@@ -1896,11 +1868,7 @@ impl Operator for SetPropertyOperator {
                     if let (Some(src), Some(dst)) =
                         (chunk.column(col_idx), builder.column_mut(col_idx))
                     {
-                        if let Some(val) = src.get_value(row) {
-                            dst.push_value(val);
-                        } else {
-                            dst.push_value(Value::Null);
-                        }
+                        src.copy_row_to(row, dst);
                     }
                 }
 
@@ -2052,11 +2020,7 @@ impl Operator for CreateExternalEdgeOperator {
                     if let (Some(src), Some(dst)) =
                         (chunk.column(col_idx), builder.column_mut(col_idx))
                     {
-                        if let Some(val) = src.get_value(row) {
-                            dst.push_value(val);
-                        } else {
-                            dst.push_value(Value::Null);
-                        }
+                        src.copy_row_to(row, dst);
                     }
                 }
                 builder.advance_row();

@@ -21,8 +21,14 @@ use obrain_common::types::Value;
 pub struct ParameterState {
     /// Column names for the injected parameters.
     pub columns: Vec<String>,
-    /// Current row values (set by Apply before each inner execution).
-    values: Mutex<Option<Vec<Value>>>,
+    /// Current row (set by Apply before each inner execution): one single-row
+    /// vector per parameter.
+    ///
+    /// Des vecteurs, pas des [`Value`] : une variable importée peut être une
+    /// arête, et une `Value` ne dit pas si l'entier qu'elle porte en désigne une
+    /// ou un nœud. `CALL { WITH r … RETURN r.p }` lisait la propriété du nœud de
+    /// même identifiant (obrain#507).
+    ligne: Mutex<Option<Vec<ValueVector>>>,
 }
 
 impl ParameterState {
@@ -31,18 +37,47 @@ impl ParameterState {
     pub fn new(columns: Vec<String>) -> Self {
         Self {
             columns,
-            values: Mutex::new(None),
+            ligne: Mutex::new(None),
         }
     }
 
-    /// Sets the current parameter values (called by the Apply operator).
+    /// Sets the current parameters from a row of the outer chunk: parameter `i`
+    /// reads column `indices[i]`, and keeps its kind (node, edge or value).
+    /// A missing column gives NULL. Called by the Apply operator.
+    pub fn set_row(&self, chunk: &DataChunk, row: usize, indices: &[usize]) {
+        let ligne = indices
+            .iter()
+            .map(|&indice| {
+                let mut parametre = ValueVector::with_capacity(LogicalType::Any, 1);
+                match chunk.column(indice) {
+                    Some(colonne) => colonne.copy_row_to(row, &mut parametre),
+                    None => parametre.push_value(Value::Null),
+                }
+                parametre
+            })
+            .collect();
+        *self.ligne.lock() = Some(ligne);
+    }
+
+    /// Sets the current parameter values from untyped values.
+    ///
+    /// Un identifiant y perd sa nature : depuis une ligne de colonnes, passer
+    /// par [`Self::set_row`].
     pub fn set_values(&self, values: Vec<Value>) {
-        *self.values.lock() = Some(values);
+        let ligne = values
+            .into_iter()
+            .map(|valeur| {
+                let mut parametre = ValueVector::with_capacity(LogicalType::Any, 1);
+                parametre.push_value(valeur);
+                parametre
+            })
+            .collect();
+        *self.ligne.lock() = Some(ligne);
     }
 
     /// Clears the current parameter values.
     pub fn clear(&self) {
-        *self.values.lock() = None;
+        *self.ligne.lock() = None;
     }
 
     /// Reads the current parameter values without consuming them.
@@ -52,8 +87,8 @@ impl ParameterState {
     /// vidait l'état pour la branche suivante, qui ne rendait rien. Chaque
     /// opérateur n'émet qu'une fois par `reset()`, et `Apply` pose les valeurs
     /// avant chaque `reset()`.
-    fn current_values(&self) -> Option<Vec<Value>> {
-        self.values.lock().clone()
+    fn ligne_courante(&self) -> Option<Vec<ValueVector>> {
+        self.ligne.lock().clone()
     }
 }
 
@@ -91,19 +126,10 @@ impl Operator for ParameterScanOperator {
         }
         self.emitted = true;
 
-        let Some(values) = self.state.current_values() else {
+        // A single-row DataChunk with one column per parameter
+        let Some(columns) = self.state.ligne_courante() else {
             return Ok(None);
         };
-
-        // Build a single-row DataChunk with one column per parameter
-        let columns: Vec<ValueVector> = values
-            .into_iter()
-            .map(|val| {
-                let mut col = ValueVector::with_capacity(LogicalType::Any, 1);
-                col.push_value(val);
-                col
-            })
-            .collect();
 
         if columns.is_empty() {
             return Ok(None);

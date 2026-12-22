@@ -170,11 +170,10 @@ impl Operator for ProjectOperator {
                         .column_mut(i)
                         .expect("column exists: index matches projection schema");
 
-                    // Copy selected rows
+                    // Copie typée : un identifiant garde sa nature, même si
+                    // la colonne de sortie est déclarée `Any` (obrain#507).
                     for row in input.selected_indices() {
-                        if let Some(value) = input_col.get_value(row) {
-                            output_col.push_value(value);
-                        }
+                        input_col.copy_row_to(row, output_col);
                     }
                 }
                 ProjectExpr::Constant(value) => {

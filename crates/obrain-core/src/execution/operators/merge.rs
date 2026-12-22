@@ -450,11 +450,7 @@ impl Operator for MergeOperator {
                         if let (Some(src), Some(dst)) =
                             (chunk.column(col_idx), builder.column_mut(col_idx))
                         {
-                            if let Some(val) = src.get_value(row) {
-                                dst.push_value(val);
-                            } else {
-                                dst.push_value(Value::Null);
-                            }
+                            src.copy_row_to(row, dst);
                         }
                     }
 
@@ -784,9 +780,8 @@ impl Operator for MergeRelationshipOperator {
                         }
                     } else if let (Some(src_col), Some(dst_col)) =
                         (chunk.column(col_idx), builder.column_mut(col_idx))
-                        && let Some(val) = src_col.get_value(row)
                     {
-                        dst_col.push_value(val);
+                        src_col.copy_row_to(row, dst_col);
                     }
                 }
 
