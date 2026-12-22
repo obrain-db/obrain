@@ -246,9 +246,7 @@ impl DataChunk {
             // Create new vector with same data type as original
             let mut new_col = ValueVector::with_type(col.data_type().clone());
             for idx in selection.iter() {
-                if let Some(val) = col.get(idx) {
-                    new_col.push(val);
-                }
+                col.copy_row_to(idx, &mut new_col);
             }
             new_columns.push(new_col);
         }
@@ -302,9 +300,7 @@ impl DataChunk {
                 if let Some(col) = chunk.column(col_idx) {
                     // Append all values from this column
                     for i in chunk.selected_indices() {
-                        if let Some(val) = col.get(i) {
-                            concat_vector.push(val);
-                        }
+                        col.copy_row_to(i, &mut concat_vector);
                     }
                 }
             }
@@ -334,9 +330,7 @@ impl DataChunk {
         for col in &self.columns {
             let mut new_col = ValueVector::new();
             for &idx in &selected {
-                if let Some(val) = col.get(idx) {
-                    new_col.push(val);
-                }
+                col.copy_row_to(idx, &mut new_col);
             }
             result_columns.push(new_col);
         }
@@ -370,9 +364,7 @@ impl DataChunk {
                 } else {
                     i
                 };
-                if let Some(val) = col.get(actual_idx) {
-                    new_col.push(val);
-                }
+                col.copy_row_to(actual_idx, &mut new_col);
             }
             result_columns.push(new_col);
         }

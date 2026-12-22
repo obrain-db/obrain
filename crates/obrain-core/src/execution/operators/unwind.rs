@@ -149,10 +149,9 @@ impl UnwindOperator {
                 continue; // Skip the list column
             }
             if let Some(col) = chunk.column(col_idx)
-                && let Some(value) = col.get_value(self.current_row)
                 && let Some(out_col) = builder.column_mut(col_idx)
             {
-                out_col.push_value(value);
+                col.copy_row_to(self.current_row, out_col);
             }
         }
 

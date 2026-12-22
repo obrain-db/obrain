@@ -5,7 +5,7 @@
 //! - `SkipOperator`: Skips a number of input rows
 //! - `LimitSkipOperator`: Combined LIMIT and OFFSET/SKIP
 
-use obrain_common::types::{LogicalType, Value};
+use obrain_common::types::LogicalType;
 
 use super::{Operator, OperatorResult};
 use crate::execution::chunk::DataChunkBuilder;
@@ -74,11 +74,7 @@ impl Operator for LimitOperator {
                     if let (Some(src_col), Some(dst_col)) =
                         (chunk.column(col_idx), builder.column_mut(col_idx))
                     {
-                        if let Some(value) = src_col.get_value(row) {
-                            dst_col.push_value(value);
-                        } else {
-                            dst_col.push_value(Value::Null);
-                        }
+                        src_col.copy_row_to(row, dst_col);
                     }
                 }
                 builder.advance_row();
@@ -155,11 +151,7 @@ impl Operator for SkipOperator {
                     if let (Some(src_col), Some(dst_col)) =
                         (chunk.column(col_idx), builder.column_mut(col_idx))
                     {
-                        if let Some(value) = src_col.get_value(row) {
-                            dst_col.push_value(value);
-                        } else {
-                            dst_col.push_value(Value::Null);
-                        }
+                        src_col.copy_row_to(row, dst_col);
                     }
                 }
                 builder.advance_row();
@@ -267,11 +259,7 @@ impl Operator for LimitSkipOperator {
                     if let (Some(src_col), Some(dst_col)) =
                         (chunk.column(col_idx), builder.column_mut(col_idx))
                     {
-                        if let Some(value) = src_col.get_value(row) {
-                            dst_col.push_value(value);
-                        } else {
-                            dst_col.push_value(Value::Null);
-                        }
+                        src_col.copy_row_to(row, dst_col);
                     }
                 }
                 builder.advance_row();

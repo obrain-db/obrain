@@ -152,6 +152,30 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   partagé, un lecteur vivant voit les pages d'un pair, y compris au milieu d'un
   ajout.
 
+### Une propriété se lit sur SON entité, quel que soit l'opérateur traversé (#507)
+
+- **Corrigé, moteur** : après un `WITH … ORDER BY`, `WITH DISTINCT`, `UNWIND`,
+  `CALL { … }`, un produit, deux `MATCH` indépendants, un `EXISTS` à extrémité
+  liée, un regroupement par la relation ou un `CREATE`, `r.p` rendait la
+  propriété du NŒUD de même identifiant (ou NULL s'il n'en avait pas). Un
+  `WHERE` sur une telle valeur gardait ou perdait des lignes à tort. Aucune
+  erreur n'était levée.
+- **Corrigé, moteur, en miroir** : une propriété ABSENTE d'un nœud rendait celle
+  de l'ARÊTE de même identifiant, après les mêmes opérateurs et aussi après un
+  simple `OPTIONAL MATCH`, `EXISTS` ou `NOT EXISTS`.
+- **Cause, `obrain-core`** : les opérateurs recopiaient leurs lignes valeur par
+  valeur ; un identifiant y devenait un entier quelconque, que l'évaluateur
+  essaie ensuite comme nœud, puis comme arête. Les colonnes se recopient
+  maintenant par `ValueVector::copy_row_to`, et une colonne prend la nature des
+  identifiants qu'elle REÇOIT, quel que soit son type déclaré.
+- **Changement d'API** : `ValueVector::copy_row_to` pousse exactement une valeur
+  par appel (NULL pour une ligne hors de la colonne) ; `push_node_id` et
+  `push_edge_id` n'abandonnent plus une valeur posée dans une colonne d'un autre
+  stockage. Ajoutés : `NatureId`, `ValueVector::nature`,
+  `ValueVector::push_avec_nature`, `ParameterState::set_row`.
+- **Reste** : un identifiant sorti d'une LISTE (`UNWIND collect(r) AS q`,
+  `rs[0]`) n'a pas de nature à ce niveau ; le planificateur seul la connaît.
+
 ### Suites de #305 : opérateur HKS et budget (#346)
 
 - **Documenté (décision : voulu)** : le HKS utilise `L_sym = I − D^{-1/2} A D^{-1/2}`

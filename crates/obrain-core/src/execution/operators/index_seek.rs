@@ -229,11 +229,7 @@ impl IndexSeekJoinOperator {
             if let (Some(src), Some(dst)) =
                 (outer_chunk.column(col_idx), builder.column_mut(col_idx))
             {
-                if let Some(val) = src.get_value(outer_row) {
-                    dst.push_value(val);
-                } else {
-                    dst.push_value(Value::Null);
-                }
+                src.copy_row_to(outer_row, dst);
             }
         }
         let node_col = outer_chunk.column_count();

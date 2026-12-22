@@ -319,11 +319,7 @@ impl HashJoinOperator {
 
             // Copie TYPÉE : un identifiant (nœud, arête) reste un identifiant.
             // Passer par `get_value` le transformait en `Int64` (obrain#184).
-            if src_col.get_value(probe_row).is_some() {
-                src_col.copy_row_to(probe_row, dst_col);
-            } else {
-                dst_col.push_value(Value::Null);
-            }
+            src_col.copy_row_to(probe_row, dst_col);
         }
 
         // Copy build side columns
@@ -343,11 +339,7 @@ impl HashJoinOperator {
                                 ))
                             })?;
 
-                    if src_col.get_value(row).is_some() {
-                        src_col.copy_row_to(row, dst_col);
-                    } else {
-                        dst_col.push_value(Value::Null);
-                    }
+                    src_col.copy_row_to(row, dst_col);
                 }
             }
             _ => {
@@ -425,11 +417,7 @@ impl HashJoinOperator {
                             chunk.column(col_idx),
                             builder.column_mut(probe_col_count + col_idx),
                         ) {
-                            if let Some(value) = src_col.get_value(self.unmatched_row_idx) {
-                                dst_col.push_value(value);
-                            } else {
-                                dst_col.push_value(Value::Null);
-                            }
+                            src_col.copy_row_to(self.unmatched_row_idx, dst_col);
                         }
                     }
 
@@ -531,9 +519,8 @@ impl Operator for HashJoinOperator {
                                 for col_idx in 0..probe_chunk.column_count() {
                                     if let (Some(src_col), Some(dst_col)) =
                                         (probe_chunk.column(col_idx), builder.column_mut(col_idx))
-                                        && let Some(value) = src_col.get_value(probe_row)
                                     {
-                                        dst_col.push_value(value);
+                                        src_col.copy_row_to(probe_row, dst_col);
                                     }
                                 }
                                 builder.advance_row();
@@ -547,9 +534,8 @@ impl Operator for HashJoinOperator {
                                 for col_idx in 0..probe_chunk.column_count() {
                                     if let (Some(src_col), Some(dst_col)) =
                                         (probe_chunk.column(col_idx), builder.column_mut(col_idx))
-                                        && let Some(value) = src_col.get_value(probe_row)
                                     {
-                                        dst_col.push_value(value);
+                                        src_col.copy_row_to(probe_row, dst_col);
                                     }
                                 }
                                 builder.advance_row();
@@ -783,11 +769,7 @@ impl NestedLoopJoinOperator {
             if let (Some(src), Some(dst)) =
                 (left_chunk.column(col_idx), builder.column_mut(col_idx))
             {
-                if let Some(val) = src.get_value(left_row) {
-                    dst.push_value(val);
-                } else {
-                    dst.push_value(Value::Null);
-                }
+                src.copy_row_to(left_row, dst);
             }
         }
 
@@ -798,11 +780,7 @@ impl NestedLoopJoinOperator {
                 right_chunk.column(col_idx),
                 builder.column_mut(left_col_count + col_idx),
             ) {
-                if let Some(val) = src.get_value(right_row) {
-                    dst.push_value(val);
-                } else {
-                    dst.push_value(Value::Null);
-                }
+                src.copy_row_to(right_row, dst);
             }
         }
 
@@ -822,11 +800,7 @@ impl NestedLoopJoinOperator {
             if let (Some(src), Some(dst)) =
                 (left_chunk.column(col_idx), builder.column_mut(col_idx))
             {
-                if let Some(val) = src.get_value(left_row) {
-                    dst.push_value(val);
-                } else {
-                    dst.push_value(Value::Null);
-                }
+                src.copy_row_to(left_row, dst);
             }
         }
 

@@ -134,11 +134,7 @@ impl Operator for DistinctOperator {
                         if let (Some(src_col), Some(dst_col)) =
                             (chunk.column(col_idx), builder.column_mut(col_idx))
                         {
-                            if let Some(value) = src_col.get_value(row) {
-                                dst_col.push_value(value);
-                            } else {
-                                dst_col.push_value(Value::Null);
-                            }
+                            src_col.copy_row_to(row, dst_col);
                         }
                     }
                     builder.advance_row();

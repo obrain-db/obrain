@@ -18,6 +18,7 @@ use super::semantique_agregat::{AggregateSemantics, valeur_sur_ensemble_vide};
 use super::{Operator, OperatorError, OperatorResult};
 use crate::execution::DataChunk;
 use crate::execution::chunk::DataChunkBuilder;
+use crate::execution::vector::{NatureId, ValueVector};
 
 /// State for a single aggregation computation.
 #[derive(Debug, Clone)]
@@ -654,10 +655,13 @@ pub struct GroupKey(Vec<GroupKeyPart>);
 enum GroupKeyPart {
     Null,
     Bool(bool),
-    Int64(i64),
+    /// Un entier, ou un identifiant de nœud ou d'arête avec sa nature : groupé
+    /// par sa valeur seule, il ressort dans une colonne de la même nature que
+    /// celle où il a été lu (`WITH r, count(*) AS n RETURN r.p`, obrain#507).
+    Int64(i64, NatureHorsCle),
     /// Flottant encodé par son motif binaire (`f64::to_bits`), qui est
     /// injectif : le regroupement par bits est donc exact, et la variante
-    /// dédiée permet à `to_values` de RESTITUER la vraie valeur (avant, le
+    /// dédiée permet à `ecrire` de RESTITUER la vraie valeur (avant, le
     /// motif était rangé dans `Int64` et ressortait en entier brut).
     ///
     /// Conséquences documentées de l'égalité PAR BITS :
@@ -675,6 +679,24 @@ enum GroupKeyPart {
     /// canonique, mais RESTITUÉE telle quelle. Avant, elle était réduite à sa
     /// chaîne Debug et ressortait en texte (obrain#185).
     Valeur(ValeurDeGroupe),
+}
+
+/// La nature d'un identifiant, retenue À CÔTÉ de la clé de groupe : elle ne
+/// participe ni à l'égalité ni au hachage. Un même identifiant lu dans une
+/// colonne typée puis dans une colonne générique reste donc un seul groupe.
+#[derive(Debug, Clone, Copy)]
+struct NatureHorsCle(Option<NatureId>);
+
+impl PartialEq for NatureHorsCle {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for NatureHorsCle {}
+
+impl std::hash::Hash for NatureHorsCle {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
 }
 
 /// Une valeur de groupe non scalaire : l'égalité et le hachage passent par
@@ -705,13 +727,14 @@ impl GroupKey {
         let parts: Vec<GroupKeyPart> = group_columns
             .iter()
             .map(|&col_idx| {
-                chunk
-                    .column(col_idx)
+                let colonne = chunk.column(col_idx);
+                let nature = NatureHorsCle(colonne.and_then(ValueVector::nature));
+                colonne
                     .and_then(|col| col.get_value(row))
                     .map_or(GroupKeyPart::Null, |v| match v {
                         Value::Null => GroupKeyPart::Null,
                         Value::Bool(b) => GroupKeyPart::Bool(b),
-                        Value::Int64(i) => GroupKeyPart::Int64(i),
+                        Value::Int64(i) => GroupKeyPart::Int64(i, nature),
                         Value::Float64(f) => GroupKeyPart::Float64Bits(f.to_bits()),
                         Value::String(s) => GroupKeyPart::String(s.clone()),
                         // Regroupée par son instant UTC (le décalage n'en fait
@@ -734,19 +757,22 @@ impl GroupKey {
         GroupKey(parts)
     }
 
-    /// Converts the group key back to values.
-    fn to_values(&self) -> Vec<Value> {
-        self.0
-            .iter()
-            .map(|part| match part {
-                GroupKeyPart::Null => Value::Null,
-                GroupKeyPart::Bool(b) => Value::Bool(*b),
-                GroupKeyPart::Int64(i) => Value::Int64(*i),
-                GroupKeyPart::Float64Bits(bits) => Value::Float64(f64::from_bits(*bits)),
-                GroupKeyPart::String(s) => Value::String(s.clone()),
-                GroupKeyPart::Valeur(v) => v.valeur.clone(),
-            })
-            .collect()
+    /// Écrit la clé dans les premières colonnes de `builder`, une par partie,
+    /// chaque identifiant dans sa nature d'origine.
+    fn ecrire(&self, builder: &mut DataChunkBuilder) {
+        for (i, partie) in self.0.iter().enumerate() {
+            let (valeur, nature) = match partie {
+                GroupKeyPart::Null => (Value::Null, None),
+                GroupKeyPart::Bool(b) => (Value::Bool(*b), None),
+                GroupKeyPart::Int64(v, NatureHorsCle(nature)) => (Value::Int64(*v), *nature),
+                GroupKeyPart::Float64Bits(bits) => (Value::Float64(f64::from_bits(*bits)), None),
+                GroupKeyPart::String(s) => (Value::String(s.clone()), None),
+                GroupKeyPart::Valeur(v) => (v.valeur.clone(), None),
+            };
+            if let Some(colonne) = builder.column_mut(i) {
+                colonne.push_avec_nature(valeur, nature);
+            }
+        }
     }
 }
 
@@ -926,12 +952,7 @@ impl Operator for HashAggregateOperator {
 
         for (key, states) in results.by_ref() {
             // Output group key columns
-            let key_values = key.to_values();
-            for (i, value) in key_values.into_iter().enumerate() {
-                if let Some(col) = builder.column_mut(i) {
-                    col.push_value(value);
-                }
-            }
+            key.ecrire(&mut builder);
 
             // Output aggregate results
             for (i, state) in states.iter().enumerate() {

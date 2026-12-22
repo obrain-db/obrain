@@ -414,11 +414,7 @@ impl Operator for SortOperator {
                 if let (Some(src_col), Some(dst_col)) =
                     (source_chunk.column(col_idx), builder.column_mut(col_idx))
                 {
-                    if let Some(value) = src_col.get_value(row_ref.row_index) {
-                        dst_col.push_value(value);
-                    } else {
-                        dst_col.push_value(Value::Null);
-                    }
+                    src_col.copy_row_to(row_ref.row_index, dst_col);
                 }
             }
 

@@ -121,12 +121,11 @@ impl Operator for HorizontalAggregateOperator {
 
         for row in rows {
             // Copy all input columns to output
-            for col_idx in 0..self.input_column_count {
-                let value = input
-                    .column(col_idx)
-                    .and_then(|c| c.get_value(row))
-                    .unwrap_or(Value::Null);
-                output_columns[col_idx].push_value(value);
+            for (col_idx, sortie) in output_columns.iter_mut().enumerate() {
+                match input.column(col_idx) {
+                    Some(entree) => entree.copy_row_to(row, sortie),
+                    None => sortie.push_value(Value::Null),
+                }
             }
 
             // Read the list column and compute horizontal aggregate

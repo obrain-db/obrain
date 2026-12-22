@@ -23,6 +23,21 @@ pub struct ValueVector {
     validity: Option<Vec<bool>>,
 }
 
+/// La nature d'un identifiant rangé dans une colonne : nœud ou arête.
+///
+/// Un identifiant n'est qu'un entier, et nœuds et arêtes numérotent chacun
+/// depuis zéro : le même entier désigne donc souvent les deux. Seule la colonne
+/// sait lequel elle porte. Recopier une colonne en passant par [`Value`] perdait
+/// cette information, et la lecture de propriété suivante allait à la mauvaise
+/// entité (obrain#507).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NatureId {
+    /// La colonne porte des identifiants de nœud.
+    Noeud,
+    /// La colonne porte des identifiants d'arête.
+    Arete,
+}
+
 /// Internal storage for vector data.
 #[derive(Debug, Clone)]
 enum VectorData {
@@ -181,32 +196,93 @@ impl ValueVector {
     }
 
     /// Pushes a node ID.
+    ///
+    /// **La nature vient de la donnée, pas du type déclaré** (obrain#507) : un
+    /// vecteur qui n'a encore reçu aucune valeur non nulle adopte le stockage
+    /// d'identifiants de nœud, même déclaré `Any` ou `Edge`. S'il tient déjà
+    /// autre chose, il passe au stockage générique et l'identifiant y est gardé
+    /// comme entier : sa nature est perdue, jamais sa valeur.
     pub fn push_node_id(&mut self, value: NodeId) {
-        match &mut self.data {
-            VectorData::NodeId(vec) => {
-                vec.push(value);
-                self.len += 1;
+        if !matches!(self.data, VectorData::NodeId(_)) {
+            if self.accepte_une_nature() {
+                self.data = VectorData::NodeId(vec![NodeId::new(0); self.len]);
+            } else {
+                self.oublier_la_nature();
+                self.push_value(Value::Int64(value.as_u64() as i64));
+                return;
             }
-            VectorData::Generic(vec) => {
-                vec.push(Value::Int64(value.as_u64() as i64));
-                self.len += 1;
-            }
-            _ => {}
+        }
+        if let VectorData::NodeId(vec) = &mut self.data {
+            vec.push(value);
+            self.len += 1;
         }
     }
 
     /// Pushes an edge ID.
+    ///
+    /// Mêmes règles que [`Self::push_node_id`], pour les arêtes.
     pub fn push_edge_id(&mut self, value: EdgeId) {
-        match &mut self.data {
-            VectorData::EdgeId(vec) => {
-                vec.push(value);
-                self.len += 1;
+        if !matches!(self.data, VectorData::EdgeId(_)) {
+            if self.accepte_une_nature() {
+                self.data = VectorData::EdgeId(vec![EdgeId::new(0); self.len]);
+            } else {
+                self.oublier_la_nature();
+                self.push_value(Value::Int64(value.as_u64() as i64));
+                return;
             }
-            VectorData::Generic(vec) => {
-                vec.push(Value::Int64(value.as_u64() as i64));
-                self.len += 1;
-            }
-            _ => {}
+        }
+        if let VectorData::EdgeId(vec) = &mut self.data {
+            vec.push(value);
+            self.len += 1;
+        }
+    }
+
+    /// Pousse une valeur sortie d'une colonne de nature connue : un entier y
+    /// redevient l'identifiant qu'il était. Toute autre valeur (NULL, nœud
+    /// distant déjà matérialisé en carte) passe par [`Self::push_value`].
+    ///
+    /// Pour les opérateurs qui gardent leurs lignes hors des colonnes (clés de
+    /// groupe) : ils retiennent [`Self::nature`] à la lecture et la rendent ici.
+    pub fn push_avec_nature(&mut self, value: Value, nature: Option<NatureId>) {
+        match (value, nature) {
+            (Value::Int64(id), Some(NatureId::Noeud)) => self.push_node_id(NodeId::new(id as u64)),
+            (Value::Int64(id), Some(NatureId::Arete)) => self.push_edge_id(EdgeId::new(id as u64)),
+            (value, _) => self.push_value(value),
+        }
+    }
+
+    /// La nature des identifiants que porte cette colonne, d'après son
+    /// stockage ; `None` si elle ne porte pas d'identifiants typés.
+    #[must_use]
+    pub fn nature(&self) -> Option<NatureId> {
+        match self.data {
+            VectorData::NodeId(_) => Some(NatureId::Noeud),
+            VectorData::EdgeId(_) => Some(NatureId::Arete),
+            _ => None,
+        }
+    }
+
+    /// Le vecteur peut-il encore prendre la nature d'un identifiant ? Oui tant
+    /// qu'il n'a reçu aucune valeur, ou seulement des NULL (les premières lignes
+    /// d'un `OPTIONAL MATCH` sans correspondance), et que son type déclaré n'est
+    /// pas un scalaire.
+    ///
+    /// Le parcours part de la FIN : dans une colonne déjà mêlée, une valeur non
+    /// nulle est toute proche, et la question ne relit pas la colonne à chaque
+    /// poussée.
+    fn accepte_une_nature(&self) -> bool {
+        matches!(
+            self.data,
+            VectorData::Generic(_) | VectorData::NodeId(_) | VectorData::EdgeId(_)
+        ) && (0..self.len).rev().all(|i| self.is_null(i))
+    }
+
+    /// Une colonne d'identifiants qui reçoit un identifiant de l'autre genre
+    /// repasse au stockage générique : elle ne peut plus répondre pour toutes ses
+    /// lignes. Les autres stockages ne changent pas.
+    fn oublier_la_nature(&mut self) {
+        if self.nature().is_some() {
+            self.promote_to_generic();
         }
     }
 
@@ -233,10 +309,19 @@ impl ValueVector {
             (VectorData::Int64(vec), Value::Int64(i)) => vec.push(*i),
             (VectorData::Float64(vec), Value::Float64(f)) => vec.push(*f),
             (VectorData::String(vec), Value::String(s)) => vec.push(s.clone()),
-            // Handle Int64 -> NodeId conversion (from get_value roundtrip)
-            (VectorData::NodeId(vec), Value::Int64(i)) => vec.push(NodeId::new(*i as u64)),
+            // Handle Int64 -> NodeId conversion (from get_value roundtrip).
+            //
+            // Un entier sans nature ne prend que celle que la colonne DÉCLARE. Dans
+            // une colonne `Any` qui a pris la nature de ses premières valeurs, il
+            // peut être un simple entier, ou un identifiant de l'autre genre : la
+            // colonne redevient générique (branche finale) plutôt que de l'inventer.
+            (VectorData::NodeId(vec), Value::Int64(i)) if self.data_type == LogicalType::Node => {
+                vec.push(NodeId::new(*i as u64));
+            }
             // Handle Int64 -> EdgeId conversion (from get_value roundtrip)
-            (VectorData::EdgeId(vec), Value::Int64(i)) => vec.push(EdgeId::new(*i as u64)),
+            (VectorData::EdgeId(vec), Value::Int64(i)) if self.data_type == LogicalType::Edge => {
+                vec.push(EdgeId::new(*i as u64));
+            }
             (VectorData::Generic(vec), _) => vec.push(value),
             _ => {
                 // Le type de la valeur n'est pas celui du vecteur. Pousser une
@@ -439,10 +524,14 @@ impl ValueVector {
 
     /// Copies a row from this vector to the destination vector.
     ///
-    /// The destination vector should have a compatible type. The value at `row`
-    /// is read from this vector and pushed to the destination vector.
+    /// C'est LA façon de recopier une colonne : un identifiant y garde sa nature
+    /// (voir [`NatureId`]), ce que `get_value` puis `push_value` ne font pas.
+    ///
+    /// Exactement UNE valeur est poussée par appel. Une ligne au-delà de la fin
+    /// de cette colonne donne NULL : la destination reste alignée sur ses
+    /// voisines.
     pub fn copy_row_to(&self, row: usize, dest: &mut ValueVector) {
-        if self.is_null(row) {
+        if row >= self.len || self.is_null(row) {
             dest.push_value(Value::Null);
             return;
         }
@@ -680,5 +769,111 @@ mod tests {
                 assert_eq!(destination.get_value(ligne), source.get_value(ligne));
             }
         }
+    }
+
+    #[test]
+    fn un_identifiant_donne_sa_nature_a_un_vecteur_encore_sans_valeur() {
+        // Déclaré `Any`, `Edge` ou `Node` : la donnée décide, y compris après des NULL.
+        for declare in [LogicalType::Any, LogicalType::Edge, LogicalType::Node] {
+            let mut v = ValueVector::with_type(declare.clone());
+            v.push_value(Value::Null);
+            v.push_node_id(NodeId::new(4));
+            assert_eq!(v.nature(), Some(NatureId::Noeud), "{declare:?}");
+            assert_eq!(v.len(), 2);
+            assert_eq!(v.get_value(0), Some(Value::Null));
+            assert_eq!(
+                (v.get_node_id(1), v.get_edge_id(1)),
+                (Some(NodeId::new(4)), None)
+            );
+
+            let mut v = ValueVector::with_type(declare.clone());
+            v.push_value(Value::Null);
+            v.push_edge_id(EdgeId::new(4));
+            assert_eq!(v.nature(), Some(NatureId::Arete), "{declare:?}");
+            assert_eq!(v.get_value(0), Some(Value::Null));
+            assert_eq!(
+                (v.get_node_id(1), v.get_edge_id(1)),
+                (None, Some(EdgeId::new(4)))
+            );
+            // Le type déclaré, lui, ne change pas : il sort dans le résultat.
+            assert_eq!(v.data_type(), &declare);
+        }
+    }
+
+    #[test]
+    fn un_identifiant_dans_un_vecteur_deja_occupe_garde_sa_valeur() {
+        // Nœuds et arêtes mêlés, ou un nœud distant matérialisé en carte : la nature
+        // se perd, la valeur jamais, et la colonne reste alignée.
+        let mut mele = ValueVector::with_type(LogicalType::Any);
+        mele.push_node_id(NodeId::new(1));
+        mele.push_edge_id(EdgeId::new(2));
+        mele.push_node_id(NodeId::new(3));
+        assert_eq!(mele.nature(), None);
+        assert_eq!(mele.len(), 3);
+        for (rang, id) in [1, 2, 3].into_iter().enumerate() {
+            assert_eq!(mele.get_value(rang), Some(Value::Int64(id)));
+        }
+
+        let mut aretes = ValueVector::with_type(LogicalType::Edge);
+        aretes.push_edge_id(EdgeId::new(5));
+        aretes.push_node_id(NodeId::new(6));
+        assert_eq!(aretes.nature(), None);
+        assert_eq!(aretes.get_value(0), Some(Value::Int64(5)));
+        assert_eq!(aretes.get_value(1), Some(Value::Int64(6)));
+
+        // Un entier SANS nature : il prend celle que la colonne déclare, jamais celle
+        // que ses voisines lui ont donnée.
+        let mut declaree = ValueVector::with_type(LogicalType::Edge);
+        declaree.push_edge_id(EdgeId::new(5));
+        declaree.push_value(Value::Int64(6));
+        assert_eq!(declaree.nature(), Some(NatureId::Arete));
+        assert_eq!(declaree.get_edge_id(1), Some(EdgeId::new(6)));
+        let mut adoptee = ValueVector::with_type(LogicalType::Any);
+        adoptee.push_edge_id(EdgeId::new(5));
+        adoptee.push_value(Value::Int64(6));
+        assert_eq!(adoptee.nature(), None);
+        assert_eq!(adoptee.get_value(0), Some(Value::Int64(5)));
+        assert_eq!(adoptee.get_value(1), Some(Value::Int64(6)));
+
+        // Un type scalaire déclaré ne devient jamais une colonne d'identifiants.
+        for declare in [LogicalType::Int64, LogicalType::String] {
+            let mut v = ValueVector::with_type(declare);
+            v.push_node_id(NodeId::new(7));
+            v.push_edge_id(EdgeId::new(8));
+            assert_eq!(v.nature(), None);
+            assert_eq!(v.get_value(0), Some(Value::Int64(7)));
+            assert_eq!(v.get_value(1), Some(Value::Int64(8)));
+        }
+    }
+
+    #[test]
+    fn push_avec_nature_ne_change_que_les_entiers() {
+        let mut v = ValueVector::with_type(LogicalType::Any);
+        v.push_avec_nature(Value::Null, Some(NatureId::Arete));
+        v.push_avec_nature(Value::Int64(9), Some(NatureId::Arete));
+        assert_eq!(v.nature(), Some(NatureId::Arete));
+        assert_eq!(v.get_value(0), Some(Value::Null));
+
+        let mut noeuds = ValueVector::with_type(LogicalType::Any);
+        noeuds.push_avec_nature(Value::Int64(9), Some(NatureId::Noeud));
+        assert_eq!(noeuds.nature(), Some(NatureId::Noeud));
+
+        let mut entiers = ValueVector::with_type(LogicalType::Any);
+        entiers.push_avec_nature(Value::Int64(9), None);
+        entiers.push_avec_nature(Value::String("x".into()), Some(NatureId::Noeud));
+        assert_eq!(entiers.nature(), None);
+        assert_eq!(entiers.get_value(1), Some(Value::String("x".into())));
+    }
+
+    #[test]
+    fn copier_une_ligne_absente_pousse_null() {
+        let mut source = ValueVector::with_type(LogicalType::Edge);
+        source.push_edge_id(EdgeId::new(1));
+        let mut destination = ValueVector::with_type(LogicalType::Any);
+        source.copy_row_to(7, &mut destination);
+        source.copy_row_to(0, &mut destination);
+        assert_eq!(destination.len(), 2, "une valeur poussée par copie");
+        assert_eq!(destination.get_value(0), Some(Value::Null));
+        assert_eq!(destination.get_edge_id(1), Some(EdgeId::new(1)));
     }
 }
