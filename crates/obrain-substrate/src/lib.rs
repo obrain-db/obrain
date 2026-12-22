@@ -42,6 +42,8 @@ pub mod engram_recall;
 pub mod error;
 pub mod es;
 pub mod file;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod flux_commits;
 pub mod geometric;
 pub mod heap;
 pub mod hilbert;

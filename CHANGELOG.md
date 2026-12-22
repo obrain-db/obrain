@@ -6,25 +6,31 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
-### `OPTIONAL MATCH` part de la variable déjà liée (#189)
+### Flux de commits durables inter-processus (prototype, lecture seule)
 
-- **Changé, planificateur** : quand une variable de nœud du motif optionnel est
-  déjà liée, le motif s'étend depuis elle, une fois par ligne de gauche, au lieu
-  d'être énuméré sur tout le graphe puis joint par hachage. Mesuré sur un graphe
-  synthétique, résultat inchangé : `MATCH (f:Function {name: …}) OPTIONAL MATCH
-  (caller:Function)-[:CALLS]->(f)` passe de 10 → 45 → 225 ms à 0,1 ms, à 2 000,
-  8 000 et 32 000 fichiers.
-- Deux formes : variable liée au départ du motif, ou à l'arrivée d'un chemin de
-  sauts simples (le chemin est alors retourné). Les autres gardent la jointure.
-- Le plan corrélé n'est pris que pour une gauche ANCRÉE, partie d'un scan fixé
-  par une égalité (`MATCH (f {name: $x}) … OPTIONAL MATCH …`). Une gauche de
-  taille inconnue garde la jointure, comme avant ; de même un motif optionnel
-  dont le départ a sa propre égalité.
-- `OBRAIN_OPTIONAL_CORRELE=0` coupe la réécriture, `=1` la force dès que la forme
-  le permet ; `OBRAIN_DEBUG_OPTIONNEL=1` imprime le choix et la raison d'un refus.
-- Sous `PROFILE`, la jointure par hachage reste en place pour l'instant.
-- Non mesuré sur une base réelle. La sémantique d'un `WHERE` d'`OPTIONAL MATCH`
-  ne change pas.
+- **Ajouté, substrat** : `obrain_substrate::flux_commits` (`FluxCommits`,
+  `AbonneDurable`). Un processus qui n'écrit pas lit, dans l'ordre, les
+  `TxCommit` du WAL partagé qui sont durables (`fsync` du lecteur avant toute
+  publication). Curseur en LSN (jamais en octets, qui repartent à 0 à chaque
+  checkpoint) avec empreinte de trame ; livraison au moins une fois, identité =
+  LSN du `TxCommit`. La lecture ne saute ni trou ni queue incomplète. Un
+  historique tronqué par un checkpoint rend `Lecture::Resync`, jamais un saut.
+- Le chemin d'écriture, le format du WAL et le `MutationBus` local ne changent pas.
+- **Non établi** : seuls les `TxCommit` sont des événements (pas les écritures
+  hors transaction) ; chaque lecture relit le segment retenu ; un trou
+  permanent bloque le flux ; tout checkpoint impose une `Resync` aux abonnés
+  (pas de rétention) ; blobs et vecteurs multi-écrivain non qualifiés ici.
+
+### Import en lot des nœuds : carriers packés sur activation explicite (#181)
+
+- **Ajouté, substrat** : avec `OBRAIN_PROPS_SLOTS_512=1`, `bulk_import_node_props`
+  range les nœuds dont les propriétés tiennent en 488 o dans des carriers de
+  4 Kio partagés par 7 nœuds, construits en lot, sans trame WAL par propriété.
+  Les nœuds plus gros restent en pages de 4 Kio.
+- Variable absente ou `0` : l'import en lot garde sa disposition actuelle.
+  Les écritures unitaires et l'import des arêtes ne changent pas.
+- Ni gain de place mesuré sur une base réelle, ni tenue après panne d'un
+  carrier ne sont établis par ce changement.
 
 ### `OPTIONAL MATCH` : une valeur portée à travers la jointure ne ressort plus NULL
 
@@ -45,17 +51,6 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - Non couvert ici : une expression sur une propriété de relation rend encore NULL
   après `ORDER BY`, `DISTINCT`, `UNWIND`, `CALL { … }`, un produit cartésien, un
   agrégat groupé par la relation et un `EXISTS` à extrémité liée (mesuré).
-
-### Import en lot des nœuds : carriers packés sur activation explicite (#181)
-
-- **Ajouté, substrat** : avec `OBRAIN_PROPS_SLOTS_512=1`, `bulk_import_node_props`
-  range les nœuds dont les propriétés tiennent en 488 o dans des carriers de
-  4 Kio partagés par 7 nœuds, construits en lot, sans trame WAL par propriété.
-  Les nœuds plus gros restent en pages de 4 Kio.
-- Variable absente ou `0` : l'import en lot garde sa disposition actuelle.
-  Les écritures unitaires et l'import des arêtes ne changent pas.
-- Ni gain de place mesuré sur une base réelle, ni tenue après panne d'un
-  carrier ne sont établis par ce changement.
 
 ### Composition native : publication explicite (`complete` ≠ publié)
 
@@ -86,6 +81,26 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   (`--features algos`, requis par `composition_gql`). Les scénarios C, G, H ne sont
   exécutés qu'en props v1 ; le comportement d'une panne au sceau en props v2 n'est pas
   mesuré. Contrat de l'hôte : `DESIGN-composition.md`, « Publication explicite ».
+
+### `OPTIONAL MATCH` part de la variable déjà liée (#189)
+
+- **Changé, planificateur** : quand une variable de nœud du motif optionnel est
+  déjà liée, le motif s'étend depuis elle, une fois par ligne de gauche, au lieu
+  d'être énuméré sur tout le graphe puis joint par hachage. Mesuré sur un graphe
+  synthétique, résultat inchangé : `MATCH (f:Function {name: …}) OPTIONAL MATCH
+  (caller:Function)-[:CALLS]->(f)` passe de 10 → 45 → 225 ms à 0,1 ms, à 2 000,
+  8 000 et 32 000 fichiers.
+- Deux formes : variable liée au départ du motif, ou à l'arrivée d'un chemin de
+  sauts simples (le chemin est alors retourné). Les autres gardent la jointure.
+- Le plan corrélé n'est pris que pour une gauche ANCRÉE, partie d'un scan fixé
+  par une égalité (`MATCH (f {name: $x}) … OPTIONAL MATCH …`). Une gauche de
+  taille inconnue garde la jointure, comme avant ; de même un motif optionnel
+  dont le départ a sa propre égalité.
+- `OBRAIN_OPTIONAL_CORRELE=0` coupe la réécriture, `=1` la force dès que la forme
+  le permet ; `OBRAIN_DEBUG_OPTIONNEL=1` imprime le choix et la raison d'un refus.
+- Sous `PROFILE`, la jointure par hachage reste en place pour l'instant.
+- Non mesuré sur une base réelle. La sémantique d'un `WHERE` d'`OPTIONAL MATCH`
+  ne change pas.
 
 ### Écriture partagée : la MÊME entité depuis deux processus (MP-3b)
 
