@@ -184,6 +184,16 @@ pub(crate) fn combine_with_and(predicates: Vec<LogicalExpression>) -> Result<Log
 // Variable extraction
 // ---------------------------------------------------------------------------
 
+/// La variable de la requête qui porte la colonne `nom`. Les traducteurs lisent `length(p)`
+/// dans la colonne `_path_length_p` ; seule la clause qui lie `p` la pose, donc une
+/// expression qui la cite dépend de `p`.
+pub(crate) fn variable_porteuse(nom: &str) -> &str {
+    ["_path_length_", "_path_nodes_", "_path_edges_"]
+        .into_iter()
+        .find_map(|prefixe| nom.strip_prefix(prefixe))
+        .unwrap_or(nom)
+}
+
 /// Collects all variable names referenced by a logical expression.
 pub(crate) fn collect_expression_variables(expr: &LogicalExpression, vars: &mut HashSet<String>) {
     match expr {
