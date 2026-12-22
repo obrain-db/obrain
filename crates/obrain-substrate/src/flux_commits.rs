@@ -1501,6 +1501,94 @@ mod tests {
         }
     }
 
+    /// Écrivain de capture pour un abonné `tracing` actif : sans abonné, les champs
+    /// et le message de l'avertissement ne sont jamais évalués.
+    #[derive(Clone, Default)]
+    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Capture;
+        fn make_writer(&'a self) -> Capture {
+            self.clone()
+        }
+    }
+
+    /// #499 E5 : curseur placé EXACTEMENT sur la 1re trame qui suit un réancrage
+    /// justifié par le side-car. Historique précédent conservé (pas de Resync),
+    /// événement livré une seule fois après reprise, mauvais CRC refusé, et
+    /// l'avertissement de saut est réellement émis (abonné actif).
+    #[test]
+    fn curseur_sur_la_premiere_trame_apres_reancrage_est_honore_une_fois() {
+        let td = tempfile::tempdir().unwrap();
+        let (wal, n, lsn_saut) = wal_avec_saut(td.path(), Some(1), None);
+        crate::wal_io::publier_ancre_sur(&crate::wal_io::chemin_ancre(&wal), n, 0).unwrap();
+        let octets = std::fs::read(&wal).unwrap();
+        let crc_a = crc_de_trame(&octets[..(n - 1) as usize]);
+        let flux = FluxCommits::new(&wal);
+        let capture = Capture::default();
+        let abonne = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(abonne, || {
+            // CRC exact de la trame précédente : seule la trame du nouveau segment.
+            let l = lot(flux
+                .lire(Some(CurseurFlux {
+                    lsn: lsn_saut,
+                    empreinte: crc_a,
+                }))
+                .unwrap());
+            assert_eq!(l.commits.iter().map(|c| c.tx).collect::<Vec<_>>(), vec![6]);
+            assert_eq!(l.arret, Arret::AJour);
+            // Reprise depuis le curseur suivant : rien n'est rejoué.
+            assert!(lot(flux.lire(Some(l.suivant)).unwrap()).commits.is_empty());
+            // Mauvais CRC (non nul, différent) : refusé, historique conservé.
+            match flux
+                .lire(Some(CurseurFlux {
+                    lsn: lsn_saut,
+                    empreinte: crc_a ^ 0x5A5A_5A5A,
+                }))
+                .unwrap()
+            {
+                Lecture::Resync(r) => {
+                    assert_eq!(r.raison, RaisonResync::CurseurPerime);
+                    assert_eq!(r.plus_ancien_retenu, 1);
+                }
+                autre => panic!("mauvais CRC accepté : {autre:?}"),
+            }
+            // Un événement ajouté après la reprise est livré exactement une fois.
+            let mut o = std::fs::read(&wal).unwrap();
+            let lsn_c = n + o.len() as u64;
+            o.extend(trame(lsn_c, WalPayload::TxCommit { tx: 7 }));
+            std::fs::write(&wal, &o).unwrap();
+            let suivant = lot(flux
+                .lire(Some(CurseurFlux {
+                    lsn: lsn_saut,
+                    empreinte: crc_a,
+                }))
+                .unwrap());
+            assert_eq!(
+                suivant.commits.iter().map(|c| c.tx).collect::<Vec<_>>(),
+                vec![6, 7]
+            );
+        });
+        let sortie = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            sortie.contains("ancre avancée sans troncature")
+                && sortie.contains("attendu")
+                && sortie.contains("lu"),
+            "avertissement de saut non émis : {sortie}"
+        );
+    }
+
     #[test]
     fn queue_incomplete_n_avance_pas() {
         let td = tempfile::tempdir().unwrap();
