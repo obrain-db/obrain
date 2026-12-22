@@ -1508,11 +1508,10 @@ impl super::Planner {
         let output_columns = columns.clone();
 
         let clause = if set_prop.remove { "REMOVE" } else { "SET" };
-        let sur_une_arete = match self.cible_prouvee(clause, &set_prop.variable, &set_prop.input)? {
-            Some(cible) => cible == Cible::Arete,
-            // Rien n'est prouvé : ce qu'en disent le traducteur et les ensembles.
-            None => set_prop.is_edge || self.edge_columns.borrow().contains(&set_prop.variable),
-        };
+        // Ce que le plan prouve, et rien d'autre : ni `set_prop.is_edge` (ce qu'a cru
+        // le traducteur) ni les ensembles du planificateur ne décident (obrain#511).
+        let sur_une_arete =
+            self.cible_ecrite(clause, &set_prop.variable, &set_prop.input)? == Cible::Arete;
         let operator: Box<dyn Operator> = if sur_une_arete {
             let mut op = SetPropertyOperator::new_for_edge(
                 Arc::clone(&self.store),
