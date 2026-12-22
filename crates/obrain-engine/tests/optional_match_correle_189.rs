@@ -431,6 +431,10 @@ const FORMES_DIFFERENTIELLES: &[&str] = &[
     "MATCH (b:B) OPTIONAL MATCH (a:A)-[r:S]-(b) RETURN b.id, a.id, r.w",
     // Variable liée au milieu du motif : refusée.
     "MATCH (m:B) OPTIONAL MATCH (a)-[:R]->(m)-[:S]->(c) RETURN m.id, a.id, c.id",
+    // Deux sauts, les deux extrémités liées ; puis le milieu ET l'arrivée liés
+    // (le chemin est retourné, le nœud du milieu vérifié au passage).
+    "MATCH (a:A), (c:B) OPTIONAL MATCH (a)-[:R]->(m)-[:S]->(c) RETURN a.id, c.id, m.id",
+    "MATCH (m)-[:S]->(c:B) OPTIONAL MATCH (a:A)-[:R]->(m)-[:S]->(c) RETURN m.id, c.id, a.id",
     // Chemin nommé.
     "MATCH (a:A) OPTIONAL MATCH p = (a)-[:R]->(b) RETURN a.id, b.id, length(p)",
     // Deux motifs dans la même clause.

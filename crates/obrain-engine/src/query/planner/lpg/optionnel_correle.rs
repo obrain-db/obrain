@@ -79,6 +79,12 @@ pub(super) struct OptionnelCorrele {
     pub(super) label_du_scan: Option<String>,
 }
 
+/// Un étage de la colonne vertébrale du motif, au-dessus de son `NodeScan`.
+enum Etage<'a> {
+    Saut(&'a ExpandOp),
+    Filtre(&'a FilterOp),
+}
+
 /// `hasLabel(variable, label)`, le filtre équivalent au label d'un scan.
 fn a_le_label(variable: &str, label: &str) -> LogicalExpression {
     LogicalExpression::FunctionCall {
@@ -200,16 +206,16 @@ impl super::Planner {
         scalaires: &HashSet<String>,
     ) -> std::result::Result<OptionnelCorrele, &'static str> {
         // ── Passe 1 : descendre la colonne vertébrale, du sommet vers le scan.
-        let mut pile: Vec<&LogicalOperator> = Vec::new();
+        let mut pile: Vec<Etage<'_>> = Vec::new();
         let mut courant = droite;
         let scan = loop {
             match courant {
                 LogicalOperator::Expand(e) => {
-                    pile.push(courant);
+                    pile.push(Etage::Saut(e));
                     courant = &e.input;
                 }
                 LogicalOperator::Filter(f) => {
-                    pile.push(courant);
+                    pile.push(Etage::Filtre(f));
                     courant = &f.input;
                 }
                 LogicalOperator::NodeScan(scan) => break scan,
@@ -229,9 +235,9 @@ impl super::Planner {
         let mut noeuds: Vec<String> = vec![depart.clone()];
         let mut produites: HashSet<String> = HashSet::from([depart.clone()]);
         let mut sauts: Vec<&ExpandOp> = Vec::new();
-        for op in pile.iter().rev() {
-            match op {
-                LogicalOperator::Expand(e) => {
+        for etage in pile.iter().rev() {
+            match *etage {
+                Etage::Saut(e) => {
                     if !noeuds.contains(&e.from_variable) {
                         return Err("saut qui ne part pas d'un nœud du motif");
                     }
@@ -255,7 +261,7 @@ impl super::Planner {
                     noeuds.push(e.to_variable.clone());
                     sauts.push(e);
                 }
-                LogicalOperator::Filter(f) => {
+                Etage::Filtre(f) => {
                     // Un filtre ne lit que ce que le motif a déjà produit. Une
                     // sous-requête ou une compréhension pose un témoin
                     // impossible (`collect_expression_variables`) : refus.
@@ -265,7 +271,6 @@ impl super::Planner {
                         return Err("filtre à sous-requête ou à variable étrangère au motif");
                     }
                 }
-                _ => {}
             }
         }
 
@@ -299,9 +304,9 @@ impl super::Planner {
             if let Some(label) = &scan.label {
                 plan = filtrer(a_le_label(&depart, label), plan);
             }
-            for op in pile.iter().rev() {
-                match op {
-                    LogicalOperator::Expand(e) => {
+            for etage in pile.iter().rev() {
+                match *etage {
+                    Etage::Saut(e) => {
                         let lie = liees.contains(&e.to_variable);
                         let cible = if lie {
                             frais(&e.to_variable, &mut renommees)
@@ -324,10 +329,9 @@ impl super::Planner {
                             plan = filtrer(meme_noeud(&cible, &e.to_variable), plan);
                         }
                     }
-                    LogicalOperator::Filter(f) => {
+                    Etage::Filtre(f) => {
                         plan = filtrer(f.predicate.clone(), plan);
                     }
-                    _ => {}
                 }
             }
             return Ok(OptionnelCorrele {
@@ -359,9 +363,9 @@ impl super::Planner {
         let filtres: Vec<&FilterOp> = pile
             .iter()
             .rev()
-            .filter_map(|op| match op {
-                LogicalOperator::Filter(f) => Some(f),
-                _ => None,
+            .filter_map(|etage| match *etage {
+                Etage::Filtre(f) => Some(f),
+                Etage::Saut(_) => None,
             })
             .collect();
         if filtres
