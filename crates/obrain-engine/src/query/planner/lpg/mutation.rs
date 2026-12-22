@@ -329,7 +329,7 @@ impl super::Planner {
         if let Some((correle, indices)) = self.optionnel_correle_pour(left_join, &left_columns) {
             return self.plan_optionnel_correle(left_op, left_columns, &correle, indices);
         }
-        let (right_op, right_columns) = self.plan_operator(&left_join.right)?;
+        let (right_op, right_columns) = self.planifier_branche_conditionnelle(&left_join.right)?;
         // Schéma de JOINTURE : une colonne d'arête garde son type, sinon une
         // expression sur sa propriété lit le nœud de même identifiant (#184).
         let schema_fn = |cols: &[String]| self.derive_schema_joint(cols);
@@ -479,7 +479,7 @@ impl super::Planner {
         anti_join: &AntiJoinOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         let (left_op, left_columns) = self.plan_operator(&anti_join.left)?;
-        let (right_op, right_columns) = self.plan_operator(&anti_join.right)?;
+        let (right_op, right_columns) = self.planifier_branche_conditionnelle(&anti_join.right)?;
         let schema = self.derive_schema_from_columns(&left_columns);
         Ok(super::common::build_anti_join(
             left_op,
