@@ -38,6 +38,33 @@ pub enum NatureId {
     Arete,
 }
 
+/// La nature d'un identifiant dans une clé de groupe ou de ligne distincte.
+///
+/// Un nœud et une arête de même numéro sont deux clés. Un identifiant lu dans une
+/// colonne qui ne dit pas sa nature ([`ValueVector::nature`] rend `None`) rejoint celui
+/// de même numéro, quel que soit l'ordre des lots : c'est [`Self::compatible`] qui
+/// compare deux clés, et [`Self::retenir`] qui garde la nature dès qu'un lot la donne.
+///
+/// Elle ne compte pas dans le hachage : deux clés compatibles tombent dans la même case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NatureDeCle(pub(crate) Option<NatureId>);
+
+impl NatureDeCle {
+    /// Deux identifiants de même numéro peuvent-ils être la même entité ?
+    pub(crate) fn compatible(self, autre: Self) -> bool {
+        self.0.is_none() || autre.0.is_none() || self == autre
+    }
+
+    /// Prend la nature de `autre` si celle-ci n'est pas encore connue.
+    pub(crate) fn retenir(&mut self, autre: Self) {
+        self.0 = self.0.or(autre.0);
+    }
+}
+
+impl std::hash::Hash for NatureDeCle {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+}
+
 /// Internal storage for vector data.
 #[derive(Debug, Clone)]
 enum VectorData {
@@ -260,6 +287,13 @@ impl ValueVector {
             VectorData::EdgeId(_) => Some(NatureId::Arete),
             _ => None,
         }
+    }
+
+    /// La colonne peut-elle recevoir un identifiant de cette nature sans que lui, ou
+    /// ceux qu'elle porte déjà, perdent la leur ? Non dès qu'elle porte une valeur
+    /// d'une autre nature, ou sans nature.
+    pub(crate) fn garde_la_nature(&self, nature: Option<NatureId>) -> bool {
+        self.nature() == nature || (0..self.len).rev().all(|i| self.is_null(i))
     }
 
     /// Le vecteur peut-il encore prendre la nature d'un identifiant ? Oui tant

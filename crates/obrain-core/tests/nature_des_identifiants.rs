@@ -339,29 +339,119 @@ fn cles_de_groupe() {
     }
 }
 
-/// Une même arête lue dans une colonne typée puis dans une colonne générique reste
-/// UN groupe : la nature accompagne la clé sans la distinguer.
+/// Une colonne d'un seul identifiant, dans la nature que dit la colonne.
+fn seul(nature: Option<NatureId>, id: u64) -> DataChunk {
+    let mut colonne = ValueVector::with_type(LogicalType::Any);
+    match nature {
+        Some(NatureId::Noeud) => colonne.push_node_id(NodeId::new(id)),
+        Some(NatureId::Arete) => colonne.push_edge_id(EdgeId::new(id)),
+        None => colonne.push_value(Value::Int64(id as i64)),
+    }
+    DataChunk::new(vec![colonne])
+}
+
+/// Les groupes d'une colonne, dans l'ordre : identifiant, nature, nombre de lignes.
+fn groupes(lots: Vec<DataChunk>) -> Vec<(i64, Option<NatureId>, i64)> {
+    let entier = |lot: &DataChunk, colonne: usize, ligne: usize| match lot
+        .column(colonne)
+        .and_then(|c| c.get_value(ligne))
+    {
+        Some(Value::Int64(i)) => i,
+        autre => panic!("entier attendu, obtenu {autre:?}"),
+    };
+    tout(HashAggregateOperator::new(
+        source(lots),
+        vec![0],
+        vec![AggregateExpr::count_star()],
+        vec![LogicalType::Any; 2],
+    ))
+    .iter()
+    .flat_map(|lot| {
+        let nature = lot.column(0).unwrap().nature();
+        lot.selected_indices()
+            .map(|l| (entier(lot, 0, l), nature, entier(lot, 1, l)))
+            .collect::<Vec<_>>()
+    })
+    .collect()
+}
+
+const NOEUD: Option<NatureId> = Some(NatureId::Noeud);
+const ARETE: Option<NatureId> = Some(NatureId::Arete);
+
+/// Une même arête lue dans une colonne typée et dans une colonne générique reste UN
+/// groupe, et il ressort en arête, quel que soit l'ordre des lots.
 #[test]
 fn un_identifiant_type_ou_non_reste_un_seul_groupe() {
-    let mut generique = ValueVector::with_type(LogicalType::Any);
-    generique.push_value(Value::Int64(3));
-    let mut typee = ValueVector::with_type(LogicalType::Edge);
-    typee.push_edge_id(EdgeId::new(3));
+    for lots in [
+        vec![seul(ARETE, 3), seul(None, 3)],
+        vec![seul(None, 3), seul(ARETE, 3)],
+    ] {
+        assert_eq!(groupes(lots), [(3, ARETE, 2)]);
+    }
+}
+
+/// Un nœud et une arête de même numéro sont deux groupes, et chacun ressort dans sa
+/// nature : une colonne ne porte pas les deux, le lot se coupe donc entre eux.
+#[test]
+fn un_noeud_et_une_arete_de_meme_numero_sont_deux_groupes() {
+    for (un, autre) in [(NOEUD, ARETE), (ARETE, NOEUD)] {
+        let lots = vec![
+            seul(un, 3),
+            seul(autre, 3),
+            seul(un, 3),
+            seul(un, 4),
+            seul(autre, 3),
+        ];
+        assert_eq!(
+            groupes(lots),
+            [(3, un, 2), (3, autre, 2), (4, un, 1)],
+            "{un:?} d'abord"
+        );
+    }
+    // Le lot générique rejoint le premier ; le suivant dit alors que c'est un nœud.
+    assert_eq!(
+        groupes(vec![seul(None, 3), seul(NOEUD, 3), seul(ARETE, 3)]),
+        [(3, NOEUD, 2), (3, ARETE, 1)]
+    );
+    // Les NULL n'ont pas de nature : ils ne coupent rien.
+    let mut nul = ValueVector::with_type(LogicalType::Any);
+    nul.push_value(Value::Null);
+    let lots = vec![seul(ARETE, 3), DataChunk::new(vec![nul]), seul(ARETE, 4)];
     let sortie = tout(HashAggregateOperator::new(
-        source(vec![
-            DataChunk::new(vec![typee]),
-            DataChunk::new(vec![generique]),
-        ]),
+        source(lots),
         vec![0],
         vec![AggregateExpr::count_star()],
         vec![LogicalType::Any; 2],
     ));
-    assert_eq!(lignes(&sortie), 1);
+    assert_eq!(sortie.len(), 1);
+    assert_eq!(sortie[0].column(0).unwrap().nature(), ARETE);
+    assert_eq!(lignes(&sortie), 3);
+}
+
+/// `DISTINCT` compare comme un groupe : un nœud n'est pas le doublon d'une arête.
+#[test]
+fn distinct_ne_confond_pas_un_noeud_et_une_arete() {
+    let distincts = |natures: &[Option<NatureId>]| -> Vec<Option<NatureId>> {
+        tout(DistinctOperator::new(
+            source(natures.iter().map(|n| seul(*n, 3)).collect()),
+            vec![LogicalType::Any],
+        ))
+        .iter()
+        .map(|lot| lot.column(0).unwrap().nature())
+        .collect()
+    };
     assert_eq!(
-        sortie[0].column(1).unwrap().get_value(0),
-        Some(Value::Int64(2))
+        distincts(&[NOEUD, ARETE, NOEUD, ARETE]),
+        [NOEUD, ARETE],
+        "un nœud et une arête"
     );
-    assert_eq!(sortie[0].column(0).unwrap().nature(), Some(NatureId::Arete));
+    assert_eq!(distincts(&[ARETE, None, ARETE]), [ARETE]);
+    assert_eq!(distincts(&[None, ARETE, None]), [None]);
+    assert_eq!(
+        distincts(&[None, NOEUD, ARETE]),
+        [None, ARETE],
+        "le lot générique est un nœud : l'arête n'est pas son doublon"
+    );
 }
 
 #[test]

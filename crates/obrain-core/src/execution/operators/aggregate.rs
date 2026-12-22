@@ -8,7 +8,9 @@
 //! the [`super::accumulator`] module.
 
 use indexmap::IndexMap;
+use indexmap::map::raw_entry_v1::{RawEntryApiV1, RawEntryMut};
 use std::collections::HashSet;
+use std::hash::BuildHasher;
 
 use arcstr::ArcStr;
 use obrain_common::types::{LogicalType, Value};
@@ -18,7 +20,7 @@ use super::semantique_agregat::{AggregateSemantics, valeur_sur_ensemble_vide};
 use super::{Operator, OperatorError, OperatorResult};
 use crate::execution::DataChunk;
 use crate::execution::chunk::DataChunkBuilder;
-use crate::execution::vector::{NatureId, ValueVector};
+use crate::execution::vector::{NatureDeCle, ValueVector};
 
 /// State for a single aggregation computation.
 #[derive(Debug, Clone)]
@@ -655,10 +657,10 @@ pub struct GroupKey(Vec<GroupKeyPart>);
 enum GroupKeyPart {
     Null,
     Bool(bool),
-    /// Un entier, ou un identifiant de nœud ou d'arête avec sa nature : groupé
-    /// par sa valeur seule, il ressort dans une colonne de la même nature que
-    /// celle où il a été lu (`WITH r, count(*) AS n RETURN r.p`, obrain#507).
-    Int64(i64, NatureHorsCle),
+    /// Un entier, ou un identifiant de nœud ou d'arête avec sa nature : il ressort
+    /// dans une colonne de la même nature que celle où il a été lu
+    /// (`WITH r, count(*) AS n RETURN r.p`, obrain#507).
+    Int64(i64, NatureDeCle),
     /// Flottant encodé par son motif binaire (`f64::to_bits`), qui est
     /// injectif : le regroupement par bits est donc exact, et la variante
     /// dédiée permet à `ecrire` de RESTITUER la vraie valeur (avant, le
@@ -679,24 +681,6 @@ enum GroupKeyPart {
     /// canonique, mais RESTITUÉE telle quelle. Avant, elle était réduite à sa
     /// chaîne Debug et ressortait en texte (obrain#185).
     Valeur(ValeurDeGroupe),
-}
-
-/// La nature d'un identifiant, retenue À CÔTÉ de la clé de groupe : elle ne
-/// participe ni à l'égalité ni au hachage. Un même identifiant lu dans une
-/// colonne typée puis dans une colonne générique reste donc un seul groupe.
-#[derive(Debug, Clone, Copy)]
-struct NatureHorsCle(Option<NatureId>);
-
-impl PartialEq for NatureHorsCle {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
-}
-
-impl Eq for NatureHorsCle {}
-
-impl std::hash::Hash for NatureHorsCle {
-    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
 }
 
 /// Une valeur de groupe non scalaire : l'égalité et le hachage passent par
@@ -728,7 +712,7 @@ impl GroupKey {
             .iter()
             .map(|&col_idx| {
                 let colonne = chunk.column(col_idx);
-                let nature = NatureHorsCle(colonne.and_then(ValueVector::nature));
+                let nature = NatureDeCle(colonne.and_then(ValueVector::nature));
                 colonne
                     .and_then(|col| col.get_value(row))
                     .map_or(GroupKeyPart::Null, |v| match v {
@@ -757,6 +741,38 @@ impl GroupKey {
         GroupKey(parts)
     }
 
+    /// `autre` est-elle une ligne de ce groupe ? Oui si leurs parties sont égales, à la
+    /// nature près des identifiants dont une colonne ne l'a pas dite.
+    fn rejoint(&self, autre: &Self) -> bool {
+        self.0.len() == autre.0.len()
+            && self.0.iter().zip(&autre.0).all(|(a, b)| match (a, b) {
+                (GroupKeyPart::Int64(x, nature), GroupKeyPart::Int64(y, autre)) => {
+                    x == y && nature.compatible(*autre)
+                }
+                (a, b) => a == b,
+            })
+    }
+
+    /// Prend les natures que `autre`, une ligne du même groupe, est la première à dire.
+    fn retenir_les_natures(&mut self, autre: &Self) {
+        for (a, b) in self.0.iter_mut().zip(&autre.0) {
+            if let (GroupKeyPart::Int64(_, nature), GroupKeyPart::Int64(_, autre)) = (a, b) {
+                nature.retenir(*autre);
+            }
+        }
+    }
+
+    /// Cette clé peut-elle rejoindre les lignes de `builder` sans qu'une nature se perde ?
+    /// Une colonne porte des nœuds ou des arêtes, pas les deux.
+    fn tient_dans(&self, builder: &DataChunkBuilder) -> bool {
+        self.0.iter().enumerate().all(|(i, partie)| match partie {
+            GroupKeyPart::Int64(_, NatureDeCle(nature)) => builder
+                .column(i)
+                .is_none_or(|colonne| colonne.garde_la_nature(*nature)),
+            _ => true,
+        })
+    }
+
     /// Écrit la clé dans les premières colonnes de `builder`, une par partie,
     /// chaque identifiant dans sa nature d'origine.
     fn ecrire(&self, builder: &mut DataChunkBuilder) {
@@ -764,7 +780,7 @@ impl GroupKey {
             let (valeur, nature) = match partie {
                 GroupKeyPart::Null => (Value::Null, None),
                 GroupKeyPart::Bool(b) => (Value::Bool(*b), None),
-                GroupKeyPart::Int64(v, NatureHorsCle(nature)) => (Value::Int64(*v), *nature),
+                GroupKeyPart::Int64(v, NatureDeCle(nature)) => (Value::Int64(*v), *nature),
                 GroupKeyPart::Float64Bits(bits) => (Value::Float64(f64::from_bits(*bits)), None),
                 GroupKeyPart::String(s) => (Value::String(s.clone()), None),
                 GroupKeyPart::Valeur(v) => (v.valeur.clone(), None),
@@ -793,7 +809,7 @@ pub struct HashAggregateOperator {
     /// Whether aggregation is complete.
     aggregation_complete: bool,
     /// Results iterator.
-    results: Option<std::vec::IntoIter<(GroupKey, Vec<AggregateState>)>>,
+    results: Option<std::iter::Peekable<std::vec::IntoIter<(GroupKey, Vec<AggregateState>)>>>,
     /// Profil de spécification de la requête (obrain#196, D4).
     semantics: AggregateSemantics,
 }
@@ -840,19 +856,32 @@ impl HashAggregateOperator {
                 let key = GroupKey::from_row(&chunk, row, &self.group_columns);
 
                 // Get or create aggregate states for this group
-                let states = self.groups.entry(key).or_insert_with(|| {
-                    self.aggregates
-                        .iter()
-                        .map(|agg| {
-                            AggregateState::new(
-                                agg.function,
-                                agg.distinct,
-                                agg.percentile,
-                                agg.separator.as_deref(),
-                            )
-                        })
-                        .collect()
-                });
+                let hash = self.groups.hasher().hash_one(&key);
+                let states = match self
+                    .groups
+                    .raw_entry_mut_v1()
+                    .from_hash(hash, |groupe| groupe.rejoint(&key))
+                {
+                    RawEntryMut::Occupied(mut groupe) => {
+                        groupe.key_mut().retenir_les_natures(&key);
+                        groupe.into_mut()
+                    }
+                    RawEntryMut::Vacant(libre) => {
+                        let states = self
+                            .aggregates
+                            .iter()
+                            .map(|agg| {
+                                AggregateState::new(
+                                    agg.function,
+                                    agg.distinct,
+                                    agg.percentile,
+                                    agg.separator.as_deref(),
+                                )
+                            })
+                            .collect();
+                        libre.insert_hashed_nocheck(hash, key, states).1
+                    }
+                };
 
                 // Update each aggregate
                 for (i, agg) in self.aggregates.iter().enumerate() {
@@ -908,7 +937,7 @@ impl HashAggregateOperator {
 
         // Convert to results iterator (IndexMap::drain takes a range)
         let results: Vec<_> = self.groups.drain(..).collect();
-        self.results = Some(results.into_iter());
+        self.results = Some(results.into_iter().peekable());
 
         Ok(())
     }
@@ -940,7 +969,7 @@ impl Operator for HashAggregateOperator {
             }
             builder.advance_row();
 
-            self.results = Some(Vec::new().into_iter()); // Mark as done
+            self.results = Some(Vec::new().into_iter().peekable()); // Mark as done
             return Ok(Some(builder.finish()));
         }
 
@@ -950,7 +979,9 @@ impl Operator for HashAggregateOperator {
 
         let mut builder = DataChunkBuilder::with_capacity(&self.output_schema, 2048);
 
-        for (key, states) in results.by_ref() {
+        while let Some((key, states)) =
+            results.next_if(|(key, _)| builder.row_count() == 0 || key.tient_dans(&builder))
+        {
             // Output group key columns
             key.ecrire(&mut builder);
 
