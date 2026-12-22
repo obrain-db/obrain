@@ -389,9 +389,18 @@ impl super::Planner {
     pub(super) fn plan_apply(&self, apply: &ApplyOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
         let (outer_op, outer_columns) = self.plan_operator(&apply.input)?;
 
+        // Dans le sous-plan, un nom importé désigne ce qu'il désigne dehors.
+        let dehors = self.genres_visibles(&apply.input);
+        let planifier_dedans = || {
+            let avant = self.genres_importes.replace(dehors);
+            let planifie = self.plan_operator(&apply.subplan);
+            *self.genres_importes.borrow_mut() = avant;
+            planifie
+        };
+
         if apply.shared_variables.is_empty() {
             // Uncorrelated Apply
-            let (inner_op, inner_columns) = self.plan_operator(&apply.subplan)?;
+            let (inner_op, inner_columns) = planifier_dedans()?;
             // Inner subquery RETURN materializes values (PropertyAccess, NodeResolve,
             // aggregates, etc.), so all its output columns are scalar.
             for col in &inner_columns {
@@ -428,7 +437,7 @@ impl super::Planner {
         // Set the parameter state so the inner plan's ParameterScan can find it
         *self.correlated_param_state.borrow_mut() = Some(std::sync::Arc::clone(&param_state));
 
-        let (inner_op, inner_columns) = self.plan_operator(&apply.subplan)?;
+        let (inner_op, inner_columns) = planifier_dedans()?;
 
         // Clear the parameter state after planning the inner operator
         *self.correlated_param_state.borrow_mut() = None;
