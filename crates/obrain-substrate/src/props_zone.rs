@@ -1787,14 +1787,15 @@ impl PropsZone {
     /// [`Self::get_latest_for_key`] would return.
     ///
     /// Semantics:
-    /// - Pages walked `head` (newest) → tail (oldest).
-    /// - Within a page, append-order cursor; LAST match per key wins.
-    /// - Once a key is decided by the first page that mentions it
-    ///   (live or tombstone), older pages cannot overwrite it.
-    /// - `live` receives keys whose latest entry is a live value.
-    ///   `tombstoned` receives keys whose latest entry is a tombstone.
+    /// - The winner of each key is decided by the ONE rule both readers
+    ///   share (#500, stated above `est_plus_recente`): highest stamp, and
+    ///   chain order only between entries that carry the same stamp or none.
+    /// - `live` receives keys whose current entry is a live value.
+    ///   `tombstoned` receives keys whose current entry is a tombstone.
     /// - A key present in `tombstoned` is NOT in `live` (the two sets
     ///   are disjoint).
+    /// - A key ALREADY present in `live` or `tombstoned` on entry is left
+    ///   untouched: the caller has decided it from a higher-priority source.
     ///
     /// Cost: `O(num_pages × entries_per_page)`. Typical chain on a
     /// well-populated node: 1-3 pages, ≤ 100 entries → ~5-10 μs.
@@ -1825,50 +1826,66 @@ impl PropsZone {
         live: &mut FxHashMap<u16, PropertyEntry>,
         tombstoned: &mut FxHashSet<u16>,
     ) -> SubstrateResult<()> {
+        // L'entrée courante de chaque clé, avec le rang de l'unité d'où elle
+        // vient (0 = tête). Le rang dit laquelle des deux comparaisons
+        // appliquer : voir le pavé de `est_plus_recente`.
+        let mut courantes: FxHashMap<u16, (u32, PropertyEntry)> = FxHashMap::default();
         let mut cur = head;
+        let mut rang = 0u32;
         while let Some(addr) = cur {
             let Some((cursor, next)) = self.unite_cursor(addr)? else {
                 break;
             };
-            // Within this unit, build a "latest per key" map. Cursor
-            // yields oldest → newest, so later writes overwrite.
-            let mut latest_in_page: FxHashMap<u16, PropertyEntry> = FxHashMap::default();
             for entry in cursor {
                 let e = entry.map_err(|e| {
                     SubstrateError::WalBadFrame(format!(
                         "collect_live_props_by_key: decode error on unit {addr:#x}: {e}"
                     ))
                 })?;
-                // Only adopt a key that has not been claimed by a
-                // newer page already.
-                if !live.contains_key(&e.prop_key) && !tombstoned.contains(&e.prop_key) {
-                    latest_in_page.insert(e.prop_key, e);
-                }
-            }
-            for (k, e) in latest_in_page {
-                if e.is_tombstone() {
-                    tombstoned.insert(k);
-                } else {
-                    live.insert(k, e);
+                match courantes.get_mut(&e.prop_key) {
+                    None => {
+                        courantes.insert(e.prop_key, (rang, e));
+                    }
+                    Some(tenue) => {
+                        let remplace = if tenue.0 == rang {
+                            Self::est_plus_recente(&e, Some(&tenue.1))
+                        } else {
+                            Self::domine_strictement(&e, &tenue.1)
+                        };
+                        if remplace {
+                            *tenue = (rang, e);
+                        }
+                    }
                 }
             }
             cur = if next == 0 { None } else { Some(next) };
+            rang += 1;
+        }
+        for (k, (_, e)) in courantes {
+            // Une clé que l'appelant a déjà tranchée reste la sienne.
+            if live.contains_key(&k) || tombstoned.contains(&k) {
+                continue;
+            }
+            if e.is_tombstone() {
+                tombstoned.insert(k);
+            } else {
+                live.insert(k, e);
+            }
         }
         Ok(())
     }
 
-    /// T17c Step 3c — Resolve the latest entry (live or tombstone) for
+    /// T17c Step 3c — Resolve the current entry (live or tombstone) for
     /// `prop_key` on the chain rooted at `head`, following **LWW
-    /// semantics** over the chain ordering:
+    /// semantics**:
     ///
-    /// - Pages are scanned from `head` (newest page) toward the tail
-    ///   (oldest page).
-    /// - Within each page, the cursor iterates entries in append order
-    ///   (oldest → newest within the page); the last matching entry in
-    ///   the page wins.
-    /// - The first page that contains any match for `prop_key` decides
-    ///   the result; older pages are not consulted (any write on a
-    ///   newer page shadows older writes for the same key).
+    /// - The whole chain is scanned, from `head` (newest unit) toward the
+    ///   tail (oldest unit); within a unit, in append order.
+    /// - The entry with the highest stamp wins (the full rule is stated
+    ///   above `est_plus_recente`).
+    /// - Between entries that carry the same stamp, or no stamp at all (a
+    ///   base written before #413), chain order decides: the unit closest
+    ///   to the head, then the last entry appended in that unit.
     ///
     /// Returns:
     /// - `Ok(Some(entry))` when a match is found. The caller inspects
@@ -1888,22 +1905,60 @@ impl PropsZone {
         self.get_latest_for_key_unite(Self::tete_legacy_u64(head), prop_key)
     }
 
-    /// Variante unité-aware de [`Self::get_latest_for_key`] — `head` est
-    /// l'adresse brute (page legacy ou slot packé).
-    /// Comparaison LWW de deux entrées de propriété : une estampillée (auteur +
-    /// horloge HLC) domine une non estampillée ; deux estampillées se comparent
-    /// par (horloge, auteur) — l'horloge HLC d'abord (ordre causal), l'auteur
-    /// départage les écritures concurrentes à horloge égale ; deux non
-    /// estampillées suivent l'ordre de chaîne.
+    // ── Quelle entrée d'une clé est courante ? UNE règle, deux lecteurs ──────
+    //
+    // `get_latest_for_key_unite` (une clé) et `collect_live_props_by_key_unite`
+    // (toutes les clés) appliquent la même règle (#500) :
+    //
+    // 1. une entrée estampillée (auteur + horloge HLC) l'emporte sur une non
+    //    estampillée ;
+    // 2. entre deux estampillées, la plus haute (horloge, auteur) l'emporte :
+    //    l'horloge d'abord (ordre causal), l'auteur départage les écritures
+    //    concurrentes à horloge égale ;
+    // 3. à égalité — même estampille, ou deux entrées sans estampille — c'est
+    //    l'ordre de chaîne qui décide : l'unité la plus proche de la tête,
+    //    puis la dernière entrée ajoutée dans cette unité.
+    //
+    // Le parcours va de la tête (récente) vers la queue (ancienne), et dans
+    // une unité de l'entrée la plus ancienne à la plus récente. La règle 3 se
+    // lit donc en deux temps :
+    //
+    // - DANS une unité, une entrée remplace celle qu'on tenait, sauf si
+    //   celle-ci la domine strictement : `est_plus_recente` ;
+    // - ENTRE unités, on remonte vers le passé : une unité plus ancienne ne
+    //   l'emporte que si elle domine strictement : `domine_strictement`.
+    //
+    // Avant #500 la lecture ponctuelle appliquait `est_plus_recente` d'un bout
+    // à l'autre de la chaîne. Sur une base sans estampilles, une vieille page
+    // recouvrait donc la page de tête : `get_node_property` rendait la valeur
+    // PRÉCÉDENTE d'une clé réécrite après débordement, et une clé effacée
+    // ressuscitait (mesuré sur `fc29796c`). La collecte, elle, ne lisait pas
+    // les estampilles du tout.
+
+    /// Dans une même unité : `a`, ajoutée APRÈS `b`, la remplace-t-elle ?
+    /// Oui, sauf si `b` la domine strictement. À estampille égale la dernière
+    /// ajoutée gagne, comme entre deux entrées non estampillées.
     fn est_plus_recente(a: &PropertyEntry, b: Option<&PropertyEntry>) -> bool {
         let Some(b) = b else {
             return true;
         };
         match (a.auteur, a.horloge, b.auteur, b.horloge) {
-            (Some(aa), Some(ah), Some(ba), Some(bh)) => (ah, aa) > (bh, ba),
+            (Some(aa), Some(ah), Some(ba), Some(bh)) => (ah, aa) >= (bh, ba),
             (Some(_), Some(_), None, None) => true,
             (None, None, Some(_), Some(_)) => false,
             (None, None, None, None) => true,
+            _ => false,
+        }
+    }
+
+    /// Entre deux unités : `a`, lue dans une unité PLUS ANCIENNE que celle de
+    /// `b`, l'emporte-t-elle ? Seulement si son estampille est strictement
+    /// supérieure, ou si elle est estampillée et `b` ne l'est pas. À égalité,
+    /// l'unité la plus proche de la tête garde la main.
+    fn domine_strictement(a: &PropertyEntry, b: &PropertyEntry) -> bool {
+        match (a.auteur, a.horloge, b.auteur, b.horloge) {
+            (Some(aa), Some(ah), Some(ba), Some(bh)) => (ah, aa) > (bh, ba),
+            (Some(_), Some(_), None, None) => true,
             _ => false,
         }
     }
@@ -1919,17 +1974,65 @@ impl PropsZone {
         head: Option<u64>,
         prop_key: u16,
     ) -> SubstrateResult<Option<PropertyEntry>> {
+        self.parcourir_pour_cle(head, prop_key, |_| {})
+    }
+
+    /// (#500) Ce qu'une écriture de `prop_key` doit savoir de la chaîne avant
+    /// de signer, en UN parcours : l'estampille de l'entrée courante de la clé
+    /// (celle que les lecteurs rendent, donc celle qu'il faut dominer), et la
+    /// plus haute estampille de la chaîne, toutes clés confondues (celle que
+    /// l'horloge de l'écrivain doit avoir observée pour ne plus avoir à relire
+    /// cette chaîne).
+    pub(crate) fn estampilles_a_dominer(
+        &self,
+        head: Option<u64>,
+        prop_key: u16,
+    ) -> SubstrateResult<EstampillesADominer> {
+        let mut plus_haute: Option<u64> = None;
+        let courante = self.parcourir_pour_cle(head, prop_key, |e| {
+            if let Some(h) = e.horloge {
+                plus_haute = Some(plus_haute.map_or(h, |p| p.max(h)));
+            }
+        })?;
+        Ok(EstampillesADominer {
+            plus_haute_de_la_chaine: plus_haute,
+            courante_de_la_cle: courante.and_then(|e| e.horloge),
+        })
+    }
+
+    /// Parcourt TOUTE la chaîne et rend l'entrée courante de `prop_key` selon
+    /// la règle énoncée plus haut ; `voir` reçoit chaque entrée décodée, toutes
+    /// clés confondues.
+    fn parcourir_pour_cle(
+        &self,
+        head: Option<u64>,
+        prop_key: u16,
+        mut voir: impl FnMut(&PropertyEntry),
+    ) -> SubstrateResult<Option<PropertyEntry>> {
         let mut cur = head;
         let mut meilleure: Option<PropertyEntry> = None;
         while let Some(addr) = cur {
             let Some((cursor, next)) = self.unite_cursor(addr)? else {
                 break;
             };
+            // Dans l'unité : ordre d'ajout, la dernière entrée non dominée gagne.
+            let mut de_l_unite: Option<PropertyEntry> = None;
             for entry in cursor {
                 let e = entry.map_err(|e| Self::erreur_decode_unite(addr, e))?;
-                if e.prop_key == prop_key && Self::est_plus_recente(&e, meilleure.as_ref()) {
-                    meilleure = Some(e);
+                voir(&e);
+                if e.prop_key == prop_key && Self::est_plus_recente(&e, de_l_unite.as_ref()) {
+                    de_l_unite = Some(e);
                 }
+            }
+            // Entre unités : celle-ci est plus ancienne que tout ce qu'on
+            // tient ; elle ne l'emporte que par une estampille strictement
+            // supérieure.
+            if let Some(e) = de_l_unite
+                && meilleure
+                    .as_ref()
+                    .is_none_or(|m| Self::domine_strictement(&e, m))
+            {
+                meilleure = Some(e);
             }
             cur = if next == 0 { None } else { Some(next) };
         }
@@ -2137,6 +2240,17 @@ impl PropsZone {
     }
 }
 
+/// (#500) Les deux estampilles qu'une écriture consulte avant de signer —
+/// voir [`PropsZone::estampilles_a_dominer`]. Horloges HLC telles que stockées
+/// (`Estampille::pack`), `None` quand rien n'est estampillé.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EstampillesADominer {
+    /// La plus haute de toute la chaîne, toutes clés confondues.
+    pub(crate) plus_haute_de_la_chaine: Option<u64>,
+    /// Celle de l'entrée courante de la clé écrite.
+    pub(crate) courante_de_la_cle: Option<u64>,
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -2187,6 +2301,400 @@ mod tests {
         let autre = PropertyEntry::new_stamped(1, PropertyValue::I64(0), 5, 1);
         assert!(!PropsZone::est_plus_recente(&mixte, Some(&autre)));
         assert!(!PropsZone::est_plus_recente(&autre, Some(&mixte)));
+    }
+
+    // ── #334 : réordonnancement exhaustif ────────────────────────────────────
+    //
+    // L'issue #334 le pose comme « la seule preuve fiable d'un semi-treillis » :
+    // rejouer les MÊMES écritures estampillées dans TOUS les ordres et vérifier
+    // que l'état lu ne change pas. `est_plus_recente` n'est éprouvé plus haut
+    // que par paires ; ici chaque jeu passe par toutes ses permutations, et
+    // l'état est lu comme le lit le store.
+    //
+    // Non couvert : une chaîne qui déborde sur plusieurs pages (les jeux
+    // tiennent dans une page), et les entrées non estampillées, dont l'ordre de
+    // chaîne est la règle voulue.
+
+    /// Toutes les permutations de `0..n` (algorithme de Heap, itératif).
+    fn permutations(n: usize) -> Vec<Vec<usize>> {
+        let mut courante: Vec<usize> = (0..n).collect();
+        let mut sorties = vec![courante.clone()];
+        let mut compteurs = vec![0usize; n];
+        let mut i = 0;
+        while i < n {
+            if compteurs[i] < i {
+                let j = if i % 2 == 0 { 0 } else { compteurs[i] };
+                courante.swap(j, i);
+                sorties.push(courante.clone());
+                compteurs[i] += 1;
+                i = 0;
+            } else {
+                compteurs[i] = 0;
+                i += 1;
+            }
+        }
+        sorties
+    }
+
+    #[test]
+    fn permutations_rend_n_factorielle_ordres_distincts() {
+        for (n, attendu) in [(1usize, 1usize), (2, 2), (3, 6), (4, 24)] {
+            let toutes = permutations(n);
+            let distinctes: std::collections::HashSet<&Vec<usize>> = toutes.iter().collect();
+            assert_eq!(toutes.len(), attendu, "n = {n}");
+            assert_eq!(distinctes.len(), attendu, "n = {n} : doublons");
+        }
+    }
+
+    /// Ce qu'un lecteur voit de la clé : sa valeur, ou `None` si elle est effacée.
+    type Vue = Option<PropertyValue>;
+
+    /// Jeux d'écritures de la clé 1, avec la vue attendue : celle de l'écriture
+    /// de plus haute estampille (horloge d'abord, auteur ensuite).
+    fn jeux_334() -> Vec<(&'static str, Vec<PropertyEntry>, Vue)> {
+        let pose = |valeur: i64, auteur: u64, horloge: u64| {
+            PropertyEntry::new_stamped(1, PropertyValue::I64(valeur), auteur, horloge)
+        };
+        let efface =
+            |auteur: u64, horloge: u64| PropertyEntry::tombstone_stamped(1, auteur, horloge);
+        vec![
+            (
+                "une valeur vivante gagne",
+                vec![pose(10, 1, 5), pose(20, 2, 7), efface(1, 6), pose(30, 2, 4)],
+                Some(PropertyValue::I64(20)),
+            ),
+            (
+                "un effacement gagne",
+                vec![pose(10, 1, 5), efface(2, 9), pose(20, 2, 7), pose(30, 1, 4)],
+                None,
+            ),
+            (
+                "à horloge égale, l'auteur départage",
+                vec![pose(10, 1, 7), pose(20, 2, 7), pose(30, 9, 3)],
+                Some(PropertyValue::I64(20)),
+            ),
+        ]
+    }
+
+    /// Pose `ecritures` dans l'ordre `ordre` sur une chaîne neuve, rend sa tête.
+    fn chaine_dans_l_ordre(
+        pz: &mut PropsZone,
+        proprietaire: u32,
+        ecritures: &[PropertyEntry],
+        ordre: &[usize],
+    ) -> Option<u32> {
+        let mut tete = None;
+        for &i in ordre {
+            tete = Some(pz.append_entry(proprietaire, tete, &ecritures[i]).unwrap());
+        }
+        tete
+    }
+
+    /// #334 — la lecture ponctuelle (`get_latest_for_key`) rend l'écriture de
+    /// plus haute estampille, quel que soit l'ordre d'arrivée : 54 ordres sur
+    /// trois jeux, effacement et égalité d'horloge compris.
+    #[test]
+    fn la_lecture_ponctuelle_ne_depend_pas_de_l_ordre_d_arrivee() {
+        let (_sf, mut pz) = open_zone();
+        let mut proprietaire = 0u32;
+        for (nom, ecritures, attendue) in jeux_334() {
+            for ordre in permutations(ecritures.len()) {
+                proprietaire += 1;
+                let tete = chaine_dans_l_ordre(&mut pz, proprietaire, &ecritures, &ordre);
+                let lue: Vue = pz
+                    .get_latest_for_key(tete, 1)
+                    .unwrap()
+                    .filter(|e| !e.is_tombstone())
+                    .map(|e| e.value);
+                assert_eq!(lue, attendue, "{nom} — ordre d'arrivée {ordre:?}");
+            }
+        }
+    }
+
+    /// #500 — la collecte par clé (`collect_live_props_by_key`, le chemin de
+    /// `get_node`) rend la même vue que la lecture ponctuelle, quel que soit
+    /// l'ordre d'arrivée. Avant #500 elle gardait la dernière entrée dans
+    /// l'ordre de CHAÎNE sans lire les estampilles : sur ces mêmes jeux, 40
+    /// ordres sur 54 rendaient une autre vue (mesuré sur `fc29796c`).
+    #[test]
+    fn la_collecte_par_cle_ne_depend_pas_de_l_ordre_d_arrivee() {
+        let (_sf, mut pz) = open_zone();
+        let mut proprietaire = 0u32;
+        let mut ecarts = Vec::new();
+        for (nom, ecritures, attendue) in jeux_334() {
+            for ordre in permutations(ecritures.len()) {
+                proprietaire += 1;
+                let tete = chaine_dans_l_ordre(&mut pz, proprietaire, &ecritures, &ordre);
+                let mut vivantes = FxHashMap::default();
+                let mut effacees = FxHashSet::default();
+                pz.collect_live_props_by_key(tete, &mut vivantes, &mut effacees)
+                    .unwrap();
+                let lue: Vue = vivantes.get(&1).map(|e| e.value.clone());
+                if lue != attendue {
+                    ecarts.push(format!("{nom} — ordre {ordre:?} : lu {lue:?}"));
+                }
+            }
+        }
+        assert!(
+            ecarts.is_empty(),
+            "{} ordres sur {proprietaire} rendent une autre vue que celle de la plus haute \
+             estampille :\n{}",
+            ecarts.len(),
+            ecarts.join("\n")
+        );
+    }
+
+    // ── #500 : l'ordre de chaîne, là où les estampilles ne tranchent pas ─────
+
+    /// Remplit la chaîne de `proprietaire` d'entrées de clés ≥ 1000 jusqu'à ce
+    /// que sa tête change : l'entrée suivante ira dans une unité neuve.
+    fn deborder(pz: &mut PropsZone, proprietaire: u32, tete: Option<u32>) -> Option<u32> {
+        let depart = tete;
+        let mut tete = tete;
+        let mut cle = 1000u16;
+        while tete == depart {
+            let remplissage = PropertyEntry::new(cle, PropertyValue::I64(0));
+            tete = Some(pz.append_entry(proprietaire, tete, &remplissage).unwrap());
+            cle += 1;
+        }
+        tete
+    }
+
+    /// La vue d'une clé par les DEUX lecteurs ; ils doivent s'accorder.
+    fn vue_des_deux_lecteurs(pz: &PropsZone, tete: Option<u32>, cle: u16) -> Vue {
+        let ponctuelle: Vue = pz
+            .get_latest_for_key(tete, cle)
+            .unwrap()
+            .filter(|e| !e.is_tombstone())
+            .map(|e| e.value);
+        let mut vivantes = FxHashMap::default();
+        let mut effacees = FxHashSet::default();
+        pz.collect_live_props_by_key(tete, &mut vivantes, &mut effacees)
+            .unwrap();
+        let collectee: Vue = vivantes.get(&cle).map(|e| e.value.clone());
+        assert_eq!(
+            ponctuelle, collectee,
+            "clé {cle} : la lecture ponctuelle et la collecte ne rendent pas la même vue"
+        );
+        ponctuelle
+    }
+
+    /// Base d'avant #413 : aucune estampille. Une clé réécrite après le
+    /// débordement de sa page se lit dans la page de TÊTE. Avant #500 la
+    /// lecture ponctuelle rendait la valeur de la vieille page : 10 au lieu de
+    /// 20 (mesuré sur `fc29796c`).
+    #[test]
+    fn sans_estampille_la_page_de_tete_l_emporte_sur_la_vieille_page() {
+        let (_sf, mut pz) = open_zone();
+        let mut tete = None;
+        tete = Some(
+            pz.append_entry(1, tete, &PropertyEntry::new(1, PropertyValue::I64(10)))
+                .unwrap(),
+        );
+        let premiere = tete;
+        tete = deborder(&mut pz, 1, tete);
+        assert_ne!(
+            tete, premiere,
+            "montage : la chaîne doit tenir sur deux pages"
+        );
+        tete = Some(
+            pz.append_entry(1, tete, &PropertyEntry::new(1, PropertyValue::I64(20)))
+                .unwrap(),
+        );
+        assert_eq!(
+            vue_des_deux_lecteurs(&pz, tete, 1),
+            Some(PropertyValue::I64(20))
+        );
+    }
+
+    /// Même montage, la réécriture en tête est un effacement : la clé reste
+    /// effacée. Avant #500 la lecture ponctuelle la ressuscitait.
+    #[test]
+    fn sans_estampille_un_effacement_en_tete_ne_ressuscite_pas_la_cle() {
+        let (_sf, mut pz) = open_zone();
+        let mut tete = None;
+        tete = Some(
+            pz.append_entry(1, tete, &PropertyEntry::new(1, PropertyValue::I64(10)))
+                .unwrap(),
+        );
+        tete = deborder(&mut pz, 1, tete);
+        let mut effacement = PropertyEntry::new(1, PropertyValue::Null);
+        effacement.flags = crate::page::ENTRY_FLAG_TOMBSTONE;
+        tete = Some(pz.append_entry(1, tete, &effacement).unwrap());
+        assert_eq!(vue_des_deux_lecteurs(&pz, tete, 1), None);
+        assert!(
+            pz.get_latest_for_key(tete, 1)
+                .unwrap()
+                .is_some_and(|e| e.is_tombstone()),
+            "l'effacement doit être rendu comme tel, pas comme une absence"
+        );
+    }
+
+    /// Migration ordinaire : une valeur sans estampille en vieille page, sa
+    /// réécriture estampillée en tête. Et le cas inverse, que seul un montage
+    /// produit : l'estampillée l'emporte même depuis la vieille page.
+    #[test]
+    fn une_estampillee_l_emporte_sur_une_non_estampillee_ou_qu_elle_soit() {
+        let (_sf, mut pz) = open_zone();
+        let nue = |v: i64| PropertyEntry::new(1, PropertyValue::I64(v));
+        let signee = |v: i64| PropertyEntry::new_stamped(1, PropertyValue::I64(v), 7, 50);
+
+        let mut tete = Some(pz.append_entry(1, None, &nue(10)).unwrap());
+        tete = deborder(&mut pz, 1, tete);
+        tete = Some(pz.append_entry(1, tete, &signee(20)).unwrap());
+        assert_eq!(
+            vue_des_deux_lecteurs(&pz, tete, 1),
+            Some(PropertyValue::I64(20))
+        );
+
+        let mut tete = Some(pz.append_entry(2, None, &signee(20)).unwrap());
+        tete = deborder(&mut pz, 2, tete);
+        tete = Some(pz.append_entry(2, tete, &nue(10)).unwrap());
+        assert_eq!(
+            vue_des_deux_lecteurs(&pz, tete, 1),
+            Some(PropertyValue::I64(20))
+        );
+    }
+
+    /// À estampille strictement égale — un lot qui porte deux fois la même
+    /// clé signe ses entrées d'une seule estampille — l'ordre de chaîne
+    /// décide : la dernière ajoutée dans l'unité, puis l'unité de tête.
+    #[test]
+    fn a_estampille_egale_l_ordre_de_chaine_decide() {
+        let (_sf, mut pz) = open_zone();
+        let signee = |v: i64| PropertyEntry::new_stamped(1, PropertyValue::I64(v), 7, 50);
+
+        // Dans une même unité.
+        let mut tete = Some(pz.append_entry(1, None, &signee(10)).unwrap());
+        tete = Some(pz.append_entry(1, tete, &signee(20)).unwrap());
+        assert_eq!(
+            vue_des_deux_lecteurs(&pz, tete, 1),
+            Some(PropertyValue::I64(20))
+        );
+
+        // Sur deux unités.
+        let mut tete = Some(pz.append_entry(2, None, &signee(10)).unwrap());
+        tete = deborder(&mut pz, 2, tete);
+        tete = Some(pz.append_entry(2, tete, &signee(20)).unwrap());
+        assert_eq!(
+            vue_des_deux_lecteurs(&pz, tete, 1),
+            Some(PropertyValue::I64(20))
+        );
+    }
+
+    /// Une estampille plus haute l'emporte depuis une VIEILLE page : c'est ce
+    /// qui distingue la règle d'un simple ordre de chaîne, et ce que la
+    /// collecte ne faisait pas.
+    #[test]
+    fn une_estampille_plus_haute_l_emporte_depuis_une_vieille_page() {
+        let (_sf, mut pz) = open_zone();
+        let haute = PropertyEntry::new_stamped(1, PropertyValue::I64(10), 7, 90);
+        let basse = PropertyEntry::new_stamped(1, PropertyValue::I64(20), 7, 50);
+        let mut tete = Some(pz.append_entry(1, None, &haute).unwrap());
+        tete = deborder(&mut pz, 1, tete);
+        tete = Some(pz.append_entry(1, tete, &basse).unwrap());
+        assert_eq!(
+            vue_des_deux_lecteurs(&pz, tete, 1),
+            Some(PropertyValue::I64(10))
+        );
+    }
+
+    /// Une clé que l'appelant a déjà tranchée (carte préremplie) n'est pas
+    /// rouverte par la collecte : contrat conservé.
+    #[test]
+    fn la_collecte_ne_rouvre_pas_une_cle_deja_tranchee() {
+        let (_sf, mut pz) = open_zone();
+        let mut tete = Some(
+            pz.append_entry(1, None, &PropertyEntry::new(1, PropertyValue::I64(10)))
+                .unwrap(),
+        );
+        tete = Some(
+            pz.append_entry(1, tete, &PropertyEntry::new(2, PropertyValue::I64(20)))
+                .unwrap(),
+        );
+        tete = Some(
+            pz.append_entry(1, tete, &PropertyEntry::new(3, PropertyValue::I64(30)))
+                .unwrap(),
+        );
+        let mut vivantes = FxHashMap::default();
+        let mut effacees = FxHashSet::default();
+        vivantes.insert(1u16, PropertyEntry::new(1, PropertyValue::I64(-1)));
+        effacees.insert(2u16);
+        pz.collect_live_props_by_key(tete, &mut vivantes, &mut effacees)
+            .unwrap();
+        assert_eq!(vivantes[&1].value, PropertyValue::I64(-1));
+        assert!(!vivantes.contains_key(&2) && effacees.contains(&2));
+        assert_eq!(vivantes[&3].value, PropertyValue::I64(30));
+    }
+
+    /// Les deux lecteurs sur des chaînes TIRÉES AU HASARD : entrées signées ou
+    /// non, effacements, estampilles répétées, chaînes de une à plusieurs
+    /// pages. Pour chaque clé, la collecte doit rendre exactement l'entrée que
+    /// rend la lecture ponctuelle. Générateur congruentiel à graine fixe : le
+    /// test est déterministe et rejouable.
+    #[test]
+    fn les_deux_lecteurs_s_accordent_sur_des_chaines_tirees_au_hasard() {
+        let mut etat = 0x5EED_0500_u64;
+        let mut tirer = |borne: u64| {
+            etat = etat
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (etat >> 33) % borne
+        };
+        let (_sf, mut pz) = open_zone();
+        let mut chaines_longues = 0;
+        for proprietaire in 1..=200u32 {
+            let longueur = 1 + tirer(700);
+            let premiere = {
+                let e = PropertyEntry::new(1, PropertyValue::I64(-1));
+                Some(pz.append_entry(proprietaire, None, &e).unwrap())
+            };
+            let mut tete = premiere;
+            for n in 0..longueur {
+                let cle = 1 + tirer(6) as u16;
+                let valeur = PropertyValue::I64(n as i64);
+                let entree = match tirer(10) {
+                    0..=2 => PropertyEntry::new(cle, valeur),
+                    3 => {
+                        let mut t = PropertyEntry::new(cle, PropertyValue::Null);
+                        t.flags = crate::page::ENTRY_FLAG_TOMBSTONE;
+                        t
+                    }
+                    4 => PropertyEntry::tombstone_stamped(cle, 1 + tirer(3), 1 + tirer(8)),
+                    _ => PropertyEntry::new_stamped(cle, valeur, 1 + tirer(3), 1 + tirer(8)),
+                };
+                tete = Some(pz.append_entry(proprietaire, tete, &entree).unwrap());
+            }
+            if tete != premiere {
+                chaines_longues += 1;
+            }
+            let mut vivantes = FxHashMap::default();
+            let mut effacees = FxHashSet::default();
+            pz.collect_live_props_by_key(tete, &mut vivantes, &mut effacees)
+                .unwrap();
+            for cle in 1..=6u16 {
+                let ponctuelle = pz.get_latest_for_key(tete, cle).unwrap();
+                match ponctuelle {
+                    None => assert!(
+                        !vivantes.contains_key(&cle) && !effacees.contains(&cle),
+                        "chaîne {proprietaire}, clé {cle} : absente en ponctuel, présente en collecte"
+                    ),
+                    Some(e) if e.is_tombstone() => assert!(
+                        effacees.contains(&cle) && !vivantes.contains_key(&cle),
+                        "chaîne {proprietaire}, clé {cle} : effacée en ponctuel, pas en collecte"
+                    ),
+                    Some(e) => assert_eq!(
+                        vivantes.get(&cle),
+                        Some(&e),
+                        "chaîne {proprietaire}, clé {cle} : entrées différentes"
+                    ),
+                }
+            }
+        }
+        assert!(
+            chaines_longues >= 50,
+            "montage : trop peu de chaînes de plusieurs pages ({chaines_longues})"
+        );
     }
 
     #[test]
