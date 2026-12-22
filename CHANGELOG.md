@@ -189,6 +189,19 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   d'un écrivain unitaire). Reste hors garantie : la même entité écrite par deux
   processus (voir `docs/LIMITES-v0.0.1.md`).
 
+### Un filtre reste au-dessus de la clause qui lie ses variables (obrain#528)
+
+- **Corrigé, optimiseur** : `MATCH p = … WHERE length(p) …` rendait presque toujours zéro
+  ligne, en Cypher et en GQL, sans erreur. `length(p)` se lit dans une colonne que le
+  déplacement des filtres ne rattachait pas au chemin `p` : le filtre descendait sous la
+  clause qui la pose.
+- **Corrigé, optimiseur** : un `MATCH` sur une clé posé après un `UNWIND`, un `OPTIONAL
+  MATCH`, un `CALL { }` ou un `shortestPath` devient une jointure. Un `WHERE` qui compare
+  les deux côtés (`WHERE d.x = u`) descendait dans le second, où la valeur du premier
+  n'existe pas, et la requête ne rendait rien. Un côté ne reçoit plus un filtre que s'il
+  lie toutes ses variables.
+- **Changement visible** : ces requêtes rendent désormais leurs lignes.
+
 ### Index spatial en GQL (PR #282)
 
 - **Nouveau, GQL** : `point(lon, lat)` et `distance(a, b)` (mètres, haversine) ;
