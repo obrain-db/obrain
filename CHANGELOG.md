@@ -195,6 +195,8 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   essaie ensuite comme nœud, puis comme arête. Les colonnes se recopient
   maintenant par `ValueVector::copy_row_to`, et une colonne prend la nature des
   identifiants qu'elle REÇOIT, quel que soit son type déclaré.
+- **Groupes et `DISTINCT`** : un nœud et une arête de même numéro sont deux clés,
+  et l'ordre des lots ne décide plus de la nature d'un groupe.
 - **Changement d'API** : `ValueVector::copy_row_to` pousse exactement une valeur
   par appel (NULL pour une ligne hors de la colonne) ; `push_node_id` et
   `push_edge_id` n'abandonnent plus une valeur posée dans une colonne d'un autre
