@@ -528,6 +528,15 @@ fn un_nom_d_utilisateur_en_collision_avec_un_nom_frais_garde_sa_valeur() {
         regler(plan);
         assert_eq!(lignes(&db, requete), attendu, "plan {plan:?}\n{requete}");
     }
+    // Preuve causale : forcé, le plan corrélé est bien celui qui s'applique (une
+    // ligne de gauche rejouée) ; sans cela le test ne couvrirait que la jointure.
+    // Attendu écrit à la main, non exécuté.
+    regler(Plan::Correle);
+    let (resultat, rejeux) = travail(&db, requete);
+    assert_eq!(resultat, attendu);
+    assert_eq!(rejeux.0, 1, "corrélé forcé : une ligne de gauche rejouée");
+    regler(Plan::Hachage);
+    assert_eq!(travail(&db, requete).1, (0, 0), "hachage : aucun rejeu");
     regler(Plan::Auto);
 }
 
