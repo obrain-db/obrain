@@ -611,6 +611,9 @@ pub enum EdgeDirection {
 pub struct WhereClause {
     /// The filter expression.
     pub expression: Expression,
+    /// Written `FILTER`: a statement of its own, which filters the rows. A `WHERE` that
+    /// follows an `OPTIONAL MATCH` is part of its pattern.
+    pub filter: bool,
     /// Source span.
     pub span: Option<SourceSpan>,
 }

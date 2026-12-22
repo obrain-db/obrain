@@ -371,6 +371,23 @@ EXISTS { MATCH (a)-[:R]->(b) WHERE b.x = c.x }` ne trouvait rien, sans erreur.
   relation, comme un `MATCH` (#182).
 - **Reste ouvert** : `VALUE { … }` de GQL (#525).
 
+### Le `WHERE` d'un `OPTIONAL MATCH` ne retire plus de lignes (obrain#509)
+
+Ce `WHERE` fait partie du motif optionnel : sans correspondance qui le satisfasse, la ligne
+de gauche reste, complétée de NULL. Ce n'était vrai que s'il ne lisait que des variables
+neuves du motif. `MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b) WHERE a.city = 'NYC'` perdait les
+`a` d'une autre ville, sans erreur.
+
+- **Corrigé, Cypher et GQL** : le motif et son `WHERE` se traduisent ensemble. S'ils lisent
+  une variable de la ligne que le motif ne lie pas, ils sont joués pour chaque ligne.
+- **Corrigé** : une propriété du motif qui vient de la ligne (`OPTIONAL MATCH
+  (a)-[:R]->(b {x: c.x})`) trouve ses nœuds, et une compréhension de motif de ce `WHERE`
+  peut partir d'une variable de gauche, ce qui était refusé.
+- **Changement visible** : une requête qui comptait sur l'ancien filtre rend plus de lignes.
+  L'écrire dans un `WITH … WHERE`, ou en GQL dans un `FILTER`, qui reste un filtre de lignes.
+- **Plus rapide** : `OPTIONAL MATCH (z:Y) WHERE z.k = a.k` passe par l'index de `k`. Pour
+  8 000 lignes, 33 ms au lieu de 38 s.
+
 ### Atomicité des propriétés sous `kill -9` (obrain#164)
 
 - Un `SET` / `REMOVE` sur un nœud ou une arête EXISTANT, fait dans une

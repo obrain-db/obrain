@@ -1,6 +1,7 @@
 //! Mutation planning (CREATE, DELETE, SET, MERGE, CALL, labels).
 
 use super::genres::{Cible, genre_expression};
+use super::join::SousPlanCorrele;
 use super::{
     AddLabelOp, AddLabelOperator, AntiJoinOp, Arc, CreateEdgeOp, CreateEdgeOperator, CreateNodeOp,
     CreateNodeOperator, DeleteEdgeOp, DeleteEdgeOperator, DeleteNodeOp, DeleteNodeOperator,
@@ -13,6 +14,7 @@ use super::{
 };
 #[cfg(feature = "algos")]
 use super::{CallProcedureOp, GraphStoreMut, StaticResultOperator};
+use crate::query::translators::sous_requetes::variables_importees;
 
 impl super::Planner {
     /// Schéma de sortie d'un opérateur de mutation qui laisse passer ses
@@ -323,6 +325,14 @@ impl super::Planner {
             } else {
                 self.plan_operator(&left_join.left)?
             };
+        // Le côté optionnel part de la ligne : il en lit une variable que son motif ne
+        // lie pas (obrain#509).
+        if let Some(importees) = variables_importees(&left_join.right) {
+            let dehors = self.genres_visibles(&left_join.left);
+            let sous_plan =
+                self.plan_sous_plan_correle(&left_join.right, importees, &left_columns, &dehors)?;
+            return Ok(self.jouer_par_ligne(left_op, left_columns, sous_plan, &[]));
+        }
         // Une variable de nœud du motif déjà liée à gauche : le motif part
         // d'elle, ligne de gauche par ligne de gauche, au lieu d'être énuméré
         // sur tout le graphe puis joint (obrain#189).
@@ -444,33 +454,45 @@ impl super::Planner {
         let planifie = self.plan_operator(&correle.sous_plan);
         *self.correlated_param_state.borrow_mut() = precedent;
         let (inner_op, inner_columns) = planifie?;
+        let sous_plan = (inner_op, inner_columns, etat, indices);
+        Ok(self.jouer_par_ligne(left_op, left_columns, sous_plan, &correle.renommees))
+    }
 
+    /// Joue un côté optionnel pour chaque ligne de gauche ; une ligne sans
+    /// correspondance sort complétée de NULL. Colonnes de sortie, celles de la
+    /// jointure externe : la gauche, puis ce que le motif apporte de NEUF. Les
+    /// variables importées (déjà à gauche) et les copies de travail `renommees`
+    /// ne sortent pas.
+    fn jouer_par_ligne(
+        &self,
+        left_op: Box<dyn Operator>,
+        left_columns: Vec<String>,
+        (inner_op, inner_columns, etat, rangs): SousPlanCorrele,
+        renommees: &[String],
+    ) -> (Box<dyn Operator>, Vec<String>) {
         let mut toutes = left_columns.clone();
         toutes.extend(inner_columns.iter().cloned());
         let apply = obrain_core::execution::operators::ApplyOperator::new_correlated(
-            left_op, inner_op, etat, indices,
+            left_op, inner_op, etat, rangs,
         )
         .with_optional(inner_columns.len())
         .with_output_schema(self.derive_schema_joint(&toutes));
 
-        // Colonnes de sortie de la jointure externe : la gauche, puis ce que le
-        // motif apporte de NEUF. Les variables importées (déjà à gauche) et
-        // leurs copies de travail renommées ne sortent pas.
         let mut garder: Vec<usize> = (0..left_columns.len()).collect();
-        let mut sortie = left_columns.clone();
+        let mut sortie = left_columns;
+        let gauche = sortie.len();
         for (i, colonne) in inner_columns.iter().enumerate() {
-            if !left_columns.contains(colonne) && !correle.renommees.contains(colonne) {
-                garder.push(left_columns.len() + i);
+            if !sortie[..gauche].contains(colonne) && !renommees.contains(colonne) {
+                garder.push(gauche + i);
                 sortie.push(colonne.clone());
             }
         }
-        let types = self.derive_schema_joint(&sortie);
         let projete = ProjectOperator::new(
             Box::new(apply),
             garder.into_iter().map(ProjectExpr::Column).collect(),
-            types,
+            self.derive_schema_joint(&sortie),
         );
-        Ok((Box::new(projete), sortie))
+        (Box::new(projete), sortie)
     }
 
     /// Plans an ANTI JOIN operator (for WHERE NOT EXISTS patterns).

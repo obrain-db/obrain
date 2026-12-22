@@ -640,8 +640,12 @@ impl Binder {
                 Ok(())
             }
             LogicalOperator::ParameterScan(param_scan) => {
-                // Register parameter columns as variables (injected by outer Apply)
+                // Register parameter columns as variables (injected by outer Apply). One
+                // that the outer row already bound keeps its kind.
                 for col in &param_scan.columns {
+                    if self.context.contains(col) {
+                        continue;
+                    }
                     self.context.add_variable(
                         col.clone(),
                         VariableInfo {

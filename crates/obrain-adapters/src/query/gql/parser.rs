@@ -2754,6 +2754,7 @@ impl<'a> Parser<'a> {
 
         Ok(WhereClause {
             expression,
+            filter: false,
             span: None,
         })
     }
@@ -2761,7 +2762,8 @@ impl<'a> Parser<'a> {
     /// Parses either WHERE or FILTER clause (FILTER is a GQL alias for WHERE).
     fn parse_where_or_filter_clause(&mut self) -> Result<WhereClause> {
         // Accept both WHERE and FILTER
-        if self.current.kind == TokenKind::Filter {
+        let filter = self.current.kind == TokenKind::Filter;
+        if filter {
             self.advance();
         } else {
             self.expect(TokenKind::Where)?;
@@ -2770,6 +2772,7 @@ impl<'a> Parser<'a> {
 
         Ok(WhereClause {
             expression,
+            filter,
             span: None,
         })
     }

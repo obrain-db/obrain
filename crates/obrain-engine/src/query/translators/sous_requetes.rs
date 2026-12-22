@@ -159,17 +159,6 @@ fn variables_de_la_ligne(
     citees
 }
 
-/// Les variables de `portee` que citent les sous-requêtes d'une expression.
-pub(crate) fn variables_des_sous_requetes(
-    expression: &LogicalExpression,
-    portee: &HashMap<String, VariableKind>,
-) -> HashSet<String> {
-    sous_requetes(expression)
-        .into_iter()
-        .flat_map(|(corps, resultat)| variables_de_la_ligne(corps, resultat, portee))
-        .collect()
-}
-
 /// Les variables de `portee` que la sous-requête `corps`, traduite seule, doit importer ;
 /// `None` si elle peut rester ainsi. Voir la tête de ce module.
 ///
@@ -186,8 +175,11 @@ pub(crate) fn variables_a_importer(
         let premier = premier_noeud(corps);
         citees.iter().all(|nom| Some(nom) == premier)
     } else {
+        // Un plus court chemin se cherche entre les nœuds de la ligne : seul, il se
+        // chercherait entre tous.
         let liees = visible_variables(corps);
         citees.iter().all(|nom| liees.contains_key(nom))
+            && (citees.is_empty() || !cherche_un_plus_court_chemin(corps))
     };
     if seule {
         return None;
@@ -195,6 +187,11 @@ pub(crate) fn variables_a_importer(
     let mut importees: Vec<String> = citees.into_iter().collect();
     importees.sort_unstable();
     Some(importees)
+}
+
+fn cherche_un_plus_court_chemin(op: &LogicalOperator) -> bool {
+    matches!(op, LogicalOperator::ShortestPath(_))
+        || op.children().into_iter().any(cherche_un_plus_court_chemin)
 }
 
 /// Le départ d'une sous-requête jouée pour chaque ligne externe : les variables qu'elle en
