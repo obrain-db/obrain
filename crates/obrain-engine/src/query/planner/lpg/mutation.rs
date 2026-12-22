@@ -322,7 +322,9 @@ impl super::Planner {
                 self.plan_operator(&left_join.left)?
             };
         let (right_op, right_columns) = self.plan_operator(&left_join.right)?;
-        let schema_fn = |cols: &[String]| self.derive_schema_from_columns(cols);
+        // Schéma de JOINTURE : une colonne d'arête garde son type, sinon une
+        // expression sur sa propriété lit le nœud de même identifiant (#184).
+        let schema_fn = |cols: &[String]| self.derive_schema_joint(cols);
         Ok(super::common::build_left_join(
             left_op,
             right_op,
