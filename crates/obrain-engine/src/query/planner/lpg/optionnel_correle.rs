@@ -39,11 +39,14 @@
 //!   avec `p` lié) : la jointure part déjà de `g`, et retourner le chemin ferait
 //!   parcourir tout le voisinage de `p` — 107 ms contre 0,09 ms à 32 000
 //!   fichiers ;
-//! - la gauche est aussi large que le scan qu'on voulait éviter
-//!   (`MATCH (n:L) OPTIONAL MATCH (n)-->(m)`) : rejouer le sous-plan par ligne
-//!   coûte alors plus que le balayage unique — 427 ms contre 322 ms à 96 000
-//!   lignes de gauche, minima de cinq tours. Ce choix est pris par le
-//!   planificateur, qui connaît les cardinalités.
+//! - la gauche n'a pas d'ancre (`MATCH (n:L) OPTIONAL MATCH (n)-->(m)`) :
+//!   rejouer le sous-plan coûte par LIGNE de gauche, quand la jointure balaie
+//!   une fois puis sonde. À 96 000 lignes de gauche, 427 ms contre 322 ms
+//!   (minima de cinq tours) ; sur une gauche plus large que le scan évité,
+//!   l'écart grandit avec elle. Le planificateur ne prend donc le plan corrélé
+//!   que si la gauche part d'un scan fixé par une égalité
+//!   ([`gauche_ancree`]) : une gauche de taille inconnue garde le plan
+//!   d'aujourd'hui.
 //!
 //! Toute forme non couverte rend un REFUS nommé et la jointure externe par
 //! hachage reste en place : perdre l'accélération est permis, changer la
@@ -183,6 +186,48 @@ fn ancre_selective(predicat: &LogicalExpression, variable: &str) -> bool {
         } => de_la_variable(left) && constante(right),
         _ => false,
     })
+}
+
+/// La gauche part-elle d'un point d'ancrage : un scan fixé par une égalité
+/// ([`ancre_selective`]), que le reste du plan ne fait qu'étendre ?
+///
+/// C'est la forme des requêtes applicatives (`MATCH (f {name: $x}) … OPTIONAL
+/// MATCH …`) : peu de lignes à gauche, donc peu de rejeux. Tout ce qui ne la
+/// montre pas — un label balayé en entier, un produit de scans, un `UNWIND`,
+/// un opérateur non listé — rend `false` : la taille de la gauche est alors
+/// inconnue, et la jointure par hachage reste le choix prudent.
+pub(super) fn gauche_ancree(op: &LogicalOperator) -> bool {
+    match op {
+        LogicalOperator::Filter(f) => {
+            // Les filtres empilés sur un même scan se lisent ensemble.
+            let mut predicats = vec![&f.predicate];
+            let mut dessous = f.input.as_ref();
+            while let LogicalOperator::Filter(g) = dessous {
+                predicats.push(&g.predicate);
+                dessous = g.input.as_ref();
+            }
+            match dessous {
+                LogicalOperator::NodeScan(scan) if scan.input.is_none() => {
+                    predicats.iter().any(|p| ancre_selective(p, &scan.variable))
+                }
+                autre => gauche_ancree(autre),
+            }
+        }
+        LogicalOperator::Expand(e) => gauche_ancree(&e.input),
+        // Le côté optionnel n'ajoute ni ne retire de ligne de gauche.
+        LogicalOperator::LeftJoin(j) => gauche_ancree(&j.left),
+        LogicalOperator::Apply(a) => gauche_ancree(&a.input),
+        LogicalOperator::Join(j) => gauche_ancree(&j.left) && gauche_ancree(&j.right),
+        LogicalOperator::Project(p) => gauche_ancree(&p.input),
+        LogicalOperator::Sort(s) => gauche_ancree(&s.input),
+        LogicalOperator::Distinct(d) => gauche_ancree(&d.input),
+        LogicalOperator::Limit(l) => gauche_ancree(&l.input),
+        LogicalOperator::Skip(k) => gauche_ancree(&k.input),
+        // Un agrégat sans clé de groupe rend une ligne.
+        LogicalOperator::Aggregate(a) => a.group_by.is_empty() || gauche_ancree(&a.input),
+        LogicalOperator::ParameterScan(_) => true,
+        _ => false,
+    }
 }
 
 fn sens_inverse(direction: ExpandDirection) -> ExpandDirection {
@@ -835,6 +880,133 @@ mod tests {
 
     fn simple_vers_m() -> LogicalOperator {
         saut("a", "m", None, ExpandDirection::Outgoing, scan("a", None))
+    }
+
+    #[test]
+    fn une_gauche_est_ancree_si_elle_part_d_un_scan_fixe_par_une_egalite() {
+        let egalite = |variable: &str| LogicalExpression::Binary {
+            left: Box::new(LogicalExpression::Property {
+                variable: variable.into(),
+                property: "name".into(),
+            }),
+            op: BinaryOp::Eq,
+            right: Box::new(LogicalExpression::Parameter("x".into())),
+        };
+        let ancre = |variable: &str| filtrer(egalite(variable), scan(variable, Some("L")));
+
+        // `MATCH (f:L {name: $x})`, seul ou étendu, filtré, sous d'autres filtres.
+        assert!(gauche_ancree(&ancre("f")));
+        assert!(gauche_ancree(&filtre("f", ancre("f"))));
+        let etendue = filtre(
+            "g",
+            saut("f", "g", None, ExpandDirection::Outgoing, ancre("f")),
+        );
+        assert!(gauche_ancree(&etendue));
+        // Un label balayé en entier, filtré sans égalité ou étendu : non.
+        assert!(!gauche_ancree(&scan("f", Some("L"))));
+        assert!(!gauche_ancree(&filtre("f", scan("f", Some("L")))));
+        assert!(!gauche_ancree(&saut(
+            "f",
+            "g",
+            None,
+            ExpandDirection::Outgoing,
+            scan("f", Some("L"))
+        )));
+        // L'égalité porte sur une autre variable que celle du scan : non.
+        assert!(!gauche_ancree(&filtrer(
+            egalite("ailleurs"),
+            scan("f", None)
+        )));
+        // Un scan chaîné sur une entrée (produit) n'est pas une ancre.
+        let produit = LogicalOperator::NodeScan(NodeScanOp {
+            variable: "c".into(),
+            label: None,
+            input: Some(Box::new(ancre("f"))),
+            pushdown_hint: None,
+        });
+        assert!(!gauche_ancree(&produit));
+        assert!(!gauche_ancree(&filtrer(egalite("c"), produit)));
+
+        // Les opérateurs qui laissent passer la gauche la laissent ancrée.
+        use crate::query::plan::{
+            AggregateOp, ApplyOp, DistinctOp, JoinOp, JoinType, LeftJoinOp, LimitOp, ProjectOp,
+            SkipOp, SortOp,
+        };
+        let boite = |op: LogicalOperator| Box::new(op);
+        let passe = |input: LogicalOperator| -> Vec<LogicalOperator> {
+            vec![
+                LogicalOperator::LeftJoin(LeftJoinOp {
+                    left: boite(input.clone()),
+                    right: boite(scan("z", None)),
+                    condition: None,
+                }),
+                LogicalOperator::Apply(ApplyOp {
+                    input: boite(input.clone()),
+                    subplan: boite(scan("z", None)),
+                    shared_variables: Vec::new(),
+                    optional: true,
+                }),
+                LogicalOperator::Project(ProjectOp {
+                    projections: Vec::new(),
+                    input: boite(input.clone()),
+                    pass_through_input: true,
+                }),
+                LogicalOperator::Sort(SortOp {
+                    keys: Vec::new(),
+                    input: boite(input.clone()),
+                }),
+                LogicalOperator::Distinct(DistinctOp {
+                    input: boite(input.clone()),
+                    columns: None,
+                }),
+                LogicalOperator::Limit(LimitOp {
+                    count: 10.into(),
+                    input: boite(input.clone()),
+                }),
+                LogicalOperator::Skip(SkipOp {
+                    count: 10.into(),
+                    input: boite(input),
+                }),
+            ]
+        };
+        for op in passe(ancre("f")) {
+            assert!(gauche_ancree(&op), "{op:?}");
+        }
+        for op in passe(scan("f", Some("L"))) {
+            assert!(!gauche_ancree(&op), "{op:?}");
+        }
+        // Jointure : les deux côtés doivent être ancrés.
+        let jointure = |gauche: LogicalOperator, droite: LogicalOperator| {
+            LogicalOperator::Join(JoinOp {
+                left: boite(gauche),
+                right: boite(droite),
+                join_type: JoinType::Inner,
+                conditions: Vec::new(),
+            })
+        };
+        assert!(gauche_ancree(&jointure(ancre("f"), ancre("g"))));
+        assert!(!gauche_ancree(&jointure(ancre("f"), scan("g", None))));
+        // Un agrégat sans clé de groupe rend une ligne ; groupé, il suit son entrée.
+        let agregat = |cles: Vec<LogicalExpression>, input: LogicalOperator| {
+            LogicalOperator::Aggregate(AggregateOp {
+                group_by: cles,
+                aggregates: Vec::new(),
+                input: boite(input),
+                having: None,
+                semantics: obrain_core::execution::operators::AggregateSemantics::OpenCypher,
+            })
+        };
+        let cle = || vec![LogicalExpression::Variable("f".into())];
+        assert!(gauche_ancree(&agregat(Vec::new(), scan("f", Some("L")))));
+        assert!(!gauche_ancree(&agregat(cle(), scan("f", Some("L")))));
+        assert!(gauche_ancree(&agregat(cle(), ancre("f"))));
+        // Le reste (ligne vide, UNWIND, …) n'affirme rien.
+        assert!(gauche_ancree(&LogicalOperator::ParameterScan(
+            ParameterScanOp {
+                columns: vec!["f".into()],
+            }
+        )));
+        assert!(!gauche_ancree(&LogicalOperator::Empty));
     }
 
     #[test]

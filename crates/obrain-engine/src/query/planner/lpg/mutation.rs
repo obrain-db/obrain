@@ -378,17 +378,20 @@ impl super::Planner {
             Ok(correle) => correle,
             Err(raison) => return refuser(raison),
         };
-        // Rejouer le sous-plan coûte par ligne de gauche ; la jointure par
-        // hachage balaie le scan de départ une fois. Quand la gauche couvre
-        // tout le label, le balayage unique gagne — mesuré 322 ms contre 427 ms
-        // à 96 000 lignes de gauche (`examples/mesure_optional_lie.rs`, minima
-        // de cinq tours sur une machine bruyante). On garde donc la jointure
-        // dès que la gauche compte à coup sûr plus de la moitié de ce scan ; le
-        // seuil est une règle de pouce, pas une mesure. `borne_inferieure` est
-        // un MINORANT : une gauche qu'il ne sait pas compter vaut 1 et prend le
-        // plan corrélé, dont le pire cas est un facteur constant, pas le coût
-        // du graphe.
+        // Rejouer le sous-plan coûte par LIGNE de gauche ; la jointure par
+        // hachage balaie le scan de départ une fois, puis sonde. Le plan corrélé
+        // n'est donc pris que pour une gauche ANCRÉE (partie d'un scan fixé par
+        // une égalité) : c'est là qu'il gagne trois ordres de grandeur. Une
+        // gauche de taille inconnue garde la jointure — mesuré sur un label
+        // entier, 96 000 lignes : 322 ms contre 427 ms corrélé de force
+        // (`examples/mesure_optional_lie.rs`, minima de cinq tours), et l'écart
+        // grandit avec la gauche. Même ancrée, une gauche que
+        // `borne_inferieure` sait plus large que la moitié du scan évité la
+        // garde aussi.
         if reglage.as_deref() != Some("1") {
+            if !super::optionnel_correle::gauche_ancree(&left_join.left) {
+                return refuser("gauche sans ancre : sa taille est inconnue");
+            }
             let balayees = match &correle.label_du_scan {
                 Some(label) => self.store.node_count_by_label(label),
                 None => self.store.node_count(),

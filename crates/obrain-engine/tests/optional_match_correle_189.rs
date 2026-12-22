@@ -608,16 +608,18 @@ fn le_cote_optionnel_suit_le_voisinage_pas_la_taille_du_graphe() {
     regler(Plan::Auto);
 }
 
-/// Partir de la variable liée n'est pas toujours le petit côté : dans ces deux
-/// cas mesurés, le planificateur garde la jointure par hachage.
+/// Partir de la variable liée n'est pas toujours le petit côté : le
+/// planificateur ne prend le plan corrélé que pour une gauche ANCRÉE (partie
+/// d'un scan fixé par une égalité), et jamais quand le départ du motif a sa
+/// propre ancre.
 #[test]
 fn le_planificateur_garde_la_jointure_quand_elle_est_le_petit_cote() {
     let _verrou = PLAN.lock().unwrap_or_else(|e| e.into_inner());
     let db = base_de_code(200);
 
-    // 1. La gauche couvre tout le label : 600 lignes à rejouer contre un seul
-    //    balayage. Forcé, le plan corrélé rejoue bien les 600 ; laissé au
-    //    planificateur, aucun rejeu. Même résultat.
+    // 1. La gauche est un label entier, sans ancre : 600 lignes à rejouer
+    //    contre un seul balayage. Forcé, le plan corrélé rejoue bien les 600 ;
+    //    laissé au planificateur, aucun rejeu. Même résultat.
     let tout_le_label =
         "MATCH (n:Function) OPTIONAL MATCH (n)-[:CALLS]->(m:Function) RETURN count(m)";
     regler(Plan::Correle);
@@ -628,7 +630,22 @@ fn le_planificateur_garde_la_jointure_quand_elle_est_le_petit_cote() {
     );
     regler(Plan::Auto);
     let (auto, rejeux_auto) = travail(&db, tout_le_label);
-    assert_eq!(rejeux_auto, (0, 0), "gauche aussi large que le scan évité");
+    assert_eq!(rejeux_auto, (0, 0), "gauche sans ancre");
+    assert_eq!(auto, force);
+
+    // 1 bis. Même chose quand la gauche est une traversée partie d'un label
+    //    entier : sa taille est inconnue du planificateur, il garde la jointure.
+    let traversee = "MATCH (h:File)-[:CONTAINS]->(g:Function) \
+         OPTIONAL MATCH (c:Function)-[:CALLS]->(g) RETURN count(c)";
+    regler(Plan::Correle);
+    let (force, rejeux_forces) = travail(&db, traversee);
+    assert_eq!(
+        rejeux_forces.0, 600,
+        "forcé : une ligne par fonction contenue"
+    );
+    regler(Plan::Auto);
+    let (auto, rejeux_auto) = travail(&db, traversee);
+    assert_eq!(rejeux_auto, (0, 0), "gauche de taille inconnue");
     assert_eq!(auto, force);
 
     // 2. Le départ du motif a sa propre ancre sélective : la jointure part de
