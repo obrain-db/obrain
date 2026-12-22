@@ -90,9 +90,7 @@ pub fn build_profile_tree(entries: impl IntoIterator<Item = ProfileEntry>) -> Pr
             .last()
             .is_some_and(|(profondeur, _)| *profondeur > entry.profondeur)
         {
-            if let Some((_, enfant)) = pile.pop() {
-                enfants.push(enfant);
-            }
+            enfants.extend(pile.pop().map(|(_, enfant)| enfant));
         }
         enfants.reverse();
         pile.push((

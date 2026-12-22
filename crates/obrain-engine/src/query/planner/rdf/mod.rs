@@ -3729,6 +3729,41 @@ mod tests {
         assert_eq!(physical.columns, vec!["s", "p", "o"]);
     }
 
+    /// Le profil RDF porte la profondeur de chaque opérateur, comme le LPG :
+    /// l'arbre se reconstruit depuis les entrées seules (obrain#189).
+    #[test]
+    fn le_profil_rdf_se_reconstruit_par_profondeur() {
+        let store = Arc::new(RdfStore::new());
+        store.insert(Triple::new(
+            Term::iri("http://example.org/alix"),
+            Term::iri("http://xmlns.com/foaf/0.1/name"),
+            Term::literal("Alix"),
+        ));
+        let planner = RdfPlanner::new(store);
+        let scan = LogicalOperator::TripleScan(TripleScanOp {
+            subject: TripleComponent::Variable("s".to_string()),
+            predicate: TripleComponent::Variable("p".to_string()),
+            object: TripleComponent::Variable("o".to_string()),
+            graph: None,
+            input: None,
+        });
+        let plan = LogicalPlan::new(LogicalOperator::Limit(crate::query::plan::LimitOp {
+            count: 10.into(),
+            input: Box::new(scan),
+        }));
+
+        // Deux fois de suite : la profondeur repart de zéro à chaque profil.
+        for _ in 0..2 {
+            let (physical, entries) = planner.plan_profiled(&plan).unwrap();
+            assert_eq!(physical.columns, vec!["s", "p", "o"]);
+            let profondeurs: Vec<usize> = entries.iter().map(|e| e.profondeur).collect();
+            assert_eq!(profondeurs, vec![1, 0], "le scan, puis la limite au-dessus");
+            let arbre = crate::query::profile::build_profile_tree(entries);
+            assert_eq!(arbre.children.len(), 1, "la limite porte le scan");
+            assert!(arbre.children[0].children.is_empty());
+        }
+    }
+
     #[test]
     fn test_rdf_planner_with_pattern() {
         let store = Arc::new(RdfStore::new());
