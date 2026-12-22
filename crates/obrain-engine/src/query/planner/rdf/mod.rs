@@ -84,6 +84,9 @@ pub struct RdfPlanner {
     profiling: std::cell::Cell<bool>,
     /// Profile entries collected during planning (post-order).
     profile_entries: std::cell::RefCell<Vec<crate::query::profile::ProfileEntry>>,
+    /// Profondeur de l'appel de `plan_operator` en cours (0 à la racine) :
+    /// même rôle que dans le planificateur LPG (#189).
+    profondeur_profil: std::cell::Cell<usize>,
     /// Optional WAL for logging RDF mutations.
     #[cfg(feature = "wal")]
     wal: Option<Arc<RdfWal>>,
@@ -99,6 +102,7 @@ impl RdfPlanner {
             transaction_id: None,
             profiling: std::cell::Cell::new(false),
             profile_entries: std::cell::RefCell::new(Vec::new()),
+            profondeur_profil: std::cell::Cell::new(0),
             #[cfg(feature = "wal")]
             wal: None,
         }
@@ -163,6 +167,7 @@ impl RdfPlanner {
     ) -> Result<(PhysicalPlan, Vec<crate::query::profile::ProfileEntry>)> {
         self.profiling.set(true);
         self.profile_entries.borrow_mut().clear();
+        self.profondeur_profil.set(0);
 
         let result = self.plan_operator(&logical_plan.root);
 
@@ -186,11 +191,15 @@ impl RdfPlanner {
         &self,
         result: Result<(Box<dyn Operator>, Vec<String>)>,
         op: &LogicalOperator,
+        profondeur: usize,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         if self.profiling.get() {
             let (physical, columns) = result?;
-            let (entry, stats) =
-                crate::query::profile::ProfileEntry::new(physical.name(), op.display_label());
+            let (entry, stats) = crate::query::profile::ProfileEntry::new(
+                physical.name(),
+                op.display_label(),
+                profondeur,
+            );
             let profiled = obrain_core::execution::ProfiledOperator::new(physical, stats);
             self.profile_entries.borrow_mut().push(entry);
             Ok((Box::new(profiled), columns))
@@ -201,6 +210,8 @@ impl RdfPlanner {
 
     /// Plans a single logical operator.
     fn plan_operator(&self, op: &LogicalOperator) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        let profondeur = self.profondeur_profil.get();
+        self.profondeur_profil.set(profondeur + 1);
         let result = match op {
             LogicalOperator::TripleScan(scan) => self.plan_triple_scan(scan),
             LogicalOperator::Filter(filter) => self.plan_filter(filter),
@@ -235,7 +246,8 @@ impl RdfPlanner {
                 std::mem::discriminant(op)
             ))),
         };
-        self.maybe_profile(result, op)
+        self.profondeur_profil.set(profondeur);
+        self.maybe_profile(result, op, profondeur)
     }
 
     /// Plans a triple scan operator.

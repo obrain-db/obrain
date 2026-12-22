@@ -3077,10 +3077,7 @@ impl Session {
                 // donc `Instant::elapsed()` (qui appellerait `now()`) ne part pas.
                 let total_time_ms = start_time.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
 
-                let profile_tree = crate::query::profile::build_profile_tree(
-                    &optimized_plan.root,
-                    &mut entries.into_iter(),
-                );
+                let profile_tree = crate::query::profile::build_profile_tree(entries);
                 Ok(crate::query::profile::profile_result(
                     &profile_tree,
                     total_time_ms,
@@ -3484,10 +3481,7 @@ impl Session {
                     total_time_ms = 0.0;
                 }
 
-                let profile_tree = crate::query::profile::build_profile_tree(
-                    &optimized_plan.root,
-                    &mut entries.into_iter(),
-                );
+                let profile_tree = crate::query::profile::build_profile_tree(entries);
                 Ok(crate::query::profile::profile_result(
                     &profile_tree,
                     total_time_ms,

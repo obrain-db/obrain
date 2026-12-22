@@ -129,6 +129,10 @@ pub struct Planner {
     profiling: std::cell::Cell<bool>,
     /// Profile entries collected during planning (post-order).
     profile_entries: std::cell::RefCell<Vec<crate::query::profile::ProfileEntry>>,
+    /// Profondeur de l'appel de `plan_operator` en cours (0 à la racine).
+    /// Chaque entrée de profil la porte : c'est elle qui permet de rebâtir
+    /// l'arbre de ce qui a été réellement planifié (#189).
+    profondeur_profil: std::cell::Cell<usize>,
     /// Optional write tracker for recording writes during mutations.
     write_tracker: Option<obrain_core::execution::operators::SharedWriteTracker>,
     /// Session context for introspection functions (info, schema, current_schema, etc.).
@@ -200,6 +204,7 @@ impl Planner {
             limit_scan_cap: std::cell::RefCell::new(None),
             profiling: std::cell::Cell::new(false),
             profile_entries: std::cell::RefCell::new(Vec::new()),
+            profondeur_profil: std::cell::Cell::new(0),
             write_tracker: None,
             session_context: obrain_core::execution::operators::SessionContext::default(),
             read_only: false,
@@ -264,6 +269,7 @@ impl Planner {
             limit_scan_cap: std::cell::RefCell::new(None),
             profiling: std::cell::Cell::new(false),
             profile_entries: std::cell::RefCell::new(Vec::new()),
+            profondeur_profil: std::cell::Cell::new(0),
             write_tracker,
             session_context: obrain_core::execution::operators::SessionContext::default(),
             read_only: false,
@@ -516,6 +522,7 @@ impl Planner {
     ) -> Result<(PhysicalPlan, Vec<crate::query::profile::ProfileEntry>)> {
         self.profiling.set(true);
         self.profile_entries.borrow_mut().clear();
+        self.profondeur_profil.set(0);
 
         let result = self.plan_operator(&logical_plan.root);
 
@@ -758,11 +765,15 @@ impl Planner {
         &self,
         result: Result<(Box<dyn Operator>, Vec<String>)>,
         op: &LogicalOperator,
+        profondeur: usize,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         if self.profiling.get() {
             let (physical, columns) = result?;
-            let (entry, stats) =
-                crate::query::profile::ProfileEntry::new(physical.name(), op.display_label());
+            let (entry, stats) = crate::query::profile::ProfileEntry::new(
+                physical.name(),
+                op.display_label(),
+                profondeur,
+            );
             let profiled = obrain_core::execution::ProfiledOperator::new(physical, stats);
             self.profile_entries.borrow_mut().push(entry);
             Ok((Box::new(profiled), columns))
@@ -779,6 +790,10 @@ impl Planner {
         // la seule où l'erreur peut encore dire quoi écrire à la place.
         // (Mesuré le 2026-09-12 : un produit cartésien tuait le serveur.)
         self.garde_explosion(op)?;
+        // Tout ce que cet appel planifie en dessous de lui est un niveau plus
+        // bas ; le garde remet la profondeur à la sortie, erreur comprise.
+        let profondeur = self.profondeur_profil.get();
+        let _niveau = NiveauDeProfil::descendre(&self.profondeur_profil);
         let result = match op {
             LogicalOperator::NodeScan(scan) => self.plan_node_scan(scan),
             LogicalOperator::Expand(expand) => {
@@ -789,7 +804,7 @@ impl Planner {
                 if self.factorized_execution && self.session_context.base_registry.is_none() {
                     let (chain_len, _base) = Self::count_expand_chain(op);
                     if chain_len >= 2 {
-                        return self.maybe_profile(self.plan_expand_chain(op), op);
+                        return self.maybe_profile(self.plan_expand_chain(op), op, profondeur);
                     }
                 }
                 self.plan_expand(expand)
@@ -865,7 +880,7 @@ impl Planner {
                 std::mem::discriminant(op)
             ))),
         };
-        self.maybe_profile(result, op)
+        self.maybe_profile(result, op, profondeur)
     }
 
     /// Plans a horizontal aggregate operator (per-row aggregation over a list column).
@@ -2991,5 +3006,27 @@ mod tests {
             rows, 1,
             "seule la paire (a1, b1) ; a2 (cle NULL) ne s'apparie pas"
         );
+    }
+}
+
+/// Garde de profondeur pour le profil (#189) : `descendre` passe au niveau
+/// inférieur, la sortie de portée remonte — y compris sur un `?` ou un
+/// `return` anticipé de `plan_operator`.
+struct NiveauDeProfil<'a> {
+    profondeur: &'a std::cell::Cell<usize>,
+    avant: usize,
+}
+
+impl<'a> NiveauDeProfil<'a> {
+    fn descendre(profondeur: &'a std::cell::Cell<usize>) -> Self {
+        let avant = profondeur.get();
+        profondeur.set(avant + 1);
+        Self { profondeur, avant }
+    }
+}
+
+impl Drop for NiveauDeProfil<'_> {
+    fn drop(&mut self) {
+        self.profondeur.set(self.avant);
     }
 }
