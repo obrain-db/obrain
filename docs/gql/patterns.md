@@ -254,18 +254,18 @@ Path modes restrict which paths are valid during traversal. Place the mode keywo
 
 | Mode | Rule |
 |------|------|
-| `WALK` | Default. Repeated nodes and edges allowed |
-| `TRAIL` | No repeated edges |
+| `WALK` | Repeated nodes and edges allowed |
+| `TRAIL` | Default. No repeated edges |
 | `SIMPLE` | No repeated nodes (except start = end) |
 | `ACYCLIC` | No repeated nodes at all |
 
 ```sql
--- WALK (default): allow cycles
+-- WALK: allow cycles
 MATCH WALK (a:Person)-[:KNOWS*]->(b:Person)
 WHERE a.name = 'Alix'
 RETURN b.name
 
--- TRAIL: each edge visited at most once
+-- TRAIL (default): each edge visited at most once
 MATCH TRAIL (a:Person)-[:KNOWS*]->(b:Person)
 WHERE a.name = 'Alix'
 RETURN b.name

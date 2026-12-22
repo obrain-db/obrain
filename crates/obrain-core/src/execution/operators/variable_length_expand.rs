@@ -13,7 +13,6 @@ use obrain_common::types::{
 };
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
-use std::rc::Rc;
 use std::sync::Arc;
 
 /// Noeud du parcours multi-bases (V4) : `(indice de base, id)`. L'indice 0
@@ -68,8 +67,10 @@ pub struct VariableLengthExpandOperator {
     edge_types: Vec<String>,
     /// Minimum number of hops.
     min_hops: u32,
-    /// Maximum number of hops.
+    /// Maximum number of hops (`u32::MAX` : the pattern gives none).
     max_hops: u32,
+    /// Combien de chemins une ligne d'entrée peut énumérer : voir `with_path_limit`.
+    path_limit: Option<usize>,
     /// Chunk capacity.
     chunk_capacity: usize,
     /// Transaction ID for MVCC visibility.
@@ -94,10 +95,12 @@ pub struct VariableLengthExpandOperator {
     bases: parking_lot::Mutex<Vec<(String, Arc<dyn GraphStore>)>>,
     /// Materialized input rows.
     input_rows: Option<Vec<InputRow>>,
-    /// Current input row index.
+    /// Next input row to expand.
     current_input_idx: usize,
+    /// L'énumération en cours, interrompue à la fin d'un lot.
+    parcours: Option<Parcours>,
     /// Output buffer for pending results.
-    output_buffer: Vec<OutputRow>,
+    output_buffer: VecDeque<OutputRow>,
     /// Whether the operator is exhausted.
     exhausted: bool,
     /// Whether to output path length as an additional column.
@@ -199,73 +202,77 @@ struct OutputRow {
     path_edges: Option<Vec<AreteM>>,
 }
 
-/// A shared-prefix path segment for efficient BFS path tracking.
+/// Un chemin depuis la source, donné par son dernier nœud et par le segment d'avant.
 ///
-/// Instead of cloning entire `Vec<NodeId>` / `Vec<EdgeId>` at each BFS expansion
-/// step (O(depth) per clone), segments form an `Rc`-linked list that shares common
-/// prefixes. Expansion costs O(1) (one `Rc::clone` + one allocation). Full paths
-/// are only materialized when emitting output rows.
-struct PathSegment {
-    /// The node at this position in the path (multi-bases : (base, id)).
-    node: NoeudM,
-    /// The edge taken to reach this node. `None` for the source/root node.
-    edge: Option<AreteM>,
-    /// Parent segment, or `None` for the root.
-    parent: Option<Rc<PathSegment>>,
+/// Les chemins d'un parcours partagent leurs débuts : en prolonger un coûte un segment. On
+/// ne les recopie que pour les rendre.
+#[derive(Clone, Copy)]
+struct Segment {
+    noeud: NoeudM,
+    /// La relation qui y mène. `None` : la source.
+    arete: Option<AreteM>,
+    /// Le rang du segment d'avant dans `Parcours::segments`.
+    avant: usize,
+    longueur: u32,
 }
 
-impl PathSegment {
-    /// Materializes the full node path from root to this segment (identites (base, id)).
-    fn collect_nodes(&self, depth: u32) -> Vec<NoeudM> {
-        let mut nodes = Vec::with_capacity(depth as usize + 1);
-        self.collect_nodes_into(&mut nodes);
-        nodes
+/// L'énumération en largeur des chemins d'une ligne d'entrée. Elle s'interrompt quand un lot
+/// est plein, et reprend : un `LIMIT` en aval l'arrête.
+struct Parcours {
+    input_idx: usize,
+    source: NoeudM,
+    /// La cible exacte, et la distance de chaque nœud jusqu'à elle.
+    guide: Option<(NodeId, Arc<HashMap<NodeId, u32>>)>,
+    /// Les chemins énumérés, du plus court au plus long. Ceux d'avant `suivant` sont visités.
+    segments: Vec<Segment>,
+    suivant: usize,
+    /// Combien de segments ont été oubliés, faute de servir encore.
+    oublies: usize,
+    /// Ce que ce parcours a rendu, tant qu'on le garde pour une autre ligne de même source.
+    memoire: Option<Vec<OutputRow>>,
+}
+
+impl Parcours {
+    /// Peut-on encore atteindre la cible depuis `noeud`, atteint en `longueur` sauts ?
+    fn peut_atteindre(&self, noeud: NoeudM, longueur: u32, max: u32) -> bool {
+        self.guide.as_ref().is_none_or(|(_, distances)| {
+            (distances.get(&noeud.id)).is_some_and(|d| longueur.saturating_add(*d) <= max)
+        })
     }
 
-    fn collect_nodes_into(&self, nodes: &mut Vec<NoeudM>) {
-        if let Some(parent) = &self.parent {
-            parent.collect_nodes_into(nodes);
-        }
-        nodes.push(self.node);
+    fn est_cible(&self, noeud: NoeudM) -> bool {
+        (self.guide.as_ref()).is_none_or(|(cible, _)| noeud.id == *cible)
     }
 
-    /// Materializes the full edge path from root to this segment (identites (base, id)).
-    fn collect_edges(&self, depth: u32) -> Vec<AreteM> {
-        let mut edges = Vec::with_capacity(depth as usize);
-        self.collect_edges_into(&mut edges);
-        edges
+    /// Les segments du chemin qui finit au rang `rang`, du dernier à la source.
+    fn chemin(&self, rang: usize) -> impl Iterator<Item = Segment> {
+        std::iter::successors(Some(self.segments[rang]), |segment| {
+            (segment.longueur > 0).then(|| self.segments[segment.avant])
+        })
     }
 
-    fn collect_edges_into(&self, edges: &mut Vec<AreteM>) {
-        if let Some(parent) = &self.parent {
-            parent.collect_edges_into(edges);
-        }
-        if let Some(edge) = self.edge {
-            edges.push(edge);
-        }
+    fn noeuds(&self, rang: usize) -> Vec<NoeudM> {
+        let mut noeuds: Vec<NoeudM> = self.chemin(rang).map(|segment| segment.noeud).collect();
+        noeuds.reverse();
+        noeuds
     }
 
-    /// Checks whether a node already appears in this path segment chain.
-    /// La clef est (base, id) : pas de collision entre bases.
-    fn contains_node(&self, target: NoeudM) -> bool {
-        if self.node == target {
-            return true;
-        }
-        if let Some(parent) = &self.parent {
-            return parent.contains_node(target);
-        }
-        false
+    fn aretes(&self, rang: usize) -> Vec<AreteM> {
+        let mut aretes: Vec<AreteM> = (self.chemin(rang))
+            .filter_map(|segment| segment.arete)
+            .collect();
+        aretes.reverse();
+        aretes
     }
 
-    /// Checks whether an edge already appears in this path segment chain.
-    fn contains_edge(&self, target: AreteM) -> bool {
-        if self.edge == Some(target) {
-            return true;
+    /// Oublie les segments visités. Aucun chemin à venir ne doit en dépendre.
+    fn oublier_les_visites(&mut self) {
+        // Pas à chaque pas : retirer le début d'un `Vec` déplace tout le reste.
+        if self.suivant > 1024 && self.suivant * 2 > self.segments.len() {
+            self.segments.drain(..self.suivant);
+            self.oublies += self.suivant;
+            self.suivant = 0;
         }
-        if let Some(parent) = &self.parent {
-            return parent.contains_edge(target);
-        }
-        false
     }
 }
 
@@ -288,6 +295,7 @@ impl VariableLengthExpandOperator {
             edge_types,
             min_hops,
             max_hops: max_hops.max(min_hops), // Ensure max >= min
+            path_limit: None,
             chunk_capacity: 2048,
             transaction_id: None,
             viewing_epoch: None,
@@ -297,7 +305,8 @@ impl VariableLengthExpandOperator {
             bases: parking_lot::Mutex::new(Vec::new()),
             input_rows: None,
             current_input_idx: 0,
-            output_buffer: Vec::new(),
+            parcours: None,
+            output_buffer: VecDeque::new(),
             exhausted: false,
             output_path_length: false,
             output_path_detail: false,
@@ -343,6 +352,17 @@ impl VariableLengthExpandOperator {
     #[must_use]
     pub fn with_path_prefix(mut self, column: usize) -> Self {
         self.path_prefix_column = Some(column);
+        self
+    }
+
+    /// Fait échouer la requête quand une seule ligne d'entrée énumère plus de `limit` chemins.
+    ///
+    /// Sans borne haute, le nombre de chemins peut croître comme une exponentielle (TRAIL), ou
+    /// sans fin sur un cycle (WALK). Mieux vaut une erreur qu'une mémoire épuisée, ou qu'un
+    /// résultat tronqué.
+    #[must_use]
+    pub fn with_path_limit(mut self, limit: usize) -> Self {
+        self.path_limit = Some(limit);
         self
     }
 
@@ -660,22 +680,22 @@ impl VariableLengthExpandOperator {
             .collect()
     }
 
-    /// Checks whether a candidate expansion is allowed under the current path mode.
+    /// Le chemin qui finit au rang `rang` peut-il continuer par `arete` jusqu'à `voisin`,
+    /// dans le mode du motif ?
     fn is_expansion_allowed(
         &self,
-        segment: &PathSegment,
-        target: NoeudM,
-        edge_id: AreteM,
-        source_node: NoeudM,
+        parcours: &Parcours,
+        rang: usize,
+        voisin: NoeudM,
+        arete: AreteM,
     ) -> bool {
+        let passe_par = |noeud: NoeudM| parcours.chemin(rang).any(|s| s.noeud == noeud);
         match self.path_mode {
             PathMode::Walk => true,
-            PathMode::Trail => !segment.contains_edge(edge_id),
-            PathMode::Simple => {
-                // No repeated nodes except the start may equal the end
-                target == source_node || !segment.contains_node(target)
-            }
-            PathMode::Acyclic => !segment.contains_node(target),
+            PathMode::Trail => parcours.chemin(rang).all(|s| s.arete != Some(arete)),
+            // No repeated nodes except the start may equal the end
+            PathMode::Simple => voisin == parcours.source || !passe_par(voisin),
+            PathMode::Acyclic => !passe_par(voisin),
         }
     }
 
@@ -716,177 +736,116 @@ impl VariableLengthExpandOperator {
         Some(dist)
     }
 
-    /// Process one input row, generating all reachable outputs.
+    /// Le parcours qui énumère les chemins de la ligne d'entrée `input_idx`.
     ///
     /// `guide` : `(cible, distances inverses)` quand l'expansion est guidee
     /// par la cible — seuls les chemins qui finissent sur elle sont emis, et
     /// l'on n'avance que vers les noeuds qui peuvent encore l'atteindre.
-    fn process_input_row(
+    fn parcours_depuis(
         &self,
         input_idx: usize,
-        source_node: NoeudM,
-        guide: Option<(NodeId, &HashMap<NodeId, u32>)>,
-    ) -> Vec<OutputRow> {
-        // Peut-on encore atteindre la cible depuis `node`, arrive en `depth` sauts ?
-        let peut_atteindre = |node: NoeudM, depth: u32| -> bool {
-            guide.is_none_or(|(_, reach)| {
-                reach
-                    .get(&node.id)
-                    .is_some_and(|d| depth.saturating_add(*d) <= self.max_hops)
-            })
+        source: NoeudM,
+        guide: Option<(NodeId, Arc<HashMap<NodeId, u32>>)>,
+    ) -> Parcours {
+        let mut parcours = Parcours {
+            input_idx,
+            source,
+            guide,
+            segments: Vec::new(),
+            suivant: 0,
+            oublies: 0,
+            memoire: Some(Vec::new()),
         };
-        let est_cible = |node: NoeudM| guide.is_none_or(|(t, _)| node.id == t);
-        let mut results = Vec::new();
-        if !peut_atteindre(source_node, 0) {
-            return results;
+        if parcours.peut_atteindre(source, 0, self.max_hops) {
+            parcours.segments.push(Segment {
+                noeud: source,
+                arete: None,
+                avant: 0,
+                longueur: 0,
+            });
         }
-        let needs_tracking =
-            self.output_path_detail || self.output_edge_list || self.path_mode != PathMode::Walk;
-        let needs_edges = self.output_path_detail || self.output_edge_list;
+        parcours
+    }
+
+    /// Avance `parcours` jusqu'à rendre `combien` lignes, ou jusqu'au bout.
+    ///
+    /// # Errors
+    ///
+    /// La requête est annulée, ou le parcours énumère plus de chemins que `path_limit`.
+    fn avancer(
+        &self,
+        parcours: &mut Parcours,
+        combien: usize,
+    ) -> Result<Vec<OutputRow>, OperatorError> {
+        let detail = self.output_path_detail;
         // Les nœuds du segment servent au détail de chemin ET à la résolution
         // des arêtes externes dans la liste (extrémités nécessaires, #189
         // revue 3). En mono-base, aucune arête externe ne peut apparaître :
         // inutile de collecter les nœuds pour la seule liste d'arêtes.
-        let needs_nodes = self.output_path_detail
-            || (self.output_edge_list && self.session_context.base_registry.is_some());
+        let avec_noeuds =
+            detail || (self.output_edge_list && self.session_context.base_registry.is_some());
+        let avec_aretes = detail || self.output_edge_list;
+        // Un segment visité ne se relit que pour suivre un chemin jusqu'à sa source.
+        let suivi = avec_noeuds || avec_aretes || self.path_mode != PathMode::Walk;
 
-        // `*0..n` : le chemin de longueur 0 (source = cible, aucune arete)
-        // existe dans tous les modes — un chemin vide ne repete ni noeud ni
-        // arete. Il etait perdu : la BFS n'emet qu'a partir de la
-        // profondeur 1 (obrain-db/obrain#189, `*0..3` vers un projet).
-        if self.min_hops == 0 && est_cible(source_node) {
-            results.push(OutputRow {
-                input_idx,
-                edge_id: None,
-                target_id: source_node,
-                path_length: 0,
-                path_nodes: needs_nodes.then(|| vec![source_node]),
-                path_edges: needs_edges.then(Vec::new),
-            });
-        }
-
-        if needs_tracking {
-            // BFS with shared-prefix path tracking via Rc<PathSegment>.
-            // Required for path detail output or non-Walk path modes.
-            let mut frontier: VecDeque<(NoeudM, u32, AreteM, Rc<PathSegment>)> = VecDeque::new();
-
-            let root = Rc::new(PathSegment {
-                node: source_node,
-                edge: None,
-                parent: None,
-            });
-
-            for (target, edge_id) in self.get_edges_multi(source_node) {
-                if !peut_atteindre(target, 1)
-                    || !self.is_expansion_allowed(&root, target, edge_id, source_node)
-                {
-                    continue;
-                }
-                let segment = Rc::new(PathSegment {
-                    node: target,
-                    edge: Some(edge_id),
-                    parent: Some(Rc::clone(&root)),
+        let mut rendues = Vec::new();
+        let mut vigie = obrain_common::utils::cancel::Vigie::avec_intervalle(256);
+        while rendues.len() < combien && parcours.suivant < parcours.segments.len() {
+            vigie.tick()?;
+            let rang = parcours.suivant;
+            let Segment {
+                noeud,
+                arete,
+                longueur,
+                ..
+            } = parcours.segments[rang];
+            parcours.suivant += 1;
+            // `*0..n` : le chemin de longueur 0 (source = cible, aucune arete)
+            // existe dans tous les modes — un chemin vide ne repete ni noeud ni
+            // arete (obrain-db/obrain#189, `*0..3` vers un projet).
+            if longueur >= self.min_hops && parcours.est_cible(noeud) {
+                rendues.push(OutputRow {
+                    input_idx: parcours.input_idx,
+                    edge_id: arete,
+                    target_id: noeud,
+                    path_length: longueur,
+                    path_nodes: avec_noeuds.then(|| parcours.noeuds(rang)),
+                    path_edges: avec_aretes.then(|| parcours.aretes(rang)),
                 });
-                frontier.push_back((target, 1, edge_id, segment));
             }
-
-            // BFS a frontiere : le nombre de nœuds visites croit avec le
-            // degre a chaque saut. Sur un graphe dense, `*1..5` explose bien
-            // avant de rendre un seul chunk. Controle par lot de frontiere.
-            let mut vigie = obrain_common::utils::cancel::Vigie::avec_intervalle(256);
-            while let Some((current_node, depth, edge_id, segment)) = frontier.pop_front() {
-                // `process_input_row` rend un `Vec<OutputRow>` nu — aucun
-                // canal pour dire « je n ai pas fini ». On sort donc de la
-                // BFS avec ce qui a ete trouve, et c est le controle de
-                // `next()` (jeton MONOTONE) qui convertit ce partiel en
-                // `Err(Cancelled)` avant qu il n atteigne l executeur.
-                if vigie.tick_bool() {
-                    break;
-                }
-                if depth >= self.min_hops && depth <= self.max_hops && est_cible(current_node) {
-                    results.push(OutputRow {
-                        input_idx,
-                        edge_id: Some(edge_id),
-                        target_id: current_node,
-                        path_length: depth,
-                        path_nodes: if needs_nodes {
-                            Some(segment.collect_nodes(depth))
-                        } else {
-                            None
-                        },
-                        path_edges: if needs_edges {
-                            Some(segment.collect_edges(depth))
-                        } else {
-                            None
-                        },
-                    });
-                }
-
-                if depth < self.max_hops {
-                    for (target, next_edge_id) in self.get_edges_multi(current_node) {
-                        if !peut_atteindre(target, depth + 1)
-                            || !self.is_expansion_allowed(
-                                &segment,
-                                target,
-                                next_edge_id,
-                                source_node,
-                            )
-                        {
-                            continue;
-                        }
-                        let new_segment = Rc::new(PathSegment {
-                            node: target,
-                            edge: Some(next_edge_id),
-                            parent: Some(Rc::clone(&segment)),
+            // Un chemin SIMPLE qui revient à sa source est fini.
+            let ferme =
+                self.path_mode == PathMode::Simple && longueur > 0 && noeud == parcours.source;
+            if longueur < self.max_hops && !ferme {
+                for (voisin, arete) in self.get_edges_multi(noeud) {
+                    if parcours.peut_atteindre(voisin, longueur + 1, self.max_hops)
+                        && self.is_expansion_allowed(parcours, rang, voisin, arete)
+                    {
+                        parcours.segments.push(Segment {
+                            noeud: voisin,
+                            arete: Some(arete),
+                            avant: rang,
+                            longueur: longueur + 1,
                         });
-                        frontier.push_back((target, depth + 1, next_edge_id, new_segment));
                     }
                 }
             }
-        } else {
-            // BFS without path tracking (lightweight, Walk mode only)
-            let mut frontier: VecDeque<(NoeudM, u32, AreteM)> = VecDeque::new();
-
-            for (target, edge_id) in self.get_edges_multi(source_node) {
-                if peut_atteindre(target, 1) {
-                    frontier.push_back((target, 1, edge_id));
-                }
+            if let Some(limite) = self.path_limit
+                && parcours.oublies + parcours.segments.len() > limite
+            {
+                return Err(OperatorError::Execution(format!(
+                    "motif de longueur variable sans borne haute : plus de {limite} chemins \
+                     depuis un seul nœud, jusqu'à {longueur} relations. Bornez-le \
+                     (`*1..5`), ou cherchez un plus court chemin (`shortestPath`). \
+                     `OBRAIN_MAX_CHEMINS` règle cette limite, 0 la lève"
+                )));
             }
-
-            // Meme raisonnement que la variante avec segments ci-dessus.
-            let mut vigie = obrain_common::utils::cancel::Vigie::avec_intervalle(256);
-            while let Some((current_node, depth, edge_id)) = frontier.pop_front() {
-                // `process_input_row` rend un `Vec<OutputRow>` nu — aucun
-                // canal pour dire « je n ai pas fini ». On sort donc de la
-                // BFS avec ce qui a ete trouve, et c est le controle de
-                // `next()` (jeton MONOTONE) qui convertit ce partiel en
-                // `Err(Cancelled)` avant qu il n atteigne l executeur.
-                if vigie.tick_bool() {
-                    break;
-                }
-                if depth >= self.min_hops && depth <= self.max_hops && est_cible(current_node) {
-                    results.push(OutputRow {
-                        input_idx,
-                        edge_id: Some(edge_id),
-                        target_id: current_node,
-                        path_length: depth,
-                        path_nodes: None,
-                        path_edges: None,
-                    });
-                }
-
-                if depth < self.max_hops {
-                    for (target, next_edge_id) in self.get_edges_multi(current_node) {
-                        if peut_atteindre(target, depth + 1) {
-                            frontier.push_back((target, depth + 1, next_edge_id));
-                        }
-                    }
-                }
+            if !suivi {
+                parcours.oublier_les_visites();
             }
         }
-
-        CHEMINS_ENUMERES.with(|c| c.set(c.get() + results.len() as u64));
-        results
+        CHEMINS_ENUMERES.with(|c| c.set(c.get() + rendues.len() as u64));
+        Ok(rendues)
     }
 
     /// Clé d'identité (base, id) d'un nœud du chemin (base 0 = primaire).
@@ -1076,82 +1035,86 @@ impl VariableLengthExpandOperator {
             .collect()
     }
 
-    /// Fill the output buffer with results from the next input row.
-    fn fill_output_buffer(&mut self) {
-        while self.output_buffer.is_empty()
-            && self
-                .input_rows
-                .as_ref()
-                .is_some_and(|rows| self.current_input_idx < rows.len())
-        {
-            // Une ligne d entree = une BFS complete. Sur une entree de
-            // 100 000 lignes, cette boucle est le vrai moteur du cout.
-            if obrain_common::utils::cancel::is_cancelled() {
-                break;
-            }
-            let idx = self.current_input_idx;
-            let (source_node, target) = {
-                let row = &self.input_rows.as_ref().expect("teste ci-dessus").get(idx);
-                let row = row.expect("idx < len");
-                let target = self.target_column.and_then(|c| match row.columns.get(c) {
-                    Some(ColumnValue::NodeId(id)) => Some(*id),
-                    _ => None,
-                });
-                (row.source_node, target)
-            };
-            let reach = target.and_then(|t| self.reach_for(t).map(|r| (t, r)));
-            let cle = (
-                source_node.base,
-                source_node.id,
-                reach.as_ref().map(|(t, _)| *t),
-            );
-            if let Some(modele) = self.chemins_par_source.get(&cle) {
-                // (#189 revue 4) Chemin chaud : pas de Vec intermédiaire
-                // quand le filtrage par mode est un no-op (pas de préfixe ou Walk).
-                if self.path_prefix_column.is_none() || self.path_mode == PathMode::Walk {
-                    self.output_buffer.extend(modele.iter().map(|r| OutputRow {
-                        input_idx: idx,
-                        ..r.clone()
-                    }));
-                } else {
-                    let copies: Vec<OutputRow> = modele
-                        .iter()
-                        .map(|r| OutputRow {
-                            input_idx: idx,
-                            ..r.clone()
-                        })
-                        .collect();
-                    let copies = self.filtrer_par_mode(idx, copies);
-                    self.output_buffer.extend(copies);
-                }
-                self.current_input_idx += 1;
-                continue;
-            }
-            let results = self.process_input_row(
-                idx,
-                source_node,
-                reach.as_ref().map(|(t, r)| (*t, r.as_ref())),
-            );
-            // Une BFS interrompue rend un partiel : jamais memorise.
-            if !obrain_common::utils::cancel::is_cancelled()
-                && self.lignes_en_cache + results.len() <= LIGNES_CACHE_MAX
-            {
-                self.lignes_en_cache += results.len();
-                self.chemins_par_source.insert(cle, results.clone());
-            }
-            let results = self.filtrer_par_mode(idx, results);
-            self.output_buffer.extend(results);
-            self.current_input_idx += 1;
+    /// Commence la ligne d'entrée suivante. `None` : ses chemins sont déjà connus, et rendus.
+    fn commencer_la_ligne(&mut self, idx: usize) -> Option<Parcours> {
+        let row = &self.input_rows.as_ref().expect("lignes matérialisées")[idx];
+        let source = row.source_node;
+        let target = self.target_column.and_then(|c| match row.columns.get(c) {
+            Some(ColumnValue::NodeId(id)) => Some(*id),
+            _ => None,
+        });
+        let guide = target.and_then(|t| self.reach_for(t).map(|r| (t, r)));
+        let cle = (source.base, source.id, guide.as_ref().map(|(t, _)| *t));
+        let Some(modele) = self.chemins_par_source.get(&cle) else {
+            return Some(self.parcours_depuis(idx, source, guide));
+        };
+        let copies = modele.iter().map(|r| OutputRow {
+            input_idx: idx,
+            ..r.clone()
+        });
+        // (#189 revue 4) Chemin chaud : pas de Vec intermédiaire
+        // quand le filtrage par mode est un no-op (pas de préfixe ou Walk).
+        if self.path_prefix_column.is_none() || self.path_mode == PathMode::Walk {
+            self.output_buffer.extend(copies);
+        } else {
+            let copies = copies.collect();
+            self.output_buffer
+                .extend(self.filtrer_par_mode(idx, copies));
         }
+        None
+    }
+
+    /// Remplit le tampon de sortie jusqu'à un lot plein, ou jusqu'à la fin des lignes.
+    fn fill_output_buffer(&mut self) -> Result<(), OperatorError> {
+        let lignes = self.input_rows.as_ref().map_or(0, Vec::len);
+        while self.output_buffer.len() < self.chunk_capacity {
+            // Sur une entree de 100 000 lignes, cette boucle est le vrai moteur du cout.
+            super::verifier_annulation()?;
+            let mut parcours = match self.parcours.take() {
+                Some(parcours) => parcours,
+                None if self.current_input_idx < lignes => {
+                    let idx = self.current_input_idx;
+                    self.current_input_idx += 1;
+                    match self.commencer_la_ligne(idx) {
+                        Some(parcours) => parcours,
+                        None => continue,
+                    }
+                }
+                None => break,
+            };
+            let manquent = self.chunk_capacity - self.output_buffer.len();
+            let rendues = self.avancer(&mut parcours, manquent)?;
+
+            // La dernière ligne d'entrée n'a personne à qui laisser ses chemins.
+            if let Some(memoire) = &mut parcours.memoire {
+                let total = self.lignes_en_cache + memoire.len() + rendues.len();
+                if self.current_input_idx < lignes && total <= LIGNES_CACHE_MAX {
+                    memoire.extend(rendues.iter().cloned());
+                } else {
+                    parcours.memoire = None;
+                }
+            }
+            let rendues = self.filtrer_par_mode(parcours.input_idx, rendues);
+            self.output_buffer.extend(rendues);
+
+            if parcours.suivant < parcours.segments.len() {
+                self.parcours = Some(parcours);
+            } else if let Some(memoire) = parcours.memoire {
+                let cle = (
+                    parcours.source.base,
+                    parcours.source.id,
+                    parcours.guide.map(|(t, _)| t),
+                );
+                self.lignes_en_cache += memoire.len();
+                self.chemins_par_source.insert(cle, memoire);
+            }
+        }
+        Ok(())
     }
 }
 
 impl Operator for VariableLengthExpandOperator {
     fn next(&mut self) -> OperatorResult {
-        // Le controle de SORTIE de tout le sous-arbre d expansion : les
-        // boucles internes (`process_input_row`, `fill_output_buffer`)
-        // s arretent en rendant un partiel faute de canal d erreur ; ce
-        // controle-ci le convertit en `Err`. Jeton MONOTONE, donc exhaustif.
         super::verifier_annulation()?;
         if self.exhausted {
             return Ok(None);
@@ -1166,8 +1129,7 @@ impl Operator for VariableLengthExpandOperator {
             }
         }
 
-        // Fill output buffer if empty
-        self.fill_output_buffer();
+        self.fill_output_buffer()?;
 
         if self.output_buffer.is_empty() {
             self.exhausted = true;
@@ -1385,6 +1347,7 @@ impl Operator for VariableLengthExpandOperator {
         self.input.reset();
         self.input_rows = None;
         self.current_input_idx = 0;
+        self.parcours = None;
         self.output_buffer.clear();
         self.chemins_par_source.clear();
         self.lignes_en_cache = 0;

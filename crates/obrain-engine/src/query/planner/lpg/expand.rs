@@ -7,6 +7,17 @@ use super::{
 };
 
 impl super::Planner {
+    /// Combien de chemins un motif sans borne haute peut énumérer depuis un nœud, avant
+    /// d'échouer. `OBRAIN_MAX_CHEMINS` le règle ; `0` lève la limite.
+    fn plafond_chemins() -> Option<usize> {
+        let choisi = std::env::var("OBRAIN_MAX_CHEMINS").ok();
+        match choisi.and_then(|v| v.trim().parse::<usize>().ok()) {
+            Some(0) => None,
+            Some(limite) => Some(limite),
+            None => Some(5_000_000),
+        }
+    }
+
     /// Plans an expand operator.
     pub(super) fn plan_expand(
         &self,
@@ -61,8 +72,10 @@ impl super::Planner {
             } else {
                 1
             };
+            // Un motif sans borne haute va au bout : il s'arrêtait à dix relations de plus
+            // que sa borne basse, sans le dire (obrain#535).
             let max_hops = if is_variable_length {
-                expand.max_hops.unwrap_or(expand.min_hops + 10)
+                expand.max_hops.unwrap_or(u32::MAX)
             } else {
                 1
             };
@@ -88,6 +101,13 @@ impl super::Planner {
             // Aretes inter-bases (V2) : contrat trivalue sur source
             // distante — voir VariableLengthExpandOperator.
             .with_session_context(self.session_context.clone());
+
+            if is_variable_length
+                && expand.max_hops.is_none()
+                && let Some(limite) = Self::plafond_chemins()
+            {
+                expand_op = expand_op.with_path_limit(limite);
+            }
 
             // (obrain#189) Cible exacte deja liee : on guide l'expansion.
             if is_variable_length

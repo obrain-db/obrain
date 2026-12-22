@@ -225,6 +225,21 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   d'un écrivain unitaire). Reste hors garantie : la même entité écrite par deux
   processus (voir `docs/LIMITES-v0.0.1.md`).
 
+### Un motif sans borne haute va au bout (obrain#535)
+
+- **Corrigé, Cypher et GQL** : `-[:R*]->` s'arrêtait à onze relations (`*3..` à treize),
+  sans le dire. Sur une chaîne de vingt nœuds, il en atteignait onze sur dix-neuf, et
+  `EXISTS { (a)-[:R*]->(:M) }` répondait faux au-delà. Il va maintenant au bout.
+- **Corrigé, SQL/PGQ** : `*` ne suivait qu'une relation et `*2..` exactement deux. Sans borne
+  haute, un chemin n'y reprend pas une relation, comme en Cypher.
+- **Changement visible** : une requête sans borne peut rendre plus de lignes qu'avant. Au-delà
+  de cinq millions de chemins depuis un même nœud, elle échoue avec un message qui dit
+  comment la borner, au lieu d'épuiser la mémoire. `OBRAIN_MAX_CHEMINS` règle cette limite,
+  `0` la lève. Un motif borné n'est pas concerné.
+- **Changement visible, GQL** : un chemin `SIMPLE` revenu à son départ ne se prolonge plus.
+- **Plus rapide** : les chemins s'énumèrent au fil de la lecture, un `LIMIT` arrête donc la
+  recherche.
+
 ### Un filtre reste au-dessus de la clause qui lie ses variables (obrain#528)
 
 - **Corrigé, optimiseur** : `MATCH p = … WHERE length(p) …` rendait presque toujours zéro
