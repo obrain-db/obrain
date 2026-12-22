@@ -3091,10 +3091,9 @@ impl ExpressionPredicate {
             BinaryFilterOp::Regex => {
                 #[cfg(any(feature = "regex", feature = "regex-lite"))]
                 match (left, right) {
-                    (Value::String(s), Value::String(pattern)) => match Regex::new(pattern) {
-                        Ok(re) => Some(Value::Bool(re.is_match(s))),
-                        Err(_) => None,
-                    },
+                    (Value::String(s), Value::String(pattern)) => {
+                        regex_compilees::avec(pattern, |re| Value::Bool(re.is_match(s)))
+                    }
                     _ => None,
                 }
                 #[cfg(not(any(feature = "regex", feature = "regex-lite")))]
@@ -3142,10 +3141,7 @@ impl ExpressionPredicate {
                             }
                         }
                         regex_pattern.push('$');
-                        match Regex::new(&regex_pattern) {
-                            Ok(re) => Some(Value::Bool(re.is_match(s))),
-                            Err(_) => None,
-                        }
+                        regex_compilees::avec(&regex_pattern, |re| Value::Bool(re.is_match(s)))
                     }
                     (Value::Null, _) | (_, Value::Null) => Some(Value::Null),
                     _ => None,
@@ -5650,6 +5646,193 @@ impl Operator for FilterOperator {
 
     fn name(&self) -> &'static str {
         "Filter"
+    }
+}
+
+/// Nombre de compilations de regex faites par `=~` et `LIKE` depuis le début
+/// du processus, tous fils confondus (#189).
+///
+/// Ce que les tests regardent pour établir qu'un filtre ne recompile pas son
+/// motif à chaque ligne : on compte le travail, pas les millisecondes.
+#[doc(hidden)]
+#[must_use]
+pub fn compilations_de_regex() -> u64 {
+    #[cfg(any(feature = "regex", feature = "regex-lite"))]
+    {
+        regex_compilees::COMPILATIONS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(any(feature = "regex", feature = "regex-lite")))]
+    {
+        0
+    }
+}
+
+/// (#189) Regex compilées de `=~` et de `LIKE`, gardées par fil.
+///
+/// `eval_binary_op` reçoit le motif comme une VALEUR, à chaque ligne : un
+/// littéral, un paramètre, ou `'^(?:' || $p || ')$'` que le traducteur Cypher
+/// pose pour ancrer `=~`. Il compilait donc la regex à chaque ligne — sur les
+/// 34 516 fichiers de `topo_03`, 34 516 compilations du même motif.
+///
+/// POURQUOI PAR FIL, et non dans le prédicat. Le motif n'est connu qu'à
+/// l'évaluation, et `Predicate` exige `Send + Sync` : un cache porté par le
+/// prédicat serait un verrou pris à chaque ligne par tous les fils d'un
+/// pipeline parallèle. Un cache par fil ne se partage pas, donc ne se dispute
+/// pas ; il coûte une compilation par fil et par motif.
+///
+/// BORNÉ. [`MOTIFS_GARDES`] motifs par fil, le plus ancien cède sa place. Un
+/// motif qui change à chaque ligne (une colonne de motifs) retombe sur le
+/// comportement d'avant : une compilation par ligne, plus une comparaison de
+/// chaînes par motif gardé. Un motif invalide est gardé comme tel : il n'est
+/// pas recompilé pour échouer de nouveau.
+#[cfg(any(feature = "regex", feature = "regex-lite"))]
+mod regex_compilees {
+    use super::Regex;
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Motifs gardés par fil. Un prédicat en porte rarement plus de deux.
+    pub(super) const MOTIFS_GARDES: usize = 8;
+
+    pub(super) static COMPILATIONS: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Default)]
+    struct Gardees {
+        motifs: Vec<(Box<str>, Option<Regex>)>,
+        /// Rang de la prochaine entrée à remplacer une fois la table pleine.
+        prochaine: usize,
+    }
+
+    thread_local! {
+        static GARDEES: RefCell<Gardees> = RefCell::new(Gardees::default());
+    }
+
+    /// Applique `f` à la regex compilée de `motif` ; `None` si le motif est
+    /// invalide. `f` ne doit pas évaluer d'autre regex (elle ne le fait pas :
+    /// c'est un `is_match`).
+    pub(super) fn avec<R>(motif: &str, f: impl FnOnce(&Regex) -> R) -> Option<R> {
+        GARDEES.with(|g| {
+            let mut g = g.borrow_mut();
+            let rang = match g.motifs.iter().position(|(m, _)| &**m == motif) {
+                Some(rang) => rang,
+                None => {
+                    COMPILATIONS.fetch_add(1, Ordering::Relaxed);
+                    let entree = (motif.into(), Regex::new(motif).ok());
+                    if g.motifs.len() < MOTIFS_GARDES {
+                        g.motifs.push(entree);
+                        g.motifs.len() - 1
+                    } else {
+                        let rang = g.prochaine;
+                        g.motifs[rang] = entree;
+                        g.prochaine = (rang + 1) % MOTIFS_GARDES;
+                        rang
+                    }
+                }
+            };
+            g.motifs[rang].1.as_ref().map(f)
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn compilations_pendant(f: impl FnOnce()) -> u64 {
+            // Le compteur est global : d'autres tests du même binaire peuvent
+            // compiler en parallèle. On ne lit donc ici qu'un MINORANT de ce
+            // que `f` a fait, et les assertions d'égalité passent par un fil
+            // neuf dont la table est vide et le motif unique.
+            let avant = COMPILATIONS.load(Ordering::Relaxed);
+            f();
+            COMPILATIONS.load(Ordering::Relaxed) - avant
+        }
+
+        /// Le même motif, évalué mille fois : le résultat de chaque ligne est
+        /// celui d'une compilation fraîche, et la table du fil ne porte qu'une
+        /// entrée.
+        #[test]
+        fn un_motif_repete_n_occupe_qu_une_entree_et_rend_le_meme_resultat() {
+            std::thread::spawn(|| {
+                let motif = "^(?:f1[0-9])$";
+                let frais = Regex::new(motif).unwrap();
+                for i in 0..1_000 {
+                    let texte = format!("f{i}");
+                    assert_eq!(
+                        avec(motif, |re| re.is_match(&texte)),
+                        Some(frais.is_match(&texte)),
+                        "{texte}"
+                    );
+                }
+                GARDEES.with(|g| assert_eq!(g.borrow().motifs.len(), 1));
+            })
+            .join()
+            .unwrap();
+        }
+
+        /// Un motif invalide rend `None`, et n'est compilé qu'une fois.
+        #[test]
+        fn un_motif_invalide_est_garde_comme_tel() {
+            std::thread::spawn(|| {
+                let motif = "^(?:unique-189-invalide[)$";
+                assert!(
+                    Regex::new(motif).is_err(),
+                    "montage : le motif doit être invalide"
+                );
+                for _ in 0..100 {
+                    assert_eq!(avec(motif, |re| re.is_match("x")), None);
+                }
+                GARDEES.with(|g| {
+                    let g = g.borrow();
+                    assert_eq!(g.motifs.len(), 1);
+                    assert!(g.motifs[0].1.is_none());
+                });
+            })
+            .join()
+            .unwrap();
+        }
+
+        /// Au-delà de `MOTIFS_GARDES` motifs, le plus ancien cède sa place ;
+        /// la table ne grandit pas et les résultats restent justes.
+        #[test]
+        fn la_table_est_bornee_et_reste_juste() {
+            std::thread::spawn(|| {
+                let motifs: Vec<String> = (0..3 * MOTIFS_GARDES)
+                    .map(|i| format!("^(?:m{i})$"))
+                    .collect();
+                for tour in 0..3 {
+                    for (i, motif) in motifs.iter().enumerate() {
+                        assert_eq!(avec(motif, |re| re.is_match(&format!("m{i}"))), Some(true));
+                        assert_eq!(
+                            avec(motif, |re| re.is_match(&format!("m{}", i + 1))),
+                            Some(false),
+                            "tour {tour}, motif {i}"
+                        );
+                    }
+                }
+                GARDEES.with(|g| assert_eq!(g.borrow().motifs.len(), MOTIFS_GARDES));
+            })
+            .join()
+            .unwrap();
+        }
+
+        /// Deux motifs alternés ligne à ligne — `a =~ 'x' AND b =~ 'y'` — ne
+        /// se chassent pas l'un l'autre.
+        #[test]
+        fn deux_motifs_alternes_ne_se_chassent_pas() {
+            std::thread::spawn(|| {
+                let n = compilations_pendant(|| {
+                    for i in 0..500 {
+                        let _ = avec("^(?:unique-189-alterne-a.*)$", |re| re.is_match("a"));
+                        let _ = avec("^(?:unique-189-alterne-b.*)$", |re| re.is_match("b"));
+                        let _ = i;
+                    }
+                });
+                assert!(n >= 2, "les deux motifs ont bien été compilés");
+                GARDEES.with(|g| assert_eq!(g.borrow().motifs.len(), 2));
+            })
+            .join()
+            .unwrap();
+        }
     }
 }
 
