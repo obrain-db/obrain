@@ -25,6 +25,7 @@ use crate::query::plan::{
     BinaryOp, FilterOp, JoinCondition, JoinType, LogicalExpression, LogicalOperator, LogicalPlan,
     MultiWayJoinOp, UnaryOp,
 };
+use crate::query::translators::common::{variable_porteuse, visible_variables};
 use obrain_common::utils::error::Result;
 use std::collections::HashSet;
 
@@ -938,8 +939,16 @@ impl Optimizer {
                 let left_vars = self.collect_output_variables(&join.left);
                 let right_vars = self.collect_output_variables(&join.right);
 
-                let uses_left = predicate_vars.iter().any(|v| left_vars.contains(v));
-                let uses_right = predicate_vars.iter().any(|v| right_vars.contains(v));
+                // (obrain#528) Un côté reçoit le filtre s'il lie TOUTES ses variables, et
+                // l'autre aucune. « Au moins une » ne suffit pas : une variable dont on ne
+                // sait pas de quel côté elle vient serait introuvable là où il descend.
+                let seulement = |de: &HashSet<String>, pas: &HashSet<String>| {
+                    !predicate_vars.is_empty()
+                        && predicate_vars.is_subset(de)
+                        && predicate_vars.is_disjoint(pas)
+                };
+                let a_gauche = seulement(&left_vars, &right_vars);
+                let a_droite = seulement(&right_vars, &left_vars);
 
                 // (#189, F4) Le côté qui « préserve » ses lignes d'une jointure
                 // externe ne reçoit pas de filtre de l'autre : filtrer le côté
@@ -957,11 +966,11 @@ impl Optimizer {
                     JoinType::Inner | JoinType::Cross | JoinType::Right
                 );
 
-                if uses_left && !uses_right && gauche_ok {
+                if a_gauche && gauche_ok {
                     // Push to left side
                     join.left = Box::new(self.try_push_filter_into(predicate, *join.left));
                     LogicalOperator::Join(join)
-                } else if uses_right && !uses_left && droite_ok {
+                } else if a_droite && droite_ok {
                     // Push to right side
                     join.right = Box::new(self.try_push_filter_into(predicate, *join.right));
                     LogicalOperator::Join(join)
@@ -1110,71 +1119,9 @@ impl Optimizer {
         }
     }
 
-    /// Collects all output variable names from an operator.
+    /// Les variables visibles à la sortie d'un opérateur.
     fn collect_output_variables(&self, op: &LogicalOperator) -> HashSet<String> {
-        let mut vars = HashSet::new();
-        Self::collect_output_variables_recursive(op, &mut vars);
-        vars
-    }
-
-    /// Recursively collects output variables from an operator.
-    fn collect_output_variables_recursive(op: &LogicalOperator, vars: &mut HashSet<String>) {
-        match op {
-            LogicalOperator::NodeScan(scan) => {
-                vars.insert(scan.variable.clone());
-            }
-            LogicalOperator::EdgeScan(scan) => {
-                vars.insert(scan.variable.clone());
-            }
-            LogicalOperator::Expand(expand) => {
-                vars.insert(expand.to_variable.clone());
-                if let Some(edge_var) = &expand.edge_variable {
-                    vars.insert(edge_var.clone());
-                }
-                Self::collect_output_variables_recursive(&expand.input, vars);
-            }
-            LogicalOperator::Filter(filter) => {
-                Self::collect_output_variables_recursive(&filter.input, vars);
-            }
-            LogicalOperator::Project(proj) => {
-                for p in &proj.projections {
-                    if let Some(alias) = &p.alias {
-                        vars.insert(alias.clone());
-                    }
-                }
-                Self::collect_output_variables_recursive(&proj.input, vars);
-            }
-            LogicalOperator::Join(join) => {
-                Self::collect_output_variables_recursive(&join.left, vars);
-                Self::collect_output_variables_recursive(&join.right, vars);
-            }
-            LogicalOperator::Aggregate(agg) => {
-                for expr in &agg.group_by {
-                    Self::collect_variables(expr, vars);
-                }
-                for agg_expr in &agg.aggregates {
-                    if let Some(alias) = &agg_expr.alias {
-                        vars.insert(alias.clone());
-                    }
-                }
-            }
-            LogicalOperator::Return(ret) => {
-                Self::collect_output_variables_recursive(&ret.input, vars);
-            }
-            LogicalOperator::Limit(limit) => {
-                Self::collect_output_variables_recursive(&limit.input, vars);
-            }
-            LogicalOperator::Skip(skip) => {
-                Self::collect_output_variables_recursive(&skip.input, vars);
-            }
-            LogicalOperator::Sort(sort) => {
-                Self::collect_output_variables_recursive(&sort.input, vars);
-            }
-            LogicalOperator::Distinct(distinct) => {
-                Self::collect_output_variables_recursive(&distinct.input, vars);
-            }
-            _ => {}
-        }
+        visible_variables(op).into_keys().collect()
     }
 
     /// Sépare un prédicat posé sur un scan imbriqué de `variable` : les
@@ -1323,7 +1270,7 @@ impl Optimizer {
     fn collect_variables(expr: &LogicalExpression, vars: &mut HashSet<String>) {
         match expr {
             LogicalExpression::Variable(name) => {
-                vars.insert(name.clone());
+                vars.insert(variable_porteuse(name).to_string());
             }
             LogicalExpression::Property { variable, .. } => {
                 vars.insert(variable.clone());
@@ -1455,7 +1402,7 @@ mod tests {
     use crate::query::plan::{
         AggregateExpr, AggregateFunction, AggregateOp, BinaryOp, DistinctOp, ExpandDirection,
         ExpandOp, JoinOp, JoinType, LimitOp, NodeScanOp, PathMode, ProjectOp, Projection,
-        ReturnItem, ReturnOp, SkipOp, SortKey, SortOp, SortOrder, UnaryOp,
+        ReturnItem, ReturnOp, SkipOp, SortKey, SortOp, SortOrder, UnaryOp, UnwindOp,
     };
     use obrain_common::types::Value;
     use obrain_core::execution::operators::AggregateSemantics;
@@ -1627,6 +1574,53 @@ mod tests {
             }
         }
         panic!("Expected Return -> Filter -> Expand -> NodeScan structure");
+    }
+
+    /// (obrain#528) Jointure de `gauche` et d'un scan de `d`, sous un filtre `u = d.x`.
+    fn jointure_filtree(gauche: LogicalOperator) -> LogicalOperator {
+        let scan_d = LogicalOperator::NodeScan(NodeScanOp {
+            variable: "d".to_string(),
+            label: None,
+            input: None,
+            pushdown_hint: None,
+        });
+        let filtre = LogicalOperator::Filter(FilterOp {
+            predicate: LogicalExpression::Binary {
+                left: Box::new(LogicalExpression::Variable("u".to_string())),
+                op: BinaryOp::Eq,
+                right: Box::new(LogicalExpression::Property {
+                    variable: "d".to_string(),
+                    property: "x".to_string(),
+                }),
+            },
+            pushdown_hint: None,
+            input: Box::new(LogicalOperator::Join(JoinOp {
+                left: Box::new(gauche),
+                right: Box::new(scan_d),
+                join_type: JoinType::Inner,
+                conditions: Vec::new(),
+            })),
+        });
+        Optimizer::new().push_filters_down(filtre)
+    }
+
+    #[test]
+    fn un_filtre_reste_sur_la_jointure_qui_lie_ses_variables() {
+        // `u` vient d'un `UNWIND`, ou d'un opérateur que la portée ne détaille pas : dans
+        // les deux cas, le filtre lit autre chose que `d`.
+        let deroule = LogicalOperator::Unwind(UnwindOp {
+            expression: LogicalExpression::List(Vec::new()),
+            variable: "u".to_string(),
+            ordinality_var: Some("rang".to_string()),
+            offset_var: None,
+            input: Box::new(LogicalOperator::Empty),
+        });
+        for gauche in [deroule, LogicalOperator::Empty] {
+            let LogicalOperator::Filter(filtre) = jointure_filtree(gauche) else {
+                panic!("le filtre est descendu d'un côté");
+            };
+            assert!(matches!(*filtre.input, LogicalOperator::Join(_)));
+        }
     }
 
     #[test]
