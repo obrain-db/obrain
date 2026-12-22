@@ -2505,6 +2505,18 @@ mod tests {
             vue_des_deux_lecteurs(&pz, tete, 1),
             Some(PropertyValue::I64(20))
         );
+        // Une écriture qui recouvre cette chaîne n'a rien à dominer : aucune
+        // entrée ne porte d'estampille, ni pour la clé ni ailleurs.
+        let a_dominer = pz
+            .estampilles_a_dominer(PropsZone::tete_legacy_u64(tete), 1)
+            .unwrap();
+        assert_eq!(
+            (
+                a_dominer.plus_haute_de_la_chaine,
+                a_dominer.courante_de_la_cle
+            ),
+            (None, None)
+        );
     }
 
     /// Même montage, la réécriture en tête est un effacement : la clé reste
@@ -2546,6 +2558,13 @@ mod tests {
             vue_des_deux_lecteurs(&pz, tete, 1),
             Some(PropertyValue::I64(20))
         );
+        // Chaîne mêlée : les entrées sans estampille sont ignorées, l'estampille
+        // à dominer est celle de la réécriture signée.
+        let a_dominer = pz
+            .estampilles_a_dominer(PropsZone::tete_legacy_u64(tete), 1)
+            .unwrap();
+        assert_eq!(a_dominer.courante_de_la_cle, Some(50));
+        assert_eq!(a_dominer.plus_haute_de_la_chaine, Some(50));
 
         let mut tete = Some(pz.append_entry(2, None, &signee(20)).unwrap());
         tete = deborder(&mut pz, 2, tete);

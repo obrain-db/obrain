@@ -51721,6 +51721,16 @@ mod publication_conditionnelle_native {
                 && !table.contient(OwnerKind::Node, loin)
                 && !table.contient(OwnerKind::Edge, 2)
         );
+
+        // Repermutation des ARÊTES : même oubli, nœuds compris — la table ne
+        // sait pas quels emplacements ont bougé.
+        assert_eq!(sidecar.remap_name(), "chaines.observees");
+        table.noter(OwnerKind::Node, 3);
+        table.noter(OwnerKind::Edge, 4);
+        sidecar
+            .remap_edge_slots(&[], 1, crate::slot_remap::RemapContext::Live)
+            .unwrap();
+        assert!(!table.contient(OwnerKind::Node, 3) && !table.contient(OwnerKind::Edge, 4));
     }
 
     /// P0-A — DOMINANCE RESTREINTE À W : une dépendance seulement LUE (b ∈ R,
