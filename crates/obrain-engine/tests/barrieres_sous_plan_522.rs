@@ -120,3 +120,51 @@ fn s3_call_sans_correlation_apres_ecriture_voit_l_ecriture() {
              RETURN sum(c)";
     assert_eq!(lire(&db, q), 9);
 }
+
+#[test]
+fn s2_optional_match_correle_apres_ecriture_voit_les_aretes_creees() {
+    // `n` est déjà lié : le motif part de lui, ligne par ligne, après l'écriture.
+    let db = base();
+    let q = "MATCH (n:X) CREATE (n)-[:T]->(:Y) WITH n OPTIONAL MATCH (n)-[:T]->(y:Y) \
+             RETURN count(y)";
+    assert_eq!(lire(&db, q), 3);
+}
+
+#[test]
+fn s4_egalite_de_propriete_apres_ecriture_voit_l_ecriture() {
+    let db = base();
+    let q = "MATCH (n:X) SET n.t = 7 WITH n MATCH (m:X {t: 7}) RETURN count(*)";
+    assert_eq!(lire(&db, q), 9);
+}
+
+#[test]
+fn une_lecture_d_une_autre_cle_que_celle_ecrite_donne_le_meme_resultat() {
+    // Indépendance : la clause suivante lit `k`, la précédente écrit `t`.
+    let db = base();
+    let q = "MATCH (n:X) SET n.t = 1 WITH n MATCH (m:X) WHERE m.k = 2 RETURN count(*)";
+    assert_eq!(lire(&db, q), 3);
+    assert_eq!(lire(&db, "MATCH (n:X) WHERE n.t = 1 RETURN count(*)"), 3);
+}
+
+#[test]
+fn deux_motifs_lus_avant_une_ecriture_en_aval_restent_lus_avant() {
+    // Toutes les écritures sont au-dessus des lectures : rien ne les précède.
+    let db = base();
+    ecrire(
+        &db,
+        "MATCH (a:X {k: 1}) MATCH (b:X {k: 2}) CREATE (a)-[:R]->(b)",
+    );
+    assert_eq!(
+        lire(&db, "MATCH (:X {k: 1})-[r:R]->(:X {k: 2}) RETURN count(r)"),
+        1
+    );
+    assert_eq!(lire(&db, "MATCH ()-[r:R]->() RETURN count(r)"), 1);
+}
+
+#[test]
+fn un_import_en_lot_au_dela_d_un_lot_garde_le_flux_et_ecrit_tout() {
+    let db = base();
+    ecrire(&db, "UNWIND range(1, 3000) AS i CREATE (:M {k: i})");
+    assert_eq!(lire(&db, "MATCH (m:M) RETURN count(*)"), 3000);
+    assert_eq!(lire(&db, "MATCH (m:M) RETURN count(DISTINCT m.k)"), 3000);
+}

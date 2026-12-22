@@ -711,3 +711,586 @@ mod tests {
         assert!(entree_en_conflit(&l).is_none());
     }
 }
+
+/// Conflits et indépendances entre clauses, forme par forme : chaque test dit ce qu'une clause
+/// lit ou écrit, puis vérifie qu'elle croise (ou non) ce que fait sa voisine. Aucun graphe.
+#[cfg(test)]
+mod tests_conflits {
+    use super::*;
+    use crate::query::plan::{
+        AddLabelOp, AggregateFunction, ApplyOp, BinaryOp, BindOp, CallProcedureOp, CreateEdgeOp,
+        CreateExternalEdgeOp, CreateNodeOp, DeleteEdgeOp, DeleteNodeOp, EdgeScanOp, EntityKind,
+        ExpandDirection, ExpandOp, FilterOp, HorizontalAggregateOp, JoinCondition, JoinOp,
+        JoinType, LeftJoinOp, MapCollectOp, MergeOp, MultiWayJoinOp, PathMode, RemoveLabelOp,
+        SetPropertyOp, ShortestPathOp,
+    };
+    use obrain_common::types::Value;
+    use obrain_core::execution::operators::AggregateSemantics;
+
+    fn entier(i: i64) -> Ex {
+        Ex::Literal(Value::Int64(i))
+    }
+
+    fn prop(cle: &str) -> Ex {
+        Ex::Property {
+            variable: "b".into(),
+            property: cle.into(),
+        }
+    }
+
+    fn egal(cle: &str) -> Ex {
+        Ex::Binary {
+            left: Box::new(prop(cle)),
+            op: BinaryOp::Eq,
+            right: Box::new(entier(1)),
+        }
+    }
+
+    fn scan(label: Option<&str>, entree: Option<Lo>) -> NodeScanOp {
+        NodeScanOp {
+            variable: "b".into(),
+            label: label.map(Into::into),
+            input: entree.map(Box::new),
+            pushdown_hint: None,
+        }
+    }
+
+    fn noeuds(label: &str) -> Lo {
+        Lo::NodeScan(scan(Some(label), None))
+    }
+
+    fn filtre(entree: Lo, predicat: Ex) -> Lo {
+        Lo::Filter(FilterOp {
+            predicate: predicat,
+            input: Box::new(entree),
+            pushdown_hint: None,
+        })
+    }
+
+    fn pose(entree: Lo, cle: &str) -> Lo {
+        Lo::SetProperty(SetPropertyOp {
+            variable: "b".into(),
+            properties: vec![(cle.into(), entier(1))],
+            replace: false,
+            is_edge: false,
+            remove: false,
+            input: Box::new(entree),
+        })
+    }
+
+    fn pose_en_remplacant(entree: Lo) -> Lo {
+        Lo::SetProperty(SetPropertyOp {
+            variable: "b".into(),
+            properties: vec![("k".into(), entier(1))],
+            replace: true,
+            is_edge: false,
+            remove: false,
+            input: Box::new(entree),
+        })
+    }
+
+    fn etiquette(entree: Lo, label: &str) -> Lo {
+        Lo::AddLabel(AddLabelOp {
+            variable: "b".into(),
+            labels: vec![label.into()],
+            input: Box::new(entree),
+        })
+    }
+
+    fn arete_creee(entree: Lo, type_: &str) -> Lo {
+        Lo::CreateEdge(CreateEdgeOp {
+            variable: None,
+            from_variable: "a".into(),
+            to_variable: "b".into(),
+            edge_type: type_.into(),
+            properties: vec![],
+            input: Box::new(entree),
+        })
+    }
+
+    fn parcours(entree: Lo, types: &[&str]) -> Lo {
+        Lo::Expand(ExpandOp {
+            from_variable: "b".into(),
+            to_variable: "c".into(),
+            edge_variable: None,
+            direction: ExpandDirection::Outgoing,
+            edge_types: types.iter().map(|t| (*t).to_string()).collect(),
+            min_hops: 1,
+            max_hops: Some(1),
+            input: Box::new(entree),
+            path_alias: None,
+            path_mode: PathMode::Walk,
+        })
+    }
+
+    fn balayage_aretes(types: &[&str]) -> Lo {
+        Lo::EdgeScan(EdgeScanOp {
+            variable: "r".into(),
+            edge_types: types.iter().map(|t| (*t).to_string()).collect(),
+            input: None,
+        })
+    }
+
+    fn en_conflit(consommateur: &Lo) -> bool {
+        entree_en_conflit(consommateur).is_some()
+    }
+
+    /// Ce que lit une expression, vu depuis une pose de propriété : `Some(true)` si elle croise
+    /// la clé écrite, et on vérifie aussi qu'une autre clé ne la croise pas.
+    fn lit_la_cle(expression: Ex) -> bool {
+        let croise = en_conflit(&pose(filtre(noeuds("P"), expression.clone()), "k"));
+        let independant = !en_conflit(&pose(filtre(noeuds("P"), expression), "autre"));
+        assert!(
+            !croise || independant,
+            "une expression qui ne lit que `k` ne doit pas croiser l'écriture de `autre`"
+        );
+        croise
+    }
+
+    #[test]
+    fn chaque_forme_d_expression_lit_ses_proprietes() {
+        let formes = vec![
+            Ex::List(vec![prop("k")]),
+            Ex::Map(vec![("x".into(), prop("k"))]),
+            Ex::SliceAccess {
+                base: Box::new(Ex::List(vec![prop("k")])),
+                start: Some(Box::new(entier(0))),
+                end: Some(Box::new(prop("k"))),
+            },
+            Ex::Case {
+                operand: Some(Box::new(prop("k"))),
+                when_clauses: vec![(entier(1), entier(2))],
+                else_clause: None,
+            },
+            Ex::Case {
+                operand: None,
+                when_clauses: vec![(egal("k"), entier(2))],
+                else_clause: Some(Box::new(entier(3))),
+            },
+            Ex::Case {
+                operand: None,
+                when_clauses: vec![(entier(1), prop("k"))],
+                else_clause: Some(Box::new(prop("k"))),
+            },
+            Ex::ListComprehension {
+                variable: "x".into(),
+                list_expr: Box::new(Ex::List(vec![prop("k")])),
+                filter_expr: Some(Box::new(egal("k"))),
+                map_expr: Box::new(entier(1)),
+            },
+            Ex::ListComprehension {
+                variable: "x".into(),
+                list_expr: Box::new(Ex::List(vec![])),
+                filter_expr: None,
+                map_expr: Box::new(prop("k")),
+            },
+            Ex::ListPredicate {
+                kind: crate::query::plan::ListPredicateKind::Any,
+                variable: "x".into(),
+                list_expr: Box::new(Ex::List(vec![prop("k")])),
+                predicate: Box::new(entier(1)),
+            },
+            Ex::ListPredicate {
+                kind: crate::query::plan::ListPredicateKind::All,
+                variable: "x".into(),
+                list_expr: Box::new(Ex::List(vec![])),
+                predicate: Box::new(egal("k")),
+            },
+            Ex::Reduce {
+                accumulator: "a".into(),
+                initial: Box::new(prop("k")),
+                variable: "x".into(),
+                list: Box::new(Ex::List(vec![])),
+                expression: Box::new(entier(1)),
+            },
+            Ex::Reduce {
+                accumulator: "a".into(),
+                initial: Box::new(entier(0)),
+                variable: "x".into(),
+                list: Box::new(Ex::List(vec![prop("k")])),
+                expression: Box::new(prop("k")),
+            },
+            Ex::MapProjection {
+                base: "b".into(),
+                entries: vec![MapProjectionEntry::PropertySelector("k".into())],
+            },
+            Ex::MapProjection {
+                base: "b".into(),
+                entries: vec![MapProjectionEntry::LiteralEntry("x".into(), prop("k"))],
+            },
+        ];
+        for (i, forme) in formes.into_iter().enumerate() {
+            assert!(lit_la_cle(forme), "forme n° {i} : la clé lue n'est pas vue");
+        }
+    }
+
+    #[test]
+    fn les_formes_non_bornables_lisent_tout() {
+        // Toutes les propriétés : croise n'importe quelle clé écrite.
+        let toutes = Ex::MapProjection {
+            base: "b".into(),
+            entries: vec![MapProjectionEntry::AllProperties],
+        };
+        assert!(en_conflit(&pose(filtre(noeuds("P"), toutes), "nimporte")));
+        // Une sous-requête : toutes les lectures de son plan, et ce qu'elle lit croise.
+        let existe = Ex::ExistsSubquery(Box::new(parcours(noeuds("P"), &["T"])));
+        assert!(en_conflit(&arete_creee(filtre(noeuds("P"), existe), "T")));
+        let compte = Ex::CountSubquery(Box::new(noeuds("P")));
+        assert!(en_conflit(&pose(filtre(noeuds("P"), compte), "k")));
+        let valeur = Ex::ValueSubquery(Box::new(noeuds("P")));
+        assert!(en_conflit(&pose(filtre(noeuds("P"), valeur), "k")));
+        let comprehension = Ex::PatternComprehension {
+            subplan: Box::new(parcours(noeuds("P"), &["T"])),
+            projection: Box::new(prop("k")),
+        };
+        assert!(en_conflit(&pose(filtre(noeuds("P"), comprehension), "k")));
+    }
+
+    #[test]
+    fn les_etiquettes_lues_ne_croisent_que_les_etiquettes_ecrites() {
+        let labels = Ex::Labels("b".into());
+        // `labels(b)` lit les étiquettes : elle croise un ajout d'étiquette…
+        assert!(en_conflit(&etiquette(
+            filtre(noeuds("P"), labels.clone()),
+            "Z"
+        )));
+        // …et pas une pose de propriété, qui n'en change aucune.
+        assert!(!en_conflit(&pose(filtre(noeuds("P"), labels), "k")));
+    }
+
+    #[test]
+    fn une_etiquette_retiree_croise_la_lecture_de_cette_etiquette_seulement() {
+        let retire = |entree: Lo, label: &str| {
+            Lo::RemoveLabel(RemoveLabelOp {
+                variable: "b".into(),
+                labels: vec![label.into()],
+                input: Box::new(entree),
+            })
+        };
+        assert!(en_conflit(&retire(noeuds("P"), "P")));
+        assert!(!en_conflit(&retire(noeuds("P"), "Q")));
+        // Le retrait, devenu l'entrée d'un parcours, change ce que celui-ci peut lire.
+        assert!(!en_conflit(&parcours(retire(noeuds("P"), "Q"), &["T"])));
+    }
+
+    #[test]
+    fn les_types_d_arete_lus_ne_croisent_que_les_types_ecrits() {
+        let lecture = |types: &[&str]| balayage_aretes(types);
+        assert!(en_conflit(&arete_creee(lecture(&["T"]), "T")));
+        assert!(!en_conflit(&arete_creee(lecture(&["T"]), "U")));
+        // Aucun type nommé : toutes les arêtes.
+        assert!(en_conflit(&arete_creee(lecture(&[]), "U")));
+        // Un plus court chemin lit ses types, comme un parcours.
+        let chemin = |types: &[&str]| {
+            Lo::ShortestPath(ShortestPathOp {
+                input: Box::new(noeuds("P")),
+                source_var: "a".into(),
+                target_var: "b".into(),
+                edge_types: types.iter().map(|t| (*t).to_string()).collect(),
+                direction: ExpandDirection::Outgoing,
+                path_alias: "p".into(),
+                all_paths: false,
+            })
+        };
+        assert!(en_conflit(&arete_creee(chemin(&["T"]), "T")));
+        assert!(!en_conflit(&arete_creee(chemin(&["T"]), "U")));
+    }
+
+    #[test]
+    fn une_arete_supprimee_croise_toute_lecture_d_aretes() {
+        let supprime = |entree: Lo| {
+            Lo::DeleteEdge(DeleteEdgeOp {
+                variable: "r".into(),
+                input: Box::new(entree),
+            })
+        };
+        // La suppression est elle-même la clause : elle croise ce que son entrée lit.
+        assert!(en_conflit(&supprime(balayage_aretes(&["T"]))));
+        assert!(!en_conflit(&supprime(noeuds("P"))));
+        // Devenue l'entrée d'un parcours, elle croise ce qu'il lit, quel que soit le type.
+        assert!(en_conflit(&parcours(supprime(noeuds("P")), &["U"])));
+    }
+
+    #[test]
+    fn une_arete_externe_creee_croise_toute_lecture_d_aretes() {
+        let externe = Lo::CreateExternalEdge(CreateExternalEdgeOp {
+            from_variable: "b".into(),
+            edge_type: "T".into(),
+            to_host: None,
+            to_store: "autre".into(),
+            to_key: "1".into(),
+            merge: false,
+            input: Box::new(noeuds("P")),
+        });
+        assert!(en_conflit(&parcours(externe, &["U"])));
+    }
+
+    #[test]
+    fn un_noeud_supprime_lit_les_aretes_et_ecrit_les_noeuds() {
+        let supprime = |detach: bool, entree: Lo| {
+            Lo::DeleteNode(DeleteNodeOp {
+                variable: "b".into(),
+                detach,
+                input: Box::new(entree),
+            })
+        };
+        // Sans DETACH : la clause lit les relations, donc croise leur création.
+        assert!(en_conflit(&supprime(false, arete_creee(noeuds("P"), "T"))));
+        // Avec DETACH, elle les écrit aussi : un parcours placé avant elle les voit disparaître.
+        assert!(en_conflit(&supprime(true, parcours(noeuds("P"), &["T"]))));
+        // Un nœud supprimé était lu par la clause d'avant : elle va d'abord au bout.
+        assert!(en_conflit(&supprime(true, noeuds("P"))));
+    }
+
+    #[test]
+    fn un_remplacement_de_proprietes_croise_toute_lecture_de_propriete() {
+        // `SET b = {…}` réécrit tout : une clé lue plus bas, quelle qu'elle soit, est concernée.
+        // Une lecture de `zz` en amont d'une pose de `k` : clés distinctes, pas de croisement.
+        let lecteur = pose(filtre(noeuds("P"), egal("zz")), "k");
+        assert!(!en_conflit(&lecteur));
+        let apres = |ecrit: Lo| {
+            Lo::SetProperty(SetPropertyOp {
+                variable: "b".into(),
+                properties: vec![("v".into(), prop("zz"))],
+                replace: false,
+                is_edge: false,
+                remove: false,
+                input: Box::new(ecrit),
+            })
+        };
+        assert!(en_conflit(&apres(pose_en_remplacant(noeuds("P")))));
+        // Une pose ordinaire d'une autre clé ne la croise pas.
+        assert!(!en_conflit(&apres(pose(noeuds("P"), "k"))));
+    }
+
+    #[test]
+    fn un_noeud_sans_etiquette_croise_un_balayage_sans_etiquette_seulement() {
+        let cree = |labels: &[&str]| {
+            Lo::CreateNode(CreateNodeOp {
+                variable: "n".into(),
+                labels: labels.iter().map(|l| (*l).to_string()).collect(),
+                properties: vec![],
+                input: None,
+            })
+        };
+        let balaie = |label: Option<&str>, entree: Lo| scan_en_conflit(&scan(label, Some(entree)));
+        assert!(balaie(None, cree(&[])));
+        assert!(balaie(None, cree(&["Q"])));
+        // Un balayage d'une étiquette ne voit pas un nœud sans cette étiquette…
+        assert!(!balaie(Some("P"), cree(&["Q"])));
+        assert!(!balaie(Some("P"), cree(&[])));
+        // …mais il voit celui qui la porte.
+        assert!(balaie(Some("P"), cree(&["P"])));
+    }
+
+    #[test]
+    fn un_balayage_sans_entree_n_a_rien_a_attendre() {
+        assert!(!scan_en_conflit(&scan(Some("P"), None)));
+        assert!(!scan_en_conflit(&scan(None, None)));
+        // Une entrée qui ne fait que lire n'a rien à faire attendre.
+        assert!(!scan_en_conflit(&scan(Some("P"), Some(noeuds("P")))));
+        // Une entrée qui écrit une propriété, si.
+        assert!(scan_en_conflit(&scan(
+            Some("P"),
+            Some(pose(noeuds("P"), "k"))
+        )));
+    }
+
+    #[test]
+    fn un_merge_lit_et_ecrit_ce_qu_il_apparie() {
+        let merge = |labels: &[&str], entree: Lo| {
+            Lo::Merge(MergeOp {
+                variable: "m".into(),
+                labels: labels.iter().map(|l| (*l).to_string()).collect(),
+                match_properties: vec![("k".into(), entier(1))],
+                on_create: vec![],
+                on_match: vec![],
+                input: Box::new(entree),
+            })
+        };
+        // Un MERGE sans étiquette apparie n'importe quel nœud : il croise tout ajout d'étiquette.
+        assert!(en_conflit(&etiquette(merge(&[], noeuds("P")), "Z")));
+        // Avec une étiquette, il ne croise que cette étiquette.
+        assert!(en_conflit(&etiquette(merge(&["M"], noeuds("P")), "M")));
+        assert!(!en_conflit(&etiquette(merge(&["M"], noeuds("P")), "Z")));
+        // Il apparie par propriété : la clé de son motif est lue ET écrite.
+        assert!(en_conflit(&merge(&["M"], pose(noeuds("P"), "k"))));
+        assert!(!en_conflit(&merge(&["M"], pose(noeuds("P"), "autre"))));
+        // Un MERGE qui peut créer des `M` croise un balayage de `M` placé avant lui.
+        assert!(en_conflit(&merge(&["M"], noeuds("M"))));
+        assert!(!en_conflit(&merge(&["M"], noeuds("P"))));
+    }
+
+    #[test]
+    fn une_procedure_lit_et_ecrit_tout() {
+        let appel = || {
+            Lo::CallProcedure(CallProcedureOp {
+                name: vec!["db".into(), "inconnue".into()],
+                arguments: vec![],
+                yield_items: None,
+            })
+        };
+        // Toute clause qui la suit la croise, quoi qu'elle écrive.
+        assert!(en_conflit(&pose(appel(), "k")));
+        assert!(en_conflit(&arete_creee(appel(), "T")));
+        // Et tout compte pour une écriture au plan.
+        assert_eq!(compter_ecritures(&appel()), 1);
+    }
+
+    #[test]
+    fn les_lectures_des_jointures_et_des_liaisons_sont_comptees() {
+        let lit_k = || filtre(noeuds("P"), egal("k"));
+        let condition = JoinCondition {
+            left: prop("k"),
+            right: entier(1),
+        };
+        let jointure = Lo::Join(JoinOp {
+            left: Box::new(noeuds("P")),
+            right: Box::new(noeuds("Q")),
+            join_type: JoinType::Inner,
+            conditions: vec![condition],
+        });
+        assert!(en_conflit(&pose(jointure, "k")));
+        let gauche = Lo::LeftJoin(LeftJoinOp {
+            left: Box::new(noeuds("P")),
+            right: Box::new(noeuds("Q")),
+            condition: Some(egal("k")),
+        });
+        assert!(en_conflit(&pose(gauche, "k")));
+        let sans_condition = Lo::LeftJoin(LeftJoinOp {
+            left: Box::new(noeuds("P")),
+            right: Box::new(noeuds("Q")),
+            condition: None,
+        });
+        assert!(!en_conflit(&pose(sans_condition, "k")));
+        let multi = Lo::MultiWayJoin(MultiWayJoinOp {
+            inputs: vec![noeuds("P"), noeuds("Q")],
+            conditions: vec![JoinCondition {
+                left: prop("k"),
+                right: prop("k"),
+            }],
+            shared_variables: vec!["b".into()],
+        });
+        assert!(en_conflit(&pose(multi, "k")));
+        let lie = Lo::Bind(BindOp {
+            expression: prop("k"),
+            variable: "v".into(),
+            input: Box::new(noeuds("P")),
+        });
+        assert!(en_conflit(&pose(lie, "k")));
+        assert!(!en_conflit(&pose(
+            Lo::Bind(BindOp {
+                expression: entier(1),
+                variable: "v".into(),
+                input: Box::new(noeuds("P")),
+            }),
+            "k"
+        )));
+        let collecte = Lo::MapCollect(MapCollectOp {
+            key_var: "a".into(),
+            value_var: "b".into(),
+            alias: "m".into(),
+            input: Box::new(lit_k()),
+        });
+        // La collecte ne lit rien de plus que son entrée : celle-ci lit `k`.
+        assert!(en_conflit(&pose(collecte, "k")));
+    }
+
+    #[test]
+    fn un_agregat_horizontal_lit_sa_propriete() {
+        let agregat = Lo::HorizontalAggregate(HorizontalAggregateOp {
+            list_column: "noeuds".into(),
+            entity_kind: EntityKind::Node,
+            function: AggregateFunction::Count,
+            property: "k".into(),
+            alias: "n".into(),
+            semantics: AggregateSemantics::Gql,
+            input: Box::new(noeuds("P")),
+        });
+        assert!(en_conflit(&pose(agregat, "k")));
+    }
+
+    #[test]
+    fn un_apply_croise_son_entree_par_ce_que_lit_ou_ecrit_son_sous_plan() {
+        let apply = |entree: Lo, sous_plan: Lo| {
+            Lo::Apply(ApplyOp {
+                input: Box::new(entree),
+                subplan: Box::new(sous_plan),
+                shared_variables: vec!["b".into()],
+                optional: false,
+            })
+        };
+        // Le sous-plan lit `k` ; l'entrée l'écrit : l'entrée va d'abord au bout.
+        assert!(en_conflit(&apply(
+            pose(noeuds("P"), "k"),
+            filtre(noeuds("P"), egal("k"))
+        )));
+        // Le sous-plan écrit `k` ; l'entrée le lit (un `FOREACH` après un filtre).
+        assert!(en_conflit(&apply(
+            filtre(noeuds("P"), egal("k")),
+            pose(noeuds("P"), "k")
+        )));
+        // Indépendants : l'entrée lit `k`, le sous-plan écrit autre chose.
+        assert!(!en_conflit(&apply(
+            filtre(noeuds("P"), egal("k")),
+            pose(noeuds("P"), "autre")
+        )));
+    }
+
+    #[test]
+    fn des_clauses_sans_entree_ou_sans_ecriture_ne_marquent_rien() {
+        let cree = Lo::CreateNode(CreateNodeOp {
+            variable: "n".into(),
+            labels: vec!["P".into()],
+            properties: vec![],
+            input: None,
+        });
+        assert!(!en_conflit(&cree));
+        assert!(!en_conflit(&noeuds("P")));
+        assert!(!en_conflit(&filtre(noeuds("P"), egal("k"))));
+        assert!(!en_conflit(&Lo::Empty));
+    }
+
+    #[test]
+    fn deux_ecritures_sur_des_cles_distinctes_sont_independantes() {
+        let a = pose(noeuds("P"), "a");
+        assert!(!en_conflit(&pose(a, "b")));
+        let meme = pose(pose(noeuds("P"), "a"), "a");
+        // Le même `SET` deux fois n'a pas de lecture entre les deux : pas de barrière.
+        assert!(!en_conflit(&meme));
+    }
+
+    #[test]
+    fn les_ecritures_du_plan_se_comptent_sur_toute_l_arbre() {
+        let lecture = filtre(noeuds("P"), egal("k"));
+        assert_eq!(compter_ecritures(&lecture), 0);
+        let deux = pose(etiquette(noeuds("P"), "Z"), "k");
+        assert_eq!(compter_ecritures(&deux), 2);
+        // Un sous-plan qui écrit compte, comme le corps d'un `FOREACH`.
+        let apply = Lo::Apply(ApplyOp {
+            input: Box::new(noeuds("P")),
+            subplan: Box::new(pose(noeuds("P"), "k")),
+            shared_variables: vec![],
+            optional: false,
+        });
+        assert_eq!(compter_ecritures(&apply), 1);
+    }
+
+    #[test]
+    fn une_jointure_ne_fait_attendre_la_droite_que_si_elle_lit_ce_que_la_gauche_ecrit() {
+        let gauche = pose(noeuds("P"), "k");
+        assert!(jointure_en_conflit(
+            &gauche,
+            &filtre(noeuds("P"), egal("k"))
+        ));
+        assert!(!jointure_en_conflit(
+            &gauche,
+            &filtre(noeuds("P"), egal("autre"))
+        ));
+        // Une gauche qui ne fait que lire n'a rien à faire attendre.
+        assert!(!jointure_en_conflit(
+            &noeuds("P"),
+            &filtre(noeuds("P"), egal("k"))
+        ));
+    }
+}

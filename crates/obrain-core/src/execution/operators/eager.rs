@@ -272,3 +272,161 @@ impl Operator for PrealableOperator {
         self.child.name()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::vector::ValueVector;
+    use obrain_common::types::LogicalType;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Une réponse connue d'avance : un lot d'une ligne, ou une panne ; au-delà, la fin.
+    #[derive(Clone, Copy)]
+    enum Rep {
+        Lot(i64),
+        Panne,
+    }
+
+    /// Un enfant dont on connaît les réponses, dans l'ordre, qui compte ses tirages et se
+    /// rejoue après `reset`.
+    struct Scenario {
+        reponses: Vec<Rep>,
+        suite: usize,
+        tirages: Arc<AtomicUsize>,
+        remises: Arc<AtomicUsize>,
+    }
+
+    impl Scenario {
+        fn nouveau(reponses: Vec<Rep>) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+            let tirages = Arc::new(AtomicUsize::new(0));
+            let remises = Arc::new(AtomicUsize::new(0));
+            (
+                Self {
+                    reponses,
+                    suite: 0,
+                    tirages: Arc::clone(&tirages),
+                    remises: Arc::clone(&remises),
+                },
+                tirages,
+                remises,
+            )
+        }
+    }
+
+    impl Operator for Scenario {
+        fn next(&mut self) -> OperatorResult {
+            self.tirages.fetch_add(1, Ordering::SeqCst);
+            let i = self.suite;
+            self.suite += 1;
+            match self.reponses.get(i) {
+                Some(Rep::Lot(v)) => Ok(Some(lot(*v))),
+                Some(Rep::Panne) => Err(OperatorError::Execution("écriture refusée".into())),
+                None => Ok(None),
+            }
+        }
+
+        fn reset(&mut self) {
+            self.suite = 0;
+            self.remises.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn name(&self) -> &'static str {
+            "Scenario"
+        }
+    }
+
+    fn lot(valeur: i64) -> DataChunk {
+        let mut col = ValueVector::with_type(LogicalType::Int64);
+        col.push_int64(valeur);
+        DataChunk::new(vec![col])
+    }
+
+    #[test]
+    fn eager_rend_l_erreur_de_l_enfant_avant_les_lignes_deja_produites() {
+        let (enfant, _, _) = Scenario::nouveau(vec![Rep::Lot(1), Rep::Panne]);
+        let (mut eager, _prise) = EagerOperator::new(Box::new(enfant), None);
+        assert!(matches!(eager.next(), Err(OperatorError::Execution(_))));
+        // L'erreur n'est rendue qu'une fois, et rien du tampon n'est rendu après elle.
+        assert!(matches!(eager.next(), Ok(None)));
+    }
+
+    #[test]
+    fn la_prise_rend_l_erreur_survenue_pendant_l_epuisement_une_seule_fois() {
+        let (enfant, tirages, _) = Scenario::nouveau(vec![Rep::Panne]);
+        let (_eager, prise) = EagerOperator::new(Box::new(enfant), None);
+        assert!(prise.forcer().is_err());
+        // Épuisé : l'enfant n'est pas tiré de nouveau, donc ses écritures ne sont pas rejouées.
+        assert!(prise.forcer().is_ok());
+        assert!(prise.finir().is_ok());
+        assert_eq!(tirages.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn finir_rend_l_erreur_de_l_ecriture_non_tiree() {
+        let (enfant, _, _) = Scenario::nouveau(vec![Rep::Panne]);
+        let (_eager, prise) = EagerOperator::new(Box::new(enfant), None);
+        assert!(matches!(
+            prise.finir(),
+            Err(OperatorError::Execution(m)) if m.contains("refusée")
+        ));
+    }
+
+    #[test]
+    fn la_fin_de_flux_epuise_les_ecritures_en_attente_et_rend_leur_erreur() {
+        let (enfant, _, _) = Scenario::nouveau(vec![Rep::Panne]);
+        let (_eager, prise) = EagerOperator::new(Box::new(enfant), None);
+        let (racine, _, remises) = Scenario::nouveau(vec![]);
+        let mut fin = FinirLesEcrituresOperator::new(Box::new(racine), vec![prise]);
+        assert!(fin.next().is_err());
+        assert_eq!(fin.name(), "Scenario");
+        fin.reset();
+        assert_eq!(remises.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn prealable_force_la_clause_d_avant_une_seule_fois_puis_la_refait_apres_reset() {
+        let (avant, tirages_avant, remises_avant) = Scenario::nouveau(vec![Rep::Lot(1)]);
+        let (mut eager, prise) = EagerOperator::new(Box::new(avant), None);
+        let (lecture, _, remises_lecture) = Scenario::nouveau(vec![Rep::Lot(9)]);
+        let mut prealable = PrealableOperator::new(Box::new(lecture), prise);
+        assert_eq!(prealable.name(), "Scenario");
+
+        // La première lecture force la clause d'avant, puis lit.
+        assert!(prealable.next().unwrap().is_some());
+        assert_eq!(tirages_avant.load(Ordering::SeqCst), 2);
+        // Elle ne la force pas de nouveau.
+        assert!(prealable.next().unwrap().is_none());
+        assert_eq!(tirages_avant.load(Ordering::SeqCst), 2);
+        // Les lignes de la clause d'avant restent à rendre à qui la tire.
+        assert!(eager.next().unwrap().is_some());
+
+        // Sous un `Apply`, la ligne externe suivante remet les deux à zéro : la clause d'avant
+        // va de nouveau au bout avant la lecture.
+        eager.reset();
+        prealable.reset();
+        assert_eq!(remises_avant.load(Ordering::SeqCst), 1);
+        assert_eq!(remises_lecture.load(Ordering::SeqCst), 1);
+        assert!(prealable.next().unwrap().is_some());
+        assert_eq!(tirages_avant.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn prealable_rend_l_erreur_de_la_clause_d_avant_sans_lire() {
+        let (avant, _, _) = Scenario::nouveau(vec![Rep::Panne]);
+        let (_eager, prise) = EagerOperator::new(Box::new(avant), None);
+        let (lecture, tirages_lecture, _) = Scenario::nouveau(vec![Rep::Lot(9)]);
+        let mut prealable = PrealableOperator::new(Box::new(lecture), prise);
+        assert!(prealable.next().is_err());
+        assert_eq!(tirages_lecture.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn eager_garde_les_lignes_dans_l_ordre_et_se_nomme() {
+        let (enfant, _, _) = Scenario::nouveau(vec![Rep::Lot(1), Rep::Lot(2)]);
+        let (mut eager, _prise) = EagerOperator::new(Box::new(enfant), None);
+        assert_eq!(eager.name(), "Eager");
+        assert_eq!(eager.next().unwrap().unwrap().row_count(), 1);
+        assert_eq!(eager.next().unwrap().unwrap().row_count(), 1);
+        assert!(eager.next().unwrap().is_none());
+    }
+}
