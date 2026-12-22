@@ -44,6 +44,16 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - Non traité : la lecture d'une clé très souvent réécrite parcourt toute sa
   chaîne, avant comme après ce changement.
 
+### GQL : un chemin créé après une autre clause garde sa forme (#526)
+
+- **Corrigé, GQL** : `MATCH (a) CREATE (a)-[:S]->(b)-[:T]->(c)` créait `(a)-[:T]->(c)` :
+  toutes les relations partaient du premier nœud, sans erreur. Chacune part maintenant de
+  l'arrivée de la précédente. `INSERT`, `WITH … CREATE` et `FOREACH (… | CREATE …)`
+  avaient le même défaut ; un `CREATE` en tête de requête, non.
+- **Corrigé, GQL** : `MATCH (a) CREATE (a)<-[:S]-(:V)` était refusé (« Undefined
+  variable »).
+- Une base déjà remplie par cette forme garde ses mauvaises relations.
+
 ### Import en lot des nœuds : carriers packés sur activation explicite (#181)
 
 - **Ajouté, substrat** : avec `OBRAIN_PROPS_SLOTS_512=1`, `bulk_import_node_props`
