@@ -240,6 +240,30 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   d'un écrivain unitaire). Reste hors garantie : la même entité écrite par deux
   processus (voir `docs/LIMITES-v0.0.1.md`).
 
+### Après un filtre, une clause lit les lignes retenues (#515, #519)
+
+Un filtre ne recopie pas son lot, il y attache une sélection. Cinq opérateurs et
+les trois mises à jour SPARQL par motif lisaient les PREMIÈRES lignes du lot,
+retenues ou non. Le nombre de lignes était juste, les valeurs non.
+
+- **Corrigé, moteur** : `… WHERE n.x > 2 UNWIND l AS i` déroule les listes des
+  lignes que le `WHERE` garde. Une écriture derrière (`SET`, `FOREACH`) touchait un
+  nœud écarté.
+- **Corrigé, SPARQL** : `DELETE { … } WHERE { … FILTER(…) }`, `INSERT … WHERE` et
+  leur forme combinée visent les triplets que le `FILTER` garde (#519).
+- **Corrigé, moteur** : la liste déroulée reste lisible après `UNWIND`. Elle valait
+  NULL : `UNWIND ks AS k RETURN size(ks)` rendait NULL, et
+  `UNWIND ns AS a UNWIND ns AS b` ne rendait aucune ligne.
+- **Corrigé, noyau** : `LeapfrogJoinOperator` ne perd plus les lignes dont la clé est
+  dans une colonne `Any` ; `CognitiveBoostOperator`, `FactorizedExpandOperator` et la
+  jointure externe droite ou complète par hachage respectent la sélection. Aucune
+  requête Cypher ou GQL ne passe par ces quatre chemins aujourd'hui.
+- **Plus rapide** : `UNWIND` rend des lots de 2 048 lignes, et non un lot par
+  élément. `UNWIND range(1, 100000)` : 45 à 53 ms avant, 6 à 7 ms après.
+- **Contrat** : `crates/obrain-substrate/tests/operators_lignes_retenues.rs` joue
+  chaque opérateur sur un lot filtré et sur sa copie compacte, et compare les lignes
+  et le store.
+
 ### Index spatial en GQL (PR #282)
 
 - **Nouveau, GQL** : `point(lon, lat)` et `distance(a, b)` (mètres, haversine) ;

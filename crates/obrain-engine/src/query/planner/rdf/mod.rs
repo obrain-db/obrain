@@ -1315,7 +1315,9 @@ impl Operator for RdfInsertPatternOperator {
         let mut triples_to_insert = Vec::new();
 
         while let Some(chunk) = self.input.next()? {
-            for row in 0..chunk.row_count() {
+            // Les lignes RETENUES : un FILTER attache une sélection au lot, sans le
+            // recopier (obrain#515).
+            for row in chunk.selected_indices() {
                 let subject = self.resolve_component(&self.subject, &chunk, row);
                 let predicate = self.resolve_component(&self.predicate, &chunk, row);
                 let object = self.resolve_component(&self.object, &chunk, row);
@@ -1558,7 +1560,9 @@ impl Operator for RdfDeletePatternOperator {
         let mut triples_to_delete = Vec::new();
 
         while let Some(chunk) = self.input.next()? {
-            for row in 0..chunk.row_count() {
+            // Les lignes RETENUES : un FILTER attache une sélection au lot, sans le
+            // recopier (obrain#515).
+            for row in chunk.selected_indices() {
                 let subject = self.resolve_component(&self.subject, &chunk, row);
                 let predicate = self.resolve_component(&self.predicate, &chunk, row);
                 let object = self.resolve_component(&self.object, &chunk, row);
@@ -2078,10 +2082,13 @@ impl Operator for RdfModifyOperator {
         }
 
         // Step 1: Collect all bindings from WHERE clause (before any modifications)
-        let mut bindings: Vec<(DataChunk, usize)> = Vec::new();
+        let mut bindings: Vec<(Arc<DataChunk>, usize)> = Vec::new();
         while let Some(chunk) = self.input.next()? {
-            for row in 0..chunk.row_count() {
-                bindings.push((chunk.clone(), row));
+            let chunk = Arc::new(chunk);
+            // Les lignes RETENUES : un FILTER attache une sélection au lot, sans le
+            // recopier (obrain#515).
+            for row in chunk.selected_indices() {
+                bindings.push((Arc::clone(&chunk), row));
             }
         }
 

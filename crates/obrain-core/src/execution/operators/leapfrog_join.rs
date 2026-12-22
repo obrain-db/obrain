@@ -6,7 +6,7 @@
 //! Traditional binary hash joins cascade O(N²) for triangle patterns; leapfrog
 //! achieves O(N^1.5) by processing all relations simultaneously.
 
-use obrain_common::types::{EdgeId, LogicalType, NodeId};
+use obrain_common::types::{EdgeId, LogicalType, NodeId, Value};
 
 use super::{Operator, OperatorError, OperatorResult};
 use crate::execution::DataChunk;
@@ -99,9 +99,12 @@ impl LeapfrogJoinOperator {
         // Phase 1: Collect all chunks from each input
         for input in &mut self.inputs {
             let mut chunks = Vec::new();
-            while let Some(chunk) = input.next()? {
+            while let Some(mut chunk) = input.next()? {
                 super::verifier_annulation()?;
 
+                // Les lignes sont désignées plus bas par leur position : il ne doit
+                // rester que celles qu'un filtre a retenues.
+                chunk.flatten();
                 chunks.push(chunk);
             }
             self.materialized_inputs.push(chunks);
@@ -139,14 +142,13 @@ impl LeapfrogJoinOperator {
         let mut path = Vec::with_capacity(key_indices.len());
 
         for &col_idx in key_indices {
-            let col = chunk.column(col_idx)?;
-            let node_id = match col.data_type() {
-                LogicalType::Node => col.get_node_id(row),
-                LogicalType::Edge => col.get_edge_id(row).map(|e| NodeId::new(e.as_u64())),
-                LogicalType::Int64 => col.get_int64(row).map(|i| NodeId::new(i as u64)),
-                _ => return None, // Unsupported join key type
-            }?;
-            path.push(node_id);
+            // Nœud, arête ou entier : la valeur est l'identifiant, quel que soit le
+            // type déclaré de la colonne. Une colonne `Any` rendait `None`, et ses
+            // lignes sortaient de la jointure sans erreur.
+            let Value::Int64(id) = chunk.column(col_idx)?.get_value(row)? else {
+                return None; // Unsupported join key type
+            };
+            path.push(NodeId::new(id as u64));
         }
 
         Some(path)

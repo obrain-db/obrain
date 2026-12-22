@@ -234,13 +234,16 @@ impl HashJoinOperator {
 
     /// Builds the hash table from the build side.
     fn build_hash_table(&mut self) -> Result<(), OperatorError> {
-        while let Some(chunk) = self.build_side.next()? {
+        while let Some(mut chunk) = self.build_side.next()? {
             super::verifier_annulation()?;
 
             let chunk_idx = self.build_chunks.len();
 
-            // Initialize match tracking for outer joins
+            // Initialize match tracking for outer joins. Le suivi va par position de
+            // ligne, et `emit_unmatched_build` rend tout ce qu'il n'a pas marqué :
+            // les lignes qu'un filtre a écartées ne doivent plus être dans le lot.
             if matches!(self.join_type, JoinType::Right | JoinType::Full) {
+                chunk.flatten();
                 self.build_matched.push(vec![false; chunk.row_count()]);
             }
 
