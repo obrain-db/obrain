@@ -152,6 +152,33 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   partagé, un lecteur vivant voit les pages d'un pair, y compris au milieu d'un
   ajout.
 
+### Une écriture vise l'entité que la requête désigne, ou échoue (#511)
+
+- **Corrigé, planificateur** : `DELETE`, `SET` et `REMOVE` sur une relation
+  sortie d'une liste ou d'une expression (`UNWIND collect(r) AS q`,
+  `UNWIND relationships(p) AS q`, `FOREACH (q IN rs | …)`, `head(rs)`, `rs[0]`,
+  `coalesce(r, null)`, `CASE … THEN r END`, une carte `{e: r}`) écrivaient sur
+  le NŒUD de même identifiant ; `DETACH DELETE q` supprimait des nœuds. Aucune
+  erreur n'était levée. Deux alias échangés (`WITH r AS b, b AS r`) visaient
+  aussi la mauvaise entité.
+- **Corrigé, planificateur** : `UNWIND` évalue toute expression. Pour une
+  tranche, un `CASE`, une compréhension ou une concaténation, il déroulait la
+  PREMIÈRE COLONNE de l'entrée. `FOREACH (x IN CASE WHEN … THEN [1] ELSE [] END
+  | …)` n'écrivait donc rien.
+- **Changement visible, erreurs nouvelles** : une écriture dont la cible est
+  prouvée n'être pas une entité est refusée (`WITH n.x AS c DETACH DELETE c`
+  supprimait le nœud n° `n.x`), de même qu'une liste, une carte, ou un nom qui
+  désigne tantôt un nœud, tantôt une relation (`UNWIND [n, r] AS q`). Une
+  étiquette posée sur une relation, une relation prise pour extrémité d'une
+  relation à créer : refusées aussi.
+- **Changement visible au `RETURN`** : un nom qui désigne une entité rend
+  l'entité (`UNWIND collect(r) AS q RETURN q`, `WITH head(ns) AS n RETURN n`),
+  plus son identifiant brut. `RETURN nodes(p)`, `RETURN [a, b]` et
+  `RETURN coalesce(r, null)` ne changent pas.
+- **Comment** : `planner/lpg/genres.rs` lit dans le plan logique ce que désigne
+  chaque nom : nœud, arête, valeur, liste ou carte de ceux-là. Ce qui n'est pas
+  prouvé garde le comportement d'avant.
+
 ### Une propriété se lit sur SON entité, quel que soit l'opérateur traversé (#507)
 
 - **Corrigé, moteur** : après un `WITH … ORDER BY`, `WITH DISTINCT`, `UNWIND`,

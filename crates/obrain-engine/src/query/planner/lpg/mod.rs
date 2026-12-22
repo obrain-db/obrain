@@ -7,6 +7,7 @@ mod aggregate;
 mod expand;
 mod expression;
 mod filter;
+mod genres;
 mod join;
 mod mutation;
 mod optionnel_correle;
@@ -110,6 +111,10 @@ pub struct Planner {
     /// Variables from variable-length expand patterns (group-list variables).
     /// Used by the aggregate planner to detect horizontal aggregation (GE09).
     pub(super) group_list_variables: std::cell::RefCell<std::collections::HashSet<String>>,
+    /// Ce que désignent, dans la requête englobante, les noms que le sous-plan
+    /// corrélé en cours importe (les colonnes de son `ParameterScan`). Posé par
+    /// `plan_apply`, lu par [`Self::genres_visibles`].
+    genres_importes: std::cell::RefCell<genres::Noms>,
     /// (NATIF-J6) Restriction du prochain NodeScan NU d'une variable a une
     /// liste EXACTE de NodeId — les k rendus par l'index ordonne par valeur pour
     /// `ORDER BY <prop> LIMIT k`. Pose par `try_plan_order_by_index` juste avant
@@ -200,6 +205,7 @@ impl Planner {
             catalog: None,
             correlated_param_state: std::cell::RefCell::new(None),
             group_list_variables: std::cell::RefCell::new(std::collections::HashSet::new()),
+            genres_importes: std::cell::RefCell::new(genres::Noms::new()),
             restriction_scan: std::cell::RefCell::new(None),
             marqueur_segment: std::cell::RefCell::new(None),
             limit_scan_cap: std::cell::RefCell::new(None),
@@ -265,6 +271,7 @@ impl Planner {
             catalog: None,
             correlated_param_state: std::cell::RefCell::new(None),
             group_list_variables: std::cell::RefCell::new(std::collections::HashSet::new()),
+            genres_importes: std::cell::RefCell::new(genres::Noms::new()),
             restriction_scan: std::cell::RefCell::new(None),
             marqueur_segment: std::cell::RefCell::new(None),
             limit_scan_cap: std::cell::RefCell::new(None),

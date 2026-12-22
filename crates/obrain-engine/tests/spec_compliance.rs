@@ -3239,7 +3239,6 @@ mod foreach_tests {
     }
 
     #[test]
-    #[ignore = "FOREACH SET on collected nodes requires node-identity-aware Unwind — tracked for follow-up"]
     fn gql_foreach_set() {
         let db = ObrainDB::new_in_memory();
         let session = db.session();

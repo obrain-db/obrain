@@ -1,11 +1,30 @@
 //! Projection, RETURN, sort, limit, and skip planning.
 
+use super::genres::{Genre, Noms, genre_expression};
 use super::{
     Arc, Error, GraphStore, HashMap, LimitOp, LogicalExpression, LogicalOperator, LogicalType,
     NullOrder, Operator, PhysicalSortKey, ProjectExpr, ProjectOperator, Result, ReturnOp, SkipOp,
     SortDirection, SortOp, SortOperator, SortOrder, common, expression_to_string,
     value_to_logical_type,
 };
+
+/// Ce que le planificateur retient d'une colonne qu'un `WITH` produit.
+struct Statut {
+    /// Ce qu'elle désigne, si la requête le prouve.
+    genre: Genre,
+    /// Une valeur, telle quelle au `RETURN`.
+    scalaire: bool,
+    /// Une arête, d'après les ensembles.
+    arete: bool,
+    /// Liste d'entités, à résoudre au `RETURN` (obrain#196) : `Some(true)` des arêtes.
+    liste: Option<bool>,
+}
+
+impl Statut {
+    fn est_une_entite(&self) -> bool {
+        matches!(self.genre, Genre::Noeud | Genre::Arete)
+    }
+}
 
 impl super::Planner {
     /// Plans a RETURN clause.
@@ -88,6 +107,9 @@ impl super::Planner {
             })
             .collect();
 
+        // Ce que désigne chaque variable rendue.
+        let noms = self.genres_visibles(&ret.input);
+
         // Check if we need a project operator (for property access or expression evaluation)
         let needs_project = items
             .iter()
@@ -108,19 +130,15 @@ impl super::Planner {
                         if let Some(p) = self.resolution_liste_entites(name, col_idx) {
                             projections.push(p);
                             output_types.push(LogicalType::Any);
-                        // Path detail variables and UNWIND/FOR scalar variables pass through as-is
+                        // Path detail variables pass through as-is
                         } else if name.starts_with("_path_nodes_")
                             || name.starts_with("_path_edges_")
                             || name.starts_with("_path_length_")
-                            || self.scalar_columns.borrow().contains(name)
                         {
                             projections.push(ProjectExpr::Column(col_idx));
                             output_types.push(LogicalType::Any);
-                        } else if self.edge_columns.borrow().contains(name) {
-                            projections.push(ProjectExpr::EdgeResolve { column: col_idx });
-                            output_types.push(LogicalType::Any);
                         } else {
-                            projections.push(ProjectExpr::NodeResolve { column: col_idx });
+                            projections.push(self.rendre_une_variable(name, col_idx, &noms));
                             output_types.push(LogicalType::Any);
                         }
                     }
@@ -311,14 +329,8 @@ impl super::Planner {
                         // (obrain#196) `collect(n)` d'entités : chaque élément.
                         projections.push(p);
                         output_types.push(LogicalType::Any);
-                    } else if self.scalar_columns.borrow().contains(name) {
-                        projections.push(ProjectExpr::Column(col_idx));
-                        output_types.push(LogicalType::Any);
-                    } else if self.edge_columns.borrow().contains(name) {
-                        projections.push(ProjectExpr::EdgeResolve { column: col_idx });
-                        output_types.push(LogicalType::Any);
                     } else {
-                        projections.push(ProjectExpr::NodeResolve { column: col_idx });
+                        projections.push(self.rendre_une_variable(name, col_idx, &noms));
                         output_types.push(LogicalType::Any);
                     }
                 }
@@ -348,6 +360,17 @@ impl super::Planner {
                 );
                 Ok((operator, columns))
             }
+        }
+    }
+
+    /// Projection d'une variable au `RETURN` : le nœud ou l'arête qu'elle désigne,
+    /// ou sa valeur telle quelle. Une entité déjà matérialisée (rendue par un
+    /// `CALL`, ou venue d'une autre base) traverse la résolution inchangée.
+    fn rendre_une_variable(&self, name: &str, column: usize, noms: &Noms) -> ProjectExpr {
+        match self.sorte_d_entite(name, noms) {
+            Some(true) => ProjectExpr::EdgeResolve { column },
+            Some(false) => ProjectExpr::NodeResolve { column },
+            None => ProjectExpr::Column(column),
         }
     }
 
@@ -401,12 +424,22 @@ impl super::Planner {
             }
         }
 
+        // Ce que désigne chaque nom de l'ENTRÉE. Les statuts des colonnes produites
+        // ne sont notés qu'après la boucle : dans `WITH r AS b, b AS r`, `b` se lit
+        // encore comme avant quand vient son tour.
+        let noms = self.genres_visibles(&project.input);
+        let mut statuts: Vec<(String, Statut)> = Vec::with_capacity(project.projections.len());
+
         for projection in &project.projections {
             // Determine the output column name (alias or expression string)
             let col_name = projection
                 .alias
                 .clone()
                 .unwrap_or_else(|| expression_to_string(&projection.expression));
+            let statut = self.statut_de_colonne(
+                &projection.expression,
+                genre_expression(&projection.expression, &noms),
+            );
 
             match &projection.expression {
                 LogicalExpression::Variable(name) => {
@@ -431,35 +464,17 @@ impl super::Planner {
                     // ensembles que le conventionnel « ni scalaire ni arête ⇒ nœud »),
                     // et le planificateur d'agrégats y inscrit ses colonnes de sortie.
                     // On s'en sert au lieu de la supposer.
-                    let est_scalaire = self.scalar_columns.borrow().contains(name);
-                    let est_arete = self.edge_columns.borrow().contains(name);
-                    output_types.push(if est_scalaire {
+                    output_types.push(if statut.est_une_entite() {
+                        statut.genre.type_de_colonne()
+                    } else if statut.scalaire {
                         // GÉNÉRIQUE : accepte nombres, chaînes ET listes. Un type
                         // scalaire précis (Int64) perdrait les autres.
                         LogicalType::Any
-                    } else if est_arete {
+                    } else if statut.arete {
                         LogicalType::Edge
                     } else {
                         LogicalType::Node
                     });
-                    // Propagate scalar/edge status from input variable to output alias
-                    if self.scalar_columns.borrow().contains(name) {
-                        self.scalar_columns.borrow_mut().insert(col_name.clone());
-                    } else if self.edge_columns.borrow().contains(name) {
-                        self.edge_columns.borrow_mut().insert(col_name.clone());
-                    }
-                    // (obrain#196) ... et le statut « liste d'entités ».
-                    let liste_noeuds = self.node_list_columns.borrow().contains(name);
-                    let liste_aretes = self.edge_list_columns.borrow().contains(name);
-                    if *name != col_name {
-                        self.oublier_liste_entites(&col_name);
-                        if liste_noeuds {
-                            self.node_list_columns.borrow_mut().insert(col_name.clone());
-                        }
-                        if liste_aretes {
-                            self.edge_list_columns.borrow_mut().insert(col_name.clone());
-                        }
-                    }
                 }
                 LogicalExpression::Property { variable, property } => {
                     let col_idx = *variable_columns.get(variable).ok_or_else(|| {
@@ -469,17 +484,13 @@ impl super::Planner {
                         column: col_idx,
                         property: property.clone(),
                     });
-                    output_types.push(LogicalType::Any);
-                    // Property access produces a scalar value
-                    self.scalar_columns.borrow_mut().insert(col_name.clone());
-                    self.oublier_liste_entites(&col_name);
+                    // Une propriété est une valeur ; le champ d'une carte
+                    // (`WITH {e: r} AS m WITH m.e AS q`) peut être une entité.
+                    output_types.push(statut.genre.type_de_colonne());
                 }
                 LogicalExpression::Literal(value) => {
                     projections.push(ProjectExpr::Constant(value.clone()));
                     output_types.push(value_to_logical_type(value));
-                    // Literals are scalar values
-                    self.scalar_columns.borrow_mut().insert(col_name.clone());
-                    self.oublier_liste_entites(&col_name);
                 }
                 _ => {
                     // For complex expressions, use full expression evaluation
@@ -488,29 +499,20 @@ impl super::Planner {
                         expr: filter_expr,
                         variable_columns: variable_columns.clone(),
                     });
-                    output_types.push(LogicalType::Any);
-                    // Expression results are scalar values
-                    self.scalar_columns.borrow_mut().insert(col_name.clone());
-                    // (obrain#196) ... mais une tranche, un filtre ou une
-                    // concaténation de listes d'entités en reste une.
-                    let genre = self.genre_liste_entites(&projection.expression);
-                    self.oublier_liste_entites(&col_name);
-                    match genre {
-                        Some(true) => {
-                            self.edge_list_columns.borrow_mut().insert(col_name.clone());
-                        }
-                        Some(false) => {
-                            self.node_list_columns.borrow_mut().insert(col_name.clone());
-                        }
-                        None => {}
-                    }
+                    // `head(rs)`, `coalesce(r, null)`, `CASE … THEN r END` : la
+                    // valeur n'est plus qu'un entier, sa colonne dit de quelle sorte.
+                    output_types.push(statut.genre.type_de_colonne());
                 }
             }
 
             if let LogicalExpression::Variable(source) = &projection.expression {
                 variables_recopiees.push((source.clone(), col_name.clone()));
             }
+            statuts.push((col_name.clone(), statut));
             output_columns.push(col_name);
+        }
+        for (nom, statut) in &statuts {
+            self.noter_une_colonne(nom, statut);
         }
 
         // (obrain#189, T8) Un chemin nommé traverse un `WITH` : on reporte ses trois
@@ -543,6 +545,49 @@ impl super::Planner {
         );
 
         Ok((operator, output_columns))
+    }
+
+    /// Ce qu'il faut retenir d'une colonne qui porte la valeur de `expression`.
+    fn statut_de_colonne(&self, expression: &LogicalExpression, genre: Genre) -> Statut {
+        let (scalaire, arete) = match expression {
+            LogicalExpression::Variable(source) => (
+                self.scalar_columns.borrow().contains(source)
+                    || matches!(genre, Genre::Valeur | Genre::Liste(_) | Genre::Carte(_)),
+                self.edge_columns.borrow().contains(source),
+            ),
+            // Le résultat d'une expression est une valeur, sauf preuve du contraire.
+            _ => (true, false),
+        };
+        Statut {
+            genre,
+            scalaire,
+            arete,
+            // Une tranche, un filtre ou une concaténation de listes d'entités en
+            // reste une.
+            liste: self.genre_liste_entites(expression),
+        }
+    }
+
+    /// Retient ce que porte la colonne `nom`, qu'un `WITH` vient de produire.
+    fn noter_une_colonne(&self, nom: &str, statut: &Statut) {
+        if self.noter_une_entite(nom, &statut.genre) {
+            return;
+        }
+        if statut.scalaire {
+            self.scalar_columns.borrow_mut().insert(nom.to_string());
+        } else if statut.arete {
+            self.edge_columns.borrow_mut().insert(nom.to_string());
+        }
+        self.oublier_liste_entites(nom);
+        match statut.liste {
+            Some(true) => {
+                self.edge_list_columns.borrow_mut().insert(nom.to_string());
+            }
+            Some(false) => {
+                self.node_list_columns.borrow_mut().insert(nom.to_string());
+            }
+            None => {}
+        }
     }
 
     /// Plans a LIMIT operator.
