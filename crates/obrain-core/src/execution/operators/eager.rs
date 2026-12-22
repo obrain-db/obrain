@@ -107,6 +107,22 @@ impl EcritureEnAttente {
             None => Ok(()),
         }
     }
+
+    /// Épuise l'enfant EN GARDANT ses lignes (elles seront rendues par l'`EagerOperator`
+    /// à qui la suite les tire). Sert à faire passer une clause avant une lecture que la
+    /// suite évalue plus tôt qu'elle ne tirerait la clause (obrain#522).
+    ///
+    /// # Errors
+    ///
+    /// L'erreur survenue pendant l'épuisement : elle n'est rendue qu'une fois.
+    pub fn forcer(&self) -> Result<(), OperatorError> {
+        let mut e = verrou(&self.etat);
+        e.epuiser(false);
+        match e.erreur.take() {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Épuise son enfant (une écriture) avant de rendre la première ligne.
@@ -205,6 +221,51 @@ impl Operator for FinirLesEcrituresOperator {
     fn reset(&mut self) {
         self.child.reset();
         self.fini = false;
+    }
+
+    fn name(&self) -> &'static str {
+        self.child.name()
+    }
+}
+
+/// Une lecture qui doit voir TOUTES les écritures d'une clause précédente (obrain#522).
+///
+/// Une jointure en boucle imbriquée évalue sa droite (la clause de lecture qui suit)
+/// avant de tirer sa gauche (la clause qui écrit) : la lecture ne voit rien. Cet
+/// opérateur enveloppe la droite ; à son premier `next()` il épuise d'abord la gauche
+/// (enveloppée dans un [`EagerOperator`], dont il tient la prise), puis tire la droite.
+pub struct PrealableOperator {
+    child: Box<dyn Operator>,
+    avant: EcritureEnAttente,
+    fait: bool,
+}
+
+impl PrealableOperator {
+    /// `avant` : prise de la clause qui doit être allée au bout avant que `child` ne lise.
+    pub fn new(child: Box<dyn Operator>, avant: EcritureEnAttente) -> Self {
+        Self {
+            child,
+            avant,
+            fait: false,
+        }
+    }
+}
+
+impl Operator for PrealableOperator {
+    fn next(&mut self) -> OperatorResult {
+        if !self.fait {
+            self.fait = true;
+            self.avant.forcer()?;
+        }
+        self.child.next()
+    }
+
+    fn reset(&mut self) {
+        // Dans un sous-plan rejoué ligne par ligne (`Apply`), la clause d'avant l'est aussi
+        // (son `Eager` est remis à zéro avec elle) : il faut qu'elle aille de nouveau au bout
+        // avant la première lecture de la ligne suivante.
+        self.child.reset();
+        self.fait = false;
     }
 
     fn name(&self) -> &'static str {

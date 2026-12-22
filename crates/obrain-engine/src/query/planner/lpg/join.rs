@@ -158,6 +158,10 @@ impl super::Planner {
     pub(super) fn plan_join(&self, join: &JoinOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
         let (left_op, left_columns) = self.plan_operator(&join.left)?;
         let (right_op, right_columns) = self.planifier_branche_conditionnelle(&join.right)?;
+        // Le côté droit est construit avant que le gauche ne soit tiré : s'il lit ce que le
+        // gauche écrit, le gauche va d'abord au bout, et le droit l'attend (#522).
+        let (left_op, right_op) =
+            self.gauche_avant_droite(&join.left, &join.right, left_op, right_op);
 
         // Full column list before deduplication (HashJoin produces all columns)
         let mut all_columns = left_columns.clone();

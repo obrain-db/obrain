@@ -4,6 +4,7 @@
 //! physical operators that execute against an LPG store.
 
 mod aggregate;
+mod barriere;
 mod expand;
 mod expression;
 mod filter;
@@ -146,6 +147,8 @@ pub struct Planner {
     /// Nombre de lignes que la suite lira au plus (`LIMIT k` au-dessus, à
     /// lignes constantes jusqu'ici) : borne ce qu'une écriture garde.
     plafond_lignes: std::cell::Cell<Option<usize>>,
+    /// Barrière entre clauses (#522) : voir `barriere.rs`.
+    barriere: barriere::Etat,
     /// Écritures enveloppées dans un `EagerOperator`, dans l'ordre de
     /// planification : la racine du plan les épuise si personne ne l'a fait.
     ecritures_en_attente:
@@ -225,6 +228,7 @@ impl Planner {
             profondeur_profil: std::cell::Cell::new(0),
             arret_possible_au_dessus: std::cell::Cell::new(false),
             plafond_lignes: std::cell::Cell::new(None),
+            barriere: barriere::Etat::default(),
             ecritures_en_attente: std::cell::RefCell::new(Vec::new()),
             write_tracker: None,
             session_context: obrain_core::execution::operators::SessionContext::default(),
@@ -294,6 +298,7 @@ impl Planner {
             profondeur_profil: std::cell::Cell::new(0),
             arret_possible_au_dessus: std::cell::Cell::new(false),
             plafond_lignes: std::cell::Cell::new(None),
+            barriere: barriere::Etat::default(),
             ecritures_en_attente: std::cell::RefCell::new(Vec::new()),
             write_tracker,
             session_context: obrain_core::execution::operators::SessionContext::default(),
@@ -536,6 +541,7 @@ impl Planner {
         self.ecritures_en_attente.borrow_mut().clear();
         self.arret_possible_au_dessus.set(false);
         self.plafond_lignes.set(None);
+        self.barriere.initialiser(racine);
         let resultat = self.plan_operator(racine);
         let en_attente: Vec<_> = self.ecritures_en_attente.borrow_mut().drain(..).collect();
         let (operator, columns) = resultat?;
@@ -836,6 +842,11 @@ impl Planner {
 
     /// Plans a single logical operator.
     fn plan_operator(&self, op: &LogicalOperator) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        // Barrière entre clauses (#522) : voir `barriere.rs`.
+        if let Some(isolee) = self.isoler_si_marquee(op) {
+            return isolee;
+        }
+        let _barriere = self.marquer_entree(op);
         // ── LE CONTRÔLE PASSE ICI, UNE SEULE FOIS ──────────────────────────
         // Toute planification descend par cette porte : c'est le seul endroit où
         // une explosion de liens peut être refusée AVANT d'être exécutée, et donc
@@ -977,6 +988,7 @@ impl Planner {
         &self,
         sous_plan: &LogicalOperator,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        let _rejeu = self.barriere.entrer_rejeu();
         let du_dehors = self.ecritures_en_attente.replace(Vec::new());
         let _arret = ArretPossible::pour_les_enfants(&self.arret_possible_au_dessus, false);
         let _plafond = Restituer::poser(&self.plafond_lignes, None);

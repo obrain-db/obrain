@@ -693,7 +693,9 @@ impl super::Planner {
         // VALEUR : lit ~k slots au lieu de N. Prend le pas sur la descente de
         // limite ci-dessous ; si non eligible, elle rend None et le heap borne
         // (identique a l'ancien comportement) reprend la main.
-        if let Some(result) = self.try_plan_order_by_index(limit) {
+        if self.lecture_precoce_permise()
+            && let Some(result) = self.try_plan_order_by_index(limit)
+        {
             return Ok(result);
         }
 
