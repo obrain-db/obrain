@@ -225,6 +225,13 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   d'un écrivain unitaire). Reste hors garantie : la même entité écrite par deux
   processus (voir `docs/LIMITES-v0.0.1.md`).
 
+### Une écriture sur une variable NULL ne fait rien (obrain#536)
+
+- **Corrigé, Cypher et GQL** : `MATCH (n) OPTIONAL MATCH (n)-[r]-() DELETE r` échouait dès
+  qu'un nœud n'avait pas de relation (« expected Int64 (edge ID), found Null »). `DELETE`,
+  `SET` et `REMOVE` passent maintenant la ligne dont la cible est NULL, et écrivent les
+  autres.
+
 ### Un filtre reste au-dessus de la clause qui lie ses variables (obrain#528)
 
 - **Corrigé, optimiseur** : `MATCH p = … WHERE length(p) …` rendait presque toujours zéro

@@ -13,8 +13,35 @@ use obrain_common::types::{
 };
 
 use super::{Operator, OperatorError, OperatorResult, SharedWriteTracker};
-use crate::execution::chunk::DataChunkBuilder;
+use crate::execution::chunk::{DataChunk, DataChunkBuilder};
 use crate::graph::{GraphStore, GraphStoreMut};
+
+/// L'entité que vise une écriture, à la ligne `ligne`. `None` : la variable vaut NULL, parce
+/// qu'un `OPTIONAL MATCH` n'a rien trouvé. Il n'y a alors rien à écrire, et la ligne passe.
+fn cible(chunk: &DataChunk, colonne: usize, ligne: usize) -> Result<Option<u64>, OperatorError> {
+    let valeur = chunk.column(colonne).and_then(|c| c.get_value(ligne));
+    match valeur {
+        Some(Value::Int64(id)) => Ok(Some(id as u64)),
+        Some(Value::Null) => Ok(None),
+        Some(autre) => Err(OperatorError::TypeMismatch {
+            expected: "Int64 (node or edge ID)".to_string(),
+            found: format!("{autre:?}"),
+        }),
+        None => Err(OperatorError::ColumnNotFound(format!(
+            "written entity: column {colonne}"
+        ))),
+    }
+}
+
+/// Ajoute la ligne `ligne` de `chunk`, telle quelle, à ce que rend une écriture.
+fn copier_la_ligne(chunk: &DataChunk, ligne: usize, builder: &mut DataChunkBuilder) {
+    for colonne in 0..chunk.column_count() {
+        if let (Some(src), Some(dst)) = (chunk.column(colonne), builder.column_mut(colonne)) {
+            src.copy_row_to(ligne, dst);
+        }
+    }
+    builder.advance_row();
+}
 
 /// Trait for validating schema constraints during mutation operations.
 ///
@@ -929,21 +956,9 @@ impl Operator for DeleteNodeOperator {
                 DataChunkBuilder::with_capacity(&self.output_schema, chunk.row_count());
 
             for row in chunk.selected_indices() {
-                let node_val = chunk
-                    .column(self.node_column)
-                    .and_then(|c| c.get_value(row))
-                    .ok_or_else(|| {
-                        OperatorError::ColumnNotFound(format!("node column {}", self.node_column))
-                    })?;
-
-                let node_id = match node_val {
-                    Value::Int64(id) => NodeId(id as u64),
-                    _ => {
-                        return Err(OperatorError::TypeMismatch {
-                            expected: "Int64 (node ID)".to_string(),
-                            found: format!("{node_val:?}"),
-                        });
-                    }
+                let Some(node_id) = cible(&chunk, self.node_column, row)?.map(NodeId) else {
+                    copier_la_ligne(&chunk, row, &mut builder);
+                    continue;
                 };
 
                 if self.detach {
@@ -1009,14 +1024,7 @@ impl Operator for DeleteNodeOperator {
 
                 // Pass through all input columns so downstream RETURN can
                 // reference the variable (e.g., count(n) after DELETE n).
-                for col_idx in 0..chunk.column_count() {
-                    if let (Some(src), Some(dst)) =
-                        (chunk.column(col_idx), builder.column_mut(col_idx))
-                    {
-                        src.copy_row_to(row, dst);
-                    }
-                }
-                builder.advance_row();
+                copier_la_ligne(&chunk, row, &mut builder);
             }
 
             return Ok(Some(builder.finish()));
@@ -1101,21 +1109,9 @@ impl Operator for DeleteEdgeOperator {
                 DataChunkBuilder::with_capacity(&self.output_schema, chunk.row_count());
 
             for row in chunk.selected_indices() {
-                let edge_val = chunk
-                    .column(self.edge_column)
-                    .and_then(|c| c.get_value(row))
-                    .ok_or_else(|| {
-                        OperatorError::ColumnNotFound(format!("edge column {}", self.edge_column))
-                    })?;
-
-                let edge_id = match edge_val {
-                    Value::Int64(id) => EdgeId(id as u64),
-                    _ => {
-                        return Err(OperatorError::TypeMismatch {
-                            expected: "Int64 (edge ID)".to_string(),
-                            found: format!("{edge_val:?}"),
-                        });
-                    }
+                let Some(edge_id) = cible(&chunk, self.edge_column, row)?.map(EdgeId) else {
+                    copier_la_ligne(&chunk, row, &mut builder);
+                    continue;
                 };
 
                 // Delete the edge with MVCC versioning
@@ -1127,14 +1123,7 @@ impl Operator for DeleteEdgeOperator {
                 }
 
                 // Pass through all input columns
-                for col_idx in 0..chunk.column_count() {
-                    if let (Some(src), Some(dst)) =
-                        (chunk.column(col_idx), builder.column_mut(col_idx))
-                    {
-                        src.copy_row_to(row, dst);
-                    }
-                }
-                builder.advance_row();
+                copier_la_ligne(&chunk, row, &mut builder);
             }
 
             return Ok(Some(builder.finish()));
@@ -1227,21 +1216,9 @@ impl Operator for AddLabelOperator {
                 DataChunkBuilder::with_capacity(&self.output_schema, chunk.row_count());
 
             for row in chunk.selected_indices() {
-                let node_val = chunk
-                    .column(self.node_column)
-                    .and_then(|c| c.get_value(row))
-                    .ok_or_else(|| {
-                        OperatorError::ColumnNotFound(format!("node column {}", self.node_column))
-                    })?;
-
-                let node_id = match node_val {
-                    Value::Int64(id) => NodeId(id as u64),
-                    _ => {
-                        return Err(OperatorError::TypeMismatch {
-                            expected: "Int64 (node ID)".to_string(),
-                            found: format!("{node_val:?}"),
-                        });
-                    }
+                let Some(node_id) = cible(&chunk, self.node_column, row)?.map(NodeId) else {
+                    copier_la_ligne(&chunk, row, &mut builder);
+                    continue;
                 };
 
                 // Record write for conflict detection
@@ -1286,15 +1263,7 @@ impl Operator for AddLabelOperator {
                 }
 
                 // Copy input columns to output
-                for col_idx in 0..chunk.column_count() {
-                    if let (Some(src), Some(dst)) =
-                        (chunk.column(col_idx), builder.column_mut(col_idx))
-                    {
-                        src.copy_row_to(row, dst);
-                    }
-                }
-
-                builder.advance_row();
+                copier_la_ligne(&chunk, row, &mut builder);
             }
 
             return Ok(Some(builder.finish()));
@@ -1377,21 +1346,9 @@ impl Operator for RemoveLabelOperator {
                 DataChunkBuilder::with_capacity(&self.output_schema, chunk.row_count());
 
             for row in chunk.selected_indices() {
-                let node_val = chunk
-                    .column(self.node_column)
-                    .and_then(|c| c.get_value(row))
-                    .ok_or_else(|| {
-                        OperatorError::ColumnNotFound(format!("node column {}", self.node_column))
-                    })?;
-
-                let node_id = match node_val {
-                    Value::Int64(id) => NodeId(id as u64),
-                    _ => {
-                        return Err(OperatorError::TypeMismatch {
-                            expected: "Int64 (node ID)".to_string(),
-                            found: format!("{node_val:?}"),
-                        });
-                    }
+                let Some(node_id) = cible(&chunk, self.node_column, row)?.map(NodeId) else {
+                    copier_la_ligne(&chunk, row, &mut builder);
+                    continue;
                 };
 
                 // Record write for conflict detection
@@ -1409,15 +1366,7 @@ impl Operator for RemoveLabelOperator {
                 }
 
                 // Copy input columns to output
-                for col_idx in 0..chunk.column_count() {
-                    if let (Some(src), Some(dst)) =
-                        (chunk.column(col_idx), builder.column_mut(col_idx))
-                    {
-                        src.copy_row_to(row, dst);
-                    }
-                }
-
-                builder.advance_row();
+                copier_la_ligne(&chunk, row, &mut builder);
             }
 
             return Ok(Some(builder.finish()));
@@ -1605,24 +1554,9 @@ impl Operator for SetPropertyOperator {
                 DataChunkBuilder::with_capacity(&self.output_schema, chunk.row_count());
 
             for row in chunk.selected_indices() {
-                let entity_val = chunk
-                    .column(self.entity_column)
-                    .and_then(|c| c.get_value(row))
-                    .ok_or_else(|| {
-                        OperatorError::ColumnNotFound(format!(
-                            "entity column {}",
-                            self.entity_column
-                        ))
-                    })?;
-
-                let entity_id = match entity_val {
-                    Value::Int64(id) => id as u64,
-                    _ => {
-                        return Err(OperatorError::TypeMismatch {
-                            expected: "Int64 (entity ID)".to_string(),
-                            found: format!("{entity_val:?}"),
-                        });
-                    }
+                let Some(entity_id) = cible(&chunk, self.entity_column, row)? else {
+                    copier_la_ligne(&chunk, row, &mut builder);
+                    continue;
                 };
 
                 // Record write for conflict detection
@@ -1645,14 +1579,7 @@ impl Operator for SetPropertyOperator {
                     }
 
                     // Copy input columns to output (pass-through)
-                    for col_idx in 0..chunk.column_count() {
-                        if let (Some(src), Some(dst)) =
-                            (chunk.column(col_idx), builder.column_mut(col_idx))
-                        {
-                            src.copy_row_to(row, dst);
-                        }
-                    }
-                    builder.advance_row();
+                    copier_la_ligne(&chunk, row, &mut builder);
                     continue;
                 }
 
@@ -1864,15 +1791,7 @@ impl Operator for SetPropertyOperator {
                 }
 
                 // Copy input columns to output
-                for col_idx in 0..chunk.column_count() {
-                    if let (Some(src), Some(dst)) =
-                        (chunk.column(col_idx), builder.column_mut(col_idx))
-                    {
-                        src.copy_row_to(row, dst);
-                    }
-                }
-
-                builder.advance_row();
+                copier_la_ligne(&chunk, row, &mut builder);
             }
 
             return Ok(Some(builder.finish()));
@@ -2016,14 +1935,7 @@ impl Operator for CreateExternalEdgeOperator {
                 }
 
                 // La ligne passe inchangee.
-                for col_idx in 0..chunk.column_count() {
-                    if let (Some(src), Some(dst)) =
-                        (chunk.column(col_idx), builder.column_mut(col_idx))
-                    {
-                        src.copy_row_to(row, dst);
-                    }
-                }
-                builder.advance_row();
+                copier_la_ligne(&chunk, row, &mut builder);
             }
 
             Ok(Some(builder.finish()))
