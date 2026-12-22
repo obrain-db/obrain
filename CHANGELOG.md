@@ -55,6 +55,26 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - Ni gain de place mesuré sur une base réelle, ni tenue après panne d'un
   carrier ne sont établis par ce changement.
 
+### `OPTIONAL MATCH` : une valeur portée à travers la jointure ne ressort plus NULL
+
+- **Corrigé, moteur** : après un `OPTIONAL MATCH`, un agrégat porté par un `WITH`
+  (`WITH a, count(*) AS c`), la longueur d'un chemin nommé (`length(p)`, que le
+  chemin soit lié avant la clause ou par elle) et toute expression sur une
+  propriété de relation (`r.c * 2`, y compris dans un `WHERE`) rendaient NULL.
+  Cypher et GQL.
+- **Cause 1, `obrain-core`** : `ValueVector::push_int64`, `push_bool`,
+  `push_float64` et `push_string` ignoraient la valeur quand le vecteur n'avait
+  pas exactement ce stockage. La copie typée de la jointure poussait donc un
+  entier dans une colonne déclarée `Any`… qui restait vide. Ces quatre pushs
+  passent maintenant par `push_value` dans ce cas.
+- **Cause 2, planificateur** : la jointure externe déclarait toutes ses colonnes
+  `Any` ; un identifiant d'arête y devenait un entier générique, lu ensuite comme
+  un identifiant de nœud (la cause de #184, corrigée alors pour `EXISTS` seul).
+  Elle garde le type `Edge` de ses colonnes d'arête.
+- Non couvert ici : une expression sur une propriété de relation rend encore NULL
+  après `ORDER BY`, `DISTINCT`, `UNWIND`, `CALL { … }`, un produit cartésien, un
+  agrégat groupé par la relation et un `EXISTS` à extrémité liée (mesuré).
+
 ### Composition native : publication explicite (`complete` ≠ publié)
 
 - **Ajouté** : `Composition::publier(id)` (l'hôte écrit ; `ObrainDB` seulement) et

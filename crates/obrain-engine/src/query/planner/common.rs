@@ -318,7 +318,9 @@ pub(crate) fn build_left_join(
             .iter()
             .map(|&i| ProjectExpr::Column(i))
             .collect();
-        let proj_types: Vec<LogicalType> = keep_indices.iter().map(|_| LogicalType::Any).collect();
+        // Les colonnes gardées conservent le type de la jointure : repasser en
+        // `Any` rendrait générique un identifiant d'arête (obrain#184).
+        let proj_types = schema_fn(&output_columns);
         let operator = Box::new(ProjectOperator::new(join_op, proj_exprs, proj_types));
         (operator, output_columns)
     } else {

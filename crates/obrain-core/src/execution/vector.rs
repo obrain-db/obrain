@@ -129,34 +129,54 @@ impl ValueVector {
     }
 
     /// Pushes a boolean value.
+    ///
+    /// Sur un vecteur d'un autre stockage (générique, ou typé autrement), la
+    /// valeur passe par [`Self::push_value`] : elle n'est jamais abandonnée.
+    /// Un push ignoré laissait la colonne plus courte que ses voisines, et la
+    /// valeur ressortait NULL — c'est ainsi qu'un `count(*)` ou la longueur
+    /// d'un chemin se perdaient dans la copie typée d'une jointure externe.
     pub fn push_bool(&mut self, value: bool) {
         if let VectorData::Bool(vec) = &mut self.data {
             vec.push(value);
             self.len += 1;
+        } else {
+            self.push_value(Value::Bool(value));
         }
     }
 
     /// Pushes an integer value.
+    ///
+    /// Sur un vecteur d'un autre stockage, voir [`Self::push_bool`].
     pub fn push_int64(&mut self, value: i64) {
         if let VectorData::Int64(vec) = &mut self.data {
             vec.push(value);
             self.len += 1;
+        } else {
+            self.push_value(Value::Int64(value));
         }
     }
 
     /// Pushes a float value.
+    ///
+    /// Sur un vecteur d'un autre stockage, voir [`Self::push_bool`].
     pub fn push_float64(&mut self, value: f64) {
         if let VectorData::Float64(vec) = &mut self.data {
             vec.push(value);
             self.len += 1;
+        } else {
+            self.push_value(Value::Float64(value));
         }
     }
 
     /// Pushes a string value.
+    ///
+    /// Sur un vecteur d'un autre stockage, voir [`Self::push_bool`].
     pub fn push_string(&mut self, value: impl Into<ArcStr>) {
         if let VectorData::String(vec) = &mut self.data {
             vec.push(value.into());
             self.len += 1;
+        } else {
+            self.push_value(Value::String(value.into()));
         }
     }
 
@@ -583,5 +603,82 @@ mod tests {
         assert_eq!(v.get_value(3), Some(Value::Null));
         // Un id déjà rangé reste lisible comme id après la promotion.
         assert_eq!(v.get_node_id(0), Some(NodeId::new(7)));
+    }
+
+    #[test]
+    fn un_push_type_dans_un_vecteur_generique_garde_la_valeur() {
+        // Colonne déclarée `Any` : chacun de ces pushs était ignoré, et la
+        // colonne restait vide à côté de voisines pleines.
+        let mut v = ValueVector::with_type(LogicalType::Any);
+        v.push_int64(7);
+        v.push_bool(true);
+        v.push_float64(2.5);
+        v.push_string("x");
+        assert_eq!(v.len(), 4);
+        assert_eq!(v.get_value(0), Some(Value::Int64(7)));
+        assert_eq!(v.get_value(1), Some(Value::Bool(true)));
+        assert_eq!(v.get_value(2), Some(Value::Float64(2.5)));
+        assert_eq!(v.get_value(3), Some(Value::String("x".into())));
+    }
+
+    #[test]
+    fn un_push_type_dans_un_vecteur_d_un_autre_type_garde_la_valeur() {
+        // Le vecteur passe au stockage générique ; ce qu'il tenait déjà reste.
+        let mut textes = ValueVector::with_type(LogicalType::String);
+        textes.push_string("a");
+        textes.push_int64(3);
+        textes.push_bool(false);
+        textes.push_float64(1.5);
+        assert_eq!(textes.len(), 4);
+        assert_eq!(textes.get_value(0), Some(Value::String("a".into())));
+        assert_eq!(textes.get_value(1), Some(Value::Int64(3)));
+        assert_eq!(textes.get_value(2), Some(Value::Bool(false)));
+        assert_eq!(textes.get_value(3), Some(Value::Float64(1.5)));
+
+        let mut entiers = ValueVector::with_type(LogicalType::Int64);
+        entiers.push_int64(1);
+        entiers.push_string("b");
+        assert_eq!(entiers.len(), 2);
+        assert_eq!(entiers.get_value(0), Some(Value::Int64(1)));
+        assert_eq!(entiers.get_value(1), Some(Value::String("b".into())));
+
+        // Un entier poussé dans une colonne d'identifiants y reste un identifiant.
+        let mut aretes = ValueVector::with_type(LogicalType::Edge);
+        aretes.push_int64(9);
+        assert_eq!(aretes.len(), 1);
+        assert_eq!(aretes.get_edge_id(0), Some(EdgeId::new(9)));
+    }
+
+    #[test]
+    fn la_copie_typee_vers_une_colonne_generique_ne_perd_aucune_ligne() {
+        // Le chemin de la jointure externe : une source typée (longueur de
+        // chemin, `count(*)`), une destination déclarée `Any`.
+        let mut entiers = ValueVector::with_type(LogicalType::Int64);
+        entiers.push_int64(1);
+        entiers.push_value(Value::Null);
+        entiers.push_int64(3);
+        let mut textes = ValueVector::with_type(LogicalType::String);
+        textes.push_string("a");
+        textes.push_value(Value::Null);
+        textes.push_string("c");
+        let mut booleens = ValueVector::with_type(LogicalType::Bool);
+        booleens.push_bool(true);
+        booleens.push_value(Value::Null);
+        booleens.push_bool(false);
+        let mut flottants = ValueVector::with_type(LogicalType::Float64);
+        flottants.push_float64(0.5);
+        flottants.push_value(Value::Null);
+        flottants.push_float64(1.5);
+
+        for source in [&entiers, &textes, &booleens, &flottants] {
+            let mut destination = ValueVector::with_type(LogicalType::Any);
+            for ligne in 0..3 {
+                source.copy_row_to(ligne, &mut destination);
+            }
+            assert_eq!(destination.len(), 3, "une ligne copiée par ligne lue");
+            for ligne in 0..3 {
+                assert_eq!(destination.get_value(ligne), source.get_value(ligne));
+            }
+        }
     }
 }
