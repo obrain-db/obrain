@@ -437,6 +437,12 @@ impl DataChunkBuilder {
         self.chunk.is_full()
     }
 
+    /// Gets a column, as filled so far.
+    #[must_use]
+    pub fn column(&self, index: usize) -> Option<&ValueVector> {
+        self.chunk.column(index)
+    }
+
     /// Gets a mutable column for appending values.
     pub fn column_mut(&mut self, index: usize) -> Option<&mut ValueVector> {
         self.chunk.column_mut(index)
