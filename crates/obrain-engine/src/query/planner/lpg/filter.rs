@@ -218,9 +218,11 @@ impl super::Planner {
         }
 
         // (#522) Les raccourcis qui suivent lisent le magasin À LA PLANIFICATION, avant toute
-        // écriture : sûrs seulement si toutes les écritures du plan sont au-dessus (voir
-        // `lecture_precoce_permise`). Sinon le chemin ordinaire, que la barrière ordonne.
-        if !self.lecture_precoce_permise() {
+        // écriture : sûrs si toutes les écritures du plan sont au-dessus, OU (#524) si aucune
+        // écriture du plan ne touche ce que le filtre lit : étiquette du balayage, propriétés
+        // du prédicat sur des nœuds existants (voir `lecture_precoce_filtre_permise`). Sinon le
+        // chemin ordinaire, que la barrière ordonne. Rien n'est exécuté à la planification.
+        if !self.lecture_precoce_filtre_permise(filter) {
             return self.plan_filter_ordinaire(filter);
         }
 

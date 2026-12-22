@@ -68,6 +68,11 @@ struct Empreinte {
     ecrit_noeuds: Ens,
     ecrit_aretes: Ens,
     ecrit_props: Ens,
+    /// Sous-ensemble de `ecrit_props` : propriétés écrites sur des nœuds qui PEUVENT exister
+    /// déjà (`SET`, `ON MATCH SET`, remplacement). Exclut les propriétés posées à la CRÉATION
+    /// d'un nœud (`CREATE (:Z {k})`, clés d'appariement et `ON CREATE` d'un `MERGE`) : un nœud
+    /// neuf n'a que les étiquettes qu'on lui donne, déjà comptées dans `ecrit_noeuds`.
+    ecrit_props_existants: Ens,
 }
 
 impl Empreinte {
@@ -75,6 +80,15 @@ impl Empreinte {
         self.lit_noeuds.se_croise(&autre.ecrit_noeuds)
             || self.lit_aretes.se_croise(&autre.ecrit_aretes)
             || self.lit_props.se_croise(&autre.ecrit_props)
+    }
+
+    /// Comme `lit_ce_que_ecrit`, pour une lecture d'ensemble de nœuds (étiquette + propriétés
+    /// d'un prédicat) : les propriétés posées sur des nœuds NEUFS ne la changent que si leur
+    /// étiquette est lue, ce que `ecrit_noeuds` dit déjà.
+    fn lecture_de_noeuds_croisee_par(&self, ecritures: &Empreinte) -> bool {
+        self.lit_noeuds.se_croise(&ecritures.ecrit_noeuds)
+            || self.lit_aretes.se_croise(&ecritures.ecrit_aretes)
+            || self.lit_props.se_croise(&ecritures.ecrit_props_existants)
     }
 
     /// L'une lit ce que l'autre écrit, dans un sens ou dans l'autre.
@@ -92,6 +106,7 @@ impl Empreinte {
         self.ecrit_noeuds.tout = true;
         self.ecrit_aretes.tout = true;
         self.ecrit_props.tout = true;
+        self.ecrit_props_existants.tout = true;
     }
 
     fn etiquettes_ecrites(&mut self, labels: &[String]) {
@@ -246,8 +261,18 @@ impl Empreinte {
             }
             if ecrit {
                 self.ecrit_props.ajouter(k);
+                self.ecrit_props_existants.ajouter(k);
             }
             self.lire_expression(x);
+        }
+    }
+
+    /// Comme `lire_paires(.., ecrit = true)`, pour des propriétés posées à la CRÉATION d'un
+    /// nœud : comptées dans `ecrit_props`, pas dans `ecrit_props_existants`.
+    fn lire_paires_a_la_creation(&mut self, v: &[(String, Ex)], lit: bool) {
+        self.lire_paires(v, lit, false);
+        for (k, _) in v {
+            self.ecrit_props.ajouter(k);
         }
     }
 
@@ -327,7 +352,7 @@ impl Empreinte {
             Lo::HorizontalAggregate(h) => self.lit_props.ajouter(&h.property),
             Lo::CreateNode(c) => {
                 self.etiquettes_ecrites(&c.labels);
-                self.lire_paires(&c.properties, false, true);
+                self.lire_paires_a_la_creation(&c.properties, false);
             }
             Lo::CreateEdge(c) => {
                 self.ecrit_aretes.ajouter(&c.edge_type);
@@ -344,8 +369,13 @@ impl Empreinte {
             }
             Lo::DeleteEdge(_) => self.ecrit_aretes.tout = true,
             Lo::SetProperty(s) => {
-                if s.replace || s.properties.is_empty() {
+                // `SET n += {…}` et `SET n = m` portent la clé « * » : des clés qu'on ne lit pas ici.
+                if s.replace
+                    || s.properties.is_empty()
+                    || s.properties.iter().any(|(k, _)| k == "*")
+                {
                     self.ecrit_props.tout = true;
+                    self.ecrit_props_existants.tout = true;
                 }
                 self.lire_paires(&s.properties, false, true);
             }
@@ -359,8 +389,8 @@ impl Empreinte {
                     self.lit_noeuds.tout = true;
                 }
                 self.etiquettes_ecrites(&m.labels);
-                self.lire_paires(&m.match_properties, true, true);
-                self.lire_paires(&m.on_create, false, true);
+                self.lire_paires_a_la_creation(&m.match_properties, true);
+                self.lire_paires_a_la_creation(&m.on_create, false);
                 self.lire_paires(&m.on_match, false, true);
             }
             Lo::MergeRelationship(m) => {
@@ -452,6 +482,22 @@ pub(super) fn jointure_en_conflit(gauche: &Lo, droite: &Lo) -> bool {
     empreinte(droite).lit_ce_que_ecrit(&empreinte(gauche))
 }
 
+/// Le filtre `filter`, posé sur un balayage d'étiquette, lit-il quelque chose que `ecritures`
+/// (ce que le plan entier écrit) change ? Faux pour toute autre forme d'entrée : le chemin
+/// ordinaire s'applique. Décision pure, testée sans planificateur.
+fn filtre_sans_croisement(filter: &crate::query::plan::FilterOp, ecritures: &Empreinte) -> bool {
+    let Lo::NodeScan(scan) = filter.input.as_ref() else {
+        return false;
+    };
+    let mut lecture = Empreinte::default();
+    match &scan.label {
+        Some(l) => lecture.lit_noeuds.ajouter(l),
+        None => lecture.lit_noeuds.tout = true,
+    }
+    lecture.lire_expression(&filter.predicate);
+    !lecture.lecture_de_noeuds_croisee_par(ecritures)
+}
+
 /// Combien d'écritures porte le plan (une variante non analysée compte pour une).
 fn compter_ecritures(op: &Lo) -> usize {
     let e = empreinte_propre(op);
@@ -480,6 +526,8 @@ pub(super) struct Etat {
     ecrivains_au_dessus: std::cell::Cell<usize>,
     /// Profondeur de sous-plans REJOUÉS (`Apply`) en cours de planification.
     rejeu: std::cell::Cell<usize>,
+    /// Ce que TOUTES les écritures du plan écrivent (seuls les champs `ecrit_*` servent).
+    ecrit_par_le_plan: std::cell::RefCell<Empreinte>,
 }
 
 impl Etat {
@@ -489,6 +537,7 @@ impl Etat {
         self.ecrivains_au_dessus.set(0);
         self.rejeu.set(0);
         self.ecritures_du_plan.set(compter_ecritures(racine));
+        *self.ecrit_par_le_plan.borrow_mut() = empreinte(racine);
     }
 
     /// Le temps de planifier le sous-plan d'un `Apply`, rejoué à chaque ligne externe.
@@ -555,6 +604,25 @@ impl Planner {
         let b = &self.barriere;
         let total = b.ecritures_du_plan.get();
         total == 0 || (b.rejeu.get() == 0 && total == b.ecrivains_au_dessus.get())
+    }
+
+    /// Variante de [`Self::lecture_precoce_permise`] pour un `Filter` posé sur un balayage
+    /// d'étiquette : l'index lu à la planification est aussi exact quand AUCUNE écriture du
+    /// plan (au-dessus ou non) n'écrit ce que ce filtre lit — les nœuds de l'étiquette et les
+    /// propriétés de son prédicat. Hors rejeu. Toute forme non analysée lit « tout » et
+    /// retombe sur le chemin ordinaire (`SET a.k` puis `MATCH (b {k})`, création d'un nœud de
+    /// la même étiquette, suppression, procédure…). Rien n'est exécuté à la planification.
+    pub(super) fn lecture_precoce_filtre_permise(
+        &self,
+        filter: &crate::query::plan::FilterOp,
+    ) -> bool {
+        if self.lecture_precoce_permise() {
+            return true;
+        }
+        if self.barriere.rejeu.get() != 0 {
+            return false;
+        }
+        filtre_sans_croisement(filter, &self.barriere.ecrit_par_le_plan.borrow())
     }
 
     /// `gauche` va au bout avant que `droite` ne soit construite (jointure à hachage).
@@ -1292,5 +1360,112 @@ mod tests_conflits {
             &noeuds("P"),
             &filtre(noeuds("P"), egal("k"))
         ));
+    }
+
+    // ── #524 : la lecture par clé garde l'index quand rien ne la croise ─────────────
+
+    /// Le filtre `MATCH (b:X {k: 1})` garde-t-il l'index (vrai) ou retombe-t-il sur le
+    /// chemin ordinaire (faux), face à ce que `plan` écrit ?
+    fn index_garde(plan: &Lo) -> bool {
+        let lecture = FilterOp {
+            predicate: egal("k"),
+            input: Box::new(noeuds("X")),
+            pushdown_hint: None,
+        };
+        filtre_sans_croisement(&lecture, &empreinte(plan))
+    }
+
+    fn cree(labels: &[&str], props: &[&str], entree: Option<Lo>) -> Lo {
+        Lo::CreateNode(CreateNodeOp {
+            variable: "a".into(),
+            labels: labels.iter().map(|l| (*l).to_string()).collect(),
+            properties: props
+                .iter()
+                .map(|k| ((*k).to_string(), entier(1)))
+                .collect(),
+            input: entree.map(Box::new),
+        })
+    }
+
+    fn apparie(labels: &[&str], on_create: &[&str], on_match: &[&str], entree: Lo) -> Lo {
+        let paires = |v: &[&str]| -> Vec<(String, Ex)> {
+            v.iter().map(|k| ((*k).to_string(), entier(1))).collect()
+        };
+        Lo::Merge(MergeOp {
+            variable: "a".into(),
+            labels: labels.iter().map(|l| (*l).to_string()).collect(),
+            match_properties: paires(&["k"]),
+            on_create: paires(on_create),
+            on_match: paires(on_match),
+            input: Box::new(entree),
+        })
+    }
+
+    #[test]
+    fn l_index_reste_pour_les_quatre_formes_du_ralentissement() {
+        // 1. CREATE (a:Z {k}) … MATCH (b:X {k})
+        assert!(index_garde(&cree(&["Z"], &["k"], None)));
+        // 2. MERGE (a:Z {k}) … MATCH (b:X {k})
+        assert!(index_garde(&apparie(&["Z"], &[], &[], Lo::Empty)));
+        // 3. MATCH (a:X {k}) SET a.v = 1 … MATCH (b:X {k})
+        assert!(index_garde(&pose(noeuds("X"), "v")));
+        // 4. MATCH (a:X {k}) CREATE (a)-[:R]->(z:Z {k}) … MATCH (c:X {k})
+        assert!(index_garde(&cree(&["Z"], &["k"], Some(noeuds("X")))));
+        assert!(index_garde(&arete_creee(noeuds("X"), "R")));
+    }
+
+    #[test]
+    fn l_index_est_refuse_quand_une_ecriture_croise_la_lecture() {
+        // Un nœud neuf de la même étiquette, ou sans étiquette.
+        assert!(!index_garde(&cree(&["X"], &["k"], None)));
+        assert!(!index_garde(&cree(&["Z", "X"], &[], None)));
+        assert!(!index_garde(&apparie(&["X"], &[], &[], Lo::Empty)));
+        // Un nœud existant dont la clé change : SET, remplacement, map `+=`, ON MATCH SET.
+        assert!(!index_garde(&pose(noeuds("X"), "k")));
+        assert!(!index_garde(&pose_en_remplacant(noeuds("X"))));
+        assert!(!index_garde(&apparie(&["Z"], &[], &["k"], Lo::Empty)));
+        let map = Lo::SetProperty(SetPropertyOp {
+            variable: "b".into(),
+            properties: vec![("*".into(), entier(1))],
+            replace: false,
+            is_edge: false,
+            remove: false,
+            input: Box::new(noeuds("X")),
+        });
+        assert!(!index_garde(&map));
+        // Étiquette ajoutée ou retirée, suppression, forme non analysée.
+        assert!(!index_garde(&etiquette(noeuds("P"), "X")));
+        assert!(!index_garde(&Lo::DeleteNode(DeleteNodeOp {
+            variable: "b".into(),
+            detach: false,
+            input: Box::new(noeuds("X")),
+        })));
+        assert!(!index_garde(&Lo::CallProcedure(CallProcedureOp {
+            name: vec!["p".into()],
+            arguments: vec![],
+            yield_items: None,
+        })));
+    }
+
+    #[test]
+    fn les_proprietes_d_un_noeud_neuf_d_une_autre_etiquette_ne_croisent_pas_mais_restent_ecrites() {
+        let creation = cree(&["Z"], &["k"], None);
+        let e = empreinte(&creation);
+        // Globalement `k` reste écrite (les gardes de jointure sont inchangées)…
+        assert!(e.ecrit_props.noms.contains("k"));
+        // … mais pas parmi les propriétés écrites sur des nœuds qui peuvent exister déjà.
+        assert!(e.ecrit_props_existants.vide());
+        let remplace = empreinte(&pose(noeuds("X"), "k"));
+        assert!(remplace.ecrit_props_existants.noms.contains("k"));
+    }
+
+    #[test]
+    fn un_filtre_sur_autre_chose_qu_un_balayage_n_a_pas_l_index() {
+        let f = FilterOp {
+            predicate: egal("k"),
+            input: Box::new(filtre(noeuds("X"), egal("k"))),
+            pushdown_hint: None,
+        };
+        assert!(!filtre_sans_croisement(&f, &Empreinte::default()));
     }
 }
