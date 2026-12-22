@@ -108,11 +108,11 @@ fn antivacuite_profile_create_ecrit_bien_sans_jeton() {
 /// en vol ne serait donc pas une ecriture avortee mais un DOUBLON persiste.
 ///
 /// NOTE SUR LE VEHICULE. La revue proposait `PROFILE MERGE` ; ce chemin
-/// PANIQUE avant tout, avec ou sans jeton, dans
+/// PANIQUAIT alors avant tout, avec ou sans jeton, dans
 /// `profile.rs:72` (« profile entry count must match logical operator
-/// count ») — defaut anterieur et etranger a l annulation. La propriete est
-/// donc eprouvee ici sur le chemin nominal, ou elle est de toute facon la
-/// seule qui vaille.
+/// count ») — defaut anterieur et etranger a l annulation, corrige depuis
+/// (#189, `profile_sans_panique_189.rs`). La propriete est eprouvee ici sur
+/// le chemin nominal, ou elle est de toute facon la seule qui vaille.
 #[test]
 fn merge_sous_jeton_arme_ne_duplique_pas() {
     let (_td, db) = base();
