@@ -616,9 +616,6 @@ impl LogicalOperator {
     }
 
     /// Returns references to the child operators.
-    ///
-    /// Used by [`crate::query::profile::build_profile_tree`] to walk the logical
-    /// plan tree in post-order, matching operators to profiling entries.
     #[must_use]
     pub fn children(&self) -> Vec<&LogicalOperator> {
         match self {

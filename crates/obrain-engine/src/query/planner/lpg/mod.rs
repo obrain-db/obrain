@@ -1004,6 +1004,28 @@ impl Operator for StaticResultOperator {
     }
 }
 
+/// Garde de profondeur pour le profil (#189) : `descendre` passe au niveau
+/// inférieur, la sortie de portée remonte — y compris sur un `?` ou un
+/// `return` anticipé de `plan_operator`.
+struct NiveauDeProfil<'a> {
+    profondeur: &'a std::cell::Cell<usize>,
+    avant: usize,
+}
+
+impl<'a> NiveauDeProfil<'a> {
+    fn descendre(profondeur: &'a std::cell::Cell<usize>) -> Self {
+        let avant = profondeur.get();
+        profondeur.set(avant + 1);
+        Self { profondeur, avant }
+    }
+}
+
+impl Drop for NiveauDeProfil<'_> {
+    fn drop(&mut self) {
+        self.profondeur.set(self.avant);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3006,27 +3028,5 @@ mod tests {
             rows, 1,
             "seule la paire (a1, b1) ; a2 (cle NULL) ne s'apparie pas"
         );
-    }
-}
-
-/// Garde de profondeur pour le profil (#189) : `descendre` passe au niveau
-/// inférieur, la sortie de portée remonte — y compris sur un `?` ou un
-/// `return` anticipé de `plan_operator`.
-struct NiveauDeProfil<'a> {
-    profondeur: &'a std::cell::Cell<usize>,
-    avant: usize,
-}
-
-impl<'a> NiveauDeProfil<'a> {
-    fn descendre(profondeur: &'a std::cell::Cell<usize>) -> Self {
-        let avant = profondeur.get();
-        profondeur.set(avant + 1);
-        Self { profondeur, avant }
-    }
-}
-
-impl Drop for NiveauDeProfil<'_> {
-    fn drop(&mut self) {
-        self.profondeur.set(self.avant);
     }
 }
