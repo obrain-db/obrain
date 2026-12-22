@@ -203,6 +203,10 @@ name = "mesure_traversee"
 required-features = ["cypher"]
 
 [[example]]
+name = "mesure_regex"
+required-features = ["cypher"]
+
+[[example]]
 name = "profil_open"
 required-features = ["cypher"]
 

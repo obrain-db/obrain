@@ -536,6 +536,23 @@ impl QueryProcessor {
         };
         let planner =
             planner.avec_marqueur_segment(crate::query::plan::marqueur_segment_pour(query));
+
+        // 5a. PROFILE (#189). Ce chemin — celui des entrées `_with_params` —
+        // traitait EXPLAIN mais pas PROFILE : la requête s'exécutait et rendait
+        // ses lignes, comme si le mot n'avait pas été écrit. Même traitement
+        // que la session : planification instrumentée, exécution, arbre.
+        if optimized_plan.profile {
+            let (mut physical_plan, entries) = planner.plan_profiled(&optimized_plan)?;
+            let executor = Executor::with_columns(physical_plan.columns.clone());
+            let _lignes = executor.execute(physical_plan.operator.as_mut())?;
+            #[cfg(not(target_arch = "wasm32"))]
+            let total_time_ms = start_time.elapsed().as_secs_f64() * 1000.0;
+            #[cfg(target_arch = "wasm32")]
+            let total_time_ms = 0.0;
+            let arbre = crate::query::profile::build_profile_tree(entries);
+            return Ok(crate::query::profile::profile_result(&arbre, total_time_ms));
+        }
+
         let mut physical_plan = planner.plan(&optimized_plan)?;
 
         // 6. Execute and collect results

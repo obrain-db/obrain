@@ -53,6 +53,23 @@ impl Estampille {
             logique: (v & 0xFFFF) as u32,
         }
     }
+
+    /// Plus grande composante physique que `pack` conserve (48 bits de millis).
+    pub const PHYSIQUE_MAX: i64 = (1 << 48) - 1;
+
+    /// Les 2²⁰ dernières millisecondes représentables (dix-sept minutes, vers
+    /// l'an 10889) sont tenues pour indominables. La marge laisse 2³⁶ tops
+    /// logiques avant le bout de la plage : une horloge qui a observé la
+    /// dernière estampille admise ne peut pas en sortir en écrivant.
+    const MARGE_INDOMINABLE: i64 = 1 << 20;
+
+    /// Une horloge peut-elle suivre cette estampille sans sortir de la plage
+    /// que `pack` conserve ? Faux pour une estampille au bout de la plage —
+    /// `u64::MAX` dépaqueté, par exemple : corrompue ou forgée, jamais écrite
+    /// par une horloge murale.
+    pub fn est_observable(self) -> bool {
+        self.physique <= Self::PHYSIQUE_MAX - Self::MARGE_INDOMINABLE
+    }
 }
 
 impl HorlogeHybride {
@@ -86,7 +103,18 @@ impl HorlogeHybride {
 
     /// Observation d'une estampille distante (réception). L'horloge locale est
     /// portée strictement au-delà du distant : toute écriture ultérieure dominera.
+    ///
+    /// EXCEPTION (#500) : une estampille au bout de la plage représentable
+    /// ([`Estampille::est_observable`]) n'est PAS observée. La suivre porterait
+    /// l'horloge hors des 48 bits que `pack` conserve : les estampilles
+    /// suivantes seraient tronquées, et chaque écriture de la session perdrait
+    /// contre celles d'avant, sur toutes les clés. L'appelant qui doit dominer
+    /// une telle estampille le constate en comparant celle qu'il obtient
+    /// ensuite, et refuse.
     pub fn observer(&mut self, distant: Estampille, physique_instant: i64) {
+        if !distant.est_observable() {
+            return;
+        }
         let plafond = physique_instant.max(self.physique).max(distant.physique);
         if plafond == self.physique && plafond == distant.physique {
             self.logique = self.logique.max(distant.logique) + 1;
@@ -192,6 +220,53 @@ mod tests {
         let e = h.maintenant(1_000);
         assert!(e > distant, "l'écriture post-observation domine le distant");
         assert_eq!(e.physique, 5_000);
+    }
+
+    /// #500 — une estampille au bout de la plage représentable n'emporte pas
+    /// l'horloge. `u64::MAX` dépaqueté vaut (2⁴⁸ − 1, 0xFFFF) : la suivre
+    /// porterait la composante physique à 2⁴⁸, que `pack` tronque à zéro.
+    /// Avant #500 l'horloge suivait, et l'estampille d'après valait 1.
+    #[test]
+    fn observer_ignore_une_estampille_au_bout_de_la_plage() {
+        let mut h = HorlogeHybride::nouvelle();
+        let avant = h.maintenant(1_000);
+        let indominable = Estampille::depaqueter(u64::MAX);
+        assert!(!indominable.est_observable());
+        h.observer(indominable, 1_000);
+        assert_eq!(h.derniere(), avant, "l'horloge ne doit pas avoir bougé");
+        let apres = h.maintenant(1_000);
+        assert!(
+            apres.pack() > avant.pack(),
+            "les estampilles suivantes restent croissantes une fois stockées"
+        );
+        assert!(
+            apres.pack() < indominable.pack(),
+            "et l'appelant voit qu'il ne domine pas"
+        );
+    }
+
+    /// La frontière : la dernière estampille admise est suivie, et l'horloge
+    /// garde de la marge ; celle d'après est ignorée.
+    #[test]
+    fn est_observable_s_arrete_a_la_marge() {
+        let derniere_admise = Estampille {
+            physique: Estampille::PHYSIQUE_MAX - (1 << 20),
+            logique: 0xFFFF,
+        };
+        let premiere_refusee = Estampille {
+            physique: derniere_admise.physique + 1,
+            logique: 0,
+        };
+        assert!(derniere_admise.est_observable());
+        assert!(!premiere_refusee.est_observable());
+
+        let mut h = HorlogeHybride::nouvelle();
+        h.observer(derniere_admise, 1_000);
+        let suivante = h.maintenant(1_000);
+        assert!(suivante > derniere_admise);
+        assert!(suivante.physique <= Estampille::PHYSIQUE_MAX);
+        assert!(suivante.pack() > derniere_admise.pack());
+        assert_eq!(Estampille::depaqueter(suivante.pack()), suivante);
     }
 
     #[test]
