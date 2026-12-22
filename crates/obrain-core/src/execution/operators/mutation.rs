@@ -1969,3 +1969,25 @@ impl Operator for CreateExternalEdgeOperator {
 //
 // Migrated tests run under:
 //   cargo test -p obrain-substrate --test operators_mutation
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::vector::ValueVector;
+
+    #[test]
+    fn la_cible_d_une_ecriture_est_une_entite_ou_rien() {
+        let mut colonne = ValueVector::with_type(LogicalType::Any);
+        for valeur in [Value::Int64(7), Value::Null, Value::String("x".into())] {
+            colonne.push_value(valeur);
+        }
+        let chunk = DataChunk::new(vec![colonne]);
+
+        assert_eq!(cible(&chunk, 0, 0).unwrap(), Some(7));
+        assert_eq!(cible(&chunk, 0, 1).unwrap(), None);
+        // Une valeur qui n'est pas une entité, ou une colonne absente, reste une erreur.
+        let erreur = |colonne, ligne| cible(&chunk, colonne, ligne).unwrap_err();
+        assert!(matches!(erreur(0, 2), OperatorError::TypeMismatch { .. }));
+        assert!(matches!(erreur(1, 0), OperatorError::ColumnNotFound(_)));
+    }
+}
