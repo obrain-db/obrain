@@ -125,10 +125,22 @@ fn filtrer(predicate: LogicalExpression, input: LogicalOperator) -> LogicalOpera
 }
 
 /// Nom frais d'une variable liée autre que l'ancre, consigné dans `renommees`.
-fn frais(nom: &str, renommees: &mut Vec<String>) -> String {
-    let nom = format!("{nom}__opt{}", renommees.len() + 1);
-    renommees.push(nom.clone());
-    nom
+///
+/// Le nom ne doit être celui d'aucune variable de l'utilisateur : `pris` réunit les
+/// colonnes de gauche, ce que le motif produit, les alias de chemin et leurs
+/// colonnes cachées. Le premier suffixe libre est retenu, et réservé.
+fn frais(nom: &str, renommees: &mut Vec<String>, pris: &mut HashSet<String>) -> String {
+    let mut k = renommees.len() + 1;
+    let candidat = loop {
+        let c = format!("{nom}__opt{k}");
+        if !pris.contains(&c) {
+            break c;
+        }
+        k += 1;
+    };
+    pris.insert(candidat.clone());
+    renommees.push(candidat.clone());
+    candidat
 }
 
 /// Les conjoints d'un prédicat (`a AND b AND c` → `[a, b, c]`).
@@ -338,6 +350,16 @@ impl super::Planner {
         }
 
         let mut renommees: Vec<String> = Vec::new();
+        // Noms réservés : tout ce qu'un nom frais ne doit pas recouvrir.
+        let mut pris: HashSet<String> = gauche.iter().map(|v| (*v).to_owned()).collect();
+        pris.extend(produites.iter().cloned());
+        for e in &sauts {
+            if let Some(alias) = &e.path_alias {
+                for prefixe in ["", "_path_length_", "_path_nodes_", "_path_edges_"] {
+                    pris.insert(format!("{prefixe}{alias}"));
+                }
+            }
+        }
 
         if ancree_au_depart {
             // ── Ancrée au départ : le scan devient le ParameterScan.
@@ -354,7 +376,7 @@ impl super::Planner {
                     Etage::Saut(e) => {
                         let lie = liees.contains(&e.to_variable);
                         let cible = if lie {
-                            frais(&e.to_variable, &mut renommees)
+                            frais(&e.to_variable, &mut renommees, &mut pris)
                         } else {
                             e.to_variable.clone()
                         };
@@ -451,7 +473,7 @@ impl super::Planner {
             // déjà atteint, et on rejoint `from` par le sens opposé.
             let lie = liees.contains(&e.from_variable);
             let cible = if lie {
-                frais(&e.from_variable, &mut renommees)
+                frais(&e.from_variable, &mut renommees, &mut pris)
             } else {
                 e.from_variable.clone()
             };
