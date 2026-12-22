@@ -549,7 +549,7 @@ mod tests {
         let c = reancrer(&droite, &["f", "autre"]).unwrap();
         assert_eq!(forme(&c.sous_plan), "F(c) > f<-c > Param[f]");
         assert_eq!(c.importees, vec!["f"]);
-        assert!(c.renommees.is_empty());
+        assert_eq!(c.renommees, Vec::<String>::new());
         assert!(!c.retourne);
     }
 
