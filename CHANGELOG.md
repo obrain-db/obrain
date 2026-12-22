@@ -21,6 +21,29 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   permanent bloque le flux ; tout checkpoint impose une `Resync` aux abonnés
   (pas de rétention) ; blobs et vecteurs multi-écrivain non qualifiés ici.
 
+### Propriétés : une seule règle de lecture, et une écriture qui domine ce qu'elle recouvre (#500)
+
+- **Corrigé, substrat** : une écriture ordinaire de propriété (valeur ou
+  effacement, nœud ou arête) observe la plus haute estampille de la chaîne
+  avant de signer. Sans cela, si l'estampille recouverte devançait l'horloge
+  locale (second écrivain dans la même milliseconde, mur reculé entre deux
+  sessions, base copiée vers une machine en retard), l'écriture était
+  acquittée puis masquée : `get_node_property` rendait l'ancienne valeur.
+- **Corrigé, substrat** : `get_node` et `get_node_property` appliquent la même
+  règle. Estampillée avant non estampillée, plus haute estampille, puis ordre
+  de chaîne à égalité.
+- **Changement visible sur une base écrite avant les estampilles** : une clé
+  réécrite, ou effacée, après le débordement de sa page se lit maintenant dans
+  la page de tête. La lecture ponctuelle rendait la valeur précédente.
+- **Changement visible** : l'écriture qui devrait recouvrir une estampille
+  indominable (au bout de la plage représentable, donc corrompue ou forgée) est
+  refusée et comptée, au lieu de passer masquée.
+- Coût mesuré : +14 % sur la première écriture d'une session sur une chaîne
+  existante (une relecture de la chaîne), rien de mesurable ensuite. En
+  écriture partagée la chaîne est relue à chaque écriture.
+- Non traité : la lecture d'une clé très souvent réécrite parcourt toute sa
+  chaîne, avant comme après ce changement.
+
 ### Import en lot des nœuds : carriers packés sur activation explicite (#181)
 
 - **Ajouté, substrat** : avec `OBRAIN_PROPS_SLOTS_512=1`, `bulk_import_node_props`

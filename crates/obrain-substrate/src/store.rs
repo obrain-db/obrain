@@ -2027,6 +2027,166 @@ impl crate::slot_remap::SlotRemappable for NodeDegreesRemap {
     }
 }
 
+/// (#500) Chaînes de propriétés que l'horloge locale a ENTIÈREMENT observées
+/// pendant cette session.
+///
+/// Une écriture qui recouvre une clé doit porter une estampille supérieure à
+/// celle qu'elle remplace. Relire la chaîne à chaque écriture le garantit,
+/// mais coûte un parcours de la chaîne : sur une clé réécrite 50 000 fois,
+/// 1,6 ms par écriture au lieu de 2,6 µs (mesuré). Cette table évite de
+/// relire une chaîne dont on sait déjà tout.
+///
+/// INVARIANT. Une chaîne notée ne porte aucune estampille supérieure à
+/// l'horloge locale. Il tient parce que :
+/// - on ne note qu'une chaîne dont la plus haute estampille vient d'être
+///   observée, ou une chaîne que cette session crée ;
+/// - ensuite, en ouverture EXCLUSIVE, seul ce processus y ajoute, avec des
+///   estampilles tirées de son horloge, qui ne recule pas.
+///
+/// En écriture partagée l'invariant ne tient pas — un pair signe avec SON
+/// horloge — et la table n'est ni notée ni consultée.
+///
+/// FORME. Un bit par emplacement, nœuds et arêtes séparés, sans verrou. Les
+/// bits vivent dans des blocs de 2²⁰ emplacements (128 Kio) alloués au premier
+/// usage ; 64 blocs par genre, soit 64 millions d'emplacements. Au-delà, un
+/// emplacement n'est simplement jamais noté : sa chaîne est relue à chaque
+/// écriture, ce qui est le comportement sûr. Oublier ne coûte qu'une
+/// relecture ; la table est vidée d'un bloc quand les emplacements sont
+/// repermutés (les chaînes changent alors de propriétaire).
+struct ChainesObservees {
+    noeuds: BitsParEmplacement,
+    aretes: BitsParEmplacement,
+}
+
+/// Un bit par emplacement, en blocs alloués à la demande.
+struct BitsParEmplacement {
+    blocs: Box<[std::sync::OnceLock<Box<[std::sync::atomic::AtomicU64]>>]>,
+}
+
+impl BitsParEmplacement {
+    const EMPLACEMENTS_PAR_BLOC: usize = 1 << 20;
+    const BLOCS: usize = 64;
+
+    fn nouveaux() -> Self {
+        Self {
+            blocs: (0..Self::BLOCS)
+                .map(|_| std::sync::OnceLock::new())
+                .collect(),
+        }
+    }
+
+    /// Le mot et le masque du bit de `slot` ; `None` si le bloc n'existe pas
+    /// (et qu'on ne le crée pas), ou si l'emplacement dépasse la table.
+    fn bit(&self, slot: u32, creer: bool) -> Option<(&std::sync::atomic::AtomicU64, u64)> {
+        let slot = slot as usize;
+        let bloc = self.blocs.get(slot / Self::EMPLACEMENTS_PAR_BLOC)?;
+        let mots = if creer {
+            bloc.get_or_init(|| {
+                (0..Self::EMPLACEMENTS_PAR_BLOC / 64)
+                    .map(|_| std::sync::atomic::AtomicU64::new(0))
+                    .collect()
+            })
+        } else {
+            bloc.get()?
+        };
+        let rang = slot % Self::EMPLACEMENTS_PAR_BLOC;
+        Some((&mots[rang / 64], 1u64 << (rang % 64)))
+    }
+
+    fn contient(&self, slot: u32) -> bool {
+        self.bit(slot, false)
+            .is_some_and(|(mot, masque)| mot.load(Ordering::Relaxed) & masque != 0)
+    }
+
+    fn noter(&self, slot: u32) {
+        if let Some((mot, masque)) = self.bit(slot, true) {
+            mot.fetch_or(masque, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(test)]
+    fn oublier(&self, slot: u32) {
+        if let Some((mot, masque)) = self.bit(slot, false) {
+            mot.fetch_and(!masque, Ordering::Relaxed);
+        }
+    }
+
+    fn tout_oublier(&self) {
+        for mots in self.blocs.iter().filter_map(std::sync::OnceLock::get) {
+            for mot in mots.iter() {
+                mot.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+impl ChainesObservees {
+    fn nouvelle() -> Self {
+        Self {
+            noeuds: BitsParEmplacement::nouveaux(),
+            aretes: BitsParEmplacement::nouveaux(),
+        }
+    }
+
+    fn du_genre(&self, genre: crate::page::OwnerKind) -> &BitsParEmplacement {
+        match genre {
+            crate::page::OwnerKind::Node => &self.noeuds,
+            crate::page::OwnerKind::Edge => &self.aretes,
+        }
+    }
+
+    fn contient(&self, genre: crate::page::OwnerKind, slot: u32) -> bool {
+        self.du_genre(genre).contient(slot)
+    }
+
+    fn noter(&self, genre: crate::page::OwnerKind, slot: u32) {
+        self.du_genre(genre).noter(slot);
+    }
+
+    #[cfg(test)]
+    fn oublier(&self, genre: crate::page::OwnerKind, slot: u32) {
+        self.du_genre(genre).oublier(slot);
+    }
+
+    fn tout_oublier(&self) {
+        self.noeuds.tout_oublier();
+        self.aretes.tout_oublier();
+    }
+}
+
+/// (#500) Side-car de repermutation : quand les emplacements bougent, une
+/// chaîne notée sous un emplacement appartient à un autre nœud. On oublie tout.
+struct ChainesObserveesRemap {
+    table: Arc<ChainesObservees>,
+}
+
+impl crate::slot_remap::SlotRemappable for ChainesObserveesRemap {
+    fn remap_name(&self) -> &'static str {
+        "chaines.observees"
+    }
+
+    fn remap_node_slots(
+        &self,
+        _substrate: &Arc<Mutex<SubstrateFile>>,
+        _old_to_new: &[u32],
+        _epoch: u32,
+        _ctx: crate::slot_remap::RemapContext,
+    ) -> SubstrateResult<()> {
+        self.table.tout_oublier();
+        Ok(())
+    }
+
+    fn remap_edge_slots(
+        &self,
+        _old_to_new: &[u64],
+        _epoch: u32,
+        _ctx: crate::slot_remap::RemapContext,
+    ) -> SubstrateResult<()> {
+        self.table.tout_oublier();
+        Ok(())
+    }
+}
+
 /// D3b (RFC zorder-superposition) — lignes `(zkey, slot)` triées par clé Z
 /// pour une communauté, sur la colonne Zorder d'un layout trié (bulk sort).
 /// `generation` porte la génération du layout au moment de la construction ;
@@ -2990,6 +3150,13 @@ pub struct SubstrateStore {
     domaine_id: RwLock<u128>,
     /// Horloge hybride locale (HLC) pour estampiller les écritures (#334).
     horloge: Mutex<crate::horloge_hybride::HorlogeHybride>,
+    /// (#500) Chaînes que `horloge` a entièrement observées : voir
+    /// [`ChainesObservees`]. `Arc` : le registre de repermutation en tient un.
+    chaines_observees: Arc<ChainesObservees>,
+    /// (#500) Nombre de chaînes relues avant une écriture pour observer leurs
+    /// estampilles. Ce que les tests regardent pour établir qu'une clé
+    /// réécrite ne fait pas relire sa chaîne à chaque fois.
+    observations_de_chaine: std::sync::atomic::AtomicU64,
     /// Seam de test/diagnostic : horloge HLC FORCÉE pour la prochaine
     /// [`Self::preparer_transformation`] (`None` en production — le chemin
     /// chaud ne paie qu'une lecture). `Some(h)` estampille `h` au lieu de
@@ -4460,7 +4627,13 @@ impl SubstrateStore {
 
         #[cfg(test)]
         let horloge = match self.horloge_forcee.lock().take() {
-            Some(forcee) => forcee,
+            Some(forcee) => {
+                // (#500) Une estampille forcée ne vient pas de l'horloge : la
+                // chaîne qui la reçoit n'est plus « entièrement observée ».
+                self.chaines_observees
+                    .oublier(crate::page::OwnerKind::Node, slot);
+                forcee
+            }
             None => self.horloge.lock().maintenant(millis).pack(),
         };
         #[cfg(not(test))]
@@ -10982,6 +11155,8 @@ impl SubstrateStore {
             writer_id,
             domaine_id: RwLock::new(domaine_id),
             horloge: Mutex::new(crate::horloge_hybride::HorlogeHybride::nouvelle()),
+            chaines_observees: Arc::new(ChainesObservees::nouvelle()),
+            observations_de_chaine: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             horloge_forcee: Mutex::new(None),
             splice_lock: Mutex::new(()),
@@ -11518,6 +11693,10 @@ impl SubstrateStore {
             remap_registry.register(typed);
             remap_registry.register(store.blob_columns.clone());
             remap_registry.register(store.vec_columns.clone());
+            // (#500) Rien sur disque : une table en mémoire à vider.
+            remap_registry.register(Arc::new(ChainesObserveesRemap {
+                table: Arc::clone(&store.chaines_observees),
+            }));
         }
 
         // (4) Load properties from the sidecar snapshot, if present.
@@ -14908,6 +15087,123 @@ impl SubstrateStore {
         Ok(id)
     }
 
+    /// (#500) Estampille d'une écriture qui RECOUVRE la clé `cle` de la chaîne
+    /// de tête `tete` : elle porte une estampille strictement supérieure à
+    /// celle de l'entrée qu'elle remplace, et les lecteurs — qui tranchent par
+    /// estampille — la rendent.
+    ///
+    /// Sans cela une écriture ordinaire signait avec `maintenant(mur)` sans
+    /// lire la chaîne. Estampille déjà persistée en avance sur l'horloge locale
+    /// (mur reculé entre deux sessions, base copiée vers une machine en retard,
+    /// écrivain distant en avance) : l'écriture, acquittée, restait masquée par
+    /// celle qu'elle remplaçait. Seul le mode strict observait (#484).
+    ///
+    /// TROIS CAS.
+    /// - Pas de chaîne : rien à dominer. La chaîne naît ici, on la note.
+    /// - Chaîne notée ([`ChainesObservees`]) : l'horloge a déjà observé tout ce
+    ///   qu'elle porte ; `maintenant` suffit. C'est le cas de toute réécriture
+    ///   dans une même session, donc d'une clé chaude.
+    /// - Sinon on relit la chaîne, une fois : on observe sa plus haute
+    ///   estampille, on signe, et on note la chaîne.
+    ///
+    /// VERROUS. La relecture se fait sous le verrou PARTAGÉ de la zone, relâché
+    /// avant que l'appelant ne prenne le verrou d'écriture pour l'ajout : une
+    /// chaîne longue ne fige pas les lecteurs du store le temps de la lire.
+    /// C'est sûr pour deux raisons. Une écriture qui en SUIT une autre lit la
+    /// chaîne après l'ajout de la première, donc l'observe : c'est le cas de
+    /// toute écriture séquentielle, et de toutes celles d'un même nœud
+    /// (`verrou_ecriture_noeud`) ou, en écriture partagée, d'une même entité
+    /// (`verrou_entite`). Deux écritures réellement CONCURRENTES de la même clé
+    /// — deux fils sur une même arête, que rien ne sérialise — peuvent observer
+    /// la même entrée ; elles reçoivent deux estampilles distinctes, et c'est
+    /// la plus haute qui se lit, quel que soit l'ordre de leurs ajouts. Le
+    /// verrou d'horloge est pris seul, jamais sous un verrou de zone.
+    ///
+    /// - Chaîne illisible : l'écriture n'est pas refusée pour autant (elle ne
+    ///   l'était pas avant), elle signe sans observer, et on le journalise.
+    /// - Estampille indominable sur la clé écrite (au bout de la plage
+    ///   représentable, donc corrompue ou forgée) : REFUS nommé, plutôt qu'une
+    ///   écriture masquée en silence. L'horloge locale n'est pas emportée
+    ///   (`observer` l'ignore), et une chaîne qui en porte une n'est jamais
+    ///   notée : chaque écriture la relit.
+    fn estampille_qui_recouvre(
+        &self,
+        pz_lock: &parking_lot::RwLock<crate::props_zone::PropsZone>,
+        genre: crate::page::OwnerKind,
+        slot: u32,
+        tete: Option<u64>,
+        cle: u16,
+    ) -> SubstrateResult<crate::horloge_hybride::Estampille> {
+        use crate::horloge_hybride::Estampille;
+        let millis = crate::horloge_hybride::horloge_murale_millis();
+        // En écriture partagée un pair signe avec SON horloge : rien de ce
+        // qu'on a observé ne borne ce qu'il ajoutera. On relit toujours.
+        let memoire = !self.ecriture_partagee;
+        if tete.is_none() {
+            if memoire {
+                self.chaines_observees.noter(genre, slot);
+            }
+            return Ok(self.horloge.lock().maintenant(millis));
+        }
+        if memoire && self.chaines_observees.contient(genre, slot) {
+            return Ok(self.horloge.lock().maintenant(millis));
+        }
+
+        self.observations_de_chaine
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let lire = || pz_lock.read().estampilles_a_dominer(tete, cle);
+        let lues = match lire() {
+            // Écriture partagée : un pair a pu faire grandir la zone depuis
+            // notre dernière projection. Même reprise que les lecteurs.
+            Err(_) if self.reprojeter_si_zone_agrandie() => lire(),
+            autre => autre,
+        };
+        let lues = match lues {
+            Ok(lues) => lues,
+            Err(err) => {
+                tracing::warn!(
+                    cle,
+                    error = %err,
+                    "chaîne de propriétés illisible : l'écriture signe sans observer \
+                     l'estampille qu'elle recouvre (#500)"
+                );
+                return Ok(self.horloge.lock().maintenant(millis));
+            }
+        };
+        let nouvelle = {
+            let mut horloge = self.horloge.lock();
+            if let Some(h) = lues.plus_haute_de_la_chaine {
+                horloge.observer(Estampille::depaqueter(h), millis);
+            }
+            horloge.maintenant(millis)
+        };
+        // Comparées telles qu'elles seront STOCKÉES : c'est sur ces 64 bits que
+        // les lecteurs trancheront.
+        let signee = nouvelle.pack();
+        if let Some(courante) = lues.courante_de_la_cle
+            && signee <= courante
+        {
+            return Err(SubstrateError::Internal(format!(
+                "écriture de propriété refusée : l'estampille qu'elle recouvre \
+                 ({:?}) ne peut pas être dominée",
+                Estampille::depaqueter(courante)
+            )));
+        }
+        if memoire && lues.plus_haute_de_la_chaine.is_none_or(|h| signee > h) {
+            self.chaines_observees.noter(genre, slot);
+        }
+        Ok(nouvelle)
+    }
+
+    /// (#500) Nombre de chaînes relues avant une écriture pour observer leurs
+    /// estampilles, depuis l'ouverture. Observabilité et tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn observations_de_chaine(&self) -> u64 {
+        self.observations_de_chaine
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// T17c Step 3b.2b: encode `value` via the props codec, append a
     /// fresh [`PropertyEntry`] to the PropsZone chain for `id`, and
     /// WAL-log the new `first_prop_off` head pointer via the writer.
@@ -14984,20 +15280,25 @@ impl SubstrateStore {
         //    les appends suivants suivent l'unité courante (slot) jusqu'au
         //    débordement. La tête est adressée en BRUT (U48) — on n'écrit le
         //    record que si elle change.
-        let estampille = {
-            let millis = crate::horloge_hybride::horloge_murale_millis();
-            self.horloge.lock().maintenant(millis)
+        let tete_brute = if node_rec.first_prop_off.to_u64() == 0 {
+            None
+        } else {
+            Some(node_rec.first_prop_off.to_u64())
         };
+        // (#500) AVANT le verrou d'écriture, et avant d'encoder la valeur : un
+        // refus ne doit rien avoir alloué dans le tas.
+        let estampille = self.estampille_qui_recouvre(
+            pz_lock,
+            crate::page::OwnerKind::Node,
+            slot,
+            tete_brute,
+            prop_key_id,
+        )?;
         let nouvelle_tete: u64 = {
             let mut pz = pz_lock.write();
             let pv = encode_value(&mut pz, value)?;
             let entry =
                 PropertyEntry::new_stamped(prop_key_id, pv, self.writer_id, estampille.pack());
-            let tete_brute = if node_rec.first_prop_off.to_u64() == 0 {
-                None
-            } else {
-                Some(node_rec.first_prop_off.to_u64())
-            };
             pz.append_entree_sur_chainee(slot, crate::page::OwnerKind::Node, tete_brute, &entry)?
         };
         let nouvelle_tete_u48 = crate::record::U48::from_u64(nouvelle_tete);
@@ -15467,19 +15768,23 @@ impl SubstrateStore {
         // (feat slots512-wiring, étape 3) Suppression : tombstone sur la
         // chaîne — variante brute sous env (tête slot packée possible),
         // chemin legacy inchangé par défaut.
-        let estampille = {
-            let millis = crate::horloge_hybride::horloge_murale_millis();
-            self.horloge.lock().maintenant(millis)
+        let tete_brute = if node_rec.first_prop_off.to_u64() == 0 {
+            None
+        } else {
+            Some(node_rec.first_prop_off.to_u64())
         };
+        // (#500) L'effacement doit dominer la valeur qu'il efface.
+        let estampille = self.estampille_qui_recouvre(
+            pz_lock,
+            crate::page::OwnerKind::Node,
+            slot,
+            tete_brute,
+            prop_key_id,
+        )?;
         let nouvelle_tete: u64 = {
             let mut pz = pz_lock.write();
             let entry =
                 PropertyEntry::tombstone_stamped(prop_key_id, self.writer_id, estampille.pack());
-            let tete_brute = if node_rec.first_prop_off.to_u64() == 0 {
-                None
-            } else {
-                Some(node_rec.first_prop_off.to_u64())
-            };
             pz.append_entree_sur_chainee(slot, crate::page::OwnerKind::Node, tete_brute, &entry)?
         };
         let nouvelle_tete_u48 = crate::record::U48::from_u64(nouvelle_tete);
@@ -15981,20 +16286,24 @@ impl SubstrateStore {
 
         // 3/4. (feat slots512-wiring) Variante brute sous env ; chemin
         //    legacy inchangé par défaut.
-        let estampille = {
-            let millis = crate::horloge_hybride::horloge_murale_millis();
-            self.horloge.lock().maintenant(millis)
+        let tete_brute = if edge_rec.first_prop_off.to_u64() == 0 {
+            None
+        } else {
+            Some(edge_rec.first_prop_off.to_u64())
         };
+        // (#500) Même règle que pour un nœud.
+        let estampille = self.estampille_qui_recouvre(
+            pz_lock,
+            crate::page::OwnerKind::Edge,
+            slot,
+            tete_brute,
+            prop_key_id,
+        )?;
         let nouvelle_tete: u64 = {
             let mut pz = pz_lock.write();
             let pv = encode_value(&mut pz, value)?;
             let entry =
                 PropertyEntry::new_stamped(prop_key_id, pv, self.writer_id, estampille.pack());
-            let tete_brute = if edge_rec.first_prop_off.to_u64() == 0 {
-                None
-            } else {
-                Some(edge_rec.first_prop_off.to_u64())
-            };
             pz.append_entree_sur_chainee(slot, crate::page::OwnerKind::Edge, tete_brute, &entry)?
         };
         let nouvelle_tete_u48 = crate::record::U48::from_u64(nouvelle_tete);
@@ -16027,19 +16336,23 @@ impl SubstrateStore {
         };
 
         // (feat slots512-wiring) Suppression arête : variante brute sous env.
-        let estampille = {
-            let millis = crate::horloge_hybride::horloge_murale_millis();
-            self.horloge.lock().maintenant(millis)
+        let tete_brute = if edge_rec.first_prop_off.to_u64() == 0 {
+            None
+        } else {
+            Some(edge_rec.first_prop_off.to_u64())
         };
+        // (#500) L'effacement doit dominer la valeur qu'il efface.
+        let estampille = self.estampille_qui_recouvre(
+            pz_lock,
+            crate::page::OwnerKind::Edge,
+            slot,
+            tete_brute,
+            prop_key_id,
+        )?;
         let nouvelle_tete: u64 = {
             let mut pz = pz_lock.write();
             let entry =
                 PropertyEntry::tombstone_stamped(prop_key_id, self.writer_id, estampille.pack());
-            let tete_brute = if edge_rec.first_prop_off.to_u64() == 0 {
-                None
-            } else {
-                Some(edge_rec.first_prop_off.to_u64())
-            };
             pz.append_entree_sur_chainee(slot, crate::page::OwnerKind::Edge, tete_brute, &entry)?
         };
         let nouvelle_tete_u48 = crate::record::U48::from_u64(nouvelle_tete);
@@ -50993,6 +51306,431 @@ mod publication_conditionnelle_native {
             Some(Value::Int64(2)),
             "« a » doit être réécrit, pas laissé en no-op"
         );
+    }
+
+    // ── #500 : une écriture ordinaire domine ce qu'elle recouvre ─────────────
+    //
+    // MONTAGE commun : uniquement des écritures ordinaires. La session 1 a son
+    // horloge locale portée une heure au-delà du mur ; la session 2 rouvre
+    // avec une horloge fraîche, ce qui revient à un mur reculé d'une heure —
+    // ou à une base copiée vers une machine en retard, ou à un écrivain
+    // distant en avance. Aucune horloge système n'est modifiée.
+
+    /// Porte l'horloge locale une heure au-delà du mur, comme le fait un
+    /// écrivain qui a vu une estampille distante en avance.
+    fn avancer_l_horloge_d_une_heure(store: &SubstrateStore) {
+        let murale = crate::horloge_hybride::horloge_murale_millis();
+        store.horloge.lock().observer(
+            crate::horloge_hybride::Estampille {
+                physique: murale + 3_600_000,
+                logique: 0,
+            },
+            murale,
+        );
+    }
+
+    /// La clé « a » d'un nœud, par les trois chemins : (ponctuel, lot, hydraté).
+    fn trois_lectures(
+        store: &SubstrateStore,
+        id: NodeId,
+    ) -> (Option<Value>, Vec<Option<Value>>, Option<Value>) {
+        let cle = PropertyKey::new("a");
+        (
+            store.get_node_property(id, &cle),
+            store.get_node_property_batch(&[id], &cle),
+            store
+                .get_node(id)
+                .and_then(|n| n.get_property("a").cloned()),
+        )
+    }
+
+    /// #500 — une écriture ordinaire acquittée est relue par tous les chemins,
+    /// même quand l'estampille qu'elle recouvre devance l'horloge locale.
+    ///
+    /// Avant #500, `append_scalar_to_props_zone_v2` signait sans lire la
+    /// chaîne : l'écriture recevait une estampille plus basse que celle qu'elle
+    /// remplaçait. Mesuré sur `fc29796c`, dans le processus qui venait d'écrire
+    /// puis après réouverture : ponctuel 10, lot [10], hydraté 2.
+    #[test]
+    fn une_ecriture_ordinaire_acquittee_est_relue_par_tous_les_chemins() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        let id;
+        {
+            let store = SubstrateStore::create(&chemin).unwrap();
+            id = store.create_node(&["ressource"]);
+            avancer_l_horloge_d_une_heure(&store);
+            store.set_node_property(id, "a", Value::Int64(10));
+            store.flush().unwrap();
+        }
+        let attendues = (
+            Some(Value::Int64(2)),
+            vec![Some(Value::Int64(2))],
+            Some(Value::Int64(2)),
+        );
+        {
+            let store = SubstrateStore::open(&chemin).unwrap();
+            store.set_node_property(id, "a", Value::Int64(2));
+            assert_eq!(
+                trois_lectures(&store, id),
+                attendues,
+                "dans le processus qui vient d'écrire (ponctuel, lot, hydraté)"
+            );
+            store.flush().unwrap();
+        }
+        let store = SubstrateStore::open(&chemin).unwrap();
+        assert_eq!(
+            trois_lectures(&store, id),
+            attendues,
+            "après réouverture (ponctuel, lot, hydraté)"
+        );
+    }
+
+    /// #500 — un effacement ordinaire domine la valeur qu'il efface. Sans
+    /// observation, la clé effacée restait lisible par la lecture ponctuelle.
+    #[test]
+    fn un_effacement_ordinaire_domine_la_valeur_qu_il_efface() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        let id;
+        {
+            let store = SubstrateStore::create(&chemin).unwrap();
+            id = store.create_node(&["ressource"]);
+            avancer_l_horloge_d_une_heure(&store);
+            store.set_node_property(id, "a", Value::Int64(10));
+            store.flush().unwrap();
+        }
+        let attendues = (None, vec![None], None);
+        {
+            let store = SubstrateStore::open(&chemin).unwrap();
+            store.remove_node_property(id, "a");
+            assert_eq!(
+                trois_lectures(&store, id),
+                attendues,
+                "dans le processus qui vient d'effacer (ponctuel, lot, hydraté)"
+            );
+            store.flush().unwrap();
+        }
+        let store = SubstrateStore::open(&chemin).unwrap();
+        assert_eq!(
+            trois_lectures(&store, id),
+            attendues,
+            "après réouverture (ponctuel, lot, hydraté)"
+        );
+    }
+
+    /// #500 — les propriétés d'arête suivent la même règle, à l'écriture comme
+    /// à l'effacement.
+    #[test]
+    fn une_arete_domine_aussi_ce_qu_elle_recouvre() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        let arete;
+        {
+            let store = SubstrateStore::create(&chemin).unwrap();
+            let a = store.create_node(&["ressource"]);
+            let b = store.create_node(&["ressource"]);
+            arete = store.create_edge(a, b, "LIE");
+            avancer_l_horloge_d_une_heure(&store);
+            store.set_edge_property(arete, "a", Value::Int64(10));
+            store.flush().unwrap();
+        }
+        let cle = PropertyKey::new("a");
+        let deux_lectures = |store: &SubstrateStore| {
+            (
+                store.get_edge_property(arete, &cle),
+                store
+                    .get_edge(arete)
+                    .and_then(|e| e.get_property("a").cloned()),
+            )
+        };
+        {
+            let store = SubstrateStore::open(&chemin).unwrap();
+            store.set_edge_property(arete, "a", Value::Int64(2));
+            assert_eq!(
+                deux_lectures(&store),
+                (Some(Value::Int64(2)), Some(Value::Int64(2))),
+                "écriture, dans le processus (ponctuel, hydraté)"
+            );
+            store.flush().unwrap();
+        }
+        {
+            let store = SubstrateStore::open(&chemin).unwrap();
+            assert_eq!(
+                deux_lectures(&store),
+                (Some(Value::Int64(2)), Some(Value::Int64(2))),
+                "écriture, après réouverture (ponctuel, hydraté)"
+            );
+            // Nouvelle avance, puis effacement par une session fraîche.
+            avancer_l_horloge_d_une_heure(&store);
+            store.set_edge_property(arete, "a", Value::Int64(30));
+            store.flush().unwrap();
+        }
+        let store = SubstrateStore::open(&chemin).unwrap();
+        store.remove_edge_property(arete, "a");
+        assert_eq!(
+            deux_lectures(&store),
+            (None, None),
+            "effacement (ponctuel, hydraté)"
+        );
+    }
+
+    /// #500 — une estampille indominable (`u64::MAX`, corrompue ou forgée) fait
+    /// REFUSER l'écriture qui devrait la recouvrir, au lieu de la laisser
+    /// passer masquée ; et l'horloge de la session n'est pas emportée : les
+    /// écritures suivantes, sur les autres clés, sont relues et datées du mur.
+    ///
+    /// L'entrée forgée est posée dans une première session, sous le nez du
+    /// store ; c'est la suivante, qui découvre la chaîne, qui doit refuser.
+    #[test]
+    fn une_estampille_indominable_est_refusee_sans_emporter_l_horloge() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        let id;
+        {
+            let store = SubstrateStore::create(&chemin).unwrap();
+            id = base(&store);
+            let slot = id.0 as u32;
+            let prop_a = store.prop_keys.read().lookup("a").unwrap();
+            let tete = store
+                .writer
+                .read_node(slot)
+                .unwrap()
+                .unwrap()
+                .first_prop_off
+                .to_u64();
+            let mut pz = store.props_zone.as_ref().unwrap().write();
+            let forgee = PropertyEntry::new_stamped(prop_a, PropertyValue::I64(999), 99, u64::MAX);
+            let nouvelle = pz
+                .append_entree_sur_chainee(slot, OwnerKind::Node, Some(tete), &forgee)
+                .unwrap();
+            assert_eq!(
+                nouvelle, tete,
+                "montage : l'entrée forgée tient dans l'unité de tête"
+            );
+            drop(pz);
+            store.flush().unwrap();
+        }
+        let store = SubstrateStore::open(&chemin).unwrap();
+        let refus = || {
+            store
+                .v2_appends_refuses
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let refus_avant = refus();
+        store.set_node_property(id, "a", Value::Int64(2));
+        assert_eq!(
+            refus(),
+            refus_avant + 1,
+            "l'écriture qui ne peut pas dominer doit être refusée et comptée"
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("a")),
+            Some(Value::Int64(999)),
+            "la valeur forgée reste la valeur courante : rien n'est masqué en silence"
+        );
+
+        // L'horloge n'a pas suivi l'estampille forgée : « b » s'écrit, se relit,
+        // et porte une estampille proche du mur.
+        let murale = crate::horloge_hybride::horloge_murale_millis();
+        store.set_node_property(id, "b", Value::Int64(20));
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("b")),
+            Some(Value::Int64(20))
+        );
+        let pre = store.capturer_precondition(id, &["b"]).unwrap();
+        let EtatPropriete::Presente { estampille, .. } = &pre.dependances[0].etat else {
+            panic!("« b » devrait être présente");
+        };
+        let physique = crate::horloge_hybride::Estampille::depaqueter(estampille.horloge).physique;
+        assert!(
+            physique < murale + 60_000,
+            "l'estampille de « b » ({physique}) doit rester proche du mur ({murale})"
+        );
+
+        // Et la chaîne n'est pas tenue pour observée : le refus se répète.
+        store.set_node_property(id, "a", Value::Int64(3));
+        assert_eq!(
+            refus(),
+            refus_avant + 2,
+            "le second essai est refusé lui aussi"
+        );
+    }
+
+    /// #500 — une clé réécrite ne fait pas relire sa chaîne à chaque fois.
+    ///
+    /// Relire la chaîne avant chaque écriture coûte un parcours : mesuré, sur
+    /// une clé réécrite 50 000 fois, 1,6 ms par écriture au lieu de 2,6 µs.
+    /// On compte donc les relectures, pas les millisecondes : aucune pour une
+    /// chaîne née dans la session, UNE par chaîne et par session sinon.
+    #[test]
+    fn une_cle_rechauffee_ne_fait_pas_relire_sa_chaine() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        let id;
+        {
+            let store = SubstrateStore::create(&chemin).unwrap();
+            id = store.create_node(&["compteur"]);
+            for i in 0..200 {
+                store.set_node_property(id, "v", Value::Int64(i));
+            }
+            store.set_node_property(id, "autre", Value::Int64(1));
+            store.remove_node_property(id, "autre");
+            assert_eq!(
+                store.observations_de_chaine(),
+                0,
+                "une chaîne née dans la session ne se relit pas"
+            );
+            store.flush().unwrap();
+        }
+        let store = SubstrateStore::open(&chemin).unwrap();
+        for i in 0..200 {
+            store.set_node_property(id, "v", Value::Int64(1_000 + i));
+        }
+        store.set_node_property(id, "autre", Value::Int64(2));
+        assert_eq!(
+            store.observations_de_chaine(),
+            1,
+            "une relecture à la première écriture de la session, aucune ensuite"
+        );
+        assert_eq!(
+            store.get_node_property(id, &PropertyKey::new("v")),
+            Some(Value::Int64(1_199))
+        );
+    }
+
+    /// #500 — en écriture partagée un pair signe avec SON horloge : la chaîne
+    /// est relue à chaque écriture, la table n'est ni notée ni consultée.
+    #[test]
+    fn en_ecriture_partagee_la_chaine_est_relue_a_chaque_ecriture() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        let id = {
+            let store = SubstrateStore::create(&chemin).unwrap();
+            let id = store.create_node(&["compteur"]);
+            store.flush().unwrap();
+            id
+        };
+        let store = SubstrateStore::open_shared_write(&chemin).unwrap();
+        for i in 0..4 {
+            store.set_node_property(id, "v", Value::Int64(i));
+        }
+        assert_eq!(
+            store.observations_de_chaine(),
+            3,
+            "la première écriture crée la chaîne, les trois suivantes la relisent"
+        );
+    }
+
+    /// #500 — une estampille FORCÉE (seam de test du chemin strict) ne vient
+    /// pas de l'horloge : la chaîne qui la reçoit sort de la table, et
+    /// l'écriture ordinaire suivante la relit et la domine.
+    #[test]
+    fn une_estampille_forcee_fait_relire_la_chaine() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let id = base(&store);
+        assert_eq!(store.observations_de_chaine(), 0);
+
+        let murale = crate::horloge_hybride::horloge_murale_millis();
+        let en_avance = ((murale as u64 + 3_600_000) << 16) | 3;
+        let pre = store.capturer_precondition(id, &["a"]).unwrap();
+        store.forcer_horloge_pour_test(en_avance);
+        let prep = store
+            .preparer_transformation(
+                id,
+                &[("a", Value::Int64(10))],
+                &pre,
+                ModePublication::Strict,
+            )
+            .unwrap();
+        assert_eq!(
+            store.publier_si_precondition_intacte(prep).unwrap(),
+            IssuePublication::PublieIntegrale
+        );
+
+        store.set_node_property(id, "a", Value::Int64(2));
+        assert_eq!(
+            store.observations_de_chaine(),
+            1,
+            "la chaîne doit avoir été relue"
+        );
+        assert_eq!(
+            trois_lectures(&store, id),
+            (
+                Some(Value::Int64(2)),
+                vec![Some(Value::Int64(2))],
+                Some(Value::Int64(2))
+            )
+        );
+    }
+
+    /// #500 — la table des chaînes observées : nœuds et arêtes ne se confondent
+    /// pas, deux emplacements non plus, ce qui dépasse la table n'est jamais
+    /// noté, et la repermutation vide tout.
+    #[test]
+    fn la_table_des_chaines_observees_oublie_sans_mentir() {
+        use crate::slot_remap::SlotRemappable as _;
+        let table = Arc::new(ChainesObservees::nouvelle());
+        assert!(!table.contient(OwnerKind::Node, 0));
+
+        table.noter(OwnerKind::Node, 7);
+        assert!(table.contient(OwnerKind::Node, 7));
+        assert!(
+            !table.contient(OwnerKind::Edge, 7),
+            "une arête n'hérite pas du nœud de même numéro"
+        );
+        assert!(!table.contient(OwnerKind::Node, 6) && !table.contient(OwnerKind::Node, 8));
+        table.noter(OwnerKind::Edge, 7);
+        assert!(table.contient(OwnerKind::Node, 7) && table.contient(OwnerKind::Edge, 7));
+
+        // Un autre bloc : même rang dans le bloc, emplacement distinct.
+        let loin = 7 + BitsParEmplacement::EMPLACEMENTS_PAR_BLOC as u32;
+        assert!(!table.contient(OwnerKind::Node, loin));
+        table.noter(OwnerKind::Node, loin);
+        assert!(table.contient(OwnerKind::Node, loin) && table.contient(OwnerKind::Node, 7));
+
+        // Au-delà de la table : jamais noté, donc toujours « à relire ».
+        let hors_table =
+            (BitsParEmplacement::EMPLACEMENTS_PAR_BLOC * BitsParEmplacement::BLOCS) as u32;
+        table.noter(OwnerKind::Node, hors_table);
+        assert!(!table.contient(OwnerKind::Node, hors_table));
+        table.noter(OwnerKind::Node, u32::MAX);
+        assert!(!table.contient(OwnerKind::Node, u32::MAX));
+
+        table.oublier(OwnerKind::Edge, 7);
+        assert!(!table.contient(OwnerKind::Edge, 7) && table.contient(OwnerKind::Node, 7));
+
+        // Repermutation : tout est oublié, nœuds comme arêtes.
+        table.noter(OwnerKind::Edge, 2);
+        let td = tempfile::tempdir().unwrap();
+        let store = SubstrateStore::create(td.path().join("kb")).unwrap();
+        let sidecar = ChainesObserveesRemap {
+            table: Arc::clone(&table),
+        };
+        sidecar
+            .remap_node_slots(
+                &store.substrate,
+                &[],
+                1,
+                crate::slot_remap::RemapContext::Live,
+            )
+            .unwrap();
+        assert!(
+            !table.contient(OwnerKind::Node, 7)
+                && !table.contient(OwnerKind::Node, loin)
+                && !table.contient(OwnerKind::Edge, 2)
+        );
+
+        // Repermutation des ARÊTES : même oubli, nœuds compris — la table ne
+        // sait pas quels emplacements ont bougé.
+        assert_eq!(sidecar.remap_name(), "chaines.observees");
+        table.noter(OwnerKind::Node, 3);
+        table.noter(OwnerKind::Edge, 4);
+        sidecar
+            .remap_edge_slots(&[], 1, crate::slot_remap::RemapContext::Live)
+            .unwrap();
+        assert!(!table.contient(OwnerKind::Node, 3) && !table.contient(OwnerKind::Edge, 4));
     }
 
     /// P0-A — DOMINANCE RESTREINTE À W : une dépendance seulement LUE (b ∈ R,
