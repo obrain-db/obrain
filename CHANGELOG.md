@@ -6,6 +6,21 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Flux de commits durables inter-processus (prototype, lecture seule)
+
+- **Ajouté, substrat** : `obrain_substrate::flux_commits` (`FluxCommits`,
+  `AbonneDurable`). Un processus qui n'écrit pas lit, dans l'ordre, les
+  `TxCommit` du WAL partagé qui sont durables (`fsync` du lecteur avant toute
+  publication). Curseur en LSN (jamais en octets, qui repartent à 0 à chaque
+  checkpoint) avec empreinte de trame ; livraison au moins une fois, identité =
+  LSN du `TxCommit`. La lecture ne saute ni trou ni queue incomplète. Un
+  historique tronqué par un checkpoint rend `Lecture::Resync`, jamais un saut.
+- Le chemin d'écriture, le format du WAL et le `MutationBus` local ne changent pas.
+- **Non établi** : seuls les `TxCommit` sont des événements (pas les écritures
+  hors transaction) ; chaque lecture relit le segment retenu ; un trou
+  permanent bloque le flux ; tout checkpoint impose une `Resync` aux abonnés
+  (pas de rétention) ; blobs et vecteurs multi-écrivain non qualifiés ici.
+
 ### Propriétés : une seule règle de lecture, et une écriture qui domine ce qu'elle recouvre (#500)
 
 - **Corrigé, substrat** : une écriture ordinaire de propriété (valeur ou

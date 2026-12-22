@@ -776,8 +776,17 @@ fn t7_checkpoint_concurrent_ne_laisse_ni_trou_ni_frame_illisible() {
     // l'ancre, tronquer, reposer le marqueur, sceller le plancher — 80 fois.
     let pair = WalWriter::open(&wal, SyncMode::Never, ANCRE_INITIALE).unwrap();
     pair.coordination(CoordinationAppend::OAppend);
+    // #499 : sous une rafale ACTIVE, `truncate` peut REFUSER (`TroncatureDifferee`)
+    // faute de pouvoir prouver l'exclusion des écrivains : c'est le protocole, pas
+    // une défaillance. On COMPTE chaque issue ; la troncature réelle, en fenêtre
+    // sûre, est exercée de façon déterministe par `t7b_…`.
+    let (mut tronquees, mut differees, mut autres) = (0_u32, 0_u32, Vec::new());
     for _ in 0..80 {
-        let _ = pair.truncate();
+        match pair.truncate() {
+            Ok(_) => tronquees += 1,
+            Err(obrain_substrate::SubstrateError::TroncatureDifferee { .. }) => differees += 1,
+            Err(autre) => autres.push(format!("{autre:?}")),
+        }
         let at_lsn = pair.peek_lsn();
         let _ = pair.append(WalRecord {
             lsn: 0,
@@ -824,13 +833,35 @@ fn t7_checkpoint_concurrent_ne_laisse_ni_trou_ni_frame_illisible() {
         "trop peu de frames survivantes ({}) : le test ne mesurerait rien",
         presents.len()
     );
-    // Le début du suffixe doit être STRICTEMENT au-dessus de 0 : cela prouve que
-    // la première troncature a bien emporté un préfixe (le scénario a eu lieu).
+    // COMPTE EXACT des issues de `truncate` (jamais ignorées) : aucune autre erreur
+    // que le refus nommé, et chaque refus n'a rien raccourci.
+    eprintln!("[t7] truncate : {tronquees} Ok, {differees} Differe, autres {autres:?}");
     assert!(
-        presents[0] > 0,
-        "aucune frame n'a été tronquée : le scénario du checkpoint concurrent \
-         n'a pas eu lieu, le test ne prouve rien"
+        autres.is_empty(),
+        "erreur de troncature inattendue : {autres:?}"
     );
+    assert_eq!(tronquees + differees, 80);
+    if tronquees > 0 {
+        // Au moins une troncature a abouti : elle a emporté un PRÉFIXE.
+        assert!(
+            presents[0] > 0,
+            "{tronquees} troncature(s) Ok mais aucun préfixe emporté : le scénario du \
+             checkpoint concurrent n'a pas eu lieu"
+        );
+    } else {
+        // 80 refus : RIEN n'a été raccourci. Toute frame acquittée survit, dès la
+        // première (un refus qui emporterait un préfixe serait une perte).
+        assert_eq!(
+            presents[0], 0,
+            "80 refus sans raccourcir, mais le préfixe manque (premier survivant {})",
+            presents[0]
+        );
+        assert_eq!(
+            presents.len(),
+            ok.len(),
+            "80 refus : toute frame acquittée doit survivre"
+        );
+    }
     let mut uniques: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let doublons: Vec<u64> = presents
         .iter()
@@ -865,6 +896,110 @@ fn t7_checkpoint_concurrent_ne_laisse_ni_trou_ni_frame_illisible() {
         presents[presents.len() - 1],
         n_ok,
         presents.len()
+    );
+}
+
+/// Enfant en DEUX LOTS séparés par une barrière : 60 appends, `LOT 0`, silence
+/// jusqu'au drapeau `reprise`, 60 appends, `LOT 1`, certificat. Aucun append
+/// pendant le silence : c'est la fenêtre sûre de la troncature du parent.
+fn enfant_deux_lots(wal: &Path, sortie: &Path, reprise: &Path) -> ! {
+    let w = WalWriter::open(wal, SyncMode::Never, ANCRE_INITIALE).expect("ouvrir le WAL");
+    w.coordination(CoordinationAppend::OAppend);
+    let mut ok: Vec<u64> = Vec::new();
+    for lot in 0..2_u64 {
+        for _ in 0..60 {
+            let i = ok.len() as u64;
+            w.append(WalRecord {
+                lsn: 0,
+                timestamp: 0,
+                flags: WalRecord::FLAG_COMMIT,
+                payload: WalPayload::PropSetInline {
+                    node_id: i as u32,
+                    key: format!("rafale-{i}"),
+                    value_bincode: vec![0u8; 8],
+                },
+            })
+            .expect("append du lot : doit réussir, avant comme après la troncature");
+            ok.push(i);
+        }
+        annoncer(&format!("LOT {lot}"));
+        if lot == 0 {
+            attendre_fichier(reprise, "la reprise du parent");
+        }
+    }
+    let corps = ok.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+    std::fs::write(sortie, corps).expect("écrire le certificat");
+    annoncer(&format!("OK {}", ok.len()));
+    std::process::exit(0);
+}
+
+/// #499 — DEUXIÈME MOITIÉ du protocole, DÉTERMINISTE : un vrai raccourcissement
+/// en fenêtre sûre. L'enfant a acquitté son lot 0 et se TAIT (barrière) : aucune
+/// réservation en vol, `truncate` DOIT aboutir (un refus ici est un échec, pas un
+/// protocole). Puis le lot 1 s'écrit sur la chaîne rouverte : suffixe exact,
+/// contigu, sans trou ni doublon, premier LSN = l'ancre publiée.
+#[test]
+fn t7b_troncature_en_fenetre_sure_aboutit_et_la_chaine_reprend() {
+    if let Some(r) = role() {
+        let wal = PathBuf::from(env_obligatoire("MWB_WAL"));
+        let sortie = PathBuf::from(env_obligatoire("MWB_SORTIE"));
+        let reprise = PathBuf::from(env_obligatoire("MWB_REPRISE"));
+        match r.as_str() {
+            "deux-lots" => enfant_deux_lots(&wal, &sortie, &reprise),
+            autre => panic!("rôle inconnu {autre}"),
+        }
+    }
+    let td = tempfile::tempdir().unwrap();
+    let wal = td.path().join("substrate.wal");
+    let sortie = td.path().join("certificat-ok");
+    let reprise = td.path().join("reprise");
+    let mut enfant = Enfant::lancer(
+        "t7b_troncature_en_fenetre_sure_aboutit_et_la_chaine_reprend",
+        &[
+            ("MWB_ROLE", "deux-lots".into()),
+            ("MWB_WAL", wal.display().to_string()),
+            ("MWB_SORTIE", sortie.display().to_string()),
+            ("MWB_REPRISE", reprise.display().to_string()),
+        ],
+    );
+    enfant.attendre_ligne("LOT 0");
+    let pair = WalWriter::open(&wal, SyncMode::Never, ANCRE_INITIALE).unwrap();
+    pair.coordination(CoordinationAppend::OAppend);
+    let avant = std::fs::metadata(&wal).unwrap().len();
+    assert!(avant > 0, "le lot 0 est dans le fichier");
+    let ancre = pair
+        .truncate()
+        .expect("fenêtre sûre (écrivain silencieux) : la troncature doit aboutir");
+    let apres = std::fs::metadata(&wal).unwrap().len();
+    assert!(apres < avant, "raccourci : {avant} -> {apres} octets");
+    assert_eq!(
+        obrain_substrate::wal_io::lire_ancre_durable(&wal).map(|a| a.ancre),
+        Some(ancre),
+        "l'ancre durable est celle que `truncate` a rendue"
+    );
+    std::fs::write(&reprise, b"go").expect("signaler la reprise");
+    enfant.attendre_ligne("LOT 1");
+    let n_ok: u64 = enfant.attendre_ligne("OK ").parse().expect("compte Ok");
+    enfant.terminer();
+    assert_eq!(n_ok, 120);
+
+    let (cles, trou, erreurs, lsn_min, _) = auditer_wal(&wal);
+    assert!(trou.is_none(), "TROU de zéros dans le WAL : {trou:?}");
+    assert_eq!(erreurs, 0, "frame illisible dans le WAL");
+    let mut presents: Vec<u64> = cles
+        .iter()
+        .filter_map(|k| k.strip_prefix("rafale-"))
+        .filter_map(|i| i.parse::<u64>().ok())
+        .collect();
+    presents.sort_unstable();
+    assert_eq!(
+        presents,
+        (60..120).collect::<Vec<u64>>(),
+        "le lot 0 est emporté en entier, le lot 1 survit en entier, une fois, dans l'ordre"
+    );
+    assert_eq!(
+        lsn_min, ancre,
+        "la première frame du segment neuf porte l'ancre publiée (LSN monotone)"
     );
 }
 
