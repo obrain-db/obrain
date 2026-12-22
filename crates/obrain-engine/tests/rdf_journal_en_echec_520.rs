@@ -7,9 +7,13 @@
 //! semé : toute écriture sur disque est refusée par le système (`EFBIG`). La limite ne
 //! touche jamais le processus de test, et l'enfant est le seul à l'avoir.
 //!
-//! L'enfant sort par `std::process::exit`, sans `close`, sans `Drop` et SANS lever la
-//! limite. Les trames refusées étaient restées dans le tampon du journal et n'arrivent
-//! jamais sur disque : la réouverture, dans le parent, relit EXACTEMENT l'acquitté.
+//! L'enfant sort par `std::process::exit`, sans `close` et sans `Drop`. Il lève la limite
+//! JUSTE avant de sortir, pour que son profil de couverture soit écrit : cela ne vide pas
+//! le tampon du journal, donc les trames refusées n'arrivent jamais sur disque et la
+//! réouverture, dans le parent, relit EXACTEMENT l'acquitté.
+//!
+//! Aucun enfant ne redirige `LLVM_PROFILE_FILE` : chacun écrit son profil à la sortie,
+//! limite levée.
 #![cfg(all(feature = "sparql", feature = "rdf", feature = "wal", unix))]
 
 use obrain_engine::{Config, GraphModel, ObrainDB};
@@ -141,7 +145,9 @@ fn enfant(chemin: &Path) -> ! {
         "mémoire changée par le commit refusé"
     );
 
-    // Sortie brutale : ni `close`, ni `Drop`, et la limite n'est jamais levée.
+    // Sortie brutale : ni `close`, ni `Drop`. La limite est levée juste avant, pour que le
+    // profil de couverture soit écrit ; le tampon du journal, lui, n'est pas vidé.
+    limiter_les_fichiers(libc::RLIM_INFINITY);
     std::process::exit(SORTIE)
 }
 
@@ -153,22 +159,20 @@ fn enfant_echec_520() {
     enfant(Path::new(&chemin));
 }
 
+/// Relance ce binaire sur le test enfant `nom`, avec `variable` = le chemin de la base.
+fn lancer_enfant(nom: &str, variable: &str, chemin: &Path) -> std::process::Output {
+    Command::new(std::env::current_exe().expect("exe"))
+        .args([nom, "--exact", "--nocapture", "--test-threads=1"])
+        .env(variable, chemin)
+        .output()
+        .expect("lancement de l'enfant")
+}
+
 fn jouer() -> (Vec<String>, Vec<String>) {
     let dir = tempfile::tempdir().expect("tempdir");
     let chemin = dir.path().join("t.obrain");
     let acquitte = semer(&chemin);
-    let sortie = Command::new(std::env::current_exe().expect("exe"))
-        .args([
-            "enfant_echec_520",
-            "--exact",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env("OBRAIN520_ECHEC_CHEMIN", &chemin)
-        // L'enfant ne doit écrire aucun profil de couverture avec sa limite.
-        .env("LLVM_PROFILE_FILE", "/dev/null")
-        .output()
-        .expect("lancement de l'enfant");
+    let sortie = lancer_enfant("enfant_echec_520", "OBRAIN520_ECHEC_CHEMIN", &chemin);
     assert_eq!(
         sortie.status.code(),
         Some(SORTIE),
@@ -241,17 +245,11 @@ fn un_delete_data_refuse_ne_disparait_pas_apres_une_ecriture_suivante_et_la_reou
     let dir = tempfile::tempdir().expect("tempdir");
     let chemin = dir.path().join("t.obrain");
     let depart = semer(&chemin);
-    let sortie = Command::new(std::env::current_exe().expect("exe"))
-        .args([
-            "enfant_un_seul_delete_520",
-            "--exact",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env("OBRAIN520_INCIDENT_CHEMIN", &chemin)
-        .env("LLVM_PROFILE_FILE", "/dev/null")
-        .output()
-        .expect("lancement de l'enfant");
+    let sortie = lancer_enfant(
+        "enfant_un_seul_delete_520",
+        "OBRAIN520_INCIDENT_CHEMIN",
+        &chemin,
+    );
     let code = sortie.status.code();
     assert!(
         matches!(
@@ -278,4 +276,82 @@ fn un_delete_data_refuse_ne_disparait_pas_apres_une_ecriture_suivante_et_la_reou
         // Le journal a refusé la suite : on exige le jeu initial exact.
         assert_eq!(rouvert, depart, "jeu initial exact");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Journal RDF rendu indisponible, puis COMMIT d'une transaction préparée avant la panne.
+// ---------------------------------------------------------------------------
+
+/// Corps de l'enfant : une transaction est préparée en fonctionnement normal, la limite
+/// devient nulle et une écriture SPARQL est refusée (le journal RDF est alors
+/// indisponible), puis la limite est RÉTABLIE avant le `COMMIT`. Le WAL du substrat peut
+/// donc écrire : seul le journal RDF doit faire échouer le commit.
+fn enfant_commit_apres_panne(chemin: &Path) -> ! {
+    let db = ouvrir(chemin);
+    let depart = contenu(&db);
+    assert_eq!(depart.len(), 4, "jeu de départ");
+
+    let mut tx = db.session();
+    tx.begin_transaction().unwrap();
+    tx.execute_sparql(&format!("INSERT DATA {{ <{P}tx> <{P}age> 50 . }}"))
+        .unwrap();
+
+    limiter_les_fichiers(0);
+    let erreur = ecrire(&db, &format!("DELETE DATA {{ <{P}s1> <{P}age> 1 . }}"))
+        .expect_err("le DELETE DATA devait être refusé par le journal");
+    assert!(erreur.contains("journal RDF"), "erreur du refus : {erreur}");
+
+    limiter_les_fichiers(libc::RLIM_INFINITY);
+    let erreur = tx
+        .commit()
+        .expect_err("le commit RDF doit échouer : le journal RDF est indisponible");
+    assert!(
+        erreur.to_string().contains("journal RDF"),
+        "le commit doit échouer par l'erreur du journal RDF, pas par une autre : {erreur}"
+    );
+    assert_eq!(contenu(&db), depart, "mémoire changée par le commit refusé");
+
+    // Sortie brutale, limite levée : le profil de couverture est écrit.
+    std::process::exit(SORTIE)
+}
+
+#[test]
+fn enfant_commit_apres_panne_520() {
+    let Ok(chemin) = std::env::var("OBRAIN520_COMMIT_CHEMIN") else {
+        return; // lancé comme test ordinaire : rien à faire
+    };
+    enfant_commit_apres_panne(Path::new(&chemin));
+}
+
+#[test]
+fn un_commit_apres_une_panne_du_journal_echoue_par_l_erreur_rdf_et_une_base_saine_reecrit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let chemin = dir.path().join("t.obrain");
+    let depart = semer(&chemin);
+    let sortie = lancer_enfant(
+        "enfant_commit_apres_panne_520",
+        "OBRAIN520_COMMIT_CHEMIN",
+        &chemin,
+    );
+    assert_eq!(
+        sortie.status.code(),
+        Some(SORTIE),
+        "enfant : {}\n{}",
+        String::from_utf8_lossy(&sortie.stdout),
+        String::from_utf8_lossy(&sortie.stderr)
+    );
+    // Ni la transaction refusée, ni le DELETE DATA refusé n'ont laissé de trace.
+    let db = ouvrir(&chemin);
+    assert_eq!(contenu(&db), depart, "jeu initial exact");
+    // Une ouverture saine écrit, ferme, et la réouverture relit tout.
+    ecrire(&db, &format!("INSERT DATA {{ <{P}z> <{P}age> 77 . }}")).expect("écriture saine");
+    db.close().expect("fermeture saine");
+    let mut attendu = depart;
+    attendu.push(format!("defaut:[String(\"{P}z\"), String(\"77\")]"));
+    attendu.sort();
+    assert_eq!(
+        contenu(&ouvrir(&chemin)),
+        attendu,
+        "initial plus écriture saine"
+    );
 }
