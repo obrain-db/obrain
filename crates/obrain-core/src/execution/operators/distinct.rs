@@ -3,14 +3,17 @@
 //! This module provides:
 //! - `DistinctOperator`: Removes duplicate rows based on all or specified columns
 
-use std::collections::HashSet;
+use std::hash::{BuildHasher, RandomState};
 
 use arcstr::ArcStr;
+use hashbrown::HashTable;
+use hashbrown::hash_table::Entry;
 use obrain_common::types::{LogicalType, Value};
 
 use super::{Operator, OperatorResult};
 use crate::execution::DataChunk;
 use crate::execution::chunk::DataChunkBuilder;
+use crate::execution::vector::{NatureDeCle, ValueVector};
 
 /// A row key for duplicate detection.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -20,7 +23,9 @@ struct RowKey(Vec<KeyPart>);
 enum KeyPart {
     Null,
     Bool(bool),
-    Int64(i64),
+    /// Un entier, ou un identifiant avec sa nature : un nœud et une arête de même
+    /// numéro sont deux valeurs (obrain#507).
+    Int64(i64, NatureDeCle),
     /// Flottant encodé par son motif binaire (`f64::to_bits`, injectif).
     /// La variante dédiée évite la collision de type avec `Int64` : avant,
     /// `Float64(2.0)` et l'entier portant le même motif binaire
@@ -46,13 +51,14 @@ impl RowKey {
         let parts: Vec<KeyPart> = columns
             .iter()
             .map(|&col_idx| {
-                chunk
-                    .column(col_idx)
+                let colonne = chunk.column(col_idx);
+                let nature = NatureDeCle(colonne.and_then(ValueVector::nature));
+                colonne
                     .and_then(|col| col.get_value(row))
                     .map_or(KeyPart::Null, |v| match v {
                         Value::Null => KeyPart::Null,
                         Value::Bool(b) => KeyPart::Bool(b),
-                        Value::Int64(i) => KeyPart::Int64(i),
+                        Value::Int64(i) => KeyPart::Int64(i, nature),
                         Value::Float64(f) => KeyPart::Float64Bits(f.to_bits()),
                         Value::String(s) => KeyPart::String(s.clone()),
                         Value::ZonedDatetime(z) => {
@@ -63,6 +69,27 @@ impl RowKey {
             })
             .collect();
         RowKey(parts)
+    }
+
+    /// Les deux lignes sont-elles la même ? Oui si leurs parties sont égales, à la
+    /// nature près des identifiants dont une colonne ne l'a pas dite.
+    fn rejoint(&self, autre: &Self) -> bool {
+        self.0.len() == autre.0.len()
+            && self.0.iter().zip(&autre.0).all(|(a, b)| match (a, b) {
+                (KeyPart::Int64(x, nature), KeyPart::Int64(y, autre)) => {
+                    x == y && nature.compatible(*autre)
+                }
+                (a, b) => a == b,
+            })
+    }
+
+    /// Prend les natures que `autre`, la même ligne, est la première à dire.
+    fn retenir_les_natures(&mut self, autre: &Self) {
+        for (a, b) in self.0.iter_mut().zip(&autre.0) {
+            if let (KeyPart::Int64(_, nature), KeyPart::Int64(_, autre)) = (a, b) {
+                nature.retenir(*autre);
+            }
+        }
     }
 
     /// Creates a row key from all columns.
@@ -83,7 +110,8 @@ pub struct DistinctOperator {
     /// Output schema.
     output_schema: Vec<LogicalType>,
     /// Set of seen row keys.
-    seen: HashSet<RowKey>,
+    seen: HashTable<RowKey>,
+    hacheur: RandomState,
 }
 
 impl DistinctOperator {
@@ -93,7 +121,8 @@ impl DistinctOperator {
             child,
             distinct_columns: None,
             output_schema,
-            seen: HashSet::new(),
+            seen: HashTable::new(),
+            hacheur: RandomState::new(),
         }
     }
 
@@ -107,7 +136,28 @@ impl DistinctOperator {
             child,
             distinct_columns: Some(columns),
             output_schema,
-            seen: HashSet::new(),
+            seen: HashTable::new(),
+            hacheur: RandomState::new(),
+        }
+    }
+}
+
+impl DistinctOperator {
+    /// Note la ligne, et rend `true` si c'est la première fois qu'on la voit.
+    fn premiere_fois(&mut self, key: RowKey) -> bool {
+        let hacher = |key: &RowKey| self.hacheur.hash_one(key);
+        match self
+            .seen
+            .entry(hacher(&key), |vue| vue.rejoint(&key), hacher)
+        {
+            Entry::Occupied(mut vue) => {
+                vue.get_mut().retenir_les_natures(&key);
+                false
+            }
+            Entry::Vacant(libre) => {
+                libre.insert(key);
+                true
+            }
         }
     }
 }
@@ -128,7 +178,7 @@ impl Operator for DistinctOperator {
                     None => RowKey::from_all_columns(&chunk, row),
                 };
 
-                if self.seen.insert(key) {
+                if self.premiere_fois(key) {
                     // New unique row - copy it
                     for col_idx in 0..chunk.column_count() {
                         if let (Some(src_col), Some(dst_col)) =

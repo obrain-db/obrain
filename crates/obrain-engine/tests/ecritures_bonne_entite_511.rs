@@ -25,7 +25,7 @@ const CYPHER: &[&str] = &["cypher"];
 
 /// Tout ce que porte le graphe : les nœuds par `k`, les arêtes par `c`, et ceux qui
 /// portent la marque `t`.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Etat {
     noeuds: Vec<String>,
     aretes: Vec<i64>,
@@ -291,6 +291,12 @@ fn ecrire_sur_un_noeud_sorti_d_une_liste_ou_d_une_expression() {
             "MATCH (n:X) WITH collect(n) AS ns UNWIND ns AS q SET q.t = 1",
             marques("a b c d"),
         ),
+        // La liste passe par un autre nom.
+        (
+            DEUX,
+            "MATCH (n:X) WITH collect(n) AS ns WITH ns AS m UNWIND m AS q SET q.t = 1",
+            marques("a b c d"),
+        ),
         (
             DEUX,
             "MATCH p = (:X {k: 'a'})-[:R]->(:X {k: 'b'}) UNWIND nodes(p) AS q SET q.t = 1",
@@ -315,6 +321,62 @@ fn ecrire_sur_un_noeud_sorti_d_une_liste_ou_d_une_expression() {
     ] {
         verifier(langages, requete, &attendu);
     }
+}
+
+/// Une clé calculée ne dit pas quel champ elle prend, mais ils sont tous des relations :
+/// c'en est une. L'écriture partait sur les nœuds de mêmes numéros.
+#[test]
+fn une_cle_calculee_dans_une_carte() {
+    let sans = etat("a b c d", &[], "", &[]);
+    let marquees = etat("a b c d", &[1, 2, 3], "", &[1, 2, 3]);
+    let carte = "MATCH (a:X)-[r:R]->(:X) WITH {a: r} AS m, a.k AS cle";
+    for (requete, attendu) in [
+        (
+            format!("{carte} WITH m[cle] AS q DETACH DELETE q"),
+            sans.clone(),
+        ),
+        (format!("{carte} WITH m[cle] AS q DELETE q"), sans.clone()),
+        (
+            format!("{carte} WITH m[cle] AS q SET q.t = 1"),
+            marquees.clone(),
+        ),
+        // Une clé absente vaut NULL ; les autres restent des relations.
+        (
+            "MATCH (:X)-[r:R]->(b:X) WITH {b: r, d: r} AS m, b.k AS cle WITH m[cle] AS q \
+             WHERE q IS NOT NULL SET q.t = 1"
+                .into(),
+            etat("a b c d", &[1, 2, 3], "", &[1, 3]),
+        ),
+        (
+            "MATCH (a:X)-[r:R]->(:X) WITH {a: {b: r}} AS m, a.k AS cle WITH m[cle]['b'] AS q \
+             SET q.t = 1"
+                .into(),
+            marquees.clone(),
+        ),
+        (
+            "MATCH (:X)-[r:R]->(:X) WITH {a: r} AS m WITH m, keys(m) AS cles UNWIND cles AS cle \
+             WITH m[cle] AS q SET q.t = 1"
+                .into(),
+            marquees.clone(),
+        ),
+        // Une relation mise dans une liste par une fonction.
+        (
+            "MATCH (:X)-[r:R]->(:X) WITH toList(r) AS l UNWIND l AS q SET q.t = 1".into(),
+            marquees.clone(),
+        ),
+        (
+            "MATCH (:X)-[r:R]->(:X) WITH toList(r) AS l UNWIND l AS q DELETE q".into(),
+            sans.clone(),
+        ),
+    ] {
+        verifier(DEUX, &requete, &attendu);
+    }
+    // `.*` ajoute les propriétés du nœud, sans toucher à la clé écrite après lui.
+    verifier(
+        CYPHER,
+        "MATCH (a:X)-[r:R]->(:X) WITH a {.*, lien: r} AS m WITH m.lien AS q SET q.t = 1",
+        &marquees,
+    );
 }
 
 /// Un nom réemployé désigne ce que son DERNIER lieur lui donne.
@@ -388,11 +450,33 @@ fn ce_qui_n_est_pas_une_entite_est_refuse() {
         // Un nœud et une relation dans la même liste : rien ne les distingue plus.
         (
             format!("{un} UNWIND [b, r] AS q DETACH DELETE q"),
-            "« q » désigne tantôt un nœud",
+            "« q » peut désigner un nœud, une relation ou autre chose",
         ),
         (
             format!("{un} WITH CASE WHEN r.c = 1 THEN r ELSE b END AS q SET q.t = 1"),
-            "« q » désigne tantôt un nœud",
+            "« q » peut désigner un nœud, une relation ou autre chose",
+        ),
+        // Une clé calculée peut donner l'un ou l'autre.
+        (
+            format!("{un} WITH {{a: r, b: b}} AS m, a.k AS cle WITH m[cle] AS q SET q.t = 1"),
+            "« q » peut désigner un nœud, une relation ou autre chose",
+        ),
+        (
+            format!("{un} WITH {{a: r, b: b}} AS m, a.k AS cle WITH m[cle] AS q DETACH DELETE q"),
+            "« q » peut désigner un nœud, une relation ou autre chose",
+        ),
+        // Le résultat d'un calcul, quel que soit son nom.
+        (
+            format!("{un} WITH sign(r.c) AS c SET c.t = 1"),
+            "« c » est une valeur",
+        ),
+        (
+            "MATCH (n:X {k: 'a'}), (m:X {k: 'b'}) WITH n[m.k] AS c DETACH DELETE c".into(),
+            "« c » est une valeur",
+        ),
+        (
+            "MATCH p = (:X {k: 'a'})-[:R]->(:X {k: 'b'}) DETACH DELETE p".into(),
+            "« p » est un chemin",
         ),
         // Une relation n'a ni étiquette ni relation à elle.
         (format!("{un} SET r:Y"), "« r » est une relation"),

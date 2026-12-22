@@ -1057,6 +1057,26 @@ mod tests {
         store
     }
 
+    /// Une liste que son entrée ne porte pas : une erreur, pas une colonne au hasard.
+    #[test]
+    fn derouler_une_variable_absente_est_une_erreur() {
+        let planner = Planner::new(create_test_store());
+        let plan = LogicalPlan::new(LogicalOperator::Unwind(UnwindOp {
+            expression: LogicalExpression::Variable("absente".into()),
+            variable: "x".into(),
+            ordinality_var: None,
+            offset_var: None,
+            input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
+                variable: "n".into(),
+                label: None,
+                input: None,
+                pushdown_hint: None,
+            })),
+        }));
+        let erreur = planner.plan(&plan).err().unwrap();
+        assert!(erreur.to_string().contains("absente"), "{erreur}");
+    }
+
     // ==================== Simple Scan Tests ====================
 
     #[test]

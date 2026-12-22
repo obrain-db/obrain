@@ -175,9 +175,13 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   l'entité (`UNWIND collect(r) AS q RETURN q`, `WITH head(ns) AS n RETURN n`),
   plus son identifiant brut. `RETURN nodes(p)`, `RETURN [a, b]` et
   `RETURN coalesce(r, null)` ne changent pas.
+- **Clé calculée** : `WITH {a: r} AS m, n.k AS cle WITH m[cle] AS q DELETE q`
+  vise la relation. Si les champs de la carte ne sont pas tous d'une même sorte,
+  l'écriture est refusée avant d'avoir commencé.
 - **Comment** : `planner/lpg/genres.rs` lit dans le plan logique ce que désigne
-  chaque nom : nœud, arête, valeur, liste ou carte de ceux-là. Ce qui n'est pas
-  prouvé garde le comportement d'avant.
+  chaque nom : nœud, arête, valeur, chemin, liste ou carte de ceux-là. Le résultat
+  d'un calcul n'est jamais tenu pour une entité. Seule la colonne d'une procédure
+  (`CALL … YIELD x`) garde la convention d'avant : un nœud.
 
 ### Une propriété se lit sur SON entité, quel que soit l'opérateur traversé (#507)
 
@@ -195,6 +199,8 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   essaie ensuite comme nœud, puis comme arête. Les colonnes se recopient
   maintenant par `ValueVector::copy_row_to`, et une colonne prend la nature des
   identifiants qu'elle REÇOIT, quel que soit son type déclaré.
+- **Groupes et `DISTINCT`** : un nœud et une arête de même numéro sont deux clés,
+  et l'ordre des lots ne décide plus de la nature d'un groupe.
 - **Changement d'API** : `ValueVector::copy_row_to` pousse exactement une valeur
   par appel (NULL pour une ligne hors de la colonne) ; `push_node_id` et
   `push_edge_id` n'abandonnent plus une valeur posée dans une colonne d'un autre
