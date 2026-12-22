@@ -552,7 +552,10 @@ impl super::Planner {
         let (scalaire, arete) = match expression {
             LogicalExpression::Variable(source) => (
                 self.scalar_columns.borrow().contains(source)
-                    || matches!(genre, Genre::Valeur | Genre::Liste(_) | Genre::Carte(_)),
+                    || matches!(
+                        genre,
+                        Genre::Valeur | Genre::Liste(_) | Genre::Carte(..) | Genre::Chemin
+                    ),
                 self.edge_columns.borrow().contains(source),
             ),
             // Le résultat d'une expression est une valeur, sauf preuve du contraire.

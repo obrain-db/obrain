@@ -22,9 +22,10 @@
 //! ([`genre_expression`]). C'est une fonction du plan, sans état : la portée d'un
 //! `WITH`, un nom réemployé et deux alias échangés y sont justes par construction.
 //!
-//! Rien n'est deviné. Ce qui n'est pas prouvé est [`Genre::Inconnu`] et garde le
-//! comportement d'avant ; ce qui est prouvé n'être pas une entité, ou être tantôt
-//! l'une, tantôt l'autre, est refusé à l'écriture ([`super::Planner::cible_ecrite`]).
+//! Rien n'est deviné. Une écriture sur ce qui n'est pas une entité, ou peut être l'une
+//! ou l'autre selon la ligne, est refusée avant d'avoir commencé
+//! ([`super::Planner::cible_ecrite`]). Seul [`Genre::Inconnu`], la colonne d'une
+//! procédure, garde la convention du planificateur : un nœud.
 //!
 //! ## Et `VariableKind` ?
 //!
@@ -58,14 +59,18 @@ pub(super) enum Genre {
     Valeur,
     /// Une liste dont tous les éléments ont ce genre.
     Liste(Box<Genre>),
-    /// Une carte aux clés connues. Une clé absente vaut NULL.
-    Carte(BTreeMap<String, Genre>),
+    /// Une carte : le genre de ses clés connues, puis celui de toute autre clé. Dans
+    /// une carte écrite `{…}`, une autre clé vaut NULL ; `n {.*, …}` y ajoute des
+    /// propriétés.
+    Carte(BTreeMap<String, Genre>, Box<Genre>),
+    /// Un chemin. Ni un nœud ni une arête : `nodes` et `relationships` l'ouvrent.
+    Chemin,
     /// NULL écrit dans la requête : compatible avec tout genre.
     Nul,
-    /// Tantôt un nœud, tantôt une arête ou autre chose, selon la ligne ou
-    /// l'élément : PROUVÉ indécidable, puisque la valeur ne le dit pas.
+    /// Un nœud, une arête ou autre chose, selon la ligne ou l'élément : PROUVÉ
+    /// indécidable, puisque la valeur ne le dit pas.
     Melange,
-    /// Rien n'est prouvé.
+    /// Une colonne que rend une procédure, ou un nom que l'analyse ne connaît pas.
     Inconnu,
 }
 
@@ -92,20 +97,45 @@ impl Genre {
     pub(super) fn element(&self) -> Self {
         match self {
             Self::Liste(element) => (**element).clone(),
-            Self::Valeur => Self::Valeur,
-            Self::Nul => Self::Nul,
-            _ => Self::Inconnu,
+            // Rien à en tirer qui soit une entité.
+            Self::Noeud | Self::Arete | Self::Valeur | Self::Carte(..) | Self::Chemin => {
+                Self::Valeur
+            }
+            Self::Nul | Self::Melange | Self::Inconnu => self.clone(),
         }
     }
 
-    /// Genre du champ `cle` de cette valeur (`x.cle`).
+    /// Genre du champ `cle` de cette valeur (`x.cle`, `x['cle']`).
     fn champ(&self, cle: &str) -> Self {
         match self {
-            Self::Carte(champs) => champs.get(cle).cloned().unwrap_or(Self::Nul),
+            Self::Carte(champs, reste) => champs.get(cle).unwrap_or(reste).clone(),
             // Une propriété n'est jamais une entité, ni un composant de date.
-            Self::Noeud | Self::Arete | Self::Valeur | Self::Liste(_) => Self::Valeur,
+            Self::Noeud | Self::Arete | Self::Valeur | Self::Liste(_) | Self::Chemin => {
+                Self::Valeur
+            }
             Self::Nul => Self::Nul,
-            Self::Melange | Self::Inconnu => Self::Inconnu,
+            Self::Melange | Self::Inconnu => Self::Melange,
+        }
+    }
+
+    /// Genre de `x[index]`. Une clé calculée peut nommer n'importe quel champ d'une
+    /// carte, ou aucun.
+    fn a_l_index(&self, index: &LogicalExpression) -> Self {
+        match (self, index) {
+            (_, LogicalExpression::Literal(Value::String(cle))) => self.champ(cle),
+            (Self::Carte(champs, reste), _) => {
+                champs.values().cloned().fold((**reste).clone(), Self::ou)
+            }
+            _ => self.element(),
+        }
+    }
+
+    /// Genre d'une partie de cette valeur, si c'est une liste : une tranche, `tail`,
+    /// `reverse`.
+    fn partie(self) -> Self {
+        match self {
+            Self::Liste(_) | Self::Nul | Self::Melange | Self::Inconnu => self,
+            _ => Self::Valeur,
         }
     }
 
@@ -115,31 +145,27 @@ impl Genre {
         match (self, autre) {
             (Self::Nul, genre) | (genre, Self::Nul) => genre,
             (a, b) if a == b => a,
-            (Self::Inconnu, _) | (_, Self::Inconnu) => Self::Inconnu,
             (Self::Liste(a), Self::Liste(b)) => a.ou(*b).en_liste(),
-            (Self::Carte(mut a), Self::Carte(b)) => {
-                for (cle, genre) in b {
-                    let deja = a.remove(&cle).unwrap_or(Self::Nul);
-                    a.insert(cle, deja.ou(genre));
-                }
-                Self::Carte(a)
-            }
-            // Une entité d'un côté, autre chose de l'autre.
-            (Self::Noeud | Self::Arete | Self::Melange, _)
-            | (_, Self::Noeud | Self::Arete | Self::Melange) => Self::Melange,
-            _ => Self::Inconnu,
+            (a @ Self::Carte(..), b @ Self::Carte(..)) => a.ou_carte(&b),
+            // Une procédure rend un nœud, par convention.
+            (Self::Inconnu, Self::Noeud) | (Self::Noeud, Self::Inconnu) => Self::Inconnu,
+            _ => Self::Melange,
         }
     }
 
-    /// Vrai si une entité, ou quelque chose d'inconnu, peut se trouver dans
-    /// cette valeur.
-    fn peut_contenir_une_entite(&self) -> bool {
-        match self {
-            Self::Valeur | Self::Nul => false,
-            Self::Liste(element) => element.peut_contenir_une_entite(),
-            Self::Carte(champs) => champs.values().any(Self::peut_contenir_une_entite),
-            Self::Noeud | Self::Arete | Self::Melange | Self::Inconnu => true,
-        }
+    /// Deux cartes possibles, clé par clé.
+    fn ou_carte(&self, autre: &Self) -> Self {
+        let (Self::Carte(champs, reste), Self::Carte(champs_b, reste_b)) = (self, autre) else {
+            return Self::Melange;
+        };
+        Self::Carte(
+            champs
+                .keys()
+                .chain(champs_b.keys())
+                .map(|cle| (cle.clone(), self.champ(cle).ou(autre.champ(cle))))
+                .collect(),
+            Box::new((**reste).clone().ou((**reste_b).clone())),
+        )
     }
 }
 
@@ -182,8 +208,9 @@ pub(super) fn genre_expression(expression: &LogicalExpression, noms: &Noms) -> G
             (Genre::Liste(a), Genre::Liste(b)) => a.ou(*b).en_liste(),
             // `liste + élément`, `élément + liste`.
             (Genre::Liste(a), b) | (b, Genre::Liste(a)) => a.ou(b).en_liste(),
-            (a, b) if a.peut_contenir_une_entite() || b.peut_contenir_une_entite() => {
-                Genre::Inconnu
+            // L'un des deux peut être une liste d'entités.
+            (Genre::Melange | Genre::Inconnu, _) | (_, Genre::Melange | Genre::Inconnu) => {
+                Genre::Melange
             }
             _ => Genre::Valeur,
         },
@@ -194,11 +221,12 @@ pub(super) fn genre_expression(expression: &LogicalExpression, noms: &Noms) -> G
                 .iter()
                 .map(|(cle, e)| (cle.clone(), genre_expression(e, noms)))
                 .collect(),
+            Box::new(Genre::Nul),
         ),
         E::MapProjection { base, entries } => {
             let base = noms.get(base).cloned().unwrap_or(Genre::Inconnu);
-            let mut champs = BTreeMap::new();
-            let mut toutes = false;
+            let mut champs: BTreeMap<String, Genre> = BTreeMap::new();
+            let mut reste = Genre::Nul;
             for entree in entries {
                 match entree {
                     MapProjectionEntry::PropertySelector(cle) => {
@@ -207,27 +235,28 @@ pub(super) fn genre_expression(expression: &LogicalExpression, noms: &Noms) -> G
                     MapProjectionEntry::LiteralEntry(cle, e) => {
                         champs.insert(cle.clone(), genre_expression(e, noms));
                     }
-                    MapProjectionEntry::AllProperties => toutes = true,
+                    // `.*` ajoute des clés que le plan ne nomme pas, et peut recouvrir
+                    // celles qui le précèdent.
+                    MapProjectionEntry::AllProperties => {
+                        let (siennes, autres) = match &base {
+                            Genre::Carte(siennes, autres) => (siennes.clone(), (**autres).clone()),
+                            autre => (BTreeMap::new(), autre.champ("")),
+                        };
+                        for (cle, genre) in &mut champs {
+                            let sien = siennes.get(cle).unwrap_or(&autres).clone();
+                            *genre = genre.clone().ou(sien);
+                        }
+                        for (cle, genre) in siennes {
+                            champs.entry(cle).or_insert(genre);
+                        }
+                        reste = autres;
+                    }
                 }
             }
-            // `.*` ajoute des clés que le plan ne nomme pas.
-            if toutes && champs.values().any(Genre::peut_contenir_une_entite) {
-                Genre::Inconnu
-            } else if toutes {
-                Genre::Valeur
-            } else {
-                Genre::Carte(champs)
-            }
+            Genre::Carte(champs, Box::new(reste))
         }
-        E::IndexAccess { base, index } => match (genre_expression(base, noms), index.as_ref()) {
-            // `carte['cle']`, `noeud['cle']`.
-            (genre, E::Literal(Value::String(cle))) => genre.champ(cle),
-            (genre, _) => genre.element(),
-        },
-        E::SliceAccess { base, .. } => match genre_expression(base, noms) {
-            genre @ (Genre::Liste(_) | Genre::Valeur | Genre::Nul) => genre,
-            _ => Genre::Inconnu,
-        },
+        E::IndexAccess { base, index } => genre_expression(base, noms).a_l_index(index),
+        E::SliceAccess { base, .. } => genre_expression(base, noms).partie(),
         E::Case {
             when_clauses,
             else_clause,
@@ -259,11 +288,19 @@ pub(super) fn genre_expression(expression: &LogicalExpression, noms: &Noms) -> G
             list,
             expression,
         } => {
-            let depart = genre_expression(initial, noms);
             let mut dedans = noms.clone();
             dedans.insert(variable.clone(), genre_expression(list, noms).element());
-            dedans.insert(accumulator.clone(), depart.clone());
-            depart.ou(genre_expression(expression, &dedans))
+            // Ce que rend un tour est lu par le suivant : jusqu'à ne plus changer.
+            let mut genre = genre_expression(initial, noms);
+            for _ in 0..TOURS_DE_REDUCE {
+                dedans.insert(accumulator.clone(), genre.clone());
+                let suivant = genre.clone().ou(genre_expression(expression, &dedans));
+                if suivant == genre {
+                    return genre;
+                }
+                genre = suivant;
+            }
+            Genre::Melange
         }
         E::PatternComprehension {
             subplan,
@@ -278,48 +315,47 @@ pub(super) fn genre_expression(expression: &LogicalExpression, noms: &Noms) -> G
             let mut colonnes = noms_visibles(sous_plan, noms).into_values();
             match (colonnes.next(), colonnes.next()) {
                 (Some(genre), None) => genre,
-                _ => Genre::Inconnu,
+                _ => Genre::Melange,
             }
         }
-        E::FunctionCall { name, args, .. } => genre_appel(name, args, expression, noms),
+        E::FunctionCall { name, args, .. } => genre_appel(name, args, noms),
     }
 }
 
+/// Un `reduce` dont l'accumulateur change encore de genre après ce nombre de tours
+/// (`reduce(l = [], x IN xs | [l])`) n'en a pas.
+const TOURS_DE_REDUCE: usize = 8;
+
 /// Genre du résultat d'une fonction.
-fn genre_appel(
-    nom: &str,
-    args: &[LogicalExpression],
-    appel: &LogicalExpression,
-    noms: &Noms,
-) -> Genre {
-    use crate::query::translators::common::{VariableKind, expression_kind};
+///
+/// Une fonction ne rend une entité que si elle l'a reçue, ou la tire d'un chemin ou
+/// d'une arête : toutes celles-là sont ici. Les autres rendent une valeur.
+fn genre_appel(nom: &str, args: &[LogicalExpression], noms: &Noms) -> Genre {
     let premier = || {
         args.first()
-            .map_or(Genre::Inconnu, |e| genre_expression(e, noms))
+            .map_or(Genre::Nul, |e| genre_expression(e, noms))
     };
     match nom.to_ascii_lowercase().as_str() {
         // Enveloppes d'identité posées par les traducteurs.
         "__genre_noeuds" | "__genre_aretes" => premier(),
         // `<expression>.<propriété>`.
-        "__component" => match args.get(1) {
-            Some(LogicalExpression::Literal(Value::String(cle))) => premier().champ(cle),
-            _ => Genre::Inconnu,
-        },
+        "__component" => args
+            .get(1)
+            .map_or(Genre::Melange, |cle| premier().a_l_index(cle)),
+        "path" => Genre::Chemin,
         "nodes" => Genre::Noeud.en_liste(),
         "relationships" | "edges" => Genre::Arete.en_liste(),
         "startnode" | "endnode" => Genre::Noeud,
         "head" | "last" => premier().element(),
-        "tail" | "reverse" => match premier() {
-            genre @ (Genre::Liste(_) | Genre::Valeur | Genre::Nul) => genre,
-            _ => Genre::Inconnu,
+        "tail" | "reverse" => premier().partie(),
+        // Une liste ressort telle quelle, le reste dans une liste d'un élément.
+        "tolist" | "totypedlist" => match premier() {
+            genre @ (Genre::Liste(_) | Genre::Nul | Genre::Melange | Genre::Inconnu) => genre,
+            genre => genre.en_liste(),
         },
         "coalesce" => genre_commun(args, noms),
         "nullif" => premier(),
-        // Les fonctions que les traducteurs tiennent pour scalaires.
-        _ => match expression_kind(appel, &HashMap::new()) {
-            VariableKind::Scalar => Genre::Valeur,
-            _ => Genre::Inconnu,
-        },
+        _ => Genre::Valeur,
     }
 }
 
@@ -372,12 +408,12 @@ fn collecter(op: &LogicalOperator, importes: &Noms, noms: &mut Noms) {
                 );
             }
             if let Some(chemin) = &saut.path_alias {
-                noms.insert(chemin.clone(), Genre::Inconnu);
+                noms.insert(chemin.clone(), Genre::Chemin);
             }
         }
         LO::ShortestPath(recherche) => {
             collecter(&recherche.input, importes, noms);
-            noms.insert(recherche.path_alias.clone(), Genre::Inconnu);
+            noms.insert(recherche.path_alias.clone(), Genre::Chemin);
         }
         LO::Unwind(deroule) => {
             collecter(&deroule.input, importes, noms);
@@ -444,13 +480,16 @@ fn collecter(op: &LogicalOperator, importes: &Noms, noms: &mut Noms) {
             noms.insert(agregat.alias.clone(), Genre::Valeur);
         }
         LO::MapCollect(carte) => {
-            let entree = noms_visibles(&carte.input, importes);
-            let genre = match entree.get(&carte.value_var) {
-                Some(valeur) if !valeur.peut_contenir_une_entite() => Genre::Valeur,
-                _ => Genre::Inconnu,
-            };
-            noms.extend(entree);
-            noms.insert(carte.alias.clone(), genre);
+            collecter(&carte.input, importes, noms);
+            // Ses clés sont celles que donnent les lignes.
+            let valeur = noms
+                .get(&carte.value_var)
+                .cloned()
+                .unwrap_or(Genre::Melange);
+            noms.insert(
+                carte.alias.clone(),
+                Genre::Carte(BTreeMap::new(), Box::new(valeur)),
+            );
         }
         LO::CreateNode(creation) => {
             if let Some(entree) = &creation.input {
@@ -530,6 +569,41 @@ fn collecter(op: &LogicalOperator, importes: &Noms, noms: &mut Noms) {
     }
 }
 
+/// Le genre de `nom` à la sortie de `op`, quand l'opérateur qui le lie est en vue : sous
+/// des écritures et des motifs, sans projection entre les deux. `None` : relever tous
+/// les noms ([`noms_visibles`]).
+///
+/// Une instruction qui crée mille nœuds et mille relations demande deux noms par
+/// relation ; relever à chaque fois tous ceux du plan doublait son temps.
+fn genre_en_vue(op: &LogicalOperator, nom: &str) -> Option<Genre> {
+    use LogicalOperator as LO;
+    let mut op = op;
+    loop {
+        let (lie, entree) = match op {
+            LO::NodeScan(scan) => (Some((&scan.variable, Genre::Noeud)), scan.input.as_deref()),
+            LO::CreateNode(creation) => (
+                Some((&creation.variable, Genre::Noeud)),
+                creation.input.as_deref(),
+            ),
+            LO::CreateEdge(creation) => (
+                creation.variable.as_ref().map(|v| (v, Genre::Arete)),
+                Some(&*creation.input),
+            ),
+            LO::Merge(fusion) => (Some((&fusion.variable, Genre::Noeud)), Some(&*fusion.input)),
+            LO::MergeRelationship(fusion) => {
+                (Some((&fusion.variable, Genre::Arete)), Some(&*fusion.input))
+            }
+            LO::SetProperty(ecriture) => (None, Some(&*ecriture.input)),
+            LO::Filter(filtre) => (None, Some(&*filtre.input)),
+            _ => return None,
+        };
+        match lie {
+            Some((variable, genre)) if variable == nom => return Some(genre),
+            _ => op = entree?,
+        }
+    }
+}
+
 /// Ajoute à `noms` ceux d'une autre branche d'une union.
 fn reunir(noms: &mut Noms, branche: Noms) {
     for (nom, genre) in branche {
@@ -584,25 +658,30 @@ impl super::Planner {
     ///
     /// # Errors
     ///
-    /// `nom` est prouvé n'être pas une entité, ou l'être tantôt d'une sorte, tantôt
-    /// d'une autre : l'écriture viserait l'entité qui porte par hasard le même
-    /// entier.
+    /// `nom` n'est pas une entité, ou n'en est une que sur certaines lignes, ou est
+    /// tantôt d'une sorte, tantôt de l'autre : l'écriture viserait l'entité qui porte
+    /// par hasard le même entier.
     pub(super) fn cible_prouvee(
         &self,
         clause: &str,
         nom: &str,
         entree: &LogicalOperator,
     ) -> Result<Option<Cible>> {
-        let raison = match self.genres_visibles(entree).remove(nom) {
+        let genre = genre_en_vue(entree, nom).or_else(|| self.genres_visibles(entree).remove(nom));
+        let raison = match genre {
             Some(Genre::Noeud) => return Ok(Some(Cible::Noeud)),
             Some(Genre::Arete) => return Ok(Some(Cible::Arete)),
             Some(Genre::Inconnu | Genre::Nul) | None => return Ok(None),
             Some(Genre::Valeur) => "est une valeur (nombre, texte, propriété…)",
             Some(Genre::Liste(_)) => "est une liste ; la dérouler d'abord avec UNWIND",
-            Some(Genre::Carte(_)) => "est une carte ; en sortir l'entité avec WITH",
+            Some(Genre::Carte(..)) => "est une carte ; en sortir l'entité avec WITH",
+            Some(Genre::Chemin) => {
+                "est un chemin ; en dérouler les entités avec UNWIND nodes(…) ou relationships(…)"
+            }
             Some(Genre::Melange) => {
-                "désigne tantôt un nœud, tantôt autre chose. Une valeur ne dit pas à quelle \
-                 sorte d'entité son identifiant appartient : traiter chaque sorte à part"
+                "peut désigner un nœud, une relation ou autre chose selon la ligne. Une valeur \
+                 ne dit pas à quelle sorte d'entité son identifiant appartient : traiter \
+                 chaque sorte à part"
             }
         };
         Err(Error::Query(QueryError::new(
@@ -688,13 +767,19 @@ mod tests {
         Genre::Liste(Box::new(element))
     }
 
-    fn carte(champs: &[(&str, Genre)]) -> Genre {
+    /// Une carte de ces champs, et `reste` pour toute autre clé.
+    fn carte_et(champs: &[(&str, Genre)], reste: Genre) -> Genre {
         Genre::Carte(
             champs
                 .iter()
                 .map(|(cle, genre)| ((*cle).to_string(), genre.clone()))
                 .collect(),
+            Box::new(reste),
         )
+    }
+
+    fn carte(champs: &[(&str, Genre)]) -> Genre {
+        carte_et(champs, Genre::Nul)
     }
 
     fn var(nom: &str) -> LogicalExpression {
@@ -804,6 +889,7 @@ mod tests {
                 "q",
                 Genre::Arete,
             ),
+            ("MATCH p = (a)-[r]->(b) RETURN p", "p", Genre::Chemin),
             ("UNWIND [1, 2] AS i RETURN i", "i", Genre::Valeur),
             ("UNWIND range(1, 3) AS i RETURN i", "i", Genre::Valeur),
             (
@@ -848,7 +934,10 @@ mod tests {
             (cas(vec![var("r")], Some(nul())), Genre::Arete),
             (cas(vec![var("r")], Some(var("n"))), Genre::Melange),
             (cas(vec![var("n")], Some(entier(5))), Genre::Melange),
-            (cas(vec![var("r")], Some(var("x"))), Genre::Inconnu),
+            // Une procédure rend un nœud par convention, donc pas une arête.
+            (cas(vec![var("n")], Some(var("x"))), Genre::Inconnu),
+            (cas(vec![var("r")], Some(var("x"))), Genre::Melange),
+            (cas(vec![entier(1)], Some(var("x"))), Genre::Melange),
             (cas(vec![entier(1)], Some(texte("a"))), Genre::Valeur),
             (appel("coalesce", vec![nul(), var("r")]), Genre::Arete),
             (appel("COALESCE", vec![var("n"), var("n")]), Genre::Noeud),
@@ -860,7 +949,15 @@ mod tests {
             (appel("reverse", vec![var("x")]), Genre::Inconnu),
             (appel("startNode", vec![var("r")]), Genre::Noeud),
             (appel("size", vec![var("rs")]), Genre::Valeur),
-            (appel("inconnue", vec![var("rs")]), Genre::Inconnu),
+            // Toute autre fonction rend une valeur.
+            (appel("sign", vec![var("v")]), Genre::Valeur),
+            (appel("properties", vec![var("r")]), Genre::Valeur),
+            (appel("toList", vec![var("r")]), liste(Genre::Arete)),
+            (appel("toList", vec![var("rs")]), liste(Genre::Arete)),
+            (
+                appel("path", vec![var("n"), var("r"), var("n")]),
+                Genre::Chemin,
+            ),
             (
                 appel("__genre_aretes", vec![var("rs")]),
                 liste(Genre::Arete),
@@ -869,9 +966,10 @@ mod tests {
                 appel("__component", vec![var("m"), texte("e")]),
                 Genre::Arete,
             ),
+            // Une clé calculée nomme n'importe quel champ.
             (
-                appel("__component", vec![var("m"), entier(1)]),
-                Genre::Inconnu,
+                appel("__component", vec![var("m"), var("v")]),
+                Genre::Melange,
             ),
             (LogicalExpression::Parameter("p".into()), Genre::Valeur),
             (LogicalExpression::Id("r".into()), Genre::Valeur),
@@ -923,20 +1021,38 @@ mod tests {
             (somme(var("rs"), var("r")), liste(Genre::Arete)),
             (somme(var("n"), var("rs")), liste(Genre::Melange)),
             (somme(entier(1), entier(2)), Genre::Valeur),
-            (somme(var("x"), entier(2)), Genre::Inconnu),
+            // `x` peut être une liste d'entités, une carte non.
+            (somme(var("x"), entier(2)), Genre::Melange),
+            (somme(var("m"), entier(2)), Genre::Valeur),
+            (somme(var("n"), entier(2)), Genre::Valeur),
             (index(var("rs"), entier(0)), Genre::Arete),
+            (index(var("rs"), var("v")), Genre::Arete),
             (index(var("m"), texte("e")), Genre::Arete),
             (index(var("n"), texte("k")), Genre::Valeur),
+            // Une clé calculée : n'importe quel champ, ou aucun.
+            (index(var("n"), var("v")), Genre::Valeur),
+            (index(var("m"), var("v")), Genre::Melange),
+            (
+                index(
+                    LogicalExpression::Map(vec![("a".into(), var("r")), ("b".into(), var("r"))]),
+                    var("v"),
+                ),
+                Genre::Arete,
+            ),
             (index(var("x"), entier(0)), Genre::Inconnu),
             (tranche(var("rs")), liste(Genre::Arete)),
-            (tranche(var("n")), Genre::Inconnu),
+            (tranche(var("n")), Genre::Valeur),
+            (tranche(var("x")), Genre::Inconnu),
             (champ("m", "e"), Genre::Arete),
             (champ("m", "k"), Genre::Valeur),
             // Une clé absente d'une carte vaut NULL.
             (champ("m", "absente"), Genre::Nul),
             (champ("n", "k"), Genre::Valeur),
-            (champ("x", "k"), Genre::Inconnu),
+            (champ("x", "k"), Genre::Melange),
             (champ("z", "k"), Genre::Nul),
+            // Une valeur ou une liste, selon la ligne.
+            (appel("coalesce", vec![var("v"), var("rs")]), Genre::Melange),
+            (appel("coalesce", vec![var("m"), var("rs")]), Genre::Melange),
             // Deux cartes possibles : clé par clé.
             (
                 appel("coalesce", vec![var("m"), autre_carte]),
@@ -952,11 +1068,11 @@ mod tests {
                 ),
                 carte(&[("e", Genre::Arete), ("n", Genre::Noeud)]),
             ),
+            // `.*` ajoute des clés que le plan ne nomme pas : des propriétés.
             (
                 projection("n", vec![MapProjectionEntry::AllProperties]),
-                Genre::Valeur,
+                carte_et(&[], Genre::Valeur),
             ),
-            // `.*` ajoute des clés que le plan ne nomme pas.
             (
                 projection(
                     "n",
@@ -965,7 +1081,33 @@ mod tests {
                         MapProjectionEntry::LiteralEntry("r".into(), var("r")),
                     ],
                 ),
-                Genre::Inconnu,
+                carte_et(&[("r", Genre::Arete)], Genre::Valeur),
+            ),
+            // Après une clé, il peut la recouvrir.
+            (
+                projection(
+                    "n",
+                    vec![
+                        MapProjectionEntry::LiteralEntry("r".into(), var("r")),
+                        MapProjectionEntry::AllProperties,
+                    ],
+                ),
+                carte_et(&[("r", Genre::Melange)], Genre::Valeur),
+            ),
+            (
+                projection(
+                    "m",
+                    vec![
+                        MapProjectionEntry::LiteralEntry("e".into(), var("r")),
+                        MapProjectionEntry::LiteralEntry("n".into(), var("n")),
+                        MapProjectionEntry::AllProperties,
+                    ],
+                ),
+                carte(&[
+                    ("e", Genre::Arete),
+                    ("k", Genre::Valeur),
+                    ("n", Genre::Noeud),
+                ]),
             ),
             (
                 LogicalExpression::ListComprehension {
@@ -995,6 +1137,31 @@ mod tests {
                 },
                 Genre::Arete,
             ),
+            // Le deuxième tour lit ce que le premier a mis dans `acc.a`.
+            (
+                LogicalExpression::Reduce {
+                    accumulator: "acc".into(),
+                    initial: Box::new(LogicalExpression::Map(vec![("a".into(), var("n"))])),
+                    variable: "y".into(),
+                    list: Box::new(var("rs")),
+                    expression: Box::new(LogicalExpression::Map(vec![
+                        ("a".into(), var("y")),
+                        ("b".into(), champ("acc", "a")),
+                    ])),
+                },
+                carte(&[("a", Genre::Melange), ("b", Genre::Melange)]),
+            ),
+            // Une liste de plus à chaque tour : aucun genre ne tient.
+            (
+                LogicalExpression::Reduce {
+                    accumulator: "acc".into(),
+                    initial: Box::new(LogicalExpression::Literal(Value::Null)),
+                    variable: "y".into(),
+                    list: Box::new(var("rs")),
+                    expression: Box::new(LogicalExpression::List(vec![var("acc")])),
+                },
+                Genre::Melange,
+            ),
         ] {
             assert_eq!(g(&expression), attendu, "{expression:?}");
         }
@@ -1023,6 +1190,314 @@ mod tests {
             noms_visibles(&sinon, &Noms::new()).remove("q"),
             Some(Genre::Noeud)
         );
+    }
+
+    /// Ce que chaque opérateur lie, pour ceux que les requêtes ci-dessus n'atteignent
+    /// pas.
+    #[test]
+    fn les_noms_que_lie_chaque_operateur() {
+        use crate::query::plan::{
+            AntiJoinOp, BindOp, CallProcedureOp, EdgeScanOp, EntityKind, ExceptOp,
+            HorizontalAggregateOp, IntersectOp, JoinOp, MapCollectOp, ProcedureYield, ProjectOp,
+            Projection, UnwindOp,
+        };
+        use obrain_core::execution::operators::AggregateSemantics;
+        let noeud = |variable: &str| {
+            Box::new(
+                gql::translate(&format!("MATCH ({variable}) RETURN {variable}"))
+                    .unwrap()
+                    .root,
+            )
+        };
+        // `r` une arête, `n` un nœud.
+        let arete = || {
+            Box::new(LogicalOperator::EdgeScan(EdgeScanOp {
+                variable: "r".into(),
+                edge_types: Vec::new(),
+                input: Some(noeud("n")),
+            }))
+        };
+        let jointure = |join_type: JoinType| {
+            LogicalOperator::Join(JoinOp {
+                left: noeud("n"),
+                right: noeud("b"),
+                join_type,
+                conditions: Vec::new(),
+            })
+        };
+        let cartes = |valeur: &str| {
+            LogicalOperator::MapCollect(MapCollectOp {
+                key_var: "n".into(),
+                value_var: valeur.into(),
+                alias: "q".into(),
+                input: Box::new(LogicalOperator::Bind(BindOp {
+                    expression: entier(1),
+                    variable: "v".into(),
+                    input: arete(),
+                })),
+            })
+        };
+        for (plan, attendus) in [
+            (
+                *arete(),
+                vec![("r", Some(Genre::Arete)), ("n", Some(Genre::Noeud))],
+            ),
+            (
+                LogicalOperator::Bind(BindOp {
+                    expression: var("r"),
+                    variable: "q".into(),
+                    input: arete(),
+                }),
+                vec![("q", Some(Genre::Arete)), ("n", Some(Genre::Noeud))],
+            ),
+            (
+                LogicalOperator::Unwind(UnwindOp {
+                    expression: LogicalExpression::List(vec![var("r")]),
+                    variable: "q".into(),
+                    ordinality_var: Some("i".into()),
+                    offset_var: Some("j".into()),
+                    input: arete(),
+                }),
+                vec![
+                    ("q", Some(Genre::Arete)),
+                    ("i", Some(Genre::Valeur)),
+                    ("j", Some(Genre::Valeur)),
+                ],
+            ),
+            // Une projection qui ajoute ses colonnes à celles de son entrée.
+            (
+                LogicalOperator::Project(ProjectOp {
+                    projections: vec![Projection {
+                        expression: var("r"),
+                        alias: Some("q".into()),
+                    }],
+                    input: arete(),
+                    pass_through_input: true,
+                }),
+                vec![("q", Some(Genre::Arete)), ("n", Some(Genre::Noeud))],
+            ),
+            (
+                LogicalOperator::HorizontalAggregate(HorizontalAggregateOp {
+                    list_column: "rs".into(),
+                    entity_kind: EntityKind::Edge,
+                    function: AggregateFunction::Sum,
+                    property: "w".into(),
+                    alias: "q".into(),
+                    semantics: AggregateSemantics::default(),
+                    input: arete(),
+                }),
+                vec![("q", Some(Genre::Valeur)), ("r", Some(Genre::Arete))],
+            ),
+            // Une carte construite ligne à ligne : ses clés ne sont pas dans le plan.
+            (cartes("v"), vec![("q", Some(carte_et(&[], Genre::Valeur)))]),
+            (cartes("r"), vec![("q", Some(carte_et(&[], Genre::Arete)))]),
+            (
+                LogicalOperator::CallProcedure(CallProcedureOp {
+                    name: vec!["p".into()],
+                    arguments: Vec::new(),
+                    yield_items: Some(vec![
+                        ProcedureYield {
+                            field_name: "noeud".into(),
+                            alias: Some("q".into()),
+                        },
+                        ProcedureYield {
+                            field_name: "score".into(),
+                            alias: None,
+                        },
+                    ]),
+                }),
+                vec![
+                    ("q", Some(Genre::Inconnu)),
+                    ("score", Some(Genre::Inconnu)),
+                    ("noeud", None),
+                ],
+            ),
+            // Le côté droit d'un filtre ne rend rien.
+            (
+                LogicalOperator::AntiJoin(AntiJoinOp {
+                    left: noeud("n"),
+                    right: noeud("b"),
+                }),
+                vec![("n", Some(Genre::Noeud)), ("b", None)],
+            ),
+            (
+                jointure(JoinType::Semi),
+                vec![("n", Some(Genre::Noeud)), ("b", None)],
+            ),
+            (
+                jointure(JoinType::Inner),
+                vec![("n", Some(Genre::Noeud)), ("b", Some(Genre::Noeud))],
+            ),
+            (
+                LogicalOperator::Except(ExceptOp {
+                    left: noeud("n"),
+                    right: noeud("b"),
+                    all: false,
+                }),
+                vec![("n", Some(Genre::Noeud)), ("b", None)],
+            ),
+            (
+                LogicalOperator::Intersect(IntersectOp {
+                    left: noeud("n"),
+                    right: noeud("b"),
+                    all: false,
+                }),
+                vec![("n", Some(Genre::Noeud)), ("b", None)],
+            ),
+        ] {
+            let mut noms = noms_visibles(&plan, &Noms::new());
+            for (nom, attendu) in attendus {
+                assert_eq!(noms.remove(nom), attendu, "{nom} dans {plan:?}");
+            }
+        }
+        assert_eq!(
+            genres("MATCH (a)-[r]->(b) RETURN *").get("r"),
+            Some(&Genre::Arete)
+        );
+    }
+
+    /// D'un sous-plan, seules les colonnes de sortie sont visibles, qu'il les trie, les
+    /// borne ou les dédoublonne. S'il n'est qu'un motif, rien n'en sort.
+    #[test]
+    fn les_colonnes_d_un_sous_plan() {
+        use crate::query::plan::{
+            ApplyOp, CountExpr, DistinctOp, LimitOp, SkipOp, SortKey, SortOp, SortOrder,
+        };
+        let motif = |requete: &str| gql::translate(requete).unwrap().root;
+        let apply = |subplan: LogicalOperator| {
+            let plan = LogicalOperator::Apply(ApplyOp {
+                input: Box::new(motif("MATCH (a) RETURN a")),
+                subplan: Box::new(subplan),
+                shared_variables: Vec::new(),
+                optional: false,
+            });
+            noms_visibles(&plan, &Noms::new())
+        };
+        let trie = LogicalOperator::Sort(SortOp {
+            keys: vec![SortKey {
+                expression: var("q"),
+                order: SortOrder::Ascending,
+                nulls: None,
+            }],
+            input: Box::new(LogicalOperator::Distinct(DistinctOp {
+                input: Box::new(motif("MATCH (x)-[r]->(y) RETURN r AS q")),
+                columns: None,
+            })),
+        });
+        let borne = LogicalOperator::Limit(LimitOp {
+            count: CountExpr::Literal(2),
+            input: Box::new(LogicalOperator::Skip(SkipOp {
+                count: CountExpr::Literal(1),
+                input: Box::new(trie),
+            })),
+        });
+        let noms = apply(borne);
+        assert_eq!(noms.get("q"), Some(&Genre::Arete));
+        assert_eq!(noms.get("a"), Some(&Genre::Noeud));
+        assert_eq!(noms.get("r"), None);
+
+        let interne = LogicalOperator::EdgeScan(crate::query::plan::EdgeScanOp {
+            variable: "r".into(),
+            edge_types: Vec::new(),
+            input: None,
+        });
+        assert_eq!(apply(interne).get("r"), None);
+    }
+
+    /// Une sous-requête scalaire a le genre de sa seule colonne ; une compréhension de
+    /// motif, celui de sa projection, faite sur les noms du motif.
+    #[test]
+    fn les_sous_requetes_dans_une_expression() {
+        let sous_plan = |requete: &str| Box::new(gql::translate(requete).unwrap().root);
+        for (expression, attendu) in [
+            (
+                LogicalExpression::ValueSubquery(sous_plan("MATCH ()-[s]->(y) RETURN s")),
+                Genre::Arete,
+            ),
+            (
+                LogicalExpression::ValueSubquery(sous_plan("MATCH ()-[s]->(y) RETURN s, y")),
+                Genre::Melange,
+            ),
+            (
+                LogicalExpression::PatternComprehension {
+                    subplan: sous_plan("MATCH ()-[s]->(y) RETURN s, y"),
+                    projection: Box::new(LogicalExpression::List(vec![var("s"), var("r")])),
+                },
+                liste(liste(Genre::Arete)),
+            ),
+        ] {
+            assert_eq!(g(&expression), attendu, "{expression:?}");
+        }
+    }
+
+    /// Le raccourci répond comme le relevé complet, ou ne répond pas.
+    #[test]
+    fn le_raccourci_dit_la_meme_chose_que_le_releve() {
+        let plan = gql::translate(
+            "MATCH (a:X)-[r:R]->(b) WITH a, r AS q, b AS n \
+             CREATE (c:Y)-[s:S]->(d:Y) SET c.k = 1 \
+             MERGE (e:Y {k: 2}) MERGE (e)-[t:T]->(c) CREATE (c)-[:U]->(d)",
+        )
+        .unwrap();
+        let mut op = &plan.root;
+        while !matches!(op, LogicalOperator::CreateEdge(_)) {
+            op = op.children()[0];
+        }
+        let noms = noms_visibles(op, &Noms::new());
+        for (nom, en_vue) in [
+            ("c", true),
+            ("s", true),
+            ("d", true),
+            ("e", true),
+            ("t", true),
+            // Derrière la projection : au relevé complet de répondre.
+            ("a", false),
+            ("q", false),
+            ("r", false),
+            ("absent", false),
+        ] {
+            let genre = genre_en_vue(op, nom);
+            assert_eq!(genre.is_some(), en_vue, "{nom}");
+            if en_vue {
+                assert_eq!(genre.as_ref(), noms.get(nom), "{nom}");
+            }
+        }
+        // Un nom que rien ne lie, jusqu'au premier scan.
+        let motif = gql::translate("MATCH (a:X) WHERE a.k = 1 SET a.k = 2")
+            .unwrap()
+            .root;
+        let mut op = &motif;
+        while !matches!(op, LogicalOperator::SetProperty(_)) {
+            op = op.children()[0];
+        }
+        assert_eq!(genre_en_vue(op, "a"), Some(Genre::Noeud));
+        assert_eq!(genre_en_vue(op, "b"), None);
+    }
+
+    /// Quand le plan ne prouve rien, la convention d'avant décide : une arête si le nom
+    /// en a déjà désigné une, un nœud sinon. Une étiquette, elle, ne va pas sur une
+    /// arête.
+    #[test]
+    fn une_cible_dont_rien_n_est_prouve() {
+        let store = obrain_substrate::SubstrateStore::open_tempfile().unwrap();
+        let planner = super::super::Planner::new(std::sync::Arc::new(store));
+        let entree = LogicalOperator::ParameterScan(crate::query::plan::ParameterScanOp {
+            columns: vec!["x".into()],
+        });
+        assert_eq!(planner.cible_prouvee("SET", "x", &entree).unwrap(), None);
+        assert_eq!(
+            planner.cible_ecrite("DELETE", "x", &entree).unwrap(),
+            Cible::Noeud
+        );
+        planner.exiger_un_noeud("SET", "x", &entree).unwrap();
+
+        planner.edge_columns.borrow_mut().insert("x".into());
+        assert_eq!(
+            planner.cible_ecrite("DELETE", "x", &entree).unwrap(),
+            Cible::Arete
+        );
+        let refus = planner.exiger_un_noeud("SET", "x", &entree).unwrap_err();
+        assert!(refus.to_string().contains("est une relation"), "{refus}");
     }
 
     #[test]
