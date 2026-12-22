@@ -391,3 +391,151 @@ fn copy_est_refuse_si_la_source_ou_la_destination_a_des_operations_en_attente() 
     drop(db);
     assert_eq!(etat(&ouvrir(&chemin)), depart);
 }
+
+/// `COPY`, `MOVE` et `ADD` refusent aussi quand c'est un graphe NOMMÉ, source ou
+/// destination, qui a des opérations en attente. Le refus ne change rien : après
+/// `ROLLBACK` et réouverture, le contenu est celui du départ.
+#[test]
+fn copy_est_refuse_si_un_graphe_nomme_a_des_operations_en_attente() {
+    let (_dir, chemin, db, _) = base_neuve();
+    db.session()
+        .execute_sparql(&format!(
+            "INSERT DATA {{ GRAPH <{P}g> {{ <{P}n1> <{P}age> 7 . }} }}"
+        ))
+        .unwrap();
+    let depart = etat(&db);
+    {
+        let mut s = db.session();
+        s.begin_transaction().unwrap();
+        s.execute_sparql(&format!(
+            "INSERT DATA {{ GRAPH <{P}g> {{ <{P}n2> <{P}age> 8 . }} }}"
+        ))
+        .unwrap();
+        for requete in [
+            format!("COPY <{P}g> TO DEFAULT"),
+            format!("MOVE <{P}g> TO DEFAULT"),
+            format!("ADD <{P}g> TO DEFAULT"),
+            format!("COPY DEFAULT TO <{P}g>"),
+            format!("ADD DEFAULT TO <{P}g>"),
+        ] {
+            assert!(
+                s.execute_sparql(&requete).is_err(),
+                "`{requete}` devait être refusé : le graphe nommé a des opérations en attente"
+            );
+        }
+        s.rollback().unwrap();
+    }
+    assert_eq!(etat(&db), depart);
+    db.close().unwrap();
+    drop(db);
+    assert_eq!(etat(&ouvrir(&chemin)), depart);
+}
+
+/// `COPY` vers un graphe nommé DÉJÀ rempli le vide d'abord, puis y pose la source ;
+/// le journal le dit, donc la réouverture relit le même contenu.
+#[test]
+fn copy_vers_un_graphe_nomme_rempli_le_remplace_apres_reouverture() {
+    let (_dir, chemin, db, _) = base_neuve();
+    db.session()
+        .execute_sparql(&format!(
+            "INSERT DATA {{ GRAPH <{P}g> {{ <{P}ancien> <{P}age> 99 . <{P}vieux1> <{P}vieux> 1 . }} }}"
+        ))
+        .unwrap();
+    db.session()
+        .execute_sparql(&format!("COPY DEFAULT TO <{P}g>"))
+        .unwrap();
+    let immediat = etat(&db);
+    assert_eq!(
+        immediat.age_g, immediat.age,
+        "la destination reçoit la source"
+    );
+    assert_eq!(immediat.vieux_g, vide(), "l'ancien contenu a disparu");
+    db.close().unwrap();
+    drop(db);
+    assert_eq!(etat(&ouvrir(&chemin)), immediat);
+}
+
+/// `DELETE DATA` dans un graphe nommé, hors transaction, retire ce triplet et lui seul,
+/// y compris après réouverture. Un graphe absent ne fait rien et n'est pas créé.
+#[test]
+fn delete_data_dans_un_graphe_nomme_survit_a_la_reouverture() {
+    let (_dir, chemin, db, _) = base_neuve();
+    db.session()
+        .execute_sparql(&format!(
+            "INSERT DATA {{ GRAPH <{P}g> {{ <{P}n1> <{P}age> 1 . <{P}n2> <{P}age> 2 . }} }}"
+        ))
+        .unwrap();
+    db.session()
+        .execute_sparql(&format!(
+            "DELETE DATA {{ GRAPH <{P}g> {{ <{P}n1> <{P}age> 1 . }} }}"
+        ))
+        .unwrap();
+    db.session()
+        .execute_sparql(&format!(
+            "DELETE DATA {{ GRAPH <{P}absent> {{ <{P}n1> <{P}age> 1 . }} }}"
+        ))
+        .unwrap();
+    let immediat = etat(&db);
+    assert_eq!(immediat.age_g.len(), 1);
+    assert!(immediat.age_g[0].contains("n2"), "{:?}", immediat.age_g);
+    assert_eq!(immediat.age.len(), 5, "le graphe par défaut est intact");
+    assert_eq!(
+        paires(&db, "age", Some("absent")).len(),
+        0,
+        "le graphe absent n'est pas créé"
+    );
+    db.close().unwrap();
+    drop(db);
+    assert_eq!(etat(&ouvrir(&chemin)), immediat);
+}
+
+/// Les gabarits d'un `DELETE/INSERT … WHERE` peuvent viser un graphe nommé, et le motif
+/// peut lire `GRAPH ?g` : l'écriture va dans le graphe du gabarit, et la réouverture
+/// relit le même contenu.
+#[test]
+fn modify_avec_graphe_dans_les_gabarits_et_motif_graph_variable() {
+    let (_dir, chemin, db, _) = base_neuve();
+    db.session()
+        .execute_sparql(&format!(
+            "INSERT DATA {{ GRAPH <{P}g> {{ <{P}n1> <{P}age> 1 . }} }}"
+        ))
+        .unwrap();
+    db.session()
+        .execute_sparql(&format!(
+            "INSERT {{ GRAPH <{P}g> {{ ?s <{P}vieux> ?o }} }} WHERE {{ ?s <{P}age> ?o }}"
+        ))
+        .unwrap();
+    assert_eq!(etat(&db).vieux_g.len(), 5);
+    db.session()
+        .execute_sparql(&format!(
+            "DELETE {{ GRAPH <{P}g> {{ ?s <{P}vieux> ?o }} }} \
+             INSERT {{ ?s <{P}vieux> ?o }} WHERE {{ GRAPH ?g {{ ?s <{P}vieux> ?o }} }}"
+        ))
+        .unwrap();
+    let immediat = etat(&db);
+    assert_eq!(immediat.vieux_g, vide(), "supprimé du graphe nommé");
+    assert_eq!(immediat.vieux.len(), 5, "réécrit dans le graphe par défaut");
+    db.close().unwrap();
+    drop(db);
+    assert_eq!(etat(&ouvrir(&chemin)), immediat);
+}
+
+/// `WITH <g>` et un graphe-variable dans un gabarit sont refusés AVANT tout effet : rien
+/// n'est écrit, ni en mémoire, ni après réouverture.
+#[test]
+fn modify_avec_with_ou_graphe_variable_est_refuse_sans_effet() {
+    let (_dir, chemin, db, depart) = base_neuve();
+    for requete in [
+        format!(
+            "WITH <{P}g> DELETE {{ ?s <{P}age> ?o }} INSERT {{ ?s <{P}vieux> ?o }} WHERE {{ ?s <{P}age> ?o }}"
+        ),
+        format!("INSERT {{ GRAPH ?g {{ ?s <{P}vieux> ?o }} }} WHERE {{ ?s <{P}age> ?o }}"),
+    ] {
+        let erreur = db.session().execute_sparql(&requete);
+        assert!(erreur.is_err(), "`{requete}` devait être refusé");
+        assert_eq!(etat(&db), depart, "effet d'une requête refusée : {requete}");
+    }
+    db.close().unwrap();
+    drop(db);
+    assert_eq!(etat(&ouvrir(&chemin)), depart);
+}
