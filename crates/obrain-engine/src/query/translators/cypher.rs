@@ -5,9 +5,14 @@
 
 use super::common::{
     AggregateItem, VariableKind, build_left_join_with_predicates, check_bound_kind,
-    combine_with_and, expression_kind, fermer_foreach, finalize_aggregate_projection,
-    is_aggregate_function, ouvrir_foreach, to_aggregate_function, unicite_a_confronter,
-    visible_variables, wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
+    combine_with_and, distinguer_relations, expression_kind, fermer_foreach,
+    finalize_aggregate_projection, is_aggregate_function, ouvrir_foreach, to_aggregate_function,
+    unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter, wrap_limit, wrap_return,
+    wrap_skip, wrap_sort,
+};
+use super::sous_requetes::{
+    Releveur, a_relever, contient_une_comprehension, variables_a_importer,
+    variables_des_sous_requetes,
 };
 use crate::query::plan::{
     AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp, CallProcedureOp,
@@ -77,6 +82,10 @@ struct CypherTranslator {
     /// voyagent comme leur identifiant, et les deux séries se recoupent
     /// (obrain-db/obrain#229).
     scope_kinds: RefCell<HashMap<String, VariableKind>>,
+    /// Les sous-requêtes de l'expression en cours seront-elles relevées en `Apply`
+    /// ([`Releveur`]) ? Oui dans une projection, et partout à côté d'une
+    /// compréhension de motif ; ailleurs, le planificateur en fait une semi-jointure.
+    releve: Cell<bool>,
     /// (obrain#189) Marqueur des alias internes de segment : absent du texte de
     /// la requete (voir `marqueur_segment_pour`).
     marqueur_segment: String,
@@ -90,6 +99,7 @@ impl CypherTranslator {
             anon_counter: Cell::new(0),
             return_aliases: RefCell::new(HashMap::new()),
             scope_kinds: RefCell::new(HashMap::new()),
+            releve: Cell::new(false),
             marqueur_segment,
         }
     }
@@ -727,40 +737,12 @@ impl CypherTranslator {
             bound.extend(Self::pattern_variable_kinds(pattern));
         }
 
-        let mut plan = plan.expect("au moins un motif");
-
-        // Isomorphisme : chaque paire de relations distinctes de la clause.
-        let mut differences = Vec::new();
-        for i in 0..relations.len() {
-            for j in (i + 1)..relations.len() {
-                differences.push(LogicalExpression::Binary {
-                    left: Box::new(LogicalExpression::Variable(relations[i].clone())),
-                    op: BinaryOp::Ne,
-                    right: Box::new(LogicalExpression::Variable(relations[j].clone())),
-                });
-            }
-        }
-        // Relation à un saut contre relation de longueur variable : aucune
-        // arête du chemin n'est la relation à un saut (all(x IN L WHERE x <> r)).
-        for r in &relations {
-            for l in &longues {
-                let variable = self.next_anon_var();
-                differences.push(LogicalExpression::ListPredicate {
-                    kind: crate::query::plan::ListPredicateKind::All,
-                    variable: variable.clone(),
-                    list_expr: Box::new(LogicalExpression::Variable(l.clone())),
-                    predicate: Box::new(LogicalExpression::Binary {
-                        left: Box::new(LogicalExpression::Variable(variable)),
-                        op: BinaryOp::Ne,
-                        right: Box::new(LogicalExpression::Variable(r.clone())),
-                    }),
-                });
-            }
-        }
-        if !differences.is_empty() {
-            plan = wrap_filter(plan, combine_with_and(differences)?);
-        }
-        Ok(plan)
+        Ok(distinguer_relations(
+            plan.expect("au moins un motif"),
+            &relations,
+            &longues,
+            &|| self.next_anon_var(),
+        ))
     }
 
     /// Variables d'un motif, avec ce qu'elles désignent une fois le motif
@@ -899,7 +881,25 @@ impl CypherTranslator {
                     .as_ref()
                     .is_some_and(|v| bound.contains_key(v))
             });
+        // Une valeur qui vient de la ligne (`{x: c.x}`) n'est pas une clé d'index, et le
+        // motif traduit seul ne la connaîtrait pas : il ne trouvait rien (obrain#525).
+        let vient_de_la_ligne = |valeur: &ast::Expression| {
+            let mut noms = HashSet::new();
+            Self::variables_referencees(valeur, &mut noms).is_none()
+                || noms.iter().any(|nom| bound.contains_key(nom))
+        };
+        let lit_la_ligne = (path.start.properties.iter())
+            .chain(path.chain.iter().flat_map(|rel| &rel.target.properties))
+            .chain(path.chain.iter().flat_map(|rel| &rel.properties))
+            .map(|(_, valeur)| valeur)
+            .chain(
+                path.chain
+                    .iter()
+                    .filter_map(|rel| rel.where_clause.as_ref()),
+            )
+            .any(vient_de_la_ligne);
         shares_a_node
+            && !lit_la_ligne
             && (unbound_with_properties(&path.start)
                 || path
                     .chain
@@ -1646,7 +1646,6 @@ impl CypherTranslator {
                 "WHERE requires input",
             ))
         })?;
-        let mut predicate = self.translate_expression(&where_clause.predicate)?;
 
         // `OPTIONAL MATCH shortestPath` corrélé (obrain#228) : le `WHERE` est
         // une condition de jointure, on revient à la jointure externe.
@@ -1658,7 +1657,8 @@ impl CypherTranslator {
         // la jointure externe (#357) : l'Apply au-dessus de la jointure la
         // masquerait.
         if let LogicalOperator::LeftJoin(left_join) = input {
-            let (right, predicate) = if Self::expr_contains_pc_only(&predicate) {
+            let predicate = self.translate_predicat(&where_clause.predicate)?;
+            let (right, predicate) = if contient_une_comprehension(&predicate) {
                 self.relever_a_droite(&left_join.left, *left_join.right, predicate)?
             } else {
                 (*left_join.right, predicate)
@@ -1673,72 +1673,60 @@ impl CypherTranslator {
                 None => join,
             });
         }
-        let input = if Self::expr_contains_pc_only(&predicate) {
-            let alias = self.next_anon_var();
-            let (input, reecrit) =
-                self.rewrite_expr_pattern_comprehension(input, predicate, &alias)?;
-            predicate = reecrit;
-            input
+        self.filtrer(input, &where_clause.predicate)
+    }
+
+    /// Pose un `WHERE` au-dessus de `input`. Ses compréhensions de motif sont calculées
+    /// dessous.
+    fn filtrer(
+        &self,
+        input: LogicalOperator,
+        predicat: &ast::Expression,
+    ) -> Result<LogicalOperator> {
+        let predicate = self.translate_predicat(predicat)?;
+        let (input, predicate) = if contient_une_comprehension(&predicate) {
+            self.releveur(|r| r.expression(input, predicate))?
         } else {
-            input
+            (input, predicate)
         };
         Ok(wrap_filter(input, predicate))
     }
 
-    /// Relève, sur le côté DROIT d'une jointure externe, les compréhensions de
-    /// motif d'un prédicat d'`OPTIONAL MATCH` (#357). Toutes leurs ancres doivent
-    /// être produites par la droite ; une ancre seulement à gauche est refusée
-    /// par une erreur de traduction nommée.
+    /// Relève, sur le côté DROIT d'une jointure externe, les sous-requêtes d'un prédicat
+    /// d'`OPTIONAL MATCH` qui contient une compréhension de motif (#357). La droite doit
+    /// produire toutes les variables qu'elles lisent ; une variable seulement à gauche est
+    /// refusée par une erreur de traduction nommée.
     fn relever_a_droite(
         &self,
         gauche: &LogicalOperator,
         droite: LogicalOperator,
         predicate: LogicalExpression,
     ) -> Result<(LogicalOperator, LogicalExpression)> {
-        let vars_gauche = visible_variables(gauche);
         let vars_droite = visible_variables(&droite);
-        let mut ancres = Vec::new();
-        Self::ancres_comprehensions(&predicate, &mut ancres);
-        if let Some(ancre) = ancres
-            .iter()
-            .find(|a| vars_gauche.contains_key(*a) && !vars_droite.contains_key(*a))
+        if let Some(variable) = variables_des_sous_requetes(&predicate, &visible_variables(gauche))
+            .into_iter()
+            .filter(|v| !vars_droite.contains_key(v))
+            .min()
         {
             return Err(Error::Query(QueryError::new(
                 QueryErrorKind::Semantic,
                 format!(
-                    "compréhension de motif dans le WHERE d'un OPTIONAL MATCH, ancrée sur \
-                     '{ancre}' qui n'est produit que par la partie gauche : non prise en \
-                     charge. Ancrer la compréhension sur une variable de l'OPTIONAL MATCH, \
-                     ou la placer dans un WITH avant l'OPTIONAL MATCH."
+                    "compréhension de motif dans le WHERE d'un OPTIONAL MATCH, liée à \
+                     '{variable}' qui n'est produit que par la partie gauche : non prise en \
+                     charge. L'ancrer sur une variable de l'OPTIONAL MATCH, ou la placer \
+                     dans un WITH avant l'OPTIONAL MATCH."
                 ),
             )));
         }
-        let alias = self.next_anon_var();
-        self.rewrite_expr_pattern_comprehension(droite, predicate, &alias)
+        self.releveur(|r| r.expression(droite, predicate))
     }
 
-    /// Ancres (premier nœud du sous-plan) des compréhensions d'une expression.
-    fn ancres_comprehensions(expr: &LogicalExpression, out: &mut Vec<String>) {
-        match expr {
-            LogicalExpression::PatternComprehension { subplan, .. } => {
-                out.extend(Self::extract_anchor_variable(subplan));
-            }
-            LogicalExpression::FunctionCall { args, .. } => {
-                for a in args {
-                    Self::ancres_comprehensions(a, out);
-                }
-            }
-            LogicalExpression::Binary { left, right, .. } => {
-                Self::ancres_comprehensions(left, out);
-                Self::ancres_comprehensions(right, out);
-            }
-            LogicalExpression::Unary { operand, .. } => Self::ancres_comprehensions(operand, out),
-            other => {
-                for e in Self::sous_expressions_a_parcourir(other) {
-                    Self::ancres_comprehensions(e, out);
-                }
-            }
-        }
+    /// Relève des sous-requêtes selon les règles de Cypher.
+    fn releveur<T>(&self, relever: impl FnOnce(Releveur<'_>) -> T) -> T {
+        relever(Releveur {
+            semantique: AggregateSemantics::OpenCypher,
+            nom_neuf: &|| self.next_anon_var(),
+        })
     }
 
     fn translate_with(
@@ -1787,8 +1775,7 @@ impl CypherTranslator {
             let mut plan = input;
 
             if let Some(where_clause) = &with_clause.where_clause {
-                let predicate = self.translate_expression(&where_clause.predicate)?;
-                plan = wrap_filter(plan, predicate);
+                plan = self.filtrer(plan, &where_clause.predicate)?;
             }
 
             if with_clause.distinct {
@@ -1838,17 +1825,14 @@ impl CypherTranslator {
                 .iter()
                 .map(|item| {
                     Ok(Projection {
-                        expression: self.translate_expression(&item.expression)?,
+                        expression: self.translate_projection(&item.expression)?,
                         alias: item.alias.clone(),
                     })
                 })
                 .collect::<Result<_>>()?;
 
-            // Rewrite pattern comprehensions into Apply + Aggregate(Collect)
-            let has_pattern_comp = projections
-                .iter()
-                .any(|p| Self::expr_contains_pattern_comprehension(&p.expression));
-            let (input, projections) = if has_pattern_comp {
+            // Lift subqueries into Apply + Aggregate
+            let (input, projections) = if projections.iter().any(|p| a_relever(&p.expression)) {
                 let items: Vec<ReturnItem> = projections
                     .into_iter()
                     .map(|p| ReturnItem {
@@ -1857,7 +1841,7 @@ impl CypherTranslator {
                     })
                     .collect();
                 let (rewritten_input, rewritten_items) =
-                    self.rewrite_pattern_comprehensions(input, items)?;
+                    self.releveur(|r| r.colonnes(input, items))?;
                 let projections = rewritten_items
                     .into_iter()
                     .map(|item| Projection {
@@ -1880,15 +1864,7 @@ impl CypherTranslator {
         if let Some(where_clause) = &with_clause.where_clause {
             // Le `WHERE` d'un `WITH` voit les colonnes du `WITH`.
             *self.scope_kinds.borrow_mut() = visible_variables(&plan);
-            let mut predicate = self.translate_expression(&where_clause.predicate)?;
-            if Self::expr_contains_pc_only(&predicate) {
-                let alias = self.next_anon_var();
-                let (reecrit_plan, reecrit) =
-                    self.rewrite_expr_pattern_comprehension(plan, predicate, &alias)?;
-                plan = reecrit_plan;
-                predicate = reecrit;
-            }
-            plan = wrap_filter(plan, predicate);
+            plan = self.filtrer(plan, &where_clause.predicate)?;
         }
 
         if with_clause.distinct {
@@ -2250,28 +2226,16 @@ impl CypherTranslator {
                     .iter()
                     .map(|item| {
                         Ok(ReturnItem {
-                            expression: self.translate_expression(&item.expression)?,
+                            expression: self.translate_projection(&item.expression)?,
                             alias: item.alias.clone(),
                         })
                     })
                     .collect::<Result<_>>()?,
             };
 
-            // Rewrite pattern comprehensions into Apply + Aggregate(Collect)
-            let has_pattern_comp = items
-                .iter()
-                .any(|item| Self::expr_contains_pattern_comprehension(&item.expression));
-            if has_pattern_comp {
-                let (rewritten_input, rewritten_items) =
-                    self.rewrite_pattern_comprehensions(input, items)?;
-                Ok(wrap_return(
-                    rewritten_input,
-                    rewritten_items,
-                    return_clause.distinct,
-                ))
-            } else {
-                Ok(wrap_return(input, items, return_clause.distinct))
-            }
+            // Lift subqueries into Apply + Aggregate
+            let (input, items) = self.releveur(|r| r.colonnes(input, items))?;
+            Ok(wrap_return(input, items, return_clause.distinct))
         }
     }
 
@@ -3231,43 +3195,27 @@ impl CypherTranslator {
                 where_clause,
                 projection,
             } => {
-                // (#368) Plusieurs nœuds du motif liés dehors : l'ancre est UNIQUE,
-                // les autres seraient traduits comme des nœuds LIBRES qui masquent
-                // la variable externe, et le résultat serait FAUX sans erreur.
-                // Un refus nommé vaut mieux qu'un résultat faux.
-                let lies = self.noeuds_lies_dehors(pattern);
-                if lies.len() >= 2 {
-                    return Err(Error::Query(QueryError::new(
-                        QueryErrorKind::Semantic,
-                        format!(
-                            "compréhension de motif liée dehors par plusieurs nœuds ({}) : \
-                             non prise en charge, la seconde variable serait traitée comme un \
-                             nœud libre et le résultat serait faux. Corréler sur un seul nœud, \
-                             ou exprimer la condition dans un WHERE.",
-                            lies.join(", ")
-                        ),
-                    )));
-                }
-                // Build a subplan from the pattern
-                let pattern_plan = match self.entree_ancre_comprehension(pattern) {
-                    // (#355) Motif lié dehors par un nœud qui n'est pas le
-                    // premier : le chemin repart de ce nœud, posé en entrée
-                    // (un `NodeScan` que `relever_sous_plan` remplacera par le
-                    // `ParameterScan` de l'ancre).
-                    Some(entree) => self.translate_pattern(pattern, Some(entree))?,
-                    None => self.translate_pattern(pattern, None)?,
+                let (seul, projete) = self.translate_comprehension(
+                    pattern,
+                    where_clause.as_deref(),
+                    projection,
+                    None,
+                )?;
+                // Toujours relevée : à côté d'elle, le planificateur n'a pas de
+                // semi-jointure.
+                let depart = self.en_relevant(true, || self.depart_externe(&seul, Some(&projete)));
+                let (subplan, projete) = match depart {
+                    Some(depart) => self.translate_comprehension(
+                        pattern,
+                        where_clause.as_deref(),
+                        projection,
+                        Some(depart),
+                    )?,
+                    None => (seul, projete),
                 };
-                // Apply optional WHERE filter
-                let subplan = if let Some(where_expr) = where_clause {
-                    let pred = self.translate_expression(where_expr)?;
-                    wrap_filter(pattern_plan, pred)
-                } else {
-                    pattern_plan
-                };
-                let proj = self.translate_expression(projection)?;
                 Ok(LogicalExpression::PatternComprehension {
                     subplan: Box::new(subplan),
-                    projection: Box::new(proj),
+                    projection: Box::new(projete),
                 })
             }
             ast::Expression::MapProjection { base, entries } => {
@@ -3315,17 +3263,30 @@ impl CypherTranslator {
         }
     }
 
-    /// Translates the inner query of an EXISTS subquery to a `LogicalOperator`.
+    /// Traduit le corps d'un `EXISTS { … }` ou d'un `COUNT { … }` : seul, ou à partir de la
+    /// ligne externe s'il en lit une variable que son motif ne lie pas (obrain#525).
     fn translate_exists_subquery(&self, query: &ast::Query) -> Result<LogicalOperator> {
-        let mut plan: Option<LogicalOperator> = None;
+        let seul = self.translate_corps(query, None)?;
+        match self.depart_externe(&seul, None) {
+            Some(depart) => self.translate_corps(query, Some(depart)),
+            None => Ok(seul),
+        }
+    }
 
+    /// Les clauses du corps d'une sous-requête, à partir de `depart`.
+    fn translate_corps(
+        &self,
+        query: &ast::Query,
+        depart: Option<LogicalOperator>,
+    ) -> Result<LogicalOperator> {
+        let mut plan = depart;
         for clause in &query.clauses {
             match clause {
-                ast::Clause::Match(m) => {
-                    plan = Some(self.translate_match(m, plan)?);
-                }
-                ast::Clause::Where(w) => {
-                    plan = Some(self.translate_where(w, plan)?);
+                ast::Clause::Match(_) | ast::Clause::Where(_) => {
+                    // Une sous-requête emboîtée se trouve dans un `WHERE`.
+                    plan = Some(
+                        self.en_relevant(false, || self.translate_clause(clause, plan.take()))?,
+                    );
                 }
                 _ => {
                     return Err(Error::Query(QueryError::new(
@@ -3342,6 +3303,92 @@ impl CypherTranslator {
                 "EXISTS subquery requires at least one MATCH clause",
             ))
         })
+    }
+
+    /// Le plan et la projection d'une compréhension de motif, à partir de `depart`.
+    fn translate_comprehension(
+        &self,
+        pattern: &ast::Pattern,
+        where_clause: Option<&ast::Expression>,
+        projection: &ast::Expression,
+        depart: Option<LogicalOperator>,
+    ) -> Result<(LogicalOperator, LogicalExpression)> {
+        let motif = match depart {
+            Some(depart) => {
+                self.translate_comma_patterns(std::slice::from_ref(pattern), Some(depart))?
+            }
+            // (#355) Motif lié dehors par un nœud qui n'est pas le premier : le chemin
+            // repart de ce nœud, posé en entrée (un `NodeScan` que le [`Releveur`]
+            // remplacera par le `ParameterScan` de l'ancre).
+            None => {
+                let nommer = || self.next_anon_var();
+                let (motifs, simples, longues) =
+                    Self::unicite_des_relations(std::slice::from_ref(pattern), &nommer);
+                for relation in simples.iter().chain(&longues) {
+                    self.register_edge_variable(relation);
+                }
+                let entree = self.entree_ancre_comprehension(pattern);
+                let seul = self.translate_pattern(&motifs[0], entree)?;
+                distinguer_relations(seul, &simples, &longues, &nommer)
+            }
+        };
+        // La condition et la projection voient le motif, et la ligne externe.
+        let mut portee = self.scope_kinds.borrow().clone();
+        portee.extend(visible_variables(&motif));
+        let avant = self.scope_kinds.replace(portee);
+        let traduites = self.en_relevant(false, || {
+            let condition = where_clause
+                .map(|w| self.translate_expression(w))
+                .transpose()?;
+            Ok::<_, Error>((condition, self.translate_expression(projection)?))
+        });
+        *self.scope_kinds.borrow_mut() = avant;
+        let (condition, projection) = traduites?;
+        let plan = match condition {
+            Some(condition) => wrap_filter(motif, condition),
+            None => motif,
+        };
+        Ok((plan, projection))
+    }
+
+    /// D'où part la sous-requête dont `corps` est le plan traduit seul : des variables
+    /// qu'elle importe de la ligne externe, ou de rien. `resultat` : ce qu'elle calcule en
+    /// plus de son plan. Voir [`variables_a_importer`].
+    fn depart_externe(
+        &self,
+        corps: &LogicalOperator,
+        resultat: Option<&LogicalExpression>,
+    ) -> Option<LogicalOperator> {
+        let columns = variables_a_importer(
+            corps,
+            resultat,
+            &self.scope_kinds.borrow(),
+            self.releve.get(),
+        )?;
+        Some(LogicalOperator::ParameterScan(ParameterScanOp { columns }))
+    }
+
+    /// Traduit un élément de `RETURN` ou de `WITH`.
+    fn translate_projection(&self, expression: &ast::Expression) -> Result<LogicalExpression> {
+        self.en_relevant(true, || self.translate_expression(expression))
+    }
+
+    /// Traduit le prédicat d'un `WHERE`. Une compréhension de motif fait relever avec elle
+    /// toutes les sous-requêtes du prédicat.
+    fn translate_predicat(&self, predicat: &ast::Expression) -> Result<LogicalExpression> {
+        let traduit = self.en_relevant(false, || self.translate_expression(predicat))?;
+        if contient_une_comprehension(&traduit) {
+            return self.translate_projection(predicat);
+        }
+        Ok(traduit)
+    }
+
+    /// Joue `traduire` en disant si les sous-requêtes qu'il rencontre seront relevées.
+    fn en_relevant<T>(&self, releve: bool, traduire: impl FnOnce() -> T) -> T {
+        let avant = self.releve.replace(releve);
+        let resultat = traduire();
+        self.releve.set(avant);
+        resultat
     }
 
     fn translate_literal(&self, lit: &ast::Literal) -> Result<LogicalExpression> {
@@ -3455,50 +3502,14 @@ impl CypherTranslator {
     // Pattern comprehension rewrite helpers
     // ========================================================================
 
-    /// Extracts the anchor (start) variable from a pattern subplan.
-    ///
-    /// Walks down the operator tree following the input chain to find
-    /// the leaf `NodeScan`, returning its variable name. This is the
-    /// variable that needs to be imported from the outer scope.
-    fn extract_anchor_variable(op: &LogicalOperator) -> Option<String> {
-        match op {
-            LogicalOperator::NodeScan(scan) if scan.input.is_none() => Some(scan.variable.clone()),
-            LogicalOperator::NodeScan(scan) => Self::extract_anchor_variable(scan.input.as_ref()?),
-            LogicalOperator::Expand(expand) => Self::extract_anchor_variable(&expand.input),
-            LogicalOperator::Filter(filter) => Self::extract_anchor_variable(&filter.input),
-            _ => None,
-        }
-    }
-
-    /// Variables des nœuds d'un motif qui sont DÉJÀ liées dans la portée
-    /// externe, sans doublon, dans l'ordre du motif (#368).
-    fn noeuds_lies_dehors(&self, pattern: &ast::Pattern) -> Vec<String> {
-        let portee = self.scope_kinds.borrow();
-        let mut vues: Vec<String> = Vec::new();
-        if let ast::Pattern::Path(path) = pattern {
-            for v in std::iter::once(&path.start)
-                .chain(path.chain.iter().map(|rel| &rel.target))
-                .filter_map(|node| node.variable.as_ref())
-            {
-                if portee.contains_key(v) && !vues.contains(v) {
-                    vues.push(v.clone());
-                }
-            }
-        }
-        vues
-    }
-
     /// Entrée d'ancrage d'un motif de compréhension dont le premier nœud est
     /// libre mais dont UN SEUL autre nœud est un nœud lié dehors (#355) : un
     /// `NodeScan` nu sur ce nœud. Le traducteur de chemin repart alors de lui
     /// (en avant et à rebours), comme pour un `MATCH`. `None` : motif à
     /// traduire sans entrée (premier nœud lié ou aucun nœud lié, cas inchangés).
     ///
-    /// Plusieurs nœuds liés dehors sont REFUSÉS par l'appelant avant d'arriver
-    /// ici (#368) : l'ancre est unique, et laisser passer ce cas rendait un
-    /// résultat faux sans erreur. (Un commentaire antérieur affirmait que
-    /// `relever_sous_plan` refusait ce cas : c'était inexact quand le premier
-    /// nœud est lui aussi lié.)
+    /// Avec plusieurs nœuds liés dehors (#368), le motif part de la ligne externe
+    /// ([`Self::depart_externe`]).
     fn entree_ancre_comprehension(&self, pattern: &ast::Pattern) -> Option<LogicalOperator> {
         let ast::Pattern::Path(path) = pattern else {
             return None;
@@ -3523,474 +3534,6 @@ impl CypherTranslator {
             input: None,
             pushdown_hint: None,
         }))
-    }
-
-    /// Replaces the leaf `NodeScan(variable)` in a pattern subplan with
-    /// `ParameterScan(columns: [variable])`, for correlated execution.
-    fn replace_anchor_with_parameter_scan(op: LogicalOperator, anchor: &str) -> LogicalOperator {
-        match op {
-            LogicalOperator::NodeScan(scan) if scan.variable == anchor && scan.input.is_none() => {
-                LogicalOperator::ParameterScan(ParameterScanOp {
-                    columns: vec![anchor.to_string()],
-                })
-            }
-            LogicalOperator::Expand(mut expand) => {
-                let new_input = Self::replace_anchor_with_parameter_scan(*expand.input, anchor);
-                expand.input = Box::new(new_input);
-                LogicalOperator::Expand(expand)
-            }
-            LogicalOperator::Filter(mut filter) => {
-                let new_input = Self::replace_anchor_with_parameter_scan(*filter.input, anchor);
-                filter.input = Box::new(new_input);
-                LogicalOperator::Filter(filter)
-            }
-            other => other,
-        }
-    }
-
-    /// Rewrites pattern comprehensions in return items into Apply + Aggregate.
-    ///
-    /// For each `PatternComprehension` found in the items (either top-level or
-    /// nested inside wrapper expressions like `size([...])`:
-    /// 1. Extracts the anchor variable from the subplan
-    /// 2. Replaces the leaf NodeScan with ParameterScan
-    /// 3. Wraps the subplan in `Aggregate(collect(projection) AS alias)`
-    /// 4. Wraps the current input in `Apply(shared_variables: [anchor])`
-    /// 5. Replaces the expression (or nested sub-expression) with `Variable(alias)`
-    fn rewrite_pattern_comprehensions(
-        &self,
-        input: LogicalOperator,
-        items: Vec<ReturnItem>,
-    ) -> Result<(LogicalOperator, Vec<ReturnItem>)> {
-        let mut current_input = input;
-        let mut rewritten_items = Vec::with_capacity(items.len());
-
-        for item in items {
-            if Self::expr_contains_pattern_comprehension(&item.expression) {
-                let alias = item.alias.clone().unwrap_or_else(|| self.next_anon_var());
-                let (new_input, new_expr) = self.rewrite_expr_pattern_comprehension(
-                    current_input,
-                    item.expression,
-                    &alias,
-                )?;
-                current_input = new_input;
-                rewritten_items.push(ReturnItem {
-                    expression: new_expr,
-                    alias: Some(alias),
-                });
-            } else {
-                rewritten_items.push(item);
-            }
-        }
-
-        Ok((current_input, rewritten_items))
-    }
-
-    /// Checks recursively if a LogicalExpression contains a PatternComprehension.
-    fn expr_contains_pattern_comprehension(expr: &LogicalExpression) -> bool {
-        match expr {
-            LogicalExpression::PatternComprehension { .. } => true,
-            // En projection, `EXISTS { … }` n'a pas d'évaluation directe, et
-            // `COUNT { … }` n'en a que pour le motif nu à un saut : les autres
-            // sont relevés en Apply + count(*) (#195).
-            LogicalExpression::ExistsSubquery(_) => true,
-            LogicalExpression::CountSubquery(sub) => !Self::sous_requete_simple(sub),
-            LogicalExpression::FunctionCall { args, .. } => {
-                args.iter().any(Self::expr_contains_pattern_comprehension)
-            }
-            LogicalExpression::Binary { left, right, .. } => {
-                Self::expr_contains_pattern_comprehension(left)
-                    || Self::expr_contains_pattern_comprehension(right)
-            }
-            LogicalExpression::Unary { operand, .. } => {
-                Self::expr_contains_pattern_comprehension(operand)
-            }
-            // #357 : tout nœud qui PORTE des sous-expressions doit être
-            // parcouru, sinon la compréhension qu'il contient atteint le
-            // planificateur telle quelle (« PatternComprehension reached the
-            // planner without being rewritten »). Étaient oubliés : l'accès par
-            // indice `[…][0]`, la tranche `[…][0..1]`, `CASE`, la liste et la
-            // map littérales.
-            other => Self::sous_expressions_a_parcourir(other)
-                .into_iter()
-                .any(Self::expr_contains_pattern_comprehension),
-        }
-    }
-
-    /// Enfants directs d'une expression pour les variantes ajoutées par #357
-    /// (accès par indice, tranche, `CASE`, liste, map). Les variantes déjà
-    /// traitées explicitement (`Binary`, `Unary`, `FunctionCall`) n'y figurent pas.
-    fn sous_expressions_a_parcourir(expr: &LogicalExpression) -> Vec<&LogicalExpression> {
-        match expr {
-            LogicalExpression::IndexAccess { base, index } => vec![&**base, &**index],
-            LogicalExpression::SliceAccess { base, start, end } => {
-                let mut v: Vec<&LogicalExpression> = vec![&**base];
-                v.extend(start.as_deref());
-                v.extend(end.as_deref());
-                v
-            }
-            LogicalExpression::Case {
-                operand,
-                when_clauses,
-                else_clause,
-            } => {
-                let mut v: Vec<&LogicalExpression> = Vec::new();
-                v.extend(operand.as_deref());
-                for (quand, alors) in when_clauses {
-                    v.push(quand);
-                    v.push(alors);
-                }
-                v.extend(else_clause.as_deref());
-                v
-            }
-            LogicalExpression::List(items) => items.iter().collect(),
-            LogicalExpression::Map(entries) => entries.iter().map(|(_, v)| v).collect(),
-            _ => Vec::new(),
-        }
-    }
-
-    /// Réécrit UNE sous-expression : si elle contient une compréhension de
-    /// motif, la relève (Apply + collect) et rend l'expression de remplacement ;
-    /// sinon la rend telle quelle. Le sous-plan relevé rend exactement une ligne
-    /// par ligne d'entrée, donc la cardinalité est préservée.
-    fn reecrire_sous_expression(
-        &self,
-        input: LogicalOperator,
-        expr: LogicalExpression,
-    ) -> Result<(LogicalOperator, LogicalExpression)> {
-        if Self::expr_contains_pattern_comprehension(&expr) {
-            let alias = self.next_anon_var();
-            self.rewrite_expr_pattern_comprehension(input, expr, &alias)
-        } else {
-            Ok((input, expr))
-        }
-    }
-
-    /// Contient une compréhension de motif (et seulement cela compte) : dans un
-    /// `WHERE`, `EXISTS` et `COUNT` ont déjà leur semi-jointure.
-    fn expr_contains_pc_only(expr: &LogicalExpression) -> bool {
-        match expr {
-            LogicalExpression::PatternComprehension { .. } => true,
-            LogicalExpression::FunctionCall { args, .. } => {
-                args.iter().any(Self::expr_contains_pc_only)
-            }
-            LogicalExpression::Binary { left, right, .. } => {
-                Self::expr_contains_pc_only(left) || Self::expr_contains_pc_only(right)
-            }
-            LogicalExpression::Unary { operand, .. } => Self::expr_contains_pc_only(operand),
-            // #357 : mêmes nœuds porteurs que `expr_contains_pattern_comprehension`.
-            other => Self::sous_expressions_a_parcourir(other)
-                .into_iter()
-                .any(Self::expr_contains_pc_only),
-        }
-    }
-
-    /// Le motif nu à un saut `(n)-[:T]->()` que le chemin rapide de
-    /// `COUNT { }` sait compter sans sous-plan.
-    fn sous_requete_simple(sub: &LogicalOperator) -> bool {
-        matches!(
-            sub,
-            LogicalOperator::Expand(e) if matches!(e.input.as_ref(), LogicalOperator::NodeScan(_))
-        )
-    }
-
-    /// Relève un sous-plan de motif en `Apply` sur `input` : corrélé par son
-    /// premier nœud s'il est lié dehors, joué tel quel sinon ; `agregat`
-    /// résume ses lignes en une colonne.
-    fn relever_sous_plan(
-        input: LogicalOperator,
-        subplan: LogicalOperator,
-        agregat: AggregateExpr,
-    ) -> Result<LogicalOperator> {
-        let anchor = Self::extract_anchor_variable(&subplan).ok_or_else(|| {
-            Error::Query(QueryError::new(
-                QueryErrorKind::Semantic,
-                "Pattern comprehension must start with a node pattern",
-            ))
-        })?;
-        // Corrélée par son premier nœud s'il est lié dehors : ce nœud devient
-        // un ParameterScan. Sinon la compréhension ne dépend pas de la ligne
-        // (`n.p IN [(w:W {slug: $s})<--(x) | x.id]`, PO `note_09`) : son
-        // sous-plan est joué tel quel — remplacer `w` par un ParameterScan
-        // cherchait une colonne absente (obrain-db/obrain#195, famille 2).
-        let portee = visible_variables(&input);
-        let correlee = portee.contains_key(&anchor);
-        if !correlee
-            && let Some(autre) = visible_variables(&subplan)
-                .into_keys()
-                .filter(|v| v != &anchor && portee.contains_key(v))
-                .min()
-        {
-            // Lié dehors ailleurs qu'au premier nœud : le sous-plan le
-            // relierait comme une variable neuve, et rendrait le motif de
-            // TOUTES les lignes.
-            return Err(Error::Query(QueryError::new(
-                QueryErrorKind::Semantic,
-                format!(
-                    "sous-requête de motif corrélée par '{autre}', qui n'est pas son \
-                     premier nœud : non prise en charge. Écrire le motif en partant \
-                     de '{autre}'."
-                ),
-            )));
-        }
-        let resume = |subplan| {
-            LogicalOperator::Aggregate(AggregateOp {
-                semantics: AggregateSemantics::OpenCypher,
-                group_by: vec![],
-                aggregates: vec![agregat],
-                input: Box::new(subplan),
-                having: None,
-            })
-        };
-        if !correlee {
-            // Non corrélée : une seule ligne, la même pour toutes les lignes
-            // externes. Un produit avec cette ligne la calcule UNE fois (la
-            // jointure matérialise son côté droit) ; un Apply rejouait le
-            // sous-plan à chaque ligne — sur le graphe de code d'obrain
-            // (33 k nœuds), `WHERE m.name IN [(t)-[:CALLS]->(x {name: 'v'}) |
-            // t.name]` ne finissait pas. Un sous-plan de motif ne contient
-            // aucune écriture : le calculer une fois ne change rien d'autre.
-            return Ok(LogicalOperator::Join(JoinOp {
-                left: Box::new(input),
-                right: Box::new(resume(subplan)),
-                join_type: JoinType::Cross,
-                conditions: Vec::new(),
-            }));
-        }
-        Ok(LogicalOperator::Apply(ApplyOp {
-            input: Box::new(input),
-            subplan: Box::new(resume(Self::replace_anchor_with_parameter_scan(
-                subplan, &anchor,
-            ))),
-            shared_variables: vec![anchor],
-            optional: false,
-        }))
-    }
-
-    fn agregat(
-        function: AggregateFunction,
-        expression: Option<LogicalExpression>,
-        alias: &str,
-    ) -> AggregateExpr {
-        AggregateExpr {
-            function,
-            expression,
-            expression2: None,
-            distinct: false,
-            alias: Some(alias.to_string()),
-            percentile: None,
-            separator: None,
-        }
-    }
-
-    /// Rewrites a single expression that contains a PatternComprehension.
-    /// Returns the updated input plan and the rewritten expression.
-    fn rewrite_expr_pattern_comprehension(
-        &self,
-        input: LogicalOperator,
-        expr: LogicalExpression,
-        alias: &str,
-    ) -> Result<(LogicalOperator, LogicalExpression)> {
-        match expr {
-            LogicalExpression::PatternComprehension {
-                subplan,
-                projection,
-            } => {
-                let agregat = Self::agregat(AggregateFunction::Collect, Some(*projection), alias);
-                let new_input = Self::relever_sous_plan(input, *subplan, agregat)?;
-                Ok((new_input, LogicalExpression::Variable(alias.to_string())))
-            }
-            LogicalExpression::CountSubquery(subplan) if !Self::sous_requete_simple(&subplan) => {
-                let agregat = Self::agregat(AggregateFunction::Count, None, alias);
-                let new_input = Self::relever_sous_plan(input, *subplan, agregat)?;
-                Ok((new_input, LogicalExpression::Variable(alias.to_string())))
-            }
-            // `EXISTS { … }` en projection : au moins une ligne du sous-plan.
-            LogicalExpression::ExistsSubquery(subplan) => {
-                let agregat = Self::agregat(AggregateFunction::Count, None, alias);
-                let new_input = Self::relever_sous_plan(input, *subplan, agregat)?;
-                Ok((
-                    new_input,
-                    LogicalExpression::Binary {
-                        left: Box::new(LogicalExpression::Variable(alias.to_string())),
-                        op: BinaryOp::Gt,
-                        right: Box::new(LogicalExpression::Literal(Value::Int64(0))),
-                    },
-                ))
-            }
-            LogicalExpression::FunctionCall {
-                name,
-                args,
-                distinct,
-            } => {
-                // Recurse into the argument that contains the PC
-                let mut current_input = input;
-                let mut new_args = Vec::with_capacity(args.len());
-                for arg in args {
-                    if Self::expr_contains_pattern_comprehension(&arg) {
-                        let inner_alias = self.next_anon_var();
-                        let (updated_input, rewritten_arg) = self
-                            .rewrite_expr_pattern_comprehension(current_input, arg, &inner_alias)?;
-                        current_input = updated_input;
-                        new_args.push(rewritten_arg);
-                    } else {
-                        new_args.push(arg);
-                    }
-                }
-                Ok((
-                    current_input,
-                    LogicalExpression::FunctionCall {
-                        name,
-                        args: new_args,
-                        distinct,
-                    },
-                ))
-            }
-            LogicalExpression::Binary { left, op, right } => {
-                let mut current_input = input;
-                let new_left = if Self::expr_contains_pattern_comprehension(&left) {
-                    let inner_alias = self.next_anon_var();
-                    let (updated, rewritten) = self.rewrite_expr_pattern_comprehension(
-                        current_input,
-                        *left,
-                        &inner_alias,
-                    )?;
-                    current_input = updated;
-                    Box::new(rewritten)
-                } else {
-                    left
-                };
-                let new_right = if Self::expr_contains_pattern_comprehension(&right) {
-                    let inner_alias = self.next_anon_var();
-                    let (updated, rewritten) = self.rewrite_expr_pattern_comprehension(
-                        current_input,
-                        *right,
-                        &inner_alias,
-                    )?;
-                    current_input = updated;
-                    Box::new(rewritten)
-                } else {
-                    right
-                };
-                Ok((
-                    current_input,
-                    LogicalExpression::Binary {
-                        left: new_left,
-                        op,
-                        right: new_right,
-                    },
-                ))
-            }
-            // #357 : `NOT (size([…]) = 0)`. Le détecteur annonçait déjà `Unary`
-            // mais ce bras manquait : l'expression retombait sur « rien à faire ».
-            LogicalExpression::Unary { op, operand } => {
-                let (input, operand) = self.reecrire_sous_expression(input, *operand)?;
-                Ok((
-                    input,
-                    LogicalExpression::Unary {
-                        op,
-                        operand: Box::new(operand),
-                    },
-                ))
-            }
-            // #357 : `[(c)-[:SP]->(p) | p.id][0]` et `[…][0..1]`.
-            LogicalExpression::IndexAccess { base, index } => {
-                let (input, base) = self.reecrire_sous_expression(input, *base)?;
-                let (input, index) = self.reecrire_sous_expression(input, *index)?;
-                Ok((
-                    input,
-                    LogicalExpression::IndexAccess {
-                        base: Box::new(base),
-                        index: Box::new(index),
-                    },
-                ))
-            }
-            LogicalExpression::SliceAccess { base, start, end } => {
-                let (mut input, base) = self.reecrire_sous_expression(input, *base)?;
-                let mut nouveau_start = None;
-                if let Some(s) = start {
-                    let (i, e) = self.reecrire_sous_expression(input, *s)?;
-                    input = i;
-                    nouveau_start = Some(Box::new(e));
-                }
-                let mut nouveau_end = None;
-                if let Some(e) = end {
-                    let (i, e) = self.reecrire_sous_expression(input, *e)?;
-                    input = i;
-                    nouveau_end = Some(Box::new(e));
-                }
-                Ok((
-                    input,
-                    LogicalExpression::SliceAccess {
-                        base: Box::new(base),
-                        start: nouveau_start,
-                        end: nouveau_end,
-                    },
-                ))
-            }
-            // #357 : `CASE WHEN size([…]) > 0 THEN … END`. La compréhension est
-            // relevée pour TOUTES les lignes, y compris celles dont la branche
-            // n'est pas prise : elle est sans effet de bord, et le sous-plan
-            // rend exactement une ligne par ligne d'entrée.
-            LogicalExpression::Case {
-                operand,
-                when_clauses,
-                else_clause,
-            } => {
-                let mut input = input;
-                let mut nouvel_operand = None;
-                if let Some(o) = operand {
-                    let (i, e) = self.reecrire_sous_expression(input, *o)?;
-                    input = i;
-                    nouvel_operand = Some(Box::new(e));
-                }
-                let mut nouveaux_when = Vec::with_capacity(when_clauses.len());
-                for (quand, alors) in when_clauses {
-                    let (i, q) = self.reecrire_sous_expression(input, quand)?;
-                    let (i, a) = self.reecrire_sous_expression(i, alors)?;
-                    input = i;
-                    nouveaux_when.push((q, a));
-                }
-                let mut nouveau_else = None;
-                if let Some(e) = else_clause {
-                    let (i, e) = self.reecrire_sous_expression(input, *e)?;
-                    input = i;
-                    nouveau_else = Some(Box::new(e));
-                }
-                Ok((
-                    input,
-                    LogicalExpression::Case {
-                        operand: nouvel_operand,
-                        when_clauses: nouveaux_when,
-                        else_clause: nouveau_else,
-                    },
-                ))
-            }
-            LogicalExpression::List(items) => {
-                let mut input = input;
-                let mut nouveaux = Vec::with_capacity(items.len());
-                for item in items {
-                    let (i, e) = self.reecrire_sous_expression(input, item)?;
-                    input = i;
-                    nouveaux.push(e);
-                }
-                Ok((input, LogicalExpression::List(nouveaux)))
-            }
-            LogicalExpression::Map(entries) => {
-                let mut input = input;
-                let mut nouvelles = Vec::with_capacity(entries.len());
-                for (cle, valeur) in entries {
-                    let (i, e) = self.reecrire_sous_expression(input, valeur)?;
-                    input = i;
-                    nouvelles.push((cle, e));
-                }
-                Ok((input, LogicalExpression::Map(nouvelles)))
-            }
-            other => {
-                // Fallback: no rewrite possible, return as-is
-                Ok((input, other))
-            }
-        }
     }
 }
 

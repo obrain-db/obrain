@@ -2,16 +2,19 @@
 
 use std::collections::HashSet;
 
+use super::genres::Noms;
 use super::{
-    ApplyOperator, Arc, BinaryOp, EmptyOperator, ExpandDirection, ExpandOp, ExpressionPredicate,
-    FilterExpression, FilterOp, FilterOperator, GraphStore, HashAggregateOperator,
-    HashJoinOperator, HashMap, IndexSeekJoinOperator, JoinOp, JoinType, LogicalExpression,
-    LogicalOperator, LogicalType, NestedLoopJoinOperator, NodeId, NodeListOperator, NodeScanOp,
-    Operator, PathMode, PhysicalAggregateExpr, PhysicalJoinType, RangeBounds, Result, UnaryOp,
-    Value, convert_binary_op, convert_filter_expression,
+    AggregateOp, ApplyOperator, Arc, BinaryOp, EmptyOperator, ExpandDirection, ExpandOp,
+    ExpressionPredicate, FilterExpression, FilterOp, FilterOperator, GraphStore,
+    HashAggregateOperator, HashJoinOperator, HashMap, IndexSeekJoinOperator, JoinOp, JoinType,
+    LogicalExpression, LogicalOperator, LogicalType, NestedLoopJoinOperator, NodeId,
+    NodeListOperator, NodeScanOp, Operator, PathMode, PhysicalAggregateExpr, PhysicalJoinType,
+    ProjectExpr, ProjectOperator, RangeBounds, Result, UnaryOp, Value,
 };
+use crate::query::plan::{AggregateExpr, AggregateFunction};
+use crate::query::translators::sous_requetes::variables_importees;
 
-use obrain_core::execution::operators::{DistinctOperator, UnionOperator};
+use obrain_core::execution::operators::{AggregateSemantics, DistinctOperator, UnionOperator};
 
 /// Plafond de sauts pour lesquels on retourne un motif à longueur VARIABLE.
 ///
@@ -64,6 +67,25 @@ fn trop_de_candidats(candidats: usize, total: usize, variable: &str) -> bool {
             |pct| total.saturating_mul(pct) / 100,
         );
     candidats > plafond
+}
+
+/// Les lignes d'un `WHERE` à sous-requêtes, à mesure qu'on les filtre.
+struct LignesExternes {
+    op: Box<dyn Operator>,
+    /// Ses colonnes.
+    columns: Vec<String>,
+    /// Les variables que le plan lie : au moins ses colonnes.
+    noms: HashSet<String>,
+}
+
+impl LignesExternes {
+    /// Les mêmes, après un opérateur qui n'en change pas les colonnes.
+    fn avec(self, suite: impl FnOnce(Box<dyn Operator>) -> Box<dyn Operator>) -> Self {
+        Self {
+            op: suite(self.op),
+            ..self
+        }
+    }
 }
 
 impl super::Planner {
@@ -202,19 +224,22 @@ impl super::Planner {
         // Check for complex EXISTS/NOT EXISTS patterns and rewrite as semi/anti join.
         // Simple single-hop EXISTS patterns are handled by the fast path in
         // convert_expression() -> extract_exists_pattern().
+        // COUNT subquery comparisons (`COUNT { MATCH ... } > 5`, `COUNT { ... } = 0`) are
+        // counted per outer row, then filtered.
         let outer_vars = Self::collect_plan_variables(&filter.input);
-        if let Some((subquery, is_negated, remaining)) =
-            self.extract_complex_exists(&filter.predicate, &outer_vars)
+        if self
+            .extract_complex_exists(&filter.predicate, &outer_vars)
+            .is_some()
+            || Self::extract_count_comparison(&filter.predicate).is_some()
         {
-            return self.plan_exists_as_semi_join(&filter.input, subquery, is_negated, remaining);
-        }
-
-        // Check for COUNT subquery comparisons and rewrite as Apply + Aggregate + Filter.
-        // Handles patterns like: COUNT { MATCH ... } > 5, COUNT { ... } = 0, etc.
-        if let Some((subquery, op, threshold, remaining)) =
-            Self::extract_count_comparison(&filter.predicate)
-        {
-            return self.plan_count_as_apply(&filter.input, subquery, op, threshold, remaining);
+            let dehors = self.genres_visibles(&filter.input);
+            let (op, columns) = self.plan_operator(&filter.input)?;
+            let lignes = LignesExternes {
+                op,
+                columns,
+                noms: outer_vars,
+            };
+            return self.filtrer_les_lignes(lignes, &dehors, &filter.predicate);
         }
 
         // Check zone maps for simple property predicates before scanning
@@ -1200,287 +1225,120 @@ impl super::Planner {
         }
     }
 
-    /// Plans a complex EXISTS/NOT EXISTS as a hash-based semi-join or anti-join.
-    ///
-    /// The inner subquery is planned as a full operator tree via `plan_operator()`.
-    /// Variables shared between the outer input and inner subquery become equi-join
-    /// keys. Uses `HashJoinOperator` for efficient O(N + M) evaluation.
-    ///
-    /// When the inner subquery contains a `ParameterScan` (indicating correlated
-    /// variable references from the outer scope), a correlated `ApplyOperator`
-    /// with EXISTS mode is used instead of a hash-based semi-join.
-    fn plan_exists_as_semi_join(
+    /// Garde les lignes externes qui satisfont `predicate`, sous-requêtes comprises : un
+    /// `EXISTS` ou un `COUNT` à la fois, puis ce qui reste, par un filtre.
+    fn filtrer_les_lignes(
         &self,
-        outer_input: &LogicalOperator,
-        subquery: &LogicalOperator,
-        is_negated: bool,
-        remaining_predicate: Option<LogicalExpression>,
+        lignes: LignesExternes,
+        dehors: &Noms,
+        predicate: &LogicalExpression,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        // Detect correlated subquery (contains ParameterScan from translator)
-        if let Some(param_vars) = Self::extract_parameter_scan_vars(subquery) {
-            return self.plan_correlated_exists(
-                outer_input,
-                subquery,
-                &param_vars,
-                is_negated,
-                remaining_predicate,
-            );
-        }
-
-        // (obrain#189) Départ du sous-motif déjà lié : sous-requête corrélée, au lieu
-        // d'énumérer le sous-motif de tout le graphe pour le joindre ensuite. Les
-        // colonnes externes sont lues syntaxiquement, avant toute planification.
-        if let Some((correle, parametres)) =
-            Self::reecrire_exists_correle(subquery, &Self::collect_plan_variables(outer_input))
-        {
-            return self.plan_correlated_exists(
-                outer_input,
-                &correle,
-                &parametres,
-                is_negated,
-                remaining_predicate,
-            );
-        }
-
-        let (left_op, left_columns) = self.plan_operator(outer_input)?;
-
-        let (right_op, right_columns) = self.plan_operator(subquery)?;
-
-        // Semi/anti join only outputs left (outer) columns
-        let output_columns = left_columns.clone();
-
-        // Find shared variables for equi-join keys
-        let mut probe_keys = Vec::new();
-        let mut build_keys = Vec::new();
-        for (right_idx, right_col) in right_columns.iter().enumerate() {
-            if let Some(left_idx) = left_columns.iter().position(|c| c == right_col) {
-                probe_keys.push(left_idx);
-                build_keys.push(right_idx);
-            }
-        }
-
-        let output_schema = self.derive_schema_joint(&output_columns);
-
-        let join_type = if is_negated {
-            PhysicalJoinType::Anti
-        } else {
-            PhysicalJoinType::Semi
-        };
-
-        let join_op: Box<dyn Operator> = Box::new(HashJoinOperator::new(
-            left_op,
-            right_op,
-            probe_keys,
-            build_keys,
-            join_type,
-            output_schema,
-        ));
-
-        // If there's a remaining predicate (from AND splitting), check if it
-        // contains more EXISTS subqueries that need semi-join rewriting.
-        if let Some(ref remaining) = remaining_predicate {
-            // Recursively handle nested EXISTS in the remaining predicate
-            let outer_vars: HashSet<String> = output_columns.iter().cloned().collect();
-            if let Some((nested_sub, nested_neg, nested_rest)) =
-                self.extract_complex_exists(remaining, &outer_vars)
+        let mut lignes = lignes;
+        let mut reste = Some(predicate.clone());
+        while let Some(predicate) = reste.take() {
+            if let Some((subquery, is_negated, suite)) =
+                self.extract_complex_exists(&predicate, &lignes.noms)
             {
-                return self.plan_exists_as_semi_join_with_input(
-                    join_op,
-                    &output_columns,
-                    nested_sub,
-                    nested_neg,
-                    nested_rest,
-                );
+                lignes = self.garder_si_exists(lignes, dehors, subquery, is_negated)?;
+                reste = suite;
+            } else if let Some((subquery, op, threshold, suite)) =
+                Self::extract_count_comparison(&predicate)
+            {
+                lignes = self.garder_si_compte(lignes, dehors, subquery, op, threshold)?;
+                reste = suite.cloned();
+            } else {
+                let filtre = self.convert_expression(&predicate)?;
+                let op = self.filtrer_par(lignes.op, &lignes.columns, filtre);
+                return Ok((op, lignes.columns));
             }
-
-            let variable_columns: HashMap<String, usize> = output_columns
-                .iter()
-                .enumerate()
-                .map(|(i, name)| (name.clone(), i))
-                .collect();
-            let filter_expr = self.convert_expression(remaining)?;
-            let predicate = ExpressionPredicate::new(
-                filter_expr,
-                variable_columns,
-                Arc::clone(&self.store) as Arc<dyn GraphStore>,
-            )
-            .with_transaction_context(self.viewing_epoch, self.transaction_id)
-            .with_session_context(self.session_context.clone());
-            let filter_op = Box::new(FilterOperator::new(join_op, Box::new(predicate)));
-            return Ok((filter_op, output_columns));
         }
-
-        Ok((join_op, output_columns))
+        Ok((lignes.op, lignes.columns))
     }
 
-    /// Extracts `ParameterScan` variable names from a logical plan, if present.
-    ///
-    /// Returns `Some(vars)` when the plan contains a `ParameterScan` node
-    /// (indicating a correlated subquery from the translator).
-    fn extract_parameter_scan_vars(plan: &LogicalOperator) -> Option<Vec<String>> {
-        match plan {
-            LogicalOperator::ParameterScan(ps) => Some(ps.columns.clone()),
-            LogicalOperator::Filter(f) => Self::extract_parameter_scan_vars(&f.input),
-            LogicalOperator::Join(j) => Self::extract_parameter_scan_vars(&j.left)
-                .or_else(|| Self::extract_parameter_scan_vars(&j.right)),
-            LogicalOperator::NodeScan(s) => s
-                .input
-                .as_ref()
-                .and_then(|i| Self::extract_parameter_scan_vars(i)),
-            LogicalOperator::Expand(e) => Self::extract_parameter_scan_vars(&e.input),
-            _ => None,
-        }
-    }
-
-    /// Plans a correlated EXISTS/NOT EXISTS using `ApplyOperator` with EXISTS mode.
-    ///
-    /// The inner subquery contains a `ParameterScan` for outer variable references.
-    /// For each outer row, the inner subquery is executed with the outer values
-    /// injected via `ParameterState`. Semi-join keeps rows where inner has results,
-    /// anti-join keeps rows where inner has no results.
-    fn plan_correlated_exists(
+    /// Un filtre sur les lignes de `op`, dont les colonnes sont `columns`.
+    fn filtrer_par(
         &self,
-        outer_input: &LogicalOperator,
-        subquery: &LogicalOperator,
-        param_vars: &[String],
-        is_negated: bool,
-        remaining_predicate: Option<LogicalExpression>,
-    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (left_op, left_columns) = self.plan_operator(outer_input)?;
-
-        // Set up ParameterState for correlated variables
-        let param_state = std::sync::Arc::new(
-            obrain_core::execution::operators::ParameterState::new(param_vars.to_vec()),
-        );
-        let param_col_indices: Vec<usize> = param_vars
+        op: Box<dyn Operator>,
+        columns: &[String],
+        filter_expr: FilterExpression,
+    ) -> Box<dyn Operator> {
+        let variable_columns: HashMap<String, usize> = columns
             .iter()
-            .map(|var| left_columns.iter().position(|c| c == var).unwrap_or(0))
+            .enumerate()
+            .map(|(i, name)| (name.clone(), i))
             .collect();
-
-        // Plan inner subquery with correlated context, then give the enclosing one
-        // back: this filter can itself be inside a correlated sub-plan.
-        let dessus = self
-            .correlated_param_state
-            .replace(Some(std::sync::Arc::clone(&param_state)));
-        let planifie = self.plan_operator(subquery);
-        *self.correlated_param_state.borrow_mut() = dessus;
-        let (inner_op, _inner_columns) = planifie?;
-
-        // Create Apply with EXISTS mode (semi or anti join)
-        let op = ApplyOperator::new_correlated(left_op, inner_op, param_state, param_col_indices)
-            .with_exists_mode(!is_negated);
-
-        let output_columns = left_columns;
-        let mut result: Box<dyn Operator> = Box::new(op);
-
-        // Handle remaining predicate (from AND splitting)
-        if let Some(ref remaining) = remaining_predicate {
-            let outer_vars: HashSet<String> = output_columns.iter().cloned().collect();
-            if let Some((nested_sub, nested_neg, nested_rest)) =
-                self.extract_complex_exists(remaining, &outer_vars)
-            {
-                return self.plan_exists_as_semi_join_with_input(
-                    result,
-                    &output_columns,
-                    nested_sub,
-                    nested_neg,
-                    nested_rest,
-                );
-            }
-
-            let variable_columns: HashMap<String, usize> = output_columns
-                .iter()
-                .enumerate()
-                .map(|(i, name)| (name.clone(), i))
-                .collect();
-            let filter_expr = self.convert_expression(remaining)?;
-            let predicate = ExpressionPredicate::new(
-                filter_expr,
-                variable_columns,
-                Arc::clone(&self.store) as Arc<dyn GraphStore>,
-            )
-            .with_transaction_context(self.viewing_epoch, self.transaction_id)
-            .with_session_context(self.session_context.clone());
-            result = Box::new(FilterOperator::new(result, Box::new(predicate)));
-        }
-
-        Ok((result, output_columns))
+        let predicate = ExpressionPredicate::new(
+            filter_expr,
+            variable_columns,
+            Arc::clone(&self.store) as Arc<dyn GraphStore>,
+        )
+        .with_transaction_context(self.viewing_epoch, self.transaction_id)
+        .with_session_context(self.session_context.clone());
+        Box::new(FilterOperator::new(op, Box::new(predicate)))
     }
 
-    /// Plans an EXISTS/NOT EXISTS semi-join with an already-planned outer input.
+    /// Garde les lignes externes pour lesquelles `subquery` rend une ligne (aucune, avec
+    /// `is_negated`).
     ///
-    /// Used when the remaining predicate from a prior semi-join contains additional
-    /// EXISTS subqueries that also need semi-join rewriting (nested NOT EXISTS).
-    fn plan_exists_as_semi_join_with_input(
+    /// Une sous-requête qui part de la ligne externe est jouée pour chacune, jusqu'à sa
+    /// première ligne. Les autres sont évaluées une fois, seules, puis jointes sur les
+    /// variables communes (semi-jointure ou anti-jointure par hachage).
+    fn garder_si_exists(
         &self,
-        left_op: Box<dyn Operator>,
-        left_columns: &[String],
+        lignes: LignesExternes,
+        dehors: &Noms,
         subquery: &LogicalOperator,
         is_negated: bool,
-        remaining_predicate: Option<LogicalExpression>,
-    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (right_op, right_columns) = self.plan_operator(subquery)?;
-
-        let output_columns = left_columns.to_vec();
-
-        let mut probe_keys = Vec::new();
-        let mut build_keys = Vec::new();
-        for (right_idx, right_col) in right_columns.iter().enumerate() {
-            if let Some(left_idx) = left_columns.iter().position(|c| c == right_col) {
-                probe_keys.push(left_idx);
-                build_keys.push(right_idx);
-            }
+    ) -> Result<LignesExternes> {
+        if let Some(importees) = variables_importees(subquery) {
+            return self.garder_par_apply(lignes, dehors, subquery, importees, is_negated);
+        }
+        // (obrain#189) Départ du sous-motif déjà lié : sous-requête corrélée, au lieu
+        // d'énumérer le sous-motif de tout le graphe pour le joindre ensuite.
+        if let Some((correle, importees)) = Self::reecrire_exists_correle(subquery, &lignes.noms) {
+            return self.garder_par_apply(lignes, dehors, &correle, &importees, is_negated);
         }
 
-        let output_schema = self.derive_schema_joint(&output_columns);
+        let (right_op, right_columns) = self.plan_operator(subquery)?;
+        let (probe_keys, build_keys) = Self::cles_communes(&lignes.columns, &right_columns);
+        let schema = self.derive_schema_joint(&lignes.columns);
         let join_type = if is_negated {
             PhysicalJoinType::Anti
         } else {
             PhysicalJoinType::Semi
         };
+        Ok(lignes.avec(|op| {
+            Box::new(HashJoinOperator::new(
+                op, right_op, probe_keys, build_keys, join_type, schema,
+            ))
+        }))
+    }
 
-        let join_op: Box<dyn Operator> = Box::new(HashJoinOperator::new(
-            left_op,
-            right_op,
-            probe_keys,
-            build_keys,
-            join_type,
-            output_schema,
-        ));
-
-        // Recursively handle any further EXISTS in the remaining predicate
-        if let Some(ref remaining) = remaining_predicate {
-            let outer_vars: HashSet<String> = output_columns.iter().cloned().collect();
-            if let Some((nested_sub, nested_neg, nested_rest)) =
-                self.extract_complex_exists(remaining, &outer_vars)
-            {
-                return self.plan_exists_as_semi_join_with_input(
-                    join_op,
-                    &output_columns,
-                    nested_sub,
-                    nested_neg,
-                    nested_rest,
-                );
-            }
-
-            let variable_columns: HashMap<String, usize> = output_columns
-                .iter()
-                .enumerate()
-                .map(|(i, name)| (name.clone(), i))
-                .collect();
-            let filter_expr = self.convert_expression(remaining)?;
-            let predicate = ExpressionPredicate::new(
-                filter_expr,
-                variable_columns,
-                Arc::clone(&self.store) as Arc<dyn GraphStore>,
+    /// [`Self::garder_si_exists`] pour une sous-requête qui importe `importees` de la ligne
+    /// externe.
+    fn garder_par_apply(
+        &self,
+        lignes: LignesExternes,
+        dehors: &Noms,
+        subquery: &LogicalOperator,
+        importees: &[String],
+        is_negated: bool,
+    ) -> Result<LignesExternes> {
+        let (inner_op, _, param_state, rangs) =
+            self.plan_sous_plan_correle(subquery, importees, &lignes.columns, dehors)?;
+        Ok(lignes.avec(|op| {
+            Box::new(
+                ApplyOperator::new_correlated(op, inner_op, param_state, rangs)
+                    .with_exists_mode(!is_negated),
             )
-            .with_transaction_context(self.viewing_epoch, self.transaction_id)
-            .with_session_context(self.session_context.clone());
-            let filter_op = Box::new(FilterOperator::new(join_op, Box::new(predicate)));
-            return Ok((filter_op, output_columns));
-        }
+        }))
+    }
 
-        Ok((join_op, output_columns))
+    /// Les rangs, à gauche et à droite, des colonnes de même nom : les clés d'une jointure.
+    fn cles_communes(left: &[String], right: &[String]) -> (Vec<usize>, Vec<usize>) {
+        (right.iter().enumerate())
+            .filter_map(|(droite, nom)| Some((left.iter().position(|c| c == nom)?, droite)))
+            .unzip()
     }
 
     /// Extracts a COUNT subquery comparison from a filter predicate.
@@ -1554,106 +1412,131 @@ impl super::Planner {
         None
     }
 
-    /// Plans a COUNT subquery comparison as Join + Aggregate + Filter.
-    ///
-    /// Rewrites `WHERE COUNT { MATCH pattern } > N` into:
-    /// 1. Inner join on shared variables to get all matches per outer row
-    /// 2. Aggregate(COUNT) grouped by outer columns
-    /// 3. Filter(count > N) on the aggregated result
-    fn plan_count_as_apply(
+    /// Garde les lignes externes dont le nombre de lignes de `subquery` se compare à
+    /// `threshold` comme le dit `op`.
+    fn garder_si_compte(
         &self,
-        outer_input: &LogicalOperator,
+        lignes: LignesExternes,
+        dehors: &Noms,
         subquery: &LogicalOperator,
         op: BinaryOp,
         threshold: &LogicalExpression,
-        remaining_predicate: Option<&LogicalExpression>,
-    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (left_op, left_columns) = self.plan_operator(outer_input)?;
-        let (right_op, right_columns) = self.plan_operator(subquery)?;
-
-        let output_columns = left_columns.clone();
-
-        // Find shared variables for equi-join keys
-        let mut probe_keys = Vec::new();
-        let mut build_keys = Vec::new();
-        for (right_idx, right_col) in right_columns.iter().enumerate() {
-            if let Some(left_idx) = left_columns.iter().position(|c| c == right_col) {
-                probe_keys.push(left_idx);
-                build_keys.push(right_idx);
+    ) -> Result<LignesExternes> {
+        const COMPTE: &str = "_count_subquery_";
+        let LignesExternes {
+            op: lignes_op,
+            columns,
+            noms,
+        } = lignes;
+        let (compte_op, avec_compte) = match variables_importees(subquery) {
+            Some(importees) => {
+                self.compter_par_apply(lignes_op, &columns, dehors, subquery, importees, COMPTE)?
             }
-        }
-
-        // Left join to preserve outer rows with no matches (needed for COUNT = 0).
-        // The join physically outputs both left and right columns.
-        let mut join_columns = left_columns.clone();
-        join_columns.extend(right_columns.iter().cloned());
-        let join_schema = self.derive_schema_from_columns(&join_columns);
-        let join_op: Box<dyn Operator> = Box::new(HashJoinOperator::new(
-            left_op,
-            right_op,
-            probe_keys,
-            build_keys,
-            PhysicalJoinType::Left,
-            join_schema,
-        ));
-
-        // Aggregate: COUNT(right_col) grouped by all outer columns.
-        // Using COUNT on a right-side column so nulls (no match) produce 0 instead of 1.
-        let count_alias = "_count_subquery_".to_string();
-        let mut agg_columns = output_columns.clone();
-        agg_columns.push(count_alias.clone());
-
-        let group_keys: Vec<usize> = (0..output_columns.len()).collect();
-        // Pick the first right-side column for COUNT (index = left_columns.len())
-        let right_col_idx = left_columns.len();
-        let agg_exprs = vec![PhysicalAggregateExpr::count(right_col_idx)];
-        let agg_schema = self.derive_schema_from_columns(&agg_columns);
-
-        let agg_op: Box<dyn Operator> = Box::new(HashAggregateOperator::new(
-            join_op, group_keys, agg_exprs, agg_schema,
-        ));
-
-        // Filter: _count_ op threshold
-        let threshold_expr = convert_filter_expression(threshold)?;
-        let count_var_columns: HashMap<String, usize> = agg_columns
-            .iter()
-            .enumerate()
-            .map(|(i, name)| (name.clone(), i))
-            .collect();
-        let filter_op_code = convert_binary_op(op)?;
-        let count_filter = FilterExpression::Binary {
-            left: Box::new(FilterExpression::Variable(count_alias)),
-            op: filter_op_code,
-            right: Box::new(threshold_expr),
+            None => self.compter_par_jointure(lignes_op, &columns, subquery, COMPTE)?,
         };
 
-        let predicate = ExpressionPredicate::new(
-            count_filter,
-            count_var_columns.clone(),
-            Arc::clone(&self.store) as Arc<dyn GraphStore>,
-        )
-        .with_transaction_context(self.viewing_epoch, self.transaction_id)
-        .with_session_context(self.session_context.clone());
-        let mut result_op: Box<dyn Operator> =
-            Box::new(FilterOperator::new(agg_op, Box::new(predicate)));
+        let nombre = LogicalExpression::FunctionCall {
+            name: "coalesce".to_string(),
+            args: vec![
+                LogicalExpression::Variable(COMPTE.to_string()),
+                LogicalExpression::Literal(Value::Int64(0)),
+            ],
+            distinct: false,
+        };
+        let filtre = self.convert_expression(&LogicalExpression::Binary {
+            left: Box::new(nombre),
+            op,
+            right: Box::new(threshold.clone()),
+        })?;
+        let gardees = self.filtrer_par(compte_op, &avec_compte, filtre);
+        // Le compte ne sort pas : une autre sous-requête peut suivre.
+        let op = Box::new(ProjectOperator::new(
+            gardees,
+            (0..columns.len()).map(ProjectExpr::Column).collect(),
+            self.derive_schema_joint(&columns),
+        ));
+        Ok(LignesExternes { op, columns, noms })
+    }
 
-        // If there's a remaining predicate, apply it too
-        if let Some(remaining) = remaining_predicate {
-            let remaining_expr = self.convert_expression(remaining)?;
-            let remaining_predicate = ExpressionPredicate::new(
-                remaining_expr,
-                count_var_columns,
-                Arc::clone(&self.store) as Arc<dyn GraphStore>,
-            )
-            .with_transaction_context(self.viewing_epoch, self.transaction_id)
-            .with_session_context(self.session_context.clone());
-            result_op = Box::new(FilterOperator::new(
-                result_op,
-                Box::new(remaining_predicate),
-            ));
-        }
+    /// Ajoute aux lignes externes la colonne `compte`, le nombre de lignes de `subquery`,
+    /// jouée pour chacune avec les variables `importees`.
+    fn compter_par_apply(
+        &self,
+        left_op: Box<dyn Operator>,
+        left_columns: &[String],
+        dehors: &Noms,
+        subquery: &LogicalOperator,
+        importees: &[String],
+        compte: &str,
+    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        let resume = LogicalOperator::Aggregate(AggregateOp {
+            group_by: Vec::new(),
+            aggregates: vec![AggregateExpr {
+                function: AggregateFunction::Count,
+                expression: None,
+                expression2: None,
+                distinct: false,
+                alias: Some(compte.to_string()),
+                percentile: None,
+                separator: None,
+            }],
+            input: Box::new(subquery.clone()),
+            having: None,
+            semantics: AggregateSemantics::default(),
+        });
+        let (inner_op, _, etat, rangs) =
+            self.plan_sous_plan_correle(&resume, importees, left_columns, dehors)?;
+        let op = Box::new(ApplyOperator::new_correlated(
+            left_op, inner_op, etat, rangs,
+        ));
+        let mut columns = left_columns.to_vec();
+        columns.push(compte.to_string());
+        Ok((op, columns))
+    }
 
-        Ok((result_op, output_columns))
+    /// Ajoute aux lignes externes la colonne `compte`, le nombre de lignes de `subquery`,
+    /// évaluée une fois : un compte par valeur des variables communes, puis une jointure.
+    /// Elle vaut NULL pour une ligne externe sans correspondance.
+    ///
+    /// Compter après la jointure, par ligne externe, confondait deux lignes identiques.
+    fn compter_par_jointure(
+        &self,
+        left_op: Box<dyn Operator>,
+        left_columns: &[String],
+        subquery: &LogicalOperator,
+        compte: &str,
+    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        let (right_op, right_columns) = self.plan_operator(subquery)?;
+        let (probe_keys, build_keys) = Self::cles_communes(left_columns, &right_columns);
+
+        let cles: Vec<String> = (build_keys.iter())
+            .map(|&rang| right_columns[rang].clone())
+            .collect();
+        let mut schema = self.derive_schema_joint(&cles);
+        schema.push(LogicalType::Any);
+        let comptes_op = Box::new(HashAggregateOperator::new(
+            right_op,
+            build_keys,
+            vec![PhysicalAggregateExpr::count_star()],
+            schema.clone(),
+        ));
+
+        let mut schema_joint = self.derive_schema_joint(left_columns);
+        schema_joint.extend(schema);
+        let op = Box::new(HashJoinOperator::new(
+            left_op,
+            comptes_op,
+            probe_keys,
+            (0..cles.len()).collect(),
+            PhysicalJoinType::Left,
+            schema_joint,
+        ));
+        // Les clés du compte ne portent pas le nom des variables : un filtre lit celles de
+        // la ligne externe.
+        let mut columns = left_columns.to_vec();
+        columns.extend((0..cles.len()).map(|rang| format!("{compte}{rang}")));
+        columns.push(compte.to_string());
+        Ok((op, columns))
     }
 
     /// Checks zone maps for a predicate to see if we can skip the scan entirely.

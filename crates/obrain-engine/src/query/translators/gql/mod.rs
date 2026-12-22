@@ -11,10 +11,12 @@ use std::collections::{HashMap, HashSet};
 
 use super::common::{
     AggregateItem, VariableKind, build_left_join_with_predicates, check_bound_kind,
-    combine_with_and, fermer_foreach, finalize_aggregate_projection, is_aggregate_function,
-    is_binary_set_function, ouvrir_foreach, to_aggregate_function, unicite_a_confronter,
-    visible_variables, wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
+    combine_with_and, distinguer_relations, fermer_foreach, finalize_aggregate_projection,
+    is_aggregate_function, is_binary_set_function, ouvrir_foreach, to_aggregate_function,
+    unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter, wrap_limit, wrap_return,
+    wrap_skip, wrap_sort,
 };
+use super::sous_requetes::{Releveur, a_relever, contient_une_comprehension, variables_a_importer};
 use crate::query::plan::{
     self as plan, AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp,
     CallProcedureOp, CreateEdgeOp, CreateExternalEdgeOp, CreateNodeOp, DeleteNodeOp, EntityKind,
@@ -82,6 +84,15 @@ struct GqlTranslator {
     group_list_variables: std::cell::RefCell<HashMap<String, String>>,
     /// Counter for generating unique anonymous variable names.
     anon_counter: std::cell::Cell<usize>,
+    /// Les variables visibles de la clause en cours, pour les sous-requêtes de ses
+    /// expressions. Tenue à jour quand il y en a une ([`Self::translate_sur`]).
+    portee: std::cell::RefCell<HashMap<String, VariableKind>>,
+    /// Ces sous-requêtes seront-elles relevées en `Apply` ([`Releveur`]) ? Oui dans une
+    /// projection, et partout à côté d'une compréhension de motif ; ailleurs, le
+    /// planificateur en fait une semi-jointure.
+    releve: std::cell::Cell<bool>,
+    /// Pendant un repérage : a-t-on vu une sous-requête ? Son corps n'est pas traduit.
+    reperage: std::cell::Cell<Option<bool>>,
     /// (obrain#189) Marqueur des alias internes de segment : absent du texte de
     /// la requete (voir `marqueur_segment_pour`).
     marqueur_segment: String,
@@ -92,6 +103,9 @@ impl GqlTranslator {
         Self {
             group_list_variables: std::cell::RefCell::new(HashMap::new()),
             anon_counter: std::cell::Cell::new(0),
+            portee: std::cell::RefCell::new(HashMap::new()),
+            releve: std::cell::Cell::new(false),
+            reperage: std::cell::Cell::new(None),
             marqueur_segment,
         }
     }
@@ -103,200 +117,77 @@ impl GqlTranslator {
         format!("_anon_{id}")
     }
 
-    /// Extracts the anchor (start) variable from a pattern subplan.
-    fn extract_anchor_variable(op: &LogicalOperator) -> Option<String> {
-        match op {
-            LogicalOperator::NodeScan(scan) if scan.input.is_none() => Some(scan.variable.clone()),
-            LogicalOperator::NodeScan(scan) => Self::extract_anchor_variable(scan.input.as_ref()?),
-            LogicalOperator::Expand(expand) => Self::extract_anchor_variable(&expand.input),
-            LogicalOperator::Filter(filter) => Self::extract_anchor_variable(&filter.input),
-            _ => None,
-        }
+    /// Relève des sous-requêtes selon les règles de GQL.
+    fn releveur<T>(&self, relever: impl FnOnce(Releveur<'_>) -> T) -> T {
+        relever(Releveur {
+            semantique: AggregateSemantics::Gql,
+            nom_neuf: &|| self.next_anon_var(),
+        })
     }
 
-    /// Replaces the leaf `NodeScan(variable)` in a pattern subplan with
-    /// `ParameterScan(columns: [variable])`, for correlated execution.
-    fn replace_anchor_with_parameter_scan(op: LogicalOperator, anchor: &str) -> LogicalOperator {
-        match op {
-            LogicalOperator::NodeScan(scan) if scan.variable == anchor && scan.input.is_none() => {
-                LogicalOperator::ParameterScan(ParameterScanOp {
-                    columns: vec![anchor.to_string()],
-                })
-            }
-            LogicalOperator::Expand(mut expand) => {
-                let new_input = Self::replace_anchor_with_parameter_scan(*expand.input, anchor);
-                expand.input = Box::new(new_input);
-                LogicalOperator::Expand(expand)
-            }
-            LogicalOperator::Filter(mut filter) => {
-                let new_input = Self::replace_anchor_with_parameter_scan(*filter.input, anchor);
-                filter.input = Box::new(new_input);
-                LogicalOperator::Filter(filter)
-            }
-            other => other,
-        }
-    }
-
-    /// Rewrites pattern comprehensions in return items into Apply + Aggregate.
-    /// Handles both top-level PCs and PCs nested inside wrapper expressions like `size([...])`.
-    fn rewrite_pattern_comprehensions(
+    /// Joue `traduire` avec la portée `portee`, en disant si les sous-requêtes qu'il
+    /// rencontre seront relevées.
+    fn dans_la_portee<T>(
         &self,
-        input: LogicalOperator,
-        items: Vec<ReturnItem>,
-    ) -> Result<(LogicalOperator, Vec<ReturnItem>)> {
-        let mut current_input = input;
-        let mut rewritten_items = Vec::with_capacity(items.len());
-
-        for item in items {
-            if Self::expr_contains_pattern_comprehension(&item.expression) {
-                let alias = item.alias.clone().unwrap_or_else(|| self.next_anon_var());
-                let (new_input, new_expr) = self.rewrite_expr_pattern_comprehension(
-                    current_input,
-                    item.expression,
-                    &alias,
-                )?;
-                current_input = new_input;
-                rewritten_items.push(ReturnItem {
-                    expression: new_expr,
-                    alias: Some(alias),
-                });
-            } else {
-                rewritten_items.push(item);
-            }
-        }
-
-        Ok((current_input, rewritten_items))
+        portee: HashMap<String, VariableKind>,
+        releve: bool,
+        traduire: impl FnOnce() -> T,
+    ) -> T {
+        let portee_avant = self.portee.replace(portee);
+        let releve_avant = self.releve.replace(releve);
+        let resultat = traduire();
+        self.releve.set(releve_avant);
+        *self.portee.borrow_mut() = portee_avant;
+        resultat
     }
 
-    /// Checks recursively if a LogicalExpression contains a PatternComprehension.
-    fn expr_contains_pattern_comprehension(expr: &LogicalExpression) -> bool {
-        match expr {
-            LogicalExpression::PatternComprehension { .. } => true,
-            LogicalExpression::FunctionCall { args, .. } => {
-                args.iter().any(Self::expr_contains_pattern_comprehension)
-            }
-            LogicalExpression::Binary { left, right, .. } => {
-                Self::expr_contains_pattern_comprehension(left)
-                    || Self::expr_contains_pattern_comprehension(right)
-            }
-            LogicalExpression::Unary { operand, .. } => {
-                Self::expr_contains_pattern_comprehension(operand)
-            }
-            _ => false,
-        }
-    }
-
-    /// Rewrites a single expression that contains a PatternComprehension.
-    /// Returns the updated input plan and the rewritten expression.
-    fn rewrite_expr_pattern_comprehension(
+    /// Traduit une expression posée sur `entree`, dont ses sous-requêtes voient les
+    /// variables.
+    fn translate_sur(
         &self,
-        input: LogicalOperator,
-        expr: LogicalExpression,
-        alias: &str,
-    ) -> Result<(LogicalOperator, LogicalExpression)> {
-        match expr {
-            LogicalExpression::PatternComprehension {
-                subplan,
-                projection,
-            } => {
-                let anchor = Self::extract_anchor_variable(&subplan).ok_or_else(|| {
-                    Error::Query(QueryError::new(
-                        QueryErrorKind::Semantic,
-                        "Pattern comprehension must start with a node pattern",
-                    ))
-                })?;
-
-                let rewritten_subplan = Self::replace_anchor_with_parameter_scan(*subplan, &anchor);
-
-                let inner_plan = LogicalOperator::Aggregate(AggregateOp {
-                    semantics: AggregateSemantics::Gql,
-                    group_by: vec![],
-                    aggregates: vec![AggregateExpr {
-                        function: AggregateFunction::Collect,
-                        expression: Some(*projection),
-                        expression2: None,
-                        distinct: false,
-                        alias: Some(alias.to_string()),
-                        percentile: None,
-                        separator: None,
-                    }],
-                    input: Box::new(rewritten_subplan),
-                    having: None,
-                });
-
-                let new_input = LogicalOperator::Apply(ApplyOp {
-                    input: Box::new(input),
-                    subplan: Box::new(inner_plan),
-                    shared_variables: vec![anchor],
-                    optional: false,
-                });
-
-                Ok((new_input, LogicalExpression::Variable(alias.to_string())))
-            }
-            LogicalExpression::FunctionCall {
-                name,
-                args,
-                distinct,
-            } => {
-                let mut current_input = input;
-                let mut new_args = Vec::with_capacity(args.len());
-                for arg in args {
-                    if Self::expr_contains_pattern_comprehension(&arg) {
-                        let inner_alias = self.next_anon_var();
-                        let (updated_input, rewritten_arg) = self
-                            .rewrite_expr_pattern_comprehension(current_input, arg, &inner_alias)?;
-                        current_input = updated_input;
-                        new_args.push(rewritten_arg);
-                    } else {
-                        new_args.push(arg);
-                    }
-                }
-                Ok((
-                    current_input,
-                    LogicalExpression::FunctionCall {
-                        name,
-                        args: new_args,
-                        distinct,
-                    },
-                ))
-            }
-            LogicalExpression::Binary { left, op, right } => {
-                let mut current_input = input;
-                let new_left = if Self::expr_contains_pattern_comprehension(&left) {
-                    let inner_alias = self.next_anon_var();
-                    let (updated, rewritten) = self.rewrite_expr_pattern_comprehension(
-                        current_input,
-                        *left,
-                        &inner_alias,
-                    )?;
-                    current_input = updated;
-                    Box::new(rewritten)
-                } else {
-                    left
-                };
-                let new_right = if Self::expr_contains_pattern_comprehension(&right) {
-                    let inner_alias = self.next_anon_var();
-                    let (updated, rewritten) = self.rewrite_expr_pattern_comprehension(
-                        current_input,
-                        *right,
-                        &inner_alias,
-                    )?;
-                    current_input = updated;
-                    Box::new(rewritten)
-                } else {
-                    right
-                };
-                Ok((
-                    current_input,
-                    LogicalExpression::Binary {
-                        left: new_left,
-                        op,
-                        right: new_right,
-                    },
-                ))
-            }
-            other => Ok((input, other)),
+        entree: &LogicalOperator,
+        expression: &ast::Expression,
+        releve: bool,
+    ) -> Result<LogicalExpression> {
+        // D'abord sans entrer dans les sous-requêtes : la portée ne se calcule que s'il y en
+        // a une, et chacune ne se traduit qu'une fois par niveau.
+        let avant = self.reperage.replace(Some(false));
+        let traduite = self.translate_expression(expression);
+        if self.reperage.replace(avant) == Some(false) {
+            return traduite;
         }
+        self.dans_la_portee(visible_variables(entree), releve, || {
+            self.translate_expression(expression)
+        })
+    }
+
+    /// Pose un `WHERE` au-dessus de `plan`. Ses compréhensions de motif sont calculées
+    /// dessous, et font relever avec elles ses autres sous-requêtes.
+    fn filtrer(
+        &self,
+        plan: LogicalOperator,
+        predicat: &ast::Expression,
+    ) -> Result<LogicalOperator> {
+        let predicate = self.translate_sur(&plan, predicat, false)?;
+        if !contient_une_comprehension(&predicate) {
+            return Ok(wrap_filter(plan, predicate));
+        }
+        let predicate = self.translate_sur(&plan, predicat, true)?;
+        let (plan, predicate) = self.releveur(|r| r.expression(plan, predicate))?;
+        Ok(wrap_filter(plan, predicate))
+    }
+
+    /// Pose le `WHERE` d'un `MATCH` : au-dessus de `plan`, ou dans son côté optionnel.
+    fn filtrer_le_motif(
+        &self,
+        plan: LogicalOperator,
+        predicat: &ast::Expression,
+    ) -> Result<LogicalOperator> {
+        if !matches!(plan, LogicalOperator::LeftJoin(_)) {
+            return self.filtrer(plan, predicat);
+        }
+        let predicate = self.translate_sur(&plan, predicat, false)?;
+        Ok(self.apply_where_with_left_join_awareness(plan, predicate))
     }
 
     fn translate_statement_full(&self, stmt: &ast::Statement) -> Result<GqlTranslationResult> {
@@ -428,8 +319,7 @@ impl GqlTranslator {
 
         // Apply WHERE filter on yielded rows
         if let Some(where_clause) = &call.where_clause {
-            let predicate = self.translate_expression(&where_clause.expression)?;
-            plan = wrap_filter(plan, predicate);
+            plan = self.filtrer(plan, &where_clause.expression)?;
         }
 
         // Apply RETURN clause (with ORDER BY, SKIP, LIMIT)
@@ -443,21 +333,15 @@ impl GqlTranslator {
                     .iter()
                     .map(|item| {
                         Ok(ReturnItem {
-                            expression: self.translate_expression(&item.expression)?,
+                            expression: self.translate_sur(&plan, &item.expression, true)?,
                             alias: item.alias.clone(),
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
 
-                // Rewrite pattern comprehensions into Apply + Aggregate(Collect)
-                let has_pattern_comp = return_items
-                    .iter()
-                    .any(|p| Self::expr_contains_pattern_comprehension(&p.expression));
-                let (rewritten_plan, return_items) = if has_pattern_comp {
-                    self.rewrite_pattern_comprehensions(plan, return_items)?
-                } else {
-                    (plan, return_items)
-                };
+                // Lift subqueries into Apply + Aggregate
+                let (rewritten_plan, return_items) =
+                    self.releveur(|r| r.colonnes(plan, return_items))?;
                 plan = wrap_return(rewritten_plan, return_items, return_clause.distinct);
             }
 
@@ -522,8 +406,7 @@ impl GqlTranslator {
                     )
                 {
                     if let Some(where_clause) = &query.where_clause {
-                        let predicate = self.translate_expression(&where_clause.expression)?;
-                        plan = self.apply_where_with_left_join_awareness(plan, predicate);
+                        plan = self.filtrer_le_motif(plan, &where_clause.expression)?;
                     }
                     where_applied = true;
                 }
@@ -564,8 +447,7 @@ impl GqlTranslator {
                         plan = self.translate_with_clause(with_clause, plan)?;
                     }
                     ast::QueryClause::Where(where_clause) => {
-                        let predicate = self.translate_expression(&where_clause.expression)?;
-                        plan = self.apply_where_with_left_join_awareness(plan, predicate);
+                        plan = self.filtrer_le_motif(plan, &where_clause.expression)?;
                     }
                     ast::QueryClause::Unwind(unwind_clause) => {
                         let expression = self.translate_expression(&unwind_clause.expression)?;
@@ -767,8 +649,7 @@ impl GqlTranslator {
 
         // Apply WHERE filter (skip if already applied before a mutation clause)
         if !where_applied && let Some(where_clause) = &query.where_clause {
-            let predicate = self.translate_expression(&where_clause.expression)?;
-            plan = self.apply_where_with_left_join_awareness(plan, predicate);
+            plan = self.filtrer_le_motif(plan, &where_clause.expression)?;
         }
 
         // Legacy path: handle SET/REMOVE/CREATE/DELETE from individual fields.
@@ -1022,7 +903,7 @@ impl GqlTranslator {
                     .iter()
                     .map(|item| {
                         Ok(ReturnItem {
-                            expression: self.translate_expression(&item.expression)?,
+                            expression: self.translate_sur(&plan, &item.expression, true)?,
                             alias: item.alias.clone(),
                         })
                     })
@@ -1050,15 +931,9 @@ impl GqlTranslator {
                 }
             }
 
-            // Rewrite pattern comprehensions into Apply + Aggregate(Collect)
-            let has_pattern_comp = return_items
-                .iter()
-                .any(|p| Self::expr_contains_pattern_comprehension(&p.expression));
-            let (rewritten_plan, return_items) = if has_pattern_comp {
-                self.rewrite_pattern_comprehensions(plan, return_items)?
-            } else {
-                (plan, return_items)
-            };
+            // Lift the other subqueries into Apply + Aggregate
+            let (rewritten_plan, return_items) =
+                self.releveur(|r| r.colonnes(plan, return_items))?;
             plan = wrap_return(rewritten_plan, return_items, query.return_clause.distinct);
 
             // Apply ORDER BY (wraps Return so aliases are visible)
@@ -1296,7 +1171,27 @@ impl GqlTranslator {
                     .as_ref()
                     .is_some_and(|v| bound.contains_key(v))
             });
+        // Une valeur qui vient de la ligne (`{x: c.x}`) n'est pas une clé d'index, et le
+        // motif traduit seul ne la connaîtrait pas : il ne trouvait rien (obrain#525).
+        let vient_de_la_ligne = |valeur: &ast::Expression| {
+            let mut noms = HashSet::new();
+            Self::variables_referencees(valeur, &mut noms).is_none()
+                || noms.iter().any(|nom| bound.contains_key(nom))
+        };
+        let noeuds = || std::iter::once(&path.source).chain(path.edges.iter().map(|e| &e.target));
+        let lit_la_ligne = noeuds()
+            .flat_map(|noeud| &noeud.properties)
+            .chain(path.edges.iter().flat_map(|edge| &edge.properties))
+            .map(|(_, valeur)| valeur)
+            .chain(noeuds().filter_map(|noeud| noeud.where_clause.as_ref()))
+            .chain(
+                path.edges
+                    .iter()
+                    .filter_map(|edge| edge.where_clause.as_ref()),
+            )
+            .any(vient_de_la_ligne);
         shares_a_node
+            && !lit_la_ligne
             && (unbound_with_properties(&path.source)
                 || path
                     .edges
@@ -1506,17 +1401,14 @@ impl GqlTranslator {
                 .iter()
                 .map(|item| {
                     Ok(Projection {
-                        expression: self.translate_expression(&item.expression)?,
+                        expression: self.translate_sur(&plan, &item.expression, true)?,
                         alias: item.alias.clone(),
                     })
                 })
                 .collect::<Result<_>>()?;
 
-            // Rewrite pattern comprehensions inside WITH projections
-            let has_pattern_comp = projections
-                .iter()
-                .any(|p| Self::expr_contains_pattern_comprehension(&p.expression));
-            if has_pattern_comp {
+            // Lift subqueries inside WITH projections
+            if projections.iter().any(|p| a_relever(&p.expression)) {
                 let items: Vec<ReturnItem> = projections
                     .into_iter()
                     .map(|p| ReturnItem {
@@ -1525,7 +1417,7 @@ impl GqlTranslator {
                     })
                     .collect();
                 let (rewritten_plan, rewritten_items) =
-                    self.rewrite_pattern_comprehensions(plan, items)?;
+                    self.releveur(|r| r.colonnes(plan, items))?;
                 let rewritten_projections = rewritten_items
                     .into_iter()
                     .map(|item| Projection {
@@ -1604,8 +1496,7 @@ impl GqlTranslator {
 
         // Apply WHERE filter if present in WITH clause
         if let Some(where_clause) = &with_clause.where_clause {
-            let predicate = self.translate_expression(&where_clause.expression)?;
-            plan = wrap_filter(plan, predicate);
+            plan = self.filtrer(plan, &where_clause.expression)?;
         }
 
         Ok(plan)
@@ -1755,40 +1646,8 @@ impl GqlTranslator {
             }
         }
 
-        let plan = plan.map(|plan| {
-            let mut differences = Vec::new();
-            for i in 0..relations.len() {
-                for j in (i + 1)..relations.len() {
-                    differences.push(LogicalExpression::Binary {
-                        left: Box::new(LogicalExpression::Variable(relations[i].clone())),
-                        op: BinaryOp::Ne,
-                        right: Box::new(LogicalExpression::Variable(relations[j].clone())),
-                    });
-                }
-            }
-            for r in &relations {
-                for l in &longues {
-                    let variable = format!("_arete_{}", rand_id());
-                    differences.push(LogicalExpression::ListPredicate {
-                        kind: plan::ListPredicateKind::All,
-                        variable: variable.clone(),
-                        list_expr: Box::new(LogicalExpression::Variable(l.clone())),
-                        predicate: Box::new(LogicalExpression::Binary {
-                            left: Box::new(LogicalExpression::Variable(variable)),
-                            op: BinaryOp::Ne,
-                            right: Box::new(LogicalExpression::Variable(r.clone())),
-                        }),
-                    });
-                }
-            }
-            if differences.is_empty() {
-                return plan;
-            }
-            match combine_with_and(differences) {
-                Ok(predicat) => wrap_filter(plan, predicat),
-                Err(_) => plan,
-            }
-        });
+        let plan =
+            plan.map(|plan| distinguer_relations(plan, &relations, &longues, &nom_de_relation));
 
         plan.ok_or_else(|| {
             Error::Query(QueryError::new(
@@ -2099,7 +1958,7 @@ impl GqlTranslator {
                     }
                     let single_hop = edge.min_hops.is_none() && edge.max_hops.is_none();
                     if edge.variable.is_none() {
-                        edge.variable = Some(format!("_arete_{}", rand_id()));
+                        edge.variable = Some(nom_de_relation());
                     }
                     let Some(v) = edge.variable.clone() else {
                         continue;
@@ -2627,57 +2486,95 @@ impl GqlTranslator {
         Ok(LogicalPlan::new(ret))
     }
 
-    /// Translates a subquery to a logical operator (without Return).
-    ///
-    /// When the WHERE clause references variables not defined by the inner MATCH
-    /// patterns, a `ParameterScan` join is added so the filter planner can set up
-    /// correlated execution via `ApplyOperator`.
+    /// Traduit le corps d'un `EXISTS { … }` ou d'un `COUNT { … }` : seul, ou à partir de la
+    /// ligne externe s'il en lit une variable que son motif ne lie pas (obrain#525).
     fn translate_subquery_to_operator(
         &self,
         query: &ast::QueryStatement,
     ) -> Result<LogicalOperator> {
-        let mut plan = LogicalOperator::Empty;
+        let seul = self.translate_corps(query, None)?;
+        match self.depart_externe(&seul, None) {
+            Some(depart) => self.translate_corps(query, Some(depart)),
+            None => Ok(seul),
+        }
+    }
 
-        // Collect variables defined by inner MATCH patterns
-        let mut inner_defined = std::collections::HashSet::new();
-        for match_clause in &query.match_clauses {
-            Self::collect_pattern_variables(&match_clause.patterns, &mut inner_defined);
-            let match_plan = self.translate_match(match_clause)?;
-            plan = if matches!(plan, LogicalOperator::Empty) {
-                match_plan
-            } else {
-                LogicalOperator::Join(JoinOp {
-                    left: Box::new(plan),
-                    right: Box::new(match_plan),
-                    join_type: JoinType::Cross,
-                    conditions: vec![],
+    /// Les `MATCH` et le `WHERE` du corps d'une sous-requête, à partir de `depart`.
+    fn translate_corps(
+        &self,
+        query: &ast::QueryStatement,
+        depart: Option<LogicalOperator>,
+    ) -> Result<LogicalOperator> {
+        let mut plan = depart;
+        for clause in &query.match_clauses {
+            plan = Some(if clause.optional {
+                LogicalOperator::LeftJoin(LeftJoinOp {
+                    left: Box::new(plan.unwrap_or(LogicalOperator::Empty)),
+                    right: Box::new(self.translate_match(clause)?),
+                    condition: None,
                 })
-            };
+            } else {
+                self.translate_match_with_input(clause, plan)?
+            });
         }
-
-        if let Some(where_clause) = &query.where_clause {
-            // Detect outer variable references in WHERE
-            let mut referenced = std::collections::HashSet::new();
-            Self::collect_ast_expression_variables(&where_clause.expression, &mut referenced);
-            let outer_refs: Vec<String> = referenced.difference(&inner_defined).cloned().collect();
-
-            // If there are outer references, add ParameterScan for correlation
-            if !outer_refs.is_empty() {
-                plan = LogicalOperator::Join(JoinOp {
-                    left: Box::new(LogicalOperator::ParameterScan(ParameterScanOp {
-                        columns: outer_refs,
-                    })),
-                    right: Box::new(plan),
-                    join_type: JoinType::Cross,
-                    conditions: vec![],
-                });
-            }
-
-            let predicate = self.translate_expression(&where_clause.expression)?;
-            plan = wrap_filter(plan, predicate);
+        let plan = plan.unwrap_or(LogicalOperator::Empty);
+        match &query.where_clause {
+            Some(where_clause) => self.filtrer_le_motif(plan, &where_clause.expression),
+            None => Ok(plan),
         }
+    }
 
-        Ok(plan)
+    /// D'où part la sous-requête dont `corps` est le plan traduit seul : des variables
+    /// qu'elle importe de la ligne externe, ou de rien. `resultat` : ce qu'elle calcule en
+    /// plus de son plan. Voir [`variables_a_importer`].
+    fn depart_externe(
+        &self,
+        corps: &LogicalOperator,
+        resultat: Option<&LogicalExpression>,
+    ) -> Option<LogicalOperator> {
+        let columns =
+            variables_a_importer(corps, resultat, &self.portee.borrow(), self.releve.get())?;
+        Some(LogicalOperator::ParameterScan(ParameterScanOp { columns }))
+    }
+
+    /// Le plan et la projection d'une compréhension de motif, à partir de `depart`.
+    fn translate_comprehension(
+        &self,
+        pattern: &ast::Pattern,
+        where_clause: Option<&ast::Expression>,
+        projection: &ast::Expression,
+        depart: Option<LogicalOperator>,
+    ) -> Result<(LogicalOperator, LogicalExpression)> {
+        // C'est un `MATCH` : ses relations sont distinctes. Ancré, avec `depart`, sur toutes
+        // les variables qu'il partage avec la ligne externe.
+        let clause = ast::MatchClause {
+            optional: false,
+            path_mode: None,
+            search_prefix: None,
+            match_mode: None,
+            patterns: vec![ast::AliasedPattern {
+                alias: None,
+                path_function: None,
+                keep: None,
+                pattern: pattern.clone(),
+            }],
+            span: None,
+        };
+        let motif = self.translate_match_with_input(&clause, depart)?;
+        // La condition et la projection voient le motif, et la ligne externe.
+        let mut portee = self.portee.borrow().clone();
+        portee.extend(visible_variables(&motif));
+        let (condition, projection) = self.dans_la_portee(portee, false, || {
+            let condition = where_clause
+                .map(|w| self.translate_expression(w))
+                .transpose()?;
+            Ok::<_, Error>((condition, self.translate_expression(projection)?))
+        })?;
+        let plan = match condition {
+            Some(condition) => wrap_filter(motif, condition),
+            None => motif,
+        };
+        Ok((plan, projection))
     }
 
     /// Returns true if the RETURN clause is a single count() aggregate.
@@ -2716,79 +2613,11 @@ impl GqlTranslator {
             _ => None,
         }
     }
+}
 
-    /// Collects variable names defined by match patterns (nodes and edges).
-    fn collect_pattern_variables(
-        patterns: &[ast::AliasedPattern],
-        vars: &mut std::collections::HashSet<String>,
-    ) {
-        for aliased in patterns {
-            Self::collect_pattern_vars_inner(&aliased.pattern, vars);
-        }
-    }
-
-    /// Recursively collects variables from a single Pattern enum.
-    fn collect_pattern_vars_inner(
-        pattern: &ast::Pattern,
-        vars: &mut std::collections::HashSet<String>,
-    ) {
-        match pattern {
-            ast::Pattern::Node(node) => {
-                if let Some(v) = &node.variable {
-                    vars.insert(v.clone());
-                }
-            }
-            ast::Pattern::Path(path) => {
-                if let Some(v) = &path.source.variable {
-                    vars.insert(v.clone());
-                }
-                for edge in &path.edges {
-                    if let Some(v) = &edge.variable {
-                        vars.insert(v.clone());
-                    }
-                    if let Some(v) = &edge.target.variable {
-                        vars.insert(v.clone());
-                    }
-                }
-            }
-            ast::Pattern::Quantified { pattern: inner, .. } => {
-                Self::collect_pattern_vars_inner(inner, vars);
-            }
-            ast::Pattern::Union(patterns) | ast::Pattern::MultisetUnion(patterns) => {
-                for p in patterns {
-                    Self::collect_pattern_vars_inner(p, vars);
-                }
-            }
-        }
-    }
-
-    /// Collects all variable names referenced in an AST expression (for property access).
-    fn collect_ast_expression_variables(
-        expr: &ast::Expression,
-        vars: &mut std::collections::HashSet<String>,
-    ) {
-        match expr {
-            ast::Expression::PropertyAccess { variable, .. } => {
-                vars.insert(variable.clone());
-            }
-            ast::Expression::Variable(name) => {
-                vars.insert(name.clone());
-            }
-            ast::Expression::Binary { left, right, .. } => {
-                Self::collect_ast_expression_variables(left, vars);
-                Self::collect_ast_expression_variables(right, vars);
-            }
-            ast::Expression::Unary { operand, .. } => {
-                Self::collect_ast_expression_variables(operand, vars);
-            }
-            ast::Expression::FunctionCall { args, .. } => {
-                for arg in args {
-                    Self::collect_ast_expression_variables(arg, vars);
-                }
-            }
-            _ => {}
-        }
-    }
+/// Nom interne d'une relation anonyme, ou d'une arête d'une relation de longueur variable.
+fn nom_de_relation() -> String {
+    format!("_arete_{}", rand_id())
 }
 
 /// Generate a simple random-ish ID for anonymous variables.

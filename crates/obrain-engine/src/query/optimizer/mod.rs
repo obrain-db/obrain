@@ -25,6 +25,7 @@ use crate::query::plan::{
     BinaryOp, FilterOp, JoinCondition, JoinType, LogicalExpression, LogicalOperator, LogicalPlan,
     MultiWayJoinOp, UnaryOp,
 };
+use crate::query::translators::sous_requetes::noms_cites_par;
 use obrain_common::utils::error::Result;
 use std::collections::HashSet;
 
@@ -1405,13 +1406,14 @@ impl Optimizer {
                 Self::collect_variables(list_expr, vars);
                 Self::collect_variables(predicate, vars);
             }
+            // Une sous-requête lit la ligne : son filtre ne passe pas sous la clause qui
+            // lie une de ses variables (obrain#525). Ses variables à elle n'y sont pas,
+            // les compter est sans effet.
             LogicalExpression::ExistsSubquery(_)
             | LogicalExpression::CountSubquery(_)
-            | LogicalExpression::ValueSubquery(_) => {
-                // Subqueries have their own variable scope
-            }
-            LogicalExpression::PatternComprehension { projection, .. } => {
-                Self::collect_variables(projection, vars);
+            | LogicalExpression::ValueSubquery(_)
+            | LogicalExpression::PatternComprehension { .. } => {
+                noms_cites_par(expr, vars);
             }
             LogicalExpression::MapProjection { base, entries } => {
                 vars.insert(base.clone());

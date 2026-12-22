@@ -326,6 +326,26 @@ ligne *n* fois, une liste vide la faisait disparaître avec les écritures suiva
   de motif dans une branche d'un `CALL { … UNION … }`) ne perd plus la ligne importée.
   C'était une erreur interne.
 
+### Une sous-requête lit la ligne qui la joue (obrain#525)
+
+`EXISTS { … }`, `COUNT { … }` et une compréhension de motif étaient traduits seuls. Une
+variable externe que leur motif ne lie pas y valait NULL : `MATCH (a:A), (c:C) WHERE
+EXISTS { MATCH (a)-[:R]->(b) WHERE b.x = c.x }` ne trouvait rien, sans erreur.
+
+- **Corrigé, Cypher et GQL** : une sous-requête qui lit une telle variable part de la
+  ligne externe, dans un `WHERE`, un `WITH` ou un `RETURN`, emboîtée ou non. Une
+  compréhension dont plusieurs nœuds viennent de la ligne n'est plus refusée (#368).
+- **Corrigé, optimiseur** : un `WHERE` à sous-requête reste au-dessus de la clause qui lie
+  ses variables (`MATCH (a)-[:R]->(b) WHERE EXISTS { (b)-[:S]->() }`).
+- **Corrigé, planificateur** : `WHERE COUNT { … }` confondait deux lignes externes
+  identiques. Une propriété de motif qui vient de la ligne (`MATCH (a)-[:R]->(b {x: c.x})`,
+  `a` et `c` déjà liés) trouve ses nœuds.
+- **Changement visible** : sur une variable NULL, `EXISTS { (b)-->() }` vaut faux et `COUNT`
+  vaut 0, comme pour tout autre motif ; ils valaient NULL, et `NOT EXISTS` perdait la ligne.
+- **Changement visible** : une compréhension de motif ne passe plus deux fois par la même
+  relation, comme un `MATCH` (#182).
+- **Reste ouvert** : `VALUE { … }` de GQL (#525).
+
 ### Atomicité des propriétés sous `kill -9` (obrain#164)
 
 - Un `SET` / `REMOVE` sur un nœud ou une arête EXISTANT, fait dans une

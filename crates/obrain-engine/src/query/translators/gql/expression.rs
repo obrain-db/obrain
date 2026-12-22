@@ -5,6 +5,19 @@ use super::*;
 
 impl GqlTranslator {
     pub(super) fn translate_expression(&self, expr: &ast::Expression) -> Result<LogicalExpression> {
+        // Un repérage ([`Self::translate_sur`]) signale une sous-requête sans la traduire.
+        if self.reperage.get().is_some()
+            && matches!(
+                expr,
+                ast::Expression::ExistsSubquery { .. }
+                    | ast::Expression::CountSubquery { .. }
+                    | ast::Expression::ValueSubquery { .. }
+                    | ast::Expression::PatternComprehension { .. }
+            )
+        {
+            self.reperage.set(Some(true));
+            return Ok(LogicalExpression::Literal(Value::Null));
+        }
         match expr {
             ast::Expression::Literal(lit) => Ok(self.translate_literal(lit)),
             ast::Expression::Variable(name) => Ok(LogicalExpression::Variable(name.clone())),
@@ -244,20 +257,23 @@ impl GqlTranslator {
                 where_clause,
                 projection,
             } => {
-                // Build a subplan from the pattern
-                let pattern_plan =
-                    self.translate_pattern_with_alias(pattern, None, None, PathMode::Walk)?;
-                // Apply optional WHERE filter
-                let subplan = if let Some(where_expr) = where_clause {
-                    let pred = self.translate_expression(where_expr)?;
-                    wrap_filter(pattern_plan, pred)
-                } else {
-                    pattern_plan
+                let condition = where_clause.as_deref();
+                let (seul, projete) =
+                    self.translate_comprehension(pattern, condition, projection, None)?;
+                // Toujours relevée : à côté d'elle, le planificateur n'a pas de
+                // semi-jointure.
+                let releve = self.releve.replace(true);
+                let depart = self.depart_externe(&seul, Some(&projete));
+                self.releve.set(releve);
+                let (subplan, projete) = match depart {
+                    Some(depart) => {
+                        self.translate_comprehension(pattern, condition, projection, Some(depart))?
+                    }
+                    None => (seul, projete),
                 };
-                let proj = self.translate_expression(projection)?;
                 Ok(LogicalExpression::PatternComprehension {
                     subplan: Box::new(subplan),
-                    projection: Box::new(proj),
+                    projection: Box::new(projete),
                 })
             }
         }

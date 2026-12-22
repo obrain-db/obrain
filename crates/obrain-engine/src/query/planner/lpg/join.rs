@@ -1,10 +1,22 @@
 //! Join, union, and distinct planning.
 
+use obrain_core::execution::operators::ParameterState;
+
+use super::genres::Noms;
 use super::{
-    ApplyOp, ApplyOperator, DistinctOp, Error, ExceptOp, HashJoinOperator, IntersectOp, JoinOp,
-    JoinType, LeapfrogJoinOperator, LogicalExpression, LogicalOperator, MultiWayJoinOp, Operator,
-    OtherwiseOp, PhysicalJoinType, Result, UnionOp, common,
+    ApplyOp, ApplyOperator, Arc, DistinctOp, Error, ExceptOp, HashJoinOperator, IntersectOp,
+    JoinOp, JoinType, LeapfrogJoinOperator, LogicalExpression, LogicalOperator, MultiWayJoinOp,
+    Operator, OtherwiseOp, PhysicalJoinType, Result, UnionOp, common,
 };
+
+/// Un sous-plan corrélé : lui, ses colonnes, l'état où l'`Apply` dépose les valeurs qu'il
+/// importe, et le rang de celles-ci dans la ligne externe.
+pub(super) type SousPlanCorrele = (
+    Box<dyn Operator>,
+    Vec<String>,
+    Arc<ParameterState>,
+    Vec<usize>,
+);
 
 impl super::Planner {
     /// ── CONTRÔLE DE L'EXPLOSION DES LIENS ────────────────────────────────
@@ -382,6 +394,66 @@ impl super::Planner {
         Ok(common::build_otherwise(left_op, right_op, columns))
     }
 
+    /// Planifie un sous-plan joué pour chaque ligne externe, dont il importe `importees`.
+    ///
+    /// `colonnes` et `dehors` : les colonnes de cette ligne, et ce que ses noms désignent.
+    /// Rend le sous-plan, ses colonnes, l'état où l'`Apply` déposera les valeurs, et leur
+    /// rang dans la ligne externe.
+    pub(super) fn plan_sous_plan_correle(
+        &self,
+        sous_plan: &LogicalOperator,
+        importees: &[String],
+        colonnes: &[String],
+        dehors: &Noms,
+    ) -> Result<SousPlanCorrele> {
+        let (importees, rangs) = Self::colonnes_importees(importees, colonnes)?;
+        let etat = Arc::new(ParameterState::new(importees));
+        // Ce qui l'entoure est rendu ensuite : un sous-plan peut en contenir un autre.
+        let etat_dessus = self.correlated_param_state.replace(Some(Arc::clone(&etat)));
+        let genres_dessus = self.genres_importes.replace(dehors.clone());
+        let planifie = self.plan_operator(sous_plan);
+        *self.genres_importes.borrow_mut() = genres_dessus;
+        *self.correlated_param_state.borrow_mut() = etat_dessus;
+        let (op, colonnes) = planifie?;
+        Ok((op, colonnes, etat, rangs))
+    }
+
+    /// Les colonnes de la ligne externe, `dehors`, qu'un sous-plan importe avec les variables
+    /// `importees`, et leur rang. Un chemin nommé n'a pas de colonne à son nom : il vient
+    /// avec celles qui le portent (`_path_length_p`, `_path_nodes_p`, `_path_edges_p`).
+    ///
+    /// # Errors
+    ///
+    /// Une variable n'a aucune colonne. La première la remplaçait : le sous-plan lisait
+    /// autre chose, sans erreur (obrain#525).
+    pub(super) fn colonnes_importees(
+        importees: &[String],
+        dehors: &[String],
+    ) -> Result<(Vec<String>, Vec<usize>)> {
+        let mut colonnes = Vec::with_capacity(importees.len());
+        let mut rangs = Vec::with_capacity(importees.len());
+        for variable in importees {
+            let avant = rangs.len();
+            for (rang, colonne) in dehors.iter().enumerate() {
+                let la_porte = colonne == variable
+                    || (colonne.strip_prefix("_path_"))
+                        .and_then(|reste| reste.split_once('_'))
+                        .is_some_and(|(_, chemin)| chemin == variable);
+                if la_porte && !colonnes.contains(colonne) {
+                    colonnes.push(colonne.clone());
+                    rangs.push(rang);
+                }
+            }
+            if rangs.len() == avant && !colonnes.contains(variable) {
+                return Err(Error::Internal(format!(
+                    "la ligne externe n'a pas la variable '{variable}', qu'une sous-requête \
+                     importe"
+                )));
+            }
+        }
+        Ok((colonnes, rangs))
+    }
+
     /// Plans an APPLY (lateral join) operator.
     ///
     /// When `shared_variables` is non-empty, creates a correlated Apply that
@@ -391,16 +463,13 @@ impl super::Planner {
 
         // Dans le sous-plan, un nom importé désigne ce qu'il désigne dehors.
         let dehors = self.genres_visibles(&apply.input);
-        let planifier_dedans = || {
-            let avant = self.genres_importes.replace(dehors);
-            let planifie = self.plan_operator(&apply.subplan);
-            *self.genres_importes.borrow_mut() = avant;
-            planifie
-        };
 
         if apply.shared_variables.is_empty() {
             // Uncorrelated Apply
-            let (inner_op, inner_columns) = planifier_dedans()?;
+            let avant = self.genres_importes.replace(dehors);
+            let planifie = self.plan_operator(&apply.subplan);
+            *self.genres_importes.borrow_mut() = avant;
+            let (inner_op, inner_columns) = planifie?;
             // Inner subquery RETURN materializes values (PropertyAccess, NodeResolve,
             // aggregates, etc.), so all its output columns are scalar.
             for col in &inner_columns {
@@ -423,26 +492,8 @@ impl super::Planner {
             apply.shared_variables.clone()
         };
 
-        // Correlated Apply: create shared ParameterState
-        let param_state = std::sync::Arc::new(
-            obrain_core::execution::operators::ParameterState::new(shared_vars.clone()),
-        );
-
-        // Find column indices for the shared variables in outer columns
-        let param_col_indices: Vec<usize> = shared_vars
-            .iter()
-            .map(|var| outer_columns.iter().position(|c| c == var).unwrap_or(0))
-            .collect();
-
-        // Set the parameter state so the inner plan's ParameterScan can find it,
-        // then give the enclosing one back: a sub-plan can hold another (`FOREACH`
-        // inside `CALL`, `FOREACH` inside `FOREACH`).
-        let dessus = self
-            .correlated_param_state
-            .replace(Some(std::sync::Arc::clone(&param_state)));
-        let planifie = planifier_dedans();
-        *self.correlated_param_state.borrow_mut() = dessus;
-        let (inner_op, inner_columns) = planifie?;
+        let (inner_op, inner_columns, param_state, param_col_indices) =
+            self.plan_sous_plan_correle(&apply.subplan, &shared_vars, &outer_columns, &dehors)?;
 
         // Inner subquery RETURN materializes values, so register as scalar
         // to prevent the outer RETURN from misinterpreting them as node IDs.
@@ -460,5 +511,33 @@ impl super::Planner {
             op = op.with_optional(inner_col_count);
         }
         Ok((Box::new(op), columns))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::query::planner::lpg::Planner;
+
+    /// Une variable importée a une colonne, ou plusieurs si c'est un chemin nommé ; sinon,
+    /// c'est une erreur, et non la première colonne.
+    #[test]
+    fn une_variable_importee_a_ses_colonnes_ou_est_refusee() {
+        let noms = |noms: &[&str]| noms.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let dehors = noms(&[
+            "a",
+            "_path_length_p",
+            "b",
+            "_path_nodes_p",
+            "_path_length_autre_p",
+        ]);
+        assert_eq!(
+            Planner::colonnes_importees(&noms(&["b", "p"]), &dehors).unwrap(),
+            (
+                noms(&["b", "_path_length_p", "_path_nodes_p"]),
+                vec![2, 1, 3]
+            )
+        );
+        let refus = Planner::colonnes_importees(&noms(&["b", "absente"]), &dehors).unwrap_err();
+        assert!(refus.to_string().contains("'absente'"), "{refus}");
     }
 }
