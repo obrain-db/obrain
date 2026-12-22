@@ -6047,6 +6047,44 @@ mod tests {
         );
     }
 
+    /// #499 E5, état AMBIGU (couverture ciblée des branches de restauration) :
+    /// le side-car antérieur a disparu (aucune ancre à rétablir), puis le
+    /// raccourcissement est refusé. La restauration échoue : le writer suit ses
+    /// pairs vers `nouvelle`, l'erreur le NOMME, rien n'est raccourci, et l'append
+    /// suivant est écrit sur la chaîne rouverte.
+    #[test]
+    fn restauration_impossible_suit_les_pairs_et_le_dit() {
+        let dir = tempdir().unwrap();
+        let wal = dir.path().join("w.wal");
+        let w = WalWriter::open(&wal, SyncMode::Never, ANCRE_INITIALE).unwrap();
+        w.coordination(CoordinationAppend::OAppend);
+        for n in 1..=3 {
+            w.append(sample(n, true)).unwrap();
+        }
+        let taille_avant = std::fs::metadata(&wal).unwrap().len();
+        std::fs::remove_file(chemin_ancre(&wal)).unwrap();
+        ECHEC_RACCOURCISSEMENT.with(|f| f.set(true));
+        let r = w.truncate();
+        ECHEC_RACCOURCISSEMENT.with(|f| f.set(false));
+        let texte = r.expect_err("raccourcissement refusé : erreur").to_string();
+        assert!(texte.contains("état ambigu"), "{texte}");
+        assert!(texte.contains("restauration de l'ancre échouée"), "{texte}");
+        assert_eq!(
+            std::fs::metadata(&wal).unwrap().len(),
+            taille_avant,
+            "rien n'est raccourci"
+        );
+        // Roll-forward : le side-car vaut `base + taille`, base = ANCRE_INITIALE.
+        assert_eq!(
+            lire_ancre_durable(&wal).map(|a| a.ancre),
+            Some(ANCRE_INITIALE + taille_avant),
+            "tous les écrivains partagent la nouvelle base"
+        );
+        w.append(sample(4, true))
+            .expect("la chaîne rouverte accepte l'append suivant");
+        assert!(std::fs::metadata(&wal).unwrap().len() > taille_avant);
+    }
+
     /// Contrôle : troncature réussie, mêmes instances et mêmes appends.
     #[test]
     fn e5_temoin_sans_echec_lsn_contigus_et_flux_ok() {

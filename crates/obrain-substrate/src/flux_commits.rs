@@ -1487,6 +1487,20 @@ mod tests {
         assert!(l.commits[1].proprietes.is_empty(), "SYSTEM : aucun indice");
     }
 
+    /// Couverture ciblée : un chemin SOUS UN FICHIER (ENOTDIR, ni « absent » ni
+    /// vide) remonte en erreur E/S nommée, jamais en « journal absent ».
+    #[test]
+    fn temoin_cible_chemin_sous_un_fichier_est_une_erreur_es() {
+        let td = tempfile::tempdir().unwrap();
+        let fichier = td.path().join("pas-un-repertoire");
+        std::fs::write(&fichier, b"x").unwrap();
+        let wal = fichier.join("substrate.wal");
+        match FluxCommits::new(&wal).lire(None) {
+            Err(ErreurFlux::Es { chemin, .. }) => assert_eq!(chemin, wal),
+            autre => panic!("E/S attendue : {autre:?}"),
+        }
+    }
+
     #[test]
     fn queue_incomplete_n_avance_pas() {
         let td = tempfile::tempdir().unwrap();
