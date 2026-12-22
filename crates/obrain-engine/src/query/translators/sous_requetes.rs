@@ -76,6 +76,29 @@ pub(crate) fn noms_cites_par(expression: &LogicalExpression, noms: &mut HashSet<
     }
 }
 
+/// Les nœuds et les relations que lient les motifs des sous-requêtes d'une expression. Celui
+/// que la ligne ne lie pas n'est qu'à elles.
+pub(crate) fn lies_par_les_sous_requetes(expression: &LogicalExpression) -> HashSet<String> {
+    fn ajouter(corps: &LogicalOperator, noms: &mut HashSet<String>) {
+        noms.extend(
+            (visible_variables(corps).into_iter())
+                .filter(|(_, genre)| matches!(genre, VariableKind::Node | VariableKind::Edge))
+                .map(|(nom, _)| nom),
+        );
+        for (emboitee, _) in corps.expressions().into_iter().flat_map(sous_requetes) {
+            ajouter(emboitee, noms);
+        }
+        for entree in corps.children() {
+            ajouter(entree, noms);
+        }
+    }
+    let mut noms = HashSet::new();
+    for (corps, _) in sous_requetes(expression) {
+        ajouter(corps, &mut noms);
+    }
+    noms
+}
+
 /// Le plan d'une sous-requête, et ce qu'elle calcule en plus de lui : la projection d'une
 /// compréhension de motif.
 type SousRequete<'a> = (&'a LogicalOperator, Option<&'a LogicalExpression>);
