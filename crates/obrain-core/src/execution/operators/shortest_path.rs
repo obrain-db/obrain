@@ -1,21 +1,25 @@
-//! Shortest path operator for finding paths between nodes.
+//! Plus courts chemins entre deux nœuds de chaque ligne.
 //!
-//! This operator computes shortest paths between source and target nodes
-//! using BFS for unweighted graphs.
+//! La recherche part des deux bouts, niveau par niveau, et s'arrête au premier nœud que les
+//! deux côtés atteignent. Une ligne sans chemin ne ressort pas : c'est un `MATCH`. Le NULL
+//! d'un `OPTIONAL MATCH` vient de sa jointure externe.
 
-use super::{Operator, OperatorResult};
+use super::variable_length_expand::{Vue, relations_visibles};
+use super::{Operator, OperatorError, OperatorResult};
 use crate::execution::chunk::DataChunkBuilder;
 use crate::graph::Direction;
 use crate::graph::GraphStore;
-use obrain_common::types::{LogicalType, NodeId, Value};
+use hashbrown::hash_map::Entry;
+use obrain_common::types::{EdgeId, EpochId, LogicalType, NodeId, TransactionId, Value};
+use obrain_common::utils::cancel::Vigie;
 use obrain_common::utils::hash::FxHashMap;
-use std::collections::VecDeque;
 use std::sync::Arc;
 
 /// Operator that finds shortest paths between source and target nodes.
 ///
-/// For each input row containing source and target nodes, this operator
-/// computes the shortest path and outputs the path as a value.
+/// For each input row, it outputs the row once per path, with four more columns: the
+/// length, the nodes, the edges, and the path itself (like a named variable-length pattern).
+/// A row without a path is dropped.
 pub struct ShortestPathOperator {
     /// The graph store.
     store: Arc<dyn GraphStore>,
@@ -31,12 +35,93 @@ pub struct ShortestPathOperator {
     direction: Direction,
     /// Whether to find all shortest paths (vs. just one).
     all_paths: bool,
-    /// Whether the operator has been exhausted.
-    exhausted: bool,
+    /// Longueur minimale : 0 accepte le chemin vide, d'un nœud à lui-même.
+    min_hops: u32,
+    /// Longueur maximale (`None` : pas de borne).
+    max_hops: Option<u32>,
+    /// Ce que la requête voit du store.
+    vue: Vue,
+}
+
+/// Un chemin : ses nœuds, et la relation entre chacun et le suivant.
+#[derive(Clone)]
+struct Chemin {
+    noeuds: Vec<NodeId>,
+    aretes: Vec<EdgeId>,
+}
+
+impl Chemin {
+    fn vide(noeud: NodeId) -> Self {
+        Self {
+            noeuds: vec![noeud],
+            aretes: Vec::new(),
+        }
+    }
+
+    fn prolonge(mut self, saut: Saut) -> Self {
+        self.noeuds.push(saut.avant);
+        self.aretes.push(saut.arete);
+        self
+    }
+}
+
+/// Le dernier saut d'un plus court chemin vers un nœud.
+#[derive(Clone, Copy)]
+struct Saut {
+    avant: NodeId,
+    arete: EdgeId,
+    /// Un autre dernier saut, vers le même nœud, d'un chemin de même longueur.
+    autre: Option<usize>,
+}
+
+/// Un côté de la recherche : les nœuds atteints depuis un des deux bouts.
+struct Cote {
+    direction: Direction,
+    /// Les nœuds atteints au dernier niveau.
+    bord: Vec<NodeId>,
+    profondeur: u32,
+    /// Pour chaque nœud atteint, sa profondeur et le rang de son dernier saut (aucun pour le
+    /// bout lui-même).
+    atteints: FxHashMap<NodeId, (u32, Option<usize>)>,
+    sauts: Vec<Saut>,
+}
+
+impl Cote {
+    fn depuis(bout: NodeId, direction: Direction) -> Self {
+        Self {
+            direction,
+            bord: vec![bout],
+            profondeur: 0,
+            atteints: FxHashMap::from_iter([(bout, (0, None))]),
+            sauts: Vec::new(),
+        }
+    }
+
+    /// Les plus courts chemins de `noeud`, atteint, jusqu'au bout de ce côté.
+    fn moities(&self, noeud: NodeId) -> Vec<Chemin> {
+        let mut moities = vec![Chemin::vide(noeud)];
+        for _ in 0..self.atteints[&noeud].0 {
+            let mut plus_longues = Vec::with_capacity(moities.len());
+            for moitie in moities {
+                let dernier = moitie.noeuds[moitie.noeuds.len() - 1];
+                let mut rang = self.atteints[&dernier].1;
+                while let Some(saut) = rang.map(|rang| self.sauts[rang]) {
+                    rang = saut.autre;
+                    if rang.is_none() {
+                        plus_longues.push(moitie.prolonge(saut));
+                        break;
+                    }
+                    plus_longues.push(moitie.clone().prolonge(saut));
+                }
+            }
+            moities = plus_longues;
+        }
+        moities
+    }
 }
 
 impl ShortestPathOperator {
-    /// Creates a new shortest path operator.
+    /// Creates a new shortest path operator. By default, one path of at least one edge.
     pub fn new(
         store: Arc<dyn GraphStore>,
         input: Box<dyn Operator>,
@@ -53,362 +138,229 @@ impl ShortestPathOperator {
             edge_types,
             direction,
             all_paths: false,
-            exhausted: false,
+            min_hops: 1,
+            max_hops: None,
+            vue: Vue::default(),
         }
     }
 
     /// Sets whether to find all shortest paths.
+    #[must_use]
     pub fn with_all_paths(mut self, all_paths: bool) -> Self {
         self.all_paths = all_paths;
         self
     }
 
-    /// Finds the shortest path between source and target using BFS.
-    /// Returns the path length (number of edges).
-    fn find_shortest_path(&self, source: NodeId, target: NodeId) -> Option<i64> {
-        if source == target {
-            return Some(0);
-        }
-
-        let mut visited: FxHashMap<NodeId, i64> = FxHashMap::default();
-        let mut queue: VecDeque<(NodeId, i64)> = VecDeque::new();
-
-        visited.insert(source, 0);
-        queue.push_back((source, 0));
-
-        while let Some((current, depth)) = queue.pop_front() {
-            // Get neighbors based on direction
-            let neighbors = self.get_neighbors(current);
-
-            for neighbor in neighbors {
-                if neighbor == target {
-                    return Some(depth + 1);
-                }
-
-                if !visited.contains_key(&neighbor) {
-                    visited.insert(neighbor, depth + 1);
-                    queue.push_back((neighbor, depth + 1));
-                }
-            }
-        }
-
-        None // No path found
+    /// Les bornes de longueur du motif. `min_hops` vaut 0 ou 1 : le plus court chemin d'au
+    /// moins deux relations n'est pas un plus court chemin.
+    #[must_use]
+    pub fn with_hops(mut self, min_hops: u32, max_hops: Option<u32>) -> Self {
+        self.min_hops = min_hops;
+        self.max_hops = max_hops;
+        self
     }
 
-    /// Finds all shortest paths between source and target using BFS.
-    /// Returns a vector of path lengths (all will be the same minimum length).
-    /// For allShortestPaths, we return the count of paths with minimum length.
-    fn find_all_shortest_paths(&self, source: NodeId, target: NodeId) -> Vec<i64> {
-        if source == target {
-            return vec![0];
-        }
-
-        // BFS that tracks number of paths to each node at each depth
-        let mut distances: FxHashMap<NodeId, i64> = FxHashMap::default();
-        let mut path_counts: FxHashMap<NodeId, usize> = FxHashMap::default();
-        let mut queue: VecDeque<NodeId> = VecDeque::new();
-
-        distances.insert(source, 0);
-        path_counts.insert(source, 1);
-        queue.push_back(source);
-
-        let mut target_depth: Option<i64> = None;
-        let mut target_path_count = 0;
-
-        while let Some(current) = queue.pop_front() {
-            let current_depth = *distances
-                .get(&current)
-                .expect("BFS: node dequeued has distance");
-            let current_paths = *path_counts
-                .get(&current)
-                .expect("BFS: node dequeued has path count");
-
-            // If we've found target and we're past its depth, stop
-            if let Some(td) = target_depth
-                && current_depth >= td
-            {
-                continue;
-            }
-
-            for neighbor in self.get_neighbors(current) {
-                let new_depth = current_depth + 1;
-
-                if neighbor == target {
-                    // Found target
-                    if target_depth.is_none() {
-                        target_depth = Some(new_depth);
-                        target_path_count = current_paths;
-                    } else if Some(new_depth) == target_depth {
-                        target_path_count += current_paths;
-                    }
-                    continue;
-                }
-
-                // If not visited or same depth (for counting all paths)
-                if let Some(&existing_depth) = distances.get(&neighbor) {
-                    if existing_depth == new_depth {
-                        // Same depth, add to path count
-                        *path_counts
-                            .get_mut(&neighbor)
-                            .expect("BFS: neighbor has path count at same depth") += current_paths;
-                    }
-                    // If existing_depth < new_depth, skip (already processed at shorter distance)
-                } else {
-                    // New node
-                    distances.insert(neighbor, new_depth);
-                    path_counts.insert(neighbor, current_paths);
-                    queue.push_back(neighbor);
-                }
-            }
-        }
-
-        // Return one entry per path
-        if let Some(depth) = target_depth {
-            vec![depth; target_path_count]
-        } else {
-            vec![]
-        }
+    /// Sets the transaction context for MVCC visibility.
+    #[must_use]
+    pub fn with_transaction_context(
+        mut self,
+        epoch: EpochId,
+        transaction_id: Option<TransactionId>,
+    ) -> Self {
+        self.vue.epoque = Some(epoch);
+        self.vue.transaction = transaction_id;
+        self
     }
 
-    /// Gets neighbors of a node in a specific direction, respecting edge type filter.
-    ///
-    /// This is the direction-parameterized variant used by bidirectional BFS
-    /// to traverse the forward and backward frontiers independently.
-    fn get_neighbors_directed(&self, node: NodeId, direction: Direction) -> Vec<NodeId> {
-        self.store
-            .edges_from(node, direction)
-            .into_iter()
-            .filter(|(_target, edge_id)| {
-                if self.edge_types.is_empty() {
-                    true
-                } else if let Some(actual_type) = self.store.edge_type(*edge_id) {
-                    self.edge_types
-                        .iter()
-                        .any(|t| actual_type.as_str().eq_ignore_ascii_case(t.as_str()))
-                } else {
-                    false
-                }
-            })
-            .map(|(target, _)| target)
-            .collect()
+    /// Marks this operator as read-only, enabling the unversioned visibility checks.
+    #[must_use]
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.vue.lecture_seule = read_only;
+        self
     }
 
-    /// Gets neighbors of a node respecting edge type filter and direction.
-    fn get_neighbors(&self, node: NodeId) -> Vec<NodeId> {
-        self.get_neighbors_directed(node, self.direction)
-    }
-
-    /// Finds shortest path using bidirectional BFS.
-    ///
-    /// Maintains forward and backward frontiers, alternating expansion of the
-    /// smaller one. When a node is found in both visited sets, the shortest
-    /// path is `forward_depth + backward_depth`. This reduces the search space
-    /// from O(b^d) to O(b^(d/2)) where b is the branching factor and d is
-    /// the path length.
-    ///
-    /// Falls back to unidirectional BFS if backward adjacency is unavailable.
-    fn find_shortest_path_bidirectional(&self, source: NodeId, target: NodeId) -> Option<i64> {
-        if source == target {
-            return Some(0);
+    /// Le plus court chemin de `source` à `cible`, tous s'il faut les donner tous, aucun
+    /// s'il n'y en a pas dans les bornes.
+    fn chercher(&self, source: NodeId, cible: NodeId) -> Result<Vec<Chemin>, OperatorError> {
+        if source == cible {
+            let vide = (self.min_hops == 0).then(|| Chemin::vide(source));
+            return Ok(vide.into_iter().collect());
         }
-
-        // Fall back to unidirectional if backward adjacency is unavailable
-        if !self.store.has_backward_adjacency() {
-            return self.find_shortest_path(source, target);
-        }
-
-        let reverse_dir = self.direction.reverse();
-
-        // Forward BFS state
-        let mut forward_visited: FxHashMap<NodeId, i64> = FxHashMap::default();
-        let mut forward_queue: VecDeque<(NodeId, i64)> = VecDeque::new();
-        forward_visited.insert(source, 0);
-        forward_queue.push_back((source, 0));
-
-        // Backward BFS state
-        let mut backward_visited: FxHashMap<NodeId, i64> = FxHashMap::default();
-        let mut backward_queue: VecDeque<(NodeId, i64)> = VecDeque::new();
-        backward_visited.insert(target, 0);
-        backward_queue.push_back((target, 0));
-
-        // Best known path length (upper bound)
-        let mut best: Option<i64> = None;
-
-        loop {
-            // Decide which frontier to expand, or stop
-            let expand_forward = match (forward_queue.front(), backward_queue.front()) {
-                (Some(_), Some(_)) => forward_queue.len() <= backward_queue.len(),
-                (Some(_), None) => true,
-                (None, Some(_)) => false,
-                (None, None) => break,
-            };
-
-            if expand_forward {
-                let Some((current, depth)) = forward_queue.pop_front() else {
-                    break;
-                };
-
-                // If this depth alone exceeds best, this frontier is exhausted
-                if let Some(b) = best
-                    && depth + 1 > b
-                {
-                    // Clear the queue; no further expansion can improve
-                    forward_queue.clear();
-                    continue;
-                }
-
-                for neighbor in self.get_neighbors_directed(current, self.direction) {
-                    let new_depth = depth + 1;
-
-                    // Check if backward frontier already visited this node
-                    if let Some(&backward_depth) = backward_visited.get(&neighbor) {
-                        let total = new_depth + backward_depth;
-                        best = Some(best.map_or(total, |b: i64| b.min(total)));
-                    }
-
-                    if !forward_visited.contains_key(&neighbor) {
-                        forward_visited.insert(neighbor, new_depth);
-                        if best.is_none_or(|b| new_depth < b) {
-                            forward_queue.push_back((neighbor, new_depth));
-                        }
-                    }
-                }
+        let max = self.max_hops.unwrap_or(u32::MAX);
+        let a_rebours = self.store.has_backward_adjacency();
+        let mut devant = Cote::depuis(source, self.direction);
+        let mut derriere = Cote::depuis(cible, self.direction.reverse());
+        let mut vigie = Vigie::avec_intervalle(256);
+        // Aucun nœud n'est atteint des deux côtés : tout chemin est plus long que la somme
+        // des deux profondeurs.
+        while devant.profondeur.saturating_add(derriere.profondeur) < max {
+            let (cote, autre) = if !a_rebours || devant.bord.len() <= derriere.bord.len() {
+                (&mut devant, &derriere)
             } else {
-                let Some((current, depth)) = backward_queue.pop_front() else {
-                    break;
-                };
+                (&mut derriere, &devant)
+            };
+            // Ce côté a tout atteint, sans l'autre bout.
+            if cote.bord.is_empty() {
+                break;
+            }
+            let rencontres = self.avancer(cote, autre, &mut vigie)?;
+            if !rencontres.is_empty() {
+                return Ok(Self::joindre(&devant, &derriere, &rencontres));
+            }
+        }
+        Ok(Vec::new())
+    }
 
-                if let Some(b) = best
-                    && depth + 1 > b
-                {
-                    backward_queue.clear();
-                    continue;
-                }
-
-                for neighbor in self.get_neighbors_directed(current, reverse_dir) {
-                    let new_depth = depth + 1;
-
-                    // Check if forward frontier already visited this node
-                    if let Some(&forward_depth) = forward_visited.get(&neighbor) {
-                        let total = forward_depth + new_depth;
-                        best = Some(best.map_or(total, |b: i64| b.min(total)));
-                    }
-
-                    if !backward_visited.contains_key(&neighbor) {
-                        backward_visited.insert(neighbor, new_depth);
-                        if best.is_none_or(|b| new_depth < b) {
-                            backward_queue.push_back((neighbor, new_depth));
+    /// Avance `cote` d'un niveau. Rend les nœuds qu'il atteint et que `autre` a atteints :
+    /// les plus courts chemins passent par eux.
+    fn avancer(
+        &self,
+        cote: &mut Cote,
+        autre: &Cote,
+        vigie: &mut Vigie,
+    ) -> Result<Vec<NodeId>, OperatorError> {
+        cote.profondeur += 1;
+        let mut rencontres = Vec::new();
+        for avant in std::mem::take(&mut cote.bord) {
+            vigie.tick()?;
+            let relations = relations_visibles(
+                self.store.as_ref(),
+                avant,
+                cote.direction,
+                &self.edge_types,
+                &self.vue,
+            );
+            for (noeud, arete) in relations {
+                let rang = cote.sauts.len();
+                let precedent = match cote.atteints.entry(noeud) {
+                    Entry::Vacant(place) => {
+                        place.insert((cote.profondeur, Some(rang)));
+                        cote.bord.push(noeud);
+                        if autre.atteints.contains_key(&noeud) {
+                            rencontres.push(noeud);
                         }
+                        None
                     }
+                    Entry::Occupied(mut place)
+                        if self.all_paths && place.get().0 == cote.profondeur =>
+                    {
+                        place.insert((cote.profondeur, Some(rang))).1
+                    }
+                    Entry::Occupied(_) => continue,
+                };
+                cote.sauts.push(Saut {
+                    avant,
+                    arete,
+                    autre: precedent,
+                });
+                if !self.all_paths && !rencontres.is_empty() {
+                    return Ok(rencontres);
                 }
             }
         }
+        Ok(rencontres)
+    }
 
-        best
+    /// Les chemins de la source à la cible qui passent par un des nœuds de `rencontres`.
+    fn joindre(devant: &Cote, derriere: &Cote, rencontres: &[NodeId]) -> Vec<Chemin> {
+        let mut chemins = Vec::new();
+        for &noeud in rencontres {
+            let fins = derriere.moities(noeud);
+            for debut in devant.moities(noeud) {
+                chemins.extend(fins.iter().map(|fin| {
+                    Chemin {
+                        noeuds: (debut.noeuds.iter().rev())
+                            .chain(&fin.noeuds[1..])
+                            .copied()
+                            .collect(),
+                        aretes: (debut.aretes.iter().rev())
+                            .chain(&fin.aretes)
+                            .copied()
+                            .collect(),
+                    }
+                }));
+            }
+        }
+        chemins
     }
 }
 
 impl Operator for ShortestPathOperator {
     fn next(&mut self) -> OperatorResult {
-        if self.exhausted {
-            return Ok(None);
-        }
+        while let Some(input_chunk) = self.input.next()? {
+            super::verifier_annulation()?;
+            let num_input_cols = input_chunk.column_count();
+            let mut output_schema: Vec<LogicalType> = (0..num_input_cols)
+                .map(|i| {
+                    input_chunk
+                        .column(i)
+                        .map_or(LogicalType::Any, |c| c.data_type().clone())
+                })
+                .collect();
+            // Longueur, nœuds, relations, chemin.
+            output_schema.extend([
+                LogicalType::Int64,
+                LogicalType::Any,
+                LogicalType::Any,
+                LogicalType::Any,
+            ]);
+            let mut builder =
+                DataChunkBuilder::with_capacity(&output_schema, input_chunk.row_count());
 
-        // Get input chunk
-        let Some(input_chunk) = self.input.next()? else {
-            self.exhausted = true;
-            return Ok(None);
-        };
-
-        // Build output: input columns + path length
-        let num_input_cols = input_chunk.column_count();
-        let mut output_schema: Vec<LogicalType> = (0..num_input_cols)
-            .map(|i| {
-                input_chunk
-                    .column(i)
-                    .map_or(LogicalType::Any, |c| c.data_type().clone())
-            })
-            .collect();
-        output_schema.push(LogicalType::Any); // Path column (stores length as int)
-
-        // For allShortestPaths, we may need more rows than input
-        let initial_capacity = if self.all_paths {
-            input_chunk.row_count() * 4 // Estimate 4x for multiple paths
-        } else {
-            input_chunk.row_count()
-        };
-        let mut builder = DataChunkBuilder::with_capacity(&output_schema, initial_capacity);
-
-        for row in input_chunk.selected_indices() {
-            // Get source and target nodes
-            let source = input_chunk
-                .column(self.source_column)
-                .and_then(|c| c.get_node_id(row));
-            let target = input_chunk
-                .column(self.target_column)
-                .and_then(|c| c.get_node_id(row));
-
-            // Compute shortest path(s)
-            let path_lengths: Vec<Option<i64>> = match (source, target) {
-                (Some(s), Some(t)) => {
-                    if self.all_paths {
-                        let paths = self.find_all_shortest_paths(s, t);
-                        if paths.is_empty() {
-                            vec![None] // No path found, still output one row with null
-                        } else {
-                            paths.into_iter().map(Some).collect()
-                        }
-                    } else {
-                        // Use bidirectional BFS when possible (single shortest path)
-                        vec![self.find_shortest_path_bidirectional(s, t)]
-                    }
-                }
-                _ => vec![None],
-            };
-
-            // Output one row per path
-            for path_length in path_lengths {
-                // Copy input columns
-                for col_idx in 0..num_input_cols {
-                    if let Some(in_col) = input_chunk.column(col_idx)
-                        && let Some(out_col) = builder.column_mut(col_idx)
-                    {
-                        if let Some(node_id) = in_col.get_node_id(row) {
-                            out_col.push_node_id(node_id);
-                        } else if let Some(edge_id) = in_col.get_edge_id(row) {
-                            out_col.push_edge_id(edge_id);
-                        } else if let Some(value) = in_col.get_value(row) {
-                            out_col.push_value(value);
-                        } else {
-                            out_col.push_value(Value::Null);
+            for row in input_chunk.selected_indices() {
+                let noeud_de =
+                    |colonne: usize| input_chunk.column(colonne).and_then(|c| c.get_node_id(row));
+                let (Some(source), Some(cible)) =
+                    (noeud_de(self.source_column), noeud_de(self.target_column))
+                else {
+                    continue;
+                };
+                for chemin in self.chercher(source, cible)? {
+                    for col_idx in 0..num_input_cols {
+                        if let Some(in_col) = input_chunk.column(col_idx)
+                            && let Some(out_col) = builder.column_mut(col_idx)
+                        {
+                            if let Some(node_id) = in_col.get_node_id(row) {
+                                out_col.push_node_id(node_id);
+                            } else if let Some(edge_id) = in_col.get_edge_id(row) {
+                                out_col.push_edge_id(edge_id);
+                            } else {
+                                out_col.push_value(in_col.get_value(row).unwrap_or(Value::Null));
+                            }
                         }
                     }
-                }
-
-                // Add path length column
-                if let Some(out_col) = builder.column_mut(num_input_cols) {
-                    match path_length {
-                        Some(len) => out_col.push_value(Value::Int64(len)),
-                        None => out_col.push_value(Value::Null),
+                    let longueur = Value::Int64(chemin.aretes.len() as i64);
+                    let nodes: Arc<[Value]> = (chemin.noeuds.iter())
+                        .map(|n| Value::Int64(n.0 as i64))
+                        .collect();
+                    let edges: Arc<[Value]> = (chemin.aretes.iter())
+                        .map(|a| Value::Int64(a.0 as i64))
+                        .collect();
+                    let du_chemin = [
+                        longueur,
+                        Value::List(Arc::clone(&nodes)),
+                        Value::List(Arc::clone(&edges)),
+                        Value::Path { nodes, edges },
+                    ];
+                    for (rang, valeur) in du_chemin.into_iter().enumerate() {
+                        if let Some(out_col) = builder.column_mut(num_input_cols + rang) {
+                            out_col.push_value(valeur);
+                        }
                     }
+                    builder.advance_row();
                 }
+            }
 
-                builder.advance_row();
+            let chunk = builder.finish();
+            if chunk.row_count() > 0 {
+                return Ok(Some(chunk));
             }
         }
-
-        let chunk = builder.finish();
-        if chunk.row_count() > 0 {
-            Ok(Some(chunk))
-        } else {
-            self.exhausted = true;
-            Ok(None)
-        }
+        Ok(None)
     }
 
     fn reset(&mut self) {
         self.input.reset();
-        self.exhausted = false;
     }
 
     fn name(&self) -> &'static str {

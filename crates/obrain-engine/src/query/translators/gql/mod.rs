@@ -10,10 +10,10 @@ use obrain_core::execution::operators::AggregateSemantics;
 use std::collections::{HashMap, HashSet};
 
 use super::common::{
-    AggregateItem, VariableKind, build_left_join_with_predicates, check_bound_kind,
-    combine_with_and, finalize_aggregate_projection, is_aggregate_function, is_binary_set_function,
-    to_aggregate_function, unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter,
-    wrap_limit, wrap_return, wrap_skip, wrap_sort,
+    AggregateItem, VariableKind, bornes_du_plus_court_chemin, build_left_join_with_predicates,
+    check_bound_kind, combine_with_and, finalize_aggregate_projection, is_aggregate_function,
+    is_binary_set_function, to_aggregate_function, unicite_a_confronter, visible_variables,
+    wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
 use crate::query::plan::{
     self as plan, AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp,
@@ -1752,10 +1752,15 @@ impl GqlTranslator {
             // de la variable liée ou s'y ferme : coût du voisinage, pas d'un
             // balayage) ; sinon il est traduit seul et joint sur les variables
             // partagées. Sans variable partagée : chaîné (produit).
+            // Un plus court chemin réutilise ses deux bouts déjà liés. Traduit seul, il se
+            // cherchait entre tous les nœuds (obrain#531).
+            let plus_court = use_shortest || aliased_pattern.path_function.is_some();
             let chainable = shared.is_empty()
-                || (aliased_pattern.path_function.is_none()
-                    && !use_shortest
-                    && Self::can_anchor(&aliased_pattern.pattern, &bound));
+                || if plus_court {
+                    Self::partage_ses_seuls_bouts(&aliased_pattern.pattern, &shared)
+                } else {
+                    Self::can_anchor(&aliased_pattern.pattern, &bound)
+                };
             let pattern_input = if chainable { plan.take() } else { None };
 
             let pattern_plan = if let Some(path_function) = &aliased_pattern.path_function {
@@ -2183,6 +2188,20 @@ impl GqlTranslator {
         }
     }
 
+    /// Vrai si `pattern` ne partage que ses deux nœuds de bout avec ce qui précède.
+    fn partage_ses_seuls_bouts(pattern: &ast::Pattern, partagees: &[String]) -> bool {
+        let ast::Pattern::Path(path) = pattern else {
+            return false;
+        };
+        let bouts = [
+            path.source.variable.as_ref(),
+            path.edges
+                .last()
+                .and_then(|edge| edge.target.variable.as_ref()),
+        ];
+        partagees.iter().all(|nom| bouts.contains(&Some(nom)))
+    }
+
     /// Translates a shortestPath pattern into a logical operator.
     fn translate_shortest_path(
         &self,
@@ -2191,71 +2210,55 @@ impl GqlTranslator {
         path_function: ast::PathFunction,
         input: Option<LogicalOperator>,
     ) -> Result<LogicalOperator> {
-        // Extract source and target from the pattern
-        let (source_node, target_node, edge_types, direction) = match pattern {
-            ast::Pattern::Path(path) => {
-                let target_node = if let Some(edge) = path.edges.last() {
-                    &edge.target
-                } else {
-                    return Err(Error::Query(QueryError::new(
-                        QueryErrorKind::Semantic,
-                        "shortestPath requires a path pattern",
-                    )));
-                };
-                let edge_types = path
-                    .edges
-                    .first()
-                    .map(|e| e.types.clone())
-                    .unwrap_or_default();
-                let direction =
-                    path.edges
-                        .first()
-                        .map_or(ExpandDirection::Both, |e| match e.direction {
-                            ast::EdgeDirection::Outgoing => ExpandDirection::Outgoing,
-                            ast::EdgeDirection::Incoming => ExpandDirection::Incoming,
-                            ast::EdgeDirection::Undirected => ExpandDirection::Both,
-                        });
-                (&path.source, target_node, edge_types, direction)
-            }
-            ast::Pattern::Node(_)
-            | ast::Pattern::Quantified { .. }
-            | ast::Pattern::Union(_)
-            | ast::Pattern::MultisetUnion(_) => {
-                return Err(Error::Query(QueryError::new(
-                    QueryErrorKind::Semantic,
-                    "shortestPath requires a simple path pattern",
-                )));
-            }
+        let ast::Pattern::Path(path) = pattern else {
+            return Err(Error::Query(QueryError::new(
+                QueryErrorKind::Semantic,
+                "shortestPath requires a simple path pattern",
+            )));
         };
-
-        // Get variable names
-        let source_var = source_node
-            .variable
-            .clone()
-            .unwrap_or_else(|| format!("_anon_{}", rand_id()));
-        let target_var = target_node
-            .variable
-            .clone()
-            .unwrap_or_else(|| format!("_anon_{}", rand_id()));
+        let (min_hops, max_hops) = match path.edges.first() {
+            Some(edge) if edge.min_hops.is_some() || edge.max_hops.is_some() => {
+                (edge.min_hops.unwrap_or(1), edge.max_hops)
+            }
+            _ => (1, Some(1)),
+        };
+        let conditionnee = (path.edges.iter()).any(|edge| {
+            !edge.properties.is_empty() || edge.where_clause.is_some() || edge.questioned
+        });
+        let (min_hops, max_hops) =
+            bornes_du_plus_court_chemin(path.edges.len(), conditionnee, min_hops, max_hops)?;
+        let edge = &path.edges[0];
+        let nomme = |node: &ast::NodePattern| {
+            let mut node = node.clone();
+            let variable = node
+                .variable
+                .get_or_insert_with(|| format!("_anon_{}", rand_id()))
+                .clone();
+            (node, variable)
+        };
+        let (source_node, source_var) = nomme(&path.source);
+        let (target_node, target_var) = nomme(&edge.target);
 
         // For shortestPath, we need to scan source and target nodes separately
         // (not expand between them - the ShortestPathOperator will find the path)
-
-        // Scan source node first
-        let source_plan = self.translate_node_pattern(source_node, input)?;
-
-        // Scan target node (cross-product with source)
-        let target_plan = self.translate_node_pattern(target_node, Some(source_plan))?;
+        let source_plan = self.translate_node_pattern(&source_node, input)?;
+        let target_plan = self.translate_node_pattern(&target_node, Some(source_plan))?;
 
         // Wrap with ShortestPath operator
         Ok(LogicalOperator::ShortestPath(ShortestPathOp {
             input: Box::new(target_plan),
             source_var,
             target_var,
-            edge_types,
-            direction,
+            edge_types: edge.types.clone(),
+            direction: match edge.direction {
+                ast::EdgeDirection::Outgoing => ExpandDirection::Outgoing,
+                ast::EdgeDirection::Incoming => ExpandDirection::Incoming,
+                ast::EdgeDirection::Undirected => ExpandDirection::Both,
+            },
             path_alias: alias.unwrap_or("_path").to_string(),
             all_paths: matches!(path_function, ast::PathFunction::AllShortestPaths),
+            min_hops,
+            max_hops,
         }))
     }
 

@@ -545,27 +545,7 @@ impl Binder {
                         " (target in shortestPath)",
                     ));
                 }
-                // Add the path alias variable to the context
-                self.context.add_variable(
-                    sp.path_alias.clone(),
-                    VariableInfo {
-                        name: sp.path_alias.clone(),
-                        data_type: LogicalType::Any, // Path is a complex type
-                        is_node: false,
-                        is_edge: false,
-                    },
-                );
-                // Also add the path length variable for length(p) calls
-                let path_length_var = format!("_path_length_{}", sp.path_alias);
-                self.context.add_variable(
-                    path_length_var.clone(),
-                    VariableInfo {
-                        name: path_length_var,
-                        data_type: LogicalType::Int64,
-                        is_node: false,
-                        is_edge: false,
-                    },
-                );
+                self.declarer_un_chemin(&sp.path_alias);
                 Ok(())
             }
             // SPARQL Update operators - these don't require variable binding
@@ -830,52 +810,31 @@ impl Binder {
 
         // Add path variables for variable-length paths
         if let Some(ref path_alias) = expand.path_alias {
-            // Register the path variable itself (e.g. p in MATCH p=...)
+            self.declarer_un_chemin(path_alias);
+        }
+
+        Ok(())
+    }
+
+    /// Déclare un chemin nommé et les colonnes qui le portent : `length(p)`, `nodes(p)` et
+    /// `edges(p)` se lisent dans les leurs.
+    fn declarer_un_chemin(&mut self, alias: &str) {
+        for (nom, data_type) in [
+            (alias.to_string(), LogicalType::Any),
+            (format!("_path_length_{alias}"), LogicalType::Int64),
+            (format!("_path_nodes_{alias}"), LogicalType::Any),
+            (format!("_path_edges_{alias}"), LogicalType::Any),
+        ] {
             self.context.add_variable(
-                path_alias.clone(),
+                nom.clone(),
                 VariableInfo {
-                    name: path_alias.clone(),
-                    data_type: LogicalType::Any,
-                    is_node: false,
-                    is_edge: false,
-                },
-            );
-            // length(p) → _path_length_p
-            let path_length_var = format!("_path_length_{}", path_alias);
-            self.context.add_variable(
-                path_length_var.clone(),
-                VariableInfo {
-                    name: path_length_var,
-                    data_type: LogicalType::Int64,
-                    is_node: false,
-                    is_edge: false,
-                },
-            );
-            // nodes(p) → _path_nodes_p
-            let path_nodes_var = format!("_path_nodes_{}", path_alias);
-            self.context.add_variable(
-                path_nodes_var.clone(),
-                VariableInfo {
-                    name: path_nodes_var,
-                    data_type: LogicalType::Any,
-                    is_node: false,
-                    is_edge: false,
-                },
-            );
-            // edges(p) → _path_edges_p
-            let path_edges_var = format!("_path_edges_{}", path_alias);
-            self.context.add_variable(
-                path_edges_var.clone(),
-                VariableInfo {
-                    name: path_edges_var,
-                    data_type: LogicalType::Any,
+                    name: nom,
+                    data_type,
                     is_node: false,
                     is_edge: false,
                 },
             );
         }
-
-        Ok(())
     }
 
     /// Binds a filter operator.
@@ -2003,6 +1962,8 @@ mod tests {
             direction: ExpandDirection::Both,
             path_alias: "p".to_string(),
             all_paths: false,
+            min_hops: 1,
+            max_hops: None,
         }));
 
         let mut binder = Binder::new();
@@ -2040,15 +2001,16 @@ mod tests {
             direction: ExpandDirection::Outgoing,
             path_alias: "p".to_string(),
             all_paths: false,
+            min_hops: 1,
+            max_hops: None,
         }));
 
         let mut binder = Binder::new();
         let ctx = binder.bind(&plan).unwrap();
         assert!(ctx.contains("p"), "Path alias should be bound");
-        assert!(
-            ctx.contains("_path_length_p"),
-            "Path length variable should be auto-created"
-        );
+        for cachee in ["_path_length_p", "_path_nodes_p", "_path_edges_p"] {
+            assert!(ctx.contains(cachee), "{cachee} should be auto-created");
+        }
     }
 
     // --- Expression validation edge cases ---

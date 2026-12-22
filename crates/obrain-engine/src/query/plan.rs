@@ -1976,6 +1976,10 @@ pub struct ShortestPathOp {
     pub path_alias: String,
     /// Whether to find all shortest paths (vs. just one).
     pub all_paths: bool,
+    /// Longueur minimale du chemin : 0 ou 1.
+    pub min_hops: u32,
+    /// Longueur maximale (`None` : pas de borne).
+    pub max_hops: Option<u32>,
 }
 
 // ==================== SPARQL Update Operators ====================
