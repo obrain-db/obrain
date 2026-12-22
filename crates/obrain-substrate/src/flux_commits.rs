@@ -1202,6 +1202,291 @@ mod tests {
         assert!(matches!(r, Err(ErreurFlux::LsnIncoherent { .. })), "{r:?}");
     }
 
+    /// Trame entière à CRC VALIDE mais d'opcode inconnu (binaire plus récent).
+    fn trame_opcode_inconnu(lsn: u64) -> Vec<u8> {
+        let mut t = trame(lsn, WalPayload::TxCommit { tx: 77 });
+        // 0x7E : hors de toute plage attribuée (0xF0/0xFE/0xFF sont pris), comme
+        // `tests/wal_opcode_inconnu.rs`.
+        t[4] = 0x7E;
+        let crc = crate::wal::crc_over(&t[0..24], &t[WAL_HEADER_SIZE..]);
+        t[24..28].copy_from_slice(&crc.to_le_bytes());
+        t
+    }
+
+    /// Couverture ciblée (#499) : accesseurs et réveil par sondage.
+    #[test]
+    fn temoin_cible_acces_et_reveil() {
+        let td = tempfile::tempdir().unwrap();
+        let wal = td.path().join("substrate.wal");
+        let flux = FluxCommits::new(&wal);
+        assert_eq!(flux.wal(), wal.as_path());
+        assert_eq!(flux.taille_observee(), 0, "WAL absent : taille 0");
+        // Délai écoulé sans changement : rend la taille vue, après le délai.
+        let debut = Instant::now();
+        assert_eq!(
+            flux.attendre(0, Duration::from_millis(15), Duration::from_millis(1)),
+            0
+        );
+        assert!(debut.elapsed() >= Duration::from_millis(15));
+        let wal = ecrire(td.path(), 1, vec![WalPayload::TxCommit { tx: 5 }]);
+        let taille = std::fs::metadata(&wal).unwrap().len();
+        assert_eq!(flux.taille_observee(), taille);
+        // Taille différente de la vue : réveil immédiat.
+        assert_eq!(
+            flux.attendre(0, Duration::from_secs(30), Duration::from_millis(1)),
+            taille
+        );
+        let abonne = AbonneDurable::ouvrir(&wal, td.path().join("c")).unwrap();
+        assert_eq!(abonne.flux().wal(), wal.as_path());
+    }
+
+    /// Couverture ciblée : les erreurs d'E/S sont NOMMÉES (chemin compris), jamais
+    /// avalées, et un `confirmer` en échec ne change pas le curseur confirmé.
+    #[test]
+    fn temoin_cible_erreurs_d_e_s_nommees() {
+        let td = tempfile::tempdir().unwrap();
+        // Le « WAL » est un répertoire : ouverture possible, lecture refusée.
+        match FluxCommits::new(td.path()).lire(None) {
+            Err(e @ ErreurFlux::Es { .. }) => {
+                assert!(e.to_string().contains("E/S"), "{e}");
+                let ErreurFlux::Es { chemin, .. } = e else {
+                    unreachable!()
+                };
+                assert_eq!(chemin, td.path());
+            }
+            autre => panic!("E/S attendue : {autre:?}"),
+        }
+        // Fichier de curseur illisible en tant que fichier (répertoire).
+        let wal = ecrire(td.path(), 1, vec![WalPayload::TxCommit { tx: 5 }]);
+        let rep = td.path().join("curseur-rep");
+        std::fs::create_dir(&rep).unwrap();
+        assert!(matches!(
+            AbonneDurable::ouvrir(&wal, &rep),
+            Err(ErreurFlux::Es { .. })
+        ));
+        // Curseur dans un répertoire absent : `confirmer` échoue, rien ne bouge.
+        let mut abonne = AbonneDurable::ouvrir(&wal, td.path().join("absent/c")).unwrap();
+        let r = abonne.confirmer(CurseurFlux {
+            lsn: 1,
+            empreinte: 0,
+        });
+        assert!(matches!(r, Err(ErreurFlux::Es { .. })), "{r:?}");
+        assert_eq!(abonne.curseur(), None);
+    }
+
+    /// Couverture ciblée : chaque forme de curseur persisté invalide est refusée
+    /// en NOMMANT son contenu ; la forme valide est relue exactement.
+    #[test]
+    fn temoin_cible_curseur_illisible_dans_chaque_forme() {
+        let td = tempfile::tempdir().unwrap();
+        let wal = ecrire(td.path(), 1, vec![WalPayload::TxCommit { tx: 5 }]);
+        let c = td.path().join("c");
+        for contenu in [
+            "XXXX1 12 0000000a",
+            "OBFC1",
+            "OBFC1 douze 0000000a",
+            "OBFC1 12",
+            "OBFC1 12 zz",
+            "OBFC1 12 0000000a en-trop",
+        ] {
+            std::fs::write(&c, format!("{contenu}\n")).unwrap();
+            match AbonneDurable::ouvrir(&wal, &c) {
+                Err(e @ ErreurFlux::CurseurIllisible(_)) => {
+                    assert!(e.to_string().contains(contenu), "{e}");
+                }
+                autre => panic!("{contenu:?} : CurseurIllisible attendu, {autre:?}"),
+            }
+        }
+        std::fs::write(&c, "OBFC1 12 0000000a\n").unwrap();
+        assert_eq!(
+            AbonneDurable::ouvrir(&wal, &c).unwrap().curseur(),
+            Some(CurseurFlux {
+                lsn: 12,
+                empreinte: 10
+            })
+        );
+    }
+
+    /// Couverture ciblée : base du segment. Ni trame ni ancre : erreur nommée.
+    /// Ancre seule (WAL absent) : lot vide `AJour` à l'ancre ; un curseur au-delà
+    /// reçoit une `Resync` dont la reprise, au début du segment, n'a pas d'empreinte.
+    #[test]
+    fn temoin_cible_base_indeterminable_ou_tiree_de_l_ancre() {
+        let td = tempfile::tempdir().unwrap();
+        let wal = td.path().join("substrate.wal");
+        let e = FluxCommits::new(&wal).lire(None).unwrap_err();
+        assert!(matches!(e, ErreurFlux::BaseIndeterminable), "{e:?}");
+        assert!(e.to_string().contains("indéterminable"));
+        // Un journal qui commence par un trou (pré-allocation seule), sans ancre.
+        std::fs::write(&wal, [0u8; 64]).unwrap();
+        assert!(matches!(
+            FluxCommits::new(&wal).lire(None),
+            Err(ErreurFlux::BaseIndeterminable)
+        ));
+        std::fs::remove_file(&wal).unwrap();
+        crate::wal_io::publier_ancre_sur(&crate::wal_io::chemin_ancre(&wal), 77, 0).unwrap();
+        let l = lot(FluxCommits::new(&wal).lire(None).unwrap());
+        assert!(l.commits.is_empty());
+        assert_eq!(l.arret, Arret::AJour);
+        assert_eq!(
+            l.suivant,
+            CurseurFlux {
+                lsn: 77,
+                empreinte: 0
+            }
+        );
+        match FluxCommits::new(&wal)
+            .lire(Some(CurseurFlux {
+                lsn: 90,
+                empreinte: 5,
+            }))
+            .unwrap()
+        {
+            Lecture::Resync(r) => {
+                assert_eq!(r.raison, RaisonResync::CurseurAuDelaDeLaFin);
+                assert_eq!(
+                    r.reprise,
+                    CurseurFlux {
+                        lsn: 77,
+                        empreinte: 0
+                    }
+                );
+            }
+            autre => panic!("Resync attendue : {autre:?}"),
+        }
+    }
+
+    /// Couverture ciblée : un opcode inconnu est REFUSÉ en le nommant, en tête
+    /// (LSN lu dans l'en-tête) comme au milieu (LSN courant) ; jamais enjambé.
+    #[test]
+    fn temoin_cible_opcode_inconnu_en_tete_et_en_cours() {
+        let td = tempfile::tempdir().unwrap();
+        let wal = td.path().join("substrate.wal");
+        std::fs::write(&wal, trame_opcode_inconnu(41)).unwrap();
+        let e = FluxCommits::new(&wal).lire(None).unwrap_err();
+        assert!(
+            matches!(
+                e,
+                ErreurFlux::OpcodeInconnu {
+                    kind: 0x7E,
+                    lsn: 41
+                }
+            ),
+            "{e:?}"
+        );
+        assert!(e.to_string().contains("0x7E"), "{e}");
+        let wal = ecrire(td.path(), 1, vec![WalPayload::TxCommit { tx: 5 }]);
+        let mut o = std::fs::read(&wal).unwrap();
+        let lsn = 1 + o.len() as u64;
+        o.extend(trame_opcode_inconnu(lsn));
+        std::fs::write(&wal, &o).unwrap();
+        let e = FluxCommits::new(&wal).lire(None).unwrap_err();
+        assert!(
+            matches!(e, ErreurFlux::OpcodeInconnu { kind: 0x7E, lsn: l } if l == lsn),
+            "{e:?}"
+        );
+    }
+
+    /// Couverture ciblée : une trame entière au CRC faux arrête le flux sur
+    /// `TrameIllisible` — au milieu (le préfixe est livré), en tête (base tirée
+    /// de l'ancre, rien livré) ; sans ancre, la base est indéterminable.
+    #[test]
+    fn temoin_cible_trame_illisible_au_milieu_et_en_tete() {
+        let td = tempfile::tempdir().unwrap();
+        let wal = ecrire(td.path(), 1, vec![WalPayload::TxCommit { tx: 5 }]);
+        let mut o = std::fs::read(&wal).unwrap();
+        let lsn2 = 1 + o.len() as u64;
+        let mut t = trame(lsn2, WalPayload::TxCommit { tx: 6 });
+        let dernier = t.len() - 1;
+        t[dernier] ^= 0xFF;
+        o.extend(t);
+        std::fs::write(&wal, &o).unwrap();
+        let l = lot(FluxCommits::new(&wal).lire(None).unwrap());
+        assert_eq!(l.commits.iter().map(|c| c.tx).collect::<Vec<_>>(), vec![5]);
+        assert_eq!(l.arret, Arret::TrameIllisible { lsn: lsn2 });
+        assert_eq!(
+            l.suivant.lsn, lsn2,
+            "le curseur s'arrête AVANT la trame illisible"
+        );
+
+        let mut t = trame(1, WalPayload::TxCommit { tx: 5 });
+        let dernier = t.len() - 1;
+        t[dernier] ^= 0xFF;
+        std::fs::write(&wal, &t).unwrap();
+        let _ = std::fs::remove_file(crate::wal_io::chemin_ancre(&wal));
+        assert!(matches!(
+            FluxCommits::new(&wal).lire(None),
+            Err(ErreurFlux::BaseIndeterminable)
+        ));
+        crate::wal_io::publier_ancre_sur(&crate::wal_io::chemin_ancre(&wal), 1, 0).unwrap();
+        let l = lot(FluxCommits::new(&wal).lire(None).unwrap());
+        assert!(l.commits.is_empty());
+        assert_eq!(l.arret, Arret::TrameIllisible { lsn: 1 });
+    }
+
+    /// Couverture ciblée : moins d'un en-tête en queue. Non nul : `QueueIncomplete`
+    /// (le curseur n'avance pas) ; entièrement nul : fin normale.
+    #[test]
+    fn temoin_cible_queue_plus_courte_qu_un_en_tete() {
+        let td = tempfile::tempdir().unwrap();
+        let wal = ecrire(td.path(), 1, vec![WalPayload::TxCommit { tx: 5 }]);
+        let propre = std::fs::read(&wal).unwrap();
+        let fin = 1 + propre.len() as u64;
+        let mut o = propre.clone();
+        o.extend([7u8; 5]);
+        std::fs::write(&wal, &o).unwrap();
+        let l = lot(FluxCommits::new(&wal).lire(None).unwrap());
+        assert_eq!(l.arret, Arret::QueueIncomplete { lsn: fin });
+        assert_eq!(l.suivant.lsn, fin);
+        let mut o = propre;
+        o.extend([0u8; 5]);
+        std::fs::write(&wal, &o).unwrap();
+        let l = lot(FluxCommits::new(&wal).lire(None).unwrap());
+        assert_eq!(l.arret, Arret::AJour);
+        assert_eq!(l.suivant.lsn, fin);
+    }
+
+    /// Couverture ciblée : indices d'arêtes et de propriétés. Une arête supprimée
+    /// avant le commit n'est plus annoncée ; la propriété de la transaction
+    /// SYSTÈME n'est rattachée à aucun commit utilisateur.
+    #[test]
+    fn temoin_cible_indices_aretes_proprietes_et_systeme() {
+        let td = tempfile::tempdir().unwrap();
+        let systeme = obrain_common::types::TransactionId::SYSTEM.0;
+        let wal = ecrire(
+            td.path(),
+            1,
+            vec![
+                WalPayload::TxAreteEnAttente { tx: 20, edge_id: 7 },
+                WalPayload::TxAreteEnAttente { tx: 20, edge_id: 8 },
+                WalPayload::EdgeDelete { edge_id: 8 },
+                WalPayload::TxProprieteAvant {
+                    tx: 20,
+                    entity_kind: 0,
+                    id: 3,
+                    key: "k".into(),
+                    avant: None,
+                },
+                WalPayload::TxProprieteAvant {
+                    tx: systeme,
+                    entity_kind: 1,
+                    id: 9,
+                    key: "s".into(),
+                    avant: None,
+                },
+                WalPayload::TxCommit { tx: 20 },
+                WalPayload::TxCommit { tx: systeme },
+            ],
+        );
+        let l = lot(FluxCommits::new(&wal).lire(None).unwrap());
+        assert_eq!(l.commits.len(), 2);
+        assert_eq!(l.commits[0].tx, 20);
+        assert_eq!(l.commits[0].aretes, vec![7]);
+        assert_eq!(l.commits[0].proprietes, vec![(0, 3, "k".to_string())]);
+        assert_eq!(l.commits[1].tx, systeme);
+        assert!(l.commits[1].proprietes.is_empty(), "SYSTEM : aucun indice");
+    }
+
     #[test]
     fn queue_incomplete_n_avance_pas() {
         let td = tempfile::tempdir().unwrap();
