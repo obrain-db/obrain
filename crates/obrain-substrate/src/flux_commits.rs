@@ -1501,84 +1501,20 @@ mod tests {
         }
     }
 
-    /// Écrivain de capture pour un abonné `tracing` actif : sans abonné, les champs
-    /// et le message de l'avertissement ne sont jamais évalués.
-    #[derive(Clone, Default)]
-    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-    impl std::io::Write for Capture {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(b);
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
-        type Writer = Capture;
-        fn make_writer(&'a self) -> Capture {
-            self.clone()
-        }
-    }
-
-    /// Variable qui désigne le processus ENFANT : lui seul exécute le corps du test.
-    const ENFANT: &str = "OBRAIN_FLUX_TEST_ENFANT";
-    /// Ligne que l'enfant imprime une fois le corps exécuté jusqu'au bout.
-    const MARQUEUR_ENFANT: &str = "FLUX_TEST_ENFANT_EXECUTE";
-
-    /// Un abonné `tracing` posé par `with_default` ne voit l'avertissement que si le point
-    /// d'appel `tracing::warn!` n'a pas été enregistré « sans intérêt » par un autre test
-    /// qui, en parallèle dans le même processus, y est passé sans abonné : le cache d'intérêt
-    /// des points d'appel est global au processus, l'abonné ne l'est pas. Ce test relit donc
-    /// l'avertissement dans un processus où il est seul : il relance ce binaire sur ce seul test
-    /// (`--exact`), et vérifie que l'enfant a réellement exécuté le corps jusqu'au bout.
-    ///
     /// #499 E5 : curseur placé EXACTEMENT sur la 1re trame qui suit un réancrage
     /// justifié par le side-car. Historique précédent conservé (pas de Resync),
     /// événement livré une seule fois après reprise, mauvais CRC refusé, et
     /// l'avertissement de saut est réellement émis (abonné actif).
     #[test]
     fn curseur_sur_la_premiere_trame_apres_reancrage_est_honore_une_fois() {
-        if std::env::var_os(ENFANT).is_some() {
-            // Enfant : pas de relance (aucune récursion possible), le corps seul.
-            curseur_apres_reancrage_corps();
-            println!("{MARQUEUR_ENFANT}");
-            return;
-        }
-        let nom = format!(
-            "{}::curseur_sur_la_premiere_trame_apres_reancrage_est_honore_une_fois",
-            module_path!().split_once("::").expect("chemin de module").1
-        );
-        let sortie = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([nom.as_str(), "--exact", "--nocapture", "--test-threads=1"])
-            .env(ENFANT, "1")
-            .output()
-            .expect("relance du test dans un processus seul");
-        let texte = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&sortie.stdout),
-            String::from_utf8_lossy(&sortie.stderr)
-        );
-        assert!(sortie.status.success(), "l'enfant a échoué :\n{texte}");
-        assert!(
-            texte.contains(MARQUEUR_ENFANT),
-            "l'enfant n'a pas exécuté le corps du test :\n{texte}"
-        );
-    }
-
-    fn curseur_apres_reancrage_corps() {
         let td = tempfile::tempdir().unwrap();
         let (wal, n, lsn_saut) = wal_avec_saut(td.path(), Some(1), None);
         crate::wal_io::publier_ancre_sur(&crate::wal_io::chemin_ancre(&wal), n, 0).unwrap();
         let octets = std::fs::read(&wal).unwrap();
         let crc_a = crc_de_trame(&octets[..(n - 1) as usize]);
         let flux = FluxCommits::new(&wal);
-        let capture = Capture::default();
-        let abonne = tracing_subscriber::fmt()
-            .with_writer(capture.clone())
-            .with_ansi(false)
-            .finish();
-        tracing::subscriber::with_default(abonne, || {
+        let journal = crate::journal_de_test::Journal::default();
+        journal.ecouter(|| {
             // CRC exact de la trame précédente : seule la trame du nouveau segment.
             let l = lot(flux
                 .lire(Some(CurseurFlux {
@@ -1620,12 +1556,11 @@ mod tests {
                 vec![6, 7]
             );
         });
-        let sortie = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        let attendu = format!("aucune trame manquante) attendu={n} lu={lsn_saut}");
         assert!(
-            sortie.contains("ancre avancée sans troncature")
-                && sortie.contains("attendu")
-                && sortie.contains("lu"),
-            "avertissement de saut non émis : {sortie}"
+            journal.contient(tracing::Level::WARN, &attendu),
+            "avertissement de saut non émis : {:?}",
+            journal.tout()
         );
     }
 
