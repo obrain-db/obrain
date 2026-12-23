@@ -64,6 +64,16 @@ fn une_boucle_compte_une_fois() {
             "MATCH (a:N) WHERE EXISTS { (a)-[:R]-(a) } RETURN count(a)",
             "2",
         ),
+        // Une sous-requête que l'évaluateur joue lui-même, ligne par ligne (#565).
+        (
+            "MATCH (a:N {k: 3}) RETURN CASE WHEN EXISTS { (a)-[:S]-(a) } \
+             THEN COUNT { (a)--() } ELSE 0 END",
+            "2",
+        ),
+        (
+            "MATCH (a:N) WHERE a.k = 0 OR COUNT { (a)--(a) } = 1 RETURN a.k",
+            "1",
+        ),
         // Avec une direction, rien ne change.
         ("MATCH (a:N {k: 1})-[r:R]->(b) RETURN count(r)", "2"),
         ("MATCH (a:N {k: 1})<-[r:R]-(b) RETURN count(r)", "1"),
