@@ -9,7 +9,7 @@
 
 use crate::query::plan::{
     ExpandOp, FilterOp, LogicalExpression, LogicalOperator, LogicalPlan, NodeScanOp, ReturnItem,
-    ReturnOp, TripleScanOp,
+    ReturnOp, TripleComponent,
 };
 use obrain_common::types::LogicalType;
 use obrain_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
@@ -391,7 +391,16 @@ impl Binder {
             }
 
             // RDF/SPARQL operators
-            LogicalOperator::TripleScan(scan) => self.bind_triple_scan(scan),
+            LogicalOperator::TripleScan(scan) => self.bind_rdf_scan(
+                scan.input.as_deref(),
+                [&scan.subject, &scan.predicate, &scan.object]
+                    .into_iter()
+                    .chain(&scan.graph),
+            ),
+            LogicalOperator::PathScan(scan) => self.bind_rdf_scan(
+                scan.input.as_deref(),
+                [&scan.subject, &scan.object].into_iter().chain(&scan.graph),
+            ),
             LogicalOperator::Union(union) => {
                 let mut first_col_count: Option<usize> = None;
                 for input in &union.inputs {
@@ -690,72 +699,30 @@ impl Binder {
         }
     }
 
-    /// Binds a triple scan operator (for RDF/SPARQL).
-    fn bind_triple_scan(&mut self, scan: &TripleScanOp) -> Result<()> {
-        use crate::query::plan::TripleComponent;
-
-        // First bind the input if present
-        if let Some(ref input) = scan.input {
+    /// Binds the input and the variables of an RDF scan.
+    fn bind_rdf_scan<'a>(
+        &mut self,
+        input: Option<&LogicalOperator>,
+        components: impl IntoIterator<Item = &'a TripleComponent>,
+    ) -> Result<()> {
+        if let Some(input) = input {
             self.bind_operator(input)?;
         }
-
-        // Add variables for subject, predicate, object
-        if let TripleComponent::Variable(name) = &scan.subject
-            && !self.context.contains(name)
-        {
-            self.context.add_variable(
-                name.clone(),
-                VariableInfo {
-                    name: name.clone(),
-                    data_type: LogicalType::Any, // RDF term
-                    is_node: false,
-                    is_edge: false,
-                },
-            );
+        for component in components {
+            if let TripleComponent::Variable(name) = component
+                && !self.context.contains(name)
+            {
+                self.context.add_variable(
+                    name.clone(),
+                    VariableInfo {
+                        name: name.clone(),
+                        data_type: LogicalType::Any, // RDF term
+                        is_node: false,
+                        is_edge: false,
+                    },
+                );
+            }
         }
-
-        if let TripleComponent::Variable(name) = &scan.predicate
-            && !self.context.contains(name)
-        {
-            self.context.add_variable(
-                name.clone(),
-                VariableInfo {
-                    name: name.clone(),
-                    data_type: LogicalType::Any, // IRI
-                    is_node: false,
-                    is_edge: false,
-                },
-            );
-        }
-
-        if let TripleComponent::Variable(name) = &scan.object
-            && !self.context.contains(name)
-        {
-            self.context.add_variable(
-                name.clone(),
-                VariableInfo {
-                    name: name.clone(),
-                    data_type: LogicalType::Any, // RDF term
-                    is_node: false,
-                    is_edge: false,
-                },
-            );
-        }
-
-        if let Some(TripleComponent::Variable(name)) = &scan.graph
-            && !self.context.contains(name)
-        {
-            self.context.add_variable(
-                name.clone(),
-                VariableInfo {
-                    name: name.clone(),
-                    data_type: LogicalType::Any, // IRI
-                    is_node: false,
-                    is_edge: false,
-                },
-            );
-        }
-
         Ok(())
     }
 

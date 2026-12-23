@@ -256,6 +256,19 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   d'un écrivain unitaire). Reste hors garantie : la même entité écrite par deux
   processus (voir `docs/LIMITES-v0.0.1.md`).
 
+### SPARQL : une union range ses colonnes par nom, un chemin va jusqu'au bout (obrain#570)
+
+- **Corrigé** : `UNION` rangeait les colonnes de ses branches par position. `{ ?x :p ?y } UNION
+  { ?y :p ?x }` rendait deux fois les mêmes couples. Ce qu'une branche ne lie pas est NULL ;
+  c'était une erreur, ou la valeur d'une autre variable.
+- **Corrigé** : les chemins `p+` et `p*` rendaient le premier voisin au lieu de l'arrivée, autant
+  de fois qu'il y a de longueurs, et s'arrêtaient à dix relations. Ils rendent chaque nœud
+  atteint, une fois, à toute distance.
+- **Ajouté** : tous les chemins de SPARQL 1.1 (`(p/q)+`, `(p|^q)*`, `!(p)?`, `a/p*`).
+- **Corrigé** : `?x :p ?x` ne vérifiait pas l'égalité, et `FILTER EXISTS` répétait une solution à
+  chaque correspondance.
+- **À reprendre** : tout résultat calculé avec `UNION`, `+` ou `*`.
+
 ### Un filtre reste au-dessus de la clause qui lie ses variables (obrain#528)
 
 - **Corrigé, optimiseur** : `MATCH p = … WHERE length(p) …` rendait presque toujours zéro

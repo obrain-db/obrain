@@ -1078,8 +1078,9 @@ fn substitute_in_operator(op: &mut LogicalOperator, params: &QueryParams) -> Res
             substitute_in_expression(&mut bind.expression, params)?;
             substitute_in_operator(&mut bind.input, params)?;
         }
-        LogicalOperator::TripleScan(scan) => {
-            if let Some(input) = &mut scan.input {
+        LogicalOperator::TripleScan(TripleScanOp { input, .. })
+        | LogicalOperator::PathScan(PathScanOp { input, .. }) => {
+            if let Some(input) = input {
                 substitute_in_operator(input, params)?;
             }
         }

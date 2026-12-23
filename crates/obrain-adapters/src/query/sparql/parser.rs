@@ -945,13 +945,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_verb(&mut self) -> Result<PropertyPath> {
-        if self.current.kind == TokenKind::A {
-            self.advance();
-            Ok(PropertyPath::RdfType)
-        } else if self.current.kind == TokenKind::Variable {
+        if self.current.kind == TokenKind::Variable {
             let name = self.expect_variable_name()?;
             Ok(PropertyPath::Variable(name))
         } else {
+            // `a` may start a path: `?x a/rdfs:subClassOf* ?class`.
             self.parse_property_path()
         }
     }
