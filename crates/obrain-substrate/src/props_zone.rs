@@ -77,6 +77,9 @@
 
 #![allow(unsafe_code)]
 
+use std::sync::Arc;
+
+use crate::chaines_longues::{Resume, Resumes, UNITES_SANS_RESUME};
 use crate::error::{SubstrateError, SubstrateResult};
 use crate::file::{SubstrateFile, ZoneFile};
 use crate::heap::{HEAP_PAGE_SIZE, HeapPage};
@@ -198,6 +201,25 @@ pub struct PropsZone {
     /// n'est pas re-rempli après réouverture (correct, monotone ; densité
     /// pleine au sein d'une session d'écriture).
     carrier_pack_ouvert: Option<(u32, u8)>,
+    /// (#510) Ce que disent les longues chaînes, pour ne pas les relire.
+    resumes: Resumes,
+}
+
+/// L'entrée courante de chaque clé, et le rang de l'unité d'où elle vient (0 : la tête).
+type Courantes = FxHashMap<u16, (u32, PropertyEntry)>;
+
+/// Ce qu'a lu un parcours de chaîne.
+#[derive(Default)]
+struct Parcours {
+    /// Le nombre d'unités lues.
+    unites: u32,
+    longueur_de_tete: usize,
+    /// L'unité qui suit la tête.
+    seconde: Option<u64>,
+    /// La dernière unité lue : la queue, si aucun résumé n'a arrêté le parcours.
+    derniere: u64,
+    /// Le résumé qui a arrêté le parcours, et son unité.
+    resume: Option<(u64, Arc<Resume>)>,
 }
 
 impl PropsZone {
@@ -222,6 +244,7 @@ impl PropsZone {
             partage: false,
             derniere_page_tas_locale: None,
             carrier_pack_ouvert: None,
+            resumes: Resumes::default(),
         })
     }
 
@@ -1420,6 +1443,8 @@ impl PropsZone {
         page: u64,
         nouveau_suivant: u64,
     ) -> SubstrateResult<()> {
+        // (#510) Un résumé de cette page, ou d'une page chaînée sur elle, mentirait.
+        self.resumes.tout_oublier();
         let idx = page as u32;
         let mut p = self.read_page(idx)?;
         p.header.next_page = crate::record::U48::from_u64(nouveau_suivant);
@@ -1826,41 +1851,8 @@ impl PropsZone {
         live: &mut FxHashMap<u16, PropertyEntry>,
         tombstoned: &mut FxHashSet<u16>,
     ) -> SubstrateResult<()> {
-        // L'entrée courante de chaque clé, avec le rang de l'unité d'où elle
-        // vient (0 = tête). Le rang dit laquelle des deux comparaisons
-        // appliquer : voir le pavé de `est_plus_recente`.
-        let mut courantes: FxHashMap<u16, (u32, PropertyEntry)> = FxHashMap::default();
-        let mut cur = head;
-        let mut rang = 0u32;
-        while let Some(addr) = cur {
-            let Some((cursor, next)) = self.unite_cursor(addr)? else {
-                break;
-            };
-            for entry in cursor {
-                let e = entry.map_err(|e| {
-                    SubstrateError::WalBadFrame(format!(
-                        "collect_live_props_by_key: decode error on unit {addr:#x}: {e}"
-                    ))
-                })?;
-                match courantes.get_mut(&e.prop_key) {
-                    None => {
-                        courantes.insert(e.prop_key, (rang, e));
-                    }
-                    Some(tenue) => {
-                        let remplace = if tenue.0 == rang {
-                            Self::est_plus_recente(&e, Some(&tenue.1))
-                        } else {
-                            Self::domine_strictement(&e, &tenue.1)
-                        };
-                        if remplace {
-                            *tenue = (rang, e);
-                        }
-                    }
-                }
-            }
-            cur = if next == 0 { None } else { Some(next) };
-            rang += 1;
-        }
+        let (courantes, _, lu) = self.courantes(head, "collect_live_props_by_key")?;
+        self.tenir_les_resumes(&lu);
         for (k, (_, e)) in courantes {
             // Une clé que l'appelant a déjà tranchée reste la sienne.
             if live.contains_key(&k) || tombstoned.contains(&k) {
@@ -1963,10 +1955,23 @@ impl PropsZone {
         }
     }
 
-    fn erreur_decode_unite(addr: u64, e: crate::page::PropertyCodecError) -> SubstrateError {
-        SubstrateError::WalBadFrame(format!(
-            "get_latest_for_key: decode error on unit {addr:#x}: {e}"
-        ))
+    /// `e`, lue dans l'unité de rang `rang`, l'emporte-t-elle sur l'entrée `tenue` ? Le
+    /// parcours va de la tête vers la queue : `tenue` vient de la même unité, ou d'une plus
+    /// récente.
+    fn l_emporte(rang: u32, e: &PropertyEntry, tenue: &(u32, PropertyEntry)) -> bool {
+        if tenue.0 == rang {
+            Self::est_plus_recente(e, Some(&tenue.1))
+        } else {
+            Self::domine_strictement(e, &tenue.1)
+        }
+    }
+
+    fn erreur_decode_unite(
+        qui: &str,
+        addr: u64,
+        e: crate::page::PropertyCodecError,
+    ) -> SubstrateError {
+        SubstrateError::WalBadFrame(format!("{qui}: decode error on unit {addr:#x}: {e}"))
     }
 
     pub(crate) fn get_latest_for_key_unite(
@@ -1974,7 +1979,7 @@ impl PropsZone {
         head: Option<u64>,
         prop_key: u16,
     ) -> SubstrateResult<Option<PropertyEntry>> {
-        self.parcourir_pour_cle(head, prop_key, |_| {})
+        Ok(self.courante(head, prop_key)?.0)
     }
 
     /// (#500) Ce qu'une écriture de `prop_key` doit savoir de la chaîne avant
@@ -1988,55 +1993,129 @@ impl PropsZone {
         head: Option<u64>,
         prop_key: u16,
     ) -> SubstrateResult<EstampillesADominer> {
-        let mut plus_haute: Option<u64> = None;
-        let courante = self.parcourir_pour_cle(head, prop_key, |e| {
-            if let Some(h) = e.horloge {
-                plus_haute = Some(plus_haute.map_or(h, |p| p.max(h)));
-            }
-        })?;
+        let (courante, plus_haute_de_la_chaine) = self.courante(head, prop_key)?;
         Ok(EstampillesADominer {
-            plus_haute_de_la_chaine: plus_haute,
+            plus_haute_de_la_chaine,
             courante_de_la_cle: courante.and_then(|e| e.horloge),
         })
     }
 
-    /// Parcourt TOUTE la chaîne et rend l'entrée courante de `prop_key` selon
-    /// la règle énoncée plus haut ; `voir` reçoit chaque entrée décodée, toutes
-    /// clés confondues.
-    fn parcourir_pour_cle(
+    /// L'entrée courante de `prop_key` selon la règle énoncée plus haut, et la plus haute
+    /// estampille de la chaîne, toutes clés confondues.
+    fn courante(
         &self,
         head: Option<u64>,
         prop_key: u16,
-        mut voir: impl FnMut(&PropertyEntry),
-    ) -> SubstrateResult<Option<PropertyEntry>> {
+    ) -> SubstrateResult<(Option<PropertyEntry>, Option<u64>)> {
+        let mut courante: Option<(u32, PropertyEntry)> = None;
+        let mut plus_haute = None;
+        let mut voir = |rang, e: PropertyEntry| {
+            plus_haute = plus_haute.max(e.horloge);
+            if e.prop_key == prop_key
+                && (courante.as_ref()).is_none_or(|tenue| Self::l_emporte(rang, &e, tenue))
+            {
+                courante = Some((rang, e));
+            }
+        };
+        let lu = self.parcourir(head, "get_latest_for_key", &mut voir)?;
+        self.tenir_les_resumes(&lu);
+        if let Some((_, resume)) = &lu.resume {
+            if let Some(e) = resume.courantes.get(&prop_key) {
+                voir(u32::MAX, e.clone());
+            }
+            plus_haute = plus_haute.max(resume.plus_haute);
+        }
+        Ok((courante.map(|(_, e)| e), plus_haute))
+    }
+
+    /// L'entrée courante de chaque clé, et la plus haute estampille de la chaîne.
+    fn courantes(
+        &self,
+        head: Option<u64>,
+        qui: &str,
+    ) -> SubstrateResult<(Courantes, Option<u64>, Parcours)> {
+        let mut courantes = Courantes::default();
+        let mut plus_haute = None;
+        let mut voir = |rang, e: PropertyEntry| {
+            plus_haute = plus_haute.max(e.horloge);
+            match courantes.get_mut(&e.prop_key) {
+                None => {
+                    courantes.insert(e.prop_key, (rang, e));
+                }
+                Some(tenue) if Self::l_emporte(rang, &e, tenue) => *tenue = (rang, e),
+                Some(_) => {}
+            }
+        };
+        let lu = self.parcourir(head, qui, &mut voir)?;
+        if let Some((_, resume)) = &lu.resume {
+            for e in resume.courantes.values() {
+                voir(u32::MAX, e.clone());
+            }
+            plus_haute = plus_haute.max(resume.plus_haute);
+        }
+        Ok((courantes, plus_haute, lu))
+    }
+
+    /// Parcourt une chaîne de sa tête à sa queue, ou jusqu'à une unité résumée (#510). `voir`
+    /// reçoit chaque entrée lue, avec le rang de son unité (0 : la tête). `qui` nomme
+    /// l'appelant dans une erreur.
+    fn parcourir(
+        &self,
+        head: Option<u64>,
+        qui: &str,
+        voir: &mut impl FnMut(u32, PropertyEntry),
+    ) -> SubstrateResult<Parcours> {
+        let mut lu = Parcours::default();
         let mut cur = head;
-        let mut meilleure: Option<PropertyEntry> = None;
         while let Some(addr) = cur {
             let Some((cursor, next)) = self.unite_cursor(addr)? else {
                 break;
             };
-            // Dans l'unité : ordre d'ajout, la dernière entrée non dominée gagne.
-            let mut de_l_unite: Option<PropertyEntry> = None;
-            for entry in cursor {
-                let e = entry.map_err(|e| Self::erreur_decode_unite(addr, e))?;
-                voir(&e);
-                if e.prop_key == prop_key && Self::est_plus_recente(&e, de_l_unite.as_ref()) {
-                    de_l_unite = Some(e);
+            let longueur = cursor.remaining();
+            match lu.unites {
+                0 => lu.longueur_de_tete = longueur,
+                rang => {
+                    if rang == 1 {
+                        lu.seconde = Some(addr);
+                    }
+                    if let Some(resume) = self.resumes.de(addr, longueur) {
+                        lu.resume = Some((addr, resume));
+                        break;
+                    }
                 }
             }
-            // Entre unités : celle-ci est plus ancienne que tout ce qu'on
-            // tient ; elle ne l'emporte que par une estampille strictement
-            // supérieure.
-            if let Some(e) = de_l_unite
-                && meilleure
-                    .as_ref()
-                    .is_none_or(|m| Self::domine_strictement(&e, m))
-            {
-                meilleure = Some(e);
+            for entry in cursor {
+                let e = entry.map_err(|e| Self::erreur_decode_unite(qui, addr, e))?;
+                voir(lu.unites, e);
             }
+            lu.unites += 1;
+            lu.derniere = addr;
             cur = if next == 0 { None } else { Some(next) };
         }
-        Ok(meilleure)
+        Ok(lu)
+    }
+
+    /// Résume une chaîne longue, à partir de l'unité qui suit sa tête (#510), la deuxième fois
+    /// qu'on la lit en entier. Ensuite le résumé la suit : il est refait dès qu'une unité
+    /// s'est ajoutée au-dessus de la sienne.
+    fn tenir_les_resumes(&self, lu: &Parcours) {
+        let a_refaire = match &lu.resume {
+            Some(_) => lu.unites > 1,
+            None => lu.unites > UNITES_SANS_RESUME && self.resumes.deja_vue(lu.derniere),
+        };
+        let Some(unite) = lu.seconde.filter(|_| a_refaire) else {
+            return;
+        };
+        // Une chaîne illisible a déjà fait échouer le parcours qui nous amène ici.
+        if let Ok((courantes, plus_haute, dessous)) = self.courantes(Some(unite), "résumé") {
+            let resume = Resume {
+                courantes: (courantes.into_iter()).map(|(k, (_, e))| (k, e)).collect(),
+                plus_haute,
+                longueur: dessous.longueur_de_tete,
+            };
+            let ancienne = lu.resume.as_ref().map(|(ancienne, _)| *ancienne);
+            self.resumes.poser(unite, resume, ancienne);
+        }
     }
 
     // ---- heap API ------------------------------------------------------
@@ -2719,8 +2798,9 @@ mod tests {
     #[test]
     fn erreur_decode_unite_formate_le_contexte() {
         let err = crate::page::PropertyCodecError::UnknownTag(0xFE);
-        match PropsZone::erreur_decode_unite(0x1234, err) {
+        match PropsZone::erreur_decode_unite("lecteur", 0x1234, err) {
             SubstrateError::WalBadFrame(msg) => {
+                assert!(msg.contains("lecteur"), "message sans l'appelant : {msg}");
                 assert!(msg.contains("0x1234"), "message sans adresse : {msg}");
                 assert!(msg.contains("unknown"), "message sans la cause : {msg}");
             }
@@ -3165,6 +3245,179 @@ mod tests {
             !encore_vivantes.is_empty(),
             "PREUVE MANQUANTE : aucune reference vivante au-dela de la frontiere"
         );
+    }
+
+    // ── (#510) Le résumé d'une chaîne longue ne change aucune réponse ───────────────────────
+
+    /// La règle, sur les écritures d'une chaîne dans l'ordre de leur ajout : la dernière
+    /// qu'aucune plus ancienne ne domine strictement.
+    fn courante_de_reference(ecrites: &[PropertyEntry], cle: u16) -> Option<&PropertyEntry> {
+        (ecrites.iter())
+            .filter(|e| e.prop_key == cle)
+            .reduce(|tenue, e| {
+                if PropsZone::domine_strictement(tenue, e) {
+                    tenue
+                } else {
+                    e
+                }
+            })
+    }
+
+    fn unites_lues(pz: &PropsZone, tete: u64) -> u32 {
+        pz.parcourir(Some(tete), "essai", &mut |_, _| {})
+            .unwrap()
+            .unites
+    }
+
+    /// Des chaînes de soixante unités, écrites et lues tour à tour, avec des estampilles qui
+    /// montent, qui reculent, ou qui manquent.
+    #[test]
+    fn un_resume_repond_comme_la_chaine_entiere() {
+        let mut etat = 0x5EED_0510_u64;
+        let mut tirer = |borne: u64| {
+            etat = etat
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (etat >> 33) % borne
+        };
+        let (_sf, mut pz) = open_zone();
+        const CHAINES: usize = 3;
+        let mut ecrites: [Vec<PropertyEntry>; CHAINES] = Default::default();
+        let mut tetes = [None; CHAINES];
+        let mut resumees = 0;
+        for n in 0..2_400_u64 {
+            let c = usize::try_from(tirer(CHAINES as u64)).unwrap();
+            let cle = 1 + tirer(6) as u16;
+            // Une valeur longue : une unité porte une dizaine d'écritures, pas cent trente.
+            let valeur = PropertyValue::ArrI64(vec![n as i64; 30 + tirer(25) as usize]);
+            let horloge = match tirer(4) {
+                0 => 1 + tirer(2_400),
+                _ => n + 1,
+            };
+            let entree = match tirer(12) {
+                0 => PropertyEntry::new(cle, valeur),
+                1 => PropertyEntry::tombstone_stamped(cle, 1 + tirer(3), horloge),
+                _ => PropertyEntry::new_stamped(cle, valeur, 1 + tirer(3), horloge),
+            };
+            let kind = OwnerKind::Node;
+            let tete = pz.append_entree_sur_chainee(1 + c as u32, kind, tetes[c], &entree);
+            tetes[c] = Some(tete.unwrap());
+            ecrites[c].push(entree);
+
+            // Une lecture d'une chaîne au hasard, par l'un des trois lecteurs.
+            let c = usize::try_from(tirer(CHAINES as u64)).unwrap();
+            let (tete, ecrites) = (tetes[c], &ecrites[c]);
+            let attendue = |cle: u16| courante_de_reference(ecrites, cle);
+            // La clé 9 n'est jamais écrite.
+            let cle = [1, 2, 3, 4, 5, 6, 9][tirer(7) as usize];
+            match tirer(3) {
+                0 => assert_eq!(
+                    pz.get_latest_for_key_unite(tete, cle).unwrap().as_ref(),
+                    attendue(cle)
+                ),
+                1 => {
+                    let lues = pz.estampilles_a_dominer(tete, cle).unwrap();
+                    let plus_haute = ecrites.iter().filter_map(|e| e.horloge).max();
+                    assert_eq!(lues.plus_haute_de_la_chaine, plus_haute);
+                    let courante = attendue(cle).and_then(|e| e.horloge);
+                    assert_eq!(lues.courante_de_la_cle, courante);
+                }
+                _ => {
+                    let (mut vivantes, mut effacees) = Default::default();
+                    pz.collect_live_props_by_key_unite(tete, &mut vivantes, &mut effacees)
+                        .unwrap();
+                    for cle in 1..=6 {
+                        let vivante = attendue(cle).filter(|e| !e.is_tombstone());
+                        assert_eq!(vivantes.get(&cle), vivante, "clé {cle}");
+                        let effacee = attendue(cle).is_some_and(PropertyEntry::is_tombstone);
+                        assert_eq!(effacees.contains(&cle), effacee, "clé {cle}");
+                    }
+                }
+            }
+            if tete.is_some_and(|tete| unites_lues(&pz, tete) <= 2 && ecrites.len() > 100) {
+                resumees += 1;
+            }
+        }
+        // Le montage a bien lu à travers des résumés, un par chaîne.
+        assert!(resumees > 1_500, "{resumees}");
+        assert_eq!(pz.resumes.nombre(), CHAINES);
+    }
+
+    #[test]
+    fn une_chaine_longue_se_resume_a_la_deuxieme_lecture() {
+        let (_sf, mut pz) = open_zone();
+        let kind = OwnerKind::Edge;
+        let ecrire = |pz: &mut PropsZone, tete, cle, n: u64| {
+            let e = PropertyEntry::new_stamped(cle, PropertyValue::I64(n as i64), 1, n);
+            Some(pz.append_entree_sur_chainee(1, kind, tete, &e).unwrap())
+        };
+        let valeur = |pz: &PropsZone, tete, cle| {
+            let e = pz.get_latest_for_key_unite(tete, cle).unwrap().unwrap();
+            e.horloge.unwrap()
+        };
+        // La clé 1, écrite une fois ; la clé 2, réécrite sans fin.
+        let mut tete = ecrire(&mut pz, None, 1, 1);
+        for n in 2..=2_000 {
+            tete = ecrire(&mut pz, tete, 2, n);
+        }
+        let unites = unites_lues(&pz, tete.unwrap());
+        assert!(unites > 10, "{unites}");
+
+        assert_eq!(valeur(&pz, tete, 1), 1);
+        assert_eq!(unites_lues(&pz, tete.unwrap()), unites, "une lecture");
+        assert_eq!(valeur(&pz, tete, 1), 1);
+        assert_eq!(unites_lues(&pz, tete.unwrap()), 1, "deux lectures");
+
+        // La chaîne grandit, sans être lue, puis en étant lue : le résumé la suit.
+        for n in 2_001..=3_000 {
+            tete = ecrire(&mut pz, tete, 2, n);
+        }
+        assert_eq!((valeur(&pz, tete, 1), valeur(&pz, tete, 2)), (1, 3_000));
+        for n in 3_001..=4_000 {
+            tete = ecrire(&mut pz, tete, 2, n);
+            assert_eq!((valeur(&pz, tete, 1), valeur(&pz, tete, 2)), (1, n));
+            assert_eq!(unites_lues(&pz, tete.unwrap()), 1);
+        }
+        assert_eq!(pz.resumes.nombre(), 1);
+    }
+
+    /// Rattacher une page change ce qu'elle porte : son résumé mentirait.
+    #[test]
+    fn rattacher_une_page_oublie_les_resumes() {
+        let (_sf, mut pz) = open_zone();
+        let kind = OwnerKind::Node;
+        // La première est courte : elle ouvre la chaîne dans un emplacement partagé.
+        let entree = |cle, n: u64| {
+            let valeur = PropertyValue::ArrI64(vec![0; if n == 1 { 1 } else { 400 }]);
+            PropertyEntry::new_stamped(cle, valeur, 1, n)
+        };
+        let mut tete = None;
+        for n in 1..=20 {
+            tete = Some(
+                pz.append_entree_sur_chainee(1, kind, tete, &entree(1, n))
+                    .unwrap(),
+            );
+        }
+        // Une page privée, et une seconde sur elle, lues avant d'être publiées.
+        let point = pz
+            .preparer_page_privee(1, kind, tete, &entree(2, 30))
+            .unwrap();
+        let privee = pz
+            .preparer_page_privee(1, kind, Some(point), &entree(2, 31))
+            .unwrap();
+        let horloge = |pz: &PropsZone| {
+            let e = pz.get_latest_for_key_unite(Some(privee), 1).unwrap();
+            e.and_then(|e| e.horloge)
+        };
+        assert_eq!((horloge(&pz), horloge(&pz)), (Some(20), Some(20)));
+        assert_eq!(pz.resumes.nombre(), 1);
+
+        let avancee = pz
+            .append_entree_sur_chainee(1, kind, tete, &entree(1, 21))
+            .unwrap();
+        assert_ne!(Some(avancee), tete);
+        pz.rattacher_page_privee(point, avancee).unwrap();
+        assert_eq!(horloge(&pz), Some(21));
     }
 
     fn open_zone() -> (SubstrateFile, PropsZone) {
