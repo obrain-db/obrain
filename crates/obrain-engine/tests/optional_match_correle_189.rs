@@ -635,6 +635,29 @@ fn le_cote_optionnel_suit_le_voisinage_pas_la_taille_du_graphe() {
             (vec![vec![i(5)]], (1, 5)),
             "{fichiers} fichiers, forme de code_33"
         );
+        // Deux chemins, dont le premier part d'un nœud que la ligne n'a pas.
+        assert_eq!(
+            travail(
+                &db,
+                "MATCH (f:Function {name: 'fn0_0'}) \
+                 OPTIONAL MATCH (x:File)-[:CONTAINS]->(c:Function), (c)-[:CALLS]->(f) \
+                 RETURN count(x)"
+            ),
+            (vec![vec![i(5)]], (1, 5)),
+            "{fichiers} fichiers, deux chemins"
+        );
+        // Le projet est seul de son étiquette, mais relié à tout : le balayer ne
+        // coûte rien, en partir coûte tous ses fichiers.
+        assert_eq!(
+            travail(
+                &db,
+                "MATCH (m:File {path: 'f1'}) \
+                 OPTIONAL MATCH (p:Project)-[:CONTAINS]->(m)-[:CONTAINS]->(g:Function) \
+                 RETURN count(g)"
+            ),
+            (vec![vec![i(3)]], (1, 3)),
+            "{fichiers} fichiers, départ écrit relié à tout"
+        );
         // Coupée, la réécriture ne laisse aucun rejeu : c'est la jointure par
         // hachage qui répond, avec le même résultat.
         regler(Plan::Hachage);

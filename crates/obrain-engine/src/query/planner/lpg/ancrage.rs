@@ -33,7 +33,7 @@ use crate::query::planner::common::expression_to_string;
 /// Lire si peu de nœuds et de relations coûte moins qu'une erreur de choix.
 const PEU: u128 = 256;
 
-/// Les relations d'un nœud dont on ne sait rien.
+/// Les relations d'un nœud, quand le magasin ne sait pas les compter par type.
 const DEGRE_ATTENDU: u128 = 4;
 
 /// Au-delà, on ne lit plus le degré de chaque nœud désigné.
@@ -67,7 +67,6 @@ impl Reglage {
 /// Ce que lit un départ, en nœuds et en relations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Lecture {
-    au_moins: u128,
     attendue: u128,
     au_plus: u128,
 }
@@ -75,7 +74,6 @@ pub(super) struct Lecture {
 impl Lecture {
     const fn exacte(n: u128) -> Self {
         Self {
-            au_moins: n,
             attendue: n,
             au_plus: n,
         }
@@ -83,7 +81,6 @@ impl Lecture {
 
     fn avec(self, autre: Self, f: impl Fn(u128, u128) -> u128) -> Self {
         Self {
-            au_moins: f(self.au_moins, autre.au_moins),
             attendue: f(self.attendue, autre.attendue),
             au_plus: f(self.au_plus, autre.au_plus),
         }
@@ -101,22 +98,12 @@ impl Lecture {
     }
 }
 
-/// Ce que le `WHERE` garde des nœuds d'un balayage.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tri {
-    /// Tous.
-    Aucun,
-    /// Peu : une égalité, qu'aucun index ne sert encore.
-    Egalite,
-    /// On ne sait pas.
-    Autre,
-}
-
 /// Ce qui mène à un nœud du motif sans passer par le motif.
 #[derive(Clone)]
 enum Acces {
-    /// Rien : il faut lire tous ceux de son étiquette.
-    Balayage(Tri),
+    /// Rien : il faut lire tous ceux de son étiquette. Peu en restent, si une égalité qu'aucun
+    /// index ne sert encore les trie.
+    Balayage { egalite: bool },
     /// Un identifiant écrit, ou un index, qui désigne ceux-là.
     Designes(Vec<NodeId>),
     /// La ligne d'avant, qui le porte ou porte sa clé. Un seul par ligne, sauf si `plusieurs` ;
@@ -238,23 +225,14 @@ impl<'a> Motif<'a> {
             .or_else(|| self.conjoints.iter().find_map(|c| etiquette(c, noeud)))
     }
 
-    /// Ce que les filtres posés sur `noeud` garderaient d'un balayage.
-    fn tri_de(&self, noeud: &str, dehors: &Noms) -> Tri {
-        let mut tri = Tri::Aucun;
-        for conjoint in &self.conjoints {
-            let mut noms = lues(conjoint);
-            let seul = noms.remove(noeud) && noms.iter().all(|nom| dehors.contains_key(nom));
-            if !seul || etiquette(conjoint, noeud).is_some() {
-                continue;
-            }
-            if super::Planner::cle_de_propriete(conjoint, noeud).is_some()
+    /// Un balayage de `noeud`, et si le `WHERE` y cherche une valeur.
+    fn balayage(&self, noeud: &str, dehors: &Noms) -> Acces {
+        let egalite = self.conjoints.iter().any(|conjoint| {
+            let connue = |valeur: &Ex| lues(valeur).iter().all(|nom| dehors.contains_key(nom));
+            super::Planner::cle_de_propriete(conjoint, noeud).is_some_and(|(_, v)| connue(v))
                 || valeurs_enumerees(conjoint, noeud).is_some()
-            {
-                return Tri::Egalite;
-            }
-            tri = Tri::Autre;
-        }
-        tri
+        });
+        Acces::Balayage { egalite }
     }
 
     /// Les sauts dans l'ordre où on les fait depuis `depart`. `true` : à rebours.
@@ -624,7 +602,7 @@ impl super::Planner {
             .map(|nom| Noeud {
                 nom: nom.to_string(),
                 label: motif.etiquette_de(nom),
-                acces: Acces::Balayage(Tri::Aucun),
+                acces: Acces::Balayage { egalite: false },
             })
             .collect();
         noeuds[0].acces = acces;
@@ -712,6 +690,7 @@ impl super::Planner {
         autour: &Autour<'_>,
     ) -> Option<Lo> {
         let motif = &situation.motif;
+        let force = Reglage::lire().force();
         let ordre = motif.depuis(depart);
         // Chaque saut, dans le sens où on le fait.
         let bouts = |(pas, a_rebours): &(&Pas<'_>, bool)| {
@@ -725,7 +704,7 @@ impl super::Planner {
         let rang = ordre.iter().position(|saut| {
             let (de, _, sens) = bouts(saut);
             let degre = self.degre(situation.noeud(&de), sens, &saut.0.saut.edge_types);
-            degre.attendue > MOYEU || Reglage::lire().force()
+            degre.attendue > MOYEU || force
         })?;
         let (moyeu, premier, _) = bouts(&ordre[rang]);
         // Les nœuds au-delà du moyeu, et les sauts qui y mènent.
@@ -739,7 +718,7 @@ impl super::Planner {
             }
         }
         let vers = |noeud: &&Noeud| {
-            au_dela.contains(&noeud.nom) && !matches!(noeud.acces, Acces::Balayage(_))
+            au_dela.contains(&noeud.nom) && !matches!(noeud.acces, Acces::Balayage { .. })
         };
         let designe = situation.noeuds.iter().find(vers).map(|noeud| &*noeud.nom);
         // Rien n'y est désigné, et rien d'autre n'est à lire avant : l'ordre est le bon.
@@ -748,17 +727,12 @@ impl super::Planner {
             return None;
         }
 
-        let de_l_autre_cote = |pas: &Pas<'_>| {
-            let ici = |(_, saut): &(usize, &(&Pas<'_>, bool))| std::ptr::eq(saut.0, pas);
-            let rang = ordre.iter().enumerate().find(ici).map(|(rang, _)| rang);
-            rang.is_some_and(|rang| apres.contains(&rang))
-        };
         let partie = |au_dela: bool| -> Vec<Pas<'_>> {
-            let pas = motif
-                .pas
-                .iter()
-                .filter(|pas| de_l_autre_cote(pas) == au_dela);
-            pas.map(|pas| Pas { ..*pas }).collect()
+            let y_est = |pas: &&Pas<'_>| {
+                let ici = |rang: &usize| std::ptr::eq(ordre[*rang].0, *pas);
+                apres.iter().any(ici) == au_dela
+            };
+            (motif.pas.iter().filter(y_est).map(|pas| Pas { ..*pas })).collect()
         };
         let ecrit_au_dela = au_dela.contains(motif.depart);
         // Ce que la ligne porte reste dessous : le départ écrit, s'il en vient, doit y être.
@@ -830,7 +804,7 @@ impl super::Planner {
             let ecrite = self.lecture(situation, depart);
             let supportable = supportable.max(ecrite.attendue.min(PEU));
             (candidats.iter())
-                .filter(|nom| !matches!(situation.noeud(nom).acces, Acces::Balayage(_)))
+                .filter(|nom| !matches!(situation.noeud(nom).acces, Acces::Balayage { .. }))
                 .map(|nom| (self.lecture(situation, nom), *nom))
                 .filter(|(lecture, _)| lecture.vaut_mieux_que(ecrite, supportable))
                 .min_by_key(|(lecture, _)| lecture.attendue)
@@ -839,7 +813,7 @@ impl super::Planner {
         let choisi = choisir(situation)?;
         // Le départ écrit est cherché par une égalité qu'aucun index ne sert encore. Le quitter
         // sans demander cet index le ferait quitter pour toujours, même s'il lit moins ensuite.
-        if matches!(situation.noeuds[0].acces, Acces::Balayage(Tri::Egalite)) {
+        if matches!(situation.noeuds[0].acces, Acces::Balayage { egalite: true }) {
             let acces = self.acces(depart, &situation.motif, dehors, autour, true);
             situation.noeuds[0].acces = acces;
             return choisir(situation);
@@ -882,12 +856,25 @@ impl super::Planner {
         veut: &dyn Fn(&JoinOp, &Departs, &Lo) -> Option<bool>,
     ) -> Option<Lo> {
         let (gauche, droite) = (&*jointure.left, &*jointure.right);
+        // Elle apparie les deux côtés sur chaque nom qu'ils ont en commun, et sur rien d'autre.
+        let apparies = jointure
+            .conditions
+            .iter()
+            .map(|c| match (&c.left, &c.right) {
+                (Ex::Variable(a), Ex::Variable(b)) if a == b => Some(&**a),
+                _ => None,
+            });
+        let apparies: HashSet<&str> = apparies.collect::<Option<_>>()?;
         let (mut noms, mut valeurs) = (Vec::new(), HashSet::new());
         for (nom, genre) in noms_visibles(gauche, importes) {
             if !matches!(genre, Genre::Noeud) {
                 valeurs.insert(nom.clone());
             }
             noms.push(nom);
+        }
+        let a_droite = Motif::lire(droite)?.noms();
+        if (noms.iter()).any(|nom| a_droite.contains(&**nom) && !apparies.contains(&**nom)) {
+            return None;
         }
         let departs = self.departs_sur_la_ligne(gauche, droite, &noms)?;
         let correle = Self::reancrer(droite, &noms, &valeurs, Some(&departs.ancre)).ok()?;
@@ -952,7 +939,7 @@ impl super::Planner {
         let dehors = Self::dehors(&motif, autour)?;
         let mut situation = self.situer(motif, &dehors, autour);
         self.chercher(&mut situation, &dehors, autour, false);
-        let designe = |noeud: &Noeud| !matches!(noeud.acces, Acces::Balayage(_));
+        let designe = |noeud: &Noeud| !matches!(noeud.acces, Acces::Balayage { .. });
         (situation.noeuds.iter().enumerate())
             .filter(|(rang, noeud)| *rang == 0 || designe(noeud))
             .map(|(_, noeud)| (self.lecture(&situation, &noeud.nom), designe(noeud)))
@@ -974,7 +961,7 @@ impl super::Planner {
             return Acces::Designes(designes);
         }
         let entree = motif.entree;
-        let mut acces = Acces::Balayage(motif.tri_de(noeud, dehors));
+        let mut acces = motif.balayage(noeud, dehors);
         for conjoint in &motif.conjoints {
             if let Some(autre) = meme_que(conjoint, noeud, dehors) {
                 return Acces::ParLigne {
@@ -1047,7 +1034,7 @@ impl super::Planner {
             };
         let trop = super::filter::trop_de_candidats(
             trouves.len() / combien_de_valeurs,
-            self.store.node_count(),
+            self.lignes_du_scan(None) as usize,
             "OBRAIN_EGALITE_CANDIDATS_MAX",
         );
         (!trop).then_some(trouves)
@@ -1110,7 +1097,7 @@ impl super::Planner {
         let mut lignes = self.combien(premier);
         // Un balayage lit tous les nœuds, même s'il en garde peu.
         let mut lues = match premier.acces {
-            Acces::Balayage(_) => Lecture::exacte(lignes.au_plus),
+            Acces::Balayage { .. } => Lecture::exacte(lignes.au_plus),
             _ => lignes,
         };
         for (pas, a_rebours) in situation.motif.depuis(depart) {
@@ -1126,7 +1113,6 @@ impl super::Planner {
                 let suivant = self.degre_moyen(None, sens, &saut.edge_types).max(1);
                 let suivants = (0..saut.max_hops.unwrap_or(4).min(4)).map(|n| suivant.pow(n));
                 atteintes = atteintes.fois(Lecture {
-                    au_moins: 1,
                     attendue: suivants.sum::<u128>().max(1),
                     au_plus: u128::MAX,
                 });
@@ -1135,42 +1121,32 @@ impl super::Planner {
             // Un nœud désigné n'est atteint qu'une fois par ligne, ou peu s'en faut.
             lignes = atteintes.avec(lignes.fois(self.combien(situation.noeud(vers))), u128::min);
         }
-        // Sur tous les nœuds d'une étiquette, la moyenne tient lieu de minimum.
-        if matches!(premier.acces, Acces::Balayage(Tri::Aucun)) {
-            lues.au_moins = lues.attendue;
-        }
         lues
     }
 
     /// Combien de nœuds donne l'accès à `noeud`.
     fn combien(&self, noeud: &Noeud) -> Lecture {
         let tous = || self.lignes_du_scan(noeud.label.as_deref());
-        let peu = || Lecture {
-            au_moins: 0,
-            attendue: 1,
-            au_plus: tous(),
-        };
         match &noeud.acces {
-            Acces::Balayage(Tri::Aucun) => Lecture::exacte(tous()),
-            Acces::Balayage(Tri::Autre) => Lecture {
-                au_moins: 0,
-                ..Lecture::exacte(tous())
-            },
+            Acces::Balayage { egalite: false } => Lecture::exacte(tous()),
             Acces::Designes(noeuds) => Lecture::exacte(noeuds.len() as u128),
             Acces::ParLigne {
                 plusieurs: false, ..
             } => Lecture::exacte(1),
-            Acces::Balayage(Tri::Egalite) | Acces::ParLigne { .. } => peu(),
+            Acces::Balayage { .. } | Acces::ParLigne { .. } => Lecture {
+                attendue: 1,
+                au_plus: tous(),
+            },
         }
     }
 
     /// Combien de relations se lisent depuis un de ces nœuds, dans ce sens. Les lire les
     /// parcourt toutes, quel que soit leur type.
     fn degre(&self, noeud: &Noeud, sens: ExpandDirection, types: &[String]) -> Lecture {
-        let (noeuds, un_seul) = match &noeud.acces {
-            Acces::Designes(noeuds) => (Some(noeuds), false),
-            Acces::ParLigne { parmi, .. } => (parmi.as_ref(), true),
-            Acces::Balayage(_) => (None, false),
+        let noeuds = match &noeud.acces {
+            Acces::Designes(noeuds) => Some(noeuds),
+            Acces::ParLigne { parmi, .. } => parmi.as_ref(),
+            Acces::Balayage { .. } => None,
         };
         if let Some(noeuds) = noeuds
             && noeuds.len() <= DEGRES_LUS
@@ -1186,11 +1162,8 @@ impl super::Planner {
                 }
             };
             let degres: Vec<u128> = noeuds.iter().map(degre).collect();
-            let (somme, combien) = (degres.iter().sum::<u128>(), degres.len().max(1) as u128);
-            let moindre = degres.iter().min().copied().unwrap_or(0);
             return Lecture {
-                au_moins: if un_seul { moindre } else { somme / combien },
-                attendue: somme.div_ceil(combien),
+                attendue: (degres.iter().sum::<u128>()).div_ceil(degres.len().max(1) as u128),
                 au_plus: degres.into_iter().max().unwrap_or(0),
             };
         }
@@ -1198,7 +1171,6 @@ impl super::Planner {
         let porteurs = (noeud.label.as_ref()).map_or(1, |l| self.lignes_du_scan(Some(l)));
         let relations = self.store.edge_count() as u128;
         Lecture {
-            au_moins: 0,
             attendue: moyenne,
             au_plus: relations.div_ceil(porteurs).max(moyenne).max(DEGRE_ATTENDU),
         }
@@ -1207,9 +1179,8 @@ impl super::Planner {
     /// Les relations de ces types que porte en moyenne un nœud de cette étiquette, si tous leurs
     /// départs l'ont. Un projet qui contient tout en a beaucoup ; un fichier, peu.
     fn degre_moyen(&self, label: Option<&str>, sens: ExpandDirection, types: &[String]) -> u128 {
-        let comptes = self
-            .relations_par_type
-            .get_or_init(|| self.store.edge_counts_by_type());
+        let compter = || self.store.edge_counts_by_type();
+        let comptes = self.relations_par_type.get_or_init(compter);
         let relations = match comptes {
             None => return DEGRE_ATTENDU,
             Some(comptes) if types.is_empty() => comptes.values().sum::<usize>(),
@@ -1334,7 +1305,7 @@ impl super::Planner {
             // Jouée seule, `droite` demande les index qui lui manquent quand on la planifie.
             let seul = match self.designes(nom, &motif.conjoints, nom != depart) {
                 Some(designes) => Acces::Designes(designes),
-                None => Acces::Balayage(motif.tri_de(nom, &Noms::new())),
+                None => motif.balayage(nom, &Noms::new()),
             };
             let noeud = |label, acces| Noeud {
                 nom: nom.to_string(),
@@ -1374,7 +1345,7 @@ impl super::Planner {
         });
         let designe = designes.min_by_key(|lecture| lecture.attendue);
         // Un départ cherché par une égalité qu'aucun index ne sert encore part ensuite de peu.
-        let cherche = matches!(situation.noeuds[0].acces, Acces::Balayage(Tri::Egalite));
+        let cherche = matches!(situation.noeuds[0].acces, Acces::Balayage { egalite: true });
         let seul = match designe {
             None if cherche => Some(Lecture::exacte(0)),
             autre => autre,
