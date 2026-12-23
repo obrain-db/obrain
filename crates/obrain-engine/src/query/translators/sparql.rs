@@ -27,17 +27,15 @@ static QUERY_ID_COUNTER: AtomicU32 = AtomicU32::new(0);
 /// Returns an error if the query cannot be parsed or translated.
 pub fn translate(query: &str) -> Result<LogicalPlan> {
     // Check for EXPLAIN prefix (case-insensitive, non-standard extension)
-    let trimmed = query.trim_start();
-    let (explain, actual_query) = if trimmed.len() >= 7
-        && trimmed[..7].eq_ignore_ascii_case("EXPLAIN")
-        && trimmed
-            .as_bytes()
-            .get(7)
-            .is_some_and(u8::is_ascii_whitespace)
-    {
-        (true, trimmed[7..].trim_start())
-    } else {
-        (false, query)
+    // (#571) `split_at_checked`: the seventh byte may be inside a character, in a comment.
+    let (explain, actual_query) = match query.trim_start().split_at_checked("EXPLAIN".len()) {
+        Some((word, rest))
+            if word.eq_ignore_ascii_case("EXPLAIN")
+                && rest.starts_with(|c: char| c.is_ascii_whitespace()) =>
+        {
+            (true, rest.trim_start())
+        }
+        _ => (false, query),
     };
 
     let sparql_query = sparql::parse(actual_query)?;
@@ -2367,6 +2365,26 @@ mod tests {
             }
         }
         assert!(find_bind(&plan.root), "Expected Bind from VALUES clause");
+    }
+
+    /// A query may start with a comment, in any language (#571).
+    #[test]
+    fn test_translate_after_a_comment() {
+        for (query, explain) in [
+            ("# \u{e9}\u{e9}\u{e9}\nSELECT ?x WHERE { ?x <p> ?y }", false),
+            ("\u{e9}", false),
+            ("EXPLAIN SELECT ?x WHERE { ?x <p> ?y }", true),
+            (" explain\nSELECT ?x WHERE { ?x <p> ?y }", true),
+            ("EXPLAINSELECT ?x WHERE { ?x <p> ?y }", false),
+            ("EXPLAIN", false),
+        ] {
+            assert_eq!(
+                translate(query).is_ok_and(|plan| plan.explain),
+                explain,
+                "{query}"
+            );
+        }
+        assert!(translate("# \u{e9}\u{e9}\u{e9}\nSELECT ?x WHERE { ?x <p> ?y }").is_ok());
     }
 
     // === OneOrMore Property Path Tests ===

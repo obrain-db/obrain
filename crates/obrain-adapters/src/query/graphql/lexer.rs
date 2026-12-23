@@ -425,7 +425,9 @@ fn dedent_block_string(value: &str) -> String {
     // Find common indent
     let mut common_indent: Option<usize> = None;
     for line in &lines[1..] {
-        let indent = line.len() - line.trim_start().len();
+        // GraphQL counts spaces and tabs only. Another blank takes several bytes: cutting the
+        // line inside it would panic (#571).
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
         if !line.trim().is_empty() {
             common_indent = Some(match common_indent {
                 Some(ci) => ci.min(indent),
@@ -443,9 +445,8 @@ fn dedent_block_string(value: &str) -> String {
         if i == 0 {
             result.push_str(line);
         } else if let Some(indent) = common_indent {
-            if line.len() > indent {
-                result.push_str(&line[indent..]);
-            }
+            // A blank line may be shorter, or hold other blanks.
+            result.push_str(line.get(indent..).unwrap_or_default());
         } else {
             result.push_str(line);
         }
@@ -458,6 +459,14 @@ fn dedent_block_string(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only spaces and tabs are an indent (#571). Another blank takes several bytes.
+    #[test]
+    fn test_dedent_keeps_other_blanks() {
+        assert_eq!(dedent_block_string("a\n  b\n    c"), "a\nb\n  c");
+        assert_eq!(dedent_block_string("a\n b\n\u{a0}c"), "a\n b\n\u{a0}c");
+        assert_eq!(dedent_block_string("a\n b\n\u{a0}\n  c"), "a\nb\n\n c");
+    }
 
     #[test]
     fn test_simple_query() {

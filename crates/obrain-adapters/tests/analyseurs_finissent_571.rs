@@ -26,7 +26,7 @@ const PATIENCE: u32 = 75;
 const SIGNES: &[&str] = &[
     ";", ".", ",", "|", "{", "}", "(", ")", "[", "]", "$", "@", "#", "\\", "`", "'", "\"", "é",
     "-", "--", "->", "<-", "..", "*", "+", "?", "!", "&", "%", "^", "~", "=", "<", ">", ":", "/",
-    "\0",
+    "\0", "\n", "\u{a0}",
 ];
 
 /// Les jetons d'une requête, à peu près : les mots, les chaînes, et chaque autre caractère.
@@ -220,7 +220,7 @@ fn graphql_finit() {
             "query Q($n: Int = 1) { p(x: $n, y: [1, 2], z: {a: \"b\"}) @include(if: true) \
              { id ...F ... on P { n } } } fragment F on P { n }",
             "mutation { createP(n: \"a\") { id } }",
-            "{ p { n r { n } } }",
+            "{ p(x: \"\"\"\n  un\n    deux\n\n  trois\"\"\") { n r { n } } }",
         ],
     );
 }

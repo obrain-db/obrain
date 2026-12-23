@@ -264,6 +264,9 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   groupe (`{ ?x ?p ?o ) }`).
 - Un point après un élément de groupe est lu, comme le veut la grammaire. Un jeton que rien ne
   commence est une erreur de syntaxe.
+- **Corrigé** : une requête SPARQL qui commence par un commentaire accentué (`# ééé`) faisait
+  paniquer le traducteur. De même pour un texte `"""…"""` de GraphQL, indenté par une espace
+  insécable.
 - **Tests** : des centaines de milliers de requêtes abîmées, dans les six langages, vérifient que
   chaque analyseur finit.
 
