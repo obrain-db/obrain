@@ -1291,7 +1291,7 @@ impl GqlTranslator {
                 .collect::<Result<_>>()?;
 
             // Lift subqueries inside WITH projections
-            if projections.iter().any(|p| a_relever(&p.expression)) {
+            if (projections.iter()).any(|p| a_relever(&p.expression, &plan)) {
                 let items: Vec<ReturnItem> = projections
                     .into_iter()
                     .map(|p| ReturnItem {

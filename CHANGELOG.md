@@ -412,6 +412,25 @@ neuves du motif. `MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b) WHERE a.city = 'NYC'`
   erreur interne, ou un tri qui n'ordonnait rien.
 - **Performance** : sous un `LIMIT`, seules les lignes gardées se projettent.
 
+### Une sous-requête répond la même chose partout où on l'écrit (obrain#565)
+
+- **Corrigé, planificateur** : `WHERE a.v = 3 OR EXISTS { … }` devenait une union dédoublonnée.
+  Les lignes en double se perdaient, et chaque branche rejouait ce qui précède, **écritures
+  comprises** : un `CREATE` ou un `SET` placé avant s'appliquait deux fois. La sous-requête est
+  maintenant calculée dans une colonne, sous un `OR`, un `XOR`, un `NOT` ou un `CASE`.
+- **Corrigé** : un raccourci ne retenait d'un motif que son départ, son sens et ses types. À
+  certaines places, `EXISTS { MATCH (a:Z)-->() }`, `(a)-[:R*2]->()` et `(:B)-->()` répondaient
+  comme `(a)-->()`, ou NULL.
+- **Corrigé** : dans `SET`, `CREATE`, `MERGE`, `FOREACH`, `UNWIND` et un agrégat, `EXISTS { MATCH
+  (a)-[:R]->(b) }` ignorait que `b` est déjà lié, et répondait « `a` a-t-il une relation `:R` ? ».
+  **Une propriété calculée ainsi est à reprendre.**
+- **Ajouté** : une sous-requête part de l'élément d'une liste, ou y mène (`any(x IN nodes(p) WHERE
+  EXISTS { MATCH (x)-->() })`). Elle répondait toujours faux, ou 0.
+- **Changement visible** : à ces places, un motif plus long qu'un saut nu est une erreur, qui
+  propose de le calculer dans un `WITH`.
+- **API, `obrain-core`** : `FilterExpression::ExistsSubquery` et `CountSubquery` portent un
+  `SubqueryHop`.
+
 ### Atomicité des propriétés sous `kill -9` (obrain#164)
 
 - Un `SET` / `REMOVE` sur un nœud ou une arête EXISTANT, fait dans une

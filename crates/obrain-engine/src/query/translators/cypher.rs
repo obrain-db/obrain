@@ -1725,27 +1725,28 @@ impl CypherTranslator {
                 .collect::<Result<_>>()?;
 
             // Lift subqueries into Apply + Aggregate
-            let (input, projections) = if projections.iter().any(|p| a_relever(&p.expression)) {
-                let items: Vec<ReturnItem> = projections
-                    .into_iter()
-                    .map(|p| ReturnItem {
-                        expression: p.expression,
-                        alias: p.alias,
-                    })
-                    .collect();
-                let (rewritten_input, rewritten_items) =
-                    self.releveur(|r| r.colonnes(input, items))?;
-                let projections = rewritten_items
-                    .into_iter()
-                    .map(|item| Projection {
-                        expression: item.expression,
-                        alias: item.alias,
-                    })
-                    .collect();
-                (rewritten_input, projections)
-            } else {
-                (input, projections)
-            };
+            let (input, projections) =
+                if (projections.iter()).any(|p| a_relever(&p.expression, &input)) {
+                    let items: Vec<ReturnItem> = projections
+                        .into_iter()
+                        .map(|p| ReturnItem {
+                            expression: p.expression,
+                            alias: p.alias,
+                        })
+                        .collect();
+                    let (rewritten_input, rewritten_items) =
+                        self.releveur(|r| r.colonnes(input, items))?;
+                    let projections = rewritten_items
+                        .into_iter()
+                        .map(|item| Projection {
+                            expression: item.expression,
+                            alias: item.alias,
+                        })
+                        .collect();
+                    (rewritten_input, projections)
+                } else {
+                    (input, projections)
+                };
 
             LogicalOperator::Project(ProjectOp {
                 projections,
