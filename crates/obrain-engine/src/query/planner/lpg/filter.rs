@@ -1357,10 +1357,14 @@ impl super::Planner {
             .map(|var| left_columns.iter().position(|c| c == var).unwrap_or(0))
             .collect();
 
-        // Plan inner subquery with correlated context
-        *self.correlated_param_state.borrow_mut() = Some(std::sync::Arc::clone(&param_state));
-        let (inner_op, _inner_columns) = self.plan_operator(subquery)?;
-        *self.correlated_param_state.borrow_mut() = None;
+        // Plan inner subquery with correlated context, then give the enclosing one
+        // back: this filter can itself be inside a correlated sub-plan.
+        let dessus = self
+            .correlated_param_state
+            .replace(Some(std::sync::Arc::clone(&param_state)));
+        let planifie = self.plan_operator(subquery);
+        *self.correlated_param_state.borrow_mut() = dessus;
+        let (inner_op, _inner_columns) = planifie?;
 
         // Create Apply with EXISTS mode (semi or anti join)
         let op = ApplyOperator::new_correlated(left_op, inner_op, param_state, param_col_indices)
