@@ -761,6 +761,7 @@ fn fusions() {
                 source_variable: "t".into(),
                 target_variable: "n".into(),
                 edge_type: "RETOUR".into(),
+                undirected: false,
                 match_properties: Vec::new(),
                 on_create_properties: cree(),
                 on_match_properties: vu(),

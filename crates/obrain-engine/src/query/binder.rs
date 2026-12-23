@@ -2766,6 +2766,7 @@ mod tests_couverture_binder {
                 variable: "r".into(),
                 source_variable: source.into(),
                 target_variable: target.into(),
+                undirected: false,
                 edge_type: "KNOWS".into(),
                 match_properties: vec![("a".into(), int(1))],
                 on_create: vec![("b".into(), int(2))],

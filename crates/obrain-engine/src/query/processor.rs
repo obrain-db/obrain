@@ -2414,6 +2414,7 @@ mod tests_couverture_processor {
             variable: "r".into(),
             source_variable: "a".into(),
             target_variable: "b".into(),
+            undirected: false,
             edge_type: "T".into(),
             match_properties: vec![("a".into(), param("p"))],
             on_create: vec![("b".into(), param("p"))],

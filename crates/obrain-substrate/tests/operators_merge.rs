@@ -324,6 +324,7 @@ fn config_arete(
         source_variable: "a".to_string(),
         target_variable: "b".to_string(),
         edge_type: "KNOWS".to_string(),
+        undirected: false,
         match_properties: const_props(vec![("depuis", Value::Int64(2020))]),
         on_create_properties: const_props(on_create),
         on_match_properties: const_props(on_match),

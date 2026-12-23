@@ -10,10 +10,11 @@ use obrain_core::execution::operators::AggregateSemantics;
 use std::collections::{HashMap, HashSet};
 
 use super::common::{
-    AggregateItem, VariableKind, bornes_du_plus_court_chemin, check_bound_kind, combine_with_and,
-    distinguer_relations, fermer_foreach, finalize_aggregate_projection, is_aggregate_function,
-    is_binary_set_function, ouvrir_foreach, to_aggregate_function, unicite_a_confronter,
-    visible_variables, wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
+    AggregateItem, VariableKind, bornes_du_plus_court_chemin, bout_de_merge_sans_description,
+    check_bound_kind, combine_with_and, distinguer_relations, fermer_foreach,
+    finalize_aggregate_projection, is_aggregate_function, is_binary_set_function, ouvrir_foreach,
+    refuser_actions_sur_chemin, to_aggregate_function, unicite_a_confronter, visible_variables,
+    wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
 use super::sous_requetes::{
     Releveur, a_relever, contient_une_comprehension, partir_de_la_ligne, variables_a_importer,

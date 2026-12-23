@@ -354,6 +354,21 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - **Changé** : `SET n = …` et `SET n += …` refusent ce qui n'est ni une carte ni une entité
   (`SET n = 5`). Ils n'écrivaient rien. NULL n'écrit toujours rien.
 
+### `MERGE` joue tout son motif (obrain#556)
+
+- **Corrigé, Cypher et GQL** : `MERGE (a)<-[:R]-(b)` écrivait la relation de `a` vers `b`, et
+  en ajoutait une à l'envers quand la bonne existait. Les relations déjà écrites à l'envers
+  sont à reprendre.
+- **Corrigé** : d'un chemin de plusieurs relations, `MERGE` n'écrivait que la première.
+  `MERGE (a)-[:R]->(b)-[:S]->(c)` vaut maintenant `MERGE (a)-[:R]->(b) MERGE (b)-[:S]->(c)`.
+  `ON CREATE` et `ON MATCH` y sont refusés : le chemin n'est ni créé ni trouvé d'un bloc.
+- **Corrigé** : `MERGE (a)-[:R]-(b)`, sans flèche, retrouve la relation dans les deux sens. Une
+  création va de gauche à droite.
+- **Corrigé** : `MERGE (a)-[r:R {k: 5}]->(b)` retrouve une relation où `k` vaut `5.0`, comme
+  `MATCH`. Il en créait une seconde.
+- **Ajouté** : un bout sans variable, quand une étiquette ou une propriété le décrit :
+  `MERGE (a)-[:R]->(:B {id: 9})`.
+
 ### Un filtre reste au-dessus de la clause qui lie ses variables (obrain#528)
 
 - **Corrigé, optimiseur** : `MATCH p = … WHERE length(p) …` rendait presque toujours zéro

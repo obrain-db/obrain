@@ -742,6 +742,7 @@ impl super::Planner {
             source_variable: merge_rel.source_variable.clone(),
             target_variable: merge_rel.target_variable.clone(),
             edge_type: merge_rel.edge_type.clone(),
+            undirected: merge_rel.undirected,
             match_properties,
             on_create_properties,
             on_match_properties,
