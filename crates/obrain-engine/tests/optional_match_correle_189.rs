@@ -463,6 +463,12 @@ const FORMES_DIFFERENTIELLES: &[&str] = &[
     "MATCH (a:A) OPTIONAL MATCH (a)-[r:R]->(b) RETURN id(a), type(r), labels(b)",
     // OPTIONAL MATCH en tête : rien n'est lié, la jointure externe reste.
     "OPTIONAL MATCH (a:A)-[:R]->(b:B) RETURN a.id, b.id",
+    // Revue #508 : des noms d'utilisateur qui ressemblent aux noms frais
+    // (`<variable>__opt<n>`) : nœud, arête, alias de chemin, colonne de gauche.
+    "MATCH (a:A {id: 1})-[:S]->(b) OPTIONAL MATCH (a)-[:R]->(b)-[:R]->(b__opt1) RETURN b.id, b__opt1.id",
+    "MATCH (a:A)-[:S]->(b) OPTIONAL MATCH (a)-[b__opt1:R]->(b) RETURN a.id, b.id, b__opt1.w",
+    "MATCH (a:A)-[:S]->(b) OPTIONAL MATCH b__opt1 = (a)-[:R]->(b) RETURN a.id, b.id, length(b__opt1)",
+    "MATCH (a:A)-[:S]->(b), (a)-[:R]->(b__opt1) OPTIONAL MATCH (a)-[:R]->(b) RETURN a.id, b.id, b__opt1.id",
     // MATCH après l'OPTIONAL, sur sa variable.
     "MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b) MATCH (a)-[:S]->(c) RETURN a.id, b.id, c.id",
 ];
@@ -498,6 +504,39 @@ fn le_plan_correle_et_la_jointure_par_hachage_rendent_les_memes_lignes() {
             }
         }
     }
+    regler(Plan::Auto);
+}
+
+/// Revue #508 : oracle écrit à la main sur un graphe fixe. `b__opt1` est un nom
+/// d'utilisateur ; la réécriture ne doit ni le recouvrir ni le retirer de la sortie.
+#[test]
+fn un_nom_d_utilisateur_en_collision_avec_un_nom_frais_garde_sa_valeur() {
+    let _verrou = PLAN.lock().unwrap_or_else(|e| e.into_inner());
+    let db = ObrainDB::new_in_memory();
+    db.session()
+        .execute_cypher(
+            "CREATE (a:A {id: 1}), (b:B {id: 2}), (c:B {id: 3}), \
+             (a)-[:S]->(b), (a)-[:R]->(b), (b)-[:R]->(c)",
+        )
+        .unwrap();
+    let requete = "MATCH (a:A {id: 1})-[:S]->(b) \
+                   OPTIONAL MATCH (a)-[:R]->(b)-[:R]->(b__opt1) \
+                   RETURN b.id, b__opt1.id";
+    // a(1) -S-> b(2) ; a -R-> b -R-> c(3) : une seule correspondance.
+    let attendu = triees(vec![vec![i(2), i(3)]]);
+    for plan in TOUS_LES_PLANS {
+        regler(plan);
+        assert_eq!(lignes(&db, requete), attendu, "plan {plan:?}\n{requete}");
+    }
+    // Preuve causale : forcé, le plan corrélé est bien celui qui s'applique (une
+    // ligne de gauche rejouée) ; sans cela le test ne couvrirait que la jointure.
+    // Attendu écrit à la main, non exécuté.
+    regler(Plan::Correle);
+    let (resultat, rejeux) = travail(&db, requete);
+    assert_eq!(resultat, attendu);
+    assert_eq!(rejeux.0, 1, "corrélé forcé : une ligne de gauche rejouée");
+    regler(Plan::Hachage);
+    assert_eq!(travail(&db, requete).1, (0, 0), "hachage : aucun rejeu");
     regler(Plan::Auto);
 }
 

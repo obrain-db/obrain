@@ -1,5 +1,6 @@
 //! Mutation planning (CREATE, DELETE, SET, MERGE, CALL, labels).
 
+use super::genres::{Cible, genre_expression};
 use super::{
     AddLabelOp, AddLabelOperator, AntiJoinOp, Arc, CreateEdgeOp, CreateEdgeOperator, CreateNodeOp,
     CreateNodeOperator, DeleteEdgeOp, DeleteEdgeOperator, DeleteNodeOp, DeleteNodeOperator,
@@ -92,6 +93,8 @@ impl super::Planner {
         create: &CreateEdgeOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         let (input_op, mut columns) = self.plan_operator(&create.input)?;
+        self.exiger_un_noeud("CREATE", &create.from_variable, &create.input)?;
+        self.exiger_un_noeud("CREATE", &create.to_variable, &create.input)?;
 
         // Find source and target columns
         let from_column = columns
@@ -185,6 +188,7 @@ impl super::Planner {
             ));
         }
         let (input_op, columns) = self.plan_operator(&create.input)?;
+        self.exiger_un_noeud("CREATE", &create.from_variable, &create.input)?;
 
         let from_column = columns
             .iter()
@@ -216,8 +220,9 @@ impl super::Planner {
 
     /// Plans a DELETE NODE operator.
     ///
-    /// If the variable is tracked as an edge (via `edge_columns`), this
-    /// automatically delegates to [`DeleteEdgeOperator`] instead.
+    /// The translators emit it for every `DELETE x`. If the query says that `x`
+    /// is an edge ([`Self::cible_ecrite`]), this delegates to
+    /// [`DeleteEdgeOperator`] instead.
     pub(super) fn plan_delete_node(
         &self,
         delete: &DeleteNodeOp,
@@ -239,10 +244,7 @@ impl super::Planner {
         let output_schema: Vec<LogicalType> = self.pass_through_schema(&columns);
         let output_columns = columns.clone();
 
-        // Auto-detect edge variables and use the correct operator
-        let is_edge = self.edge_columns.borrow().contains(&delete.variable);
-
-        if is_edge {
+        if self.cible_ecrite("DELETE", &delete.variable, &delete.input)? == Cible::Arete {
             let mut op =
                 DeleteEdgeOperator::new(Arc::clone(&self.store), input_op, col_idx, output_schema)
                     .with_transaction_context(self.viewing_epoch, self.transaction_id);
@@ -489,118 +491,41 @@ impl super::Planner {
     }
 
     /// Plans an unwind operator.
+    ///
+    /// La liste déroulée est une colonne de l'entrée quand l'expression est une
+    /// variable ; toute autre expression est évaluée dans une colonne de plus. Il
+    /// n'y a pas de repli : « la colonne 0 » tenait lieu de liste pour une
+    /// tranche, un `CASE`, une compréhension ou une concaténation, et
+    /// `UNWIND rs[1..] AS q DELETE q` déroulait `rs` en entier (obrain#511).
     pub(super) fn plan_unwind(
         &self,
         unwind: &UnwindOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        // Plan the input operator first
-        // Handle Empty specially - use a single-row operator
-        let (input_op, input_columns): (Box<dyn Operator>, Vec<String>) =
-            if matches!(&*unwind.input, LogicalOperator::Empty) {
-                // For UNWIND without prior MATCH, create a single-row input
-                // We need an operator that produces one row with the list to unwind
-                // For now, use EmptyScan which produces no rows - we'll handle the literal
-                // list in the unwind operator itself
-                let literal_list = self.convert_expression(&unwind.expression)?;
-
-                // Create a project operator that produces a single row with the list
-                let single_row_op: Box<dyn Operator> = Box::new(
-                    obrain_core::execution::operators::single_row::SingleRowOperator::new(),
-                );
-                let project_op: Box<dyn Operator> = Box::new(
-                    ProjectOperator::with_store(
-                        single_row_op,
-                        vec![ProjectExpr::Expression {
-                            expr: literal_list,
-                            variable_columns: HashMap::new(),
-                        }],
-                        vec![LogicalType::Any],
-                        Arc::clone(&self.store) as Arc<dyn GraphStore>,
-                    )
-                    .with_transaction_context(self.viewing_epoch, self.transaction_id)
-                    .with_session_context(self.session_context.clone()),
-                );
-
-                (project_op, vec!["__list__".to_string()])
-            } else {
-                self.plan_operator(&unwind.input)?
-            };
-
-        // The UNWIND expression should be a list - we need to find/evaluate it
-        // Handle variable references, property access, and literal lists
-
-        // Find if the expression references an existing column that is itself a list
-        let list_col_idx = match &unwind.expression {
-            LogicalExpression::Variable(var) => input_columns.iter().position(|c| c == var),
-            LogicalExpression::List(_) | LogicalExpression::Literal(_) => {
-                // Literal list expression - needs to be added as a column
-                None
-            }
-            _ => None,
-        };
-
-        // When the expression needs runtime evaluation (property access, literal list, etc.),
-        // wrap input in a ProjectOperator that computes the list as an extra column.
-        let (final_input_op, final_input_columns, col_idx) = if let Some(idx) = list_col_idx {
-            (input_op, input_columns, idx)
-        } else if matches!(
-            &unwind.expression,
-            LogicalExpression::List(_)
-                | LogicalExpression::Literal(Value::List(_))
-                | LogicalExpression::Literal(Value::Vector(_))
-                | LogicalExpression::Property { .. }
-                // Appel de fonction (`labels(n)`, `keys(n)`, `range(..)`) : sans
-                // cette branche on retombait sur le repli « colonne 0 », qui
-                // est le nœud `n` et non la liste -> UNWIND ne rendait rien.
-                | LogicalExpression::FunctionCall { .. }
-        ) {
-            // Wrap input in a ProjectOperator that adds the list as an extra column
-            let literal_list = self.convert_expression(&unwind.expression)?;
-            let mut proj_exprs: Vec<ProjectExpr> =
-                (0..input_columns.len()).map(ProjectExpr::Column).collect();
-            let var_cols: HashMap<String, usize> = input_columns
-                .iter()
-                .enumerate()
-                .map(|(i, c)| (c.clone(), i))
-                .collect();
-            proj_exprs.push(ProjectExpr::Expression {
-                expr: literal_list,
-                variable_columns: var_cols,
-            });
-            let mut proj_schema = self.derive_schema_from_columns(&input_columns);
-            proj_schema.push(LogicalType::Any);
-            let project_op: Box<dyn Operator> = Box::new(
-                ProjectOperator::with_store(
-                    input_op,
-                    proj_exprs,
-                    proj_schema,
-                    Arc::clone(&self.store) as Arc<dyn GraphStore>,
-                )
-                .with_transaction_context(self.viewing_epoch, self.transaction_id)
-                .with_session_context(self.session_context.clone()),
-            );
-            let list_col = input_columns.len();
-            let mut cols = input_columns;
-            cols.push("__unwind_list__".to_string());
-            (project_op, cols, list_col)
-        } else {
-            // Fallback: assume column 0 contains the list
-            (input_op, input_columns, 0)
-        };
+        let (list_op, input_columns, col_idx) = self.plan_unwind_list(unwind)?;
+        // Une liste calculée ici suit les colonnes de l'entrée. Elle n'a pas de nom
+        // dans la requête : elle ne sort pas de l'opérateur.
+        let liste_calculee = col_idx == input_columns.len();
 
         // Build output columns: all input columns plus the new variable
-        let mut columns = final_input_columns.clone();
+        let mut columns = input_columns.clone();
         columns.push(unwind.variable.clone());
 
-        // Mark the UNWIND variable as scalar (not a node/edge ID) so that
-        // plan_return uses LogicalType::Any instead of Node for it.
-        self.scalar_columns
-            .borrow_mut()
-            .insert(unwind.variable.clone());
+        // La variable déroulée est une entité si la liste en est faite (`UNWIND
+        // collect(r) AS q`) : une liste ne garde que des identifiants, et sa
+        // colonne doit dire de quelle sorte. Sinon c'est une valeur, que
+        // `plan_return` ne doit pas prendre pour un nœud.
+        let noms = self.genres_visibles(&unwind.input);
+        let genre = genre_expression(&unwind.expression, &noms).element();
+        if !self.noter_une_entite(&unwind.variable, &genre) {
+            self.oublier_liste_entites(&unwind.variable);
+            self.scalar_columns
+                .borrow_mut()
+                .insert(unwind.variable.clone());
+        }
 
         // Build output schema
-        let mut output_schema = self.derive_schema_from_columns(&final_input_columns);
-        output_schema.push(LogicalType::Any); // The unwound element type is dynamic
+        let mut output_schema = self.derive_schema_from_columns(&input_columns);
+        output_schema.push(genre.type_de_colonne());
 
         // Add ORDINALITY column (1-based index) if requested
         let emit_ordinality = unwind.ordinality_var.is_some();
@@ -618,16 +543,76 @@ impl super::Planner {
             self.scalar_columns.borrow_mut().insert(off_var.clone());
         }
 
-        let operator: Box<dyn Operator> = Box::new(UnwindOperator::new(
-            final_input_op,
+        let mut operator = UnwindOperator::new(
+            list_op,
             col_idx,
             unwind.variable.clone(),
             output_schema,
             emit_ordinality,
             emit_offset,
-        ));
+        );
+        if liste_calculee {
+            operator = operator.sans_la_liste();
+        }
 
-        Ok((operator, columns))
+        Ok((Box::new(operator), columns))
+    }
+
+    /// L'entrée d'un `UNWIND`, ses colonnes nommées et l'indice de celle qui porte la
+    /// liste. Une liste calculée est une colonne de plus, après elles.
+    fn plan_unwind_list(
+        &self,
+        unwind: &UnwindOp,
+    ) -> Result<(Box<dyn Operator>, Vec<String>, usize)> {
+        let evaluer = |input: Box<dyn Operator>, columns: &[String]| -> Result<Box<dyn Operator>> {
+            let mut projections: Vec<ProjectExpr> =
+                (0..columns.len()).map(ProjectExpr::Column).collect();
+            projections.push(ProjectExpr::Expression {
+                expr: self.convert_expression(&unwind.expression)?,
+                variable_columns: columns
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| (c.clone(), i))
+                    .collect(),
+            });
+            let mut types = self.derive_schema_from_columns(columns);
+            types.push(LogicalType::Any);
+            Ok(Box::new(
+                ProjectOperator::with_store(
+                    input,
+                    projections,
+                    types,
+                    Arc::clone(&self.store) as Arc<dyn GraphStore>,
+                )
+                .with_transaction_context(self.viewing_epoch, self.transaction_id)
+                .with_session_context(self.session_context.clone()),
+            ))
+        };
+
+        // Sans clause avant lui (`UNWIND [1, 2] AS x`) : une ligne, sans colonne.
+        let (input_op, columns): (Box<dyn Operator>, Vec<String>) =
+            if matches!(&*unwind.input, LogicalOperator::Empty) {
+                (
+                    Box::new(
+                        obrain_core::execution::operators::single_row::SingleRowOperator::new(),
+                    ),
+                    Vec::new(),
+                )
+            } else {
+                self.plan_operator(&unwind.input)?
+            };
+
+        if let LogicalExpression::Variable(variable) = &unwind.expression {
+            let Some(idx) = columns.iter().position(|c| c == variable) else {
+                return Err(Error::Internal(format!(
+                    "Variable '{variable}' not found for UNWIND"
+                )));
+            };
+            return Ok((input_op, columns, idx));
+        }
+        let list_op = evaluer(input_op, &columns)?;
+        let idx = columns.len();
+        Ok((list_op, columns, idx))
     }
 
     /// Plans a MERGE operator.
@@ -737,6 +722,8 @@ impl super::Planner {
         merge_rel: &MergeRelationshipOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         let (input_op, mut columns) = self.plan_operator(&merge_rel.input)?;
+        self.exiger_un_noeud("MERGE", &merge_rel.source_variable, &merge_rel.input)?;
+        self.exiger_un_noeud("MERGE", &merge_rel.target_variable, &merge_rel.input)?;
 
         // Find source and target node columns
         let source_column = columns
@@ -1412,6 +1399,7 @@ impl super::Planner {
         add_label: &AddLabelOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         let (input_op, columns) = self.plan_operator(&add_label.input)?;
+        self.exiger_un_noeud("SET d'une étiquette", &add_label.variable, &add_label.input)?;
 
         // Find the node column
         let node_column = columns
@@ -1452,6 +1440,11 @@ impl super::Planner {
         remove_label: &RemoveLabelOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         let (input_op, columns) = self.plan_operator(&remove_label.input)?;
+        self.exiger_un_noeud(
+            "REMOVE d'une étiquette",
+            &remove_label.variable,
+            &remove_label.input,
+        )?;
 
         // Find the node column
         let node_column = columns
@@ -1515,9 +1508,13 @@ impl super::Planner {
         let output_schema: Vec<LogicalType> = self.pass_through_schema(&columns);
         let output_columns = columns.clone();
 
-        // Determine if this is a node or edge using tracked edge columns
-        let is_edge = set_prop.is_edge || self.edge_columns.borrow().contains(&set_prop.variable);
-        let operator: Box<dyn Operator> = if is_edge {
+        let clause = if set_prop.remove { "REMOVE" } else { "SET" };
+        let sur_une_arete = match self.cible_prouvee(clause, &set_prop.variable, &set_prop.input)? {
+            Some(cible) => cible == Cible::Arete,
+            // Rien n'est prouvé : ce qu'en disent le traducteur et les ensembles.
+            None => set_prop.is_edge || self.edge_columns.borrow().contains(&set_prop.variable),
+        };
+        let operator: Box<dyn Operator> = if sur_une_arete {
             let mut op = SetPropertyOperator::new_for_edge(
                 Arc::clone(&self.store),
                 input_op,
