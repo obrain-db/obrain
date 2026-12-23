@@ -1561,17 +1561,21 @@ impl PropsZone {
         }
     }
 
-    /// Début de chaîne : carrier packé si la porte env est ouverte, sinon
-    /// page legacy 4K. (Étape 5) Réutilise le carrier packé OUVERT tant qu'il
-    /// reste une unité (densité : jusqu'à 7 chaînages par 4K) ; sinon crée un
-    /// nouveau carrier.
+    /// Début de chaîne : carrier packé si la porte env est ouverte et que
+    /// l'entrée tient dans un slot, sinon page legacy 4K. (Étape 5) Réutilise
+    /// le carrier packé OUVERT tant qu'il reste une unité (densité : jusqu'à 7
+    /// chaînages par 4K) ; sinon crée un nouveau carrier.
+    ///
+    /// (#550) Une liste de cent entiers ne tient pas dans un slot. L'y écrire
+    /// échouait, et la propriété, gardée en mémoire seulement, disparaissait à
+    /// la réouverture.
     fn demarrer_chainee(
         &mut self,
         owner_id: u32,
         kind: OwnerKind,
         entry: &PropertyEntry,
     ) -> SubstrateResult<u64> {
-        if Self::slots_512_actifs() {
+        if Self::slots_512_actifs() && entry.encoded_len() <= crate::unite::SLOT_PAYLOAD_SIZE {
             // Carrier ouvert avec une unité libre ?
             if let Some((carrier, unite)) = self.carrier_pack_ouvert
                 && unite <= crate::unite::SLOTS_UTILISABLES_PAR_CARRIER as u8

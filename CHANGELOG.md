@@ -256,6 +256,13 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   d'un écrivain unitaire). Reste hors garantie : la même entité écrite par deux
   processus (voir `docs/LIMITES-v0.0.1.md`).
 
+### Une liste écrite en première propriété survit à la réouverture (obrain#550)
+
+- **Corrigé, durabilité** : une liste de 59 à 126 entiers, première propriété écrite sur son
+  nœud ou sa relation, se lisait jusqu'à la fermeture de la base puis disparaissait. Elle ne
+  tient pas dans l'emplacement de 512 octets où commence une chaîne de propriétés : elle
+  commence maintenant dans une page. Les valeurs déjà perdues ne reviennent pas.
+
 ### Un filtre reste au-dessus de la clause qui lie ses variables (obrain#528)
 
 - **Corrigé, optimiseur** : `MATCH p = … WHERE length(p) …` rendait presque toujours zéro
