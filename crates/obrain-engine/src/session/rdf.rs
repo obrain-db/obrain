@@ -154,40 +154,18 @@ impl Session {
         query: &str,
         params: std::collections::HashMap<String, Value>,
     ) -> Result<QueryResult> {
-        use crate::query::processor::{QueryLanguage, QueryProcessor};
+        use crate::query::processor::QueryLanguage;
 
         #[cfg(all(feature = "metrics", not(target_arch = "wasm32")))]
         let start_time = Instant::now();
 
-        let has_mutations = Self::query_looks_like_mutation(query);
+        let has_mutations = self.query_looks_like_mutation(query, &super::MOTS_GRAPHQL);
         let active = self.active_store();
 
         let result = self.with_auto_commit(Nature::Texte(has_mutations), || {
-            let (viewing_epoch, transaction_id) = self.get_transaction_context();
-            let processor = QueryProcessor::for_graph_store_with_transaction(
-                Arc::clone(&active),
-                Arc::clone(&self.transaction_manager),
-            )?;
-            let processor = if let Some(transaction_id) = transaction_id {
-                processor.with_transaction_context(viewing_epoch, transaction_id)
-            } else {
-                processor
-            };
-            #[cfg(feature = "cognitive")]
-            let processor = if let Some(engine) = self.cognitive_engine() {
-                processor.with_cognitive_engine(Arc::clone(engine))
-            } else {
-                processor
-            };
-            let processor = if let Some(sub) = self.substrate_store() {
-                processor.with_substrate_store(Arc::clone(sub))
-            } else {
-                processor
-            };
-            #[cfg(all(feature = "rdf", feature = "wal"))]
+            let processor = (self.processeur(&active)?).with_rdf_store(Arc::clone(&self.rdf_store));
+            #[cfg(feature = "wal")]
             let processor = processor.with_rdf_wal(self.rdf_wal.clone());
-            #[cfg(feature = "cdc")]
-            let processor = processor.with_cdc_log(Arc::clone(self.cdc_log()));
             processor.process(query, QueryLanguage::GraphQLRdf, Some(&params))
         });
 

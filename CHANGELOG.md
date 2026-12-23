@@ -406,6 +406,19 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - **Ajouté** : un nœud sans étiquette s'écrit dans un chemin (`INSERT ({id: 1})-[:R]->()`). GQL
   le refusait, et Cypher refusait `()`.
 
+### Une requête à paramètres respecte les contraintes (obrain#559)
+
+- **Corrigé** : `execute_with_params`, `execute_language(…, Some(params))` et leurs variantes
+  Gremlin et GraphQL ignoraient toutes les contraintes de la base. `UNIQUE`, `NODE KEY` et
+  `NOT NULL` laissaient tout passer, sans erreur, dès que des paramètres étaient passés. Le
+  corps d'une procédure stockée était dans le même cas.
+  `ObrainDB::verifier_contraintes()` nomme les violations déjà écrites.
+- **Ajouté** : une procédure stockée s'appelle aussi avec des paramètres (`CALL creer($x)`).
+  Elle était inconnue.
+- **Corrigé** : une écriture Gremlin ou GraphQL à paramètres qui échoue ne laisse plus rien.
+- **Corrigé** : GraphQL sur RDF accepte des paramètres. Il répondait « RDF store not
+  configured ».
+
 ### Un filtre reste au-dessus de la clause qui lie ses variables (obrain#528)
 
 - **Corrigé, optimiseur** : `MATCH p = … WHERE length(p) …` rendait presque toujours zéro
