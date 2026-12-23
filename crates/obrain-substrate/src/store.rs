@@ -44352,6 +44352,34 @@ mod tests {
         assert_eq!(cartes.iter().map(|c| c.len()).collect::<Vec<_>>(), [1, 0]);
     }
 
+    /// L'index compte les nœuds d'une valeur sans les lire, et n'en oublie aucun ; ce qu'il ne
+    /// sait pas chercher, il ne le compte pas. Les relations se comptent par type.
+    #[test]
+    fn un_index_compte_les_noeuds_d_une_valeur() {
+        let (_td, s) = store();
+        s.create_property_index("k");
+        let noeuds: Vec<NodeId> = (0..10).map(|_| s.create_node(&["Doc"])).collect();
+        for (rang, noeud) in noeuds.iter().enumerate() {
+            s.set_node_property(*noeud, "k", Value::Int64(rang as i64 % 2));
+            s.set_node_property(*noeud, "sans_index", Value::Int64(1));
+        }
+        assert_eq!(s.combien_par_index("sans_index", &Value::Int64(1)), None);
+        let combien = |valeur| s.combien_par_index("k", &valeur);
+        assert_eq!(combien(Value::Int64(0)), Some(5));
+        assert_eq!(combien(Value::Int64(7)), Some(0));
+        assert_eq!(combien(Value::Float64(0.5)), None);
+        s.set_node_property(noeuds[0], "k", Value::Int64(7));
+        s.delete_node(noeuds[2]);
+        assert!(combien(Value::Int64(0)).is_some_and(|n| n >= 3));
+        assert!(combien(Value::Int64(7)).is_some_and(|n| n >= 1));
+
+        for genre in ["R", "R", "S"] {
+            s.create_edge(noeuds[0], noeuds[1], genre);
+        }
+        let relations = ["R", "S", "T"].map(|genre| s.edge_count_by_type(genre));
+        assert_eq!(relations, [Some(2), Some(1), Some(0)]);
+    }
+
     /// `noeud_brut` reconstruit un nœud SANS test de vivacité — c'est le
     /// socle du voyage dans le temps (`get_node_at_epoch`,
     /// `get_node_history`). Il ne lisait que la DashMap : sur une base migrée

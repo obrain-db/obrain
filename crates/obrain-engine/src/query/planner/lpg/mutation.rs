@@ -330,8 +330,10 @@ impl super::Planner {
             return self.plan_optionnel_correle(left_op, left_columns, &correle, indices);
         }
         // Joué seul, il part lui aussi d'où il lit le moins.
-        let seul = self.partir_des_noeuds_fixes(&left_join.right);
-        let droite = seul.as_ref().unwrap_or(&left_join.right);
+        let restreint = Self::restreindre_a_la_ligne(&left_join.right, &left_join.left);
+        let droite = restreint.as_ref().unwrap_or(&left_join.right);
+        let seul = self.partir_des_noeuds_fixes(droite);
+        let droite = seul.as_ref().unwrap_or(droite);
         let (right_op, right_columns) = self.planifier_branche_conditionnelle(droite)?;
         let (left_op, right_op) =
             self.gauche_avant_droite(&left_join.left, droite, left_op, right_op);
@@ -401,7 +403,7 @@ impl super::Planner {
         let entier = self.en_un_motif(droite);
         let droite = entier.as_ref().unwrap_or(droite);
         let departs = self.departs_sur_la_ligne(gauche, droite, left_columns);
-        let correle = Self::reancrer(
+        let correle = self.reancrer_dans_ce_plan(
             droite,
             left_columns,
             &self.scalar_columns.borrow(),
@@ -419,17 +421,20 @@ impl super::Planner {
         // `borne_inferieure` sait plus large que la moitié du scan évité la
         // garde aussi.
         if reglage.as_deref() != Some("1") && !relie {
-            let Some(ancrees) = super::optionnel_correle::lignes_d_ancrage(gauche) else {
-                return Err("gauche sans ancre : sa taille est inconnue");
+            let lignes = match super::optionnel_correle::lignes_d_ancrage(gauche) {
+                Some(ancrees) => self.borne_inferieure(gauche).max(ancrees),
+                // Sans ancre, elle a au plus une ligne par nœud de son étiquette.
+                None => (self.borne_superieure(gauche)).ok_or("gauche de taille inconnue")?,
             };
-            let lignes = self.borne_inferieure(gauche).max(ancrees);
             // Le motif part peut-être déjà d'un nœud que la requête désigne : il
             // n'y a alors pas de scan à éviter, mais un voisinage à comparer.
             match (departs.as_ref()).and_then(|departs| departs.la_ligne_lit_moins(lignes)) {
                 Some(true) => {}
                 Some(false) => return Err("le motif part d'un nœud fixé, qui lit moins"),
                 None => {
-                    let balayees = self.lignes_du_scan(correle.label_du_scan.as_deref());
+                    let label = (correle.label_du_scan.clone())
+                        .or_else(|| Self::etiquette_apportee(droite, gauche));
+                    let balayees = self.lignes_du_scan(label.as_deref());
                     let ecrit_lit_plus =
                         departs.is_some_and(|departs| departs.le_depart_ecrit_lit_plus(lignes));
                     if lignes.saturating_mul(2) > balayees && !ecrit_lit_plus {

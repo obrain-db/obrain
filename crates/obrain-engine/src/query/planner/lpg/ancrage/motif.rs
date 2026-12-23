@@ -7,11 +7,12 @@ use obrain_common::types::Value;
 
 use crate::query::plan::{
     BinaryOp, ExpandOp, FilterOp, JoinType, LogicalExpression as Ex, LogicalOperator as Lo,
+    NodeScanOp, ProjectOp,
 };
 use crate::query::planner::common::expression_to_string;
 use crate::query::planner::lpg::Planner;
 use crate::query::planner::lpg::genres::{Genre, Noms};
-use crate::query::planner::lpg::optionnel_correle::a_le_label;
+use crate::query::planner::lpg::optionnel_correle::{a_le_label, donne};
 
 /// Un saut du motif, et celui de ses nœuds dont il part.
 pub(super) struct Pas<'a> {
@@ -320,6 +321,53 @@ pub(in crate::query::planner::lpg) fn colonnes_ecrites(plan: &Lo) -> Option<Vec<
     Some(colonnes)
 }
 
+/// L'étiquette de `nom` dans chaque ligne de `plan` où il désigne un nœud, si la requête la dit.
+///
+/// Une écriture peut la retirer, et les branches d'une union n'ont pas la même : on n'en dit rien.
+pub(super) fn etiquette_sure(plan: &Lo, nom: &str) -> Option<String> {
+    let dessous = |plan: &Lo| etiquette_sure(plan, nom);
+    match plan {
+        Lo::NodeScan(scan) if scan.variable == nom && scan.label.is_some() => scan.label.clone(),
+        Lo::NodeScan(scan) => scan.input.as_deref().and_then(dessous),
+        Lo::Filter(filtre) => {
+            let mut conjoints = Vec::new();
+            Planner::decouper_conjoints(&filtre.predicate, &mut conjoints);
+            let ici = conjoints.iter().find_map(|c| etiquette(c, nom));
+            ici.or_else(|| dessous(&filtre.input))
+        }
+        Lo::Expand(saut) => dessous(&saut.input),
+        Lo::Sort(tri) => dessous(&tri.input),
+        Lo::Limit(limite) => dessous(&limite.input),
+        Lo::Skip(saut) => dessous(&saut.input),
+        Lo::Distinct(distinct) => dessous(&distinct.input),
+        Lo::Unwind(u) if u.variable != nom => dessous(&u.input),
+        Lo::Aggregate(a) => {
+            let cle = |e: &Ex| matches!(e, Ex::Variable(v) if v == nom);
+            (a.group_by.iter().any(cle)).then(|| dessous(&a.input))?
+        }
+        Lo::Project(projet) => etiquette_sure(&projet.input, source_de(projet, nom)?),
+        // Un nœud de gauche reste, que l'optionnel lui trouve ou non son étiquette. Un nœud que
+        // seul l'optionnel apporte est NULL s'il ne trouve rien, et NULL ne se joint à rien.
+        Lo::LeftJoin(j) if donne(&j.left, nom) => dessous(&j.left),
+        Lo::LeftJoin(j) => dessous(&j.right),
+        Lo::Join(j) if j.join_type == JoinType::Inner => {
+            dessous(&j.left).or_else(|| dessous(&j.right))
+        }
+        _ => None,
+    }
+}
+
+/// Le nom que `projet` rend sous celui-ci, s'il n'en change pas la valeur.
+pub(super) fn source_de<'a>(projet: &'a ProjectOp, nom: &'a str) -> Option<&'a str> {
+    let ecrite = projet.projections.iter().find_map(|colonne| {
+        let Ex::Variable(source) = &colonne.expression else {
+            return None;
+        };
+        (colonne.alias.as_ref().unwrap_or(source) == nom).then_some(&**source)
+    });
+    ecrite.or(projet.pass_through_input.then_some(nom))
+}
+
 /// Le plan dont un motif reçoit ses lignes.
 pub(super) fn sous_le_motif(plan: &mut Lo) -> Option<&mut Lo> {
     match plan {
@@ -370,6 +418,31 @@ pub(super) fn retirer_les_relectures(plan: &mut Lo) -> bool {
     }
 }
 
+/// Donne au scan d'un motif l'étiquette que ses conditions demandent : `(c) WHERE c:Chat` lisait
+/// tous les nœuds du graphe, et `(c:Chat)` ceux de l'étiquette. Vrai s'il n'en avait pas.
+pub(super) fn etiqueter_le_scan(plan: &mut Lo) -> bool {
+    fn descendre(plan: &mut Lo, conjoints: &mut Vec<Ex>) -> bool {
+        match plan {
+            Lo::Expand(saut) => descendre(&mut saut.input, conjoints),
+            Lo::Filter(filtre) => {
+                Planner::decouper_conjoints(&filtre.predicate, conjoints);
+                descendre(&mut filtre.input, conjoints)
+            }
+            Lo::NodeScan(scan) if sans_etiquette(scan) => {
+                scan.label = conjoints.iter().find_map(|c| etiquette(c, &scan.variable));
+                scan.label.is_some()
+            }
+            _ => false,
+        }
+    }
+    descendre(plan, &mut Vec::new())
+}
+
+/// Un scan qui lit tous les nœuds, sans que rien ne borne ce qu'il en rend.
+fn sans_etiquette(scan: &NodeScanOp) -> bool {
+    scan.label.is_none() && scan.pushdown_hint.is_none()
+}
+
 /// Le motif `plan` est-il coupé par une jointure interne, ou par une relecture ?
 pub(super) fn coupe_en_deux(plan: &Lo) -> bool {
     relit(plan)
@@ -381,32 +454,42 @@ pub(super) fn coupe_en_deux(plan: &Lo) -> bool {
         }
 }
 
-/// `plan` porte-t-il un motif qui pourrait partir d'ailleurs, ou un scan de trop ?
+/// `plan` porte-t-il un motif qui pourrait partir d'ailleurs, un scan de trop, ou un scan sans
+/// l'étiquette qu'une condition demande ?
 pub(super) fn a_reprendre(plan: &Lo) -> bool {
-    fn arrivees<'a>(plan: &'a Lo, noms: &mut Vec<&'a str>) {
-        if let Lo::Expand(saut) = plan {
-            noms.push(&saut.to_variable);
+    /// Les nœuds que des sauts atteignent, et ceux d'un scan sans étiquette.
+    #[derive(Default)]
+    struct Noeuds<'a> {
+        arrivees: Vec<&'a str>,
+        nus: Vec<&'a str>,
+    }
+    fn nommer<'a>(plan: &'a Lo, noeuds: &mut Noeuds<'a>) {
+        match plan {
+            Lo::Expand(saut) => noeuds.arrivees.push(&saut.to_variable),
+            Lo::NodeScan(scan) if sans_etiquette(scan) => noeuds.nus.push(&scan.variable),
+            _ => {}
         }
         for enfant in plan.children() {
-            arrivees(enfant, noms);
+            nommer(enfant, noeuds);
         }
     }
-    fn chercher(plan: &Lo, arrivees: &[&str]) -> bool {
-        let fixe = |c: &Ex| {
+    fn chercher(plan: &Lo, noeuds: &Noeuds<'_>) -> bool {
+        let dit = |c: &Ex| {
             let par = |noeud: &&str| fixe_par_une_valeur(c, noeud) || egaux(c, noeud).is_some();
-            arrivees.iter().any(par)
+            let etiquete = |noeud: &&str| etiquette(c, noeud).is_some();
+            noeuds.arrivees.iter().any(par) || noeuds.nus.iter().any(etiquete)
         };
-        matches!(plan, Lo::Filter(filtre) if un_conjoint(&filtre.predicate, &fixe))
+        matches!(plan, Lo::Filter(filtre) if un_conjoint(&filtre.predicate, &dit))
             || relit(plan)
             || matches!(plan, Lo::Join(jointure) if jointure.join_type == JoinType::Inner)
             || plan
                 .children()
                 .into_iter()
-                .any(|enfant| chercher(enfant, arrivees))
+                .any(|enfant| chercher(enfant, noeuds))
     }
-    let mut noms = Vec::new();
-    arrivees(plan, &mut noms);
-    chercher(plan, &noms)
+    let mut noeuds = Noeuds::default();
+    nommer(plan, &mut noeuds);
+    chercher(plan, &noeuds)
 }
 
 /// Un des conjoints de `e` est-il tel que le veut `garde` ?

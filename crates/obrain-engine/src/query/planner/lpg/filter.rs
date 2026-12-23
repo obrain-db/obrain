@@ -769,7 +769,7 @@ impl super::Planner {
                 }
                 self.compter_par_apply(op, &columns, dehors, &jouee, &importees, &compte)?
             }
-            None => self.compter_par_jointure(op, &columns, subquery, &compte)?,
+            None => self.compter_par_jointure(op, &columns, plan, subquery, &compte)?,
         };
 
         let nombre = compte_ou_zero(&compte);
@@ -861,7 +861,9 @@ impl super::Planner {
             return self.garder_par_apply(lignes, dehors, &jouee, &importees, is_negated);
         }
 
-        let (right_op, right_columns) = self.planifier_seule(subquery)?;
+        let restreinte = Self::restreindre_a_la_ligne(subquery, lignes.plan);
+        let (right_op, right_columns) =
+            self.planifier_seule(restreinte.as_ref().unwrap_or(subquery))?;
         let (probe_keys, build_keys) = Self::cles_communes(&lignes.columns, &right_columns);
         let schema = self.derive_schema_joint(&lignes.columns);
         let join_type = if is_negated {
@@ -1007,7 +1009,7 @@ impl super::Planner {
             Some((jouee, importees)) => {
                 self.compter_par_apply(lignes_op, &columns, dehors, &jouee, &importees, COMPTE)?
             }
-            None => self.compter_par_jointure(lignes_op, &columns, subquery, COMPTE)?,
+            None => self.compter_par_jointure(lignes_op, &columns, plan, subquery, COMPTE)?,
         };
 
         let filtre = self.convert_expression(&LogicalExpression::Binary {
@@ -1070,10 +1072,13 @@ impl super::Planner {
         &self,
         left_op: Box<dyn Operator>,
         left_columns: &[String],
+        gauche: &LogicalOperator,
         subquery: &LogicalOperator,
         compte: &str,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (right_op, right_columns) = self.planifier_seule(subquery)?;
+        let restreinte = Self::restreindre_a_la_ligne(subquery, gauche);
+        let (right_op, right_columns) =
+            self.planifier_seule(restreinte.as_ref().unwrap_or(subquery))?;
         let (probe_keys, build_keys) = Self::cles_communes(left_columns, &right_columns);
 
         let cles: Vec<String> = (build_keys.iter())
@@ -1719,7 +1724,11 @@ impl super::Planner {
     }
 
     /// L'étiquette porte-t-elle moins de nœuds que l'index n'en désigne pour ces égalités ?
-    fn l_etiquette_lit_moins(&self, egalites: &[(String, Value)], label: Option<&str>) -> bool {
+    pub(super) fn l_etiquette_lit_moins(
+        &self,
+        egalites: &[(String, Value)],
+        label: Option<&str>,
+    ) -> bool {
         label.is_some_and(|label| {
             let designes = self.combien_egaux(egalites, true);
             designes.is_some_and(|n| n > self.lignes_du_scan(Some(label)))

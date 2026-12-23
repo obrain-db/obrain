@@ -193,6 +193,29 @@ impl super::Planner {
         }
     }
 
+    /// Combien de lignes produira `op` au plus, d'après les mêmes compteurs. `None` : rien ne le
+    /// borne, un saut par exemple.
+    pub(super) fn borne_superieure(&self, op: &LogicalOperator) -> Option<u128> {
+        match op {
+            LogicalOperator::NodeScan(scan) => match scan.input.as_deref() {
+                None => Some(self.lignes_du_scan(scan.label.as_deref())),
+                Some(entree) if super::optionnel_correle::donne(entree, &scan.variable) => {
+                    self.borne_superieure(entree)
+                }
+                Some(_) => None,
+            },
+            LogicalOperator::Filter(filtre) => self.borne_superieure(&filtre.input),
+            LogicalOperator::Project(projet) => self.borne_superieure(&projet.input),
+            LogicalOperator::Sort(tri) => self.borne_superieure(&tri.input),
+            LogicalOperator::Distinct(distinct) => self.borne_superieure(&distinct.input),
+            LogicalOperator::Limit(limite) => self.borne_superieure(&limite.input),
+            LogicalOperator::Skip(saut) => self.borne_superieure(&saut.input),
+            LogicalOperator::Aggregate(agregat) if agregat.group_by.is_empty() => Some(1),
+            LogicalOperator::Aggregate(agregat) => self.borne_superieure(&agregat.input),
+            _ => None,
+        }
+    }
+
     /// Nombre de lignes EXACT d'un `Filter` déjà planifié par
     /// `try_plan_filter_with_property_index`, si c'est bien CE `Filter` (même
     /// adresse) qui l'a posé. Toute autre forme rend `None` : on n'affirme rien.

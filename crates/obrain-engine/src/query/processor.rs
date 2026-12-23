@@ -891,13 +891,24 @@ fn infer_pushdown(
     #[allow(clippy::wildcard_imports)]
     use crate::query::plan::*;
 
+    // Un index qui désigne plus de nœuds que l'étiquette n'en porte n'est pas lu.
+    let l_etiquette_lit_moins = |prop: &str, cotes: [&LogicalExpression; 2]| {
+        let valeur = cotes.into_iter().find_map(|cote| match cote {
+            LogicalExpression::Literal(valeur) => Some(valeur),
+            _ => None,
+        });
+        let designes = valeur.and_then(|valeur| store.combien_par_index(prop, valeur));
+        (scan.label.as_ref().zip(designes))
+            .is_some_and(|(label, n)| n > store.node_count_by_label(label) as u64)
+    };
+
     match predicate {
         // Equality: n.prop = value
         LogicalExpression::Binary { left, op, right } if *op == BinaryOp::Eq => {
             if let Some(prop) = extract_property_name(left, &scan.variable)
                 .or_else(|| extract_property_name(right, &scan.variable))
             {
-                if store.has_property_index(&prop) {
+                if store.has_property_index(&prop) && !l_etiquette_lit_moins(&prop, [left, right]) {
                     return Some(PushdownHint::IndexLookup { property: prop });
                 }
                 if scan.label.is_some() {
@@ -924,12 +935,20 @@ fn infer_pushdown(
             }
             None
         }
-        // AND: check the left side (first conjunct) for pushdown
+        // AND: an index lookup on either side, otherwise what the first conjunct gives
         LogicalExpression::Binary {
             left,
             op: BinaryOp::And,
-            ..
-        } => infer_pushdown(left, scan, store),
+            right,
+        } => {
+            let par_index =
+                |acces: &PushdownHint| matches!(acces, PushdownHint::IndexLookup { .. });
+            let gauche = infer_pushdown(left, scan, store);
+            if gauche.as_ref().is_some_and(par_index) {
+                return gauche;
+            }
+            (infer_pushdown(right, scan, store).filter(par_index)).or(gauche)
+        }
         _ => {
             // Any other predicate on a labeled scan gets label-first
             if scan.label.is_some() {

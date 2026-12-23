@@ -298,7 +298,7 @@ pub(super) fn lignes_d_ancrage(op: &LogicalOperator) -> Option<u128> {
 }
 
 /// `plan` donne-t-il `nom` à chacune de ses lignes ? Un scan de ce nœud ne lit alors rien.
-fn donne(plan: &LogicalOperator, nom: &str) -> bool {
+pub(super) fn donne(plan: &LogicalOperator, nom: &str) -> bool {
     noms_visibles(plan, &Noms::new()).contains_key(nom)
 }
 
@@ -311,18 +311,35 @@ pub(super) fn sens_inverse(direction: ExpandDirection) -> ExpandDirection {
 }
 
 impl super::Planner {
+    /// [`Self::reancrer`], sans reprendre un nom frais déjà donné dans ce plan : deux morceaux
+    /// d'un même motif, réécrits chacun de leur côté, se rejoignent ensuite.
+    pub(super) fn reancrer_dans_ce_plan(
+        &self,
+        droite: &LogicalOperator,
+        colonnes_gauche: &[String],
+        scalaires: &HashSet<String>,
+        ancre: Option<&str>,
+    ) -> std::result::Result<OptionnelCorrele, &'static str> {
+        let mut deja = self.noms_frais.borrow_mut();
+        let correle = Self::reancrer(droite, colonnes_gauche, scalaires, ancre, &deja)?;
+        deja.extend(correle.renommees.iter().cloned());
+        Ok(correle)
+    }
+
     /// Réécrit le côté droit d'une jointure externe en sous-plan corrélé sur
     /// les variables de nœud déjà liées à gauche.
     ///
     /// `colonnes_gauche` : colonnes produites par le côté gauche ;
     /// `scalaires` : celles qui ne portent pas un identifiant (alias de `WITH`,
     /// agrégats). `ancre` : le nœud lié d'où partir ; par défaut le départ écrit, s'il
-    /// est lié, sinon le dernier nœud lié. `Err` porte la raison du refus.
+    /// est lié, sinon le dernier nœud lié. `reserves` : les noms qu'un nom frais ne reprend
+    /// pas, outre ceux d'ici. `Err` porte la raison du refus.
     pub(super) fn reancrer(
         droite: &LogicalOperator,
         colonnes_gauche: &[String],
         scalaires: &HashSet<String>,
         ancre: Option<&str>,
+        reserves: &HashSet<String>,
     ) -> std::result::Result<OptionnelCorrele, &'static str> {
         // ── Passe 1 : descendre la colonne vertébrale, du sommet vers le scan.
         let mut pile: Vec<Etage<'_>> = Vec::new();
@@ -414,6 +431,7 @@ impl super::Planner {
         let mut renommees: Vec<String> = Vec::new();
         // Noms réservés : tout ce qu'un nom frais ne doit pas recouvrir.
         let mut pris: HashSet<String> = gauche.iter().map(|v| (*v).to_owned()).collect();
+        pris.extend(reserves.iter().cloned());
         pris.extend(produites.iter().cloned());
         for e in &sauts {
             if let Some(alias) = &e.path_alias {
@@ -661,7 +679,7 @@ mod tests {
         gauche: &[&str],
     ) -> std::result::Result<OptionnelCorrele, &'static str> {
         let colonnes: Vec<String> = gauche.iter().map(|c| (*c).to_string()).collect();
-        Planner::reancrer(droite, &colonnes, &HashSet::new(), None)
+        Planner::reancrer(droite, &colonnes, &HashSet::new(), None, &HashSet::new())
     }
 
     #[test]
@@ -809,7 +827,8 @@ mod tests {
             scan("a", Some("L")),
         );
         let liees = ["a".to_string(), "b".to_string()];
-        let depuis = |ancre| Planner::reancrer(&droite, &liees, &HashSet::new(), Some(ancre));
+        let rien = HashSet::new();
+        let depuis = |ancre| Planner::reancrer(&droite, &liees, &rien, Some(ancre), &rien);
         assert_eq!(
             forme(&depuis("a").unwrap().sous_plan),
             "meme(_b__opt1,b) > a->_b__opt1 > hasLabel(a) > Param[a,b]"
@@ -916,7 +935,14 @@ mod tests {
         );
         let scalaires = HashSet::from(["a".to_string()]);
         assert_eq!(
-            Planner::reancrer(&simple, &["a".to_string()], &scalaires, None).unwrap_err(),
+            Planner::reancrer(
+                &simple,
+                &["a".to_string()],
+                &scalaires,
+                None,
+                &HashSet::new()
+            )
+            .unwrap_err(),
             "variable liée portée par une colonne scalaire"
         );
         // Une liste d'arêtes ou un chemin nommé à retourner : refusés ; ancrés au

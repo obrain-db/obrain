@@ -37,8 +37,9 @@ use crate::query::plan::{
 };
 use crate::query::translators::sous_requetes::variables_importees;
 use motif::{
-    Motif, Pas, a_reprendre, coupe_en_deux, etiquette, filtrer, fixe_par_une_valeur, lues,
-    meme_que, poser_sur, recoit_des_lignes, retirer_les_relectures, sous_le_motif, un_conjoint,
+    Motif, Pas, a_reprendre, coupe_en_deux, etiqueter_le_scan, etiquette, etiquette_sure, filtrer,
+    fixe_par_une_valeur, lues, meme_que, poser_sur, recoit_des_lignes, retirer_les_relectures,
+    source_de, sous_le_motif, un_conjoint,
 };
 pub(super) use motif::{colonnes_ecrites, liste_ecrite, valeurs_enumerees};
 
@@ -210,6 +211,7 @@ impl super::Planner {
                 self.fondue_si_elle_lit_moins(jointure, departs, fondue, autour)
             });
         change |= retirer_les_relectures(plan);
+        change |= etiqueter_le_scan(plan);
         if let Some(motif) = Motif::lire(plan) {
             if let Some(repris) = self.repartir(motif, autour) {
                 *plan = repris;
@@ -363,11 +365,7 @@ impl super::Planner {
         }
         // Une condition du départ écrit, posée après un saut : le scan ne la lirait pas.
         let mut plus_haut = motif.conjoints[motif.au_depart..].iter();
-        let sur_place = !depart_lie
-            && plus_haut.any(|c| {
-                Self::le_fixe(c, depart, &dehors)
-                    || (motif.label.is_none() && etiquette(c, depart).is_some())
-            });
+        let sur_place = !depart_lie && plus_haut.any(|c| Self::le_fixe(c, depart, &dehors));
         if candidats.is_empty() {
             return sur_place
                 .then(|| self.partir_de(&motif, depart, lies, &dehors))
@@ -595,7 +593,8 @@ impl super::Planner {
             return None;
         }
         let departs = self.departs_sur_la_ligne(gauche, droite, &noms)?;
-        let correle = Self::reancrer(droite, &noms, &valeurs, Some(&departs.ancre)).ok()?;
+        let ancre = Some(&*departs.ancre);
+        let correle = (self.reancrer_dans_ce_plan(droite, &noms, &valeurs, ancre)).ok()?;
         let retourne = correle.retourne;
         let fondue = poser_sur(correle.sous_plan, gauche.clone());
         let fondue = veut(jointure, &departs, fondue)?;
@@ -850,18 +849,10 @@ impl super::Planner {
                 Some(entree) => self.connu(entree, nom, &Autour::default()),
                 None => (None, None),
             },
-            Lo::Project(projet) => {
-                let source = projet.projections.iter().find_map(|colonne| {
-                    let Ex::Variable(source) = &colonne.expression else {
-                        return None;
-                    };
-                    (colonne.alias.as_ref().unwrap_or(source) == nom).then_some(&**source)
-                });
-                match source.or(projet.pass_through_input.then_some(nom)) {
-                    Some(source) => self.connu(&projet.input, source, autour),
-                    None => (None, None),
-                }
-            }
+            Lo::Project(projet) => match source_de(projet, nom) {
+                Some(source) => self.connu(&projet.input, source, autour),
+                None => (None, None),
+            },
             Lo::Return(_) => (None, None),
             _ => {
                 let mut connu = (None, None);
@@ -1053,7 +1044,8 @@ impl super::Planner {
         let liees = std::iter::once(&depart).chain(autres);
         let liees: Vec<String> = liees.map(|nom| (*nom).to_string()).collect();
         // Refuse un chemin nommé, une liste de relations, un nœud répété.
-        let repris = Self::reancrer(&nu, &liees, &HashSet::new(), Some(depart)).ok()?;
+        let repris =
+            (self.reancrer_dans_ce_plan(&nu, &liees, &HashSet::new(), Some(depart))).ok()?;
         // Demandé en dernier : la première fois, la réponse se construit.
         if !self.store.has_backward_adjacency() {
             return None;
@@ -1068,6 +1060,29 @@ impl super::Planner {
             }),
         );
         Some(filtrer(a_la_fin, poser_sur(repris.sous_plan, ancre)))
+    }
+
+    /// `droite`, à joindre aux lignes de `gauche` : son départ, s'il n'a pas d'étiquette et que
+    /// la ligne le porte, prend celle qu'elle lui connaît. `None` : rien à restreindre.
+    ///
+    /// `(c:ChatSession) WHERE NOT EXISTS { (c)-[:SPAWNED_BY]->() }` lisait tous les nœuds du
+    /// graphe pour écarter quelques sessions.
+    pub(super) fn restreindre_a_la_ligne(droite: &Lo, gauche: &Lo) -> Option<Lo> {
+        let label = Self::etiquette_apportee(droite, gauche)?;
+        let depart = Lo::NodeScan(NodeScanOp {
+            variable: Motif::lire(droite)?.depart.to_string(),
+            label: Some(label),
+            input: None,
+            pushdown_hint: None,
+        });
+        Some(poser_sur(droite.clone(), depart))
+    }
+
+    /// L'étiquette que `gauche` connaît au départ de `droite`, qui n'en écrit pas.
+    pub(super) fn etiquette_apportee(droite: &Lo, gauche: &Lo) -> Option<String> {
+        let motif = Motif::lire(droite)?;
+        let nu = motif.label.is_none() && motif.entree.is_none() && !motif.borne;
+        (nu && !motif.sans_scan).then(|| etiquette_sure(gauche, motif.depart))?
     }
 
     /// D'où partir pour jouer `droite` à chaque ligne de `gauche`, et ce que lirait `droite`
@@ -1105,11 +1120,14 @@ impl super::Planner {
                 let (parmi, sue) = self.connu(gauche, nom, &autour);
                 let plusieurs = false;
                 let acces = Acces::ParLigne { plusieurs, parmi };
-                sur_la_ligne.push(noeud(label.clone().or(sue), acces));
+                // Joué seul, il se restreint aux nœuds que la ligne peut porter.
+                let label = label.or(sue);
+                sur_la_ligne.push(noeud(label.clone(), acces));
+                seuls.push(noeud(label, seul));
             } else {
                 sur_la_ligne.push(noeud(label.clone(), seul.clone()));
+                seuls.push(noeud(label, seul));
             }
-            seuls.push(noeud(label, seul));
         }
         let mut situation = Situation {
             motif,
@@ -1152,5 +1170,102 @@ impl super::Planner {
 impl Situation<'_> {
     fn noeud(&self, nom: &str) -> &Noeud {
         (self.noeuds.iter().find(|noeud| noeud.nom == nom)).unwrap_or(&self.noeuds[0])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use obrain_core::graph::GraphStoreMut;
+    use obrain_substrate::SubstrateStore;
+
+    use super::super::Planner;
+    use super::*;
+    use crate::query::plan::BinaryOp;
+
+    fn compare(propriete: &str, op: BinaryOp, valeur: Value) -> Ex {
+        Ex::Binary {
+            left: Box::new(Ex::Property {
+                variable: "n".into(),
+                property: propriete.into(),
+            }),
+            op,
+            right: Box::new(Ex::Literal(valeur)),
+        }
+    }
+
+    /// Un projet de quarante nœuds, dont trois compétences. `etat` n'a pas d'index.
+    fn projet() -> Planner {
+        let store = SubstrateStore::open_tempfile().unwrap();
+        for propriete in ["projet", "id"] {
+            store.create_property_index(propriete);
+        }
+        for i in 0..40 {
+            let noeud = store.create_node(&[if i < 3 { "Skill" } else { "File" }]);
+            for (nom, valeur) in [("projet", 1), ("id", i), ("etat", i % 2)] {
+                store.set_node_property(noeud, nom, Value::Int64(valeur));
+            }
+        }
+        Planner::new(Arc::new(store))
+    }
+
+    /// Un index qui désigne peu de nœuds les donne ; s'il en désigne beaucoup, leur nombre
+    /// suffit, borné par celui de l'étiquette.
+    #[test]
+    fn un_index_donne_ses_noeuds_ou_leur_nombre() {
+        let planner = projet();
+        let egale = |nom: &str, valeur| compare(nom, BinaryOp::Eq, Value::Int64(valeur));
+        let parmi = |nom: &str, valeurs: std::ops::Range<i64>| {
+            let valeurs: Vec<Value> = valeurs.map(Value::Int64).collect();
+            compare(nom, BinaryOp::In, Value::List(valeurs.into()))
+        };
+        // `Ok` : ces nœuds ; `Err` : leur nombre.
+        let designe = |label: Option<&str>, conjoints: &[Ex]| {
+            let acces = planner.designation("n", label, conjoints, false)?;
+            Some(match acces {
+                Acces::Designes(noeuds) => Ok(noeuds.len()),
+                Acces::Nombreux(combien) => Err(combien),
+                _ => panic!("ni l'un ni l'autre"),
+            })
+        };
+        // Deux fois : la seconde relit ce que ce plan a déjà demandé.
+        for _ in 0..2 {
+            assert_eq!(designe(None, &[egale("projet", 1)]), Some(Err(40)));
+            assert_eq!(designe(Some("Skill"), &[egale("projet", 1)]), Some(Err(3)));
+            assert_eq!(designe(Some("File"), &[egale("id", 7)]), Some(Ok(1)));
+            assert_eq!(designe(Some("Skill"), &[egale("id", 7)]), Some(Ok(0)));
+        }
+        let deux = [egale("projet", 1), egale("id", 7)];
+        assert_eq!(designe(None, &deux), Some(Ok(1)));
+        assert_eq!(designe(None, &[parmi("id", 0..16)]), Some(Ok(16)));
+        assert_eq!(designe(None, &[parmi("id", 0..17)]), Some(Err(17)));
+        assert_eq!(designe(Some("Skill"), &[parmi("id", 0..17)]), Some(Err(3)));
+        assert_eq!(designe(None, &[egale("etat", 1)]), None);
+        assert_eq!(designe(None, &[parmi("etat", 0..2)]), None);
+    }
+
+    /// Une étiquette se lit à la place d'un index qui désigne plus de nœuds qu'elle n'en porte.
+    #[test]
+    fn l_etiquette_se_lit_si_elle_porte_moins_que_l_index_ne_designe() {
+        let planner = projet();
+        let lit_moins = |egalites: &[(&str, i64)], label| {
+            let egalites: Vec<(String, Value)> = (egalites.iter())
+                .map(|(nom, valeur)| ((*nom).to_string(), Value::Int64(*valeur)))
+                .collect();
+            planner.l_etiquette_lit_moins(&egalites, label)
+        };
+        assert!(lit_moins(&[("projet", 1)], Some("Skill")));
+        assert!(lit_moins(&[("projet", 1)], Some("Absente")));
+        assert!(!lit_moins(&[("projet", 1)], None));
+        // La plus sélective des égalités compte.
+        assert!(!lit_moins(&[("projet", 1), ("id", 7)], Some("Skill")));
+        // L'index d'`etat` se bâtit à la deuxième demande, qui doit l'interroger pour cela : elle
+        // ne choisit pas l'étiquette. Il est ensuite là pour répondre.
+        assert!(lit_moins(&[("projet", 1), ("etat", 1)], Some("Skill")));
+        assert!(!lit_moins(&[("projet", 1), ("etat", 1)], Some("Skill")));
+        let etat = [("etat", Value::Int64(1))];
+        assert_eq!(planner.store.find_nodes_by_properties(&etat).len(), 20);
+        assert!(lit_moins(&[("projet", 1), ("etat", 1)], Some("Skill")));
     }
 }

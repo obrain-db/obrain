@@ -146,6 +146,8 @@ pub struct Planner {
     depart: std::cell::OnceCell<ancrage::Reglage>,
     /// Ce que désignent les égalités déjà rencontrées dans ce plan.
     designations: std::cell::RefCell<Vec<ancrage::Designation>>,
+    /// Les noms frais déjà donnés à un nœud repris de la ligne.
+    noms_frais: std::cell::RefCell<std::collections::HashSet<String>>,
     /// Le plan est à montrer, pas à jouer.
     pour_explain: std::cell::Cell<bool>,
     /// When true, each physical operator is wrapped in `ProfiledOperator`.
@@ -243,6 +245,7 @@ impl Planner {
             noeuds_par_label: std::cell::RefCell::default(),
             depart: std::cell::OnceCell::new(),
             designations: std::cell::RefCell::default(),
+            noms_frais: std::cell::RefCell::default(),
             pour_explain: std::cell::Cell::new(false),
             boucles_dans_les_deux_sens: std::cell::Cell::new(false),
             profiling: std::cell::Cell::new(false),
@@ -319,6 +322,7 @@ impl Planner {
             noeuds_par_label: std::cell::RefCell::default(),
             depart: std::cell::OnceCell::new(),
             designations: std::cell::RefCell::default(),
+            noms_frais: std::cell::RefCell::default(),
             pour_explain: std::cell::Cell::new(false),
             boucles_dans_les_deux_sens: std::cell::Cell::new(false),
             profiling: std::cell::Cell::new(false),

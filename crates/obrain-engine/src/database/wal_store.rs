@@ -318,6 +318,10 @@ impl GraphStore for WalGraphStore {
         self.inner.has_property_index(property)
     }
 
+    fn combien_par_index(&self, property: &str, value: &Value) -> Option<u64> {
+        self.inner.combien_par_index(property, value)
+    }
+
     fn find_nodes_by_property(&self, property: &str, value: &Value) -> Vec<NodeId> {
         self.inner.find_nodes_by_property(property, value)
     }

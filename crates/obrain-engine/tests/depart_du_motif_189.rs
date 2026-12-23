@@ -590,7 +590,18 @@ fn tirer_les_lignes(alea: &mut Alea, g: &Graphe) -> (String, Vec<Ligne>, Ligne) 
     let (c, d) = (alea.moins_de(n), alea.moins_de(n));
     let des = |e: char| (0..n).filter(move |rang| g.etiquettes[*rang] == e);
     let (o, q) = (Ligne::du_noeud(0), Ligne::des_noeuds(0, None));
-    match alea.moins_de(9) {
+    // Ce qu'un `OPTIONAL MATCH (o)-[:S]->(q)` donne à un nœud de la ligne.
+    let suites = |o: usize| -> Vec<Ligne> {
+        let sortent = |r: &&Relation| r.de == o && r.genre == 'S';
+        let trouves = g.relations.iter().filter(sortent).map(|r| Some(r.vers));
+        let mut trouves: Vec<_> = trouves.collect();
+        if trouves.is_empty() {
+            trouves.push(None);
+        }
+        let ligne = |q| Ligne::des_noeuds(o, q);
+        trouves.into_iter().map(ligne).collect()
+    };
+    match alea.moins_de(11) {
         0 => (String::new(), vec![Ligne::default()], Ligne::default()),
         1 => {
             let us = [c as i64, d as i64, c as i64];
@@ -615,26 +626,9 @@ fn tirer_les_lignes(alea: &mut Alea, g: &Graphe) -> (String, Vec<Ligne>, Ligne) 
             (avant, vec![Ligne::des_noeuds(c, Some(d))], q)
         }
         5 | 6 => {
-            let suites = |o: usize| -> Vec<Ligne> {
-                let sortent = |r: &&Relation| r.de == o && r.genre == 'S';
-                let trouves = g.relations.iter().filter(sortent).map(|r| Some(r.vers));
-                let trouves: Vec<_> = trouves.collect();
-                let trouves = if trouves.is_empty() {
-                    vec![None]
-                } else {
-                    trouves
-                };
-                trouves
-                    .into_iter()
-                    .map(|q| Ligne::des_noeuds(o, q))
-                    .collect()
-            };
             let lignes = des('A').flat_map(suites).collect();
-            (
-                "MATCH (o:A) OPTIONAL MATCH (o)-[:S]->(q) ".into(),
-                lignes,
-                q,
-            )
+            let avant = "MATCH (o:A) OPTIONAL MATCH (o)-[:S]->(q) ";
+            (avant.into(), lignes, q)
         }
         7 => {
             let seul = Ligne::default();
@@ -656,6 +650,19 @@ fn tirer_les_lignes(alea: &mut Alea, g: &Graphe) -> (String, Vec<Ligne>, Ligne) 
                 .map(|trouvee| porter(&|bout| trouvee[bout].map(|id| id as usize)));
             let avant = format!("MATCH {} ", premier.texte(g));
             (avant, lignes.collect(), porter(&|_| None))
+        }
+        8 => {
+            let lignes = (0..n).map(Ligne::du_noeud).collect();
+            ("MATCH (o) ".into(), lignes, o)
+        }
+        // L'étiquette ne vaut que pour qui la porte : les autres nœuds restent dans la ligne.
+        9 => {
+            let lignes = (0..n).flat_map(|o| match g.etiquettes[o] {
+                'A' => suites(o),
+                _ => vec![Ligne::des_noeuds(o, None)],
+            });
+            let avant = "MATCH (o) OPTIONAL MATCH (o:A)-[:S]->(q) ";
+            (avant.into(), lignes.collect(), q)
         }
         _ => {
             let avant = format!("MATCH (o {{id: {c}}}) ");
@@ -1408,4 +1415,26 @@ fn une_chaine_sans_premier_saut_ne_rend_rien() {
     assert_eq!(jouer(&db, &requete), Lignes::new());
     let requete = format!("{avant} MATCH (o)-[:T]->(y)-->(z) RETURN o.id, z.id");
     assert_eq!(jouer(&db, &requete), [[Some(1), Some(3)]]);
+}
+
+/// Un nœud que la ligne porte déjà reçoit un nom de plus quand le motif le rejoint. Deux morceaux
+/// d'un motif lui donnaient le même : le second ne vérifiait plus qu'il arrive à lui.
+#[test]
+fn deux_morceaux_d_un_motif_ne_donnent_pas_le_meme_nom() {
+    let _seul = seul();
+    let db = ObrainDB::new_in_memory();
+    db.session()
+        .execute_cypher(
+            "CREATE (a:A {id: 1})-[:R]->(b:A {id: 2}), (c:B {id: 3})-[:S]->(b), \
+             (d:A {id: 4})-[:R]->(a), (d)-[:T]->(c), (d)-[:R]->(:A {id: 5}), \
+             (a)-[:U]->(:A {id: 6, k: 0})",
+        )
+        .unwrap();
+    let requete = "MATCH (y)-[:R]->()<-[:S]-(z:B) \
+         MATCH ({k: 0})<-[:U]-(y)<-[:R]-(x)-[:T]->(z) RETURN y.id, x.id, z.id";
+    for reglage in REGLAGES {
+        regler(reglage);
+        let obtenues = jouer(&db, requete);
+        assert_eq!(obtenues, [[Some(1), Some(4), Some(3)]], "{reglage:?}");
+    }
 }
