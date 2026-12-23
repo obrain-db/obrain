@@ -2450,6 +2450,115 @@ mod tests {
         }
     }
 
+    /// Un opérateur remis à zéro rend les mêmes lignes, dans le même ordre.
+    #[cfg(feature = "sparql")]
+    #[test]
+    fn un_plan_rejoue_rend_les_memes_lignes() {
+        use std::collections::BTreeSet;
+
+        let store = Arc::new(RdfStore::new());
+        let iri = |nom: &str| Term::iri(format!("http://e/{nom}"));
+        let entier = |n: i64| {
+            let texte = n.to_string();
+            Term::typed_literal(texte, format!("{}integer", rdf_valeur::XSD))
+        };
+        for (sujet, predicat, objet) in [
+            ("a", "n", entier(5)),
+            ("b", "n", entier(7)),
+            ("c", "n", entier(10)),
+            ("a", "m", entier(5)),
+            ("b", "m", entier(8)),
+            ("a", "suit", iri("b")),
+            ("b", "suit", iri("c")),
+        ] {
+            store.insert(Triple::new(iri(sujet), iri(predicat), objet));
+        }
+        let planificateur = RdfPlanner::new(store);
+        let mut noms = BTreeSet::new();
+        for (requete, lignes) in [
+            (
+                "SELECT (?v + 1 AS ?w) WHERE { ?x :n ?v } ORDER BY DESC(?v)",
+                3,
+            ),
+            (
+                "SELECT ?x (SUM(?v) AS ?s) WHERE { ?x :n ?v } GROUP BY ?x HAVING(?s > 5)",
+                2,
+            ),
+            // Une jointure, un `OPTIONAL`, un `EXISTS` et un `MINUS`, par hachage puis non.
+            (
+                "SELECT * WHERE { ?x :n ?v . ?x :m ?w OPTIONAL { ?x :suit ?y } }",
+                2,
+            ),
+            ("SELECT * WHERE { ?x :n ?v FILTER EXISTS { ?x :m ?w } }", 2),
+            (
+                "SELECT * WHERE { ?x :n ?v FILTER NOT EXISTS { ?x :m ?w } }",
+                1,
+            ),
+            ("SELECT * WHERE { ?x :n ?v MINUS { ?x :m ?w } }", 1),
+            (
+                "SELECT * WHERE { { ?x :n ?v OPTIONAL { ?x :m ?w } } { ?y :n ?w } }",
+                4,
+            ),
+            (
+                "SELECT * WHERE { ?x :n ?v OPTIONAL { ?x :m ?w FILTER(?w > ?v) } }",
+                3,
+            ),
+            (
+                "SELECT * WHERE { ?x :n ?v FILTER EXISTS { ?x :m ?w FILTER(?w > ?v) } }",
+                1,
+            ),
+            (
+                "SELECT * WHERE { ?x :n ?v FILTER NOT EXISTS { ?x :m ?w FILTER(?w > ?v) } }",
+                2,
+            ),
+            (
+                "SELECT * WHERE { ?x :n ?v OPTIONAL { ?x :m ?w } MINUS { ?y :n ?w } }",
+                2,
+            ),
+            (
+                "SELECT DISTINCT ?x WHERE { { ?x :suit+ ?y } UNION { ?x :m ?v } }",
+                2,
+            ),
+            ("SELECT * WHERE { ?x ?p ?x }", 0),
+        ] {
+            let traduite = format!("PREFIX : <http://e/> {requete}");
+            let plan = crate::query::translators::sparql::translate(&traduite).unwrap();
+            let (mut physique, profil) = planificateur.plan_profiled(&plan).unwrap();
+            noms.extend(profil.into_iter().map(|entree| entree.name));
+            let mut jouer = || {
+                let mut rendues: Vec<Vec<Value>> = Vec::new();
+                while let Some(lot) = physique.operator.next().unwrap() {
+                    let ligne = |ligne| {
+                        let valeur = |rang| lot.column(rang).unwrap().get_value(ligne);
+                        (0..lot.column_count()).filter_map(valeur).collect()
+                    };
+                    rendues.extend(lot.selected_indices().map(ligne));
+                }
+                physique.operator.reset();
+                rendues
+            };
+            let premiere = jouer();
+            assert_eq!(premiere.len(), lignes, "{requete}");
+            assert_eq!(jouer(), premiere, "{requete}");
+        }
+        for attendu in [
+            "RdfColonnes",
+            "RdfSort",
+            "RdfAggregate",
+            "RdfJoin",
+            "RdfLeftJoin",
+            "RdfSemiJoin",
+            "RdfAntiJoin",
+            "RdfMinus",
+        ] {
+            assert!(noms.contains(attendu), "{attendu} n'a pas joué : {noms:?}");
+        }
+        assert_eq!(
+            Rendre(Box::new(SingleRowOperator::new())).name(),
+            "RdfRendre"
+        );
+    }
+
     #[test]
     fn test_rdf_planner_with_pattern() {
         let store = Arc::new(RdfStore::new());

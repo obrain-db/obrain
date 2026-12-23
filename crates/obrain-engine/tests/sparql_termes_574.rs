@@ -420,6 +420,29 @@ fn exists_lit_la_ligne() {
                 "SELECT ?x WHERE { ?x :n ?v FILTER EXISTS { ?x :m ?w { SELECT ?w WHERE { ?q :n ?w } } } }",
                 &[":a"],
             ),
+            (
+                "SELECT ?x WHERE { ?x :n ?v FILTER EXISTS { ?y :m ?w FILTER(?w = ?v)
+                   { SELECT DISTINCT ?y WHERE { ?y :l ?l } ORDER BY ?y LIMIT 1 } } }",
+                &[":a"],
+            ),
+            // Une union, un chemin, un graphe.
+            (
+                "SELECT ?x WHERE { ?x :n ?v
+                   FILTER EXISTS { { ?y :m 8 FILTER(?v = 7) } UNION { ?y :m 9 } } }",
+                &[":b"],
+            ),
+            (
+                "SELECT ?x WHERE { ?x :n ?v FILTER EXISTS { ?x :y+ ?y FILTER(?v = 10) } }",
+                &[":c"],
+            ),
+            (
+                "SELECT ?x WHERE { ?x :n ?v FILTER EXISTS { ?x :y* ?x { ?q :m ?m FILTER(?m = ?v) } } }",
+                &[":a"],
+            ),
+            (
+                "SELECT ?x WHERE { ?x :n ?v FILTER EXISTS { GRAPH ?g { ?q :m ?m FILTER(?m = ?v) } } }",
+                &[],
+            ),
         ],
     );
 }
@@ -917,6 +940,42 @@ fn ce_qui_n_est_pas_pris_en_charge_est_refuse() {
         &db,
         &[("SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }", &["10"])],
     );
+}
+
+/// Un argument de GraphQL n'écrit ni langue, ni type, ni IRI : un texte s'y compare au texte du
+/// terme, et un nombre à un nombre.
+#[cfg(feature = "graphql")]
+#[test]
+fn graphql_compare_le_texte_d_un_terme() {
+    let config = Config::in_memory().with_graph_model(GraphModel::Rdf);
+    let db = ObrainDB::with_config(config).unwrap();
+    let session = db.session();
+    let donnees = "PREFIX : <http://example.org/> INSERT DATA {
+        :a a :Person ; :name 'Alix'@fr ; :age 30 ; :home :paris .
+        :b a :Person ; :name 'Bob' ; :age 9 ; :home :rome }";
+    session.execute_sparql(donnees).unwrap();
+    for (requete, attendues) in [
+        (r#"{ person(name: "Alix") { name age } }"#, "[Alix 30]"),
+        (r#"{ person(name: "Bob") { age } }"#, "[9]"),
+        (
+            r#"{ person(home: "http://example.org/paris") { name } }"#,
+            "[Alix]",
+        ),
+        ("{ person(age: 9) { name } }", "[Bob]"),
+        (r#"{ person(name: "alix") { name } }"#, ""),
+    ] {
+        let rendues = session.execute_graphql_rdf(requete).unwrap().rows;
+        let texte = |valeur: &Value| match valeur {
+            Value::String(texte) => texte.to_string(),
+            autre => autre.to_string(),
+        };
+        let ligne = |ligne: &Vec<Value>| {
+            let valeurs: Vec<String> = ligne.iter().map(texte).collect();
+            format!("[{}]", valeurs.join(" "))
+        };
+        let rendues: String = rendues.iter().map(ligne).collect();
+        assert_eq!(rendues, attendues, "{requete}");
+    }
 }
 
 /// `EXPLAIN` montre un terme comme la requête l'écrit.

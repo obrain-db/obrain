@@ -38,7 +38,8 @@ pub(super) enum Expression {
     Constante(Value),
     Colonne(usize),
     Binaire(Box<Self>, BinaryOp, Box<Self>),
-    Unaire(UnaryOp, Box<Self>),
+    Non(Box<Self>),
+    Oppose(Box<Self>),
     Dans(Box<Self>, Vec<Self>),
     /// `IF`, ou un `CASE` : la valeur de la première condition vraie.
     Selon(Vec<(Self, Self)>, Option<Box<Self>>),
@@ -73,9 +74,7 @@ impl Expression {
         match e {
             E::Literal(Value::Null) => Ok(Self::Vide),
             E::Literal(valeur) => Ok(Self::Constante(valeur.clone())),
-            // Une propriété est, ici, la variable elle-même.
-            E::Variable(nom) | E::Property { variable: nom, .. } => colonne(nom),
-            E::Id(nom) | E::Labels(nom) | E::Type(nom) => colonne(nom),
+            E::Variable(nom) => colonne(nom),
             E::Binary {
                 left,
                 op: BinaryOp::In,
@@ -87,10 +86,11 @@ impl Expression {
                 let elements = elements.iter().map(preparer).collect::<Result<_>>()?;
                 Ok(Self::Dans(encadree(left)?, elements))
             }
-            E::Binary { left, op, right } => {
+            E::Binary { left, op, right } if est_de_sparql(*op) => {
                 Ok(Self::Binaire(encadree(left)?, *op, encadree(right)?))
             }
-            E::Unary { op, operand } => Ok(Self::Unaire(*op, encadree(operand)?)),
+            E::Unary { op, operand } if *op == UnaryOp::Not => Ok(Self::Non(encadree(operand)?)),
+            E::Unary { op, operand } if *op == UnaryOp::Neg => Ok(Self::Oppose(encadree(operand)?)),
             E::Case {
                 operand: None,
                 when_clauses,
@@ -172,15 +172,11 @@ impl Expression {
             Self::Constante(valeur) => Some(valeur.clone()),
             Self::Colonne(rang) => ligne(*rang).filter(|valeur| *valeur != Value::Null),
             Self::Binaire(gauche, op, droite) => binaire(gauche, *op, droite, ligne),
-            Self::Unaire(op, operande) => match op {
-                UnaryOp::Not => booleen(!operande.vraie(ligne)?),
-                UnaryOp::IsNull => booleen(operande.valeur(ligne).is_none()),
-                UnaryOp::IsNotNull => booleen(operande.valeur(ligne).is_some()),
-                UnaryOp::Neg => {
-                    let nombre = Nature::de(&operande.valeur(ligne)?).en_nombre()?;
-                    calculer(BinaryOp::Sub, Nombre::Entier(0), nombre).map(Nombre::en_valeur)
-                }
-            },
+            Self::Non(condition) => booleen(!condition.vraie(ligne)?),
+            Self::Oppose(nombre) => {
+                let nombre = Nature::de(&nombre.valeur(ligne)?).en_nombre()?;
+                calculer(BinaryOp::Sub, Nombre::Entier(0), nombre).map(Nombre::en_valeur)
+            }
             // Vrai dès qu'un élément est égal ; sinon une erreur, si l'un en est une.
             Self::Dans(x, elements) => {
                 let x = x.valeur(ligne)?;
@@ -297,20 +293,27 @@ impl Existe {
     }
 }
 
+/// SPARQL a-t-il cet opérateur ? `IN` se traite à part.
+fn est_de_sparql(op: BinaryOp) -> bool {
+    use BinaryOp as Op;
+    let logique = matches!(op, Op::And | Op::Or);
+    let compare = matches!(op, Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge);
+    logique || compare || matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div)
+}
+
 /// Combien d'arguments prend une fonction, au moins et au plus. `None` : elle est inconnue.
 fn arite(nom: &str) -> Option<(usize, usize)> {
     Some(match nom {
         "RAND" | "UUID" | "STRUUID" | "BNODE" => (0, 0),
-        "STR" | "LANG" | "DATATYPE" | "STRLEN" | "UCASE" | "UPPER" | "LCASE" | "LOWER"
-        | "ENCODE_FOR_URI" | "ENCODEFORURI" | "BOUND" | "ISIRI" | "ISURI" | "ISBLANK"
-        | "ISLITERAL" | "ISNUMERIC" | "IRI" | "URI" | "ABS" | "CEIL" | "FLOOR" | "ROUND"
-        | "YEAR" | "MONTH" | "DAY" | "HOURS" | "MINUTES" | "SECONDS" | "TIMEZONE" | "TZ"
-        | "MD5" | "SHA1" | "SHA256" | "SHA384" | "SHA512" => (1, 1),
+        "STR" | "LANG" | "DATATYPE" | "STRLEN" | "UCASE" | "LCASE" | "ENCODEFORURI" | "BOUND"
+        | "ISIRI" | "ISBLANK" | "ISLITERAL" | "ISNUMERIC" | "IRI" | "ABS" | "CEIL" | "FLOOR"
+        | "ROUND" | "YEAR" | "MONTH" | "DAY" | "HOURS" | "MINUTES" | "SECONDS" | "TIMEZONE"
+        | "TZ" | "MD5" | "SHA1" | "SHA256" | "SHA384" | "SHA512" => (1, 1),
         "XSD:string" | "XSD:boolean" | "XSD:integer" | "XSD:decimal" | "XSD:double"
         | "XSD:float" | "XSD:dateTime" | "XSD:date" | "XSD:time" => (1, 1),
         "LANGMATCHES" | "STRSTARTS" | "STRENDS" | "CONTAINS" | "STRBEFORE" | "STRAFTER"
         | "STRDT" | "STRLANG" | "SAMETERM" => (2, 2),
-        "SUBSTR" | "SUBSTRING" | "REGEX" => (2, 3),
+        "SUBSTR" | "REGEX" => (2, 3),
         "REPLACE" => (3, 4),
         "CONCAT" | "COALESCE" => (0, usize::MAX),
         _ => return None,
@@ -359,7 +362,6 @@ fn binaire(gauche: &Expression, op: BinaryOp, droite: &Expression, ligne: Ligne)
     let ordre = |garde: fn(Ordering) -> bool| {
         (natures.0.comparer(natures.1)).map(|ordre| Value::Bool(garde(ordre)))
     };
-    let textes = |lien: fn(&str, &str) -> bool| booleen(lien(&texte_de(&a)?.0, &texte_de(&b)?.0));
     match op {
         Op::Eq => natures.0.egale(natures.1).map(Value::Bool),
         Op::Ne => (natures.0.egale(natures.1)).map(|egales| Value::Bool(!egales)),
@@ -367,35 +369,23 @@ fn binaire(gauche: &Expression, op: BinaryOp, droite: &Expression, ligne: Ligne)
         Op::Le => ordre(Ordering::is_le),
         Op::Gt => ordre(Ordering::is_gt),
         Op::Ge => ordre(Ordering::is_ge),
-        Op::Xor => booleen(natures.0.vrai()? != natures.1.vrai()?),
-        Op::Contains => textes(|a, b| a.contains(b)),
-        Op::StartsWith => textes(|a, b| a.starts_with(b)),
-        Op::EndsWith => textes(|a, b| a.ends_with(b)),
-        Op::Regex => booleen(regex(&texte_de(&b)?.0, "")?.is_match(&texte_de(&a)?.0)),
-        Op::Like => booleen(regex(&joker(&texte_de(&b)?.0), "")?.is_match(&texte_de(&a)?.0)),
-        Op::Concat => Some(simple(&(texte_de(&a)?.0 + &texte_de(&b)?.0))),
-        Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod | Op::Pow => {
-            calculer(op, natures.0.en_nombre()?, natures.1.en_nombre()?).map(Nombre::en_valeur)
-        }
-        Op::And | Op::Or | Op::In => None,
+        _ => calculer(op, natures.0.en_nombre()?, natures.1.en_nombre()?).map(Nombre::en_valeur),
     }
 }
 
-/// `a op b`. Deux entiers restent entiers, sauf une division qui ne tombe pas juste. Un entier
-/// trop grand est une erreur, pas une valeur approchée.
+/// `a op b`, pour l'une des quatre opérations. Deux entiers restent entiers, sauf une division
+/// qui ne tombe pas juste. Un entier trop grand est une erreur, pas une valeur approchée.
 pub(super) fn calculer(op: BinaryOp, a: Nombre, b: Nombre) -> Option<Nombre> {
     use BinaryOp as Op;
     if let (Nombre::Entier(a), Nombre::Entier(b)) = (a, b) {
         let entier = match op {
-            Op::Add => a.checked_add(b),
-            Op::Sub => a.checked_sub(b),
-            Op::Mul => a.checked_mul(b),
-            Op::Mod => a.checked_rem(b),
-            Op::Div if b == 0 => return None,
-            Op::Div if a.checked_rem(b) == Some(0) => a.checked_div(b),
+            Op::Add => Some(a.checked_add(b)),
+            Op::Sub => Some(a.checked_sub(b)),
+            Op::Mul => Some(a.checked_mul(b)),
+            _ if a.checked_rem(b) == Some(0) => Some(a.checked_div(b)),
             _ => None,
         };
-        if entier.is_some() || !matches!(op, Op::Div | Op::Pow) {
+        if let Some(entier) = entier {
             return entier.map(Nombre::Entier);
         }
     }
@@ -404,9 +394,7 @@ pub(super) fn calculer(op: BinaryOp, a: Nombre, b: Nombre) -> Option<Nombre> {
         Op::Add => a + b,
         Op::Sub => a - b,
         Op::Mul => a * b,
-        Op::Div if b != 0.0 => a / b,
-        Op::Mod if b != 0.0 => a % b,
-        Op::Pow => a.powf(b),
+        _ if b != 0.0 => a / b,
         _ => return None,
     }))
 }
@@ -441,7 +429,7 @@ fn appeler(nom: &str, args: &[Expression], motif: Option<&Regex>, ligne: Ligne) 
 
         // Les termes.
         "STR" | "XSD:string" => Some(simple(&texte(0)?.0)),
-        "ISIRI" | "ISURI" => booleen(en_terme(&valeur(0)?)?.is_iri()),
+        "ISIRI" => booleen(en_terme(&valeur(0)?)?.is_iri()),
         "ISBLANK" => booleen(en_terme(&valeur(0)?)?.is_blank_node()),
         "ISLITERAL" => booleen(en_terme(&valeur(0)?)?.is_literal()),
         "ISNUMERIC" => booleen(Nature::de(&valeur(0)?).est_un_nombre()),
@@ -449,7 +437,7 @@ fn appeler(nom: &str, args: &[Expression], motif: Option<&Regex>, ligne: Ligne) 
         "LANG" => Some(Value::from(litteral(&valeur(0)?)?.language().unwrap_or(""))),
         "LANGMATCHES" => textes(langue_correspond),
         "DATATYPE" => Some(rdf_valeur::iri(litteral(&valeur(0)?)?.datatype())),
-        "IRI" | "URI" => Some(rdf_valeur::iri(&texte(0)?.0)),
+        "IRI" => Some(rdf_valeur::iri(&texte(0)?.0)),
         "STRDT" => {
             let Term::Iri(datatype) = en_terme(&valeur(1)?)? else {
                 return None;
@@ -466,9 +454,9 @@ fn appeler(nom: &str, args: &[Expression], motif: Option<&Regex>, ligne: Ligne) 
 
         // Les textes.
         "STRLEN" => entier(u32::try_from(texte(0)?.0.chars().count()).ok()?),
-        "UCASE" | "UPPER" => traduit(&|texte| texte.to_uppercase()),
-        "LCASE" | "LOWER" => traduit(&|texte| texte.to_lowercase()),
-        "ENCODE_FOR_URI" | "ENCODEFORURI" => Some(Value::from(encoder(&texte(0)?.0))),
+        "UCASE" => traduit(&|texte| texte.to_uppercase()),
+        "LCASE" => traduit(&|texte| texte.to_lowercase()),
+        "ENCODEFORURI" => Some(Value::from(encoder(&texte(0)?.0))),
         "CONCAT" => {
             let textes = (0..args.len()).map(texte).collect::<Option<Vec<_>>>()?;
             // La langue de tous, s'ils ont la même.
@@ -477,7 +465,7 @@ fn appeler(nom: &str, args: &[Expression], motif: Option<&Regex>, ligne: Ligne) 
             let entier: String = textes.iter().map(|(texte, _)| texte.as_str()).collect();
             Some(rdf_valeur::litteral(&entier, None, commune))
         }
-        "SUBSTR" | "SUBSTRING" => {
+        "SUBSTR" => {
             let nombre = |rang| Some(Nature::de(&valeur(rang)?).en_nombre()?.en_double().round());
             let debut = nombre(1)?;
             let fin = match args.get(2) {
@@ -648,29 +636,6 @@ fn echapper(texte: &str) -> String {
     echappe
 }
 
-/// L'expression régulière d'un motif `LIKE` : `%` et `_` sont ses jokers, `\` les échappe.
-fn joker(motif: &str) -> String {
-    let mut regex = String::from("(?s)^");
-    let mut caracteres = motif.chars();
-    while let Some(caractere) = caracteres.next() {
-        let litteral = match caractere {
-            '%' => {
-                regex.push_str(".*");
-                continue;
-            }
-            '_' => {
-                regex.push('.');
-                continue;
-            }
-            '\\' => caracteres.next().unwrap_or('\\'),
-            _ => caractere,
-        };
-        regex.push_str(&echapper(&litteral.to_string()));
-    }
-    regex.push('$');
-    regex
-}
-
 /// Le remplacement d'un `REPLACE` : `$1` y cite un groupe, `\$` est un dollar.
 fn groupes_cites(par: &str) -> String {
     let mut ecrit = String::with_capacity(par.len());
@@ -740,4 +705,58 @@ fn decalage_ecrit(secondes: i32) -> String {
     let signe = if secondes < 0 { '-' } else { '+' };
     let minutes = secondes.unsigned_abs() / 60;
     format!("{signe}{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ce que ce module ne sait pas évaluer est refusé avec le plan, avant la première ligne.
+    #[test]
+    fn une_expression_inconnue_est_refusee() {
+        use LogicalExpression as E;
+        let x = || Box::new(E::Variable("x".to_string()));
+        let binaire = |op| E::Binary {
+            left: x(),
+            op,
+            right: x(),
+        };
+        let unaire = |op| E::Unary { op, operand: x() };
+        let planificateur = RdfPlanner::new(Arc::new(RdfStore::new()));
+        let preparer = |e: &E| Expression::preparer(e, &["x".to_string()], &planificateur);
+        for connue in [binaire(BinaryOp::Add), unaire(UnaryOp::Not), *x()] {
+            assert!(preparer(&connue).is_ok(), "{connue:?}");
+        }
+        for (inconnue, dite) in [
+            (binaire(BinaryOp::Like), "cette expression"),
+            (binaire(BinaryOp::In), "IN sans liste"),
+            (unaire(UnaryOp::IsNull), "cette expression"),
+            (E::List(vec![*x()]), "cette expression"),
+            (E::Parameter("p".to_string()), "$p n'a pas de valeur"),
+        ] {
+            let Err(erreur) = preparer(&inconnue) else {
+                panic!("{inconnue:?} est acceptée");
+            };
+            assert!(erreur.to_string().contains(dite), "{erreur}");
+        }
+    }
+
+    #[test]
+    fn un_calcul_reste_exact_ou_echoue() {
+        use Nombre::{Entier, Reel};
+        for (op, a, b, attendu) in [
+            (BinaryOp::Add, Entier(2), Entier(3), Some(Entier(5))),
+            (BinaryOp::Sub, Entier(2), Reel(0.5), Some(Reel(1.5))),
+            (BinaryOp::Mul, Reel(0.5), Entier(4), Some(Reel(2.0))),
+            (BinaryOp::Div, Entier(6), Entier(2), Some(Entier(3))),
+            (BinaryOp::Div, Entier(7), Entier(2), Some(Reel(3.5))),
+            (BinaryOp::Div, Entier(7), Entier(0), None),
+            (BinaryOp::Div, Reel(7.0), Reel(0.0), None),
+            (BinaryOp::Add, Entier(i64::MAX), Entier(1), None),
+            (BinaryOp::Sub, Entier(i64::MIN), Entier(1), None),
+            (BinaryOp::Mul, Entier(i64::MAX), Entier(2), None),
+        ] {
+            assert_eq!(calculer(op, a, b), attendu, "{a:?} {op:?} {b:?}");
+        }
+    }
 }

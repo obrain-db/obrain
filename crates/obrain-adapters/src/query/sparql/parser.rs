@@ -1188,7 +1188,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 path = PropertyPath::ZeroOrMore(Box::new(path));
             }
-            TokenKind::Plus => {
+            TokenKind::Plus if !self.is_signed_number() => {
                 self.advance();
                 path = PropertyPath::OneOrMore(Box::new(path));
             }
@@ -1200,6 +1200,12 @@ impl<'a> Parser<'a> {
         }
 
         Ok(path)
+    }
+
+    /// `?x :n +5` : un signe collé à un chiffre est celui d'un nombre, pas d'un chemin `:n+`.
+    fn is_signed_number(&self) -> bool {
+        (self.source.get(self.current.span.end..))
+            .is_some_and(|after| after.starts_with(|c: char| c.is_ascii_digit()))
     }
 
     /// Garde de pile : un chemin de propriété entre parenthèses se rappelle lui-même.

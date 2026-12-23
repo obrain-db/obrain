@@ -17,12 +17,15 @@ pub mod cache;
 pub mod executor;
 pub mod optimizer;
 pub mod plan;
+// Le traducteur SPARQL et le planificateur RDF n'en lisent chacun qu'une partie.
 #[cfg(any(feature = "rdf", feature = "sparql"))]
+#[cfg_attr(not(all(feature = "rdf", feature = "sparql")), allow(dead_code))]
 pub(crate) mod plan_rdf;
 pub mod planner;
 pub mod processor;
 pub mod profile;
 #[cfg(any(feature = "rdf", feature = "sparql"))]
+#[cfg_attr(not(all(feature = "rdf", feature = "sparql")), allow(dead_code))]
 pub(crate) mod rdf_valeur;
 pub mod translators;
 

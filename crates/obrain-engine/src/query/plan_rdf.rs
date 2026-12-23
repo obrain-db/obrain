@@ -341,3 +341,140 @@ pub(crate) fn conjoints(e: &Ex) -> Vec<&Ex> {
         _ => vec![e],
     }
 }
+
+#[cfg(all(test, feature = "rdf", feature = "sparql"))]
+mod tests {
+    use super::*;
+
+    /// Le plan du motif `{ … }`.
+    fn motif(texte: &str) -> Lo {
+        let requete = format!("PREFIX : <http://e/> SELECT ?x WHERE {{ {texte} }}");
+        match crate::query::translators::sparql::translate(&requete) {
+            Ok(plan) => match plan.root {
+                Lo::Project(projet) => *projet.input,
+                autre => panic!("{texte} : {autre:?}"),
+            },
+            Err(erreur) => panic!("{texte} : {erreur}"),
+        }
+    }
+
+    /// Des noms séparés par un espace, dont ceux que la requête n'écrit pas sont ôtés.
+    fn noms(tous: impl IntoIterator<Item = String>) -> String {
+        let mut noms: Vec<String> = tous.into_iter().collect();
+        noms.retain(|nom| !nom.starts_with(CACHEE));
+        noms.join(" ")
+    }
+
+    #[test]
+    fn une_variable_a_toujours_une_valeur_ou_non() {
+        for (texte, attendues, sures) in [
+            ("?x :p ?y", "x y", "x y"),
+            ("?x :p+ ?y", "x y", "x y"),
+            ("GRAPH ?g { ?x :p ?y }", "x y g", "g x y"),
+            ("GRAPH ?g { ?x :p* ?y }", "x y g", "g x y"),
+            ("?x :p ?y . ?y :q ?z", "x y z", "x y z"),
+            ("?x :p ?y OPTIONAL { ?x :q ?z }", "x y z", "x y"),
+            ("?x :p ?y MINUS { ?x :q ?z }", "x y", "x y"),
+            ("{ ?x :p ?y } UNION { ?x :q ?z }", "x y z", "x"),
+            ("VALUES (?x ?y) { (1 2) (UNDEF 3) }", "x y", "y"),
+            // Un calcul peut échouer ; une copie vaut ce que vaut sa source.
+            (
+                "?x :p ?y BIND(?y AS ?a) BIND(?rien AS ?b) BIND(1 AS ?c) BIND(?y + 1 AS ?d)",
+                "x y a b c d",
+                "a c x y",
+            ),
+            (
+                "{ SELECT ?x ?y (COUNT(?z) AS ?n) WHERE { ?x :p ?z OPTIONAL { ?x :q ?y } }
+                   GROUP BY ?x ?y }",
+                "x y n",
+                "x",
+            ),
+            (
+                "{ SELECT DISTINCT ?x ?z WHERE { ?x :p ?y FILTER(?y > 1) OPTIONAL { ?x :q ?z } }
+                   ORDER BY ?x LIMIT 5 OFFSET 1 }",
+                "x z",
+                "x",
+            ),
+            ("", "", ""),
+        ] {
+            let plan = motif(texte);
+            assert_eq!(noms(liees(&plan)), attendues, "{texte}");
+            let mut certaines: Vec<String> = certaines(&plan).into_iter().collect();
+            certaines.sort();
+            assert_eq!(noms(certaines), sures, "{texte}");
+        }
+    }
+
+    /// Un motif qui lit `?v` là où il ne la lie pas la prend à la ligne.
+    #[test]
+    fn un_motif_lit_dehors_ou_non() {
+        for (texte, dehors) in [
+            ("?v :p ?y", false),
+            ("?v :p ?y FILTER(?v > ?y)", false),
+            ("?x :p ?y FILTER(?v > ?y)", true),
+            ("?x :p ?y BIND(?v + 1 AS ?z)", true),
+            ("{ ?x :p ?y } UNION { ?x :p ?y FILTER(?v > ?y) }", true),
+            // La droite d'un `OPTIONAL` la lie, mais pas toujours.
+            ("?x :p ?y OPTIONAL { ?x :q ?v }", true),
+            ("?x :p ?v OPTIONAL { ?x :q ?v }", false),
+            ("?v :p ?y OPTIONAL { ?x :q ?z FILTER(?z > ?v) }", false),
+            ("?x :p ?y OPTIONAL { ?x :q ?z FILTER(?z > ?v) }", true),
+            // Celle d'un `MINUS` ne la lie jamais.
+            ("?x :p ?y MINUS { ?x :q ?v }", true),
+            ("?x :p ?v MINUS { ?x :q ?v }", false),
+            // Un motif dans le motif.
+            ("?x :p ?y FILTER EXISTS { ?x :q ?v }", true),
+            ("?x :p ?v FILTER EXISTS { ?x :q ?v }", false),
+            // Celle d'une sous-requête qui ne la rend pas est une autre.
+            ("{ SELECT ?x WHERE { ?x :p ?y FILTER(?v > ?y) } }", false),
+        ] {
+            assert_eq!(lit_dehors(&motif(texte), &["v".into()]), dehors, "{texte}");
+        }
+    }
+
+    /// Une variable fixée ne se lit plus nulle part dans le plan, et ce qu'elle nommait en sortie
+    /// garde son nom.
+    #[test]
+    fn une_variable_fixee_ne_se_lit_plus() {
+        let valeurs = HashMap::from([("v".to_string(), Value::Int64(7))]);
+        for texte in [
+            "?v :p ?y . ?x ?v ?y . ?x :p ?v",
+            "GRAPH ?v { ?x :p ?y . ?x :q+ ?v }",
+            "?x :p ?y FILTER(?v > ?y && !BOUND(?v))",
+            "?x :p ?y BIND(?v + 1 AS ?z)",
+            "?x :p ?y OPTIONAL { ?x :q ?v FILTER(?v > ?y) }",
+            "?x :p ?y MINUS { ?x :q ?v }",
+            "{ ?x :p ?v } UNION { ?v :p ?y }",
+            "?x :p ?y FILTER EXISTS { ?x :q ?v FILTER(?v > 1) }",
+        ] {
+            let mut plan = motif(texte);
+            assert!(citees(&plan).contains("v"), "{texte}");
+            fixer(&mut plan, &valeurs);
+            assert!(!liees(&plan).contains(&"v".to_string()), "{texte}");
+            assert!(
+                !format!("{plan:?}").contains("Variable(\"v\")"),
+                "{texte} : {plan:?}"
+            )
+        }
+        // Un `BIND` la calcule encore, pour la comparer ; une sous-requête rend ses colonnes.
+        for texte in [
+            "?x :p ?y BIND(?y AS ?v)",
+            "{ SELECT DISTINCT ?x ?v WHERE { ?x :p ?v } ORDER BY ?v LIMIT 5 OFFSET 1 }",
+            "{ SELECT ?v (COUNT(?x) AS ?n) WHERE { ?x :p ?v } GROUP BY ?v HAVING(?n > 1) }",
+        ] {
+            let mut plan = motif(texte);
+            let avant = liees(&plan);
+            fixer(&mut plan, &valeurs);
+            assert_eq!(liees(&plan), avant, "{texte}");
+        }
+    }
+
+    #[test]
+    fn une_conjonction_se_defait() {
+        let plan = motif("?x :p ?y FILTER(?y > 1 && (?y < 9 || ?y = 20) && BOUND(?x))");
+        let Lo::Filter(filtre) = plan else {
+            panic!("{plan:?}");
+        };
+        assert_eq!(conjoints(&filtre.predicate).len(), 3);
+    }
+}
