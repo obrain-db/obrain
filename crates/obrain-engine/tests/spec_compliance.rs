@@ -3412,11 +3412,9 @@ mod foreach_tests {
     }
 
     #[test]
-    #[ignore = "Sequential FOREACH cross-products: 2nd FOREACH sees rows from 1st, producing 6 instead of 4"]
     fn gql_foreach_multiple_in_query() {
-        // Two FOREACH clauses in sequence — in Neo4j each is independent (4 nodes).
-        // Current implementation cross-products: 1st creates 2 rows, 2nd iterates
-        // 2 list items × 2 input rows = 4, total = 2 + 4 = 6.
+        // Two FOREACH clauses in sequence: each is independent (4 nodes). A FOREACH
+        // gives its row back once, whatever the length of its list.
         let db = ObrainDB::new_in_memory();
         let session = db.session();
         session

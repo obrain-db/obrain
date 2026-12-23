@@ -11,10 +11,10 @@ use std::collections::{HashMap, HashSet};
 
 use super::common::{
     AggregateItem, VariableKind, bout_de_merge_sans_description, build_left_join_with_predicates,
-    check_bound_kind, combine_with_and, finalize_aggregate_projection, is_aggregate_function,
-    is_binary_set_function, refuser_actions_sur_chemin, to_aggregate_function,
-    unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter, wrap_limit, wrap_return,
-    wrap_skip, wrap_sort,
+    check_bound_kind, combine_with_and, fermer_foreach, finalize_aggregate_projection,
+    is_aggregate_function, is_binary_set_function, ouvrir_foreach, refuser_actions_sur_chemin,
+    to_aggregate_function, unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter,
+    wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
 use crate::query::plan::{
     self as plan, AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp,
@@ -599,35 +599,7 @@ impl GqlTranslator {
                         )?;
                     }
                     ast::QueryClause::Set(set_clause) => {
-                        for assignment in &set_clause.assignments {
-                            let value = self.translate_expression(&assignment.value)?;
-                            plan = LogicalOperator::SetProperty(SetPropertyOp {
-                                variable: assignment.variable.clone(),
-                                properties: vec![(assignment.property.clone(), value)],
-                                replace: false,
-                                is_edge: false,
-                                remove: false,
-                                input: Box::new(plan),
-                            });
-                        }
-                        for map_assign in &set_clause.map_assignments {
-                            let value = self.translate_expression(&map_assign.map_expr)?;
-                            plan = LogicalOperator::SetProperty(SetPropertyOp {
-                                variable: map_assign.variable.clone(),
-                                properties: vec![("*".to_string(), value)],
-                                replace: map_assign.replace,
-                                is_edge: false,
-                                remove: false,
-                                input: Box::new(plan),
-                            });
-                        }
-                        for label_op in &set_clause.label_operations {
-                            plan = LogicalOperator::AddLabel(AddLabelOp {
-                                variable: label_op.variable.clone(),
-                                labels: label_op.labels.clone(),
-                                input: Box::new(plan),
-                            });
-                        }
+                        plan = self.translate_set_clause(set_clause, plan)?;
                     }
                     ast::QueryClause::Remove(remove_clause) => {
                         for label_op in &remove_clause.label_operations {
@@ -804,35 +776,7 @@ impl GqlTranslator {
         // When ordered_clauses is used, these are already processed above.
         if query.ordered_clauses.is_empty() {
             for set_clause in &query.set_clauses {
-                for assignment in &set_clause.assignments {
-                    let value = self.translate_expression(&assignment.value)?;
-                    plan = LogicalOperator::SetProperty(SetPropertyOp {
-                        variable: assignment.variable.clone(),
-                        properties: vec![(assignment.property.clone(), value)],
-                        replace: false,
-                        is_edge: false,
-                        remove: false,
-                        input: Box::new(plan),
-                    });
-                }
-                for map_assign in &set_clause.map_assignments {
-                    let value = self.translate_expression(&map_assign.map_expr)?;
-                    plan = LogicalOperator::SetProperty(SetPropertyOp {
-                        variable: map_assign.variable.clone(),
-                        properties: vec![("*".to_string(), value)],
-                        replace: map_assign.replace,
-                        is_edge: false,
-                        remove: false,
-                        input: Box::new(plan),
-                    });
-                }
-                for label_op in &set_clause.label_operations {
-                    plan = LogicalOperator::AddLabel(AddLabelOp {
-                        variable: label_op.variable.clone(),
-                        labels: label_op.labels.clone(),
-                        input: Box::new(plan),
-                    });
-                }
+                plan = self.translate_set_clause(set_clause, plan)?;
             }
 
             for create_clause in &query.create_clauses {
@@ -1874,25 +1818,58 @@ impl GqlTranslator {
         })
     }
 
-    /// Translates `FOREACH (var IN list | clauses)` to Unwind + mutation pipeline.
+    /// Pose les écritures d'une clause `SET` sur `plan`, dans l'ordre : propriétés,
+    /// cartes (`=` et `+=`), étiquettes.
+    fn translate_set_clause(
+        &self,
+        set_clause: &ast::SetClause,
+        mut plan: LogicalOperator,
+    ) -> Result<LogicalOperator> {
+        for assignment in &set_clause.assignments {
+            let value = self.translate_expression(&assignment.value)?;
+            plan = LogicalOperator::SetProperty(SetPropertyOp {
+                variable: assignment.variable.clone(),
+                properties: vec![(assignment.property.clone(), value)],
+                replace: false,
+                is_edge: false,
+                remove: false,
+                input: Box::new(plan),
+            });
+        }
+        for map_assign in &set_clause.map_assignments {
+            let value = self.translate_expression(&map_assign.map_expr)?;
+            plan = LogicalOperator::SetProperty(SetPropertyOp {
+                variable: map_assign.variable.clone(),
+                properties: vec![("*".to_string(), value)],
+                replace: map_assign.replace,
+                is_edge: false,
+                remove: false,
+                input: Box::new(plan),
+            });
+        }
+        for label_op in &set_clause.label_operations {
+            plan = LogicalOperator::AddLabel(AddLabelOp {
+                variable: label_op.variable.clone(),
+                labels: label_op.labels.clone(),
+                input: Box::new(plan),
+            });
+        }
+        Ok(plan)
+    }
+
+    /// Translates `FOREACH (var IN list | clauses)`: an unwound list and its
+    /// mutation pipeline, run once per input row, which comes out unchanged
+    /// (see [`fermer_foreach`]).
     fn translate_foreach_gql(
         &self,
         foreach: &ast::ForEachClause,
         input: LogicalOperator,
     ) -> Result<LogicalOperator> {
-        // For standalone FOREACH (no preceding MATCH), use Empty as input
-        // which the engine treats as a single-row source.
-        let input = if matches!(input, LogicalOperator::Empty) {
-            LogicalOperator::Empty
-        } else {
-            input
-        };
-
         let list_expr = self.translate_expression(&foreach.list)?;
 
         // Unwind the list into individual rows
-        let unwind = LogicalOperator::Unwind(UnwindOp {
-            input: Box::new(input),
+        let mut plan = LogicalOperator::Unwind(UnwindOp {
+            input: Box::new(ouvrir_foreach(&input)),
             expression: list_expr,
             variable: foreach.variable.clone(),
             ordinality_var: None,
@@ -1900,24 +1877,13 @@ impl GqlTranslator {
         });
 
         // Chain the inner mutation clauses (reuse ordered-clause translation)
-        let mut plan = unwind;
         for clause in &foreach.clauses {
             match clause {
                 ast::QueryClause::Create(create_clause) => {
                     plan = self.translate_create_patterns(&create_clause.patterns, plan)?;
                 }
                 ast::QueryClause::Set(set_clause) => {
-                    for assignment in &set_clause.assignments {
-                        let value = self.translate_expression(&assignment.value)?;
-                        plan = LogicalOperator::SetProperty(SetPropertyOp {
-                            variable: assignment.variable.clone(),
-                            properties: vec![(assignment.property.clone(), value)],
-                            replace: false,
-                            is_edge: false,
-                            remove: false,
-                            input: Box::new(plan),
-                        });
-                    }
+                    plan = self.translate_set_clause(set_clause, plan)?;
                 }
                 ast::QueryClause::Delete(delete_clause) => {
                     plan = self.translate_delete_targets(
@@ -1941,7 +1907,7 @@ impl GqlTranslator {
             }
         }
 
-        Ok(plan)
+        Ok(fermer_foreach(input, plan))
     }
 
     /// as imports from the outer scope: a `ParameterScan` replaces `Empty` as

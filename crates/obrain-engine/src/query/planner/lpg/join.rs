@@ -434,13 +434,15 @@ impl super::Planner {
             .map(|var| outer_columns.iter().position(|c| c == var).unwrap_or(0))
             .collect();
 
-        // Set the parameter state so the inner plan's ParameterScan can find it
-        *self.correlated_param_state.borrow_mut() = Some(std::sync::Arc::clone(&param_state));
-
-        let (inner_op, inner_columns) = planifier_dedans()?;
-
-        // Clear the parameter state after planning the inner operator
-        *self.correlated_param_state.borrow_mut() = None;
+        // Set the parameter state so the inner plan's ParameterScan can find it,
+        // then give the enclosing one back: a sub-plan can hold another (`FOREACH`
+        // inside `CALL`, `FOREACH` inside `FOREACH`).
+        let dessus = self
+            .correlated_param_state
+            .replace(Some(std::sync::Arc::clone(&param_state)));
+        let planifie = planifier_dedans();
+        *self.correlated_param_state.borrow_mut() = dessus;
+        let (inner_op, inner_columns) = planifie?;
 
         // Inner subquery RETURN materializes values, so register as scalar
         // to prevent the outer RETURN from misinterpreting them as node IDs.
