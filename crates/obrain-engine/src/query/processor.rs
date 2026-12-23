@@ -2399,6 +2399,7 @@ mod tests_couverture_processor {
             match_properties: vec![("a".into(), param("p"))],
             on_create: vec![("b".into(), param("p"))],
             on_match: vec![("c".into(), param("p"))],
+            created_flag: None,
             input: filtre_sur_p(),
         }));
         assert!(matches!(
@@ -2419,6 +2420,7 @@ mod tests_couverture_processor {
             match_properties: vec![("a".into(), param("p"))],
             on_create: vec![("b".into(), param("p"))],
             on_match: vec![("c".into(), param("p"))],
+            created_flag: None,
             input: filtre_sur_p(),
         }));
         assert!(matches!(

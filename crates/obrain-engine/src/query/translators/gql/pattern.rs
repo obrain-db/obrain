@@ -110,17 +110,22 @@ impl GqlTranslator {
             }
         };
 
-        Ok(LogicalOperator::Merge(MergeOp {
-            variable: node
-                .variable
-                .clone()
-                .unwrap_or_else(|| format!("_anon_{}", rand_id())),
+        let variable = node
+            .variable
+            .clone()
+            .unwrap_or_else(|| format!("_anon_{}", rand_id()));
+        let actions = self.actions(&variable, merge_clause)?;
+        let created_flag = actions.suite.temoin(|| format!("_anon_{}", rand_id()));
+        let fusion = LogicalOperator::Merge(MergeOp {
+            variable,
             labels: node.labels.clone(),
             match_properties: self.translate_properties(&node.properties)?,
-            on_create: self.translate_merge_action(merge_clause.on_create.as_deref())?,
-            on_match: self.translate_merge_action(merge_clause.on_match.as_deref())?,
+            on_create: actions.on_create,
+            on_match: actions.on_match,
+            created_flag: created_flag.clone(),
             input: Box::new(input),
-        }))
+        });
+        Ok(actions.suite.poser(fusion, created_flag))
     }
 
     /// Traduit la carte de propriétés d'un motif (`{clé: expression}`).
@@ -133,14 +138,26 @@ impl GqlTranslator {
             .collect()
     }
 
-    /// Les propriétés écrites par `ON CREATE SET` ou `ON MATCH SET`, s'il est là.
-    fn translate_merge_action(
-        &self,
-        affectations: Option<&[ast::PropertyAssignment]>,
-    ) -> Result<Vec<(String, LogicalExpression)>> {
-        (affectations.unwrap_or_default().iter())
-            .map(|a| Ok((a.property.clone(), self.translate_expression(&a.value)?)))
-            .collect()
+    /// Répartit `ON CREATE SET` et `ON MATCH SET` entre l'opérateur et ce qui le suit.
+    fn actions(&self, variable: &str, merge_clause: &ast::MergeClause) -> Result<Actions> {
+        let ecritures = |affectations: Option<&Vec<ast::PropertyAssignment>>| {
+            (affectations.into_iter().flatten())
+                .map(|a| {
+                    Ok(Ecriture::Propriete {
+                        variable: a.variable.clone(),
+                        cle: a.property.clone(),
+                        valeur: self.translate_expression(&a.value)?,
+                        remplace: false,
+                        arete: false,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()
+        };
+        Ok(Actions::repartir(
+            variable,
+            ecritures(merge_clause.on_create.as_ref())?,
+            ecritures(merge_clause.on_match.as_ref())?,
+        ))
     }
 
     /// `MERGE` d'un chemin, joué maillon par maillon : le bout décrit par une étiquette ou
@@ -160,8 +177,8 @@ impl GqlTranslator {
         {
             return Err(Self::erreur_in_ecriture());
         }
-        let actions = merge_clause.on_create.is_some() || merge_clause.on_match.is_some();
-        refuser_actions_sur_chemin(path.edges.len(), actions)?;
+        let avec_actions = merge_clause.on_create.is_some() || merge_clause.on_match.is_some();
+        refuser_actions_sur_chemin(path.edges.len(), avec_actions)?;
 
         let (mut depart, mut plan) = self.merge_path_end(&path.source, "source", input)?;
         for edge in &path.edges {
@@ -182,7 +199,7 @@ impl GqlTranslator {
                         return Err(Self::erreur_ref_orientation());
                     }
                 }
-                if !edge.properties.is_empty() || edge.variable.is_some() || actions {
+                if !edge.properties.is_empty() || edge.variable.is_some() || avec_actions {
                     return Err(Self::erreur_ref_arete_riche());
                 }
                 let edge_type = edge.types.first().cloned().ok_or_else(|| {
@@ -217,20 +234,25 @@ impl GqlTranslator {
                 }
             };
 
-            plan = LogicalOperator::MergeRelationship(MergeRelationshipOp {
-                variable: edge
-                    .variable
-                    .clone()
-                    .unwrap_or_else(|| format!("_merge_rel_{}", rand_id())),
+            let variable = edge
+                .variable
+                .clone()
+                .unwrap_or_else(|| format!("_merge_rel_{}", rand_id()));
+            let actions = self.actions(&variable, merge_clause)?;
+            let created_flag = actions.suite.temoin(|| format!("_anon_{}", rand_id()));
+            let fusion = LogicalOperator::MergeRelationship(MergeRelationshipOp {
+                variable,
                 source_variable,
                 target_variable,
                 undirected: edge.direction == ast::EdgeDirection::Undirected,
                 edge_type,
                 match_properties: self.translate_properties(&edge.properties)?,
-                on_create: self.translate_merge_action(merge_clause.on_create.as_deref())?,
-                on_match: self.translate_merge_action(merge_clause.on_match.as_deref())?,
+                on_create: actions.on_create,
+                on_match: actions.on_match,
+                created_flag: created_flag.clone(),
                 input: Box::new(entree),
             });
+            plan = actions.suite.poser(fusion, created_flag);
             depart = arrivee;
         }
         Ok(plan)
@@ -259,6 +281,7 @@ impl GqlTranslator {
             match_properties: self.translate_properties(&bout.properties)?,
             on_create: Vec::new(),
             on_match: Vec::new(),
+            created_flag: None,
             input: Box::new(input),
         });
         Ok((variable, plan))

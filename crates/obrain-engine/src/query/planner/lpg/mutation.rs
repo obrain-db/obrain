@@ -644,10 +644,11 @@ impl super::Planner {
         let match_properties = self.property_sources(&merge.match_properties, &columns)?;
 
         // Convert ON CREATE properties
-        let on_create_properties = self.property_sources(&merge.on_create, &columns)?;
+        let on_create_properties =
+            self.sources_d_un_set(&merge.on_create, &merge.input, &columns)?;
 
         // Convert ON MATCH properties
-        let on_match_properties = self.property_sources(&merge.on_match, &columns)?;
+        let on_match_properties = self.sources_d_un_set(&merge.on_match, &merge.input, &columns)?;
 
         // Detect if the merge variable is already bound from the input.
         // If so, record its column index for NULL-reference checking at runtime.
@@ -658,7 +659,11 @@ impl super::Planner {
         columns.push(merge.variable.clone());
 
         // Build output schema
-        let output_schema: Vec<LogicalType> = self.pass_through_schema(&columns);
+        let mut output_schema: Vec<LogicalType> = self.pass_through_schema(&columns);
+        if let Some(temoin) = &merge.created_flag {
+            columns.push(temoin.clone());
+            output_schema.push(LogicalType::Bool);
+        }
 
         let mut merge_op = MergeOperator::new(
             Arc::clone(&self.store),
@@ -676,6 +681,9 @@ impl super::Planner {
         )
         .with_transaction_context(self.viewing_epoch, self.transaction_id);
 
+        if merge.created_flag.is_some() {
+            merge_op = merge_op.with_created_column(output_column + 1);
+        }
         if let Some(ref tracker) = self.write_tracker {
             merge_op = merge_op.with_write_tracker(Arc::clone(tracker));
         }
@@ -721,9 +729,11 @@ impl super::Planner {
         // Convert match properties to PropertySource (supports variables from input)
         let match_properties = self.property_sources(&merge_rel.match_properties, &columns)?;
 
-        let on_create_properties = self.property_sources(&merge_rel.on_create, &columns)?;
+        let on_create_properties =
+            self.sources_d_un_set(&merge_rel.on_create, &merge_rel.input, &columns)?;
 
-        let on_match_properties = self.property_sources(&merge_rel.on_match, &columns)?;
+        let on_match_properties =
+            self.sources_d_un_set(&merge_rel.on_match, &merge_rel.input, &columns)?;
 
         // Add the edge variable to output columns and track it as an edge
         let edge_output_column = columns.len();
@@ -735,6 +745,10 @@ impl super::Planner {
         // Build output schema: input columns + edge column
         let mut output_schema: Vec<LogicalType> = self.pass_through_schema(&columns);
         output_schema[edge_output_column] = LogicalType::Edge;
+        if let Some(temoin) = &merge_rel.created_flag {
+            columns.push(temoin.clone());
+            output_schema.push(LogicalType::Bool);
+        }
 
         let config = MergeRelationshipConfig {
             source_column,
@@ -754,6 +768,9 @@ impl super::Planner {
             MergeRelationshipOperator::new(Arc::clone(&self.store), input_op, config)
                 .with_transaction_context(self.viewing_epoch, self.transaction_id);
 
+        if merge_rel.created_flag.is_some() {
+            merge_rel_op = merge_rel_op.with_created_column(edge_output_column + 1);
+        }
         if let Some(ref tracker) = self.write_tracker {
             merge_rel_op = merge_rel_op.with_write_tracker(Arc::clone(tracker));
         }
@@ -1421,13 +1438,7 @@ impl super::Planner {
             })?;
 
         // Convert properties to PropertySource
-        let mut properties = set_prop.properties.clone();
-        for (name, expr) in &mut properties {
-            if name == "*" {
-                self.copier_une_entite(expr, &set_prop.input)?;
-            }
-        }
-        let properties = self.property_sources(&properties, &columns)?;
+        let properties = self.sources_d_un_set(&set_prop.properties, &set_prop.input, &columns)?;
 
         // Output schema preserves input schema (passes through)
         let output_schema: Vec<LogicalType> = self.pass_through_schema(&columns);
@@ -1507,6 +1518,22 @@ impl super::Planner {
             distinct: false,
         };
         Ok(())
+    }
+
+    /// Les sources des propriétés d'un `SET` posé sur `entree`, qui a les colonnes `columns`.
+    fn sources_d_un_set(
+        &self,
+        properties: &[(String, LogicalExpression)],
+        entree: &LogicalOperator,
+        columns: &[String],
+    ) -> Result<Vec<(String, PropertySource)>> {
+        let mut properties = properties.to_vec();
+        for (name, expr) in &mut properties {
+            if name == "*" {
+                self.copier_une_entite(expr, entree)?;
+            }
+        }
+        self.property_sources(&properties, columns)
     }
 
     /// Les sources des propriétés d'une écriture, sur les colonnes `columns`.

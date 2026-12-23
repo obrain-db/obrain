@@ -317,7 +317,41 @@ impl std::fmt::Debug for PropertySource {
     }
 }
 
+/// `SET n = 5`, `SET n += 'x'` : seule une carte se copie.
+fn rien_a_copier(valeur: &Value) -> OperatorError {
+    OperatorError::TypeMismatch {
+        expected: "a map, a node or a relationship to copy in SET".to_string(),
+        found: valeur.type_name().to_string(),
+    }
+}
+
 impl PropertySource {
+    /// Résout les écritures de `ON CREATE SET` ou de `ON MATCH SET` sur la ligne `row`. Une
+    /// carte ajoutée (`n += {…}`, clé `*`) y est dépliée en ses entrées.
+    pub(super) fn resolve_action(
+        properties: &[(String, Self)],
+        chunk: &crate::execution::chunk::DataChunk,
+        row: usize,
+        store: &dyn GraphStore,
+    ) -> Result<Vec<(String, Value)>, OperatorError> {
+        let mut ecritures = Vec::with_capacity(properties.len());
+        for (nom, valeur) in Self::resolve_all(properties, chunk, row, store)? {
+            match valeur {
+                valeur if nom != "*" => ecritures.push((nom, valeur)),
+                Value::Map(carte) => {
+                    ecritures.extend(
+                        carte
+                            .iter()
+                            .map(|(k, v)| (k.as_str().to_string(), v.clone())),
+                    );
+                }
+                Value::Null => {}
+                valeur => return Err(rien_a_copier(&valeur)),
+            }
+        }
+        Ok(ecritures)
+    }
+
     /// Résout toutes les propriétés d'une écriture sur la ligne `row`, avant la première
     /// écriture. `Err` : voir [`resolve`](Self::resolve).
     pub(super) fn resolve_all(
@@ -1599,10 +1633,7 @@ impl Operator for SetPropertyOperator {
                     .iter()
                     .find(|(nom, v)| nom == "*" && !matches!(v, Value::Map(_) | Value::Null))
                 {
-                    return Err(OperatorError::TypeMismatch {
-                        expected: "a map, a node or a relationship to copy in SET".to_string(),
-                        found: valeur.type_name().to_string(),
-                    });
+                    return Err(rien_a_copier(valeur));
                 }
 
                 // Validate constraints before writing

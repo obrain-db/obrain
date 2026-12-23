@@ -2044,6 +2044,8 @@ pub struct MergeOp {
     pub on_create: Vec<(String, LogicalExpression)>,
     /// Properties to set on MATCH.
     pub on_match: Vec<(String, LogicalExpression)>,
+    /// Boolean output column: whether the row's node was created, when something reads it.
+    pub created_flag: Option<String>,
     /// Input operator.
     pub input: Box<LogicalOperator>,
 }
@@ -2073,6 +2075,9 @@ pub struct MergeRelationshipOp {
     pub on_create: Vec<(String, LogicalExpression)>,
     /// Properties to set on MATCH.
     pub on_match: Vec<(String, LogicalExpression)>,
+    /// Boolean output column: whether the row's relationship was created, when something
+    /// reads it.
+    pub created_flag: Option<String>,
     /// Input operator.
     pub input: Box<LogicalOperator>,
 }

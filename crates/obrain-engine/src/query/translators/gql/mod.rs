@@ -16,6 +16,7 @@ use super::common::{
     refuser_actions_sur_chemin, to_aggregate_function, unicite_a_confronter, visible_variables,
     wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
+use super::ecritures::{Actions, Ecriture};
 use super::sous_requetes::{
     Releveur, a_relever, contient_une_comprehension, partir_de_la_ligne, variables_a_importer,
 };

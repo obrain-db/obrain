@@ -10,6 +10,7 @@ use super::common::{
     refuser_actions_sur_chemin, to_aggregate_function, unicite_a_confronter, visible_variables,
     wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
+use super::ecritures::{Actions, CARTE, Ecriture};
 use super::sous_requetes::{
     Releveur, a_relever, contient_une_comprehension, partir_de_la_ligne, variables_a_importer,
 };
@@ -17,9 +18,9 @@ use super::tri::{
     ClauseTriee, portee_des_cles, premier_agregat_libre, rattacher_les_agregats, relever_la_cle,
 };
 use crate::query::plan::{
-    AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp, CallProcedureOp,
-    CountExpr, CreateEdgeOp, CreateNodeOp, DeleteNodeOp, ExpandDirection, ExpandOp, JoinCondition,
-    JoinOp, JoinType, LeftJoinOp, ListPredicateKind, LoadDataFormat, LoadDataOp, LogicalExpression,
+    AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp, CallProcedureOp, CountExpr,
+    CreateEdgeOp, CreateNodeOp, DeleteNodeOp, ExpandDirection, ExpandOp, JoinCondition, JoinOp,
+    JoinType, LeftJoinOp, ListPredicateKind, LoadDataFormat, LoadDataOp, LogicalExpression,
     LogicalOperator, LogicalPlan, MapProjectionEntry, MergeOp, MergeRelationshipOp, NodeScanOp,
     ParameterScanOp, PathMode, ProcedureYield, ProjectOp, Projection, RemoveLabelOp, ReturnItem,
     SetPropertyOp, ShortestPathOp, SortKey, SortOrder, UnaryOp, UnionOp, UnwindOp,
@@ -1808,14 +1809,18 @@ impl CypherTranslator {
             .unwrap_or_else(|| format!("_merge_{}", 0));
         let labels: Vec<String> = node.labels.clone();
 
-        Ok(LogicalOperator::Merge(MergeOp {
+        let actions = self.actions(&variable, merge_clause)?;
+        let created_flag = actions.suite.temoin(|| self.next_anon_var());
+        let fusion = LogicalOperator::Merge(MergeOp {
             variable,
             labels,
             match_properties: self.translate_properties(&node.properties)?,
-            on_create: self.extract_optional_set(merge_clause.on_create.as_ref())?,
-            on_match: self.extract_optional_set(merge_clause.on_match.as_ref())?,
+            on_create: actions.on_create,
+            on_match: actions.on_match,
+            created_flag: created_flag.clone(),
             input: Box::new(input),
-        }))
+        });
+        Ok(actions.suite.poser(fusion, created_flag))
     }
 
     /// `MERGE` d'un chemin, joué maillon par maillon : le bout décrit par une étiquette ou
@@ -1827,8 +1832,8 @@ impl CypherTranslator {
         merge_clause: &ast::MergeClause,
         input: LogicalOperator,
     ) -> Result<LogicalOperator> {
-        let actions = merge_clause.on_create.is_some() || merge_clause.on_match.is_some();
-        refuser_actions_sur_chemin(path.chain.len(), actions)?;
+        let avec_actions = merge_clause.on_create.is_some() || merge_clause.on_match.is_some();
+        refuser_actions_sur_chemin(path.chain.len(), avec_actions)?;
 
         let (mut depart, mut plan) = self.merge_path_end(&path.start, "source", input)?;
         for rel in &path.chain {
@@ -1847,17 +1852,21 @@ impl CypherTranslator {
                 ast::Direction::Outgoing | ast::Direction::Undirected => (depart, arrivee.clone()),
             };
 
-            plan = LogicalOperator::MergeRelationship(MergeRelationshipOp {
+            let actions = self.actions(&variable, merge_clause)?;
+            let created_flag = actions.suite.temoin(|| self.next_anon_var());
+            let fusion = LogicalOperator::MergeRelationship(MergeRelationshipOp {
                 variable,
                 source_variable,
                 target_variable,
                 undirected: rel.direction == ast::Direction::Undirected,
                 edge_type,
                 match_properties: self.translate_properties(&rel.properties)?,
-                on_create: self.extract_optional_set(merge_clause.on_create.as_ref())?,
-                on_match: self.extract_optional_set(merge_clause.on_match.as_ref())?,
+                on_create: actions.on_create,
+                on_match: actions.on_match,
+                created_flag: created_flag.clone(),
                 input: Box::new(entree),
             });
+            plan = actions.suite.poser(fusion, created_flag);
             depart = arrivee;
         }
         Ok(plan)
@@ -1886,6 +1895,7 @@ impl CypherTranslator {
             match_properties: self.translate_properties(&bout.properties)?,
             on_create: Vec::new(),
             on_match: Vec::new(),
+            created_flag: None,
             input: Box::new(input),
         });
         Ok((variable, plan))
@@ -1901,57 +1911,13 @@ impl CypherTranslator {
             .collect()
     }
 
-    /// Les propriétés écrites par `ON CREATE SET` ou `ON MATCH SET`, s'il est là.
-    fn extract_optional_set(
-        &self,
-        set_clause: Option<&ast::SetClause>,
-    ) -> Result<Vec<(String, LogicalExpression)>> {
-        set_clause.map_or_else(|| Ok(Vec::new()), |set| self.extract_set_properties(set))
-    }
-
-    /// Extracts properties from a SET clause.
-    fn extract_set_properties(
-        &self,
-        set_clause: &ast::SetClause,
-    ) -> Result<Vec<(String, LogicalExpression)>> {
-        let mut properties = Vec::new();
-        for item in &set_clause.items {
-            match item {
-                ast::SetItem::Property {
-                    variable: _,
-                    property,
-                    value,
-                } => {
-                    properties.push((property.clone(), self.translate_expression(value)?));
-                }
-                ast::SetItem::AllProperties {
-                    variable: _,
-                    properties: prop_expr,
-                } => {
-                    // n = {props} - extract all properties from the map
-                    if let ast::Expression::Map(pairs) = prop_expr {
-                        for (k, v) in pairs {
-                            properties.push((k.clone(), self.translate_expression(v)?));
-                        }
-                    }
-                }
-                ast::SetItem::MergeProperties {
-                    variable: _,
-                    properties: prop_expr,
-                } => {
-                    // n += {props} - merge properties
-                    if let ast::Expression::Map(pairs) = prop_expr {
-                        for (k, v) in pairs {
-                            properties.push((k.clone(), self.translate_expression(v)?));
-                        }
-                    }
-                }
-                ast::SetItem::Labels { .. } => {
-                    // Labels are handled separately
-                }
-            }
-        }
-        Ok(properties)
+    /// Répartit `ON CREATE SET` et `ON MATCH SET` entre l'opérateur et ce qui le suit.
+    fn actions(&self, variable: &str, merge_clause: &ast::MergeClause) -> Result<Actions> {
+        Ok(Actions::repartir(
+            variable,
+            self.ecritures(merge_clause.on_create.as_ref())?,
+            self.ecritures(merge_clause.on_match.as_ref())?,
+        ))
     }
 
     fn translate_return(
@@ -2607,69 +2573,54 @@ impl CypherTranslator {
             ))
         })?;
 
-        let mut plan = input;
+        let ecritures = self.ecritures(Some(set_clause))?;
+        Ok((ecritures.into_iter()).fold(input, |plan, ecriture| ecriture.poser(plan)))
+    }
 
-        // Group items by variable
-        for item in &set_clause.items {
-            match item {
+    /// Les écritures d'une clause `SET`, dans l'ordre. Rien sans elle : `MERGE` n'a pas
+    /// toujours ses deux actions.
+    fn ecritures(&self, set_clause: Option<&ast::SetClause>) -> Result<Vec<Ecriture>> {
+        let carte = |variable: &String, valeur: &ast::Expression, remplace: bool| {
+            Ok(Ecriture::Propriete {
+                variable: variable.clone(),
+                cle: CARTE.to_string(),
+                valeur: self.translate_expression(valeur)?,
+                remplace,
+                arete: self.is_edge_variable(variable),
+            })
+        };
+        let elements = set_clause.map_or(&[][..], |set| &set.items);
+        (elements.iter())
+            .map(|item| match item {
+                // SET n.prop = value
                 ast::SetItem::Property {
                     variable,
                     property,
                     value,
-                } => {
-                    // SET n.prop = value
-                    let value_expr = self.translate_expression(value)?;
-                    plan = LogicalOperator::SetProperty(SetPropertyOp {
-                        variable: variable.clone(),
-                        properties: vec![(property.clone(), value_expr)],
-                        replace: false,
-                        is_edge: self.is_edge_variable(variable),
-                        remove: false,
-                        input: Box::new(plan),
-                    });
-                }
+                } => Ok(Ecriture::Propriete {
+                    variable: variable.clone(),
+                    cle: property.clone(),
+                    valeur: self.translate_expression(value)?,
+                    remplace: false,
+                    arete: self.is_edge_variable(variable),
+                }),
+                // SET n = {...} or SET n = m
                 ast::SetItem::AllProperties {
                     variable,
                     properties,
-                } => {
-                    // SET n = {...} or SET n = m
-                    let value_expr = self.translate_expression(properties)?;
-                    plan = LogicalOperator::SetProperty(SetPropertyOp {
-                        variable: variable.clone(),
-                        properties: vec![("*".to_string(), value_expr)],
-                        replace: true,
-                        is_edge: self.is_edge_variable(variable),
-                        remove: false,
-                        input: Box::new(plan),
-                    });
-                }
+                } => carte(variable, properties, true),
+                // SET n += {...}
                 ast::SetItem::MergeProperties {
                     variable,
                     properties,
-                } => {
-                    // SET n += {...}
-                    let value_expr = self.translate_expression(properties)?;
-                    plan = LogicalOperator::SetProperty(SetPropertyOp {
-                        variable: variable.clone(),
-                        properties: vec![("*".to_string(), value_expr)],
-                        replace: false,
-                        is_edge: self.is_edge_variable(variable),
-                        remove: false,
-                        input: Box::new(plan),
-                    });
-                }
-                ast::SetItem::Labels { variable, labels } => {
-                    // SET n:Label1:Label2 adds labels to the node
-                    plan = LogicalOperator::AddLabel(AddLabelOp {
-                        variable: variable.clone(),
-                        labels: labels.clone(),
-                        input: Box::new(plan),
-                    });
-                }
-            }
-        }
-
-        Ok(plan)
+                } => carte(variable, properties, false),
+                // SET n:Label1:Label2 adds labels to the node
+                ast::SetItem::Labels { variable, labels } => Ok(Ecriture::Etiquettes {
+                    variable: variable.clone(),
+                    etiquettes: labels.clone(),
+                }),
+            })
+            .collect()
     }
 
     fn translate_remove(
