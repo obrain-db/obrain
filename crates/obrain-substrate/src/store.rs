@@ -25808,12 +25808,15 @@ impl GraphStore for SubstrateStore {
                     out.push((NodeId(rec.src as u64), edge_id));
                 });
             }
-            Direction::Both => {
+            Direction::Both | Direction::Undirected => {
                 self.walk_outgoing_chain(node, |rec, edge_id| {
                     out.push((NodeId(rec.dst as u64), edge_id));
                 });
                 self.walk_incoming_chain(node, |rec, edge_id| {
-                    out.push((NodeId(rec.src as u64), edge_id));
+                    // Une boucle est déjà parmi les sortantes.
+                    if direction == Direction::Both || rec.src as u64 != node.0 {
+                        out.push((NodeId(rec.src as u64), edge_id));
+                    }
                 });
             }
         }
@@ -38521,6 +38524,31 @@ mod tests {
         assert_eq!(both.len(), 2);
         let ids: Vec<NodeId> = both.iter().map(|p| p.0).collect();
         assert!(ids.contains(&b) && ids.contains(&c));
+    }
+
+    /// Une boucle est sortante et entrante : `Both` la rend deux fois, `Undirected` une.
+    #[test]
+    fn edges_from_undirected_returns_each_edge_once() {
+        let (_td, s) = store();
+        let a = s.create_node(&["A"]);
+        let b = s.create_node(&["B"]);
+        let boucle = s.create_edge(a, a, "R");
+        let ab = s.create_edge(a, b, "R");
+        let ba = s.create_edge(b, a, "R");
+        let aretes = |direction| {
+            let mut aretes = s.edges_from(a, direction);
+            aretes.sort_by_key(|(_, arete)| arete.0);
+            aretes
+        };
+        assert_eq!(
+            aretes(Direction::Undirected),
+            [(a, boucle), (b, ab), (b, ba)]
+        );
+        assert_eq!(
+            aretes(Direction::Both),
+            [(a, boucle), (a, boucle), (b, ab), (b, ba)]
+        );
+        assert_eq!(Direction::Undirected.reverse(), Direction::Undirected);
     }
 
     #[test]

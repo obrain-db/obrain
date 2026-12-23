@@ -1,8 +1,8 @@
 //! Expression conversion from logical to physical representations.
 
 use super::{
-    Direction, Error, ExpandDirection, ExpandOp, FilterExpression, LogicalExpression,
-    LogicalOperator, Result, convert_binary_op, convert_unary_op,
+    Direction, Error, ExpandOp, FilterExpression, LogicalExpression, LogicalOperator, Result,
+    convert_binary_op, convert_unary_op,
 };
 
 impl super::Planner {
@@ -281,11 +281,7 @@ impl super::Planner {
                     ));
                 }
                 let end_labels = self.extract_end_labels_from_expand(expand);
-                let direction = match expand.direction {
-                    ExpandDirection::Outgoing => Direction::Outgoing,
-                    ExpandDirection::Incoming => Direction::Incoming,
-                    ExpandDirection::Both => Direction::Both,
-                };
+                let direction = self.sens(expand.direction);
                 Ok((
                     expand.from_variable.clone(),
                     direction,

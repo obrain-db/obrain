@@ -2,13 +2,12 @@
 
 use super::{
     AddLabelOp, AddLabelOperator, AntiJoinOp, Arc, CreateEdgeOp, CreateEdgeOperator, CreateNodeOp,
-    CreateNodeOperator, DeleteEdgeOp, DeleteEdgeOperator, DeleteNodeOp, DeleteNodeOperator,
-    Direction, Error, ExpandDirection, ExpressionPredicate, GraphStore, HashMap, LeftJoinOp,
-    LogicalExpression, LogicalOperator, LogicalType, MergeConfig, MergeOp, MergeOperator,
-    MergeRelationshipConfig, MergeRelationshipOp, MergeRelationshipOperator, Operator, ProjectExpr,
-    ProjectOperator, PropertySource, RemoveLabelOp, RemoveLabelOperator, Result, SetPropertyOp,
-    SetPropertyOperator, ShortestPathOp, ShortestPathOperator, UnaryOp, UnwindOp, UnwindOperator,
-    Value,
+    CreateNodeOperator, DeleteEdgeOp, DeleteEdgeOperator, DeleteNodeOp, DeleteNodeOperator, Error,
+    ExpressionPredicate, GraphStore, HashMap, LeftJoinOp, LogicalExpression, LogicalOperator,
+    LogicalType, MergeConfig, MergeOp, MergeOperator, MergeRelationshipConfig, MergeRelationshipOp,
+    MergeRelationshipOperator, Operator, ProjectExpr, ProjectOperator, PropertySource,
+    RemoveLabelOp, RemoveLabelOperator, Result, SetPropertyOp, SetPropertyOperator, ShortestPathOp,
+    ShortestPathOperator, UnaryOp, UnwindOp, UnwindOperator, Value,
 };
 #[cfg(feature = "algos")]
 use super::{CallProcedureOp, GraphStoreMut, StaticResultOperator};
@@ -877,12 +876,7 @@ impl super::Planner {
                 ))
             })?;
 
-        // Convert direction
-        let direction = match sp.direction {
-            ExpandDirection::Outgoing => Direction::Outgoing,
-            ExpandDirection::Incoming => Direction::Incoming,
-            ExpandDirection::Both => Direction::Both,
-        };
+        let direction = self.sens(sp.direction);
 
         // Create the shortest path operator
         let operator: Box<dyn Operator> = Box::new(

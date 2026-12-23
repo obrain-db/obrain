@@ -335,7 +335,11 @@ impl GremlinTranslator {
             plan = wrap_return(plan, items, false);
         }
 
-        Ok(LogicalPlan::new(plan))
+        // `both()` suit une boucle dans ses deux sens (TINKERPOP-1821).
+        Ok(LogicalPlan {
+            loops_both_ways: true,
+            ..LogicalPlan::new(plan)
+        })
     }
 
     /// Handle g.addE('type').from(...).to(...) pattern

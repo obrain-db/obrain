@@ -232,6 +232,7 @@ impl Optimizer {
             root,
             explain: plan.explain,
             profile: plan.profile,
+            loops_both_ways: plan.loops_both_ways,
         })
     }
 
