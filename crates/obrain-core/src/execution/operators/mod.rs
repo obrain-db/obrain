@@ -24,6 +24,7 @@ mod aggregate;
 mod apply;
 pub mod cognitive_boost;
 mod distinct;
+mod eager;
 mod expand;
 mod factorized_aggregate;
 mod factorized_expand;
@@ -57,6 +58,7 @@ pub use accumulator::{AggregateExpr, AggregateFunction, HashableValue};
 pub use aggregate::{HashAggregateOperator, SimpleAggregateOperator};
 pub use apply::{ApplyOperator, travail_des_apply_optionnels};
 pub use distinct::DistinctOperator;
+pub use eager::{EagerOperator, EcritureEnAttente, FinirLesEcrituresOperator, PrealableOperator};
 pub use expand::ExpandOperator;
 pub use factorized_aggregate::{
     FactorizedAggregate, FactorizedAggregateOperator, FactorizedOperator,

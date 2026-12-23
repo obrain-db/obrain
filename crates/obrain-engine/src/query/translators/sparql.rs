@@ -229,9 +229,15 @@ impl SparqlTranslator {
                 with_graph,
                 delete_template,
                 insert_template,
-                using_clauses: _,
+                using_clauses,
                 where_clause,
-            } => self.translate_modify(with_graph, delete_template, insert_template, where_clause),
+            } => self.translate_modify(
+                with_graph,
+                using_clauses,
+                delete_template,
+                insert_template,
+                where_clause,
+            ),
             ast::UpdateOperation::Load {
                 silent,
                 source,
@@ -373,10 +379,42 @@ impl SparqlTranslator {
     fn translate_modify(
         &mut self,
         with_graph: &Option<ast::Iri>,
+        using_clauses: &[ast::UsingClause],
         delete_template: &Option<Vec<ast::QuadPattern>>,
         insert_template: &Option<Vec<ast::QuadPattern>>,
         where_clause: &ast::GraphPattern,
     ) -> Result<LogicalPlan> {
+        // (obrain#520) Ce que le moteur ne sait pas faire est REFUSÉ avant tout effet,
+        // jamais redirigé en silence vers le graphe par défaut :
+        // - `WITH <g>` et `USING [NAMED] <g>` changent le graphe que lit le WHERE ET
+        //   celui où écrivent les gabarits ; le WHERE ici lit toujours le graphe par
+        //   défaut, donc une suppression partirait de liaisons d'un AUTRE graphe ;
+        // - `GRAPH ?g { … }` dans un gabarit : un graphe nommé « ?g » serait créé.
+        if with_graph.is_some() {
+            return Err(Self::mise_a_jour_non_prise_en_charge(
+                "WITH <graphe> n'est pas pris en charge : le WHERE lirait le graphe par défaut \
+                 et non le graphe nommé. Utiliser GRAPH <graphe> { … } dans les gabarits",
+            ));
+        }
+        if !using_clauses.is_empty() {
+            return Err(Self::mise_a_jour_non_prise_en_charge(
+                "USING / USING NAMED n'est pas pris en charge : le WHERE lit toujours le \
+                 graphe par défaut",
+            ));
+        }
+        for quad in delete_template
+            .iter()
+            .chain(insert_template.iter())
+            .flatten()
+        {
+            if matches!(quad.graph, Some(ast::VariableOrIri::Variable(_))) {
+                return Err(Self::mise_a_jour_non_prise_en_charge(
+                    "GRAPH ?variable dans un gabarit de DELETE/INSERT n'est pas pris en charge : \
+                     nommer le graphe par son IRI",
+                ));
+            }
+        }
+
         // Translate the WHERE clause - this will be evaluated once and shared
         let where_plan = self.translate_graph_pattern(where_clause)?;
 
@@ -449,6 +487,14 @@ impl SparqlTranslator {
             destination: destination.map(|d| self.resolve_iri(d)),
             silent,
         })))
+    }
+
+    /// Erreur sémantique d'une mise à jour que le moteur refuse avant tout effet.
+    fn mise_a_jour_non_prise_en_charge(raison: &str) -> Error {
+        Error::Query(QueryError::new(
+            QueryErrorKind::Semantic,
+            format!("SPARQL Update refusé : {raison}"),
+        ))
     }
 
     fn translate_clear(&mut self, silent: bool, target: &ast::GraphTarget) -> Result<LogicalPlan> {
