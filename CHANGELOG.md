@@ -331,6 +331,35 @@ retenues ou non. Le nombre de lignes était juste, les valeurs non.
   `m4max` à charge inférieure à 2 ; les chiffres obtenus sur dgx sont provisoires et
   antérieurs aux correctifs de revue.
 
+### `FOREACH` rend chaque ligne telle quelle (#517)
+
+`FOREACH` se comportait comme un `UNWIND` : une liste de *n* éléments répétait la
+ligne *n* fois, une liste vide la faisait disparaître avec les écritures suivantes.
+
+- **Corrigé, Cypher et GQL** : le corps est joué une fois par ligne, et la ligne
+  ressort une fois, inchangée. `FOREACH (_ IN CASE WHEN … THEN [1] ELSE [] END | …)`
+  ne retire plus de la requête les nœuds qui ne remplissent pas la condition, et deux
+  `FOREACH` à la suite sont indépendants.
+- **Changement visible** : une requête qui comptait sur les lignes répétées
+  (`FOREACH (x IN [1, 2] | …) RETURN count(*)`) rend maintenant le nombre de lignes
+  d'avant le `FOREACH`. La variable de boucle ne se lit plus après lui.
+- **Corrigé, GQL** : dans un `FOREACH`, `SET q += {…}`, `SET q = {…}` et
+  `SET q:Etiquette` étaient ignorés sans erreur.
+- **Corrigé, moteur** : un sous-plan corrélé qui en contient un autre (compréhension
+  de motif dans une branche d'un `CALL { … UNION … }`) ne perd plus la ligne importée.
+  C'était une erreur interne.
+
+### Correction des pertes d'écriture en Cypher, GQL et SPARQL
+
+- En Cypher et en GQL, limiter les résultats ou terminer sans en rendre ne tronque plus les écritures. Cette correction couvre aussi les boucles `FOREACH` et les sous-requêtes corrélées (#516, #517).
+- Après un import par `WITH`, un `CALL` GQL exécute les clauses de son corps dans l'ordre, y compris les écritures, le tri et les limites. L'import initial accepte les variables simples ou `*`. Les imports complexes sont refusés avant exécution (#518).
+- Une écriture dont la cible ne peut pas être identifiée comme nœud ou comme relation est refusée avant exécution. Le moteur reconnaît les colonnes d'entités déclarées par les procédures prises en charge (#511).
+- Quand une clause lit ce que l'autre modifie, le moteur sépare leur exécution pour éviter que les lots interfèrent. Il peut alors conserver des lignes en mémoire. Les balayages d'arêtes avec entrée et les chaînes d'expansions factorisées restent hors de cette correction (#522).
+- Une lecture par clé qui suit une écriture garde l'index tant que cette écriture ne change ni l'étiquette balayée ni les propriétés lues sur des nœuds existants (`CREATE`, `MERGE` d'un nœud d'une autre étiquette, `SET` d'une autre propriété). `SET n += {…}` et `SET n = m` comptent comme l'écriture de n'importe quelle propriété : la lecture suivante n'utilise alors pas l'index (#522, #524).
+- Dans une base RDF persistante dotée d'un journal, les écritures SPARQL en validation automatique synchronisent le journal avant de modifier la mémoire. En transaction, les changements de triplets restent en attente jusqu'à la validation et sont visibles par la transaction elle-même. Le moteur signale les erreurs de journalisation (#520).
+- Le moteur refuse les mises à jour SPARQL avec `WITH <g>`, `USING` ou un graphe variable dans un gabarit. Il refuse aussi `CREATE GRAPH`, `DROP` et `CLEAR ALL` en transaction explicite. Pour `COPY`, `MOVE` et `ADD`, la source et la destination doivent être sans changements en attente (#520).
+- Après une erreur d'écriture ou de synchronisation, le journal abandonne les octets encore en tampon et refuse toute écriture jusqu'à la réouverture. Les octets déjà transmis au système peuvent avoir atteint le disque (#520).
+
 ### Atomicité des propriétés sous `kill -9` (obrain#164)
 
 - Un `SET` / `REMOVE` sur un nœud ou une arête EXISTANT, fait dans une
