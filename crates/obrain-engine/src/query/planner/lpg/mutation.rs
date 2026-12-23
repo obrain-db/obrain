@@ -501,10 +501,13 @@ impl super::Planner {
         &self,
         unwind: &UnwindOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (list_op, list_columns, col_idx) = self.plan_unwind_list(unwind)?;
+        let (list_op, input_columns, col_idx) = self.plan_unwind_list(unwind)?;
+        // Une liste calculée ici suit les colonnes de l'entrée. Elle n'a pas de nom
+        // dans la requête : elle ne sort pas de l'opérateur.
+        let liste_calculee = col_idx == input_columns.len();
 
         // Build output columns: all input columns plus the new variable
-        let mut columns = list_columns.clone();
+        let mut columns = input_columns.clone();
         columns.push(unwind.variable.clone());
 
         // La variable déroulée est une entité si la liste en est faite (`UNWIND
@@ -521,7 +524,7 @@ impl super::Planner {
         }
 
         // Build output schema
-        let mut output_schema = self.derive_schema_from_columns(&list_columns);
+        let mut output_schema = self.derive_schema_from_columns(&input_columns);
         output_schema.push(genre.type_de_colonne());
 
         // Add ORDINALITY column (1-based index) if requested
@@ -540,19 +543,23 @@ impl super::Planner {
             self.scalar_columns.borrow_mut().insert(off_var.clone());
         }
 
-        let operator: Box<dyn Operator> = Box::new(UnwindOperator::new(
+        let mut operator = UnwindOperator::new(
             list_op,
             col_idx,
             unwind.variable.clone(),
             output_schema,
             emit_ordinality,
             emit_offset,
-        ));
+        );
+        if liste_calculee {
+            operator = operator.sans_la_liste();
+        }
 
-        Ok((operator, columns))
+        Ok((Box::new(operator), columns))
     }
 
-    /// L'entrée d'un `UNWIND` et l'indice de la colonne qui porte sa liste.
+    /// L'entrée d'un `UNWIND`, ses colonnes nommées et l'indice de celle qui porte la
+    /// liste. Une liste calculée est une colonne de plus, après elles.
     fn plan_unwind_list(
         &self,
         unwind: &UnwindOp,
@@ -583,7 +590,7 @@ impl super::Planner {
         };
 
         // Sans clause avant lui (`UNWIND [1, 2] AS x`) : une ligne, sans colonne.
-        let (input_op, mut columns): (Box<dyn Operator>, Vec<String>) =
+        let (input_op, columns): (Box<dyn Operator>, Vec<String>) =
             if matches!(&*unwind.input, LogicalOperator::Empty) {
                 (
                     Box::new(
@@ -605,7 +612,6 @@ impl super::Planner {
         }
         let list_op = evaluer(input_op, &columns)?;
         let idx = columns.len();
-        columns.push("__unwind_list__".to_string());
         Ok((list_op, columns, idx))
     }
 
