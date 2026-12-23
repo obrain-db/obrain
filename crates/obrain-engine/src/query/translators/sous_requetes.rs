@@ -192,9 +192,8 @@ pub(crate) fn variables_a_importer(
 }
 
 /// `op` lit-il un nom de la ligne externe avant que son motif ne le lie ? Dans
-/// `(x {id: o.id})-->(o)`,
-/// `o` n'est encore rien quand `x` se compare à lui : jouée seule, la sous-requête était
-/// toujours vide, sans erreur.
+/// `(x {id: o.id})-->(o)`, `o` n'est encore rien quand `x` se compare à lui : jouée seule, la
+/// sous-requête était toujours vide, sans erreur.
 fn lit_avant_de_lier(op: &LogicalOperator, portee: &HashMap<String, VariableKind>) -> bool {
     let mut lus = HashSet::new();
     for expression in op.expressions() {

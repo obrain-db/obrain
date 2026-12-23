@@ -93,7 +93,7 @@ enum Etage<'a> {
 }
 
 /// `hasLabel(variable, label)`, le filtre équivalent au label d'un scan.
-fn a_le_label(variable: &str, label: &str) -> LogicalExpression {
+pub(super) fn a_le_label(variable: &str, label: &str) -> LogicalExpression {
     LogicalExpression::FunctionCall {
         name: "hasLabel".into(),
         args: vec![
@@ -107,7 +107,7 @@ fn a_le_label(variable: &str, label: &str) -> LogicalExpression {
 /// `id(fraiche) = id(liee)` : l'égalité d'identifiants qui tient lieu de clé de
 /// jointure. Pas `fraiche = liee`, qui déclencherait l'expansion guidée par la
 /// cible, coûteuse depuis un nœud très relié.
-fn meme_noeud(fraiche: &str, liee: &str) -> LogicalExpression {
+pub(super) fn meme_noeud(fraiche: &str, liee: &str) -> LogicalExpression {
     let id = |nom: &str| LogicalExpression::FunctionCall {
         name: "id".to_string(),
         args: vec![LogicalExpression::Variable(nom.to_string())],

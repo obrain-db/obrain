@@ -85,12 +85,6 @@ pub enum CibleDeSonde {
     IdentifiantDansUneListe,
 }
 
-impl<P: Into<String>> From<P> for CibleDeSonde {
-    fn from(property: P) -> Self {
-        Self::Propriete(property.into())
-    }
-}
-
 /// Le noeud dont `id` rend une valeur egale a `cle`. Un flottant entier vaut cet entier ; un
 /// identifiant n'est jamais negatif, ni d'un autre type.
 fn noeud_designe(cle: &Value) -> Option<NodeId> {
@@ -159,7 +153,7 @@ impl IndexSeekJoinOperator {
     pub fn new(
         outer: Box<dyn Operator>,
         key_expr: ExpressionPredicate,
-        cible: impl Into<CibleDeSonde>,
+        cible: CibleDeSonde,
         label: Option<String>,
         store: Arc<dyn GraphStore>,
         viewing_epoch: EpochId,
@@ -169,7 +163,7 @@ impl IndexSeekJoinOperator {
         Self {
             outer,
             key_expr,
-            cible: cible.into(),
+            cible,
             label,
             store,
             viewing_epoch,
@@ -188,10 +182,7 @@ impl IndexSeekJoinOperator {
     /// generique coercee sur le pool du label. Le pool (ids seulement) est
     /// materialise une fois ; les proprietes sont relues par ligne car la
     /// visibilite MVCC depend de la transaction.
-    fn generic_candidates(&mut self, key: &Value) -> Vec<NodeId> {
-        let CibleDeSonde::Propriete(property) = self.cible.clone() else {
-            return Vec::new();
-        };
+    fn generic_candidates(&mut self, property: &str, key: &Value) -> Vec<NodeId> {
         if self.fallback_pool.is_none() {
             let pool = match &self.label {
                 Some(label) => self.store.nodes_by_label(label),
@@ -213,11 +204,20 @@ impl IndexSeekJoinOperator {
                     self.store.get_node_at_epoch(id, epoch)
                 };
                 node.is_some_and(|n| {
-                    n.get_property(&property)
+                    n.get_property(property)
                         .is_some_and(|v| values_equal_coerced(v, key))
                 })
             })
             .collect()
+    }
+
+    /// Ceux de `noeuds` qui portent le label : ni l'index ni un identifiant ne le
+    /// disent. Un test de bit par candidat, jamais de balayage.
+    fn du_label(&self, mut noeuds: Vec<NodeId>) -> Vec<NodeId> {
+        if let Some(label) = &self.label {
+            noeuds.retain(|&n| self.store.node_has_label(n, label).unwrap_or(false));
+        }
+        noeuds
     }
 
     /// Calcule les candidats internes pour une ligne externe.
@@ -230,27 +230,20 @@ impl IndexSeekJoinOperator {
             Some(v) => v,
         };
 
-        let designes = match &self.cible {
-            CibleDeSonde::Identifiant => Some(noeud_designe(&key).into_iter().collect()),
-            CibleDeSonde::IdentifiantDansUneListe => Some(noeuds_enumeres(&key)),
+        let candidates = match &self.cible {
+            CibleDeSonde::Identifiant => self.du_label(noeud_designe(&key).into_iter().collect()),
+            CibleDeSonde::IdentifiantDansUneListe => self.du_label(noeuds_enumeres(&key)),
             // `find_nodes_by_property` integre son propre repli scan quand
             // l'index n'existe pas — pas de court-circuit ici.
-            CibleDeSonde::Propriete(property) => {
-                is_index_probe_safe(&key).then(|| self.store.find_nodes_by_property(property, &key))
-            }
-        };
-        let candidates = match designes {
-            Some(mut noeuds) => {
-                // Ni l'index ni un identifiant ne disent le label : reverification
-                // par test de bit, O(k) sur les candidats — jamais de balayage.
-                if let Some(label) = &self.label {
-                    noeuds.retain(|&n| self.store.node_has_label(n, label).unwrap_or(false));
-                }
-                noeuds
+            CibleDeSonde::Propriete(property) if is_index_probe_safe(&key) => {
+                self.du_label(self.store.find_nodes_by_property(property, &key))
             }
             // Valeur non projetable par `index_value_key` : le pool est
             // deja restreint au label.
-            None => self.generic_candidates(&key),
+            CibleDeSonde::Propriete(property) => {
+                let property = property.clone();
+                self.generic_candidates(&property, &key)
+            }
         };
 
         // Visibilite MVCC : l'index peut porter des noeuds invisibles a

@@ -125,6 +125,9 @@ fn verifier_chaque_forme(db: &ObrainDB, ids: &[i64]) {
             format!("id(n) < {a2} AND id(n) < {fin} AND {a1} <= id(n)"),
             "a1 b1",
         ),
+        // Écrites à gauche.
+        ("(n)", format!("{a1} < id(n) AND {a2} > id(n)"), "b1"),
+        ("(n)", format!("{a1} < id(n) AND {a2} >= id(n)"), "a2 b1"),
         // La base réserve les identifiants par blocs : celui que personne n'a pris n'est pas un
         // nœud sans propriété.
         ("(n)", format!("id(n) = {fin}"), ""),
@@ -166,6 +169,33 @@ fn verifier_chaque_forme(db: &ObrainDB, ids: &[i64]) {
          MATCH (n:B) WHERE id(n) IN i RETURN n.nom"
     );
     assert_eq!(noms(db, &requete), "b1 b2", "{requete}");
+}
+
+/// Une liste de valeurs rend les mêmes nœuds, que l'index sache toutes les chercher ou non.
+#[test]
+fn une_liste_de_valeurs_se_lit_dans_l_index_ou_sur_chaque_noeud() {
+    let (db, _) = base();
+    for avec_index in [false, true] {
+        if avec_index {
+            db.create_property_index("k");
+            db.create_property_index("nom");
+        }
+        for (conditions, attendus) in [
+            ("n.k IN [1.0]", "a1 a3 b1"),
+            ("n.k IN [2.0, 5, 2]", "a2 b2"),
+            ("n.k IN [1.5, 2]", "a2 b2"),
+            ("n.k IN [[1], 2]", "a2 b2"),
+            ("n.k IN [null, 2]", "a2 b2"),
+            ("n.k IN ['1', true]", ""),
+            ("n.k IN []", ""),
+            ("n.nom IN ['a1', 'a1', 'b2']", "a1 b2"),
+            ("n.nom IN ['a1', 'b2'] AND n.k = 2", "b2"),
+            ("n.nom IN ['a1', 'b2'] AND n:A", "a1"),
+        ] {
+            let requete = format!("MATCH (n) WHERE {conditions} RETURN n.nom");
+            assert_eq!(noms(&db, &requete), attendus, "{avec_index} {requete}");
+        }
+    }
 }
 
 #[test]

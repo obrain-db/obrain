@@ -1169,15 +1169,21 @@ fn le_depart_ecrit_reste_s_il_lit_moins() {
 fn explain_dit_d_ou_part_le_motif() {
     let _seul = seul();
     let db = depot(400);
-    let expliquer = |requete: &str| {
-        let plan = db.session().execute_cypher(&format!("EXPLAIN {requete}"));
-        format!("{:?}", plan.unwrap().rows)
-    };
-    let plan = expliquer("MATCH (c:Function)-[:CALLS]->(g:Function {name: 'g0'}) RETURN c.name");
-    assert!(plan.contains("NodeScan (g:Function)"), "{plan}");
-    assert!(!plan.contains("NodeScan (c"), "{plan}");
-    let plan = expliquer("MATCH (g:Function {name: 'g0'})<-[:CALLS]-(c:Function) RETURN c.name");
-    assert!(plan.contains("NodeScan (g:Function)"), "{plan}");
+    let session = db.session();
+    for requete in [
+        "EXPLAIN MATCH (c:Function)-[:CALLS]->(g:Function {name: 'g0'}) RETURN c.name",
+        "EXPLAIN MATCH (g:Function {name: 'g0'})<-[:CALLS]-(c:Function) RETURN c.name",
+    ] {
+        for plan in [
+            session.execute_cypher(requete),
+            session.execute(requete),
+            session.execute_language(requete, "cypher", None),
+        ] {
+            let plan = format!("{:?}", plan.unwrap().rows);
+            assert!(plan.contains("NodeScan (g:Function)"), "{plan}");
+            assert!(!plan.contains("NodeScan (c"), "{plan}");
+        }
+    }
 }
 
 /// `RETURN *` rend les colonnes dans l'ordre de la requête, d'où que parte le motif, et chacune
@@ -1199,6 +1205,21 @@ fn les_colonnes_d_une_etoile_gardent_l_ordre_ecrit() {
             format!("{motif} WITH * ORDER BY c.name LIMIT 2 RETURN *"),
             "c r g",
             2,
+        ),
+        (
+            format!("{motif} WITH * ORDER BY c.name SKIP 1 LIMIT 2 RETURN *"),
+            "c r g",
+            2,
+        ),
+        (
+            format!("{motif} WITH DISTINCT g AS cible, c RETURN *"),
+            "cible c",
+            5,
+        ),
+        (
+            format!("{motif} WHERE EXISTS {{ MATCH (c)<--(:File)<--(:Project) }} RETURN *"),
+            "c r g",
+            5,
         ),
         (format!("{motif} SET c.vue = true RETURN *"), "c r g", 5),
         (
@@ -1226,18 +1247,27 @@ fn les_colonnes_d_une_etoile_gardent_l_ordre_ecrit() {
             "p s f",
             1,
         ),
+        (
+            "MATCH (g {name: 'g0'}) OPTIONAL MATCH (f:File)-[s:CONTAINS]->(c)-[r:CALLS]->(g) RETURN *"
+                .into(),
+            "g f s c r",
+            5,
+        ),
     ] {
-        let rendu = db.session().execute_cypher(&requete).unwrap();
-        assert_eq!(rendu.columns.join(" "), attendues, "{requete}");
-        assert_eq!(rendu.rows.len(), combien, "{requete}");
-        // Chaque colonne porte ce que son nom désigne.
-        for (nom, valeur) in rendu.rows.iter().flat_map(|l| rendu.columns.iter().zip(l)) {
-            let relation = format!("{valeur:?}").contains("_type");
-            assert_eq!(
-                relation,
-                nom == "r" || nom == "s",
-                "{nom} = {valeur:?}\n{requete}"
-            );
+        for reglage in REGLAGES {
+            regler(reglage);
+            let rendu = db.session().execute_cypher(&requete).unwrap();
+            assert_eq!(rendu.columns.join(" "), attendues, "{reglage:?} {requete}");
+            assert_eq!(rendu.rows.len(), combien, "{reglage:?} {requete}");
+            // Chaque colonne porte ce que son nom désigne.
+            for (nom, valeur) in rendu.rows.iter().flat_map(|l| rendu.columns.iter().zip(l)) {
+                let relation = format!("{valeur:?}").contains("_type");
+                assert_eq!(
+                    relation,
+                    nom == "r" || nom == "s",
+                    "{nom} = {valeur:?}\n{reglage:?} {requete}"
+                );
+            }
         }
     }
 }

@@ -44300,6 +44300,41 @@ mod tests {
         }
     }
 
+    /// `NodeId(2^32 + 1)` se lisait comme le nœud 1 : l'identifiant était tronqué avant d'être
+    /// comparé à la borne.
+    #[test]
+    fn un_identifiant_au_dela_de_32_bits_n_est_celui_d_aucun_noeud() {
+        let (_td, s) = store();
+        let noeud = s.create_node(&["Doc"]);
+        s.set_node_property(noeud, "k", Value::Int64(1));
+        s.add_engram_bit(noeud, 3).unwrap();
+        let loin = NodeId((1 << 32) + noeud.0);
+        let (cle, ids) = (PropertyKey::new("k"), [noeud, loin]);
+
+        let lu = |id| {
+            [
+                s.get_node(id).is_some(),
+                s.get_node_property(id, &cle).is_some(),
+                s.get_node_property_at_epoch(id, &cle, EpochId(0)).is_some(),
+                s.get_node_energy_f32(id).unwrap().is_some(),
+                s.get_node_scar_util_affinity(id).unwrap().is_some(),
+                s.engram_bitset(id).unwrap() != 0,
+                !s.hopfield_recall(id, 5).unwrap().is_empty(),
+                s.add_engram_bit(id, 4).is_ok(),
+            ]
+        };
+        assert_eq!(lu(noeud), [true; 8]);
+        assert_eq!(lu(loin), [false; 8]);
+        let un = Some(Value::Int64(1));
+        assert_eq!(s.get_node_property_batch(&ids, &cle), [un.clone(), None]);
+        assert_eq!(
+            s.get_node_property_batch_at_epoch(&ids, &cle, EpochId(0)),
+            [un, None]
+        );
+        let cartes = s.get_nodes_properties_batch(&ids);
+        assert_eq!(cartes.iter().map(|c| c.len()).collect::<Vec<_>>(), [1, 0]);
+    }
+
     /// `noeud_brut` reconstruit un nœud SANS test de vivacité — c'est le
     /// socle du voyage dans le temps (`get_node_at_epoch`,
     /// `get_node_history`). Il ne lisait que la DashMap : sur une base migrée

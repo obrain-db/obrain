@@ -12,9 +12,16 @@
 //! départ écrit n'est quitté que pour un départ qui lit nettement moins, ou qui ne peut pas
 //! coûter cher quand lui le peut. La réponse ne change pas, seul le chemin pour l'obtenir.
 //!
+//! `MATCH (a)-->(b), (c {k: 1})-->(b)` se traduit par une jointure, qui lit chaque côté en entier :
+//! les deux n'en font qu'un quand il lit moins ([`super::Planner::fondre_les_jointures`]). Un nœud
+//! relié à tout se traverse en dernier : ce qui est au-delà part du nœud que la requête y désigne,
+//! et le rejoint ([`super::Planner::finir_par_le_moyeu`]).
+//!
 //! `OBRAIN_DEPART=0` garde le départ écrit. Les tests comparent les plans par deux autres valeurs,
 //! qui fondent chaque jointure et coupent chaque motif, quoi qu'il en coûte : `1` part toujours
 //! d'un autre nœud fixé, `2` du départ écrit.
+
+mod motif;
 
 use std::collections::HashSet;
 
@@ -22,13 +29,17 @@ use obrain_common::types::{NodeId, Value};
 use obrain_core::execution::operators::CibleDeSonde;
 
 use super::genres::{Genre, Noms, noms_visibles};
-use super::optionnel_correle::{lignes_d_ancrage, sens_inverse};
+use super::optionnel_correle::{a_le_label, lignes_d_ancrage, meme_noeud, sens_inverse};
 use crate::query::Optimizer;
 use crate::query::plan::{
-    BinaryOp, ExpandDirection, ExpandOp, FilterOp, JoinOp, JoinType, LogicalExpression as Ex,
-    LogicalOperator as Lo, NodeScanOp, ReturnItem,
+    ExpandDirection, ExpandOp, JoinOp, JoinType, LogicalExpression as Ex, LogicalOperator as Lo,
+    NodeScanOp, ReturnItem,
 };
-use crate::query::planner::common::expression_to_string;
+use motif::{
+    Motif, Pas, a_reprendre, coupe_en_deux, etiquette, filtrer, lues, meme_que, poser_sur,
+    recoit_des_lignes, retirer_les_relectures, sous_le_motif,
+};
+pub(super) use motif::{colonnes_ecrites, liste_ecrite, valeurs_enumerees};
 
 /// Lire si peu de nœuds et de relations coûte moins qu'une erreur de choix.
 const PEU: u128 = 256;
@@ -122,136 +133,6 @@ struct Noeud {
     acces: Acces,
 }
 
-/// Un saut du motif, et celui de ses nœuds dont il part.
-struct Pas<'a> {
-    saut: &'a ExpandOp,
-    de: &'a str,
-}
-
-/// Des sauts et des filtres empilés sur un scan, ou sur un plan qui donne leur départ.
-struct Motif<'a> {
-    /// Le départ écrit.
-    depart: &'a str,
-    label: Option<&'a String>,
-    /// Un `LIMIT` borne déjà le scan.
-    borne: bool,
-    /// Le départ vient d'un plan qui n'est pas un scan.
-    sans_scan: bool,
-    /// Le plan dont le motif reçoit les lignes.
-    entree: Option<&'a Lo>,
-    /// Dans l'ordre où le plan les fait.
-    pas: Vec<Pas<'a>>,
-    conjoints: Vec<Ex>,
-    /// Combien des premiers se lisent sous le premier saut.
-    au_depart: usize,
-}
-
-impl<'a> Motif<'a> {
-    /// `None` : le plan n'est pas un tel motif, ou un nœud y revient.
-    fn lire(plan: &'a Lo) -> Option<Self> {
-        let (mut sauts, mut filtres) = (Vec::new(), Vec::new());
-        let mut dessous = plan;
-        let mut sur_les_sauts = 0;
-        let (depart, scan, entree) = loop {
-            match dessous {
-                Lo::Expand(saut) => {
-                    sauts.push(saut);
-                    sur_les_sauts = filtres.len();
-                    dessous = &saut.input;
-                }
-                Lo::Filter(filtre) => {
-                    filtres.push(&filtre.predicate);
-                    dessous = &filtre.input;
-                }
-                Lo::NodeScan(scan) => break (&*scan.variable, Some(scan), scan.input.as_deref()),
-                autre => break (&*sauts.last()?.from_variable, None, Some(autre)),
-            }
-        };
-        sauts.reverse();
-        let (mut conjoints, mut au_depart) = (Vec::new(), 0);
-        for (rang, filtre) in filtres.into_iter().enumerate().rev() {
-            super::Planner::decouper_conjoints(filtre, &mut conjoints);
-            if rang >= sur_les_sauts {
-                au_depart = conjoints.len();
-            }
-        }
-        let mut noeuds = vec![depart];
-        let mut pas = Vec::new();
-        for saut in sauts {
-            // Un saut part parfois du nœud de la ligne, que le motif vient d'égaler à l'un des
-            // siens.
-            let egal_a = |nom: &str| {
-                let meme = |n: &&str| conjoints.iter().any(|c| egaux(c, n) == Some(nom));
-                noeuds.iter().copied().find(meme)
-            };
-            let de = &*saut.from_variable;
-            let de = if noeuds.contains(&de) {
-                de
-            } else {
-                egal_a(de)?
-            };
-            pas.push(Pas { saut, de });
-            if noeuds.contains(&&*saut.to_variable) {
-                return None;
-            }
-            noeuds.push(&saut.to_variable);
-        }
-        Some(Self {
-            depart,
-            label: scan.and_then(|scan| scan.label.as_ref()),
-            borne: scan.is_some_and(|scan| scan.pushdown_hint.is_some()),
-            sans_scan: scan.is_none(),
-            entree,
-            pas,
-            conjoints,
-            au_depart,
-        })
-    }
-
-    /// Le départ écrit, puis les nœuds que les sauts atteignent.
-    fn noeuds(&self) -> impl Iterator<Item = &'a str> {
-        let atteints = self.pas.iter().map(|pas| &*pas.saut.to_variable);
-        std::iter::once(self.depart).chain(atteints)
-    }
-
-    /// Les noms que le motif donne, nœuds et relations.
-    fn noms(&self) -> HashSet<&'a str> {
-        let relations = (self.pas.iter()).filter_map(|pas| pas.saut.edge_variable.as_deref());
-        self.noeuds().chain(relations).collect()
-    }
-
-    fn etiquette_de(&self, noeud: &str) -> Option<String> {
-        let ecrite = (self.depart == noeud).then_some(self.label).flatten();
-        ecrite
-            .cloned()
-            .or_else(|| self.conjoints.iter().find_map(|c| etiquette(c, noeud)))
-    }
-
-    /// Un balayage de `noeud`, et si le `WHERE` y cherche une valeur.
-    fn balayage(&self, noeud: &str, dehors: &Noms) -> Acces {
-        let egalite = self.conjoints.iter().any(|conjoint| {
-            let connue = |valeur: &Ex| lues(valeur).iter().all(|nom| dehors.contains_key(nom));
-            super::Planner::cle_de_propriete(conjoint, noeud).is_some_and(|(_, v)| connue(v))
-                || valeurs_enumerees(conjoint, noeud).is_some()
-        });
-        Acces::Balayage { egalite }
-    }
-
-    /// Les sauts dans l'ordre où on les fait depuis `depart`. `true` : à rebours.
-    fn depuis(&self, depart: &str) -> Vec<(&Pas<'a>, bool)> {
-        let mut rebours: Vec<(&Pas<'a>, bool)> = Vec::new();
-        let mut noeud = depart;
-        while let Some(pas) = self.pas.iter().find(|pas| pas.saut.to_variable == noeud) {
-            rebours.push((pas, true));
-            noeud = pas.de;
-        }
-        let faits: HashSet<&str> = rebours.iter().map(|(p, _)| &*p.saut.to_variable).collect();
-        let autres = (self.pas.iter()).filter(|pas| !faits.contains(&*pas.saut.to_variable));
-        let autres: Vec<_> = autres.map(|pas| (pas, false)).collect();
-        rebours.into_iter().chain(autres).collect()
-    }
-}
-
 /// Ce qu'un sous-plan reçoit de la requête qui l'entoure.
 #[derive(Default)]
 struct Autour<'a> {
@@ -295,197 +176,6 @@ impl Departs {
         let toutes = self.par_ligne.fois(Lecture::exacte(lignes));
         toutes.vaut_mieux_que(self.ecrit, PEU)
     }
-}
-
-/// `hasLabel(noeud, 'L')` : l'étiquette que ce conjoint demande.
-fn etiquette(conjoint: &Ex, noeud: &str) -> Option<String> {
-    let Ex::FunctionCall { name, args, .. } = conjoint else {
-        return None;
-    };
-    match args.as_slice() {
-        [Ex::Variable(lu), Ex::Literal(Value::String(label))]
-            if lu == noeud && name.eq_ignore_ascii_case("hasLabel") =>
-        {
-            Some(label.to_string())
-        }
-        _ => None,
-    }
-}
-
-/// Les valeurs d'une liste écrite dans la requête, ou donnée en paramètre. `None` : l'une d'elles
-/// se calcule.
-pub(super) fn liste_ecrite(liste: &Ex) -> Option<Vec<&Value>> {
-    match liste {
-        Ex::List(elements) => (elements.iter())
-            .map(|element| match element {
-                Ex::Literal(valeur) => Some(valeur),
-                _ => None,
-            })
-            .collect(),
-        Ex::Literal(Value::List(valeurs)) => Some(valeurs.iter().collect()),
-        _ => None,
-    }
-}
-
-/// `noeud.p IN [v, w]` : la propriété et les valeurs, si un index peut les chercher toutes.
-pub(super) fn valeurs_enumerees<'a>(
-    conjoint: &'a Ex,
-    noeud: &str,
-) -> Option<(&'a str, Vec<&'a Value>)> {
-    let Ex::Binary {
-        left,
-        op: BinaryOp::In,
-        right,
-    } = conjoint
-    else {
-        return None;
-    };
-    let Ex::Property { variable, property } = &**left else {
-        return None;
-    };
-    // Une autre valeur se cherche en balayant tout, et un NULL rend le prédicat inconnu.
-    let cherchable = |valeur: &&Value| match valeur {
-        Value::Bool(_) | Value::Int64(_) | Value::String(_) => true,
-        Value::Float64(f) => f.fract() == 0.0,
-        _ => false,
-    };
-    let valeurs = liste_ecrite(right).filter(|valeurs| valeurs.iter().all(cherchable))?;
-    (variable == noeud).then_some((property, valeurs))
-}
-
-/// `noeud = v`, ou `v = noeud`, pour une variable `v` : `v`.
-fn egaux<'a>(conjoint: &'a Ex, noeud: &str) -> Option<&'a str> {
-    let Ex::Binary {
-        left,
-        op: BinaryOp::Eq,
-        right,
-    } = conjoint
-    else {
-        return None;
-    };
-    let (Ex::Variable(gauche), Ex::Variable(droite)) = (&**left, &**right) else {
-        return None;
-    };
-    match (gauche == noeud, droite == noeud) {
-        (true, false) => Some(droite),
-        (false, true) => Some(gauche),
-        _ => None,
-    }
-}
-
-/// `noeud = v`, où `v` est un nœud de la ligne : `v`.
-fn meme_que<'a>(conjoint: &'a Ex, noeud: &str, dehors: &Noms) -> Option<&'a str> {
-    egaux(conjoint, noeud).filter(|autre| matches!(dehors.get(*autre), Some(Genre::Noeud)))
-}
-
-/// `hasLabel(noeud, 'L')`.
-fn a_l_etiquette(noeud: &str, label: &str) -> Ex {
-    Ex::FunctionCall {
-        name: "hasLabel".into(),
-        args: vec![
-            Ex::Variable(noeud.to_string()),
-            Ex::Literal(Value::from(label)),
-        ],
-        distinct: false,
-    }
-}
-
-fn identifiant(nom: &str) -> Ex {
-    Ex::FunctionCall {
-        name: "id".into(),
-        args: vec![Ex::Variable(nom.to_string())],
-        distinct: false,
-    }
-}
-
-fn lues(e: &Ex) -> HashSet<String> {
-    let mut noms = HashSet::new();
-    super::Planner::collect_expression_variables(e, &mut noms);
-    noms
-}
-
-fn filtrer(conjoints: Vec<Ex>, input: Lo) -> Lo {
-    match super::Planner::recoler_conjoints(conjoints) {
-        None => input,
-        Some(predicate) => Lo::Filter(FilterOp {
-            predicate,
-            input: Box::new(input),
-            pushdown_hint: None,
-        }),
-    }
-}
-
-/// `plan`, une pile de sauts et de filtres, posé sur `feuille` au lieu de la sienne.
-fn poser_sur(plan: Lo, feuille: Lo) -> Lo {
-    match plan {
-        Lo::Expand(mut saut) => {
-            *saut.input = poser_sur(*saut.input, feuille);
-            Lo::Expand(saut)
-        }
-        Lo::Filter(mut filtre) => {
-            *filtre.input = poser_sur(*filtre.input, feuille);
-            Lo::Filter(filtre)
-        }
-        _ => feuille,
-    }
-}
-
-/// Les colonnes de `plan`, dans l'ordre où la requête les écrit. `None` : on ne le sait pas.
-pub(super) fn colonnes_ecrites(plan: &Lo) -> Option<Vec<String>> {
-    let (entree, nouvelles): (Option<&Lo>, Vec<&String>) = match plan {
-        Lo::NodeScan(scan) => (scan.input.as_deref(), vec![&scan.variable]),
-        Lo::Expand(saut) if saut.path_alias.is_none() => {
-            let relation = saut.edge_variable.iter();
-            (
-                Some(&saut.input),
-                relation.chain([&saut.to_variable]).collect(),
-            )
-        }
-        Lo::Filter(filtre) => (Some(&filtre.input), Vec::new()),
-        Lo::SetProperty(ecriture) => (Some(&ecriture.input), Vec::new()),
-        Lo::Bind(liaison) => (Some(&liaison.input), vec![&liaison.variable]),
-        Lo::Sort(tri) => (Some(&tri.input), Vec::new()),
-        Lo::Limit(limite) => (Some(&limite.input), Vec::new()),
-        Lo::Skip(saut) => (Some(&saut.input), Vec::new()),
-        Lo::Distinct(distinct) => (Some(&distinct.input), Vec::new()),
-        Lo::Unwind(u) if u.ordinality_var.is_none() && u.offset_var.is_none() => {
-            (Some(&u.input), vec![&u.variable])
-        }
-        Lo::Empty => (None, Vec::new()),
-        Lo::Project(projet) if !projet.pass_through_input => {
-            let colonnes = projet.projections.iter();
-            return Some(
-                colonnes
-                    .map(|c| {
-                        (c.alias.clone()).unwrap_or_else(|| expression_to_string(&c.expression))
-                    })
-                    .collect(),
-            );
-        }
-        // Le côté droit d'une semi-jointure ne donne pas de colonnes.
-        Lo::Join(jointure) if matches!(jointure.join_type, JoinType::Semi | JoinType::Anti) => {
-            return None;
-        }
-        Lo::Join(_) | Lo::LeftJoin(_) => {
-            let mut colonnes: Vec<String> = Vec::new();
-            for cote in plan.children() {
-                for nom in colonnes_ecrites(cote)? {
-                    if !colonnes.contains(&nom) {
-                        colonnes.push(nom);
-                    }
-                }
-            }
-            return Some(colonnes);
-        }
-        _ => return None,
-    };
-    let mut colonnes = entree.map_or_else(|| Some(Vec::new()), colonnes_ecrites)?;
-    for nom in nouvelles {
-        if !colonnes.contains(nom) {
-            colonnes.push(nom.clone());
-        }
-    }
-    Some(colonnes)
 }
 
 impl super::Planner {
@@ -975,7 +665,8 @@ impl super::Planner {
             return Acces::Designes(designes);
         }
         let entree = motif.entree;
-        let mut acces = motif.balayage(noeud, dehors);
+        let egalite = motif.cherche(noeud, dehors);
+        let mut acces = Acces::Balayage { egalite };
         for conjoint in &motif.conjoints {
             if let Some(autre) = meme_que(conjoint, noeud, dehors) {
                 return Acces::ParLigne {
@@ -1222,15 +913,11 @@ impl super::Planner {
         // Le scan d'un nœud que la ligne porte déjà ne lit rien, pas même son étiquette.
         let lie = lies.contains(&depart);
         if lie {
-            fixent.extend(label.take().map(|label| a_l_etiquette(depart, &label)));
+            fixent.extend(label.take().map(|label| a_le_label(depart, &label)));
         }
         for conjoint in &motif.conjoints {
             if let Some(autre) = meme_que(conjoint, depart, dehors) {
-                fixent.push(Ex::Binary {
-                    left: Box::new(identifiant(depart)),
-                    op: BinaryOp::Eq,
-                    right: Box::new(identifiant(autre)),
-                });
+                fixent.push(meme_noeud(depart, autre));
                 continue;
             }
             // L'étiquette va au scan, qui sait la vérifier sans expression.
@@ -1325,7 +1012,9 @@ impl super::Planner {
             // Jouée seule, `droite` demande les index qui lui manquent quand on la planifie.
             let seul = match self.designes(nom, &motif.conjoints, nom != depart) {
                 Some(designes) => Acces::Designes(designes),
-                None => motif.balayage(nom, &Noms::new()),
+                None => Acces::Balayage {
+                    egalite: motif.cherche(nom, &Noms::new()),
+                },
             };
             let noeud = |label, acces| Noeud {
                 nom: nom.to_string(),
@@ -1384,114 +1073,4 @@ impl Situation<'_> {
     fn noeud(&self, nom: &str) -> &Noeud {
         (self.noeuds.iter().find(|noeud| noeud.nom == nom)).unwrap_or(&self.noeuds[0])
     }
-}
-
-/// Le plan dont un motif reçoit ses lignes.
-fn sous_le_motif(plan: &mut Lo) -> Option<&mut Lo> {
-    match plan {
-        Lo::Expand(saut) => sous_le_motif(&mut saut.input),
-        Lo::Filter(filtre) => sous_le_motif(&mut filtre.input),
-        Lo::NodeScan(scan) => scan.input.as_deref_mut(),
-        autre => Some(autre),
-    }
-}
-
-/// `plan` est-il un scan qui relit un nœud du motif posé sous lui ?
-fn relit(plan: &Lo) -> bool {
-    let Lo::NodeScan(scan) = plan else {
-        return false;
-    };
-    let mut dessous = scan.input.as_deref();
-    while let Some(plan) = dessous {
-        let (nom, suite) = match plan {
-            Lo::Expand(saut) => (Some(&saut.to_variable), Some(&*saut.input)),
-            Lo::Filter(filtre) => (None, Some(&*filtre.input)),
-            Lo::NodeScan(scan) => (Some(&scan.variable), scan.input.as_deref()),
-            _ => (None, None),
-        };
-        if nom == Some(&scan.variable) {
-            return true;
-        }
-        dessous = suite;
-    }
-    false
-}
-
-/// Retire d'un motif les scans qui relisent un nœud déjà lié : `MATCH (a)-->(b), (a)-->(c)` en
-/// porte un. Ils ne lisent rien, mais coupent le motif en deux. Vrai s'il y en avait.
-fn retirer_les_relectures(plan: &mut Lo) -> bool {
-    if relit(plan)
-        && let Lo::NodeScan(scan) = std::mem::replace(plan, Lo::Empty)
-        && let Some(entree) = scan.input
-    {
-        let label = (scan.label).map(|label| a_l_etiquette(&scan.variable, &label));
-        *plan = filtrer(label.into_iter().collect(), *entree);
-        retirer_les_relectures(plan);
-        return true;
-    }
-    match plan {
-        Lo::Expand(saut) => retirer_les_relectures(&mut saut.input),
-        Lo::Filter(filtre) => retirer_les_relectures(&mut filtre.input),
-        _ => false,
-    }
-}
-
-/// Le motif `plan` est-il coupé par une jointure interne, ou par une relecture ?
-fn coupe_en_deux(plan: &Lo) -> bool {
-    relit(plan)
-        || match plan {
-            Lo::Expand(saut) => coupe_en_deux(&saut.input),
-            Lo::Filter(filtre) => coupe_en_deux(&filtre.input),
-            Lo::Join(jointure) => jointure.join_type == JoinType::Inner,
-            _ => false,
-        }
-}
-
-/// `plan` porte-t-il un motif qui pourrait partir d'ailleurs, ou un scan de trop ?
-fn a_reprendre(plan: &Lo) -> bool {
-    fn arrivees<'a>(plan: &'a Lo, noms: &mut Vec<&'a str>) {
-        if let Lo::Expand(saut) = plan {
-            noms.push(&saut.to_variable);
-        }
-        for enfant in plan.children() {
-            arrivees(enfant, noms);
-        }
-    }
-    fn chercher(plan: &Lo, arrivees: &[&str]) -> bool {
-        let fixe = |c: &Ex| {
-            arrivees.iter().any(|noeud| {
-                super::Planner::cle_d_identifiant(c, noeud).is_some()
-                    || super::Planner::cle_de_propriete(c, noeud).is_some()
-                    || valeurs_enumerees(c, noeud).is_some()
-                    || egaux(c, noeud).is_some()
-            })
-        };
-        matches!(plan, Lo::Filter(filtre) if un_conjoint(&filtre.predicate, &fixe))
-            || relit(plan)
-            || matches!(plan, Lo::Join(jointure) if jointure.join_type == JoinType::Inner)
-            || plan
-                .children()
-                .into_iter()
-                .any(|enfant| chercher(enfant, arrivees))
-    }
-    let mut noms = Vec::new();
-    arrivees(plan, &mut noms);
-    chercher(plan, &noms)
-}
-
-/// Un des conjoints de `e` est-il tel que le veut `garde` ?
-fn un_conjoint(e: &Ex, garde: &dyn Fn(&Ex) -> bool) -> bool {
-    match e {
-        Ex::Binary {
-            left,
-            op: BinaryOp::And,
-            right,
-        } => un_conjoint(left, garde) || un_conjoint(right, garde),
-        autre => garde(autre),
-    }
-}
-
-/// `plan` part-il d'une ligne que la requête englobante lui passe ?
-fn recoit_des_lignes(plan: &Lo) -> bool {
-    matches!(plan, Lo::ParameterScan(_)) || plan.children().into_iter().any(recoit_des_lignes)
 }

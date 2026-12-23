@@ -3458,6 +3458,63 @@ mod verrou_structurel {
         );
     }
 
+    /// Les mêmes encore, sur des plans : l'analyse du texte ne joue aucun bras.
+    #[cfg(all(feature = "cypher", feature = "sparql"))]
+    #[test]
+    fn children_mut_atteint_chaque_operateur() {
+        use super::LogicalOperator;
+        use crate::query::translators::{cypher, gql, sparql};
+        use std::collections::HashSet;
+        use std::mem::{Discriminant, discriminant};
+        use std::ptr::from_ref;
+
+        fn comparer(op: &mut LogicalOperator, vus: &mut HashSet<Discriminant<LogicalOperator>>) {
+            let lus: Vec<_> = op.children().into_iter().map(from_ref).collect();
+            if !lus.is_empty() {
+                vus.insert(discriminant(op));
+            }
+            let enfants = op.children_mut();
+            let ecrits: Vec<_> = enfants.iter().map(|enfant| from_ref(&**enfant)).collect();
+            assert_eq!(ecrits, lus);
+            for enfant in enfants {
+                comparer(enfant, vus);
+            }
+        }
+
+        let mut plans = Vec::new();
+        for requete in [
+            "MATCH (a:A)-[r:R]->(b) WHERE a.k = 1 WITH DISTINCT a, count(b) AS n ORDER BY n SKIP 1 \
+             LIMIT 2 UNWIND [1] AS u CREATE (a)-[:S]->(c:C) SET c.k = u SET c:D REMOVE c:C \
+             RETURN c",
+            "MATCH (a), (b) OPTIONAL MATCH p = shortestPath((a)-[*]-(b)) CALL { WITH a MATCH (a)-->(c) \
+             RETURN c } MERGE (d:D) MERGE (a)-[:T]->(d) RETURN p UNION MATCH (p)-[r]-() DELETE r \
+             DETACH DELETE p RETURN p",
+        ] {
+            plans.push(cypher::translate(requete).unwrap());
+        }
+        for requete in [
+            "MATCH (a) RETURN a EXCEPT MATCH (a:A) RETURN a",
+            "MATCH (a) RETURN a INTERSECT MATCH (a:A) RETURN a",
+            "MATCH (a) RETURN a OTHERWISE MATCH (a:A) RETURN a",
+            "MATCH (a) LET x = a.k RETURN x",
+        ] {
+            plans.push(gql::translate(requete).unwrap());
+        }
+        for requete in [
+            "SELECT ?s WHERE { ?s ?p ?o MINUS { ?s <http://ex/a> ?o } }",
+            "INSERT DATA { <http://ex/a> <http://ex/b> 1 }",
+            "DELETE DATA { <http://ex/a> <http://ex/b> 1 }",
+            "DELETE { ?s ?p 1 } INSERT { ?s ?p 2 } WHERE { ?s ?p 1 }",
+        ] {
+            plans.push(sparql::translate(requete).unwrap());
+        }
+        let mut vus = HashSet::new();
+        for mut plan in plans {
+            comparer(&mut plan.root, &mut vus);
+        }
+        assert!(vus.len() > 25, "{} opérateurs", vus.len());
+    }
+
     /// `expressions_mut` rend les mêmes expressions qu'`expressions`, dans le même ordre.
     #[test]
     fn expressions_mut_rend_les_memes() {
