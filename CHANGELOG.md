@@ -41,8 +41,6 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - Coût mesuré : +14 % sur la première écriture d'une session sur une chaîne
   existante (une relecture de la chaîne), rien de mesurable ensuite. En
   écriture partagée la chaîne est relue à chaque écriture.
-- Non traité : la lecture d'une clé très souvent réécrite parcourt toute sa
-  chaîne, avant comme après ce changement.
 
 ### GQL : un chemin créé après une autre clause garde sa forme (#526)
 
@@ -359,6 +357,14 @@ ligne *n* fois, une liste vide la faisait disparaître avec les écritures suiva
 - Dans une base RDF persistante dotée d'un journal, les écritures SPARQL en validation automatique synchronisent le journal avant de modifier la mémoire. En transaction, les changements de triplets restent en attente jusqu'à la validation et sont visibles par la transaction elle-même. Le moteur signale les erreurs de journalisation (#520).
 - Le moteur refuse les mises à jour SPARQL avec `WITH <g>`, `USING` ou un graphe variable dans un gabarit. Il refuse aussi `CREATE GRAPH`, `DROP` et `CLEAR ALL` en transaction explicite. Pour `COPY`, `MOVE` et `ADD`, la source et la destination doivent être sans changements en attente (#520).
 - Après une erreur d'écriture ou de synchronisation, le journal abandonne les octets encore en tampon et refuse toute écriture jusqu'à la réouverture. Les octets déjà transmis au système peuvent avoir atteint le disque (#520).
+
+### Une clé souvent réécrite se lit sans parcourir sa chaîne (obrain#510)
+
+- **Corrigé, substrat** : lire une propriété d'un nœud dont une clé a été réécrite 50 000 fois
+  prenait 1,3 ms, quelle que soit la clé lue. Il faut 7 µs.
+- Les chaînes de plus de quatre unités ont un résumé, en mémoire, dès leur deuxième lecture en
+  entier. Leur taille totale est bornée à 16 Mio. Le format sur disque ne change pas.
+- Une lecture ou une écriture ordinaire coûte la même chose qu'avant.
 
 ### Atomicité des propriétés sous `kill -9` (obrain#164)
 
