@@ -11,10 +11,11 @@ use super::{
     NodeListOperator, NodeScanOp, Operator, PathMode, PhysicalAggregateExpr, PhysicalJoinType,
     ProjectExpr, ProjectOperator, RangeBounds, Result, UnaryOp, Value,
 };
-use crate::query::plan::{AggregateExpr, AggregateFunction};
+use crate::query::plan::{AggregateExpr, AggregateFunction, CountExpr};
+use crate::query::translators::common::wrap_limit;
 use crate::query::translators::sous_requetes::variables_importees;
 
-use obrain_core::execution::operators::{AggregateSemantics, DistinctOperator, UnionOperator};
+use obrain_core::execution::operators::AggregateSemantics;
 
 /// Plafond de sauts pour lesquels on retourne un motif à longueur VARIABLE.
 ///
@@ -78,6 +79,19 @@ struct LignesExternes {
     noms: HashSet<String>,
 }
 
+/// La colonne `compte` d'une sous-requête comptée. Une jointure y laisse NULL quand elle ne rend
+/// rien.
+fn compte_ou_zero(compte: &str) -> LogicalExpression {
+    LogicalExpression::FunctionCall {
+        name: "coalesce".to_string(),
+        args: vec![
+            LogicalExpression::Variable(compte.to_string()),
+            LogicalExpression::Literal(Value::Int64(0)),
+        ],
+        distinct: false,
+    }
+}
+
 impl LignesExternes {
     /// Les mêmes, après un opérateur qui n'en change pas les colonnes.
     fn avec(self, suite: impl FnOnce(Box<dyn Operator>) -> Box<dyn Operator>) -> Self {
@@ -89,119 +103,6 @@ impl LignesExternes {
 }
 
 impl super::Planner {
-    /// (2026-09-07) Planifie une disjonction contenant des EXISTS par
-    /// UNION-DISTINCT de ses branches : forme normale disjonctive (une
-    /// branche par disjonctif), chaque branche planifiée séparément (le
-    /// semi/anti-join EXISTS existant s'applique aux AND des branches), puis
-    /// UNION + DISTINCT pour la sémantique OR. Sûr : ne s'applique qu'au cas
-    /// détecté par `exists_under_or` (les OR purement scalaires restent sur
-    /// le filtre unitaire).
-    fn plan_or_with_exists(&self, filter: &FilterOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        use crate::query::plan::LogicalOperator;
-        use obrain_common::utils::error::QueryError;
-        use obrain_common::utils::error::QueryErrorKind;
-        let clauses = Self::dnf_clauses(&filter.predicate);
-        if clauses.len() < 2 || clauses.len() > 32 {
-            return Err(QueryError::new(
-                QueryErrorKind::Semantic,
-                format!(
-                    "OR-EXISTS : {} disjonctifs — réécriture UNION non applicable",
-                    clauses.len()
-                ),
-            )
-            .into());
-        }
-        let mut operators: Vec<Box<dyn Operator>> = Vec::with_capacity(clauses.len());
-        let mut columns: Option<Vec<String>> = None;
-        for clause in &clauses {
-            let sub = FilterOp {
-                predicate: clause.clone(),
-                input: filter.input.clone(),
-                pushdown_hint: None,
-            };
-            let (op, cols) = self.plan_filter(&sub)?;
-            if columns.is_none() {
-                columns = Some(cols);
-            }
-            operators.push(op);
-        }
-        let columns = columns.expect("au moins une branche");
-        let schema = self.derive_schema_from_columns(&columns);
-        let union = Box::new(UnionOperator::new(operators, schema.clone()));
-        let distinct = Box::new(DistinctOperator::new(union, schema));
-        let _ = &LogicalOperator::Filter; // (type utilisé via FilterOp ci-dessus)
-        Ok((distinct, columns))
-    }
-
-    /// (2026-09-07) Forme normale disjonctive d'un prédicat : liste des
-    /// conjonctions (aucune n'a d'OR au niveau racine). Sert au découpage
-    /// OR-EXISTS en branches UNION. La taille reste bornée par l'appelant.
-    fn dnf_clauses(expr: &LogicalExpression) -> Vec<LogicalExpression> {
-        match expr {
-            LogicalExpression::Binary {
-                op: BinaryOp::Or,
-                left,
-                right,
-            } => {
-                let mut a = Self::dnf_clauses(left);
-                a.extend(Self::dnf_clauses(right));
-                a
-            }
-            LogicalExpression::Binary {
-                op: BinaryOp::And,
-                left,
-                right,
-            } => {
-                let ls = Self::dnf_clauses(left);
-                let rs = Self::dnf_clauses(right);
-                let mut out = Vec::new();
-                for l in &ls {
-                    for r in &rs {
-                        out.push(LogicalExpression::Binary {
-                            left: Box::new(l.clone()),
-                            op: BinaryOp::And,
-                            right: Box::new(r.clone()),
-                        });
-                    }
-                }
-                out
-            }
-            _ => vec![expr.clone()],
-        }
-    }
-
-    /// (2026-09-07) Un nœud `ExistsSubquery` est-il présent sous une
-    /// disjonction (`Or`) dans l'arbre du prédicat ? Parcours récursif.
-    fn exists_under_or(expr: &LogicalExpression) -> bool {
-        match expr {
-            LogicalExpression::ExistsSubquery(_) => false, // seul, pas sous OR
-            LogicalExpression::Binary {
-                op: BinaryOp::Or,
-                left,
-                right,
-            } => Self::expr_contains_exists(left) || Self::expr_contains_exists(right),
-            LogicalExpression::Binary {
-                op: BinaryOp::And,
-                left,
-                right,
-            } => Self::exists_under_or(left) || Self::exists_under_or(right),
-            LogicalExpression::Unary { operand, .. } => Self::exists_under_or(operand),
-            _ => false,
-        }
-    }
-
-    /// Contient un `ExistsSubquery` (n'importe où dans le sous-arbre) ?
-    fn expr_contains_exists(expr: &LogicalExpression) -> bool {
-        match expr {
-            LogicalExpression::ExistsSubquery(_) => true,
-            LogicalExpression::Binary { left, right, .. } => {
-                Self::expr_contains_exists(left) || Self::expr_contains_exists(right)
-            }
-            LogicalExpression::Unary { operand, .. } => Self::expr_contains_exists(operand),
-            _ => false,
-        }
-    }
-
     /// Plans a filter operator.
     ///
     /// Uses zone map pre-filtering to potentially skip scans when predicates
@@ -212,25 +113,18 @@ impl super::Planner {
         &self,
         filter: &FilterOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        // (2026-09-07) SUPPORT OR-EXISTS : une disjonction contenant des
-        // EXISTS était évaluée de façon INCORRECTE et silencieuse (le bras
-        // EXISTS ignoré — racines seules, mesuré sur runtime-dev). Réécriture
-        // correcte : forme normale disjonctive → UNE branche planifiée par
-        // disjonctif (chacune passe par le semi/anti-join EXISTS existant) →
-        // UNION + DISTINCT (sémantique OR sans doublons).
-        if Self::exists_under_or(&filter.predicate) {
-            return self.plan_or_with_exists(filter);
-        }
         // Check for complex EXISTS/NOT EXISTS patterns and rewrite as semi/anti join.
-        // Simple single-hop EXISTS patterns are handled by the fast path in
-        // convert_expression() -> extract_exists_pattern().
+        // Simple single-hop EXISTS patterns are evaluated by the filter itself
+        // (`LogicalOperator::saut_nu`).
         // COUNT subquery comparisons (`COUNT { MATCH ... } > 5`, `COUNT { ... } = 0`) are
-        // counted per outer row, then filtered.
+        // counted per outer row, then filtered. Anywhere else in the predicate (under an OR, a
+        // XOR, a CASE), a subquery is computed in a column that the filter reads.
         let outer_vars = Self::collect_plan_variables(&filter.input);
         if self
             .extract_complex_exists(&filter.predicate, &outer_vars)
             .is_some()
             || Self::extract_count_comparison(&filter.predicate).is_some()
+            || Self::a_une_sous_requete_a_calculer(&filter.predicate, &outer_vars)
         {
             let dehors = self.genres_visibles(&filter.input);
             let (op, columns) = self.plan_operator(&filter.input)?;
@@ -845,7 +739,7 @@ impl super::Planner {
     /// Returns `(subquery, is_negated, remaining_predicate)`.
     ///
     /// At the top level (standalone EXISTS / NOT EXISTS), only complex patterns
-    /// that cannot use the inline fast path in `extract_exists_pattern()` are
+    /// that the filter cannot evaluate itself (`LogicalOperator::saut_nu`) are
     /// extracted. Within AND trees, ALL EXISTS patterns are extracted regardless
     /// of complexity: when multiple EXISTS subqueries share a WHERE clause, every
     /// one must go through the semi-join path so the recursive handler in
@@ -864,38 +758,29 @@ impl super::Planner {
         match predicate {
             LogicalExpression::ExistsSubquery(subplan) => {
                 // Top-level EXISTS: only use semi-join for complex patterns.
-                // Simple single-hop patterns use the fast path in convert_expression().
-                // (2026-08, bug #95-2) EXCEPTION : extremite du motif LIEE au
-                // scope externe. La fast path ExistsSubquery ne retient que
-                // (start_var, direction, type) — `NOT (ev)-[:SUPPORTS]->(c)`
-                // avec c lie devenait « ev n'a AUCUNE arete SUPPORTS ». Le
-                // semi/anti-join, lui, joint sur TOUTES les colonnes
-                // partagees, extremite comprise : seul chemin correct.
-                if self.extract_exists_pattern(subplan).is_err()
-                    || Self::exists_pattern_endpoint_is_bound(subplan, outer_vars)
-                {
-                    Some((subplan.as_ref(), false, None))
-                } else {
-                    None
-                }
+                // (2026-08, bug #95-2) L'extremite du motif LIEE au scope
+                // externe en est un : le filtre ne retient que (start_var,
+                // direction, type) — `NOT (ev)-[:SUPPORTS]->(c)` avec c lie
+                // devenait « ev n'a AUCUNE arete SUPPORTS ». Le semi/anti-join,
+                // lui, joint sur TOUTES les colonnes partagees.
+                (subplan.saut_nu(|nom| outer_vars.contains(nom)).is_none()).then_some((
+                    subplan.as_ref(),
+                    false,
+                    None,
+                ))
             }
             LogicalExpression::Unary {
                 op: UnaryOp::Not,
                 operand,
             } => {
-                if let LogicalExpression::ExistsSubquery(subplan) = operand.as_ref() {
-                    // (2026-08, bug #95-2) Meme exception que ci-dessus :
-                    // extremite liee -> anti-join, jamais la fast path.
-                    if self.extract_exists_pattern(subplan).is_err()
-                        || Self::exists_pattern_endpoint_is_bound(subplan, outer_vars)
-                    {
-                        Some((subplan.as_ref(), true, None))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
+                let LogicalExpression::ExistsSubquery(subplan) = operand.as_ref() else {
+                    return None;
+                };
+                (subplan.saut_nu(|nom| outer_vars.contains(nom)).is_none()).then_some((
+                    subplan.as_ref(),
+                    true,
+                    None,
+                ))
             }
             LogicalExpression::Binary {
                 op: BinaryOp::And,
@@ -944,28 +829,6 @@ impl super::Planner {
                 None
             }
             _ => None,
-        }
-    }
-
-    /// (bug #95-2) Vrai quand l'extremite du motif EXISTS simple est une
-    /// variable deja liee dans le scope externe.
-    ///
-    /// La fast path `FilterExpression::ExistsSubquery` PERD cette variable
-    /// (elle ne code que start_var/direction/type/labels d'extremite) : elle
-    /// testerait « une arete existe », pas « une arete vers CE noeud ». Meme
-    /// marche que `extract_exists_pattern` : Expand au sommet, eventuellement
-    /// sous des NodeScan chaines.
-    fn exists_pattern_endpoint_is_bound(
-        subplan: &LogicalOperator,
-        outer_vars: &HashSet<String>,
-    ) -> bool {
-        match subplan {
-            LogicalOperator::Expand(expand) => outer_vars.contains(&expand.to_variable),
-            LogicalOperator::NodeScan(scan) => scan
-                .input
-                .as_deref()
-                .is_some_and(|i| Self::exists_pattern_endpoint_is_bound(i, outer_vars)),
-            _ => false,
         }
     }
 
@@ -1247,12 +1110,111 @@ impl super::Planner {
                 lignes = self.garder_si_compte(lignes, dehors, subquery, op, threshold)?;
                 reste = suite.cloned();
             } else {
+                let colonnes = lignes.columns.clone();
+                let mut predicate = predicate;
+                lignes = self.calculer_les_sous_requetes(lignes, dehors, &mut predicate)?;
                 let filtre = self.convert_expression(&predicate)?;
-                let op = self.filtrer_par(lignes.op, &lignes.columns, filtre);
-                return Ok((op, lignes.columns));
+                let mut op = self.filtrer_par(lignes.op, &lignes.columns, filtre);
+                if lignes.columns.len() > colonnes.len() {
+                    op = self.garder_les_premieres(op, &colonnes);
+                }
+                return Ok((op, colonnes));
             }
         }
         Ok((lignes.op, lignes.columns))
+    }
+
+    /// Vrai si `predicate` contient, où que ce soit, une sous-requête que le filtre ne sait pas
+    /// évaluer lui-même sur une ligne qui lie `noms`.
+    fn a_une_sous_requete_a_calculer(
+        predicate: &LogicalExpression,
+        noms: &HashSet<String>,
+    ) -> bool {
+        match predicate {
+            LogicalExpression::ExistsSubquery(subquery)
+            | LogicalExpression::CountSubquery(subquery) => {
+                subquery.saut_nu(|nom| noms.contains(nom)).is_none()
+            }
+            autre => (autre.sur_la_ligne().into_iter())
+                .any(|partie| Self::a_une_sous_requete_a_calculer(partie, noms)),
+        }
+    }
+
+    /// Calcule dans une colonne chaque sous-requête de `predicate` que le filtre ne sait pas
+    /// évaluer lui-même, et la lui fait lire. Elle peut être sous un `OR`, un `XOR`, un `CASE`.
+    ///
+    /// Une disjonction était réécrite en union de ses branches, puis dédoublonnée : elle
+    /// perdait les lignes en double, et chaque branche rejouait l'entrée, écritures comprises
+    /// (obrain#565).
+    fn calculer_les_sous_requetes(
+        &self,
+        lignes: LignesExternes,
+        dehors: &Noms,
+        predicate: &mut LogicalExpression,
+    ) -> Result<LignesExternes> {
+        let (subquery, existe) = match predicate {
+            LogicalExpression::ExistsSubquery(subquery) => (&**subquery, true),
+            LogicalExpression::CountSubquery(subquery) => (&**subquery, false),
+            autre => {
+                let mut lignes = lignes;
+                for partie in autre.sur_la_ligne_mut() {
+                    lignes = self.calculer_les_sous_requetes(lignes, dehors, partie)?;
+                }
+                return Ok(lignes);
+            }
+        };
+        if (subquery.saut_nu(|nom| lignes.noms.contains(nom))).is_some() {
+            return Ok(lignes);
+        }
+
+        let LignesExternes { op, columns, noms } = lignes;
+        let compte = format!("_sous_requete_{}", columns.len());
+        // La première ligne suffit à dire qu'il y en a une.
+        let premiere =
+            |subquery: &LogicalOperator| wrap_limit(subquery.clone(), CountExpr::Literal(1));
+        let (op, columns) = if let Some(importees) = variables_importees(subquery) {
+            let jouee = if existe {
+                premiere(subquery)
+            } else {
+                subquery.clone()
+            };
+            self.compter_par_apply(op, &columns, dehors, &jouee, importees, &compte)?
+        } else if let Some((correle, importees)) = existe
+            .then(|| Self::reecrire_exists_correle(subquery, &noms))
+            .flatten()
+        {
+            self.compter_par_apply(
+                op,
+                &columns,
+                dehors,
+                &premiere(&correle),
+                &importees,
+                &compte,
+            )?
+        } else {
+            self.compter_par_jointure(op, &columns, subquery, &compte)?
+        };
+
+        let nombre = compte_ou_zero(&compte);
+        *predicate = if existe {
+            LogicalExpression::Binary {
+                left: Box::new(nombre),
+                op: BinaryOp::Gt,
+                right: Box::new(LogicalExpression::Literal(Value::Int64(0))),
+            }
+        } else {
+            nombre
+        };
+        Ok(LignesExternes { op, columns, noms })
+    }
+
+    /// Les lignes de `op`, réduites à leurs premières colonnes, `columns`.
+    fn garder_les_premieres(&self, op: Box<dyn Operator>, columns: &[String]) -> Box<dyn Operator> {
+        Box::new(ProjectOperator::new(
+            op,
+            (0..columns.len()).map(ProjectExpr::Column).collect(),
+            self.derive_schema_joint(columns),
+        ))
     }
 
     /// Un filtre sur les lignes de `op`, dont les colonnes sont `columns`.
@@ -1435,26 +1397,14 @@ impl super::Planner {
             None => self.compter_par_jointure(lignes_op, &columns, subquery, COMPTE)?,
         };
 
-        let nombre = LogicalExpression::FunctionCall {
-            name: "coalesce".to_string(),
-            args: vec![
-                LogicalExpression::Variable(COMPTE.to_string()),
-                LogicalExpression::Literal(Value::Int64(0)),
-            ],
-            distinct: false,
-        };
         let filtre = self.convert_expression(&LogicalExpression::Binary {
-            left: Box::new(nombre),
+            left: Box::new(compte_ou_zero(COMPTE)),
             op,
             right: Box::new(threshold.clone()),
         })?;
         let gardees = self.filtrer_par(compte_op, &avec_compte, filtre);
         // Le compte ne sort pas : une autre sous-requête peut suivre.
-        let op = Box::new(ProjectOperator::new(
-            gardees,
-            (0..columns.len()).map(ProjectExpr::Column).collect(),
-            self.derive_schema_joint(&columns),
-        ));
+        let op = self.garder_les_premieres(gardees, &columns);
         Ok(LignesExternes { op, columns, noms })
     }
 

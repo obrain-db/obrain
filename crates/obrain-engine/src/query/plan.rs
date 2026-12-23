@@ -410,6 +410,48 @@ const PROCEDURES_DE_LECTURE: &[&str] = &[
 ];
 
 impl LogicalOperator {
+    /// Le motif d'une sous-requête, s'il n'est qu'un saut, `(n)-[r:T]->(m)` : une expression sait
+    /// alors le chercher ou le compter elle-même, relation par relation, sans sous-plan.
+    ///
+    /// Tout le reste se perdrait sans bruit : une étiquette, un nombre de sauts (obrain#565).
+    pub(crate) fn saut_seul(&self) -> Option<&ExpandOp> {
+        /// Les variables que la sous-requête importe de la ligne, si elle n'en demande rien.
+        fn importees(op: &LogicalOperator) -> Option<&[String]> {
+            match op {
+                LogicalOperator::ParameterScan(ligne) => Some(&ligne.columns),
+                LogicalOperator::NodeScan(NodeScanOp {
+                    variable,
+                    label: None,
+                    input: Some(entree),
+                    ..
+                }) => importees(entree).filter(|noms| noms.contains(variable)),
+                _ => None,
+            }
+        }
+
+        let Self::Expand(saut) = self else {
+            return None;
+        };
+        let Self::NodeScan(depart) = &*saut.input else {
+            return None;
+        };
+        let un_saut = saut.min_hops == 1 && saut.max_hops == Some(1) && saut.path_alias.is_none();
+        let sans_detail = depart.label.is_none()
+            && depart.variable == saut.from_variable
+            && (depart.input.as_deref()).is_none_or(|entree| importees(entree).is_some());
+        (un_saut && sans_detail).then_some(saut)
+    }
+
+    /// Celui dont la ligne ne lie que le départ (`liee`). Il coûte le degré de `n` ; s'il lie
+    /// aussi `m` ou `r`, une jointure évite de relire toutes les relations de `n` à chaque ligne.
+    pub(crate) fn saut_nu(&self, liee: impl Fn(&str) -> bool) -> Option<&ExpandOp> {
+        self.saut_seul().filter(|saut| {
+            liee(&saut.from_variable)
+                && !liee(&saut.to_variable)
+                && !saut.edge_variable.as_deref().is_some_and(&liee)
+        })
+    }
+
     /// Returns `true` if this operator or any of its children perform mutations.
     ///
     /// ── DERIVEE DE `children()`, ET C'EST TOUT L'INTERET (2026-08-24) ──

@@ -1,14 +1,14 @@
 //! Filter operator for applying predicates.
 
 use super::{Operator, OperatorResult};
-use crate::execution::{ChunkZoneHints, DataChunk, SelectionVector, ValueVector};
+use crate::execution::{ChunkZoneHints, DataChunk, SelectionVector};
 use crate::graph::Direction;
 use crate::graph::GraphStore;
 use crate::graph::lpg::{Edge, Node};
 use crate::graph::traits::PredicatTexte;
 use crate::index::geo::{nombre_f64, point_lon_lat};
 use obrain_common::types::{
-    EpochId, HashableValue, NodeId, PropertyKey, TransactionId, Value, value_cmp,
+    EdgeId, EpochId, HashableValue, NodeId, PropertyKey, TransactionId, Value, value_cmp,
 };
 #[cfg(feature = "regex")]
 use regex::Regex;
@@ -400,6 +400,35 @@ enum GenreElement {
     Arete,
     Inconnu,
 }
+
+/// L'élément d'une liste, tel qu'une compréhension le lit : son nom, sa valeur, son genre.
+#[derive(Clone, Copy)]
+struct Element<'a> {
+    nom: &'a str,
+    valeur: &'a Value,
+    genre: GenreElement,
+}
+
+/// Ce qu'une variable du motif d'une sous-requête désigne là où celle-ci s'évalue.
+enum Lie<T> {
+    /// Rien : elle n'est qu'au motif.
+    Libre,
+    /// NULL (`OPTIONAL MATCH` sans correspondance) : le motif ne trouve rien (obrain#525).
+    Absent,
+    A(T),
+}
+
+impl<T> Lie<T> {
+    fn connu(self) -> Option<T> {
+        match self {
+            Self::A(valeur) => Some(valeur),
+            Self::Libre | Self::Absent => None,
+        }
+    }
+}
+
+/// Un nœud, et la base qui le porte.
+type NoeudLie = (Arc<dyn GraphStore>, NodeId);
 
 /// Genre des éléments de la liste produite par `list_expr`.
 fn genre_element(list_expr: &FilterExpression) -> GenreElement {
@@ -1032,30 +1061,10 @@ pub enum FilterExpression {
         /// The predicate to test for each element.
         predicate: Box<FilterExpression>,
     },
-    /// EXISTS subquery: evaluates inner plan and returns true if results exist.
-    ExistsSubquery {
-        /// The start node variable from outer query.
-        start_var: String,
-        /// Direction of edge traversal.
-        direction: Direction,
-        /// Edge type filter (empty = match all types, multiple = match any).
-        edge_types: Vec<String>,
-        /// Optional end node labels filter.
-        end_labels: Option<Vec<String>>,
-        /// Minimum number of hops (for variable-length patterns).
-        min_hops: Option<u32>,
-        /// Maximum number of hops (for variable-length patterns).
-        max_hops: Option<u32>,
-    },
-    /// COUNT subquery: counts matching edges from a node (fast path).
-    CountSubquery {
-        /// The start node variable from outer query.
-        start_var: String,
-        /// Direction of edge traversal.
-        direction: Direction,
-        /// Edge type filter (empty = match all types, multiple = match any).
-        edge_types: Vec<String>,
-    },
+    /// EXISTS subquery: true if the row has at least one edge matching the hop.
+    ExistsSubquery(SubqueryHop),
+    /// COUNT subquery: the number of edges of the row matching the hop.
+    CountSubquery(SubqueryHop),
     /// reduce() accumulator: `reduce(acc = init, x IN list | expr)`.
     Reduce {
         /// Accumulator variable name.
@@ -1069,6 +1078,24 @@ pub enum FilterExpression {
         /// Body expression (references both accumulator and variable).
         expression: Box<FilterExpression>,
     },
+}
+
+/// The hop of a subquery, `(n)-[r:T]->(m)`, that the evaluator matches itself on each row.
+///
+/// `n` is a variable of the row, or the element of a list. `m` and `r` may be too: only the edges
+/// they designate match then.
+#[derive(Debug, Clone)]
+pub struct SubqueryHop {
+    /// `n`, the node the hop starts from.
+    pub start_var: String,
+    /// Direction of edge traversal.
+    pub direction: Direction,
+    /// Edge type filter (empty = match all types, multiple = match any).
+    pub edge_types: Vec<String>,
+    /// `m`, the node the hop reaches.
+    pub end_var: String,
+    /// `r`, if the pattern names it.
+    pub edge_var: Option<String>,
 }
 
 /// The kind of list predicate function.
@@ -2278,95 +2305,8 @@ impl ExpressionPredicate {
 
                 Some(Value::Bool(result))
             }
-            FilterExpression::ExistsSubquery {
-                start_var,
-                direction,
-                edge_types,
-                ..
-            } => {
-                // Get the start node (local NodeId, or remote Map — V2)
-                let col_idx = *self.variable_columns.get(start_var)?;
-                let col = chunk.column(col_idx)?;
-                // Un nœud NULL (`OPTIONAL MATCH` sans correspondance) n'a aucune
-                // relation : le motif ne trouve rien (obrain#525).
-                if col.is_null(row) {
-                    return Some(Value::Bool(false));
-                }
-                let (src_store, start_node_id) = self.subquery_source(col, row)?;
-
-                // Check if any matching edges exist
-                let exists = src_store
-                    .edges_from(start_node_id, *direction)
-                    .into_iter()
-                    .any(|(_, edge_id)| {
-                        // Check edge type if specified
-                        if !edge_types.is_empty() {
-                            if let Some(actual_type) = src_store.edge_type(edge_id) {
-                                edge_types
-                                    .iter()
-                                    .any(|t| actual_type.as_str().eq_ignore_ascii_case(t.as_str()))
-                            } else {
-                                false
-                            }
-                        } else {
-                            true
-                        }
-                    })
-                    // Aretes inter-bases (V2) : le predicat d'existence voit
-                    // aussi les aretes EXTERNES qui RESOLVENT — une ref
-                    // pendante reste absente (trivalue). Sans ce bras, NOT
-                    // (a)-[:T]->() rendait un FAUX POSITIF (trou P7 de la
-                    // verification adversariale).
-                    || self.external_subquery_count(
-                        &*src_store,
-                        start_node_id,
-                        *direction,
-                        edge_types,
-                        true,
-                    ) > 0;
-
-                Some(Value::Bool(exists))
-            }
-            FilterExpression::CountSubquery {
-                start_var,
-                direction,
-                edge_types,
-            } => {
-                let col_idx = *self.variable_columns.get(start_var)?;
-                let col = chunk.column(col_idx)?;
-                if col.is_null(row) {
-                    return Some(Value::Int64(0));
-                }
-                let (src_store, start_node_id) = self.subquery_source(col, row)?;
-
-                let count = src_store
-                    .edges_from(start_node_id, *direction)
-                    .into_iter()
-                    .filter(|(_, edge_id)| {
-                        if !edge_types.is_empty() {
-                            if let Some(actual_type) = src_store.edge_type(*edge_id) {
-                                edge_types
-                                    .iter()
-                                    .any(|t| actual_type.as_str().eq_ignore_ascii_case(t.as_str()))
-                            } else {
-                                false
-                            }
-                        } else {
-                            true
-                        }
-                    })
-                    .count()
-                    // Aretes inter-bases (V2) : les aretes externes qui
-                    // resolvent comptent ; une ref pendante compte zero.
-                    + self.external_subquery_count(
-                        &*src_store,
-                        start_node_id,
-                        *direction,
-                        edge_types,
-                        false,
-                    );
-
-                Some(Value::Int64(count as i64))
+            FilterExpression::ExistsSubquery(_) | FilterExpression::CountSubquery(_) => {
+                self.eval_sous_requete(expr, None, (chunk, row))
             }
             FilterExpression::Reduce {
                 accumulator,
@@ -2404,22 +2344,203 @@ impl ExpressionPredicate {
         }
     }
 
-    /// Source d'un sous-predicat d'existence/comptage : le noeud LOCAL
-    /// (NodeId) ou DISTANT (Map `_base`/`_id`, resolue via le registre de
-    /// la session — aretes inter-bases V2). `None` = inconnu, le predicat
-    /// rend Null (trivalue) exactement comme l'historique.
-    fn subquery_source(
+    /// `EXISTS { … }` et `COUNT { … }` d'un saut ([`SubqueryHop`]).
+    ///
+    /// `None` = inconnu, l'expression rend Null (trivalué) exactement comme l'historique.
+    fn eval_sous_requete(
         &self,
-        col: &ValueVector,
-        row: usize,
-    ) -> Option<(Arc<dyn GraphStore>, NodeId)> {
-        if let Some(id) = col.get_node_id(row) {
-            return Some((Arc::clone(&self.store), id));
+        expr: &FilterExpression,
+        element: Option<Element<'_>>,
+        ligne: (&DataChunk, usize),
+    ) -> Option<Value> {
+        match expr {
+            FilterExpression::ExistsSubquery(saut) => {
+                let trouvees = self.compter_le_saut(saut, element, ligne, true)?;
+                Some(Value::Bool(trouvees > 0))
+            }
+            FilterExpression::CountSubquery(saut) => {
+                let trouvees = self.compter_le_saut(saut, element, ligne, false)?;
+                Some(Value::Int64(trouvees as i64))
+            }
+            _ => None,
         }
-        let reg = self.session_context.base_registry.as_ref()?;
-        let Some(Value::Map(map)) = col.get_value(row) else {
-            return None;
+    }
+
+    /// Nombre de relations que trouve `saut` ; `au_plus_une` s'arrête à la première.
+    fn compter_le_saut(
+        &self,
+        saut: &SubqueryHop,
+        element: Option<Element<'_>>,
+        ligne: (&DataChunk, usize),
+        au_plus_une: bool,
+    ) -> Option<usize> {
+        let depart = self.noeud_lie(&saut.start_var, element, ligne)?;
+        let arrivee = self.noeud_lie(&saut.end_var, element, ligne)?;
+        let relation = match &saut.edge_var {
+            Some(nom) => self.relation_liee(nom, element, ligne)?,
+            None => Lie::Libre,
         };
+        let (store, noeud) = match depart {
+            Lie::A(depart) => depart,
+            Lie::Absent => return Some(0),
+            // `false` se confondrait avec « aucune relation ».
+            Lie::Libre => {
+                self.signale_erreur(format!(
+                    "une sous-requête part de '{}', qui n'est pas une variable de la ligne",
+                    saut.start_var
+                ));
+                return None;
+            }
+        };
+
+        if matches!(arrivee, Lie::Absent) || matches!(relation, Lie::Absent) {
+            return Some(0);
+        }
+
+        let (arrivee, relation) = (arrivee.connu(), relation.connu());
+        let bout_lie = arrivee.is_some() || relation.is_some();
+        // Un identifiant ne vaut que dans sa base.
+        let ailleurs = |base: &Arc<dyn GraphStore>| !Arc::ptr_eq(base, &self.store);
+        if bout_lie
+            && (ailleurs(&store) || arrivee.as_ref().is_some_and(|(base, _)| ailleurs(base)))
+        {
+            self.signale_erreur(
+                "une sous-requête dont le motif relie deux variables de bases différentes n'est \
+                 pas prise en charge à cette place"
+                    .to_string(),
+            );
+            return None;
+        }
+
+        let types = &saut.edge_types;
+        let convient = |(cible, id): &(NodeId, EdgeId)| {
+            (arrivee.as_ref()).is_none_or(|(_, voulu)| voulu == cible)
+                && relation.is_none_or(|voulue| voulue == *id)
+                && (types.is_empty()
+                    || store.edge_type(*id).is_some_and(|reel| {
+                        (types.iter()).any(|t| reel.as_str().eq_ignore_ascii_case(t.as_str()))
+                    }))
+        };
+        let mut relations = store.edges_from(noeud, saut.direction).into_iter();
+        let locales = if au_plus_une {
+            usize::from(relations.any(|relation| convient(&relation)))
+        } else {
+            relations.filter(convient).count()
+        };
+        if bout_lie || (au_plus_une && locales > 0) {
+            return Some(locales);
+        }
+        // Aretes inter-bases (V2) : les aretes externes qui RESOLVENT comptent aussi, une ref
+        // pendante non. Sans elles, NOT (a)-[:T]->() rendait un FAUX POSITIF (trou P7 de la
+        // verification adversariale).
+        let externes =
+            self.external_subquery_count(&*store, noeud, saut.direction, types, au_plus_une);
+        Some(locales + externes)
+    }
+
+    /// Le nœud que `nom` désigne là où s'évalue une sous-requête : l'élément de la liste, ou le
+    /// nœud LOCAL (NodeId) ou DISTANT ([`Self::noeud_distant`]) d'une colonne.
+    fn noeud_lie(
+        &self,
+        nom: &str,
+        element: Option<Element<'_>>,
+        (chunk, row): (&DataChunk, usize),
+    ) -> Option<Lie<NoeudLie>> {
+        if let Some(element) = element
+            && element.nom == nom
+        {
+            return match element.valeur {
+                Value::Null => Some(Lie::Absent),
+                Value::Map(map) => self.noeud_distant(map),
+                valeur => {
+                    let id = self.identifiant_d_un_element(valeur, element.genre, true)?;
+                    Some(Lie::A((Arc::clone(&self.store), NodeId(id))))
+                }
+            };
+        }
+        let Some(&colonne) = self.variable_columns.get(nom) else {
+            return Some(Lie::Libre);
+        };
+        let colonne = chunk.column(colonne)?;
+        if colonne.is_null(row) {
+            return Some(Lie::Absent);
+        }
+        if let Some(id) = colonne.get_node_id(row) {
+            return Some(Lie::A((Arc::clone(&self.store), id)));
+        }
+        match colonne.get_value(row) {
+            Some(Value::Map(map)) => self.noeud_distant(&map),
+            _ => None,
+        }
+    }
+
+    /// La relation que `nom` désigne là où s'évalue une sous-requête.
+    fn relation_liee(
+        &self,
+        nom: &str,
+        element: Option<Element<'_>>,
+        (chunk, row): (&DataChunk, usize),
+    ) -> Option<Lie<EdgeId>> {
+        if let Some(element) = element
+            && element.nom == nom
+        {
+            if element.valeur.is_null() {
+                return Some(Lie::Absent);
+            }
+            let id = self.identifiant_d_un_element(element.valeur, element.genre, false)?;
+            return Some(Lie::A(EdgeId(id)));
+        }
+        let Some(&colonne) = self.variable_columns.get(nom) else {
+            return Some(Lie::Libre);
+        };
+        let colonne = chunk.column(colonne)?;
+        if colonne.is_null(row) {
+            return Some(Lie::Absent);
+        }
+        Some(Lie::A(colonne.get_edge_id(row)?))
+    }
+
+    /// L'identifiant d'un élément de liste, là où le motif attend un nœud (`un_noeud`) ou une
+    /// relation.
+    ///
+    /// Même règle que [`Self::propriete_d_un_identifiant`] : sans genre connu, un identifiant
+    /// qui désigne un nœud ET une arête ne dit pas lequel est visé.
+    fn identifiant_d_un_element(
+        &self,
+        valeur: &Value,
+        genre: GenreElement,
+        un_noeud: bool,
+    ) -> Option<u64> {
+        if let Value::Int64(id) = valeur {
+            let id = *id as u64;
+            let convient = match genre {
+                GenreElement::Noeud => un_noeud,
+                GenreElement::Arete => !un_noeud,
+                GenreElement::Inconnu => {
+                    self.resolve_node(NodeId(id)).is_some() == un_noeud
+                        && self.resolve_edge(EdgeId(id)).is_some() != un_noeud
+                }
+            };
+            if convient {
+                return Some(id);
+            }
+        }
+        let (attendu, un) = if un_noeud {
+            ("un nœud", "un")
+        } else {
+            ("une relation", "une")
+        };
+        self.signale_erreur(format!(
+            "une sous-requête attend {attendu}, et rien ne dit que l'élément {valeur} de la liste \
+             en est {un} : dérouler la liste par UNWIND"
+        ));
+        None
+    }
+
+    /// Nœud distant d'une Map `_base`/`_id`, résolue via le registre de la session (arêtes
+    /// inter-bases V2).
+    fn noeud_distant(&self, map: &BTreeMap<PropertyKey, Value>) -> Option<Lie<NoeudLie>> {
+        let reg = self.session_context.base_registry.as_ref()?;
         let slug = match map.get(&PropertyKey::new(crate::execution::base_registry::BASE_KEY)) {
             Some(Value::String(s)) => s.clone(),
             _ => return None,
@@ -2434,7 +2555,7 @@ impl ExpressionPredicate {
             slug.as_str(),
             "",
         )?;
-        Some((store, id))
+        Some(Lie::A((store, id)))
     }
 
     /// Bras EXTERNE des predicats d'existence/comptage (aretes
@@ -2583,6 +2704,14 @@ impl ExpressionPredicate {
                     ("labels", Value::Int64(_), _) => None,
                     _ => self.fonction_element_sur_valeur(&nom, &valeur),
                 }
+            }
+            FilterExpression::ExistsSubquery(_) | FilterExpression::CountSubquery(_) => {
+                let element = Element {
+                    nom: item_name,
+                    valeur: item_val,
+                    genre,
+                };
+                self.eval_sous_requete(expr, Some(element), ctx)
             }
             FilterExpression::Type(var) if var == item_name => match item_val {
                 Value::Int64(id) => self.type_d_un_identifiant(*id, genre),
@@ -2796,6 +2925,14 @@ impl ExpressionPredicate {
                 Value::Int64(id) => self.type_d_un_identifiant(*id, genre),
                 _ => None,
             },
+            FilterExpression::ExistsSubquery(_) | FilterExpression::CountSubquery(_) => {
+                let element = Element {
+                    nom: variable,
+                    valeur: item,
+                    genre,
+                };
+                self.eval_sous_requete(expr, Some(element), ctx)
+            }
             // `coalesce(a, b, …)` dont les arguments référencent l'élément
             // (`coalesce(node.name, node.path, node.id)` dans PO) : la chute
             // vers `eval_expr` ne connaît pas la variable d'itération et

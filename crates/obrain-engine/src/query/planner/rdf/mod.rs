@@ -2494,8 +2494,8 @@ impl RdfExpressionPredicate {
             | FilterExpression::SliceAccess { .. }
             | FilterExpression::ListComprehension { .. }
             | FilterExpression::ListPredicate { .. }
-            | FilterExpression::ExistsSubquery { .. }
-            | FilterExpression::CountSubquery { .. }
+            | FilterExpression::ExistsSubquery(_)
+            | FilterExpression::CountSubquery(_)
             | FilterExpression::Reduce { .. } => None,
         }
     }

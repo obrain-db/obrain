@@ -251,16 +251,16 @@ fn premier_noeud(motif: &LogicalOperator) -> Option<&String> {
 
 /// Cette expression contient-elle une sous-requête à relever, dans une projection ?
 ///
-/// `EXISTS { … }` n'y a pas d'évaluation directe, et `COUNT { … }` n'en a que pour le motif
-/// nu à un saut (obrain#195). Dans le filtre d'une compréhension de liste, elle ne peut pas
-/// l'être : elle y lit une variable que la ligne n'a pas.
-pub(crate) fn a_relever(expression: &LogicalExpression) -> bool {
+/// `EXISTS { … }` n'y a pas d'évaluation directe, et `COUNT { … }` n'en a que pour le saut nu
+/// (obrain#195). Dans le filtre d'une compréhension de liste, elle ne peut pas l'être : elle y
+/// lit une variable que la ligne, `entree`, n'a pas.
+pub(crate) fn a_relever(expression: &LogicalExpression, entree: &LogicalOperator) -> bool {
     match expression {
         LogicalExpression::PatternComprehension { .. } | LogicalExpression::ExistsSubquery(_) => {
             true
         }
-        LogicalExpression::CountSubquery(corps) => !motif_nu(corps),
-        autre => autre.sur_la_ligne().into_iter().any(a_relever),
+        LogicalExpression::CountSubquery(corps) => !se_compte_sur_la_ligne(corps, entree),
+        autre => (autre.sur_la_ligne().into_iter()).any(|partie| a_relever(partie, entree)),
     }
 }
 
@@ -274,15 +274,10 @@ pub(crate) fn contient_une_comprehension(expression: &LogicalExpression) -> bool
             .any(contient_une_comprehension)
 }
 
-/// Le motif nu à un saut, `(n)-[:T]->()`, que `COUNT { … }` sait compter sans sous-plan.
-fn motif_nu(corps: &LogicalOperator) -> bool {
-    matches!(
-        corps,
-        LogicalOperator::Expand(e)
-            if e.min_hops == 1
-                && e.max_hops == Some(1)
-                && matches!(e.input.as_ref(), LogicalOperator::NodeScan(scan) if scan.input.is_none())
-    )
+/// Le saut nu, `(n)-[:T]->()`, que `COUNT { … }` compte sur la ligne `entree`, sans sous-plan.
+fn se_compte_sur_la_ligne(corps: &LogicalOperator, entree: &LogicalOperator) -> bool {
+    let portee = visible_variables(entree);
+    (corps.saut_nu(|nom| portee.contains_key(nom))).is_some()
 }
 
 /// Relève les sous-requêtes : chacune devient un `Apply` sous la clause, et l'expression lit
@@ -305,7 +300,7 @@ impl Releveur<'_> {
         let mut entree = entree;
         let mut relevees = Vec::with_capacity(colonnes.len());
         for mut colonne in colonnes {
-            if a_relever(&colonne.expression) {
+            if a_relever(&colonne.expression, &entree) {
                 let alias = colonne.alias.take().unwrap_or_else(self.nom_neuf);
                 self.relever(&mut entree, &mut colonne.expression, Some(&alias))?;
                 colonne.alias = Some(alias);
@@ -349,7 +344,7 @@ impl Releveur<'_> {
                 self.poser(entree, *subplan, resume)?;
                 Ex::Variable(liste)
             }
-            Ex::CountSubquery(corps) if !motif_nu(&corps) => {
+            Ex::CountSubquery(corps) if !se_compte_sur_la_ligne(&corps, entree) => {
                 let compte = alias();
                 self.poser(
                     entree,
