@@ -50,6 +50,8 @@ pub mod hilbert;
 pub mod horloge_hybride;
 pub mod index_labels;
 pub mod instantane;
+#[cfg(test)]
+mod journal_de_test;
 pub mod jump;
 pub mod meta;
 pub mod migration;

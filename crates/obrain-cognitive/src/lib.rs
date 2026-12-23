@@ -37,6 +37,9 @@
 // Feature-gated subsystem modules
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
+mod journal_de_test;
+
 #[cfg(feature = "energy")]
 pub mod energy;
 
