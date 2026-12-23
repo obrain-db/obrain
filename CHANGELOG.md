@@ -367,6 +367,17 @@ ligne *n* fois, une liste vide la faisait disparaître avec les écritures suiva
   de motif dans une branche d'un `CALL { … UNION … }`) ne perd plus la ligne importée.
   C'était une erreur interne.
 
+### Correction des pertes d'écriture en Cypher, GQL et SPARQL
+
+- En Cypher et en GQL, limiter les résultats ou terminer sans en rendre ne tronque plus les écritures. Cette correction couvre aussi les boucles `FOREACH` et les sous-requêtes corrélées (#516, #517).
+- Après un import par `WITH`, un `CALL` GQL exécute les clauses de son corps dans l'ordre, y compris les écritures, le tri et les limites. L'import initial accepte les variables simples ou `*`. Les imports complexes sont refusés avant exécution (#518).
+- Une écriture dont la cible ne peut pas être identifiée comme nœud ou comme relation est refusée avant exécution. Le moteur reconnaît les colonnes d'entités déclarées par les procédures prises en charge (#511).
+- Quand une clause lit ce que l'autre modifie, le moteur sépare leur exécution pour éviter que les lots interfèrent. Il peut alors conserver des lignes en mémoire. Les balayages d'arêtes avec entrée et les chaînes d'expansions factorisées restent hors de cette correction (#522).
+- Une lecture par clé qui suit une écriture garde l'index tant que cette écriture ne change ni l'étiquette balayée ni les propriétés lues sur des nœuds existants (`CREATE`, `MERGE` d'un nœud d'une autre étiquette, `SET` d'une autre propriété). `SET n += {…}` et `SET n = m` comptent comme l'écriture de n'importe quelle propriété : la lecture suivante n'utilise alors pas l'index (#522, #524).
+- Dans une base RDF persistante dotée d'un journal, les écritures SPARQL en validation automatique synchronisent le journal avant de modifier la mémoire. En transaction, les changements de triplets restent en attente jusqu'à la validation et sont visibles par la transaction elle-même. Le moteur signale les erreurs de journalisation (#520).
+- Le moteur refuse les mises à jour SPARQL avec `WITH <g>`, `USING` ou un graphe variable dans un gabarit. Il refuse aussi `CREATE GRAPH`, `DROP` et `CLEAR ALL` en transaction explicite. Pour `COPY`, `MOVE` et `ADD`, la source et la destination doivent être sans changements en attente (#520).
+- Après une erreur d'écriture ou de synchronisation, le journal abandonne les octets encore en tampon et refuse toute écriture jusqu'à la réouverture. Les octets déjà transmis au système peuvent avoir atteint le disque (#520).
+
 ### Atomicité des propriétés sous `kill -9` (obrain#164)
 
 - Un `SET` / `REMOVE` sur un nœud ou une arête EXISTANT, fait dans une
