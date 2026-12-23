@@ -5,15 +5,16 @@
 
 use super::common::{
     AggregateItem, VariableKind, bornes_du_plus_court_chemin, bout_de_merge_sans_description,
-    check_bound_kind, combine_with_and, distinguer_relations, expression_kind, fermer_foreach,
-    finalize_aggregate_projection, is_aggregate_function, ouvrir_foreach,
-    refuser_actions_sur_chemin, to_aggregate_function, unicite_a_confronter, visible_variables,
-    wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
+    check_bound_kind, collect_expression_variables, combine_with_and, distinguer_relations,
+    expression_kind, fermer_foreach, finalize_aggregate_projection, is_aggregate_function,
+    jouer_pour_ses_ecritures, ouvrir_foreach, refuser_actions_sur_chemin, to_aggregate_function,
+    unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter, wrap_limit, wrap_return,
+    wrap_skip, wrap_sort,
 };
 use super::ecritures::{Actions, CARTE, Ecriture};
 use super::motif_ecriture::{Liees, Relation};
 use super::sous_requetes::{
-    Releveur, a_relever, contient_une_comprehension, partir_de_la_ligne, variables_a_importer,
+    Releveur, a_relever, oblige_a_relever, partir_de_la_ligne, variables_a_importer,
 };
 use super::tri::{
     ClauseTriee, portee_des_cles, premier_agregat_libre, rattacher_les_agregats, relever_la_cle,
@@ -404,7 +405,13 @@ impl CypherTranslator {
     ) -> Result<LogicalOperator> {
         let (shared_variables, inner_plan) =
             self.translate_subquery_branch(inner, input.is_some())?;
-        Self::appliquer_sous_requete(shared_variables, inner_plan, input)
+        Self::appliquer_sous_requete(shared_variables, inner_plan, Self::rend(inner), input)
+    }
+
+    /// Le corps d'un `CALL { … }` rend-il des lignes ? Sans `RETURN`, il n'est joué que pour
+    /// ses écritures, et la ligne externe ressort telle quelle, une fois.
+    fn rend(corps: &ast::Query) -> bool {
+        (corps.clauses.iter()).any(|clause| matches!(clause, ast::Clause::Return(_)))
     }
 
     /// `CALL { ... UNION [ALL] ... }` : chaque branche est traduite comme un
@@ -420,6 +427,13 @@ impl CypherTranslator {
         input: Option<LogicalOperator>,
     ) -> Result<LogicalOperator> {
         let has_input = input.is_some();
+        let rend = branches.iter().any(Self::rend);
+        if rend && !branches.iter().all(Self::rend) {
+            return Err(Error::Query(QueryError::new(
+                QueryErrorKind::Semantic,
+                "les branches d'un UNION dans CALL doivent toutes avoir un RETURN, ou aucune",
+            )));
+        }
         let mut shared_variables: Option<Vec<String>> = None;
         let mut plans = Vec::with_capacity(branches.len());
         for branche in branches {
@@ -438,7 +452,7 @@ impl CypherTranslator {
         }
         let union = LogicalOperator::Union(UnionOp { inputs: plans });
         let subplan = if all { union } else { wrap_distinct(union) };
-        Self::appliquer_sous_requete(shared_variables.unwrap_or_default(), subplan, input)
+        Self::appliquer_sous_requete(shared_variables.unwrap_or_default(), subplan, rend, input)
     }
 
     /// Traduit une branche de sous-requête. Un `WITH` d'import en tête (avec
@@ -457,17 +471,7 @@ impl CypherTranslator {
         let mut clauses_iter = inner.clauses.iter();
 
         if has_input && let Some(ast::Clause::With(with_clause)) = inner.clauses.first() {
-            if with_clause.is_wildcard {
-                // WITH * imports all outer variables
-                shared_variables.push("*".to_string());
-            } else {
-                for item in &with_clause.items {
-                    if let ast::Expression::Variable(name) = &item.expression {
-                        let var_name = item.alias.as_deref().unwrap_or(name);
-                        shared_variables.push(var_name.to_string());
-                    }
-                }
-            }
+            shared_variables = self.variables_importees(with_clause)?;
             if !shared_variables.is_empty() {
                 // Skip the importing WITH and start from a ParameterScan
                 clauses_iter.next();
@@ -490,13 +494,53 @@ impl CypherTranslator {
         Ok((shared_variables, inner_plan))
     }
 
-    /// Lie le sous-plan à la ligne externe par un `Apply` corrélé, ou le
-    /// renvoie tel quel sans entrée externe.
+    /// Les variables que le `WITH` qui ouvre un `CALL { … }` importe de la ligne externe :
+    /// toutes (`*`), celles qu'il nomme, ou aucune s'il n'en lit pas (`WITH 1 AS x`).
+    ///
+    /// Un import ne renomme rien et ne calcule rien. À côté d'une variable importée,
+    /// `a.k AS k` était laissé de côté sans erreur : il est refusé, comme en GQL.
+    fn variables_importees(&self, with: &ast::WithClause) -> Result<Vec<String>> {
+        if with.is_wildcard {
+            return Ok(vec!["*".to_string()]);
+        }
+        let mut importees = Vec::new();
+        let mut lues = HashSet::new();
+        for item in &with.items {
+            match (&item.expression, item.alias.as_deref()) {
+                (ast::Expression::Variable(nom), alias) if alias.is_none_or(|a| a == nom) => {
+                    importees.push(nom.clone());
+                }
+                (expression, _) => {
+                    collect_expression_variables(
+                        &self.translate_expression(expression)?,
+                        &mut lues,
+                    );
+                }
+            }
+        }
+        if lues.is_empty() && (importees.is_empty() || importees.len() == with.items.len()) {
+            return Ok(importees);
+        }
+        Err(Error::Query(QueryError::new(
+            QueryErrorKind::Semantic,
+            "le WITH qui ouvre un CALL { … } n'importe que des variables, sans les renommer ni \
+             calculer : le reste va dans un second WITH",
+        )))
+    }
+
+    /// Lie le sous-plan à la ligne externe par un `Apply` corrélé, ou le renvoie tel quel sans
+    /// entrée externe. `rend` : ses lignes sortent avec la ligne externe ([`Self::rend`]).
     fn appliquer_sous_requete(
         shared_variables: Vec<String>,
         inner_plan: LogicalOperator,
+        rend: bool,
         input: Option<LogicalOperator>,
     ) -> Result<LogicalOperator> {
+        let inner_plan = if rend {
+            inner_plan
+        } else {
+            jouer_pour_ses_ecritures(inner_plan)
+        };
         match input {
             Some(outer) => Ok(LogicalOperator::Apply(ApplyOp {
                 input: Box::new(outer),
@@ -1563,7 +1607,7 @@ impl CypherTranslator {
         predicat: &ast::Expression,
     ) -> Result<LogicalOperator> {
         let predicate = self.translate_predicat(predicat)?;
-        let (input, predicate) = if contient_une_comprehension(&predicate) {
+        let (input, predicate) = if oblige_a_relever(&predicate) {
             self.releveur(|r| r.expression(input, predicate))?
         } else {
             (input, predicate)
@@ -3071,7 +3115,7 @@ impl CypherTranslator {
     /// toutes les sous-requêtes du prédicat.
     fn translate_predicat(&self, predicat: &ast::Expression) -> Result<LogicalExpression> {
         let traduit = self.en_relevant(false, || self.translate_expression(predicat))?;
-        if contient_une_comprehension(&traduit) {
+        if oblige_a_relever(&traduit) {
             return self.translate_projection(predicat);
         }
         Ok(traduit)

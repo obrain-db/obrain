@@ -464,7 +464,10 @@ fn collecter(op: &LogicalOperator, importes: &Noms, noms: &mut Noms) {
                     }
                     // Rendent une des valeurs lues.
                     (
-                        AggregateFunction::Min | AggregateFunction::Max | AggregateFunction::Sample,
+                        AggregateFunction::Min
+                        | AggregateFunction::Max
+                        | AggregateFunction::Sample
+                        | AggregateFunction::Single,
                         Some(e),
                     ) => genre_expression(e, &entree),
                     _ => Genre::Valeur,

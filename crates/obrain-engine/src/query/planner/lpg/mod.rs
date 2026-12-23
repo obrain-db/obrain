@@ -903,15 +903,8 @@ impl Planner {
         let result = match op {
             LogicalOperator::NodeScan(scan) => self.plan_node_scan(scan),
             LogicalOperator::Expand(expand) => {
-                // Aretes inter-bases (V2) : la chaine factorisee ne connait
-                // pas le bras externe de l'expansion — avec un registre
-                // multi-store attache, on reste sur ExpandOperator pour ne
-                // perdre aucune arete.
-                if self.factorized_execution && self.session_context.base_registry.is_none() {
-                    let (chain_len, _base) = Self::count_expand_chain(op);
-                    if chain_len >= 2 {
-                        return self.maybe_profile(self.plan_expand_chain(op), op, profondeur);
-                    }
+                if self.chaine_factorisee(op) {
+                    return self.maybe_profile(self.plan_expand_chain(op), op, profondeur);
                 }
                 self.plan_expand(expand)
             }

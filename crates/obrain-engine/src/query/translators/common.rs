@@ -398,17 +398,9 @@ pub(crate) fn ouvrir_foreach(entree: &LogicalOperator) -> LogicalOperator {
 ///
 /// Le corps déroule une liste : il rend autant de lignes qu'elle a d'éléments.
 /// Chaîné tel quel, il changeait le nombre de lignes de tout ce qui suit : une
-/// liste vide faisait disparaître la ligne, avec les écritures suivantes. Un
-/// agrégat sans clé ni fonction le ferme : il lit tout le corps et rend une ligne
-/// sans colonne, même quand le corps n'en rend aucune.
+/// liste vide faisait disparaître la ligne, avec les écritures suivantes.
 pub(crate) fn fermer_foreach(entree: LogicalOperator, corps: LogicalOperator) -> LogicalOperator {
-    let ferme = LogicalOperator::Aggregate(AggregateOp {
-        group_by: Vec::new(),
-        aggregates: Vec::new(),
-        input: Box::new(corps),
-        having: None,
-        semantics: AggregateSemantics::default(),
-    });
+    let ferme = jouer_pour_ses_ecritures(corps);
     if matches!(entree, LogicalOperator::Empty) {
         return ferme;
     }
@@ -417,6 +409,18 @@ pub(crate) fn fermer_foreach(entree: LogicalOperator, corps: LogicalOperator) ->
         subplan: Box::new(ferme),
         shared_variables: vec!["*".to_string()],
         optional: false,
+    })
+}
+
+/// Ferme `corps`, joué pour ses seules écritures : un agrégat sans clé ni fonction le lit en
+/// entier, et rend une ligne sans colonne, même quand le corps n'en rend aucune.
+pub(crate) fn jouer_pour_ses_ecritures(corps: LogicalOperator) -> LogicalOperator {
+    LogicalOperator::Aggregate(AggregateOp {
+        group_by: Vec::new(),
+        aggregates: Vec::new(),
+        input: Box::new(corps),
+        having: None,
+        semantics: AggregateSemantics::default(),
     })
 }
 

@@ -12,14 +12,15 @@ use std::collections::{HashMap, HashSet};
 use super::common::{
     AggregateItem, VariableKind, bornes_du_plus_court_chemin, bout_de_merge_sans_description,
     check_bound_kind, combine_with_and, distinguer_relations, fermer_foreach,
-    finalize_aggregate_projection, is_aggregate_function, is_binary_set_function, ouvrir_foreach,
-    refuser_actions_sur_chemin, to_aggregate_function, unicite_a_confronter, visible_variables,
-    wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
+    finalize_aggregate_projection, is_aggregate_function, is_binary_set_function,
+    jouer_pour_ses_ecritures, ouvrir_foreach, refuser_actions_sur_chemin, to_aggregate_function,
+    unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter, wrap_limit, wrap_return,
+    wrap_skip, wrap_sort,
 };
 use super::ecritures::{Actions, CARTE, Ecriture};
 use super::motif_ecriture::{Liees, Relation};
 use super::sous_requetes::{
-    Releveur, a_relever, contient_une_comprehension, partir_de_la_ligne, variables_a_importer,
+    Releveur, a_relever, oblige_a_relever, partir_de_la_ligne, variables_a_importer,
 };
 use super::tri::{
     ClauseTriee, portee_des_cles, premier_agregat_libre, rattacher_les_agregats, relever_la_cle,
@@ -176,7 +177,7 @@ impl GqlTranslator {
         predicat: &ast::Expression,
     ) -> Result<LogicalOperator> {
         let predicate = self.translate_sur(&plan, predicat, false)?;
-        if !contient_une_comprehension(&predicate) {
+        if !oblige_a_relever(&predicate) {
             return Ok(wrap_filter(plan, predicate));
         }
         let predicate = self.translate_sur(&plan, predicat, true)?;
@@ -789,7 +790,7 @@ impl GqlTranslator {
         } else {
             // Apply RETURN first (closest to input), then Sort wraps it.
             // This ensures RETURN aliases are visible to ORDER BY in the binder.
-            let mut return_items = if query.return_clause.is_wildcard {
+            let return_items = if query.return_clause.is_wildcard {
                 // RETURN *: emit a wildcard marker that the planner expands
                 vec![ReturnItem {
                     expression: LogicalExpression::Variable("*".into()),
@@ -809,28 +810,7 @@ impl GqlTranslator {
                     .collect::<Result<Vec<_>>>()?
             };
 
-            // Lift VALUE subqueries: wrap with Apply and replace expression
-            // with a Variable reference to the inner plan's output column.
-            for item in &mut return_items {
-                if let LogicalExpression::ValueSubquery(inner_plan) = &item.expression {
-                    // Determine the output column name from the inner plan's RETURN
-                    let col_name =
-                        Self::extract_return_column_name(inner_plan).unwrap_or_else(|| {
-                            item.alias.clone().unwrap_or_else(|| "__value".to_string())
-                        });
-
-                    plan = LogicalOperator::Apply(ApplyOp {
-                        input: Box::new(plan),
-                        subplan: inner_plan.clone(),
-                        shared_variables: vec![],
-                        optional: false,
-                    });
-
-                    item.expression = LogicalExpression::Variable(col_name);
-                }
-            }
-
-            // Lift the other subqueries into Apply + Aggregate
+            // Lift subqueries into Apply + Aggregate
             let (rewritten_plan, return_items) =
                 self.releveur(|r| r.colonnes(plan, return_items))?;
             plan = wrap_return(rewritten_plan, return_items, query.return_clause.distinct);
@@ -1675,6 +1655,15 @@ impl GqlTranslator {
             (self.translate_query(subquery)?.root, Vec::new())
         };
 
+        // Sans `RETURN`, le corps n'est joué que pour ses écritures, et la ligne externe
+        // ressort telle quelle, une fois.
+        let retour = &subquery.return_clause;
+        let inner_plan = if retour.items.is_empty() && !retour.is_wildcard {
+            jouer_pour_ses_ecritures(inner_plan)
+        } else {
+            inner_plan
+        };
+
         // Wire the inner plan to the outer plan
         if has_outer {
             Ok(LogicalOperator::Apply(ApplyOp {
@@ -2195,40 +2184,53 @@ impl GqlTranslator {
         Ok((plan, projection))
     }
 
-    /// Returns true if the RETURN clause is a single count() aggregate.
-    fn is_count_aggregate_return(ret: &ast::ReturnClause) -> bool {
-        if ret.items.len() != 1 {
+    /// `VALUE { MATCH … RETURN count(*) }` compte les lignes du motif, comme `COUNT { … }`, qui
+    /// sait lire un degré. `count(x)` aussi, si le motif lie `x` : elle n'est alors jamais NULL.
+    fn est_un_compte(query: &ast::QueryStatement) -> bool {
+        let retour = &query.return_clause;
+        let [colonne] = &retour.items[..] else {
             return false;
-        }
-        matches!(
-            &ret.items[0].expression,
-            ast::Expression::FunctionCall { name, .. } if name.eq_ignore_ascii_case("count")
-        )
+        };
+        let ast::Expression::FunctionCall {
+            name,
+            args,
+            distinct: false,
+        } = &colonne.expression
+        else {
+            return false;
+        };
+        let motifs: Vec<&ast::Pattern> = (query.match_clauses.iter())
+            .flat_map(|clause| clause.patterns.iter().map(|motif| &motif.pattern))
+            .collect();
+        let lie = |nom| {
+            (motifs.iter())
+                .filter(|m| matches!(m, ast::Pattern::Node(_) | ast::Pattern::Path(_)))
+                .any(|motif| Self::pattern_variables(motif).contains(nom))
+        };
+        name.eq_ignore_ascii_case("count")
+            && match &args[..] {
+                [] => true,
+                [ast::Expression::Variable(nom)] => lie(nom),
+                _ => false,
+            }
+            && (query.ordered_clauses.iter())
+                .all(|clause| matches!(clause, ast::QueryClause::Match(m) if !m.optional))
+            && query.having_clause.is_none()
+            && retour.skip.is_none()
+            && retour.limit.is_none()
     }
 
-    /// Extracts the first output column name from a Return operator in a logical plan.
-    fn extract_return_column_name(plan: &LogicalOperator) -> Option<String> {
-        match plan {
-            LogicalOperator::Return(ret) => {
-                let item = ret.items.first()?;
-                if let Some(alias) = &item.alias {
-                    Some(alias.clone())
-                } else {
-                    // Derive name from expression
-                    match &item.expression {
-                        LogicalExpression::Variable(name) => Some(name.clone()),
-                        LogicalExpression::Property { variable, property } => {
-                            Some(format!("{variable}.{property}"))
-                        }
-                        _ => None,
-                    }
-                }
-            }
-            // Walk through wrapping operators to find the Return
-            LogicalOperator::Sort(s) => Self::extract_return_column_name(&s.input),
-            LogicalOperator::Limit(l) => Self::extract_return_column_name(&l.input),
-            LogicalOperator::Distinct(d) => Self::extract_return_column_name(&d.input),
-            _ => None,
+    /// Le corps d'un `VALUE { … }`, une requête qui rend une colonne : seul, ou à partir de la
+    /// ligne externe s'il en lit une variable.
+    fn translate_valeur(&self, query: &ast::QueryStatement) -> Result<LogicalOperator> {
+        let mut query = query.clone();
+        if let Some(colonne) = query.return_clause.items.first_mut() {
+            colonne.alias.get_or_insert_with(|| self.next_anon_var());
+        }
+        let seul = self.translate_query(&query)?.root;
+        match self.depart_externe(&seul, None) {
+            Some(depart) => Ok(self.translate_query_depuis(&query, depart, false)?.root),
+            None => Ok(seul),
         }
     }
 }

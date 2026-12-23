@@ -4433,49 +4433,29 @@ impl<'a> Parser<'a> {
         Ok(None)
     }
 
-    /// Parses the inner query of a VALUE subquery.
-    /// Handles: VALUE { MATCH ... [WHERE ...] RETURN expr }
+    /// Parses the body of `VALUE { … }`: a query that returns one column, and writes nothing.
     fn parse_value_subquery_inner(&mut self) -> Result<QueryStatement> {
-        let mut match_clauses = Vec::new();
-
-        // Parse MATCH clauses
-        while self.current.kind == TokenKind::Match || self.current.kind == TokenKind::Optional {
-            match_clauses.push(self.parse_match_clause()?);
+        fn writes(query: &QueryStatement) -> bool {
+            (query.ordered_clauses.iter()).any(|clause| match clause {
+                QueryClause::Match(_)
+                | QueryClause::Unwind(_)
+                | QueryClause::For(_)
+                | QueryClause::With(_)
+                | QueryClause::Where(_)
+                | QueryClause::Let(_)
+                | QueryClause::LoadData(_) => false,
+                QueryClause::InlineCall { subquery, .. } => writes(subquery),
+                _ => true,
+            })
         }
-
-        if match_clauses.is_empty() {
-            return Err(self.error("VALUE subquery requires at least one MATCH clause"));
+        let query = self.parse_query()?;
+        if query.return_clause.is_wildcard || query.return_clause.items.len() != 1 {
+            return Err(self.error("VALUE subquery requires a RETURN clause with one column"));
         }
-
-        // Parse optional WHERE
-        let where_clause = if self.current.kind == TokenKind::Where {
-            Some(self.parse_where_clause()?)
-        } else {
-            None
-        };
-
-        // Parse required RETURN
-        let return_clause = if self.current.kind == TokenKind::Return {
-            self.parse_return_clause()?
-        } else {
-            return Err(self.error("VALUE subquery requires a RETURN clause"));
-        };
-
-        Ok(QueryStatement {
-            match_clauses,
-            where_clause,
-            set_clauses: vec![],
-            remove_clauses: vec![],
-            with_clauses: vec![],
-            unwind_clauses: vec![],
-            merge_clauses: vec![],
-            create_clauses: vec![],
-            delete_clauses: vec![],
-            return_clause,
-            having_clause: None,
-            ordered_clauses: vec![],
-            span: None,
-        })
+        if writes(&query) {
+            return Err(self.error("VALUE subquery reads the graph, it cannot write to it"));
+        }
+        Ok(query)
     }
 
     fn parse_property_map(&mut self) -> Result<Vec<(String, Expression)>> {

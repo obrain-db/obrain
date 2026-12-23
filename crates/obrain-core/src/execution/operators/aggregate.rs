@@ -67,6 +67,8 @@ pub(crate) enum AggregateState {
     GroupConcatDistinct(Vec<String>, String, HashSet<HashableValue>),
     /// SAMPLE state (first non-null value encountered).
     Sample(Option<Value>),
+    /// The value of the only row seen, NULL included.
+    Single(Option<Value>),
     /// Sample variance state using Welford's algorithm (count, mean, M2).
     Variance { count: i64, mean: f64, m2: f64 },
     /// Population variance state using Welford's algorithm (count, mean, M2).
@@ -139,6 +141,7 @@ impl AggregateState {
                 HashSet::new(),
             ),
             (AggregateFunction::Sample, _) => AggregateState::Sample(None),
+            (AggregateFunction::Single, _) => AggregateState::Single(None),
             // Binary set functions (all share the same Bivariate state)
             (
                 AggregateFunction::CovarSamp
@@ -383,6 +386,16 @@ impl AggregateState {
                     *sample = value;
                 }
             }
+            AggregateState::Single(seule) => {
+                if seule.is_some() {
+                    return Err(OperatorError::Execution(
+                        "VALUE { … } a rendu plusieurs lignes, il en faut une : la choisir par \
+                         LIMIT 1, ou les agréger"
+                            .to_string(),
+                    ));
+                }
+                *seule = Some(value.unwrap_or(Value::Null));
+            }
             AggregateState::Bivariate { .. } => {
                 // Bivariate functions require two values; use update_bivariate() instead.
                 // Single-value update is a no-op for bivariate state.
@@ -536,6 +549,7 @@ impl AggregateState {
             }
             // SAMPLE: return the first non-null value seen
             AggregateState::Sample(sample) => sample.clone().unwrap_or(Value::Null),
+            AggregateState::Single(seule) => seule.clone().unwrap_or(Value::Null),
             // Binary set functions: dispatch on kind
             AggregateState::Bivariate {
                 kind,
@@ -880,6 +894,7 @@ impl HashAggregateOperator {
                     // For COUNT without DISTINCT, always update. For others, skip nulls.
                     match (agg.function, agg.distinct) {
                         (AggregateFunction::Count, false) => states[i].update(None)?,
+                        (AggregateFunction::Single, _) => states[i].update(value)?,
                         (AggregateFunction::Count, true) => {
                             // COUNT DISTINCT needs the value to track unique values
                             if value.is_some() && !matches!(value, Some(Value::Null)) {
@@ -1080,6 +1095,7 @@ impl Operator for SimpleAggregateOperator {
 
                     match (agg.function, agg.distinct) {
                         (AggregateFunction::Count, false) => self.states[i].update(None)?,
+                        (AggregateFunction::Single, _) => self.states[i].update(value)?,
                         (AggregateFunction::Count, true) => {
                             // COUNT DISTINCT needs the value to track unique values
                             if value.is_some() && !matches!(value, Some(Value::Null)) {
@@ -1724,6 +1740,48 @@ mod tests {
         let result = agg.next().unwrap().unwrap();
         // Sample should return the first non-null value (10)
         assert_eq!(result.column(0).unwrap().get_int64(0), Some(10));
+    }
+
+    /// The only row's value, NULL included. A second row is an error, with or without groups.
+    #[test]
+    fn test_single() {
+        let play = |keys: &[i64], values: &[Value], group: bool| {
+            let mut chunk = DataChunk::with_schema(&[LogicalType::Int64, LogicalType::Any]);
+            for (key, value) in keys.iter().zip(values) {
+                chunk.column_mut(0).unwrap().push_int64(*key);
+                chunk.column_mut(1).unwrap().push_value(value.clone());
+            }
+            chunk.set_count(keys.len());
+            let input = Box::new(MockOperator::new(vec![chunk]));
+            let single = vec![AggregateExpr {
+                function: AggregateFunction::Single,
+                column: Some(1),
+                column2: None,
+                distinct: false,
+                alias: None,
+                percentile: None,
+                separator: None,
+            }];
+            if group {
+                let schema = vec![LogicalType::Int64, LogicalType::Any];
+                HashAggregateOperator::new(input, vec![0], single, schema).next()
+            } else {
+                SimpleAggregateOperator::new(input, single, vec![LogicalType::Any]).next()
+            }
+        };
+        let value = |result: OperatorResult, column| {
+            let chunk = result.unwrap().unwrap();
+            chunk.column(column).unwrap().get_value(0).unwrap()
+        };
+        let (seven, null) = (Value::Int64(7), Value::Null);
+        assert_eq!(value(play(&[1], &[seven.clone()], false), 0), seven);
+        assert_eq!(value(play(&[1], &[null.clone()], false), 0), null);
+        assert_eq!(value(play(&[], &[], false), 0), null);
+        assert!(play(&[1, 1], &[seven.clone(), seven.clone()], false).is_err());
+        // NULL is a row too.
+        assert!(play(&[1, 1], &[null.clone(), seven.clone()], false).is_err());
+        assert_eq!(value(play(&[1], &[seven.clone()], true), 1), seven);
+        assert!(play(&[1, 1], &[null, seven], true).is_err());
     }
 
     #[test]
