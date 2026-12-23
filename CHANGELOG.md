@@ -41,8 +41,6 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - Coût mesuré : +14 % sur la première écriture d'une session sur une chaîne
   existante (une relecture de la chaîne), rien de mesurable ensuite. En
   écriture partagée la chaîne est relue à chaque écriture.
-- Non traité : la lecture d'une clé très souvent réécrite parcourt toute sa
-  chaîne, avant comme après ce changement.
 
 ### GQL : un chemin créé après une autre clause garde sa forme (#526)
 
@@ -655,6 +653,14 @@ neuves du motif. `MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b) WHERE a.city = 'NYC'`
   `LIMIT 1`, ou les agréger.
 - **Ajouté** : `VALUE` dans un `WHERE`, un `WITH`, un `ORDER BY` ou une expression ; un corps avec
   `WITH`, `FOR` ou sans `MATCH`.
+
+### Une clé souvent réécrite se lit sans parcourir sa chaîne (obrain#510)
+
+- **Corrigé, substrat** : lire une propriété d'un nœud dont une clé a été réécrite 50 000 fois
+  prenait 1,3 ms, quelle que soit la clé lue. Il faut 7 µs.
+- Les chaînes de plus de quatre unités ont un résumé, en mémoire, dès leur deuxième lecture en
+  entier. Leur taille totale est bornée à 16 Mio. Le format sur disque ne change pas.
+- Une lecture ou une écriture ordinaire coûte la même chose qu'avant.
 
 ### Atomicité des propriétés sous `kill -9` (obrain#164)
 
