@@ -628,7 +628,7 @@ fn a_une_ligne_par_entite(op: &Lo, nom: &str) -> bool {
         Lo::Expand(saut) => {
             saut.edge_variable.as_deref() == Some(nom)
                 && saut.direction != ExpandDirection::Both
-                && (saut.min_hops, saut.max_hops) == (1, Some(1))
+                && saut.une_seule_relation()
                 && a_une_ligne_par_entite(&saut.input, &saut.from_variable)
         }
         Lo::Filter(_)
@@ -1129,6 +1129,7 @@ mod tests_conflits {
             edge_types: types.iter().map(|t| (*t).to_string()).collect(),
             min_hops: 1,
             max_hops: Some(1),
+            repeated: false,
             input: Box::new(entree),
             path_alias: None,
             path_mode: PathMode::Walk,

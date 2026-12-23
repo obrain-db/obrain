@@ -649,15 +649,17 @@ impl CypherTranslator {
                 ast::Pattern::Path(path) => {
                     for rel in &mut path.chain {
                         if rel.variable.is_none() {
+                            // Anonyme, `-[*1..1]->` ne dit rien de plus que `-->`.
+                            rel.length = rel.length.take().filter(|l| !une_seule_relation(l));
                             rel.variable = Some(nommer());
                         }
                         let Some(v) = rel.variable.clone() else {
                             continue;
                         };
-                        let liste = if rel.length.is_none() {
-                            &mut *simples
-                        } else {
+                        let liste = if donne_une_liste(rel) {
                             &mut *longues
+                        } else {
+                            &mut *simples
                         };
                         if !liste.contains(&v) {
                             liste.push(v);
@@ -772,10 +774,10 @@ impl CypherTranslator {
                 }
                 for rel in &path.chain {
                     if let Some(v) = &rel.variable {
-                        let kind = if rel.length.is_none() {
-                            VariableKind::Edge
-                        } else {
+                        let kind = if donne_une_liste(rel) {
                             VariableKind::Other
+                        } else {
+                            VariableKind::Edge
                         };
                         kinds.insert(v.clone(), kind);
                     }
@@ -1539,6 +1541,7 @@ impl CypherTranslator {
             edge_types: rel.types.clone(),
             min_hops,
             max_hops,
+            repeated: rel.variable.is_some() && donne_une_liste(rel),
             input: Box::new(input),
             path_alias,
             // Isomorphisme de relations (obrain#182) : dans un chemin de
@@ -3256,6 +3259,19 @@ impl CypherTranslator {
             pushdown_hint: None,
         }))
     }
+}
+
+/// `*1` ou `*1..1` : un chemin d'une seule relation.
+fn une_seule_relation(longueur: &ast::LengthRange) -> bool {
+    longueur.min.unwrap_or(1) == 1 && longueur.max == Some(1)
+}
+
+/// La variable de `rel` est la liste des relations d'un chemin dès qu'une longueur est écrite,
+/// même `*1..1`. Ses propriétés et son `WHERE` filtrent une relation : une seule reste alors
+/// elle-même.
+fn donne_une_liste(rel: &ast::RelationshipPattern) -> bool {
+    let filtree = !rel.properties.is_empty() || rel.where_clause.is_some();
+    (rel.length.as_ref()).is_some_and(|l| !(filtree && une_seule_relation(l)))
 }
 
 /// Checks if an AST expression contains an aggregate function call.

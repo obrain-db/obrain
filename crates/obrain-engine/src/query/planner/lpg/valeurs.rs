@@ -101,7 +101,7 @@ impl<'a> Releve<'a> {
             Lo::LoadData(l) => self.calcule(&l.variable),
             Lo::Expand(saut) => {
                 self.chemins.extend(saut.path_alias.as_deref());
-                if (saut.min_hops, saut.max_hops) != (1, Some(1)) {
+                if !saut.une_seule_relation() {
                     self.chemins.extend(saut.edge_variable.as_deref());
                 }
             }

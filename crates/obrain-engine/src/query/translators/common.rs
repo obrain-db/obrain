@@ -917,10 +917,9 @@ fn collect_visible_variables(op: &LogicalOperator, vars: &mut HashMap<String, Va
             vars.insert(expand.to_variable.clone(), VariableKind::Node);
             if let Some(edge) = &expand.edge_variable {
                 // Sur plusieurs sauts, la variable d'arête est une LISTE.
-                let single_hop = expand.min_hops == 1 && expand.max_hops == Some(1);
                 vars.insert(
                     edge.clone(),
-                    if single_hop {
+                    if expand.une_seule_relation() {
                         VariableKind::Edge
                     } else {
                         // Une liste d'arêtes en Cypher, mais la colonne porte

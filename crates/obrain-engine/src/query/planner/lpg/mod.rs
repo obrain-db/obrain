@@ -506,9 +506,7 @@ impl Planner {
                 // (obrain#189) Une expansion nommee (chemin de motif) n'entre
                 // jamais dans une chaine factorisee : elle porte son propre
                 // chemin, que la chaine ignore.
-                let is_single_hop = expand.min_hops == 1
-                    && expand.max_hops == Some(1)
-                    && expand.path_alias.is_none();
+                let is_single_hop = expand.une_seule_relation() && expand.path_alias.is_none();
 
                 if is_single_hop {
                     if let LogicalOperator::Expand(inner) = expand.input.as_ref()
@@ -537,8 +535,7 @@ impl Planner {
 
         while let LogicalOperator::Expand(expand) = current {
             // (obrain#189) Une expansion nommee n'appartient pas a la chaine.
-            let is_single_hop =
-                expand.min_hops == 1 && expand.max_hops == Some(1) && expand.path_alias.is_none();
+            let is_single_hop = expand.une_seule_relation() && expand.path_alias.is_none();
             if !is_single_hop {
                 break;
             }
@@ -1744,6 +1741,7 @@ mod tests {
                 edge_types: vec!["KNOWS".to_string()],
                 min_hops: 1,
                 max_hops: Some(1),
+                repeated: false,
                 input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                     variable: "a".to_string(),
                     label: Some("Person".to_string()),
@@ -1791,6 +1789,7 @@ mod tests {
                 edge_types: vec!["KNOWS".to_string()],
                 min_hops: 1,
                 max_hops: Some(1),
+                repeated: false,
                 input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                     variable: "a".to_string(),
                     label: None,
@@ -2579,6 +2578,7 @@ mod tests {
                 edge_types: vec!["KNOWS".to_string()],
                 min_hops: 1,
                 max_hops: Some(1),
+                repeated: false,
                 input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                     variable: "a".to_string(),
                     label: None,
@@ -2832,6 +2832,7 @@ mod tests {
                 edge_types: vec!["KNOWS".to_string()],
                 min_hops: 1,
                 max_hops: Some(3),
+                repeated: false,
                 input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                     variable: "a".to_string(),
                     label: None,
@@ -2874,6 +2875,7 @@ mod tests {
                 edge_types: vec!["KNOWS".to_string()],
                 min_hops: 1,
                 max_hops: Some(3),
+                repeated: false,
                 input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                     variable: "a".to_string(),
                     label: None,
@@ -2917,6 +2919,7 @@ mod tests {
                 edge_types: vec!["KNOWS".to_string()],
                 min_hops: 1,
                 max_hops: Some(1),
+                repeated: false,
                 input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                     variable: "a".to_string(),
                     label: None,
@@ -2959,6 +2962,7 @@ mod tests {
                 edge_types: vec!["KNOWS".to_string()],
                 min_hops: 1,
                 max_hops: Some(1),
+                repeated: false,
                 input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                     variable: "a".to_string(),
                     label: None,
@@ -3024,6 +3028,7 @@ mod tests {
                 edge_types: vec![],
                 min_hops: 1,
                 max_hops: Some(1),
+                repeated: false,
                 input: Box::new(LogicalOperator::Expand(ExpandOp {
                     from_variable: "a".to_string(),
                     to_variable: "b".to_string(),
@@ -3032,6 +3037,7 @@ mod tests {
                     edge_types: vec![],
                     min_hops: 1,
                     max_hops: Some(1),
+                    repeated: false,
                     input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                         variable: "a".to_string(),
                         label: None,

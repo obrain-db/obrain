@@ -1387,6 +1387,7 @@ mod tests {
                 edge_types: vec!["KNOWS".to_string()],
                 min_hops: 1,
                 max_hops: Some(1),
+                repeated: false,
                 input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                     variable: "a".to_string(),
                     label: Some("Person".to_string()),
@@ -1430,6 +1431,7 @@ mod tests {
                 edge_types: vec![],
                 min_hops: 1,
                 max_hops: Some(1),
+                repeated: false,
                 input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                     variable: "a".to_string(),
                     label: None,
@@ -2247,6 +2249,7 @@ mod tests {
                 edge_types: vec![],
                 min_hops: 1,
                 max_hops: Some(1),
+                repeated: false,
                 input: Box::new(LogicalOperator::Unwind(UnwindOp {
                     expression: LogicalExpression::List(vec![]),
                     variable: "x".to_string(),
@@ -3010,6 +3013,7 @@ mod tests_couverture_binder {
             edge_types: vec![],
             min_hops: 1,
             max_hops: Some(3),
+            repeated: false,
             input: boxed_scan("n"),
             path_alias: Some("p".into()),
             path_mode: PathMode::Trail,

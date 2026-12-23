@@ -293,9 +293,7 @@ impl super::Planner {
     /// telle quelle, puis un `FilterOperator`.
     fn plan_filter_ordinaire(&self, filter: &FilterOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
         let (input_op, columns) = match filter.input.as_ref() {
-            LogicalOperator::Expand(expand)
-                if expand.min_hops != 1 || expand.max_hops != Some(1) =>
-            {
+            LogicalOperator::Expand(expand) if !expand.une_seule_relation() => {
                 match Self::variable_de_fermeture(&filter.predicate, &expand.to_variable) {
                     Some(cible) => self.plan_expand_guided(expand, Some(&cible))?,
                     None => self.plan_operator(&filter.input)?,

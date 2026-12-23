@@ -949,15 +949,12 @@ impl GqlTranslator {
                 }
                 for edge in &path.edges {
                     if let Some(v) = &edge.variable {
-                        let single_hop = edge.min_hops.is_none() && edge.max_hops.is_none();
-                        kinds.insert(
-                            v.clone(),
-                            if single_hop {
-                                VariableKind::Edge
-                            } else {
-                                VariableKind::Other
-                            },
-                        );
+                        let genre = if donne_une_liste(edge) {
+                            VariableKind::Other
+                        } else {
+                            VariableKind::Edge
+                        };
+                        kinds.insert(v.clone(), genre);
                     }
                     if let Some(v) = &edge.target.variable {
                         kinds.insert(v.clone(), VariableKind::Node);
@@ -1732,17 +1729,16 @@ impl GqlTranslator {
                     if edge.questioned {
                         continue;
                     }
-                    let single_hop = edge.min_hops.is_none() && edge.max_hops.is_none();
                     if edge.variable.is_none() {
                         edge.variable = Some(nom_de_relation());
                     }
                     let Some(v) = edge.variable.clone() else {
                         continue;
                     };
-                    let liste = if single_hop {
-                        &mut simples
-                    } else {
+                    let liste = if donne_une_liste(edge) {
                         &mut longues
+                    } else {
+                        &mut simples
                     };
                     if !liste.contains(&v) {
                         liste.push(v);
@@ -2250,6 +2246,13 @@ fn mode_de_parcours(mode: ast::PathMode) -> PathMode {
         ast::PathMode::Simple => PathMode::Simple,
         ast::PathMode::Acyclic => PathMode::Acyclic,
     }
+}
+
+/// La variable de `edge` est-elle la liste des relations d'un chemin ? `-[e*1..1]->` n'en a qu'une,
+/// et `e` la désigne.
+fn donne_une_liste(edge: &ast::EdgePattern) -> bool {
+    let ecrite = edge.min_hops.is_some() || edge.max_hops.is_some();
+    ecrite && (edge.min_hops.unwrap_or(1), edge.max_hops) != (1, Some(1))
 }
 
 /// Nom interne d'une relation anonyme, ou d'une arête d'une relation de longueur variable.

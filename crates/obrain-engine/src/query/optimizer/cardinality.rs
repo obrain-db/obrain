@@ -1570,6 +1570,7 @@ mod tests {
             edge_types: vec![],
             min_hops: 1,
             max_hops: Some(1),
+            repeated: false,
             input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                 variable: "a".to_string(),
                 label: Some("Person".to_string()),
@@ -1598,6 +1599,7 @@ mod tests {
             edge_types: vec!["KNOWS".to_string()],
             min_hops: 1,
             max_hops: Some(1),
+            repeated: false,
             input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                 variable: "a".to_string(),
                 label: Some("Person".to_string()),
@@ -1626,6 +1628,7 @@ mod tests {
             edge_types: vec![],
             min_hops: 1,
             max_hops: Some(3),
+            repeated: false,
             input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                 variable: "a".to_string(),
                 label: Some("Person".to_string()),
@@ -1914,6 +1917,7 @@ mod tests {
             edge_types: vec![],
             min_hops: 1,
             max_hops: Some(1),
+            repeated: false,
             input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                 variable: "a".to_string(),
                 label: Some("Person".to_string()),

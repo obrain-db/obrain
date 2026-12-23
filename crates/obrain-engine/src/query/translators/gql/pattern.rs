@@ -908,6 +908,7 @@ impl GqlTranslator {
             edge_types,
             min_hops,
             max_hops,
+            repeated: false,
             input: Box::new(plan),
             path_alias: expand_path_alias,
             // Un saut simple en Trail est un Walk (une seule arête) : le

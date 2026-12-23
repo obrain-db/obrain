@@ -680,8 +680,7 @@ impl super::Planner {
             }
         }
         if let crate::query::plan::LogicalOperator::Expand(exp) = cur
-            && exp.min_hops == 1
-            && exp.max_hops == Some(1)
+            && exp.une_seule_relation()
             && let crate::query::plan::LogicalOperator::NodeScan(scan) = exp.input.as_ref()
             && scan.input.is_none()
         {

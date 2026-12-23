@@ -1525,6 +1525,7 @@ mod tests {
                     edge_types: vec!["KNOWS".to_string()],
                     min_hops: 1,
                     max_hops: Some(1),
+                    repeated: false,
                     input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                         variable: "a".to_string(),
                         label: Some("Person".to_string()),
@@ -1584,6 +1585,7 @@ mod tests {
                     edge_types: vec!["KNOWS".to_string()],
                     min_hops: 1,
                     max_hops: Some(1),
+                    repeated: false,
                     input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                         variable: "a".to_string(),
                         label: Some("Person".to_string()),
@@ -2719,6 +2721,7 @@ mod tests_filtres_empiles {
             edge_types: vec!["IMPORTS".into()],
             min_hops: min,
             max_hops: Some(max),
+            repeated: false,
             input: Box::new(input),
             path_alias: (min != 1 || max != 1).then(|| "path".to_string()),
             path_mode: PathMode::Walk,

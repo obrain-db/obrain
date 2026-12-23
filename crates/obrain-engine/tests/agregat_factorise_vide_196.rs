@@ -54,6 +54,7 @@ fn expansion(from: &str, to: &str, input: LogicalOperator) -> LogicalOperator {
         edge_types: vec![],
         min_hops: 1,
         max_hops: Some(1),
+        repeated: false,
         input: Box::new(input),
         path_alias: None,
         path_mode: PathMode::Walk,

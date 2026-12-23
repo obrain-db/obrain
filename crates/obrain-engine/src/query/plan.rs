@@ -430,7 +430,7 @@ impl LogicalOperator {
         let Self::NodeScan(depart) = &*saut.input else {
             return None;
         };
-        let un_saut = saut.min_hops == 1 && saut.max_hops == Some(1) && saut.path_alias.is_none();
+        let un_saut = saut.une_seule_relation() && saut.path_alias.is_none();
         let sans_detail = depart.label.is_none()
             && depart.variable == saut.from_variable
             && matches!(depart.input.as_deref(), None | Some(Self::ParameterScan(_)));
@@ -1130,7 +1130,7 @@ impl LogicalOperator {
                     ExpandDirection::Both => "--",
                 };
                 let hops = match (op.min_hops, op.max_hops) {
-                    (1, Some(1)) => String::new(),
+                    (1, Some(1)) if !op.repeated => String::new(),
                     (min, Some(max)) if min == max => format!("*{min}"),
                     (min, Some(max)) => format!("*{min}..{max}"),
                     (min, None) => format!("*{min}.."),
@@ -1587,6 +1587,9 @@ pub struct ExpandOp {
     pub min_hops: u32,
     /// Maximum hops (for variable-length patterns).
     pub max_hops: Option<u32>,
+    /// `-[r*1..1]->`: the edge variable is the list of the path's relationships, as with any
+    /// written length, even though there is always one.
+    pub repeated: bool,
     /// Input operator.
     pub input: Box<LogicalOperator>,
     /// Path alias for variable-length patterns (e.g., `p` in `p = (a)-[*1..3]->(b)`).
@@ -1594,6 +1597,13 @@ pub struct ExpandOp {
     pub path_alias: Option<String>,
     /// Path traversal mode (WALK, TRAIL, SIMPLE, ACYCLIC).
     pub path_mode: PathMode,
+}
+
+impl ExpandOp {
+    /// A single relationship, which the edge variable designates itself.
+    pub(crate) fn une_seule_relation(&self) -> bool {
+        self.min_hops == 1 && self.max_hops == Some(1) && !self.repeated
+    }
 }
 
 /// Direction for edge expansion.
@@ -3632,6 +3642,7 @@ mod tests_couverture_plan {
             edge_types: types.iter().map(|t| (*t).to_string()).collect(),
             min_hops: min,
             max_hops: max,
+            repeated: false,
             input: boxed_scan("a"),
             path_alias: None,
             path_mode: PathMode::Walk,
@@ -4062,6 +4073,7 @@ mod tests_couverture_plan {
                             edge_types: vec!["KNOWS".into()],
                             min_hops: 1,
                             max_hops: Some(3),
+                            repeated: false,
                             input: Box::new(scan("n", Some("Person"))),
                             path_alias: None,
                             path_mode: PathMode::Walk,

@@ -1032,6 +1032,7 @@ impl super::Planner {
                 edge_types: saut.edge_types.clone(),
                 min_hops: saut.min_hops,
                 max_hops: saut.max_hops,
+                repeated: saut.repeated,
                 input: Box::new(nu),
                 path_alias: saut.path_alias.clone(),
                 path_mode: saut.path_mode,

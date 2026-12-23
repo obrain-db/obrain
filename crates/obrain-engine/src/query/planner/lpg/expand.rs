@@ -77,8 +77,7 @@ impl super::Planner {
         let direction = self.sens(expand.direction);
 
         // Check if this is a variable-length path
-        let is_variable_length =
-            expand.min_hops != 1 || expand.max_hops.is_none() || expand.max_hops != Some(1);
+        let is_variable_length = !expand.une_seule_relation();
 
         // Use VariableLengthExpandOperator when multi-hop OR when a named path
         // needs path detail columns (length, nodes, edges)

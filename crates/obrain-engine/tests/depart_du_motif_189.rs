@@ -813,7 +813,7 @@ fn chaque_depart_rend_ce_qu_enumere_la_force_brute() {
 fn une_longueur_variable_se_parcourt_dans_les_deux_sens() {
     let _seul = seul();
     let mut alea = Alea(1890);
-    let longueurs = ["", "*1..2", "*0..1", "*2..2", "*1..3"];
+    let longueurs = ["", "*1..2", "*0..1", "*2..2", "*1..3", "*1"];
     for _ in 0..40 {
         let graphe = Graphe::tirer(&mut alea);
         for _ in 0..30 {

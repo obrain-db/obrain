@@ -586,6 +586,7 @@ impl GraphQLTranslator {
             edge_types: vec![field.name.clone()],
             min_hops: 1,
             max_hops: Some(1),
+            repeated: false,
             input: Box::new(input),
             path_alias: None,
             path_mode: PathMode::Walk,
