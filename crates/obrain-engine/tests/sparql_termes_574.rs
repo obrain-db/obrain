@@ -892,6 +892,63 @@ fn un_parametre_du_nom_d_une_variable_est_refuse() {
     assert_eq!(jouer(requete, "autre").unwrap(), 3);
 }
 
+/// Une lecture trop longue s'arrête à son échéance, au milieu d'une jointure, d'un tri, d'un
+/// agrégat ou d'un chemin. Une écriture va au bout.
+#[test]
+fn une_lecture_s_arrete_a_son_echeance() {
+    use std::time::{Duration, Instant};
+
+    let config = Config::in_memory()
+        .with_graph_model(GraphModel::Rdf)
+        .with_query_timeout(Duration::from_millis(20));
+    let db = ObrainDB::with_config(config).unwrap();
+    let store = db.rdf_store();
+    let noeud = |i: usize| Term::iri(format!("http://e/{i}"));
+    for i in 0..1000 {
+        for (predicat, objet) in [("n", noeud(i + 1)), ("m", noeud(i))] {
+            let predicat = Term::iri(format!("http://e/{predicat}"));
+            store.insert(obrain_core::graph::rdf::Triple::new(
+                noeud(i),
+                predicat,
+                objet,
+            ));
+        }
+    }
+    let produit = "?a :n ?b . ?c :n ?d . ?e :n ?f";
+    for requete in [
+        // Une jointure générale : un million de paires, dont aucune ne convient.
+        "SELECT * WHERE { ?a :n ?b OPTIONAL { ?c :m ?d FILTER(?b = ?a) } }".to_string(),
+        "SELECT * WHERE { ?a :n ?b FILTER EXISTS { ?c :m ?d FILTER(?b = ?a) } }".to_string(),
+        format!("SELECT * WHERE {{ {produit} }} ORDER BY ?b"),
+        format!("SELECT (COUNT(*) AS ?n) WHERE {{ {produit} }}"),
+        // Depuis chaque nœud, tous ceux qui le suivent.
+        "SELECT (COUNT(*) AS ?n) WHERE { ?a :n+ ?b }".to_string(),
+        "SELECT (COUNT(*) AS ?n) WHERE { ?a (:n/:m)* ?b . ?c :m ?a }".to_string(),
+    ] {
+        let debut = Instant::now();
+        let erreur = essayer(&db, &requete).expect_err(&requete);
+        assert!(erreur.contains("timeout"), "{requete} : {erreur}");
+        let duree = debut.elapsed();
+        assert!(duree < Duration::from_secs(5), "{requete} : {duree:?}");
+    }
+    // Le compte se lit dans le magasin : une lecture, elle, aurait la même échéance.
+    let ecriture = "INSERT { ?a :o ?d } WHERE { ?a :n ?b . ?c :n ?d FILTER(?c = :1 && ?a != ?c) }";
+    let debut = Instant::now();
+    assert_eq!(lignes(&db, ecriture), [""; 0]);
+    let duree = debut.elapsed();
+    assert!(duree > Duration::from_millis(20), "trop courte : {duree:?}");
+    assert_eq!(
+        objets(&db, "o"),
+        BTreeSet::from(["<http://e/2>".to_string()])
+    );
+    let ecrits = TriplePattern {
+        subject: None,
+        predicate: Some(Term::iri("http://e/o")),
+        object: None,
+    };
+    assert_eq!(store.find(&ecrits).len(), 999);
+}
+
 /// Deux limites, écrites dans `docs/LIMITES-v0.0.1.md`.
 #[test]
 fn ask_rend_une_ligne_et_un_decimal_se_calcule_en_double() {

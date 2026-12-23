@@ -585,6 +585,8 @@ ligne *n* fois, une liste vide la faisait disparaître avec les écritures suiva
   `FROM`, `SERVICE`, une fonction inconnue, `BNODE("x")`, un préfixe non déclaré, une variable
   qui n'est ni une clé du `GROUP BY` ni dans un agrégat, une variable dans un `… DATA`, un
   paramètre du nom d'une variable (SPARQL n'en a pas).
+- **Ajouté** : une lecture SPARQL s'annule, et s'arrête à l'échéance de `with_query_timeout`, au
+  milieu d'une jointure, d'un tri, d'un agrégat ou d'un chemin. Une écriture va au bout.
 - **Données déjà écrites** : un littéral que `INSERT DATA` a écrit sans son type ni sa langue
   reste ainsi. Le réécrire le corrige.
 - **Plus rapide** : chaque requête relisait toute la base, pour des statistiques que rien

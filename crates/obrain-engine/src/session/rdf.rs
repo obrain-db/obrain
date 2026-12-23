@@ -121,6 +121,11 @@ impl Session {
         let optimizer = Optimizer::from_graph_store(&*active);
         let optimized_plan = optimizer.optimize(logical_plan)?;
 
+        // Une lecture s'arrête à son échéance, ou quand l'appelant l'annule. Une écriture va au bout.
+        let _frontiere = obrain_common::utils::cancel::frontiere(
+            Some(optimized_plan.root.has_mutations()),
+            self.query_deadline(),
+        );
         let planner = RdfPlanner::new(Arc::clone(&self.rdf_store))
             .with_transaction_id(*self.current_transaction.lock());
         #[cfg(all(feature = "rdf", feature = "wal"))]
@@ -206,6 +211,11 @@ impl Session {
             return Ok(explain_result(&optimized_plan));
         }
 
+        // Une lecture s'arrête à son échéance, ou quand l'appelant l'annule. Une écriture va au bout.
+        let _frontiere = obrain_common::utils::cancel::frontiere(
+            Some(optimized_plan.root.has_mutations()),
+            self.query_deadline(),
+        );
         let planner = RdfPlanner::new(Arc::clone(&self.rdf_store))
             .with_transaction_id(*self.current_transaction.lock());
         #[cfg(all(feature = "rdf", feature = "wal"))]
@@ -263,6 +273,11 @@ impl Session {
             return Ok(explain_result(&optimized_plan));
         }
 
+        // Une lecture s'arrête à son échéance, ou quand l'appelant l'annule. Une écriture va au bout.
+        let _frontiere = obrain_common::utils::cancel::frontiere(
+            Some(optimized_plan.root.has_mutations()),
+            self.query_deadline(),
+        );
         let planner = RdfPlanner::new(Arc::clone(&self.rdf_store))
             .with_transaction_id(*self.current_transaction.lock());
         #[cfg(all(feature = "rdf", feature = "wal"))]

@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use obrain_common::types::{LogicalType, TransactionId, Value};
+use obrain_common::utils::cancel::{self, Cancelled};
 use obrain_common::utils::hash::FxHashSet;
 use obrain_core::execution::DataChunk;
 use obrain_core::execution::operators::{Operator, OperatorError};
@@ -195,18 +196,18 @@ impl PathScanOperator {
         matches!((&self.sujet, &self.objet), (Bout::Variable(x), Bout::Variable(y)) if x == y)
     }
 
-    fn atteints(&mut self, suivi: &Suivi) -> Arc<Vec<Term>> {
+    fn atteints(&mut self, suivi: &Suivi) -> Result<Arc<Vec<Term>>, Cancelled> {
         if let Some((dernier, atteints)) = &self.etat.dernier
             && dernier == suivi
         {
-            return Arc::clone(atteints);
+            return Ok(Arc::clone(atteints));
         }
-        let graphe = self.graphe(suivi.graphe.as_deref());
-        let atteints = Arc::new(graphe.map_or_else(Vec::new, |graphe| {
-            graphe.atteints(&self.chemin, &suivi.noeud, suivi.a_rebours)
-        }));
+        let atteints = Arc::new(match self.graphe(suivi.graphe.as_deref()) {
+            Some(graphe) => graphe.atteints(&self.chemin, &suivi.noeud, suivi.a_rebours)?,
+            None => Vec::new(),
+        });
         self.etat.dernier = Some((suivi.clone(), Arc::clone(&atteints)));
-        atteints
+        Ok(atteints)
     }
 }
 
@@ -222,7 +223,7 @@ impl Operator for PathScanOperator {
                 }
                 break;
             };
-            let atteints = self.atteints(&depart.suivi);
+            let atteints = self.atteints(&depart.suivi)?;
             let mut ligne = depart.ligne;
             let (de, vers) = if depart.suivi.a_rebours {
                 (&self.objet, &self.sujet)
@@ -338,7 +339,15 @@ impl Graphe {
 
     /// Les nœuds que `chemin` atteint depuis `depart`, chacun une fois. `a_rebours` : ceux d'où
     /// il mène à `depart`.
-    fn atteints(&self, chemin: &RdfPath, depart: &Term, a_rebours: bool) -> Vec<Term> {
+    ///
+    /// Un parcours peut visiter tout le graphe : chaque nœud suivi est l'occasion de s'arrêter.
+    fn atteints(
+        &self,
+        chemin: &RdfPath,
+        depart: &Term,
+        a_rebours: bool,
+    ) -> Result<Vec<Term>, Cancelled> {
+        cancel::check()?;
         let voisins = |predicat: Option<&str>, a_rebours: bool| {
             if a_rebours {
                 self.trouver(None, predicat, Some(depart))
@@ -346,24 +355,28 @@ impl Graphe {
                 self.trouver(Some(depart), predicat, None)
             }
         };
-        match chemin {
+        Ok(match chemin {
             RdfPath::Predicate(predicat) => {
                 let triplets = voisins(Some(predicat), a_rebours);
                 distincts(triplets.iter().map(|t| bout_atteint(t, a_rebours)))
             }
-            RdfPath::Inverse(chemin) => self.atteints(chemin, depart, !a_rebours),
+            RdfPath::Inverse(chemin) => self.atteints(chemin, depart, !a_rebours)?,
             RdfPath::Sequence(etapes) => {
                 let mut noeuds = vec![depart.clone()];
                 for i in 0..etapes.len() {
                     let etape = &etapes[if a_rebours { etapes.len() - 1 - i } else { i }];
-                    noeuds = distincts(
-                        (noeuds.iter()).flat_map(|noeud| self.atteints(etape, noeud, a_rebours)),
-                    );
+                    noeuds = self.nouveaux(etape, &noeuds, a_rebours, &mut FxHashSet::default())?;
                 }
                 noeuds
             }
             RdfPath::Alternative(choix) => {
-                distincts((choix.iter()).flat_map(|un| self.atteints(un, depart, a_rebours)))
+                let mut vus = FxHashSet::default();
+                let mut atteints = Vec::new();
+                for un in choix {
+                    let depart = std::slice::from_ref(depart);
+                    atteints.extend(self.nouveaux(un, depart, a_rebours, &mut vus)?);
+                }
+                atteints
             }
             RdfPath::Negated { forward, inverse } => {
                 let sauf = |exclus: &Option<Vec<String>>, a_rebours: bool| -> Vec<Term> {
@@ -387,18 +400,31 @@ impl Graphe {
                 }
                 let mut front = vec![depart.clone()];
                 loop {
-                    let suivants: Vec<Term> = (front.iter())
-                        .flat_map(|noeud| self.atteints(path, noeud, a_rebours))
-                        .filter(|noeud| vus.insert(noeud.clone()))
-                        .collect();
+                    let suivants = self.nouveaux(path, &front, a_rebours, &mut vus)?;
                     atteints.extend(suivants.iter().cloned());
                     if !*many || suivants.is_empty() {
-                        return atteints;
+                        break atteints;
                     }
                     front = suivants;
                 }
             }
+        })
+    }
+
+    /// Ce que `chemin` atteint depuis ces nœuds, et que `vus` n'avait pas.
+    fn nouveaux(
+        &self,
+        chemin: &RdfPath,
+        noeuds: &[Term],
+        a_rebours: bool,
+        vus: &mut FxHashSet<Term>,
+    ) -> Result<Vec<Term>, Cancelled> {
+        let mut nouveaux = Vec::new();
+        for noeud in noeuds {
+            let atteints = self.atteints(chemin, noeud, a_rebours)?;
+            nouveaux.extend((atteints.into_iter()).filter(|terme| vus.insert(terme.clone())));
         }
+        Ok(nouveaux)
     }
 }
 

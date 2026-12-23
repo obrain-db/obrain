@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use obrain_common::types::{LogicalType, Value};
+use obrain_common::utils::cancel::{self, Vigie};
 use obrain_core::execution::DataChunk;
 use obrain_core::execution::operators::{HashKey, Operator, OperatorError};
 
@@ -79,6 +80,8 @@ impl Lecteur {
                 let rangee = (0..self.colonnes).map(|rang| valeur(rang).unwrap_or(Value::Null));
                 return Ok(Some(rangee.collect()));
             }
+            // Un tri ou un agrégat lit toute son entrée d'un coup : il s'arrête ici.
+            cancel::check()?;
             let Some(lot) = self.operateur.next()? else {
                 self.lot = None;
                 return Ok(None);
@@ -338,7 +341,9 @@ impl Operator for Jointure {
         };
         let mut sortie = Sortie::new(self.largeur());
         let mut courante = etat.courante.take();
+        let mut vigie = Vigie::new();
         while !sortie.est_pleine() {
+            vigie.tick()?;
             let Some(en_cours) = &mut courante else {
                 let Some(rangee) = self.gauche.suivante()? else {
                     break;
