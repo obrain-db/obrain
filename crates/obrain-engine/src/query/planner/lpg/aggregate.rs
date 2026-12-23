@@ -21,21 +21,22 @@ impl super::Planner {
         // === Fast-path: COUNT without scan ===
         // MATCH (n) RETURN count(n) → store.node_count() in O(1)
         // MATCH ()-[r]->() RETURN count(r) → store.edge_count() in O(1)
-        if let Some(result) = self.try_plan_count_shortcut(agg) {
+        let precoce = self.lecture_precoce_permise();
+        if precoce && let Some(result) = self.try_plan_count_shortcut(agg) {
             return Ok(result);
         }
 
         // (2026-09-14) RACCOURCI DES COMPTES GROUPÉS PAR LABEL / TYPE D'ARÊTE.
         // Voir `try_plan_group_count_shortcut` : forme exacte reconnue, gardes,
         // et pourquoi la source est un BALAYAGE et non un compteur.
-        if let Some(result) = self.try_plan_group_count_shortcut(agg) {
+        if precoce && let Some(result) = self.try_plan_group_count_shortcut(agg) {
             return Ok(result);
         }
 
         // === Fast-path (NATIF-J6): min/max via index ORDONNE PAR VALEUR ===
         // MATCH (n) RETURN min(n.<prop>), max(n.<prop>) → extremites de l index
         // ordonne par valeur, en O(1), au lieu de balayer tous les noeuds.
-        if let Some(result) = self.try_plan_minmax_shortcut(agg) {
+        if precoce && let Some(result) = self.try_plan_minmax_shortcut(agg) {
             return Ok(result);
         }
 
