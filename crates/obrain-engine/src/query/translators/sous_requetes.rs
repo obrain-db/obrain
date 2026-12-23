@@ -53,6 +53,7 @@ fn noms_cites(op: &LogicalOperator, noms: &mut HashSet<String>) {
         }
         LogicalOperator::ShortestPath(chemin) => {
             noms.extend([chemin.source_var.clone(), chemin.target_var.clone()]);
+            noms.extend(chemin.edge_variable.clone());
         }
         LogicalOperator::ParameterScan(scan) => noms.extend(scan.columns.iter().cloned()),
         // Les autres ne citent un nom que dans leurs expressions.
@@ -706,7 +707,9 @@ mod tests {
             edge_types: Vec::new(),
             direction: ExpandDirection::Outgoing,
             path_alias: "p".to_string(),
+            edge_variable: None,
             all_paths: false,
+            selection: Default::default(),
             min_hops: 1,
             max_hops: None,
         });

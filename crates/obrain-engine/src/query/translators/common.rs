@@ -228,23 +228,38 @@ pub(crate) fn combine_with_and(predicates: Vec<LogicalExpression>) -> Result<Log
 ///
 /// # Errors
 ///
-/// Un motif à plusieurs relations, une condition sur la relation, une longueur minimale de 2
-/// ou plus : la recherche ne les voyait pas, et rendait d'autres chemins (obrain#531).
+/// Une longueur minimale de 2 ou plus, et les refus de [`motif_d_un_selecteur`].
 pub(crate) fn bornes_du_plus_court_chemin(
     relations: usize,
     conditionnee: bool,
     min_hops: u32,
     max_hops: Option<u32>,
 ) -> Result<(u32, Option<u32>)> {
+    motif_d_un_selecteur(relations, conditionnee)?;
+    if min_hops > 1 {
+        return Err(Error::Query(QueryError::new(
+            QueryErrorKind::Semantic,
+            "la longueur minimale d'un plus court chemin est 0 ou 1",
+        )));
+    }
+    Ok((min_hops, max_hops))
+}
+
+/// Vérifie qu'un choix de chemins (`shortestPath`, `ANY`, `SHORTEST 3`) sait suivre son motif.
+///
+/// # Errors
+///
+/// Un motif à plusieurs relations, ou une condition sur la relation : la recherche ne les
+/// voyait pas, et rendait d'autres chemins (obrain#531).
+pub(crate) fn motif_d_un_selecteur(relations: usize, conditionnee: bool) -> Result<()> {
     let refus = if relations != 1 {
-        "un plus court chemin demande un motif à UNE relation, `(a)-[:T*]->(b)`"
+        "un plus court chemin, ANY et SHORTEST demandent un motif à UNE relation, \
+         `(a)-[:T*]->(b)`"
     } else if conditionnee {
-        "une condition ou des propriétés sur la relation d'un plus court chemin ne sont pas \
-         prises en charge (elles ne seraient pas vérifiées)"
-    } else if min_hops > 1 {
-        "la longueur minimale d'un plus court chemin est 0 ou 1"
+        "une condition ou des propriétés sur la relation d'un plus court chemin, de ANY ou de \
+         SHORTEST ne sont pas prises en charge (elles ne seraient pas vérifiées)"
     } else {
-        return Ok((min_hops, max_hops));
+        return Ok(());
     };
     Err(Error::Query(QueryError::new(
         QueryErrorKind::Semantic,
@@ -1054,6 +1069,14 @@ fn collect_visible_variables(op: &LogicalOperator, vars: &mut HashMap<String, Va
         LO::ShortestPath(sp) => {
             collect_visible_variables(&sp.input, vars);
             vars.insert(sp.path_alias.clone(), VariableKind::Other);
+            if let Some(relation) = &sp.edge_variable {
+                let genre = if sp.une_seule_relation() {
+                    VariableKind::Edge
+                } else {
+                    VariableKind::EdgeList
+                };
+                vars.insert(relation.clone(), genre);
+            }
         }
         other => {
             for child in other.children() {

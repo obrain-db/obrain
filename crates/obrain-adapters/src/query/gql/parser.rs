@@ -1489,25 +1489,7 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::Match)?;
 
         // Check for path mode (WALK, TRAIL, SIMPLE, ACYCLIC)
-        let path_mode = match self.current.kind {
-            TokenKind::Walk => {
-                self.advance();
-                Some(PathMode::Walk)
-            }
-            TokenKind::Trail => {
-                self.advance();
-                Some(PathMode::Trail)
-            }
-            TokenKind::Simple => {
-                self.advance();
-                Some(PathMode::Simple)
-            }
-            TokenKind::Acyclic => {
-                self.advance();
-                Some(PathMode::Acyclic)
-            }
-            _ => None,
-        };
+        let path_mode = self.parse_path_mode();
 
         // Check for match mode (DIFFERENT EDGES, REPEATABLE ELEMENTS)
         let match_mode = if self.is_identifier()
@@ -1535,10 +1517,17 @@ impl<'a> Parser<'a> {
         };
 
         // Check for path search prefix (ANY, ALL SHORTEST, ANY SHORTEST, SHORTEST k)
-        let search_prefix = self.parse_path_search_prefix()?;
+        let (search_prefix, mode) = self.parse_path_prefix()?;
+        let path_mode = mode.or(path_mode);
 
-        let mut patterns = Vec::new();
-        patterns.push(self.parse_aliased_pattern()?);
+        let mut premier = self.parse_aliased_pattern()?;
+        if search_prefix.is_some() {
+            if premier.search_prefix.is_some() {
+                return Err(self.error("Expected one path search prefix, found two"));
+            }
+            premier.search_prefix.clone_from(&search_prefix);
+        }
+        let mut patterns = vec![premier];
 
         while self.current.kind == TokenKind::Comma {
             self.advance();
@@ -1555,91 +1544,126 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parses an optional path search prefix before patterns.
-    ///
-    /// ```text
-    /// ANY [k]
-    /// ALL SHORTEST
-    /// ANY SHORTEST
-    /// SHORTEST k [GROUPS]
-    /// ```
-    fn parse_path_search_prefix(&mut self) -> Result<Option<PathSearchPrefix>> {
-        if self.current.kind == TokenKind::All {
-            let next = self.peek_kind();
-            if next == TokenKind::Shortest {
-                // ALL SHORTEST
-                self.advance(); // consume ALL
-                self.advance(); // consume SHORTEST
-                return Ok(Some(PathSearchPrefix::AllShortest));
-            }
-            if next == TokenKind::LParen {
-                // ALL (pattern...) - enumerate all matching paths
-                self.advance(); // consume ALL
-                return Ok(Some(PathSearchPrefix::All));
-            }
+    /// Parses an optional path mode: `WALK`, `TRAIL`, `SIMPLE` or `ACYCLIC`. Followed by `=`,
+    /// the word names a path.
+    fn parse_path_mode(&mut self) -> Option<PathMode> {
+        let mode = match self.current.kind {
+            TokenKind::Walk => PathMode::Walk,
+            TokenKind::Trail => PathMode::Trail,
+            TokenKind::Simple => PathMode::Simple,
+            TokenKind::Acyclic => PathMode::Acyclic,
+            _ => return None,
+        };
+        if self.peek_kind() == TokenKind::Eq {
+            return None;
         }
-        if self.is_identifier() && self.get_identifier_name().eq_ignore_ascii_case("ANY") {
-            let next = self.peek_kind();
-            if next == TokenKind::Shortest {
-                // ANY SHORTEST
-                self.advance(); // consume ANY
-                self.advance(); // consume SHORTEST
-                return Ok(Some(PathSearchPrefix::AnyShortest));
-            }
-            if next == TokenKind::Integer {
-                // ANY k
-                self.advance(); // consume ANY
-                let k: usize = self.current.text.parse().unwrap_or(1);
-                self.advance(); // consume k
-                return Ok(Some(PathSearchPrefix::AnyK(k)));
-            }
-            if next == TokenKind::LParen {
-                // ANY (pattern...) - just ANY prefix
-                self.advance(); // consume ANY
-                return Ok(Some(PathSearchPrefix::Any));
-            }
-        }
-        if self.current.kind == TokenKind::Shortest {
-            self.advance(); // consume SHORTEST
-            if self.current.kind == TokenKind::Integer {
-                let k: usize = self.current.text.parse().unwrap_or(1);
-                self.advance(); // consume k
-                if self.current.kind == TokenKind::Groups {
-                    self.advance(); // consume GROUPS
-                    return Ok(Some(PathSearchPrefix::ShortestKGroups(k)));
-                }
-                return Ok(Some(PathSearchPrefix::ShortestK(k)));
-            }
-            // SHORTEST without k: treat as SHORTEST 1
-            return Ok(Some(PathSearchPrefix::ShortestK(1)));
-        }
-        Ok(None)
+        self.advance();
+        Some(mode)
     }
 
-    /// Parses a pattern with optional alias and path function.
-    /// Supports: `p = shortestPath((a)-[*]-(b))` and `p = (a)-[*]-(b)` and `(a)-[*]-(b)`
+    /// Parses an optional path pattern prefix: which paths to keep, and the path mode.
+    ///
+    /// ```text
+    /// ALL | ANY [k] | ALL SHORTEST | ANY SHORTEST | SHORTEST [k]   [mode] [PATH | PATHS]
+    /// SHORTEST [k]                                                 [mode] [PATH | PATHS] GROUP | GROUPS
+    /// ```
+    fn parse_path_prefix(&mut self) -> Result<(Option<PathSearchPrefix>, Option<PathMode>)> {
+        let prefix = self.parse_path_search_prefix()?;
+        let mode = self.parse_path_mode();
+        if prefix.is_none() && mode.is_none() {
+            return Ok((None, None));
+        }
+        if self.is_identifier()
+            && ["PATH", "PATHS"]
+                .iter()
+                .any(|mot| self.get_identifier_name().eq_ignore_ascii_case(mot))
+            && self.peek_kind() != TokenKind::Eq
+        {
+            self.advance();
+        }
+        let prefix = match prefix {
+            Some(PathSearchPrefix::ShortestK(k))
+                if matches!(self.current.kind, TokenKind::Group | TokenKind::Groups) =>
+            {
+                self.advance();
+                Some(PathSearchPrefix::ShortestKGroups(k))
+            }
+            autre => autre,
+        };
+        Ok((prefix, mode))
+    }
+
+    /// Parses an optional path search prefix before patterns. Followed by `=`, `ANY` and `ALL`
+    /// name a path.
+    fn parse_path_search_prefix(&mut self) -> Result<Option<PathSearchPrefix>> {
+        let tous = self.current.kind == TokenKind::All;
+        let un = self.is_identifier() && self.get_identifier_name().eq_ignore_ascii_case("ANY");
+        if self.current.kind == TokenKind::Shortest {
+            if self.peek_kind() == TokenKind::Eq {
+                return Ok(None);
+            }
+            self.advance();
+            // SHORTEST without k: treat as SHORTEST 1
+            let k = self.parse_path_count()?.unwrap_or(1);
+            return Ok(Some(PathSearchPrefix::ShortestK(k)));
+        }
+        if !(tous || un) || self.peek_kind() == TokenKind::Eq {
+            return Ok(None);
+        }
+        self.advance();
+        if self.current.kind == TokenKind::Shortest {
+            self.advance();
+            return Ok(Some(if tous {
+                PathSearchPrefix::AllShortest
+            } else {
+                PathSearchPrefix::AnyShortest
+            }));
+        }
+        if tous {
+            return Ok(Some(PathSearchPrefix::All));
+        }
+        let k = self.parse_path_count()?;
+        Ok(Some(
+            k.map_or(PathSearchPrefix::Any, PathSearchPrefix::AnyK),
+        ))
+    }
+
+    /// Parses the optional number of paths, or of path lengths, of a search prefix.
+    fn parse_path_count(&mut self) -> Result<Option<usize>> {
+        if self.current.kind != TokenKind::Integer {
+            return Ok(None);
+        }
+        match self.current.text.parse::<usize>() {
+            Ok(k) if k > 0 => {
+                self.advance();
+                Ok(Some(k))
+            }
+            _ => Err(self.error("Expected a number of paths of at least 1")),
+        }
+    }
+
+    /// Parses a pattern with its optional alias, prefix and path function:
+    /// `p = shortestPath((a)-[*]-(b))`, `p = ANY SHORTEST (a)-[*]-(b)`, `(a)-[*]-(b)`.
+    ///
+    /// The alias is also accepted after the prefix: `ANY SHORTEST p = (a)-[*]-(b)`.
     fn parse_aliased_pattern(&mut self) -> Result<AliasedPattern> {
-        let mut alias = None;
+        let mut alias = self.parse_path_alias();
+        let (search_prefix, path_mode) = self.parse_path_prefix()?;
+        if alias.is_none() {
+            alias = self.parse_path_alias();
+        }
+
+        // Check for path function: shortestPath(...) or allShortestPaths(...)
         let mut path_function = None;
-
-        // Check for pattern alias: identifier = ...
-        if self.is_identifier() && self.peek_kind() == TokenKind::Eq {
-            alias = Some(self.get_identifier_name());
-            self.advance(); // consume identifier
-            self.advance(); // consume =
-
-            // Check for path function: shortestPath(...) or allShortestPaths(...)
-            if self.is_identifier() {
-                let func_name = self.get_identifier_name().to_lowercase();
-                if func_name == "shortestpath" {
-                    path_function = Some(PathFunction::ShortestPath);
-                    self.advance(); // consume function name
-                    self.expect(TokenKind::LParen)?;
-                } else if func_name == "allshortestpaths" {
-                    path_function = Some(PathFunction::AllShortestPaths);
-                    self.advance(); // consume function name
-                    self.expect(TokenKind::LParen)?;
-                }
+        if alias.is_some() && self.is_identifier() {
+            path_function = match self.get_identifier_name().to_lowercase().as_str() {
+                "shortestpath" => Some(PathFunction::ShortestPath),
+                "allshortestpaths" => Some(PathFunction::AllShortestPaths),
+                _ => None,
+            };
+            if path_function.is_some() {
+                self.advance(); // consume function name
+                self.expect(TokenKind::LParen)?;
             }
         }
 
@@ -1688,9 +1712,22 @@ impl<'a> Parser<'a> {
         Ok(AliasedPattern {
             alias,
             path_function,
+            search_prefix,
+            path_mode,
             keep,
             pattern,
         })
+    }
+
+    /// Parses the name a path is given: `p =`.
+    fn parse_path_alias(&mut self) -> Option<String> {
+        if !self.is_identifier() || self.peek_kind() != TokenKind::Eq {
+            return None;
+        }
+        let alias = self.get_identifier_name();
+        self.advance(); // consume identifier
+        self.advance(); // consume =
+        Some(alias)
     }
 
     fn parse_with_clause(&mut self) -> Result<WithClause> {
@@ -1848,25 +1885,7 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::LParen)?;
 
         // G049: Check for optional path mode prefix (WALK, TRAIL, SIMPLE, ACYCLIC)
-        let path_mode = match self.current.kind {
-            TokenKind::Walk => {
-                self.advance();
-                Some(PathMode::Walk)
-            }
-            TokenKind::Trail => {
-                self.advance();
-                Some(PathMode::Trail)
-            }
-            TokenKind::Simple => {
-                self.advance();
-                Some(PathMode::Simple)
-            }
-            TokenKind::Acyclic => {
-                self.advance();
-                Some(PathMode::Acyclic)
-            }
-            _ => None,
-        };
+        let path_mode = self.parse_path_mode();
 
         // G048: Check for subpath variable declaration: `name = pattern`
         // We detect this by checking if the current token is an identifier
@@ -4393,6 +4412,8 @@ impl<'a> Parser<'a> {
                     patterns: vec![AliasedPattern {
                         alias: None,
                         path_function: None,
+                        search_prefix: None,
+                        path_mode: None,
                         keep: None,
                         pattern,
                     }],
@@ -8078,6 +8099,116 @@ mod tests {
         } else {
             panic!("Expected Query statement");
         }
+    }
+
+    /// Les motifs du `MATCH` de `requete` : nom, préfixe et mode de chacun.
+    fn prefixes(
+        requete: &str,
+    ) -> Result<Vec<(Option<String>, Option<PathSearchPrefix>, Option<PathMode>)>> {
+        let Statement::Query(q) = Parser::new(requete).parse()? else {
+            panic!("{requete}");
+        };
+        Ok((q.match_clauses[0].patterns.iter())
+            .map(|motif| {
+                (
+                    motif.alias.clone(),
+                    motif.search_prefix.clone(),
+                    motif.path_mode,
+                )
+            })
+            .collect())
+    }
+
+    #[test]
+    fn test_parse_path_prefixes() {
+        use PathSearchPrefix as P;
+        for (texte, prefixe, mode) in [
+            ("", None, None),
+            ("ALL", Some(P::All), None),
+            ("ANY", Some(P::Any), None),
+            ("any 3", Some(P::AnyK(3)), None),
+            ("ALL SHORTEST", Some(P::AllShortest), None),
+            ("ANY SHORTEST", Some(P::AnyShortest), None),
+            ("SHORTEST", Some(P::ShortestK(1)), None),
+            ("SHORTEST 2", Some(P::ShortestK(2)), None),
+            ("SHORTEST 2 GROUPS", Some(P::ShortestKGroups(2)), None),
+            ("SHORTEST GROUP", Some(P::ShortestKGroups(1)), None),
+            ("ANY PATH", Some(P::Any), None),
+            ("ALL SHORTEST PATHS", Some(P::AllShortest), None),
+            (
+                "SHORTEST 2 SIMPLE PATHS GROUP",
+                Some(P::ShortestKGroups(2)),
+                Some(PathMode::Simple),
+            ),
+            (
+                "ANY SHORTEST TRAIL",
+                Some(P::AnyShortest),
+                Some(PathMode::Trail),
+            ),
+        ] {
+            // Après le nom du chemin, comme dans la norme.
+            let requete = format!("MATCH p = {texte} (a)-[:R*]->(b) RETURN p");
+            let attendu = (Some("p".to_string()), prefixe.clone(), mode);
+            assert_eq!(prefixes(&requete).unwrap(), [attendu], "{requete}");
+            // Devant lui, ou sans nom. Le mode est alors celui de la clause.
+            for (motif, nom) in [("p = (a)", Some("p".to_string())), ("(a)", None)] {
+                let requete = format!("MATCH {texte} {motif}-[:R*]->(b) RETURN a");
+                let attendu = (nom, prefixe.clone(), None);
+                assert_eq!(prefixes(&requete).unwrap(), [attendu], "{requete}");
+                let Statement::Query(q) = Parser::new(&requete).parse().unwrap() else {
+                    panic!("{requete}");
+                };
+                assert_eq!(q.match_clauses[0].path_mode, mode, "{requete}");
+            }
+        }
+    }
+
+    /// Un préfixe ne vaut que pour son motif, où qu'il soit dans la liste.
+    #[test]
+    fn test_parse_path_prefix_belongs_to_its_pattern() {
+        use PathSearchPrefix as P;
+        let requete = "MATCH ANY SHORTEST (a)-[*]->(b), (b)-[:R]->(c), \
+                       q = SHORTEST 2 WALK (c)-[*]->(d), ANY r = (d)-[*]->(e) RETURN a";
+        let attendus = [
+            (None, Some(P::AnyShortest), None),
+            (None, None, None),
+            (
+                Some("q".to_string()),
+                Some(P::ShortestK(2)),
+                Some(PathMode::Walk),
+            ),
+            (Some("r".to_string()), Some(P::Any), None),
+        ];
+        assert_eq!(prefixes(requete).unwrap(), attendus);
+    }
+
+    /// Suivi de `=`, un mot du préfixe nomme le chemin.
+    #[test]
+    fn test_parse_path_prefix_words_name_a_path() {
+        for nom in ["any", "all", "path", "paths"] {
+            for debut in ["", "ANY SHORTEST "] {
+                let requete = format!("MATCH {debut}{nom} = (a)-[:R*]->(b) RETURN a");
+                let motifs = prefixes(&requete).unwrap();
+                assert_eq!(motifs[0].0.as_deref(), Some(nom), "{requete}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_parse_path_prefix_errors() {
+        for (prefixe, message) in [
+            ("SHORTEST 0", "at least 1"),
+            ("ANY 0", "at least 1"),
+            ("ANY 99999999999999999999999", "at least 1"),
+            ("ANY SHORTEST p = SHORTEST 2", "found two"),
+            ("simple =", "Expected LParen"),
+        ] {
+            let requete = format!("MATCH {prefixe} (a)-[:R*]->(b) RETURN a");
+            let erreur = prefixes(&requete).unwrap_err().to_string();
+            assert!(erreur.contains(message), "{requete} : {erreur}");
+        }
+        let deux = "MATCH ANY p = (a)-[*]->(b), ANY q = (b)-[*]->(c) RETURN a";
+        assert!(prefixes(deux).is_ok());
     }
 
     #[test]

@@ -29,7 +29,7 @@ use obrain_common::types::{EdgeId, EpochId, LogicalType, NodeId, TransactionId, 
 use obrain_common::utils::cancel::{self, CancelToken};
 use obrain_core::execution::chunk::DataChunkBuilder;
 use obrain_core::execution::operators::{
-    Operator, OperatorError, OperatorResult, ShortestPathOperator,
+    ExecutionPathMode as PathMode, Operator, OperatorError, OperatorResult, ShortestPathOperator,
 };
 use obrain_core::graph::traits::GraphStoreMut;
 use obrain_core::graph::{Direction, GraphStore};
@@ -76,13 +76,17 @@ fn fresh_store() -> Arc<SubstrateStore> {
     Arc::new(SubstrateStore::open_tempfile().unwrap())
 }
 
-/// Ce que cherche un test : types, direction, longueurs, un chemin ou tous.
-#[derive(Clone)]
+/// Ce que cherche un test : types, direction, longueurs, combien de chemins, ou de longueurs
+/// s'il les veut tous, et ce qu'un chemin peut reprendre.
+#[derive(Clone, Debug)]
 struct Motif {
     types: Vec<String>,
     direction: Direction,
     longueurs: (u32, Option<u32>),
     tous: bool,
+    combien: usize,
+    mode: PathMode,
+    boucles: bool,
 }
 
 impl Motif {
@@ -93,6 +97,9 @@ impl Motif {
             direction: Direction::Outgoing,
             longueurs: (1, None),
             tous: false,
+            combien: 1,
+            mode: PathMode::Trail,
+            boucles: false,
         }
     }
 
@@ -110,6 +117,9 @@ impl Motif {
             self.direction,
         )
         .with_all_paths(self.tous)
+        .with_count(self.combien)
+        .with_path_mode(self.mode)
+        .with_cycles(self.boucles)
         .with_hops(self.longueurs.0, self.longueurs.1)
     }
 }
@@ -392,7 +402,7 @@ fn les_memes_chemins_qu_une_recherche_sans_astuce() {
                         types: types.clone(),
                         direction,
                         longueurs: (1, max),
-                        tous: false,
+                        ..Motif::sortant()
                     };
                     let tous = Motif {
                         tous: true,
@@ -422,4 +432,210 @@ fn les_memes_chemins_qu_une_recherche_sans_astuce() {
         }
     }
     assert!(chemins_vus > 5_000, "trop peu de chemins : {chemins_vus}");
+}
+
+/// Une relation : départ, arrivée, type, identifiant.
+type Relation<'a> = (NodeId, NodeId, &'a str, EdgeId);
+
+/// Tous les chemins du motif de `source` à `cible`, sans astuce, du plus court au plus long :
+/// chaque relation est essayée après chaque début de chemin.
+fn tous_sans_astuce(
+    relations: &[Relation<'_>],
+    motif: &Motif,
+    source: NodeId,
+    cible: NodeId,
+) -> Vec<Vec<EdgeId>> {
+    let (min, max) = motif.longueurs;
+    let mut trouves = Vec::new();
+    let mut debuts = vec![(vec![source], Vec::new())];
+    while let Some((noeuds, chemin)) = debuts.pop() {
+        let ici = *noeuds.last().unwrap();
+        if ici == cible && chemin.len() >= min as usize {
+            trouves.push(chemin.clone());
+        }
+        let fini = motif.mode == PathMode::Simple && !chemin.is_empty() && ici == source;
+        if fini || max.is_some_and(|max| chemin.len() == max as usize) {
+            continue;
+        }
+        for &(de, vers, _, arete) in relations {
+            let sortante = motif.direction != Direction::Incoming && de == ici;
+            let entrante = motif.direction != Direction::Outgoing && vers == ici;
+            // Une boucle n'est qu'une relation, dans les deux sens.
+            let voisin = match (sortante, entrante) {
+                (true, _) => vers,
+                (false, true) => de,
+                (false, false) => continue,
+            };
+            let permis = match motif.mode {
+                PathMode::Walk => true,
+                PathMode::Trail => !chemin.contains(&arete),
+                PathMode::Simple => voisin == source || !noeuds.contains(&voisin),
+                PathMode::Acyclic => !noeuds.contains(&voisin),
+            };
+            if permis {
+                let (mut noeuds, mut chemin) = (noeuds.clone(), chemin.clone());
+                noeuds.push(voisin);
+                chemin.push(arete);
+                debuts.push((noeuds, chemin));
+            }
+        }
+    }
+    trouves.sort_by_key(|chemin| (chemin.len(), chemin.clone()));
+    trouves
+}
+
+/// Ce que `motif` garde de ces chemins : les longueurs des `combien` plus courts, ou les chemins
+/// des `combien` plus petites longueurs.
+fn verifier_la_selection(motif: &Motif, tous: &[Vec<EdgeId>], rendus: &[Vec<EdgeId>]) {
+    let longueurs = |chemins: &[Vec<EdgeId>]| chemins.iter().map(Vec::len).collect::<Vec<_>>();
+    let mut differentes = longueurs(tous);
+    differentes.dedup();
+    let attendus: Vec<Vec<EdgeId>> = if motif.tous {
+        let derniere = differentes.iter().take(motif.combien).last();
+        (tous.iter())
+            .filter(|chemin| derniere.is_some_and(|max| chemin.len() <= *max))
+            .cloned()
+            .collect()
+    } else {
+        tous.iter().take(motif.combien).cloned().collect()
+    };
+    // Du plus court au plus long, et tous différents.
+    assert_eq!(longueurs(rendus), longueurs(&attendus), "{motif:?}");
+    let mut ranges = rendus.to_vec();
+    ranges.sort_by_key(|chemin| (chemin.len(), chemin.clone()));
+    ranges.dedup();
+    assert_eq!(
+        ranges.len(),
+        rendus.len(),
+        "{motif:?} : un chemin deux fois"
+    );
+    if motif.tous {
+        assert_eq!(ranges, attendus, "{motif:?}");
+    }
+    assert!(
+        ranges.iter().all(|chemin| tous.contains(chemin)),
+        "{motif:?}"
+    );
+}
+
+/// Dans tous les modes, avec ou sans direction, et pour un nœud vers lui-même : les chemins
+/// gardés sont ceux qu'on choisirait dans la liste de tous.
+#[test]
+fn les_plus_courts_de_la_liste_de_tous_les_chemins() {
+    let mut tirage = Tirage(20_261_223);
+    let (mut cas, mut gardes) = (0, 0);
+    for _ in 0..40 {
+        let store = fresh_store();
+        let n = 2 + tirage.sous(4);
+        let noeuds: Vec<NodeId> = (0..n).map(|_| store.create_node(&["Node"])).collect();
+        let relations: Vec<Relation<'_>> = (0..n + tirage.sous(4))
+            .map(|_| {
+                let (de, vers) = (noeuds[tirage.sous(n)], noeuds[tirage.sous(n)]);
+                (de, vers, "R", store.create_edge(de, vers, "R"))
+            })
+            .collect();
+        for direction in [
+            Direction::Outgoing,
+            Direction::Incoming,
+            Direction::Undirected,
+        ] {
+            for (mode, max) in [
+                (PathMode::Trail, None),
+                (PathMode::Trail, Some(3)),
+                (PathMode::Simple, None),
+                (PathMode::Acyclic, None),
+                (PathMode::Walk, Some(4)),
+            ] {
+                for min in [0, 1, 2] {
+                    let motif = Motif {
+                        direction,
+                        longueurs: (min, max),
+                        mode,
+                        boucles: true,
+                        ..Motif::sortant()
+                    };
+                    let source = noeuds[tirage.sous(n)];
+                    let cible = noeuds[tirage.sous(n)];
+                    let tous = tous_sans_astuce(&relations, &motif, source, cible);
+                    for combien in [1, 2, 3, 7, 1_000] {
+                        for par_longueur in [false, true] {
+                            let motif = Motif {
+                                combien,
+                                tous: par_longueur,
+                                ..motif.clone()
+                            };
+                            let mut op = motif.operateur(&store, un_lot(&[(source, cible)]));
+                            let rendus: Vec<Vec<EdgeId>> = (lignes(&mut op).into_iter())
+                                .map(|(_, _, _, aretes)| aretes)
+                                .collect();
+                            verifier_la_selection(&motif, &tous, &rendus);
+                            cas += 1;
+                            gardes += rendus.len();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        cas > 15_000 && gardes > 50_000,
+        "{cas} cas, {gardes} chemins"
+    );
+}
+
+/// Un graphe où chaque nœud a trente voisins : les chemins commencés sont bien plus nombreux que
+/// la limite, mais seuls ceux qui arrivent comptent.
+#[test]
+fn un_graphe_dense_ne_se_parcourt_pas_en_entier() {
+    let store = fresh_store();
+    let noeuds: Vec<NodeId> = (0..31).map(|_| store.create_node(&["Node"])).collect();
+    for &a in &noeuds {
+        for &b in &noeuds {
+            if a != b {
+                store.create_edge(a, b, "R");
+            }
+        }
+    }
+    let isole = store.create_node(&["Node"]);
+    let pont = store.create_edge(noeuds[0], isole, "R");
+    for direction in [Direction::Outgoing, Direction::Undirected] {
+        let motif = Motif {
+            direction,
+            combien: 30,
+            ..Motif::sortant()
+        };
+        let couples = un_lot(&[(noeuds[1], isole), (isole, noeuds[1])]);
+        let mut op = motif
+            .operateur(&store, couples)
+            .with_path_limit(Some(2_000));
+        let rendus = lignes(&mut op);
+        let allers = rendus.iter().filter(|ligne| ligne.0 == noeuds[1]);
+        assert_eq!(allers.clone().count(), 30);
+        assert!(allers.clone().all(|ligne| ligne.3.last() == Some(&pont)));
+        // Le chemin de longueur 2, puis les 29 de longueur 3.
+        assert_eq!(allers.map(|ligne| ligne.3.len()).max(), Some(3));
+        let retours = rendus.len() - 30;
+        let attendus = usize::from(direction == Direction::Undirected) * 30;
+        assert_eq!(retours, attendus);
+    }
+}
+
+/// La limite arrête une énumération sans fin, et le dit.
+#[test]
+fn trop_de_chemins_est_une_erreur() {
+    let store = fresh_store();
+    let (noeuds, _) = chaine(&store, 2);
+    for _ in 0..50 {
+        store.create_edge(noeuds[0], noeuds[1], "NEXT");
+    }
+    let motif = Motif {
+        combien: 45,
+        ..Motif::sortant()
+    };
+    let couples = || un_lot(&[(noeuds[0], noeuds[1])]);
+    let mut libre = motif.operateur(&store, couples()).with_path_limit(None);
+    assert_eq!(lignes(&mut libre).len(), 45);
+    let mut borne = motif.operateur(&store, couples()).with_path_limit(Some(20));
+    let erreur = borne.next().unwrap_err().to_string();
+    assert!(erreur.contains("plus de 20 chemins"), "{erreur}");
 }

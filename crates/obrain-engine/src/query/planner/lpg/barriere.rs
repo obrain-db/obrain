@@ -1303,7 +1303,9 @@ mod tests_conflits {
                 edge_types: types.iter().map(|t| (*t).to_string()).collect(),
                 direction: ExpandDirection::Outgoing,
                 path_alias: "p".into(),
+                edge_variable: None,
                 all_paths: false,
+                selection: Default::default(),
                 min_hops: 1,
                 max_hops: None,
             })

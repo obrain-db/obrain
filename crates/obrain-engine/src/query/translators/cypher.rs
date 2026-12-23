@@ -1116,7 +1116,9 @@ impl CypherTranslator {
             edge_types: rel.types.clone(),
             direction,
             path_alias: name.clone(),
+            edge_variable: rel.variable.clone(),
             all_paths: matches!(func, ast::PathFunction::AllShortestPaths),
+            selection: Default::default(),
             min_hops,
             max_hops,
         });
@@ -1126,13 +1128,14 @@ impl CypherTranslator {
             format!("_path_edges_{name}"),
             name.clone(),
         ];
+        let du_chemin = du_chemin.into_iter().chain(rel.variable.clone());
         let sous_plan = LogicalOperator::Project(ProjectOp {
             projections: du_chemin
                 .map(|colonne| Projection {
                     expression: LogicalExpression::Variable(colonne.clone()),
                     alias: Some(colonne),
                 })
-                .into(),
+                .collect(),
             input: Box::new(recherche),
             pass_through_input: false,
         });
@@ -1447,7 +1450,9 @@ impl CypherTranslator {
                 ast::Direction::Undirected => ExpandDirection::Both,
             },
             path_alias: path_alias.to_string(),
+            edge_variable: rel.variable.clone(),
             all_paths: matches!(path_function, ast::PathFunction::AllShortestPaths),
+            selection: Default::default(),
             min_hops,
             max_hops,
         }))

@@ -13,9 +13,9 @@ use super::common::{
     AggregateItem, VariableKind, bornes_du_plus_court_chemin, bout_de_merge_sans_description,
     check_bound_kind, combine_with_and, distinguer_relations, fermer_foreach,
     finalize_aggregate_projection, is_aggregate_function, is_binary_set_function,
-    jouer_pour_ses_ecritures, ouvrir_foreach, refuser_actions_sur_chemin, to_aggregate_function,
-    unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter, wrap_limit, wrap_return,
-    wrap_skip, wrap_sort,
+    jouer_pour_ses_ecritures, motif_d_un_selecteur, ouvrir_foreach, refuser_actions_sur_chemin,
+    to_aggregate_function, unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter,
+    wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
 use super::ecritures::{Actions, CARTE, Ecriture};
 use super::motif_ecriture::{Liees, Relation};
@@ -31,8 +31,8 @@ use crate::query::plan::{
     ExceptOp, ExpandDirection, ExpandOp, HorizontalAggregateOp, IntersectOp, JoinCondition, JoinOp,
     JoinType, LeftJoinOp, LoadDataFormat, LoadDataOp, LogicalExpression, LogicalOperator,
     LogicalPlan, MergeOp, MergeRelationshipOp, NodeScanOp, NullsOrdering, OtherwiseOp,
-    ParameterScanOp, PathMode, ProcedureYield, ProjectOp, Projection, RemoveLabelOp, ReturnItem,
-    SetPropertyOp, ShortestPathOp, SortKey, SortOrder, UnaryOp, UnionOp, UnwindOp,
+    ParameterScanOp, PathMode, PathSelection, ProcedureYield, ProjectOp, Projection, RemoveLabelOp,
+    ReturnItem, SetPropertyOp, ShortestPathOp, SortKey, SortOrder, UnaryOp, UnionOp, UnwindOp,
 };
 #[cfg(test)]
 use crate::query::plan::{FilterOp, LimitOp, SkipOp};
@@ -1364,13 +1364,7 @@ impl GqlTranslator {
         // patterns.md : REPEATABLE ELEMENTS « relâche » l'unicité par défaut) :
         // aucune arête répétée dans un chemin (obrain#182). Les sauts simples
         // sont ramenés à Walk dans la traduction du motif (équivalent).
-        let mut path_mode = match match_clause.path_mode {
-            Some(ast::PathMode::Walk) => PathMode::Walk,
-            None => PathMode::Trail,
-            Some(ast::PathMode::Trail) => PathMode::Trail,
-            Some(ast::PathMode::Simple) => PathMode::Simple,
-            Some(ast::PathMode::Acyclic) => PathMode::Acyclic,
-        };
+        let mut path_mode = (match_clause.path_mode).map_or(PathMode::Trail, mode_de_parcours);
 
         // Match mode overrides path mode: DIFFERENT EDGES = Trail, REPEATABLE ELEMENTS = Walk
         if let Some(mode) = &match_clause.match_mode {
@@ -1379,17 +1373,6 @@ impl GqlTranslator {
                 ast::MatchMode::RepeatableElements => path_mode = PathMode::Walk,
             }
         }
-
-        // Search prefix determines whether we use shortest path operators
-        let use_shortest = matches!(
-            &match_clause.search_prefix,
-            Some(
-                ast::PathSearchPrefix::AnyShortest
-                    | ast::PathSearchPrefix::AllShortest
-                    | ast::PathSearchPrefix::ShortestK(_)
-                    | ast::PathSearchPrefix::ShortestKGroups(_)
-            )
-        );
 
         // Isomorphisme des relations DANS cette clause (obrain#182) : deux
         // relations à un saut d'un même MATCH sont distinctes, sauf mode
@@ -1442,40 +1425,30 @@ impl GqlTranslator {
             // partagées. Sans variable partagée : chaîné (produit).
             // Un plus court chemin réutilise ses deux bouts déjà liés. Traduit seul, il se
             // cherchait entre tous les nœuds (obrain#531).
-            let plus_court = use_shortest || aliased_pattern.path_function.is_some();
+            let path_mode = (aliased_pattern.path_mode).map_or(path_mode, mode_de_parcours);
+            let choix = choix_des_chemins(aliased_pattern, path_mode);
             let chainable = shared.is_empty()
-                || if plus_court {
+                || if choix.is_some() {
                     Self::partage_ses_seuls_bouts(&aliased_pattern.pattern, &shared)
                 } else {
                     Self::can_anchor(&aliased_pattern.pattern, &bound)
                 };
             let pattern_input = if chainable { plan.take() } else { None };
 
-            let pattern_plan = if let Some(path_function) = &aliased_pattern.path_function {
-                self.translate_shortest_path(
+            let pattern_plan = match choix {
+                Some((tous, selection)) => self.translate_shortest_path(
                     &aliased_pattern.pattern,
                     aliased_pattern.alias.as_deref(),
-                    *path_function,
+                    tous,
+                    selection,
                     pattern_input,
-                )?
-            } else if use_shortest {
-                let pf = match &match_clause.search_prefix {
-                    Some(ast::PathSearchPrefix::AllShortest) => ast::PathFunction::AllShortestPaths,
-                    _ => ast::PathFunction::ShortestPath,
-                };
-                self.translate_shortest_path(
-                    &aliased_pattern.pattern,
-                    aliased_pattern.alias.as_deref(),
-                    pf,
-                    pattern_input,
-                )?
-            } else {
-                self.translate_pattern_with_alias(
+                )?,
+                None => self.translate_pattern_with_alias(
                     &aliased_pattern.pattern,
                     pattern_input,
                     aliased_pattern.alias.as_deref(),
                     path_mode,
-                )?
+                )?,
             };
 
             if chainable {
@@ -1798,18 +1771,21 @@ impl GqlTranslator {
         partagees.iter().all(|nom| bouts.contains(&Some(nom)))
     }
 
-    /// Translates a shortestPath pattern into a logical operator.
+    /// Traduit un motif dont on ne garde que certains chemins : `shortestPath`, ou un préfixe.
+    /// `tous` et `selection` disent lesquels ([`choix_des_chemins`]).
     fn translate_shortest_path(
         &self,
         pattern: &ast::Pattern,
         alias: Option<&str>,
-        path_function: ast::PathFunction,
+        tous: bool,
+        selection: PathSelection,
         input: Option<LogicalOperator>,
     ) -> Result<LogicalOperator> {
         let ast::Pattern::Path(path) = pattern else {
+            // Un nœud seul, un motif entre parenthèses ou une alternative.
             return Err(Error::Query(QueryError::new(
                 QueryErrorKind::Semantic,
-                "shortestPath requires a simple path pattern",
+                "shortestPath requires a simple path pattern, and so do ANY and SHORTEST",
             )));
         };
         let (min_hops, max_hops) = match path.edges.first() {
@@ -1821,8 +1797,13 @@ impl GqlTranslator {
         let conditionnee = (path.edges.iter()).any(|edge| {
             !edge.properties.is_empty() || edge.where_clause.is_some() || edge.questioned
         });
-        let (min_hops, max_hops) =
-            bornes_du_plus_court_chemin(path.edges.len(), conditionnee, min_hops, max_hops)?;
+        let relations = path.edges.len();
+        let (min_hops, max_hops) = if selection.cycles {
+            motif_d_un_selecteur(relations, conditionnee)?;
+            (min_hops, max_hops)
+        } else {
+            bornes_du_plus_court_chemin(relations, conditionnee, min_hops, max_hops)?
+        };
         let edge = &path.edges[0];
         let nomme = |node: &ast::NodePattern| {
             let mut node = node.clone();
@@ -1851,8 +1832,10 @@ impl GqlTranslator {
                 ast::EdgeDirection::Incoming => ExpandDirection::Incoming,
                 ast::EdgeDirection::Undirected => ExpandDirection::Both,
             },
-            path_alias: alias.unwrap_or("_path").to_string(),
-            all_paths: matches!(path_function, ast::PathFunction::AllShortestPaths),
+            path_alias: alias.map_or_else(|| self.next_anon_var(), ToString::to_string),
+            edge_variable: edge.variable.clone(),
+            all_paths: tous,
+            selection,
             min_hops,
             max_hops,
         }))
@@ -1879,12 +1862,7 @@ impl GqlTranslator {
                 where_clause,
             } => {
                 // G049: Inner path mode overrides the outer path mode if set.
-                let effective_mode = inner_path_mode.as_ref().map_or(path_mode, |m| match m {
-                    ast::PathMode::Walk => PathMode::Walk,
-                    ast::PathMode::Trail => PathMode::Trail,
-                    ast::PathMode::Simple => PathMode::Simple,
-                    ast::PathMode::Acyclic => PathMode::Acyclic,
-                });
+                let effective_mode = inner_path_mode.map_or(path_mode, mode_de_parcours);
 
                 // G048: subpath_var takes precedence as path alias for the
                 // quantified pattern. Fall back to outer path_alias if not set.
@@ -2162,6 +2140,8 @@ impl GqlTranslator {
             patterns: vec![ast::AliasedPattern {
                 alias: None,
                 path_function: None,
+                search_prefix: None,
+                path_mode: None,
                 keep: None,
                 pattern: pattern.clone(),
             }],
@@ -2232,6 +2212,43 @@ impl GqlTranslator {
             Some(depart) => Ok(self.translate_query_depuis(&query, depart, false)?.root),
             None => Ok(seul),
         }
+    }
+}
+
+/// Les chemins qu'un motif garde, s'il ne les garde pas tous : tous ceux des longueurs gardées
+/// ou non, et la sélection.
+///
+/// `ANY` et `ANY k` laissent le choix des chemins : ce sont les plus courts.
+fn choix_des_chemins(
+    motif: &ast::AliasedPattern,
+    path_mode: PathMode,
+) -> Option<(bool, PathSelection)> {
+    use ast::PathSearchPrefix as Prefixe;
+    if let Some(fonction) = motif.path_function {
+        let tous = fonction == ast::PathFunction::AllShortestPaths;
+        return Some((tous, PathSelection::default()));
+    }
+    let (tous, count) = match motif.search_prefix.as_ref()? {
+        Prefixe::All => return None,
+        Prefixe::Any | Prefixe::AnyShortest => (false, 1),
+        Prefixe::AllShortest => (true, 1),
+        Prefixe::AnyK(k) | Prefixe::ShortestK(k) => (false, *k),
+        Prefixe::ShortestKGroups(k) => (true, *k),
+    };
+    let selection = PathSelection {
+        count,
+        path_mode,
+        cycles: true,
+    };
+    Some((tous, selection))
+}
+
+fn mode_de_parcours(mode: ast::PathMode) -> PathMode {
+    match mode {
+        ast::PathMode::Walk => PathMode::Walk,
+        ast::PathMode::Trail => PathMode::Trail,
+        ast::PathMode::Simple => PathMode::Simple,
+        ast::PathMode::Acyclic => PathMode::Acyclic,
     }
 }
 

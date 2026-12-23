@@ -678,6 +678,20 @@ désigne pas, sans erreur. `labels(x)`, `keys(x)`, `properties(x)`, `type(x)` et
   une carte vide.
 - **Corrigé** : `ORDER BY` lit après toutes les écritures qui précèdent sa clause (#522).
 
+### GQL : `ANY`, `SHORTEST k` et leurs groupes rendent le bon nombre de chemins (obrain#569)
+
+- **Corrigé** : `ANY` et `ANY k` rendaient tous les chemins, et `SHORTEST k`, `SHORTEST k GROUPS`
+  un seul. Chacun choisit maintenant ses chemins pour chaque couple de bouts.
+- **Ajouté** : `MATCH p = ANY SHORTEST (a)-[:R*]->(b)`, la forme de la norme et de la
+  documentation ; un mode (`SHORTEST 2 SIMPLE`), `PATHS` et `GROUP` après un préfixe ; une longueur
+  minimale (`ANY (a)-[:R*3..]->(b)`).
+- **Corrigé, Cypher et GQL** : `-[r:R*]->` lie `r` aussi sous un préfixe et dans `shortestPath`.
+- **Corrigé, optimiseur** : `MATCH p = shortestPath((a:P)-[*]->(b:P)) WHERE a.nom = 'x'` filtre `a`
+  avant la recherche, et non après avoir relié tous les nœuds deux à deux.
+- **Changement visible** : un préfixe ne vaut que pour son motif, plus pour toute la clause. `ANY`
+  sur un motif à plusieurs relations est refusé, au lieu d'être laissé de côté. Sous `ANY SHORTEST`
+  et `ALL SHORTEST`, un nœud est relié à lui-même par une boucle du graphe, comme sans préfixe.
+
 ### Atomicité des propriétés sous `kill -9` (obrain#164)
 
 - Un `SET` / `REMOVE` sur un nœud ou une arête EXISTANT, fait dans une

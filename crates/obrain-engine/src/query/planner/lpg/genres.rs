@@ -442,6 +442,14 @@ fn collecter(op: &LogicalOperator, importes: &Noms, noms: &mut Noms) {
         LO::ShortestPath(recherche) => {
             collecter(&recherche.input, importes, noms);
             noms.insert(recherche.path_alias.clone(), Genre::Chemin);
+            if let Some(relation) = &recherche.edge_variable {
+                let genre = if recherche.une_seule_relation() {
+                    Genre::Arete
+                } else {
+                    Genre::Arete.en_liste()
+                };
+                noms.insert(relation.clone(), genre);
+            }
         }
         LO::Unwind(deroule) => {
             collecter(&deroule.input, importes, noms);

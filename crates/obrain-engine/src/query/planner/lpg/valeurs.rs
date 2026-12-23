@@ -106,6 +106,7 @@ impl<'a> Releve<'a> {
             }
             Lo::ShortestPath(chemin) => {
                 self.chemins.insert(&chemin.path_alias);
+                self.chemins.extend(chemin.edge_variable.as_deref());
             }
             _ => {}
         }

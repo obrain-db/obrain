@@ -1255,9 +1255,14 @@ impl LogicalOperator {
                 op.right.fmt_tree(out, depth + 1);
             }
             Self::ShortestPath(op) => {
+                let garde = match (op.selection.count, op.all_paths) {
+                    (1, _) => String::new(),
+                    (n, false) => format!(", {n} paths"),
+                    (n, true) => format!(", {n} lengths"),
+                };
                 let _ = writeln!(
                     out,
-                    "{indent}ShortestPath ({from} -> {to})",
+                    "{indent}ShortestPath ({from} -> {to}{garde})",
                     from = op.source_var,
                     to = op.target_var
                 );
@@ -2274,12 +2279,49 @@ pub struct ShortestPathOp {
     pub direction: ExpandDirection,
     /// Variable name to bind the path result.
     pub path_alias: String,
-    /// Whether to find all shortest paths (vs. just one).
+    /// La variable de relation du motif : la liste des relations du chemin, ou la relation d'un
+    /// motif sans longueur variable.
+    pub edge_variable: Option<String>,
+    /// Whether to keep every path of a kept length (vs. just enough of them).
     pub all_paths: bool,
-    /// Longueur minimale du chemin : 0 ou 1.
+    /// Ce qu'on garde, au-delà d'un seul plus court chemin.
+    pub selection: PathSelection,
+    /// Longueur minimale du chemin.
     pub min_hops: u32,
     /// Longueur maximale (`None` : pas de borne).
     pub max_hops: Option<u32>,
+}
+
+impl ShortestPathOp {
+    /// Le motif n'a qu'une relation, sans longueur variable : sa variable est cette relation, et
+    /// non une liste.
+    pub(crate) fn une_seule_relation(&self) -> bool {
+        self.min_hops == 1 && self.max_hops == Some(1)
+    }
+}
+
+/// Ce que garde un plus court chemin entre deux nœuds. Par défaut, un seul chemin : c'est
+/// `shortestPath`. Les préfixes de GQL en gardent plus (`SHORTEST 3`, `ANY 2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathSelection {
+    /// Combien de chemins, du plus court au plus long. Avec `all_paths`, combien de longueurs
+    /// différentes.
+    pub count: usize,
+    /// Ce qu'un chemin peut reprendre.
+    pub path_mode: PathMode,
+    /// Un nœud est relié à lui-même par une boucle du graphe, comme dans tout motif, et non par
+    /// le seul chemin vide.
+    pub cycles: bool,
+}
+
+impl Default for PathSelection {
+    fn default() -> Self {
+        Self {
+            count: 1,
+            path_mode: PathMode::Trail,
+            cycles: false,
+        }
+    }
 }
 
 // ==================== SPARQL Update Operators ====================
