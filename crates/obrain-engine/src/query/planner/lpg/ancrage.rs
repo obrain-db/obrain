@@ -12,9 +12,9 @@
 //! départ écrit n'est quitté que pour un départ qui lit nettement moins, ou qui ne peut pas
 //! coûter cher quand lui le peut. La réponse ne change pas, seul le chemin pour l'obtenir.
 //!
-//! `OBRAIN_DEPART=0` garde le départ écrit ; `OBRAIN_DEPART=1` le quitte dès qu'un autre nœud est
-//! fixé, fond chaque jointure et coupe chaque motif, quoi qu'il en coûte. Les tests s'en servent
-//! pour comparer les plans.
+//! `OBRAIN_DEPART=0` garde le départ écrit. Les tests comparent les plans par deux autres valeurs,
+//! qui fondent chaque jointure et coupent chaque motif, quoi qu'il en coûte : `1` part toujours
+//! d'un autre nœud fixé, `2` du départ écrit.
 
 use std::collections::HashSet;
 
@@ -47,6 +47,7 @@ const MOYEU: u128 = 64;
 enum Reglage {
     Ecrit,
     Autre,
+    Coupe,
     Choisir,
 }
 
@@ -55,12 +56,13 @@ impl Reglage {
         match std::env::var("OBRAIN_DEPART").as_deref() {
             Ok("0") => Self::Ecrit,
             Ok("1") => Self::Autre,
+            Ok("2") => Self::Coupe,
             _ => Self::Choisir,
         }
     }
 
     fn force(self) -> bool {
-        self == Self::Autre
+        matches!(self, Self::Autre | Self::Coupe)
     }
 }
 
@@ -662,10 +664,10 @@ impl super::Planner {
             None
         } else {
             self.chercher(&mut situation, &dehors, autour, true);
-            let choisi = if reglage.force() {
-                candidats.last().copied()
-            } else {
-                self.choisir(&mut situation, &candidats, &dehors, autour)
+            let choisi = match reglage {
+                Reglage::Autre => candidats.last().copied(),
+                Reglage::Coupe => None,
+                _ => self.choisir(&mut situation, &candidats, &dehors, autour),
             };
             let depuis = choisi.unwrap_or(depart);
             let coupe = self.finir_par_le_moyeu(&situation, depuis, &dehors, autour);
@@ -1349,7 +1351,7 @@ impl super::Planner {
             let lecture = self.lecture(&situation, autre);
             let mieux = match reglage {
                 Reglage::Ecrit => false,
-                Reglage::Autre => true,
+                Reglage::Autre | Reglage::Coupe => true,
                 Reglage::Choisir => lecture.vaut_mieux_que(par_ligne, par_ligne.attendue.min(PEU)),
             };
             if autre != ancre && mieux {

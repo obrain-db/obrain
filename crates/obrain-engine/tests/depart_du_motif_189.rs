@@ -37,11 +37,13 @@ fn seul() -> Seul {
 }
 
 /// `OBRAIN_DEPART`, et `OBRAIN_OPTIONAL_CORRELE`.
-const REGLAGES: [(Option<&str>, Option<&str>); 5] = [
+const REGLAGES: [(Option<&str>, Option<&str>); 7] = [
     (Some("0"), Some("0")),
     (Some("1"), Some("0")),
     (Some("1"), Some("1")),
     (Some("0"), Some("1")),
+    (Some("2"), Some("0")),
+    (Some("2"), Some("1")),
     (None, None),
 ];
 
