@@ -363,7 +363,7 @@ impl VariableLengthExpandOperator {
     /// exactement celui des chemins qui finissent sur la cible : le filtre
     /// d'egalite en aval reste correct et devient une no-op.
     ///
-    /// Sans effet en direction `Both` ni avec un registre multi-bases.
+    /// Sans effet sur un motif sans direction, ni avec un registre multi-bases.
     #[must_use]
     pub fn with_target_column(mut self, column: usize) -> Self {
         self.target_column = Some(column);
@@ -700,7 +700,7 @@ impl VariableLengthExpandOperator {
         let reverse = match self.direction {
             Direction::Outgoing => Direction::Incoming,
             Direction::Incoming => Direction::Outgoing,
-            Direction::Both => return None,
+            Direction::Both | Direction::Undirected => return None,
         };
         if self.session_context.base_registry.is_some() {
             return None;

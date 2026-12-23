@@ -22,15 +22,20 @@ pub use traits::{EXTERNAL_EDGE_ID_BIT, ExternalEdge, GraphStore, GraphStoreMut};
 ///
 /// Most graph operations need to specify direction. Use [`Outgoing`](Self::Outgoing)
 /// when you care about relationships *from* a node, [`Incoming`](Self::Incoming) for
-/// relationships *to* a node, and [`Both`](Self::Both) when direction doesn't matter.
+/// relationships *to* a node, and [`Undirected`](Self::Undirected) or [`Both`](Self::Both)
+/// when direction doesn't matter. They only differ on an edge from a node to itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Direction {
     /// Follow outgoing edges (A)-\[r\]->(B) from A's perspective.
     Outgoing,
     /// Follow incoming edges (A)<-\[r\]-(B) from A's perspective.
     Incoming,
-    /// Follow edges in either direction - treat the graph as undirected.
+    /// Follow outgoing edges, then incoming ones. An edge from a node to itself is both: it
+    /// comes twice, as in Gremlin's `both()`.
     Both,
+    /// Follow every edge once, whichever way it points. This is what an undirected pattern
+    /// (A)-\[r\]-(B) matches.
+    Undirected,
 }
 
 impl Direction {
@@ -42,7 +47,7 @@ impl Direction {
         match self {
             Direction::Outgoing => Direction::Incoming,
             Direction::Incoming => Direction::Outgoing,
-            Direction::Both => Direction::Both,
+            Direction::Both | Direction::Undirected => self,
         }
     }
 }

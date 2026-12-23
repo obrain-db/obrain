@@ -1,8 +1,8 @@
 //! Expression conversion from logical to physical representations.
 
 use super::{
-    Direction, Error, ExpandDirection, FilterExpression, LogicalExpression, LogicalOperator,
-    Result, convert_binary_op, convert_unary_op,
+    Error, FilterExpression, LogicalExpression, LogicalOperator, Result, convert_binary_op,
+    convert_unary_op,
 };
 use obrain_common::utils::error::{QueryError, QueryErrorKind};
 use obrain_core::execution::operators::SubqueryHop;
@@ -256,11 +256,7 @@ impl super::Planner {
         };
         Ok(SubqueryHop {
             start_var: saut.from_variable.clone(),
-            direction: match saut.direction {
-                ExpandDirection::Outgoing => Direction::Outgoing,
-                ExpandDirection::Incoming => Direction::Incoming,
-                ExpandDirection::Both => Direction::Both,
-            },
+            direction: self.sens(saut.direction),
             edge_types: saut.edge_types.clone(),
             end_var: saut.to_variable.clone(),
             edge_var: saut.edge_variable.clone(),

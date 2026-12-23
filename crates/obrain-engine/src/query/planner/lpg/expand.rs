@@ -1,9 +1,9 @@
 //! Relationship expansion and factorized chain planning.
 
 use super::{
-    Arc, Direction, Error, ExecutionPathMode, ExpandDirection, ExpandOp, ExpandOperator,
-    ExpandStep, GraphStore, LazyFactorizedChainOperator, LogicalOperator, Operator, PathMode,
-    Result, VariableLengthExpandOperator,
+    Arc, Error, ExecutionPathMode, ExpandDirection, ExpandOp, ExpandOperator, ExpandStep,
+    GraphStore, LazyFactorizedChainOperator, LogicalOperator, Operator, PathMode, Result,
+    VariableLengthExpandOperator,
 };
 
 impl super::Planner {
@@ -39,11 +39,7 @@ impl super::Planner {
             })?;
 
         // Convert expand direction
-        let direction = match expand.direction {
-            ExpandDirection::Outgoing => Direction::Outgoing,
-            ExpandDirection::Incoming => Direction::Incoming,
-            ExpandDirection::Both => Direction::Both,
-        };
+        let direction = self.sens(expand.direction);
 
         // Check if this is a variable-length path
         let is_variable_length =
@@ -91,7 +87,7 @@ impl super::Planner {
 
             // (obrain#189) Cible exacte deja liee : on guide l'expansion.
             if is_variable_length
-                && !matches!(direction, Direction::Both)
+                && expand.direction != ExpandDirection::Both
                 && let Some(column) =
                     target_variable.and_then(|v| columns_before.iter().position(|c| c == v))
             {
@@ -268,11 +264,7 @@ impl super::Planner {
             };
 
             // Convert direction
-            let direction = match expand.direction {
-                ExpandDirection::Outgoing => Direction::Outgoing,
-                ExpandDirection::Incoming => Direction::Incoming,
-                ExpandDirection::Both => Direction::Both,
-            };
+            let direction = self.sens(expand.direction);
 
             // Add expand step configuration
             steps.push(ExpandStep {

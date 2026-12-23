@@ -76,6 +76,9 @@ pub struct LogicalPlan {
     pub explain: bool,
     /// When true, execute the query and return per-operator runtime metrics.
     pub profile: bool,
+    /// When true, [`ExpandDirection::Both`] follows an edge from a node to itself both ways,
+    /// hence twice: Gremlin's `both()`. An undirected pattern matches it once.
+    pub loops_both_ways: bool,
 }
 
 impl LogicalPlan {
@@ -85,6 +88,7 @@ impl LogicalPlan {
             root,
             explain: false,
             profile: false,
+            loops_both_ways: false,
         }
     }
 
@@ -94,6 +98,7 @@ impl LogicalPlan {
             root,
             explain: true,
             profile: false,
+            loops_both_ways: false,
         }
     }
 
@@ -103,6 +108,7 @@ impl LogicalPlan {
             root,
             explain: false,
             profile: true,
+            loops_both_ways: false,
         }
     }
 }

@@ -274,6 +274,18 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   et 80 000 relations, un chemin de 8 prend 0,5 à 0,7 ms, contre 35 à 56 ms. En GQL, deux
   bouts déjà liés ne sont plus cherchés parmi tous les nœuds.
 
+### Un motif sans direction compte une boucle une fois (obrain#537)
+
+- **Corrigé, Cypher, GQL et SQL/PGQ** : `(a)-[r]-(b)` rendait deux fois une relation d'un nœud
+  vers lui-même, comme sortante puis comme entrante. `count(r)`, `COUNT { }`, `*1..n` et les
+  compréhensions de motif s'en trouvaient faussés. Avec une direction, rien ne change.
+- Gremlin garde les deux : `both()` suit une boucle dans ses deux sens.
+- **Ajouté, `obrain-core`** : `Direction::Undirected` donne chaque relation une fois.
+  `Direction::Both` ne change pas. Un `match` exhaustif sur `Direction`, hors du dépôt, doit
+  traiter ce nouveau cas.
+- **Corrigé, `obrain-reactive`** : supprimer les relations d'un nœud publiait deux
+  `EdgeDeleted` pour une boucle.
+
 ### Un filtre reste au-dessus de la clause qui lie ses variables (obrain#528)
 
 - **Corrigé, optimiseur** : `MATCH p = … WHERE length(p) …` rendait presque toujours zéro

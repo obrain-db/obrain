@@ -519,7 +519,7 @@ impl<S: GraphStoreMut> GraphStoreMut for InstrumentedStore<S> {
         // Capture edges before deletion
         let edges_before: Vec<_> = self
             .inner
-            .edges_from(node_id, Direction::Both)
+            .edges_from(node_id, Direction::Undirected)
             .iter()
             .filter_map(|(_target, eid)| self.inner.get_edge(*eid).map(|e| Self::snapshot_edge(&e)))
             .collect();

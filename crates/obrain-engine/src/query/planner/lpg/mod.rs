@@ -133,6 +133,8 @@ pub struct Planner {
     /// (obrain#189) Marqueur des colonnes internes de segment de la requête en
     /// cours, transmis par le point d'appel (voir `avec_marqueur_segment`).
     pub(super) marqueur_segment: std::cell::RefCell<Option<String>>,
+    /// Voir `LogicalPlan::loops_both_ways`.
+    boucles_dans_les_deux_sens: std::cell::Cell<bool>,
     /// When true, each physical operator is wrapped in `ProfiledOperator`.
     profiling: std::cell::Cell<bool>,
     /// Profile entries collected during planning (post-order).
@@ -224,6 +226,7 @@ impl Planner {
             restriction_scan: std::cell::RefCell::new(None),
             marqueur_segment: std::cell::RefCell::new(None),
             limit_scan_cap: std::cell::RefCell::new(None),
+            boucles_dans_les_deux_sens: std::cell::Cell::new(false),
             profiling: std::cell::Cell::new(false),
             profile_entries: std::cell::RefCell::new(Vec::new()),
             profondeur_profil: std::cell::Cell::new(0),
@@ -294,6 +297,7 @@ impl Planner {
             restriction_scan: std::cell::RefCell::new(None),
             marqueur_segment: std::cell::RefCell::new(None),
             limit_scan_cap: std::cell::RefCell::new(None),
+            boucles_dans_les_deux_sens: std::cell::Cell::new(false),
             profiling: std::cell::Cell::new(false),
             profile_entries: std::cell::RefCell::new(Vec::new()),
             profondeur_profil: std::cell::Cell::new(0),
@@ -531,14 +535,26 @@ impl Planner {
             .is_some_and(|m| nom.contains(m))
     }
 
-    /// Planifie la racine d'un plan. Si des écritures ont été enveloppées dans
-    /// un `EagerOperator`, la racine les épuise à la fin du flux : `LIMIT 0`
-    /// ne tire pas son enfant et une jointure à droite vide ne tire pas sa
-    /// gauche, donc personne d'autre ne le ferait (#516).
-    fn planifier_racine(
-        &self,
-        racine: &LogicalOperator,
-    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+    /// Les relations que suit une expansion depuis un nœud. Un motif sans direction suit
+    /// chacune une fois ; un `both()` de Gremlin, une boucle dans ses deux sens.
+    fn sens(&self, direction: ExpandDirection) -> Direction {
+        match direction {
+            ExpandDirection::Outgoing => Direction::Outgoing,
+            ExpandDirection::Incoming => Direction::Incoming,
+            ExpandDirection::Both if self.boucles_dans_les_deux_sens.get() => Direction::Both,
+            ExpandDirection::Both => Direction::Undirected,
+        }
+    }
+
+    /// Planifie la racine d'un plan, avec ce que son langage demande.
+    ///
+    /// Si des écritures ont été enveloppées dans un `EagerOperator`, la racine
+    /// les épuise à la fin du flux : `LIMIT 0` ne tire pas son enfant et une
+    /// jointure à droite vide ne tire pas sa gauche, donc personne d'autre ne
+    /// le ferait (#516).
+    fn planifier_racine(&self, plan: &LogicalPlan) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        let racine = &plan.root;
+        self.boucles_dans_les_deux_sens.set(plan.loops_both_ways);
         self.ecritures_en_attente.borrow_mut().clear();
         self.arret_possible_au_dessus.set(false);
         self.plafond_lignes.set(None);
@@ -562,7 +578,7 @@ impl Planner {
     /// Plans a logical plan into a physical operator.
     pub fn plan(&self, logical_plan: &LogicalPlan) -> Result<PhysicalPlan> {
         let _span = tracing::debug_span!("obrain::query::plan").entered();
-        let (operator, columns) = self.planifier_racine(&logical_plan.root)?;
+        let (operator, columns) = self.planifier_racine(logical_plan)?;
         Ok(PhysicalPlan {
             operator,
             columns,
@@ -583,7 +599,7 @@ impl Planner {
         self.profile_entries.borrow_mut().clear();
         self.profondeur_profil.set(0);
 
-        let result = self.planifier_racine(&logical_plan.root);
+        let result = self.planifier_racine(logical_plan);
 
         self.profiling.set(false);
         let (operator, columns) = result?;
@@ -601,7 +617,7 @@ impl Planner {
 
     /// Plans a logical plan with adaptive execution support.
     pub fn plan_adaptive(&self, logical_plan: &LogicalPlan) -> Result<PhysicalPlan> {
-        let (operator, columns) = self.planifier_racine(&logical_plan.root)?;
+        let (operator, columns) = self.planifier_racine(logical_plan)?;
 
         let mut adaptive_context = AdaptiveContext::new();
         self.collect_cardinality_estimates(&logical_plan.root, &mut adaptive_context, 0);

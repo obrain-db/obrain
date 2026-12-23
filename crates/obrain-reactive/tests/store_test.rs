@@ -231,17 +231,14 @@ fn delete_node_edges_emits_edge_deleted_events() {
     let n3 = store.create_node(&["C"]);
     let _e1 = store.create_edge(n1, n2, "KNOWS");
     let _e2 = store.create_edge(n1, n3, "LIKES");
+    let _boucle = store.create_edge(n1, n1, "KNOWS");
     store.drain_pending();
 
     store.delete_node_edges(n1);
 
     let events = store.drain_pending();
-    // Should have EdgeDeleted events for both edges
-    assert!(
-        events.len() >= 2,
-        "expected at least 2 EdgeDeleted events, got {}",
-        events.len()
-    );
+    // One EdgeDeleted event per edge, the self-loop included.
+    assert_eq!(events.len(), 3, "{events:?}");
     assert!(
         events.iter().all(|e| e.kind() == "edge_deleted"),
         "all events should be edge_deleted"
