@@ -124,25 +124,11 @@ impl super::Planner {
     /// son scan imbriqué sans repasser par `plan_operator` (#482, cas M4 : un
     /// vrai produit caché derrière un `Filter` échappait au garde).
     pub(super) fn refuser_si_explosion(gauche: u128, droite: u128, forme: &str) -> Result<()> {
-        let paires = gauche.saturating_mul(droite);
         let plafond = Self::plafond_produit();
-        if paires <= plafond {
+        if gauche.saturating_mul(droite) <= plafond {
             return Ok(());
         }
-        use obrain_common::utils::error::{QueryError, QueryErrorKind};
-        Err(QueryError::new(
-            QueryErrorKind::Semantic,
-            format!(
-                "{forme} refusé : au moins {gauche} × {droite} = {paires} paires (plafond {plafond}). \
-                 Ce produit est calculé EN ENTIER avant tout appariement : même si les parties \
-                 partagent des variables, elles ne sont appariées qu'après coup. \
-                 Mesuré le 2026-09-12 sur runtime-dev : 1 251 348 arêtes × 406 335 nœuds a fait \
-                 tomber le serveur, sans message. Reliez les parties par une variable commune \
-                 (le planificateur en fait alors une jointure amorcée par la graine), bornez par un \
-                 LIMIT, ou comptez autrement. `OBRAIN_MAX_PRODUIT=0` lève ce garde."
-            ),
-        )
-        .into())
+        Err(common::refus_du_produit(forme, gauche, droite, plafond))
     }
 
     /// Plafond du nombre de paires qu'une jointure SANS condition peut produire.

@@ -284,6 +284,17 @@ pub enum OperatorError {
     /// Write-write conflict detected (first-writer-wins).
     #[error("write conflict: {0}")]
     WriteConflict(String),
+    /// A cartesian product is larger than what the engine accepts to compute. The query is
+    /// refused: nothing failed.
+    #[error("cartesian product refused: at least {left} × {right} pairs, {max} allowed")]
+    ProductTooLarge {
+        /// Rows of the left side, at least.
+        left: u128,
+        /// Rows of the right side, at least.
+        right: u128,
+        /// The most pairs allowed.
+        max: u128,
+    },
     /// La requete a ete ANNULEE a un point de controle cooperatif.
     ///
     /// Ce n'est pas un echec de l'operateur : le plan etait valide et

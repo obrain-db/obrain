@@ -296,7 +296,13 @@ impl super::Planner {
     /// Le filtre sans raccourci qui lise le magasin à la planification : l'entrée planifiée
     /// telle quelle, puis un `FilterOperator`.
     fn plan_filter_ordinaire(&self, filter: &FilterOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (input_op, columns) = match filter.input.as_ref() {
+        if let Some((lignes, reste)) = self.croiser_les_noeuds_filtres(filter)? {
+            return match reste {
+                Some(reste) => self.garder(lignes, &reste),
+                None => Ok(lignes),
+            };
+        }
+        let lignes = match filter.input.as_ref() {
             LogicalOperator::Expand(expand) if !expand.une_seule_relation() => {
                 match Self::variable_de_fermeture(&filter.predicate, &expand.to_variable) {
                     Some(cible) => self.plan_expand_guided(expand, Some(&cible))?,
@@ -305,7 +311,15 @@ impl super::Planner {
             }
             _ => self.plan_operator(&filter.input)?,
         };
+        self.garder(lignes, &filter.predicate)
+    }
 
+    /// Celles de ces lignes que `predicat` garde.
+    fn garder(
+        &self,
+        (input_op, columns): (Box<dyn Operator>, Vec<String>),
+        predicat: &LogicalExpression,
+    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         // Build variable to column index mapping
         let variable_columns: HashMap<String, usize> = columns
             .iter()
@@ -314,7 +328,7 @@ impl super::Planner {
             .collect();
 
         // Convert logical expression to filter expression
-        let filter_expr = self.convert_expression(&filter.predicate)?;
+        let filter_expr = self.convert_expression(predicat)?;
 
         // Create the predicate
         let predicate = ExpressionPredicate::new(
@@ -329,6 +343,62 @@ impl super::Planner {
         let operator = Box::new(FilterOperator::new(input_op, Box::new(predicate)));
 
         Ok((operator, columns))
+    }
+
+    /// `MATCH (a:L {k: 1}), (b:L {k: 2})` : chaque `a` se croise avec les `b` que le filtre garde.
+    /// Il se croisait avec tous les nœuds de l'étiquette, filtrés paire par paire, et le produit
+    /// était refusé sur leur nombre (obrain#482). Rend ces lignes, et ce que le filtre a encore à
+    /// vérifier ; `None` : il ne dit rien du nœud seul.
+    #[allow(clippy::type_complexity)]
+    fn croiser_les_noeuds_filtres(
+        &self,
+        filter: &FilterOp,
+    ) -> Result<Option<((Box<dyn Operator>, Vec<String>), Option<LogicalExpression>)>> {
+        let LogicalOperator::NodeScan(scan) = filter.input.as_ref() else {
+            return Ok(None);
+        };
+        let Some(entree) = scan.input.as_deref() else {
+            return Ok(None);
+        };
+        let mut conjoints = Vec::new();
+        Self::decouper_conjoints(&filter.predicate, &mut conjoints);
+        let (seuls, reste): (Vec<_>, Vec<_>) = conjoints.into_iter().partition(|conjoint| {
+            let mut lues = HashSet::new();
+            Self::collect_expression_variables(conjoint, &mut lues);
+            crate::query::Optimizer::conjoint_deplacable(conjoint)
+                && lues.len() == 1
+                && lues.contains(&scan.variable)
+        });
+        let Some(predicate) = Self::recoler_conjoints(seuls) else {
+            return Ok(None);
+        };
+        if super::optionnel_correle::donne(entree, &scan.variable) {
+            return Ok(None);
+        }
+        let (gauche, mut colonnes) = self.plan_operator(entree)?;
+        if colonnes.contains(&scan.variable) {
+            return Ok(None);
+        }
+        let (droite, _) = self.plan_operator(&LogicalOperator::Filter(FilterOp {
+            predicate,
+            input: Box::new(LogicalOperator::NodeScan(super::NodeScanOp {
+                variable: scan.variable.clone(),
+                label: scan.label.clone(),
+                input: None,
+                pushdown_hint: None,
+            })),
+            pushdown_hint: None,
+        }))?;
+        let (gauche, droite) = Self::attendre_l_entree(scan, gauche, droite);
+        let mut schema = vec![LogicalType::Any; colonnes.len()];
+        schema.push(LogicalType::Node);
+        colonnes.push(scan.variable.clone());
+        // Combien le filtre en garde ne se sait qu'à l'exécution : le garde attend de les avoir lus.
+        let croisees =
+            NestedLoopJoinOperator::new(gauche, droite, None, PhysicalJoinType::Cross, schema)
+                .with_max_pairs(self.borne_inferieure(entree), Self::plafond_produit());
+        let croisees: Box<dyn Operator> = Box::new(croisees);
+        Ok(Some(((croisees, colonnes), Self::recoler_conjoints(reste))))
     }
 
     /// Variable `t` telle qu'un conjoint du predicat dise `to = t` (ou `t = to`).
