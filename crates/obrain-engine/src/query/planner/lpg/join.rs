@@ -8,6 +8,7 @@ use super::{
     JoinOp, JoinType, LeapfrogJoinOperator, LogicalExpression, LogicalOperator, MultiWayJoinOp,
     Operator, OtherwiseOp, PhysicalJoinType, Result, UnionOp, common,
 };
+use crate::query::Optimizer;
 use crate::query::translators::sous_requetes::variables_importees;
 
 /// Un sous-plan corrélé : lui, ses colonnes, l'état où l'`Apply` dépose les valeurs qu'il
@@ -500,6 +501,28 @@ impl super::Planner {
         Ok((colonnes, rangs))
     }
 
+    /// Rejoué pour les mêmes valeurs, `plan` rend-il les mêmes lignes ? Oui s'il ne fait que lire,
+    /// et si rien n'y est tiré au sort : ce qu'il calcule est alors sur la liste des expressions
+    /// qu'un filtre peut déplacer.
+    pub(super) fn se_rejoue(plan: &LogicalOperator) -> bool {
+        let sur = match plan {
+            LogicalOperator::ParameterScan(_)
+            | LogicalOperator::NodeScan(_)
+            | LogicalOperator::Expand(_)
+            | LogicalOperator::Join(_)
+            | LogicalOperator::Limit(_)
+            | LogicalOperator::Distinct(_) => true,
+            LogicalOperator::Filter(filtre) => Optimizer::conjoint_deplacable(&filtre.predicate),
+            LogicalOperator::Return(retour) => {
+                (retour.items.iter()).all(|item| Optimizer::conjoint_deplacable(&item.expression))
+            }
+            LogicalOperator::Project(projet) => (projet.projections.iter())
+                .all(|colonne| Optimizer::conjoint_deplacable(&colonne.expression)),
+            _ => false,
+        };
+        sur && plan.children().into_iter().all(Self::se_rejoue)
+    }
+
     /// Plans an APPLY (lateral join) operator.
     ///
     /// When `shared_variables` is non-empty, creates a correlated Apply that
@@ -552,7 +575,8 @@ impl super::Planner {
         let inner_col_count = inner_columns.len();
         columns.extend(inner_columns);
         let mut op =
-            ApplyOperator::new_correlated(outer_op, inner_op, param_state, param_col_indices);
+            ApplyOperator::new_correlated(outer_op, inner_op, param_state, param_col_indices)
+                .with_memoire(Self::se_rejoue(&apply.subplan));
         if apply.optional {
             op = op.with_optional(inner_col_count);
         }

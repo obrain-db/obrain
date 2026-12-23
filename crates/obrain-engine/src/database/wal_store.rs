@@ -397,6 +397,10 @@ impl GraphStore for WalGraphStore {
         self.inner.edge_counts_by_type()
     }
 
+    fn edge_count_by_type(&self, edge_type: &str) -> Option<usize> {
+        self.inner.edge_count_by_type(edge_type)
+    }
+
     fn nb_types_distincts(&self) -> Option<usize> {
         self.inner.nb_types_distincts()
     }

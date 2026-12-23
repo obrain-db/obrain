@@ -142,8 +142,12 @@ pub struct Planner {
     boucles_dans_les_deux_sens: std::cell::Cell<bool>,
     /// Combien de nœuds porte chaque étiquette demandée par ce plan, et combien en tout.
     noeuds_par_label: std::cell::RefCell<HashMap<Option<String>, u128>>,
-    /// Combien de relations porte chaque type, si le magasin sait le dire.
-    relations_par_type: std::cell::OnceCell<Option<HashMap<String, usize>>>,
+    /// D'où partent les motifs, d'après `OBRAIN_DEPART`.
+    depart: std::cell::OnceCell<ancrage::Reglage>,
+    /// Ce que désignent les égalités déjà rencontrées dans ce plan.
+    designations: std::cell::RefCell<Vec<ancrage::Designation>>,
+    /// Le plan est à montrer, pas à jouer.
+    pour_explain: std::cell::Cell<bool>,
     /// When true, each physical operator is wrapped in `ProfiledOperator`.
     profiling: std::cell::Cell<bool>,
     /// Profile entries collected during planning (post-order).
@@ -237,7 +241,9 @@ impl Planner {
             marqueur_segment: std::cell::RefCell::new(None),
             limit_scan_cap: std::cell::RefCell::new(None),
             noeuds_par_label: std::cell::RefCell::default(),
-            relations_par_type: std::cell::OnceCell::new(),
+            depart: std::cell::OnceCell::new(),
+            designations: std::cell::RefCell::default(),
+            pour_explain: std::cell::Cell::new(false),
             boucles_dans_les_deux_sens: std::cell::Cell::new(false),
             profiling: std::cell::Cell::new(false),
             profile_entries: std::cell::RefCell::new(Vec::new()),
@@ -311,7 +317,9 @@ impl Planner {
             marqueur_segment: std::cell::RefCell::new(None),
             limit_scan_cap: std::cell::RefCell::new(None),
             noeuds_par_label: std::cell::RefCell::default(),
-            relations_par_type: std::cell::OnceCell::new(),
+            depart: std::cell::OnceCell::new(),
+            designations: std::cell::RefCell::default(),
+            pour_explain: std::cell::Cell::new(false),
             boucles_dans_les_deux_sens: std::cell::Cell::new(false),
             profiling: std::cell::Cell::new(false),
             profile_entries: std::cell::RefCell::new(Vec::new()),
@@ -610,6 +618,7 @@ impl Planner {
     /// partiront.
     #[must_use]
     pub(crate) fn tel_que_joue(&self, mut plan: LogicalPlan) -> LogicalPlan {
+        self.pour_explain.set(true);
         if let Some(racine) = self.partir_des_noeuds_fixes(&plan.root) {
             plan.root = racine;
         }

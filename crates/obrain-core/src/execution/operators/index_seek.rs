@@ -398,7 +398,7 @@ mod tests {
             .into(),
         );
         assert_eq!(noeuds_enumeres(&liste), [NodeId::new(5), NodeId::new(7)]);
-        assert_eq!(noeuds_enumeres(&Value::Int64(5)), [NodeId::new(0); 0]);
+        assert_eq!(noeuds_enumeres(&Value::Int64(5)), Vec::new());
     }
 
     /// Une clé `Float64` ENTIÈRE se sonde par l'index, comme l'entier

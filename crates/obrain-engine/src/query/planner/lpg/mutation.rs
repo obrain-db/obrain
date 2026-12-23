@@ -318,7 +318,8 @@ impl super::Planner {
             let dehors = self.genres_visibles(&left_join.left);
             let sous_plan =
                 self.plan_sous_plan_correle(&left_join.right, importees, &left_columns, &dehors)?;
-            return Ok(self.jouer_par_ligne(left_op, left_columns, sous_plan, &[]));
+            let memoire = Self::se_rejoue(&left_join.right);
+            return Ok(self.jouer_par_ligne(left_op, left_columns, sous_plan, &[], memoire));
         }
         // Une variable de nœud du motif déjà liée à gauche : le motif part
         // d'elle, ligne de gauche par ligne de gauche, au lieu d'être énuméré
@@ -328,9 +329,12 @@ impl super::Planner {
                 self.gauche_entiere_avant_droite(&left_join.left, &left_join.right, left_op);
             return self.plan_optionnel_correle(left_op, left_columns, &correle, indices);
         }
-        let (right_op, right_columns) = self.planifier_branche_conditionnelle(&left_join.right)?;
+        // Joué seul, il part lui aussi d'où il lit le moins.
+        let seul = self.partir_des_noeuds_fixes(&left_join.right);
+        let droite = seul.as_ref().unwrap_or(&left_join.right);
+        let (right_op, right_columns) = self.planifier_branche_conditionnelle(droite)?;
         let (left_op, right_op) =
-            self.gauche_avant_droite(&left_join.left, &left_join.right, left_op, right_op);
+            self.gauche_avant_droite(&left_join.left, droite, left_op, right_op);
         // Schéma de JOINTURE : une colonne d'arête garde son type, sinon une
         // expression sur sa propriété lit le nœud de même identifiant (#184).
         let schema_fn = |cols: &[String]| self.derive_schema_joint(cols);
@@ -469,7 +473,14 @@ impl super::Planner {
         *self.correlated_param_state.borrow_mut() = precedent;
         let (inner_op, inner_columns) = planifie?;
         let sous_plan = (inner_op, inner_columns, etat, indices);
-        Ok(self.jouer_par_ligne(left_op, left_columns, sous_plan, &correle.renommees))
+        let memoire = Self::se_rejoue(&correle.sous_plan);
+        Ok(self.jouer_par_ligne(
+            left_op,
+            left_columns,
+            sous_plan,
+            &correle.renommees,
+            memoire,
+        ))
     }
 
     /// Joue un côté optionnel pour chaque ligne de gauche ; une ligne sans
@@ -483,6 +494,7 @@ impl super::Planner {
         left_columns: Vec<String>,
         (inner_op, inner_columns, etat, rangs): SousPlanCorrele,
         renommees: &[String],
+        memoire: bool,
     ) -> (Box<dyn Operator>, Vec<String>) {
         let mut toutes = left_columns.clone();
         toutes.extend(inner_columns.iter().cloned());
@@ -490,7 +502,8 @@ impl super::Planner {
             left_op, inner_op, etat, rangs,
         )
         .with_optional(inner_columns.len())
-        .with_output_schema(self.derive_schema_joint(&toutes));
+        .with_output_schema(self.derive_schema_joint(&toutes))
+        .with_memoire(memoire);
 
         let mut garder: Vec<usize> = (0..left_columns.len()).collect();
         let mut sortie = left_columns;

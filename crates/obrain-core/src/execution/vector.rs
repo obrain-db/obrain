@@ -609,6 +609,25 @@ impl ValueVector {
         }
     }
 
+    /// Les lignes `a` et `b` portent-elles la même valeur, de même nature ?
+    #[must_use]
+    pub fn lignes_egales(&self, a: usize, b: usize) -> bool {
+        if self.is_null(a) || self.is_null(b) {
+            return self.is_null(a) && self.is_null(b);
+        }
+        match &self.data {
+            VectorData::Bool(v) => v.get(a) == v.get(b),
+            VectorData::Int64(v) => v.get(a) == v.get(b),
+            VectorData::Float64(v) => {
+                v.get(a).map(|x| x.to_bits()) == v.get(b).map(|x| x.to_bits())
+            }
+            VectorData::String(v) => v.get(a) == v.get(b),
+            VectorData::NodeId(v) => v.get(a) == v.get(b),
+            VectorData::EdgeId(v) => v.get(a) == v.get(b),
+            VectorData::Generic(v) => v.get(a) == v.get(b),
+        }
+    }
+
     /// Clears all data from this vector.
     pub fn clear(&mut self) {
         match &mut self.data {

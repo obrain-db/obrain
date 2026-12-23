@@ -897,10 +897,12 @@ impl super::Planner {
     ) -> Result<LignesExternes<'a>> {
         let (inner_op, _, param_state, rangs) =
             self.plan_sous_plan_correle(subquery, importees, &lignes.columns, dehors)?;
+        let memoire = Self::se_rejoue(subquery);
         Ok(lignes.avec(|op| {
             Box::new(
                 ApplyOperator::new_correlated(op, inner_op, param_state, rangs)
-                    .with_exists_mode(!is_negated),
+                    .with_exists_mode(!is_negated)
+                    .with_memoire(memoire),
             )
         }))
     }
@@ -1052,9 +1054,8 @@ impl super::Planner {
         });
         let (inner_op, _, etat, rangs) =
             self.plan_sous_plan_correle(&resume, importees, left_columns, dehors)?;
-        let op = Box::new(ApplyOperator::new_correlated(
-            left_op, inner_op, etat, rangs,
-        ));
+        let apply = ApplyOperator::new_correlated(left_op, inner_op, etat, rangs);
+        let op = Box::new(apply.with_memoire(Self::se_rejoue(subquery)));
         let mut columns = left_columns.to_vec();
         columns.push(compte.to_string());
         Ok((op, columns))
@@ -1585,6 +1586,12 @@ impl super::Planner {
         let Some((property, wanted)) = valeurs_enumerees(&choisi, &scan.variable) else {
             return Ok(None);
         };
+        // `status IN ['active', 'emerging']` désigne la moitié de la base : ceux de l'étiquette
+        // se lisent alors plus vite.
+        let designes = self.combien_enumeres(property, &wanted);
+        if designes.is_some_and(|n| n > self.lignes_du_scan(scan.label.as_deref())) {
+            return Ok(None);
+        }
 
         // ── Avec index : une sonde par valeur, puis union ──
         //
@@ -1689,6 +1696,36 @@ impl super::Planner {
         Ok(Some((Box::new(croise), colonnes)))
     }
 
+    /// Combien de nœuds l'index désigne pour ces égalités : la plus sélective compte, le magasin
+    /// part d'elle. `None` : il ne sait pas les compter, ou bâtira l'index de l'une d'elles s'il
+    /// est interrogé. Elle peut être la plus sélective.
+    pub(super) fn combien_egaux(&self, egalites: &[(String, Value)], batir: bool) -> Option<u128> {
+        let mut le_moins = None;
+        for (nom, valeur) in egalites {
+            if self.indexee(nom, batir) {
+                let combien = u128::from(self.store.combien_par_index(nom, valeur)?);
+                le_moins = Some(le_moins.map_or(combien, |n: u128| n.min(combien)));
+            }
+        }
+        le_moins
+    }
+
+    /// Combien l'index de `propriete` en désigne pour toutes ces valeurs.
+    pub(super) fn combien_enumeres(&self, propriete: &str, valeurs: &[&Value]) -> Option<u128> {
+        (valeurs.iter())
+            .map(|valeur| self.store.combien_par_index(propriete, valeur))
+            .map(|combien| combien.map(u128::from))
+            .sum()
+    }
+
+    /// L'étiquette porte-t-elle moins de nœuds que l'index n'en désigne pour ces égalités ?
+    fn l_etiquette_lit_moins(&self, egalites: &[(String, Value)], label: Option<&str>) -> bool {
+        label.is_some_and(|label| {
+            let designes = self.combien_egaux(egalites, true);
+            designes.is_some_and(|n| n > self.lignes_du_scan(Some(label)))
+        })
+    }
+
     pub(super) fn try_plan_filter_with_property_index(
         &self,
         filter: &FilterOp,
@@ -1736,17 +1773,18 @@ impl super::Planner {
         // l'index existe) ; le substrat la compte par propriété et ne
         // construit qu'à la Nième demande (2 par défaut) — la première
         // requête d'un processus jetable balaie comme avant.
-        let has_indexed_condition = conditions.iter().any(|(prop, _)| {
-            self.store.has_property_index(prop) || self.store.peut_indexer_propriete(prop)
-        });
+        let has_indexed_condition = conditions.iter().any(|(prop, _)| self.indexee(prop, true));
+        // `(s:Skill {project_id: $p})` lisait tout le projet pour y trouver vingt compétences.
+        let par_index = has_indexed_condition
+            && !self.l_etiquette_lit_moins(&conditions, scan_label.as_deref());
 
         // Without an index we can still optimize when there's a label constraint:
         // label-first scan + property check avoids DataChunk/expression overhead.
-        if !has_indexed_condition && scan_label.is_none() {
+        if !par_index && scan_label.is_none() {
             return Ok(None);
         }
 
-        let mut matching_nodes = if has_indexed_condition {
+        let mut matching_nodes = if par_index {
             // Use index-based batch lookup
             let conditions_ref: Vec<(&str, Value)> = conditions
                 .iter()
@@ -1795,7 +1833,7 @@ impl super::Planner {
             }
             nodes
         } else {
-            // No index but we have a label: scan label first, then check properties.
+            // No index worth reading, but a label: scan label first, then check properties.
             // This is more efficient than ScanOperator → DataChunk → FilterOperator
             // because it avoids DataChunk materialization and expression evaluation.
             let label = scan_label.as_ref().expect("label checked above");

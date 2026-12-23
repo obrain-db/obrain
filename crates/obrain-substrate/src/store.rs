@@ -26312,6 +26312,10 @@ impl GraphStore for SubstrateStore {
         demandes >= self.egalite_des_la
     }
 
+    fn combien_par_index(&self, property: &str, value: &Value) -> Option<u64> {
+        (self.taille_candidats_indexes(property, value, u64::MAX)).map(|(combien, _)| combien)
+    }
+
     /// VRAI si un index d'égalité de `property` est TENU EN MÉMOIRE par ce
     /// processus — pas « déclaré au catalogue » (revue 6, N7, choix
     /// documenté). Après l'ouverture d'une base de plus de
@@ -27115,6 +27119,15 @@ impl GraphStore for SubstrateStore {
             compte.insert(self.resolve_edge_type_by_id(*e.key()).to_string(), n);
         }
         Some(compte)
+    }
+
+    fn edge_count_by_type(&self, edge_type: &str) -> Option<usize> {
+        self.assurer_compteurs_verifies();
+        let Some(id) = self.edge_types.read().id_for(edge_type) else {
+            return Some(0);
+        };
+        let compte = self.edge_type_live_counts.get(&id);
+        Some(compte.map_or(0, |n| n.load(Ordering::Relaxed) as usize))
     }
 
     /// (2026-09-14) COMPTES PAR TYPE **TELS QUE LE PARCOURS LES VOIT**.
@@ -33866,6 +33879,10 @@ mod tests {
             !obtenu.contains_key("EPHEMERE"),
             "un type sans arête vivante est OMIS, comme le faisait le balayage"
         );
+        // Un type à la fois, le même compte ; un type inconnu n'en a aucune.
+        for (nom, attendu) in [("LIE", 3), ("AUTRE", 1), ("EPHEMERE", 0), ("INCONNU", 0)] {
+            assert_eq!(s.edge_count_by_type(nom), Some(attendu), "{nom}");
+        }
         // Et la somme doit s'accorder avec le compteur global.
         assert_eq!(obtenu.values().sum::<usize>(), s.edge_count());
     }

@@ -198,6 +198,13 @@ pub(in crate::query::planner::lpg) fn valeurs_enumerees<'a>(
     (variable == noeud).then_some((property, valeurs))
 }
 
+/// Ce conjoint cherche-t-il `noeud` par son identifiant, ou par la valeur d'une propriété ?
+pub(super) fn fixe_par_une_valeur(conjoint: &Ex, noeud: &str) -> bool {
+    Planner::cle_d_identifiant(conjoint, noeud).is_some()
+        || Planner::cle_de_propriete(conjoint, noeud).is_some()
+        || valeurs_enumerees(conjoint, noeud).is_some()
+}
+
 /// `noeud = v`, ou `v = noeud`, pour une variable `v` : `v`.
 fn egaux<'a>(conjoint: &'a Ex, noeud: &str) -> Option<&'a str> {
     let Ex::Binary {
@@ -386,12 +393,8 @@ pub(super) fn a_reprendre(plan: &Lo) -> bool {
     }
     fn chercher(plan: &Lo, arrivees: &[&str]) -> bool {
         let fixe = |c: &Ex| {
-            arrivees.iter().any(|noeud| {
-                Planner::cle_d_identifiant(c, noeud).is_some()
-                    || Planner::cle_de_propriete(c, noeud).is_some()
-                    || valeurs_enumerees(c, noeud).is_some()
-                    || egaux(c, noeud).is_some()
-            })
+            let par = |noeud: &&str| fixe_par_une_valeur(c, noeud) || egaux(c, noeud).is_some();
+            arrivees.iter().any(par)
         };
         matches!(plan, Lo::Filter(filtre) if un_conjoint(&filtre.predicate, &fixe))
             || relit(plan)
@@ -407,7 +410,7 @@ pub(super) fn a_reprendre(plan: &Lo) -> bool {
 }
 
 /// Un des conjoints de `e` est-il tel que le veut `garde` ?
-fn un_conjoint(e: &Ex, garde: &dyn Fn(&Ex) -> bool) -> bool {
+pub(super) fn un_conjoint(e: &Ex, garde: &dyn Fn(&Ex) -> bool) -> bool {
     match e {
         Ex::Binary {
             left,
