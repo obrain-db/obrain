@@ -586,9 +586,7 @@ fn entites_lues<'a>(e: &'a Ex, lues: &mut HashSet<&'a str>) -> bool {
     };
     (e.sur_la_ligne().into_iter())
         .chain(par_element.into_iter().flatten())
-        .fold(true, |connues, partie| {
-            entites_lues(partie, lues) && connues
-        })
+        .all(|partie| entites_lues(partie, lues))
 }
 
 fn nom_nu(e: &Ex) -> Option<&str> {

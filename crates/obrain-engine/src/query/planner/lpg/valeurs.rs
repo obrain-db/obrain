@@ -186,12 +186,14 @@ impl super::Planner {
         }
         let mut corrige = op.clone();
         let change = match &mut corrige {
-            Lo::Return(retour) => (retour.items.iter_mut()).fold(false, |change, item| {
-                relire_une_colonne(&mut item.expression, &mut item.alias, &noms) || change
-            }),
-            Lo::Project(projet) => (projet.projections.iter_mut()).fold(false, |change, item| {
-                relire_une_colonne(&mut item.expression, &mut item.alias, &noms) || change
-            }),
+            Lo::Return(retour) => {
+                let colonnes = retour.items.iter_mut();
+                relire_des_colonnes(colonnes.map(|x| (&mut x.expression, &mut x.alias)), &noms)
+            }
+            Lo::Project(projet) => {
+                let colonnes = projet.projections.iter_mut();
+                relire_des_colonnes(colonnes.map(|x| (&mut x.expression, &mut x.alias)), &noms)
+            }
             Lo::Aggregate(agregat) => relire_un_agregat(agregat, &noms),
             autre => relire_toutes(autre.expressions_mut(), &noms),
         };
@@ -266,12 +268,18 @@ fn par_element(e: &Ex) -> Vec<&Ex> {
     }
 }
 
-/// Relit une colonne, qui garde le nom que son expression lui donnait.
-fn relire_une_colonne(e: &mut Ex, alias: &mut Option<String>, noms: &Noms) -> bool {
-    let nom = expression_to_string(e);
-    let change = relire(e, noms);
-    if change {
-        alias.get_or_insert(nom);
+/// Relit des colonnes. Chacune garde le nom que son expression lui donnait.
+fn relire_des_colonnes<'a>(
+    colonnes: impl Iterator<Item = (&'a mut Ex, &'a mut Option<String>)>,
+    noms: &Noms,
+) -> bool {
+    let mut change = false;
+    for (e, alias) in colonnes {
+        let nom = expression_to_string(e);
+        if relire(e, noms) {
+            alias.get_or_insert(nom);
+            change = true;
+        }
     }
     change
 }
@@ -305,7 +313,11 @@ fn relire_un_agregat(agregat: &mut AggregateOp, noms: &Noms) -> bool {
 }
 
 fn relire_toutes<'a>(expressions: impl IntoIterator<Item = &'a mut Ex>, noms: &Noms) -> bool {
-    (expressions.into_iter()).fold(false, |change, e| relire(e, noms) || change)
+    let mut change = false;
+    for e in expressions {
+        change |= relire(e, noms);
+    }
+    change
 }
 
 /// Réécrit `e` pour qu'aucune valeur n'y passe pour une entité. Vrai si elle a changé.

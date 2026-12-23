@@ -491,7 +491,7 @@ fn verifier_la_selection(motif: &Motif, tous: &[Vec<EdgeId>], rendus: &[Vec<Edge
     let mut differentes = longueurs(tous);
     differentes.dedup();
     let attendus: Vec<Vec<EdgeId>> = if motif.tous {
-        let derniere = differentes.iter().take(motif.combien).last();
+        let derniere = differentes.iter().take(motif.combien).next_back();
         (tous.iter())
             .filter(|chemin| derniere.is_some_and(|max| chemin.len() <= *max))
             .cloned()

@@ -1774,13 +1774,22 @@ mod tests {
             chunk.column(column).unwrap().get_value(0).unwrap()
         };
         let (seven, null) = (Value::Int64(7), Value::Null);
-        assert_eq!(value(play(&[1], &[seven.clone()], false), 0), seven);
-        assert_eq!(value(play(&[1], &[null.clone()], false), 0), null);
+        assert_eq!(
+            value(play(&[1], std::slice::from_ref(&seven), false), 0),
+            seven
+        );
+        assert_eq!(
+            value(play(&[1], std::slice::from_ref(&null), false), 0),
+            null
+        );
         assert_eq!(value(play(&[], &[], false), 0), null);
         assert!(play(&[1, 1], &[seven.clone(), seven.clone()], false).is_err());
         // NULL is a row too.
         assert!(play(&[1, 1], &[null.clone(), seven.clone()], false).is_err());
-        assert_eq!(value(play(&[1], &[seven.clone()], true), 1), seven);
+        assert_eq!(
+            value(play(&[1], std::slice::from_ref(&seven), true), 1),
+            seven
+        );
         assert!(play(&[1, 1], &[null, seven], true).is_err());
     }
 
