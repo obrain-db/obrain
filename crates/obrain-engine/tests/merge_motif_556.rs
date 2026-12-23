@@ -214,3 +214,40 @@ fn un_motif_que_merge_ne_sait_pas_jouer_est_refuse() {
         }
     }
 }
+
+/// Les refus propres à la grammaire GQL : un chemin répété, et une cible d'une autre base.
+#[test]
+fn merge_refuse_un_motif_repete_ou_une_cible_mal_placee() {
+    for (motif, message) in [
+        ("(a)-[]->(b:B)", "requires an edge type"),
+        ("((a)-[:R]->(b)){2}", "quantified or union patterns"),
+        ("(ref(\"autre\", \"k\"))", "ref("),
+        ("(ref(\"autre\", \"k\"))-[:R]->(a)", "ref("),
+        ("(a)<-[:R]-(ref(\"autre\", \"k\"))", "ref("),
+        ("(a)-[:R]-(ref(\"autre\", \"k\"))", "ref("),
+        ("(a)-[r:R]->(ref(\"autre\", \"k\"))", "arete"),
+        ("(a)-[:R {k: 1}]->(ref(\"autre\", \"k\"))", "arete"),
+        (
+            "(a)-[:R]->(ref(\"autre\", \"k\")) ON CREATE SET a.k = 1",
+            "arete",
+        ),
+        ("(a)-[]->(ref(\"autre\", \"k\"))", "exige un type"),
+        (
+            "(a)-[:R]->(b:B)-[:S]->(ref(\"autre\", \"k\"))",
+            "termine un motif",
+        ),
+        ("(a)-[:R]->(b IN \"autre\":B)", "motif de LECTURE"),
+        ("(a IN \"autre\":A)", "motif de LECTURE"),
+    ] {
+        let db = depart();
+        let avant = graphe(&db);
+        let ecriture = format!("MATCH (a:A) MERGE {motif}");
+        let erreur = jouer(&db, "gql", &ecriture).expect_err(&ecriture);
+        assert!(erreur.contains(message), "{ecriture} : {erreur}");
+        assert_eq!(graphe(&db), avant, "{ecriture}");
+    }
+    // Cypher exige aussi un type.
+    let sans_type = "MATCH (a:A) MERGE (a)-[]->(b:B)";
+    let erreur = jouer(&depart(), "cypher", sans_type).expect_err(sans_type);
+    assert!(erreur.contains("requires a relationship type"), "{erreur}");
+}
