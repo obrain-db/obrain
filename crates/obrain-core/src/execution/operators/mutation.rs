@@ -12,9 +12,37 @@ use obrain_common::types::{
     EdgeId, EpochId, LogicalType, NodeId, PropertyKey, TransactionId, Value,
 };
 
+use super::single_row::ligne_sans_colonne;
 use super::{Operator, OperatorError, OperatorResult, SharedWriteTracker};
-use crate::execution::chunk::DataChunkBuilder;
+use crate::execution::chunk::{DataChunk, DataChunkBuilder};
 use crate::graph::{GraphStore, GraphStoreMut};
+
+/// L'entité que vise une écriture, à la ligne `ligne`. `None` : la variable vaut NULL, parce
+/// qu'un `OPTIONAL MATCH` n'a rien trouvé. Il n'y a alors rien à écrire, et la ligne passe.
+fn cible(chunk: &DataChunk, colonne: usize, ligne: usize) -> Result<Option<u64>, OperatorError> {
+    let valeur = chunk.column(colonne).and_then(|c| c.get_value(ligne));
+    match valeur {
+        Some(Value::Int64(id)) => Ok(Some(id as u64)),
+        Some(Value::Null) => Ok(None),
+        Some(autre) => Err(OperatorError::TypeMismatch {
+            expected: "Int64 (node or edge ID)".to_string(),
+            found: format!("{autre:?}"),
+        }),
+        None => Err(OperatorError::ColumnNotFound(format!(
+            "written entity: column {colonne}"
+        ))),
+    }
+}
+
+/// Ajoute la ligne `ligne` de `chunk`, telle quelle, à ce que rend une écriture.
+fn copier_la_ligne(chunk: &DataChunk, ligne: usize, builder: &mut DataChunkBuilder) {
+    for colonne in 0..chunk.column_count() {
+        if let (Some(src), Some(dst)) = (chunk.column(colonne), builder.column_mut(colonne)) {
+            src.copy_row_to(ligne, dst);
+        }
+    }
+    builder.advance_row();
+}
 
 /// Trait for validating schema constraints during mutation operations.
 ///
@@ -289,7 +317,54 @@ impl std::fmt::Debug for PropertySource {
     }
 }
 
+/// `SET n = 5`, `SET n += 'x'` : seule une carte se copie.
+fn rien_a_copier(valeur: &Value) -> OperatorError {
+    OperatorError::TypeMismatch {
+        expected: "a map, a node or a relationship to copy in SET".to_string(),
+        found: valeur.type_name().to_string(),
+    }
+}
+
 impl PropertySource {
+    /// Résout les écritures de `ON CREATE SET` ou de `ON MATCH SET` sur la ligne `row`. Une
+    /// carte ajoutée (`n += {…}`, clé `*`) y est dépliée en ses entrées.
+    pub(super) fn resolve_action(
+        properties: &[(String, Self)],
+        chunk: &crate::execution::chunk::DataChunk,
+        row: usize,
+        store: &dyn GraphStore,
+    ) -> Result<Vec<(String, Value)>, OperatorError> {
+        let mut ecritures = Vec::with_capacity(properties.len());
+        for (nom, valeur) in Self::resolve_all(properties, chunk, row, store)? {
+            match valeur {
+                valeur if nom != "*" => ecritures.push((nom, valeur)),
+                Value::Map(carte) => {
+                    ecritures.extend(
+                        carte
+                            .iter()
+                            .map(|(k, v)| (k.as_str().to_string(), v.clone())),
+                    );
+                }
+                Value::Null => {}
+                valeur => return Err(rien_a_copier(&valeur)),
+            }
+        }
+        Ok(ecritures)
+    }
+
+    /// Résout toutes les propriétés d'une écriture sur la ligne `row`, avant la première
+    /// écriture. `Err` : voir [`resolve`](Self::resolve).
+    pub(super) fn resolve_all(
+        properties: &[(String, Self)],
+        chunk: &crate::execution::chunk::DataChunk,
+        row: usize,
+        store: &dyn GraphStore,
+    ) -> Result<Vec<(String, Value)>, OperatorError> {
+        (properties.iter())
+            .map(|(name, source)| Ok((name.clone(), source.resolve(chunk, row, store)?)))
+            .collect()
+    }
+
     /// Resolves a property value from a data chunk row.
     ///
     /// `Err` ne signale JAMAIS une absence de valeur (elle vaut
@@ -481,18 +556,12 @@ impl Operator for CreateNodeOperator {
 
                 for row in chunk.selected_indices() {
                     // Resolve all property values first (before creating node)
-                    let mut resolved_props: Vec<(String, Value)> = self
-                        .properties
-                        .iter()
-                        .map(|(name, source)| {
-                            let value = source.resolve(
-                                &chunk,
-                                row,
-                                self.store.as_ref() as &dyn GraphStore,
-                            )?;
-                            Ok((name.clone(), value))
-                        })
-                        .collect::<Result<_, OperatorError>>()?;
+                    let mut resolved_props = PropertySource::resolve_all(
+                        &self.properties,
+                        &chunk,
+                        row,
+                        self.store.as_ref() as &dyn GraphStore,
+                    )?;
 
                     // Create the node with MVCC versioning
                     let label_refs: Vec<&str> = self.labels.iter().map(String::as_str).collect();
@@ -544,18 +613,12 @@ impl Operator for CreateNodeOperator {
             }
             self.executed = true;
 
-            // Resolve constant properties
-            let mut resolved_props: Vec<(String, Value)> = self
-                .properties
-                .iter()
-                .filter_map(|(name, source)| {
-                    if let PropertySource::Constant(value) = source {
-                        Some((name.clone(), value.clone()))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+            let mut resolved_props = PropertySource::resolve_all(
+                &self.properties,
+                &ligne_sans_colonne(),
+                0,
+                self.store.as_ref() as &dyn GraphStore,
+            )?;
 
             // Create the node with MVCC versioning
             let label_refs: Vec<&str> = self.labels.iter().map(String::as_str).collect();
@@ -929,21 +992,9 @@ impl Operator for DeleteNodeOperator {
                 DataChunkBuilder::with_capacity(&self.output_schema, chunk.row_count());
 
             for row in chunk.selected_indices() {
-                let node_val = chunk
-                    .column(self.node_column)
-                    .and_then(|c| c.get_value(row))
-                    .ok_or_else(|| {
-                        OperatorError::ColumnNotFound(format!("node column {}", self.node_column))
-                    })?;
-
-                let node_id = match node_val {
-                    Value::Int64(id) => NodeId(id as u64),
-                    _ => {
-                        return Err(OperatorError::TypeMismatch {
-                            expected: "Int64 (node ID)".to_string(),
-                            found: format!("{node_val:?}"),
-                        });
-                    }
+                let Some(node_id) = cible(&chunk, self.node_column, row)?.map(NodeId) else {
+                    copier_la_ligne(&chunk, row, &mut builder);
+                    continue;
                 };
 
                 if self.detach {
@@ -1009,14 +1060,7 @@ impl Operator for DeleteNodeOperator {
 
                 // Pass through all input columns so downstream RETURN can
                 // reference the variable (e.g., count(n) after DELETE n).
-                for col_idx in 0..chunk.column_count() {
-                    if let (Some(src), Some(dst)) =
-                        (chunk.column(col_idx), builder.column_mut(col_idx))
-                    {
-                        src.copy_row_to(row, dst);
-                    }
-                }
-                builder.advance_row();
+                copier_la_ligne(&chunk, row, &mut builder);
             }
 
             return Ok(Some(builder.finish()));
@@ -1101,21 +1145,9 @@ impl Operator for DeleteEdgeOperator {
                 DataChunkBuilder::with_capacity(&self.output_schema, chunk.row_count());
 
             for row in chunk.selected_indices() {
-                let edge_val = chunk
-                    .column(self.edge_column)
-                    .and_then(|c| c.get_value(row))
-                    .ok_or_else(|| {
-                        OperatorError::ColumnNotFound(format!("edge column {}", self.edge_column))
-                    })?;
-
-                let edge_id = match edge_val {
-                    Value::Int64(id) => EdgeId(id as u64),
-                    _ => {
-                        return Err(OperatorError::TypeMismatch {
-                            expected: "Int64 (edge ID)".to_string(),
-                            found: format!("{edge_val:?}"),
-                        });
-                    }
+                let Some(edge_id) = cible(&chunk, self.edge_column, row)?.map(EdgeId) else {
+                    copier_la_ligne(&chunk, row, &mut builder);
+                    continue;
                 };
 
                 // Delete the edge with MVCC versioning
@@ -1127,14 +1159,7 @@ impl Operator for DeleteEdgeOperator {
                 }
 
                 // Pass through all input columns
-                for col_idx in 0..chunk.column_count() {
-                    if let (Some(src), Some(dst)) =
-                        (chunk.column(col_idx), builder.column_mut(col_idx))
-                    {
-                        src.copy_row_to(row, dst);
-                    }
-                }
-                builder.advance_row();
+                copier_la_ligne(&chunk, row, &mut builder);
             }
 
             return Ok(Some(builder.finish()));
@@ -1227,21 +1252,9 @@ impl Operator for AddLabelOperator {
                 DataChunkBuilder::with_capacity(&self.output_schema, chunk.row_count());
 
             for row in chunk.selected_indices() {
-                let node_val = chunk
-                    .column(self.node_column)
-                    .and_then(|c| c.get_value(row))
-                    .ok_or_else(|| {
-                        OperatorError::ColumnNotFound(format!("node column {}", self.node_column))
-                    })?;
-
-                let node_id = match node_val {
-                    Value::Int64(id) => NodeId(id as u64),
-                    _ => {
-                        return Err(OperatorError::TypeMismatch {
-                            expected: "Int64 (node ID)".to_string(),
-                            found: format!("{node_val:?}"),
-                        });
-                    }
+                let Some(node_id) = cible(&chunk, self.node_column, row)?.map(NodeId) else {
+                    copier_la_ligne(&chunk, row, &mut builder);
+                    continue;
                 };
 
                 // Record write for conflict detection
@@ -1286,15 +1299,7 @@ impl Operator for AddLabelOperator {
                 }
 
                 // Copy input columns to output
-                for col_idx in 0..chunk.column_count() {
-                    if let (Some(src), Some(dst)) =
-                        (chunk.column(col_idx), builder.column_mut(col_idx))
-                    {
-                        src.copy_row_to(row, dst);
-                    }
-                }
-
-                builder.advance_row();
+                copier_la_ligne(&chunk, row, &mut builder);
             }
 
             return Ok(Some(builder.finish()));
@@ -1377,21 +1382,9 @@ impl Operator for RemoveLabelOperator {
                 DataChunkBuilder::with_capacity(&self.output_schema, chunk.row_count());
 
             for row in chunk.selected_indices() {
-                let node_val = chunk
-                    .column(self.node_column)
-                    .and_then(|c| c.get_value(row))
-                    .ok_or_else(|| {
-                        OperatorError::ColumnNotFound(format!("node column {}", self.node_column))
-                    })?;
-
-                let node_id = match node_val {
-                    Value::Int64(id) => NodeId(id as u64),
-                    _ => {
-                        return Err(OperatorError::TypeMismatch {
-                            expected: "Int64 (node ID)".to_string(),
-                            found: format!("{node_val:?}"),
-                        });
-                    }
+                let Some(node_id) = cible(&chunk, self.node_column, row)?.map(NodeId) else {
+                    copier_la_ligne(&chunk, row, &mut builder);
+                    continue;
                 };
 
                 // Record write for conflict detection
@@ -1409,15 +1402,7 @@ impl Operator for RemoveLabelOperator {
                 }
 
                 // Copy input columns to output
-                for col_idx in 0..chunk.column_count() {
-                    if let (Some(src), Some(dst)) =
-                        (chunk.column(col_idx), builder.column_mut(col_idx))
-                    {
-                        src.copy_row_to(row, dst);
-                    }
-                }
-
-                builder.advance_row();
+                copier_la_ligne(&chunk, row, &mut builder);
             }
 
             return Ok(Some(builder.finish()));
@@ -1605,24 +1590,9 @@ impl Operator for SetPropertyOperator {
                 DataChunkBuilder::with_capacity(&self.output_schema, chunk.row_count());
 
             for row in chunk.selected_indices() {
-                let entity_val = chunk
-                    .column(self.entity_column)
-                    .and_then(|c| c.get_value(row))
-                    .ok_or_else(|| {
-                        OperatorError::ColumnNotFound(format!(
-                            "entity column {}",
-                            self.entity_column
-                        ))
-                    })?;
-
-                let entity_id = match entity_val {
-                    Value::Int64(id) => id as u64,
-                    _ => {
-                        return Err(OperatorError::TypeMismatch {
-                            expected: "Int64 (entity ID)".to_string(),
-                            found: format!("{entity_val:?}"),
-                        });
-                    }
+                let Some(entity_id) = cible(&chunk, self.entity_column, row)? else {
+                    copier_la_ligne(&chunk, row, &mut builder);
+                    continue;
                 };
 
                 // Record write for conflict detection
@@ -1645,29 +1615,26 @@ impl Operator for SetPropertyOperator {
                     }
 
                     // Copy input columns to output (pass-through)
-                    for col_idx in 0..chunk.column_count() {
-                        if let (Some(src), Some(dst)) =
-                            (chunk.column(col_idx), builder.column_mut(col_idx))
-                        {
-                            src.copy_row_to(row, dst);
-                        }
-                    }
-                    builder.advance_row();
+                    copier_la_ligne(&chunk, row, &mut builder);
                     continue;
                 }
 
                 // Resolve all property values — TOUTES avant la premiere
                 // ecriture de la ligne : une expression (`SET n.x = n.x + 1`)
                 // lit ainsi l'etat d'AVANT l'ecriture, jamais le sien.
-                let resolved_props: Vec<(String, Value)> = self
-                    .properties
+                let resolved_props = PropertySource::resolve_all(
+                    &self.properties,
+                    &chunk,
+                    row,
+                    self.store.as_ref() as &dyn GraphStore,
+                )?;
+                // `SET n = …`, `SET n += …` : seule une carte se copie. NULL n'a rien à copier.
+                if let Some((_, valeur)) = resolved_props
                     .iter()
-                    .map(|(name, source)| {
-                        let value =
-                            source.resolve(&chunk, row, self.store.as_ref() as &dyn GraphStore)?;
-                        Ok((name.clone(), value))
-                    })
-                    .collect::<Result<_, OperatorError>>()?;
+                    .find(|(nom, v)| nom == "*" && !matches!(v, Value::Map(_) | Value::Null))
+                {
+                    return Err(rien_a_copier(valeur));
+                }
 
                 // Validate constraints before writing
                 //
@@ -1864,15 +1831,7 @@ impl Operator for SetPropertyOperator {
                 }
 
                 // Copy input columns to output
-                for col_idx in 0..chunk.column_count() {
-                    if let (Some(src), Some(dst)) =
-                        (chunk.column(col_idx), builder.column_mut(col_idx))
-                    {
-                        src.copy_row_to(row, dst);
-                    }
-                }
-
-                builder.advance_row();
+                copier_la_ligne(&chunk, row, &mut builder);
             }
 
             return Ok(Some(builder.finish()));
@@ -2016,14 +1975,7 @@ impl Operator for CreateExternalEdgeOperator {
                 }
 
                 // La ligne passe inchangee.
-                for col_idx in 0..chunk.column_count() {
-                    if let (Some(src), Some(dst)) =
-                        (chunk.column(col_idx), builder.column_mut(col_idx))
-                    {
-                        src.copy_row_to(row, dst);
-                    }
-                }
-                builder.advance_row();
+                copier_la_ligne(&chunk, row, &mut builder);
             }
 
             Ok(Some(builder.finish()))
@@ -2057,3 +2009,25 @@ impl Operator for CreateExternalEdgeOperator {
 //
 // Migrated tests run under:
 //   cargo test -p obrain-substrate --test operators_mutation
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::vector::ValueVector;
+
+    #[test]
+    fn la_cible_d_une_ecriture_est_une_entite_ou_rien() {
+        let mut colonne = ValueVector::with_type(LogicalType::Any);
+        for valeur in [Value::Int64(7), Value::Null, Value::String("x".into())] {
+            colonne.push_value(valeur);
+        }
+        let chunk = DataChunk::new(vec![colonne]);
+
+        assert_eq!(cible(&chunk, 0, 0).unwrap(), Some(7));
+        assert_eq!(cible(&chunk, 0, 1).unwrap(), None);
+        // Une valeur qui n'est pas une entité, ou une colonne absente, reste une erreur.
+        let erreur = |colonne, ligne| cible(&chunk, colonne, ligne).unwrap_err();
+        assert!(matches!(erreur(0, 2), OperatorError::TypeMismatch { .. }));
+        assert!(matches!(erreur(1, 0), OperatorError::ColumnNotFound(_)));
+    }
+}

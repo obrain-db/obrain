@@ -1,11 +1,9 @@
-//! Planner — `EXISTS {…}` : conjonction/AND et négation OK, disjonction (OR)
-//! REFUSÉE explicitement (jamais de résultat faux silencieux).
+//! Planner — `EXISTS {…}` sous `OR`, et sa négation.
 //!
 //! Mesuré sur runtime-dev (2026-09-07) : un `EXISTS` sous `OR` ne renvoyait
 //! que les autres disjonctifs (racines seules) — le bras EXISTS était ignoré.
-//! `NOT EXISTS` en conjonction est correct (anti-join). La garde transforme le
-//! faux silencieux en erreur sémantique claire tant que la réécriture UNION
-//! n'est pas implémentée.
+//! `NOT EXISTS` en conjonction est correct (anti-join). La sous-requête est
+//! calculée dans une colonne, que le filtre lit (obrain#565).
 
 use obrain_common::types::NodeId;
 use obrain_engine::ObrainDB;
@@ -50,9 +48,8 @@ fn exists_sous_or_rend_le_bon_resultat() {
     let db = db_at(&td.path().join("or"));
     std::mem::forget(td);
     let _ = setup(&db);
-    // OR-EXISTS (réécrit en UNION-DISTINCT des branches) : la racine matche
-    // les DEUX premiers disjonctifs ET le EXISTS (doublon) ; le subagent sans
-    // message ne matche rien → résultat attendu 2, sans doublon.
+    // La racine matche les DEUX premiers disjonctifs ET le EXISTS ; le subagent
+    // sans message ne matche rien → résultat attendu 2, une ligne par session.
     let got = count(
         &db,
         "MATCH (s:Session) WHERE (s.origin IS NULL OR s.origin <> 'subagent' \
@@ -60,7 +57,7 @@ fn exists_sous_or_rend_le_bon_resultat() {
     );
     assert_eq!(
         got, 2,
-        "OR-EXISTS = union dédupliquée (racine + subagent-avec-message)"
+        "OR-EXISTS = racine + subagent-avec-message, une fois chacun"
     );
 }
 

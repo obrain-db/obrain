@@ -85,45 +85,18 @@ impl GqlTranslator {
         merge_clause: &ast::MergeClause,
         input: LogicalOperator,
     ) -> Result<LogicalOperator> {
-        let (variable, labels, match_properties) = match &merge_clause.pattern {
+        let node = match &merge_clause.pattern {
             ast::Pattern::Node(node) => {
                 if node.reference.is_some() {
                     return Err(Self::erreur_ref_hors_cible());
                 }
-                if node.base_qualifier.is_some() {
-                    return Err(Self::erreur_in_ecriture());
-                }
-                let var = node
-                    .variable
-                    .clone()
-                    .unwrap_or_else(|| format!("_anon_{}", rand_id()));
-                let labels = node.labels.clone();
-                let props: Vec<(String, LogicalExpression)> = node
-                    .properties
-                    .iter()
-                    .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-                    .collect::<Result<_>>()?;
-                (var, labels, props)
+                node
             }
             ast::Pattern::Path(path) if !path.edges.is_empty() => {
                 return self.translate_merge_relationship(path, merge_clause, input);
             }
-            ast::Pattern::Path(path) => {
-                // Path with no edges is just a node pattern
-                let var = path
-                    .source
-                    .variable
-                    .clone()
-                    .unwrap_or_else(|| format!("_anon_{}", rand_id()));
-                let labels = path.source.labels.clone();
-                let props: Vec<(String, LogicalExpression)> = path
-                    .source
-                    .properties
-                    .iter()
-                    .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-                    .collect::<Result<_>>()?;
-                (var, labels, props)
-            }
+            // Path with no edges is just a node pattern
+            ast::Pattern::Path(path) => &path.source,
             ast::Pattern::Quantified { .. }
             | ast::Pattern::Union(_)
             | ast::Pattern::MultisetUnion(_) => {
@@ -134,402 +107,355 @@ impl GqlTranslator {
             }
         };
 
-        let on_create: Vec<(String, LogicalExpression)> = merge_clause
-            .on_create
-            .as_ref()
-            .map(|assignments| {
-                assignments
-                    .iter()
-                    .map(|a| Ok((a.property.clone(), self.translate_expression(&a.value)?)))
-                    .collect::<Result<Vec<_>>>()
-            })
-            .transpose()?
-            .unwrap_or_default();
-
-        let on_match: Vec<(String, LogicalExpression)> = merge_clause
-            .on_match
-            .as_ref()
-            .map(|assignments| {
-                assignments
-                    .iter()
-                    .map(|a| Ok((a.property.clone(), self.translate_expression(&a.value)?)))
-                    .collect::<Result<Vec<_>>>()
-            })
-            .transpose()?
-            .unwrap_or_default();
-
-        Ok(LogicalOperator::Merge(MergeOp {
+        let mut liees = Liees::a_l_entree("MERGE", &input);
+        let labels = Self::etiquettes_a_ecrire(node, &liees)?;
+        let variable = node
+            .variable
+            .clone()
+            .unwrap_or_else(|| format!("_anon_{}", rand_id()));
+        if !labels.is_empty() || !node.properties.is_empty() {
+            liees.lier_un_noeud(&variable)?;
+        }
+        let actions = self.actions(&variable, merge_clause)?;
+        let created_flag = actions.suite.temoin(|| format!("_anon_{}", rand_id()));
+        let fusion = LogicalOperator::Merge(MergeOp {
             variable,
             labels,
-            match_properties,
-            on_create,
-            on_match,
+            match_properties: self.translate_properties(&node.properties)?,
+            on_create: actions.on_create,
+            on_match: actions.on_match,
+            created_flag: created_flag.clone(),
             input: Box::new(input),
-        }))
+        });
+        Ok(actions.suite.poser(fusion, created_flag))
     }
 
-    /// Translates a MERGE with a relationship pattern.
+    /// Traduit la carte de propriétés d'un motif (`{clé: expression}`).
+    fn translate_properties(
+        &self,
+        proprietes: &[(String, ast::Expression)],
+    ) -> Result<Vec<(String, LogicalExpression)>> {
+        (proprietes.iter())
+            .map(|(cle, valeur)| Ok((cle.clone(), self.translate_expression(valeur)?)))
+            .collect()
+    }
+
+    /// Répartit `ON CREATE SET` et `ON MATCH SET` entre l'opérateur et ce qui le suit.
+    fn actions(&self, variable: &str, merge_clause: &ast::MergeClause) -> Result<Actions> {
+        Ok(Actions::repartir(
+            variable,
+            self.ecritures(merge_clause.on_create.as_ref())?,
+            self.ecritures(merge_clause.on_match.as_ref())?,
+        ))
+    }
+
+    /// `MERGE` d'un chemin, joué maillon par maillon : le bout décrit par une étiquette ou
+    /// une propriété, puis la relation. `(a)-[:R]->(b)-[:S]->(c)` vaut
+    /// `MERGE (a)-[:R]->(b) MERGE (b)-[:S]->(c)`.
     pub(super) fn translate_merge_relationship(
         &self,
         path: &ast::PathPattern,
         merge_clause: &ast::MergeClause,
         input: LogicalOperator,
     ) -> Result<LogicalOperator> {
-        let mut current_input = input;
-
         if path.source.reference.is_some() {
             return Err(Self::erreur_source_ref());
         }
-        if path.source.base_qualifier.is_some()
-            || path.edges.iter().any(|e| e.target.base_qualifier.is_some())
-        {
-            return Err(Self::erreur_in_ecriture());
-        }
+        let avec_actions = merge_clause.on_create.is_some() || merge_clause.on_match.is_some();
+        refuser_actions_sur_chemin(path.edges.len(), avec_actions)?;
 
-        let source_variable = path.source.variable.clone().ok_or_else(|| {
-            Error::Query(QueryError::new(
-                QueryErrorKind::Semantic,
-                "MERGE relationship pattern requires a source node variable",
-            ))
-        })?;
-
-        // If source node has labels or properties, emit a MergeOp for it
-        if !path.source.labels.is_empty() || !path.source.properties.is_empty() {
-            let node_props: Vec<(String, LogicalExpression)> = path
-                .source
-                .properties
-                .iter()
-                .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-                .collect::<Result<Vec<_>>>()?;
-
-            current_input = LogicalOperator::Merge(MergeOp {
-                variable: source_variable.clone(),
-                labels: path.source.labels.clone(),
-                match_properties: node_props,
-                on_create: Vec::new(),
-                on_match: Vec::new(),
-                input: Box::new(current_input),
-            });
-        }
-
-        let edge = path.edges.first().ok_or_else(|| {
-            Error::Query(QueryError::new(
-                QueryErrorKind::Semantic,
-                "MERGE relationship pattern is empty",
-            ))
-        })?;
-
-        // Aretes inter-bases (V1) : MERGE (a)-[:T]->(ref(...)) — variante
-        // idempotente de CREATE, une arete identique n'est pas dupliquee.
-        if let Some(reference) = &edge.target.reference {
-            if path.edges.len() != 1 {
-                return Err(Error::Query(QueryError::new(
-                    QueryErrorKind::Semantic,
-                    "un ref(...) termine un motif d'ecriture : rien ne peut \
-                     s'enchainer apres une cible d'une autre base",
-                )));
-            }
-            match edge.direction {
-                ast::EdgeDirection::Outgoing => {}
-                ast::EdgeDirection::Incoming => return Err(Self::erreur_source_ref()),
-                ast::EdgeDirection::Undirected => {
-                    return Err(Self::erreur_ref_orientation());
+        let mut liees = Liees::a_l_entree("MERGE", &input);
+        let (mut depart, mut plan) =
+            self.merge_path_end(&path.source, "source", input, &mut liees)?;
+        for edge in &path.edges {
+            // Aretes inter-bases (V1) : MERGE (a)-[:T]->(ref(...)) — variante
+            // idempotente de CREATE, une arete identique n'est pas dupliquee.
+            if let Some(reference) = &edge.target.reference {
+                if path.edges.len() != 1 {
+                    return Err(Error::Query(QueryError::new(
+                        QueryErrorKind::Semantic,
+                        "un ref(...) termine un motif d'ecriture : rien ne peut \
+                         s'enchainer apres une cible d'une autre base",
+                    )));
                 }
+                match edge.direction {
+                    ast::EdgeDirection::Outgoing => {}
+                    ast::EdgeDirection::Incoming => return Err(Self::erreur_source_ref()),
+                    ast::EdgeDirection::Undirected => {
+                        return Err(Self::erreur_ref_orientation());
+                    }
+                }
+                if !edge.properties.is_empty() || edge.variable.is_some() || avec_actions {
+                    return Err(Self::erreur_ref_arete_riche());
+                }
+                let edge_type = edge.types.first().cloned().ok_or_else(|| {
+                    Error::Query(QueryError::new(
+                        QueryErrorKind::Semantic,
+                        "une arete inter-bases exige un type : \
+                         MERGE (a)-[:TYPE]->(ref(...))",
+                    ))
+                })?;
+                return Ok(LogicalOperator::CreateExternalEdge(CreateExternalEdgeOp {
+                    from_variable: depart,
+                    edge_type,
+                    to_host: reference.host.clone(),
+                    to_store: reference.store.clone(),
+                    to_key: reference.key.clone(),
+                    merge: true,
+                    input: Box::new(plan),
+                }));
             }
-            if !edge.properties.is_empty() || edge.variable.is_some() {
-                return Err(Self::erreur_ref_arete_riche());
-            }
-            if merge_clause.on_create.is_some() || merge_clause.on_match.is_some() {
-                return Err(Self::erreur_ref_arete_riche());
-            }
+
             let edge_type = edge.types.first().cloned().ok_or_else(|| {
                 Error::Query(QueryError::new(
                     QueryErrorKind::Semantic,
-                    "une arete inter-bases exige un type : \
-                     MERGE (a)-[:TYPE]->(ref(...))",
+                    "MERGE relationship pattern requires an edge type",
                 ))
             })?;
-            return Ok(LogicalOperator::CreateExternalEdge(CreateExternalEdgeOp {
-                from_variable: source_variable,
+            liees.lier_une_relation(&Self::relation_a_ecrire(edge))?;
+            let (arrivee, entree) =
+                self.merge_path_end(&edge.target, "target", plan, &mut liees)?;
+            let (source_variable, target_variable) = match edge.direction {
+                ast::EdgeDirection::Incoming => (arrivee.clone(), depart),
+                ast::EdgeDirection::Outgoing | ast::EdgeDirection::Undirected => {
+                    (depart, arrivee.clone())
+                }
+            };
+
+            let variable = edge
+                .variable
+                .clone()
+                .unwrap_or_else(|| format!("_merge_rel_{}", rand_id()));
+            let actions = self.actions(&variable, merge_clause)?;
+            let created_flag = actions.suite.temoin(|| format!("_anon_{}", rand_id()));
+            let fusion = LogicalOperator::MergeRelationship(MergeRelationshipOp {
+                variable,
+                source_variable,
+                target_variable,
+                undirected: edge.direction == ast::EdgeDirection::Undirected,
                 edge_type,
-                to_host: reference.host.clone(),
-                to_store: reference.store.clone(),
-                to_key: reference.key.clone(),
-                merge: true,
-                input: Box::new(current_input),
-            }));
-        }
-
-        let variable = edge
-            .variable
-            .clone()
-            .unwrap_or_else(|| format!("_merge_rel_{}", rand_id()));
-
-        let edge_type = edge.types.first().cloned().ok_or_else(|| {
-            Error::Query(QueryError::new(
-                QueryErrorKind::Semantic,
-                "MERGE relationship pattern requires an edge type",
-            ))
-        })?;
-
-        let target_variable = edge.target.variable.clone().ok_or_else(|| {
-            Error::Query(QueryError::new(
-                QueryErrorKind::Semantic,
-                "MERGE relationship pattern requires a target node variable",
-            ))
-        })?;
-
-        // If target node has labels or properties, emit a MergeOp for it
-        if !edge.target.labels.is_empty() || !edge.target.properties.is_empty() {
-            let node_props: Vec<(String, LogicalExpression)> = edge
-                .target
-                .properties
-                .iter()
-                .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-                .collect::<Result<Vec<_>>>()?;
-
-            current_input = LogicalOperator::Merge(MergeOp {
-                variable: target_variable.clone(),
-                labels: edge.target.labels.clone(),
-                match_properties: node_props,
-                on_create: Vec::new(),
-                on_match: Vec::new(),
-                input: Box::new(current_input),
+                match_properties: self.translate_properties(&edge.properties)?,
+                on_create: actions.on_create,
+                on_match: actions.on_match,
+                created_flag: created_flag.clone(),
+                input: Box::new(entree),
             });
+            plan = actions.suite.poser(fusion, created_flag);
+            depart = arrivee;
         }
+        Ok(plan)
+    }
 
-        let match_properties: Vec<(String, LogicalExpression)> = edge
-            .properties
-            .iter()
-            .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-            .collect::<Result<Vec<_>>>()?;
-
-        let on_create: Vec<(String, LogicalExpression)> = merge_clause
-            .on_create
-            .as_ref()
-            .map(|assignments| {
-                assignments
-                    .iter()
-                    .map(|a| Ok((a.property.clone(), self.translate_expression(&a.value)?)))
-                    .collect::<Result<Vec<_>>>()
-            })
-            .transpose()?
-            .unwrap_or_default();
-
-        let on_match: Vec<(String, LogicalExpression)> = merge_clause
-            .on_match
-            .as_ref()
-            .map(|assignments| {
-                assignments
-                    .iter()
-                    .map(|a| Ok((a.property.clone(), self.translate_expression(&a.value)?)))
-                    .collect::<Result<Vec<_>>>()
-            })
-            .transpose()?
-            .unwrap_or_default();
-
-        Ok(LogicalOperator::MergeRelationship(MergeRelationshipOp {
-            variable,
-            source_variable,
-            target_variable,
-            edge_type,
-            match_properties,
-            on_create,
-            on_match,
-            input: Box::new(current_input),
-        }))
+    /// Un bout d'un chemin de `MERGE` : sa variable, et le plan qui le trouve ou le crée
+    /// quand le motif le décrit. Sans étiquette ni propriété, il doit déjà être lié.
+    fn merge_path_end(
+        &self,
+        bout: &ast::NodePattern,
+        role: &str,
+        input: LogicalOperator,
+        liees: &mut Liees,
+    ) -> Result<(String, LogicalOperator)> {
+        let labels = Self::etiquettes_a_ecrire(bout, liees)?;
+        let decrit = !labels.is_empty() || !bout.properties.is_empty();
+        let variable = match &bout.variable {
+            Some(variable) => variable.clone(),
+            None if decrit => format!("_anon_{}", rand_id()),
+            None => return Err(bout_de_merge_sans_description(role)),
+        };
+        if !decrit {
+            return Ok((variable, input));
+        }
+        liees.lier_un_noeud(&variable)?;
+        let plan = LogicalOperator::Merge(MergeOp {
+            variable: variable.clone(),
+            labels,
+            match_properties: self.translate_properties(&bout.properties)?,
+            on_create: Vec::new(),
+            on_match: Vec::new(),
+            created_flag: None,
+            input: Box::new(input),
+        });
+        Ok((variable, plan))
     }
 
     /// Translates CREATE patterns to create operators.
     pub(super) fn translate_create_patterns(
         &self,
         patterns: &[ast::Pattern],
-        mut plan: LogicalOperator,
+        plan: LogicalOperator,
     ) -> Result<LogicalOperator> {
+        Ok(self.ecrire_les_motifs(patterns, plan)?.0)
+    }
+
+    /// Pose les motifs d'un `INSERT` sur `plan`. Rend aussi la dernière variable écrite, celle
+    /// que rend un `INSERT` seul.
+    pub(super) fn ecrire_les_motifs(
+        &self,
+        patterns: &[ast::Pattern],
+        mut plan: LogicalOperator,
+    ) -> Result<(LogicalOperator, String)> {
+        let mut liees = Liees::a_l_entree("INSERT", &plan);
+        let mut derniere = String::new();
         for pattern in patterns {
-            match pattern {
+            let path = match pattern {
                 ast::Pattern::Node(node) => {
                     if node.reference.is_some() {
                         return Err(Self::erreur_ref_hors_cible());
                     }
-                    if node.base_qualifier.is_some() {
-                        return Err(Self::erreur_in_ecriture());
-                    }
-                    let variable = node
-                        .variable
-                        .clone()
-                        .unwrap_or_else(|| format!("_anon_{}", rand_id()));
-                    let properties: Vec<(String, LogicalExpression)> = node
-                        .properties
-                        .iter()
-                        .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-                        .collect::<Result<_>>()?;
-
-                    // (correctif parseur-queue) en tete de requete (plan Empty),
-                    // le CreateNode demarre sans entree — comme le chemin
-                    // DataModification — au lieu d'emboiter un plan vide que le
-                    // planificateur refuse.
-                    let entree = std::mem::replace(&mut plan, LogicalOperator::Empty);
-                    let entree = if matches!(entree, LogicalOperator::Empty) {
-                        None
-                    } else {
-                        Some(Box::new(entree))
-                    };
-                    plan = LogicalOperator::CreateNode(CreateNodeOp {
-                        variable,
-                        labels: node.labels.clone(),
-                        properties,
-                        input: entree,
-                    });
+                    derniere = self.insert_node(node, true, &mut plan, &mut liees)?;
+                    continue;
                 }
-                ast::Pattern::Path(path) => {
-                    if path.source.reference.is_some() {
-                        return Err(Self::erreur_source_ref());
-                    }
-                    if path.source.base_qualifier.is_some()
-                        || path.edges.iter().any(|e| e.target.base_qualifier.is_some())
-                    {
-                        return Err(Self::erreur_in_ecriture());
-                    }
-                    // First create the source node if it has labels (new node)
-                    let source_var = path
-                        .source
-                        .variable
-                        .clone()
-                        .unwrap_or_else(|| format!("_anon_{}", rand_id()));
-
-                    // If source has labels, it's a new node to create
-                    if !path.source.labels.is_empty() {
-                        let source_props: Vec<(String, LogicalExpression)> = path
-                            .source
-                            .properties
-                            .iter()
-                            .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-                            .collect::<Result<_>>()?;
-
-                        // (correctif parseur-queue) meme repli que pour le motif
-                        // de noeud : pas d'entree quand le plan est encore vide.
-                        let entree = std::mem::replace(&mut plan, LogicalOperator::Empty);
-                        let entree = if matches!(entree, LogicalOperator::Empty) {
-                            None
-                        } else {
-                            Some(Box::new(entree))
-                        };
-                        plan = LogicalOperator::CreateNode(CreateNodeOp {
-                            variable: source_var.clone(),
-                            labels: path.source.labels.clone(),
-                            properties: source_props,
-                            input: entree,
-                        });
-                    }
-
-                    // Create edges and target nodes. Chaque relation part de l'arrivée de
-                    // la précédente, pas du départ du chemin (obrain#526).
-                    let mut depart = source_var;
-                    for (edge_idx, edge) in path.edges.iter().enumerate() {
-                        // Aretes inter-bases (V1) : cible = ref(...) —
-                        // l'arete vit dans la base courante, la cible est
-                        // une ADRESSE, jamais resolue a l'ecriture.
-                        if let Some(reference) = &edge.target.reference {
-                            match edge.direction {
-                                ast::EdgeDirection::Outgoing => {}
-                                ast::EdgeDirection::Incoming => {
-                                    return Err(Self::erreur_source_ref());
-                                }
-                                ast::EdgeDirection::Undirected => {
-                                    return Err(Self::erreur_ref_orientation());
-                                }
-                            }
-                            if !edge.properties.is_empty() || edge.variable.is_some() {
-                                return Err(Self::erreur_ref_arete_riche());
-                            }
-                            if edge_idx + 1 != path.edges.len() {
-                                return Err(Error::Query(QueryError::new(
-                                    QueryErrorKind::Semantic,
-                                    "un ref(...) termine un motif d'ecriture : rien ne \
-                                     peut s'enchainer apres une cible d'une autre base",
-                                )));
-                            }
-                            let edge_type = edge.types.first().cloned().ok_or_else(|| {
-                                Error::Query(QueryError::new(
-                                    QueryErrorKind::Semantic,
-                                    "une arete inter-bases exige un type : \
-                                         CREATE (a)-[:TYPE]->(ref(...))",
-                                ))
-                            })?;
-                            plan = LogicalOperator::CreateExternalEdge(CreateExternalEdgeOp {
-                                from_variable: depart.clone(),
-                                edge_type,
-                                to_host: reference.host.clone(),
-                                to_store: reference.store.clone(),
-                                to_key: reference.key.clone(),
-                                merge: false,
-                                input: Box::new(plan),
-                            });
-                            continue;
-                        }
-                        let target_var = edge
-                            .target
-                            .variable
-                            .clone()
-                            .unwrap_or_else(|| format!("_anon_{}", rand_id()));
-
-                        // If target has labels, create it
-                        if !edge.target.labels.is_empty() {
-                            let target_props: Vec<(String, LogicalExpression)> = edge
-                                .target
-                                .properties
-                                .iter()
-                                .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-                                .collect::<Result<_>>()?;
-
-                            plan = LogicalOperator::CreateNode(CreateNodeOp {
-                                variable: target_var.clone(),
-                                labels: edge.target.labels.clone(),
-                                properties: target_props,
-                                input: Some(Box::new(plan)),
-                            });
-                        }
-
-                        // Create the edge
-                        let edge_type = edge.types.first().cloned().unwrap_or_default();
-                        let edge_var = edge.variable.clone();
-                        let edge_props: Vec<(String, LogicalExpression)> = edge
-                            .properties
-                            .iter()
-                            .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-                            .collect::<Result<_>>()?;
-
-                        // Determine direction
-                        let (from_var, to_var) = match edge.direction {
-                            ast::EdgeDirection::Incoming => (target_var.clone(), depart),
-                            ast::EdgeDirection::Outgoing | ast::EdgeDirection::Undirected => {
-                                (depart, target_var.clone())
-                            }
-                        };
-
-                        plan = LogicalOperator::CreateEdge(CreateEdgeOp {
-                            variable: edge_var,
-                            from_variable: from_var,
-                            to_variable: to_var,
-                            edge_type,
-                            properties: edge_props,
-                            input: Box::new(plan),
-                        });
-                        depart = target_var;
-                    }
-                }
+                ast::Pattern::Path(path) => path,
                 ast::Pattern::Quantified { .. }
                 | ast::Pattern::Union(_)
                 | ast::Pattern::MultisetUnion(_) => {
-                    return Err(Error::Query(QueryError::new(
-                        QueryErrorKind::Semantic,
-                        "CREATE does not support quantified or union patterns",
-                    )));
+                    return liees.refuser("does not support quantified or union patterns");
                 }
+            };
+            if path.source.reference.is_some() {
+                return Err(Self::erreur_source_ref());
+            }
+            derniere =
+                self.insert_node(&path.source, path.edges.is_empty(), &mut plan, &mut liees)?;
+
+            // Chaque relation part de l'arrivée de la précédente, pas du départ du chemin
+            // (obrain#526).
+            for (edge_idx, edge) in path.edges.iter().enumerate() {
+                // Aretes inter-bases (V1) : cible = ref(...) — l'arete vit dans la base
+                // courante, la cible est une ADRESSE, jamais resolue a l'ecriture.
+                if let Some(reference) = &edge.target.reference {
+                    match edge.direction {
+                        ast::EdgeDirection::Outgoing => {}
+                        ast::EdgeDirection::Incoming => return Err(Self::erreur_source_ref()),
+                        ast::EdgeDirection::Undirected => {
+                            return Err(Self::erreur_ref_orientation());
+                        }
+                    }
+                    if !edge.properties.is_empty() || edge.variable.is_some() {
+                        return Err(Self::erreur_ref_arete_riche());
+                    }
+                    if edge_idx + 1 != path.edges.len() {
+                        return Err(Error::Query(QueryError::new(
+                            QueryErrorKind::Semantic,
+                            "un ref(...) termine un motif d'ecriture : rien ne \
+                             peut s'enchainer apres une cible d'une autre base",
+                        )));
+                    }
+                    let edge_type = edge.types.first().cloned().ok_or_else(|| {
+                        Error::Query(QueryError::new(
+                            QueryErrorKind::Semantic,
+                            "une arete inter-bases exige un type : \
+                                 CREATE (a)-[:TYPE]->(ref(...))",
+                        ))
+                    })?;
+                    let entree = std::mem::replace(&mut plan, LogicalOperator::Empty);
+                    plan = LogicalOperator::CreateExternalEdge(CreateExternalEdgeOp {
+                        from_variable: derniere.clone(),
+                        edge_type,
+                        to_host: reference.host.clone(),
+                        to_store: reference.store.clone(),
+                        to_key: reference.key.clone(),
+                        merge: false,
+                        input: Box::new(entree),
+                    });
+                    break;
+                }
+
+                liees.lier_une_relation(&Self::relation_a_ecrire(edge))?;
+                let arrivee = self.insert_node(&edge.target, false, &mut plan, &mut liees)?;
+                let (from_variable, to_variable) = match edge.direction {
+                    ast::EdgeDirection::Incoming => (arrivee.clone(), derniere),
+                    ast::EdgeDirection::Outgoing | ast::EdgeDirection::Undirected => {
+                        (derniere, arrivee.clone())
+                    }
+                };
+                let entree = std::mem::replace(&mut plan, LogicalOperator::Empty);
+                plan = LogicalOperator::CreateEdge(CreateEdgeOp {
+                    variable: edge.variable.clone(),
+                    from_variable,
+                    to_variable,
+                    edge_type: edge.types.first().cloned().unwrap_or_default(),
+                    properties: self.translate_properties(&edge.properties)?,
+                    input: Box::new(entree),
+                });
+                derniere = arrivee;
             }
         }
-        Ok(plan)
+        Ok((plan, derniere))
+    }
+
+    /// Un nœud d'un motif d'`INSERT` : sa variable, après l'avoir créé s'il le faut.
+    ///
+    /// Dans un chemin, `(a)` désigne un nœud déjà lié : le créer laisserait un nœud vide. S'il
+    /// ne l'est pas, le binder le dit.
+    fn insert_node(
+        &self,
+        node: &ast::NodePattern,
+        seul: bool,
+        plan: &mut LogicalOperator,
+        liees: &mut Liees,
+    ) -> Result<String> {
+        let labels = Self::etiquettes_a_ecrire(node, liees)?;
+        let decrit = !labels.is_empty() || !node.properties.is_empty();
+        let variable = match &node.variable {
+            Some(variable) if !decrit && !seul => return Ok(variable.clone()),
+            Some(variable) => variable.clone(),
+            None => format!("_anon_{}", rand_id()),
+        };
+        liees.lier_un_noeud(&variable)?;
+
+        // (correctif parseur-queue) en tete de requete (plan Empty), le CreateNode demarre
+        // sans entree, au lieu d'emboiter un plan vide que le planificateur refuse.
+        let entree = std::mem::replace(plan, LogicalOperator::Empty);
+        *plan = LogicalOperator::CreateNode(CreateNodeOp {
+            variable: variable.clone(),
+            labels,
+            properties: self.translate_properties(&node.properties)?,
+            input: (!matches!(entree, LogicalOperator::Empty)).then(|| Box::new(entree)),
+        });
+        Ok(variable)
+    }
+
+    /// Les étiquettes que reçoit un nœud d'un motif d'écriture : `(n:A:B)`, `(n IS A & B)`.
+    /// Refuse ce qui n'en désigne aucune, et ce qui ne s'écrit pas.
+    fn etiquettes_a_ecrire(node: &ast::NodePattern, liees: &Liees) -> Result<Vec<String>> {
+        fn ajouter(expression: &ast::LabelExpression, etiquettes: &mut Vec<String>) -> bool {
+            match expression {
+                ast::LabelExpression::Label(nom) => {
+                    etiquettes.push(nom.clone());
+                    true
+                }
+                ast::LabelExpression::Conjunction(parties) => {
+                    parties.iter().all(|partie| ajouter(partie, etiquettes))
+                }
+                ast::LabelExpression::Disjunction(_)
+                | ast::LabelExpression::Negation(_)
+                | ast::LabelExpression::Wildcard => false,
+            }
+        }
+
+        if node.base_qualifier.is_some() {
+            return Err(Self::erreur_in_ecriture());
+        }
+        if node.where_clause.is_some() {
+            return liees.refuser_un_filtre();
+        }
+        let mut etiquettes = node.labels.clone();
+        match &node.label_expression {
+            Some(expression) if !ajouter(expression, &mut etiquettes) => {
+                liees.refuser("needs plain labels: |, ! and % do not say which one to write")
+            }
+            _ => Ok(etiquettes),
+        }
+    }
+
+    fn relation_a_ecrire(edge: &ast::EdgePattern) -> Relation<'_> {
+        Relation {
+            variable: edge.variable.as_ref(),
+            types: &edge.types,
+            repetee: edge.min_hops.is_some() || edge.max_hops.is_some() || edge.questioned,
+            filtree: edge.where_clause.is_some(),
+        }
     }
 
     pub(super) fn translate_node_pattern(

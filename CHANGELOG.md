@@ -256,6 +256,203 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   d'un écrivain unitaire). Reste hors garantie : la même entité écrite par deux
   processus (voir `docs/LIMITES-v0.0.1.md`).
 
+### `shortestPath` suit son motif et rend son chemin (obrain#531)
+
+- **Corrigé, Cypher et GQL** : les bornes du motif comptent. `shortestPath((a)-[:R*1..2]->(b))`
+  rendait un chemin de trois relations, et `-[:R]->` un chemin de toute longueur.
+- **Corrigé** : un `MATCH` perd la ligne sans chemin, qui sortait à NULL. `EXISTS { MATCH p =
+  shortestPath(…) }` était donc toujours vrai. `OPTIONAL MATCH` la garde, à NULL.
+- **Corrigé** : `p` se lit comme le chemin d'un motif ordinaire. `RETURN p` et `count(p)`
+  échouaient, `nodes(p)` et `relationships(p)` valaient NULL, `p IS NULL` était vrai.
+- **Corrigé, Cypher** : les étiquettes et propriétés des deux bouts sont vérifiées, même sur
+  un nœud déjà lié.
+- **Changement visible** : d'un nœud à lui-même, il n'y a de chemin que pour `*0..`. Il
+  rendait 0 pour tout motif.
+- **Changement visible** : un motif à plusieurs relations, une condition sur la relation et
+  une longueur minimale de 2 ou plus sont refusés. Ils étaient ignorés, sans erreur.
+- **Plus rapide** : la recherche s'arrête dès que ses deux côtés se touchent. À 20 000 nœuds
+  et 80 000 relations, un chemin de 8 prend 0,5 à 0,7 ms, contre 35 à 56 ms. En GQL, deux
+  bouts déjà liés ne sont plus cherchés parmi tous les nœuds.
+
+### Un motif sans direction compte une boucle une fois (obrain#537)
+
+- **Corrigé, Cypher, GQL et SQL/PGQ** : `(a)-[r]-(b)` rendait deux fois une relation d'un nœud
+  vers lui-même, comme sortante puis comme entrante. `count(r)`, `COUNT { }`, `*1..n` et les
+  compréhensions de motif s'en trouvaient faussés. Avec une direction, rien ne change.
+- Gremlin garde les deux : `both()` suit une boucle dans ses deux sens.
+- **Ajouté, `obrain-core`** : `Direction::Undirected` donne chaque relation une fois.
+  `Direction::Both` ne change pas. Un `match` exhaustif sur `Direction`, hors du dépôt, doit
+  traiter ce nouveau cas.
+- **Corrigé, `obrain-reactive`** : supprimer les relations d'un nœud publiait deux
+  `EdgeDeleted` pour une boucle.
+
+### Un motif sans borne haute va au bout (obrain#535)
+
+- **Corrigé, Cypher et GQL** : `-[:R*]->` s'arrêtait à onze relations (`*3..` à treize),
+  sans le dire. Sur une chaîne de vingt nœuds, il en atteignait onze sur dix-neuf, et
+  `EXISTS { (a)-[:R*]->(:M) }` répondait faux au-delà. Il va maintenant au bout.
+- **Corrigé, SQL/PGQ** : `*` ne suivait qu'une relation et `*2..` exactement deux. Sans borne
+  haute, un chemin n'y reprend pas une relation, comme en Cypher.
+- **Changement visible** : une requête sans borne peut rendre plus de lignes qu'avant. Au-delà
+  de cinq millions de chemins depuis un même nœud, elle échoue avec un message qui dit
+  comment la borner, au lieu d'épuiser la mémoire. `OBRAIN_MAX_CHEMINS` règle cette limite,
+  `0` la lève. Un motif borné n'est pas concerné.
+- **Changement visible, GQL** : un chemin `SIMPLE` revenu à son départ ne se prolonge plus.
+- **Plus rapide** : les chemins s'énumèrent au fil de la lecture, un `LIMIT` arrête donc la
+  recherche.
+
+### `DISTINCT` et le regroupement comparent une valeur par son contenu (obrain#542)
+
+- **Corrigé, Cypher et GQL** : `DISTINCT`, une clé de groupe, `count(DISTINCT …)` et
+  `collect(DISTINCT …)` confondaient deux chemins de même longueur, deux vecteurs de même
+  première composante et de même dimension, deux suites d'octets de même début et de même
+  taille, y compris dans une liste ou une carte. Des lignes se perdaient sans erreur.
+- **Cause** : ces valeurs se comparaient par leur texte de débogage, qui les abrège. Elles se
+  comparent maintenant par leur contenu.
+- **Changement visible, `obrain-core`** : `operators::HashableValue` est désormais celui
+  d'`obrain-common`. C'est un enrobage de `Value`, plus une énumération.
+
+### Une écriture sur une variable NULL ne fait rien (obrain#536)
+
+- **Corrigé, Cypher et GQL** : `MATCH (n) OPTIONAL MATCH (n)-[r]-() DELETE r` échouait dès
+  qu'un nœud n'avait pas de relation (« expected Int64 (edge ID), found Null »). `DELETE`,
+  `SET` et `REMOVE` passent maintenant la ligne dont la cible est NULL, et écrivent les
+  autres.
+
+### `RETURN a, count(*)` rend un nœud (obrain#543)
+
+- **Corrigé, Cypher et GQL** : un `RETURN` qui agrège sans donner d'alias rendait
+  l'identifiant interne d'un nœud ou d'une relation, seul (`RETURN a, count(*)`,
+  `RETURN max(b)`) ou dans une liste (`RETURN collect(b)`). Avec un alias, il était juste.
+- **Corrigé** : `RETURN a, count(*) ORDER BY a.nom` rendait la clé de tri comme une colonne de
+  plus.
+
+### La première création d'une requête écrit ses propriétés calculées (obrain#549)
+
+- **Corrigé, Cypher et GQL** : quand un `CREATE`, un `INSERT` ou un `MERGE` ouvrait la requête,
+  son premier nœud ne gardait que ses constantes. `CREATE (:T {v: 1 + 1})` perdait `v` sans
+  erreur, et `MERGE (t:T {id: 1}) ON CREATE SET t.n = 1 + 1` écrivait NULL. Les valeurs déjà
+  perdues sont à réécrire.
+- **Changé** : une valeur qui échoue (`1 / 0`) fait échouer la requête, comme après une autre
+  clause. Dans un `MERGE`, une propriété que le moteur ne sait pas calculer (`{a: 1 + 1}`) est
+  une erreur ; elle devenait NULL.
+
+### Une liste écrite en première propriété survit à la réouverture (obrain#550)
+
+- **Corrigé, durabilité** : une liste de 59 à 126 entiers, première propriété écrite sur son
+  nœud ou sa relation, se lisait jusqu'à la fermeture de la base puis disparaissait. Elle ne
+  tient pas dans l'emplacement de 512 octets où commence une chaîne de propriétés : elle
+  commence maintenant dans une page. Les valeurs déjà perdues ne reviennent pas.
+
+
+### `SET b = a` copie les propriétés de `a` (obrain#552)
+
+- **Corrigé, Cypher et GQL** : `SET b = a` et `SET b += a`, où `a` est un nœud ou une relation,
+  n'écrivaient rien, sans erreur. Ils copient ses propriétés.
+- **Ajouté** : une carte peut porter des valeurs calculées, dans `SET` et dans `CREATE`
+  (`SET t += {n: t.n + 1}`, `CREATE (:T {m: {a: x}})`). Elle était refusée. Une valeur qui vaut
+  NULL retire la clé, comme `+= {cle: null}`.
+- **Changé** : `SET n = …` et `SET n += …` refusent ce qui n'est ni une carte ni une entité
+  (`SET n = 5`). Ils n'écrivaient rien. NULL n'écrit toujours rien.
+
+### `MERGE` joue tout son motif (obrain#556)
+
+- **Corrigé, Cypher et GQL** : `MERGE (a)<-[:R]-(b)` écrivait la relation de `a` vers `b`, et
+  en ajoutait une à l'envers quand la bonne existait. Les relations déjà écrites à l'envers
+  sont à reprendre.
+- **Corrigé** : d'un chemin de plusieurs relations, `MERGE` n'écrivait que la première.
+  `MERGE (a)-[:R]->(b)-[:S]->(c)` vaut maintenant `MERGE (a)-[:R]->(b) MERGE (b)-[:S]->(c)`.
+  `ON CREATE` et `ON MATCH` y sont refusés : le chemin n'est ni créé ni trouvé d'un bloc.
+- **Corrigé** : `MERGE (a)-[:R]-(b)`, sans flèche, retrouve la relation dans les deux sens. Une
+  création va de gauche à droite.
+- **Corrigé** : `MERGE (a)-[r:R {k: 5}]->(b)` retrouve une relation où `k` vaut `5.0`, comme
+  `MATCH`. Il en créait une seconde.
+- **Ajouté** : un bout sans variable, quand une étiquette ou une propriété le décrit :
+  `MERGE (a)-[:R]->(:B {id: 9})`.
+
+### `ON CREATE SET` et `ON MATCH SET` jouent un vrai `SET` (obrain#551)
+
+- **Corrigé, Cypher et GQL** : ces deux actions ne regardaient pas la variable écrite.
+  `MATCH (u:U) MERGE (t:T {id: 1}) ON CREATE SET u.n = 5` posait `n` sur `t`. De même sur les
+  deux bouts d'une relation.
+- **Corrigé, Cypher** : `ON CREATE SET t:Neuf`, `t += $carte` et `t += u` n'écrivaient rien, et
+  `t = {…}` gardait les autres propriétés, sans erreur.
+- **Corrigé** : une valeur NULL retire la clé, comme dans `SET`. La clé restait, à NULL, et
+  `keys(t)` la rendait.
+- **Ajouté** : une action lit l'entité qu'elle écrit. `ON MATCH SET t.n = t.n + 1` était refusé.
+- **Changé** : les éléments s'écrivent dans l'ordre, ligne par ligne.
+
+### GQL : `SET` joue ses éléments dans l'ordre (obrain#555)
+
+- **Corrigé** : une clause écrivait d'abord ses propriétés, puis ses cartes, puis ses
+  étiquettes. `SET t = {a: 1}, t.b = 2` perdait `b`, et `SET t += {a: 5}, t.a = t.a + 1`
+  laissait 5. Cypher avait déjà le bon ordre.
+- **Corrigé** : `SET` et `REMOVE` retirent les accents graves d'un nom. ``SET t.`b c` = 1``
+  écrivait une clé que ``t.`b c` `` ne relisait pas. Une clé déjà écrite ainsi se retire par une
+  carte en paramètre, `SET t += $m`, où `m` la nomme, accents compris, et lui donne NULL.
+- **Ajouté** : `ON CREATE SET` et `ON MATCH SET` acceptent les étiquettes et les cartes, comme
+  `SET`.
+
+### Un motif d'écriture s'écrit, ou il est refusé (obrain#557)
+
+- **Corrigé, Cypher et GQL** : `CREATE`, `INSERT` et `MERGE` refusent de décrire une variable
+  déjà liée. `MATCH (a) CREATE (a:B)-[:R]->(c:C)` créait un nœud `:B` relié à rien, et
+  `MATCH (a) MERGE (a:B)` faisait désigner à `a` un autre nœud. Une relation déjà liée est
+  refusée aussi.
+- **Corrigé, GQL** : `INSERT (n IS Person)` et `MERGE (n IS Person)` écrivent l'étiquette. Elle
+  se perdait, sans erreur.
+- **Changé** : `-[:R|S]->`, `-[:R*2]->`, `->?` et `WHERE` sont refusés dans un motif d'écriture.
+  Ils étaient ignorés.
+- **Ajouté** : un nœud sans étiquette s'écrit dans un chemin (`INSERT ({id: 1})-[:R]->()`). GQL
+  le refusait, et Cypher refusait `()`.
+
+### Une requête à paramètres respecte les contraintes (obrain#559)
+
+- **Corrigé** : `execute_with_params`, `execute_language(…, Some(params))` et leurs variantes
+  Gremlin et GraphQL ignoraient toutes les contraintes de la base. `UNIQUE`, `NODE KEY` et
+  `NOT NULL` laissaient tout passer, sans erreur, dès que des paramètres étaient passés. Le
+  corps d'une procédure stockée était dans le même cas.
+  `ObrainDB::verifier_contraintes()` nomme les violations déjà écrites.
+- **Ajouté** : une procédure stockée s'appelle aussi avec des paramètres (`CALL creer($x)`).
+  Elle était inconnue.
+- **Corrigé** : une écriture Gremlin ou GraphQL à paramètres qui échoue ne laisse plus rien.
+- **Corrigé** : GraphQL sur RDF accepte des paramètres. Il répondait « RDF store not
+  configured ».
+
+### Dans une transaction explicite, une instruction qui échoue ne laisse rien (obrain#560)
+
+- **Corrigé** : après `begin_transaction`, une instruction qui échouait gardait ses premières
+  écritures, et `COMMIT` les validait. Un `CREATE` refusé par `NOT NULL` ou `UNIQUE` laissait
+  un nœud vide ; `UNWIND [1, 2, 0] AS x CREATE (:N {v: 10 / x})` en laissait deux. Seule
+  l'instruction s'annule : ce que la transaction a écrit avant reste, et elle continue.
+
+### SPARQL : un point après un bloc ne fait plus boucler l'analyseur (obrain#571)
+
+- **Corrigé** : `OPTIONAL { … } .` faisait boucler l'analyseur sans fin. La mémoire se remplissait
+  en quelques secondes, et le système tuait le processus. `FILTER(…) .`, `BIND(…) .`, `{ … } .`,
+  `MINUS`, `VALUES`, `GRAPH` et `SERVICE` avaient le même effet, comme tout jeton inattendu dans un
+  groupe (`{ ?x ?p ?o ) }`).
+- Un point après un élément de groupe est lu, comme le veut la grammaire. Un jeton que rien ne
+  commence est une erreur de syntaxe.
+- **Corrigé** : une requête SPARQL qui commence par un commentaire accentué (`# ééé`) faisait
+  paniquer le traducteur. De même pour un texte `"""…"""` de GraphQL, indenté par une espace
+  insécable.
+- **Tests** : des centaines de milliers de requêtes abîmées, dans les six langages, vérifient que
+  chaque analyseur finit.
+
+### SPARQL : une union range ses colonnes par nom, un chemin va jusqu'au bout (obrain#570)
+
+- **Corrigé** : `UNION` rangeait les colonnes de ses branches par position. `{ ?x :p ?y } UNION
+  { ?y :p ?x }` rendait deux fois les mêmes couples. Ce qu'une branche ne lie pas est NULL ;
+  c'était une erreur, ou la valeur d'une autre variable.
+- **Corrigé** : les chemins `p+` et `p*` rendaient le premier voisin au lieu de l'arrivée, autant
+  de fois qu'il y a de longueurs, et s'arrêtaient à dix relations. Ils rendent chaque nœud
+  atteint, une fois, à toute distance.
+- **Ajouté** : tous les chemins de SPARQL 1.1 (`(p/q)+`, `(p|^q)*`, `!(p)?`, `a/p*`).
+- **Corrigé** : `?x :p ?x` ne vérifiait pas l'égalité, et `FILTER EXISTS` répétait une solution à
+  chaque correspondance.
+- **À reprendre** : tout résultat calculé avec `UNION`, `+` ou `*`.
+
 ### Un filtre reste au-dessus de la clause qui lie ses variables (obrain#528)
 
 - **Corrigé, optimiseur** : `MATCH p = … WHERE length(p) …` rendait presque toujours zéro
@@ -381,6 +578,55 @@ EXISTS { MATCH (a)-[:R]->(b) WHERE b.x = c.x }` ne trouvait rien, sans erreur.
 - **Changement visible** : une compréhension de motif ne passe plus deux fois par la même
   relation, comme un `MATCH` (#182).
 - **Reste ouvert** : `VALUE { … }` de GQL (#525).
+
+### Le `WHERE` d'un `OPTIONAL MATCH` ne retire plus de lignes (obrain#509)
+
+Ce `WHERE` fait partie du motif optionnel : sans correspondance qui le satisfasse, la ligne
+de gauche reste, complétée de NULL. Ce n'était vrai que s'il ne lisait que des variables
+neuves du motif. `MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b) WHERE a.city = 'NYC'` perdait les
+`a` d'une autre ville, sans erreur.
+
+- **Corrigé, Cypher et GQL** : le motif et son `WHERE` se traduisent ensemble. S'ils lisent
+  une variable de la ligne que le motif ne lie pas, ils sont joués pour chaque ligne.
+- **Corrigé** : une propriété du motif qui vient de la ligne (`OPTIONAL MATCH
+  (a)-[:R]->(b {x: c.x})`) trouve ses nœuds, et une compréhension de motif de ce `WHERE`
+  peut partir d'une variable de gauche, ce qui était refusé.
+- **Changement visible** : une requête qui comptait sur l'ancien filtre rend plus de lignes.
+  L'écrire dans un `WITH … WHERE`, ou en GQL dans un `FILTER`, qui reste un filtre de lignes.
+- **Plus rapide** : `OPTIONAL MATCH (z:Y) WHERE z.k = a.k` passe par l'index de `k`. Pour
+  8 000 lignes, 33 ms au lieu de 38 s.
+
+### `ORDER BY` accepte toute expression (obrain#540)
+
+- **Corrigé, Cypher et GQL** : une clé calculée échouait avec une erreur interne (`ORDER BY
+  i * -1`, `ORDER BY toUpper(a.nom)` après un agrégat, `WITH a ORDER BY toUpper(a.nom)`), ou
+  valait NULL partout et ne triait rien. Une clé lit maintenant ce que la clause rend et, sauf
+  après un `DISTINCT` ou un agrégat, ce qu'elle lit.
+- **Ajouté** : une clé peut porter un agrégat que la clause ne rend pas (`RETURN a.g, count(*)
+  ORDER BY max(a.x)`), ou une sous-requête (`ORDER BY COUNT { (a)-->() }`).
+- **Corrigé** : une clé de tri ne sort plus comme une colonne de plus.
+- **Changé** : une clé hors de portée est une erreur de la requête, qui la nomme. C'était une
+  erreur interne, ou un tri qui n'ordonnait rien.
+- **Performance** : sous un `LIMIT`, seules les lignes gardées se projettent.
+
+### Une sous-requête répond la même chose partout où on l'écrit (obrain#565)
+
+- **Corrigé, planificateur** : `WHERE a.v = 3 OR EXISTS { … }` devenait une union dédoublonnée.
+  Les lignes en double se perdaient, et chaque branche rejouait ce qui précède, **écritures
+  comprises** : un `CREATE` ou un `SET` placé avant s'appliquait deux fois. La sous-requête est
+  maintenant calculée dans une colonne, sous un `OR`, un `XOR`, un `NOT` ou un `CASE`.
+- **Corrigé** : un raccourci ne retenait d'un motif que son départ, son sens et ses types. À
+  certaines places, `EXISTS { MATCH (a:Z)-->() }`, `(a)-[:R*2]->()` et `(:B)-->()` répondaient
+  comme `(a)-->()`, ou NULL.
+- **Corrigé** : dans `SET`, `CREATE`, `MERGE`, `FOREACH`, `UNWIND` et un agrégat, `EXISTS { MATCH
+  (a)-[:R]->(b) }` ignorait que `b` est déjà lié, et répondait « `a` a-t-il une relation `:R` ? ».
+  **Une propriété calculée ainsi est à reprendre.**
+- **Ajouté** : une sous-requête part de l'élément d'une liste, ou y mène (`any(x IN nodes(p) WHERE
+  EXISTS { MATCH (x)-->() })`). Elle répondait toujours faux, ou 0.
+- **Changement visible** : à ces places, un motif plus long qu'un saut nu est une erreur, qui
+  propose de le calculer dans un `WITH`.
+- **API, `obrain-core`** : `FilterExpression::ExistsSubquery` et `CountSubquery` portent un
+  `SubqueryHop`.
 
 ### Atomicité des propriétés sous `kill -9` (obrain#164)
 

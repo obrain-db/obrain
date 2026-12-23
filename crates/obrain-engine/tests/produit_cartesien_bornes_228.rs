@@ -160,14 +160,37 @@ fn optional_match_ordinaire_inchange() {
     assert_eq!(rows, vec![vec![Value::from("f3"), Value::Null]]);
 }
 
-/// Extremite NON liee : vrai produit, reste refuse, et le message n'affirme
+/// Extrémité NON liée : un chemin est cherché vers chaque `File`. Depuis UN fichier, ce n'est
+/// pas un produit : la requête était refusée pour les départs que son filtre écarte
+/// (obrain#509).
+#[test]
+fn extremite_non_liee_depuis_une_ligne() {
+    let db = plafond_bas();
+    let rows = cypher(
+        &db,
+        "MATCH (f:File {path: 'f1'}) \
+         OPTIONAL MATCH sp = shortestPath((f)-[:IMPORTS*1..5]-(x:File)) \
+         WHERE length(sp) >= 1 \
+         RETURN x.path AS p, length(sp) AS sauts ORDER BY p",
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::from("f2"), Value::Int64(1)],
+            vec![Value::from("f3"), Value::Int64(2)],
+        ]
+    );
+}
+
+/// Depuis TOUS les fichiers, c'est un vrai produit : il reste refusé, et le message n'affirme
 /// plus que les parties ne partagent aucune variable.
 #[test]
-fn extremite_non_liee_reste_refusee() {
+fn extremite_non_liee_depuis_toutes_les_lignes_reste_refusee() {
     let db = plafond_bas();
     let err = cypher(
         &db,
-        "MATCH (f:File {path: 'f1'}) \
+        "MATCH (f:File) \
          OPTIONAL MATCH sp = shortestPath((f)-[:IMPORTS*1..5]-(x:File)) RETURN length(sp)",
     )
     .unwrap_err();

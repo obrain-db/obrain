@@ -25808,12 +25808,15 @@ impl GraphStore for SubstrateStore {
                     out.push((NodeId(rec.src as u64), edge_id));
                 });
             }
-            Direction::Both => {
+            Direction::Both | Direction::Undirected => {
                 self.walk_outgoing_chain(node, |rec, edge_id| {
                     out.push((NodeId(rec.dst as u64), edge_id));
                 });
                 self.walk_incoming_chain(node, |rec, edge_id| {
-                    out.push((NodeId(rec.src as u64), edge_id));
+                    // Une boucle est déjà parmi les sortantes.
+                    if direction == Direction::Both || rec.src as u64 != node.0 {
+                        out.push((NodeId(rec.src as u64), edge_id));
+                    }
                 });
             }
         }
@@ -38521,6 +38524,31 @@ mod tests {
         assert_eq!(both.len(), 2);
         let ids: Vec<NodeId> = both.iter().map(|p| p.0).collect();
         assert!(ids.contains(&b) && ids.contains(&c));
+    }
+
+    /// Une boucle est sortante et entrante : `Both` la rend deux fois, `Undirected` une.
+    #[test]
+    fn edges_from_undirected_returns_each_edge_once() {
+        let (_td, s) = store();
+        let a = s.create_node(&["A"]);
+        let b = s.create_node(&["B"]);
+        let boucle = s.create_edge(a, a, "R");
+        let ab = s.create_edge(a, b, "R");
+        let ba = s.create_edge(b, a, "R");
+        let aretes = |direction| {
+            let mut aretes = s.edges_from(a, direction);
+            aretes.sort_by_key(|(_, arete)| arete.0);
+            aretes
+        };
+        assert_eq!(
+            aretes(Direction::Undirected),
+            [(a, boucle), (b, ab), (b, ba)]
+        );
+        assert_eq!(
+            aretes(Direction::Both),
+            [(a, boucle), (a, boucle), (b, ab), (b, ba)]
+        );
+        assert_eq!(Direction::Undirected.reverse(), Direction::Undirected);
     }
 
     #[test]
@@ -55905,54 +55933,6 @@ mod reserves_naissance_differee_tests {
         let suivant = s.creer_noeud_scelle(&["structure"], &props()).unwrap();
         assert_eq!(s.nodes_by_label("structure"), vec![vivant, suivant]);
     }
-    /// Collecteur de journal minimal — même motif que `slot_remap::tests` :
-    /// `tracing-subscriber` n'est pas une dépendance de développement de ce
-    /// crate, et l'ajouter pour une assertion serait disproportionné.
-    #[derive(Clone, Default)]
-    struct JournalTest(std::sync::Arc<parking_lot::Mutex<Vec<(tracing::Level, String)>>>);
-
-    impl JournalTest {
-        fn contient(&self, niveau: tracing::Level, extrait: &str) -> bool {
-            self.0
-                .lock()
-                .iter()
-                .any(|(n, m)| *n == niveau && m.contains(extrait))
-        }
-        fn tout(&self) -> Vec<(tracing::Level, String)> {
-            self.0.lock().clone()
-        }
-    }
-
-    struct CapteurMessage<'a>(&'a mut Option<String>);
-
-    impl tracing::field::Visit for CapteurMessage<'_> {
-        fn record_debug(&mut self, champ: &tracing::field::Field, valeur: &dyn std::fmt::Debug) {
-            if champ.name() == "message" {
-                *self.0 = Some(format!("{valeur:?}"));
-            }
-        }
-    }
-
-    impl tracing::Subscriber for JournalTest {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn event(&self, evenement: &tracing::Event<'_>) {
-            let mut message = None;
-            evenement.record(&mut CapteurMessage(&mut message));
-            if let Some(m) = message {
-                self.0.lock().push((*evenement.metadata().level(), m));
-            }
-        }
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
-    }
-
     /// Le refus v2 sur le chemin NON strict (best-effort) laisse une trace de
     /// niveau ERROR nommant la perte probable. Le témoin installe un abonné :
     /// sans abonné, `tracing` n'évalue pas les champs de l'événement, donc la
@@ -55968,8 +55948,8 @@ mod reserves_naissance_differee_tests {
         let s = SubstrateStore::create(td.path()).unwrap();
         let n = s.create_node(&["Doc"]);
 
-        let journal = JournalTest::default();
-        tracing::subscriber::with_default(journal.clone(), || {
+        let journal = crate::journal_de_test::Journal::default();
+        journal.ecouter(|| {
             ECHEC_APPEND_V2_CLE.with(|c| c.set(Some("payload")));
             s.set_node_property(n, "payload", Value::Int64(7));
         });

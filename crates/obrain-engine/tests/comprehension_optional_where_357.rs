@@ -4,8 +4,8 @@
 //! `OPTIONAL MATCH (t)-[:I]-(x:F) WHERE size([(x)-[:I]-(y:F) | y]) <= 1` mourait
 //! en « PatternComprehension reached the planner without being rewritten » :
 //! `translate_where` sautait la réécriture sous une `LeftJoin`. La compréhension
-//! est maintenant relevée sur le côté DROIT, pour que la conjonction soit un
-//! filtre de droite : une ligne de gauche sans candidat valide sort avec des
+//! est maintenant relevée avec le motif optionnel, pour que la condition en
+//! juge les candidats : une ligne de gauche sans candidat valide sort avec des
 //! NULL, elle ne disparaît jamais.
 //!
 //! ```bash
@@ -190,19 +190,41 @@ fn where_sans_comprehension_inchange() {
     );
 }
 
-/// Ancre liée seulement à gauche : erreur de traduction NOMMÉE, pas X001.
+/// Ancre liée seulement à gauche : la condition est jugée pour chaque ligne de gauche, sans
+/// en retirer aucune (obrain#509 ; c'était une erreur de traduction).
 #[test]
-fn ancre_seulement_a_gauche_erreur_nommee() {
+fn ancre_seulement_a_gauche() {
     let db = base();
-    let err = db
-        .execute_cypher(
-            "MATCH (t:T), (u:T {p: 'lone'}) OPTIONAL MATCH (t)-[:I]-(x:F) \
-             WHERE size([(u)-[:I]-(y:F) | y]) <= 1 RETURN t.p, x.p",
+    let lignes = |condition: &str| {
+        paires(
+            &db,
+            &format!(
+                "MATCH (t:T), (u:T {{p: 'lone'}}) OPTIONAL MATCH (t)-[:I]-(x:F) \
+                 WHERE size([(u)-[:I]-(y:F) | y]) {condition} RETURN t.p, x.p"
+            ),
         )
-        .expect_err("ancre seulement à gauche");
-    let msg = err.to_string();
-    assert!(msg.contains("'u'"), "{msg}");
-    assert!(!msg.contains("X001"), "{msg}");
+    };
+    // `lone` n'a pas de voisin : la condition est vraie pour toutes les lignes,
+    assert_eq!(
+        lignes("<= 1"),
+        vec![
+            p("lone", "NULL"),
+            p("t_hub", "hub"),
+            p("t_leaf", "leaf"),
+            p("t_mix", "hub2"),
+            p("t_mix", "ok"),
+        ]
+    );
+    // ou fausse pour toutes.
+    assert_eq!(
+        lignes("> 0"),
+        vec![
+            p("lone", "NULL"),
+            p("t_hub", "NULL"),
+            p("t_leaf", "NULL"),
+            p("t_mix", "NULL"),
+        ]
+    );
 }
 
 /// `NOT (...)` autour de la compréhension : même résultat que `<= 1`.

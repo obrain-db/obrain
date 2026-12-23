@@ -1,9 +1,11 @@
 //! Expression conversion from logical to physical representations.
 
 use super::{
-    Direction, Error, ExpandDirection, ExpandOp, FilterExpression, LogicalExpression,
-    LogicalOperator, Result, convert_binary_op, convert_unary_op,
+    Error, FilterExpression, LogicalExpression, LogicalOperator, Result, convert_binary_op,
+    convert_unary_op,
 };
+use obrain_common::utils::error::{QueryError, QueryErrorKind};
+use obrain_core::execution::operators::SubqueryHop;
 
 impl super::Planner {
     /// Converts a logical expression to a filter expression.
@@ -169,30 +171,10 @@ impl super::Planner {
                 })
             }
             LogicalExpression::ExistsSubquery(subplan) => {
-                // Extract the pattern from the subplan
-                // For EXISTS { MATCH (n)-[:TYPE]->() }, we extract start_var, direction, edge_type
-                let (start_var, direction, edge_types, end_labels) =
-                    self.extract_exists_pattern(subplan)?;
-
-                Ok(FilterExpression::ExistsSubquery {
-                    start_var,
-                    direction,
-                    edge_types,
-                    end_labels,
-                    min_hops: None,
-                    max_hops: None,
-                })
+                (self.saut_a_evaluer("EXISTS", subplan)).map(FilterExpression::ExistsSubquery)
             }
             LogicalExpression::CountSubquery(subplan) => {
-                // Reuse the same pattern extraction as EXISTS (fast path for simple edges)
-                let (start_var, direction, edge_types, _end_labels) =
-                    self.extract_exists_pattern(subplan)?;
-
-                Ok(FilterExpression::CountSubquery {
-                    start_var,
-                    direction,
-                    edge_types,
-                })
+                (self.saut_a_evaluer("COUNT", subplan)).map(FilterExpression::CountSubquery)
             }
             LogicalExpression::ValueSubquery(_) => {
                 // VALUE subqueries should be lifted into Apply at the translator level
@@ -260,62 +242,24 @@ impl super::Planner {
         }
     }
 
-    /// Extracts the pattern from an EXISTS subplan for the simple single-hop fast path.
-    ///
-    /// Returns `(start_variable, direction, edge_type, end_labels)` only for bare
-    /// single-hop patterns like `(n)-[:TYPE]->()`. Rejects multi-hop patterns,
-    /// inner WHERE filters, and label constraints on target nodes, all of which
-    /// are handled correctly by the semi-join rewrite in `plan_filter`.
-    pub(super) fn extract_exists_pattern(
-        &self,
-        subplan: &LogicalOperator,
-    ) -> Result<(String, Direction, Vec<String>, Option<Vec<String>>)> {
-        match subplan {
-            LogicalOperator::Expand(expand) => {
-                // Only accept single-hop: the Expand's input (source plan) must be
-                // a plain NodeScan. Another Expand means multi-hop; a Filter means
-                // inner WHERE or label constraint. Both require the semi-join path.
-                if !matches!(expand.input.as_ref(), LogicalOperator::NodeScan(_)) {
-                    return Err(Error::Internal(
-                        "Unsupported EXISTS subquery pattern".to_string(),
-                    ));
-                }
-                let end_labels = self.extract_end_labels_from_expand(expand);
-                let direction = match expand.direction {
-                    ExpandDirection::Outgoing => Direction::Outgoing,
-                    ExpandDirection::Incoming => Direction::Incoming,
-                    ExpandDirection::Both => Direction::Both,
-                };
-                Ok((
-                    expand.from_variable.clone(),
-                    direction,
-                    expand.edge_types.clone(),
-                    end_labels,
-                ))
-            }
-            LogicalOperator::NodeScan(scan) => {
-                if let Some(input) = &scan.input {
-                    self.extract_exists_pattern(input)
-                } else {
-                    Err(Error::Internal(
-                        "EXISTS subquery must contain an edge pattern".to_string(),
-                    ))
-                }
-            }
-            // Filters (inner WHERE, label constraints) are not supported by the
-            // simple fast path. The semi-join rewrite handles them correctly.
-            _ => Err(Error::Internal(
-                "Unsupported EXISTS subquery pattern".to_string(),
-            )),
-        }
-    }
-
-    /// Extracts end node labels from an Expand operator if present.
-    pub(super) fn extract_end_labels_from_expand(&self, expand: &ExpandOp) -> Option<Vec<String>> {
-        // Check if the expand has a NodeScan input with a label filter
-        match expand.input.as_ref() {
-            LogicalOperator::NodeScan(scan) => scan.label.clone().map(|l| vec![l]),
-            _ => None,
-        }
+    /// Le saut d'une sous-requête qu'une expression évalue elle-même, ligne par ligne
+    /// ([`LogicalOperator::saut_seul`]).
+    fn saut_a_evaluer(&self, clause: &str, subplan: &LogicalOperator) -> Result<SubqueryHop> {
+        let Some(saut) = subplan.saut_seul() else {
+            return Err(Error::Query(QueryError::new(
+                QueryErrorKind::Semantic,
+                format!(
+                    "{clause} {{ … }} n'est pris en charge à cette place que pour un saut nu, \
+                     (n)-[:T]->(m). La calculer avant, dans un WITH"
+                ),
+            )));
+        };
+        Ok(SubqueryHop {
+            start_var: saut.from_variable.clone(),
+            direction: self.sens(saut.direction),
+            edge_types: saut.edge_types.clone(),
+            end_var: saut.to_variable.clone(),
+            edge_var: saut.edge_variable.clone(),
+        })
     }
 }

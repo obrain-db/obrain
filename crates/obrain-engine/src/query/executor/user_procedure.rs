@@ -127,13 +127,13 @@ impl UserProcedureOperator {
                 self.viewing_epoch,
             );
             if let Some(ref cat) = self.catalog {
-                p = p.with_catalog(Arc::clone(cat));
+                p = p.avec_catalogue(Arc::clone(cat));
             }
             p
         } else {
             let mut p = Planner::new(Arc::clone(&self.store));
             if let Some(ref cat) = self.catalog {
-                p = p.with_catalog(Arc::clone(cat));
+                p = p.avec_catalogue(Arc::clone(cat));
             }
             p
         }

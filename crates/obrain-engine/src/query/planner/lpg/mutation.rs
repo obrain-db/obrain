@@ -1,18 +1,21 @@
 //! Mutation planning (CREATE, DELETE, SET, MERGE, CALL, labels).
 
-use super::genres::{Cible, genre_expression};
+use obrain_common::utils::error::{QueryError, QueryErrorKind};
+
+use super::genres::{Cible, Genre, genre_expression};
+use super::join::SousPlanCorrele;
 use super::{
     AddLabelOp, AddLabelOperator, AntiJoinOp, Arc, CreateEdgeOp, CreateEdgeOperator, CreateNodeOp,
-    CreateNodeOperator, DeleteEdgeOp, DeleteEdgeOperator, DeleteNodeOp, DeleteNodeOperator,
-    Direction, Error, ExpandDirection, ExpressionPredicate, GraphStore, HashMap, LeftJoinOp,
-    LogicalExpression, LogicalOperator, LogicalType, MergeConfig, MergeOp, MergeOperator,
-    MergeRelationshipConfig, MergeRelationshipOp, MergeRelationshipOperator, Operator, ProjectExpr,
-    ProjectOperator, PropertySource, RemoveLabelOp, RemoveLabelOperator, Result, SetPropertyOp,
-    SetPropertyOperator, ShortestPathOp, ShortestPathOperator, UnaryOp, UnwindOp, UnwindOperator,
-    Value,
+    CreateNodeOperator, DeleteEdgeOp, DeleteEdgeOperator, DeleteNodeOp, DeleteNodeOperator, Error,
+    ExpressionPredicate, GraphStore, HashMap, LeftJoinOp, LogicalExpression, LogicalOperator,
+    LogicalType, MergeConfig, MergeOp, MergeOperator, MergeRelationshipConfig, MergeRelationshipOp,
+    MergeRelationshipOperator, Operator, ProjectExpr, ProjectOperator, PropertySource,
+    RemoveLabelOp, RemoveLabelOperator, Result, SetPropertyOp, SetPropertyOperator, ShortestPathOp,
+    ShortestPathOperator, UnaryOp, UnwindOp, UnwindOperator, Value,
 };
 #[cfg(feature = "algos")]
 use super::{CallProcedureOp, GraphStoreMut, StaticResultOperator};
+use crate::query::translators::sous_requetes::variables_importees;
 
 impl super::Planner {
     /// Schéma de sortie d'un opérateur de mutation qui laisse passer ses
@@ -55,14 +58,7 @@ impl super::Planner {
         columns.push(create.variable.clone());
 
         // Convert properties: resolve variables/property access from input columns
-        let properties: Vec<(String, PropertySource)> = create
-            .properties
-            .iter()
-            .map(|(name, expr)| {
-                let source = self.expression_to_property_source(expr, &columns)?;
-                Ok((name.clone(), source))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let properties = self.property_sources(&create.properties, &columns)?;
 
         let output_schema = self.derive_schema_from_columns(&columns);
 
@@ -126,14 +122,7 @@ impl super::Planner {
         });
 
         // Convert properties: resolve variables/property access from input columns
-        let properties: Vec<(String, PropertySource)> = create
-            .properties
-            .iter()
-            .map(|(name, expr)| {
-                let source = self.expression_to_property_source(expr, &columns)?;
-                Ok((name.clone(), source))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let properties = self.property_sources(&create.properties, &columns)?;
 
         let output_schema = self.derive_schema_from_columns(&columns);
 
@@ -323,6 +312,14 @@ impl super::Planner {
             } else {
                 self.plan_operator(&left_join.left)?
             };
+        // Le côté optionnel part de la ligne : il en lit une variable que son motif ne
+        // lie pas (obrain#509).
+        if let Some(importees) = variables_importees(&left_join.right) {
+            let dehors = self.genres_visibles(&left_join.left);
+            let sous_plan =
+                self.plan_sous_plan_correle(&left_join.right, importees, &left_columns, &dehors)?;
+            return Ok(self.jouer_par_ligne(left_op, left_columns, sous_plan, &[]));
+        }
         // Une variable de nœud du motif déjà liée à gauche : le motif part
         // d'elle, ligne de gauche par ligne de gauche, au lieu d'être énuméré
         // sur tout le graphe puis joint (obrain#189).
@@ -448,33 +445,45 @@ impl super::Planner {
         let planifie = self.plan_operator(&correle.sous_plan);
         *self.correlated_param_state.borrow_mut() = precedent;
         let (inner_op, inner_columns) = planifie?;
+        let sous_plan = (inner_op, inner_columns, etat, indices);
+        Ok(self.jouer_par_ligne(left_op, left_columns, sous_plan, &correle.renommees))
+    }
 
+    /// Joue un côté optionnel pour chaque ligne de gauche ; une ligne sans
+    /// correspondance sort complétée de NULL. Colonnes de sortie, celles de la
+    /// jointure externe : la gauche, puis ce que le motif apporte de NEUF. Les
+    /// variables importées (déjà à gauche) et les copies de travail `renommees`
+    /// ne sortent pas.
+    fn jouer_par_ligne(
+        &self,
+        left_op: Box<dyn Operator>,
+        left_columns: Vec<String>,
+        (inner_op, inner_columns, etat, rangs): SousPlanCorrele,
+        renommees: &[String],
+    ) -> (Box<dyn Operator>, Vec<String>) {
         let mut toutes = left_columns.clone();
         toutes.extend(inner_columns.iter().cloned());
         let apply = obrain_core::execution::operators::ApplyOperator::new_correlated(
-            left_op, inner_op, etat, indices,
+            left_op, inner_op, etat, rangs,
         )
         .with_optional(inner_columns.len())
         .with_output_schema(self.derive_schema_joint(&toutes));
 
-        // Colonnes de sortie de la jointure externe : la gauche, puis ce que le
-        // motif apporte de NEUF. Les variables importées (déjà à gauche) et
-        // leurs copies de travail renommées ne sortent pas.
         let mut garder: Vec<usize> = (0..left_columns.len()).collect();
-        let mut sortie = left_columns.clone();
+        let mut sortie = left_columns;
+        let gauche = sortie.len();
         for (i, colonne) in inner_columns.iter().enumerate() {
-            if !left_columns.contains(colonne) && !correle.renommees.contains(colonne) {
-                garder.push(left_columns.len() + i);
+            if !sortie[..gauche].contains(colonne) && !renommees.contains(colonne) {
+                garder.push(gauche + i);
                 sortie.push(colonne.clone());
             }
         }
-        let types = self.derive_schema_joint(&sortie);
         let projete = ProjectOperator::new(
             Box::new(apply),
             garder.into_iter().map(ProjectExpr::Column).collect(),
-            types,
+            self.derive_schema_joint(&sortie),
         );
-        Ok((Box::new(projete), sortie))
+        (Box::new(projete), sortie)
     }
 
     /// Plans an ANTI JOIN operator (for WHERE NOT EXISTS patterns).
@@ -632,56 +641,14 @@ impl super::Planner {
         };
 
         // Convert match properties to PropertySource (supports both constants and variables)
-        let match_properties: Vec<(String, PropertySource)> = merge
-            .match_properties
-            .iter()
-            .map(|(name, expr)| {
-                let source = self
-                    .expression_to_property_source(expr, &columns)
-                    .unwrap_or_else(|_| {
-                        // Fallback: try constant folding for complex expressions
-                        Self::try_fold_expression(expr).map_or(
-                            PropertySource::Constant(Value::Null),
-                            PropertySource::Constant,
-                        )
-                    });
-                (name.clone(), source)
-            })
-            .collect();
+        let match_properties = self.property_sources(&merge.match_properties, &columns)?;
 
         // Convert ON CREATE properties
-        let on_create_properties: Vec<(String, PropertySource)> = merge
-            .on_create
-            .iter()
-            .map(|(name, expr)| {
-                let source = self
-                    .expression_to_property_source(expr, &columns)
-                    .unwrap_or_else(|_| {
-                        Self::try_fold_expression(expr).map_or(
-                            PropertySource::Constant(Value::Null),
-                            PropertySource::Constant,
-                        )
-                    });
-                (name.clone(), source)
-            })
-            .collect();
+        let on_create_properties =
+            self.sources_d_un_set(&merge.on_create, &merge.input, &columns)?;
 
         // Convert ON MATCH properties
-        let on_match_properties: Vec<(String, PropertySource)> = merge
-            .on_match
-            .iter()
-            .map(|(name, expr)| {
-                let source = self
-                    .expression_to_property_source(expr, &columns)
-                    .unwrap_or_else(|_| {
-                        Self::try_fold_expression(expr).map_or(
-                            PropertySource::Constant(Value::Null),
-                            PropertySource::Constant,
-                        )
-                    });
-                (name.clone(), source)
-            })
-            .collect();
+        let on_match_properties = self.sources_d_un_set(&merge.on_match, &merge.input, &columns)?;
 
         // Detect if the merge variable is already bound from the input.
         // If so, record its column index for NULL-reference checking at runtime.
@@ -692,7 +659,11 @@ impl super::Planner {
         columns.push(merge.variable.clone());
 
         // Build output schema
-        let output_schema: Vec<LogicalType> = self.pass_through_schema(&columns);
+        let mut output_schema: Vec<LogicalType> = self.pass_through_schema(&columns);
+        if let Some(temoin) = &merge.created_flag {
+            columns.push(temoin.clone());
+            output_schema.push(LogicalType::Bool);
+        }
 
         let mut merge_op = MergeOperator::new(
             Arc::clone(&self.store),
@@ -710,6 +681,9 @@ impl super::Planner {
         )
         .with_transaction_context(self.viewing_epoch, self.transaction_id);
 
+        if merge.created_flag.is_some() {
+            merge_op = merge_op.with_created_column(output_column + 1);
+        }
         if let Some(ref tracker) = self.write_tracker {
             merge_op = merge_op.with_write_tracker(Arc::clone(tracker));
         }
@@ -753,53 +727,13 @@ impl super::Planner {
             })?;
 
         // Convert match properties to PropertySource (supports variables from input)
-        let match_properties: Vec<(String, PropertySource)> = merge_rel
-            .match_properties
-            .iter()
-            .map(|(name, expr)| {
-                let source = self
-                    .expression_to_property_source(expr, &columns)
-                    .unwrap_or_else(|_| {
-                        Self::try_fold_expression(expr).map_or(
-                            PropertySource::Constant(Value::Null),
-                            PropertySource::Constant,
-                        )
-                    });
-                (name.clone(), source)
-            })
-            .collect();
+        let match_properties = self.property_sources(&merge_rel.match_properties, &columns)?;
 
-        let on_create_properties: Vec<(String, PropertySource)> = merge_rel
-            .on_create
-            .iter()
-            .map(|(name, expr)| {
-                let source = self
-                    .expression_to_property_source(expr, &columns)
-                    .unwrap_or_else(|_| {
-                        Self::try_fold_expression(expr).map_or(
-                            PropertySource::Constant(Value::Null),
-                            PropertySource::Constant,
-                        )
-                    });
-                (name.clone(), source)
-            })
-            .collect();
+        let on_create_properties =
+            self.sources_d_un_set(&merge_rel.on_create, &merge_rel.input, &columns)?;
 
-        let on_match_properties: Vec<(String, PropertySource)> = merge_rel
-            .on_match
-            .iter()
-            .map(|(name, expr)| {
-                let source = self
-                    .expression_to_property_source(expr, &columns)
-                    .unwrap_or_else(|_| {
-                        Self::try_fold_expression(expr).map_or(
-                            PropertySource::Constant(Value::Null),
-                            PropertySource::Constant,
-                        )
-                    });
-                (name.clone(), source)
-            })
-            .collect();
+        let on_match_properties =
+            self.sources_d_un_set(&merge_rel.on_match, &merge_rel.input, &columns)?;
 
         // Add the edge variable to output columns and track it as an edge
         let edge_output_column = columns.len();
@@ -811,6 +745,10 @@ impl super::Planner {
         // Build output schema: input columns + edge column
         let mut output_schema: Vec<LogicalType> = self.pass_through_schema(&columns);
         output_schema[edge_output_column] = LogicalType::Edge;
+        if let Some(temoin) = &merge_rel.created_flag {
+            columns.push(temoin.clone());
+            output_schema.push(LogicalType::Bool);
+        }
 
         let config = MergeRelationshipConfig {
             source_column,
@@ -818,6 +756,7 @@ impl super::Planner {
             source_variable: merge_rel.source_variable.clone(),
             target_variable: merge_rel.target_variable.clone(),
             edge_type: merge_rel.edge_type.clone(),
+            undirected: merge_rel.undirected,
             match_properties,
             on_create_properties,
             on_match_properties,
@@ -829,6 +768,9 @@ impl super::Planner {
             MergeRelationshipOperator::new(Arc::clone(&self.store), input_op, config)
                 .with_transaction_context(self.viewing_epoch, self.transaction_id);
 
+        if merge_rel.created_flag.is_some() {
+            merge_rel_op = merge_rel_op.with_created_column(edge_output_column + 1);
+        }
         if let Some(ref tracker) = self.write_tracker {
             merge_rel_op = merge_rel_op.with_write_tracker(Arc::clone(tracker));
         }
@@ -870,12 +812,7 @@ impl super::Planner {
                 ))
             })?;
 
-        // Convert direction
-        let direction = match sp.direction {
-            ExpandDirection::Outgoing => Direction::Outgoing,
-            ExpandDirection::Incoming => Direction::Incoming,
-            ExpandDirection::Both => Direction::Both,
-        };
+        let direction = self.sens(sp.direction);
 
         // Create the shortest path operator
         let operator: Box<dyn Operator> = Box::new(
@@ -887,16 +824,23 @@ impl super::Planner {
                 sp.edge_types.clone(),
                 direction,
             )
-            .with_all_paths(sp.all_paths),
+            .with_all_paths(sp.all_paths)
+            .with_hops(sp.min_hops, sp.max_hops)
+            .with_transaction_context(self.viewing_epoch, self.transaction_id)
+            .with_read_only(self.read_only),
         );
 
-        // Add path length column with the expected naming convention
-        // The translator expects _path_length_{alias} format for length(p) calls
-        let path_col_name = format!("_path_length_{}", sp.path_alias);
-        columns.push(path_col_name.clone());
-
-        // Mark path length as scalar so plan_return uses LogicalType::Any, not Node
-        self.scalar_columns.borrow_mut().insert(path_col_name);
+        // Les quatre colonnes d'un chemin nommé, comme après une expansion : `length(p)`,
+        // `nodes(p)` et `edges(p)` se lisent dans les leurs. Ce ne sont pas des nœuds.
+        for colonne in [
+            format!("_path_length_{}", sp.path_alias),
+            format!("_path_nodes_{}", sp.path_alias),
+            format!("_path_edges_{}", sp.path_alias),
+            sp.path_alias.clone(),
+        ] {
+            self.scalar_columns.borrow_mut().insert(colonne.clone());
+            columns.push(colonne);
+        }
 
         Ok((operator, columns))
     }
@@ -1494,14 +1438,7 @@ impl super::Planner {
             })?;
 
         // Convert properties to PropertySource
-        let properties: Vec<(String, PropertySource)> = set_prop
-            .properties
-            .iter()
-            .map(|(name, expr)| {
-                let source = self.expression_to_property_source(expr, &columns)?;
-                Ok((name.clone(), source))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let properties = self.sources_d_un_set(&set_prop.properties, &set_prop.input, &columns)?;
 
         // Output schema preserves input schema (passes through)
         let output_schema: Vec<LogicalType> = self.pass_through_schema(&columns);
@@ -1553,6 +1490,68 @@ impl super::Planner {
         Ok((operator, output_columns))
     }
 
+    /// À droite de `SET n = …` ou `SET n += …`, une entité vaut la carte de ses propriétés :
+    /// `m` devient `properties(m)`.
+    ///
+    /// # Errors
+    ///
+    /// L'expression rend une entité, mais n'est pas une variable : `properties` ne sait pas
+    /// la lire.
+    fn copier_une_entite(
+        &self,
+        expression: &mut LogicalExpression,
+        entree: &LogicalOperator,
+    ) -> Result<()> {
+        let genre = genre_expression(expression, &self.genres_visibles(entree));
+        if !matches!(genre, Genre::Noeud | Genre::Arete) {
+            return Ok(());
+        }
+        if !matches!(expression, LogicalExpression::Variable(_)) {
+            return Err(Error::Query(QueryError::new(
+                QueryErrorKind::Semantic,
+                "SET ne copie une entité que si elle a un nom : la nommer d'abord avec WITH",
+            )));
+        }
+        *expression = LogicalExpression::FunctionCall {
+            name: "properties".to_string(),
+            args: vec![expression.clone()],
+            distinct: false,
+        };
+        Ok(())
+    }
+
+    /// Les sources des propriétés d'un `SET` posé sur `entree`, qui a les colonnes `columns`.
+    fn sources_d_un_set(
+        &self,
+        properties: &[(String, LogicalExpression)],
+        entree: &LogicalOperator,
+        columns: &[String],
+    ) -> Result<Vec<(String, PropertySource)>> {
+        let mut properties = properties.to_vec();
+        for (name, expr) in &mut properties {
+            if name == "*" {
+                self.copier_une_entite(expr, entree)?;
+            }
+        }
+        self.property_sources(&properties, columns)
+    }
+
+    /// Les sources des propriétés d'une écriture, sur les colonnes `columns`.
+    fn property_sources(
+        &self,
+        properties: &[(String, LogicalExpression)],
+        columns: &[String],
+    ) -> Result<Vec<(String, PropertySource)>> {
+        (properties.iter())
+            .map(|(name, expr)| {
+                Ok((
+                    name.clone(),
+                    self.expression_to_property_source(expr, columns)?,
+                ))
+            })
+            .collect()
+    }
+
     /// Converts a logical expression to a PropertySource.
     pub(super) fn expression_to_property_source(
         &self,
@@ -1585,33 +1584,6 @@ impl super::Planner {
                 Ok(PropertySource::Constant(
                     obrain_common::types::Value::String(format!("${}", name).into()),
                 ))
-            }
-            // ── LES CARTES DYNAMIQUES RESTENT REFUSÉES, ET C'EST DÉLIBÉRÉ ──
-            //
-            // (2026-08-30, vague 4a) `SET n += {cible: n.fantome}` évalue bien
-            // sa carte, mais une propriété ABSENTE rend `None` à l'évaluateur,
-            // et l'entrée est alors OMISE de la carte produite — au lieu d'y
-            // figurer à NULL. La règle « NULL résolu = retrait » (vague 2) ne
-            // s'appliquerait donc pas : la clé survivrait avec son ANCIENNE
-            // valeur, silencieusement, là où `+= {cible: null}` la retire.
-            // Mesuré : keys = [cible, neuf, present] au lieu de [neuf, present].
-            //
-            // Ouvrir ce chemin à moitié échangerait un refus FRANC contre un
-            // résultat FAUX EN SILENCE — exactement ce que cette campagne
-            // combat. Le refus est donc conservé tel quel, et le témoin
-            // `temoin_carte_dynamique_encore_refusee_par_le_planificateur`
-            // (rev2_adversarial.rs) continue de le garder. Ouvrir les cartes
-            // dynamiques demande d'abord de faire porter le NULL par la carte
-            // évaluée — un chantier à soi, avec ses tests.
-            LogicalExpression::Map(_) | LogicalExpression::MapProjection { .. } => {
-                if let Some(value) = Self::try_fold_expression(expr) {
-                    Ok(PropertySource::Constant(value))
-                } else {
-                    Err(Error::Internal(format!(
-                        "Unsupported expression type for property source: {:?}",
-                        expr
-                    )))
-                }
             }
             _ => {
                 if let Some(value) = Self::try_fold_expression(expr) {

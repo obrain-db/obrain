@@ -1,8 +1,8 @@
 //! Aggregate and factorized aggregate planning.
 
 use super::{
-    AggregateOp, Arc, Direction, Error, ExpandDirection, ExpandStep, ExpressionPredicate,
-    FactorizedAggregate, FactorizedAggregateOperator, FilterExpression, FilterOperator, GraphStore,
+    AggregateOp, Arc, Error, ExpandDirection, ExpandStep, ExpressionPredicate, FactorizedAggregate,
+    FactorizedAggregateOperator, FilterExpression, FilterOperator, GraphStore,
     HashAggregateOperator, HashMap, LazyFactorizedChainOperator, LogicalAggregateFunction,
     LogicalExpression, LogicalOperator, LogicalType, Operator, PhysicalAggregateExpr, ProjectExpr,
     ProjectOperator, Result, ScalarResultOperator, SimpleAggregateOperator, Value,
@@ -506,11 +506,7 @@ impl super::Planner {
                 1 // Target from previous level
             };
 
-            let direction = match expand.direction {
-                ExpandDirection::Outgoing => Direction::Outgoing,
-                ExpandDirection::Incoming => Direction::Incoming,
-                ExpandDirection::Both => Direction::Both,
-            };
+            let direction = self.sens(expand.direction);
 
             steps.push(ExpandStep {
                 source_column,

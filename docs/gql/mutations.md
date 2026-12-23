@@ -211,3 +211,34 @@ ON CREATE SET p.created = timestamp()
 ON MATCH SET p.lastSeen = timestamp()
 RETURN p
 ```
+
+Both actions work like `SET`: an item can write any variable in scope, and read what the
+previous ones wrote.
+
+```sql
+-- Count the visits on the person, and the new visitors on the page
+MATCH (page:Page {url: '/'})
+MERGE (p:Person {email: 'alix@example.com'})
+ON CREATE SET p.visits = 1, page.visitors = page.visitors + 1
+ON MATCH SET p.visits = p.visits + 1
+```
+
+A relationship is merged between two nodes. Without an arrow, a relationship in either
+direction matches, and a new one goes from left to right.
+
+```sql
+MATCH (a:Person {name: 'Alix'}), (b:Person {name: 'Gus'})
+MERGE (a)<-[r:KNOWS]-(b)
+ON CREATE SET r.since = 2024
+```
+
+A path is merged one step at a time: each node described by a label or a property is found or
+created on its own, then each relationship. `ON CREATE` and `ON MATCH` accept a single
+relationship.
+
+```sql
+-- Same as MERGE (a)-[:WORKS_AT]->(c:Company {name: 'Acme'})
+--         MERGE (c)-[:LOCATED_IN]->(:City {name: 'Lyon'})
+MATCH (a:Person {name: 'Alix'})
+MERGE (a)-[:WORKS_AT]->(c:Company {name: 'Acme'})-[:LOCATED_IN]->(:City {name: 'Lyon'})
+```

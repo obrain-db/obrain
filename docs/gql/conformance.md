@@ -187,7 +187,7 @@ Per the standard, minimum conformance requires:
 | Multiple comma-separated patterns | Supported | Implicit join on shared variables |
 | Pattern union `\|` | Supported | |
 | Path aliases `p = (a)-[*]-(b)` | Supported | |
-| shortestPath / allShortestPaths | Supported | Cypher-style functions |
+| shortestPath / allShortestPaths | Supported | Cypher-style functions; one relationship, minimum length 0 or 1 |
 
 ## Expressions and Predicates
 

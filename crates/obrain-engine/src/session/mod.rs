@@ -20,7 +20,7 @@ use obrain_core::graph::lpg::{Edge, Node};
 #[cfg(feature = "rdf")]
 use obrain_core::graph::rdf::RdfStore;
 
-use crate::catalog::{Catalog, CatalogConstraintValidator};
+use crate::catalog::Catalog;
 use crate::config::{AdaptiveConfig, GraphModel};
 use crate::database::QueryResult;
 use crate::query::cache::QueryCache;
@@ -277,6 +277,13 @@ fn erreur_de_conflit_rejouable(e: &obrain_common::utils::error::Error) -> bool {
 /// la file des contendants qu il faut absorber. `query_timeout`, s il est
 /// pose, plafonne ce budget.
 pub(crate) const BUDGET_RETENTATIVE_CONFLIT: Duration = Duration::from_secs(1);
+
+/// Les étapes Gremlin qui écrivent, pour `Session::query_looks_like_mutation`.
+#[cfg(feature = "gremlin")]
+const MOTS_GREMLIN: [&str; 5] = ["ADDV", "ADDE", "MERGEV", "MERGEE", "PROPERTY"];
+/// Le mot qui ouvre une écriture GraphQL.
+#[cfg(feature = "graphql")]
+const MOTS_GRAPHQL: [&str; 1] = ["MUTATION"];
 
 /// Ce qu'un point d'entrée SAIT du plan quand il franchit
 /// [`Session::with_auto_commit`].
@@ -3314,62 +3321,14 @@ impl Session {
         self.refuser_texte_gql_en_lecture_seule(query)?;
         self.note_requete_pour_audit(query);
 
-        use crate::query::processor::{QueryLanguage, QueryProcessor};
+        use crate::query::processor::QueryLanguage;
 
-        let has_mutations = Self::query_looks_like_mutation(query);
+        let has_mutations = self.query_looks_like_mutation(query, &[]);
         let active = self.active_store();
 
         self.with_auto_commit(Nature::Texte(has_mutations), || {
-            // Get transaction context for MVCC visibility
-            let (viewing_epoch, transaction_id) = self.get_transaction_context();
-
-            // Create processor with transaction context
-            let processor = QueryProcessor::for_graph_store_with_transaction(
-                Arc::clone(&active),
-                Arc::clone(&self.transaction_manager),
-            )?;
-            let processor =
-                processor.with_session_context(self.build_session_context(Arc::clone(&active)));
-
-            // Apply transaction context if in a transaction
-            let processor = if let Some(transaction_id) = transaction_id {
-                processor.with_transaction_context(viewing_epoch, transaction_id)
-            } else {
-                processor
-            };
-            #[cfg(feature = "cognitive")]
-            #[cfg(feature = "cognitive")]
-            let processor = if let Some(engine) = self.cognitive_engine() {
-                processor.with_cognitive_engine(Arc::clone(engine))
-            } else {
-                processor
-            };
-            let processor = if let Some(sub) = self.substrate_store() {
-                processor.with_substrate_store(Arc::clone(sub))
-            } else {
-                processor
-            };
-            #[cfg(feature = "hybrid-search")]
-            let processor = if let Some(poignee) = self.recherche_hybride() {
-                processor.with_recherche_hybride(Arc::clone(poignee))
-            } else {
-                processor
-            };
-            #[cfg(feature = "vector-index")]
-            let processor = if let Some(poignee) = self.index_vectoriels_nommes() {
-                processor.with_index_vectoriels_nommes(Arc::clone(poignee))
-            } else {
-                processor
-            };
-            let processor = if let Some(poignee) = self.index_spatiaux() {
-                processor.with_index_spatiaux(Arc::clone(poignee))
-            } else {
-                processor
-            };
-            #[cfg(feature = "cdc")]
-            let processor = processor.with_cdc_log(Arc::clone(self.cdc_log()));
-
-            processor.process(query, QueryLanguage::Gql, Some(&params))
+            self.processeur(&active)?
+                .process(query, QueryLanguage::Gql, Some(&params))
         })
     }
 
@@ -3601,58 +3560,17 @@ impl Session {
         query: &str,
         params: std::collections::HashMap<String, Value>,
     ) -> Result<QueryResult> {
-        use crate::query::processor::{QueryLanguage, QueryProcessor};
+        use crate::query::processor::QueryLanguage;
 
         #[cfg(all(feature = "metrics", not(target_arch = "wasm32")))]
         let start_time = Instant::now();
 
-        let has_mutations = Self::query_looks_like_mutation(query);
+        let has_mutations = self.query_looks_like_mutation(query, &MOTS_GREMLIN);
         let active = self.active_store();
 
         let result = self.with_auto_commit(Nature::Texte(has_mutations), || {
-            let (viewing_epoch, transaction_id) = self.get_transaction_context();
-            let processor = QueryProcessor::for_graph_store_with_transaction(
-                Arc::clone(&active),
-                Arc::clone(&self.transaction_manager),
-            )?;
-            let processor =
-                processor.with_session_context(self.build_session_context(Arc::clone(&active)));
-            let processor = if let Some(transaction_id) = transaction_id {
-                processor.with_transaction_context(viewing_epoch, transaction_id)
-            } else {
-                processor
-            };
-            #[cfg(feature = "cognitive")]
-            let processor = if let Some(engine) = self.cognitive_engine() {
-                processor.with_cognitive_engine(Arc::clone(engine))
-            } else {
-                processor
-            };
-            let processor = if let Some(sub) = self.substrate_store() {
-                processor.with_substrate_store(Arc::clone(sub))
-            } else {
-                processor
-            };
-            #[cfg(feature = "hybrid-search")]
-            let processor = if let Some(poignee) = self.recherche_hybride() {
-                processor.with_recherche_hybride(Arc::clone(poignee))
-            } else {
-                processor
-            };
-            #[cfg(feature = "vector-index")]
-            let processor = if let Some(poignee) = self.index_vectoriels_nommes() {
-                processor.with_index_vectoriels_nommes(Arc::clone(poignee))
-            } else {
-                processor
-            };
-            let processor = if let Some(poignee) = self.index_spatiaux() {
-                processor.with_index_spatiaux(Arc::clone(poignee))
-            } else {
-                processor
-            };
-            #[cfg(feature = "cdc")]
-            let processor = processor.with_cdc_log(Arc::clone(self.cdc_log()));
-            processor.process(query, QueryLanguage::Gremlin, Some(&params))
+            self.processeur(&active)?
+                .process(query, QueryLanguage::Gremlin, Some(&params))
         });
 
         #[cfg(feature = "metrics")]
@@ -3739,58 +3657,17 @@ impl Session {
         query: &str,
         params: std::collections::HashMap<String, Value>,
     ) -> Result<QueryResult> {
-        use crate::query::processor::{QueryLanguage, QueryProcessor};
+        use crate::query::processor::QueryLanguage;
 
         #[cfg(all(feature = "metrics", not(target_arch = "wasm32")))]
         let start_time = Instant::now();
 
-        let has_mutations = Self::query_looks_like_mutation(query);
+        let has_mutations = self.query_looks_like_mutation(query, &MOTS_GRAPHQL);
         let active = self.active_store();
 
         let result = self.with_auto_commit(Nature::Texte(has_mutations), || {
-            let (viewing_epoch, transaction_id) = self.get_transaction_context();
-            let processor = QueryProcessor::for_graph_store_with_transaction(
-                Arc::clone(&active),
-                Arc::clone(&self.transaction_manager),
-            )?;
-            let processor =
-                processor.with_session_context(self.build_session_context(Arc::clone(&active)));
-            let processor = if let Some(transaction_id) = transaction_id {
-                processor.with_transaction_context(viewing_epoch, transaction_id)
-            } else {
-                processor
-            };
-            #[cfg(feature = "cognitive")]
-            let processor = if let Some(engine) = self.cognitive_engine() {
-                processor.with_cognitive_engine(Arc::clone(engine))
-            } else {
-                processor
-            };
-            let processor = if let Some(sub) = self.substrate_store() {
-                processor.with_substrate_store(Arc::clone(sub))
-            } else {
-                processor
-            };
-            #[cfg(feature = "hybrid-search")]
-            let processor = if let Some(poignee) = self.recherche_hybride() {
-                processor.with_recherche_hybride(Arc::clone(poignee))
-            } else {
-                processor
-            };
-            #[cfg(feature = "vector-index")]
-            let processor = if let Some(poignee) = self.index_vectoriels_nommes() {
-                processor.with_index_vectoriels_nommes(Arc::clone(poignee))
-            } else {
-                processor
-            };
-            let processor = if let Some(poignee) = self.index_spatiaux() {
-                processor.with_index_spatiaux(Arc::clone(poignee))
-            } else {
-                processor
-            };
-            #[cfg(feature = "cdc")]
-            let processor = processor.with_cdc_log(Arc::clone(self.cdc_log()));
-            processor.process(query, QueryLanguage::GraphQL, Some(&params))
+            self.processeur(&active)?
+                .process(query, QueryLanguage::GraphQL, Some(&params))
         });
 
         #[cfg(feature = "metrics")]
@@ -3910,58 +3787,17 @@ impl Session {
         query: &str,
         params: std::collections::HashMap<String, Value>,
     ) -> Result<QueryResult> {
-        use crate::query::processor::{QueryLanguage, QueryProcessor};
+        use crate::query::processor::QueryLanguage;
 
         #[cfg(all(feature = "metrics", not(target_arch = "wasm32")))]
         let start_time = Instant::now();
 
-        let has_mutations = Self::query_looks_like_mutation(query);
+        let has_mutations = self.query_looks_like_mutation(query, &[]);
         let active = self.active_store();
 
         let result = self.with_auto_commit(Nature::Texte(has_mutations), || {
-            let (viewing_epoch, transaction_id) = self.get_transaction_context();
-            let processor = QueryProcessor::for_graph_store_with_transaction(
-                Arc::clone(&active),
-                Arc::clone(&self.transaction_manager),
-            )?;
-            let processor =
-                processor.with_session_context(self.build_session_context(Arc::clone(&active)));
-            let processor = if let Some(transaction_id) = transaction_id {
-                processor.with_transaction_context(viewing_epoch, transaction_id)
-            } else {
-                processor
-            };
-            #[cfg(feature = "cognitive")]
-            let processor = if let Some(engine) = self.cognitive_engine() {
-                processor.with_cognitive_engine(Arc::clone(engine))
-            } else {
-                processor
-            };
-            let processor = if let Some(sub) = self.substrate_store() {
-                processor.with_substrate_store(Arc::clone(sub))
-            } else {
-                processor
-            };
-            #[cfg(feature = "hybrid-search")]
-            let processor = if let Some(poignee) = self.recherche_hybride() {
-                processor.with_recherche_hybride(Arc::clone(poignee))
-            } else {
-                processor
-            };
-            #[cfg(feature = "vector-index")]
-            let processor = if let Some(poignee) = self.index_vectoriels_nommes() {
-                processor.with_index_vectoriels_nommes(Arc::clone(poignee))
-            } else {
-                processor
-            };
-            let processor = if let Some(poignee) = self.index_spatiaux() {
-                processor.with_index_spatiaux(Arc::clone(poignee))
-            } else {
-                processor
-            };
-            #[cfg(feature = "cdc")]
-            let processor = processor.with_cdc_log(Arc::clone(self.cdc_log()));
-            processor.process(query, QueryLanguage::SqlPgq, Some(&params))
+            self.processeur(&active)?
+                .process(query, QueryLanguage::SqlPgq, Some(&params))
         });
 
         #[cfg(feature = "metrics")]
@@ -4007,53 +3843,17 @@ impl Session {
             #[cfg(feature = "cypher")]
             "cypher" => {
                 if let Some(p) = params {
-                    use crate::query::processor::{QueryLanguage, QueryProcessor};
+                    use crate::query::processor::QueryLanguage;
 
                     #[cfg(all(feature = "metrics", not(target_arch = "wasm32")))]
                     let start_time = Instant::now();
 
                     self.refuser_texte_cypher_en_lecture_seule(query)?;
-                    let has_mutations = Self::query_looks_like_mutation(query);
+                    let has_mutations = self.query_looks_like_mutation(query, &[]);
                     let active = self.active_store();
                     let result = self.with_auto_commit(Nature::Texte(has_mutations), || {
-                        let processor = QueryProcessor::for_graph_store_with_transaction(
-                            Arc::clone(&active),
-                            Arc::clone(&self.transaction_manager),
-                        )?;
-                        let processor = processor
-                            .with_session_context(self.build_session_context(Arc::clone(&active)));
-                        let (viewing_epoch, transaction_id) = self.get_transaction_context();
-                        let processor = if let Some(transaction_id) = transaction_id {
-                            processor.with_transaction_context(viewing_epoch, transaction_id)
-                        } else {
-                            processor
-                        };
-                        #[cfg(feature = "cognitive")]
-                        let processor = if let Some(engine) = self.cognitive_engine() {
-                            processor.with_cognitive_engine(Arc::clone(engine))
-                        } else {
-                            processor
-                        };
-                        let processor = if let Some(sub) = self.substrate_store() {
-                            processor.with_substrate_store(Arc::clone(sub))
-                        } else {
-                            processor
-                        };
-                        #[cfg(feature = "hybrid-search")]
-                        let processor = if let Some(poignee) = self.recherche_hybride() {
-                            processor.with_recherche_hybride(Arc::clone(poignee))
-                        } else {
-                            processor
-                        };
-                        #[cfg(feature = "vector-index")]
-                        let processor = if let Some(poignee) = self.index_vectoriels_nommes() {
-                            processor.with_index_vectoriels_nommes(Arc::clone(poignee))
-                        } else {
-                            processor
-                        };
-                        #[cfg(feature = "cdc")]
-                        let processor = processor.with_cdc_log(Arc::clone(self.cdc_log()));
-                        processor.process(query, QueryLanguage::Cypher, Some(&p))
+                        self.processeur(&active)?
+                            .process(query, QueryLanguage::Cypher, Some(&p))
                     });
 
                     #[cfg(feature = "metrics")]
@@ -4540,6 +4340,13 @@ impl Session {
             )
         })?;
 
+        let photo = self.photographier(tx_id, name);
+        self.savepoints.lock().push(photo);
+        Ok(())
+    }
+
+    /// Note où en est la transaction dans chaque graphe qu'elle a touché.
+    fn photographier(&self, tx_id: TransactionId, name: &str) -> SavepointState {
         // Capture state for every graph touched so far.
         let touched = self.touched_graphs.lock().clone();
         let graph_snapshots: Vec<GraphSavepoint> = touched
@@ -4555,12 +4362,11 @@ impl Session {
             })
             .collect();
 
-        self.savepoints.lock().push(SavepointState {
+        SavepointState {
             name: name.to_string(),
             graph_snapshots,
             active_graph: self.current_graph.lock().clone(),
-        });
-        Ok(())
+        }
     }
 
     /// Rolls back to a named savepoint, undoing all writes made after it.
@@ -4600,6 +4406,12 @@ impl Session {
         savepoints.truncate(pos);
         drop(savepoints);
 
+        self.revenir_a(transaction_id, &sp_state);
+        Ok(())
+    }
+
+    /// Défait tout ce que la transaction a écrit depuis `sp_state`.
+    fn revenir_a(&self, transaction_id: TransactionId, sp_state: &SavepointState) {
         // (2026-08-13) LES GRAPHES ENTRES APRES LE POINT DE SAUVEGARDE.
         //
         // `graph_snapshots` ne contient que les graphes deja touches AU MOMENT
@@ -4686,8 +4498,6 @@ impl Session {
                 touched.push(gs.graph_name.clone());
             }
         }
-
-        Ok(())
     }
 
     /// Releases (removes) a named savepoint without rolling back.
@@ -4812,7 +4622,8 @@ impl Session {
     }
 
     /// Wraps `body` in an automatic begin/commit when [`needs_auto_commit`]
-    /// returns `true`. On error the transaction is rolled back.
+    /// returns `true`. On error the transaction is rolled back. In an explicit
+    /// transaction, only what `body` wrote is undone, and the transaction goes on.
     fn with_auto_commit<F>(&self, nature: Nature, mut body: F) -> Result<QueryResult>
     where
         F: FnMut() -> Result<QueryResult>,
@@ -5030,7 +4841,21 @@ impl Session {
                 }
             }
         }
-        body()
+
+        // L'appelant tient la transaction : une instruction qui échoue ne défait qu'elle-même.
+        // Sans ce repère, ses premières écritures restaient, et `COMMIT` les gardait : la moitié
+        // d'une mise à jour, un nœud refusé par une contrainte (obrain#560). Le repère se pose
+        // aussi devant une lecture : `Nature::Texte` devine, et il ne coûte que des compteurs.
+        let ouverte = *self.current_transaction.lock();
+        let Some(transaction_id) = ouverte else {
+            return body();
+        };
+        let repere = self.photographier(transaction_id, "");
+        let rendu = body();
+        if rendu.is_err() {
+            self.revenir_a(transaction_id, &repere);
+        }
+        rendu
     }
 
     /// Heuristique : la requête a-t-elle l'AIR de muter ?
@@ -5057,14 +4882,22 @@ impl Session {
     /// mutation sont toujours des lexèmes isolés ; l'heuristique reste une
     /// SUR-approximation (un mot-clé dans un littéral de chaîne compte
     /// encore), ce qui est le bon côté pour l'auto-commit.
-    fn query_looks_like_mutation(query: &str) -> bool {
+    ///
+    /// `du_langage` ajoute les mots d'écriture propres à Gremlin et à GraphQL. Un `CALL` compte
+    /// dès que la base a une procédure stockée : son corps peut écrire, et le texte n'en dit
+    /// rien.
+    fn query_looks_like_mutation(&self, query: &str, du_langage: &[&str]) -> bool {
         const MOTS: [&str; 8] = [
             "INSERT", "CREATE", "DELETE", "MERGE", "SET", "REMOVE", "DROP", "ALTER",
         ];
         let upper = query.to_ascii_uppercase();
         upper
             .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .any(|mot| MOTS.contains(&mot))
+            .any(|mot| {
+                MOTS.contains(&mot)
+                    || du_langage.contains(&mot)
+                    || (mot == "CALL" && !self.catalog.all_procedure_defs().is_empty())
+            })
     }
 
     /// Computes the wall-clock deadline for query execution.
@@ -5195,6 +5028,49 @@ impl Session {
         }
     }
 
+    /// Le processeur des requêtes à paramètres, câblé comme le planificateur de la session :
+    /// même transaction, mêmes contraintes, mêmes index, mêmes procédures. Toutes les entrées
+    /// `_with_params` passent par ici : un branchement oublié d'un côté s'y perdait sans bruit.
+    fn processeur(
+        &self,
+        store: &Arc<dyn GraphStoreMut>,
+    ) -> Result<crate::query::processor::QueryProcessor> {
+        let mut processeur =
+            crate::query::processor::QueryProcessor::for_graph_store_with_transaction(
+                Arc::clone(store),
+                Arc::clone(&self.transaction_manager),
+            )?
+            .with_catalog(Arc::clone(&self.catalog))
+            .with_session_context(self.build_session_context(Arc::clone(store)));
+        let (viewing_epoch, transaction_id) = self.get_transaction_context();
+        if let Some(transaction_id) = transaction_id {
+            processeur = processeur.with_transaction_context(viewing_epoch, transaction_id);
+        }
+        #[cfg(feature = "cognitive")]
+        if let Some(engine) = self.cognitive_engine() {
+            processeur = processeur.with_cognitive_engine(Arc::clone(engine));
+        }
+        if let Some(sub) = self.substrate_store() {
+            processeur = processeur.with_substrate_store(Arc::clone(sub));
+        }
+        #[cfg(feature = "hybrid-search")]
+        if let Some(poignee) = self.recherche_hybride() {
+            processeur = processeur.with_recherche_hybride(Arc::clone(poignee));
+        }
+        #[cfg(feature = "vector-index")]
+        if let Some(poignee) = self.index_vectoriels_nommes() {
+            processeur = processeur.with_index_vectoriels_nommes(Arc::clone(poignee));
+        }
+        if let Some(poignee) = self.index_spatiaux() {
+            processeur = processeur.with_index_spatiaux(Arc::clone(poignee));
+        }
+        #[cfg(feature = "cdc")]
+        {
+            processeur = processeur.with_cdc_log(Arc::clone(self.cdc_log()));
+        }
+        Ok(processeur)
+    }
+
     fn create_planner_for_store_with_read_only(
         &self,
         store: Arc<dyn GraphStoreMut>,
@@ -5213,14 +5089,9 @@ impl Session {
             viewing_epoch,
         )
         .with_factorized_execution(self.factorized_execution)
-        .with_catalog(Arc::clone(&self.catalog))
+        .avec_catalogue(Arc::clone(&self.catalog))
         .with_session_context(session_context)
         .with_read_only(read_only);
-
-        // Attach the constraint validator for schema enforcement
-        let validator =
-            CatalogConstraintValidator::new(Arc::clone(&self.catalog)).with_store(store);
-        planner = planner.with_validator(Arc::new(validator));
 
         // Wire the cognitive engine (3 piliers), if this session has one, so
         // `CALL obrain.cognitive.*` procedures resolve instead of falling

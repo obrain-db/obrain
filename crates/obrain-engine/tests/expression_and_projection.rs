@@ -79,7 +79,7 @@ fn test_case_when_then_else() {
 }
 
 // ============================================================================
-// EXISTS subquery: covers expression.rs ExistsSubquery, extract_exists_pattern
+// EXISTS subquery: covers expression.rs ExistsSubquery
 // ============================================================================
 
 // GQL EXISTS (Cypher variant: test_cypher_exists_subquery_basic in query_correctness.rs)

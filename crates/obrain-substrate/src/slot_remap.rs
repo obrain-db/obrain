@@ -1834,6 +1834,7 @@ mod tests {
     // -----------------------------------------------------------------
 
     use crate::degree_column::DegreeColumn;
+    use crate::journal_de_test::Journal;
     use crate::record::{NodeRecord, PackedScarUtilAff, U48, f32_to_q1_15};
     use crate::tier_persist::{self, TierMagic};
     use crate::tiers::Tier0;
@@ -1843,54 +1844,6 @@ mod tests {
     use crate::wal::WalPayload;
     use crate::wal_io::SyncMode;
     use crate::writer::Writer;
-
-    /// Collecteur de journal minimal — `tracing-subscriber` n'est pas une
-    /// dependance de developpement de ce crate, et l'ajouter pour une
-    /// assertion serait disproportionne. Une cinquantaine de lignes
-    /// suffisent a capturer ce dont on a besoin : le niveau et le message.
-    #[derive(Clone, Default)]
-    struct JournalTest(std::sync::Arc<parking_lot::Mutex<Vec<(tracing::Level, String)>>>);
-
-    impl JournalTest {
-        fn contient(&self, niveau: tracing::Level, extrait: &str) -> bool {
-            self.0
-                .lock()
-                .iter()
-                .any(|(n, m)| *n == niveau && m.contains(extrait))
-        }
-        fn tout(&self) -> Vec<(tracing::Level, String)> {
-            self.0.lock().clone()
-        }
-    }
-
-    struct CapteurMessage<'a>(&'a mut Option<String>);
-    impl tracing::field::Visit for CapteurMessage<'_> {
-        fn record_debug(&mut self, champ: &tracing::field::Field, valeur: &dyn std::fmt::Debug) {
-            if champ.name() == "message" {
-                *self.0 = Some(format!("{valeur:?}"));
-            }
-        }
-    }
-
-    impl tracing::Subscriber for JournalTest {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn event(&self, evenement: &tracing::Event<'_>) {
-            let mut message = None;
-            evenement.record(&mut CapteurMessage(&mut message));
-            if let Some(m) = message {
-                self.0.lock().push((*evenement.metadata().level(), m));
-            }
-        }
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
-    }
 
     const N: u32 = 6;
     /// Bijection totale sur [0, 6), sentinelle épinglée : i → 6 - i.
@@ -2980,9 +2933,9 @@ mod tests {
         let writer = base_durable(&path);
         let substrat = writer.substrate();
 
-        let journal = JournalTest::default();
+        let journal = Journal::default();
         let debut = web_time::Instant::now();
-        tracing::subscriber::with_default(journal.clone(), || {
+        journal.ecouter(|| {
             let annonce = AnnonceRemap::annoncer_partagee(substrat.clone(), 1).unwrap();
             // Le chemin fautif : il tient le verrou pendant que la garde
             // meurt. Sans borne, ce `drop` ne rendrait JAMAIS la main.

@@ -507,10 +507,12 @@ fn collecter(op: &LogicalOperator, importes: &Noms, noms: &mut Noms) {
         LO::Merge(fusion) => {
             collecter(&fusion.input, importes, noms);
             noms.insert(fusion.variable.clone(), Genre::Noeud);
+            noms.extend((fusion.created_flag.clone()).map(|temoin| (temoin, Genre::Valeur)));
         }
         LO::MergeRelationship(fusion) => {
             collecter(&fusion.input, importes, noms);
             noms.insert(fusion.variable.clone(), Genre::Arete);
+            noms.extend((fusion.created_flag.clone()).map(|temoin| (temoin, Genre::Valeur)));
         }
         LO::CallProcedure(appel) => {
             // Une procédure qui déclare rendre des NŒUDS dans certaines colonnes
@@ -559,6 +561,14 @@ fn collecter(op: &LogicalOperator, importes: &Noms, noms: &mut Noms) {
             if rend_des_colonnes(&application.subplan) {
                 let dedans = noms_visibles(&application.subplan, noms);
                 noms.extend(dedans);
+            }
+        }
+        // Le côté optionnel peut partir de la ligne : il en importe alors des noms, qui y
+        // désignent ce qu'ils désignent à gauche.
+        LO::LeftJoin(jointure) => {
+            collecter(&jointure.left, importes, noms);
+            for (nom, genre) in noms_visibles(&jointure.right, noms) {
+                noms.entry(nom).or_insert(genre);
             }
         }
         // Le côté droit ne fait que filtrer la gauche.

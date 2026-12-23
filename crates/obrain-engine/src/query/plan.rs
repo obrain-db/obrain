@@ -76,6 +76,9 @@ pub struct LogicalPlan {
     pub explain: bool,
     /// When true, execute the query and return per-operator runtime metrics.
     pub profile: bool,
+    /// When true, [`ExpandDirection::Both`] follows an edge from a node to itself both ways,
+    /// hence twice: Gremlin's `both()`. An undirected pattern matches it once.
+    pub loops_both_ways: bool,
 }
 
 impl LogicalPlan {
@@ -85,6 +88,7 @@ impl LogicalPlan {
             root,
             explain: false,
             profile: false,
+            loops_both_ways: false,
         }
     }
 
@@ -94,6 +98,7 @@ impl LogicalPlan {
             root,
             explain: true,
             profile: false,
+            loops_both_ways: false,
         }
     }
 
@@ -103,6 +108,7 @@ impl LogicalPlan {
             root,
             explain: false,
             profile: true,
+            loops_both_ways: false,
         }
     }
 }
@@ -177,6 +183,9 @@ pub enum LogicalOperator {
     // ==================== RDF/SPARQL Operators ====================
     /// Scan RDF triples matching a pattern.
     TripleScan(TripleScanOp),
+
+    /// Nodes linked by a property path of any length (`p+`, `p*`, `p?`).
+    PathScan(PathScanOp),
 
     /// Union of multiple result sets.
     Union(UnionOp),
@@ -410,6 +419,34 @@ const PROCEDURES_DE_LECTURE: &[&str] = &[
 ];
 
 impl LogicalOperator {
+    /// Le motif d'une sous-requête, s'il n'est qu'un saut, `(n)-[r:T]->(m)` : une expression sait
+    /// alors le chercher ou le compter elle-même, relation par relation, sans sous-plan.
+    ///
+    /// Tout le reste se perdrait sans bruit : une étiquette, un nombre de sauts (obrain#565).
+    pub(crate) fn saut_seul(&self) -> Option<&ExpandOp> {
+        let Self::Expand(saut) = self else {
+            return None;
+        };
+        let Self::NodeScan(depart) = &*saut.input else {
+            return None;
+        };
+        let un_saut = saut.min_hops == 1 && saut.max_hops == Some(1) && saut.path_alias.is_none();
+        let sans_detail = depart.label.is_none()
+            && depart.variable == saut.from_variable
+            && matches!(depart.input.as_deref(), None | Some(Self::ParameterScan(_)));
+        (un_saut && sans_detail).then_some(saut)
+    }
+
+    /// Celui dont la ligne ne lie que le départ (`liee`). Il coûte le degré de `n` ; s'il lie
+    /// aussi `m` ou `r`, une jointure évite de relire toutes les relations de `n` à chaque ligne.
+    pub(crate) fn saut_nu(&self, liee: impl Fn(&str) -> bool) -> Option<&ExpandOp> {
+        self.saut_seul().filter(|saut| {
+            liee(&saut.from_variable)
+                && !liee(&saut.to_variable)
+                && !saut.edge_variable.as_deref().is_some_and(&liee)
+        })
+    }
+
     /// Returns `true` if this operator or any of its children perform mutations.
     ///
     /// ── DERIVEE DE `children()`, ET C'EST TOUT L'INTERET (2026-08-24) ──
@@ -545,6 +582,7 @@ impl LogicalOperator {
             Self::NodeScan(_)
             | Self::EdgeScan(_)
             | Self::TripleScan(_)
+            | Self::PathScan(_)
             | Self::Expand(_)
             | Self::ShortestPath(_)
             | Self::Filter(_)
@@ -623,6 +661,7 @@ impl LogicalOperator {
             Self::NodeScan(op) => op.input.as_deref().into_iter().collect(),
             Self::EdgeScan(op) => op.input.as_deref().into_iter().collect(),
             Self::TripleScan(op) => op.input.as_deref().into_iter().collect(),
+            Self::PathScan(op) => op.input.as_deref().into_iter().collect(),
             Self::CreateNode(op) => op.input.as_deref().into_iter().collect(),
             Self::InsertTriple(op) => op.input.as_deref().into_iter().collect(),
             Self::DeleteTriple(op) => op.input.as_deref().into_iter().collect(),
@@ -752,6 +791,7 @@ impl LogicalOperator {
             | Self::CreatePropertyGraph(_)
             // RDF : des composants de triplet, pas des expressions.
             | Self::TripleScan(_)
+            | Self::PathScan(_)
             | Self::InsertTriple(_)
             | Self::DeleteTriple(_)
             | Self::Modify(_)
@@ -1253,6 +1293,18 @@ impl LogicalOperator {
                     "{indent}TripleScan ({s} {p} {o})",
                     s = fmt_triple_component(&op.subject),
                     p = fmt_triple_component(&op.predicate),
+                    o = fmt_triple_component(&op.object)
+                );
+                if let Some(input) = &op.input {
+                    input.fmt_tree(out, depth + 1);
+                }
+            }
+            Self::PathScan(op) => {
+                let _ = writeln!(
+                    out,
+                    "{indent}PathScan ({s} {p} {o})",
+                    s = fmt_triple_component(&op.subject),
+                    p = op.path,
                     o = fmt_triple_component(&op.object)
                 );
                 if let Some(input) = &op.input {
@@ -1828,6 +1880,80 @@ pub struct TripleScanOp {
     pub input: Option<Box<LogicalOperator>>,
 }
 
+/// Nodes linked by a property path of any length, followed in the RDF store.
+#[derive(Debug, Clone)]
+pub struct PathScanOp {
+    /// Start of the path (variable name, IRI, or literal).
+    pub subject: TripleComponent,
+    /// The path to follow.
+    pub path: RdfPath,
+    /// End of the path (variable name, IRI, or literal).
+    pub object: TripleComponent,
+    /// Named graph (optional).
+    pub graph: Option<TripleComponent>,
+    /// Rows that may already bind the subject, the object or the graph.
+    pub input: Option<Box<LogicalOperator>>,
+}
+
+/// A SPARQL property path (SPARQL 1.1, section 9.1).
+#[derive(Debug, Clone, PartialEq)]
+pub enum RdfPath {
+    /// `iri`
+    Predicate(String),
+    /// `^path`
+    Inverse(Box<RdfPath>),
+    /// `path1 / path2`
+    Sequence(Vec<RdfPath>),
+    /// `path1 | path2`
+    Alternative(Vec<RdfPath>),
+    /// `!(iri1 | ^iri2)`: any predicate but these. `None`: this direction is not followed.
+    Negated {
+        /// The predicates excluded from subject to object.
+        forward: Option<Vec<String>>,
+        /// The predicates excluded from object to subject.
+        inverse: Option<Vec<String>>,
+    },
+    /// `path?`, `path*` or `path+`.
+    Repeat {
+        /// The path to repeat.
+        path: Box<RdfPath>,
+        /// Whether a node reaches itself in zero steps.
+        zero: bool,
+        /// Whether the path may be followed more than once.
+        many: bool,
+    },
+}
+
+impl std::fmt::Display for RdfPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn join(paths: &[RdfPath], sign: &str) -> String {
+            let paths: Vec<String> = paths.iter().map(ToString::to_string).collect();
+            paths.join(sign)
+        }
+        match self {
+            Self::Predicate(iri) => write!(f, "<{iri}>"),
+            Self::Inverse(path) => write!(f, "^{path}"),
+            Self::Sequence(paths) => write!(f, "({})", join(paths, "/")),
+            Self::Alternative(paths) => write!(f, "({})", join(paths, "|")),
+            Self::Negated { forward, inverse } => {
+                let excluded: Vec<String> = (forward.iter().flatten())
+                    .map(|iri| format!("<{iri}>"))
+                    .chain(inverse.iter().flatten().map(|iri| format!("^<{iri}>")))
+                    .collect();
+                write!(f, "!({})", excluded.join("|"))
+            }
+            Self::Repeat { path, zero, many } => {
+                let sign = match (zero, many) {
+                    (true, true) => "*",
+                    (false, true) => "+",
+                    _ => "?",
+                };
+                write!(f, "{path}{sign}")
+            }
+        }
+    }
+}
+
 /// A component of a triple pattern.
 #[derive(Debug, Clone)]
 pub enum TripleComponent {
@@ -2010,6 +2136,8 @@ pub struct MergeOp {
     pub on_create: Vec<(String, LogicalExpression)>,
     /// Properties to set on MATCH.
     pub on_match: Vec<(String, LogicalExpression)>,
+    /// Boolean output column: whether the row's node was created, when something reads it.
+    pub created_flag: Option<String>,
     /// Input operator.
     pub input: Box<LogicalOperator>,
 }
@@ -2028,6 +2156,9 @@ pub struct MergeRelationshipOp {
     pub source_variable: String,
     /// Target node variable (must already be bound).
     pub target_variable: String,
+    /// `(a)-[r:R]-(b)`: a relationship in either direction matches. One is created from source
+    /// to target.
+    pub undirected: bool,
     /// Relationship type.
     pub edge_type: String,
     /// Properties that must match (used for both matching and creation).
@@ -2036,6 +2167,9 @@ pub struct MergeRelationshipOp {
     pub on_create: Vec<(String, LogicalExpression)>,
     /// Properties to set on MATCH.
     pub on_match: Vec<(String, LogicalExpression)>,
+    /// Boolean output column: whether the row's relationship was created, when something
+    /// reads it.
+    pub created_flag: Option<String>,
     /// Input operator.
     pub input: Box<LogicalOperator>,
 }
@@ -2060,6 +2194,10 @@ pub struct ShortestPathOp {
     pub path_alias: String,
     /// Whether to find all shortest paths (vs. just one).
     pub all_paths: bool,
+    /// Longueur minimale du chemin : 0 ou 1.
+    pub min_hops: u32,
+    /// Longueur maximale (`None` : pas de borne).
+    pub max_hops: Option<u32>,
 }
 
 // ==================== SPARQL Update Operators ====================
@@ -2577,6 +2715,97 @@ impl LogicalExpression {
             | Self::ValueSubquery(_)
             | Self::PatternComprehension { .. } => Vec::new(),
         }
+    }
+
+    /// Passe à `f` chacune de ses sous-expressions, elle comprise, avec les noms que lient les
+    /// compréhensions de liste qui l'entourent. Le corps d'une sous-requête n'est pas visité.
+    fn visiter(&mut self, lies: &mut Vec<String>, f: &mut dyn FnMut(&mut Self, &[String])) {
+        f(self, lies);
+        for sous_expression in self.sur_la_ligne_mut() {
+            sous_expression.visiter(lies, f);
+        }
+        // Ce qui se calcule pour chaque élément d'une liste.
+        let dehors = lies.len();
+        let par_element: Vec<&mut Self> = match self {
+            Self::ListComprehension {
+                variable,
+                filter_expr,
+                map_expr,
+                ..
+            } => {
+                lies.push(variable.clone());
+                (filter_expr.as_deref_mut().into_iter())
+                    .chain([&mut **map_expr])
+                    .collect()
+            }
+            Self::ListPredicate {
+                variable,
+                predicate,
+                ..
+            } => {
+                lies.push(variable.clone());
+                vec![&mut **predicate]
+            }
+            Self::Reduce {
+                accumulator,
+                variable,
+                expression,
+                ..
+            } => {
+                lies.extend([accumulator.clone(), variable.clone()]);
+                vec![&mut **expression]
+            }
+            _ => Vec::new(),
+        };
+        for sous_expression in par_element {
+            sous_expression.visiter(lies, f);
+        }
+        lies.truncate(dehors);
+    }
+
+    /// Passe à `f` chaque nom de variable qu'elle lit, hors de ceux que lie une compréhension
+    /// de liste. Le corps d'une sous-requête n'est pas visité.
+    pub(crate) fn pour_chaque_nom(&mut self, f: &mut dyn FnMut(&mut String)) {
+        self.visiter(&mut Vec::new(), &mut |expression, lies| {
+            if let Self::Variable(nom)
+            | Self::Property { variable: nom, .. }
+            | Self::Labels(nom)
+            | Self::Type(nom)
+            | Self::Id(nom)
+            | Self::MapProjection { base: nom, .. } = expression
+                && !lies.contains(nom)
+            {
+                f(nom);
+            }
+        });
+    }
+
+    /// Les noms de variables qu'elle lit (voir [`Self::pour_chaque_nom`]).
+    pub(crate) fn noms_lus(&self) -> Vec<String> {
+        let mut noms = Vec::new();
+        (self.clone()).pour_chaque_nom(&mut |nom| noms.push(nom.clone()));
+        noms
+    }
+
+    /// S'écrit-elle comme `autre`, et calcule-t-elle donc la même chose ? Deux tirages au
+    /// sort, non.
+    pub(crate) fn s_ecrit_comme(&self, autre: &Self) -> bool {
+        // Le texte de débogage abrège un vecteur ou des octets, que porte un paramètre : les
+        // littéraux se comparent à part.
+        let litteraux = |expression: &Self| {
+            let (mut valeurs, mut tirage) = (Vec::new(), false);
+            (expression.clone()).visiter(&mut Vec::new(), &mut |e, _| match e {
+                Self::Literal(valeur) => valeurs.push(valeur.clone()),
+                Self::FunctionCall { name, .. } => {
+                    tirage |= ["rand", "random"].contains(&name.to_lowercase().as_str());
+                }
+                _ => {}
+            });
+            (!tirage).then_some(valeurs)
+        };
+        std::mem::discriminant(self) == std::mem::discriminant(autre)
+            && format!("{self:?}") == format!("{autre:?}")
+            && litteraux(self).is_some_and(|valeurs| Some(valeurs) == litteraux(autre))
     }
 }
 

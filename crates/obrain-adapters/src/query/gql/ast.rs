@@ -302,14 +302,21 @@ pub struct HavingClause {
 /// A SET clause.
 #[derive(Debug, Clone)]
 pub struct SetClause {
-    /// Property assignments.
-    pub assignments: Vec<PropertyAssignment>,
-    /// Map assignments (SET n = {map} or SET n += {map}).
-    pub map_assignments: Vec<MapAssignment>,
-    /// Label operations (add labels to nodes).
-    pub label_operations: Vec<LabelOperation>,
+    /// The items, in the order they are written: each one sees what the previous ones wrote.
+    pub items: Vec<SetItem>,
     /// Source span.
     pub span: Option<SourceSpan>,
+}
+
+/// One item of a SET clause.
+#[derive(Debug, Clone)]
+pub enum SetItem {
+    /// `SET n.prop = value`.
+    Property(PropertyAssignment),
+    /// `SET n = {map}` or `SET n += {map}`.
+    Map(MapAssignment),
+    /// `SET n:Label1:Label2`.
+    Labels(LabelOperation),
 }
 
 /// A map assignment for SET n = {map} or SET n += {map}.
@@ -467,9 +474,9 @@ pub struct MergeClause {
     /// The pattern to merge.
     pub pattern: Pattern,
     /// Actions to perform on create.
-    pub on_create: Option<Vec<PropertyAssignment>>,
+    pub on_create: Option<SetClause>,
     /// Actions to perform on match.
-    pub on_match: Option<Vec<PropertyAssignment>>,
+    pub on_match: Option<SetClause>,
     /// Source span.
     pub span: Option<SourceSpan>,
 }
@@ -611,6 +618,9 @@ pub enum EdgeDirection {
 pub struct WhereClause {
     /// The filter expression.
     pub expression: Expression,
+    /// Written `FILTER`: a statement of its own, which filters the rows. A `WHERE` that
+    /// follows an `OPTIONAL MATCH` is part of its pattern.
+    pub filter: bool,
     /// Source span.
     pub span: Option<SourceSpan>,
 }

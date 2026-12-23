@@ -9,7 +9,7 @@
 
 use crate::query::plan::{
     ExpandOp, FilterOp, LogicalExpression, LogicalOperator, LogicalPlan, NodeScanOp, ReturnItem,
-    ReturnOp, TripleScanOp,
+    ReturnOp, TripleComponent,
 };
 use obrain_common::types::LogicalType;
 use obrain_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
@@ -187,28 +187,7 @@ impl Binder {
                                 is_edge,
                             },
                         );
-                        // `WITH p AS q` : un chemin nommé garde ses colonnes cachées
-                        // (longueur, nœuds, arêtes) sous le nouvel alias.
-                        if let LogicalExpression::Variable(source) = &projection.expression {
-                            for (prefixe, type_cachee) in [
-                                ("_path_length_", LogicalType::Int64),
-                                ("_path_nodes_", LogicalType::Any),
-                                ("_path_edges_", LogicalType::Any),
-                            ] {
-                                if self.context.get(&format!("{prefixe}{source}")).is_some() {
-                                    let nom = format!("{prefixe}{alias}");
-                                    self.context.add_variable(
-                                        nom.clone(),
-                                        VariableInfo {
-                                            name: nom,
-                                            data_type: type_cachee,
-                                            is_node: false,
-                                            is_edge: false,
-                                        },
-                                    );
-                                }
-                            }
-                        }
+                        self.renommer_un_chemin(&projection.expression, alias);
                     }
                 }
                 Ok(())
@@ -391,7 +370,16 @@ impl Binder {
             }
 
             // RDF/SPARQL operators
-            LogicalOperator::TripleScan(scan) => self.bind_triple_scan(scan),
+            LogicalOperator::TripleScan(scan) => self.bind_rdf_scan(
+                scan.input.as_deref(),
+                [&scan.subject, &scan.predicate, &scan.object]
+                    .into_iter()
+                    .chain(&scan.graph),
+            ),
+            LogicalOperator::PathScan(scan) => self.bind_rdf_scan(
+                scan.input.as_deref(),
+                [&scan.subject, &scan.object].into_iter().chain(&scan.graph),
+            ),
             LogicalOperator::Union(union) => {
                 let mut first_col_count: Option<usize> = None;
                 for input in &union.inputs {
@@ -463,6 +451,7 @@ impl Binder {
                         is_edge: false,
                     },
                 );
+                self.lier_le_temoin(merge.created_flag.as_ref());
                 Ok(())
             }
             LogicalOperator::MergeRelationship(merge_rel) => {
@@ -501,6 +490,7 @@ impl Binder {
                         is_edge: true,
                     },
                 );
+                self.lier_le_temoin(merge_rel.created_flag.as_ref());
                 Ok(())
             }
             LogicalOperator::AddLabel(add_label) => {
@@ -545,27 +535,7 @@ impl Binder {
                         " (target in shortestPath)",
                     ));
                 }
-                // Add the path alias variable to the context
-                self.context.add_variable(
-                    sp.path_alias.clone(),
-                    VariableInfo {
-                        name: sp.path_alias.clone(),
-                        data_type: LogicalType::Any, // Path is a complex type
-                        is_node: false,
-                        is_edge: false,
-                    },
-                );
-                // Also add the path length variable for length(p) calls
-                let path_length_var = format!("_path_length_{}", sp.path_alias);
-                self.context.add_variable(
-                    path_length_var.clone(),
-                    VariableInfo {
-                        name: path_length_var,
-                        data_type: LogicalType::Int64,
-                        is_node: false,
-                        is_edge: false,
-                    },
-                );
+                self.declarer_un_chemin(&sp.path_alias);
                 Ok(())
             }
             // SPARQL Update operators - these don't require variable binding
@@ -640,8 +610,12 @@ impl Binder {
                 Ok(())
             }
             LogicalOperator::ParameterScan(param_scan) => {
-                // Register parameter columns as variables (injected by outer Apply)
+                // Register parameter columns as variables (injected by outer Apply). One
+                // that the outer row already bound keeps its kind.
                 for col in &param_scan.columns {
+                    if self.context.contains(col) {
+                        continue;
+                    }
                     self.context.add_variable(
                         col.clone(),
                         VariableInfo {
@@ -690,72 +664,45 @@ impl Binder {
         }
     }
 
-    /// Binds a triple scan operator (for RDF/SPARQL).
-    fn bind_triple_scan(&mut self, scan: &TripleScanOp) -> Result<()> {
-        use crate::query::plan::TripleComponent;
+    /// Lie la colonne où un `MERGE` dit s'il a créé, quand il en a une.
+    fn lier_le_temoin(&mut self, created_flag: Option<&String>) {
+        if let Some(temoin) = created_flag {
+            self.context.add_variable(
+                temoin.clone(),
+                VariableInfo {
+                    name: temoin.clone(),
+                    data_type: LogicalType::Bool,
+                    is_node: false,
+                    is_edge: false,
+                },
+            );
+        }
+    }
 
-        // First bind the input if present
-        if let Some(ref input) = scan.input {
+    /// Binds the input and the variables of an RDF scan.
+    fn bind_rdf_scan<'a>(
+        &mut self,
+        input: Option<&LogicalOperator>,
+        components: impl IntoIterator<Item = &'a TripleComponent>,
+    ) -> Result<()> {
+        if let Some(input) = input {
             self.bind_operator(input)?;
         }
-
-        // Add variables for subject, predicate, object
-        if let TripleComponent::Variable(name) = &scan.subject
-            && !self.context.contains(name)
-        {
-            self.context.add_variable(
-                name.clone(),
-                VariableInfo {
-                    name: name.clone(),
-                    data_type: LogicalType::Any, // RDF term
-                    is_node: false,
-                    is_edge: false,
-                },
-            );
+        for component in components {
+            if let TripleComponent::Variable(name) = component
+                && !self.context.contains(name)
+            {
+                self.context.add_variable(
+                    name.clone(),
+                    VariableInfo {
+                        name: name.clone(),
+                        data_type: LogicalType::Any, // RDF term
+                        is_node: false,
+                        is_edge: false,
+                    },
+                );
+            }
         }
-
-        if let TripleComponent::Variable(name) = &scan.predicate
-            && !self.context.contains(name)
-        {
-            self.context.add_variable(
-                name.clone(),
-                VariableInfo {
-                    name: name.clone(),
-                    data_type: LogicalType::Any, // IRI
-                    is_node: false,
-                    is_edge: false,
-                },
-            );
-        }
-
-        if let TripleComponent::Variable(name) = &scan.object
-            && !self.context.contains(name)
-        {
-            self.context.add_variable(
-                name.clone(),
-                VariableInfo {
-                    name: name.clone(),
-                    data_type: LogicalType::Any, // RDF term
-                    is_node: false,
-                    is_edge: false,
-                },
-            );
-        }
-
-        if let Some(TripleComponent::Variable(name)) = &scan.graph
-            && !self.context.contains(name)
-        {
-            self.context.add_variable(
-                name.clone(),
-                VariableInfo {
-                    name: name.clone(),
-                    data_type: LogicalType::Any, // IRI
-                    is_node: false,
-                    is_edge: false,
-                },
-            );
-        }
-
         Ok(())
     }
 
@@ -830,52 +777,31 @@ impl Binder {
 
         // Add path variables for variable-length paths
         if let Some(ref path_alias) = expand.path_alias {
-            // Register the path variable itself (e.g. p in MATCH p=...)
+            self.declarer_un_chemin(path_alias);
+        }
+
+        Ok(())
+    }
+
+    /// Déclare un chemin nommé et les colonnes qui le portent : `length(p)`, `nodes(p)` et
+    /// `edges(p)` se lisent dans les leurs.
+    fn declarer_un_chemin(&mut self, alias: &str) {
+        for (nom, data_type) in [
+            (alias.to_string(), LogicalType::Any),
+            (format!("_path_length_{alias}"), LogicalType::Int64),
+            (format!("_path_nodes_{alias}"), LogicalType::Any),
+            (format!("_path_edges_{alias}"), LogicalType::Any),
+        ] {
             self.context.add_variable(
-                path_alias.clone(),
+                nom.clone(),
                 VariableInfo {
-                    name: path_alias.clone(),
-                    data_type: LogicalType::Any,
-                    is_node: false,
-                    is_edge: false,
-                },
-            );
-            // length(p) → _path_length_p
-            let path_length_var = format!("_path_length_{}", path_alias);
-            self.context.add_variable(
-                path_length_var.clone(),
-                VariableInfo {
-                    name: path_length_var,
-                    data_type: LogicalType::Int64,
-                    is_node: false,
-                    is_edge: false,
-                },
-            );
-            // nodes(p) → _path_nodes_p
-            let path_nodes_var = format!("_path_nodes_{}", path_alias);
-            self.context.add_variable(
-                path_nodes_var.clone(),
-                VariableInfo {
-                    name: path_nodes_var,
-                    data_type: LogicalType::Any,
-                    is_node: false,
-                    is_edge: false,
-                },
-            );
-            // edges(p) → _path_edges_p
-            let path_edges_var = format!("_path_edges_{}", path_alias);
-            self.context.add_variable(
-                path_edges_var.clone(),
-                VariableInfo {
-                    name: path_edges_var,
-                    data_type: LogicalType::Any,
+                    name: nom,
+                    data_type,
                     is_node: false,
                     is_edge: false,
                 },
             );
         }
-
-        Ok(())
     }
 
     /// Binds a filter operator.
@@ -940,6 +866,32 @@ impl Binder {
         }
     }
 
+    /// `p AS q` : un chemin nommé garde ses colonnes cachées (longueur, nœuds, arêtes) sous
+    /// le nouvel alias.
+    fn renommer_un_chemin(&mut self, expression: &LogicalExpression, alias: &str) {
+        let LogicalExpression::Variable(source) = expression else {
+            return;
+        };
+        for (prefixe, data_type) in [
+            ("_path_length_", LogicalType::Int64),
+            ("_path_nodes_", LogicalType::Any),
+            ("_path_edges_", LogicalType::Any),
+        ] {
+            if self.context.contains(&format!("{prefixe}{source}")) {
+                let name = format!("{prefixe}{alias}");
+                self.context.add_variable(
+                    name.clone(),
+                    VariableInfo {
+                        name,
+                        data_type,
+                        is_node: false,
+                        is_edge: false,
+                    },
+                );
+            }
+        }
+    }
+
     /// Binds a return operator.
     fn bind_return(&mut self, ret: &ReturnOp) -> Result<()> {
         // First bind the input
@@ -960,6 +912,7 @@ impl Binder {
                         is_edge: false,
                     },
                 );
+                self.renommer_un_chemin(&item.expression, alias);
             }
         }
 
@@ -1944,6 +1897,7 @@ mod tests {
                     "updated".to_string(),
                     LogicalExpression::Literal(obrain_common::types::Value::Bool(true)),
                 )],
+                created_flag: None,
                 input: Box::new(LogicalOperator::Empty),
             })),
         }));
@@ -1973,6 +1927,7 @@ mod tests {
                 },
             )],
             on_match: vec![],
+            created_flag: None,
             input: Box::new(LogicalOperator::Empty),
         }));
 
@@ -2003,6 +1958,8 @@ mod tests {
             direction: ExpandDirection::Both,
             path_alias: "p".to_string(),
             all_paths: false,
+            min_hops: 1,
+            max_hops: None,
         }));
 
         let mut binder = Binder::new();
@@ -2040,15 +1997,16 @@ mod tests {
             direction: ExpandDirection::Outgoing,
             path_alias: "p".to_string(),
             all_paths: false,
+            min_hops: 1,
+            max_hops: None,
         }));
 
         let mut binder = Binder::new();
         let ctx = binder.bind(&plan).unwrap();
         assert!(ctx.contains("p"), "Path alias should be bound");
-        assert!(
-            ctx.contains("_path_length_p"),
-            "Path length variable should be auto-created"
-        );
+        for cachee in ["_path_length_p", "_path_nodes_p", "_path_edges_p"] {
+            assert!(ctx.contains(cachee), "{cachee} should be auto-created");
+        }
     }
 
     // --- Expression validation edge cases ---
@@ -2525,6 +2483,30 @@ mod tests_couverture_binder {
         })
     }
 
+    // --- RDF ---
+
+    #[test]
+    fn un_parcours_rdf_lie_ses_variables_et_celles_de_son_entree() {
+        use crate::query::plan::{PathScanOp, RdfPath, TripleScanOp};
+
+        let variable = |nom: &str| TripleComponent::Variable(nom.to_string());
+        let triplet = LogicalOperator::TripleScan(TripleScanOp {
+            subject: variable("s"),
+            predicate: variable("p"),
+            object: TripleComponent::Iri("http://e/o".to_string()),
+            graph: Some(variable("g")),
+            input: None,
+        });
+        let chemin = LogicalOperator::PathScan(PathScanOp {
+            subject: variable("s"),
+            path: RdfPath::Predicate("http://e/p".to_string()),
+            object: variable("x"),
+            graph: None,
+            input: Some(Box::new(triplet)),
+        });
+        assert_eq!(contexte(chemin).variable_names(), ["s", "p", "g", "x"]);
+    }
+
     // --- BindingContext ---
 
     #[test]
@@ -2794,10 +2776,12 @@ mod tests_couverture_binder {
                 variable: "r".into(),
                 source_variable: source.into(),
                 target_variable: target.into(),
+                undirected: false,
                 edge_type: "KNOWS".into(),
                 match_properties: vec![("a".into(), int(1))],
                 on_create: vec![("b".into(), int(2))],
                 on_match: vec![("c".into(), on_match)],
+                created_flag: None,
                 input: Box::new(LogicalOperator::Join(JoinOp {
                     left: boxed_scan("a"),
                     right: boxed_scan("b"),

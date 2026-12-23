@@ -7,8 +7,8 @@ use crate::query::plan::{
     AddGraphOp, AggregateExpr, AggregateFunction, AggregateOp, AntiJoinOp, BinaryOp, BindOp,
     ClearGraphOp, CopyGraphOp, CreateGraphOp, DeleteTripleOp, DropGraphOp, InsertTripleOp, JoinOp,
     JoinType, LeftJoinOp, LoadGraphOp, LogicalExpression, LogicalOperator, LogicalPlan, ModifyOp,
-    MoveGraphOp, ProjectOp, Projection, SortKey, SortOrder, TripleComponent, TripleScanOp,
-    TripleTemplate, UnaryOp, UnionOp,
+    MoveGraphOp, PathScanOp, ProjectOp, Projection, RdfPath, SortKey, SortOrder, TripleComponent,
+    TripleScanOp, TripleTemplate, UnaryOp, UnionOp,
 };
 use obrain_adapters::query::sparql::{self, ast};
 use obrain_common::types::Value;
@@ -16,6 +16,9 @@ use obrain_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
 use obrain_core::execution::operators::AggregateSemantics;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
+
+/// What `a` stands for in a triple.
+const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 
 /// Global counter for generating unique query IDs (blank node scoping).
 static QUERY_ID_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -27,17 +30,15 @@ static QUERY_ID_COUNTER: AtomicU32 = AtomicU32::new(0);
 /// Returns an error if the query cannot be parsed or translated.
 pub fn translate(query: &str) -> Result<LogicalPlan> {
     // Check for EXPLAIN prefix (case-insensitive, non-standard extension)
-    let trimmed = query.trim_start();
-    let (explain, actual_query) = if trimmed.len() >= 7
-        && trimmed[..7].eq_ignore_ascii_case("EXPLAIN")
-        && trimmed
-            .as_bytes()
-            .get(7)
-            .is_some_and(u8::is_ascii_whitespace)
-    {
-        (true, trimmed[7..].trim_start())
-    } else {
-        (false, query)
+    // (#571) `split_at_checked`: the seventh byte may be inside a character, in a comment.
+    let (explain, actual_query) = match query.trim_start().split_at_checked("EXPLAIN".len()) {
+        Some((word, rest))
+            if word.eq_ignore_ascii_case("EXPLAIN")
+                && rest.starts_with(|c: char| c.is_ascii_whitespace()) =>
+        {
+            (true, rest.trim_start())
+        }
+        _ => (false, query),
     };
 
     let sparql_query = sparql::parse(actual_query)?;
@@ -685,11 +686,13 @@ impl SparqlTranslator {
                     }
                 }
 
-                // 4c. Apply FILTER EXISTS as semi joins (inner join)
+                // 4c. Apply FILTER EXISTS. The planner makes it a semi join: an inner join
+                // would repeat a solution once per match.
                 for inner in exists_patterns {
                     let inner_plan = self.translate_graph_pattern(inner)?;
                     if !matches!(plan, LogicalOperator::Empty) {
-                        plan = self.join_patterns(plan, inner_plan);
+                        let exists = LogicalExpression::ExistsSubquery(Box::new(inner_plan));
+                        plan = wrap_filter(plan, exists);
                     }
                 }
 
@@ -821,123 +824,156 @@ impl SparqlTranslator {
             return Ok(LogicalOperator::Empty);
         }
 
-        let mut plan = LogicalOperator::Empty;
+        // The order of a basic pattern is free: a path of any length comes last, so that the
+        // other triples can tell where it starts.
+        let (paths, triples): (Vec<_>, Vec<_>) =
+            (triples.iter()).partition(|triple| Self::follows_a_path(&triple.predicate));
 
-        for triple in triples {
-            let triple_scan = self.translate_triple_pattern(triple)?;
-            plan = self.join_patterns(plan, triple_scan);
+        let mut plan = LogicalOperator::Empty;
+        for triple in triples.into_iter().chain(paths) {
+            let step = self.translate_triple_pattern(triple)?;
+            plan = self.join_patterns(plan, step);
         }
 
         Ok(plan)
     }
 
+    /// Whether a property path holds a part of any length (`p+`, `p*`, `p?`).
+    fn follows_a_path(path: &ast::PropertyPath) -> bool {
+        match path {
+            ast::PropertyPath::ZeroOrMore(_)
+            | ast::PropertyPath::OneOrMore(_)
+            | ast::PropertyPath::ZeroOrOne(_) => true,
+            ast::PropertyPath::Inverse(path) => Self::follows_a_path(path),
+            ast::PropertyPath::Sequence(paths) | ast::PropertyPath::Alternative(paths) => {
+                paths.iter().any(Self::follows_a_path)
+            }
+            ast::PropertyPath::Predicate(_)
+            | ast::PropertyPath::Variable(_)
+            | ast::PropertyPath::RdfType
+            | ast::PropertyPath::Negation(_) => false,
+        }
+    }
+
     fn translate_triple_pattern(&mut self, triple: &ast::TriplePattern) -> Result<LogicalOperator> {
-        // Handle Sequence property paths: expand into chained triple patterns
-        // e.g. ?person foaf:knows/foaf:name ?name  becomes:
-        //   ?person foaf:knows ?_anon0 . ?_anon0 foaf:name ?name
-        if let ast::PropertyPath::Sequence(paths) = &triple.predicate {
-            let subject = self.translate_triple_term(&triple.subject)?;
-            let object = self.translate_triple_term(&triple.object)?;
-            let graph = self.graph_context_stack.last().cloned();
-
-            let mut current_subject = subject;
-            let mut plan = LogicalOperator::Empty;
-
-            for (i, path) in paths.iter().enumerate() {
-                let next_object = if i == paths.len() - 1 {
-                    object.clone()
-                } else {
-                    TripleComponent::Variable(format!("_:seq{}", self.next_anon()))
-                };
-
-                let step = if self.is_simple_path(path) {
-                    let pred = self.translate_property_path(path)?;
-                    LogicalOperator::TripleScan(TripleScanOp {
-                        subject: current_subject.clone(),
-                        predicate: pred,
-                        object: next_object.clone(),
-                        graph: graph.clone(),
-                        input: None,
-                    })
-                } else {
-                    // Complex path (ZeroOrMore, OneOrMore, etc.): recurse
-                    let sub_triple = ast::TriplePattern {
-                        subject: self.triple_component_to_term(&current_subject),
-                        predicate: path.clone(),
-                        object: self.triple_component_to_term(&next_object),
-                    };
-                    self.translate_triple_pattern(&sub_triple)?
-                };
-
-                plan = self.join_patterns(plan, step);
-                current_subject = next_object;
-            }
-
-            return Ok(plan);
-        }
-
-        // Handle Alternative property paths: translate as Union of triple scans
-        if let ast::PropertyPath::Alternative(alternatives) = &triple.predicate {
-            let subject = self.translate_triple_term(&triple.subject)?;
-            let object = self.translate_triple_term(&triple.object)?;
-            let graph = self.graph_context_stack.last().cloned();
-
-            let mut branches = Vec::new();
-            for alt_path in alternatives {
-                let pred = self.translate_property_path(alt_path)?;
-                branches.push(LogicalOperator::TripleScan(TripleScanOp {
-                    subject: subject.clone(),
-                    predicate: pred,
-                    object: object.clone(),
-                    graph: graph.clone(),
-                    input: None,
-                }));
-            }
-
-            return Ok(LogicalOperator::Union(UnionOp { inputs: branches }));
-        }
-
-        // Handle OneOrMore (path+): bounded expansion
-        if let ast::PropertyPath::OneOrMore(inner) = &triple.predicate {
-            return self.translate_one_or_more_path(triple, inner);
-        }
-
-        // Handle ZeroOrMore (path*): bounded expansion
-        if let ast::PropertyPath::ZeroOrMore(inner) = &triple.predicate {
-            return self.translate_zero_or_more_path(triple, inner);
-        }
-
-        // Handle Inverse (^path): swap subject and object, translate inner path
-        if let ast::PropertyPath::Inverse(inner) = &triple.predicate {
-            let swapped = ast::TriplePattern {
-                subject: triple.object.clone(),
-                predicate: *inner.clone(),
-                object: triple.subject.clone(),
-            };
-            return self.translate_triple_pattern(&swapped);
-        }
-
-        // Handle ZeroOrOne (path?): union of reflexive 0-hop and 1-hop
-        if let ast::PropertyPath::ZeroOrOne(inner) = &triple.predicate {
-            return self.translate_zero_or_one_path(triple, inner);
-        }
-
-        // Handle Negation: !(iri1|^iri2) scans all triples and filters out excluded predicates
-        if let ast::PropertyPath::Negation(negated_iris) = &triple.predicate {
-            return self.translate_negated_property_set(triple, negated_iris);
-        }
-
         let subject = self.translate_triple_term(&triple.subject)?;
-        let predicate = self.translate_property_path(&triple.predicate)?;
         let object = self.translate_triple_term(&triple.object)?;
+        self.translate_path(subject, &triple.predicate, object)
+    }
 
-        Ok(LogicalOperator::TripleScan(TripleScanOp {
-            subject,
-            predicate,
-            object,
-            graph: self.graph_context_stack.last().cloned(),
-            input: None,
-        }))
+    /// Translates `subject path object` (SPARQL 1.1, section 18.4).
+    fn translate_path(
+        &mut self,
+        subject: TripleComponent,
+        path: &ast::PropertyPath,
+        object: TripleComponent,
+    ) -> Result<LogicalOperator> {
+        let graph = self.graph_context_stack.last().cloned();
+        match path {
+            ast::PropertyPath::Predicate(_)
+            | ast::PropertyPath::Variable(_)
+            | ast::PropertyPath::RdfType => Ok(LogicalOperator::TripleScan(TripleScanOp {
+                subject,
+                predicate: self.translate_property_path(path)?,
+                object,
+                graph,
+                input: None,
+            })),
+
+            ast::PropertyPath::Inverse(inner) => self.translate_path(object, inner, subject),
+
+            // ?person foaf:knows/foaf:name ?name  becomes:
+            //   ?person foaf:knows ?_anon0 . ?_anon0 foaf:name ?name
+            ast::PropertyPath::Sequence(steps) => {
+                let mut plan = LogicalOperator::Empty;
+                let mut from = subject;
+                for (i, step) in steps.iter().enumerate() {
+                    let to = if i == steps.len() - 1 {
+                        object.clone()
+                    } else {
+                        TripleComponent::Variable(format!("_:seq{}", self.next_anon()))
+                    };
+                    let step = self.translate_path(from, step, to.clone())?;
+                    plan = self.join_patterns(plan, step);
+                    from = to;
+                }
+                Ok(plan)
+            }
+
+            ast::PropertyPath::Alternative(alternatives) => {
+                let inputs = (alternatives.iter())
+                    .map(|path| self.translate_path(subject.clone(), path, object.clone()))
+                    .collect::<Result<_>>()?;
+                Ok(LogicalOperator::Union(UnionOp { inputs }))
+            }
+
+            // !(iri1|^iri2): scans all triples and filters out excluded predicates
+            ast::PropertyPath::Negation(excluded) => {
+                self.translate_negated_property_set(subject, object, excluded)
+            }
+
+            ast::PropertyPath::ZeroOrMore(_)
+            | ast::PropertyPath::OneOrMore(_)
+            | ast::PropertyPath::ZeroOrOne(_) => Ok(LogicalOperator::PathScan(PathScanOp {
+                subject,
+                path: self.rdf_path(path)?,
+                object,
+                graph,
+                input: None,
+            })),
+        }
+    }
+
+    /// The same path, its IRIs resolved, for the store to follow.
+    fn rdf_path(&self, path: &ast::PropertyPath) -> Result<RdfPath> {
+        let boxed = |path: &ast::PropertyPath| self.rdf_path(path).map(Box::new);
+        let all = |paths: &[ast::PropertyPath]| {
+            (paths.iter())
+                .map(|path| self.rdf_path(path))
+                .collect::<Result<Vec<_>>>()
+        };
+        Ok(match path {
+            ast::PropertyPath::Predicate(iri) => RdfPath::Predicate(self.resolve_iri(iri)),
+            ast::PropertyPath::RdfType => RdfPath::Predicate(RDF_TYPE.to_string()),
+            ast::PropertyPath::Inverse(path) => RdfPath::Inverse(boxed(path)?),
+            ast::PropertyPath::Sequence(paths) => RdfPath::Sequence(all(paths)?),
+            ast::PropertyPath::Alternative(paths) => RdfPath::Alternative(all(paths)?),
+            ast::PropertyPath::Negation(excluded) => {
+                let excluded_in = |inverse: bool| -> Vec<String> {
+                    (excluded.iter())
+                        .filter(|negated| negated.inverse == inverse)
+                        .map(|negated| self.resolve_iri(&negated.iri))
+                        .collect()
+                };
+                let (forward, inverse) = (excluded_in(false), excluded_in(true));
+                RdfPath::Negated {
+                    // `!()` follows every predicate, forward.
+                    forward: (!forward.is_empty() || inverse.is_empty()).then_some(forward),
+                    inverse: (!inverse.is_empty()).then_some(inverse),
+                }
+            }
+            ast::PropertyPath::ZeroOrMore(path) => RdfPath::Repeat {
+                path: boxed(path)?,
+                zero: true,
+                many: true,
+            },
+            ast::PropertyPath::OneOrMore(path) => RdfPath::Repeat {
+                path: boxed(path)?,
+                zero: false,
+                many: true,
+            },
+            ast::PropertyPath::ZeroOrOne(path) => RdfPath::Repeat {
+                path: boxed(path)?,
+                zero: true,
+                many: false,
+            },
+            ast::PropertyPath::Variable(name) => {
+                return Err(Error::Query(QueryError::new(
+                    QueryErrorKind::Semantic,
+                    format!("variable ?{name} cannot be part of a property path"),
+                )));
+            }
+        })
     }
 
     fn translate_triple_term(&mut self, term: &ast::TripleTerm) -> Result<TripleComponent> {
@@ -965,36 +1001,12 @@ impl SparqlTranslator {
         }
     }
 
-    /// Returns true if the property path is a simple predicate (IRI, variable, or rdf:type).
-    fn is_simple_path(&self, path: &ast::PropertyPath) -> bool {
-        matches!(
-            path,
-            ast::PropertyPath::Predicate(_)
-                | ast::PropertyPath::Variable(_)
-                | ast::PropertyPath::RdfType
-        )
-    }
-
-    /// Converts a `TripleComponent` back to an AST `TripleTerm` for recursive translation.
-    fn triple_component_to_term(&self, component: &TripleComponent) -> ast::TripleTerm {
-        match component {
-            TripleComponent::Variable(name) => ast::TripleTerm::Variable(name.clone()),
-            TripleComponent::Iri(iri) => ast::TripleTerm::Iri(ast::Iri(iri.clone())),
-            TripleComponent::Literal(val) => ast::TripleTerm::Literal(ast::Literal {
-                value: val.to_string(),
-                datatype: None,
-                language: None,
-            }),
-        }
-    }
-
+    /// The predicate of a single triple: an IRI, a variable, or `a`.
     fn translate_property_path(&mut self, path: &ast::PropertyPath) -> Result<TripleComponent> {
         match path {
             ast::PropertyPath::Predicate(iri) => Ok(TripleComponent::Iri(self.resolve_iri(iri))),
             ast::PropertyPath::Variable(name) => Ok(TripleComponent::Variable(name.clone())),
-            ast::PropertyPath::RdfType => Ok(TripleComponent::Iri(
-                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string(),
-            )),
+            ast::PropertyPath::RdfType => Ok(TripleComponent::Iri(RDF_TYPE.to_string())),
             // Complex property paths are not fully supported yet
             _ => Err(Error::Query(QueryError::new(
                 QueryErrorKind::Semantic,
@@ -1440,13 +1452,22 @@ impl SparqlTranslator {
             return left;
         }
 
-        // For basic patterns, use inner join on shared variables
-        LogicalOperator::Join(JoinOp {
-            left: Box::new(left),
-            right: Box::new(right),
-            join_type: JoinType::Inner,
-            conditions: vec![], // Shared variables are implicit join conditions
-        })
+        match (left, right) {
+            // The other side may tell where the path starts.
+            (left, LogicalOperator::PathScan(scan)) if scan.input.is_none() => {
+                LogicalOperator::PathScan(PathScanOp {
+                    input: Some(Box::new(left)),
+                    ..scan
+                })
+            }
+            // For basic patterns, use inner join on shared variables
+            (left, right) => LogicalOperator::Join(JoinOp {
+                left: Box::new(left),
+                right: Box::new(right),
+                join_type: JoinType::Inner,
+                conditions: vec![], // Shared variables are implicit join conditions
+            }),
+        }
     }
 
     fn resolve_iri(&self, iri: &ast::Iri) -> String {
@@ -1540,11 +1561,10 @@ impl SparqlTranslator {
     /// Mixed sets produce a `Union` of forward and inverse branches.
     fn translate_negated_property_set(
         &mut self,
-        triple: &ast::TriplePattern,
+        subject: TripleComponent,
+        object: TripleComponent,
         negated_iris: &[ast::NegatedIri],
     ) -> Result<LogicalOperator> {
-        let subject = self.translate_triple_term(&triple.subject)?;
-        let object = self.translate_triple_term(&triple.object)?;
         let graph = self.graph_context_stack.last().cloned();
 
         let forward_iris: Vec<&ast::Iri> = negated_iris
@@ -1618,279 +1638,6 @@ impl SparqlTranslator {
         } else {
             // Only forward exclusions (most common case)
             build_branch(self, subject, object, &forward_iris)
-        }
-    }
-
-    /// Translates a `OneOrMore` property path (`path+`) using bounded expansion.
-    ///
-    /// Expands to a `Union` of sequences from depth 1 to `MAX_DEPTH`, wrapped
-    /// in `Distinct` to deduplicate rows that appear at multiple depths.
-    fn translate_one_or_more_path(
-        &mut self,
-        triple: &ast::TriplePattern,
-        inner_path: &ast::PropertyPath,
-    ) -> Result<LogicalOperator> {
-        const MAX_DEPTH: usize = 10;
-
-        let subject = self.translate_triple_term(&triple.subject)?;
-        let object = self.translate_triple_term(&triple.object)?;
-        let graph = self.graph_context_stack.last().cloned();
-
-        let mut branches = Vec::new();
-
-        for depth in 1..=MAX_DEPTH {
-            let branch =
-                self.translate_fixed_depth_path(inner_path, &subject, &object, &graph, depth)?;
-            branches.push(branch);
-        }
-
-        let union = LogicalOperator::Union(UnionOp { inputs: branches });
-
-        // Wrap in Distinct to deduplicate across depths
-        Ok(wrap_distinct(union))
-    }
-
-    /// Translates a `ZeroOrMore` property path (`path*`) using bounded expansion.
-    ///
-    /// Includes reflexive (0-hop) matches for every node that participates as
-    /// subject or object of the predicate, plus the same 1..`MAX_DEPTH` expansion
-    /// used by `OneOrMore`.
-    fn translate_zero_or_more_path(
-        &mut self,
-        triple: &ast::TriplePattern,
-        inner_path: &ast::PropertyPath,
-    ) -> Result<LogicalOperator> {
-        const MAX_DEPTH: usize = 10;
-
-        let subject = self.translate_triple_term(&triple.subject)?;
-        let object = self.translate_triple_term(&triple.object)?;
-        let graph = self.graph_context_stack.last().cloned();
-
-        let mut branches = Vec::new();
-
-        // 0-hop: reflexive matches from subjects of the predicate
-        let fresh_obj = TripleComponent::Variable(format!("_:refl{}", self.next_anon()));
-        let pred = self.translate_property_path(inner_path)?;
-        let subj_scan = LogicalOperator::TripleScan(TripleScanOp {
-            subject: subject.clone(),
-            predicate: pred,
-            object: fresh_obj,
-            graph: graph.clone(),
-            input: None,
-        });
-        let subj_reflexive = self.project_reflexive(&subject, &object, subj_scan)?;
-        branches.push(subj_reflexive);
-
-        // 0-hop: reflexive matches from objects of the predicate.
-        // Only needed when the subject is a variable (unbound). When the subject is
-        // a fixed term (IRI/Literal), the subject reflexive branch already handles
-        // the 0-hop case, and this branch would produce spurious matches.
-        if matches!(&subject, TripleComponent::Variable(_)) {
-            let fresh_subj = TripleComponent::Variable(format!("_:refl{}", self.next_anon()));
-            let pred2 = self.translate_property_path(inner_path)?;
-            let obj_scan = LogicalOperator::TripleScan(TripleScanOp {
-                subject: fresh_subj,
-                predicate: pred2,
-                object: object.clone(),
-                graph: graph.clone(),
-                input: None,
-            });
-            let obj_reflexive = self.project_reflexive_from_object(&subject, &object, obj_scan)?;
-            branches.push(obj_reflexive);
-        }
-
-        // 1+ hops: same as OneOrMore
-        for depth in 1..=MAX_DEPTH {
-            let branch =
-                self.translate_fixed_depth_path(inner_path, &subject, &object, &graph, depth)?;
-            branches.push(branch);
-        }
-
-        let union = LogicalOperator::Union(UnionOp { inputs: branches });
-        Ok(wrap_distinct(union))
-    }
-
-    /// Translates a `ZeroOrOne` property path (`path?`).
-    ///
-    /// Produces a union of 0-hop reflexive matches and exactly 1-hop matches,
-    /// then deduplicates. Same structure as `translate_zero_or_more_path` but
-    /// bounded to depth 0..1 instead of 0..MAX_DEPTH.
-    fn translate_zero_or_one_path(
-        &mut self,
-        triple: &ast::TriplePattern,
-        inner_path: &ast::PropertyPath,
-    ) -> Result<LogicalOperator> {
-        let subject = self.translate_triple_term(&triple.subject)?;
-        let object = self.translate_triple_term(&triple.object)?;
-        let graph = self.graph_context_stack.last().cloned();
-
-        let mut branches = Vec::new();
-
-        // 0-hop: reflexive matches from subjects of the predicate
-        let fresh_obj = TripleComponent::Variable(format!("_:refl{}", self.next_anon()));
-        let pred = self.translate_property_path(inner_path)?;
-        let subj_scan = LogicalOperator::TripleScan(TripleScanOp {
-            subject: subject.clone(),
-            predicate: pred,
-            object: fresh_obj,
-            graph: graph.clone(),
-            input: None,
-        });
-        let subj_reflexive = self.project_reflexive(&subject, &object, subj_scan)?;
-        branches.push(subj_reflexive);
-
-        // 0-hop: reflexive matches from objects of the predicate.
-        // Only needed when the subject is a variable (see zero_or_more for rationale).
-        if matches!(&subject, TripleComponent::Variable(_)) {
-            let fresh_subj = TripleComponent::Variable(format!("_:refl{}", self.next_anon()));
-            let pred2 = self.translate_property_path(inner_path)?;
-            let obj_scan = LogicalOperator::TripleScan(TripleScanOp {
-                subject: fresh_subj,
-                predicate: pred2,
-                object: object.clone(),
-                graph: graph.clone(),
-                input: None,
-            });
-            let obj_reflexive = self.project_reflexive_from_object(&subject, &object, obj_scan)?;
-            branches.push(obj_reflexive);
-        }
-
-        // 1-hop: exactly one traversal of the predicate
-        let one_hop = self.translate_fixed_depth_path(inner_path, &subject, &object, &graph, 1)?;
-        branches.push(one_hop);
-
-        let union = LogicalOperator::Union(UnionOp { inputs: branches });
-        Ok(wrap_distinct(union))
-    }
-
-    /// Translates a property path at a fixed depth (number of hops).
-    ///
-    /// Depth 1 produces a single `TripleScan`. Depth N chains N scans with
-    /// freshly generated intermediate variables joined together.
-    fn translate_fixed_depth_path(
-        &mut self,
-        path: &ast::PropertyPath,
-        subject: &TripleComponent,
-        object: &TripleComponent,
-        graph: &Option<TripleComponent>,
-        depth: usize,
-    ) -> Result<LogicalOperator> {
-        if depth == 1 {
-            let predicate = self.translate_property_path(path)?;
-            return Ok(LogicalOperator::TripleScan(TripleScanOp {
-                subject: subject.clone(),
-                predicate,
-                object: object.clone(),
-                graph: graph.clone(),
-                input: None,
-            }));
-        }
-
-        // Multiple hops: chain triple scans with intermediate variables
-        let mut current_subject = subject.clone();
-        let mut plan = LogicalOperator::Empty;
-        let mut first = true;
-
-        for i in 0..depth {
-            let next_object = if i == depth - 1 {
-                object.clone()
-            } else {
-                TripleComponent::Variable(format!("_:path{}", self.next_anon()))
-            };
-
-            let predicate = self.translate_property_path(path)?;
-            let scan = LogicalOperator::TripleScan(TripleScanOp {
-                subject: current_subject,
-                predicate,
-                object: next_object.clone(),
-                graph: graph.clone(),
-                input: None,
-            });
-
-            if first {
-                plan = scan;
-                first = false;
-            } else {
-                plan = self.join_patterns(plan, scan);
-            }
-
-            current_subject = next_object;
-        }
-
-        Ok(plan)
-    }
-
-    /// Projects a scan so that the subject value appears as both the subject
-    /// and object output variables, producing reflexive (0-hop) rows.
-    fn project_reflexive(
-        &self,
-        subject: &TripleComponent,
-        object: &TripleComponent,
-        input: LogicalOperator,
-    ) -> Result<LogicalOperator> {
-        let subj_expr = self.triple_component_to_expression(subject);
-        let obj_var = match object {
-            TripleComponent::Variable(v) => v.clone(),
-            _ => return Ok(input),
-        };
-        let mut projections = Vec::new();
-        // Keep subject variable in output if it is a variable
-        if let TripleComponent::Variable(s_var) = subject {
-            projections.push(Projection {
-                expression: LogicalExpression::Variable(s_var.clone()),
-                alias: Some(s_var.clone()),
-            });
-        }
-        projections.push(Projection {
-            expression: subj_expr,
-            alias: Some(obj_var),
-        });
-        Ok(LogicalOperator::Project(ProjectOp {
-            projections,
-            input: Box::new(input),
-            pass_through_input: false,
-        }))
-    }
-
-    /// Projects a scan so that the object value appears as both the subject
-    /// and object output variables, producing reflexive (0-hop) rows.
-    fn project_reflexive_from_object(
-        &self,
-        subject: &TripleComponent,
-        object: &TripleComponent,
-        input: LogicalOperator,
-    ) -> Result<LogicalOperator> {
-        let obj_expr = self.triple_component_to_expression(object);
-        let subj_var = match subject {
-            TripleComponent::Variable(v) => v.clone(),
-            _ => return Ok(input),
-        };
-        let mut projections = vec![Projection {
-            expression: obj_expr,
-            alias: Some(subj_var),
-        }];
-        // Keep object variable in output if it is a variable
-        if let TripleComponent::Variable(o_var) = object {
-            projections.push(Projection {
-                expression: LogicalExpression::Variable(o_var.clone()),
-                alias: Some(o_var.clone()),
-            });
-        }
-        Ok(LogicalOperator::Project(ProjectOp {
-            projections,
-            input: Box::new(input),
-            pass_through_input: false,
-        }))
-    }
-
-    /// Converts a `TripleComponent` to a `LogicalExpression` for use in projections.
-    fn triple_component_to_expression(&self, component: &TripleComponent) -> LogicalExpression {
-        match component {
-            TripleComponent::Variable(name) => LogicalExpression::Variable(name.clone()),
-            TripleComponent::Iri(iri) => {
-                LogicalExpression::Literal(Value::String(iri.clone().into()))
-            }
-            TripleComponent::Literal(val) => LogicalExpression::Literal(val.clone()),
         }
     }
 
@@ -2415,92 +2162,84 @@ mod tests {
         assert!(find_bind(&plan.root), "Expected Bind from VALUES clause");
     }
 
-    // === OneOrMore Property Path Tests ===
+    /// A query may start with a comment, in any language (#571).
+    #[test]
+    fn test_translate_after_a_comment() {
+        for (query, explain) in [
+            ("# \u{e9}\u{e9}\u{e9}\nSELECT ?x WHERE { ?x <p> ?y }", false),
+            ("\u{e9}", false),
+            ("EXPLAIN SELECT ?x WHERE { ?x <p> ?y }", true),
+            (" explain\nSELECT ?x WHERE { ?x <p> ?y }", true),
+            ("EXPLAINSELECT ?x WHERE { ?x <p> ?y }", false),
+            ("EXPLAIN", false),
+        ] {
+            assert_eq!(
+                translate(query).is_ok_and(|plan| plan.explain),
+                explain,
+                "{query}"
+            );
+        }
+        assert!(translate("# \u{e9}\u{e9}\u{e9}\nSELECT ?x WHERE { ?x <p> ?y }").is_ok());
+    }
+
+    // === Property Paths of Any Length ===
 
     #[test]
-    fn test_translate_one_or_more_property_path() {
-        let query = "SELECT ?s ?o WHERE { ?s <http://ex.org/p>+ ?o }";
-        let result = translate(query);
-        assert!(
-            result.is_ok(),
-            "OneOrMore path translation failed: {:?}",
-            result.err()
-        );
-        let plan = result.unwrap();
-
-        // OneOrMore produces Distinct(Union(...))
-        fn find_distinct(op: &LogicalOperator) -> bool {
-            match op {
-                LogicalOperator::Distinct(_) => true,
-                LogicalOperator::Project(p) => find_distinct(&p.input),
-                _ => false,
-            }
+    fn test_translate_path_of_any_length() {
+        for path in [
+            "<p>+",
+            "<p>*",
+            "<p>?",
+            "^<p>+",
+            "(<p>/<q>)*",
+            "(<p>|^<q>+)*",
+            "!(<p>)+",
+            "!(<p>|^<q>)*",
+            "!(^<q>)?",
+        ] {
+            let plan = translate(&format!("SELECT ?s ?o WHERE {{ ?s {path} ?o }}")).unwrap();
+            let shown = plan.root.explain_tree();
+            // `^p+` is `^(p+)`: the subject and the object swap.
+            let expected = match path.strip_prefix('^') {
+                Some(path) => format!("PathScan (?o {path} ?s)"),
+                None => format!("PathScan (?s {path} ?o)"),
+            };
+            assert!(shown.contains(&expected), "{path} : {shown}");
         }
+        let kind = "SELECT ?s WHERE { ?s a* <http://ex.org/C> }";
+        let shown = translate(kind).unwrap().root.explain_tree();
         assert!(
-            find_distinct(&plan.root),
-            "Expected Distinct wrapping the bounded expansion"
-        );
-
-        fn find_union_inside_distinct(op: &LogicalOperator) -> bool {
-            match op {
-                LogicalOperator::Distinct(d) => matches!(*d.input, LogicalOperator::Union(_)),
-                LogicalOperator::Project(p) => find_union_inside_distinct(&p.input),
-                _ => false,
-            }
-        }
-        assert!(
-            find_union_inside_distinct(&plan.root),
-            "Expected Union inside Distinct for OneOrMore path"
+            shown.contains(&format!("(?s <{RDF_TYPE}>* <http://ex.org/C>)")),
+            "{shown}"
         );
     }
 
-    // === ZeroOrMore Property Path Tests ===
+    /// The other triples come first: they can tell where the path starts.
+    #[test]
+    fn test_translate_path_after_the_other_triples() {
+        let query = "SELECT ?s WHERE { ?s <p>+ ?o . ?s <q>/<r>* ?x . ?o <t> ?s }";
+        let shown = translate(query).unwrap().root.explain_tree();
+        let order: Vec<&str> = (shown.lines())
+            .filter_map(|line| line.trim_start().split_once(' '))
+            .filter(|(name, _)| name.ends_with("Scan"))
+            .map(|(name, _)| name)
+            .collect();
+        // Read from the root down: the last one runs first.
+        assert_eq!(
+            order,
+            ["PathScan", "TripleScan", "PathScan", "TripleScan"],
+            "{shown}"
+        );
+    }
 
     #[test]
-    fn test_translate_zero_or_more_property_path() {
-        let query = "SELECT ?s ?o WHERE { ?s <http://ex.org/p>* ?o }";
-        let result = translate(query);
+    fn test_a_variable_is_not_a_part_of_a_path() {
+        let translator = SparqlTranslator::new();
+        let path = ast::PropertyPath::Variable("p".to_string());
+        let error = translator.rdf_path(&path).unwrap_err().to_string();
         assert!(
-            result.is_ok(),
-            "ZeroOrMore path translation failed: {:?}",
-            result.err()
-        );
-        let plan = result.unwrap();
-
-        // ZeroOrMore produces Distinct(Union(...)) with reflexive branches
-        fn find_distinct(op: &LogicalOperator) -> bool {
-            match op {
-                LogicalOperator::Distinct(_) => true,
-                LogicalOperator::Project(p) => find_distinct(&p.input),
-                _ => false,
-            }
-        }
-        assert!(
-            find_distinct(&plan.root),
-            "Expected Distinct wrapping the bounded expansion"
-        );
-
-        // The Union should have more branches than OneOrMore (reflexive + depth branches)
-        fn count_union_branches(op: &LogicalOperator) -> Option<usize> {
-            match op {
-                LogicalOperator::Distinct(d) => {
-                    if let LogicalOperator::Union(u) = d.input.as_ref() {
-                        Some(u.inputs.len())
-                    } else {
-                        None
-                    }
-                }
-                LogicalOperator::Project(p) => count_union_branches(&p.input),
-                _ => None,
-            }
-        }
-        let branch_count = count_union_branches(&plan.root)
-            .expect("Expected Union inside Distinct for ZeroOrMore path");
-        // ZeroOrMore has 2 reflexive branches + MAX_DEPTH (10) depth branches = 12
-        assert!(
-            branch_count > 10,
-            "ZeroOrMore should have reflexive branches plus depth branches, got {}",
-            branch_count
+            error.contains("?p cannot be part of a property path"),
+            "{error}"
         );
     }
 

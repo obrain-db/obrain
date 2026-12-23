@@ -4,20 +4,24 @@
 //! that can be optimized and executed.
 
 use super::common::{
-    AggregateItem, VariableKind, build_left_join_with_predicates, check_bound_kind,
-    combine_with_and, distinguer_relations, expression_kind, fermer_foreach,
-    finalize_aggregate_projection, is_aggregate_function, ouvrir_foreach, to_aggregate_function,
-    unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter, wrap_limit, wrap_return,
-    wrap_skip, wrap_sort,
+    AggregateItem, VariableKind, bornes_du_plus_court_chemin, bout_de_merge_sans_description,
+    check_bound_kind, combine_with_and, distinguer_relations, expression_kind, fermer_foreach,
+    finalize_aggregate_projection, is_aggregate_function, ouvrir_foreach,
+    refuser_actions_sur_chemin, to_aggregate_function, unicite_a_confronter, visible_variables,
+    wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
+use super::ecritures::{Actions, CARTE, Ecriture};
+use super::motif_ecriture::{Liees, Relation};
 use super::sous_requetes::{
     Releveur, a_relever, contient_une_comprehension, partir_de_la_ligne, variables_a_importer,
-    variables_des_sous_requetes,
+};
+use super::tri::{
+    ClauseTriee, portee_des_cles, premier_agregat_libre, rattacher_les_agregats, relever_la_cle,
 };
 use crate::query::plan::{
-    AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp, CallProcedureOp,
-    CountExpr, CreateEdgeOp, CreateNodeOp, DeleteNodeOp, ExpandDirection, ExpandOp, JoinCondition,
-    JoinOp, JoinType, LeftJoinOp, ListPredicateKind, LoadDataFormat, LoadDataOp, LogicalExpression,
+    AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp, CallProcedureOp, CountExpr,
+    CreateEdgeOp, CreateNodeOp, DeleteNodeOp, ExpandDirection, ExpandOp, JoinCondition, JoinOp,
+    JoinType, LeftJoinOp, ListPredicateKind, LoadDataFormat, LoadDataOp, LogicalExpression,
     LogicalOperator, LogicalPlan, MapProjectionEntry, MergeOp, MergeRelationshipOp, NodeScanOp,
     ParameterScanOp, PathMode, ProcedureYield, ProjectOp, Projection, RemoveLabelOp, ReturnItem,
     SetPropertyOp, ShortestPathOp, SortKey, SortOrder, UnaryOp, UnionOp, UnwindOp,
@@ -67,14 +71,13 @@ struct CypherTranslator {
     /// Variables bound to edges (from MATCH relationship patterns or MERGE relationships).
     /// Used to set `is_edge: true` on `SetPropertyOp` when the SET target is an edge variable.
     edge_variables: RefCell<HashSet<String>>,
-    /// Alias des `shortestPath` d'`OPTIONAL MATCH` corrélés : le chemin n'a pas
-    /// de colonne propre, seulement `_path_length_<alias>` (NULL sans chemin).
-    chemins_courts: RefCell<HashSet<String>>,
+    /// La clause qui vient de se traduire, si c'était un `OPTIONAL MATCH` : un `WHERE` qui
+    /// la suit fait partie de son motif.
+    dernier_optionnel: RefCell<Option<ast::MatchClause>>,
     /// Counter for generating unique anonymous variable names.
     anon_counter: Cell<u32>,
-    /// Alias-to-output-column-name mapping from the most recent RETURN/WITH clause.
-    /// Used by ORDER BY to resolve alias references to actual output column names.
-    return_aliases: RefCell<HashMap<String, String>>,
+    /// Le dernier `RETURN` ou `WITH` traduit : un `ORDER BY` qui suit le trie.
+    clause_triee: Cell<ClauseTriee>,
     /// Genre des variables visibles de la clause en cours de traduction.
     ///
     /// Sert à typer `<expression>.<propriété>` quand la base est un élément
@@ -91,13 +94,23 @@ struct CypherTranslator {
     marqueur_segment: String,
 }
 
+/// La ligne à laquelle s'ajoute l'`OPTIONAL MATCH` que `plan` vient de poser.
+fn ligne_d_un_optionnel(plan: LogicalOperator) -> LogicalOperator {
+    match plan {
+        LogicalOperator::LeftJoin(jointure) => *jointure.left,
+        // Un plus court chemin entre deux nœuds de la ligne.
+        LogicalOperator::Apply(recherche) => *recherche.input,
+        autre => autre,
+    }
+}
+
 impl CypherTranslator {
     fn new(marqueur_segment: String) -> Self {
         Self {
             edge_variables: RefCell::new(HashSet::new()),
-            chemins_courts: RefCell::new(HashSet::new()),
+            dernier_optionnel: RefCell::new(None),
             anon_counter: Cell::new(0),
-            return_aliases: RefCell::new(HashMap::new()),
+            clause_triee: Cell::new(ClauseTriee::default()),
             scope_kinds: RefCell::new(HashMap::new()),
             releve: Cell::new(false),
             marqueur_segment,
@@ -243,25 +256,8 @@ impl CypherTranslator {
     fn translate_query(&self, query: &ast::Query) -> Result<LogicalPlan> {
         let mut plan: Option<LogicalOperator> = None;
 
-        let clauses = &query.clauses;
-        let mut i = 0;
-        while i < clauses.len() {
-            // `WITH f, co ORDER BY r.count` : le tri porte sur une variable que le
-            // WITH ne projette pas. Neo4j l'accepte (le tri voit la portée d'AVANT
-            // le WITH, tant qu'il n'y a ni agrégat ni DISTINCT). On trie donc
-            // d'abord, puis on projette : même résultat, l'ordre survit à la
-            // projection (obrain#195, famille 7).
-            if let ast::Clause::With(with) = &clauses[i]
-                && let Some(ast::Clause::OrderBy(ordre)) = clauses.get(i + 1)
-                && self.tri_avant_projection(with, ordre, plan.as_ref())
-            {
-                let triee = self.translate_order_by(ordre, plan.take())?;
-                plan = Some(self.translate_with(with, Some(triee))?);
-                i += 2;
-                continue;
-            }
-            plan = Some(self.translate_clause(&clauses[i], plan)?);
-            i += 1;
+        for clause in &query.clauses {
+            plan = Some(self.translate_clause(clause, plan)?);
         }
 
         let root = plan.ok_or_else(|| {
@@ -296,47 +292,6 @@ impl CypherTranslator {
         }
     }
 
-    /// Le `ORDER BY` qui suit ce `WITH` doit-il s'appliquer AVANT la projection ?
-    /// Oui quand il ne référence que des variables de la portée d'avant, qu'aucune
-    /// n'est une colonne de sortie du `WITH`, et que celui-ci ne regroupe rien
-    /// (ni agrégat, ni `DISTINCT`, ni `*`).
-    fn tri_avant_projection(
-        &self,
-        with: &ast::WithClause,
-        ordre: &ast::OrderByClause,
-        plan: Option<&LogicalOperator>,
-    ) -> bool {
-        let Some(plan) = plan else { return false };
-        if with.is_wildcard
-            || with.distinct
-            || with.items.iter().any(|i| contains_aggregate(&i.expression))
-        {
-            return false;
-        }
-        let sorties: HashSet<String> = with
-            .items
-            .iter()
-            .filter_map(|i| match (&i.alias, &i.expression) {
-                (Some(a), _) => Some(a.clone()),
-                (None, ast::Expression::Variable(v)) => Some(v.clone()),
-                _ => None,
-            })
-            .collect();
-        let mut referencees = HashSet::new();
-        for item in &ordre.items {
-            if Self::variables_referencees(&item.expression, &mut referencees).is_none() {
-                return false;
-            }
-        }
-        if referencees.is_empty() {
-            return false;
-        }
-        let visibles = visible_variables(plan);
-        referencees
-            .iter()
-            .all(|v| !sorties.contains(v) && visibles.contains_key(v))
-    }
-
     fn translate_clause(
         &self,
         clause: &ast::Clause,
@@ -346,8 +301,19 @@ impl CypherTranslator {
         // d'avant est rendue au retour (sous-requêtes imbriquées).
         let portee = input.as_ref().map(visible_variables).unwrap_or_default();
         let avant = self.scope_kinds.replace(portee);
-        let plan = self.translate_clause_in_scope(clause, input);
+        let plan = match (clause, self.dernier_optionnel.take()) {
+            (ast::Clause::Where(condition), Some(optionnel)) => self.translate_optional_match(
+                &optionnel,
+                Some(condition),
+                input.map(ligne_d_un_optionnel),
+            ),
+            _ => self.translate_clause_in_scope(clause, input),
+        };
         *self.scope_kinds.borrow_mut() = avant;
+        self.dernier_optionnel.replace(match clause {
+            ast::Clause::OptionalMatch(optionnel) => Some(optionnel.clone()),
+            _ => None,
+        });
         plan
     }
 
@@ -359,7 +325,7 @@ impl CypherTranslator {
         match clause {
             ast::Clause::Match(match_clause) => self.translate_match(match_clause, input),
             ast::Clause::OptionalMatch(match_clause) => {
-                self.translate_optional_match(match_clause, input)
+                self.translate_optional_match(match_clause, None, input)
             }
             ast::Clause::Where(where_clause) => self.translate_where(where_clause, input),
             ast::Clause::With(with_clause) => self.translate_with(with_clause, input),
@@ -1011,9 +977,12 @@ impl CypherTranslator {
         self.translate_comma_patterns(&match_clause.patterns, input)
     }
 
+    /// Un `OPTIONAL MATCH` et son `WHERE`, qui fait partie du motif optionnel : sans
+    /// correspondance qui le satisfasse, la ligne reste, complétée de NULL (obrain#509).
     fn translate_optional_match(
         &self,
         match_clause: &ast::MatchClause,
+        condition: Option<&ast::WhereClause>,
         input: Option<LogicalOperator>,
     ) -> Result<LogicalOperator> {
         // OPTIONAL MATCH uses LEFT JOIN semantics. En tête de requête, la clause
@@ -1024,17 +993,26 @@ impl CypherTranslator {
         // `OPTIONAL MATCH shortestPath((f)-[..]-(co))` dont les DEUX extrémités
         // sont déjà liées : une recherche par ligne de gauche, pas un produit
         // `NodeScan(f) x NodeScan(co)` apparié après coup (obrain#228).
-        if let Some((correle, alias)) = Self::optional_shortest_path_correle(match_clause, &input) {
-            self.chemins_courts.borrow_mut().insert(alias);
+        if condition.is_none()
+            && let Some(correle) = Self::optional_shortest_path_correle(match_clause, &input)
+        {
             return Ok(correle);
         }
 
-        // Build the right side with proper shared variable joins
-        let right = self.translate_comma_patterns(&match_clause.patterns, None)?;
+        // Le motif et sa condition : le corps d'une sous-requête de la ligne.
+        let corps = ast::Query {
+            clauses: std::iter::once(ast::Clause::Match(match_clause.clone()))
+                .chain(condition.cloned().map(ast::Clause::Where))
+                .collect(),
+            span: None,
+        };
+        let avant = self.scope_kinds.replace(visible_variables(&input));
+        let right = self.translate_sous_requete(&corps);
+        *self.scope_kinds.borrow_mut() = avant;
 
         Ok(LogicalOperator::LeftJoin(LeftJoinOp {
             left: Box::new(input),
-            right: Box::new(right),
+            right: Box::new(right?),
             condition: None,
         }))
     }
@@ -1042,17 +1020,17 @@ impl CypherTranslator {
     /// Corrèle un `OPTIONAL MATCH` d'un `shortestPath` / `allShortestPaths`
     /// dont les deux extrémités sont déjà liées à gauche : `Apply` optionnel
     /// qui importe ces deux variables, dont le sous-plan est la recherche sur
-    /// un `ParameterScan`. Le sous-plan ne rend que la colonne
-    /// `_path_length_<alias>` (les extrémités restent celles de gauche) ; sans
+    /// un `ParameterScan`. Le sous-plan ne rend que le chemin et les colonnes
+    /// qui le portent (les extrémités restent celles de gauche) ; sans
     /// chemin, l'`Apply` optionnel rend NULL.
     ///
     /// `None` pour tout autre motif (extrémité non liée, étiquette ou
-    /// propriétés en ligne, plusieurs motifs, plusieurs sauts) : l'appelant
+    /// propriétés en ligne, plusieurs motifs, plusieurs relations) : l'appelant
     /// garde alors la jointure externe.
     fn optional_shortest_path_correle(
         match_clause: &ast::MatchClause,
         input: &LogicalOperator,
-    ) -> Option<(LogicalOperator, String)> {
+    ) -> Option<LogicalOperator> {
         let [
             ast::Pattern::NamedPath {
                 name,
@@ -1084,7 +1062,7 @@ impl CypherTranslator {
             ast::Direction::Incoming => ExpandDirection::Incoming,
             ast::Direction::Undirected => ExpandDirection::Both,
         };
-        let longueur = format!("_path_length_{name}");
+        let (min_hops, max_hops) = Self::bornes_du_plus_court_chemin(path).ok()?;
         let recherche = LogicalOperator::ShortestPath(ShortestPathOp {
             input: Box::new(LogicalOperator::ParameterScan(ParameterScanOp {
                 columns: vec![source_var.clone(), target_var.clone()],
@@ -1095,12 +1073,22 @@ impl CypherTranslator {
             direction,
             path_alias: name.clone(),
             all_paths: matches!(func, ast::PathFunction::AllShortestPaths),
+            min_hops,
+            max_hops,
         });
+        let du_chemin = [
+            format!("_path_length_{name}"),
+            format!("_path_nodes_{name}"),
+            format!("_path_edges_{name}"),
+            name.clone(),
+        ];
         let sous_plan = LogicalOperator::Project(ProjectOp {
-            projections: vec![Projection {
-                expression: LogicalExpression::Variable(longueur.clone()),
-                alias: Some(longueur),
-            }],
+            projections: du_chemin
+                .map(|colonne| Projection {
+                    expression: LogicalExpression::Variable(colonne.clone()),
+                    alias: Some(colonne),
+                })
+                .into(),
             input: Box::new(recherche),
             pass_through_input: false,
         });
@@ -1110,45 +1098,17 @@ impl CypherTranslator {
             shared_variables: vec![source_var, target_var],
             optional: true,
         });
-        Some((apply, name.clone()))
+        Some(apply)
     }
 
-    /// Défait [`Self::optional_shortest_path_correle`] : rend la jointure
-    /// externe `LeftJoin(gauche, NodeScan(f) x NodeScan(co) -> ShortestPath)`
-    /// d'un `Apply` optionnel qu'il a produit. Un `WHERE` qui suit un
-    /// `OPTIONAL MATCH` est une condition de JOINTURE (une ligne sans
-    /// correspondance reste, à NULL) : il se classe sur un `LeftJoin`, pas sur
-    /// un `Apply`. `None` si `op` n'est pas un tel `Apply`.
-    fn decorreler_shortest_path(op: &LogicalOperator) -> Option<LogicalOperator> {
-        let LogicalOperator::Apply(apply) = op else {
-            return None;
+    /// Les bornes d'un motif `shortestPath`, ou l'erreur qui dit ce qu'il ne suit pas.
+    fn bornes_du_plus_court_chemin(path: &ast::PathPattern) -> Result<(u32, Option<u32>)> {
+        let (min_hops, max_hops) = match path.chain.first().and_then(|rel| rel.length.as_ref()) {
+            Some(bornes) => (bornes.min.unwrap_or(1), bornes.max),
+            None => (1, Some(1)),
         };
-        let LogicalOperator::Project(projet) = apply.subplan.as_ref() else {
-            return None;
-        };
-        let LogicalOperator::ShortestPath(sp) = projet.input.as_ref() else {
-            return None;
-        };
-        if !apply.optional || !matches!(sp.input.as_ref(), LogicalOperator::ParameterScan(_)) {
-            return None;
-        }
-        let scan = |variable: &String, input: Option<Box<LogicalOperator>>| {
-            LogicalOperator::NodeScan(NodeScanOp {
-                variable: variable.clone(),
-                label: None,
-                input,
-                pushdown_hint: None,
-            })
-        };
-        let source = scan(&sp.source_var, None);
-        let cible = scan(&sp.target_var, Some(Box::new(source)));
-        let mut right = sp.clone();
-        right.input = Box::new(cible);
-        Some(LogicalOperator::LeftJoin(LeftJoinOp {
-            left: apply.input.clone(),
-            right: Box::new(LogicalOperator::ShortestPath(right)),
-            condition: None,
-        }))
+        let conditionnee = path.chain.iter().any(|rel| !rel.properties.is_empty());
+        bornes_du_plus_court_chemin(path.chain.len(), conditionnee, min_hops, max_hops)
     }
 
     fn translate_pattern(
@@ -1422,86 +1382,31 @@ impl CypherTranslator {
             }
         };
 
-        // Scan for the source node first
-        let source_var = path
-            .start
-            .variable
-            .clone()
-            .unwrap_or_else(|| "_src".to_string());
-        let source_label = path.start.labels.first().cloned();
+        let (min_hops, max_hops) = Self::bornes_du_plus_court_chemin(path)?;
+        let rel = &path.chain[0];
 
-        let mut plan = LogicalOperator::NodeScan(NodeScanOp {
-            variable: source_var.clone(),
-            label: source_label,
-            input: input.map(Box::new),
-            pushdown_hint: None,
-        });
+        // Les deux bouts : un nœud déjà lié est réutilisé, ses étiquettes et ses propriétés
+        // sont vérifiées.
+        let source = self.translate_first_node(&path.start, input)?;
+        let source_var = Self::get_last_variable_or(&source, &path.start);
+        let bouts = self.translate_first_node(&rel.target, Some(source))?;
+        let target_var = Self::get_last_variable_or(&bouts, &rel.target);
 
-        // Apply property filters on the source node if any
-        for (key, value) in &path.start.properties {
-            let filter_expr = LogicalExpression::Binary {
-                left: Box::new(LogicalExpression::Property {
-                    variable: source_var.clone(),
-                    property: key.clone(),
-                }),
-                op: BinaryOp::Eq,
-                right: Box::new(self.translate_expression(value)?),
-            };
-            plan = wrap_filter(plan, filter_expr);
-        }
-
-        // Get the target node info from the relationship chain
-        // shortestPath typically has one relationship in the chain
-        if let Some(rel) = path.chain.first() {
-            let target_var = rel
-                .target
-                .variable
-                .clone()
-                .unwrap_or_else(|| "_tgt".to_string());
-            let target_label = rel.target.labels.first().cloned();
-
-            // Scan for target node
-            plan = LogicalOperator::NodeScan(NodeScanOp {
-                variable: target_var.clone(),
-                label: target_label,
-                input: Some(Box::new(plan)),
-                pushdown_hint: None,
-            });
-
-            // Apply property filters on the target node if any
-            for (key, value) in &rel.target.properties {
-                let filter_expr = LogicalExpression::Binary {
-                    left: Box::new(LogicalExpression::Property {
-                        variable: target_var.clone(),
-                        property: key.clone(),
-                    }),
-                    op: BinaryOp::Eq,
-                    right: Box::new(self.translate_expression(value)?),
-                };
-                plan = wrap_filter(plan, filter_expr);
-            }
-
-            let direction = match rel.direction {
+        Ok(LogicalOperator::ShortestPath(ShortestPathOp {
+            input: Box::new(bouts),
+            source_var,
+            target_var,
+            edge_types: rel.types.clone(),
+            direction: match rel.direction {
                 ast::Direction::Outgoing => ExpandDirection::Outgoing,
                 ast::Direction::Incoming => ExpandDirection::Incoming,
                 ast::Direction::Undirected => ExpandDirection::Both,
-            };
-
-            let edge_types = rel.types.clone();
-            let all_paths = matches!(path_function, ast::PathFunction::AllShortestPaths);
-
-            plan = LogicalOperator::ShortestPath(ShortestPathOp {
-                input: Box::new(plan),
-                source_var,
-                target_var,
-                edge_types,
-                direction,
-                path_alias: path_alias.to_string(),
-                all_paths,
-            });
-        }
-
-        Ok(plan)
+            },
+            path_alias: path_alias.to_string(),
+            all_paths: matches!(path_function, ast::PathFunction::AllShortestPaths),
+            min_hops,
+            max_hops,
+        }))
     }
 
     /// Parcourt une relation depuis `from_variable` jusqu'au nœud `to`.
@@ -1647,32 +1552,6 @@ impl CypherTranslator {
             ))
         })?;
 
-        // `OPTIONAL MATCH shortestPath` corrélé (obrain#228) : le `WHERE` est
-        // une condition de jointure, on revient à la jointure externe.
-        let input = Self::decorreler_shortest_path(&input).unwrap_or(input);
-
-        // Compréhension de motif dans le prédicat : réécrite comme dans un
-        // `RETURN` (Apply + collect), le filtre lit sa colonne (#195, famille 2).
-        // Sous un `OPTIONAL MATCH`, la réécriture se fait sur le côté DROIT de
-        // la jointure externe (#357) : l'Apply au-dessus de la jointure la
-        // masquerait.
-        if let LogicalOperator::LeftJoin(left_join) = input {
-            let predicate = self.translate_predicat(&where_clause.predicate)?;
-            let (right, predicate) = if contient_une_comprehension(&predicate) {
-                self.relever_a_droite(&left_join.left, *left_join.right, predicate)?
-            } else {
-                (*left_join.right, predicate)
-            };
-            // Les conjonctions dont toutes les variables viennent de la droite
-            // (dont la colonne de la compréhension) deviennent un filtre de
-            // droite : une ligne de gauche sans candidat sort avec des NULL.
-            let (join, post_filter) =
-                build_left_join_with_predicates(*left_join.left, right, Some(predicate));
-            return Ok(match post_filter {
-                Some(pf) => wrap_filter(join, pf),
-                None => join,
-            });
-        }
         self.filtrer(input, &where_clause.predicate)
     }
 
@@ -1690,35 +1569,6 @@ impl CypherTranslator {
             (input, predicate)
         };
         Ok(wrap_filter(input, predicate))
-    }
-
-    /// Relève, sur le côté DROIT d'une jointure externe, les sous-requêtes d'un prédicat
-    /// d'`OPTIONAL MATCH` qui contient une compréhension de motif (#357). La droite doit
-    /// produire toutes les variables qu'elles lisent ; une variable seulement à gauche est
-    /// refusée par une erreur de traduction nommée.
-    fn relever_a_droite(
-        &self,
-        gauche: &LogicalOperator,
-        droite: LogicalOperator,
-        predicate: LogicalExpression,
-    ) -> Result<(LogicalOperator, LogicalExpression)> {
-        let vars_droite = visible_variables(&droite);
-        if let Some(variable) = variables_des_sous_requetes(&predicate, &visible_variables(gauche))
-            .into_iter()
-            .filter(|v| !vars_droite.contains_key(v))
-            .min()
-        {
-            return Err(Error::Query(QueryError::new(
-                QueryErrorKind::Semantic,
-                format!(
-                    "compréhension de motif dans le WHERE d'un OPTIONAL MATCH, liée à \
-                     '{variable}' qui n'est produit que par la partie gauche : non prise en \
-                     charge. L'ancrer sur une variable de l'OPTIONAL MATCH, ou la placer \
-                     dans un WITH avant l'OPTIONAL MATCH."
-                ),
-            )));
-        }
-        self.releveur(|r| r.expression(droite, predicate))
     }
 
     /// Relève des sous-requêtes selon les règles de Cypher.
@@ -1772,6 +1622,7 @@ impl CypherTranslator {
 
         // WITH *: skip projection, all variables pass through unchanged
         if with_clause.is_wildcard {
+            self.clause_triee.set(ClauseTriee::default());
             let mut plan = input;
 
             if let Some(where_clause) = &with_clause.where_clause {
@@ -1790,6 +1641,10 @@ impl CypherTranslator {
             .items
             .iter()
             .any(|item| contains_aggregate(&item.expression));
+        self.clause_triee.set(ClauseTriee {
+            un_return: false,
+            agrege: has_aggregates,
+        });
 
         let mut plan = if has_aggregates {
             let (aggregates, group_by, post_return) =
@@ -1832,27 +1687,28 @@ impl CypherTranslator {
                 .collect::<Result<_>>()?;
 
             // Lift subqueries into Apply + Aggregate
-            let (input, projections) = if projections.iter().any(|p| a_relever(&p.expression)) {
-                let items: Vec<ReturnItem> = projections
-                    .into_iter()
-                    .map(|p| ReturnItem {
-                        expression: p.expression,
-                        alias: p.alias,
-                    })
-                    .collect();
-                let (rewritten_input, rewritten_items) =
-                    self.releveur(|r| r.colonnes(input, items))?;
-                let projections = rewritten_items
-                    .into_iter()
-                    .map(|item| Projection {
-                        expression: item.expression,
-                        alias: item.alias,
-                    })
-                    .collect();
-                (rewritten_input, projections)
-            } else {
-                (input, projections)
-            };
+            let (input, projections) =
+                if (projections.iter()).any(|p| a_relever(&p.expression, &input)) {
+                    let items: Vec<ReturnItem> = projections
+                        .into_iter()
+                        .map(|p| ReturnItem {
+                            expression: p.expression,
+                            alias: p.alias,
+                        })
+                        .collect();
+                    let (rewritten_input, rewritten_items) =
+                        self.releveur(|r| r.colonnes(input, items))?;
+                    let projections = rewritten_items
+                        .into_iter()
+                        .map(|item| Projection {
+                            expression: item.expression,
+                            alias: item.alias,
+                        })
+                        .collect();
+                    (rewritten_input, projections)
+                } else {
+                    (input, projections)
+                };
 
             LogicalOperator::Project(ProjectOp {
                 projections,
@@ -1952,200 +1808,130 @@ impl CypherTranslator {
             .variable
             .clone()
             .unwrap_or_else(|| format!("_merge_{}", 0));
+        if node.variable.is_some() && (!node.labels.is_empty() || !node.properties.is_empty()) {
+            Liees::a_l_entree("MERGE", &input).lier_un_noeud(&variable)?;
+        }
         let labels: Vec<String> = node.labels.clone();
 
-        let match_properties: Vec<(String, LogicalExpression)> = node
-            .properties
-            .iter()
-            .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-            .collect::<Result<Vec<_>>>()?;
-
-        let on_create: Vec<(String, LogicalExpression)> =
-            if let Some(set_clause) = &merge_clause.on_create {
-                self.extract_set_properties(set_clause)?
-            } else {
-                Vec::new()
-            };
-
-        let on_match: Vec<(String, LogicalExpression)> =
-            if let Some(set_clause) = &merge_clause.on_match {
-                self.extract_set_properties(set_clause)?
-            } else {
-                Vec::new()
-            };
-
-        Ok(LogicalOperator::Merge(MergeOp {
+        let actions = self.actions(&variable, merge_clause)?;
+        let created_flag = actions.suite.temoin(|| self.next_anon_var());
+        let fusion = LogicalOperator::Merge(MergeOp {
             variable,
             labels,
-            match_properties,
-            on_create,
-            on_match,
+            match_properties: self.translate_properties(&node.properties)?,
+            on_create: actions.on_create,
+            on_match: actions.on_match,
+            created_flag: created_flag.clone(),
             input: Box::new(input),
-        }))
+        });
+        Ok(actions.suite.poser(fusion, created_flag))
     }
 
+    /// `MERGE` d'un chemin, joué maillon par maillon : le bout décrit par une étiquette ou
+    /// une propriété, puis la relation. `(a)-[:R]->(b)-[:S]->(c)` vaut
+    /// `MERGE (a)-[:R]->(b) MERGE (b)-[:S]->(c)`.
     fn translate_merge_relationship(
         &self,
         path: &ast::PathPattern,
         merge_clause: &ast::MergeClause,
         input: LogicalOperator,
     ) -> Result<LogicalOperator> {
-        let mut current_input = input;
+        let avec_actions = merge_clause.on_create.is_some() || merge_clause.on_match.is_some();
+        refuser_actions_sur_chemin(path.chain.len(), avec_actions)?;
 
-        // Extract source node variable
-        let source_variable = path.start.variable.clone().ok_or_else(|| {
-            Error::Query(QueryError::new(
-                QueryErrorKind::Semantic,
-                "MERGE relationship pattern requires a source node variable",
-            ))
-        })?;
+        let mut liees = Liees::a_l_entree("MERGE", &input);
+        let (mut depart, mut plan) =
+            self.merge_path_end(&path.start, "source", input, &mut liees)?;
+        for rel in &path.chain {
+            liees.lier_une_relation(&Relation {
+                variable: rel.variable.as_ref(),
+                types: &rel.types,
+                repetee: rel.length.is_some(),
+                filtree: rel.where_clause.is_some(),
+            })?;
+            let (arrivee, entree) = self.merge_path_end(&rel.target, "target", plan, &mut liees)?;
 
-        // If source node has labels or properties, it's an inline definition:
-        // emit a MergeOp to create-or-match the node first.
-        if !path.start.labels.is_empty() || !path.start.properties.is_empty() {
-            let node_props: Vec<(String, LogicalExpression)> = path
-                .start
-                .properties
-                .iter()
-                .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-                .collect::<Result<Vec<_>>>()?;
-
-            current_input = LogicalOperator::Merge(MergeOp {
-                variable: source_variable.clone(),
-                labels: path.start.labels.clone(),
-                match_properties: node_props,
-                on_create: Vec::new(),
-                on_match: Vec::new(),
-                input: Box::new(current_input),
-            });
-        }
-
-        // Extract the first (and only) relationship segment
-        let rel = path.chain.first().ok_or_else(|| {
-            Error::Query(QueryError::new(
-                QueryErrorKind::Semantic,
-                "MERGE relationship pattern is empty",
-            ))
-        })?;
-
-        // Extract relationship variable
-        let variable = rel
-            .variable
-            .clone()
-            .unwrap_or_else(|| "_merge_rel_0".to_string());
-        self.register_edge_variable(&variable);
-
-        // Extract relationship type
-        let edge_type = rel.types.first().cloned().ok_or_else(|| {
-            Error::Query(QueryError::new(
-                QueryErrorKind::Semantic,
-                "MERGE relationship pattern requires a relationship type",
-            ))
-        })?;
-
-        // Extract target node variable
-        let target_variable = rel.target.variable.clone().ok_or_else(|| {
-            Error::Query(QueryError::new(
-                QueryErrorKind::Semantic,
-                "MERGE relationship pattern requires a target node variable",
-            ))
-        })?;
-
-        // If target node has labels or properties, emit a MergeOp for it too.
-        if !rel.target.labels.is_empty() || !rel.target.properties.is_empty() {
-            let node_props: Vec<(String, LogicalExpression)> = rel
-                .target
-                .properties
-                .iter()
-                .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-                .collect::<Result<Vec<_>>>()?;
-
-            current_input = LogicalOperator::Merge(MergeOp {
-                variable: target_variable.clone(),
-                labels: rel.target.labels.clone(),
-                match_properties: node_props,
-                on_create: Vec::new(),
-                on_match: Vec::new(),
-                input: Box::new(current_input),
-            });
-        }
-
-        // Extract relationship properties
-        let match_properties: Vec<(String, LogicalExpression)> = rel
-            .properties
-            .iter()
-            .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-            .collect::<Result<Vec<_>>>()?;
-
-        let on_create: Vec<(String, LogicalExpression)> =
-            if let Some(set_clause) = &merge_clause.on_create {
-                self.extract_set_properties(set_clause)?
-            } else {
-                Vec::new()
+            let variable = rel.variable.clone().unwrap_or_else(|| self.next_anon_var());
+            self.register_edge_variable(&variable);
+            let edge_type = rel.types.first().cloned().ok_or_else(|| {
+                Error::Query(QueryError::new(
+                    QueryErrorKind::Semantic,
+                    "MERGE relationship pattern requires a relationship type",
+                ))
+            })?;
+            let (source_variable, target_variable) = match rel.direction {
+                ast::Direction::Incoming => (arrivee.clone(), depart),
+                ast::Direction::Outgoing | ast::Direction::Undirected => (depart, arrivee.clone()),
             };
 
-        let on_match: Vec<(String, LogicalExpression)> =
-            if let Some(set_clause) = &merge_clause.on_match {
-                self.extract_set_properties(set_clause)?
-            } else {
-                Vec::new()
-            };
-
-        Ok(LogicalOperator::MergeRelationship(MergeRelationshipOp {
-            variable,
-            source_variable,
-            target_variable,
-            edge_type,
-            match_properties,
-            on_create,
-            on_match,
-            input: Box::new(current_input),
-        }))
+            let actions = self.actions(&variable, merge_clause)?;
+            let created_flag = actions.suite.temoin(|| self.next_anon_var());
+            let fusion = LogicalOperator::MergeRelationship(MergeRelationshipOp {
+                variable,
+                source_variable,
+                target_variable,
+                undirected: rel.direction == ast::Direction::Undirected,
+                edge_type,
+                match_properties: self.translate_properties(&rel.properties)?,
+                on_create: actions.on_create,
+                on_match: actions.on_match,
+                created_flag: created_flag.clone(),
+                input: Box::new(entree),
+            });
+            plan = actions.suite.poser(fusion, created_flag);
+            depart = arrivee;
+        }
+        Ok(plan)
     }
 
-    /// Extracts properties from a SET clause.
-    fn extract_set_properties(
+    /// Un bout d'un chemin de `MERGE` : sa variable, et le plan qui le trouve ou le crée
+    /// quand le motif le décrit. Sans étiquette ni propriété, il doit déjà être lié.
+    fn merge_path_end(
         &self,
-        set_clause: &ast::SetClause,
-    ) -> Result<Vec<(String, LogicalExpression)>> {
-        let mut properties = Vec::new();
-        for item in &set_clause.items {
-            match item {
-                ast::SetItem::Property {
-                    variable: _,
-                    property,
-                    value,
-                } => {
-                    properties.push((property.clone(), self.translate_expression(value)?));
-                }
-                ast::SetItem::AllProperties {
-                    variable: _,
-                    properties: prop_expr,
-                } => {
-                    // n = {props} - extract all properties from the map
-                    if let ast::Expression::Map(pairs) = prop_expr {
-                        for (k, v) in pairs {
-                            properties.push((k.clone(), self.translate_expression(v)?));
-                        }
-                    }
-                }
-                ast::SetItem::MergeProperties {
-                    variable: _,
-                    properties: prop_expr,
-                } => {
-                    // n += {props} - merge properties
-                    if let ast::Expression::Map(pairs) = prop_expr {
-                        for (k, v) in pairs {
-                            properties.push((k.clone(), self.translate_expression(v)?));
-                        }
-                    }
-                }
-                ast::SetItem::Labels { .. } => {
-                    // Labels are handled separately
-                }
-            }
+        bout: &ast::NodePattern,
+        role: &str,
+        input: LogicalOperator,
+        liees: &mut Liees,
+    ) -> Result<(String, LogicalOperator)> {
+        let decrit = !bout.labels.is_empty() || !bout.properties.is_empty();
+        let variable = match &bout.variable {
+            Some(variable) => variable.clone(),
+            None if decrit => self.next_anon_var(),
+            None => return Err(bout_de_merge_sans_description(role)),
+        };
+        if !decrit {
+            return Ok((variable, input));
         }
-        Ok(properties)
+        liees.lier_un_noeud(&variable)?;
+        let plan = LogicalOperator::Merge(MergeOp {
+            variable: variable.clone(),
+            labels: bout.labels.clone(),
+            match_properties: self.translate_properties(&bout.properties)?,
+            on_create: Vec::new(),
+            on_match: Vec::new(),
+            created_flag: None,
+            input: Box::new(input),
+        });
+        Ok((variable, plan))
+    }
+
+    /// Traduit la carte de propriétés d'un motif (`{clé: expression}`).
+    fn translate_properties(
+        &self,
+        proprietes: &[(String, ast::Expression)],
+    ) -> Result<Vec<(String, LogicalExpression)>> {
+        (proprietes.iter())
+            .map(|(cle, valeur)| Ok((cle.clone(), self.translate_expression(valeur)?)))
+            .collect()
+    }
+
+    /// Répartit `ON CREATE SET` et `ON MATCH SET` entre l'opérateur et ce qui le suit.
+    fn actions(&self, variable: &str, merge_clause: &ast::MergeClause) -> Result<Actions> {
+        Ok(Actions::repartir(
+            variable,
+            self.ecritures(merge_clause.on_create.as_ref())?,
+            self.ecritures(merge_clause.on_match.as_ref())?,
+        ))
     }
 
     fn translate_return(
@@ -2156,12 +1942,6 @@ impl CypherTranslator {
         // Standalone RETURN (e.g. RETURN 2 * 3) uses Empty as a single-row source
         let input = input.unwrap_or(LogicalOperator::Empty);
 
-        // Record alias-to-output-column mappings for ORDER BY alias resolution.
-        // For non-aggregate RETURN, output columns use aliases directly.
-        // For aggregate RETURN without post_return, group-by columns use
-        // expression_to_string names, and aggregate columns use their aliases.
-        self.return_aliases.borrow_mut().clear();
-
         // Check if RETURN contains aggregate functions
         let has_aggregates = match &return_clause.items {
             ast::ReturnItems::All => false,
@@ -2169,6 +1949,10 @@ impl CypherTranslator {
                 .iter()
                 .any(|item| contains_aggregate(&item.expression)),
         };
+        self.clause_triee.set(ClauseTriee {
+            un_return: true,
+            agrege: has_aggregates,
+        });
 
         if has_aggregates {
             // Extract aggregates and group-by expressions.
@@ -2197,18 +1981,6 @@ impl CypherTranslator {
             });
 
             if let Some(return_items) = post_return {
-                // Post-projection renames columns using aliases.
-                // Register alias -> alias (identity) so ORDER BY resolves
-                // directly since the Return outputs alias names.
-                {
-                    let mut aliases = self.return_aliases.borrow_mut();
-                    for ri in &return_items {
-                        if let Some(ref alias) = ri.alias {
-                            let a = alias.clone();
-                            aliases.insert(a.clone(), a);
-                        }
-                    }
-                }
                 Ok(wrap_return(agg_op, return_items, return_clause.distinct))
             } else {
                 Ok(agg_op)
@@ -2248,7 +2020,7 @@ impl CypherTranslator {
     fn extract_aggregates_and_groups_from_items(
         &self,
         items: &[ast::ProjectionItem],
-        always_project_aliases: bool,
+        pour_un_return: bool,
     ) -> Result<(
         Vec<AggregateExpr>,
         Vec<LogicalExpression>,
@@ -2299,12 +2071,8 @@ impl CypherTranslator {
         // La règle qui décide de la projection d'après-agrégat (alias, clés
         // calculées homonymes, agrégats sans alias) vaut pour `WITH` comme pour
         // `RETURN`, en Cypher comme en GQL : elle est dans `common`, pas ici.
-        let post_return = finalize_aggregate_projection(
-            &mut aggregates,
-            &group_by,
-            post_items,
-            always_project_aliases,
-        );
+        let post_return =
+            finalize_aggregate_projection(&mut aggregates, &group_by, post_items, pour_un_return);
         Ok((aggregates, group_by, post_return))
     }
     /// Hisse **chaque** agrégat contenu dans `expr` vers une variable `_agg_N`,
@@ -2533,32 +2301,23 @@ impl CypherTranslator {
         order_by: &ast::OrderByClause,
         input: Option<LogicalOperator>,
     ) -> Result<LogicalOperator> {
-        let input = input.ok_or_else(|| {
+        let mut plan = input.ok_or_else(|| {
             Error::Query(QueryError::new(
                 QueryErrorKind::Semantic,
                 "ORDER BY requires input",
             ))
         })?;
-
-        let aliases = self.return_aliases.borrow();
-        let keys: Vec<SortKey> = order_by
-            .items
-            .iter()
+        // `WITH … WHERE … ORDER BY …` : un filtre garde l'ordre, le tri se pose sous lui.
+        if let LogicalOperator::Filter(filtre) = &mut plan {
+            let dessous = std::mem::replace(filtre.input.as_mut(), LogicalOperator::Empty);
+            *filtre.input = self.translate_order_by(order_by, Some(dessous))?;
+            return Ok(plan);
+        }
+        let avant = self.scope_kinds.replace(portee_des_cles(&plan));
+        let keys: Result<Vec<SortKey>> = (order_by.items.iter())
             .map(|item| {
-                // Resolve alias references: if ORDER BY uses a variable
-                // that matches a RETURN alias, substitute with the actual
-                // output column name from the preceding RETURN/Aggregate.
-                let expression = if let ast::Expression::Variable(name) = &item.expression {
-                    if let Some(col_name) = aliases.get(name) {
-                        LogicalExpression::Variable(col_name.clone())
-                    } else {
-                        self.translate_expression(&item.expression)?
-                    }
-                } else {
-                    self.translate_expression(&item.expression)?
-                };
                 Ok(SortKey {
-                    expression,
+                    expression: self.translate_cle_de_tri(&item.expression, &mut plan)?,
                     order: match item.direction {
                         ast::SortDirection::Asc => SortOrder::Ascending,
                         ast::SortDirection::Desc => SortOrder::Descending,
@@ -2566,9 +2325,28 @@ impl CypherTranslator {
                     nulls: None,
                 })
             })
-            .collect::<Result<_>>()?;
+            .collect();
+        *self.scope_kinds.borrow_mut() = avant;
+        Ok(wrap_sort(plan, keys?))
+    }
 
-        Ok(wrap_sort(input, keys))
+    /// Traduit une clé du tri de `plan`. Ses agrégats se calculent avec ceux de la clause
+    /// triée, ses sous-requêtes sous elle.
+    fn translate_cle_de_tri(
+        &self,
+        cle: &ast::Expression,
+        plan: &mut LogicalOperator,
+    ) -> Result<LogicalExpression> {
+        let mut agregats = Vec::new();
+        let mut expression = if contains_aggregate(cle) {
+            let mut compteur = premier_agregat_libre(plan);
+            let sans_agregat = self.hoist_aggregates(cle, &mut compteur, &mut agregats)?;
+            self.translate_projection(&sans_agregat)?
+        } else {
+            self.translate_projection(cle)?
+        };
+        rattacher_les_agregats(plan, agregats, &mut expression, self.clause_triee.get())?;
+        self.releveur(|r| relever_la_cle(&r, plan, expression))
     }
 
     fn translate_skip(
@@ -2608,159 +2386,104 @@ impl CypherTranslator {
         create_clause: &ast::CreateClause,
         input: Option<LogicalOperator>,
     ) -> Result<LogicalOperator> {
-        let mut plan = input;
+        let mut plan = input.unwrap_or(LogicalOperator::Empty);
+        let mut liees = Liees::a_l_entree("CREATE", &plan);
 
         for pattern in &create_clause.patterns {
-            plan = Some(self.translate_create_pattern(pattern, plan)?);
+            self.translate_create_pattern(pattern, &mut plan, &mut liees)?;
         }
 
-        plan.ok_or_else(|| {
-            Error::Query(QueryError::new(
+        if matches!(plan, LogicalOperator::Empty) {
+            return Err(Error::Query(QueryError::new(
                 QueryErrorKind::Semantic,
                 "Empty CREATE pattern",
-            ))
-        })
+            )));
+        }
+        Ok(plan)
     }
 
+    /// Ajoute à `plan` l'écriture d'un motif de `CREATE`.
     fn translate_create_pattern(
         &self,
         pattern: &ast::Pattern,
-        input: Option<LogicalOperator>,
-    ) -> Result<LogicalOperator> {
-        match pattern {
+        plan: &mut LogicalOperator,
+        liees: &mut Liees,
+    ) -> Result<()> {
+        let path = match pattern {
             ast::Pattern::Node(node) => {
-                let variable = node
-                    .variable
-                    .clone()
-                    .unwrap_or_else(|| self.next_anon_var());
-                let labels = node.labels.clone();
-                let properties: Vec<(String, LogicalExpression)> = node
-                    .properties
-                    .iter()
-                    .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-                    .collect::<Result<_>>()?;
-
-                Ok(LogicalOperator::CreateNode(CreateNodeOp {
-                    variable,
-                    labels,
-                    properties,
-                    input: input.map(Box::new),
-                }))
-            }
-            ast::Pattern::Path(path) => {
-                // If the source node is a pure variable reference (no labels, no
-                // properties), it was already bound by a previous MATCH clause, so
-                // we must NOT emit a CreateNodeOp for it — otherwise we would
-                // create a phantom empty node.
-                let mut current = if path.start.labels.is_empty()
-                    && path.start.properties.is_empty()
-                {
-                    if let Some(inp) = input {
-                        inp
-                    } else {
-                        self.translate_create_pattern(
-                            &ast::Pattern::Node(path.start.clone()),
-                            None,
-                        )?
-                    }
-                } else {
-                    self.translate_create_pattern(&ast::Pattern::Node(path.start.clone()), input)?
-                };
-
-                // Track the variable name of the "last node" we have seen so
-                // far.  When the source was a bare reference (no CreateNodeOp
-                // emitted), `get_last_node_variable` might not be able to find
-                // it in the operator tree, so we keep an explicit tracker.
-                let mut last_node_var: Option<String> =
-                    if path.start.labels.is_empty() && path.start.properties.is_empty() {
-                        path.start.variable.clone()
-                    } else {
-                        None
-                    };
-
-                for rel in &path.chain {
-                    let from_variable = if let Some(ref v) = last_node_var {
-                        v.clone()
-                    } else {
-                        self.get_last_node_variable(&Some(current.clone()))?
-                    };
-                    let to_variable = rel
-                        .target
-                        .variable
-                        .clone()
-                        .unwrap_or_else(|| self.next_anon_var());
-                    let edge_type = rel
-                        .types
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| "RELATED".to_string());
-
-                    let target_labels = rel.target.labels.clone();
-                    let target_props: Vec<(String, LogicalExpression)> = rel
-                        .target
-                        .properties
-                        .iter()
-                        .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-                        .collect::<Result<_>>()?;
-
-                    // Only create a new node for the target if it has labels or
-                    // properties (inline definition).  A bare variable reference
-                    // means the node was already bound by MATCH.
-                    if !target_labels.is_empty() || !target_props.is_empty() {
-                        current = LogicalOperator::CreateNode(CreateNodeOp {
-                            variable: to_variable.clone(),
-                            labels: target_labels,
-                            properties: target_props,
-                            input: Some(Box::new(current)),
-                        });
-                    }
-
-                    let edge_props: Vec<(String, LogicalExpression)> = rel
-                        .properties
-                        .iter()
-                        .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-                        .collect::<Result<_>>()?;
-
-                    // Sens de l'arête : `(a)<-[:R]-(b)` crée b -> a. Sans ce choix,
-                    // la flèche gauche était ignorée et l'arête allait toujours de la
-                    // gauche vers la droite (obrain : bug d'écriture, direction inversée).
-                    let (source, cible) = match rel.direction {
-                        ast::Direction::Incoming => (to_variable.clone(), from_variable),
-                        _ => (from_variable, to_variable.clone()),
-                    };
-                    current = LogicalOperator::CreateEdge(CreateEdgeOp {
-                        variable: rel.variable.clone(),
-                        from_variable: source,
-                        to_variable: cible,
-                        edge_type,
-                        properties: edge_props,
-                        input: Box::new(current),
-                    });
-
-                    // Update the tracker for the next iteration in a chained
-                    // path (e.g. (a)-[:R1]->(b)-[:R2]->(c)).
-                    last_node_var = Some(to_variable);
-                }
-
-                Ok(current)
+                self.create_path_node(node, true, plan, liees)?;
+                return Ok(());
             }
             ast::Pattern::NamedPath { pattern, .. } => {
-                self.translate_create_pattern(pattern, input)
+                return self.translate_create_pattern(pattern, plan, liees);
             }
+            ast::Pattern::Path(path) => path,
+        };
+
+        let mut depart = self.create_path_node(&path.start, path.chain.is_empty(), plan, liees)?;
+        for rel in &path.chain {
+            liees.lier_une_relation(&Relation {
+                variable: rel.variable.as_ref(),
+                types: &rel.types,
+                repetee: rel.length.is_some(),
+                filtree: rel.where_clause.is_some(),
+            })?;
+            let arrivee = self.create_path_node(&rel.target, false, plan, liees)?;
+
+            // Sens de l'arête : `(a)<-[:R]-(b)` crée b -> a. Sans ce choix,
+            // la flèche gauche était ignorée et l'arête allait toujours de la
+            // gauche vers la droite (obrain : bug d'écriture, direction inversée).
+            let (from_variable, to_variable) = match rel.direction {
+                ast::Direction::Incoming => (arrivee.clone(), depart),
+                ast::Direction::Outgoing | ast::Direction::Undirected => (depart, arrivee.clone()),
+            };
+            let entree = std::mem::replace(plan, LogicalOperator::Empty);
+            *plan = LogicalOperator::CreateEdge(CreateEdgeOp {
+                variable: rel.variable.clone(),
+                from_variable,
+                to_variable,
+                edge_type: (rel.types.first().cloned()).unwrap_or_else(|| "RELATED".to_string()),
+                properties: self.translate_properties(&rel.properties)?,
+                input: Box::new(entree),
+            });
+            depart = arrivee;
         }
+        Ok(())
+    }
+
+    /// Un nœud d'un motif de `CREATE` : sa variable, après l'avoir créé s'il le faut.
+    ///
+    /// Dans un chemin, `(a)` désigne un nœud déjà lié : le créer laisserait un nœud vide. S'il
+    /// ne l'est pas, le binder le dit.
+    fn create_path_node(
+        &self,
+        node: &ast::NodePattern,
+        seul: bool,
+        plan: &mut LogicalOperator,
+        liees: &mut Liees,
+    ) -> Result<String> {
+        let decrit = !node.labels.is_empty() || !node.properties.is_empty();
+        let variable = match &node.variable {
+            Some(variable) if !decrit && !seul => return Ok(variable.clone()),
+            Some(variable) => variable.clone(),
+            None => self.next_anon_var(),
+        };
+        liees.lier_un_noeud(&variable)?;
+
+        let entree = std::mem::replace(plan, LogicalOperator::Empty);
+        *plan = LogicalOperator::CreateNode(CreateNodeOp {
+            variable: variable.clone(),
+            labels: node.labels.clone(),
+            properties: self.translate_properties(&node.properties)?,
+            input: (!matches!(entree, LogicalOperator::Empty)).then(|| Box::new(entree)),
+        });
+        Ok(variable)
     }
 
     fn translate_create_statement(&self, create: &ast::CreateClause) -> Result<LogicalPlan> {
-        let mut plan: Option<LogicalOperator> = None;
-
-        for pattern in &create.patterns {
-            plan = Some(self.translate_create_pattern(pattern, plan)?);
-        }
-
-        let root = plan.ok_or_else(|| {
-            Error::Query(QueryError::new(QueryErrorKind::Semantic, "Empty CREATE"))
-        })?;
-        Ok(LogicalPlan::new(root))
+        Ok(LogicalPlan::new(
+            self.translate_create_clause(create, None)?,
+        ))
     }
 
     fn translate_delete(
@@ -2809,69 +2532,54 @@ impl CypherTranslator {
             ))
         })?;
 
-        let mut plan = input;
+        let ecritures = self.ecritures(Some(set_clause))?;
+        Ok((ecritures.into_iter()).fold(input, |plan, ecriture| ecriture.poser(plan)))
+    }
 
-        // Group items by variable
-        for item in &set_clause.items {
-            match item {
+    /// Les écritures d'une clause `SET`, dans l'ordre. Rien sans elle : `MERGE` n'a pas
+    /// toujours ses deux actions.
+    fn ecritures(&self, set_clause: Option<&ast::SetClause>) -> Result<Vec<Ecriture>> {
+        let carte = |variable: &String, valeur: &ast::Expression, remplace: bool| {
+            Ok(Ecriture::Propriete {
+                variable: variable.clone(),
+                cle: CARTE.to_string(),
+                valeur: self.translate_expression(valeur)?,
+                remplace,
+                arete: self.is_edge_variable(variable),
+            })
+        };
+        let elements = set_clause.map_or(&[][..], |set| &set.items);
+        (elements.iter())
+            .map(|item| match item {
+                // SET n.prop = value
                 ast::SetItem::Property {
                     variable,
                     property,
                     value,
-                } => {
-                    // SET n.prop = value
-                    let value_expr = self.translate_expression(value)?;
-                    plan = LogicalOperator::SetProperty(SetPropertyOp {
-                        variable: variable.clone(),
-                        properties: vec![(property.clone(), value_expr)],
-                        replace: false,
-                        is_edge: self.is_edge_variable(variable),
-                        remove: false,
-                        input: Box::new(plan),
-                    });
-                }
+                } => Ok(Ecriture::Propriete {
+                    variable: variable.clone(),
+                    cle: property.clone(),
+                    valeur: self.translate_expression(value)?,
+                    remplace: false,
+                    arete: self.is_edge_variable(variable),
+                }),
+                // SET n = {...} or SET n = m
                 ast::SetItem::AllProperties {
                     variable,
                     properties,
-                } => {
-                    // SET n = {...} or SET n = m
-                    let value_expr = self.translate_expression(properties)?;
-                    plan = LogicalOperator::SetProperty(SetPropertyOp {
-                        variable: variable.clone(),
-                        properties: vec![("*".to_string(), value_expr)],
-                        replace: true,
-                        is_edge: self.is_edge_variable(variable),
-                        remove: false,
-                        input: Box::new(plan),
-                    });
-                }
+                } => carte(variable, properties, true),
+                // SET n += {...}
                 ast::SetItem::MergeProperties {
                     variable,
                     properties,
-                } => {
-                    // SET n += {...}
-                    let value_expr = self.translate_expression(properties)?;
-                    plan = LogicalOperator::SetProperty(SetPropertyOp {
-                        variable: variable.clone(),
-                        properties: vec![("*".to_string(), value_expr)],
-                        replace: false,
-                        is_edge: self.is_edge_variable(variable),
-                        remove: false,
-                        input: Box::new(plan),
-                    });
-                }
-                ast::SetItem::Labels { variable, labels } => {
-                    // SET n:Label1:Label2 adds labels to the node
-                    plan = LogicalOperator::AddLabel(AddLabelOp {
-                        variable: variable.clone(),
-                        labels: labels.clone(),
-                        input: Box::new(plan),
-                    });
-                }
-            }
-        }
-
-        Ok(plan)
+                } => carte(variable, properties, false),
+                // SET n:Label1:Label2 adds labels to the node
+                ast::SetItem::Labels { variable, labels } => Ok(Ecriture::Etiquettes {
+                    variable: variable.clone(),
+                    etiquettes: labels.clone(),
+                }),
+            })
+            .collect()
     }
 
     fn translate_remove(
@@ -3046,17 +2754,6 @@ impl CypherTranslator {
             }
             ast::Expression::Unary { op, operand } => {
                 let operand_expr = self.translate_expression(operand)?;
-                // `sp IS [NOT] NULL` sur un chemin court corrélé : le chemin
-                // n'existe que par sa longueur, NULL sans chemin.
-                let operand_expr = match (&operand_expr, op) {
-                    (
-                        LogicalExpression::Variable(v),
-                        ast::UnaryOp::IsNull | ast::UnaryOp::IsNotNull,
-                    ) if self.chemins_courts.borrow().contains(v) => {
-                        LogicalExpression::Variable(format!("_path_length_{v}"))
-                    }
-                    _ => operand_expr,
-                };
                 // Unary positive is identity: just return the operand
                 if *op == ast::UnaryOp::Pos {
                     return Ok(operand_expr);
@@ -3253,19 +2950,20 @@ impl CypherTranslator {
                 expression: Box::new(self.translate_expression(expression)?),
             }),
             ast::Expression::Exists(inner_query) => {
-                let inner_plan = self.translate_exists_subquery(inner_query)?;
+                let inner_plan = self.translate_sous_requete(inner_query)?;
                 Ok(LogicalExpression::ExistsSubquery(Box::new(inner_plan)))
             }
             ast::Expression::CountSubquery(inner_query) => {
-                let inner_plan = self.translate_exists_subquery(inner_query)?;
+                let inner_plan = self.translate_sous_requete(inner_query)?;
                 Ok(LogicalExpression::CountSubquery(Box::new(inner_plan)))
             }
         }
     }
 
-    /// Traduit le corps d'un `EXISTS { … }` ou d'un `COUNT { … }` : seul, ou à partir de la
-    /// ligne externe s'il en lit une variable que son motif ne lie pas (obrain#525).
-    fn translate_exists_subquery(&self, query: &ast::Query) -> Result<LogicalOperator> {
+    /// Traduit le corps d'un `EXISTS { … }`, d'un `COUNT { … }` ou d'un `OPTIONAL MATCH` :
+    /// seul, ou à partir de la ligne externe s'il en lit une variable que son motif ne lie
+    /// pas (obrain#525).
+    fn translate_sous_requete(&self, query: &ast::Query) -> Result<LogicalOperator> {
         let seul = self.translate_corps(query, None)?;
         match self.depart_externe(&seul, None) {
             Some(depart) => self.translate_corps(query, Some(depart)),
@@ -3469,28 +3167,6 @@ impl CypherTranslator {
                 QueryErrorKind::Semantic,
                 "Cannot get variable from operator",
             ))),
-        }
-    }
-
-    fn get_last_node_variable(&self, plan: &Option<LogicalOperator>) -> Result<String> {
-        match plan {
-            Some(LogicalOperator::CreateNode(node)) => Ok(node.variable.clone()),
-            Some(LogicalOperator::NodeScan(scan)) => Ok(scan.variable.clone()),
-            Some(LogicalOperator::CreateEdge(edge)) => Ok(edge.to_variable.clone()),
-            Some(other) => self.get_last_node_variable(&self.extract_input(other)),
-            None => Err(Error::Query(QueryError::new(
-                QueryErrorKind::Semantic,
-                "No previous node variable",
-            ))),
-        }
-    }
-
-    fn extract_input(&self, plan: &LogicalOperator) -> Option<LogicalOperator> {
-        match plan {
-            LogicalOperator::CreateNode(n) => n.input.as_ref().map(|b| b.as_ref().clone()),
-            LogicalOperator::CreateEdge(e) => Some(e.input.as_ref().clone()),
-            LogicalOperator::Filter(f) => Some(f.input.as_ref().clone()),
-            _ => None,
         }
     }
 
@@ -4891,6 +4567,44 @@ mod tests {
             result.is_ok(),
             "size(PC) > 3 should translate: {:?}",
             result.err()
+        );
+    }
+
+    /// L'analyseur range tout `CREATE` dans une requête : `Statement::Create` et le chemin nommé
+    /// ne viennent que d'un arbre bâti à la main.
+    #[test]
+    fn une_instruction_create_traduit_un_chemin_nomme() {
+        let noeud = |variable: &str| ast::NodePattern {
+            variable: Some(variable.to_string()),
+            labels: vec!["P".to_string()],
+            properties: Vec::new(),
+            span: None,
+        };
+        let creer = |patterns| {
+            let traducteur = CypherTranslator::new(String::from("\u{1}t\u{1}"));
+            traducteur.translate_statement(&ast::Statement::Create(ast::CreateClause {
+                patterns,
+                span: None,
+            }))
+        };
+
+        let plan = creer(vec![ast::Pattern::NamedPath {
+            name: "p".to_string(),
+            path_function: None,
+            pattern: Box::new(ast::Pattern::Node(noeud("a"))),
+        }]);
+        let LogicalOperator::CreateNode(noeud) = plan.unwrap().root else {
+            panic!("un nœud à créer était attendu");
+        };
+        assert_eq!(
+            (noeud.variable.as_str(), noeud.labels),
+            ("a", vec!["P".to_string()])
+        );
+        assert!(
+            creer(Vec::new())
+                .unwrap_err()
+                .to_string()
+                .contains("Empty CREATE pattern")
         );
     }
 }

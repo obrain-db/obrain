@@ -624,7 +624,14 @@ impl<'a> Parser<'a> {
 
     fn parse_group_graph_pattern(&mut self) -> Result<GraphPattern> {
         self.expect(TokenKind::LeftBrace)?;
+        self.parse_group_body()
+    }
 
+    /// Le contenu d'un groupe, avec son accolade fermante.
+    ///
+    /// `GroupGraphPatternSub ::= TriplesBlock? ( GraphPatternNotTriples '.'? TriplesBlock? )*` :
+    /// un point peut suivre un élément qui n'est pas un triplet, `OPTIONAL { … } .`.
+    fn parse_group_body(&mut self) -> Result<GraphPattern> {
         let mut patterns = Vec::new();
 
         while self.current.kind != TokenKind::RightBrace {
@@ -632,7 +639,12 @@ impl<'a> Parser<'a> {
                 return Err(self.error("unexpected end of input in graph pattern"));
             }
 
+            let triples = self.is_triple_start();
             patterns.push(self.parse_graph_pattern_element()?);
+            // Un bloc de triplets a déjà lu les siens.
+            if !triples && self.current.kind == TokenKind::Dot {
+                self.advance();
+            }
         }
 
         self.expect(TokenKind::RightBrace)?;
@@ -713,11 +725,13 @@ impl<'a> Parser<'a> {
                 let subquery = self.parse_select_query()?;
                 Ok(GraphPattern::SubSelect(Box::new(subquery)))
             }
-            _ => {
+            _ if self.is_triple_start() => {
                 // Triple patterns
                 let triples = self.parse_triples_block()?;
                 Ok(GraphPattern::Basic(triples))
             }
+            // Un bloc vide n'avancerait pas : la boucle qui nous appelle ne finirait jamais.
+            _ => Err(self.error("expected a triple, a group or a keyword in graph pattern")),
         }
     }
 
@@ -735,24 +749,8 @@ impl<'a> Parser<'a> {
                 return Ok(GraphPattern::SubSelect(Box::new(subquery)));
             }
 
-            // Regular group pattern - parse contents
-            let mut patterns = Vec::new();
-            while self.current.kind != TokenKind::RightBrace {
-                if self.current.kind == TokenKind::Eof {
-                    return Err(self.error("unexpected end of input in graph pattern"));
-                }
-                patterns.push(self.parse_graph_pattern_element()?);
-            }
-            self.expect(TokenKind::RightBrace)?;
-
-            if patterns.len() == 1 {
-                Ok(patterns
-                    .into_iter()
-                    .next()
-                    .expect("len == 1 guarantees at least one element"))
-            } else {
-                Ok(GraphPattern::Group(patterns))
-            }
+            // Regular group pattern
+            self.parse_group_body()
         } else {
             Err(self.error("expected '{'"))
         }
@@ -945,13 +943,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_verb(&mut self) -> Result<PropertyPath> {
-        if self.current.kind == TokenKind::A {
-            self.advance();
-            Ok(PropertyPath::RdfType)
-        } else if self.current.kind == TokenKind::Variable {
+        if self.current.kind == TokenKind::Variable {
             let name = self.expect_variable_name()?;
             Ok(PropertyPath::Variable(name))
         } else {
+            // `a` may start a path: `?x a/rdfs:subClassOf* ?class`.
             self.parse_property_path()
         }
     }
@@ -2242,6 +2238,56 @@ mod tests {
     fn test_simple_select() {
         let query = parse("SELECT ?x WHERE { ?x ?y ?z }").unwrap();
         assert!(matches!(query.query_form, QueryForm::Select(_)));
+    }
+
+    /// Un point peut suivre chaque élément d'un groupe (#571). Il ne change rien à l'arbre.
+    #[test]
+    fn un_point_suit_chaque_element_d_un_groupe() {
+        for element in [
+            "OPTIONAL { ?x <t> ?y }",
+            "MINUS { ?x <t> ?y }",
+            "GRAPH ?g { ?x <t> ?y }",
+            "SERVICE <s> { ?x <t> ?y }",
+            "FILTER(?n > 1)",
+            "BIND(1 AS ?b)",
+            "VALUES ?x { <a> }",
+            "{ ?x <t> ?y }",
+            "{ ?x <t> ?y } UNION { ?x <u> ?y }",
+            "{ SELECT ?x WHERE { ?x <t> ?y } }",
+        ] {
+            for suite in ["", "?x <u> ?z", element] {
+                let corps = |point: &str| {
+                    let groupe = format!("{{ ?x <n> ?n . {element} {point} {suite} }}");
+                    let requete = format!("SELECT ?x WHERE {{ {groupe} . {groupe} }}");
+                    let QueryForm::Select(select) = parse(&requete).unwrap().query_form else {
+                        panic!("{requete}");
+                    };
+                    format!("{:?}", select.where_clause)
+                };
+                assert_eq!(corps("."), corps(""), "{element} {suite}");
+            }
+        }
+    }
+
+    /// Un jeton que rien ne commence faisait boucler l'analyseur sans fin (#571).
+    #[test]
+    fn un_jeton_inattendu_dans_un_groupe_est_une_erreur() {
+        for groupe in [
+            ". ?x <n> ?n",
+            "?x <n> ?n . .",
+            "OPTIONAL { ?x <t> ?y } . .",
+            "?x <n> ?n )",
+            "?x <n> ?n LIMIT 3",
+            "{ ?x <n> ?n . ; }",
+            "OPTIONAL { , }",
+        ] {
+            let erreur = parse(&format!("SELECT ?x WHERE {{ {groupe} }}")).unwrap_err();
+            let message = erreur.to_string();
+            assert!(
+                message.contains("expected a triple"),
+                "{groupe} : {message}"
+            );
+        }
     }
 
     #[test]

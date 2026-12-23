@@ -1501,26 +1501,6 @@ mod tests {
         }
     }
 
-    /// Écrivain de capture pour un abonné `tracing` actif : sans abonné, les champs
-    /// et le message de l'avertissement ne sont jamais évalués.
-    #[derive(Clone, Default)]
-    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-    impl std::io::Write for Capture {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(b);
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
-        type Writer = Capture;
-        fn make_writer(&'a self) -> Capture {
-            self.clone()
-        }
-    }
-
     /// Variable qui désigne le processus ENFANT : lui seul exécute le corps du test.
     const ENFANT: &str = "OBRAIN_FLUX_TEST_ENFANT";
     /// Ligne que l'enfant imprime une fois le corps exécuté jusqu'au bout.
@@ -1573,12 +1553,8 @@ mod tests {
         let octets = std::fs::read(&wal).unwrap();
         let crc_a = crc_de_trame(&octets[..(n - 1) as usize]);
         let flux = FluxCommits::new(&wal);
-        let capture = Capture::default();
-        let abonne = tracing_subscriber::fmt()
-            .with_writer(capture.clone())
-            .with_ansi(false)
-            .finish();
-        tracing::subscriber::with_default(abonne, || {
+        let journal = crate::journal_de_test::Journal::default();
+        journal.ecouter(|| {
             // CRC exact de la trame précédente : seule la trame du nouveau segment.
             let l = lot(flux
                 .lire(Some(CurseurFlux {
@@ -1620,12 +1596,11 @@ mod tests {
                 vec![6, 7]
             );
         });
-        let sortie = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        let attendu = format!("aucune trame manquante) attendu={n} lu={lsn_saut}");
         assert!(
-            sortie.contains("ancre avancée sans troncature")
-                && sortie.contains("attendu")
-                && sortie.contains("lu"),
-            "avertissement de saut non émis : {sortie}"
+            journal.contient(tracing::Level::WARN, &attendu),
+            "avertissement de saut non émis : {:?}",
+            journal.tout()
         );
     }
 

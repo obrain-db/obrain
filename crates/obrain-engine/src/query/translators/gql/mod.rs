@@ -10,17 +10,22 @@ use obrain_core::execution::operators::AggregateSemantics;
 use std::collections::{HashMap, HashSet};
 
 use super::common::{
-    AggregateItem, VariableKind, build_left_join_with_predicates, check_bound_kind,
-    combine_with_and, distinguer_relations, fermer_foreach, finalize_aggregate_projection,
-    is_aggregate_function, is_binary_set_function, ouvrir_foreach, to_aggregate_function,
-    unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter, wrap_limit, wrap_return,
-    wrap_skip, wrap_sort,
+    AggregateItem, VariableKind, bornes_du_plus_court_chemin, bout_de_merge_sans_description,
+    check_bound_kind, combine_with_and, distinguer_relations, fermer_foreach,
+    finalize_aggregate_projection, is_aggregate_function, is_binary_set_function, ouvrir_foreach,
+    refuser_actions_sur_chemin, to_aggregate_function, unicite_a_confronter, visible_variables,
+    wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
+use super::ecritures::{Actions, CARTE, Ecriture};
+use super::motif_ecriture::{Liees, Relation};
 use super::sous_requetes::{
     Releveur, a_relever, contient_une_comprehension, partir_de_la_ligne, variables_a_importer,
 };
+use super::tri::{
+    ClauseTriee, portee_des_cles, premier_agregat_libre, rattacher_les_agregats, relever_la_cle,
+};
 use crate::query::plan::{
-    self as plan, AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp,
+    self as plan, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp,
     CallProcedureOp, CreateEdgeOp, CreateExternalEdgeOp, CreateNodeOp, DeleteNodeOp, EntityKind,
     ExceptOp, ExpandDirection, ExpandOp, HorizontalAggregateOp, IntersectOp, JoinCondition, JoinOp,
     JoinType, LeftJoinOp, LoadDataFormat, LoadDataOp, LogicalExpression, LogicalOperator,
@@ -179,17 +184,70 @@ impl GqlTranslator {
         Ok(wrap_filter(plan, predicate))
     }
 
-    /// Pose le `WHERE` d'un `MATCH` : au-dessus de `plan`, ou dans son côté optionnel.
-    fn filtrer_le_motif(
+    /// Ajoute un `MATCH`, optionnel ou non, à ce que rend `plan`.
+    fn ajouter_un_match(
         &self,
         plan: LogicalOperator,
-        predicat: &ast::Expression,
+        clause: &ast::MatchClause,
     ) -> Result<LogicalOperator> {
-        if !matches!(plan, LogicalOperator::LeftJoin(_)) {
-            return self.filtrer(plan, predicat);
+        if clause.optional {
+            return self.joindre_optionnel(plan, clause, None);
         }
-        let predicate = self.translate_sur(&plan, predicat, false)?;
-        Ok(self.apply_where_with_left_join_awareness(plan, predicate))
+        // Without prior input, a standard MATCH. Otherwise its NodeScan reads the plan (a
+        // nested loop join), keeping prior variables in scope for property filters.
+        let entree = match plan {
+            LogicalOperator::Empty => None,
+            plan => Some(plan),
+        };
+        self.translate_match_with_input(clause, entree)
+    }
+
+    /// Ajoute à `ligne` un `OPTIONAL MATCH` et son `WHERE`, qui fait partie du motif
+    /// optionnel : sans correspondance qui le satisfasse, la ligne reste, complétée de NULL
+    /// (obrain#509).
+    fn joindre_optionnel(
+        &self,
+        ligne: LogicalOperator,
+        optionnel: &ast::MatchClause,
+        condition: Option<&ast::WhereClause>,
+    ) -> Result<LogicalOperator> {
+        // Le motif et sa condition : le corps d'une sous-requête de la ligne.
+        let corps = |depart| {
+            let motif = self.translate_match_with_input(optionnel, depart)?;
+            match condition {
+                Some(condition) => self.filtrer(motif, &condition.expression),
+                None => Ok(motif),
+            }
+        };
+        let right = self.dans_la_portee(visible_variables(&ligne), false, || {
+            let seul = corps(None)?;
+            match self.depart_externe(&seul, None) {
+                Some(depart) => corps(Some(depart)),
+                None => Ok(seul),
+            }
+        })?;
+        Ok(LogicalOperator::LeftJoin(LeftJoinOp {
+            left: Box::new(ligne),
+            right: Box::new(right),
+            condition: None,
+        }))
+    }
+
+    /// Pose le `WHERE` qui suit les `MATCH`. `dernier` : la clause juste avant lui, si
+    /// c'est un `OPTIONAL MATCH`, dont il fait alors partie. Un `FILTER` n'en fait jamais
+    /// partie : c'est une instruction, qui filtre les lignes.
+    fn poser_where(
+        &self,
+        plan: LogicalOperator,
+        condition: &ast::WhereClause,
+        dernier: Option<&ast::MatchClause>,
+    ) -> Result<LogicalOperator> {
+        match (plan, dernier) {
+            (LogicalOperator::LeftJoin(jointure), Some(optionnel)) if !condition.filter => {
+                self.joindre_optionnel(*jointure.left, optionnel, Some(condition))
+            }
+            (plan, _) => self.filtrer(plan, &condition.expression),
+        }
     }
 
     fn translate_statement_full(&self, stmt: &ast::Statement) -> Result<GqlTranslationResult> {
@@ -349,25 +407,11 @@ impl GqlTranslator {
 
             // Apply ORDER BY (wraps Return so aliases are visible)
             if let Some(order_by) = &return_clause.order_by {
-                let keys = order_by
-                    .items
-                    .iter()
-                    .map(|item| {
-                        Ok(SortKey {
-                            expression: self.translate_expression(&item.expression)?,
-                            order: match item.order {
-                                ast::SortOrder::Asc => SortOrder::Ascending,
-                                ast::SortOrder::Desc => SortOrder::Descending,
-                            },
-                            nulls: item.nulls.map(|n| match n {
-                                ast::NullsOrdering::First => NullsOrdering::First,
-                                ast::NullsOrdering::Last => NullsOrdering::Last,
-                            }),
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-
-                plan = wrap_sort(plan, keys);
+                let clause = ClauseTriee {
+                    un_return: true,
+                    agrege: false,
+                };
+                plan = self.trier(plan, order_by, &return_clause.items, clause)?;
             }
 
             // Apply SKIP
@@ -404,6 +448,8 @@ impl GqlTranslator {
     ) -> Result<LogicalPlan> {
         let mut plan = depart;
         let mut where_applied = false;
+        // La clause précédente, si c'est un `OPTIONAL MATCH`.
+        let mut dernier: Option<&ast::MatchClause> = None;
 
         // Process clauses in source order for correct variable scoping.
         // When ordered_clauses is populated, use it; otherwise fall back to
@@ -429,48 +475,22 @@ impl GqlTranslator {
                     )
                 {
                     if let Some(where_clause) = &query.where_clause {
-                        plan = self.filtrer_le_motif(plan, &where_clause.expression)?;
+                        plan = self.poser_where(plan, where_clause, dernier)?;
                     }
                     where_applied = true;
                 }
+                let precedente = dernier.take();
 
                 match clause {
                     ast::QueryClause::Match(match_clause) => {
-                        if matches!(plan, LogicalOperator::Empty) && match_clause.optional {
-                            // OPTIONAL MATCH as the first clause: left join with
-                            // an implicit unit table so unmatched patterns produce
-                            // a single row of NULLs instead of zero rows.
-                            let match_plan = self.translate_match(match_clause)?;
-                            plan = LogicalOperator::LeftJoin(LeftJoinOp {
-                                left: Box::new(LogicalOperator::Empty),
-                                right: Box::new(match_plan),
-                                condition: None,
-                            });
-                        } else if matches!(plan, LogicalOperator::Empty) {
-                            // No prior input: standard MATCH
-                            plan = self.translate_match(match_clause)?;
-                        } else if match_clause.optional {
-                            // OPTIONAL MATCH: left join (prior vars on left, match on right)
-                            let match_plan = self.translate_match(match_clause)?;
-                            plan = LogicalOperator::LeftJoin(LeftJoinOp {
-                                left: Box::new(plan),
-                                right: Box::new(match_plan),
-                                condition: None,
-                            });
-                        } else {
-                            // Non-optional MATCH after prior clauses (UNWIND, etc.)
-                            // Pass current plan as input so the MATCH's NodeScan creates
-                            // a nested loop join, keeping prior variables (like UNWIND
-                            // variables) in scope for property filters.
-                            let input = std::mem::replace(&mut plan, LogicalOperator::Empty);
-                            plan = self.translate_match_with_input(match_clause, Some(input))?;
-                        }
+                        plan = self.ajouter_un_match(plan, match_clause)?;
+                        dernier = Some(match_clause).filter(|m| m.optional);
                     }
                     ast::QueryClause::With(with_clause) => {
                         plan = self.translate_with_clause(with_clause, plan)?;
                     }
                     ast::QueryClause::Where(where_clause) => {
-                        plan = self.filtrer_le_motif(plan, &where_clause.expression)?;
+                        plan = self.poser_where(plan, where_clause, precedente)?;
                     }
                     ast::QueryClause::Unwind(unwind_clause) => {
                         let expression = self.translate_expression(&unwind_clause.expression)?;
@@ -591,67 +611,11 @@ impl GqlTranslator {
                 }
             }
         } else {
-            // Legacy path: process MATCH, then UNWIND, then MERGE separately
-            // (2026-08-31) FIX CORRÉLATION INTER-MATCH (INCIDENT triangle-faux).
-            //
-            // L'ancien code combinait les clauses MATCH successives par un
-            // `Join(Cross, conditions: [])` — un PRODUIT CARTÉSIEN SANS
-            // conditions. Quand le 2e MATCH référençait une variable du 1er
-            // (ex. `MATCH (a)→(b)→(c) MATCH (c)→(a)`), le plan re-scannait
-            // `c` depuis zéro au lieu de le corréler : vérifié, `count(a)`
-            // d'un triangle passait de 33 (correct) à 10 778 (faux, ×326).
-            // On calcule les variables de la clause courante et on pose les
-            // égalités sur celles déjà liées par les clauses précédentes.
-            let mut clause_bound_vars: HashSet<String> = HashSet::new();
+            // Legacy path (a tree built without `ordered_clauses`, which the parser always
+            // fills): process MATCH, then UNWIND, then MERGE separately
             for match_clause in &query.match_clauses {
-                let match_plan = self.translate_match(match_clause)?;
-                // Variables introduites par cette clause (pour le prochain tour).
-                let clause_vars: HashSet<String> = match_clause
-                    .patterns
-                    .iter()
-                    .flat_map(|ap| Self::pattern_variables(&ap.pattern))
-                    .collect();
-                if matches!(plan, LogicalOperator::Empty) && match_clause.optional {
-                    plan = LogicalOperator::LeftJoin(LeftJoinOp {
-                        left: Box::new(LogicalOperator::Empty),
-                        right: Box::new(match_plan),
-                        condition: None,
-                    });
-                } else if matches!(plan, LogicalOperator::Empty) {
-                    plan = match_plan;
-                } else if match_clause.optional {
-                    plan = LogicalOperator::LeftJoin(LeftJoinOp {
-                        left: Box::new(plan),
-                        right: Box::new(match_plan),
-                        condition: None,
-                    });
-                } else {
-                    // Variables partagées avec les clauses précédentes → le
-                    // JOIN doit les égaliser (pas un Cross silencieux).
-                    let shared: Vec<String> = clause_vars
-                        .intersection(&clause_bound_vars)
-                        .cloned()
-                        .collect();
-                    let conditions: Vec<JoinCondition> = shared
-                        .iter()
-                        .map(|var| JoinCondition {
-                            left: LogicalExpression::Variable(var.clone()),
-                            right: LogicalExpression::Variable(var.clone()),
-                        })
-                        .collect();
-                    let join_type = if conditions.is_empty() {
-                        JoinType::Cross
-                    } else {
-                        JoinType::Inner
-                    };
-                    plan = LogicalOperator::Join(JoinOp {
-                        left: Box::new(plan),
-                        right: Box::new(match_plan),
-                        join_type,
-                        conditions,
-                    });
-                }
-                clause_bound_vars.extend(clause_vars.iter().cloned());
+                plan = self.ajouter_un_match(plan, match_clause)?;
+                dernier = Some(match_clause).filter(|m| m.optional);
             }
 
             for unwind_clause in &query.unwind_clauses {
@@ -672,7 +636,7 @@ impl GqlTranslator {
 
         // Apply WHERE filter (skip if already applied before a mutation clause)
         if !where_applied && let Some(where_clause) = &query.where_clause {
-            plan = self.filtrer_le_motif(plan, &where_clause.expression)?;
+            plan = self.poser_where(plan, where_clause, dernier)?;
         }
 
         // Legacy path: handle SET/REMOVE/CREATE/DELETE from individual fields.
@@ -817,99 +781,11 @@ impl GqlTranslator {
                 })
             };
 
-            // Collect aggregate output column names before post_return is consumed.
-            // These are used to rewrite ORDER BY property references (e.g. `a.species`)
-            // into flat variable references (e.g. Variable("a.species")) since after
-            // aggregation the original entity variable no longer exists.
-            let agg_output_columns: std::collections::HashSet<String> = post_return
-                .as_ref()
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|ri| {
-                            ri.alias.clone().or_else(|| {
-                                if let LogicalExpression::Variable(v) = &ri.expression {
-                                    Some(v.clone())
-                                } else {
-                                    None
-                                }
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-
             if let Some(return_items) = post_return {
                 plan = wrap_return(agg_op, return_items, query.return_clause.distinct);
             } else {
                 plan = agg_op;
             }
-
-            // Apply ORDER BY for aggregate queries.
-            // Sort keys that reference a property on a match variable (e.g. a.species)
-            // are rewritten to a flat variable reference when that property matches
-            // an aggregate output column, since the entity variable no longer exists
-            // after aggregation.
-            if let Some(order_by) = &query.return_clause.order_by {
-                let keys = order_by
-                    .items
-                    .iter()
-                    .map(|item| {
-                        // ORDER BY <agrégat direct> (`ORDER BY count(*)`) :
-                        // routé vers la MÊME résolution que la forme aliasée.
-                        // Si l'expression de tri est structurellement
-                        // identique à un item du RETURN qui porte un alias,
-                        // la clé devient Variable(alias) — exactement ce que
-                        // produit `ORDER BY <alias>`. (`ast::Expression` ne
-                        // dérive pas PartialEq ; la représentation Debug est
-                        // injective sur la structure et sert de comparateur.)
-                        if contains_aggregate(&item.expression) {
-                            let repr = format!("{:?}", item.expression);
-                            if let Some(alias) = query.return_clause.items.iter().find_map(|ri| {
-                                ri.alias
-                                    .as_ref()
-                                    .filter(|_| format!("{:?}", ri.expression) == repr)
-                            }) {
-                                return Ok(SortKey {
-                                    expression: LogicalExpression::Variable(alias.clone()),
-                                    order: match item.order {
-                                        ast::SortOrder::Asc => SortOrder::Ascending,
-                                        ast::SortOrder::Desc => SortOrder::Descending,
-                                    },
-                                    nulls: item.nulls.map(|n| match n {
-                                        ast::NullsOrdering::First => NullsOrdering::First,
-                                        ast::NullsOrdering::Last => NullsOrdering::Last,
-                                    }),
-                                });
-                            }
-                        }
-                        let mut expression = self.translate_expression(&item.expression)?;
-                        if let LogicalExpression::Property { .. } = &expression {
-                            let col_name =
-                                crate::query::planner::common::expression_to_string(&expression);
-                            if agg_output_columns.contains(&col_name) {
-                                expression = LogicalExpression::Variable(col_name);
-                            }
-                        }
-                        Ok(SortKey {
-                            expression,
-                            order: match item.order {
-                                ast::SortOrder::Asc => SortOrder::Ascending,
-                                ast::SortOrder::Desc => SortOrder::Descending,
-                            },
-                            nulls: item.nulls.map(|n| match n {
-                                ast::NullsOrdering::First => NullsOrdering::First,
-                                ast::NullsOrdering::Last => NullsOrdering::Last,
-                            }),
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-
-                plan = wrap_sort(plan, keys);
-            }
-
-            // Note: For aggregate queries, we don't add a Return operator
-            // because Aggregate already produces the final output
         } else {
             // Apply RETURN first (closest to input), then Sort wraps it.
             // This ensures RETURN aliases are visible to ORDER BY in the binder.
@@ -958,29 +834,15 @@ impl GqlTranslator {
             let (rewritten_plan, return_items) =
                 self.releveur(|r| r.colonnes(plan, return_items))?;
             plan = wrap_return(rewritten_plan, return_items, query.return_clause.distinct);
+        }
 
-            // Apply ORDER BY (wraps Return so aliases are visible)
-            if let Some(order_by) = &query.return_clause.order_by {
-                let keys = order_by
-                    .items
-                    .iter()
-                    .map(|item| {
-                        Ok(SortKey {
-                            expression: self.translate_expression(&item.expression)?,
-                            order: match item.order {
-                                ast::SortOrder::Asc => SortOrder::Ascending,
-                                ast::SortOrder::Desc => SortOrder::Descending,
-                            },
-                            nulls: item.nulls.map(|n| match n {
-                                ast::NullsOrdering::First => NullsOrdering::First,
-                                ast::NullsOrdering::Last => NullsOrdering::Last,
-                            }),
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-
-                plan = wrap_sort(plan, keys);
-            }
+        // ORDER BY wraps the RETURN, whose aliases it can name.
+        if let Some(order_by) = &query.return_clause.order_by {
+            let clause = ClauseTriee {
+                un_return: true,
+                agrege: has_aggregates,
+            };
+            plan = self.trier(plan, order_by, &query.return_clause.items, clause)?;
         }
 
         // Apply SKIP / LIMIT — MUST wrap the Sort: `ORDER BY … SKIP … LIMIT`
@@ -1307,38 +1169,67 @@ impl GqlTranslator {
         }
     }
 
-    /// Le `ORDER BY` de ce `WITH` doit-il s'appliquer AVANT la projection ? Oui
-    /// quand il ne référence que des variables de la portée d'avant, qu'aucune
-    /// n'est une colonne de sortie du `WITH`, et que celui-ci ne regroupe rien.
-    fn tri_avant_projection(&self, with: &ast::WithClause, plan: &LogicalOperator) -> bool {
-        let Some(ordre) = &with.order_by else {
-            return false;
-        };
-        if with.is_wildcard || with.distinct || !with.let_bindings.is_empty() {
-            return false;
-        }
-        let sorties: HashSet<String> = with
-            .items
-            .iter()
-            .filter_map(|i| match (&i.alias, &i.expression) {
-                (Some(a), _) => Some(a.clone()),
-                (None, ast::Expression::Variable(v)) => Some(v.clone()),
-                _ => None,
-            })
-            .collect();
-        let mut referencees = HashSet::new();
-        for item in &ordre.items {
-            if Self::variables_referencees(&item.expression, &mut referencees).is_none() {
-                return false;
+    /// Pose sur `plan`, la clause `clause` qui rend `items`, le tri de son `ORDER BY`.
+    fn trier(
+        &self,
+        mut plan: LogicalOperator,
+        order_by: &ast::OrderByClause,
+        items: &[ast::ReturnItem],
+        clause: ClauseTriee,
+    ) -> Result<LogicalOperator> {
+        let portee = portee_des_cles(&plan);
+        let keys = self.dans_la_portee(portee, true, || {
+            (order_by.items.iter())
+                .map(|item| {
+                    Ok(SortKey {
+                        expression: self.translate_cle_de_tri(
+                            &item.expression,
+                            items,
+                            clause,
+                            &mut plan,
+                        )?,
+                        order: match item.order {
+                            ast::SortOrder::Asc => SortOrder::Ascending,
+                            ast::SortOrder::Desc => SortOrder::Descending,
+                        },
+                        nulls: item.nulls.map(|n| match n {
+                            ast::NullsOrdering::First => NullsOrdering::First,
+                            ast::NullsOrdering::Last => NullsOrdering::Last,
+                        }),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+        Ok(wrap_sort(plan, keys))
+    }
+
+    /// Traduit une clé du tri de `plan`. Ses agrégats se calculent avec ceux de la clause
+    /// triée, ses sous-requêtes sous elle.
+    fn translate_cle_de_tri(
+        &self,
+        cle: &ast::Expression,
+        items: &[ast::ReturnItem],
+        clause: ClauseTriee,
+        plan: &mut LogicalOperator,
+    ) -> Result<LogicalExpression> {
+        let mut agregats = Vec::new();
+        let mut expression = if contains_aggregate(cle) {
+            // Déjà rendue sous un alias. Un agrégat de chemin (`sum(e.w)` sur `[e*1..3]`)
+            // n'est pas dans l'`Aggregate` : cette lecture est la seule.
+            let texte = format!("{cle:?}");
+            let rendue = (items.iter())
+                .filter_map(|item| Some((item.alias.as_ref()?, &item.expression)))
+                .find(|(_, expression)| format!("{expression:?}") == texte);
+            if let Some((alias, _)) = rendue {
+                return Ok(LogicalExpression::Variable(alias.clone()));
             }
-        }
-        if referencees.is_empty() {
-            return false;
-        }
-        let visibles = visible_variables(plan);
-        referencees
-            .iter()
-            .all(|v| !sorties.contains(v) && visibles.contains_key(v))
+            let alias = format!("_agg_{}", premier_agregat_libre(plan));
+            self.extract_wrapped_aggregates_into(cle, &alias, &mut agregats)?
+        } else {
+            self.translate_expression(cle)?
+        };
+        rattacher_les_agregats(plan, agregats, &mut expression, clause)?;
+        self.releveur(|r| relever_la_cle(&r, plan, expression))
     }
 
     fn translate_with_clause(
@@ -1360,34 +1251,6 @@ impl GqlTranslator {
             .items
             .iter()
             .any(|item| contains_aggregate(&item.expression));
-
-        // `WITH f, co ORDER BY r.count` : le tri porte sur une variable que le WITH
-        // ne projette pas. Il s'applique alors à la portée d'AVANT (Neo4j), donc
-        // AVANT la projection ; l'ordre survit à la projection (obrain#195,
-        // famille 7). Même règle que le traducteur Cypher.
-        let tri_deja_pose = !has_aggregates
-            && self.tri_avant_projection(with_clause, &plan)
-            && with_clause.order_by.is_some();
-        if tri_deja_pose && let Some(order_by) = &with_clause.order_by {
-            let keys = order_by
-                .items
-                .iter()
-                .map(|item| {
-                    Ok(SortKey {
-                        expression: self.translate_expression(&item.expression)?,
-                        order: match item.order {
-                            ast::SortOrder::Asc => SortOrder::Ascending,
-                            ast::SortOrder::Desc => SortOrder::Descending,
-                        },
-                        nulls: item.nulls.map(|n| match n {
-                            ast::NullsOrdering::First => NullsOrdering::First,
-                            ast::NullsOrdering::Last => NullsOrdering::Last,
-                        }),
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            plan = wrap_sort(plan, keys);
-        }
 
         if has_aggregates {
             let (aggregates, group_by, post_return) =
@@ -1431,7 +1294,7 @@ impl GqlTranslator {
                 .collect::<Result<_>>()?;
 
             // Lift subqueries inside WITH projections
-            if projections.iter().any(|p| a_relever(&p.expression)) {
+            if (projections.iter()).any(|p| a_relever(&p.expression, &plan)) {
                 let items: Vec<ReturnItem> = projections
                     .into_iter()
                     .map(|p| ReturnItem {
@@ -1472,25 +1335,12 @@ impl GqlTranslator {
 
         // `ORDER BY`, `SKIP`, `LIMIT` du `WITH` : sur sa sortie (ses alias sont
         // visibles), avant son `WHERE`.
-        if !tri_deja_pose && let Some(order_by) = &with_clause.order_by {
-            let keys = order_by
-                .items
-                .iter()
-                .map(|item| {
-                    Ok(SortKey {
-                        expression: self.translate_expression(&item.expression)?,
-                        order: match item.order {
-                            ast::SortOrder::Asc => SortOrder::Ascending,
-                            ast::SortOrder::Desc => SortOrder::Descending,
-                        },
-                        nulls: item.nulls.map(|n| match n {
-                            ast::NullsOrdering::First => NullsOrdering::First,
-                            ast::NullsOrdering::Last => NullsOrdering::Last,
-                        }),
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            plan = wrap_sort(plan, keys);
+        if let Some(order_by) = &with_clause.order_by {
+            let clause = ClauseTriee {
+                un_return: false,
+                agrege: has_aggregates,
+            };
+            plan = self.trier(plan, order_by, &with_clause.items, clause)?;
         }
         if let Some(skip_expr) = &with_clause.skip {
             plan = wrap_skip(plan, self.translate_count_expr(skip_expr, "SKIP")?);
@@ -1610,10 +1460,15 @@ impl GqlTranslator {
             // de la variable liée ou s'y ferme : coût du voisinage, pas d'un
             // balayage) ; sinon il est traduit seul et joint sur les variables
             // partagées. Sans variable partagée : chaîné (produit).
+            // Un plus court chemin réutilise ses deux bouts déjà liés. Traduit seul, il se
+            // cherchait entre tous les nœuds (obrain#531).
+            let plus_court = use_shortest || aliased_pattern.path_function.is_some();
             let chainable = shared.is_empty()
-                || (aliased_pattern.path_function.is_none()
-                    && !use_shortest
-                    && Self::can_anchor(&aliased_pattern.pattern, &bound));
+                || if plus_court {
+                    Self::partage_ses_seuls_bouts(&aliased_pattern.pattern, &shared)
+                } else {
+                    Self::can_anchor(&aliased_pattern.pattern, &bound)
+                };
             let pattern_input = if chainable { plan.take() } else { None };
 
             let pattern_plan = if let Some(path_function) = &aliased_pattern.path_function {
@@ -1699,43 +1554,40 @@ impl GqlTranslator {
         })
     }
 
-    /// Pose les écritures d'une clause `SET` sur `plan`, dans l'ordre : propriétés,
-    /// cartes (`=` et `+=`), étiquettes.
+    /// Pose les écritures d'une clause `SET` sur `plan`, dans l'ordre du texte.
     fn translate_set_clause(
         &self,
         set_clause: &ast::SetClause,
-        mut plan: LogicalOperator,
+        plan: LogicalOperator,
     ) -> Result<LogicalOperator> {
-        for assignment in &set_clause.assignments {
-            let value = self.translate_expression(&assignment.value)?;
-            plan = LogicalOperator::SetProperty(SetPropertyOp {
-                variable: assignment.variable.clone(),
-                properties: vec![(assignment.property.clone(), value)],
-                replace: false,
-                is_edge: false,
-                remove: false,
-                input: Box::new(plan),
-            });
-        }
-        for map_assign in &set_clause.map_assignments {
-            let value = self.translate_expression(&map_assign.map_expr)?;
-            plan = LogicalOperator::SetProperty(SetPropertyOp {
-                variable: map_assign.variable.clone(),
-                properties: vec![("*".to_string(), value)],
-                replace: map_assign.replace,
-                is_edge: false,
-                remove: false,
-                input: Box::new(plan),
-            });
-        }
-        for label_op in &set_clause.label_operations {
-            plan = LogicalOperator::AddLabel(AddLabelOp {
-                variable: label_op.variable.clone(),
-                labels: label_op.labels.clone(),
-                input: Box::new(plan),
-            });
-        }
-        Ok(plan)
+        let ecritures = self.ecritures(Some(set_clause))?;
+        Ok((ecritures.into_iter()).fold(plan, |plan, ecriture| ecriture.poser(plan)))
+    }
+
+    /// Les écritures d'une clause `SET`, dans l'ordre. Rien sans elle : `MERGE` n'a pas
+    /// toujours ses deux actions.
+    fn ecritures(&self, set_clause: Option<&ast::SetClause>) -> Result<Vec<Ecriture>> {
+        let propriete = |variable: &str, cle: &str, valeur: &ast::Expression, remplace: bool| {
+            Ok(Ecriture::Propriete {
+                variable: variable.to_string(),
+                cle: cle.to_string(),
+                valeur: self.translate_expression(valeur)?,
+                remplace,
+                // Le planificateur le voit au genre de la variable.
+                arete: false,
+            })
+        };
+        let elements = set_clause.map_or(&[][..], |set| &set.items);
+        (elements.iter())
+            .map(|element| match element {
+                ast::SetItem::Property(a) => propriete(&a.variable, &a.property, &a.value, false),
+                ast::SetItem::Map(a) => propriete(&a.variable, CARTE, &a.map_expr, a.replace),
+                ast::SetItem::Labels(ajout) => Ok(Ecriture::Etiquettes {
+                    variable: ajout.variable.clone(),
+                    etiquettes: ajout.labels.clone(),
+                }),
+            })
+            .collect()
     }
 
     /// Translates `FOREACH (var IN list | clauses)`: an unwound list and its
@@ -1943,31 +1795,18 @@ impl GqlTranslator {
         (reecrits, simples, longues)
     }
 
-    fn translate_match(&self, match_clause: &ast::MatchClause) -> Result<LogicalOperator> {
-        self.translate_match_with_input(match_clause, None)
-    }
-
-    /// Applies a WHERE predicate with awareness of LeftJoin semantics.
-    ///
-    /// When the current plan ends with a LeftJoin (from OPTIONAL MATCH),
-    /// right-side predicates are pushed into the join instead of being
-    /// placed as a post-filter (which would incorrectly eliminate NULL rows).
-    fn apply_where_with_left_join_awareness(
-        &self,
-        plan: LogicalOperator,
-        predicate: LogicalExpression,
-    ) -> LogicalOperator {
-        if let LogicalOperator::LeftJoin(left_join) = plan {
-            let (join, post_filter) =
-                build_left_join_with_predicates(*left_join.left, *left_join.right, Some(predicate));
-            if let Some(pf) = post_filter {
-                wrap_filter(join, pf)
-            } else {
-                join
-            }
-        } else {
-            wrap_filter(plan, predicate)
-        }
+    /// Vrai si `pattern` ne partage que ses deux nœuds de bout avec ce qui précède.
+    fn partage_ses_seuls_bouts(pattern: &ast::Pattern, partagees: &[String]) -> bool {
+        let ast::Pattern::Path(path) = pattern else {
+            return false;
+        };
+        let bouts = [
+            path.source.variable.as_ref(),
+            path.edges
+                .last()
+                .and_then(|edge| edge.target.variable.as_ref()),
+        ];
+        partagees.iter().all(|nom| bouts.contains(&Some(nom)))
     }
 
     /// Translates a shortestPath pattern into a logical operator.
@@ -1978,71 +1817,55 @@ impl GqlTranslator {
         path_function: ast::PathFunction,
         input: Option<LogicalOperator>,
     ) -> Result<LogicalOperator> {
-        // Extract source and target from the pattern
-        let (source_node, target_node, edge_types, direction) = match pattern {
-            ast::Pattern::Path(path) => {
-                let target_node = if let Some(edge) = path.edges.last() {
-                    &edge.target
-                } else {
-                    return Err(Error::Query(QueryError::new(
-                        QueryErrorKind::Semantic,
-                        "shortestPath requires a path pattern",
-                    )));
-                };
-                let edge_types = path
-                    .edges
-                    .first()
-                    .map(|e| e.types.clone())
-                    .unwrap_or_default();
-                let direction =
-                    path.edges
-                        .first()
-                        .map_or(ExpandDirection::Both, |e| match e.direction {
-                            ast::EdgeDirection::Outgoing => ExpandDirection::Outgoing,
-                            ast::EdgeDirection::Incoming => ExpandDirection::Incoming,
-                            ast::EdgeDirection::Undirected => ExpandDirection::Both,
-                        });
-                (&path.source, target_node, edge_types, direction)
-            }
-            ast::Pattern::Node(_)
-            | ast::Pattern::Quantified { .. }
-            | ast::Pattern::Union(_)
-            | ast::Pattern::MultisetUnion(_) => {
-                return Err(Error::Query(QueryError::new(
-                    QueryErrorKind::Semantic,
-                    "shortestPath requires a simple path pattern",
-                )));
-            }
+        let ast::Pattern::Path(path) = pattern else {
+            return Err(Error::Query(QueryError::new(
+                QueryErrorKind::Semantic,
+                "shortestPath requires a simple path pattern",
+            )));
         };
-
-        // Get variable names
-        let source_var = source_node
-            .variable
-            .clone()
-            .unwrap_or_else(|| format!("_anon_{}", rand_id()));
-        let target_var = target_node
-            .variable
-            .clone()
-            .unwrap_or_else(|| format!("_anon_{}", rand_id()));
+        let (min_hops, max_hops) = match path.edges.first() {
+            Some(edge) if edge.min_hops.is_some() || edge.max_hops.is_some() => {
+                (edge.min_hops.unwrap_or(1), edge.max_hops)
+            }
+            _ => (1, Some(1)),
+        };
+        let conditionnee = (path.edges.iter()).any(|edge| {
+            !edge.properties.is_empty() || edge.where_clause.is_some() || edge.questioned
+        });
+        let (min_hops, max_hops) =
+            bornes_du_plus_court_chemin(path.edges.len(), conditionnee, min_hops, max_hops)?;
+        let edge = &path.edges[0];
+        let nomme = |node: &ast::NodePattern| {
+            let mut node = node.clone();
+            let variable = node
+                .variable
+                .get_or_insert_with(|| format!("_anon_{}", rand_id()))
+                .clone();
+            (node, variable)
+        };
+        let (source_node, source_var) = nomme(&path.source);
+        let (target_node, target_var) = nomme(&edge.target);
 
         // For shortestPath, we need to scan source and target nodes separately
         // (not expand between them - the ShortestPathOperator will find the path)
-
-        // Scan source node first
-        let source_plan = self.translate_node_pattern(source_node, input)?;
-
-        // Scan target node (cross-product with source)
-        let target_plan = self.translate_node_pattern(target_node, Some(source_plan))?;
+        let source_plan = self.translate_node_pattern(&source_node, input)?;
+        let target_plan = self.translate_node_pattern(&target_node, Some(source_plan))?;
 
         // Wrap with ShortestPath operator
         Ok(LogicalOperator::ShortestPath(ShortestPathOp {
             input: Box::new(target_plan),
             source_var,
             target_var,
-            edge_types,
-            direction,
+            edge_types: edge.types.clone(),
+            direction: match edge.direction {
+                ast::EdgeDirection::Outgoing => ExpandDirection::Outgoing,
+                ast::EdgeDirection::Incoming => ExpandDirection::Incoming,
+                ast::EdgeDirection::Undirected => ExpandDirection::Both,
+            },
             path_alias: alias.unwrap_or("_path").to_string(),
             all_paths: matches!(path_function, ast::PathFunction::AllShortestPaths),
+            min_hops,
+            max_hops,
         }))
     }
 
@@ -2273,171 +2096,10 @@ impl GqlTranslator {
             )));
         }
 
-        // Chain CreateNode operators for all patterns.
-        // First pattern gets input: None, subsequent ones chain via input: Some(prev).
-        let mut plan: Option<LogicalOperator> = None;
-        let mut last_variable = String::new();
-
-        for pattern in &insert.patterns {
-            match pattern {
-                ast::Pattern::Node(node) => {
-                    if node.reference.is_some() {
-                        return Err(Self::erreur_ref_hors_cible());
-                    }
-                    if node.base_qualifier.is_some() {
-                        return Err(Self::erreur_in_ecriture());
-                    }
-                    let variable = node
-                        .variable
-                        .clone()
-                        .unwrap_or_else(|| format!("_anon_{}", rand_id()));
-
-                    let properties = node
-                        .properties
-                        .iter()
-                        .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-                        .collect::<Result<Vec<_>>>()?;
-
-                    plan = Some(LogicalOperator::CreateNode(CreateNodeOp {
-                        variable: variable.clone(),
-                        labels: node.labels.clone(),
-                        properties,
-                        input: plan.map(Box::new),
-                    }));
-                    last_variable = variable;
-                }
-                ast::Pattern::Path(path) => {
-                    if path.source.reference.is_some() {
-                        return Err(Self::erreur_source_ref());
-                    }
-                    if path.source.base_qualifier.is_some()
-                        || path.edges.iter().any(|e| e.target.base_qualifier.is_some())
-                    {
-                        return Err(Self::erreur_in_ecriture());
-                    }
-                    // Decompose path into CreateNode + CreateEdge chain
-                    let source_var = path
-                        .source
-                        .variable
-                        .clone()
-                        .unwrap_or_else(|| format!("_anon_{}", rand_id()));
-
-                    if !path.source.labels.is_empty() {
-                        let source_props: Vec<(String, LogicalExpression)> = path
-                            .source
-                            .properties
-                            .iter()
-                            .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-                            .collect::<Result<Vec<_>>>()?;
-                        plan = Some(LogicalOperator::CreateNode(CreateNodeOp {
-                            variable: source_var.clone(),
-                            labels: path.source.labels.clone(),
-                            properties: source_props,
-                            input: plan.map(Box::new),
-                        }));
-                    }
-
-                    let mut current_src = source_var;
-                    for (edge_idx, edge) in path.edges.iter().enumerate() {
-                        // Aretes inter-bases (V1) : cible = ref(...).
-                        if let Some(reference) = &edge.target.reference {
-                            match edge.direction {
-                                ast::EdgeDirection::Outgoing => {}
-                                ast::EdgeDirection::Incoming => {
-                                    return Err(Self::erreur_source_ref());
-                                }
-                                ast::EdgeDirection::Undirected => {
-                                    return Err(Self::erreur_ref_orientation());
-                                }
-                            }
-                            if !edge.properties.is_empty() || edge.variable.is_some() {
-                                return Err(Self::erreur_ref_arete_riche());
-                            }
-                            if edge_idx + 1 != path.edges.len() {
-                                return Err(Error::Query(QueryError::new(
-                                    QueryErrorKind::Semantic,
-                                    "un ref(...) termine un motif d'ecriture : rien ne \
-                                     peut s'enchainer apres une cible d'une autre base",
-                                )));
-                            }
-                            let edge_type = edge.types.first().cloned().ok_or_else(|| {
-                                Error::Query(QueryError::new(
-                                    QueryErrorKind::Semantic,
-                                    "une arete inter-bases exige un type : \
-                                         CREATE (a)-[:TYPE]->(ref(...))",
-                                ))
-                            })?;
-                            plan =
-                                Some(LogicalOperator::CreateExternalEdge(CreateExternalEdgeOp {
-                                    from_variable: current_src.clone(),
-                                    edge_type,
-                                    to_host: reference.host.clone(),
-                                    to_store: reference.store.clone(),
-                                    to_key: reference.key.clone(),
-                                    merge: false,
-                                    input: Box::new(plan.unwrap_or(LogicalOperator::Empty)),
-                                }));
-                            last_variable.clone_from(&current_src);
-                            break;
-                        }
-                        let target_var = edge
-                            .target
-                            .variable
-                            .clone()
-                            .unwrap_or_else(|| format!("_anon_{}", rand_id()));
-
-                        if !edge.target.labels.is_empty() {
-                            let target_props: Vec<(String, LogicalExpression)> = edge
-                                .target
-                                .properties
-                                .iter()
-                                .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-                                .collect::<Result<Vec<_>>>()?;
-                            plan = Some(LogicalOperator::CreateNode(CreateNodeOp {
-                                variable: target_var.clone(),
-                                labels: edge.target.labels.clone(),
-                                properties: target_props,
-                                input: plan.map(Box::new),
-                            }));
-                        }
-
-                        let edge_type = edge.types.first().cloned().unwrap_or_default();
-                        let edge_props: Vec<(String, LogicalExpression)> = edge
-                            .properties
-                            .iter()
-                            .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-                            .collect::<Result<Vec<_>>>()?;
-
-                        let (from, to) = match edge.direction {
-                            ast::EdgeDirection::Incoming => (target_var.clone(), current_src),
-                            _ => (current_src, target_var.clone()),
-                        };
-
-                        plan = Some(LogicalOperator::CreateEdge(CreateEdgeOp {
-                            variable: edge.variable.clone(),
-                            edge_type,
-                            from_variable: from,
-                            to_variable: to,
-                            properties: edge_props,
-                            input: Box::new(plan.unwrap_or(LogicalOperator::Empty)),
-                        }));
-                        last_variable.clone_from(&target_var);
-                        current_src = target_var;
-                    }
-                }
-                ast::Pattern::Quantified { .. }
-                | ast::Pattern::Union(_)
-                | ast::Pattern::MultisetUnion(_) => {
-                    return Err(Error::Query(QueryError::new(
-                        QueryErrorKind::Semantic,
-                        "INSERT does not support quantified or union patterns",
-                    )));
-                }
-            }
-        }
-
+        let (plan, last_variable) =
+            self.ecrire_les_motifs(&insert.patterns, LogicalOperator::Empty)?;
         let ret = wrap_return(
-            plan.expect("plan initialized by non-empty patterns"),
+            plan,
             vec![ReturnItem {
                 expression: LogicalExpression::Variable(last_variable),
                 alias: None,
@@ -2467,21 +2129,15 @@ impl GqlTranslator {
         query: &ast::QueryStatement,
         depart: Option<LogicalOperator>,
     ) -> Result<LogicalOperator> {
-        let mut plan = depart;
+        let mut plan = depart.unwrap_or(LogicalOperator::Empty);
         for clause in &query.match_clauses {
-            plan = Some(if clause.optional {
-                LogicalOperator::LeftJoin(LeftJoinOp {
-                    left: Box::new(plan.unwrap_or(LogicalOperator::Empty)),
-                    right: Box::new(self.translate_match(clause)?),
-                    condition: None,
-                })
-            } else {
-                self.translate_match_with_input(clause, plan)?
-            });
+            plan = self.ajouter_un_match(plan, clause)?;
         }
-        let plan = plan.unwrap_or(LogicalOperator::Empty);
         match &query.where_clause {
-            Some(where_clause) => self.filtrer_le_motif(plan, &where_clause.expression),
+            Some(where_clause) => {
+                let dernier = query.match_clauses.last().filter(|m| m.optional);
+                self.poser_where(plan, where_clause, dernier)
+            }
             None => Ok(plan),
         }
     }
@@ -2857,12 +2513,16 @@ mod tests {
         let result = translate(query);
         assert!(result.is_ok());
 
+        // The grouping key may be a node: only a Return turns its identifier into one (#543).
         let plan = result.unwrap();
-        if let LogicalOperator::Aggregate(agg) = &plan.root {
+        if let LogicalOperator::Return(ret) = &plan.root
+            && let LogicalOperator::Aggregate(agg) = ret.input.as_ref()
+        {
+            assert_eq!(ret.items.len(), 2);
             assert_eq!(agg.group_by.len(), 1); // n.city
             assert_eq!(agg.aggregates.len(), 1); // COUNT(n)
         } else {
-            panic!("Expected Aggregate operator");
+            panic!("Expected a Return over an Aggregate, got {:?}", plan.root);
         }
     }
 

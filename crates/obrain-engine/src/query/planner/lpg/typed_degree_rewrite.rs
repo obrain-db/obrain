@@ -180,10 +180,15 @@ type ExpandWithPeerLabel<'a> = (&'a ExpandOp, Option<(String, String)>);
 /// for safety ; T17i T3 lifts the restriction, but only when the
 /// T17i T2 histogram proves the constraint matches the corpus.
 fn extract_expand_underneath(op: &LogicalOperator) -> Option<ExpandWithPeerLabel<'_>> {
-    // Case 1 : `Filter(hasLabel(peer, L)) → Expand(...)`.
+    // Case 1 : `Filter(hasLabel(peer, L)) → Expand(NodeScan)`. The scan is
+    // bare : a predicate below the Expand (`WHERE a.x = 1`, which belongs to
+    // the optional side) or an outer row restrict what is counted.
     if let LogicalOperator::Filter(filter) = op
         && let Some((var, label)) = extract_has_label(&filter.predicate)
         && let LogicalOperator::Expand(expand) = filter.input.as_ref()
+        && let LogicalOperator::NodeScan(scan) = expand.input.as_ref()
+        && scan.label.is_none()
+        && scan.input.is_none()
     {
         return Some((expand, Some((var, label))));
     }
@@ -194,6 +199,7 @@ fn extract_expand_underneath(op: &LogicalOperator) -> Option<ExpandWithPeerLabel
     // branch's perspective.
     if let LogicalOperator::Expand(expand) = op
         && let LogicalOperator::NodeScan(scan) = expand.input.as_ref()
+        && scan.input.is_none()
     {
         let label = scan.label.clone();
         return Some((expand, label.map(|l| (scan.variable.clone(), l))));

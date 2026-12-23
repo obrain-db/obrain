@@ -5,6 +5,7 @@
 //! 2. If found, return existing element (optionally apply ON MATCH SET)
 //! 3. If not found, create the element (optionally apply ON CREATE SET)
 
+use super::single_row::ligne_sans_colonne;
 use super::{
     ConstraintValidator, Operator, OperatorError, OperatorResult, PropertySource,
     SharedWriteTracker,
@@ -38,6 +39,27 @@ pub struct MergeConfig {
     pub bound_variable_column: Option<usize>,
 }
 
+/// Les propriétés à écrire sur une entité créée : celles du motif, puis celles de `ON CREATE
+/// SET`, qui les remplace ou, avec NULL, les retire.
+fn proprietes_a_creer(
+    motif: &[(String, Value)],
+    action: &[(String, Value)],
+) -> Vec<(String, Value)> {
+    let mut proprietes = motif.to_vec();
+    for (cle, valeur) in action {
+        let rang = proprietes.iter().position(|(deja, _)| deja == cle);
+        match (rang, valeur) {
+            (Some(rang), Value::Null) => {
+                proprietes.remove(rang);
+            }
+            (None, Value::Null) => {}
+            (Some(rang), _) => proprietes[rang].1 = valeur.clone(),
+            (None, _) => proprietes.push((cle.clone(), valeur.clone())),
+        }
+    }
+    proprietes
+}
+
 /// Merge operator for MERGE clause.
 ///
 /// Tries to match a node with the given labels and properties.
@@ -52,6 +74,8 @@ pub struct MergeOperator {
     input: Option<Box<dyn Operator>>,
     /// Merge configuration.
     config: MergeConfig,
+    /// Output column that says whether the row's node was created.
+    created_column: Option<usize>,
     /// Whether we've already executed (standalone mode only).
     executed: bool,
     /// Epoch for MVCC versioning.
@@ -75,12 +99,21 @@ impl MergeOperator {
             store,
             input,
             config,
+            created_column: None,
             executed: false,
             viewing_epoch: None,
             transaction_id: None,
             validator: None,
             write_tracker: None,
         }
+    }
+
+    /// Writes, in this output column, whether the row's node was created (`true`) or
+    /// matched (`false`).
+    #[must_use]
+    pub fn with_created_column(mut self, colonne: usize) -> Self {
+        self.created_column = Some(colonne);
+        self
     }
 
     /// Returns the variable name for the merged node.
@@ -110,33 +143,6 @@ impl MergeOperator {
     pub fn with_write_tracker(mut self, tracker: SharedWriteTracker) -> Self {
         self.write_tracker = Some(tracker);
         self
-    }
-
-    /// Resolves property sources to concrete values for a given row.
-    ///
-    /// `Err` = faute d'evaluation d'une source `Expression` (arithmetique
-    /// gardee) : la requete est refusee, jamais un NULL ecrit a la place.
-    fn resolve_properties(
-        props: &[(String, PropertySource)],
-        chunk: Option<&DataChunk>,
-        row: usize,
-        store: &dyn GraphStore,
-    ) -> Result<Vec<(String, Value)>, super::OperatorError> {
-        props
-            .iter()
-            .map(|(name, source)| {
-                let value = if let Some(chunk) = chunk {
-                    source.resolve(chunk, row, store)?
-                } else {
-                    // Standalone mode: only constants are valid
-                    match source {
-                        PropertySource::Constant(v) => v.clone(),
-                        _ => Value::Null,
-                    }
-                };
-                Ok((name.clone(), value))
-            })
-            .collect()
     }
 
     /// Tries to find a matching node with the given resolved properties.
@@ -225,14 +231,7 @@ impl MergeOperator {
         // the same single value per key; validating the chained lists instead
         // would check the pattern value (`a = 1`) and write the `ON CREATE`
         // one (`a = 2`), letting a duplicate through a UNIQUE constraint.
-        let mut effective_props: Vec<(String, Value)> = resolved_match_props.to_vec();
-        for (k, v) in resolved_create_props {
-            if let Some(existing) = effective_props.iter_mut().find(|(key, _)| key == k) {
-                existing.1 = v.clone();
-            } else {
-                effective_props.push((k.clone(), v.clone()));
-            }
-        }
+        let effective_props = proprietes_a_creer(resolved_match_props, resolved_create_props);
 
         // Validate constraints before creating the node
         if let Some(ref validator) = self.validator {
@@ -268,11 +267,12 @@ impl MergeOperator {
     }
 
     /// Finds or creates a matching node for a single row, applying ON MATCH/ON CREATE.
+    /// The flag says whether it was created.
     fn merge_node_for_row(
         &self,
-        chunk: Option<&DataChunk>,
+        chunk: &DataChunk,
         row: usize,
-    ) -> Result<NodeId, super::OperatorError> {
+    ) -> Result<(NodeId, bool), super::OperatorError> {
         // (2026-09-05) Sérialisation PAR STORE du composé find→create→re-query :
         // sans elle, deux MERGE concurrents peuvent créer chacun un nœud et
         // requêter l'index AVANT que l'insertion de l'autre soit visible →
@@ -287,21 +287,29 @@ impl MergeOperator {
 
     fn merge_node_for_row_impl(
         &self,
-        chunk: Option<&DataChunk>,
+        chunk: &DataChunk,
         row: usize,
-    ) -> Result<NodeId, super::OperatorError> {
+    ) -> Result<(NodeId, bool), super::OperatorError> {
         let store_ref: &dyn GraphStore = self.store.as_ref();
         let resolved_match =
-            Self::resolve_properties(&self.config.match_properties, chunk, row, store_ref)?;
+            PropertySource::resolve_all(&self.config.match_properties, chunk, row, store_ref)?;
 
         if let Some(existing_id) = self.find_matching_node(&resolved_match) {
-            let resolved_on_match =
-                Self::resolve_properties(&self.config.on_match_properties, chunk, row, store_ref)?;
+            let resolved_on_match = PropertySource::resolve_action(
+                &self.config.on_match_properties,
+                chunk,
+                row,
+                store_ref,
+            )?;
             self.apply_on_match(existing_id, &resolved_on_match)?;
-            Ok(existing_id)
+            Ok((existing_id, false))
         } else {
-            let resolved_on_create =
-                Self::resolve_properties(&self.config.on_create_properties, chunk, row, store_ref)?;
+            let resolved_on_create = PropertySource::resolve_action(
+                &self.config.on_create_properties,
+                chunk,
+                row,
+                store_ref,
+            )?;
             let cree = self.create_node(&resolved_match, &resolved_on_create)?;
 
             // ── (2026-08-17) UNICITE MERGE : re-verification apres creation ──
@@ -339,16 +347,26 @@ impl MergeOperator {
                 } else {
                     self.store.delete_node(cree);
                 }
-                let resolved_on_match = Self::resolve_properties(
+                let resolved_on_match = PropertySource::resolve_action(
                     &self.config.on_match_properties,
                     chunk,
                     row,
                     store_ref,
                 )?;
                 self.apply_on_match(survivant, &resolved_on_match)?;
-                return Ok(survivant);
+                return Ok((survivant, false));
             }
-            Ok(cree)
+            Ok((cree, true))
+        }
+    }
+
+    /// Appends the merged node to the current row, and whether it was created.
+    fn push_merged(&self, builder: &mut DataChunkBuilder, node_id: NodeId, created: bool) {
+        if let Some(dst) = builder.column_mut(self.config.output_column) {
+            dst.push_node_id(node_id);
+        }
+        if let Some(dst) = (self.created_column).and_then(|colonne| builder.column_mut(colonne)) {
+            dst.push_bool(created);
         }
     }
 
@@ -406,12 +424,19 @@ impl MergeOperator {
             }
         }
         for (key, value) in resolved_on_match {
-            if let Some(tid) = self.transaction_id {
-                self.store
-                    .set_node_property_versioned(node_id, key.as_str(), value.clone(), tid);
-            } else {
-                self.store
-                    .set_node_property(node_id, key.as_str(), value.clone());
+            // `SET n.x = null` retire la clé : jamais un NULL stocké.
+            match (self.transaction_id, value) {
+                (Some(tid), Value::Null) => {
+                    self.store.remove_node_property_versioned(node_id, key, tid);
+                }
+                (None, Value::Null) => {
+                    self.store.remove_node_property(node_id, key);
+                }
+                (Some(tid), _) => {
+                    self.store
+                        .set_node_property_versioned(node_id, key, value.clone(), tid);
+                }
+                (None, _) => self.store.set_node_property(node_id, key, value.clone()),
             }
         }
         Ok(())
@@ -443,7 +468,7 @@ impl Operator for MergeOperator {
                     }
 
                     // Merge the node per-row: resolve properties from this row
-                    let node_id = self.merge_node_for_row(Some(&chunk), row)?;
+                    let (node_id, created) = self.merge_node_for_row(&chunk, row)?;
 
                     // Copy input columns to output
                     for col_idx in 0..chunk.column_count() {
@@ -454,11 +479,7 @@ impl Operator for MergeOperator {
                         }
                     }
 
-                    // Append the merged node ID
-                    if let Some(dst) = builder.column_mut(self.config.output_column) {
-                        dst.push_node_id(node_id);
-                    }
-
+                    self.push_merged(&mut builder, node_id, created);
                     builder.advance_row();
                 }
 
@@ -473,12 +494,10 @@ impl Operator for MergeOperator {
         }
         self.executed = true;
 
-        let node_id = self.merge_node_for_row(None, 0)?;
+        let (node_id, created) = self.merge_node_for_row(&ligne_sans_colonne(), 0)?;
 
         let mut builder = DataChunkBuilder::new(&self.config.output_schema);
-        if let Some(dst) = builder.column_mut(self.config.output_column) {
-            dst.push_node_id(node_id);
-        }
+        self.push_merged(&mut builder, node_id, created);
         builder.advance_row();
 
         Ok(Some(builder.finish()))
@@ -508,6 +527,9 @@ pub struct MergeRelationshipConfig {
     pub target_variable: String,
     /// Relationship type to match/create.
     pub edge_type: String,
+    /// Whether a relationship in either direction matches. One is created from source to
+    /// target.
+    pub undirected: bool,
     /// Properties that must match (also used for creation).
     pub match_properties: Vec<(String, PropertySource)>,
     /// Properties to set on CREATE.
@@ -533,6 +555,8 @@ pub struct MergeRelationshipOperator {
     input: Box<dyn Operator>,
     /// Merge configuration.
     config: MergeRelationshipConfig,
+    /// Output column that says whether the row's relationship was created.
+    created_column: Option<usize>,
     /// Epoch for MVCC versioning.
     viewing_epoch: Option<EpochId>,
     /// Transaction ID for undo log tracking.
@@ -554,11 +578,20 @@ impl MergeRelationshipOperator {
             store,
             input,
             config,
+            created_column: None,
             viewing_epoch: None,
             transaction_id: None,
             validator: None,
             write_tracker: None,
         }
+    }
+
+    /// Writes, in this output column, whether the row's relationship was created (`true`) or
+    /// matched (`false`).
+    #[must_use]
+    pub fn with_created_column(mut self, colonne: usize) -> Self {
+        self.created_column = Some(colonne);
+        self
     }
 
     /// Sets the transaction context for versioned mutations.
@@ -593,19 +626,28 @@ impl MergeRelationshipOperator {
     ) -> Option<EdgeId> {
         use crate::graph::Direction;
 
-        for (target, edge_id) in self.store.edges_from(src, Direction::Outgoing) {
-            if target != dst {
-                continue;
-            }
-
+        let sens: &[Direction] = if self.config.undirected {
+            &[Direction::Outgoing, Direction::Incoming]
+        } else {
+            &[Direction::Outgoing]
+        };
+        let entre_les_deux = sens.iter().flat_map(|&sens| {
+            (self.store.edges_from(src, sens).into_iter())
+                .filter(|&(voisin, _)| voisin == dst)
+                .map(|(_, edge_id)| edge_id)
+        });
+        for edge_id in entre_les_deux {
             if let Some(edge) = self.store.get_edge(edge_id) {
                 if edge.edge_type.as_str() != self.config.edge_type {
                     continue;
                 }
 
-                let has_all_props = resolved_match_props
-                    .iter()
-                    .all(|(key, expected)| edge.get_property(key).is_some_and(|v| v == expected));
+                // La même égalité que pour un nœud, et que `MATCH` : `5` retrouve `5.0`.
+                let has_all_props = resolved_match_props.iter().all(|(key, expected)| {
+                    edge.get_property(key).is_some_and(|v| {
+                        obrain_common::types::value_cmp::egalite_structurelle(v, expected)
+                    })
+                });
 
                 if has_all_props {
                     return Some(edge_id);
@@ -624,33 +666,21 @@ impl MergeRelationshipOperator {
         resolved_match_props: &[(String, Value)],
         resolved_create_props: &[(String, Value)],
     ) -> Result<EdgeId, super::OperatorError> {
+        // Comme pour un nœud : l'ensemble réellement écrit est aussi celui que l'on contrôle.
+        let effective_props = proprietes_a_creer(resolved_match_props, resolved_create_props);
+
         // Validate constraints before creating the edge
         if let Some(ref validator) = self.validator {
             validator.validate_edge_type_allowed(&self.config.edge_type)?;
-
-            let all_props: Vec<(String, Value)> = resolved_match_props
-                .iter()
-                .chain(resolved_create_props.iter())
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            for (name, value) in &all_props {
+            for (name, value) in &effective_props {
                 validator.validate_edge_property(&self.config.edge_type, name, value)?;
             }
-            validator.validate_edge_complete(&self.config.edge_type, &all_props)?;
+            validator.validate_edge_complete(&self.config.edge_type, &effective_props)?;
         }
 
-        let mut all_props: Vec<(PropertyKey, Value)> = resolved_match_props
-            .iter()
-            .map(|(k, v)| (PropertyKey::new(k.as_str()), v.clone()))
+        let all_props: Vec<(PropertyKey, Value)> = (effective_props.into_iter())
+            .map(|(k, v)| (PropertyKey::new(k), v))
             .collect();
-
-        for (k, v) in resolved_create_props {
-            if let Some(existing) = all_props.iter_mut().find(|(key, _)| key.as_str() == k) {
-                existing.1 = v.clone();
-            } else {
-                all_props.push((PropertyKey::new(k.as_str()), v.clone()));
-            }
-        }
 
         if let Some(tx) = self.transaction_id {
             let epoch = self
@@ -694,12 +724,19 @@ impl MergeRelationshipOperator {
             tracker.record_edge_write(tx, edge_id)?;
         }
         for (key, value) in resolved_on_match {
-            if let Some(tid) = self.transaction_id {
-                self.store
-                    .set_edge_property_versioned(edge_id, key.as_str(), value.clone(), tid);
-            } else {
-                self.store
-                    .set_edge_property(edge_id, key.as_str(), value.clone());
+            // `SET r.x = null` retire la clé : jamais un NULL stocké.
+            match (self.transaction_id, value) {
+                (Some(tid), Value::Null) => {
+                    self.store.remove_edge_property_versioned(edge_id, key, tid);
+                }
+                (None, Value::Null) => {
+                    self.store.remove_edge_property(edge_id, key);
+                }
+                (Some(tid), _) => {
+                    self.store
+                        .set_edge_property_versioned(edge_id, key, value.clone(), tid);
+                }
+                (None, _) => self.store.set_edge_property(edge_id, key, value.clone()),
             }
         }
         Ok(())
@@ -738,9 +775,9 @@ impl Operator for MergeRelationshipOperator {
                     })?;
 
                 let store_ref: &dyn GraphStore = self.store.as_ref();
-                let resolved_match = MergeOperator::resolve_properties(
+                let resolved_match = PropertySource::resolve_all(
                     &self.config.match_properties,
-                    Some(&chunk),
+                    &chunk,
                     row,
                     store_ref,
                 )?;
@@ -751,25 +788,27 @@ impl Operator for MergeRelationshipOperator {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                 });
-                let edge_id = if let Some(existing) =
+                let (edge_id, created) = if let Some(existing) =
                     self.find_matching_edge(src_val, dst_val, &resolved_match)
                 {
-                    let resolved_on_match = MergeOperator::resolve_properties(
+                    let resolved_on_match = PropertySource::resolve_action(
                         &self.config.on_match_properties,
-                        Some(&chunk),
+                        &chunk,
                         row,
                         store_ref,
                     )?;
                     self.apply_on_match_edge(existing, &resolved_on_match)?;
-                    existing
+                    (existing, false)
                 } else {
-                    let resolved_on_create = MergeOperator::resolve_properties(
+                    let resolved_on_create = PropertySource::resolve_action(
                         &self.config.on_create_properties,
-                        Some(&chunk),
+                        &chunk,
                         row,
                         store_ref,
                     )?;
-                    self.create_edge(src_val, dst_val, &resolved_match, &resolved_on_create)?
+                    let cree =
+                        self.create_edge(src_val, dst_val, &resolved_match, &resolved_on_create)?;
+                    (cree, true)
                 };
 
                 // Copy input columns to output, then add the edge column
@@ -783,6 +822,11 @@ impl Operator for MergeRelationshipOperator {
                     {
                         src_col.copy_row_to(row, dst_col);
                     }
+                }
+                if let Some(dst_col) =
+                    (self.created_column).and_then(|colonne| builder.column_mut(colonne))
+                {
+                    dst_col.push_bool(created);
                 }
 
                 builder.advance_row();
