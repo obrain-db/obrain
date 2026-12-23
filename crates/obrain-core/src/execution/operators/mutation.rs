@@ -1588,15 +1588,22 @@ impl Operator for SetPropertyOperator {
                 // Resolve all property values — TOUTES avant la premiere
                 // ecriture de la ligne : une expression (`SET n.x = n.x + 1`)
                 // lit ainsi l'etat d'AVANT l'ecriture, jamais le sien.
-                let resolved_props: Vec<(String, Value)> = self
-                    .properties
+                let resolved_props = PropertySource::resolve_all(
+                    &self.properties,
+                    &chunk,
+                    row,
+                    self.store.as_ref() as &dyn GraphStore,
+                )?;
+                // `SET n = …`, `SET n += …` : seule une carte se copie. NULL n'a rien à copier.
+                if let Some((_, valeur)) = resolved_props
                     .iter()
-                    .map(|(name, source)| {
-                        let value =
-                            source.resolve(&chunk, row, self.store.as_ref() as &dyn GraphStore)?;
-                        Ok((name.clone(), value))
-                    })
-                    .collect::<Result<_, OperatorError>>()?;
+                    .find(|(nom, v)| nom == "*" && !matches!(v, Value::Map(_) | Value::Null))
+                {
+                    return Err(OperatorError::TypeMismatch {
+                        expected: "a map, a node or a relationship to copy in SET".to_string(),
+                        found: valeur.type_name().to_string(),
+                    });
+                }
 
                 // Validate constraints before writing
                 //

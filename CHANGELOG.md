@@ -344,6 +344,16 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   tient pas dans l'emplacement de 512 octets où commence une chaîne de propriétés : elle
   commence maintenant dans une page. Les valeurs déjà perdues ne reviennent pas.
 
+### `SET b = a` copie les propriétés de `a` (obrain#552)
+
+- **Corrigé, Cypher et GQL** : `SET b = a` et `SET b += a`, où `a` est un nœud ou une relation,
+  n'écrivaient rien, sans erreur. Ils copient ses propriétés.
+- **Ajouté** : une carte peut porter des valeurs calculées, dans `SET` et dans `CREATE`
+  (`SET t += {n: t.n + 1}`, `CREATE (:T {m: {a: x}})`). Elle était refusée. Une valeur qui vaut
+  NULL retire la clé, comme `+= {cle: null}`.
+- **Changé** : `SET n = …` et `SET n += …` refusent ce qui n'est ni une carte ni une entité
+  (`SET n = 5`). Ils n'écrivaient rien. NULL n'écrit toujours rien.
+
 ### Un filtre reste au-dessus de la clause qui lie ses variables (obrain#528)
 
 - **Corrigé, optimiseur** : `MATCH p = … WHERE length(p) …` rendait presque toujours zéro
