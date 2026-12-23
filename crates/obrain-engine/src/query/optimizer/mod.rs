@@ -1534,6 +1534,7 @@ mod tests {
                     })),
                     path_alias: None,
                     path_mode: PathMode::Walk,
+                    backwards: false,
                 })),
             })),
         }));
@@ -1594,6 +1595,7 @@ mod tests {
                     })),
                     path_alias: None,
                     path_mode: PathMode::Walk,
+                    backwards: false,
                 })),
             })),
         }));
@@ -2725,6 +2727,7 @@ mod tests_filtres_empiles {
             input: Box::new(input),
             path_alias: (min != 1 || max != 1).then(|| "path".to_string()),
             path_mode: PathMode::Walk,
+            backwards: false,
         })
     }
 

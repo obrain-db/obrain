@@ -140,6 +140,9 @@ impl super::Planner {
             if is_variable_length && expand.edge_variable.is_some() {
                 expand_op = expand_op.with_edge_list_output();
             }
+            if expand.backwards {
+                expand_op = expand_op.with_backwards();
+            }
 
             // If a path alias is set, enable path length and detail output
             if needs_path_details {

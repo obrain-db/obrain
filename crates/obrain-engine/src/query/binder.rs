@@ -1396,6 +1396,7 @@ mod tests {
                 })),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             })),
         }));
 
@@ -1440,6 +1441,7 @@ mod tests {
                 })),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             })),
         }));
 
@@ -2259,6 +2261,7 @@ mod tests {
                 })),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             })),
         }));
 
@@ -3017,6 +3020,7 @@ mod tests_couverture_binder {
             input: boxed_scan("n"),
             path_alias: Some("p".into()),
             path_mode: PathMode::Trail,
+            backwards: false,
         }));
         assert_eq!(ctx.get("r").unwrap().data_type, LogicalType::Edge);
         assert!(ctx.get("m").unwrap().is_node);

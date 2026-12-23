@@ -1133,6 +1133,7 @@ mod tests_conflits {
             input: Box::new(entree),
             path_alias: None,
             path_mode: PathMode::Walk,
+            backwards: false,
         })
     }
 

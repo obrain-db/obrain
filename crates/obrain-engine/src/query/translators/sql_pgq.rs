@@ -408,6 +408,7 @@ impl SqlPgqTranslator {
                 Some(_) => PathMode::Walk,
                 None => PathMode::Trail,
             },
+            backwards: false,
         });
 
         // Add label filter on the target node if present

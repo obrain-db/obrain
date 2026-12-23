@@ -267,6 +267,8 @@ struct Motif {
     conditions: Vec<Condition>,
     /// Le nom de ses relations, sans leur rang.
     relation: &'static str,
+    /// Une relation de longueur variable a un nom aussi.
+    listes: bool,
 }
 
 /// Ce que la ligne d'avant porte : `u`, puis le rang de chaque nœud lié. Un `OPTIONAL MATCH` peut
@@ -395,7 +397,13 @@ impl Motif {
             sauts,
             conditions,
             relation,
+            listes: false,
         }
+    }
+
+    /// Chaque saut part-il d'où arrive le précédent ?
+    fn une_chaine(&self) -> bool {
+        self.sauts.windows(2).all(|s| s[0].vers == s[1].de)
     }
 
     /// Le motif et son `WHERE`, en Cypher. Chaque saut est une partie du motif.
@@ -427,7 +435,7 @@ impl Motif {
                 let _ = write!(texte, "{virgule}{}", noeud(saut.de));
             }
             let genre = saut.genre.map_or(String::new(), |g| format!(":{g}"));
-            let nom = if saut.longueur.is_empty() {
+            let nom = if saut.longueur.is_empty() || self.listes {
                 format!("{}{rang}", self.relation)
             } else {
                 String::new()
@@ -782,6 +790,100 @@ fn tirer_une_requete(alea: &mut Alea, g: &Graphe, longueurs: &[&'static str]) ->
     };
     attendues.sort();
     (requete, attendues)
+}
+
+/// Une requête qui rend, en un nombre chacun, les nœuds et les relations d'un chemin nommé et de
+/// chaque liste de relations, dans leur ordre ; et ce qu'elle doit rendre, si chaque saut est
+/// simple.
+fn tirer_un_chemin(
+    alea: &mut Alea,
+    g: &Graphe,
+    longueurs: &[&'static str],
+) -> (String, Option<Lignes>) {
+    let (avant, lignes, modele) = tirer_les_lignes(alea, g);
+    let motif = loop {
+        let motif = Motif::tirer(alea, g, &modele, longueurs, ("x", "r"));
+        if motif.une_chaine() {
+            break Motif {
+                listes: true,
+                ..motif
+            };
+        }
+    };
+    let simples = motif.sauts.iter().all(|saut| saut.longueur.is_empty());
+    let optionnel = !avant.is_empty() && !simples && alea.une_fois_sur(3);
+    let mot = if optionnel { "OPTIONAL MATCH" } else { "MATCH" };
+    let nombre = |liste: &str, lue: &str| format!("reduce(n = 0, e IN {liste} | n * 10 + e.{lue})");
+    let mut rendu = vec![
+        "length(p)".to_string(),
+        nombre("nodes(p)", "id"),
+        nombre("relationships(p)", "w"),
+    ];
+    for (rang, saut) in motif.sauts.iter().enumerate() {
+        rendu.push(if saut.longueur.is_empty() {
+            format!("r{rang}.w")
+        } else {
+            nombre(&format!("r{rang}"), "w")
+        });
+    }
+    let texte = motif.texte(g);
+    let requete = format!("{avant}{mot} p = {texte} RETURN {}", rendu.join(", "));
+    let attendues = simples.then(|| {
+        let en_un_nombre =
+            |chiffres: &[i64]| chiffres.iter().fold(0, |n, chiffre| n * 10 + chiffre);
+        let trouvees = lignes
+            .iter()
+            .flat_map(|ligne| motif.correspondances(g, ligne));
+        let mut attendues: Lignes = trouvees
+            .map(|trouvee| {
+                let (ids, poids) = trouvee.split_at(motif.noeuds.len());
+                let arrivees = motif.sauts.iter().map(|saut| saut.vers);
+                let chemin = std::iter::once(motif.sauts[0].de).chain(arrivees);
+                let ids: Vec<i64> = chemin.map(|rang| ids[rang].unwrap()).collect();
+                let chiffres: Vec<i64> = poids.iter().map(|w| w.unwrap()).collect();
+                let lus = [
+                    poids.len() as i64,
+                    en_un_nombre(&ids),
+                    en_un_nombre(&chiffres),
+                ];
+                lus.map(Some)
+                    .into_iter()
+                    .chain(poids.iter().copied())
+                    .collect()
+            })
+            .collect();
+        attendues.sort();
+        attendues
+    });
+    (requete, attendues)
+}
+
+/// Un chemin nommé et une liste de relations se lisent comme le motif est écrit, d'où qu'il parte.
+#[test]
+fn un_chemin_se_lit_dans_le_sens_ecrit() {
+    let _seul = seul();
+    let mut alea = Alea(18_900);
+    let mut oracles = 0;
+    for _ in 0..40 {
+        let graphe = Graphe::tirer(&mut alea);
+        for _ in 0..30 {
+            let longueurs = ["", "*1..2", "*0..2", "", "*1..3", "*2..2", "*1"];
+            let combien = [1, longueurs.len()][alea.moins_de(2)];
+            let (requete, attendues) = tirer_un_chemin(&mut alea, &graphe, &longueurs[..combien]);
+            regler(REGLAGES[0]);
+            let ecrites = graphe.jouer(&requete);
+            if let Some(attendues) = attendues {
+                oracles += 1;
+                assert_eq!(ecrites, attendues, "{}\n{requete}", graphe.creation);
+            }
+            for reglage in &REGLAGES[1..] {
+                regler(*reglage);
+                let (obtenues, creation) = (graphe.jouer(&requete), &graphe.creation);
+                assert_eq!(obtenues, ecrites, "{reglage:?}\n{creation}\n{requete}");
+            }
+        }
+    }
+    assert!(oracles > 300, "{oracles}");
 }
 
 #[test]

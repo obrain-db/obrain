@@ -58,6 +58,7 @@ fn expansion(from: &str, to: &str, input: LogicalOperator) -> LogicalOperator {
         input: Box::new(input),
         path_alias: None,
         path_mode: PathMode::Walk,
+        backwards: false,
     })
 }
 

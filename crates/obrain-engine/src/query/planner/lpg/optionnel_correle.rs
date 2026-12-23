@@ -321,8 +321,13 @@ impl super::Planner {
         ancre: Option<&str>,
     ) -> std::result::Result<OptionnelCorrele, &'static str> {
         let mut deja = self.noms_frais.borrow_mut();
-        let correle = Self::reancrer(droite, colonnes_gauche, scalaires, ancre, &deja)?;
+        let mut correle = Self::reancrer(droite, colonnes_gauche, scalaires, ancre, &deja)?;
         deja.extend(correle.renommees.iter().cloned());
+        if correle.retourne
+            && let Some(marqueur) = self.marqueur_segment.borrow().as_deref()
+        {
+            renommer_les_segments(&mut correle.sous_plan, marqueur);
+        }
         Ok(correle)
     }
 
@@ -472,6 +477,7 @@ impl super::Planner {
                             input: Box::new(plan),
                             path_alias: e.path_alias.clone(),
                             path_mode: e.path_mode,
+                            backwards: e.backwards,
                         });
                         if lie {
                             plan = filtrer(meme_noeud(&cible, &e.to_variable), plan);
@@ -499,12 +505,6 @@ impl super::Planner {
         while noeud != &depart {
             let saut = (sauts.iter().find(|e| &e.to_variable == noeud))
                 .ok_or("nœud qu'aucun saut n'atteint")?;
-            // Une liste d'arêtes, ou un chemin nommé, se lit depuis le départ : le
-            // retournement l'inverserait.
-            let un_saut = saut.min_hops == 1 && saut.max_hops == Some(1);
-            if saut.path_alias.is_some() || !(un_saut || saut.edge_variable.is_none()) {
-                return Err("chemin nommé, ou liste d'arêtes, à retourner");
-            }
             retournes.push(saut);
             noeud = &saut.from_variable;
         }
@@ -574,6 +574,7 @@ impl super::Planner {
                 input: Box::new(plan),
                 path_alias: e.path_alias.clone(),
                 path_mode: e.path_mode,
+                backwards: e.backwards != retourne,
             });
             if lie {
                 plan = filtrer(meme_noeud(&cible, vers), plan);
@@ -594,6 +595,38 @@ impl super::Planner {
             retourne: true,
             label_du_scan: scan.label.clone(),
         })
+    }
+}
+
+/// Chaque segment d'un chemin nommé prolonge celui que le plan parcourt avant lui, et le dernier
+/// porte le nom du chemin. Leurs noms suivent donc l'ordre du parcours, et non celui du motif.
+fn renommer_les_segments(plan: &mut LogicalOperator, marqueur: &str) {
+    // Du dernier parcouru au premier.
+    let mut segments: Vec<&mut String> = Vec::new();
+    let mut courant = plan;
+    loop {
+        courant = match courant {
+            LogicalOperator::Expand(ExpandOp {
+                path_alias, input, ..
+            }) => {
+                segments.extend(path_alias.as_mut());
+                input
+            }
+            LogicalOperator::Filter(filtre) => &mut filtre.input,
+            _ => break,
+        };
+    }
+    // Le chemin d'un segment, et son rang ; le dernier n'en écrit pas.
+    let lire = |nom: &str| match nom.split_once(marqueur) {
+        Some((chemin, rang)) => (chemin.to_string(), rang.parse().unwrap_or(usize::MAX)),
+        None => (nom.to_string(), usize::MAX),
+    };
+    let mut noms: Vec<String> = segments.iter().map(|nom| (**nom).clone()).collect();
+    noms.sort_by_key(|nom| lire(nom));
+    for segment in segments.into_iter().rev() {
+        let chemin = lire(segment).0;
+        let suivant = noms.iter().position(|nom| lire(nom).0 == chemin);
+        *segment = noms.remove(suivant.expect("un nom par segment"));
     }
 }
 
@@ -631,6 +664,7 @@ mod tests {
             input: Box::new(input),
             path_alias: None,
             path_mode: PathMode::Walk,
+            backwards: false,
         })
     }
 
@@ -919,6 +953,88 @@ mod tests {
         assert_eq!(c.renommees, vec!["_m__opt1"]);
     }
 
+    /// Un saut retourné le dit, pour que son chemin et sa liste de relations gardent l'ordre
+    /// écrit ; retourné deux fois, il ne l'est plus. Les segments d'un chemin prennent leurs noms
+    /// dans l'ordre du parcours.
+    #[test]
+    fn un_chemin_retourne_garde_ses_noms_et_son_sens() {
+        let nommer = |mut plan: LogicalOperator, alias: &str| {
+            if let LogicalOperator::Expand(e) = &mut plan {
+                e.path_alias = Some(alias.into());
+            }
+            plan
+        };
+        let lire = |plan: &LogicalOperator| {
+            let (mut lus, mut dessous) = (Vec::new(), plan);
+            while let LogicalOperator::Expand(e) = dessous {
+                lus.push((
+                    format!("{}{}", e.from_variable, e.to_variable),
+                    e.path_alias.clone().unwrap_or_default(),
+                    e.backwards,
+                ));
+                dessous = &e.input;
+            }
+            lus.reverse();
+            lus
+        };
+        let ecrit = |de: &str, alias: &str, rebours| (de.to_string(), alias.to_string(), rebours);
+        // p = (a)-->(b)-->(c)-->(d)
+        let sortant = ExpandDirection::Outgoing;
+        let plan = nommer(saut("a", "b", None, sortant, scan("a", None)), "p#0");
+        let plan = nommer(saut("b", "c", None, sortant, plan), "p#1");
+        let plan = nommer(saut("c", "d", None, sortant, plan), "p");
+        let depuis = |plan: &LogicalOperator, ancre: &str| {
+            let mut plan = reancrer(plan, &[ancre]).unwrap().sous_plan;
+            renommer_les_segments(&mut plan, "#");
+            plan
+        };
+        let mut de_d = depuis(&plan, "d");
+        assert_eq!(
+            lire(&de_d),
+            [
+                ecrit("dc", "p#0", true),
+                ecrit("cb", "p#1", true),
+                ecrit("ba", "p", true)
+            ]
+        );
+        assert_eq!(
+            lire(&depuis(&plan, "c")),
+            [
+                ecrit("cb", "p#0", true),
+                ecrit("ba", "p#1", true),
+                ecrit("cd", "p", false)
+            ]
+        );
+        // Déjà retourné, il repart d'ailleurs, d'un scan au lieu des lignes reçues.
+        fn feuille(plan: &mut LogicalOperator) -> &mut LogicalOperator {
+            match plan {
+                LogicalOperator::Expand(e) => feuille(&mut e.input),
+                autre => autre,
+            }
+        }
+        *feuille(&mut de_d) = scan("d", None);
+        assert_eq!(
+            lire(&depuis(&de_d, "b")),
+            [
+                ecrit("bc", "p#0", false),
+                ecrit("cd", "p#1", false),
+                ecrit("ba", "p", true)
+            ]
+        );
+        // Deux chemins, dont un à deux segments, ne s'échangent pas leurs noms.
+        let plan = nommer(saut("a", "b", None, sortant, scan("a", None)), "q#0");
+        let plan = nommer(saut("b", "c", None, sortant, plan), "q");
+        let plan = nommer(saut("c", "d", None, sortant, plan), "p");
+        assert_eq!(
+            lire(&depuis(&plan, "d")),
+            [
+                ecrit("dc", "p", true),
+                ecrit("cb", "q#0", true),
+                ecrit("ba", "q", true)
+            ]
+        );
+    }
+
     #[test]
     fn les_formes_non_couvertes_sont_refusees_avec_leur_raison() {
         let simple = saut(
@@ -948,20 +1064,6 @@ mod tests {
             .unwrap_err(),
             "variable liée portée par une colonne scalaire"
         );
-        // Une liste d'arêtes ou un chemin nommé à retourner : refusés ; ancrés au
-        // départ : gardés.
-        let refus = "chemin nommé, ou liste d'arêtes, à retourner";
-        let mut liste = simple.clone();
-        let mut chemin = saut("a", "b", None, ExpandDirection::Outgoing, scan("a", None));
-        if let (LogicalOperator::Expand(l), LogicalOperator::Expand(c)) = (&mut liste, &mut chemin)
-        {
-            l.max_hops = Some(3);
-            c.path_alias = Some("p".into());
-        }
-        for motif in [liste, chemin] {
-            assert_eq!(reancrer(&motif, &["b"]).unwrap_err(), refus);
-            assert!(reancrer(&motif, &["a"]).is_ok());
-        }
         // Nœud répété, saut orphelin, scan chaîné, filtre étranger, autre opérateur.
         let boucle = saut("b", "a", None, ExpandDirection::Outgoing, simple.clone());
         assert_eq!(

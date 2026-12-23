@@ -1597,6 +1597,9 @@ pub struct ExpandOp {
     pub path_alias: Option<String>,
     /// Path traversal mode (WALK, TRAIL, SIMPLE, ACYCLIC).
     pub path_mode: PathMode,
+    /// The pattern is written from `to_variable` to `from_variable`: the list of relationships
+    /// and the named path are given in that order.
+    pub backwards: bool,
 }
 
 impl ExpandOp {
@@ -3646,6 +3649,7 @@ mod tests_couverture_plan {
             input: boxed_scan("a"),
             path_alias: None,
             path_mode: PathMode::Walk,
+            backwards: false,
         })
     }
 
@@ -4077,6 +4081,7 @@ mod tests_couverture_plan {
                             input: Box::new(scan("n", Some("Person"))),
                             path_alias: None,
                             path_mode: PathMode::Walk,
+                            backwards: false,
                         })),
                     })),
                 })),

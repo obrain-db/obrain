@@ -775,6 +775,7 @@ mod tests {
             input: Box::new(LogicalOperator::Empty),
             path_alias: None,
             path_mode: PathMode::Walk,
+            backwards: false,
         };
         let cost = model.expand_cost(&expand, 1000.0);
 
@@ -803,6 +804,7 @@ mod tests {
             input: Box::new(LogicalOperator::Empty),
             path_alias: None,
             path_mode: PathMode::Walk,
+            backwards: false,
         };
         let cost_knows = model.expand_cost(&knows_out, 1000.0);
 
@@ -819,6 +821,7 @@ mod tests {
             input: Box::new(LogicalOperator::Empty),
             path_alias: None,
             path_mode: PathMode::Walk,
+            backwards: false,
         };
         let cost_works = model.expand_cost(&works_out, 1000.0);
 
@@ -841,6 +844,7 @@ mod tests {
             input: Box::new(LogicalOperator::Empty),
             path_alias: None,
             path_mode: PathMode::Walk,
+            backwards: false,
         };
         let cost_works_in = model.expand_cost(&works_in, 1000.0);
 
@@ -866,6 +870,7 @@ mod tests {
             input: Box::new(LogicalOperator::Empty),
             path_alias: None,
             path_mode: PathMode::Walk,
+            backwards: false,
         };
         let cost_unknown = model.expand_cost(&expand, 1000.0);
 
@@ -882,6 +887,7 @@ mod tests {
             input: Box::new(LogicalOperator::Empty),
             path_alias: None,
             path_mode: PathMode::Walk,
+            backwards: false,
         };
         let cost_no_type = model.expand_cost(&expand_no_type, 1000.0);
 
@@ -1326,6 +1332,7 @@ mod tests {
             input: Box::new(LogicalOperator::Empty),
             path_alias: None,
             path_mode: PathMode::Walk,
+            backwards: false,
         };
         let multi_cost = model.expand_cost(&multi_expand, 100.0);
 
@@ -1342,6 +1349,7 @@ mod tests {
             input: Box::new(LogicalOperator::Empty),
             path_alias: None,
             path_mode: PathMode::Walk,
+            backwards: false,
         };
         let single_cost = model.expand_cost(&single_expand, 100.0);
 

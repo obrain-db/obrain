@@ -521,6 +521,7 @@ impl GremlinTranslator {
                     input: Box::new(plan),
                     path_alias: None,
                     path_mode: PathMode::Walk,
+                    backwards: false,
                 });
 
                 // Filter by edge IDs if specified
@@ -575,6 +576,7 @@ impl GremlinTranslator {
                     input: Box::new(input),
                     path_alias: None,
                     path_mode: PathMode::Walk,
+                    backwards: false,
                 });
                 Ok((plan, Some(target_var)))
             }
@@ -593,6 +595,7 @@ impl GremlinTranslator {
                     input: Box::new(input),
                     path_alias: None,
                     path_mode: PathMode::Walk,
+                    backwards: false,
                 });
                 Ok((plan, Some(target_var)))
             }
@@ -611,6 +614,7 @@ impl GremlinTranslator {
                     input: Box::new(input),
                     path_alias: None,
                     path_mode: PathMode::Walk,
+                    backwards: false,
                 });
                 Ok((plan, Some(target_var)))
             }
@@ -630,6 +634,7 @@ impl GremlinTranslator {
                     input: Box::new(input),
                     path_alias: None,
                     path_mode: PathMode::Walk,
+                    backwards: false,
                 });
                 Ok((plan, Some(edge_var)))
             }
@@ -649,6 +654,7 @@ impl GremlinTranslator {
                     input: Box::new(input),
                     path_alias: None,
                     path_mode: PathMode::Walk,
+                    backwards: false,
                 });
                 Ok((plan, Some(edge_var)))
             }
@@ -668,6 +674,7 @@ impl GremlinTranslator {
                     input: Box::new(input),
                     path_alias: None,
                     path_mode: PathMode::Walk,
+                    backwards: false,
                 });
                 Ok((plan, Some(edge_var)))
             }
@@ -1769,6 +1776,7 @@ impl GremlinTranslator {
                         })),
                         path_alias: None,
                         path_mode: PathMode::Walk,
+                        backwards: false,
                     });
                     predicates.push(LogicalExpression::ExistsSubquery(Box::new(expand)));
                 }

@@ -1579,6 +1579,7 @@ mod tests {
             })),
             path_alias: None,
             path_mode: PathMode::Walk,
+            backwards: false,
         });
 
         let cardinality = estimator.estimate(&expand);
@@ -1608,6 +1609,7 @@ mod tests {
             })),
             path_alias: None,
             path_mode: PathMode::Walk,
+            backwards: false,
         });
 
         let cardinality = estimator.estimate(&expand);
@@ -1637,6 +1639,7 @@ mod tests {
             })),
             path_alias: None,
             path_mode: PathMode::Walk,
+            backwards: false,
         });
 
         let cardinality = estimator.estimate(&expand);
@@ -1926,6 +1929,7 @@ mod tests {
             })),
             path_alias: None,
             path_mode: PathMode::Walk,
+            backwards: false,
         });
 
         let cardinality = estimator.estimate(&expand);

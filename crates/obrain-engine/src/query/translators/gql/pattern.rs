@@ -919,6 +919,7 @@ impl GqlTranslator {
             } else {
                 walk.path_mode
             },
+            backwards: false,
         });
 
         if let Some(ref bound_variable) = closes_on {

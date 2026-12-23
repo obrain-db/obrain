@@ -405,6 +405,11 @@ impl super::Planner {
         autour: &Autour<'_>,
     ) -> Option<Lo> {
         let motif = &situation.motif;
+        // Un chemin nommé se prolonge par l'un de ses bouts : ses segments se suivent.
+        let nommes = motif.pas.iter().filter(|p| p.saut.path_alias.is_some());
+        if nommes.count() > 1 {
+            return None;
+        }
         let force = self.reglage().force();
         let ordre = motif.depuis(depart);
         // Chaque saut, dans le sens où on le fait.
@@ -1036,6 +1041,7 @@ impl super::Planner {
                 input: Box::new(nu),
                 path_alias: saut.path_alias.clone(),
                 path_mode: saut.path_mode,
+                backwards: saut.backwards,
             });
         }
         for conjoint in dedans {

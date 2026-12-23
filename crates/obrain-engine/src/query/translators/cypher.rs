@@ -1553,6 +1553,7 @@ impl CypherTranslator {
             } else {
                 PathMode::Walk
             },
+            backwards: false,
         });
 
         if let Some(bound_variable) = &closes_on {

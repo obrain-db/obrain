@@ -1750,6 +1750,7 @@ mod tests {
                 })),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             })),
         }));
 
@@ -1798,6 +1799,7 @@ mod tests {
                 })),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             })),
         }));
 
@@ -2587,6 +2589,7 @@ mod tests {
                 })),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             })),
         }));
 
@@ -2841,6 +2844,7 @@ mod tests {
                 })),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             })),
         }));
 
@@ -2884,6 +2888,7 @@ mod tests {
                 })),
                 path_alias: Some("p".to_string()),
                 path_mode: PathMode::Walk,
+                backwards: false,
             })),
         }));
 
@@ -2928,6 +2933,7 @@ mod tests {
                 })),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             })),
         }));
 
@@ -2971,6 +2977,7 @@ mod tests {
                 })),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             })),
         }));
 
@@ -3046,8 +3053,11 @@ mod tests {
                     })),
                     path_alias: None,
                     path_mode: PathMode::Walk,
+                    backwards: false,
                 })),
                 path_alias: None,
+
+                backwards: false,
                 path_mode: PathMode::Walk,
             })),
         }));

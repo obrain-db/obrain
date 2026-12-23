@@ -2092,6 +2092,7 @@ mod tests_couverture_processor {
                 input: filtre_sur_p(),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             }),
             LogicalOperator::Distinct(DistinctOp {
                 input: filtre_sur_p(),
@@ -2741,6 +2742,7 @@ mod tests_couverture_processor {
                 input: filtre_indexe(),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             }),
             LogicalOperator::NodeScan(NodeScanOp {
                 variable: "m".into(),

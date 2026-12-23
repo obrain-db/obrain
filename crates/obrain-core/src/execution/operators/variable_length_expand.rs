@@ -126,6 +126,8 @@ pub struct VariableLengthExpandOperator {
     /// Sans ce drapeau, le filtre d'unicite entre relation simple et
     /// longueur variable recevait un EdgeId et eliminait toutes les lignes.
     output_edge_list: bool,
+    /// Voir [`Self::with_backwards`].
+    backwards: bool,
     /// Contexte de session — registre multi-store (aretes inter-bases V2).
     session_context: SessionContext,
     /// (V4) Bases internees du parcours : indice 0 = primaire. VIDE tant
@@ -341,6 +343,7 @@ impl VariableLengthExpandOperator {
             viewing_epoch: None,
             read_only: false,
             output_edge_list: false,
+            backwards: false,
             session_context: SessionContext::default(),
             bases: parking_lot::Mutex::new(Vec::new()),
             input_rows: None,
@@ -423,6 +426,15 @@ impl VariableLengthExpandOperator {
     #[must_use]
     pub fn with_edge_list_output(mut self) -> Self {
         self.output_edge_list = true;
+        self
+    }
+
+    /// The pattern is written from the target to the source: `(a)-[r*1..3]->(b)`, walked from
+    /// `b`. The edge list and the path are given in the written order, from the target; a path
+    /// prefix, which then starts at the source, follows them.
+    #[must_use]
+    pub fn with_backwards(mut self) -> Self {
+        self.backwards = true;
         self
     }
 
@@ -995,9 +1007,12 @@ impl VariableLengthExpandOperator {
         else {
             return true;
         };
-        // Le noeud source du segment est le dernier du prefixe : on ne le repete pas.
+        // Le noeud source du segment est un bout du prefixe : on ne le repete pas.
         let mut noeuds: Vec<Option<(String, u64)>> =
             prefixe_noeuds.iter().map(cle_valeur).collect();
+        if self.backwards {
+            noeuds.reverse();
+        }
         noeuds.extend(
             rang.path_nodes
                 .as_deref()
@@ -1221,7 +1236,7 @@ impl Operator for VariableLengthExpandOperator {
                 if self.output_edge_list {
                     // Liste des aretes du chemin (ids bruts, base primaire —
                     // meme limitation documentee que `path_edges` en V4).
-                    let liste: Vec<Value> = out_row
+                    let mut liste: Vec<Value> = out_row
                         .path_edges
                         .as_deref()
                         .unwrap_or(&[])
@@ -1229,6 +1244,9 @@ impl Operator for VariableLengthExpandOperator {
                         .enumerate()
                         .map(|(k, a)| self.arete_liste_valeur(*a, out_row.path_nodes.as_deref(), k))
                         .collect::<Result<Vec<Value>, OperatorError>>()?;
+                    if self.backwards {
+                        liste.reverse();
+                    }
                     col.push_value(Value::List(liste.into()));
                 } else {
                     match out_row.edge_id {
@@ -1285,7 +1303,8 @@ impl Operator for VariableLengthExpandOperator {
 
             // (obrain#189) Chemin deja parcouru par les expansions precedentes
             // du motif nomme (vide si aucun prefixe n'est configure) : sa
-            // longueur s'ajoute, ses noeuds/aretes precedent ceux du segment.
+            // longueur s'ajoute, ses noeuds/aretes precedent ceux du segment, ou
+            // les suivent si celui-ci est parcouru a rebours.
             let prefixe = self
                 .path_prefix_column
                 .and_then(|c| match input_row.columns.get(c) {
@@ -1312,10 +1331,18 @@ impl Operator for VariableLengthExpandOperator {
                 let noeuds_segment = out_row.path_nodes.as_deref().unwrap_or(&[]);
                 let aretes_segment = out_row.path_edges.as_deref().unwrap_or(&[]);
 
+                // À rebours, le chemin se construit à l'envers, puis se retourne.
+                let prefixe_dans_le_sens = |liste: &[Value]| -> Vec<Value> {
+                    if self.backwards {
+                        liste.iter().rev().cloned().collect()
+                    } else {
+                        liste.to_vec()
+                    }
+                };
                 // Le segment part de la source, qui est le dernier noeud du prefixe :
                 // on ne la repete pas. Distant = Map hydratée, primaire = Int64.
                 let mut nodes: Vec<obrain_common::types::Value> = match prefixe {
-                    Some((prefixe_noeuds, _)) => prefixe_noeuds.iter().cloned().collect(),
+                    Some((prefixe_noeuds, _)) => prefixe_dans_le_sens(prefixe_noeuds),
                     None => Vec::with_capacity(noeuds_segment.len()),
                 };
                 let debut_noeuds = usize::from(prefixe.is_some());
@@ -1323,7 +1350,7 @@ impl Operator for VariableLengthExpandOperator {
                     nodes.push(self.valeur_noeud(*n)?);
                 }
                 let mut edges: Vec<obrain_common::types::Value> = match prefixe {
-                    Some((_, prefixe_aretes)) => prefixe_aretes.iter().cloned().collect(),
+                    Some((_, prefixe_aretes)) => prefixe_dans_le_sens(prefixe_aretes),
                     None => Vec::with_capacity(aretes_segment.len()),
                 };
                 for (k, a) in aretes_segment.iter().enumerate() {
@@ -1334,6 +1361,10 @@ impl Operator for VariableLengthExpandOperator {
                     )?);
                 }
 
+                if self.backwards {
+                    nodes.reverse();
+                    edges.reverse();
+                }
                 let nodes: Arc<[obrain_common::types::Value]> = nodes.into();
                 let edges: Arc<[obrain_common::types::Value]> = edges.into();
 
