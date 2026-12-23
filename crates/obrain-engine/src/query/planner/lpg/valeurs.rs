@@ -609,7 +609,6 @@ mod tests {
             ("UNWIND $l AS x MATCH (p)-[x]->() RETURN p", &["x"]),
             ("MATCH ()-[r]->() OPTIONAL MATCH (r)-->(p) RETURN p", &["r"]),
             ("MATCH c = (:P)-->(:P) MATCH (c)-->(p) RETURN p", &["c"]),
-            ("MATCH (:P)-[r*1..2]->(:P) MATCH (r)-->(p) RETURN p", &["r"]),
             (
                 "MATCH (a), (b) MATCH c = shortestPath((a)-[*]->(b)) MATCH (c)-->(p) RETURN p",
                 &["c"],
@@ -617,5 +616,9 @@ mod tests {
         ] {
             assert_eq!(tries(&cypher(requete).suspects), attendus, "{requete}");
         }
+        // Une liste de relations n'est pas un nœud : la requête est refusée avant d'en arriver là.
+        let refus = cypher::translate("MATCH (:P)-[r*1..2]->(:P) MATCH (r)-->(p) RETURN p");
+        let refus = refus.unwrap_err().to_string();
+        assert!(refus.contains("liée à une liste d'arêtes"), "{refus}");
     }
 }

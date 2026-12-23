@@ -950,7 +950,7 @@ impl GqlTranslator {
                 for edge in &path.edges {
                     if let Some(v) = &edge.variable {
                         let genre = if donne_une_liste(edge) {
-                            VariableKind::Other
+                            VariableKind::EdgeList
                         } else {
                             VariableKind::Edge
                         };

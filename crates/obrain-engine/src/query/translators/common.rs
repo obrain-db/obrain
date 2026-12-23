@@ -743,6 +743,24 @@ pub(crate) fn expression_kind(
         LogicalExpression::Variable(name) => {
             entree.get(name).copied().unwrap_or(VariableKind::Other)
         }
+        // `liste + liste`, ou `liste + élément`, garde le genre que les deux côtés partagent.
+        LogicalExpression::Binary {
+            left,
+            op: BinaryOp::Add,
+            right,
+        } => {
+            let genres = [left, right].map(|cote| expression_kind(cote, entree));
+            let vide = |cote: &LogicalExpression| matches!(cote, LogicalExpression::List(elements) if elements.is_empty());
+            let partage = |liste: VariableKind, autre: VariableKind, cote: &LogicalExpression| {
+                matches!(liste, VariableKind::NodeList | VariableKind::EdgeList)
+                    && (autre == liste || autre == liste.element() || vide(cote))
+            };
+            match genres {
+                [liste, autre] if partage(liste, autre, right) => liste,
+                [autre, liste] if partage(liste, autre, left) => liste,
+                _ => VariableKind::Scalar,
+            }
+        }
         // NULL est lié sans être d'aucun genre.
         LogicalExpression::Literal(obrain_common::types::Value::Null) => VariableKind::Other,
         LogicalExpression::Literal(_)
@@ -917,16 +935,12 @@ fn collect_visible_variables(op: &LogicalOperator, vars: &mut HashMap<String, Va
             vars.insert(expand.to_variable.clone(), VariableKind::Node);
             if let Some(edge) = &expand.edge_variable {
                 // Sur plusieurs sauts, la variable d'arête est une LISTE.
-                vars.insert(
-                    edge.clone(),
-                    if expand.une_seule_relation() {
-                        VariableKind::Edge
-                    } else {
-                        // Une liste d'arêtes en Cypher, mais la colonne porte
-                        // aujourd'hui la DERNIÈRE arête : genre non prouvé.
-                        VariableKind::Other
-                    },
-                );
+                let genre = if expand.une_seule_relation() {
+                    VariableKind::Edge
+                } else {
+                    VariableKind::EdgeList
+                };
+                vars.insert(edge.clone(), genre);
             }
             if let Some(alias) = &expand.path_alias {
                 vars.insert(alias.clone(), VariableKind::Other);
@@ -1580,6 +1594,40 @@ mod tests_couverture_helpers {
             expression_kind(&tranche_sur_scalaire, &entree),
             VariableKind::Other
         );
+    }
+
+    /// Une réunion garde le genre que ses deux côtés partagent, et aucun s'ils en diffèrent.
+    #[test]
+    fn expression_kind_reunion_de_listes() {
+        use VariableKind::{Edge, EdgeList, Node, NodeList, Scalar};
+        let entree = genres(&[
+            ("ns", NodeList),
+            ("n", Node),
+            ("rs", EdgeList),
+            ("r", Edge),
+            ("v", Scalar),
+        ]);
+        let vide = || LogicalExpression::List(Vec::new());
+        for (gauche, droite, genre) in [
+            (var("ns"), var("ns"), NodeList),
+            (var("ns"), var("n"), NodeList),
+            (var("n"), var("ns"), NodeList),
+            (vide(), var("ns"), NodeList),
+            (var("rs"), var("r"), EdgeList),
+            (var("rs"), vide(), EdgeList),
+            (var("ns"), var("rs"), Scalar),
+            (var("ns"), var("r"), Scalar),
+            (var("ns"), var("inconnue"), Scalar),
+            (var("v"), var("n"), Scalar),
+            (vide(), vide(), Scalar),
+        ] {
+            let somme = LogicalExpression::Binary {
+                left: Box::new(gauche),
+                op: BinaryOp::Add,
+                right: Box::new(droite),
+            };
+            assert_eq!(expression_kind(&somme, &entree), genre, "{somme:?}");
+        }
     }
 
     // --- wrap_* : chaque enveloppe porte la bonne variante ---

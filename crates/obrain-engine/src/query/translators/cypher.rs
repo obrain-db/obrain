@@ -775,7 +775,7 @@ impl CypherTranslator {
                 for rel in &path.chain {
                     if let Some(v) = &rel.variable {
                         let kind = if donne_une_liste(rel) {
-                            VariableKind::Other
+                            VariableKind::EdgeList
                         } else {
                             VariableKind::Edge
                         };
@@ -2998,7 +2998,7 @@ impl CypherTranslator {
                 accumulator: accumulator.clone(),
                 initial: Box::new(self.translate_expression(initial)?),
                 variable: variable.clone(),
-                list: Box::new(self.translate_expression(list)?),
+                list: Box::new(self.etiquette_genre_liste(self.translate_expression(list)?)),
                 expression: Box::new(self.translate_expression(expression)?),
             }),
             ast::Expression::Exists(inner_query) => {
