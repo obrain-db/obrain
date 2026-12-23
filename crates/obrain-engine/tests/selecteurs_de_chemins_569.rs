@@ -182,7 +182,7 @@ fn un_filtre_sur_les_bouts_passe_avant_la_recherche() {
     }
     // Le choix précède le filtre : le plus court chemin est de longueur 2, celui de 3 est écarté.
     let trop_long = motif.replace("length(p) = 2", "length(p) = 3");
-    assert!(gql(&db, &trop_long).is_empty());
+    assert_eq!(gql(&db, &trop_long), [""; 0]);
 }
 
 /// Ce qu'un préfixe ne sait pas suivre est refusé. `ANY` était laissé de côté, sans erreur.

@@ -416,7 +416,7 @@ fn sans_entite(nom: &str) -> Ex {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cypher"))]
 mod tests {
     use super::*;
     use crate::query::translators::{cypher, gql};
