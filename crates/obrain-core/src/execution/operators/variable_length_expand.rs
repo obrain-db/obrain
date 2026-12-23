@@ -159,6 +159,8 @@ pub struct VariableLengthExpandOperator {
     /// par les expansions precedentes du meme motif nomme : voir
     /// `with_path_prefix`.
     path_prefix_column: Option<usize>,
+    /// See [`Self::with_path_suffix`].
+    path_suffix_column: Option<usize>,
     /// Distances (en sauts, sens inverse) de chaque noeud a une cible, par
     /// cible distincte. Calculees paresseusement, bornees par `max_hops`.
     reach_cache: HashMap<NodeId, Arc<HashMap<NodeId, u32>>>,
@@ -356,6 +358,7 @@ impl VariableLengthExpandOperator {
             path_mode: PathMode::Walk,
             target_column: None,
             path_prefix_column: None,
+            path_suffix_column: None,
             reach_cache: HashMap::new(),
             chemins_par_source: HashMap::new(),
             lignes_en_cache: 0,
@@ -398,6 +401,15 @@ impl VariableLengthExpandOperator {
         self
     }
 
+    /// The input column with the part of the path, already walked, that is written after this
+    /// segment: `p = (a)-[:A]->(b)-[:B]->(c)`, walked from `c`. It can have a prefix too, when both
+    /// ends were reached first.
+    #[must_use]
+    pub fn with_path_suffix(mut self, column: usize) -> Self {
+        self.path_suffix_column = Some(column);
+        self
+    }
+
     /// Fait échouer la requête quand une seule ligne d'entrée énumère plus de `limit` chemins.
     ///
     /// Sans borne haute, le nombre de chemins peut croître comme une exponentielle (TRAIL), ou
@@ -430,8 +442,7 @@ impl VariableLengthExpandOperator {
     }
 
     /// The pattern is written from the target to the source: `(a)-[r*1..3]->(b)`, walked from
-    /// `b`. The edge list and the path are given in the written order, from the target; a path
-    /// prefix, which then starts at the source, follows them.
+    /// `b`. The edge list and the path are given in the written order, from the target.
     #[must_use]
     pub fn with_backwards(mut self) -> Self {
         self.backwards = true;
@@ -990,46 +1001,75 @@ impl VariableLengthExpandOperator {
         self.valeur_arete(a, avant, apres)
     }
 
-    /// (obrain#189) Le chemin COMPOSE (prefixe ++ segment) respecte-t-il le mode
+    /// Aucun autre segment du chemin n'est encore parcouru.
+    fn segment_seul(&self) -> bool {
+        self.path_prefix_column.is_none() && self.path_suffix_column.is_none()
+    }
+
+    /// Les morceaux du chemin nommé que ce segment touche, déjà parcourus : celui qui s'écrit
+    /// avant lui, puis celui qui le suit ; de chacun, les nœuds et les relations.
+    fn autour<'l>(&self, ligne: &'l InputRow) -> [Option<(&'l [Value], &'l [Value])>; 2] {
+        [self.path_prefix_column, self.path_suffix_column].map(|colonne| {
+            match ligne.columns.get(colonne?) {
+                Some(ColumnValue::Value(Value::Path { nodes, edges })) => {
+                    Some((&**nodes, &**edges))
+                }
+                _ => None,
+            }
+        })
+    }
+
+    /// Le chemin que font ce segment et ceux qui le touchent, tel qu'il s'écrit : ses nœuds, puis
+    /// ses relations. Deux morceaux voisins ont un nœud en commun, qu'on ne répète pas.
+    fn composer<T, E>(
+        &self,
+        [avant, apres]: [Option<(&[Value], &[Value])>; 2],
+        segment: &OutputRow,
+        ecrit: impl Fn(&Value) -> T,
+        noeud: impl Fn(NoeudM) -> Result<T, E>,
+        arete: impl Fn(AreteM, Option<NoeudM>, Option<NoeudM>) -> Result<T, E>,
+    ) -> Result<(Vec<T>, Vec<T>), E> {
+        let du_segment = segment.path_nodes.as_deref().unwrap_or(&[]);
+        let parcourues = segment.path_edges.as_deref().unwrap_or(&[]);
+        let rang = |k: usize, combien: usize| if self.backwards { combien - 1 - k } else { k };
+
+        let (debut_noeuds, debut_aretes) = avant.unwrap_or((&[], &[]));
+        let mut noeuds: Vec<T> = debut_noeuds.iter().map(&ecrit).collect();
+        for k in usize::from(avant.is_some())..du_segment.len() {
+            noeuds.push(noeud(du_segment[rang(k, du_segment.len())])?);
+        }
+        let mut aretes: Vec<T> = debut_aretes.iter().map(&ecrit).collect();
+        for k in 0..parcourues.len() {
+            let k = rang(k, parcourues.len());
+            let bouts = (du_segment.get(k).copied(), du_segment.get(k + 1).copied());
+            aretes.push(arete(parcourues[k], bouts.0, bouts.1)?);
+        }
+        if let Some((fin_noeuds, fin_aretes)) = apres {
+            noeuds.extend(fin_noeuds.iter().skip(1).map(&ecrit));
+            aretes.extend(fin_aretes.iter().map(&ecrit));
+        }
+        Ok((noeuds, aretes))
+    }
+
+    /// (obrain#189) Le chemin COMPOSE (avec les segments voisins) respecte-t-il le mode
     /// de parcours ? Chaque segment est verifie seul par `is_expansion_allowed` ;
     /// une violation entre deux segments (noeud revisite en ACYCLIC, arete reprise
     /// en TRAIL) ne l'est pas. Le contrôle porte sur les CLÉS (base, id) de tout le
     /// chemin : deux éléments de bases distinctes de même identifiant brut ne sont
     /// jamais confondus. Une clé absente (`Null`) n'est pas comparée.
     fn chemin_compose_respecte_mode(&self, input_row: &InputRow, rang: &OutputRow) -> bool {
-        let Some(colonne) = self.path_prefix_column else {
+        let autour = self.autour(input_row);
+        if autour == [None, None] {
             return true;
-        };
-        let Some(ColumnValue::Value(Value::Path {
-            nodes: prefixe_noeuds,
-            edges: prefixe_aretes,
-        })) = input_row.columns.get(colonne)
-        else {
-            return true;
-        };
-        // Le noeud source du segment est un bout du prefixe : on ne le repete pas.
-        let mut noeuds: Vec<Option<(String, u64)>> =
-            prefixe_noeuds.iter().map(cle_valeur).collect();
-        if self.backwards {
-            noeuds.reverse();
         }
-        noeuds.extend(
-            rang.path_nodes
-                .as_deref()
-                .unwrap_or(&[])
-                .iter()
-                .skip(1)
-                .map(|n| Some(self.cle_noeud(*n))),
+        let compose = self.composer::<_, std::convert::Infallible>(
+            autour,
+            rang,
+            cle_valeur,
+            |n| Ok(Some(self.cle_noeud(n))),
+            |a, _, _| Ok(Some(self.cle_arete(a))),
         );
-        let mut aretes: Vec<Option<(String, u64)>> =
-            prefixe_aretes.iter().map(cle_valeur).collect();
-        aretes.extend(
-            rang.path_edges
-                .as_deref()
-                .unwrap_or(&[])
-                .iter()
-                .map(|a| Some(self.cle_arete(*a))),
-        );
+        let Ok((noeuds, aretes)) = compose;
         let sans_doublon = |v: &[Option<(String, u64)>]| {
             let mut vus = std::collections::HashSet::new();
             v.iter().flatten().all(|cle| vus.insert(cle))
@@ -1050,10 +1090,10 @@ impl VariableLengthExpandOperator {
         }
     }
 
-    /// Filtre les chemins d'une ligne d'entree selon le mode, quand un prefixe
-    /// compose est configure. Sans prefixe ou en WALK : identite (aucun cout).
+    /// Filtre les chemins d'une ligne d'entree selon le mode, quand le segment
+    /// en prolonge d'autres. Seul ou en WALK : identite (aucun cout).
     fn filtrer_par_mode(&self, idx: usize, rangs: Vec<OutputRow>) -> Vec<OutputRow> {
-        if self.path_prefix_column.is_none() || self.path_mode == PathMode::Walk {
+        if self.segment_seul() || self.path_mode == PathMode::Walk {
             return rangs;
         }
         let Some(input_row) = self.input_rows.as_ref().and_then(|r| r.get(idx)) else {
@@ -1083,8 +1123,8 @@ impl VariableLengthExpandOperator {
             ..r.clone()
         });
         // (#189 revue 4) Chemin chaud : pas de Vec intermédiaire
-        // quand le filtrage par mode est un no-op (pas de préfixe ou Walk).
-        if self.path_prefix_column.is_none() || self.path_mode == PathMode::Walk {
+        // quand le filtrage par mode est un no-op (segment seul ou Walk).
+        if self.segment_seul() || self.path_mode == PathMode::Walk {
             self.output_buffer.extend(copies);
         } else {
             let copies = copies.collect();
@@ -1301,70 +1341,35 @@ impl Operator for VariableLengthExpandOperator {
                 }
             }
 
-            // (obrain#189) Chemin deja parcouru par les expansions precedentes
-            // du motif nomme (vide si aucun prefixe n'est configure) : sa
-            // longueur s'ajoute, ses noeuds/aretes precedent ceux du segment, ou
-            // les suivent si celui-ci est parcouru a rebours.
-            let prefixe = self
-                .path_prefix_column
-                .and_then(|c| match input_row.columns.get(c) {
-                    Some(ColumnValue::Value(obrain_common::types::Value::Path {
-                        nodes,
-                        edges,
-                    })) => Some((nodes, edges)),
-                    _ => None,
-                });
+            // (obrain#189) Les segments du motif nomme deja parcourus : leur longueur
+            // s'ajoute, leurs noeuds et leurs aretes precedent ceux du segment, ou les suivent.
+            let autour = self.autour(input_row);
 
             // Add path length column if requested
             if self.output_path_length
                 && let Some(col) = chunk.column_mut(num_input_cols + 2)
             {
-                let prefixe_aretes = prefixe.map_or(0, |(_, aretes)| aretes.len());
+                let voisines: usize = autour
+                    .iter()
+                    .flatten()
+                    .map(|(_, aretes)| aretes.len())
+                    .sum();
                 col.push_value(obrain_common::types::Value::Int64(
-                    i64::from(out_row.path_length) + prefixe_aretes as i64,
+                    i64::from(out_row.path_length) + voisines as i64,
                 ));
             }
 
             // Add path detail columns if requested
             if self.output_path_detail {
                 let base = num_input_cols + 2 + usize::from(self.output_path_length);
-                let noeuds_segment = out_row.path_nodes.as_deref().unwrap_or(&[]);
-                let aretes_segment = out_row.path_edges.as_deref().unwrap_or(&[]);
-
-                // À rebours, le chemin se construit à l'envers, puis se retourne.
-                let prefixe_dans_le_sens = |liste: &[Value]| -> Vec<Value> {
-                    if self.backwards {
-                        liste.iter().rev().cloned().collect()
-                    } else {
-                        liste.to_vec()
-                    }
-                };
-                // Le segment part de la source, qui est le dernier noeud du prefixe :
-                // on ne la repete pas. Distant = Map hydratée, primaire = Int64.
-                let mut nodes: Vec<obrain_common::types::Value> = match prefixe {
-                    Some((prefixe_noeuds, _)) => prefixe_dans_le_sens(prefixe_noeuds),
-                    None => Vec::with_capacity(noeuds_segment.len()),
-                };
-                let debut_noeuds = usize::from(prefixe.is_some());
-                for n in noeuds_segment.iter().skip(debut_noeuds) {
-                    nodes.push(self.valeur_noeud(*n)?);
-                }
-                let mut edges: Vec<obrain_common::types::Value> = match prefixe {
-                    Some((_, prefixe_aretes)) => prefixe_dans_le_sens(prefixe_aretes),
-                    None => Vec::with_capacity(aretes_segment.len()),
-                };
-                for (k, a) in aretes_segment.iter().enumerate() {
-                    edges.push(self.valeur_arete(
-                        *a,
-                        noeuds_segment.get(k).copied(),
-                        noeuds_segment.get(k + 1).copied(),
-                    )?);
-                }
-
-                if self.backwards {
-                    nodes.reverse();
-                    edges.reverse();
-                }
+                // Distant = Map hydratée, primaire = Int64.
+                let (nodes, edges) = self.composer(
+                    autour,
+                    out_row,
+                    Value::clone,
+                    |n| self.valeur_noeud(n),
+                    |a, avant, apres| self.valeur_arete(a, avant, apres),
+                )?;
                 let nodes: Arc<[obrain_common::types::Value]> = nodes.into();
                 let edges: Arc<[obrain_common::types::Value]> = edges.into();
 

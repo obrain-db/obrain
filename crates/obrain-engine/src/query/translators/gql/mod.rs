@@ -10,9 +10,9 @@ use obrain_core::execution::operators::AggregateSemantics;
 use std::collections::{HashMap, HashSet};
 
 use super::common::{
-    AggregateItem, VariableKind, bornes_du_plus_court_chemin, bout_de_merge_sans_description,
-    check_bound_kind, combine_with_and, distinguer_relations, fermer_foreach,
-    finalize_aggregate_projection, is_aggregate_function, is_binary_set_function,
+    AggregateItem, RelationLongue, VariableKind, bornes_du_plus_court_chemin,
+    bout_de_merge_sans_description, check_bound_kind, combine_with_and, distinguer_relations,
+    fermer_foreach, finalize_aggregate_projection, is_aggregate_function, is_binary_set_function,
     jouer_pour_ses_ecritures, motif_d_un_selecteur, ouvrir_foreach, refuser_actions_sur_chemin,
     to_aggregate_function, unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter,
     wrap_limit, wrap_return, wrap_skip, wrap_sort,
@@ -1717,9 +1717,9 @@ impl GqlTranslator {
     fn unicite_des_relations_gql(
         &self,
         patterns: &[ast::AliasedPattern],
-    ) -> (Vec<ast::AliasedPattern>, Vec<String>, Vec<String>) {
+    ) -> (Vec<ast::AliasedPattern>, Vec<String>, Vec<RelationLongue>) {
         let mut reecrits = patterns.to_vec();
-        let (mut simples, mut longues): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+        let (mut simples, mut longues) = (Vec::new(), Vec::<RelationLongue>::new());
         for aliased in &mut reecrits {
             if aliased.path_function.is_some() {
                 continue;
@@ -1735,13 +1735,13 @@ impl GqlTranslator {
                     let Some(v) = edge.variable.clone() else {
                         continue;
                     };
-                    let liste = if donne_une_liste(edge) {
-                        &mut longues
-                    } else {
-                        &mut simples
-                    };
-                    if !liste.contains(&v) {
-                        liste.push(v);
+                    if !donne_une_liste(edge) {
+                        if !simples.contains(&v) {
+                            simples.push(v);
+                        }
+                    } else if longues.iter().all(|longue| longue.nom != v) {
+                        let types = edge.types.clone();
+                        longues.push(RelationLongue { nom: v, types });
                     }
                 }
             }

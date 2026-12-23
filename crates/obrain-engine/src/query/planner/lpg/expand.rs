@@ -4,9 +4,35 @@ use super::ancrage::meme_noeud_que;
 use super::genres::Genre;
 use super::{
     Arc, Error, ExecutionPathMode, ExpandDirection, ExpandOp, ExpandOperator, ExpandStep, FilterOp,
-    GraphStore, LazyFactorizedChainOperator, LogicalOperator, Operator, PathMode, Result,
+    GraphStore, HashMap, LazyFactorizedChainOperator, LogicalOperator, Operator, PathMode, Result,
     VariableLengthExpandOperator,
 };
+use crate::query::plan::{lire_alias_de_segment, rang_qui_manque};
+
+/// Les colonnes où sont les morceaux d'un chemin nommé que le segment `alias` prolonge : celui qui
+/// s'écrit juste avant lui, et celui qui le suit. Le plan les parcourt dans n'importe quel ordre.
+fn morceaux_voisins(
+    alias: &str,
+    marqueur: &str,
+    colonnes: &[String],
+) -> (Option<usize>, Option<usize>) {
+    let (chemin, rang) = lire_alias_de_segment(alias, marqueur);
+    // Le rang des segments déjà parcourus, et la colonne de chacun.
+    let parcourus: HashMap<usize, usize> = (colonnes.iter().enumerate())
+        .filter_map(
+            |(colonne, nom)| match lire_alias_de_segment(nom, marqueur) {
+                (du_chemin, Some(rang)) if du_chemin == chemin => Some((rang, colonne)),
+                _ => None,
+            },
+        )
+        .collect();
+    let rang = rang.unwrap_or_else(|| rang_qui_manque(|rang| parcourus.contains_key(&rang)));
+    // Un morceau est dans la colonne de celui de ses segments qui a été parcouru le dernier.
+    let morceau = |rangs: &mut dyn Iterator<Item = usize>| {
+        rangs.map_while(|rang| parcourus.get(&rang).copied()).max()
+    };
+    (morceau(&mut (0..rang).rev()), morceau(&mut (rang + 1..)))
+}
 
 impl super::Planner {
     /// Combien de chemins un motif sans borne haute peut énumérer depuis un nœud, avant
@@ -199,27 +225,13 @@ impl super::Planner {
                     .with_path_detail_output();
 
                 // (obrain#189) Un segment de motif nomme compose (`p` + marqueur + `i`)
-                // reprend le chemin deja parcouru par le segment precedent,
-                // c'est-a-dire la colonne `p` + marqueur + `k` la plus haute presente
-                // dans l'entree : sans cela chaque segment repartait de sa
-                // source et la colonne `p` ne gardait que le dernier.
+                // reprend les morceaux du chemin deja parcourus qui le touchent : sans
+                // cela chaque segment repartait de sa source et la colonne `p` ne
+                // gardait que le dernier.
                 let marqueur = self.marqueur_segment.borrow().clone();
-                let prefixe = match (expand.path_alias.as_deref(), marqueur.as_deref()) {
+                let (avant, apres) = match (expand.path_alias.as_deref(), marqueur.as_deref()) {
                     (Some(alias), Some(marqueur)) => {
-                        let base = alias.split(marqueur).next().unwrap_or(alias);
-                        columns_before
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(idx, nom)| {
-                                let k = nom
-                                    .strip_prefix(base)?
-                                    .strip_prefix(marqueur)?
-                                    .parse::<usize>()
-                                    .ok()?;
-                                Some((k, idx))
-                            })
-                            .max()
-                            .map(|(_, idx)| idx)
+                        morceaux_voisins(alias, marqueur, &columns_before)
                     }
                     // Sans marqueur, un alias portant la forme réservée (U+0001) ne peut
                     // venir que d'un point d'appel sans texte : refus explicite, jamais une
@@ -232,10 +244,13 @@ impl super::Planner {
                         )
                         .into());
                     }
-                    _ => None,
+                    _ => (None, None),
                 };
-                if let Some(colonne) = prefixe {
+                if let Some(colonne) = avant {
                     expand_op = expand_op.with_path_prefix(colonne);
+                }
+                if let Some(colonne) = apres {
+                    expand_op = expand_op.with_path_suffix(colonne);
                 }
             }
 
@@ -388,5 +403,34 @@ impl super::Planner {
         }
 
         Ok((Box::new(lazy_op), columns))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::morceaux_voisins;
+
+    /// `p = (a)-->(b)-->(c)-->(d)-->(e)` : les segments portent leur rang, sauf le dernier
+    /// parcouru. Chacun prolonge ce qui le touche, dans la colonne où ce morceau est entier.
+    #[test]
+    fn un_segment_prolonge_les_morceaux_qui_le_touchent() {
+        let voisins = |alias: &str, colonnes: &[&str]| {
+            let colonnes: Vec<String> = colonnes.iter().map(ToString::to_string).collect();
+            morceaux_voisins(alias, "#", &colonnes)
+        };
+        // Dans l'ordre écrit, puis à l'envers.
+        assert_eq!(voisins("p#0", &["a"]), (None, None));
+        assert_eq!(voisins("p#1", &["a", "p#0", "b"]), (Some(1), None));
+        assert_eq!(voisins("p", &["p#0", "p#1", "p#2"]), (Some(2), None));
+        assert_eq!(voisins("p#2", &["e", "p#3"]), (None, Some(1)));
+        assert_eq!(voisins("p", &["p#3", "p#2", "p#1"]), (None, Some(2)));
+        // Du milieu : les deux bouts d'abord, puis ce qui les rejoint.
+        assert_eq!(voisins("p#0", &["p#3"]), (None, None));
+        assert_eq!(voisins("p#2", &["p#3", "p#0"]), (None, Some(0)));
+        assert_eq!(voisins("p", &["p#3", "p#0", "p#2"]), (Some(1), Some(2)));
+        // Le morceau qu'un segment a rejoint est dans la colonne de celui-ci.
+        assert_eq!(voisins("p", &["p#2", "p#0", "p#1"]), (Some(2), None));
+        // Les segments d'un autre chemin n'en sont pas.
+        assert_eq!(voisins("p", &["q#0", "pp#0", "q"]), (None, None));
     }
 }

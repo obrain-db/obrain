@@ -1570,6 +1570,25 @@ pub(crate) fn alias_segment(base: &str, rang: usize, marqueur: &str) -> String {
     format!("{base}{marqueur}{rang}")
 }
 
+/// Le chemin que nomme l'alias d'un segment, et le rang où celui-ci s'écrit. Le segment que le plan
+/// parcourt en dernier porte le nom seul : son rang est celui qui manque ([`rang_qui_manque`]).
+#[must_use]
+pub(crate) fn lire_alias_de_segment<'a>(
+    alias: &'a str,
+    marqueur: &str,
+) -> (&'a str, Option<usize>) {
+    match alias.split_once(marqueur) {
+        Some((base, rang)) => (base, rang.parse().ok()),
+        None => (alias, None),
+    }
+}
+
+/// Le premier rang qu'aucun autre segment du chemin n'a `pris`.
+#[must_use]
+pub(crate) fn rang_qui_manque(pris: impl Fn(usize) -> bool) -> usize {
+    (0..).find(|rang| !pris(*rang)).unwrap_or_default()
+}
+
 /// Expand from nodes to their neighbors.
 #[derive(Debug, Clone)]
 pub struct ExpandOp {

@@ -4,12 +4,12 @@
 //! that can be optimized and executed.
 
 use super::common::{
-    AggregateItem, VariableKind, bornes_du_plus_court_chemin, bout_de_merge_sans_description,
-    check_bound_kind, collect_expression_variables, combine_with_and, distinguer_relations,
-    expression_kind, fermer_foreach, finalize_aggregate_projection, is_aggregate_function,
-    jouer_pour_ses_ecritures, ouvrir_foreach, refuser_actions_sur_chemin, to_aggregate_function,
-    unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter, wrap_limit, wrap_return,
-    wrap_skip, wrap_sort,
+    AggregateItem, RelationLongue, VariableKind, bornes_du_plus_court_chemin,
+    bout_de_merge_sans_description, check_bound_kind, collect_expression_variables,
+    combine_with_and, distinguer_relations, expression_kind, fermer_foreach,
+    finalize_aggregate_projection, is_aggregate_function, jouer_pour_ses_ecritures, ouvrir_foreach,
+    refuser_actions_sur_chemin, to_aggregate_function, unicite_a_confronter, visible_variables,
+    wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
 use super::ecritures::{Actions, CARTE, Ecriture};
 use super::motif_ecriture::{Liees, Relation};
@@ -638,12 +638,12 @@ impl CypherTranslator {
     fn unicite_des_relations(
         patterns: &[ast::Pattern],
         nommer: &dyn Fn() -> String,
-    ) -> (Vec<ast::Pattern>, Vec<String>, Vec<String>) {
+    ) -> (Vec<ast::Pattern>, Vec<String>, Vec<RelationLongue>) {
         fn nommer_chaine(
             pattern: &mut ast::Pattern,
             nommer: &dyn Fn() -> String,
             simples: &mut Vec<String>,
-            longues: &mut Vec<String>,
+            longues: &mut Vec<RelationLongue>,
         ) {
             match pattern {
                 ast::Pattern::Path(path) => {
@@ -656,13 +656,13 @@ impl CypherTranslator {
                         let Some(v) = rel.variable.clone() else {
                             continue;
                         };
-                        let liste = if donne_une_liste(rel) {
-                            &mut *longues
-                        } else {
-                            &mut *simples
-                        };
-                        if !liste.contains(&v) {
-                            liste.push(v);
+                        if !donne_une_liste(rel) {
+                            if !simples.contains(&v) {
+                                simples.push(v);
+                            }
+                        } else if longues.iter().all(|longue| longue.nom != v) {
+                            let types = rel.types.clone();
+                            longues.push(RelationLongue { nom: v, types });
                         }
                     }
                 }
@@ -705,7 +705,7 @@ impl CypherTranslator {
         let (reecrits, relations, longues) =
             Self::unicite_des_relations(patterns, &|| self.next_anon_var());
         let patterns: &[ast::Pattern] = &reecrits;
-        for relation in relations.iter().chain(longues.iter()) {
+        for relation in (relations.iter()).chain(longues.iter().map(|longue| &longue.nom)) {
             self.register_edge_variable(relation);
         }
 
@@ -3075,7 +3075,10 @@ impl CypherTranslator {
                 let nommer = || self.next_anon_var();
                 let (motifs, simples, longues) =
                     Self::unicite_des_relations(std::slice::from_ref(pattern), &nommer);
-                for relation in simples.iter().chain(&longues) {
+                for relation in simples
+                    .iter()
+                    .chain(longues.iter().map(|longue| &longue.nom))
+                {
                     self.register_edge_variable(relation);
                 }
                 let entree = self.entree_ancre_comprehension(pattern);

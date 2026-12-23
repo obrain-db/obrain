@@ -261,6 +261,59 @@ struct Saut {
     longueur: &'static str,
 }
 
+/// Les relations qu'un saut parcourt, dans l'ordre, et le nœud où mène chacune.
+type Parcours = Vec<(usize, usize)>;
+
+impl Saut {
+    /// Combien de relations il parcourt, au moins et au plus.
+    fn bornes(&self) -> (usize, usize) {
+        let longueur = self.longueur.strip_prefix('*').unwrap_or("1");
+        let (min, max) = longueur.split_once("..").unwrap_or((longueur, longueur));
+        (min.parse().unwrap(), max.parse().unwrap())
+    }
+
+    /// Les chemins qui partent de ce nœud. Aucun ne reprend une relation, ni l'une des `prises`.
+    fn parcours(&self, graphe: &Graphe, depart: usize, prises: &[usize]) -> Vec<Parcours> {
+        let (min, max) = self.bornes();
+        let (mut tous, mut derniers) = (Vec::new(), vec![Parcours::new()]);
+        for longueur in 0..=max {
+            if longueur >= min {
+                tous.extend(derniers.iter().cloned());
+            }
+            let mut suivants = Vec::new();
+            for chemin in &derniers {
+                let ici = chemin.last().map_or(depart, |(_, noeud)| *noeud);
+                for (rang, r) in graphe.relations.iter().enumerate() {
+                    let reprise = prises.contains(&rang) || chemin.iter().any(|(r, _)| *r == rang);
+                    if reprise || self.genre.is_some_and(|genre| r.genre != genre) {
+                        continue;
+                    }
+                    let mut arrivees = Vec::new();
+                    if self.sens >= 0 && r.de == ici {
+                        arrivees.push(r.vers);
+                    }
+                    if self.sens <= 0 && r.vers == ici && !(self.sens == 0 && r.de == r.vers) {
+                        arrivees.push(r.de);
+                    }
+                    for arrivee in arrivees {
+                        let mut chemin = chemin.clone();
+                        chemin.push((rang, arrivee));
+                        suivants.push(chemin);
+                    }
+                }
+            }
+            derniers = suivants;
+        }
+        tous
+    }
+}
+
+/// Une correspondance du motif : le rang de chaque nœud, et ce que parcourt chaque saut.
+struct Trouvee {
+    noeuds: Vec<usize>,
+    parcours: Vec<Parcours>,
+}
+
 struct Motif {
     noeuds: Vec<Noeud>,
     sauts: Vec<Saut>,
@@ -486,17 +539,32 @@ impl Motif {
         texte
     }
 
-    /// Ce que la requête rend du motif, et la même chose lue dans une correspondance.
+    /// Combien de ses sauts rendent leur relation : tous, ou aucun si l'un d'eux en a plusieurs.
+    fn relations_rendues(&self) -> usize {
+        let simples = self.sauts.iter().all(|saut| saut.longueur.is_empty());
+        if simples { self.sauts.len() } else { 0 }
+    }
+
+    /// Ce que la requête rend du motif.
     fn rendu(&self) -> Vec<String> {
         let noeuds = self.noeuds.iter().map(|n| format!("{}.id", n.nom));
-        let simples = self.sauts.iter().all(|saut| saut.longueur.is_empty());
-        let relations = (0..if simples { self.sauts.len() } else { 0 })
-            .map(|r| format!("{}{r}.w", self.relation));
+        let relations = (0..self.relations_rendues()).map(|r| format!("{}{r}.w", self.relation));
         noeuds.chain(relations).collect()
     }
 
-    /// Les correspondances du motif pour cette ligne, énumérées une à une.
+    /// La même chose, lue dans chaque correspondance.
     fn correspondances(&self, graphe: &Graphe, ligne: &Ligne) -> Lignes {
+        let lire = |Trouvee { noeuds, parcours }: Trouvee| {
+            let rendus = parcours.iter().take(self.relations_rendues());
+            let poids = rendus.map(|parcours| graphe.relations[parcours[0].0].w);
+            let ids = noeuds.into_iter().map(|noeud| noeud as i64);
+            ids.chain(poids).map(Some).collect()
+        };
+        self.trouver(graphe, ligne).into_iter().map(lire).collect()
+    }
+
+    /// Les correspondances du motif pour cette ligne, énumérées une à une.
+    fn trouver(&self, graphe: &Graphe, ligne: &Ligne) -> Vec<Trouvee> {
         let propriete = |noeud: usize, p: char| match p {
             'i' => Some(noeud as i64),
             _ => graphe.k[noeud],
@@ -517,7 +585,7 @@ impl Motif {
                 && (noeud.etiquette).is_none_or(|e| graphe.etiquettes[candidat] == e)
                 && (noeud.egal).is_none_or(|(p, v)| egaux(propriete(candidat, p), terme(v)))
         };
-        let mut partielles: Vec<(Vec<Option<usize>>, Vec<usize>)> = (0..graphe.k.len())
+        let mut partielles: Vec<(Vec<Option<usize>>, Vec<Parcours>)> = (0..graphe.k.len())
             .filter(|candidat| convient(self.sauts[0].de, *candidat))
             .map(|candidat| {
                 let mut noeuds = vec![None; self.noeuds.len()];
@@ -527,53 +595,38 @@ impl Motif {
             .collect();
         for saut in &self.sauts {
             let mut suivantes = Vec::new();
-            for (noeuds, prises) in &partielles {
+            for (noeuds, faits) in &partielles {
                 let depart = noeuds[saut.de].unwrap();
-                for (rang, r) in graphe.relations.iter().enumerate() {
-                    let genre = saut.genre.is_none_or(|genre| r.genre == genre);
-                    if prises.contains(&rang) || !genre {
-                        continue;
-                    }
-                    let mut arrivees = Vec::new();
-                    if saut.sens >= 0 && r.de == depart {
-                        arrivees.push(r.vers);
-                    }
-                    if saut.sens <= 0 && r.vers == depart && !(saut.sens == 0 && r.de == r.vers) {
-                        arrivees.push(r.de);
-                    }
-                    for arrivee in arrivees {
-                        let deja = noeuds[saut.vers];
-                        if deja.map_or(convient(saut.vers, arrivee), |deja| deja == arrivee) {
-                            let (mut noeuds, mut prises) = (noeuds.clone(), prises.clone());
-                            noeuds[saut.vers] = Some(arrivee);
-                            prises.push(rang);
-                            suivantes.push((noeuds, prises));
-                        }
+                let prises: Vec<usize> = faits.iter().flatten().map(|(rang, _)| *rang).collect();
+                for parcours in saut.parcours(graphe, depart, &prises) {
+                    let arrivee = parcours.last().map_or(depart, |(_, noeud)| *noeud);
+                    let deja = noeuds[saut.vers];
+                    if deja.map_or(convient(saut.vers, arrivee), |deja| deja == arrivee) {
+                        let (mut noeuds, mut faits) = (noeuds.clone(), faits.clone());
+                        noeuds[saut.vers] = Some(arrivee);
+                        faits.push(parcours);
+                        suivantes.push((noeuds, faits));
                     }
                 }
             }
             partielles = suivantes;
         }
-        let garde = |noeuds: &[Option<usize>], prises: &[usize]| {
-            let k = |rang: &usize| graphe.k[noeuds[*rang].unwrap()];
+        let garde = |Trouvee { noeuds, parcours }: &Trouvee| {
+            let k = |rang: &usize| graphe.k[noeuds[*rang]];
             self.conditions.iter().all(|condition| match condition {
-                Condition::Egale(x, p, v) => egaux(propriete(noeuds[*x].unwrap(), *p), terme(*v)),
+                Condition::Egale(x, p, v) => egaux(propriete(noeuds[*x], *p), terme(*v)),
                 Condition::Parmi(x, v, w, _) => k(x).is_some_and(|k| k == *v || k == *w),
                 Condition::Avant(x, y) => k(x).zip(k(y)).is_some_and(|(x, y)| x < y),
-                Condition::Ou(x, y) => {
-                    k(x) == Some(1) || graphe.etiquettes[noeuds[*y].unwrap()] == 'A'
-                }
-                Condition::Pese(r, v) => graphe.relations[prises[*r]].w > *v,
-                Condition::Identifiant(x, rang) => noeuds[*x] == Some(*rang),
-                Condition::Meme(x, o, _) => noeuds[*x] == de_la_ligne(o),
-                Condition::Plus(x, p, v) => {
-                    propriete(noeuds[*x].unwrap(), *p).is_some_and(|lue| lue > *v)
-                }
+                Condition::Ou(x, y) => k(x) == Some(1) || graphe.etiquettes[noeuds[*y]] == 'A',
+                Condition::Pese(r, v) => graphe.relations[parcours[*r][0].0].w > *v,
+                Condition::Identifiant(x, rang) => noeuds[*x] == *rang,
+                Condition::Meme(x, o, _) => Some(noeuds[*x]) == de_la_ligne(o),
+                Condition::Plus(x, p, v) => propriete(noeuds[*x], *p).is_some_and(|lue| lue > *v),
                 Condition::Existe(x, existe) => k(x).is_some() == *existe,
-                Condition::PasA(x) => graphe.etiquettes[noeuds[*x].unwrap()] != 'A',
+                Condition::PasA(x) => graphe.etiquettes[noeuds[*x]] != 'A',
                 Condition::Plusieurs(x, a, b, forme) => {
                     let id = |rang: usize| graphe.identifiants[rang];
-                    let (x, a, b) = (id(noeuds[*x].unwrap()), id(*a), id(*b));
+                    let (x, a, b) = (id(noeuds[*x]), id(*a), id(*b));
                     match forme {
                         Forme::Intervalle => a <= x && x < b,
                         _ => x == a || x == b,
@@ -582,12 +635,11 @@ impl Motif {
             })
         };
         (partielles.into_iter())
-            .filter(|(noeuds, prises)| garde(noeuds, prises))
-            .map(|(noeuds, prises)| {
-                let ids = noeuds.iter().map(|noeud| Some(noeud.unwrap() as i64));
-                let poids = prises.iter().map(|rang| Some(graphe.relations[*rang].w));
-                ids.chain(poids).collect()
+            .map(|(noeuds, parcours)| Trouvee {
+                noeuds: noeuds.into_iter().map(Option::unwrap).collect(),
+                parcours,
             })
+            .filter(garde)
             .collect()
     }
 }
@@ -710,15 +762,7 @@ fn tirer_une_requete(alea: &mut Alea, g: &Graphe, longueurs: &[&'static str]) ->
         rendu.insert(0, "u".into());
     }
     let seuil = alea.moins_de(3);
-    // Un oracle ne sait énumérer que des sauts simples.
-    let simples = longueurs.len() == 1;
-    let correspondances = |ligne: &Ligne| {
-        if simples {
-            motif.correspondances(g, ligne)
-        } else {
-            Vec::new()
-        }
-    };
+    let correspondances = |ligne: &Ligne| motif.correspondances(g, ligne);
     let garder = |garde: &dyn Fn(usize) -> bool| -> Lignes {
         (lignes.iter())
             .filter(|ligne| garde(correspondances(ligne).len()))
@@ -774,7 +818,7 @@ fn tirer_une_requete(alea: &mut Alea, g: &Graphe, longueurs: &[&'static str]) ->
                         let lie = ligne.noeuds.iter().find(|(nom, _)| *nom == noeud.nom);
                         lie.and_then(|(_, rang)| rang.map(|rang| rang as i64))
                     });
-                    let relations = motif.sauts.iter().map(|_| None);
+                    let relations = vec![None; motif.relations_rendues()];
                     trouvees.push(noeuds.chain(relations).collect());
                 }
                 for trouvee in trouvees {
@@ -793,13 +837,8 @@ fn tirer_une_requete(alea: &mut Alea, g: &Graphe, longueurs: &[&'static str]) ->
 }
 
 /// Une requête qui rend, en un nombre chacun, les nœuds et les relations d'un chemin nommé et de
-/// chaque liste de relations, dans leur ordre ; et ce qu'elle doit rendre, si chaque saut est
-/// simple.
-fn tirer_un_chemin(
-    alea: &mut Alea,
-    g: &Graphe,
-    longueurs: &[&'static str],
-) -> (String, Option<Lignes>) {
+/// chaque liste de relations, dans leur ordre ; et ce qu'elle doit rendre.
+fn tirer_un_chemin(alea: &mut Alea, g: &Graphe, longueurs: &[&'static str]) -> (String, Lignes) {
     let (avant, lignes, modele) = tirer_les_lignes(alea, g);
     let motif = loop {
         let motif = Motif::tirer(alea, g, &modele, longueurs, ("x", "r"));
@@ -810,8 +849,7 @@ fn tirer_un_chemin(
             };
         }
     };
-    let simples = motif.sauts.iter().all(|saut| saut.longueur.is_empty());
-    let optionnel = !avant.is_empty() && !simples && alea.une_fois_sur(3);
+    let optionnel = !avant.is_empty() && alea.une_fois_sur(3);
     let mot = if optionnel { "OPTIONAL MATCH" } else { "MATCH" };
     let nombre = |liste: &str, lue: &str| format!("reduce(n = 0, e IN {liste} | n * 10 + e.{lue})");
     let mut rendu = vec![
@@ -828,74 +866,51 @@ fn tirer_un_chemin(
     }
     let texte = motif.texte(g);
     let requete = format!("{avant}{mot} p = {texte} RETURN {}", rendu.join(", "));
-    let attendues = simples.then(|| {
-        let en_un_nombre =
-            |chiffres: &[i64]| chiffres.iter().fold(0, |n, chiffre| n * 10 + chiffre);
-        let trouvees = lignes
-            .iter()
-            .flat_map(|ligne| motif.correspondances(g, ligne));
-        let mut attendues: Lignes = trouvees
-            .map(|trouvee| {
-                let (ids, poids) = trouvee.split_at(motif.noeuds.len());
-                let arrivees = motif.sauts.iter().map(|saut| saut.vers);
-                let chemin = std::iter::once(motif.sauts[0].de).chain(arrivees);
-                let ids: Vec<i64> = chemin.map(|rang| ids[rang].unwrap()).collect();
-                let chiffres: Vec<i64> = poids.iter().map(|w| w.unwrap()).collect();
-                let lus = [
-                    poids.len() as i64,
-                    en_un_nombre(&ids),
-                    en_un_nombre(&chiffres),
-                ];
-                lus.map(Some)
-                    .into_iter()
-                    .chain(poids.iter().copied())
-                    .collect()
-            })
-            .collect();
-        attendues.sort();
-        attendues
-    });
+
+    let en_un_nombre =
+        |chiffres: &mut dyn Iterator<Item = i64>| chiffres.fold(0, |n, c| n * 10 + c);
+    let poids = |(rang, _): &(usize, usize)| g.relations[*rang].w;
+    let lire = |Trouvee { noeuds, parcours }: &Trouvee| -> Vec<Option<i64>> {
+        let pas = || parcours.iter().flatten();
+        let depart = std::iter::once(noeuds[motif.sauts[0].de]);
+        let mut ids = depart
+            .chain(pas().map(|(_, noeud)| *noeud))
+            .map(|id| id as i64);
+        let chemin = [
+            pas().count() as i64,
+            en_un_nombre(&mut ids),
+            en_un_nombre(&mut pas().map(poids)),
+        ];
+        let listes =
+            (parcours.iter()).map(|parcours| en_un_nombre(&mut parcours.iter().map(poids)));
+        chemin.into_iter().chain(listes).map(Some).collect()
+    };
+    let mut attendues = Lignes::new();
+    for ligne in &lignes {
+        let trouvees = motif.trouver(g, ligne);
+        if optionnel && trouvees.is_empty() {
+            attendues.push(vec![None; rendu.len()]);
+        }
+        attendues.extend(trouvees.iter().map(lire));
+    }
+    attendues.sort();
     (requete, attendues)
 }
 
-/// Un chemin nommé et une liste de relations se lisent comme le motif est écrit, d'où qu'il parte.
-#[test]
-fn un_chemin_se_lit_dans_le_sens_ecrit() {
+/// Joue sous chaque réglage `requetes` requêtes tirées au sort sur chacun des `graphes`. Une sur
+/// trois au moins trouve quelque chose.
+fn confronter(
+    graine: u64,
+    (graphes, requetes): (usize, usize),
+    tirer: impl Fn(&mut Alea, &Graphe) -> (String, Lignes),
+) {
     let _seul = seul();
-    let mut alea = Alea(18_900);
-    let mut oracles = 0;
-    for _ in 0..40 {
+    let mut alea = Alea(graine);
+    let mut pleines = 0;
+    for _ in 0..graphes {
         let graphe = Graphe::tirer(&mut alea);
-        for _ in 0..30 {
-            let longueurs = ["", "*1..2", "*0..2", "", "*1..3", "*2..2", "*1"];
-            let combien = [1, longueurs.len()][alea.moins_de(2)];
-            let (requete, attendues) = tirer_un_chemin(&mut alea, &graphe, &longueurs[..combien]);
-            regler(REGLAGES[0]);
-            let ecrites = graphe.jouer(&requete);
-            if let Some(attendues) = attendues {
-                oracles += 1;
-                assert_eq!(ecrites, attendues, "{}\n{requete}", graphe.creation);
-            }
-            for reglage in &REGLAGES[1..] {
-                regler(*reglage);
-                let (obtenues, creation) = (graphe.jouer(&requete), &graphe.creation);
-                assert_eq!(obtenues, ecrites, "{reglage:?}\n{creation}\n{requete}");
-            }
-        }
-    }
-    assert!(oracles > 300, "{oracles}");
-}
-
-#[test]
-fn chaque_depart_rend_ce_qu_enumere_la_force_brute() {
-    let _seul = seul();
-    let mut alea = Alea(189);
-    let (mut requetes, mut pleines) = (0, 0);
-    for _ in 0..60 {
-        let graphe = Graphe::tirer(&mut alea);
-        for _ in 0..40 {
-            let (requete, attendues) = tirer_une_requete(&mut alea, &graphe, &[""]);
-            requetes += 1;
+        for _ in 0..requetes {
+            let (requete, attendues) = tirer(&mut alea, &graphe);
             pleines += usize::from(!attendues.is_empty());
             for reglage in REGLAGES {
                 regler(reglage);
@@ -905,30 +920,36 @@ fn chaque_depart_rend_ce_qu_enumere_la_force_brute() {
             }
         }
     }
+    let total = graphes * requetes;
     assert!(
-        pleines * 3 > requetes,
-        "trop de réponses vides : {pleines} pleines sur {requetes}"
+        pleines * 3 > total,
+        "trop de réponses vides : {pleines} pleines sur {total}"
     );
+}
+
+/// Un chemin nommé et une liste de relations se lisent comme le motif est écrit, d'où qu'il parte.
+#[test]
+fn un_chemin_se_lit_dans_le_sens_ecrit() {
+    confronter(18_900, (40, 30), |alea, graphe| {
+        let longueurs = ["", "*1..2", "*0..2", "", "*1..3", "*2..2", "*1"];
+        let combien = [1, longueurs.len()][alea.moins_de(2)];
+        tirer_un_chemin(alea, graphe, &longueurs[..combien])
+    });
+}
+
+#[test]
+fn chaque_depart_rend_ce_qu_enumere_la_force_brute() {
+    confronter(189, (60, 40), |alea, graphe| {
+        tirer_une_requete(alea, graphe, &[""])
+    });
 }
 
 #[test]
 fn une_longueur_variable_se_parcourt_dans_les_deux_sens() {
-    let _seul = seul();
-    let mut alea = Alea(1890);
-    let longueurs = ["", "*1..2", "*0..1", "*2..2", "*1..3", "*1"];
-    for _ in 0..40 {
-        let graphe = Graphe::tirer(&mut alea);
-        for _ in 0..30 {
-            let (requete, _) = tirer_une_requete(&mut alea, &graphe, &longueurs);
-            regler(REGLAGES[0]);
-            let ecrites = graphe.jouer(&requete);
-            for reglage in &REGLAGES[1..] {
-                regler(*reglage);
-                let (obtenues, creation) = (graphe.jouer(&requete), &graphe.creation);
-                assert_eq!(obtenues, ecrites, "{reglage:?}\n{creation}\n{requete}");
-            }
-        }
-    }
+    confronter(1890, (40, 30), |alea, graphe| {
+        let longueurs = ["", "*1..2", "*0..1", "*2..2", "*1..3", "*1"];
+        tirer_une_requete(alea, graphe, &longueurs)
+    });
 }
 
 // ── Le travail, sur un dépôt de code ───────────────────────────────────────
@@ -1381,7 +1402,8 @@ fn les_colonnes_d_une_etoile_gardent_l_ordre_ecrit() {
     }
 }
 
-/// Un chemin nommé et une liste de relations se lisent depuis le départ écrit : ils le gardent.
+/// Un chemin nommé et une liste de relations se rendent dans le sens écrit, même quand le motif part
+/// de leur fin, ou parcourt leurs relations dans un autre ordre.
 #[test]
 fn un_chemin_nomme_garde_son_sens() {
     let _seul = seul();
@@ -1390,7 +1412,7 @@ fn un_chemin_nomme_garde_son_sens() {
     let s = db.session();
     s.execute_cypher(
         "CREATE (a:N {id: 1})-[:T {w: 1}]->(b:N {id: 2})-[:T {w: 2}]->(c:N {id: 3}), \
-         (x:N {id: 4})-[:T {w: 3}]->(b)",
+         (x:N {id: 4})-[:T {w: 3}]->(b), (c)-[:T {w: 4}]->(:N {id: 5}), (a)-[:S]->(b), (a)-[:S]->(c)",
     )
     .unwrap();
     for reglage in REGLAGES {
@@ -1410,9 +1432,76 @@ fn un_chemin_nomme_garde_son_sens() {
                 "MATCH (a:N)-[r:T*2..2]->(c:N {id: 3}) WHERE a.id = 4 UNWIND r AS x RETURN x.w",
                 vec![2, 3],
             ),
+            // Depuis `c`, puis `d` : la relation `S` mène au début du chemin avant qu'il ne soit
+            // parcouru. Il l'est par sa fin, puis par son début.
+            (
+                "MATCH (a:N)-[:S]->(b:N) MATCH p = (a)-[:T]->(b)-[:T]->(c:N {id: 3}) \
+                 UNWIND [reduce(s = 0, n IN nodes(p) | s * 10 + n.id), \
+                         reduce(s = 0, r IN relationships(p) | s * 10 + r.w), length(p)] AS lu \
+                 RETURN lu",
+                vec![2, 12, 123],
+            ),
+            (
+                "MATCH (a:N)-[:S]->(c:N) \
+                 MATCH p = (a)-[:T]->(b)-[r:T*1..2]->(c)-[:T]->(d:N {id: 5}) \
+                 UNWIND [reduce(s = 0, n IN nodes(p) | s * 10 + n.id), \
+                         reduce(s = 0, r IN relationships(p) | s * 10 + r.w), length(p)] AS lu \
+                 RETURN lu",
+                vec![3, 124, 1235],
+            ),
         ] {
             let obtenu: Vec<i64> = jouer(&db, requete).iter().map(|l| l[0].unwrap()).collect();
             assert_eq!(obtenu, attendu, "{reglage:?}\n{requete}");
+        }
+    }
+}
+
+/// Un mode de parcours vaut pour le chemin entier : ses segments se vérifient les uns contre les
+/// autres, dans quelque ordre que le motif les parcoure.
+#[cfg(feature = "gql")]
+#[test]
+fn un_mode_vaut_d_ou_que_parte_le_chemin() {
+    let _seul = seul();
+    let db = ObrainDB::new_in_memory();
+    db.create_property_index("id");
+    // Entre 1 et 2, trois relations `T` ; entre 1 et 3, une.
+    let s = db.session();
+    s.execute(
+        "INSERT (a:N {id: 1})-[:T]->(b:N {id: 2}), (b)-[:T]->(a), (a)-[:T]->(b), \
+         (a)-[:T]->(:N {id: 3}), (a)-[:S]->(b), (b)-[:S]->(a)",
+    )
+    .unwrap();
+    let motifs = [
+        "p = (s:N {id: 1})-[:T]-(u)-[:T]-(t)",
+        "p = (s)-[:T]-(u)-[:T]-(t:N {id: 1})",
+        "p = (s:N {id: 2})-[:T]-(u)-[:T]-(t)",
+        "p = (s)-[:T]-(u)-[:T]-(t:N {id: 3})",
+    ];
+    let des_deux_bouts = [("1", 6, 0), ("3", 3, 3)];
+    for reglage in REGLAGES {
+        regler(reglage);
+        let combien = |requete: String| match s.execute_language(&requete, "gql", None) {
+            Ok(rendu) => rendu.rows.len(),
+            Err(e) => panic!("{reglage:?}\n{requete}\n{e}"),
+        };
+        for (mode, attendus) in [
+            ("TRAIL", [6, 6, 9, 3]),
+            ("SIMPLE", [6, 6, 9, 3]),
+            ("ACYCLIC", [0, 0, 3, 3]),
+            ("REPEATABLE ELEMENTS", [10, 10, 12, 4]),
+        ] {
+            let rendus = motifs.map(|motif| combien(format!("MATCH {mode} {motif} RETURN s.id")));
+            assert_eq!(rendus, attendus, "{reglage:?} {mode}");
+        }
+        // Le début du chemin s'atteint par `S`, et se parcourt après sa fin.
+        for (bout, trail, acyclic) in des_deux_bouts {
+            for (mode, attendu) in [("TRAIL", trail), ("ACYCLIC", acyclic)] {
+                let requete = format!(
+                    "MATCH (s:N)-[:S]->(u:N) MATCH {mode} p = (s)-[:T]-(u)-[:T]-(t:N {{id: {bout}}}) \
+                     RETURN s.id"
+                );
+                assert_eq!(combien(requete), attendu, "{reglage:?} {mode} {bout}");
+            }
         }
     }
 }

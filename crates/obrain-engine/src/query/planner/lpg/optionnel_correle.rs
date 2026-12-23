@@ -56,14 +56,14 @@
 //! réponse ne l'est pas. `OBRAIN_DEBUG_OPTIONNEL=1` imprime le refus ;
 //! `OBRAIN_OPTIONAL_CORRELE=0` coupe la réécriture.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use obrain_common::types::Value;
 
 use super::genres::{Noms, noms_visibles};
 use crate::query::plan::{
     BinaryOp, ExpandDirection, ExpandOp, FilterOp, LogicalExpression, LogicalOperator,
-    ParameterScanOp,
+    ParameterScanOp, alias_segment, lire_alias_de_segment, rang_qui_manque,
 };
 
 /// Le côté optionnel réécrit en sous-plan corrélé.
@@ -598,35 +598,36 @@ impl super::Planner {
     }
 }
 
-/// Chaque segment d'un chemin nommé prolonge celui que le plan parcourt avant lui, et le dernier
-/// porte le nom du chemin. Leurs noms suivent donc l'ordre du parcours, et non celui du motif.
+/// Le segment d'un chemin nommé que le plan parcourt en dernier porte le nom du chemin, que la suite
+/// lit ; les autres, le rang où ils s'écrivent. Un motif retourné ne finit plus par le même.
 fn renommer_les_segments(plan: &mut LogicalOperator, marqueur: &str) {
-    // Du dernier parcouru au premier.
-    let mut segments: Vec<&mut String> = Vec::new();
+    // De chaque chemin, ses segments, du dernier parcouru au premier.
+    let mut chemins: HashMap<String, Vec<&mut String>> = HashMap::new();
     let mut courant = plan;
     loop {
         courant = match courant {
             LogicalOperator::Expand(ExpandOp {
                 path_alias, input, ..
             }) => {
-                segments.extend(path_alias.as_mut());
+                if let Some(segment) = path_alias {
+                    let chemin = lire_alias_de_segment(segment, marqueur).0.to_string();
+                    chemins.entry(chemin).or_default().push(segment);
+                }
                 input
             }
             LogicalOperator::Filter(filtre) => &mut filtre.input,
             _ => break,
         };
     }
-    // Le chemin d'un segment, et son rang ; le dernier n'en écrit pas.
-    let lire = |nom: &str| match nom.split_once(marqueur) {
-        Some((chemin, rang)) => (chemin.to_string(), rang.parse().unwrap_or(usize::MAX)),
-        None => (nom.to_string(), usize::MAX),
-    };
-    let mut noms: Vec<String> = segments.iter().map(|nom| (**nom).clone()).collect();
-    noms.sort_by_key(|nom| lire(nom));
-    for segment in segments.into_iter().rev() {
-        let chemin = lire(segment).0;
-        let suivant = noms.iter().position(|nom| lire(nom).0 == chemin);
-        *segment = noms.remove(suivant.expect("un nom par segment"));
+    for (chemin, mut segments) in chemins {
+        let rangs: Vec<_> = (segments.iter())
+            .map(|segment| lire_alias_de_segment(segment, marqueur).1)
+            .collect();
+        if let Some(sans_rang) = rangs.iter().position(Option::is_none) {
+            let rang = rang_qui_manque(|rang| rangs.contains(&Some(rang)));
+            *segments[sans_rang] = alias_segment(&chemin, rang, marqueur);
+        }
+        *segments[0] = chemin;
     }
 }
 
@@ -954,8 +955,8 @@ mod tests {
     }
 
     /// Un saut retourné le dit, pour que son chemin et sa liste de relations gardent l'ordre
-    /// écrit ; retourné deux fois, il ne l'est plus. Les segments d'un chemin prennent leurs noms
-    /// dans l'ordre du parcours.
+    /// écrit ; retourné deux fois, il ne l'est plus. Le dernier segment parcouru d'un chemin en
+    /// prend le nom, les autres gardent le rang où ils s'écrivent.
     #[test]
     fn un_chemin_retourne_garde_ses_noms_et_son_sens() {
         let nommer = |mut plan: LogicalOperator, alias: &str| {
@@ -992,7 +993,7 @@ mod tests {
         assert_eq!(
             lire(&de_d),
             [
-                ecrit("dc", "p#0", true),
+                ecrit("dc", "p#2", true),
                 ecrit("cb", "p#1", true),
                 ecrit("ba", "p", true)
             ]
@@ -1000,8 +1001,8 @@ mod tests {
         assert_eq!(
             lire(&depuis(&plan, "c")),
             [
-                ecrit("cb", "p#0", true),
-                ecrit("ba", "p#1", true),
+                ecrit("cb", "p#1", true),
+                ecrit("ba", "p#0", true),
                 ecrit("cd", "p", false)
             ]
         );
@@ -1016,8 +1017,8 @@ mod tests {
         assert_eq!(
             lire(&depuis(&de_d, "b")),
             [
-                ecrit("bc", "p#0", false),
-                ecrit("cd", "p#1", false),
+                ecrit("bc", "p#1", false),
+                ecrit("cd", "p#2", false),
                 ecrit("ba", "p", true)
             ]
         );
@@ -1029,7 +1030,7 @@ mod tests {
             lire(&depuis(&plan, "d")),
             [
                 ecrit("dc", "p", true),
-                ecrit("cb", "q#0", true),
+                ecrit("cb", "q#1", true),
                 ecrit("ba", "q", true)
             ]
         );
