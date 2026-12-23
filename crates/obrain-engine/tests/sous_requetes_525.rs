@@ -356,6 +356,33 @@ fn une_projection_calcule_la_sous_requete_de_sa_ligne() {
     ]);
 }
 
+/// Un motif à plusieurs sauts compte ses chemins, pas les relations du nœud de départ.
+#[test]
+fn un_motif_a_plusieurs_sauts_se_compte_en_entier() {
+    verifie(&[
+        (
+            "MATCH (a:A) RETURN a.id, COUNT { (a)-[*]->(z) } AS n",
+            &["1 3", "2 1", "3 0"],
+        ),
+        (
+            "MATCH (a:A) RETURN a.id, COUNT { MATCH (a)-[*1..2]->(z) } AS n",
+            &["1 2", "2 1", "3 0"],
+        ),
+        (
+            "MATCH (a:A) RETURN a.id, COUNT { (a)-[*2..3]->(z) } AS n",
+            &["1 2", "2 0", "3 0"],
+        ),
+        (
+            "MATCH (a:A) WHERE COUNT { (a)-[*]->(z) } > 1 RETURN a.id",
+            &["1"],
+        ),
+        (
+            "MATCH (a:A) RETURN a.id, EXISTS { (a)-[*2]->(z) } AS e",
+            &["1 true", "2 false", "3 false"],
+        ),
+    ]);
+}
+
 #[test]
 fn une_sous_requete_au_milieu_d_une_expression() {
     verifie(&[

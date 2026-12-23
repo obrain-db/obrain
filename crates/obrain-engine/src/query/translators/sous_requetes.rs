@@ -276,7 +276,9 @@ fn motif_nu(corps: &LogicalOperator) -> bool {
     matches!(
         corps,
         LogicalOperator::Expand(e)
-            if matches!(e.input.as_ref(), LogicalOperator::NodeScan(scan) if scan.input.is_none())
+            if e.min_hops == 1
+                && e.max_hops == Some(1)
+                && matches!(e.input.as_ref(), LogicalOperator::NodeScan(scan) if scan.input.is_none())
     )
 }
 
