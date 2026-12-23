@@ -677,32 +677,13 @@ enum GroupKeyPart {
     ///   clé restituée reste exactement la valeur d'entrée du groupe.
     Float64Bits(u64),
     String(ArcStr),
-    /// Valeur composite (carte, liste, …) : regroupée par son empreinte textuelle
-    /// canonique, mais RESTITUÉE telle quelle. Avant, elle était réduite à sa
-    /// chaîne Debug et ressortait en texte (obrain#185).
-    Valeur(ValeurDeGroupe),
-}
-
-/// Une valeur de groupe non scalaire : l'égalité et le hachage passent par
-/// l'empreinte (deux valeurs égales ont la même), la restitution par la valeur.
-#[derive(Debug, Clone)]
-struct ValeurDeGroupe {
-    empreinte: ArcStr,
-    valeur: Value,
-}
-
-impl PartialEq for ValeurDeGroupe {
-    fn eq(&self, autre: &Self) -> bool {
-        self.empreinte == autre.empreinte
-    }
-}
-
-impl Eq for ValeurDeGroupe {}
-
-impl std::hash::Hash for ValeurDeGroupe {
-    fn hash<H: std::hash::Hasher>(&self, etat: &mut H) {
-        self.empreinte.hash(etat);
-    }
+    /// Toute autre valeur (liste, carte, chemin, vecteur, date…), comparée par son
+    /// contenu. Elle l'était par son texte de débogage, qui abrège les chemins, les
+    /// vecteurs et les octets : des valeurs différentes formaient un groupe (obrain#542).
+    ///
+    /// Un instant zoné vaut par son instant UTC ; il ressort tel que le groupe l'a vu la
+    /// première fois.
+    Valeur(HashableValue),
 }
 
 impl GroupKey {
@@ -721,20 +702,7 @@ impl GroupKey {
                         Value::Int64(i) => GroupKeyPart::Int64(i, nature),
                         Value::Float64(f) => GroupKeyPart::Float64Bits(f.to_bits()),
                         Value::String(s) => GroupKeyPart::String(s.clone()),
-                        // Regroupée par son instant UTC (le décalage n'en fait
-                        // pas une autre valeur : `ZonedDatetime::eq`), restituée
-                        // telle que le groupe l'a vue la première fois.
-                        Value::ZonedDatetime(z) => GroupKeyPart::Valeur(ValeurDeGroupe {
-                            empreinte: ArcStr::from(format!(
-                                "ZonedDatetime@{}",
-                                z.as_timestamp().as_micros()
-                            )),
-                            valeur: v,
-                        }),
-                        autre => GroupKeyPart::Valeur(ValeurDeGroupe {
-                            empreinte: ArcStr::from(format!("{autre:?}")),
-                            valeur: autre,
-                        }),
+                        autre => GroupKeyPart::Valeur(HashableValue::new(autre)),
                     })
             })
             .collect();
@@ -783,7 +751,7 @@ impl GroupKey {
                 GroupKeyPart::Int64(v, NatureDeCle(nature)) => (Value::Int64(*v), *nature),
                 GroupKeyPart::Float64Bits(bits) => (Value::Float64(f64::from_bits(*bits)), None),
                 GroupKeyPart::String(s) => (Value::String(s.clone()), None),
-                GroupKeyPart::Valeur(v) => (v.valeur.clone(), None),
+                GroupKeyPart::Valeur(v) => (v.inner().clone(), None),
             };
             if let Some(colonne) = builder.column_mut(i) {
                 colonne.push_avec_nature(valeur, nature);

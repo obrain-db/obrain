@@ -256,6 +256,17 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   d'un écrivain unitaire). Reste hors garantie : la même entité écrite par deux
   processus (voir `docs/LIMITES-v0.0.1.md`).
 
+### `DISTINCT` et le regroupement comparent une valeur par son contenu (obrain#542)
+
+- **Corrigé, Cypher et GQL** : `DISTINCT`, une clé de groupe, `count(DISTINCT …)` et
+  `collect(DISTINCT …)` confondaient deux chemins de même longueur, deux vecteurs de même
+  première composante et de même dimension, deux suites d'octets de même début et de même
+  taille, y compris dans une liste ou une carte. Des lignes se perdaient sans erreur.
+- **Cause** : ces valeurs se comparaient par leur texte de débogage, qui les abrège. Elles se
+  comparent maintenant par leur contenu.
+- **Changement visible, `obrain-core`** : `operators::HashableValue` est désormais celui
+  d'`obrain-common`. C'est un enrobage de `Value`, plus une énumération.
+
 ### Un filtre reste au-dessus de la clause qui lie ses variables (obrain#528)
 
 - **Corrigé, optimiseur** : `MATCH p = … WHERE length(p) …` rendait presque toujours zéro

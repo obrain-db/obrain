@@ -985,6 +985,12 @@ impl From<Value> for HashableValue {
     }
 }
 
+impl From<&Value> for HashableValue {
+    fn from(value: &Value) -> Self {
+        Self(value.clone())
+    }
+}
+
 impl From<HashableValue> for Value {
     fn from(hv: HashableValue) -> Self {
         hv.0
