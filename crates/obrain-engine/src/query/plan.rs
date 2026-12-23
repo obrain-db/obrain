@@ -415,20 +415,6 @@ impl LogicalOperator {
     ///
     /// Tout le reste se perdrait sans bruit : une étiquette, un nombre de sauts (obrain#565).
     pub(crate) fn saut_seul(&self) -> Option<&ExpandOp> {
-        /// Les variables que la sous-requête importe de la ligne, si elle n'en demande rien.
-        fn importees(op: &LogicalOperator) -> Option<&[String]> {
-            match op {
-                LogicalOperator::ParameterScan(ligne) => Some(&ligne.columns),
-                LogicalOperator::NodeScan(NodeScanOp {
-                    variable,
-                    label: None,
-                    input: Some(entree),
-                    ..
-                }) => importees(entree).filter(|noms| noms.contains(variable)),
-                _ => None,
-            }
-        }
-
         let Self::Expand(saut) = self else {
             return None;
         };
@@ -438,7 +424,7 @@ impl LogicalOperator {
         let un_saut = saut.min_hops == 1 && saut.max_hops == Some(1) && saut.path_alias.is_none();
         let sans_detail = depart.label.is_none()
             && depart.variable == saut.from_variable
-            && (depart.input.as_deref()).is_none_or(|entree| importees(entree).is_some());
+            && matches!(depart.input.as_deref(), None | Some(Self::ParameterScan(_)));
         (un_saut && sans_detail).then_some(saut)
     }
 

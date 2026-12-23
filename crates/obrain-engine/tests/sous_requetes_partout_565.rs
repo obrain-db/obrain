@@ -63,6 +63,7 @@ const MOTIFS: &[(&str, &[i64])] = &[
     ("(a)-[:R*2]->()", &[2]),
     ("(a)-[:R*1..2]->(:C)", &[2]),
     ("(a)-[:R]->()-[:R]->()", &[2]),
+    ("(a)-[:R]->()-[:S]->()", &[]),
     // L'arrivée est décrite.
     ("(a)-[:R]->(:B {w: 2})", &[2]),
     ("(a)-[:R]->(b) WHERE b.w = a.v - 1", &[]),
@@ -210,6 +211,39 @@ fn une_expression_verifie_les_deux_bouts() {
                         rendu = lignes(&db, langage, "MATCH (n:N) RETURN n.v, n.w, n.e");
                     }
                     assert_eq!(rendu, RELIES, "{langage} : {requete}");
+                }
+            }
+        }
+    }
+}
+
+/// Dans un filtre aussi, à côté d'une autre condition.
+#[test]
+fn un_filtre_verifie_les_deux_bouts() {
+    let db = base(CROISES);
+    for (motif, relies) in [
+        ("(a)-[:R]->(b)", ["1 1", "2 1", "2 2"]),
+        ("(b)<-[:R*1..2]-(a)", ["1 1", "2 1", "2 2"]),
+        ("(a)-[:R]->(z) WHERE z.w = b.w", ["1 1", "2 1", "2 2"]),
+    ] {
+        for existe in [
+            format!("EXISTS {{ MATCH {motif} }}"),
+            format!("COUNT {{ MATCH {motif} }} = 1"),
+        ] {
+            for (filtre, en_plus) in [
+                (existe.clone(), &[][..]),
+                (format!("a.v = 3 OR {existe}"), &["3 1", "3 2"]),
+                (format!("a.v = 3 XOR ({existe})"), &["3 1", "3 2"]),
+                (
+                    format!("CASE WHEN a.v = 3 THEN b.w = 2 ELSE {existe} END"),
+                    &["3 2"],
+                ),
+            ] {
+                let requete = format!("MATCH (a:A), (b:B) WHERE {filtre} RETURN a.v, b.w");
+                let attendu: Vec<&str> = relies.iter().chain(en_plus).copied().collect();
+                for langage in DEUX {
+                    let rendu = lignes(&db, langage, &requete);
+                    assert_eq!(rendu, attendu, "{langage} : {requete}");
                 }
             }
         }
