@@ -22,10 +22,11 @@
 //! ([`genre_expression`]). C'est une fonction du plan, sans état : la portée d'un
 //! `WITH`, un nom réemployé et deux alias échangés y sont justes par construction.
 //!
-//! Rien n'est deviné. Une écriture sur ce qui n'est pas une entité, ou peut être l'une
-//! ou l'autre selon la ligne, est refusée avant d'avoir commencé
-//! ([`super::Planner::cible_ecrite`]). Seul [`Genre::Inconnu`], la colonne d'une
-//! procédure, garde la convention du planificateur : un nœud.
+//! Rien n'est deviné. Une écriture sur ce qui n'est pas une entité, qui peut être
+//! l'une ou l'autre selon la ligne, ou dont le plan ne dit rien, est refusée avant
+//! d'avoir commencé ([`super::Planner::cible_ecrite`]). Seule la colonne d'une
+//! procédure qui déclare rendre des nœuds (recherche vectorielle, spatiale) est
+//! prouvée, par sa signature.
 //!
 //! ## Et `VariableKind` ?
 //!
@@ -512,9 +513,30 @@ fn collecter(op: &LogicalOperator, importes: &Noms, noms: &mut Noms) {
             noms.insert(fusion.variable.clone(), Genre::Arete);
         }
         LO::CallProcedure(appel) => {
-            for item in appel.yield_items.iter().flatten() {
-                let nom = item.alias.as_ref().unwrap_or(&item.field_name);
-                noms.insert(nom.clone(), Genre::Inconnu);
+            // Une procédure qui déclare rendre des NŒUDS dans certaines colonnes
+            // (recherche vectorielle, spatiale) : c'est sa signature, pas une
+            // supposition. Toute autre colonne reste inconnue.
+            let noeuds = colonnes_noeud_de(&appel.name.join("."));
+            let genre = |champ: &str| {
+                if noeuds.contains(&champ) {
+                    Genre::Noeud
+                } else {
+                    Genre::Inconnu
+                }
+            };
+            match &appel.yield_items {
+                Some(items) => {
+                    for item in items {
+                        let nom = item.alias.as_ref().unwrap_or(&item.field_name);
+                        noms.insert(nom.clone(), genre(&item.field_name));
+                    }
+                }
+                // Sans `YIELD`, les colonnes portent le nom que la procédure leur donne.
+                None => {
+                    for champ in noeuds {
+                        noms.insert((*champ).to_string(), Genre::Noeud);
+                    }
+                }
             }
         }
         LO::LoadData(lecture) => {
@@ -612,6 +634,23 @@ fn genre_en_vue(op: &LogicalOperator, nom: &str) -> Option<Genre> {
     }
 }
 
+/// Les colonnes où la procédure `nom` déclare rendre des identifiants de NŒUDS :
+/// celles que `plan_call_procedure` passe à `plan_static_result_avec_noeuds`.
+fn colonnes_noeud_de(nom: &str) -> &'static [&'static str] {
+    #[cfg(feature = "vector-index")]
+    {
+        use crate::database::vector_query_nodes;
+        if vector_query_nodes::est_query_nodes(nom) {
+            return &vector_query_nodes::COLONNES_NOEUD;
+        }
+    }
+    use crate::database::spatial_procedure;
+    if spatial_procedure::est_procedure_spatiale(nom) {
+        return &spatial_procedure::COLONNES_NOEUD;
+    }
+    &[]
+}
+
 /// Ajoute à `noms` ceux d'une autre branche d'une union.
 fn reunir(noms: &mut Noms, branche: Noms) {
     for (nom, genre) in branche {
@@ -669,17 +708,22 @@ impl super::Planner {
     /// `nom` n'est pas une entité, ou n'en est une que sur certaines lignes, ou est
     /// tantôt d'une sorte, tantôt de l'autre : l'écriture viserait l'entité qui porte
     /// par hasard le même entier.
-    pub(super) fn cible_prouvee(
+    pub(super) fn cible_ecrite(
         &self,
         clause: &str,
         nom: &str,
         entree: &LogicalOperator,
-    ) -> Result<Option<Cible>> {
+    ) -> Result<Cible> {
         let genre = genre_en_vue(entree, nom).or_else(|| self.genres_visibles(entree).remove(nom));
         let raison = match genre {
-            Some(Genre::Noeud) => return Ok(Some(Cible::Noeud)),
-            Some(Genre::Arete) => return Ok(Some(Cible::Arete)),
-            Some(Genre::Inconnu | Genre::Nul) | None => return Ok(None),
+            Some(Genre::Noeud) => return Ok(Cible::Noeud),
+            Some(Genre::Arete) => return Ok(Cible::Arete),
+            Some(Genre::Nul) => "vaut toujours NULL",
+            Some(Genre::Inconnu) | None => {
+                "n'est pas prouvé être une entité : la requête ne dit pas s'il désigne un \
+                 nœud ou une relation. Le lier par un motif (MATCH), ou le tirer d'une \
+                 liste ou d'une carte dont toutes les valeurs sont de la même sorte"
+            }
             Some(Genre::Valeur) => "est une valeur (nombre, texte, propriété…)",
             Some(Genre::Liste(_)) => "est une liste ; la dérouler d'abord avec UNWIND",
             Some(Genre::Carte(..)) => "est une carte ; en sortir l'entité avec WITH",
@@ -696,26 +740,6 @@ impl super::Planner {
             QueryErrorKind::Semantic,
             format!("{clause} attend un nœud ou une relation : « {nom} » {raison}"),
         )))
-    }
-
-    /// Comme [`Self::cible_prouvee`] ; quand rien n'est prouvé, ce que disent les
-    /// ensembles du planificateur, comme avant : une arête si le nom en a déjà
-    /// désigné une, un nœud sinon.
-    ///
-    /// # Errors
-    ///
-    /// Les mêmes.
-    pub(super) fn cible_ecrite(
-        &self,
-        clause: &str,
-        nom: &str,
-        entree: &LogicalOperator,
-    ) -> Result<Cible> {
-        Ok(match self.cible_prouvee(clause, nom, entree)? {
-            Some(cible) => cible,
-            None if self.edge_columns.borrow().contains(nom) => Cible::Arete,
-            None => Cible::Noeud,
-        })
     }
 
     /// Comme [`Self::cible_ecrite`], pour une clause qui n'accepte qu'un nœud :
@@ -1482,30 +1506,73 @@ mod tests {
         assert_eq!(genre_en_vue(op, "b"), None);
     }
 
-    /// Quand le plan ne prouve rien, la convention d'avant décide : une arête si le nom
-    /// en a déjà désigné une, un nœud sinon. Une étiquette, elle, ne va pas sur une
-    /// arête.
+    /// Quand le plan ne prouve rien, l'écriture est refusée : ni les ensembles du
+    /// planificateur ni le traducteur ne décident. Une étiquette ne va pas sur une
+    /// relation prouvée.
     #[test]
-    fn une_cible_dont_rien_n_est_prouve() {
+    fn une_cible_dont_rien_n_est_prouve_est_refusee() {
         let store = obrain_substrate::SubstrateStore::open_tempfile().unwrap();
         let planner = super::super::Planner::new(std::sync::Arc::new(store));
         let entree = LogicalOperator::ParameterScan(crate::query::plan::ParameterScanOp {
             columns: vec!["x".into()],
         });
-        assert_eq!(planner.cible_prouvee("SET", "x", &entree).unwrap(), None);
+        for clause in ["SET", "DELETE"] {
+            let refus = planner.cible_ecrite(clause, "x", &entree).unwrap_err();
+            assert!(refus.to_string().contains("n'est pas prouvé"), "{refus}");
+        }
+        assert!(planner.exiger_un_noeud("SET", "x", &entree).is_err());
+
+        // Un nom que le plan ne lie pas : refusé aussi, même si le planificateur
+        // l'a déjà vu désigner une relation.
+        planner.edge_columns.borrow_mut().insert("x".into());
+        assert!(planner.cible_ecrite("DELETE", "x", &entree).is_err());
+        assert!(planner.cible_ecrite("DELETE", "absent", &entree).is_err());
+
+        // Prouvé : accepté, avec la sorte que dit le plan.
+        let noeud = LogicalOperator::NodeScan(crate::query::plan::NodeScanOp {
+            variable: "q".into(),
+            label: None,
+            input: None,
+            pushdown_hint: None,
+        });
         assert_eq!(
-            planner.cible_ecrite("DELETE", "x", &entree).unwrap(),
+            planner.cible_ecrite("DELETE", "q", &noeud).unwrap(),
             Cible::Noeud
         );
-        planner.exiger_un_noeud("SET", "x", &entree).unwrap();
+        planner.exiger_un_noeud("SET", "q", &noeud).unwrap();
+    }
 
-        planner.edge_columns.borrow_mut().insert("x".into());
-        assert_eq!(
-            planner.cible_ecrite("DELETE", "x", &entree).unwrap(),
-            Cible::Arete
+    /// Une procédure qui déclare rendre des nœuds dans une colonne la prouve ; ses
+    /// autres colonnes, et celles de toute autre procédure, restent inconnues.
+    #[test]
+    fn une_procedure_ne_prouve_que_les_colonnes_qu_elle_declare() {
+        use crate::query::plan::{CallProcedureOp, ProcedureYield};
+        let appel = |nom: &[&str], yields: Option<Vec<(&str, Option<&str>)>>| {
+            let op = LogicalOperator::CallProcedure(CallProcedureOp {
+                name: nom.iter().map(|s| (*s).to_string()).collect(),
+                arguments: vec![],
+                yield_items: yields.map(|items| {
+                    items
+                        .into_iter()
+                        .map(|(champ, alias)| ProcedureYield {
+                            field_name: champ.into(),
+                            alias: alias.map(Into::into),
+                        })
+                        .collect()
+                }),
+            });
+            noms_visibles(&op, &Noms::new())
+        };
+        let spatial = ["obrain", "spatial", "nearest"];
+        let noms = appel(
+            &spatial,
+            Some(vec![("node", Some("q")), ("distance", None)]),
         );
-        let refus = planner.exiger_un_noeud("SET", "x", &entree).unwrap_err();
-        assert!(refus.to_string().contains("est une relation"), "{refus}");
+        assert_eq!(noms.get("q"), Some(&Genre::Noeud));
+        assert_eq!(noms.get("distance"), Some(&Genre::Inconnu));
+        assert_eq!(appel(&spatial, None).get("node"), Some(&Genre::Noeud));
+        let autre = appel(&["obrain", "pagerank"], Some(vec![("node", None)]));
+        assert_eq!(autre.get("node"), Some(&Genre::Inconnu));
     }
 
     #[test]

@@ -1521,12 +1521,52 @@ mod tests {
         }
     }
 
+    /// Variable qui désigne le processus ENFANT : lui seul exécute le corps du test.
+    const ENFANT: &str = "OBRAIN_FLUX_TEST_ENFANT";
+    /// Ligne que l'enfant imprime une fois le corps exécuté jusqu'au bout.
+    const MARQUEUR_ENFANT: &str = "FLUX_TEST_ENFANT_EXECUTE";
+
+    /// Un abonné `tracing` posé par `with_default` ne voit l'avertissement que si le point
+    /// d'appel `tracing::warn!` n'a pas été enregistré « sans intérêt » par un autre test
+    /// qui, en parallèle dans le même processus, y est passé sans abonné : le cache d'intérêt
+    /// des points d'appel est global au processus, l'abonné ne l'est pas. Ce test relit donc
+    /// l'avertissement dans un processus où il est seul : il relance ce binaire sur ce seul test
+    /// (`--exact`), et vérifie que l'enfant a réellement exécuté le corps jusqu'au bout.
+    ///
     /// #499 E5 : curseur placé EXACTEMENT sur la 1re trame qui suit un réancrage
     /// justifié par le side-car. Historique précédent conservé (pas de Resync),
     /// événement livré une seule fois après reprise, mauvais CRC refusé, et
     /// l'avertissement de saut est réellement émis (abonné actif).
     #[test]
     fn curseur_sur_la_premiere_trame_apres_reancrage_est_honore_une_fois() {
+        if std::env::var_os(ENFANT).is_some() {
+            // Enfant : pas de relance (aucune récursion possible), le corps seul.
+            curseur_apres_reancrage_corps();
+            println!("{MARQUEUR_ENFANT}");
+            return;
+        }
+        let nom = format!(
+            "{}::curseur_sur_la_premiere_trame_apres_reancrage_est_honore_une_fois",
+            module_path!().split_once("::").expect("chemin de module").1
+        );
+        let sortie = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([nom.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+            .env(ENFANT, "1")
+            .output()
+            .expect("relance du test dans un processus seul");
+        let texte = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&sortie.stdout),
+            String::from_utf8_lossy(&sortie.stderr)
+        );
+        assert!(sortie.status.success(), "l'enfant a échoué :\n{texte}");
+        assert!(
+            texte.contains(MARQUEUR_ENFANT),
+            "l'enfant n'a pas exécuté le corps du test :\n{texte}"
+        );
+    }
+
+    fn curseur_apres_reancrage_corps() {
         let td = tempfile::tempdir().unwrap();
         let (wal, n, lsn_saut) = wal_avec_saut(td.path(), Some(1), None);
         crate::wal_io::publier_ancre_sur(&crate::wal_io::chemin_ancre(&wal), n, 0).unwrap();
