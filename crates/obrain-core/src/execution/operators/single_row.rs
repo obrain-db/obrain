@@ -11,6 +11,13 @@ use super::{Operator, OperatorResult};
 use crate::execution::DataChunk;
 use obrain_common::types::{LogicalType, NodeId};
 
+/// La ligne d'une clause qui n'a pas d'entrée : une seule, sans colonne.
+pub(super) fn ligne_sans_colonne() -> DataChunk {
+    let mut chunk = DataChunk::with_capacity(&[], 1);
+    chunk.set_count(1);
+    chunk
+}
+
 /// An operator that produces exactly one empty row.
 ///
 /// This is useful for UNWIND clauses that operate on literal lists
@@ -42,11 +49,7 @@ impl Operator for SingleRowOperator {
 
         self.produced = true;
 
-        // Create a single row with no columns
-        let mut chunk = DataChunk::with_capacity(&[], 1);
-        chunk.set_count(1);
-
-        Ok(Some(chunk))
+        Ok(Some(ligne_sans_colonne()))
     }
 
     fn reset(&mut self) {

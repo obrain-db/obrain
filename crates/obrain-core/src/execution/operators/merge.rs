@@ -5,6 +5,7 @@
 //! 2. If found, return existing element (optionally apply ON MATCH SET)
 //! 3. If not found, create the element (optionally apply ON CREATE SET)
 
+use super::single_row::ligne_sans_colonne;
 use super::{
     ConstraintValidator, Operator, OperatorError, OperatorResult, PropertySource,
     SharedWriteTracker,
@@ -110,33 +111,6 @@ impl MergeOperator {
     pub fn with_write_tracker(mut self, tracker: SharedWriteTracker) -> Self {
         self.write_tracker = Some(tracker);
         self
-    }
-
-    /// Resolves property sources to concrete values for a given row.
-    ///
-    /// `Err` = faute d'evaluation d'une source `Expression` (arithmetique
-    /// gardee) : la requete est refusee, jamais un NULL ecrit a la place.
-    fn resolve_properties(
-        props: &[(String, PropertySource)],
-        chunk: Option<&DataChunk>,
-        row: usize,
-        store: &dyn GraphStore,
-    ) -> Result<Vec<(String, Value)>, super::OperatorError> {
-        props
-            .iter()
-            .map(|(name, source)| {
-                let value = if let Some(chunk) = chunk {
-                    source.resolve(chunk, row, store)?
-                } else {
-                    // Standalone mode: only constants are valid
-                    match source {
-                        PropertySource::Constant(v) => v.clone(),
-                        _ => Value::Null,
-                    }
-                };
-                Ok((name.clone(), value))
-            })
-            .collect()
     }
 
     /// Tries to find a matching node with the given resolved properties.
@@ -270,7 +244,7 @@ impl MergeOperator {
     /// Finds or creates a matching node for a single row, applying ON MATCH/ON CREATE.
     fn merge_node_for_row(
         &self,
-        chunk: Option<&DataChunk>,
+        chunk: &DataChunk,
         row: usize,
     ) -> Result<NodeId, super::OperatorError> {
         // (2026-09-05) Sérialisation PAR STORE du composé find→create→re-query :
@@ -287,21 +261,29 @@ impl MergeOperator {
 
     fn merge_node_for_row_impl(
         &self,
-        chunk: Option<&DataChunk>,
+        chunk: &DataChunk,
         row: usize,
     ) -> Result<NodeId, super::OperatorError> {
         let store_ref: &dyn GraphStore = self.store.as_ref();
         let resolved_match =
-            Self::resolve_properties(&self.config.match_properties, chunk, row, store_ref)?;
+            PropertySource::resolve_all(&self.config.match_properties, chunk, row, store_ref)?;
 
         if let Some(existing_id) = self.find_matching_node(&resolved_match) {
-            let resolved_on_match =
-                Self::resolve_properties(&self.config.on_match_properties, chunk, row, store_ref)?;
+            let resolved_on_match = PropertySource::resolve_all(
+                &self.config.on_match_properties,
+                chunk,
+                row,
+                store_ref,
+            )?;
             self.apply_on_match(existing_id, &resolved_on_match)?;
             Ok(existing_id)
         } else {
-            let resolved_on_create =
-                Self::resolve_properties(&self.config.on_create_properties, chunk, row, store_ref)?;
+            let resolved_on_create = PropertySource::resolve_all(
+                &self.config.on_create_properties,
+                chunk,
+                row,
+                store_ref,
+            )?;
             let cree = self.create_node(&resolved_match, &resolved_on_create)?;
 
             // ── (2026-08-17) UNICITE MERGE : re-verification apres creation ──
@@ -339,7 +321,7 @@ impl MergeOperator {
                 } else {
                     self.store.delete_node(cree);
                 }
-                let resolved_on_match = Self::resolve_properties(
+                let resolved_on_match = PropertySource::resolve_all(
                     &self.config.on_match_properties,
                     chunk,
                     row,
@@ -443,7 +425,7 @@ impl Operator for MergeOperator {
                     }
 
                     // Merge the node per-row: resolve properties from this row
-                    let node_id = self.merge_node_for_row(Some(&chunk), row)?;
+                    let node_id = self.merge_node_for_row(&chunk, row)?;
 
                     // Copy input columns to output
                     for col_idx in 0..chunk.column_count() {
@@ -473,7 +455,7 @@ impl Operator for MergeOperator {
         }
         self.executed = true;
 
-        let node_id = self.merge_node_for_row(None, 0)?;
+        let node_id = self.merge_node_for_row(&ligne_sans_colonne(), 0)?;
 
         let mut builder = DataChunkBuilder::new(&self.config.output_schema);
         if let Some(dst) = builder.column_mut(self.config.output_column) {
@@ -738,9 +720,9 @@ impl Operator for MergeRelationshipOperator {
                     })?;
 
                 let store_ref: &dyn GraphStore = self.store.as_ref();
-                let resolved_match = MergeOperator::resolve_properties(
+                let resolved_match = PropertySource::resolve_all(
                     &self.config.match_properties,
-                    Some(&chunk),
+                    &chunk,
                     row,
                     store_ref,
                 )?;
@@ -754,18 +736,18 @@ impl Operator for MergeRelationshipOperator {
                 let edge_id = if let Some(existing) =
                     self.find_matching_edge(src_val, dst_val, &resolved_match)
                 {
-                    let resolved_on_match = MergeOperator::resolve_properties(
+                    let resolved_on_match = PropertySource::resolve_all(
                         &self.config.on_match_properties,
-                        Some(&chunk),
+                        &chunk,
                         row,
                         store_ref,
                     )?;
                     self.apply_on_match_edge(existing, &resolved_on_match)?;
                     existing
                 } else {
-                    let resolved_on_create = MergeOperator::resolve_properties(
+                    let resolved_on_create = PropertySource::resolve_all(
                         &self.config.on_create_properties,
-                        Some(&chunk),
+                        &chunk,
                         row,
                         store_ref,
                     )?;
