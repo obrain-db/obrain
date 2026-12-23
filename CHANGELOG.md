@@ -628,6 +628,14 @@ neuves du motif. `MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b) WHERE a.city = 'NYC'`
 - **API, `obrain-core`** : `FilterExpression::ExistsSubquery` et `CountSubquery` portent un
   `SubqueryHop`.
 
+### Un texte RDF accentué survit à la réouverture (obrain#574)
+
+- **Corrigé, données** : le journal RDF et le chargeur N-Triples relisaient un littéral octet
+  par octet. « été » revenait « Ã©tÃ© » après une fermeture, sans erreur, et l'écriture suivante
+  le gardait ainsi. Le journal, lui, est juste : une base relue par cette version retrouve ses
+  textes, sauf ceux qui ont été réécrits depuis une lecture faussée.
+- **Ajouté** : les échappements `\uXXXX`, `\UXXXXXXXX`, `\b`, `\f` et `\'` de N-Triples se lisent.
+
 ### Atomicité des propriétés sous `kill -9` (obrain#164)
 
 - Un `SET` / `REMOVE` sur un nœud ou une arête EXISTANT, fait dans une

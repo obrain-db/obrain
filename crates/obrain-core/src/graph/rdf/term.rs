@@ -120,33 +120,7 @@ impl Term {
         } else if let Some(id) = s.strip_prefix("_:") {
             Some(Term::BlankNode(BlankNode::new(id)))
         } else if s.starts_with('"') {
-            // Find closing quote (handling escapes)
-            let bytes = s.as_bytes();
-            let mut pos = 1;
-            let mut value = String::new();
-            while pos < bytes.len() {
-                if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
-                    match bytes[pos + 1] {
-                        b'"' => value.push('"'),
-                        b'\\' => value.push('\\'),
-                        b'n' => value.push('\n'),
-                        b'r' => value.push('\r'),
-                        b't' => value.push('\t'),
-                        other => {
-                            value.push('\\');
-                            value.push(other as char);
-                        }
-                    }
-                    pos += 2;
-                } else if bytes[pos] == b'"' {
-                    pos += 1;
-                    break;
-                } else {
-                    value.push(bytes[pos] as char);
-                    pos += 1;
-                }
-            }
-            let rest = &s[pos..];
+            let (value, rest) = lire_entre_guillemets(&s[1..]);
             if let Some(lang) = rest.strip_prefix('@') {
                 Some(Term::Literal(Literal::with_language(value, lang)))
             } else if let Some(typed) = rest.strip_prefix("^^<").and_then(|s| s.strip_suffix('>')) {
@@ -165,6 +139,52 @@ impl Term {
     pub fn to_ntriples(&self) -> String {
         self.to_string()
     }
+}
+
+/// Le texte d'un littéral N-Triples, jusqu'à son guillemet fermant, et ce qui le suit.
+///
+/// Le texte se lit caractère par caractère. Octet par octet, « été » revenait « Ã©tÃ© » : le
+/// journal étant relu ainsi, toute lettre accentuée se perdait à la réouverture.
+fn lire_entre_guillemets(texte: &str) -> (String, &str) {
+    let mut lu = String::with_capacity(texte.len());
+    let mut reste = texte.chars();
+    while let Some(caractere) = reste.next() {
+        match caractere {
+            '"' => return (lu, reste.as_str()),
+            '\\' => {
+                let suite = reste.as_str();
+                let echappe = match reste.next() {
+                    Some('n') => Some('\n'),
+                    Some('r') => Some('\r'),
+                    Some('t') => Some('\t'),
+                    Some('b') => Some('\u{8}'),
+                    Some('f') => Some('\u{c}'),
+                    Some(tel_quel @ ('"' | '\'' | '\\')) => Some(tel_quel),
+                    Some(code @ ('u' | 'U')) => {
+                        let chiffres = if code == 'u' { 4 } else { 8 };
+                        let lu = (suite.get(1..=chiffres))
+                            .and_then(|hexa| u32::from_str_radix(hexa, 16).ok())
+                            .and_then(char::from_u32);
+                        if lu.is_some() {
+                            reste = suite[1 + chiffres..].chars();
+                        }
+                        lu
+                    }
+                    _ => None,
+                };
+                match echappe {
+                    Some(caractere) => lu.push(caractere),
+                    // Une séquence inconnue reste telle quelle.
+                    None => {
+                        lu.push('\\');
+                        reste = suite.chars();
+                    }
+                }
+            }
+            _ => lu.push(caractere),
+        }
+    }
+    (lu, "")
 }
 
 impl fmt::Display for Term {
@@ -492,6 +512,50 @@ mod tests {
         assert_eq!(lit.value(), "Bonjour");
         assert_eq!(lit.language(), Some("fr"));
         assert!(lit.is_lang_string());
+    }
+
+    /// Un terme relu est celui qu'on a écrit, quel que soit son texte.
+    #[test]
+    fn un_terme_relu_est_celui_qu_on_a_ecrit() {
+        for texte in [
+            "",
+            "été à Noël, « garçon »",
+            "日本語 🦀 e\u{301}",
+            "\"entre guillemets\"",
+            "une\nautre\tligne\r",
+            "C:\\utilisateurs\\nom",
+            "\\u00e9 n'est pas un é",
+            "finit par \\",
+        ] {
+            for terme in [
+                Term::literal(texte),
+                Term::lang_literal(texte, "fr"),
+                Term::typed_literal(texte, "http://ex.org/type"),
+            ] {
+                assert_eq!(Term::from_ntriples(&terme.to_ntriples()), Some(terme));
+            }
+        }
+        for terme in [Term::iri("http://ex.org/été"), Term::blank("b0")] {
+            assert_eq!(Term::from_ntriples(&terme.to_ntriples()), Some(terme));
+        }
+    }
+
+    /// Les échappements de la norme, que d'autres outils écrivent.
+    #[test]
+    fn les_echappements_de_n_triples_se_lisent() {
+        for (ecrit, lu) in [
+            (r#""\u00e9t\u00E9""#, "été"),
+            (r#""\U0001F980""#, "🦀"),
+            (r#""\b\f\'""#, "\u{8}\u{c}'"),
+            // Ni séquence connue, ni code valide : tels quels.
+            (r#""\x \u12 \uD800 \u00éé""#, r"\x \u12 \uD800 \u00éé"),
+        ] {
+            assert_eq!(
+                Term::from_ntriples(ecrit),
+                Some(Term::literal(lu)),
+                "{ecrit}"
+            );
+        }
     }
 
     #[test]
