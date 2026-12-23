@@ -139,6 +139,24 @@ fn un_motif_qui_ne_s_ecrit_pas_est_refuse() {
             "needs plain labels",
             GQL,
         ),
+        // Une forme de lecture.
+        ("INSERT ((:A)-[:R]->(:B)){2}", "quantified or union", GQL),
+        // Une arête vers une autre base part d'ici, porte un type, et finit son motif.
+        (
+            "MATCH (a {id: 1}) CREATE (a)-[:R]-(ref(\"autre\", \"k\"))",
+            "est ORIENTEE",
+            GQL,
+        ),
+        (
+            "MATCH (a {id: 1}) CREATE (a)-->(ref(\"autre\", \"k\"))",
+            "exige un type",
+            GQL,
+        ),
+        (
+            "MATCH (a {id: 1}) CREATE (a)-[:R]->(ref(\"autre\", \"k\"))-[:S]->(:C)",
+            "termine un motif",
+            GQL,
+        ),
         // Nommé, ni lié ni décrit : une faute de frappe, plus qu'un nœud vide à créer.
         (
             "MATCH (a {id: 1}) CREATE (a)-[:R]->(faute)",
