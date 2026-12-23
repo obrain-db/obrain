@@ -58,10 +58,10 @@ pub(crate) fn litteral(texte: &str, datatype: Option<&str>, langue: Option<&str>
     // autre terme que « 7 ».
     let exacte = |valeur: Value, rendu: String| (rendu == texte).then_some(valeur);
     let valeur = match (datatype, nom) {
-        (None, _) | (_, Some("string")) => Some(match texte.starts_with(MARQUE) {
-            false => Value::from(texte),
-            true => marquee(&[MARQUE, "S", texte]),
-        }),
+        (None, _) | (_, Some("string")) if texte.starts_with(MARQUE) => {
+            Some(marquee(&[MARQUE, "S", texte]))
+        }
+        (None, _) | (_, Some("string")) => Some(Value::from(texte)),
         (_, Some("integer")) => {
             (texte.parse::<i64>().ok()).and_then(|n| exacte(Value::Int64(n), n.to_string()))
         }

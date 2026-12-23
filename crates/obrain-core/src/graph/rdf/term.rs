@@ -119,8 +119,8 @@ impl Term {
             Some(Term::Iri(Iri::new(inner)))
         } else if let Some(id) = s.strip_prefix("_:") {
             Some(Term::BlankNode(BlankNode::new(id)))
-        } else if s.starts_with('"') {
-            let (value, rest) = lire_entre_guillemets(&s[1..]);
+        } else if let Some(texte) = s.strip_prefix('"') {
+            let (value, rest) = lire_entre_guillemets(texte);
             if let Some(lang) = rest.strip_prefix('@') {
                 Some(Term::Literal(Literal::with_language(value, lang)))
             } else if let Some(typed) = rest.strip_prefix("^^<").and_then(|s| s.strip_suffix('>')) {

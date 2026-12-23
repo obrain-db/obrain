@@ -652,11 +652,10 @@ fn groupes_cites(par: &str) -> String {
                     groupe.push(chiffre);
                 }
                 // Entre accolades : `$1er` cite le groupe 1, pas un groupe « 1er ».
-                ecrit += &if groupe.is_empty() {
-                    "$$".to_string()
-                } else {
-                    format!("${{{groupe}}}")
-                };
+                match groupe.as_str() {
+                    "" => ecrit.push_str("$$"),
+                    groupe => ecrit.extend(["${", groupe, "}"]),
+                }
             }
             _ => ecrit.push(caractere),
         }

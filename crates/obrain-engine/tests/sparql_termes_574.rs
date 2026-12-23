@@ -1125,17 +1125,14 @@ impl Motif {
     fn texte(&self) -> String {
         match self {
             Self::Table(noms, lignes) => {
-                let entete: String = noms.iter().map(|nom| format!("?{nom} ")).collect();
-                let lignes: String = (lignes.iter())
-                    .map(|ligne| {
-                        let valeurs = (noms.iter()).map(|nom| match ligne.get(nom) {
-                            Some(valeur) => format!("{valeur} "),
-                            None => "UNDEF ".to_string(),
-                        });
-                        format!("({}) ", valeurs.collect::<String>())
-                    })
-                    .collect();
-                format!("VALUES ({entete}) {{ {lignes}}}")
+                let entete: Vec<String> = noms.iter().map(|nom| format!("?{nom}")).collect();
+                let ligne = |ligne: &Solution| {
+                    let valeur = |nom| ligne.get(nom).map_or("UNDEF".into(), i64::to_string);
+                    let valeurs: Vec<String> = noms.iter().map(valeur).collect();
+                    format!("({})", valeurs.join(" "))
+                };
+                let lignes: Vec<String> = lignes.iter().map(ligne).collect();
+                format!("VALUES ({}) {{ {} }}", entete.join(" "), lignes.join(" "))
             }
             Self::Union(l, r) => format!("{{ {} }} UNION {{ {} }}", l.texte(), r.texte()),
             Self::Groupe(elements) => {
@@ -1204,10 +1201,10 @@ impl Hasard {
 
     fn table(&mut self) -> Motif {
         let premiere = self.tirer(4);
-        let noms: Vec<char> = (0..1 + self.tirer(2))
+        let noms: Vec<char> = (0..=self.tirer(2))
             .map(|i| VARIABLES[(premiere + i) % 4])
             .collect();
-        let lignes = (0..1 + self.tirer(4))
+        let lignes = (0..=self.tirer(4))
             .map(|_| {
                 (noms.iter())
                     .filter_map(|nom| match self.tirer(5) {
@@ -1234,7 +1231,7 @@ impl Hasard {
 
     fn groupe(&mut self, profondeur: usize) -> Motif {
         let mut elements = vec![Element::Motif(self.table())];
-        for _ in 0..1 + self.tirer(3) {
+        for _ in 0..=self.tirer(3) {
             let motif = self.motif(profondeur - 1);
             let filtre = (self.tirer(2) == 0).then(|| self.filtre());
             // La variable d'un `BIND` ne doit pas encore être écrite dans le groupe.

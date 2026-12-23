@@ -454,7 +454,7 @@ mod tests {
             assert!(
                 !format!("{plan:?}").contains("Variable(\"v\")"),
                 "{texte} : {plan:?}"
-            )
+            );
         }
         // Un `BIND` la calcule encore, pour la comparer ; une sous-requête rend ses colonnes.
         for texte in [
