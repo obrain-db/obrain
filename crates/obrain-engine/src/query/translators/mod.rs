@@ -5,6 +5,7 @@
 
 pub(crate) mod common;
 pub(crate) mod sous_requetes;
+pub(crate) mod tri;
 
 pub mod gql;
 

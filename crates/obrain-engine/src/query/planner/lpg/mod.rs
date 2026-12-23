@@ -16,6 +16,7 @@ mod project;
 mod reachable_pushdown;
 mod scan;
 mod spatial_filter;
+mod tri;
 mod typed_degree_rewrite;
 
 #[cfg(feature = "algos")]

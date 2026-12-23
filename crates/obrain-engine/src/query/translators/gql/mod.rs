@@ -18,6 +18,9 @@ use super::common::{
 use super::sous_requetes::{
     Releveur, a_relever, contient_une_comprehension, partir_de_la_ligne, variables_a_importer,
 };
+use super::tri::{
+    ClauseTriee, portee_des_cles, premier_agregat_libre, rattacher_les_agregats, relever_la_cle,
+};
 use crate::query::plan::{
     self as plan, AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp,
     CallProcedureOp, CreateEdgeOp, CreateExternalEdgeOp, CreateNodeOp, DeleteNodeOp, EntityKind,
@@ -401,25 +404,11 @@ impl GqlTranslator {
 
             // Apply ORDER BY (wraps Return so aliases are visible)
             if let Some(order_by) = &return_clause.order_by {
-                let keys = order_by
-                    .items
-                    .iter()
-                    .map(|item| {
-                        Ok(SortKey {
-                            expression: self.translate_expression(&item.expression)?,
-                            order: match item.order {
-                                ast::SortOrder::Asc => SortOrder::Ascending,
-                                ast::SortOrder::Desc => SortOrder::Descending,
-                            },
-                            nulls: item.nulls.map(|n| match n {
-                                ast::NullsOrdering::First => NullsOrdering::First,
-                                ast::NullsOrdering::Last => NullsOrdering::Last,
-                            }),
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-
-                plan = wrap_sort(plan, keys);
+                let clause = ClauseTriee {
+                    un_return: true,
+                    agrege: false,
+                };
+                plan = self.trier(plan, order_by, &return_clause.items, clause)?;
             }
 
             // Apply SKIP
@@ -768,99 +757,11 @@ impl GqlTranslator {
                 })
             };
 
-            // Collect aggregate output column names before post_return is consumed.
-            // These are used to rewrite ORDER BY property references (e.g. `a.species`)
-            // into flat variable references (e.g. Variable("a.species")) since after
-            // aggregation the original entity variable no longer exists.
-            let agg_output_columns: std::collections::HashSet<String> = post_return
-                .as_ref()
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|ri| {
-                            ri.alias.clone().or_else(|| {
-                                if let LogicalExpression::Variable(v) = &ri.expression {
-                                    Some(v.clone())
-                                } else {
-                                    None
-                                }
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-
             if let Some(return_items) = post_return {
                 plan = wrap_return(agg_op, return_items, query.return_clause.distinct);
             } else {
                 plan = agg_op;
             }
-
-            // Apply ORDER BY for aggregate queries.
-            // Sort keys that reference a property on a match variable (e.g. a.species)
-            // are rewritten to a flat variable reference when that property matches
-            // an aggregate output column, since the entity variable no longer exists
-            // after aggregation.
-            if let Some(order_by) = &query.return_clause.order_by {
-                let keys = order_by
-                    .items
-                    .iter()
-                    .map(|item| {
-                        // ORDER BY <agrégat direct> (`ORDER BY count(*)`) :
-                        // routé vers la MÊME résolution que la forme aliasée.
-                        // Si l'expression de tri est structurellement
-                        // identique à un item du RETURN qui porte un alias,
-                        // la clé devient Variable(alias) — exactement ce que
-                        // produit `ORDER BY <alias>`. (`ast::Expression` ne
-                        // dérive pas PartialEq ; la représentation Debug est
-                        // injective sur la structure et sert de comparateur.)
-                        if contains_aggregate(&item.expression) {
-                            let repr = format!("{:?}", item.expression);
-                            if let Some(alias) = query.return_clause.items.iter().find_map(|ri| {
-                                ri.alias
-                                    .as_ref()
-                                    .filter(|_| format!("{:?}", ri.expression) == repr)
-                            }) {
-                                return Ok(SortKey {
-                                    expression: LogicalExpression::Variable(alias.clone()),
-                                    order: match item.order {
-                                        ast::SortOrder::Asc => SortOrder::Ascending,
-                                        ast::SortOrder::Desc => SortOrder::Descending,
-                                    },
-                                    nulls: item.nulls.map(|n| match n {
-                                        ast::NullsOrdering::First => NullsOrdering::First,
-                                        ast::NullsOrdering::Last => NullsOrdering::Last,
-                                    }),
-                                });
-                            }
-                        }
-                        let mut expression = self.translate_expression(&item.expression)?;
-                        if let LogicalExpression::Property { .. } = &expression {
-                            let col_name =
-                                crate::query::planner::common::expression_to_string(&expression);
-                            if agg_output_columns.contains(&col_name) {
-                                expression = LogicalExpression::Variable(col_name);
-                            }
-                        }
-                        Ok(SortKey {
-                            expression,
-                            order: match item.order {
-                                ast::SortOrder::Asc => SortOrder::Ascending,
-                                ast::SortOrder::Desc => SortOrder::Descending,
-                            },
-                            nulls: item.nulls.map(|n| match n {
-                                ast::NullsOrdering::First => NullsOrdering::First,
-                                ast::NullsOrdering::Last => NullsOrdering::Last,
-                            }),
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-
-                plan = wrap_sort(plan, keys);
-            }
-
-            // Note: For aggregate queries, we don't add a Return operator
-            // because Aggregate already produces the final output
         } else {
             // Apply RETURN first (closest to input), then Sort wraps it.
             // This ensures RETURN aliases are visible to ORDER BY in the binder.
@@ -909,29 +810,15 @@ impl GqlTranslator {
             let (rewritten_plan, return_items) =
                 self.releveur(|r| r.colonnes(plan, return_items))?;
             plan = wrap_return(rewritten_plan, return_items, query.return_clause.distinct);
+        }
 
-            // Apply ORDER BY (wraps Return so aliases are visible)
-            if let Some(order_by) = &query.return_clause.order_by {
-                let keys = order_by
-                    .items
-                    .iter()
-                    .map(|item| {
-                        Ok(SortKey {
-                            expression: self.translate_expression(&item.expression)?,
-                            order: match item.order {
-                                ast::SortOrder::Asc => SortOrder::Ascending,
-                                ast::SortOrder::Desc => SortOrder::Descending,
-                            },
-                            nulls: item.nulls.map(|n| match n {
-                                ast::NullsOrdering::First => NullsOrdering::First,
-                                ast::NullsOrdering::Last => NullsOrdering::Last,
-                            }),
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-
-                plan = wrap_sort(plan, keys);
-            }
+        // ORDER BY wraps the RETURN, whose aliases it can name.
+        if let Some(order_by) = &query.return_clause.order_by {
+            let clause = ClauseTriee {
+                un_return: true,
+                agrege: has_aggregates,
+            };
+            plan = self.trier(plan, order_by, &query.return_clause.items, clause)?;
         }
 
         // Apply SKIP / LIMIT — MUST wrap the Sort: `ORDER BY … SKIP … LIMIT`
@@ -1258,38 +1145,67 @@ impl GqlTranslator {
         }
     }
 
-    /// Le `ORDER BY` de ce `WITH` doit-il s'appliquer AVANT la projection ? Oui
-    /// quand il ne référence que des variables de la portée d'avant, qu'aucune
-    /// n'est une colonne de sortie du `WITH`, et que celui-ci ne regroupe rien.
-    fn tri_avant_projection(&self, with: &ast::WithClause, plan: &LogicalOperator) -> bool {
-        let Some(ordre) = &with.order_by else {
-            return false;
-        };
-        if with.is_wildcard || with.distinct || !with.let_bindings.is_empty() {
-            return false;
-        }
-        let sorties: HashSet<String> = with
-            .items
-            .iter()
-            .filter_map(|i| match (&i.alias, &i.expression) {
-                (Some(a), _) => Some(a.clone()),
-                (None, ast::Expression::Variable(v)) => Some(v.clone()),
-                _ => None,
-            })
-            .collect();
-        let mut referencees = HashSet::new();
-        for item in &ordre.items {
-            if Self::variables_referencees(&item.expression, &mut referencees).is_none() {
-                return false;
+    /// Pose sur `plan`, la clause `clause` qui rend `items`, le tri de son `ORDER BY`.
+    fn trier(
+        &self,
+        mut plan: LogicalOperator,
+        order_by: &ast::OrderByClause,
+        items: &[ast::ReturnItem],
+        clause: ClauseTriee,
+    ) -> Result<LogicalOperator> {
+        let portee = portee_des_cles(&plan);
+        let keys = self.dans_la_portee(portee, true, || {
+            (order_by.items.iter())
+                .map(|item| {
+                    Ok(SortKey {
+                        expression: self.translate_cle_de_tri(
+                            &item.expression,
+                            items,
+                            clause,
+                            &mut plan,
+                        )?,
+                        order: match item.order {
+                            ast::SortOrder::Asc => SortOrder::Ascending,
+                            ast::SortOrder::Desc => SortOrder::Descending,
+                        },
+                        nulls: item.nulls.map(|n| match n {
+                            ast::NullsOrdering::First => NullsOrdering::First,
+                            ast::NullsOrdering::Last => NullsOrdering::Last,
+                        }),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+        Ok(wrap_sort(plan, keys))
+    }
+
+    /// Traduit une clé du tri de `plan`. Ses agrégats se calculent avec ceux de la clause
+    /// triée, ses sous-requêtes sous elle.
+    fn translate_cle_de_tri(
+        &self,
+        cle: &ast::Expression,
+        items: &[ast::ReturnItem],
+        clause: ClauseTriee,
+        plan: &mut LogicalOperator,
+    ) -> Result<LogicalExpression> {
+        let mut agregats = Vec::new();
+        let mut expression = if contains_aggregate(cle) {
+            // Déjà rendue sous un alias. Un agrégat de chemin (`sum(e.w)` sur `[e*1..3]`)
+            // n'est pas dans l'`Aggregate` : cette lecture est la seule.
+            let texte = format!("{cle:?}");
+            let rendue = (items.iter())
+                .filter_map(|item| Some((item.alias.as_ref()?, &item.expression)))
+                .find(|(_, expression)| format!("{expression:?}") == texte);
+            if let Some((alias, _)) = rendue {
+                return Ok(LogicalExpression::Variable(alias.clone()));
             }
-        }
-        if referencees.is_empty() {
-            return false;
-        }
-        let visibles = visible_variables(plan);
-        referencees
-            .iter()
-            .all(|v| !sorties.contains(v) && visibles.contains_key(v))
+            let alias = format!("_agg_{}", premier_agregat_libre(plan));
+            self.extract_wrapped_aggregates_into(cle, &alias, &mut agregats)?
+        } else {
+            self.translate_expression(cle)?
+        };
+        rattacher_les_agregats(plan, agregats, &mut expression, clause)?;
+        self.releveur(|r| relever_la_cle(&r, plan, expression))
     }
 
     fn translate_with_clause(
@@ -1311,34 +1227,6 @@ impl GqlTranslator {
             .items
             .iter()
             .any(|item| contains_aggregate(&item.expression));
-
-        // `WITH f, co ORDER BY r.count` : le tri porte sur une variable que le WITH
-        // ne projette pas. Il s'applique alors à la portée d'AVANT (Neo4j), donc
-        // AVANT la projection ; l'ordre survit à la projection (obrain#195,
-        // famille 7). Même règle que le traducteur Cypher.
-        let tri_deja_pose = !has_aggregates
-            && self.tri_avant_projection(with_clause, &plan)
-            && with_clause.order_by.is_some();
-        if tri_deja_pose && let Some(order_by) = &with_clause.order_by {
-            let keys = order_by
-                .items
-                .iter()
-                .map(|item| {
-                    Ok(SortKey {
-                        expression: self.translate_expression(&item.expression)?,
-                        order: match item.order {
-                            ast::SortOrder::Asc => SortOrder::Ascending,
-                            ast::SortOrder::Desc => SortOrder::Descending,
-                        },
-                        nulls: item.nulls.map(|n| match n {
-                            ast::NullsOrdering::First => NullsOrdering::First,
-                            ast::NullsOrdering::Last => NullsOrdering::Last,
-                        }),
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            plan = wrap_sort(plan, keys);
-        }
 
         if has_aggregates {
             let (aggregates, group_by, post_return) =
@@ -1423,25 +1311,12 @@ impl GqlTranslator {
 
         // `ORDER BY`, `SKIP`, `LIMIT` du `WITH` : sur sa sortie (ses alias sont
         // visibles), avant son `WHERE`.
-        if !tri_deja_pose && let Some(order_by) = &with_clause.order_by {
-            let keys = order_by
-                .items
-                .iter()
-                .map(|item| {
-                    Ok(SortKey {
-                        expression: self.translate_expression(&item.expression)?,
-                        order: match item.order {
-                            ast::SortOrder::Asc => SortOrder::Ascending,
-                            ast::SortOrder::Desc => SortOrder::Descending,
-                        },
-                        nulls: item.nulls.map(|n| match n {
-                            ast::NullsOrdering::First => NullsOrdering::First,
-                            ast::NullsOrdering::Last => NullsOrdering::Last,
-                        }),
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            plan = wrap_sort(plan, keys);
+        if let Some(order_by) = &with_clause.order_by {
+            let clause = ClauseTriee {
+                un_return: false,
+                agrege: has_aggregates,
+            };
+            plan = self.trier(plan, order_by, &with_clause.items, clause)?;
         }
         if let Some(skip_expr) = &with_clause.skip {
             plan = wrap_skip(plan, self.translate_count_expr(skip_expr, "SKIP")?);
