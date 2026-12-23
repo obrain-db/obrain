@@ -5,9 +5,9 @@
 
 use super::common::{
     AggregateItem, VariableKind, build_left_join_with_predicates, check_bound_kind,
-    combine_with_and, expression_kind, finalize_aggregate_projection, is_aggregate_function,
-    to_aggregate_function, unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter,
-    wrap_limit, wrap_return, wrap_skip, wrap_sort,
+    combine_with_and, expression_kind, fermer_foreach, finalize_aggregate_projection,
+    is_aggregate_function, ouvrir_foreach, to_aggregate_function, unicite_a_confronter,
+    visible_variables, wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
 use crate::query::plan::{
     AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp, CallProcedureOp,
@@ -532,7 +532,9 @@ impl CypherTranslator {
         }
     }
 
-    /// Translates `FOREACH (var IN list | clauses)` to Unwind + mutation pipeline.
+    /// Translates `FOREACH (var IN list | clauses)`: an unwound list and its
+    /// mutation pipeline, run once per input row, which comes out unchanged
+    /// (see [`fermer_foreach`]).
     fn translate_foreach(
         &self,
         foreach: &ast::ForEachClause,
@@ -544,8 +546,8 @@ impl CypherTranslator {
         let list_expr = self.translate_expression(&foreach.list)?;
 
         // Unwind the list into individual rows
-        let unwind = LogicalOperator::Unwind(UnwindOp {
-            input: Box::new(input),
+        let mut corps = LogicalOperator::Unwind(UnwindOp {
+            input: Box::new(ouvrir_foreach(&input)),
             expression: list_expr,
             variable: foreach.variable.clone(),
             ordinality_var: None,
@@ -553,12 +555,11 @@ impl CypherTranslator {
         });
 
         // Chain the inner mutation clauses
-        let mut plan = unwind;
         for clause in &foreach.clauses {
-            plan = self.translate_clause(clause, Some(plan))?;
+            corps = self.translate_clause(clause, Some(corps))?;
         }
 
-        Ok(plan)
+        Ok(fermer_foreach(input, corps))
     }
 
     /// Extracts all named variables from a Cypher AST pattern.
@@ -5136,29 +5137,36 @@ mod tests {
     fn test_translate_foreach() {
         let plan = translate("MATCH (n:Person) FOREACH (x IN [1,2,3] | SET n.x = 1)").unwrap();
 
-        // FOREACH translates to Unwind + mutation pipeline
-        // The plan should contain an Unwind operator somewhere
-        fn find_unwind(op: &LogicalOperator) -> bool {
-            match op {
-                LogicalOperator::Unwind(_) => true,
-                LogicalOperator::SetProperty(s) => find_unwind(&s.input),
-                LogicalOperator::Filter(f) => find_unwind(&f.input),
-                LogicalOperator::Return(r) => find_unwind(&r.input),
-                _ => false,
-            }
-        }
+        // Le corps est un sous-plan joué une fois par ligne : la liste déroulée, ses
+        // écritures, et un agrégat sans clé ni fonction qui rend une seule ligne.
+        let LogicalOperator::Apply(apply) = &plan.root else {
+            panic!("FOREACH doit donner un Apply : {:?}", plan.root);
+        };
+        assert!(matches!(&*apply.input, LogicalOperator::NodeScan(_)));
+        assert_eq!(apply.shared_variables, ["*"]);
+        let LogicalOperator::Aggregate(ferme) = &*apply.subplan else {
+            panic!("le corps doit être fermé par un agrégat");
+        };
+        assert!(ferme.group_by.is_empty(), "aucune clé");
+        assert!(ferme.aggregates.is_empty(), "aucune fonction");
+        let LogicalOperator::SetProperty(set) = &*ferme.input else {
+            panic!("le corps doit porter le SET");
+        };
+        let LogicalOperator::Unwind(deroule) = &*set.input else {
+            panic!("le SET doit suivre la liste déroulée");
+        };
+        assert_eq!(deroule.variable, "x");
+        assert!(matches!(&*deroule.input, LogicalOperator::ParameterScan(_)));
+    }
 
-        assert!(
-            find_unwind(&plan.root),
-            "FOREACH should produce an Unwind operator in the plan"
-        );
-
-        // The root should be a SetProperty (the inner SET clause)
-        assert!(
-            matches!(&plan.root, LogicalOperator::SetProperty(_)),
-            "Expected SetProperty at root for FOREACH with SET, got {:?}",
-            std::mem::discriminant(&plan.root)
-        );
+    /// En tête de requête, il n'y a pas de ligne à garder : le corps est joué seul.
+    #[test]
+    fn test_translate_foreach_en_tete() {
+        let plan = translate("FOREACH (x IN [1, 2] | CREATE (:Y {i: x}))").unwrap();
+        assert!(matches!(
+            &plan.root,
+            LogicalOperator::Aggregate(ferme) if ferme.aggregates.is_empty()
+        ));
     }
 
     // === Basic Query Translation Tests ===

@@ -217,6 +217,15 @@ impl super::Planner {
             return self.plan_count_as_apply(&filter.input, subquery, op, threshold, remaining);
         }
 
+        // (#522) Les raccourcis qui suivent lisent le magasin À LA PLANIFICATION, avant toute
+        // écriture : sûrs si toutes les écritures du plan sont au-dessus, OU (#524) si aucune
+        // écriture du plan ne touche ce que le filtre lit : étiquette du balayage, propriétés
+        // du prédicat sur des nœuds existants (voir `lecture_precoce_filtre_permise`). Sinon le
+        // chemin ordinaire, que la barrière ordonne. Rien n'est exécuté à la planification.
+        if !self.lecture_precoce_filtre_permise(filter) {
+            return self.plan_filter_ordinaire(filter);
+        }
+
         // Check zone maps for simple property predicates before scanning
         // If zone map says "definitely no matches", we can short-circuit
         if let Some(false) = self.check_zone_map_for_predicate(&filter.predicate) {
@@ -371,6 +380,12 @@ impl super::Planner {
         // d'une expansion de longueur variable dont `t` est deja lie. Le filtre
         // reste (semantique inchangee) ; l'expansion cesse d'enumerer les
         // chemins qui ne finissent pas sur `t`.
+        self.plan_filter_ordinaire(filter)
+    }
+
+    /// Le filtre sans raccourci qui lise le magasin à la planification : l'entrée planifiée
+    /// telle quelle, puis un `FilterOperator`.
+    fn plan_filter_ordinaire(&self, filter: &FilterOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
         let (input_op, columns) = match filter.input.as_ref() {
             LogicalOperator::Expand(expand)
                 if expand.min_hops != 1 || expand.max_hops != Some(1) =>
@@ -1357,10 +1372,14 @@ impl super::Planner {
             .map(|var| left_columns.iter().position(|c| c == var).unwrap_or(0))
             .collect();
 
-        // Plan inner subquery with correlated context
-        *self.correlated_param_state.borrow_mut() = Some(std::sync::Arc::clone(&param_state));
-        let (inner_op, _inner_columns) = self.plan_operator(subquery)?;
-        *self.correlated_param_state.borrow_mut() = None;
+        // Plan inner subquery with correlated context, then give the enclosing one
+        // back: this filter can itself be inside a correlated sub-plan.
+        let dessus = self
+            .correlated_param_state
+            .replace(Some(std::sync::Arc::clone(&param_state)));
+        let planifie = self.plan_operator(subquery);
+        *self.correlated_param_state.borrow_mut() = dessus;
+        let (inner_op, _inner_columns) = planifie?;
 
         // Create Apply with EXISTS mode (semi or anti join)
         let op = ApplyOperator::new_correlated(left_op, inner_op, param_state, param_col_indices)

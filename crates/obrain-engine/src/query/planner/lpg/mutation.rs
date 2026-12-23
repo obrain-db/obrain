@@ -327,9 +327,13 @@ impl super::Planner {
         // d'elle, ligne de gauche par ligne de gauche, au lieu d'être énuméré
         // sur tout le graphe puis joint (obrain#189).
         if let Some((correle, indices)) = self.optionnel_correle_pour(left_join, &left_columns) {
+            let left_op =
+                self.gauche_entiere_avant_droite(&left_join.left, &left_join.right, left_op);
             return self.plan_optionnel_correle(left_op, left_columns, &correle, indices);
         }
-        let (right_op, right_columns) = self.plan_operator(&left_join.right)?;
+        let (right_op, right_columns) = self.planifier_branche_conditionnelle(&left_join.right)?;
+        let (left_op, right_op) =
+            self.gauche_avant_droite(&left_join.left, &left_join.right, left_op, right_op);
         // Schéma de JOINTURE : une colonne d'arête garde son type, sinon une
         // expression sur sa propriété lit le nœud de même identifiant (#184).
         let schema_fn = |cols: &[String]| self.derive_schema_joint(cols);
@@ -479,7 +483,9 @@ impl super::Planner {
         anti_join: &AntiJoinOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         let (left_op, left_columns) = self.plan_operator(&anti_join.left)?;
-        let (right_op, right_columns) = self.plan_operator(&anti_join.right)?;
+        let (right_op, right_columns) = self.planifier_branche_conditionnelle(&anti_join.right)?;
+        let (left_op, right_op) =
+            self.gauche_avant_droite(&anti_join.left, &anti_join.right, left_op, right_op);
         let schema = self.derive_schema_from_columns(&left_columns);
         Ok(super::common::build_anti_join(
             left_op,
@@ -501,10 +507,13 @@ impl super::Planner {
         &self,
         unwind: &UnwindOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (list_op, list_columns, col_idx) = self.plan_unwind_list(unwind)?;
+        let (list_op, input_columns, col_idx) = self.plan_unwind_list(unwind)?;
+        // Une liste calculée ici suit les colonnes de l'entrée. Elle n'a pas de nom
+        // dans la requête : elle ne sort pas de l'opérateur.
+        let liste_calculee = col_idx == input_columns.len();
 
         // Build output columns: all input columns plus the new variable
-        let mut columns = list_columns.clone();
+        let mut columns = input_columns.clone();
         columns.push(unwind.variable.clone());
 
         // La variable déroulée est une entité si la liste en est faite (`UNWIND
@@ -521,7 +530,7 @@ impl super::Planner {
         }
 
         // Build output schema
-        let mut output_schema = self.derive_schema_from_columns(&list_columns);
+        let mut output_schema = self.derive_schema_from_columns(&input_columns);
         output_schema.push(genre.type_de_colonne());
 
         // Add ORDINALITY column (1-based index) if requested
@@ -540,19 +549,23 @@ impl super::Planner {
             self.scalar_columns.borrow_mut().insert(off_var.clone());
         }
 
-        let operator: Box<dyn Operator> = Box::new(UnwindOperator::new(
+        let mut operator = UnwindOperator::new(
             list_op,
             col_idx,
             unwind.variable.clone(),
             output_schema,
             emit_ordinality,
             emit_offset,
-        ));
+        );
+        if liste_calculee {
+            operator = operator.sans_la_liste();
+        }
 
-        Ok((operator, columns))
+        Ok((Box::new(operator), columns))
     }
 
-    /// L'entrée d'un `UNWIND` et l'indice de la colonne qui porte sa liste.
+    /// L'entrée d'un `UNWIND`, ses colonnes nommées et l'indice de celle qui porte la
+    /// liste. Une liste calculée est une colonne de plus, après elles.
     fn plan_unwind_list(
         &self,
         unwind: &UnwindOp,
@@ -583,7 +596,7 @@ impl super::Planner {
         };
 
         // Sans clause avant lui (`UNWIND [1, 2] AS x`) : une ligne, sans colonne.
-        let (input_op, mut columns): (Box<dyn Operator>, Vec<String>) =
+        let (input_op, columns): (Box<dyn Operator>, Vec<String>) =
             if matches!(&*unwind.input, LogicalOperator::Empty) {
                 (
                     Box::new(
@@ -605,7 +618,6 @@ impl super::Planner {
         }
         let list_op = evaluer(input_op, &columns)?;
         let idx = columns.len();
-        columns.push("__unwind_list__".to_string());
         Ok((list_op, columns, idx))
     }
 
@@ -1496,11 +1508,10 @@ impl super::Planner {
         let output_columns = columns.clone();
 
         let clause = if set_prop.remove { "REMOVE" } else { "SET" };
-        let sur_une_arete = match self.cible_prouvee(clause, &set_prop.variable, &set_prop.input)? {
-            Some(cible) => cible == Cible::Arete,
-            // Rien n'est prouvé : ce qu'en disent le traducteur et les ensembles.
-            None => set_prop.is_edge || self.edge_columns.borrow().contains(&set_prop.variable),
-        };
+        // Ce que le plan prouve, et rien d'autre : ni `set_prop.is_edge` (ce qu'a cru
+        // le traducteur) ni les ensembles du planificateur ne décident (obrain#511).
+        let sur_une_arete =
+            self.cible_ecrite(clause, &set_prop.variable, &set_prop.input)? == Cible::Arete;
         let operator: Box<dyn Operator> = if sur_une_arete {
             let mut op = SetPropertyOperator::new_for_edge(
                 Arc::clone(&self.store),

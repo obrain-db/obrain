@@ -157,7 +157,11 @@ impl super::Planner {
     /// to the left-side copies due to the join condition).
     pub(super) fn plan_join(&self, join: &JoinOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
         let (left_op, left_columns) = self.plan_operator(&join.left)?;
-        let (right_op, right_columns) = self.plan_operator(&join.right)?;
+        let (right_op, right_columns) = self.planifier_branche_conditionnelle(&join.right)?;
+        // Le côté droit est construit avant que le gauche ne soit tiré : s'il lit ce que le
+        // gauche écrit, le gauche va d'abord au bout, et le droit l'attend (#522).
+        let (left_op, right_op) =
+            self.gauche_avant_droite(&join.left, &join.right, left_op, right_op);
 
         // Full column list before deduplication (HashJoin produces all columns)
         let mut all_columns = left_columns.clone();
@@ -219,7 +223,7 @@ impl super::Planner {
         let mut input_columns: Vec<Vec<String>> = Vec::with_capacity(mwj.inputs.len());
 
         for input in &mwj.inputs {
-            let (op, cols) = self.plan_operator(input)?;
+            let (op, cols) = self.planifier_branche_conditionnelle(input)?;
             input_ops.push(op);
             input_columns.push(cols);
         }
@@ -307,7 +311,7 @@ impl super::Planner {
         let mut columns = Vec::new();
 
         for (i, input) in union.inputs.iter().enumerate() {
-            let (op, cols) = self.plan_operator(input)?;
+            let (op, cols) = self.planifier_branche_conditionnelle(input)?;
             if i == 0 {
                 columns = cols;
             } else if cols.len() != columns.len() {
@@ -348,7 +352,7 @@ impl super::Planner {
         except: &ExceptOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         let (left_op, columns) = self.plan_operator(&except.left)?;
-        let (right_op, _) = self.plan_operator(&except.right)?;
+        let (right_op, _) = self.planifier_branche_conditionnelle(&except.right)?;
         let schema = self.derive_schema_from_columns(&columns);
         Ok(common::build_except(
             left_op, right_op, columns, except.all, schema,
@@ -361,7 +365,7 @@ impl super::Planner {
         intersect: &IntersectOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         let (left_op, columns) = self.plan_operator(&intersect.left)?;
-        let (right_op, _) = self.plan_operator(&intersect.right)?;
+        let (right_op, _) = self.planifier_branche_conditionnelle(&intersect.right)?;
         let schema = self.derive_schema_from_columns(&columns);
         Ok(common::build_intersect(
             left_op,
@@ -378,7 +382,7 @@ impl super::Planner {
         otherwise: &OtherwiseOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         let (left_op, columns) = self.plan_operator(&otherwise.left)?;
-        let (right_op, _) = self.plan_operator(&otherwise.right)?;
+        let (right_op, _) = self.planifier_branche_conditionnelle(&otherwise.right)?;
         Ok(common::build_otherwise(left_op, right_op, columns))
     }
 
@@ -393,7 +397,7 @@ impl super::Planner {
         let dehors = self.genres_visibles(&apply.input);
         let planifier_dedans = || {
             let avant = self.genres_importes.replace(dehors);
-            let planifie = self.plan_operator(&apply.subplan);
+            let planifie = self.planifier_sous_plan_correle(&apply.subplan);
             *self.genres_importes.borrow_mut() = avant;
             planifie
         };
@@ -434,13 +438,15 @@ impl super::Planner {
             .map(|var| outer_columns.iter().position(|c| c == var).unwrap_or(0))
             .collect();
 
-        // Set the parameter state so the inner plan's ParameterScan can find it
-        *self.correlated_param_state.borrow_mut() = Some(std::sync::Arc::clone(&param_state));
-
-        let (inner_op, inner_columns) = planifier_dedans()?;
-
-        // Clear the parameter state after planning the inner operator
-        *self.correlated_param_state.borrow_mut() = None;
+        // Set the parameter state so the inner plan's ParameterScan can find it,
+        // then give the enclosing one back: a sub-plan can hold another (`FOREACH`
+        // inside `CALL`, `FOREACH` inside `FOREACH`).
+        let dessus = self
+            .correlated_param_state
+            .replace(Some(std::sync::Arc::clone(&param_state)));
+        let planifie = planifier_dedans();
+        *self.correlated_param_state.borrow_mut() = dessus;
+        let (inner_op, inner_columns) = planifie?;
 
         // Inner subquery RETURN materializes values, so register as scalar
         // to prevent the outer RETURN from misinterpreting them as node IDs.

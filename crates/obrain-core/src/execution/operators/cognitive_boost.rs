@@ -103,9 +103,12 @@ impl CognitiveBoostOperator {
 
 impl Operator for CognitiveBoostOperator {
     fn next(&mut self) -> OperatorResult {
-        let Some(chunk) = self.child.next()? else {
+        let Some(mut chunk) = self.child.next()? else {
             return Ok(None);
         };
+        // Le score est une colonne NEUVE, une valeur par ligne retenue : les autres
+        // colonnes doivent être compactées de même.
+        chunk.flatten();
 
         let row_count = chunk.row_count();
         if row_count == 0 {

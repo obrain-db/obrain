@@ -11,9 +11,9 @@ use std::collections::{HashMap, HashSet};
 
 use super::common::{
     AggregateItem, VariableKind, build_left_join_with_predicates, check_bound_kind,
-    combine_with_and, finalize_aggregate_projection, is_aggregate_function, is_binary_set_function,
-    to_aggregate_function, unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter,
-    wrap_limit, wrap_return, wrap_skip, wrap_sort,
+    combine_with_and, fermer_foreach, finalize_aggregate_projection, is_aggregate_function,
+    is_binary_set_function, ouvrir_foreach, to_aggregate_function, unicite_a_confronter,
+    visible_variables, wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
 use crate::query::plan::{
     self as plan, AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp,
@@ -499,14 +499,35 @@ impl GqlTranslator {
     }
 
     fn translate_query(&self, query: &ast::QueryStatement) -> Result<LogicalPlan> {
-        let mut plan = LogicalOperator::Empty;
+        self.translate_query_depuis(query, LogicalOperator::Empty, false)
+    }
+
+    /// Traduit `query` à partir de `depart`, ce que ses clauses lisent en premier.
+    ///
+    /// `Empty` pour une requête ordinaire ; un `ParameterScan` pour le sous-plan d'un
+    /// `CALL { WITH a … }`, dont les clauses sont alors traduites par le MÊME chemin que
+    /// celles de toute requête, dans l'ordre : `ORDER BY`, `SKIP`, `LIMIT`, `UNWIND`,
+    /// écritures et le reste ne sont plus réécrits à la main, donc plus jamais perdus
+    /// (obrain#518). `import_ignore` : la première clause, le `WITH` d'import, est déjà
+    /// portée par `depart`.
+    fn translate_query_depuis(
+        &self,
+        query: &ast::QueryStatement,
+        depart: LogicalOperator,
+        import_ignore: bool,
+    ) -> Result<LogicalPlan> {
+        let mut plan = depart;
         let mut where_applied = false;
 
         // Process clauses in source order for correct variable scoping.
         // When ordered_clauses is populated, use it; otherwise fall back to
         // the legacy field-based ordering (for backward compatibility).
         if !query.ordered_clauses.is_empty() {
-            for clause in &query.ordered_clauses {
+            for clause in query
+                .ordered_clauses
+                .iter()
+                .skip(usize::from(import_ignore))
+            {
                 // Apply WHERE filter before the first mutation clause so that
                 // MATCH ... WHERE ... CREATE/DELETE operates on filtered rows.
                 if !where_applied
@@ -598,35 +619,7 @@ impl GqlTranslator {
                         )?;
                     }
                     ast::QueryClause::Set(set_clause) => {
-                        for assignment in &set_clause.assignments {
-                            let value = self.translate_expression(&assignment.value)?;
-                            plan = LogicalOperator::SetProperty(SetPropertyOp {
-                                variable: assignment.variable.clone(),
-                                properties: vec![(assignment.property.clone(), value)],
-                                replace: false,
-                                is_edge: false,
-                                remove: false,
-                                input: Box::new(plan),
-                            });
-                        }
-                        for map_assign in &set_clause.map_assignments {
-                            let value = self.translate_expression(&map_assign.map_expr)?;
-                            plan = LogicalOperator::SetProperty(SetPropertyOp {
-                                variable: map_assign.variable.clone(),
-                                properties: vec![("*".to_string(), value)],
-                                replace: map_assign.replace,
-                                is_edge: false,
-                                remove: false,
-                                input: Box::new(plan),
-                            });
-                        }
-                        for label_op in &set_clause.label_operations {
-                            plan = LogicalOperator::AddLabel(AddLabelOp {
-                                variable: label_op.variable.clone(),
-                                labels: label_op.labels.clone(),
-                                input: Box::new(plan),
-                            });
-                        }
+                        plan = self.translate_set_clause(set_clause, plan)?;
                     }
                     ast::QueryClause::Remove(remove_clause) => {
                         for label_op in &remove_clause.label_operations {
@@ -803,35 +796,7 @@ impl GqlTranslator {
         // When ordered_clauses is used, these are already processed above.
         if query.ordered_clauses.is_empty() {
             for set_clause in &query.set_clauses {
-                for assignment in &set_clause.assignments {
-                    let value = self.translate_expression(&assignment.value)?;
-                    plan = LogicalOperator::SetProperty(SetPropertyOp {
-                        variable: assignment.variable.clone(),
-                        properties: vec![(assignment.property.clone(), value)],
-                        replace: false,
-                        is_edge: false,
-                        remove: false,
-                        input: Box::new(plan),
-                    });
-                }
-                for map_assign in &set_clause.map_assignments {
-                    let value = self.translate_expression(&map_assign.map_expr)?;
-                    plan = LogicalOperator::SetProperty(SetPropertyOp {
-                        variable: map_assign.variable.clone(),
-                        properties: vec![("*".to_string(), value)],
-                        replace: map_assign.replace,
-                        is_edge: false,
-                        remove: false,
-                        input: Box::new(plan),
-                    });
-                }
-                for label_op in &set_clause.label_operations {
-                    plan = LogicalOperator::AddLabel(AddLabelOp {
-                        variable: label_op.variable.clone(),
-                        labels: label_op.labels.clone(),
-                        input: Box::new(plan),
-                    });
-                }
+                plan = self.translate_set_clause(set_clause, plan)?;
             }
 
             for create_clause in &query.create_clauses {
@@ -1873,25 +1838,58 @@ impl GqlTranslator {
         })
     }
 
-    /// Translates `FOREACH (var IN list | clauses)` to Unwind + mutation pipeline.
+    /// Pose les écritures d'une clause `SET` sur `plan`, dans l'ordre : propriétés,
+    /// cartes (`=` et `+=`), étiquettes.
+    fn translate_set_clause(
+        &self,
+        set_clause: &ast::SetClause,
+        mut plan: LogicalOperator,
+    ) -> Result<LogicalOperator> {
+        for assignment in &set_clause.assignments {
+            let value = self.translate_expression(&assignment.value)?;
+            plan = LogicalOperator::SetProperty(SetPropertyOp {
+                variable: assignment.variable.clone(),
+                properties: vec![(assignment.property.clone(), value)],
+                replace: false,
+                is_edge: false,
+                remove: false,
+                input: Box::new(plan),
+            });
+        }
+        for map_assign in &set_clause.map_assignments {
+            let value = self.translate_expression(&map_assign.map_expr)?;
+            plan = LogicalOperator::SetProperty(SetPropertyOp {
+                variable: map_assign.variable.clone(),
+                properties: vec![("*".to_string(), value)],
+                replace: map_assign.replace,
+                is_edge: false,
+                remove: false,
+                input: Box::new(plan),
+            });
+        }
+        for label_op in &set_clause.label_operations {
+            plan = LogicalOperator::AddLabel(AddLabelOp {
+                variable: label_op.variable.clone(),
+                labels: label_op.labels.clone(),
+                input: Box::new(plan),
+            });
+        }
+        Ok(plan)
+    }
+
+    /// Translates `FOREACH (var IN list | clauses)`: an unwound list and its
+    /// mutation pipeline, run once per input row, which comes out unchanged
+    /// (see [`fermer_foreach`]).
     fn translate_foreach_gql(
         &self,
         foreach: &ast::ForEachClause,
         input: LogicalOperator,
     ) -> Result<LogicalOperator> {
-        // For standalone FOREACH (no preceding MATCH), use Empty as input
-        // which the engine treats as a single-row source.
-        let input = if matches!(input, LogicalOperator::Empty) {
-            LogicalOperator::Empty
-        } else {
-            input
-        };
-
         let list_expr = self.translate_expression(&foreach.list)?;
 
         // Unwind the list into individual rows
-        let unwind = LogicalOperator::Unwind(UnwindOp {
-            input: Box::new(input),
+        let mut plan = LogicalOperator::Unwind(UnwindOp {
+            input: Box::new(ouvrir_foreach(&input)),
             expression: list_expr,
             variable: foreach.variable.clone(),
             ordinality_var: None,
@@ -1899,24 +1897,13 @@ impl GqlTranslator {
         });
 
         // Chain the inner mutation clauses (reuse ordered-clause translation)
-        let mut plan = unwind;
         for clause in &foreach.clauses {
             match clause {
                 ast::QueryClause::Create(create_clause) => {
                     plan = self.translate_create_patterns(&create_clause.patterns, plan)?;
                 }
                 ast::QueryClause::Set(set_clause) => {
-                    for assignment in &set_clause.assignments {
-                        let value = self.translate_expression(&assignment.value)?;
-                        plan = LogicalOperator::SetProperty(SetPropertyOp {
-                            variable: assignment.variable.clone(),
-                            properties: vec![(assignment.property.clone(), value)],
-                            replace: false,
-                            is_edge: false,
-                            remove: false,
-                            input: Box::new(plan),
-                        });
-                    }
+                    plan = self.translate_set_clause(set_clause, plan)?;
                 }
                 ast::QueryClause::Delete(delete_clause) => {
                     plan = self.translate_delete_targets(
@@ -1940,7 +1927,7 @@ impl GqlTranslator {
             }
         }
 
-        Ok(plan)
+        Ok(fermer_foreach(input, plan))
     }
 
     /// as imports from the outer scope: a `ParameterScan` replaces `Empty` as
@@ -1954,147 +1941,25 @@ impl GqlTranslator {
     ) -> Result<LogicalOperator> {
         let has_outer = !matches!(outer, LogicalOperator::Empty);
 
-        // Detect importing WITH: extract shared variable names and skip it.
-        let mut shared_variables = Vec::new();
-        let skip_with = if has_outer && !subquery.with_clauses.is_empty() {
-            let first_with = &subquery.with_clauses[0];
-            if first_with.is_wildcard {
-                shared_variables.push("*".to_string());
-                true
-            } else {
-                for item in &first_with.items {
-                    if let ast::Expression::Variable(name) = &item.expression {
-                        let var_name = item.alias.as_deref().unwrap_or(name);
-                        shared_variables.push(var_name.to_string());
-                    }
-                }
-                !shared_variables.is_empty()
-            }
-        } else {
-            false
+        // Un `WITH` d'import est la PREMIÈRE clause du sous-plan : `CALL { WITH a … }`.
+        // Un `WITH` plus loin (`CALL { MATCH … WITH n … }`) projette, il n'importe rien.
+        let import = match subquery.ordered_clauses.first() {
+            Some(ast::QueryClause::With(with)) if has_outer => Some(with),
+            _ => None,
         };
 
-        // Build the inner plan: start from ParameterScan when importing variables.
-        let inner_plan = if skip_with && !shared_variables.is_empty() {
-            // Translate the subquery but override the first WITH clause:
-            // start from ParameterScan instead of Empty, skip the importing WITH.
-            let mut plan = LogicalOperator::ParameterScan(ParameterScanOp {
+        let (inner_plan, shared_variables) = if let Some(with) = import {
+            let shared_variables = Self::variables_importees(with)?;
+            let depart = LogicalOperator::ParameterScan(ParameterScanOp {
                 columns: shared_variables.clone(),
             });
-
-            // Process MATCH clauses
-            for match_clause in &subquery.match_clauses {
-                if match_clause.optional {
-                    let match_plan = self.translate_match(match_clause)?;
-                    plan = LogicalOperator::LeftJoin(LeftJoinOp {
-                        left: Box::new(plan),
-                        right: Box::new(match_plan),
-                        condition: None,
-                    });
-                } else {
-                    let input = std::mem::replace(&mut plan, LogicalOperator::Empty);
-                    plan = self.translate_match_with_input(match_clause, Some(input))?;
-                }
-            }
-
-            // Apply WHERE filter
-            if let Some(where_clause) = &subquery.where_clause {
-                let predicate = self.translate_expression(&where_clause.expression)?;
-                plan = wrap_filter(plan, predicate);
-            }
-
-            // Process remaining WITH clauses (skip the first importing one)
-            for with_clause in subquery.with_clauses.iter().skip(1) {
-                if !with_clause.is_wildcard {
-                    let projections: Vec<Projection> = with_clause
-                        .items
-                        .iter()
-                        .map(|item| {
-                            Ok(Projection {
-                                expression: self.translate_expression(&item.expression)?,
-                                alias: item.alias.clone(),
-                            })
-                        })
-                        .collect::<Result<_>>()?;
-                    plan = LogicalOperator::Project(ProjectOp {
-                        projections,
-                        input: Box::new(plan),
-                        pass_through_input: false,
-                    });
-                }
-                // Handle LET bindings in inline call WITH clause
-                if !with_clause.let_bindings.is_empty() {
-                    let mut let_projections = Vec::new();
-                    for (name, expr) in &with_clause.let_bindings {
-                        let logical_expr = self.translate_expression(expr)?;
-                        let_projections.push(Projection {
-                            expression: logical_expr,
-                            alias: Some(name.clone()),
-                        });
-                    }
-                    plan = LogicalOperator::Project(ProjectOp {
-                        projections: let_projections,
-                        input: Box::new(plan),
-                        pass_through_input: true,
-                    });
-                }
-                if let Some(wc) = &with_clause.where_clause {
-                    let predicate = self.translate_expression(&wc.expression)?;
-                    plan = wrap_filter(plan, predicate);
-                }
-            }
-
-            // Translate RETURN clause
-            let has_aggregates = !subquery.return_clause.is_wildcard
-                && subquery
-                    .return_clause
-                    .items
-                    .iter()
-                    .any(|item| contains_aggregate(&item.expression));
-
-            if has_aggregates {
-                let (aggregates, auto_group_by, post_return) =
-                    self.extract_aggregates_and_groups(&subquery.return_clause.items, true)?;
-                let group_by = if subquery.return_clause.group_by.is_empty() {
-                    auto_group_by
-                } else {
-                    subquery
-                        .return_clause
-                        .group_by
-                        .iter()
-                        .map(|e| self.translate_expression(e))
-                        .collect::<Result<Vec<_>>>()?
-                };
-                let agg_op = LogicalOperator::Aggregate(AggregateOp {
-                    semantics: AggregateSemantics::Gql,
-                    group_by,
-                    aggregates,
-                    input: Box::new(plan),
-                    having: None,
-                });
-                plan = if let Some(return_items) = post_return {
-                    wrap_return(agg_op, return_items, subquery.return_clause.distinct)
-                } else {
-                    agg_op
-                };
-            } else {
-                let return_items = subquery
-                    .return_clause
-                    .items
-                    .iter()
-                    .map(|item| {
-                        Ok(ReturnItem {
-                            expression: self.translate_expression(&item.expression)?,
-                            alias: item.alias.clone(),
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                plan = wrap_return(plan, return_items, subquery.return_clause.distinct);
-            }
-            plan
+            // Le reste du sous-plan : le traducteur de toute requête, à partir des
+            // colonnes importées.
+            let plan = self.translate_query_depuis(subquery, depart, true)?.root;
+            (plan, shared_variables)
         } else {
-            // No importing WITH: translate the entire subquery independently
-            self.translate_query(subquery)?.root
+            // Pas de `WITH` d'import : le sous-plan se traduit seul.
+            (self.translate_query(subquery)?.root, Vec::new())
         };
 
         // Wire the inner plan to the outer plan
@@ -2109,6 +1974,67 @@ impl GqlTranslator {
             // No outer input: just use the inner plan directly
             Ok(inner_plan)
         }
+    }
+
+    /// Les variables que le `WITH` d'import d'un `CALL { … }` fait entrer dans le
+    /// sous-plan : `WITH *`, ou une liste de variables nues.
+    ///
+    /// Un import ne renomme rien (`WITH a AS x`), ne calcule rien (`WITH a.k AS x`) et ne
+    /// filtre ni ne trie : le sous-plan lit les colonnes de l'extérieur sous leur nom.
+    /// Toute autre forme serait ignorée en silence, donc elle est refusée, avant tout
+    /// effet.
+    fn variables_importees(with: &ast::WithClause) -> Result<Vec<String>> {
+        let refus = |raison: String| {
+            Err(Error::Query(QueryError::new(
+                QueryErrorKind::Semantic,
+                format!(
+                    "le WITH d'import d'un CALL {{ … }} n'importe que des variables \
+                     nues : {raison}"
+                ),
+            )))
+        };
+        if with.distinct {
+            return refus("DISTINCT n'est pas admis dans l'import".into());
+        }
+        if with.order_by.is_some() || with.skip.is_some() || with.limit.is_some() {
+            return refus("ORDER BY, SKIP et LIMIT ne sont pas admis dans l'import".into());
+        }
+        if with.where_clause.is_some() {
+            return refus("WHERE n'est pas admis dans l'import ; le placer après".into());
+        }
+        if !with.let_bindings.is_empty() {
+            return refus("LET n'est pas admis dans l'import".into());
+        }
+        if with.is_wildcard {
+            if !with.items.is_empty() {
+                return refus("`*` ne se combine à aucune autre variable".into());
+            }
+            return Ok(vec!["*".to_string()]);
+        }
+        let mut variables = Vec::with_capacity(with.items.len());
+        for item in &with.items {
+            match (&item.expression, item.alias.as_deref()) {
+                (ast::Expression::Variable(nom), alias) if alias.is_none_or(|a| a == nom) => {
+                    variables.push(nom.clone());
+                }
+                (ast::Expression::Variable(nom), Some(alias)) => {
+                    return refus(format!(
+                        "« {nom} AS {alias} » renomme ; importer « {nom} » puis le \
+                         renommer dans le sous-plan"
+                    ));
+                }
+                (autre, _) => {
+                    return refus(format!(
+                        "{autre:?} est une expression ; l'importer par sa variable, puis \
+                         la calculer dans le sous-plan"
+                    ));
+                }
+            }
+        }
+        if variables.is_empty() {
+            return refus("aucune variable importée".into());
+        }
+        Ok(variables)
     }
 
     /// Nomme les relations à un saut anonymes d'une clause MATCH et renvoie,

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use obrain_common::types::{LogicalType, TransactionId, Value};
-use obrain_common::utils::error::{Error, Result};
+use obrain_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
 use obrain_core::execution::DataChunk;
 use obrain_core::execution::operators::{
     BinaryFilterOp, FilterExpression, FilterOperator, HashAggregateOperator, Operator,
@@ -35,14 +35,221 @@ use regex_lite::Regex;
 /// Default chunk size for morsel-driven execution.
 const DEFAULT_CHUNK_SIZE: usize = 1024;
 
-/// Logs an RDF WAL record if a WAL reference is present.
+/// Journalise `record` puis synchronise le journal, et RENVOIE l'erreur.
+///
+/// Sans journal (`None` : base en mémoire), il n'y a rien à faire. À appeler AVANT de
+/// toucher à la mémoire : si le journal échoue, rien n'est appliqué. Une trame a pu
+/// être écrite avant l'échec : l'état durable est alors indéterminé, et le message le
+/// dit. Une écriture « journalisée sans être synchronisée » n'est pas acquittable : un
+/// processus qui sort, sans fermer la base, la perdrait.
 #[cfg(feature = "wal")]
-fn log_rdf_wal(wal: &Option<Arc<RdfWal>>, record: &obrain_adapters::storage::wal::WalRecord) {
-    if let Some(wal) = wal
-        && let Err(err) = wal.log(record)
-    {
-        tracing::warn!("RDF WAL log failed: {err}");
+fn journaliser_et_synchroniser(
+    wal: &Option<Arc<RdfWal>>,
+    record: &obrain_adapters::storage::wal::WalRecord,
+) -> std::result::Result<(), OperatorError> {
+    let Some(wal) = wal else {
+        return Ok(());
+    };
+    wal.log(record).and_then(|()| wal.sync()).map_err(|err| {
+        OperatorError::Execution(format!(
+            "journal RDF en échec : rien n'est appliqué en mémoire, mais l'état durable \
+                 de cette écriture est indéterminé (la trame a pu être écrite) : {err}"
+        ))
+    })
+}
+
+/// Une écriture élémentaire d'une mise à jour SPARQL : un triplet à poser ou à
+/// retirer, dans le graphe par défaut (`graph == None`) ou un graphe nommé.
+///
+/// `INSERT/DELETE … WHERE`, `COPY`, `MOVE` et `ADD` se ramènent toutes à une suite
+/// de ces écritures, rangées dans l'ordre où elles s'appliquent. Elles prennent
+/// alors les voies de `INSERT DATA` / `DELETE DATA` : tampon de transaction
+/// (annulable, journalisé au commit) ou application directe et journal (obrain#520).
+struct Ecriture {
+    graph: Option<String>,
+    insert: bool,
+    triple: Triple,
+}
+
+/// Applique `ecritures` comme le font `INSERT DATA` et `DELETE DATA`.
+///
+/// - Dans une transaction explicite : elles vont au tampon de leur graphe, ni
+///   journalisées ni visibles des autres ; un `ROLLBACK` les jette, un `COMMIT` les
+///   journalise (`Session::commit_rdf_transaction`) puis les applique.
+/// - Hors transaction : journal d'abord, puis synchronisation, puis mémoire. Une
+///   erreur de journal ou de synchronisation est RENDUE, avant toute modification
+///   en mémoire. Des trames ont pu être écrites avant l'échec : le message dit
+///   combien, et que l'état durable est alors indéterminé.
+fn appliquer_ecritures(
+    store: &Arc<RdfStore>,
+    transaction_id: Option<TransactionId>,
+    ecritures: &[Ecriture],
+    #[cfg(feature = "wal")] wal: &Option<Arc<RdfWal>>,
+) -> std::result::Result<(), OperatorError> {
+    let cible = |graph: &Option<String>| match graph {
+        Some(nom) => store.graph_or_create(nom),
+        None => Arc::clone(store),
+    };
+
+    if let Some(transaction_id) = transaction_id {
+        for e in ecritures {
+            let dans = cible(&e.graph);
+            if e.insert {
+                dans.insert_in_transaction(transaction_id, e.triple.clone());
+            } else {
+                dans.remove_in_transaction(transaction_id, e.triple.clone());
+            }
+        }
+        return Ok(());
     }
+
+    #[cfg(feature = "wal")]
+    if let Some(wal) = wal {
+        use obrain_adapters::storage::wal::WalRecord;
+        let total = ecritures.len();
+        let mut ecrites = 0_usize;
+        let echec = |ecrites: usize, err: &dyn std::fmt::Display| {
+            OperatorError::Execution(format!(
+                "journal RDF en échec après {ecrites} trame(s) écrite(s) sur {total} : rien \
+                 n'est appliqué en mémoire, mais l'état durable de cette mise à jour est \
+                 indéterminé (un préfixe peut être rejoué à la réouverture) : {err}"
+            ))
+        };
+        for e in ecritures {
+            let (subject, predicate, object) = (
+                term_to_wal(e.triple.subject()),
+                term_to_wal(e.triple.predicate()),
+                term_to_wal(e.triple.object()),
+            );
+            let record = if e.insert {
+                WalRecord::InsertRdfTriple {
+                    subject,
+                    predicate,
+                    object,
+                    graph: e.graph.clone(),
+                }
+            } else {
+                WalRecord::DeleteRdfTriple {
+                    subject,
+                    predicate,
+                    object,
+                    graph: e.graph.clone(),
+                }
+            };
+            wal.log(&record).map_err(|err| echec(ecrites, &err))?;
+            ecrites += 1;
+        }
+        if !ecritures.is_empty() {
+            wal.sync().map_err(|err| echec(ecrites, &err))?;
+        }
+    }
+
+    for e in ecritures {
+        if e.insert {
+            cible(&e.graph).insert(e.triple.clone());
+        } else if let Some(nom) = &e.graph {
+            if let Some(dans) = store.graph(nom) {
+                dans.remove(&e.triple);
+            }
+        } else {
+            store.remove(&e.triple);
+        }
+    }
+    Ok(())
+}
+
+/// Les triplets d'un graphe : le graphe par défaut (`None`) ou un graphe nommé
+/// (vide s'il n'existe pas).
+fn triplets_du_graphe(store: &Arc<RdfStore>, graph: Option<&str>) -> Vec<Triple> {
+    let tous = match graph {
+        None => store.triples(),
+        Some(nom) => store.graph(nom).map(|g| g.triples()).unwrap_or_default(),
+    };
+    tous.into_iter().map(|t| (*t).clone()).collect()
+}
+
+/// Contrôles de `COPY`, `MOVE` et `ADD` AVANT toute écriture. `Ok(false)` : rien à faire.
+///
+/// - Source nommée absente : avec `SILENT`, aucun effet (la destination n'est pas
+///   vidée) ; sans, une erreur.
+/// - Dans une transaction, une source ou une destination qui a déjà des opérations en
+///   attente : refusé. Le calcul lit l'état validé, il ignorerait ces opérations et
+///   pourrait en défaire ou en perdre.
+fn preparer_graphes(
+    store: &Arc<RdfStore>,
+    source: Option<&str>,
+    destination: Option<&str>,
+    silent: bool,
+    transaction_id: Option<TransactionId>,
+) -> std::result::Result<bool, OperatorError> {
+    if let Some(nom) = source
+        && store.graph(nom).is_none()
+    {
+        if silent {
+            return Ok(false);
+        }
+        return Err(OperatorError::Execution(format!(
+            "Source graph <{nom}> does not exist"
+        )));
+    }
+    if let Some(transaction_id) = transaction_id {
+        let en_attente = |graph: Option<&str>| match graph {
+            None => store.has_pending_ops(transaction_id),
+            Some(nom) => store
+                .graph(nom)
+                .is_some_and(|g| g.has_pending_ops(transaction_id)),
+        };
+        if en_attente(source) || en_attente(destination) {
+            return Err(OperatorError::Execution(
+                "COPY, MOVE et ADD refusés : la source ou la destination a des opérations \
+                 en attente dans cette transaction (leur lecture ignorerait ces opérations). \
+                 Validez ou annulez d'abord."
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(true)
+}
+
+/// Les écritures de `COPY` (`vider` la destination, puis y poser la source), de
+/// `ADD` (`vider` faux : la poser seule) et, avec `retirer_la_source`, de `MOVE`.
+/// Une source égale à la destination ne change rien.
+fn ecritures_de_graphe(
+    store: &Arc<RdfStore>,
+    source: Option<&str>,
+    destination: Option<&str>,
+    vider: bool,
+    retirer_la_source: bool,
+) -> Vec<Ecriture> {
+    if source == destination {
+        return Vec::new();
+    }
+    let depuis = triplets_du_graphe(store, source);
+    let mut ecritures = Vec::new();
+    if vider {
+        ecritures.extend(
+            triplets_du_graphe(store, destination)
+                .into_iter()
+                .map(|triple| Ecriture {
+                    graph: destination.map(str::to_owned),
+                    insert: false,
+                    triple,
+                }),
+        );
+    }
+    ecritures.extend(depuis.iter().cloned().map(|triple| Ecriture {
+        graph: destination.map(str::to_owned),
+        insert: true,
+        triple,
+    }));
+    if retirer_la_source {
+        ecritures.extend(depuis.into_iter().map(|triple| Ecriture {
+            graph: source.map(str::to_owned),
+            insert: false,
+            triple,
+        }));
+    }
+    ecritures
 }
 
 /// Hexadécimal minuscule d'un digest. `sha1`/`sha2` 0.11 ne sont plus `LowerHex`
@@ -295,6 +502,7 @@ impl RdfPlanner {
             self.chunk_size,
             graph_iri,
             scan_all_graphs,
+            self.transaction_id,
         ));
 
         Ok((operator, columns))
@@ -904,6 +1112,8 @@ impl RdfPlanner {
                     insert.predicate.clone(),
                     insert.object.clone(),
                     column_map,
+                    insert.graph.clone(),
+                    self.transaction_id,
                     #[cfg(feature = "wal")]
                     self.journal(),
                 ));
@@ -988,6 +1198,8 @@ impl RdfPlanner {
                     delete.predicate.clone(),
                     delete.object.clone(),
                     column_map,
+                    delete.graph.clone(),
+                    self.transaction_id,
                     #[cfg(feature = "wal")]
                     self.journal(),
                 ));
@@ -1016,10 +1228,19 @@ impl RdfPlanner {
 
     /// Plans a CLEAR GRAPH operator.
     fn plan_clear_graph(&self, clear: &ClearGraphOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        // `CLEAR ALL` (« tous les graphes », graphe vide) ne se tamponne pas : refusé
+        // dans une transaction plutôt que de rester sans effet ou de vider sans retour.
+        if self.transaction_id.is_some() && clear.graph.as_deref() == Some("") {
+            return Err(Error::Query(QueryError::new(
+                QueryErrorKind::Semantic,
+                "CLEAR ALL n'est pas pris en charge dans une transaction explicite",
+            )));
+        }
         let operator = Box::new(RdfClearGraphOperator::new(
             Arc::clone(&self.store),
             clear.graph.clone(),
             clear.silent,
+            self.transaction_id,
             #[cfg(feature = "wal")]
             self.journal(),
         ));
@@ -1031,6 +1252,15 @@ impl RdfPlanner {
         &self,
         create: &CreateGraphOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        // Un graphe créé ne se tamponne pas : sans refus, `CREATE` créait (et journalisait)
+        // tout de suite, et un `ROLLBACK` ne le défaisait pas : un succès fictif.
+        if self.transaction_id.is_some() {
+            return Err(Error::Query(QueryError::new(
+                QueryErrorKind::Semantic,
+                "CREATE GRAPH n'est pas pris en charge dans une transaction explicite (non \
+                 annulable) : le créer hors transaction",
+            )));
+        }
         let operator = Box::new(RdfCreateGraphOperator::new(
             Arc::clone(&self.store),
             create.graph.clone(),
@@ -1043,6 +1273,15 @@ impl RdfPlanner {
 
     /// Plans a DROP GRAPH operator.
     fn plan_drop_graph(&self, drop_op: &DropGraphOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        // La disparition d'un graphe ne se tamponne pas : sans refus, `DROP` vidait la
+        // mémoire sans journal et un `ROLLBACK` ne la rendait pas.
+        if self.transaction_id.is_some() {
+            return Err(Error::Query(QueryError::new(
+                QueryErrorKind::Semantic,
+                "DROP n'est pas pris en charge dans une transaction explicite (non annulable) : \
+                 utiliser CLEAR, ou DROP hors transaction",
+            )));
+        }
         let operator = Box::new(RdfDropGraphOperator::new(
             Arc::clone(&self.store),
             drop_op.graph.clone(),
@@ -1060,6 +1299,9 @@ impl RdfPlanner {
             copy.source.clone(),
             copy.destination.clone(),
             copy.silent,
+            self.transaction_id,
+            #[cfg(feature = "wal")]
+            self.journal(),
         ));
         Ok((operator, Vec::new()))
     }
@@ -1071,6 +1313,9 @@ impl RdfPlanner {
             move_op.source.clone(),
             move_op.destination.clone(),
             move_op.silent,
+            self.transaction_id,
+            #[cfg(feature = "wal")]
+            self.journal(),
         ));
         Ok((operator, Vec::new()))
     }
@@ -1082,6 +1327,9 @@ impl RdfPlanner {
             add.source.clone(),
             add.destination.clone(),
             add.silent,
+            self.transaction_id,
+            #[cfg(feature = "wal")]
+            self.journal(),
         ));
         Ok((operator, Vec::new()))
     }
@@ -1093,6 +1341,22 @@ impl RdfPlanner {
     /// 2. Apply DELETE templates using those bindings
     /// 3. Apply INSERT templates using the SAME bindings
     fn plan_modify(&self, modify: &ModifyOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        // (obrain#520) Défense en profondeur, quel que soit le traducteur : un graphe
+        // de contexte (`WITH`) ou un graphe-variable ne sont pas pris en charge ; les
+        // refuser avant tout effet plutôt que d'écrire dans le mauvais graphe.
+        if modify.graph.is_some()
+            || modify
+                .delete_templates
+                .iter()
+                .chain(&modify.insert_templates)
+                .any(|t| t.graph.as_deref().is_some_and(|g| g.starts_with('?')))
+        {
+            return Err(Error::Query(QueryError::new(
+                QueryErrorKind::Semantic,
+                "SPARQL Update refusé : WITH <graphe> et GRAPH ?variable ne sont pas pris en \
+                 charge dans DELETE/INSERT … WHERE (ils écriraient dans le mauvais graphe)",
+            )));
+        }
         // Plan the WHERE clause
         let (where_op, where_columns) = self.plan_operator(&modify.where_clause)?;
 
@@ -1109,6 +1373,9 @@ impl RdfPlanner {
             modify.delete_templates.clone(),
             modify.insert_templates.clone(),
             column_map,
+            self.transaction_id,
+            #[cfg(feature = "wal")]
+            self.journal(),
         ));
 
         Ok((operator, Vec::new()))
@@ -1156,29 +1423,20 @@ impl Operator for RdfInsertTripleOperator {
             return Ok(None);
         }
 
-        // Resolve target store: named graph or default
-        let target = match &self.graph_name {
-            Some(name) => self.store.graph_or_create(name),
-            None => Arc::clone(&self.store),
-        };
-
-        // Insert the triple (buffered if in a transaction)
-        if let Some(transaction_id) = self.transaction_id {
-            target.insert_in_transaction(transaction_id, self.triple.clone());
-        } else {
-            target.insert(self.triple.clone());
-        }
-
-        #[cfg(feature = "wal")]
-        log_rdf_wal(
-            &self.wal,
-            &obrain_adapters::storage::wal::WalRecord::InsertRdfTriple {
-                subject: term_to_wal(self.triple.subject()),
-                predicate: term_to_wal(self.triple.predicate()),
-                object: term_to_wal(self.triple.object()),
+        // Même voie que `INSERT … WHERE` (obrain#520) : dans une transaction, le tampon
+        // (journalisé au COMMIT, jeté au ROLLBACK) ; hors transaction, journal, puis
+        // synchronisation, puis mémoire, et l'erreur de journal est rendue.
+        appliquer_ecritures(
+            &self.store,
+            self.transaction_id,
+            &[Ecriture {
                 graph: self.graph_name.clone(),
-            },
-        );
+                insert: true,
+                triple: self.triple.clone(),
+            }],
+            #[cfg(feature = "wal")]
+            &self.wal,
+        )?;
 
         self.inserted = true;
 
@@ -1208,12 +1466,15 @@ struct RdfInsertPatternOperator {
     predicate: TripleComponent,
     object: TripleComponent,
     column_map: HashMap<String, usize>,
+    graph_name: Option<String>,
+    transaction_id: Option<TransactionId>,
     done: bool,
     #[cfg(feature = "wal")]
     wal: Option<Arc<RdfWal>>,
 }
 
 impl RdfInsertPatternOperator {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         store: Arc<RdfStore>,
         input: Box<dyn Operator>,
@@ -1221,6 +1482,8 @@ impl RdfInsertPatternOperator {
         predicate: TripleComponent,
         object: TripleComponent,
         column_map: HashMap<String, usize>,
+        graph_name: Option<String>,
+        transaction_id: Option<TransactionId>,
         #[cfg(feature = "wal")] wal: Option<Arc<RdfWal>>,
     ) -> Self {
         Self {
@@ -1230,6 +1493,8 @@ impl RdfInsertPatternOperator {
             predicate,
             object,
             column_map,
+            graph_name,
+            transaction_id,
             done: false,
             #[cfg(feature = "wal")]
             wal,
@@ -1315,7 +1580,9 @@ impl Operator for RdfInsertPatternOperator {
         let mut triples_to_insert = Vec::new();
 
         while let Some(chunk) = self.input.next()? {
-            for row in 0..chunk.row_count() {
+            // Les lignes RETENUES : un FILTER attache une sélection au lot, sans le
+            // recopier (obrain#515).
+            for row in chunk.selected_indices() {
                 let subject = self.resolve_component(&self.subject, &chunk, row);
                 let predicate = self.resolve_component(&self.predicate, &chunk, row);
                 let object = self.resolve_component(&self.object, &chunk, row);
@@ -1326,23 +1593,22 @@ impl Operator for RdfInsertPatternOperator {
             }
         }
 
-        // Insert all collected triples
-        for triple in &triples_to_insert {
-            self.store.insert(triple.clone());
-        }
-
-        #[cfg(feature = "wal")]
-        for triple in &triples_to_insert {
-            log_rdf_wal(
-                &self.wal,
-                &obrain_adapters::storage::wal::WalRecord::InsertRdfTriple {
-                    subject: term_to_wal(triple.subject()),
-                    predicate: term_to_wal(triple.predicate()),
-                    object: term_to_wal(triple.object()),
-                    graph: None,
-                },
-            );
-        }
+        // Mêmes voies que `INSERT DATA` : tampon de transaction, ou journal puis mémoire.
+        let ecritures: Vec<Ecriture> = triples_to_insert
+            .into_iter()
+            .map(|triple| Ecriture {
+                graph: self.graph_name.clone(),
+                insert: true,
+                triple,
+            })
+            .collect();
+        appliquer_ecritures(
+            &self.store,
+            self.transaction_id,
+            &ecritures,
+            #[cfg(feature = "wal")]
+            &self.wal,
+        )?;
 
         self.done = true;
         Ok(None)
@@ -1399,29 +1665,18 @@ impl Operator for RdfDeleteTripleOperator {
             return Ok(None);
         }
 
-        // Resolve target store: named graph or default
-        let target = match &self.graph_name {
-            Some(name) => self.store.graph_or_create(name),
-            None => Arc::clone(&self.store),
-        };
-
-        // Delete the triple (buffered if in a transaction)
-        if let Some(transaction_id) = self.transaction_id {
-            target.remove_in_transaction(transaction_id, self.triple.clone());
-        } else {
-            target.remove(&self.triple);
-        }
-
-        #[cfg(feature = "wal")]
-        log_rdf_wal(
-            &self.wal,
-            &obrain_adapters::storage::wal::WalRecord::DeleteRdfTriple {
-                subject: term_to_wal(self.triple.subject()),
-                predicate: term_to_wal(self.triple.predicate()),
-                object: term_to_wal(self.triple.object()),
+        // Même voie que `DELETE … WHERE` (obrain#520), voir `RdfInsertTripleOperator`.
+        appliquer_ecritures(
+            &self.store,
+            self.transaction_id,
+            &[Ecriture {
                 graph: self.graph_name.clone(),
-            },
-        );
+                insert: false,
+                triple: self.triple.clone(),
+            }],
+            #[cfg(feature = "wal")]
+            &self.wal,
+        )?;
 
         self.deleted = true;
 
@@ -1451,12 +1706,15 @@ struct RdfDeletePatternOperator {
     predicate: TripleComponent,
     object: TripleComponent,
     column_map: HashMap<String, usize>,
+    graph_name: Option<String>,
+    transaction_id: Option<TransactionId>,
     done: bool,
     #[cfg(feature = "wal")]
     wal: Option<Arc<RdfWal>>,
 }
 
 impl RdfDeletePatternOperator {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         store: Arc<RdfStore>,
         input: Box<dyn Operator>,
@@ -1464,6 +1722,8 @@ impl RdfDeletePatternOperator {
         predicate: TripleComponent,
         object: TripleComponent,
         column_map: HashMap<String, usize>,
+        graph_name: Option<String>,
+        transaction_id: Option<TransactionId>,
         #[cfg(feature = "wal")] wal: Option<Arc<RdfWal>>,
     ) -> Self {
         Self {
@@ -1473,6 +1733,8 @@ impl RdfDeletePatternOperator {
             predicate,
             object,
             column_map,
+            graph_name,
+            transaction_id,
             done: false,
             #[cfg(feature = "wal")]
             wal,
@@ -1558,7 +1820,9 @@ impl Operator for RdfDeletePatternOperator {
         let mut triples_to_delete = Vec::new();
 
         while let Some(chunk) = self.input.next()? {
-            for row in 0..chunk.row_count() {
+            // Les lignes RETENUES : un FILTER attache une sélection au lot, sans le
+            // recopier (obrain#515).
+            for row in chunk.selected_indices() {
                 let subject = self.resolve_component(&self.subject, &chunk, row);
                 let predicate = self.resolve_component(&self.predicate, &chunk, row);
                 let object = self.resolve_component(&self.object, &chunk, row);
@@ -1569,23 +1833,22 @@ impl Operator for RdfDeletePatternOperator {
             }
         }
 
-        // Delete all collected triples
-        for triple in &triples_to_delete {
-            self.store.remove(triple);
-        }
-
-        #[cfg(feature = "wal")]
-        for triple in &triples_to_delete {
-            log_rdf_wal(
-                &self.wal,
-                &obrain_adapters::storage::wal::WalRecord::DeleteRdfTriple {
-                    subject: term_to_wal(triple.subject()),
-                    predicate: term_to_wal(triple.predicate()),
-                    object: term_to_wal(triple.object()),
-                    graph: None,
-                },
-            );
-        }
+        // Mêmes voies que `DELETE DATA` : tampon de transaction, ou journal puis mémoire.
+        let ecritures: Vec<Ecriture> = triples_to_delete
+            .into_iter()
+            .map(|triple| Ecriture {
+                graph: self.graph_name.clone(),
+                insert: false,
+                triple,
+            })
+            .collect();
+        appliquer_ecritures(
+            &self.store,
+            self.transaction_id,
+            &ecritures,
+            #[cfg(feature = "wal")]
+            &self.wal,
+        )?;
 
         self.done = true;
         Ok(None)
@@ -1609,6 +1872,7 @@ impl Operator for RdfDeletePatternOperator {
 struct RdfClearGraphOperator {
     store: Arc<RdfStore>,
     graph: Option<String>,
+    transaction_id: Option<TransactionId>,
     cleared: bool,
     #[cfg(feature = "wal")]
     wal: Option<Arc<RdfWal>>,
@@ -1619,11 +1883,13 @@ impl RdfClearGraphOperator {
         store: Arc<RdfStore>,
         graph: Option<String>,
         _silent: bool,
+        transaction_id: Option<TransactionId>,
         #[cfg(feature = "wal")] wal: Option<Arc<RdfWal>>,
     ) -> Self {
         Self {
             store,
             graph,
+            transaction_id,
             cleared: false,
             #[cfg(feature = "wal")]
             wal,
@@ -1637,15 +1903,37 @@ impl Operator for RdfClearGraphOperator {
             return Ok(None);
         }
 
-        self.store.clear_graph(self.graph.as_deref());
+        // Dans une transaction, `CLEAR` retire les triplets un à un dans le tampon : un
+        // `ROLLBACK` les rend, un `COMMIT` les journalise.
+        if self.transaction_id.is_some() {
+            let ecritures: Vec<Ecriture> = triplets_du_graphe(&self.store, self.graph.as_deref())
+                .into_iter()
+                .map(|triple| Ecriture {
+                    graph: self.graph.clone(),
+                    insert: false,
+                    triple,
+                })
+                .collect();
+            appliquer_ecritures(
+                &self.store,
+                self.transaction_id,
+                &ecritures,
+                #[cfg(feature = "wal")]
+                &self.wal,
+            )?;
+            self.cleared = true;
+            return Ok(None);
+        }
 
+        // Journal, synchronisation, puis mémoire : l'erreur de journal est rendue.
         #[cfg(feature = "wal")]
-        log_rdf_wal(
+        journaliser_et_synchroniser(
             &self.wal,
             &obrain_adapters::storage::wal::WalRecord::ClearRdfGraph {
                 graph: self.graph.clone(),
             },
-        );
+        )?;
+        self.store.clear_graph(self.graph.as_deref());
 
         self.cleared = true;
 
@@ -1699,21 +1987,25 @@ impl Operator for RdfCreateGraphOperator {
             return Ok(None);
         }
         self.done = true;
-        let created = self.store.create_graph(&self.graph);
-        if !created && !self.silent {
-            return Err(OperatorError::Execution(format!(
-                "Graph <{}> already exists",
-                self.graph
-            )));
-        }
-        #[cfg(feature = "wal")]
-        if created {
-            log_rdf_wal(
+        // Le contrôle d'existence, le journal (écrit et synchronisé) et la création se
+        // font sous le verrou du catalogue : deux créations concurrentes ne peuvent pas
+        // réussir toutes les deux, et le journal ne diverge pas de la mémoire. L'erreur
+        // de journal est rendue, avant toute création.
+        let creee = self.store.try_create_graph(&self.graph, || {
+            #[cfg(feature = "wal")]
+            journaliser_et_synchroniser(
                 &self.wal,
                 &obrain_adapters::storage::wal::WalRecord::CreateRdfGraph {
                     name: self.graph.clone(),
                 },
-            );
+            )?;
+            Ok::<(), OperatorError>(())
+        })?;
+        if !creee && !self.silent {
+            return Err(OperatorError::Execution(format!(
+                "Graph <{}> already exists",
+                self.graph
+            )));
         }
         Ok(None)
     }
@@ -1761,27 +2053,32 @@ impl Operator for RdfDropGraphOperator {
             return Ok(None);
         }
         self.done = true;
+        let journaliser = || {
+            #[cfg(feature = "wal")]
+            journaliser_et_synchroniser(
+                &self.wal,
+                &obrain_adapters::storage::wal::WalRecord::DropRdfGraph {
+                    name: self.graph.clone(),
+                },
+            )?;
+            Ok::<(), OperatorError>(())
+        };
         match &self.graph {
+            // DROP DEFAULT : le graphe par défaut n'est pas au catalogue, il est vidé.
             None => {
-                // DROP DEFAULT: clear the default graph
+                journaliser()?;
                 self.store.clear();
             }
+            // Contrôle d'existence, journal et suppression indivisibles, comme `CREATE`.
             Some(name) => {
-                let dropped = self.store.drop_graph(name);
-                if !dropped && !self.silent {
+                let supprime = self.store.try_drop_graph(name, journaliser)?;
+                if !supprime && !self.silent {
                     return Err(OperatorError::Execution(format!(
                         "Graph <{name}> does not exist"
                     )));
                 }
             }
         }
-        #[cfg(feature = "wal")]
-        log_rdf_wal(
-            &self.wal,
-            &obrain_adapters::storage::wal::WalRecord::DropRdfGraph {
-                name: self.graph.clone(),
-            },
-        );
         Ok(None)
     }
 
@@ -1804,7 +2101,10 @@ struct RdfCopyGraphOperator {
     source: Option<String>,
     destination: Option<String>,
     silent: bool,
+    transaction_id: Option<TransactionId>,
     done: bool,
+    #[cfg(feature = "wal")]
+    wal: Option<Arc<RdfWal>>,
 }
 
 impl RdfCopyGraphOperator {
@@ -1813,13 +2113,18 @@ impl RdfCopyGraphOperator {
         source: Option<String>,
         destination: Option<String>,
         silent: bool,
+        transaction_id: Option<TransactionId>,
+        #[cfg(feature = "wal")] wal: Option<Arc<RdfWal>>,
     ) -> Self {
         Self {
             store,
             source,
             destination,
             silent,
+            transaction_id,
             done: false,
+            #[cfg(feature = "wal")]
+            wal,
         }
     }
 }
@@ -1831,18 +2136,32 @@ impl Operator for RdfCopyGraphOperator {
         }
         self.done = true;
 
-        // Check source exists (unless silent)
-        if !self.silent
-            && let Some(ref name) = self.source
-            && self.store.graph(name).is_none()
-        {
-            return Err(OperatorError::Execution(format!(
-                "Source graph <{name}> does not exist"
-            )));
+        if !preparer_graphes(
+            &self.store,
+            self.source.as_deref(),
+            self.destination.as_deref(),
+            self.silent,
+            self.transaction_id,
+        )? {
+            return Ok(None);
         }
 
-        self.store
-            .copy_graph(self.source.as_deref(), self.destination.as_deref());
+        // COPY, MOVE et ADD se ramènent à des insertions et des suppressions de
+        // triplets, appliquées comme `INSERT DATA` / `DELETE DATA` (obrain#520).
+        let ecritures = ecritures_de_graphe(
+            &self.store,
+            self.source.as_deref(),
+            self.destination.as_deref(),
+            true,
+            false,
+        );
+        appliquer_ecritures(
+            &self.store,
+            self.transaction_id,
+            &ecritures,
+            #[cfg(feature = "wal")]
+            &self.wal,
+        )?;
         Ok(None)
     }
 
@@ -1861,7 +2180,10 @@ struct RdfMoveGraphOperator {
     source: Option<String>,
     destination: Option<String>,
     silent: bool,
+    transaction_id: Option<TransactionId>,
     done: bool,
+    #[cfg(feature = "wal")]
+    wal: Option<Arc<RdfWal>>,
 }
 
 impl RdfMoveGraphOperator {
@@ -1870,13 +2192,18 @@ impl RdfMoveGraphOperator {
         source: Option<String>,
         destination: Option<String>,
         silent: bool,
+        transaction_id: Option<TransactionId>,
+        #[cfg(feature = "wal")] wal: Option<Arc<RdfWal>>,
     ) -> Self {
         Self {
             store,
             source,
             destination,
             silent,
+            transaction_id,
             done: false,
+            #[cfg(feature = "wal")]
+            wal,
         }
     }
 }
@@ -1888,18 +2215,51 @@ impl Operator for RdfMoveGraphOperator {
         }
         self.done = true;
 
-        // Check source exists (unless silent)
-        if !self.silent
-            && let Some(ref name) = self.source
-            && self.store.graph(name).is_none()
-        {
-            return Err(OperatorError::Execution(format!(
-                "Source graph <{name}> does not exist"
-            )));
+        if !preparer_graphes(
+            &self.store,
+            self.source.as_deref(),
+            self.destination.as_deref(),
+            self.silent,
+            self.transaction_id,
+        )? {
+            return Ok(None);
         }
 
-        self.store
-            .move_graph(self.source.as_deref(), self.destination.as_deref());
+        // COPY, MOVE et ADD se ramènent à des insertions et des suppressions de
+        // triplets, appliquées comme `INSERT DATA` / `DELETE DATA` (obrain#520).
+        let ecritures = ecritures_de_graphe(
+            &self.store,
+            self.source.as_deref(),
+            self.destination.as_deref(),
+            true,
+            true,
+        );
+        appliquer_ecritures(
+            &self.store,
+            self.transaction_id,
+            &ecritures,
+            #[cfg(feature = "wal")]
+            &self.wal,
+        )?;
+        // Hors transaction, le graphe source disparaît (comme `drop_graph`), et
+        // le journal le dit. Dans une transaction, ses triplets sont retirés au
+        // commit ; le graphe vide reste (limite connue).
+        if self.transaction_id.is_none()
+            && self.source != self.destination
+            && let Some(nom) = &self.source
+        {
+            #[cfg(feature = "wal")]
+            if let Some(wal) = &self.wal {
+                wal.log(&obrain_adapters::storage::wal::WalRecord::DropRdfGraph {
+                    name: Some(nom.clone()),
+                })
+                .and_then(|()| wal.sync())
+                .map_err(|err| {
+                    OperatorError::Execution(format!("journal RDF : MOVE non journalisé ({err})"))
+                })?;
+            }
+            self.store.drop_graph(nom);
+        }
         Ok(None)
     }
 
@@ -1918,7 +2278,10 @@ struct RdfAddGraphOperator {
     source: Option<String>,
     destination: Option<String>,
     silent: bool,
+    transaction_id: Option<TransactionId>,
     done: bool,
+    #[cfg(feature = "wal")]
+    wal: Option<Arc<RdfWal>>,
 }
 
 impl RdfAddGraphOperator {
@@ -1927,13 +2290,18 @@ impl RdfAddGraphOperator {
         source: Option<String>,
         destination: Option<String>,
         silent: bool,
+        transaction_id: Option<TransactionId>,
+        #[cfg(feature = "wal")] wal: Option<Arc<RdfWal>>,
     ) -> Self {
         Self {
             store,
             source,
             destination,
             silent,
+            transaction_id,
             done: false,
+            #[cfg(feature = "wal")]
+            wal,
         }
     }
 }
@@ -1945,18 +2313,32 @@ impl Operator for RdfAddGraphOperator {
         }
         self.done = true;
 
-        // Check source exists (unless silent)
-        if !self.silent
-            && let Some(ref name) = self.source
-            && self.store.graph(name).is_none()
-        {
-            return Err(OperatorError::Execution(format!(
-                "Source graph <{name}> does not exist"
-            )));
+        if !preparer_graphes(
+            &self.store,
+            self.source.as_deref(),
+            self.destination.as_deref(),
+            self.silent,
+            self.transaction_id,
+        )? {
+            return Ok(None);
         }
 
-        self.store
-            .add_graph(self.source.as_deref(), self.destination.as_deref());
+        // COPY, MOVE et ADD se ramènent à des insertions et des suppressions de
+        // triplets, appliquées comme `INSERT DATA` / `DELETE DATA` (obrain#520).
+        let ecritures = ecritures_de_graphe(
+            &self.store,
+            self.source.as_deref(),
+            self.destination.as_deref(),
+            false,
+            false,
+        );
+        appliquer_ecritures(
+            &self.store,
+            self.transaction_id,
+            &ecritures,
+            #[cfg(feature = "wal")]
+            &self.wal,
+        )?;
         Ok(None)
     }
 
@@ -1985,7 +2367,10 @@ struct RdfModifyOperator {
     delete_templates: Vec<TripleTemplate>,
     insert_templates: Vec<TripleTemplate>,
     column_map: HashMap<String, usize>,
+    transaction_id: Option<TransactionId>,
     done: bool,
+    #[cfg(feature = "wal")]
+    wal: Option<Arc<RdfWal>>,
 }
 
 impl RdfModifyOperator {
@@ -1995,6 +2380,8 @@ impl RdfModifyOperator {
         delete_templates: Vec<TripleTemplate>,
         insert_templates: Vec<TripleTemplate>,
         column_map: HashMap<String, usize>,
+        transaction_id: Option<TransactionId>,
+        #[cfg(feature = "wal")] wal: Option<Arc<RdfWal>>,
     ) -> Self {
         Self {
             store,
@@ -2002,7 +2389,10 @@ impl RdfModifyOperator {
             delete_templates,
             insert_templates,
             column_map,
+            transaction_id,
             done: false,
+            #[cfg(feature = "wal")]
+            wal,
         }
     }
 
@@ -2078,40 +2468,49 @@ impl Operator for RdfModifyOperator {
         }
 
         // Step 1: Collect all bindings from WHERE clause (before any modifications)
-        let mut bindings: Vec<(DataChunk, usize)> = Vec::new();
+        let mut bindings: Vec<(Arc<DataChunk>, usize)> = Vec::new();
         while let Some(chunk) = self.input.next()? {
-            for row in 0..chunk.row_count() {
-                bindings.push((chunk.clone(), row));
+            let chunk = Arc::new(chunk);
+            // Les lignes RETENUES : un FILTER attache une sélection au lot, sans le
+            // recopier (obrain#515).
+            for row in chunk.selected_indices() {
+                bindings.push((Arc::clone(&chunk), row));
             }
         }
 
-        // Step 2: Apply DELETE templates using collected bindings
-        for template in &self.delete_templates {
-            for (chunk, row) in &bindings {
-                let subject = self.resolve_component(&template.subject, chunk, *row);
-                let predicate = self.resolve_component(&template.predicate, chunk, *row);
-                let object = self.resolve_component(&template.object, chunk, *row);
+        // Étapes 2 et 3 : les suppressions, puis les insertions, avec les MÊMES
+        // liaisons. Rangées dans cet ordre, elles prennent les voies de `INSERT DATA`
+        // / `DELETE DATA` (obrain#520) : tampon annulable en transaction, journal puis
+        // mémoire hors transaction. Le graphe d'un gabarit (`GRAPH <g> { … }`) est celui
+        // où il écrit.
+        let mut ecritures = Vec::new();
+        for (insert, gabarits) in [
+            (false, &self.delete_templates),
+            (true, &self.insert_templates),
+        ] {
+            for template in gabarits {
+                for (chunk, row) in &bindings {
+                    let subject = self.resolve_component(&template.subject, chunk, *row);
+                    let predicate = self.resolve_component(&template.predicate, chunk, *row);
+                    let object = self.resolve_component(&template.object, chunk, *row);
 
-                if let (Some(s), Some(p), Some(o)) = (subject, predicate, object) {
-                    let triple = Triple::new(s, p, o);
-                    self.store.remove(&triple);
+                    if let (Some(s), Some(p), Some(o)) = (subject, predicate, object) {
+                        ecritures.push(Ecriture {
+                            graph: template.graph.clone(),
+                            insert,
+                            triple: Triple::new(s, p, o),
+                        });
+                    }
                 }
             }
         }
-
-        // Step 3: Apply INSERT templates using the SAME bindings
-        for template in &self.insert_templates {
-            for (chunk, row) in &bindings {
-                let subject = self.resolve_component(&template.subject, chunk, *row);
-                let predicate = self.resolve_component(&template.predicate, chunk, *row);
-                let object = self.resolve_component(&template.object, chunk, *row);
-
-                if let (Some(s), Some(p), Some(o)) = (subject, predicate, object) {
-                    let triple = Triple::new(s, p, o);
-                    self.store.insert(triple);
-                }
-            }
-        }
+        appliquer_ecritures(
+            &self.store,
+            self.transaction_id,
+            &ecritures,
+            #[cfg(feature = "wal")]
+            &self.wal,
+        )?;
 
         self.done = true;
         Ok(None)
@@ -2288,6 +2687,9 @@ struct RdfTripleScanOperator {
     scan_all_graphs: bool,
     /// Chunk size for batching.
     chunk_size: usize,
+    /// Transaction explicite de la requête : ses opérations en attente sont lues
+    /// (insertions vues, suppressions masquées), dans le graphe scanné seulement.
+    transaction_id: Option<TransactionId>,
     /// Cached matching triples with graph names (lazily populated).
     triples: Option<Vec<(Option<String>, Arc<Triple>)>>,
     /// Current position in the triples.
@@ -2302,6 +2704,7 @@ impl RdfTripleScanOperator {
         chunk_size: usize,
         graph: Option<String>,
         scan_all_graphs: bool,
+        transaction_id: Option<TransactionId>,
     ) -> Self {
         Self {
             store,
@@ -2310,6 +2713,7 @@ impl RdfTripleScanOperator {
             graph,
             scan_all_graphs,
             chunk_size,
+            transaction_id,
             triples: None,
             position: 0,
         }
@@ -2318,15 +2722,31 @@ impl RdfTripleScanOperator {
     /// Lazily load matching triples on first access.
     fn ensure_triples(&mut self) {
         if self.triples.is_none() {
+            let tx = self.transaction_id;
             self.triples = Some(if self.scan_all_graphs {
                 // GRAPH ?var - scan all graphs (default + named)
-                self.store.find_in_graphs(&self.pattern, Some(&[]))
+                let mut tous: Vec<(Option<String>, Arc<Triple>)> = self
+                    .store
+                    .find_with_pending(&self.pattern, tx)
+                    .into_iter()
+                    .map(|t| (None, t))
+                    .collect();
+                for nom in self.store.graph_names() {
+                    if let Some(g) = self.store.graph(&nom) {
+                        tous.extend(
+                            g.find_with_pending(&self.pattern, tx)
+                                .into_iter()
+                                .map(|t| (Some(nom.clone()), t)),
+                        );
+                    }
+                }
+                tous
             } else if let Some(ref graph_iri) = self.graph {
                 // GRAPH <iri> - scan specific named graph
                 self.store
                     .graph(graph_iri)
                     .map(|g| {
-                        g.find(&self.pattern)
+                        g.find_with_pending(&self.pattern, tx)
                             .into_iter()
                             .map(|t| (Some(graph_iri.clone()), t))
                             .collect()
@@ -2335,7 +2755,7 @@ impl RdfTripleScanOperator {
             } else {
                 // Default graph
                 self.store
-                    .find(&self.pattern)
+                    .find_with_pending(&self.pattern, tx)
                     .into_iter()
                     .map(|t| (None, t))
                     .collect()
@@ -3827,6 +4247,7 @@ mod tests {
             30,
             None,
             false,
+            None,
         );
 
         let mut total_rows = 0;

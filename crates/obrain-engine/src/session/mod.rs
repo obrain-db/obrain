@@ -4343,8 +4343,11 @@ impl Session {
         }
 
         // Commit succeeded: discard undo logs (make changes permanent)
+        // Une erreur de journal RDF est rendue à l'appelant (après le nettoyage
+        // ci-dessous), jamais avalée : le commit ne répond pas `Ok` pour une écriture
+        // qui ne survivrait pas à une réouverture.
         #[cfg(feature = "rdf")]
-        self.commit_rdf_transaction(transaction_id);
+        let journal_rdf = self.commit_rdf_transaction(transaction_id);
 
         // Sync epoch for all touched graphs so that convenience lookups
         // (edge_type, get_edge, get_node) can see versions at the latest epoch.
@@ -4409,6 +4412,10 @@ impl Session {
                 crate::metrics::record_metric!(self.metrics, tx_duration, observe duration_ms);
             }
         }
+
+        // Le journal RDF a échoué : état de la session nettoyé, hook non appelé.
+        #[cfg(feature = "rdf")]
+        journal_rdf?;
 
         // Un hook applicatif peut fermer la base.
         #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
