@@ -512,7 +512,10 @@ pub(crate) enum AggregateItem {
 /// - une clé calculée a reçu un nom distinct (voir
 ///   [`group_key_column_names`](crate::query::planner::common::group_key_column_names))
 ///   parce qu'une autre clé portait déjà son nom générique : la projection lui
-///   rend son nom visible.
+///   rend son nom visible ;
+/// - un `RETURN` rend une clé ou un élément du groupe, qui peuvent être un nœud ou une
+///   relation. Seule sa projection les rend tels : l'agrégat sort leur identifiant
+///   (obrain#543).
 ///
 /// La projection lit chaque colonne par son NOM. Un agrégat direct sans alias
 /// n'a qu'un nom par défaut (`count(...)`), que deux agrégats peuvent partager :
@@ -523,13 +526,13 @@ pub(crate) enum AggregateItem {
 /// déjà exactement ce que la clause a écrit : aucune projection n'est posée,
 /// la requête ne paie pas un opérateur de plus.
 ///
-/// `always_project_aliases` garde le comportement historique de `RETURN`, qui
-/// pose la projection dès qu'un item porte un alias.
+/// `pour_un_return` : la clause est un `RETURN`, qui pose aussi la projection dès qu'un
+/// item porte un alias.
 pub(crate) fn finalize_aggregate_projection(
     aggregates: &mut [crate::query::plan::AggregateExpr],
     group_by: &[LogicalExpression],
     items: Vec<AggregateItem>,
-    always_project_aliases: bool,
+    pour_un_return: bool,
 ) -> Option<Vec<ReturnItem>> {
     use crate::query::planner::common::{
         default_aggregate_column_name, expression_to_string, group_key_column_names,
@@ -550,12 +553,21 @@ pub(crate) fn finalize_aggregate_projection(
             AggregateItem::Wrapped(_) => true,
             AggregateItem::GroupKey { position, alias } => {
                 let colonne = &noms_des_cles[*position];
-                *colonne != expression_to_string(&group_by[*position])
-                    || alias
-                        .as_ref()
-                        .is_some_and(|a| always_project_aliases || a != colonne)
+                pour_un_return
+                    || *colonne != expression_to_string(&group_by[*position])
+                    || alias.as_ref().is_some_and(|a| a != colonne)
             }
-            AggregateItem::Direct { alias, .. } => always_project_aliases && alias.is_some(),
+            AggregateItem::Direct { position, alias } => {
+                pour_un_return
+                    && (alias.is_some()
+                        || matches!(
+                            aggregates[*position].function,
+                            AggregateFunction::Collect
+                                | AggregateFunction::Min
+                                | AggregateFunction::Max
+                                | AggregateFunction::Sample
+                        ))
+            }
         });
     if !necessaire {
         return None;
@@ -1588,7 +1600,7 @@ mod tests_couverture_helpers {
             alias: Some("c".into()),
         }];
         let post = finalize_aggregate_projection(&mut aggs, &[], items, true)
-            .expect("always_project_aliases doit poser la projection");
+            .expect("un alias dans un RETURN pose la projection");
         assert_eq!(post.len(), 1);
         assert_eq!(aggs[0].alias.as_deref(), Some("_agg_direct_0"));
         assert!(matches!(
