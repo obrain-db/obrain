@@ -13,9 +13,13 @@
 //! coûter cher quand lui le peut. La réponse ne change pas, seul le chemin pour l'obtenir.
 //!
 //! `MATCH (a)-->(b), (c {k: 1})-->(b)` se traduit par une jointure, qui lit chaque côté en entier :
-//! les deux n'en font qu'un quand il lit moins ([`super::Planner::fondre_les_jointures`]). Un nœud
-//! relié à tout se traverse en dernier : ce qui est au-delà part du nœud que la requête y désigne,
-//! et le rejoint ([`super::Planner::finir_par_le_moyeu`]).
+//! les deux n'en font qu'un quand il lit moins ([`super::Planner::fondre_les_jointures`]). Une
+//! branche qui en rejoint une autre part de l'un ou l'autre de ses bouts, une fois celle-ci lue
+//! ([`Motif::branche_fermee`]). Un nœud relié à tout se traverse en dernier : ce qui est au-delà
+//! part du nœud que la requête y désigne, et le rejoint ([`super::Planner::finir_par_le_moyeu`]).
+//!
+//! Un chemin nommé et une liste de relations se rendent dans l'ordre écrit, d'où que parte le
+//! motif : un saut retourné le dit (`ExpandOp::backwards`).
 //!
 //! `OBRAIN_DEPART=0` garde le départ écrit. Les tests comparent les plans par deux autres valeurs,
 //! qui fondent chaque jointure et coupent chaque motif, quoi qu'il en coûte : `1` part toujours
@@ -438,14 +442,10 @@ impl super::Planner {
                 apres.push(autre);
             }
         }
-        let vers = |noeud: &&Noeud| {
-            au_dela.contains(&noeud.nom)
-                && matches!(noeud.acces, Acces::Designes(_) | Acces::ParLigne { .. })
-        };
-        let designe = situation.noeuds.iter().find(vers).map(|noeud| &*noeud.nom);
-        // Rien n'y est désigné, et rien d'autre n'est à lire avant : l'ordre est le bon.
+        // Rien d'autre n'est à lire avant : c'est son départ qu'il faudrait quitter, et `choisir`
+        // l'a pesé.
         let reste_apres = ordre.len() > rang + apres.len();
-        if designe.is_none() && !reste_apres {
+        if rang == 0 && !reste_apres && !force {
             return None;
         }
 
@@ -503,7 +503,29 @@ impl super::Planner {
             conjoints: plus_tard,
             au_depart: 0,
         };
-        self.partir_de(&reste, designe.unwrap_or(moyeu), &[moyeu], &dehors)
+        // Il part du nœud qu'il désigne, s'il y lit moins que le moyeu.
+        let mut situation = self.situer(reste, &dehors, autour);
+        self.chercher(&mut situation, &dehors, autour, true);
+        let ligne = Acces::ParLigne {
+            plusieurs: false,
+            parmi: self.connu(&dessous, moyeu, autour).0,
+        };
+        let rang = situation
+            .noeuds
+            .iter()
+            .position(|noeud| noeud.nom == moyeu)?;
+        situation.noeuds[rang].acces = ligne;
+        let lit = |nom: &str| self.lecture(&situation, nom).attendue;
+        let designes = situation.noeuds.iter().filter(|noeud| {
+            let designe = matches!(noeud.acces, Acces::Designes(_) | Acces::ParLigne { .. });
+            designe && noeud.nom != moyeu
+        });
+        let depuis = (designes.map(|noeud| &*noeud.nom).min_by_key(|nom| lit(nom)))
+            .filter(|nom| force || lit(nom) < lit(moyeu));
+        if depuis.is_none() && !reste_apres {
+            return None;
+        }
+        self.partir_de(&situation.motif, depuis.unwrap_or(moyeu), &[moyeu], &dehors)
     }
 
     /// Celui des `candidats` d'où le motif lit nettement moins que de son départ écrit.
