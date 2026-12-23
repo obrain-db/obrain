@@ -683,6 +683,13 @@ impl QueryProcessor {
         }
     }
 
+    /// Attache le magasin RDF que lisent et écrivent les requêtes RDF de ce processeur.
+    #[must_use]
+    pub fn with_rdf_store(mut self, rdf_store: Arc<obrain_core::graph::rdf::RdfStore>) -> Self {
+        self.rdf_store = Some(rdf_store);
+        self
+    }
+
     /// Attaches the RDF journal so RDF mutations planned by this processor are
     /// logged. Same pattern as [`Self::with_substrate_store`].
     #[cfg(all(feature = "rdf", feature = "wal"))]

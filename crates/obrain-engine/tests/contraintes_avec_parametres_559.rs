@@ -180,3 +180,20 @@ fn gremlin_et_graphql_respectent_les_contraintes() {
         }
     }
 }
+
+/// GraphQL sur RDF passe par le même câblage : il lit la même chose avec des paramètres.
+#[cfg(all(feature = "graphql", feature = "rdf", feature = "sparql"))]
+#[test]
+fn graphql_sur_rdf_lit_la_meme_chose_avec_des_parametres() {
+    let db = ObrainDB::new_in_memory();
+    let session = db.session();
+    let ecriture = "INSERT DATA { <http://example.org/a> a <http://example.org/Person> ; \
+                    <http://example.org/name> \"Alix\" }";
+    session.execute_sparql(ecriture).unwrap();
+    let lire =
+        |parametres| session.execute_language("{ person { name } }", "graphql-rdf", parametres);
+    let temoin = lire(None).unwrap();
+    assert_eq!(temoin.rows.len(), 1, "{:?}", temoin.rows);
+    let rendu = lire(Some(parametres())).unwrap();
+    assert_eq!((rendu.columns, rendu.rows), (temoin.columns, temoin.rows));
+}

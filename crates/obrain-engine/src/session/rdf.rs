@@ -160,7 +160,7 @@ impl Session {
         let active = self.active_store();
 
         let result = self.with_auto_commit(Nature::Texte(has_mutations), || {
-            let processor = self.processeur(&active)?;
+            let processor = (self.processeur(&active)?).with_rdf_store(Arc::clone(&self.rdf_store));
             #[cfg(feature = "wal")]
             let processor = processor.with_rdf_wal(self.rdf_wal.clone());
             processor.process(query, QueryLanguage::GraphQLRdf, Some(&params))

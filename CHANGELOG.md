@@ -266,6 +266,8 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - **Ajouté** : une procédure stockée s'appelle aussi avec des paramètres (`CALL creer($x)`).
   Elle était inconnue.
 - **Corrigé** : une écriture Gremlin ou GraphQL à paramètres qui échoue ne laisse plus rien.
+- **Corrigé** : GraphQL sur RDF accepte des paramètres. Il répondait « RDF store not
+  configured ».
 
 ### Un filtre reste au-dessus de la clause qui lie ses variables (obrain#528)
 
