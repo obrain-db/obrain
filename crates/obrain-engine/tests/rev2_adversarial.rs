@@ -220,26 +220,21 @@ fn null_resolu_carte_litterale_retire_et_ne_pose_pas() {
     );
 }
 
-/// TÉMOIN (préexistant, hors périmètre D) : une carte `+=` à valeurs NON
-/// littérales est refusée par le planificateur depuis la 0.1.0
-/// (`planner/lpg/mutation.rs:1204`, « Unsupported expression type for
-/// property source »). Le refus est franc — jamais un résultat faux en
-/// silence. Si ce test casse un jour parce que la carte dynamique devient
-/// SUPPORTÉE, il faudra alors éprouver la règle « NULL résolu = retrait »
-/// sur ce chemin-là aussi.
+/// La même règle quand la carte se calcule (obrain#552) : une valeur qui vaut NULL à
+/// l'évaluation, ici une propriété absente, retire la clé. Une telle carte était refusée tant
+/// que la clé disparaissait de la carte évaluée (obrain#378).
 #[test]
-fn temoin_carte_dynamique_encore_refusee_par_le_planificateur() {
+fn null_resolu_dans_une_carte_calculee_retire_la_cle() {
     let db = ObrainDB::new_in_memory();
     ecrire(&db, &["INSERT (:M5b {present: 1, cible: 2})"]);
-    let msg = erreur(&db, "MATCH (n:M5b) SET n += {cible: n.fantome, neuf: 7}");
-    assert!(
-        msg.contains("Unsupported expression type for property source"),
-        "le refus attendu est celui du planificateur, obtenu : {msg}"
+    ecrire(
+        &db,
+        &["MATCH (n:M5b) SET n += {cible: n.fantome, neuf: 7, mort_nee: n.fantome}"],
     );
     assert_eq!(
         cles(&db, "(n:M5b)"),
-        ens(&["cible", "present"]),
-        "une requête refusée ne doit laisser aucune trace"
+        ens(&["neuf", "present"]),
+        "cible retirée, mort_nee jamais posée, neuf posée, present intacte"
     );
 }
 

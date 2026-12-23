@@ -127,8 +127,7 @@ fn une_valeur_qui_echoue_n_ecrit_rien() {
             "CREATE (:T {id: 1}), (:T {v: 1 / 0})",
             "MERGE (t:T {v: 1 / 0})",
             "MERGE (t:T {id: 1}) ON CREATE SET t.v = 1 / 0",
-            // Le planificateur ne sait pas écrire cette carte : elle devenait NULL.
-            "MERGE (t:T {id: 1}) ON CREATE SET t.v = {a: 1 + 1}",
+            "MERGE (t:T {id: 1}) ON CREATE SET t.v = {a: 1 / 0}",
         ] {
             let rendu = jouer(&db, langage, ecriture);
             assert!(rendu.is_err(), "{langage} : {ecriture} : {rendu:?}");

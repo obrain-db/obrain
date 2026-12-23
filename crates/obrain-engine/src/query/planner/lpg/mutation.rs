@@ -1,6 +1,8 @@
 //! Mutation planning (CREATE, DELETE, SET, MERGE, CALL, labels).
 
-use super::genres::{Cible, genre_expression};
+use obrain_common::utils::error::{QueryError, QueryErrorKind};
+
+use super::genres::{Cible, Genre, genre_expression};
 use super::{
     AddLabelOp, AddLabelOperator, AntiJoinOp, Arc, CreateEdgeOp, CreateEdgeOperator, CreateNodeOp,
     CreateNodeOperator, DeleteEdgeOp, DeleteEdgeOperator, DeleteNodeOp, DeleteNodeOperator,
@@ -1389,14 +1391,13 @@ impl super::Planner {
             })?;
 
         // Convert properties to PropertySource
-        let properties: Vec<(String, PropertySource)> = set_prop
-            .properties
-            .iter()
-            .map(|(name, expr)| {
-                let source = self.expression_to_property_source(expr, &columns)?;
-                Ok((name.clone(), source))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut properties = set_prop.properties.clone();
+        for (name, expr) in &mut properties {
+            if name == "*" {
+                self.copier_une_entite(expr, &set_prop.input)?;
+            }
+        }
+        let properties = self.property_sources(&properties, &columns)?;
 
         // Output schema preserves input schema (passes through)
         let output_schema: Vec<LogicalType> = self.pass_through_schema(&columns);
@@ -1449,6 +1450,36 @@ impl super::Planner {
         Ok((operator, output_columns))
     }
 
+    /// À droite de `SET n = …` ou `SET n += …`, une entité vaut la carte de ses propriétés :
+    /// `m` devient `properties(m)`.
+    ///
+    /// # Errors
+    ///
+    /// L'expression rend une entité, mais n'est pas une variable : `properties` ne sait pas
+    /// la lire.
+    fn copier_une_entite(
+        &self,
+        expression: &mut LogicalExpression,
+        entree: &LogicalOperator,
+    ) -> Result<()> {
+        let genre = genre_expression(expression, &self.genres_visibles(entree));
+        if !matches!(genre, Genre::Noeud | Genre::Arete) {
+            return Ok(());
+        }
+        if !matches!(expression, LogicalExpression::Variable(_)) {
+            return Err(Error::Query(QueryError::new(
+                QueryErrorKind::Semantic,
+                "SET ne copie une entité que si elle a un nom : la nommer d'abord avec WITH",
+            )));
+        }
+        *expression = LogicalExpression::FunctionCall {
+            name: "properties".to_string(),
+            args: vec![expression.clone()],
+            distinct: false,
+        };
+        Ok(())
+    }
+
     /// Les sources des propriétés d'une écriture, sur les colonnes `columns`.
     fn property_sources(
         &self,
@@ -1497,33 +1528,6 @@ impl super::Planner {
                 Ok(PropertySource::Constant(
                     obrain_common::types::Value::String(format!("${}", name).into()),
                 ))
-            }
-            // ── LES CARTES DYNAMIQUES RESTENT REFUSÉES, ET C'EST DÉLIBÉRÉ ──
-            //
-            // (2026-08-30, vague 4a) `SET n += {cible: n.fantome}` évalue bien
-            // sa carte, mais une propriété ABSENTE rend `None` à l'évaluateur,
-            // et l'entrée est alors OMISE de la carte produite — au lieu d'y
-            // figurer à NULL. La règle « NULL résolu = retrait » (vague 2) ne
-            // s'appliquerait donc pas : la clé survivrait avec son ANCIENNE
-            // valeur, silencieusement, là où `+= {cible: null}` la retire.
-            // Mesuré : keys = [cible, neuf, present] au lieu de [neuf, present].
-            //
-            // Ouvrir ce chemin à moitié échangerait un refus FRANC contre un
-            // résultat FAUX EN SILENCE — exactement ce que cette campagne
-            // combat. Le refus est donc conservé tel quel, et le témoin
-            // `temoin_carte_dynamique_encore_refusee_par_le_planificateur`
-            // (rev2_adversarial.rs) continue de le garder. Ouvrir les cartes
-            // dynamiques demande d'abord de faire porter le NULL par la carte
-            // évaluée — un chantier à soi, avec ses tests.
-            LogicalExpression::Map(_) | LogicalExpression::MapProjection { .. } => {
-                if let Some(value) = Self::try_fold_expression(expr) {
-                    Ok(PropertySource::Constant(value))
-                } else {
-                    Err(Error::Internal(format!(
-                        "Unsupported expression type for property source: {:?}",
-                        expr
-                    )))
-                }
             }
             _ => {
                 if let Some(value) = Self::try_fold_expression(expr) {
