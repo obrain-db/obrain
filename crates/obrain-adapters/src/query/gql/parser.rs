@@ -7289,11 +7289,29 @@ mod tests {
         if let Statement::Query(query) = result.unwrap() {
             assert_eq!(query.merge_clauses.len(), 1);
             let merge = &query.merge_clauses[0];
-            assert!(merge.on_create.is_some());
-            assert_eq!(merge.on_create.as_ref().unwrap().len(), 1);
+            let items = &merge.on_create.as_ref().unwrap().items;
+            assert!(matches!(&items[..], [SetItem::Property(a)] if a.property == "created"));
+            assert!(merge.on_match.is_none());
         } else {
             panic!("Expected Query statement");
         }
+    }
+
+    /// The items of a SET keep the order of the text (obrain#555).
+    #[test]
+    fn test_parse_set_keeps_the_order() {
+        let query = "MATCH (n) SET n:A:B, n.x = 1, n += {y: 2}, n = {z: 3}, n.`a b` = 4";
+        let Statement::Query(query) = Parser::new(query).parse().unwrap() else {
+            panic!("Expected Query statement");
+        };
+        let items: Vec<String> = (query.set_clauses[0].items.iter())
+            .map(|item| match item {
+                SetItem::Labels(ajout) => ajout.labels.join(":"),
+                SetItem::Property(a) => a.property.clone(),
+                SetItem::Map(a) => (if a.replace { "=" } else { "+=" }).to_string(),
+            })
+            .collect();
+        assert_eq!(items, ["A:B", "x", "+=", "=", "a b"]);
     }
 
     #[test]
