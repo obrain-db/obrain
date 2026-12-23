@@ -1944,6 +1944,9 @@ pub struct MergeRelationshipOp {
     pub source_variable: String,
     /// Target node variable (must already be bound).
     pub target_variable: String,
+    /// `(a)-[r:R]-(b)`: a relationship in either direction matches. One is created from source
+    /// to target.
+    pub undirected: bool,
     /// Relationship type.
     pub edge_type: String,
     /// Properties that must match (used for both matching and creation).

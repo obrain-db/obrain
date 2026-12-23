@@ -4,10 +4,10 @@
 //! that can be optimized and executed.
 
 use super::common::{
-    AggregateItem, VariableKind, build_left_join_with_predicates, check_bound_kind,
-    combine_with_and, expression_kind, finalize_aggregate_projection, is_aggregate_function,
-    to_aggregate_function, unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter,
-    wrap_limit, wrap_return, wrap_skip, wrap_sort,
+    AggregateItem, VariableKind, bout_de_merge_sans_description, build_left_join_with_predicates,
+    check_bound_kind, combine_with_and, expression_kind, finalize_aggregate_projection,
+    is_aggregate_function, refuser_actions_sur_chemin, to_aggregate_function, unicite_a_confronter,
+    visible_variables, wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
 use crate::query::plan::{
     AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp, CallProcedureOp,
@@ -1977,153 +1977,105 @@ impl CypherTranslator {
             .unwrap_or_else(|| format!("_merge_{}", 0));
         let labels: Vec<String> = node.labels.clone();
 
-        let match_properties: Vec<(String, LogicalExpression)> = node
-            .properties
-            .iter()
-            .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-            .collect::<Result<Vec<_>>>()?;
-
-        let on_create: Vec<(String, LogicalExpression)> =
-            if let Some(set_clause) = &merge_clause.on_create {
-                self.extract_set_properties(set_clause)?
-            } else {
-                Vec::new()
-            };
-
-        let on_match: Vec<(String, LogicalExpression)> =
-            if let Some(set_clause) = &merge_clause.on_match {
-                self.extract_set_properties(set_clause)?
-            } else {
-                Vec::new()
-            };
-
         Ok(LogicalOperator::Merge(MergeOp {
             variable,
             labels,
-            match_properties,
-            on_create,
-            on_match,
+            match_properties: self.translate_properties(&node.properties)?,
+            on_create: self.extract_optional_set(merge_clause.on_create.as_ref())?,
+            on_match: self.extract_optional_set(merge_clause.on_match.as_ref())?,
             input: Box::new(input),
         }))
     }
 
+    /// `MERGE` d'un chemin, joué maillon par maillon : le bout décrit par une étiquette ou
+    /// une propriété, puis la relation. `(a)-[:R]->(b)-[:S]->(c)` vaut
+    /// `MERGE (a)-[:R]->(b) MERGE (b)-[:S]->(c)`.
     fn translate_merge_relationship(
         &self,
         path: &ast::PathPattern,
         merge_clause: &ast::MergeClause,
         input: LogicalOperator,
     ) -> Result<LogicalOperator> {
-        let mut current_input = input;
+        let actions = merge_clause.on_create.is_some() || merge_clause.on_match.is_some();
+        refuser_actions_sur_chemin(path.chain.len(), actions)?;
 
-        // Extract source node variable
-        let source_variable = path.start.variable.clone().ok_or_else(|| {
-            Error::Query(QueryError::new(
-                QueryErrorKind::Semantic,
-                "MERGE relationship pattern requires a source node variable",
-            ))
-        })?;
+        let (mut depart, mut plan) = self.merge_path_end(&path.start, "source", input)?;
+        for rel in &path.chain {
+            let (arrivee, entree) = self.merge_path_end(&rel.target, "target", plan)?;
 
-        // If source node has labels or properties, it's an inline definition:
-        // emit a MergeOp to create-or-match the node first.
-        if !path.start.labels.is_empty() || !path.start.properties.is_empty() {
-            let node_props: Vec<(String, LogicalExpression)> = path
-                .start
-                .properties
-                .iter()
-                .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-                .collect::<Result<Vec<_>>>()?;
-
-            current_input = LogicalOperator::Merge(MergeOp {
-                variable: source_variable.clone(),
-                labels: path.start.labels.clone(),
-                match_properties: node_props,
-                on_create: Vec::new(),
-                on_match: Vec::new(),
-                input: Box::new(current_input),
-            });
-        }
-
-        // Extract the first (and only) relationship segment
-        let rel = path.chain.first().ok_or_else(|| {
-            Error::Query(QueryError::new(
-                QueryErrorKind::Semantic,
-                "MERGE relationship pattern is empty",
-            ))
-        })?;
-
-        // Extract relationship variable
-        let variable = rel
-            .variable
-            .clone()
-            .unwrap_or_else(|| "_merge_rel_0".to_string());
-        self.register_edge_variable(&variable);
-
-        // Extract relationship type
-        let edge_type = rel.types.first().cloned().ok_or_else(|| {
-            Error::Query(QueryError::new(
-                QueryErrorKind::Semantic,
-                "MERGE relationship pattern requires a relationship type",
-            ))
-        })?;
-
-        // Extract target node variable
-        let target_variable = rel.target.variable.clone().ok_or_else(|| {
-            Error::Query(QueryError::new(
-                QueryErrorKind::Semantic,
-                "MERGE relationship pattern requires a target node variable",
-            ))
-        })?;
-
-        // If target node has labels or properties, emit a MergeOp for it too.
-        if !rel.target.labels.is_empty() || !rel.target.properties.is_empty() {
-            let node_props: Vec<(String, LogicalExpression)> = rel
-                .target
-                .properties
-                .iter()
-                .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-                .collect::<Result<Vec<_>>>()?;
-
-            current_input = LogicalOperator::Merge(MergeOp {
-                variable: target_variable.clone(),
-                labels: rel.target.labels.clone(),
-                match_properties: node_props,
-                on_create: Vec::new(),
-                on_match: Vec::new(),
-                input: Box::new(current_input),
-            });
-        }
-
-        // Extract relationship properties
-        let match_properties: Vec<(String, LogicalExpression)> = rel
-            .properties
-            .iter()
-            .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-            .collect::<Result<Vec<_>>>()?;
-
-        let on_create: Vec<(String, LogicalExpression)> =
-            if let Some(set_clause) = &merge_clause.on_create {
-                self.extract_set_properties(set_clause)?
-            } else {
-                Vec::new()
+            let variable = rel.variable.clone().unwrap_or_else(|| self.next_anon_var());
+            self.register_edge_variable(&variable);
+            let edge_type = rel.types.first().cloned().ok_or_else(|| {
+                Error::Query(QueryError::new(
+                    QueryErrorKind::Semantic,
+                    "MERGE relationship pattern requires a relationship type",
+                ))
+            })?;
+            let (source_variable, target_variable) = match rel.direction {
+                ast::Direction::Incoming => (arrivee.clone(), depart),
+                ast::Direction::Outgoing | ast::Direction::Undirected => (depart, arrivee.clone()),
             };
 
-        let on_match: Vec<(String, LogicalExpression)> =
-            if let Some(set_clause) = &merge_clause.on_match {
-                self.extract_set_properties(set_clause)?
-            } else {
-                Vec::new()
-            };
+            plan = LogicalOperator::MergeRelationship(MergeRelationshipOp {
+                variable,
+                source_variable,
+                target_variable,
+                undirected: rel.direction == ast::Direction::Undirected,
+                edge_type,
+                match_properties: self.translate_properties(&rel.properties)?,
+                on_create: self.extract_optional_set(merge_clause.on_create.as_ref())?,
+                on_match: self.extract_optional_set(merge_clause.on_match.as_ref())?,
+                input: Box::new(entree),
+            });
+            depart = arrivee;
+        }
+        Ok(plan)
+    }
 
-        Ok(LogicalOperator::MergeRelationship(MergeRelationshipOp {
-            variable,
-            source_variable,
-            target_variable,
-            edge_type,
-            match_properties,
-            on_create,
-            on_match,
-            input: Box::new(current_input),
-        }))
+    /// Un bout d'un chemin de `MERGE` : sa variable, et le plan qui le trouve ou le crée
+    /// quand le motif le décrit. Sans étiquette ni propriété, il doit déjà être lié.
+    fn merge_path_end(
+        &self,
+        bout: &ast::NodePattern,
+        role: &str,
+        input: LogicalOperator,
+    ) -> Result<(String, LogicalOperator)> {
+        let decrit = !bout.labels.is_empty() || !bout.properties.is_empty();
+        let variable = match &bout.variable {
+            Some(variable) => variable.clone(),
+            None if decrit => self.next_anon_var(),
+            None => return Err(bout_de_merge_sans_description(role)),
+        };
+        if !decrit {
+            return Ok((variable, input));
+        }
+        let plan = LogicalOperator::Merge(MergeOp {
+            variable: variable.clone(),
+            labels: bout.labels.clone(),
+            match_properties: self.translate_properties(&bout.properties)?,
+            on_create: Vec::new(),
+            on_match: Vec::new(),
+            input: Box::new(input),
+        });
+        Ok((variable, plan))
+    }
+
+    /// Traduit la carte de propriétés d'un motif (`{clé: expression}`).
+    fn translate_properties(
+        &self,
+        proprietes: &[(String, ast::Expression)],
+    ) -> Result<Vec<(String, LogicalExpression)>> {
+        (proprietes.iter())
+            .map(|(cle, valeur)| Ok((cle.clone(), self.translate_expression(valeur)?)))
+            .collect()
+    }
+
+    /// Les propriétés écrites par `ON CREATE SET` ou `ON MATCH SET`, s'il est là.
+    fn extract_optional_set(
+        &self,
+        set_clause: Option<&ast::SetClause>,
+    ) -> Result<Vec<(String, LogicalExpression)>> {
+        set_clause.map_or_else(|| Ok(Vec::new()), |set| self.extract_set_properties(set))
     }
 
     /// Extracts properties from a SET clause.

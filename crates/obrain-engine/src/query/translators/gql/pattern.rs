@@ -85,7 +85,7 @@ impl GqlTranslator {
         merge_clause: &ast::MergeClause,
         input: LogicalOperator,
     ) -> Result<LogicalOperator> {
-        let (variable, labels, match_properties) = match &merge_clause.pattern {
+        let node = match &merge_clause.pattern {
             ast::Pattern::Node(node) => {
                 if node.reference.is_some() {
                     return Err(Self::erreur_ref_hors_cible());
@@ -93,37 +93,13 @@ impl GqlTranslator {
                 if node.base_qualifier.is_some() {
                     return Err(Self::erreur_in_ecriture());
                 }
-                let var = node
-                    .variable
-                    .clone()
-                    .unwrap_or_else(|| format!("_anon_{}", rand_id()));
-                let labels = node.labels.clone();
-                let props: Vec<(String, LogicalExpression)> = node
-                    .properties
-                    .iter()
-                    .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-                    .collect::<Result<_>>()?;
-                (var, labels, props)
+                node
             }
             ast::Pattern::Path(path) if !path.edges.is_empty() => {
                 return self.translate_merge_relationship(path, merge_clause, input);
             }
-            ast::Pattern::Path(path) => {
-                // Path with no edges is just a node pattern
-                let var = path
-                    .source
-                    .variable
-                    .clone()
-                    .unwrap_or_else(|| format!("_anon_{}", rand_id()));
-                let labels = path.source.labels.clone();
-                let props: Vec<(String, LogicalExpression)> = path
-                    .source
-                    .properties
-                    .iter()
-                    .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-                    .collect::<Result<_>>()?;
-                (var, labels, props)
-            }
+            // Path with no edges is just a node pattern
+            ast::Pattern::Path(path) => &path.source,
             ast::Pattern::Quantified { .. }
             | ast::Pattern::Union(_)
             | ast::Pattern::MultisetUnion(_) => {
@@ -134,49 +110,48 @@ impl GqlTranslator {
             }
         };
 
-        let on_create: Vec<(String, LogicalExpression)> = merge_clause
-            .on_create
-            .as_ref()
-            .map(|assignments| {
-                assignments
-                    .iter()
-                    .map(|a| Ok((a.property.clone(), self.translate_expression(&a.value)?)))
-                    .collect::<Result<Vec<_>>>()
-            })
-            .transpose()?
-            .unwrap_or_default();
-
-        let on_match: Vec<(String, LogicalExpression)> = merge_clause
-            .on_match
-            .as_ref()
-            .map(|assignments| {
-                assignments
-                    .iter()
-                    .map(|a| Ok((a.property.clone(), self.translate_expression(&a.value)?)))
-                    .collect::<Result<Vec<_>>>()
-            })
-            .transpose()?
-            .unwrap_or_default();
-
         Ok(LogicalOperator::Merge(MergeOp {
-            variable,
-            labels,
-            match_properties,
-            on_create,
-            on_match,
+            variable: node
+                .variable
+                .clone()
+                .unwrap_or_else(|| format!("_anon_{}", rand_id())),
+            labels: node.labels.clone(),
+            match_properties: self.translate_properties(&node.properties)?,
+            on_create: self.translate_merge_action(merge_clause.on_create.as_deref())?,
+            on_match: self.translate_merge_action(merge_clause.on_match.as_deref())?,
             input: Box::new(input),
         }))
     }
 
-    /// Translates a MERGE with a relationship pattern.
+    /// Traduit la carte de propriétés d'un motif (`{clé: expression}`).
+    fn translate_properties(
+        &self,
+        proprietes: &[(String, ast::Expression)],
+    ) -> Result<Vec<(String, LogicalExpression)>> {
+        (proprietes.iter())
+            .map(|(cle, valeur)| Ok((cle.clone(), self.translate_expression(valeur)?)))
+            .collect()
+    }
+
+    /// Les propriétés écrites par `ON CREATE SET` ou `ON MATCH SET`, s'il est là.
+    fn translate_merge_action(
+        &self,
+        affectations: Option<&[ast::PropertyAssignment]>,
+    ) -> Result<Vec<(String, LogicalExpression)>> {
+        (affectations.unwrap_or_default().iter())
+            .map(|a| Ok((a.property.clone(), self.translate_expression(&a.value)?)))
+            .collect()
+    }
+
+    /// `MERGE` d'un chemin, joué maillon par maillon : le bout décrit par une étiquette ou
+    /// une propriété, puis la relation. `(a)-[:R]->(b)-[:S]->(c)` vaut
+    /// `MERGE (a)-[:R]->(b) MERGE (b)-[:S]->(c)`.
     pub(super) fn translate_merge_relationship(
         &self,
         path: &ast::PathPattern,
         merge_clause: &ast::MergeClause,
         input: LogicalOperator,
     ) -> Result<LogicalOperator> {
-        let mut current_input = input;
-
         if path.source.reference.is_some() {
             return Err(Self::erreur_source_ref());
         }
@@ -185,159 +160,108 @@ impl GqlTranslator {
         {
             return Err(Self::erreur_in_ecriture());
         }
+        let actions = merge_clause.on_create.is_some() || merge_clause.on_match.is_some();
+        refuser_actions_sur_chemin(path.edges.len(), actions)?;
 
-        let source_variable = path.source.variable.clone().ok_or_else(|| {
-            Error::Query(QueryError::new(
-                QueryErrorKind::Semantic,
-                "MERGE relationship pattern requires a source node variable",
-            ))
-        })?;
-
-        // If source node has labels or properties, emit a MergeOp for it
-        if !path.source.labels.is_empty() || !path.source.properties.is_empty() {
-            let node_props: Vec<(String, LogicalExpression)> = path
-                .source
-                .properties
-                .iter()
-                .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-                .collect::<Result<Vec<_>>>()?;
-
-            current_input = LogicalOperator::Merge(MergeOp {
-                variable: source_variable.clone(),
-                labels: path.source.labels.clone(),
-                match_properties: node_props,
-                on_create: Vec::new(),
-                on_match: Vec::new(),
-                input: Box::new(current_input),
-            });
-        }
-
-        let edge = path.edges.first().ok_or_else(|| {
-            Error::Query(QueryError::new(
-                QueryErrorKind::Semantic,
-                "MERGE relationship pattern is empty",
-            ))
-        })?;
-
-        // Aretes inter-bases (V1) : MERGE (a)-[:T]->(ref(...)) — variante
-        // idempotente de CREATE, une arete identique n'est pas dupliquee.
-        if let Some(reference) = &edge.target.reference {
-            if path.edges.len() != 1 {
-                return Err(Error::Query(QueryError::new(
-                    QueryErrorKind::Semantic,
-                    "un ref(...) termine un motif d'ecriture : rien ne peut \
-                     s'enchainer apres une cible d'une autre base",
-                )));
-            }
-            match edge.direction {
-                ast::EdgeDirection::Outgoing => {}
-                ast::EdgeDirection::Incoming => return Err(Self::erreur_source_ref()),
-                ast::EdgeDirection::Undirected => {
-                    return Err(Self::erreur_ref_orientation());
+        let (mut depart, mut plan) = self.merge_path_end(&path.source, "source", input)?;
+        for edge in &path.edges {
+            // Aretes inter-bases (V1) : MERGE (a)-[:T]->(ref(...)) — variante
+            // idempotente de CREATE, une arete identique n'est pas dupliquee.
+            if let Some(reference) = &edge.target.reference {
+                if path.edges.len() != 1 {
+                    return Err(Error::Query(QueryError::new(
+                        QueryErrorKind::Semantic,
+                        "un ref(...) termine un motif d'ecriture : rien ne peut \
+                         s'enchainer apres une cible d'une autre base",
+                    )));
                 }
+                match edge.direction {
+                    ast::EdgeDirection::Outgoing => {}
+                    ast::EdgeDirection::Incoming => return Err(Self::erreur_source_ref()),
+                    ast::EdgeDirection::Undirected => {
+                        return Err(Self::erreur_ref_orientation());
+                    }
+                }
+                if !edge.properties.is_empty() || edge.variable.is_some() || actions {
+                    return Err(Self::erreur_ref_arete_riche());
+                }
+                let edge_type = edge.types.first().cloned().ok_or_else(|| {
+                    Error::Query(QueryError::new(
+                        QueryErrorKind::Semantic,
+                        "une arete inter-bases exige un type : \
+                         MERGE (a)-[:TYPE]->(ref(...))",
+                    ))
+                })?;
+                return Ok(LogicalOperator::CreateExternalEdge(CreateExternalEdgeOp {
+                    from_variable: depart,
+                    edge_type,
+                    to_host: reference.host.clone(),
+                    to_store: reference.store.clone(),
+                    to_key: reference.key.clone(),
+                    merge: true,
+                    input: Box::new(plan),
+                }));
             }
-            if !edge.properties.is_empty() || edge.variable.is_some() {
-                return Err(Self::erreur_ref_arete_riche());
-            }
-            if merge_clause.on_create.is_some() || merge_clause.on_match.is_some() {
-                return Err(Self::erreur_ref_arete_riche());
-            }
+
             let edge_type = edge.types.first().cloned().ok_or_else(|| {
                 Error::Query(QueryError::new(
                     QueryErrorKind::Semantic,
-                    "une arete inter-bases exige un type : \
-                     MERGE (a)-[:TYPE]->(ref(...))",
+                    "MERGE relationship pattern requires an edge type",
                 ))
             })?;
-            return Ok(LogicalOperator::CreateExternalEdge(CreateExternalEdgeOp {
-                from_variable: source_variable,
+            let (arrivee, entree) = self.merge_path_end(&edge.target, "target", plan)?;
+            let (source_variable, target_variable) = match edge.direction {
+                ast::EdgeDirection::Incoming => (arrivee.clone(), depart),
+                ast::EdgeDirection::Outgoing | ast::EdgeDirection::Undirected => {
+                    (depart, arrivee.clone())
+                }
+            };
+
+            plan = LogicalOperator::MergeRelationship(MergeRelationshipOp {
+                variable: edge
+                    .variable
+                    .clone()
+                    .unwrap_or_else(|| format!("_merge_rel_{}", rand_id())),
+                source_variable,
+                target_variable,
+                undirected: edge.direction == ast::EdgeDirection::Undirected,
                 edge_type,
-                to_host: reference.host.clone(),
-                to_store: reference.store.clone(),
-                to_key: reference.key.clone(),
-                merge: true,
-                input: Box::new(current_input),
-            }));
-        }
-
-        let variable = edge
-            .variable
-            .clone()
-            .unwrap_or_else(|| format!("_merge_rel_{}", rand_id()));
-
-        let edge_type = edge.types.first().cloned().ok_or_else(|| {
-            Error::Query(QueryError::new(
-                QueryErrorKind::Semantic,
-                "MERGE relationship pattern requires an edge type",
-            ))
-        })?;
-
-        let target_variable = edge.target.variable.clone().ok_or_else(|| {
-            Error::Query(QueryError::new(
-                QueryErrorKind::Semantic,
-                "MERGE relationship pattern requires a target node variable",
-            ))
-        })?;
-
-        // If target node has labels or properties, emit a MergeOp for it
-        if !edge.target.labels.is_empty() || !edge.target.properties.is_empty() {
-            let node_props: Vec<(String, LogicalExpression)> = edge
-                .target
-                .properties
-                .iter()
-                .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-                .collect::<Result<Vec<_>>>()?;
-
-            current_input = LogicalOperator::Merge(MergeOp {
-                variable: target_variable.clone(),
-                labels: edge.target.labels.clone(),
-                match_properties: node_props,
-                on_create: Vec::new(),
-                on_match: Vec::new(),
-                input: Box::new(current_input),
+                match_properties: self.translate_properties(&edge.properties)?,
+                on_create: self.translate_merge_action(merge_clause.on_create.as_deref())?,
+                on_match: self.translate_merge_action(merge_clause.on_match.as_deref())?,
+                input: Box::new(entree),
             });
+            depart = arrivee;
         }
+        Ok(plan)
+    }
 
-        let match_properties: Vec<(String, LogicalExpression)> = edge
-            .properties
-            .iter()
-            .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-            .collect::<Result<Vec<_>>>()?;
-
-        let on_create: Vec<(String, LogicalExpression)> = merge_clause
-            .on_create
-            .as_ref()
-            .map(|assignments| {
-                assignments
-                    .iter()
-                    .map(|a| Ok((a.property.clone(), self.translate_expression(&a.value)?)))
-                    .collect::<Result<Vec<_>>>()
-            })
-            .transpose()?
-            .unwrap_or_default();
-
-        let on_match: Vec<(String, LogicalExpression)> = merge_clause
-            .on_match
-            .as_ref()
-            .map(|assignments| {
-                assignments
-                    .iter()
-                    .map(|a| Ok((a.property.clone(), self.translate_expression(&a.value)?)))
-                    .collect::<Result<Vec<_>>>()
-            })
-            .transpose()?
-            .unwrap_or_default();
-
-        Ok(LogicalOperator::MergeRelationship(MergeRelationshipOp {
-            variable,
-            source_variable,
-            target_variable,
-            edge_type,
-            match_properties,
-            on_create,
-            on_match,
-            input: Box::new(current_input),
-        }))
+    /// Un bout d'un chemin de `MERGE` : sa variable, et le plan qui le trouve ou le crée
+    /// quand le motif le décrit. Sans étiquette ni propriété, il doit déjà être lié.
+    fn merge_path_end(
+        &self,
+        bout: &ast::NodePattern,
+        role: &str,
+        input: LogicalOperator,
+    ) -> Result<(String, LogicalOperator)> {
+        let decrit = !bout.labels.is_empty() || !bout.properties.is_empty();
+        let variable = match &bout.variable {
+            Some(variable) => variable.clone(),
+            None if decrit => format!("_anon_{}", rand_id()),
+            None => return Err(bout_de_merge_sans_description(role)),
+        };
+        if !decrit {
+            return Ok((variable, input));
+        }
+        let plan = LogicalOperator::Merge(MergeOp {
+            variable: variable.clone(),
+            labels: bout.labels.clone(),
+            match_properties: self.translate_properties(&bout.properties)?,
+            on_create: Vec::new(),
+            on_match: Vec::new(),
+            input: Box::new(input),
+        });
+        Ok((variable, plan))
     }
 
     /// Translates CREATE patterns to create operators.

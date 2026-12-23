@@ -490,6 +490,9 @@ pub struct MergeRelationshipConfig {
     pub target_variable: String,
     /// Relationship type to match/create.
     pub edge_type: String,
+    /// Whether a relationship in either direction matches. One is created from source to
+    /// target.
+    pub undirected: bool,
     /// Properties that must match (also used for creation).
     pub match_properties: Vec<(String, PropertySource)>,
     /// Properties to set on CREATE.
@@ -575,19 +578,28 @@ impl MergeRelationshipOperator {
     ) -> Option<EdgeId> {
         use crate::graph::Direction;
 
-        for (target, edge_id) in self.store.edges_from(src, Direction::Outgoing) {
-            if target != dst {
-                continue;
-            }
-
+        let sens: &[Direction] = if self.config.undirected {
+            &[Direction::Outgoing, Direction::Incoming]
+        } else {
+            &[Direction::Outgoing]
+        };
+        let entre_les_deux = sens.iter().flat_map(|&sens| {
+            (self.store.edges_from(src, sens).into_iter())
+                .filter(|&(voisin, _)| voisin == dst)
+                .map(|(_, edge_id)| edge_id)
+        });
+        for edge_id in entre_les_deux {
             if let Some(edge) = self.store.get_edge(edge_id) {
                 if edge.edge_type.as_str() != self.config.edge_type {
                     continue;
                 }
 
-                let has_all_props = resolved_match_props
-                    .iter()
-                    .all(|(key, expected)| edge.get_property(key).is_some_and(|v| v == expected));
+                // La même égalité que pour un nœud, et que `MATCH` : `5` retrouve `5.0`.
+                let has_all_props = resolved_match_props.iter().all(|(key, expected)| {
+                    edge.get_property(key).is_some_and(|v| {
+                        obrain_common::types::value_cmp::egalite_structurelle(v, expected)
+                    })
+                });
 
                 if has_all_props {
                     return Some(edge_id);
