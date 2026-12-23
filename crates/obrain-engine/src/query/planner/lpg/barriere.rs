@@ -1058,6 +1058,8 @@ mod tests_conflits {
                 direction: ExpandDirection::Outgoing,
                 path_alias: "p".into(),
                 all_paths: false,
+                min_hops: 1,
+                max_hops: None,
             })
         };
         assert!(en_conflit(&arete_creee(chemin(&["T"]), "T")));
@@ -1173,6 +1175,7 @@ mod tests_conflits {
                 match_properties: vec![("k".into(), entier(1))],
                 on_create: vec![],
                 on_match: vec![],
+                created_flag: None,
                 input: Box::new(entree),
             })
         };
@@ -1397,6 +1400,7 @@ mod tests_conflits {
             match_properties: paires(&["k"]),
             on_create: paires(on_create),
             on_match: paires(on_match),
+            created_flag: None,
             input: Box::new(entree),
         })
     }

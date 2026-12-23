@@ -680,6 +680,8 @@ mod tests {
             direction: ExpandDirection::Outgoing,
             path_alias: "p".to_string(),
             all_paths: false,
+            min_hops: 1,
+            max_hops: None,
         });
         assert_eq!(cites(&chemin), ["de", "vers", "x"]);
     }
