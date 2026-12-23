@@ -15,7 +15,7 @@ use crate::query::plan::{AggregateExpr, AggregateFunction, CountExpr};
 use crate::query::translators::common::wrap_limit;
 use crate::query::translators::sous_requetes::variables_importees;
 
-use super::ancrage::valeurs_enumerees;
+use super::ancrage::{liste_ecrite, valeurs_enumerees};
 use obrain_core::execution::operators::{AggregateSemantics, CibleDeSonde};
 
 /// Égalité planifiée via le comparateur CANONIQUE — le même verdict que `=`
@@ -114,10 +114,7 @@ impl super::Planner {
         // counted per outer row, then filtered. Anywhere else in the predicate (under an OR, a
         // XOR, a CASE), a subquery is computed in a column that the filter reads.
         let outer_vars = Self::collect_plan_variables(&filter.input);
-        if Self::extract_complex_exists(&filter.predicate, &outer_vars).is_some()
-            || Self::extract_count_comparison(&filter.predicate).is_some()
-            || Self::a_une_sous_requete_a_calculer(&filter.predicate, &outer_vars)
-        {
+        if Self::se_joue_a_part(&filter.predicate, &outer_vars) {
             // `f.name = 'x' AND EXISTS { … }` : ce qui ne lit que la ligne la choisit d'abord, par
             // un index s'il y en a un. La sous-requête se jouait pour toutes les autres.
             if let Some((sur_la_ligne, reste)) =
@@ -531,18 +528,11 @@ impl super::Planner {
     ///
     /// Returns `(subquery, is_negated, remaining_predicate)`.
     ///
-    /// At the top level (standalone EXISTS / NOT EXISTS), only complex patterns
-    /// that the filter cannot evaluate itself (`LogicalOperator::saut_nu`) are
-    /// extracted. Within AND trees, ALL EXISTS patterns are extracted regardless
-    /// of complexity: when multiple EXISTS subqueries share a WHERE clause, every
-    /// one must go through the semi-join path so the recursive handler in
-    /// `plan_exists_as_semi_join` can chain them.
-    ///
-    /// The Cypher translator builds left-leaning AND trees from sequential WHERE
-    /// predicates, so EXISTS nodes sit at the right child of AND nodes at various
-    /// depths. The recursive semi-join handler (`plan_exists_as_semi_join`) calls
-    /// this function again on each remaining predicate, peeling off one EXISTS
-    /// per level until only scalar predicates remain.
+    /// Only complex patterns, that the filter cannot evaluate itself
+    /// (`LogicalOperator::saut_nu`), are extracted, at the top level as under an
+    /// `AND`. Extracting the simple one of `f.id = 3 AND EXISTS { (f)-->() }` made
+    /// the join read every relationship of the graph, and every `f`, before
+    /// looking at the identifier (obrain#189).
     fn extract_complex_exists<'a>(
         predicate: &'a LogicalExpression,
         outer_vars: &HashSet<String>,
@@ -579,16 +569,6 @@ impl super::Planner {
                 left,
                 right,
             } => {
-                // In AND context, extract ANY EXISTS (simple or complex).
-                // When multiple EXISTS appear in the same WHERE, extracting the
-                // first one (even if simple) lets the recursive semi-join handler
-                // find and extract the remaining complex ones from the rest.
-                if let Some((subplan, negated)) = Self::extract_exists_from_expr(left) {
-                    return Some((subplan, negated, Some(right.as_ref().clone())));
-                }
-                if let Some((subplan, negated)) = Self::extract_exists_from_expr(right) {
-                    return Some((subplan, negated, Some(left.as_ref().clone())));
-                }
                 // Recurse into left subtree (handles left-leaning AND trees where
                 // EXISTS nodes are buried deeper than immediate children)
                 if let Some((subplan, negated, inner_remaining)) =
@@ -674,25 +654,6 @@ impl super::Planner {
         }
     }
 
-    /// Helper: extracts EXISTS or NOT EXISTS from a single expression node.
-    /// Returns `(subplan, is_negated)`.
-    fn extract_exists_from_expr(expr: &LogicalExpression) -> Option<(&LogicalOperator, bool)> {
-        match expr {
-            LogicalExpression::ExistsSubquery(subplan) => Some((subplan.as_ref(), false)),
-            LogicalExpression::Unary {
-                op: UnaryOp::Not,
-                operand,
-            } => {
-                if let LogicalExpression::ExistsSubquery(subplan) = operand.as_ref() {
-                    Some((subplan.as_ref(), true))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    }
-
     /// Les conjoints de `predicate` que le filtre évalue seul, puis ceux qui portent une
     /// sous-requête à jouer. `None` s'il manque les uns ou les autres.
     fn separer_les_sous_requetes(
@@ -701,9 +662,16 @@ impl super::Planner {
     ) -> Option<(LogicalExpression, LogicalExpression)> {
         let mut conjoints = Vec::new();
         Self::decouper_conjoints(predicate, &mut conjoints);
-        let (jouees, sur_la_ligne) = (conjoints.into_iter())
-            .partition(|conjoint| Self::a_une_sous_requete_a_calculer(conjoint, noms));
+        let (jouees, sur_la_ligne) =
+            (conjoints.into_iter()).partition(|conjoint| Self::se_joue_a_part(conjoint, noms));
         Self::recoler_conjoints(sur_la_ligne).zip(Self::recoler_conjoints(jouees))
+    }
+
+    /// `predicate` porte-t-il une sous-requête que [`Self::filtrer_les_lignes`] joue à part ?
+    fn se_joue_a_part(predicate: &LogicalExpression, noms: &HashSet<String>) -> bool {
+        Self::extract_complex_exists(predicate, noms).is_some()
+            || Self::extract_count_comparison(predicate).is_some()
+            || Self::a_une_sous_requete_a_calculer(predicate, noms)
     }
 
     /// Garde les lignes externes qui satisfont `predicate`, sous-requêtes comprises : un
@@ -785,7 +753,7 @@ impl super::Planner {
             return Ok(lignes);
         }
 
-        let depuis_la_ligne = self.depuis_la_ligne(&lignes, subquery);
+        let depuis_la_ligne = self.depuis_la_ligne(&lignes, dehors, subquery);
         let LignesExternes {
             op,
             plan,
@@ -831,15 +799,18 @@ impl super::Planner {
     fn depuis_la_ligne(
         &self,
         lignes: &LignesExternes<'_>,
+        dehors: &Noms,
         subquery: &LogicalOperator,
     ) -> Option<(LogicalOperator, Vec<String>)> {
         if let Some(importees) = variables_importees(subquery) {
-            return Some((subquery.clone(), importees.to_vec()));
+            let importees = importees.to_vec();
+            let sous_plan = self.repartir_par_ligne(subquery, lignes.plan, dehors);
+            return Some((sous_plan, importees));
         }
         let motif = self.motif_depuis_la_ligne(lignes.plan, subquery, &lignes.columns, true);
-        motif
-            .ok()
-            .map(|(correle, _)| (correle.sous_plan, correle.importees))
+        let (correle, _) = motif.ok()?;
+        let sous_plan = self.repartir_par_ligne(&correle.sous_plan, lignes.plan, dehors);
+        Some((sous_plan, correle.importees))
     }
 
     /// Les lignes de `op`, réduites à leurs premières colonnes, `columns`.
@@ -886,7 +857,7 @@ impl super::Planner {
         subquery: &LogicalOperator,
         is_negated: bool,
     ) -> Result<LignesExternes<'a>> {
-        if let Some((jouee, importees)) = self.depuis_la_ligne(&lignes, subquery) {
+        if let Some((jouee, importees)) = self.depuis_la_ligne(&lignes, dehors, subquery) {
             return self.garder_par_apply(lignes, dehors, &jouee, &importees, is_negated);
         }
 
@@ -1023,7 +994,7 @@ impl super::Planner {
         threshold: &LogicalExpression,
     ) -> Result<LignesExternes<'a>> {
         const COMPTE: &str = "_count_subquery_";
-        let depuis_la_ligne = self.depuis_la_ligne(&lignes, subquery);
+        let depuis_la_ligne = self.depuis_la_ligne(&lignes, dehors, subquery);
         let LignesExternes {
             op: lignes_op,
             plan,
@@ -1412,23 +1383,17 @@ impl super::Planner {
         if var != target_variable {
             return None;
         }
-        let LogicalExpression::List(items) = right else {
-            return None;
-        };
+        let valeurs = liste_ecrite(right)?;
         // Garde : une liste démesurée ne doit pas matérialiser un vecteur fou
         // (miroir du plafond de `extract_id_range`).
-        if items.len() > 100_000 {
+        if valeurs.len() > 100_000 {
             return None;
         }
-        let mut ids: Vec<NodeId> = Vec::with_capacity(items.len());
-        for item in items {
-            match item {
-                LogicalExpression::Literal(Value::Int64(id)) if *id >= 0 => {
-                    ids.push(NodeId::new(*id as u64));
-                }
-                _ => return None,
-            }
-        }
+        let ids = valeurs.into_iter().map(|valeur| match valeur {
+            Value::Int64(id) => u64::try_from(*id).ok().map(NodeId::new),
+            _ => None,
+        });
+        let ids: Vec<NodeId> = ids.collect::<Option<_>>()?;
         Some((var.to_string(), ids))
     }
 
@@ -1580,8 +1545,8 @@ impl super::Planner {
     /// below: no index, no rewrite.
     ///
     /// Bails out (→ generic path) when anything about the shape is not
-    /// certain : non-literal element, NULL in the list (three-valued
-    /// logic), compound predicate, nested scan, unindexed property.
+    /// certain : computed element, NULL in the list (three-valued logic),
+    /// property that the store cannot index.
     pub(super) fn try_plan_filter_with_in_list(
         &self,
         filter: &FilterOp,
@@ -1607,11 +1572,11 @@ impl super::Planner {
         // propriété nœud par nœud, par symétrie avec la branche NON indexée
         // du chemin d'égalité. Mesuré sur la base `agent` : c'était PLUS
         // LENT que le chemin générique (585 ms contre 499 ms sur `id`).
-        // Sans gain démontré, on rend la main. Un NULL dans la liste aussi :
-        // il rend le prédicat trivalué, et l'évaluateur en juge.
+        // Sans gain démontré, on rend la main. Un NULL dans la liste, ou une
+        // valeur qu'aucun index ne sert, aussi : l'évaluateur en juge.
         let servi = |conjoint: &LogicalExpression| {
             valeurs_enumerees(conjoint, &scan.variable)
-                .is_some_and(|(property, _)| self.store.has_property_index(property))
+                .is_some_and(|(property, _)| self.indexee(property, true))
         };
         let Some(rang) = conjoints.iter().position(servi) else {
             return Ok(None);
@@ -1628,6 +1593,7 @@ impl super::Planner {
         // d'égalité utilisait l'index, le mien l'ignorait.
         let mut seen: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
         let mut matching_nodes: Vec<NodeId> = Vec::new();
+        let combien_de_valeurs = wanted.len().max(1);
         for value in wanted {
             for node_id in self.store.find_nodes_by_property(property, value) {
                 if seen.insert(node_id) {
@@ -1643,6 +1609,15 @@ impl super::Planner {
         // en a au plus k.
         if let Some(label) = &scan.label {
             matching_nodes.retain(|n| self.store.node_has_label(*n, label).unwrap_or(false));
+        }
+        // La garde du chemin d'égalité, pour chaque valeur : `status IN ['a', 'b']` peut désigner
+        // la moitié des nœuds, qu'un balayage lit plus vite.
+        if trop_de_candidats(
+            matching_nodes.len() / combien_de_valeurs,
+            self.store.node_count(),
+            "OBRAIN_EGALITE_CANDIDATS_MAX",
+        ) {
+            return Ok(None);
         }
 
         // Visibilité MVCC : l'index peut porter des nœuds non visibles à

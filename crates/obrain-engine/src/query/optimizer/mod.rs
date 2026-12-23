@@ -30,6 +30,10 @@ use crate::query::translators::sous_requetes::{lies_par_les_sous_requetes, noms_
 use obrain_common::utils::error::Result;
 use std::collections::HashSet;
 
+/// Celles qui ne tirent rien au sort, et rendent NULL plutôt que d'échouer : un filtre qui n'en
+/// appelle pas d'autre peut changer de place.
+const FONCTIONS_SURES: [&str; 4] = ["coalesce", "hasLabel", "id", "type"];
+
 /// Information about a join condition for join reordering.
 #[derive(Debug, Clone)]
 struct JoinInfo {
@@ -1214,23 +1218,19 @@ impl Optimizer {
     /// évitée. Liste BLANCHE, volontairement étroite :
     /// - pas d'arithmétique (`/ 0`, débordement d'`i64` refusent la requête :
     ///   `WHERE x <> 0 WITH x WHERE 10 / x > 1` doit rester gardé) ;
-    /// - fonctions : `coalesce` seule (`rand()`, `timestamp()`… exclues) ;
+    /// - fonctions : celles de [`FONCTIONS_SURES`] (`rand()`, `timestamp()`… exclues) ;
     /// - ni sous-requête, ni compréhension, ni `reduce` (variables que
     ///   `collect_variables` ne voit pas toutes).
-    fn conjoint_deplacable(expr: &LogicalExpression) -> bool {
-        Self::sans_risque(expr, &["coalesce"])
-    }
-
-    /// [`Self::conjoint_deplacable`], pour qui sait que ces `fonctions` ne tirent rien au sort et
-    /// n'échouent pas.
-    pub(crate) fn sans_risque(expr: &LogicalExpression, fonctions: &[&str]) -> bool {
-        let sans_risque = |expr: &LogicalExpression| Self::sans_risque(expr, fonctions);
+    pub(crate) fn conjoint_deplacable(expr: &LogicalExpression) -> bool {
+        let sans_risque = Self::conjoint_deplacable;
         match expr {
             LogicalExpression::Variable(_)
             | LogicalExpression::Property { .. }
             | LogicalExpression::Literal(_)
             | LogicalExpression::Parameter(_)
-            | LogicalExpression::Labels(_) => true,
+            | LogicalExpression::Labels(_)
+            | LogicalExpression::Id(_)
+            | LogicalExpression::Type(_) => true,
             LogicalExpression::Binary { left, op, right } => {
                 matches!(
                     op,
@@ -1262,12 +1262,10 @@ impl Optimizer {
                 distinct,
             } => {
                 !*distinct
-                    && fonctions.iter().any(|f| name.eq_ignore_ascii_case(f))
+                    && FONCTIONS_SURES.iter().any(|f| name.eq_ignore_ascii_case(f))
                     && args.iter().all(sans_risque)
             }
             LogicalExpression::List(items) => items.iter().all(sans_risque),
-            LogicalExpression::Id(_) => fonctions.contains(&"id"),
-            LogicalExpression::Type(_) => fonctions.contains(&"type"),
             _ => false,
         }
     }

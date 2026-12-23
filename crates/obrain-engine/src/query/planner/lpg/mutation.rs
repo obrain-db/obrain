@@ -393,6 +393,9 @@ impl super::Planner {
         if reglage.as_deref() == Some("0") {
             return Err("OBRAIN_OPTIONAL_CORRELE=0");
         }
+        // `(a)-->(b), (a)-->(c)` se traduit en deux morceaux : ils partent ensemble de la ligne.
+        let entier = self.en_un_motif(droite);
+        let droite = entier.as_ref().unwrap_or(droite);
         let departs = self.departs_sur_la_ligne(gauche, droite, left_columns);
         let correle = Self::reancrer(
             droite,
@@ -418,12 +421,14 @@ impl super::Planner {
             let lignes = self.borne_inferieure(gauche).max(ancrees);
             // Le motif part peut-être déjà d'un nœud que la requête désigne : il
             // n'y a alors pas de scan à éviter, mais un voisinage à comparer.
-            match departs.and_then(|departs| departs.la_ligne_lit_moins(lignes)) {
+            match (departs.as_ref()).and_then(|departs| departs.la_ligne_lit_moins(lignes)) {
                 Some(true) => {}
                 Some(false) => return Err("le motif part d'un nœud fixé, qui lit moins"),
                 None => {
                     let balayees = self.lignes_du_scan(correle.label_du_scan.as_deref());
-                    if lignes.saturating_mul(2) > balayees {
+                    let ecrit_lit_plus =
+                        departs.is_some_and(|departs| departs.le_depart_ecrit_lit_plus(lignes));
+                    if lignes.saturating_mul(2) > balayees && !ecrit_lit_plus {
                         return Err("gauche aussi large que le scan évité");
                     }
                 }

@@ -60,6 +60,7 @@ use std::collections::HashSet;
 
 use obrain_common::types::Value;
 
+use super::genres::{Noms, noms_visibles};
 use crate::query::plan::{
     BinaryOp, ExpandDirection, ExpandOp, FilterOp, LogicalExpression, LogicalOperator,
     ParameterScanOp,
@@ -259,15 +260,20 @@ pub(super) fn lignes_d_ancrage(op: &LogicalOperator) -> Option<u128> {
                     None => (predicats.iter())
                         .any(|p| ancre_selective(p, &scan.variable))
                         .then_some(1),
-                    // Une valeur de la ligne fixe le scan, ligne par ligne.
-                    Some(entree) => (predicats.iter())
+                    // Une valeur de la ligne fixe le scan, ligne par ligne, ou c'est la ligne qui
+                    // porte ce nœud.
+                    Some(entree) => ((predicats.iter())
                         .any(|p| ancre_par_la_ligne(p, &scan.variable))
-                        .then(|| lignes_d_ancrage(entree))
-                        .flatten(),
+                        || donne(entree, &scan.variable))
+                    .then(|| lignes_d_ancrage(entree))
+                    .flatten(),
                 },
                 autre => lignes_d_ancrage(autre),
             }
         }
+        LogicalOperator::NodeScan(scan) => (scan.input.as_deref())
+            .filter(|entree| donne(entree, &scan.variable))
+            .and_then(lignes_d_ancrage),
         LogicalOperator::Expand(e) => lignes_d_ancrage(&e.input),
         // Le côté optionnel n'ajoute ni ne retire de ligne de gauche.
         LogicalOperator::LeftJoin(j) => lignes_d_ancrage(&j.left),
@@ -289,6 +295,11 @@ pub(super) fn lignes_d_ancrage(op: &LogicalOperator) -> Option<u128> {
         LogicalOperator::ParameterScan(_) | LogicalOperator::Empty => Some(1),
         _ => None,
     }
+}
+
+/// `plan` donne-t-il `nom` à chacune de ses lignes ? Un scan de ce nœud ne lit alors rien.
+fn donne(plan: &LogicalOperator, nom: &str) -> bool {
+    noms_visibles(plan, &Noms::new()).contains_key(nom)
 }
 
 pub(super) fn sens_inverse(direction: ExpandDirection) -> ExpandDirection {

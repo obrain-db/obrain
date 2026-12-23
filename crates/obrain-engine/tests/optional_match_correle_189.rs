@@ -782,7 +782,7 @@ fn le_mode_bavard_ne_change_ni_le_plan_ni_le_resultat() {
     regler(Plan::Auto);
     let db = base_de_code(50);
     let refusee = "MATCH (m:File {path: 'f1'}) \
-         OPTIONAL MATCH (p:Project)-[:CONTAINS]->(m)-[:CONTAINS]->(g:Function) RETURN count(g)";
+         OPTIONAL MATCH q = (p:Project)-[:CONTAINS]->(m) RETURN count(q)";
     let silencieux = (travail(&db, APPELANTS), travail(&db, refusee));
     // SAFETY : écrit sous le verrou `PLAN`, comme `regler`.
     unsafe { std::env::set_var("OBRAIN_DEBUG_OPTIONNEL", "1") };
@@ -794,7 +794,7 @@ fn le_mode_bavard_ne_change_ni_le_plan_ni_le_resultat() {
     regler(Plan::Auto);
     assert_eq!(bavard, silencieux);
     assert_eq!(silencieux.0, (vec![vec![i(5)]], (1, 5)));
-    assert_eq!(silencieux.1, (vec![vec![i(3)]], (0, 0)));
+    assert_eq!(silencieux.1, (vec![vec![i(1)]], (0, 0)));
     assert_eq!(coupe, (vec![vec![i(5)]], (0, 0)));
 }
 

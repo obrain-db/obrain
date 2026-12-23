@@ -102,12 +102,18 @@ impl super::Planner {
     }
 
     /// Le nombre de nœuds que lit un scan, d'après les compteurs du store.
+    ///
+    /// Un magasin restreint à un principal les compte à chaque demande : chaque compte n'est
+    /// demandé qu'une fois par plan.
     pub(super) fn lignes_du_scan(&self, label: Option<&str>) -> u128 {
-        let n = match label {
-            Some(label) => self.store.node_count_by_label(label),
-            None => self.store.node_count(),
-        };
-        (n as u128).max(1)
+        let cle = label.map(str::to_string);
+        *(self.noeuds_par_label.borrow_mut().entry(cle)).or_insert_with(|| {
+            let n = match label {
+                Some(label) => self.store.node_count_by_label(label),
+                None => self.store.node_count(),
+            };
+            (n as u128).max(1)
+        })
     }
 
     /// Refuse un produit de `gauche` × `droite` paires au-delà du plafond.

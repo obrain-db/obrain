@@ -140,6 +140,10 @@ pub struct Planner {
     pub(super) marqueur_segment: std::cell::RefCell<Option<String>>,
     /// Voir `LogicalPlan::loops_both_ways`.
     boucles_dans_les_deux_sens: std::cell::Cell<bool>,
+    /// Combien de nœuds porte chaque étiquette demandée par ce plan, et combien en tout.
+    noeuds_par_label: std::cell::RefCell<HashMap<Option<String>, u128>>,
+    /// Combien de relations porte chaque type, si le magasin sait le dire.
+    relations_par_type: std::cell::OnceCell<Option<HashMap<String, usize>>>,
     /// When true, each physical operator is wrapped in `ProfiledOperator`.
     profiling: std::cell::Cell<bool>,
     /// Profile entries collected during planning (post-order).
@@ -232,6 +236,8 @@ impl Planner {
             restriction_scan: std::cell::RefCell::new(None),
             marqueur_segment: std::cell::RefCell::new(None),
             limit_scan_cap: std::cell::RefCell::new(None),
+            noeuds_par_label: std::cell::RefCell::default(),
+            relations_par_type: std::cell::OnceCell::new(),
             boucles_dans_les_deux_sens: std::cell::Cell::new(false),
             profiling: std::cell::Cell::new(false),
             profile_entries: std::cell::RefCell::new(Vec::new()),
@@ -304,6 +310,8 @@ impl Planner {
             restriction_scan: std::cell::RefCell::new(None),
             marqueur_segment: std::cell::RefCell::new(None),
             limit_scan_cap: std::cell::RefCell::new(None),
+            noeuds_par_label: std::cell::RefCell::default(),
+            relations_par_type: std::cell::OnceCell::new(),
             boucles_dans_les_deux_sens: std::cell::Cell::new(false),
             profiling: std::cell::Cell::new(false),
             profile_entries: std::cell::RefCell::new(Vec::new()),

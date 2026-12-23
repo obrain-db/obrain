@@ -12,11 +12,13 @@
 //! sérialise les tests de ce binaire.
 #![cfg(feature = "cypher")]
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::{Mutex, MutexGuard};
 
 use obrain_common::types::Value;
 use obrain_engine::ObrainDB;
+use obrain_engine::database::QueryResult;
 
 static REGLAGE: Mutex<()> = Mutex::new(());
 
@@ -52,7 +54,11 @@ fn regler((depart, optionnel): (Option<&str>, Option<&str>)) {
 type Lignes = Vec<Vec<Option<i64>>>;
 
 fn jouer(db: &ObrainDB, requete: &str) -> Lignes {
-    let resultat = db.session().execute_cypher(requete);
+    jouer_avec(db, requete, HashMap::new())
+}
+
+fn jouer_avec(db: &ObrainDB, requete: &str, parametres: HashMap<String, Value>) -> Lignes {
+    let resultat = (db.session()).execute_language(requete, "cypher", Some(parametres));
     let rendues = resultat.unwrap_or_else(|e| panic!("{requete}\n{e}")).rows;
     let entier = |valeur: &Value| match valeur {
         Value::Int64(entier) => Some(*entier),
@@ -94,6 +100,8 @@ struct Graphe {
     relations: Vec<Relation>,
     /// Les identifiants de la base, puis ceux d'un nœud supprimé et d'un nœud qui n'a jamais été.
     identifiants: Vec<i64>,
+    /// `$k01` : la liste `[0, 1]` ; `$ids2_5` : celle des identifiants de rang 2, 5 et 2.
+    parametres: HashMap<String, Value>,
     /// Ce qui crée le graphe, pour rejouer un échec.
     creation: String,
     db: ObrainDB,
@@ -120,6 +128,7 @@ impl Graphe {
             k,
             relations,
             identifiants: Vec::new(),
+            parametres: HashMap::new(),
             creation: String::from("CREATE "),
             db: ObrainDB::new_in_memory(),
         };
@@ -155,7 +164,28 @@ impl Graphe {
         session.execute_cypher(supprimer).unwrap();
         graphe.creation.push_str(&format!(";\n{supprimer}"));
         graphe.identifiants.extend([mort, mort + 40]);
+        let mut donner = |nom: String, valeurs: &[i64]| {
+            let liste: Vec<Value> = valeurs.iter().copied().map(Value::Int64).collect();
+            graphe.parametres.insert(nom, Value::List(liste.into()));
+        };
+        for (v, w) in (0..3).flat_map(|v| (0..3).map(move |w| (v, w))) {
+            donner(format!("k{v}{w}"), &[v, w]);
+        }
+        for (rang_a, a) in graphe.identifiants.iter().enumerate() {
+            for (rang_b, b) in graphe.identifiants.iter().enumerate() {
+                donner(format!("ids{rang_a}_{rang_b}"), &[*a, *b, *a]);
+            }
+        }
         graphe
+    }
+}
+
+impl Graphe {
+    fn jouer(&self, requete: &str) -> Lignes {
+        let lus = |nom: &str| requete.contains(&format!("${nom}"));
+        let parametres = self.parametres.iter().filter(|(nom, _)| lus(nom));
+        let parametres = parametres.map(|(nom, liste)| (nom.clone(), liste.clone()));
+        jouer_avec(&self.db, requete, parametres.collect())
     }
 }
 
@@ -172,8 +202,8 @@ enum Terme {
 enum Condition {
     /// `x.p = v`
     Egale(usize, char, Terme),
-    /// `x.k IN [v, w]`
-    Parmi(usize, i64, i64),
+    /// `x.k IN [v, w]`, écrite ou donnée en paramètre.
+    Parmi(usize, i64, i64, bool),
     /// `x.k < y.k`
     Avant(usize, usize),
     /// `(x.k = 1 OR y:A)`
@@ -190,8 +220,16 @@ enum Condition {
     Existe(usize, bool),
     /// `NOT x:A`
     PasA(usize),
-    /// `id(x) IN [a, b, a]`, ou `id(x) >= a AND id(x) < b`, pour les identifiants de ces rangs.
-    Plusieurs(usize, usize, usize, bool),
+    /// `id(x) IN [a, b, a]`, écrite ou donnée en paramètre, ou `id(x) >= a AND id(x) < b`, pour
+    /// les identifiants de ces rangs.
+    Plusieurs(usize, usize, usize, Forme),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Forme {
+    Ecrite,
+    Donnee,
+    Intervalle,
 }
 
 struct Noeud {
@@ -246,12 +284,13 @@ impl Motif {
             let repris = !libres.is_empty() && (dernier || alea.une_fois_sur(2));
             let lie = repris.then(|| libres.remove(alea.moins_de(libres.len())));
             let p = ['i', 'k'][alea.moins_de(2)];
-            let egal = (lie.is_none() && alea.une_fois_sur(3)).then(|| (p, terme(alea, p)));
+            // Un nœud de la ligne peut recevoir une condition de plus.
+            let rarete = if lie.is_none() { 3 } else { 8 };
+            let egal = alea.une_fois_sur(rarete).then(|| (p, terme(alea, p)));
             noeuds.push(Noeud {
                 nom: lie.map_or_else(|| format!("x{}", noeuds.len()), str::to_string),
                 lie: lie.is_some(),
-                etiquette: (lie.is_none() && alea.une_fois_sur(3))
-                    .then(|| ['A', 'B'][alea.moins_de(2)]),
+                etiquette: (alea.une_fois_sur(rarete)).then(|| ['A', 'B'][alea.moins_de(2)]),
                 egal,
             });
         };
@@ -284,7 +323,10 @@ impl Motif {
                 let p = ['i', 'k'][alea.moins_de(2)];
                 match alea.moins_de(12) {
                     0 | 1 => Condition::Egale(x, p, terme(alea, p)),
-                    2 => Condition::Parmi(x, alea.moins_de(3) as i64, alea.moins_de(3) as i64),
+                    2 => {
+                        let (v, w) = (alea.moins_de(3) as i64, alea.moins_de(3) as i64);
+                        Condition::Parmi(x, v, w, alea.une_fois_sur(2))
+                    }
                     3 => Condition::Avant(x, y),
                     4 => Condition::Ou(x, y),
                     5 => Condition::Identifiant(x, alea.moins_de(identifiants)),
@@ -297,7 +339,8 @@ impl Motif {
                     9 => Condition::PasA(x),
                     10 => {
                         let (a, b) = (alea.moins_de(identifiants), alea.moins_de(identifiants));
-                        Condition::Plusieurs(x, a, b, alea.une_fois_sur(2))
+                        let formes = [Forme::Ecrite, Forme::Donnee, Forme::Intervalle];
+                        Condition::Plusieurs(x, a, b, formes[alea.moins_de(3)])
                     }
                     _ if longueurs.len() > 1 => Condition::Avant(y, x),
                     _ => Condition::Pese(alea.moins_de(sauts.len()), alea.moins_de(4) as i64),
@@ -356,7 +399,8 @@ impl Motif {
                 Condition::Egale(x, p, v) => {
                     format!("{}.{} = {}", nom(x), propriete(*p), terme(*v))
                 }
-                Condition::Parmi(x, v, w) => format!("{}.k IN [{v}, {w}]", nom(x)),
+                Condition::Parmi(x, v, w, false) => format!("{}.k IN [{v}, {w}]", nom(x)),
+                Condition::Parmi(x, v, w, true) => format!("{}.k IN $k{v}{w}", nom(x)),
                 Condition::Avant(x, y) => format!("{}.k < {}.k", nom(x), nom(y)),
                 Condition::Ou(x, y) => format!("({}.k = 1 OR {}:A)", nom(x), nom(y)),
                 Condition::Pese(r, v) => format!("r{r}.w > {v}"),
@@ -369,10 +413,13 @@ impl Motif {
                 Condition::Existe(x, true) => format!("{}.k IS NOT NULL", nom(x)),
                 Condition::Existe(x, false) => format!("{}.k IS NULL", nom(x)),
                 Condition::PasA(x) => format!("NOT {}:A", nom(x)),
-                Condition::Plusieurs(x, a, b, liste) => {
+                Condition::Plusieurs(x, a, b, Forme::Donnee) => {
+                    format!("id({}) IN $ids{a}_{b}", nom(x))
+                }
+                Condition::Plusieurs(x, a, b, forme) => {
                     let (a, b) = (graphe.identifiants[*a], graphe.identifiants[*b]);
                     let x = nom(x);
-                    if *liste {
+                    if *forme == Forme::Ecrite {
                         format!("id({x}) IN [{a}, {b}, {a}]")
                     } else {
                         format!("id({x}) >= {a} AND id({x}) < {b}")
@@ -458,7 +505,7 @@ impl Motif {
             let k = |rang: &usize| graphe.k[noeuds[*rang].unwrap()];
             self.conditions.iter().all(|condition| match condition {
                 Condition::Egale(x, p, v) => egaux(propriete(noeuds[*x].unwrap(), *p), terme(*v)),
-                Condition::Parmi(x, v, w) => k(x).is_some_and(|k| k == *v || k == *w),
+                Condition::Parmi(x, v, w, _) => k(x).is_some_and(|k| k == *v || k == *w),
                 Condition::Avant(x, y) => k(x).zip(k(y)).is_some_and(|(x, y)| x < y),
                 Condition::Ou(x, y) => {
                     k(x) == Some(1) || graphe.etiquettes[noeuds[*y].unwrap()] == 'A'
@@ -471,13 +518,12 @@ impl Motif {
                 }
                 Condition::Existe(x, existe) => k(x).is_some() == *existe,
                 Condition::PasA(x) => graphe.etiquettes[noeuds[*x].unwrap()] != 'A',
-                Condition::Plusieurs(x, a, b, liste) => {
+                Condition::Plusieurs(x, a, b, forme) => {
                     let id = |rang: usize| graphe.identifiants[rang];
                     let (x, a, b) = (id(noeuds[*x].unwrap()), id(*a), id(*b));
-                    if *liste {
-                        x == a || x == b
-                    } else {
-                        a <= x && x < b
+                    match forme {
+                        Forme::Intervalle => a <= x && x < b,
+                        _ => x == a || x == b,
                     }
                 }
             })
@@ -637,7 +683,7 @@ fn chaque_depart_rend_ce_qu_enumere_la_force_brute() {
             pleines += usize::from(!attendues.is_empty());
             for reglage in REGLAGES {
                 regler(reglage);
-                let obtenues = jouer(&graphe.db, &requete);
+                let obtenues = graphe.jouer(&requete);
                 let creation = &graphe.creation;
                 assert_eq!(obtenues, attendues, "{reglage:?}\n{creation}\n{requete}");
             }
@@ -660,10 +706,10 @@ fn une_longueur_variable_se_parcourt_dans_les_deux_sens() {
         for _ in 0..30 {
             let (requete, _) = tirer_une_requete(&mut alea, &graphe, &longueurs);
             regler(REGLAGES[0]);
-            let ecrites = jouer(&graphe.db, &requete);
+            let ecrites = graphe.jouer(&requete);
             for reglage in &REGLAGES[1..] {
                 regler(*reglage);
-                let (obtenues, creation) = (jouer(&graphe.db, &requete), &graphe.creation);
+                let (obtenues, creation) = (graphe.jouer(&requete), &graphe.creation);
                 assert_eq!(obtenues, ecrites, "{reglage:?}\n{creation}\n{requete}");
             }
         }
@@ -711,7 +757,11 @@ fn depot_sans_index(fichiers: usize) -> ObrainDB {
 /// Les lignes que tous les opérateurs font passer, d'après `PROFILE`.
 fn lignes_passees(db: &ObrainDB, requete: &str) -> usize {
     let profil = db.session().execute_cypher(&format!("PROFILE {requete}"));
-    let texte = format!("{:?}", profil.unwrap().rows);
+    lignes_du_profil(&profil.unwrap())
+}
+
+fn lignes_du_profil(profil: &QueryResult) -> usize {
+    let texte = format!("{:?}", profil.rows);
     (texte.split("rows=").skip(1))
         .map(|suite| {
             let chiffres = suite.split(|c: char| !c.is_ascii_digit()).next();
@@ -817,6 +867,55 @@ fn le_travail_ne_suit_ni_le_graphe_ni_le_projet() {
             passees[1] <= passees[0] && passees[1] < 80,
             "{passees:?} lignes pour 400 puis 1600 fichiers\n{requete}"
         );
+    }
+}
+
+/// Une valeur donnée en paramètre désigne un nœud comme une valeur écrite, en GQL aussi.
+#[test]
+fn un_parametre_designe_un_noeud() {
+    let _seul = seul();
+    let db = depot(1600);
+    let texte = |valeur: &str| Value::String(valeur.into());
+    let parametres = HashMap::from([
+        ("projet".to_string(), texte("p")),
+        ("chemin".to_string(), texte("f7")),
+        (
+            "chemins".to_string(),
+            Value::List(vec![texte("f1"), texte("f2")].into()),
+        ),
+        ("nom".to_string(), texte("g0")),
+    ]);
+    for (requete, attendu) in [
+        (
+            "MATCH (p:Project {id: $projet})-[:CONTAINS]->(f:File {path: $chemin}) RETURN count(f)",
+            1,
+        ),
+        (
+            "MATCH (p:Project)-[:CONTAINS]->(f:File) WHERE p.id = $projet AND f.path IN $chemins \
+             RETURN count(f)",
+            2,
+        ),
+        (
+            "MATCH (p:Project {id: $projet})-[:CONTAINS]->(:File)-[:CONTAINS]->(c:Function)\
+             -[:CALLS]->(g:Function {name: $nom}) RETURN count(c)",
+            5,
+        ),
+    ] {
+        for langage in ["cypher", "gql"] {
+            let jouer = |requete: &str| {
+                let rendu =
+                    db.session()
+                        .execute_language(requete, langage, Some(parametres.clone()));
+                rendu.unwrap_or_else(|e| panic!("{langage}\n{requete}\n{e}"))
+            };
+            assert_eq!(
+                jouer(requete).rows,
+                [[Value::Int64(attendu)]],
+                "{langage}\n{requete}"
+            );
+            let passees = lignes_du_profil(&jouer(&format!("PROFILE {requete}")));
+            assert!(passees < 80, "{passees} lignes\n{langage}\n{requete}");
+        }
     }
 }
 
