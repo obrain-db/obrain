@@ -256,6 +256,13 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   d'un écrivain unitaire). Reste hors garantie : la même entité écrite par deux
   processus (voir `docs/LIMITES-v0.0.1.md`).
 
+### Dans une transaction explicite, une instruction qui échoue ne laisse rien (obrain#560)
+
+- **Corrigé** : après `begin_transaction`, une instruction qui échouait gardait ses premières
+  écritures, et `COMMIT` les validait. Un `CREATE` refusé par `NOT NULL` ou `UNIQUE` laissait
+  un nœud vide ; `UNWIND [1, 2, 0] AS x CREATE (:N {v: 10 / x})` en laissait deux. Seule
+  l'instruction s'annule : ce que la transaction a écrit avant reste, et elle continue.
+
 ### Un filtre reste au-dessus de la clause qui lie ses variables (obrain#528)
 
 - **Corrigé, optimiseur** : `MATCH p = … WHERE length(p) …` rendait presque toujours zéro

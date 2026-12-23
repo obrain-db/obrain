@@ -4533,6 +4533,13 @@ impl Session {
             )
         })?;
 
+        let photo = self.photographier(tx_id, name);
+        self.savepoints.lock().push(photo);
+        Ok(())
+    }
+
+    /// Note où en est la transaction dans chaque graphe qu'elle a touché.
+    fn photographier(&self, tx_id: TransactionId, name: &str) -> SavepointState {
         // Capture state for every graph touched so far.
         let touched = self.touched_graphs.lock().clone();
         let graph_snapshots: Vec<GraphSavepoint> = touched
@@ -4548,12 +4555,11 @@ impl Session {
             })
             .collect();
 
-        self.savepoints.lock().push(SavepointState {
+        SavepointState {
             name: name.to_string(),
             graph_snapshots,
             active_graph: self.current_graph.lock().clone(),
-        });
-        Ok(())
+        }
     }
 
     /// Rolls back to a named savepoint, undoing all writes made after it.
@@ -4593,6 +4599,12 @@ impl Session {
         savepoints.truncate(pos);
         drop(savepoints);
 
+        self.revenir_a(transaction_id, &sp_state);
+        Ok(())
+    }
+
+    /// Défait tout ce que la transaction a écrit depuis `sp_state`.
+    fn revenir_a(&self, transaction_id: TransactionId, sp_state: &SavepointState) {
         // (2026-08-13) LES GRAPHES ENTRES APRES LE POINT DE SAUVEGARDE.
         //
         // `graph_snapshots` ne contient que les graphes deja touches AU MOMENT
@@ -4679,8 +4691,6 @@ impl Session {
                 touched.push(gs.graph_name.clone());
             }
         }
-
-        Ok(())
     }
 
     /// Releases (removes) a named savepoint without rolling back.
@@ -4805,7 +4815,8 @@ impl Session {
     }
 
     /// Wraps `body` in an automatic begin/commit when [`needs_auto_commit`]
-    /// returns `true`. On error the transaction is rolled back.
+    /// returns `true`. On error the transaction is rolled back. In an explicit
+    /// transaction, only what `body` wrote is undone, and the transaction goes on.
     fn with_auto_commit<F>(&self, nature: Nature, mut body: F) -> Result<QueryResult>
     where
         F: FnMut() -> Result<QueryResult>,
@@ -5023,7 +5034,21 @@ impl Session {
                 }
             }
         }
-        body()
+
+        // L'appelant tient la transaction : une instruction qui échoue ne défait qu'elle-même.
+        // Sans ce repère, ses premières écritures restaient, et `COMMIT` les gardait : la moitié
+        // d'une mise à jour, un nœud refusé par une contrainte (obrain#560). Le repère se pose
+        // aussi devant une lecture : `Nature::Texte` devine, et il ne coûte que des compteurs.
+        let ouverte = *self.current_transaction.lock();
+        let Some(transaction_id) = ouverte else {
+            return body();
+        };
+        let repere = self.photographier(transaction_id, "");
+        let rendu = body();
+        if rendu.is_err() {
+            self.revenir_a(transaction_id, &repere);
+        }
+        rendu
     }
 
     /// Heuristique : la requête a-t-elle l'AIR de muter ?
