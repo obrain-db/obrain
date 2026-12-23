@@ -399,6 +399,19 @@ neuves du motif. `MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b) WHERE a.city = 'NYC'`
 - **Plus rapide** : `OPTIONAL MATCH (z:Y) WHERE z.k = a.k` passe par l'index de `k`. Pour
   8 000 lignes, 33 ms au lieu de 38 s.
 
+### `ORDER BY` accepte toute expression (obrain#540)
+
+- **Corrigé, Cypher et GQL** : une clé calculée échouait avec une erreur interne (`ORDER BY
+  i * -1`, `ORDER BY toUpper(a.nom)` après un agrégat, `WITH a ORDER BY toUpper(a.nom)`), ou
+  valait NULL partout et ne triait rien. Une clé lit maintenant ce que la clause rend et, sauf
+  après un `DISTINCT` ou un agrégat, ce qu'elle lit.
+- **Ajouté** : une clé peut porter un agrégat que la clause ne rend pas (`RETURN a.g, count(*)
+  ORDER BY max(a.x)`), ou une sous-requête (`ORDER BY COUNT { (a)-->() }`).
+- **Corrigé** : une clé de tri ne sort plus comme une colonne de plus.
+- **Changé** : une clé hors de portée est une erreur de la requête, qui la nomme. C'était une
+  erreur interne, ou un tri qui n'ordonnait rien.
+- **Performance** : sous un `LIMIT`, seules les lignes gardées se projettent.
+
 ### Atomicité des propriétés sous `kill -9` (obrain#164)
 
 - Un `SET` / `REMOVE` sur un nœud ou une arête EXISTANT, fait dans une

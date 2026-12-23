@@ -12,6 +12,9 @@ use super::common::{
 use super::sous_requetes::{
     Releveur, a_relever, contient_une_comprehension, partir_de_la_ligne, variables_a_importer,
 };
+use super::tri::{
+    ClauseTriee, portee_des_cles, premier_agregat_libre, rattacher_les_agregats, relever_la_cle,
+};
 use crate::query::plan::{
     AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp, CallProcedureOp,
     CountExpr, CreateEdgeOp, CreateNodeOp, DeleteNodeOp, ExpandDirection, ExpandOp, JoinCondition,
@@ -73,9 +76,8 @@ struct CypherTranslator {
     dernier_optionnel: RefCell<Option<ast::MatchClause>>,
     /// Counter for generating unique anonymous variable names.
     anon_counter: Cell<u32>,
-    /// Alias-to-output-column-name mapping from the most recent RETURN/WITH clause.
-    /// Used by ORDER BY to resolve alias references to actual output column names.
-    return_aliases: RefCell<HashMap<String, String>>,
+    /// Le dernier `RETURN` ou `WITH` traduit : un `ORDER BY` qui suit le trie.
+    clause_triee: Cell<ClauseTriee>,
     /// Genre des variables visibles de la clause en cours de traduction.
     ///
     /// Sert à typer `<expression>.<propriété>` quand la base est un élément
@@ -109,7 +111,7 @@ impl CypherTranslator {
             chemins_courts: RefCell::new(HashSet::new()),
             dernier_optionnel: RefCell::new(None),
             anon_counter: Cell::new(0),
-            return_aliases: RefCell::new(HashMap::new()),
+            clause_triee: Cell::new(ClauseTriee::default()),
             scope_kinds: RefCell::new(HashMap::new()),
             releve: Cell::new(false),
             marqueur_segment,
@@ -255,25 +257,8 @@ impl CypherTranslator {
     fn translate_query(&self, query: &ast::Query) -> Result<LogicalPlan> {
         let mut plan: Option<LogicalOperator> = None;
 
-        let clauses = &query.clauses;
-        let mut i = 0;
-        while i < clauses.len() {
-            // `WITH f, co ORDER BY r.count` : le tri porte sur une variable que le
-            // WITH ne projette pas. Neo4j l'accepte (le tri voit la portée d'AVANT
-            // le WITH, tant qu'il n'y a ni agrégat ni DISTINCT). On trie donc
-            // d'abord, puis on projette : même résultat, l'ordre survit à la
-            // projection (obrain#195, famille 7).
-            if let ast::Clause::With(with) = &clauses[i]
-                && let Some(ast::Clause::OrderBy(ordre)) = clauses.get(i + 1)
-                && self.tri_avant_projection(with, ordre, plan.as_ref())
-            {
-                let triee = self.translate_order_by(ordre, plan.take())?;
-                plan = Some(self.translate_with(with, Some(triee))?);
-                i += 2;
-                continue;
-            }
-            plan = Some(self.translate_clause(&clauses[i], plan)?);
-            i += 1;
+        for clause in &query.clauses {
+            plan = Some(self.translate_clause(clause, plan)?);
         }
 
         let root = plan.ok_or_else(|| {
@@ -306,47 +291,6 @@ impl CypherTranslator {
             }
             _ => None,
         }
-    }
-
-    /// Le `ORDER BY` qui suit ce `WITH` doit-il s'appliquer AVANT la projection ?
-    /// Oui quand il ne référence que des variables de la portée d'avant, qu'aucune
-    /// n'est une colonne de sortie du `WITH`, et que celui-ci ne regroupe rien
-    /// (ni agrégat, ni `DISTINCT`, ni `*`).
-    fn tri_avant_projection(
-        &self,
-        with: &ast::WithClause,
-        ordre: &ast::OrderByClause,
-        plan: Option<&LogicalOperator>,
-    ) -> bool {
-        let Some(plan) = plan else { return false };
-        if with.is_wildcard
-            || with.distinct
-            || with.items.iter().any(|i| contains_aggregate(&i.expression))
-        {
-            return false;
-        }
-        let sorties: HashSet<String> = with
-            .items
-            .iter()
-            .filter_map(|i| match (&i.alias, &i.expression) {
-                (Some(a), _) => Some(a.clone()),
-                (None, ast::Expression::Variable(v)) => Some(v.clone()),
-                _ => None,
-            })
-            .collect();
-        let mut referencees = HashSet::new();
-        for item in &ordre.items {
-            if Self::variables_referencees(&item.expression, &mut referencees).is_none() {
-                return false;
-            }
-        }
-        if referencees.is_empty() {
-            return false;
-        }
-        let visibles = visible_variables(plan);
-        referencees
-            .iter()
-            .all(|v| !sorties.contains(v) && visibles.contains_key(v))
     }
 
     fn translate_clause(
@@ -1716,6 +1660,7 @@ impl CypherTranslator {
 
         // WITH *: skip projection, all variables pass through unchanged
         if with_clause.is_wildcard {
+            self.clause_triee.set(ClauseTriee::default());
             let mut plan = input;
 
             if let Some(where_clause) = &with_clause.where_clause {
@@ -1734,6 +1679,10 @@ impl CypherTranslator {
             .items
             .iter()
             .any(|item| contains_aggregate(&item.expression));
+        self.clause_triee.set(ClauseTriee {
+            un_return: false,
+            agrege: has_aggregates,
+        });
 
         let mut plan = if has_aggregates {
             let (aggregates, group_by, post_return) =
@@ -2100,12 +2049,6 @@ impl CypherTranslator {
         // Standalone RETURN (e.g. RETURN 2 * 3) uses Empty as a single-row source
         let input = input.unwrap_or(LogicalOperator::Empty);
 
-        // Record alias-to-output-column mappings for ORDER BY alias resolution.
-        // For non-aggregate RETURN, output columns use aliases directly.
-        // For aggregate RETURN without post_return, group-by columns use
-        // expression_to_string names, and aggregate columns use their aliases.
-        self.return_aliases.borrow_mut().clear();
-
         // Check if RETURN contains aggregate functions
         let has_aggregates = match &return_clause.items {
             ast::ReturnItems::All => false,
@@ -2113,6 +2056,10 @@ impl CypherTranslator {
                 .iter()
                 .any(|item| contains_aggregate(&item.expression)),
         };
+        self.clause_triee.set(ClauseTriee {
+            un_return: true,
+            agrege: has_aggregates,
+        });
 
         if has_aggregates {
             // Extract aggregates and group-by expressions.
@@ -2141,18 +2088,6 @@ impl CypherTranslator {
             });
 
             if let Some(return_items) = post_return {
-                // Post-projection renames columns using aliases.
-                // Register alias -> alias (identity) so ORDER BY resolves
-                // directly since the Return outputs alias names.
-                {
-                    let mut aliases = self.return_aliases.borrow_mut();
-                    for ri in &return_items {
-                        if let Some(ref alias) = ri.alias {
-                            let a = alias.clone();
-                            aliases.insert(a.clone(), a);
-                        }
-                    }
-                }
                 Ok(wrap_return(agg_op, return_items, return_clause.distinct))
             } else {
                 Ok(agg_op)
@@ -2477,32 +2412,23 @@ impl CypherTranslator {
         order_by: &ast::OrderByClause,
         input: Option<LogicalOperator>,
     ) -> Result<LogicalOperator> {
-        let input = input.ok_or_else(|| {
+        let mut plan = input.ok_or_else(|| {
             Error::Query(QueryError::new(
                 QueryErrorKind::Semantic,
                 "ORDER BY requires input",
             ))
         })?;
-
-        let aliases = self.return_aliases.borrow();
-        let keys: Vec<SortKey> = order_by
-            .items
-            .iter()
+        // `WITH … WHERE … ORDER BY …` : un filtre garde l'ordre, le tri se pose sous lui.
+        if let LogicalOperator::Filter(filtre) = &mut plan {
+            let dessous = std::mem::replace(filtre.input.as_mut(), LogicalOperator::Empty);
+            *filtre.input = self.translate_order_by(order_by, Some(dessous))?;
+            return Ok(plan);
+        }
+        let avant = self.scope_kinds.replace(portee_des_cles(&plan));
+        let keys: Result<Vec<SortKey>> = (order_by.items.iter())
             .map(|item| {
-                // Resolve alias references: if ORDER BY uses a variable
-                // that matches a RETURN alias, substitute with the actual
-                // output column name from the preceding RETURN/Aggregate.
-                let expression = if let ast::Expression::Variable(name) = &item.expression {
-                    if let Some(col_name) = aliases.get(name) {
-                        LogicalExpression::Variable(col_name.clone())
-                    } else {
-                        self.translate_expression(&item.expression)?
-                    }
-                } else {
-                    self.translate_expression(&item.expression)?
-                };
                 Ok(SortKey {
-                    expression,
+                    expression: self.translate_cle_de_tri(&item.expression, &mut plan)?,
                     order: match item.direction {
                         ast::SortDirection::Asc => SortOrder::Ascending,
                         ast::SortDirection::Desc => SortOrder::Descending,
@@ -2510,9 +2436,28 @@ impl CypherTranslator {
                     nulls: None,
                 })
             })
-            .collect::<Result<_>>()?;
+            .collect();
+        *self.scope_kinds.borrow_mut() = avant;
+        Ok(wrap_sort(plan, keys?))
+    }
 
-        Ok(wrap_sort(input, keys))
+    /// Traduit une clé du tri de `plan`. Ses agrégats se calculent avec ceux de la clause
+    /// triée, ses sous-requêtes sous elle.
+    fn translate_cle_de_tri(
+        &self,
+        cle: &ast::Expression,
+        plan: &mut LogicalOperator,
+    ) -> Result<LogicalExpression> {
+        let mut agregats = Vec::new();
+        let mut expression = if contains_aggregate(cle) {
+            let mut compteur = premier_agregat_libre(plan);
+            let sans_agregat = self.hoist_aggregates(cle, &mut compteur, &mut agregats)?;
+            self.translate_projection(&sans_agregat)?
+        } else {
+            self.translate_projection(cle)?
+        };
+        rattacher_les_agregats(plan, agregats, &mut expression, self.clause_triee.get())?;
+        self.releveur(|r| relever_la_cle(&r, plan, expression))
     }
 
     fn translate_skip(

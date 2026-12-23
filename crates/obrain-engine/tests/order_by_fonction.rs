@@ -182,12 +182,8 @@ fn limite_sur_tri_par_fonction() {
     }
 }
 
-/// Restes connus, hors des formes utilisées par Project Orchestrator (0
-/// occurrence dans `src/neo4j/`), consignés pour ne pas être oubliés :
-/// une fonction dans l'ORDER BY d'un `WITH` (le tri ne s'appuie pas sur un
-/// `Return`, le Return augmenté ne s'applique pas).
+/// Une fonction dans l'`ORDER BY` d'un `WITH` (obrain#540).
 #[test]
-#[ignore = "DÉFAUT : WITH … ORDER BY coalesce(…) — le tri d'un WITH n'a pas de Return augmenté"]
 fn with_order_by_fonction() {
     verifier(
         "MATCH (n:Note) WITH n ORDER BY coalesce(n.priority, 0) DESC, n.name RETURN n.name AS name",
@@ -196,35 +192,23 @@ fn with_order_by_fonction() {
     );
 }
 
-/// En Cypher, un agrégat dans ORDER BY (`ORDER BY count(*) DESC`) passe par
-/// un opérateur Aggregate séparé ; le Return augmenté ne sait pas y rattacher
-/// la clé. GQL le fait déjà. Aucune requête de Project Orchestrator n'a cette
-/// forme (elles trient par l'alias : `count(*) AS c … ORDER BY c`).
+/// Un agrégat dans l'`ORDER BY` d'un `RETURN`. En Cypher, il n'était rattaché à rien
+/// (obrain#540).
 #[test]
-#[ignore = "DÉFAUT : Cypher ORDER BY count(*) — l'agrégat de la clé n'est pas rattaché à l'Aggregate"]
-fn cypher_order_by_agregat() {
+fn order_by_agregat() {
     let db = base();
-    let lignes = executer(
-        &db,
-        "cypher",
-        "MATCH (n:Note) RETURN n.created_at AS t, count(*) AS c ORDER BY count(*) DESC, t",
-    );
-    assert_eq!(lignes.len(), 5);
-}
-
-#[test]
-fn gql_order_by_agregat() {
-    let db = base();
-    let lignes = executer(
-        &db,
-        "gql",
-        "MATCH (n:Note) RETURN n.created_at AS t, count(*) AS c ORDER BY count(*) DESC, t",
-    );
-    // t4 porte deux notes (d et e), les autres une.
-    assert_eq!(
-        lignes[0],
-        vec![Value::String("t4".into()), Value::Int64(2)],
-        "{lignes:?}"
-    );
-    assert_eq!(lignes.len(), 4);
+    for langage in LANGAGES {
+        let lignes = executer(
+            &db,
+            langage,
+            "MATCH (n:Note) RETURN n.created_at AS t, count(*) AS c ORDER BY count(*) DESC, t",
+        );
+        // t4 porte deux notes (d et e), les autres une.
+        assert_eq!(
+            lignes[0],
+            vec![Value::String("t4".into()), Value::Int64(2)],
+            "[{langage}] {lignes:?}"
+        );
+        assert_eq!(lignes.len(), 4, "[{langage}]");
+    }
 }

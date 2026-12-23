@@ -2578,6 +2578,97 @@ impl LogicalExpression {
             | Self::PatternComprehension { .. } => Vec::new(),
         }
     }
+
+    /// Passe à `f` chacune de ses sous-expressions, elle comprise, avec les noms que lient les
+    /// compréhensions de liste qui l'entourent. Le corps d'une sous-requête n'est pas visité.
+    fn visiter(&mut self, lies: &mut Vec<String>, f: &mut dyn FnMut(&mut Self, &[String])) {
+        f(self, lies);
+        for sous_expression in self.sur_la_ligne_mut() {
+            sous_expression.visiter(lies, f);
+        }
+        // Ce qui se calcule pour chaque élément d'une liste.
+        let dehors = lies.len();
+        let par_element: Vec<&mut Self> = match self {
+            Self::ListComprehension {
+                variable,
+                filter_expr,
+                map_expr,
+                ..
+            } => {
+                lies.push(variable.clone());
+                (filter_expr.as_deref_mut().into_iter())
+                    .chain([&mut **map_expr])
+                    .collect()
+            }
+            Self::ListPredicate {
+                variable,
+                predicate,
+                ..
+            } => {
+                lies.push(variable.clone());
+                vec![&mut **predicate]
+            }
+            Self::Reduce {
+                accumulator,
+                variable,
+                expression,
+                ..
+            } => {
+                lies.extend([accumulator.clone(), variable.clone()]);
+                vec![&mut **expression]
+            }
+            _ => Vec::new(),
+        };
+        for sous_expression in par_element {
+            sous_expression.visiter(lies, f);
+        }
+        lies.truncate(dehors);
+    }
+
+    /// Passe à `f` chaque nom de variable qu'elle lit, hors de ceux que lie une compréhension
+    /// de liste. Le corps d'une sous-requête n'est pas visité.
+    pub(crate) fn pour_chaque_nom(&mut self, f: &mut dyn FnMut(&mut String)) {
+        self.visiter(&mut Vec::new(), &mut |expression, lies| {
+            if let Self::Variable(nom)
+            | Self::Property { variable: nom, .. }
+            | Self::Labels(nom)
+            | Self::Type(nom)
+            | Self::Id(nom)
+            | Self::MapProjection { base: nom, .. } = expression
+                && !lies.contains(nom)
+            {
+                f(nom);
+            }
+        });
+    }
+
+    /// Les noms de variables qu'elle lit (voir [`Self::pour_chaque_nom`]).
+    pub(crate) fn noms_lus(&self) -> Vec<String> {
+        let mut noms = Vec::new();
+        (self.clone()).pour_chaque_nom(&mut |nom| noms.push(nom.clone()));
+        noms
+    }
+
+    /// S'écrit-elle comme `autre`, et calcule-t-elle donc la même chose ? Deux tirages au
+    /// sort, non.
+    pub(crate) fn s_ecrit_comme(&self, autre: &Self) -> bool {
+        // Le texte de débogage abrège un vecteur ou des octets, que porte un paramètre : les
+        // littéraux se comparent à part.
+        let litteraux = |expression: &Self| {
+            let (mut valeurs, mut tirage) = (Vec::new(), false);
+            (expression.clone()).visiter(&mut Vec::new(), &mut |e, _| match e {
+                Self::Literal(valeur) => valeurs.push(valeur.clone()),
+                Self::FunctionCall { name, .. } => {
+                    tirage |= ["rand", "random"].contains(&name.to_lowercase().as_str());
+                }
+                _ => {}
+            });
+            (!tirage).then_some(valeurs)
+        };
+        std::mem::discriminant(self) == std::mem::discriminant(autre)
+            && format!("{self:?}") == format!("{autre:?}")
+            && litteraux(self).is_some_and(|valeurs| Some(valeurs) == litteraux(autre))
+    }
 }
 
 /// An entry in a map projection.

@@ -261,6 +261,11 @@ pub(crate) fn a_relever(expression: &LogicalExpression) -> bool {
     }
 }
 
+/// Cette expression contient-elle une sous-requête, où que ce soit ?
+pub(crate) fn contient_une_sous_requete(expression: &LogicalExpression) -> bool {
+    !sous_requetes(expression).is_empty()
+}
+
 /// Cette expression contient-elle une compréhension de motif ? Dans un `WHERE`, elle seule
 /// oblige à relever : `EXISTS` et `COUNT` y ont leur semi-jointure.
 pub(crate) fn contient_une_comprehension(expression: &LogicalExpression) -> bool {

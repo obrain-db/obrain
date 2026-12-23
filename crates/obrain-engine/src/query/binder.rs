@@ -187,28 +187,7 @@ impl Binder {
                                 is_edge,
                             },
                         );
-                        // `WITH p AS q` : un chemin nommé garde ses colonnes cachées
-                        // (longueur, nœuds, arêtes) sous le nouvel alias.
-                        if let LogicalExpression::Variable(source) = &projection.expression {
-                            for (prefixe, type_cachee) in [
-                                ("_path_length_", LogicalType::Int64),
-                                ("_path_nodes_", LogicalType::Any),
-                                ("_path_edges_", LogicalType::Any),
-                            ] {
-                                if self.context.get(&format!("{prefixe}{source}")).is_some() {
-                                    let nom = format!("{prefixe}{alias}");
-                                    self.context.add_variable(
-                                        nom.clone(),
-                                        VariableInfo {
-                                            name: nom,
-                                            data_type: type_cachee,
-                                            is_node: false,
-                                            is_edge: false,
-                                        },
-                                    );
-                                }
-                            }
-                        }
+                        self.renommer_un_chemin(&projection.expression, alias);
                     }
                 }
                 Ok(())
@@ -944,6 +923,32 @@ impl Binder {
         }
     }
 
+    /// `p AS q` : un chemin nommé garde ses colonnes cachées (longueur, nœuds, arêtes) sous
+    /// le nouvel alias.
+    fn renommer_un_chemin(&mut self, expression: &LogicalExpression, alias: &str) {
+        let LogicalExpression::Variable(source) = expression else {
+            return;
+        };
+        for (prefixe, data_type) in [
+            ("_path_length_", LogicalType::Int64),
+            ("_path_nodes_", LogicalType::Any),
+            ("_path_edges_", LogicalType::Any),
+        ] {
+            if self.context.contains(&format!("{prefixe}{source}")) {
+                let name = format!("{prefixe}{alias}");
+                self.context.add_variable(
+                    name.clone(),
+                    VariableInfo {
+                        name,
+                        data_type,
+                        is_node: false,
+                        is_edge: false,
+                    },
+                );
+            }
+        }
+    }
+
     /// Binds a return operator.
     fn bind_return(&mut self, ret: &ReturnOp) -> Result<()> {
         // First bind the input
@@ -964,6 +969,7 @@ impl Binder {
                         is_edge: false,
                     },
                 );
+                self.renommer_un_chemin(&item.expression, alias);
             }
         }
 

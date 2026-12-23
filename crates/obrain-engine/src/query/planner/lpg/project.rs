@@ -1,12 +1,15 @@
-//! Projection, RETURN, sort, limit, and skip planning.
+//! Projection, RETURN, limit, and skip planning. `ORDER BY` is in `tri`.
+
+use std::borrow::Cow;
 
 use super::genres::{Genre, Noms, genre_expression};
 use super::{
     Arc, Error, GraphStore, HashMap, LimitOp, LogicalExpression, LogicalOperator, LogicalType,
-    NullOrder, Operator, PhysicalSortKey, ProjectExpr, ProjectOperator, Result, ReturnOp, SkipOp,
-    SortDirection, SortOp, SortOperator, SortOrder, common, expression_to_string,
-    value_to_logical_type,
+    Operator, ProjectExpr, ProjectOperator, Result, ReturnOp, SkipOp, SortOrder, common,
+    expression_to_string, value_to_logical_type,
 };
+use crate::query::plan::{Projection, ReturnItem};
+use crate::query::translators::common::variable_porteuse;
 
 /// Ce que le planificateur retient d'une colonne qu'un `WITH` produit.
 struct Statut {
@@ -27,31 +30,23 @@ impl Statut {
 }
 
 impl super::Planner {
-    /// Plans a RETURN clause.
-    pub(super) fn plan_return(&self, ret: &ReturnOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        // Handle Empty input (standalone RETURN like: RETURN 2 * 3 AS product)
-        let (input_op, input_columns): (Box<dyn Operator>, Vec<String>) =
-            if matches!(ret.input.as_ref(), LogicalOperator::Empty) {
-                let single_row_op: Box<dyn Operator> = Box::new(
-                    obrain_core::execution::operators::single_row::SingleRowOperator::new(),
-                );
-                (single_row_op, Vec::new())
-            } else {
-                self.plan_operator(&ret.input)?
-            };
-
-        self.plan_return_with_input(ret, input_op, input_columns)
+    /// Planifie l'entrée d'une projection. Sans entrée (`RETURN 2 * 3`), une ligne vide.
+    pub(super) fn plan_ou_ligne_vide(
+        &self,
+        entree: &LogicalOperator,
+    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        if matches!(entree, LogicalOperator::Empty) {
+            let ligne = obrain_core::execution::operators::single_row::SingleRowOperator::new();
+            return Ok((Box::new(ligne), Vec::new()));
+        }
+        self.plan_operator(entree)
     }
 
-    /// Plans a RETURN operator with an already-planned input operator.
-    /// This is used by `plan_sort` when ORDER BY needs pre-Return property projections.
-    pub(super) fn plan_return_with_input(
-        &self,
-        ret: &ReturnOp,
-        input_op: Box<dyn Operator>,
-        input_columns: Vec<String>,
-    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (operator, columns) = self.plan_return_projection(ret, input_op, input_columns)?;
+    /// Plans a RETURN clause.
+    pub(super) fn plan_return(&self, ret: &ReturnOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        let (input_op, input_columns) = self.plan_ou_ligne_vide(&ret.input)?;
+        let (operator, columns) =
+            self.plan_return_with_input(&ret.items, &ret.input, input_op, input_columns)?;
 
         // Apply DISTINCT if requested
         if ret.distinct {
@@ -62,32 +57,38 @@ impl super::Planner {
         }
     }
 
-    /// Plans the projection part of a RETURN clause (without DISTINCT).
-    fn plan_return_projection(
+    /// Les colonnes que rend un `RETURN` : `*` vaut pour toutes celles que la requête nomme.
+    pub(super) fn sans_etoile<'a>(
         &self,
-        ret: &ReturnOp,
+        items: &'a [ReturnItem],
+        input_columns: &[String],
+    ) -> Cow<'a, [ReturnItem]> {
+        if !matches!(items, [ReturnItem { expression: LogicalExpression::Variable(n), .. }] if n == "*")
+        {
+            return Cow::Borrowed(items);
+        }
+        input_columns
+            .iter()
+            // Skip internal columns, and the partial-path segment columns of a
+            // composed named path (obrain#189): marked by the query's marker.
+            .filter(|col| !col.starts_with('_') && !self.est_colonne_interne(col))
+            .map(|col| ReturnItem {
+                expression: LogicalExpression::Variable(col.clone()),
+                alias: None,
+            })
+            .collect()
+    }
+
+    /// Plans the projection part of a RETURN clause (without DISTINCT), over an input that is
+    /// already planned: `entree` says what its columns stand for.
+    pub(super) fn plan_return_with_input(
+        &self,
+        items: &[ReturnItem],
+        entree: &LogicalOperator,
         input_op: Box<dyn Operator>,
         input_columns: Vec<String>,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        // Expand RETURN * wildcard: replace with all user-visible input columns
-        let expanded_items;
-        let items = if ret.items.len() == 1
-            && matches!(&ret.items[0].expression, LogicalExpression::Variable(n) if n == "*")
-        {
-            expanded_items = input_columns
-                .iter()
-                // Skip internal columns, and the partial-path segment columns of a
-                // composed named path (obrain#189): marked by the query's marker.
-                .filter(|col| !col.starts_with('_') && !self.est_colonne_interne(col))
-                .map(|col| crate::query::plan::ReturnItem {
-                    expression: LogicalExpression::Variable(col.clone()),
-                    alias: None,
-                })
-                .collect::<Vec<_>>();
-            &expanded_items
-        } else {
-            &ret.items
-        };
+        let items = &*self.sans_etoile(items, &input_columns);
 
         // Build variable to column index mapping
         let variable_columns: HashMap<String, usize> = input_columns
@@ -108,259 +109,113 @@ impl super::Planner {
             .collect();
 
         // Ce que désigne chaque variable rendue.
-        let noms = self.genres_visibles(&ret.input);
+        let noms = self.genres_visibles(entree);
 
-        // Check if we need a project operator (for property access or expression evaluation)
-        let needs_project = items
-            .iter()
-            .any(|item| !matches!(&item.expression, LogicalExpression::Variable(_)));
-
-        if needs_project {
-            // Build project expressions
-            let mut projections = Vec::with_capacity(items.len());
-            let mut output_types = Vec::with_capacity(items.len());
-
-            for item in items {
-                match &item.expression {
-                    LogicalExpression::Variable(name) => {
-                        let col_idx = *variable_columns.get(name).ok_or_else(|| {
-                            Error::Internal(format!("Variable '{}' not found in input", name))
-                        })?;
-                        // (obrain#196) `collect(n)` d'entités : résoudre chaque élément.
-                        if let Some(p) = self.resolution_liste_entites(name, col_idx) {
-                            projections.push(p);
-                            output_types.push(LogicalType::Any);
-                        // Path detail variables pass through as-is
-                        } else if name.starts_with("_path_nodes_")
-                            || name.starts_with("_path_edges_")
-                            || name.starts_with("_path_length_")
-                        {
-                            projections.push(ProjectExpr::Column(col_idx));
-                            output_types.push(LogicalType::Any);
-                        } else {
-                            projections.push(self.rendre_une_variable(name, col_idx, &noms));
-                            output_types.push(LogicalType::Any);
-                        }
-                    }
-                    LogicalExpression::Property { variable, property } => {
-                        let col_idx = *variable_columns.get(variable).ok_or_else(|| {
-                            Error::Internal(format!("Variable '{}' not found in input", variable))
-                        })?;
-                        projections.push(ProjectExpr::PropertyAccess {
-                            column: col_idx,
-                            property: property.clone(),
-                        });
-                        // Property could be any type - use Any/Generic to preserve type
-                        output_types.push(LogicalType::Any);
-                    }
-                    LogicalExpression::Literal(value) => {
-                        projections.push(ProjectExpr::Constant(value.clone()));
-                        output_types.push(value_to_logical_type(value));
-                    }
-                    LogicalExpression::FunctionCall { name, args, .. } => {
-                        // Handle built-in functions
-                        match name.to_lowercase().as_str() {
-                            "type" => {
-                                // type(r) returns the edge type string
-                                if args.len() != 1 {
-                                    return Err(Error::Internal(
-                                        "type() requires exactly one argument".to_string(),
-                                    ));
-                                }
-                                if let LogicalExpression::Variable(var_name) = &args[0] {
-                                    let col_idx =
-                                        *variable_columns.get(var_name).ok_or_else(|| {
-                                            Error::Internal(format!(
-                                                "Variable '{}' not found in input",
-                                                var_name
-                                            ))
-                                        })?;
-                                    projections.push(ProjectExpr::EdgeType { column: col_idx });
-                                    output_types.push(LogicalType::String);
-                                } else {
-                                    return Err(Error::Internal(
-                                        "type() argument must be a variable".to_string(),
-                                    ));
-                                }
-                            }
-                            "length" => {
-                                // length(p) returns the path length for path variables,
-                                // or delegates to the expression evaluator for other
-                                // arguments (e.g. length(a.name) on strings/lists).
-                                if args.len() != 1 {
-                                    return Err(Error::Internal(
-                                        "length() requires exactly one argument".to_string(),
-                                    ));
-                                }
-                                if let LogicalExpression::Variable(var_name) = &args[0] {
-                                    // Try direct column first, then path detail column
-                                    let path_col = format!("_path_length_{var_name}");
-                                    let col_idx = variable_columns
-                                        .get(&path_col)
-                                        .or_else(|| variable_columns.get(var_name))
-                                        .ok_or_else(|| {
-                                            Error::Internal(format!(
-                                                "Variable '{}' not found in input",
-                                                var_name
-                                            ))
-                                        })?;
-                                    projections.push(ProjectExpr::Column(*col_idx));
-                                    output_types.push(LogicalType::Int64);
-                                } else {
-                                    // Non-variable argument (e.g. property access):
-                                    // fall through to expression evaluation
-                                    let filter_expr = self.convert_expression(&item.expression)?;
-                                    projections.push(ProjectExpr::Expression {
-                                        expr: filter_expr,
-                                        variable_columns: variable_columns.clone(),
-                                    });
-                                    output_types.push(LogicalType::Any);
-                                }
-                            }
-                            "nodes" | "edges" | "relationships" => {
-                                // nodes(p) / edges(p) / relationships(p) returns path components
-                                let func_name = name.to_lowercase();
-                                if args.len() != 1 {
-                                    return Err(Error::Internal(format!(
-                                        "{}() requires exactly one argument",
-                                        name
-                                    )));
-                                }
-                                if let LogicalExpression::Variable(var_name) = &args[0] {
-                                    // Map to internal column name
-                                    let suffix = if func_name == "nodes" {
-                                        "nodes"
-                                    } else {
-                                        "edges"
-                                    };
-                                    let path_col = format!("_path_{suffix}_{var_name}");
-                                    let col_idx = variable_columns
-                                        .get(&path_col)
-                                        .or_else(|| variable_columns.get(var_name))
-                                        .ok_or_else(|| {
-                                            Error::Internal(format!(
-                                                "Variable '{var_name}' not found in input",
-                                            ))
-                                        })?;
-                                    projections.push(ProjectExpr::Column(*col_idx));
-                                    output_types.push(LogicalType::Any);
-                                } else {
-                                    return Err(Error::Internal(format!(
-                                        "{}() argument must be a variable",
-                                        name
-                                    )));
-                                }
-                            }
-                            // For other functions (head, tail, size, etc.), use expression evaluation
-                            _ => {
-                                let filter_expr = self.convert_expression(&item.expression)?;
-                                projections.push(ProjectExpr::Expression {
-                                    expr: filter_expr,
-                                    variable_columns: variable_columns.clone(),
-                                });
-                                output_types.push(LogicalType::Any);
-                            }
-                        }
-                    }
-                    LogicalExpression::Case { .. } => {
-                        // Convert CASE expression to FilterExpression for evaluation
-                        let filter_expr = self.convert_expression(&item.expression)?;
-                        projections.push(ProjectExpr::Expression {
-                            expr: filter_expr,
-                            variable_columns: variable_columns.clone(),
-                        });
-                        // CASE can return any type - use Any
-                        output_types.push(LogicalType::Any);
-                    }
-                    LogicalExpression::Binary { .. }
-                    | LogicalExpression::Unary { .. }
-                    | LogicalExpression::List(_)
-                    | LogicalExpression::Map(_)
-                    | LogicalExpression::IndexAccess { .. }
-                    | LogicalExpression::SliceAccess { .. }
-                    | LogicalExpression::CountSubquery(_)
-                    | LogicalExpression::ValueSubquery(_)
-                    | LogicalExpression::MapProjection { .. }
-                    | LogicalExpression::Reduce { .. }
-                    | LogicalExpression::PatternComprehension { .. }
-                    | LogicalExpression::ListComprehension { .. }
-                    | LogicalExpression::ListPredicate { .. } => {
-                        // Convert complex expressions to FilterExpression for evaluation
-                        let filter_expr = self.convert_expression(&item.expression)?;
-                        projections.push(ProjectExpr::Expression {
-                            expr: filter_expr,
-                            variable_columns: variable_columns.clone(),
-                        });
-                        output_types.push(LogicalType::Any);
-                    }
-                    _ => {
-                        return Err(Error::Internal(format!(
-                            "Unsupported RETURN expression: {:?}",
-                            item.expression
-                        )));
-                    }
-                }
-            }
-
-            let operator = Box::new(
-                ProjectOperator::with_store(
-                    input_op,
-                    projections,
-                    output_types,
-                    Arc::clone(&self.store) as Arc<dyn GraphStore>,
-                )
-                .with_transaction_context(self.viewing_epoch, self.transaction_id)
-                .with_session_context(self.session_context.clone()),
-            );
-
-            Ok((self.resoudre_items_entites(items, operator), columns))
-        } else {
-            // Simple case: all return items are bare variables
-            // Emit resolve variants for entity variables
-            let mut projections = Vec::with_capacity(items.len());
-            let mut output_types = Vec::with_capacity(items.len());
-
-            for item in items {
-                if let LogicalExpression::Variable(name) = &item.expression {
-                    let col_idx = *variable_columns.get(name).ok_or_else(|| {
-                        Error::Internal(format!("Variable '{}' not found in input", name))
+        let mut projections = Vec::with_capacity(items.len());
+        let mut output_types = Vec::with_capacity(items.len());
+        for item in items {
+            let (projection, type_) = match &item.expression {
+                LogicalExpression::Variable(name) => {
+                    let column = *variable_columns.get(name).ok_or_else(|| {
+                        Error::Internal(format!("Variable '{name}' not found in input"))
                     })?;
-                    if let Some(p) = self.resolution_liste_entites(name, col_idx) {
-                        // (obrain#196) `collect(n)` d'entités : chaque élément.
-                        projections.push(p);
-                        output_types.push(LogicalType::Any);
+                    // (obrain#196) `collect(n)` d'entités : résoudre chaque élément.
+                    let rendue = if let Some(liste) = self.resolution_liste_entites(name, column) {
+                        liste
+                    } else if variable_porteuse(name) != name {
+                        // La longueur, les nœuds ou les arêtes d'un chemin.
+                        ProjectExpr::Column(column)
                     } else {
-                        projections.push(self.rendre_une_variable(name, col_idx, &noms));
-                        output_types.push(LogicalType::Any);
+                        self.rendre_une_variable(name, column, &noms)
+                    };
+                    (rendue, LogicalType::Any)
+                }
+                expression => self.projeter_une_expression(expression, &variable_columns)?,
+            };
+            projections.push(projection);
+            output_types.push(type_);
+        }
+
+        // Skip ProjectOperator only when all projections are plain Column pass-throughs
+        // (i.e., only scalar variables with no reordering). NodeResolve/EdgeResolve
+        // always require a ProjectOperator with store access.
+        if projections.len() == input_columns.len()
+            && (items.iter()).all(|item| matches!(item.expression, LogicalExpression::Variable(_)))
+            && (projections.iter().enumerate())
+                .all(|(i, p)| matches!(p, ProjectExpr::Column(c) if *c == i))
+        {
+            return Ok((input_op, columns));
+        }
+        let operator = Box::new(
+            ProjectOperator::with_store(
+                input_op,
+                projections,
+                output_types,
+                Arc::clone(&self.store) as Arc<dyn GraphStore>,
+            )
+            .with_transaction_context(self.viewing_epoch, self.transaction_id)
+            .with_session_context(self.session_context.clone()),
+        );
+        Ok((self.resoudre_items_entites(items, operator), columns))
+    }
+
+    /// Projection d'une expression qui n'est pas une variable seule, et le type de sa colonne.
+    pub(super) fn projeter_une_expression(
+        &self,
+        expression: &LogicalExpression,
+        variable_columns: &HashMap<String, usize>,
+    ) -> Result<(ProjectExpr, LogicalType)> {
+        let colonne = |nom: &str| {
+            variable_columns
+                .get(nom)
+                .copied()
+                .ok_or_else(|| Error::Internal(format!("Variable '{nom}' not found in input")))
+        };
+        match expression {
+            LogicalExpression::Property { variable, property } => {
+                let lecture = ProjectExpr::PropertyAccess {
+                    column: colonne(variable)?,
+                    property: property.clone(),
+                };
+                // Property could be any type - use Any/Generic to preserve type
+                return Ok((lecture, LogicalType::Any));
+            }
+            LogicalExpression::Literal(value) => {
+                return Ok((
+                    ProjectExpr::Constant(value.clone()),
+                    value_to_logical_type(value),
+                ));
+            }
+            LogicalExpression::FunctionCall { name, args, .. } => {
+                let fonction = name.to_lowercase();
+                // `length(p)`, `nodes(p)`, `edges(p)` : le motif qui lie `p` a posé la réponse
+                // dans une colonne.
+                let (prefixe, type_) = match fonction.as_str() {
+                    "length" => ("_path_length_", LogicalType::Int64),
+                    "nodes" => ("_path_nodes_", LogicalType::Any),
+                    "edges" | "relationships" => ("_path_edges_", LogicalType::Any),
+                    _ => ("", LogicalType::String),
+                };
+                match args.as_slice() {
+                    [LogicalExpression::Variable(relation)] if fonction == "type" => {
+                        let column = colonne(relation)?;
+                        return Ok((ProjectExpr::EdgeType { column }, type_));
                     }
+                    [LogicalExpression::Variable(chemin)] if !prefixe.is_empty() => {
+                        if let Some(&posee) = variable_columns.get(&format!("{prefixe}{chemin}")) {
+                            return Ok((ProjectExpr::Column(posee), type_));
+                        }
+                    }
+                    _ => {}
                 }
             }
-
-            // Skip ProjectOperator only when all projections are plain Column pass-throughs
-            // (i.e., only scalar variables with no reordering). NodeResolve/EdgeResolve
-            // always require a ProjectOperator with store access.
-            if projections.len() == input_columns.len()
-                && projections
-                    .iter()
-                    .enumerate()
-                    .all(|(i, p)| matches!(p, ProjectExpr::Column(c) if *c == i))
-            {
-                // No reordering or resolution needed
-                Ok((input_op, columns))
-            } else {
-                let operator = Box::new(
-                    ProjectOperator::with_store(
-                        input_op,
-                        projections,
-                        output_types,
-                        Arc::clone(&self.store) as Arc<dyn GraphStore>,
-                    )
-                    .with_transaction_context(self.viewing_epoch, self.transaction_id)
-                    .with_session_context(self.session_context.clone()),
-                );
-                Ok((operator, columns))
-            }
+            _ => {}
         }
+        let evaluee = ProjectExpr::Expression {
+            expr: self.convert_expression(expression)?,
+            variable_columns: variable_columns.clone(),
+        };
+        Ok((evaluee, LogicalType::Any))
     }
 
     /// Projection d'une variable au `RETURN` : le nœud ou l'arête qu'elle désigne,
@@ -379,18 +234,26 @@ impl super::Planner {
         &self,
         project: &crate::query::plan::ProjectOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        // Handle Empty input specially (standalone WITH like: WITH [1,2,3] AS nums)
-        let (input_op, input_columns): (Box<dyn Operator>, Vec<String>) =
-            if matches!(project.input.as_ref(), LogicalOperator::Empty) {
-                // Create a single-row operator for projecting literals
-                let single_row_op: Box<dyn Operator> = Box::new(
-                    obrain_core::execution::operators::single_row::SingleRowOperator::new(),
-                );
-                (single_row_op, Vec::new())
-            } else {
-                self.plan_operator(&project.input)?
-            };
+        let (input_op, input_columns) = self.plan_ou_ligne_vide(&project.input)?;
+        self.plan_project_with_input(
+            &project.projections,
+            project.pass_through_input,
+            &project.input,
+            input_op,
+            input_columns,
+        )
+    }
 
+    /// Comme [`Self::plan_project`], sur une entrée déjà planifiée : `entree` dit ce que
+    /// désignent ses colonnes.
+    pub(super) fn plan_project_with_input(
+        &self,
+        projetees: &[Projection],
+        pass_through_input: bool,
+        entree: &LogicalOperator,
+        input_op: Box<dyn Operator>,
+        input_columns: Vec<String>,
+    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         // Build variable to column index mapping
         let variable_columns: HashMap<String, usize> = input_columns
             .iter()
@@ -399,10 +262,10 @@ impl super::Planner {
             .collect();
 
         // Build projections and new column names
-        let capacity = if project.pass_through_input {
-            input_columns.len() + project.projections.len()
+        let capacity = if pass_through_input {
+            input_columns.len() + projetees.len()
         } else {
-            project.projections.len()
+            projetees.len()
         };
         let mut projections = Vec::with_capacity(capacity);
         let mut output_types = Vec::with_capacity(capacity);
@@ -416,7 +279,7 @@ impl super::Planner {
         // When pass_through_input is set (e.g. LET clause), first pass through
         // all existing input columns so they remain accessible to downstream
         // operators. The explicit projections are then appended as new columns.
-        if project.pass_through_input {
+        if pass_through_input {
             for (idx, col_name) in input_columns.iter().enumerate() {
                 projections.push(ProjectExpr::Column(idx));
                 output_types.push(LogicalType::Any);
@@ -427,10 +290,10 @@ impl super::Planner {
         // Ce que désigne chaque nom de l'ENTRÉE. Les statuts des colonnes produites
         // ne sont notés qu'après la boucle : dans `WITH r AS b, b AS r`, `b` se lit
         // encore comme avant quand vient son tour.
-        let noms = self.genres_visibles(&project.input);
-        let mut statuts: Vec<(String, Statut)> = Vec::with_capacity(project.projections.len());
+        let noms = self.genres_visibles(entree);
+        let mut statuts: Vec<(String, Statut)> = Vec::with_capacity(projetees.len());
 
-        for projection in &project.projections {
+        for projection in projetees {
             // Determine the output column name (alias or expression string)
             let col_name = projection
                 .alias
@@ -949,420 +812,6 @@ impl super::Planner {
         ))
     }
 
-    /// Plans a SORT (ORDER BY) operator.
-    ///
-    /// When Sort wraps a Return (e.g. `RETURN p.name ORDER BY p.age`), ORDER BY
-    /// may reference entity variables that Return has already projected away. In
-    /// that case we inject a property projection BEFORE the Return so the sort
-    /// key is available in the output columns.
-    /// `limite` : quand l'appelant SAIT qu'au plus k lignes seront consommées
-    /// — c'est `plan_limit` qui le sait, en voyant `Limit(k) → Sort` — le tri
-    /// devient borné : `O(n log k)` au lieu de `O(n log n)`, et
-    /// `SortOperator` n'émet que k lignes. `None` conserve strictement le
-    /// comportement antérieur.
-    ///
-    /// La limite est un plafond de lignes ÉMISES. Un `Skip` intercalé la
-    /// changerait en `skip + limit` ; `plan_limit` ne descend donc la limite
-    /// que sur un `Sort` DIRECT, et laisse toute autre forme au chemin
-    /// générique.
-    pub(super) fn plan_sort(
-        &self,
-        sort: &SortOp,
-        limite: Option<usize>,
-    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        // Check if we need pre-Return property projections. This is necessary
-        // when ORDER BY references a property on an entity variable (e.g. p.age)
-        // that is not included in the RETURN clause (e.g. RETURN p.name).
-        let needs_pre_return = if let LogicalOperator::Return(ret) = sort.input.as_ref() {
-            sort.keys.iter().any(|key| {
-                if let LogicalExpression::Property { variable, .. } = &key.expression {
-                    // Check if the Return items produce a column matching this variable
-                    !ret.items.iter().any(|item| {
-                        item.alias.as_deref() == Some(variable)
-                            || matches!(
-                                &item.expression,
-                                LogicalExpression::Variable(v) if v == variable
-                            )
-                    })
-                } else {
-                    // Clé de tri EXPRESSION (`ORDER BY 0 - n.v`) : elle aussi
-                    // passe par le Return augmenté (voir plus bas).
-                    cle_de_tri_expression(&key.expression)
-                }
-            })
-        } else {
-            false
-        };
-
-        // Number of extra sort-key columns appended after Return items
-        let mut sort_extra_count: usize = 0;
-
-        // Clés de tri expression injectées dans le Return augmenté :
-        // représentation Debug de l'expression -> nom de colonne synthétique.
-        // (`LogicalExpression` ne dérive pas PartialEq ; la représentation
-        // Debug est injective sur la structure, ce qui suffit pour retrouver
-        // LA colonne projetée pour LA clé qui l'a demandée.)
-        let mut complex_sort_cols: HashMap<String, String> = HashMap::new();
-
-        let (mut input_op, input_columns) = if needs_pre_return {
-            // Plan the Return's input, then build a combined projection that
-            // outputs both RETURN items and ORDER BY sort-key properties.
-            let LogicalOperator::Return(ret) = sort.input.as_ref() else {
-                unreachable!()
-            };
-            let (inner_op, inner_columns) = self.plan_operator(&ret.input)?;
-            let inner_vars: HashMap<String, usize> = inner_columns
-                .iter()
-                .enumerate()
-                .map(|(i, n)| (n.clone(), i))
-                .collect();
-
-            // Collect ORDER BY property keys that need extra projection
-            let mut extra_items: Vec<(String, String, String)> = Vec::new();
-            let mut seen = std::collections::HashSet::new();
-            for key in &sort.keys {
-                if let LogicalExpression::Property { variable, property } = &key.expression
-                    && inner_vars.contains_key(variable)
-                {
-                    let col_name = format!("{}_{}", variable, property);
-                    if seen.insert(col_name.clone()) {
-                        extra_items.push((variable.clone(), property.clone(), col_name));
-                    }
-                }
-            }
-
-            // Build an augmented ReturnOp that includes the extra sort-key items
-            let mut augmented_items = ret.items.clone();
-            let mut extra_columns = Vec::new();
-            for (variable, property, col_name) in &extra_items {
-                augmented_items.push(crate::query::plan::ReturnItem {
-                    expression: LogicalExpression::Property {
-                        variable: variable.clone(),
-                        property: property.clone(),
-                    },
-                    alias: Some(col_name.clone()),
-                });
-                extra_columns.push(col_name.clone());
-            }
-
-            // Clés de tri EXPRESSION (`ORDER BY 0 - n.v`, `ORDER BY n.v + 1`) :
-            // le Return sait déjà évaluer une expression arbitraire, donc la
-            // clé est projetée comme item supplémentaire du Return augmenté
-            // — pas d'évaluateur à écrire — puis retirée après le tri par le
-            // strip `sort_extra_count` (correctif borné du lot 09). Un NULL
-            // produit par l'expression suit la clause NULLS comme n'importe
-            // quelle colonne.
-            for key in &sort.keys {
-                if cle_de_tri_expression(&key.expression) {
-                    let repr = format!("{:?}", key.expression);
-                    if !complex_sort_cols.contains_key(&repr) {
-                        let col_name = format!("__sort_expr_{}", complex_sort_cols.len());
-                        augmented_items.push(crate::query::plan::ReturnItem {
-                            expression: key.expression.clone(),
-                            alias: Some(col_name.clone()),
-                        });
-                        extra_columns.push(col_name.clone());
-                        complex_sort_cols.insert(repr, col_name);
-                    }
-                }
-            }
-
-            let augmented_ret = crate::query::plan::ReturnOp {
-                items: augmented_items,
-                distinct: ret.distinct,
-                input: ret.input.clone(),
-            };
-
-            // Plan the augmented Return with the original inner operator
-            let (op, columns) =
-                self.plan_return_with_input(&augmented_ret, inner_op, inner_columns)?;
-            sort_extra_count = extra_columns.len();
-            (op, columns)
-        } else {
-            self.plan_operator(&sort.input)?
-        };
-
-        // Build variable to column index mapping
-        let mut variable_columns: HashMap<String, usize> = input_columns
-            .iter()
-            .enumerate()
-            .map(|(i, name)| (name.clone(), i))
-            .collect();
-
-        // Collect property expressions that need to be projected before sorting
-        let mut property_projections: Vec<(String, String, String)> = Vec::new();
-        let mut next_col_idx = input_columns.len();
-
-        // Collect cognitive UDF expressions that need projection
-        #[cfg(feature = "cognitive")]
-        let mut cognitive_projections: Vec<(String, LogicalExpression)> = Vec::new();
-
-        for key in &sort.keys {
-            if let LogicalExpression::Property { variable, property } = &key.expression {
-                let col_name = format!("{}_{}", variable, property);
-                // La propriété peut DÉJÀ être une colonne de sortie, nommée `d.g` : c'est
-                // le cas de `RETURN d.g, count(d) ORDER BY d.g`. Après l'agrégation, la
-                // variable `d` n'existe plus, donc re-projeter échouait (« Variable 'd'
-                // not found »). On réutilise alors la colonne existante.
-                let deja_projetee = format!("{}.{}", variable, property);
-                if !variable_columns.contains_key(&col_name)
-                    && let Some(&idx) = variable_columns.get(&deja_projetee)
-                {
-                    variable_columns.insert(col_name.clone(), idx);
-                }
-                if !variable_columns.contains_key(&col_name) {
-                    property_projections.push((
-                        variable.clone(),
-                        property.clone(),
-                        col_name.clone(),
-                    ));
-                    variable_columns.insert(col_name, next_col_idx);
-                    next_col_idx += 1;
-                }
-            }
-
-            // Detect cognitive UDF calls (e.g., obrain.energy(n)) and project them
-            // Une fonction ORDINAIRE (`coalesce`, `count`…) est déjà projetée
-            // par le Return augmenté (`cle_de_tri_expression`) : ne pas la
-            // projeter une seconde fois ici, où un agrégat ne s'évalue pas.
-            #[cfg(feature = "cognitive")]
-            if let LogicalExpression::FunctionCall { name, .. } = &key.expression
-                && !cle_de_tri_expression(&key.expression)
-            {
-                let col_name = name.replace('.', "_");
-                if !variable_columns.contains_key(&col_name) {
-                    cognitive_projections.push((col_name.clone(), key.expression.clone()));
-                    variable_columns.insert(col_name, next_col_idx);
-                    next_col_idx += 1;
-                }
-            }
-        }
-
-        // Track output columns
-        let mut output_columns = input_columns.clone();
-
-        // If we have property expressions, add a projection to materialize them
-        if !property_projections.is_empty() {
-            let mut projections = Vec::new();
-            let mut output_types = Vec::new();
-
-            // First, pass through all existing columns (use Node type to preserve node IDs
-            // for subsequent property access - nodes need VectorData::NodeId for get_node_id())
-            for (i, _) in input_columns.iter().enumerate() {
-                projections.push(ProjectExpr::Column(i));
-                output_types.push(LogicalType::Node);
-            }
-
-            // Then add property access projections
-            for (variable, property, col_name) in &property_projections {
-                let source_col = *variable_columns.get(variable).ok_or_else(|| {
-                    // `variable` a été consommée par une agrégation : ce n'est pas
-                    // un défaut du moteur mais une requête qui demande de trier sur
-                    // une variable hors de portée. Erreur SÉMANTIQUE, jamais
-                    // interne — un client doit pouvoir la distinguer d'un bug.
-                    Error::Query(obrain_common::utils::error::QueryError::new(
-                        obrain_common::utils::error::QueryErrorKind::Semantic,
-                        format!(
-                            "ORDER BY porte sur '{variable}.{property}', mais '{variable}' \
-                             n'est plus en portée : une agrégation ne garde que ses clés de \
-                             groupe et ses résultats. Trier sur l'agrégat lui-même, ou \
-                             projeter la variable avant d'agréger."
-                        ),
-                    ))
-                })?;
-                projections.push(ProjectExpr::PropertyAccess {
-                    column: source_col,
-                    property: property.clone(),
-                });
-                output_types.push(LogicalType::Any);
-                output_columns.push(col_name.clone());
-            }
-
-            input_op = Box::new(
-                ProjectOperator::with_store(
-                    input_op,
-                    projections,
-                    output_types,
-                    Arc::clone(&self.store) as Arc<dyn GraphStore>,
-                )
-                .with_transaction_context(self.viewing_epoch, self.transaction_id)
-                .with_session_context(self.session_context.clone()),
-            );
-        }
-
-        // Project cognitive UDF expressions (e.g., obrain.energy(n)) as extra columns
-        #[cfg(feature = "cognitive")]
-        if !cognitive_projections.is_empty() {
-            let mut projections = Vec::new();
-            let mut proj_types = Vec::new();
-
-            // Pass through all existing columns
-            for i in 0..output_columns.len() {
-                projections.push(ProjectExpr::Column(i));
-                proj_types.push(LogicalType::Any);
-            }
-
-            // Add cognitive expression columns
-            for (col_name, expr) in &cognitive_projections {
-                let filter_expr = self.convert_expression(expr)?;
-                projections.push(ProjectExpr::Expression {
-                    expr: filter_expr,
-                    variable_columns: variable_columns.clone(),
-                });
-                proj_types.push(LogicalType::Float64);
-                output_columns.push(col_name.clone());
-            }
-
-            input_op = Box::new(
-                ProjectOperator::with_store(
-                    input_op,
-                    projections,
-                    proj_types,
-                    Arc::clone(&self.store) as Arc<dyn GraphStore>,
-                )
-                .with_transaction_context(self.viewing_epoch, self.transaction_id)
-                .with_session_context(self.session_context.clone()),
-            );
-        }
-
-        // Convert logical sort keys to physical sort keys
-        let physical_keys: Vec<PhysicalSortKey> = sort
-            .keys
-            .iter()
-            .map(|key| {
-                // Clé expression injectée dans le Return augmenté : résolue
-                // vers sa colonne synthétique, sinon résolution classique.
-                let col_idx = match complex_sort_cols.get(&format!("{:?}", key.expression)) {
-                    Some(col_name) => *variable_columns.get(col_name).ok_or_else(|| {
-                        Error::Internal(format!(
-                            "Injected sort-key column '{col_name}' not found for ORDER BY"
-                        ))
-                    })?,
-                    None => self.resolve_sort_expression_with_properties(
-                        &key.expression,
-                        &variable_columns,
-                    )?,
-                };
-                Ok(PhysicalSortKey {
-                    column: col_idx,
-                    direction: match key.order {
-                        SortOrder::Ascending => SortDirection::Ascending,
-                        SortOrder::Descending => SortDirection::Descending,
-                    },
-                    null_order: match key.nulls {
-                        Some(crate::query::plan::NullsOrdering::First) => NullOrder::NullsFirst,
-                        Some(crate::query::plan::NullsOrdering::Last) => NullOrder::NullsLast,
-                        // Défaut CALCULÉ PAR DIRECTION (convention
-                        // PostgreSQL/Neo4j : NULL est la plus grande valeur) :
-                        // ASC → queue, DESC → tête. Indissociable du placement
-                        // ABSOLU des NULL dans les comparateurs : avant, un
-                        // `NullsLast` unique était retourné en NullsFirst sous
-                        // DESC par le `.reverse()` fautif du comparateur — le
-                        // bon défaut obtenu par un chemin faux. Le comparateur
-                        // corrigé, ce défaut-ci préserve le comportement des
-                        // requêtes sans clause NULLS.
-                        None => match key.order {
-                            SortOrder::Ascending => NullOrder::NullsLast,
-                            SortOrder::Descending => NullOrder::NullsFirst,
-                        },
-                    },
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        let output_schema = self.derive_schema_from_columns(&output_columns);
-        let tri = SortOperator::new(input_op, physical_keys, output_schema);
-        // Tri borné : voir la preuve de stabilité sur `bounded_top_k`. Le
-        // résultat est le PRÉFIXE EXACT du tri complet — mêmes lignes, même
-        // ordre, ex æquo compris — donc poser la limite ici ne change aucune
-        // sortie, seulement le travail fourni pour l'obtenir.
-        let tri = match limite {
-            Some(k) => tri.with_limit(k),
-            None => tri,
-        };
-        let mut operator: Box<dyn Operator> = Box::new(tri);
-
-        // Strip extra sort-key columns that were injected for ORDER BY resolution.
-        //
-        // Deux sources de colonnes de tri ajoutées, toutes deux EN QUEUE de
-        // `output_columns` :
-        // 1. `sort_extra_count` : clés injectées dans le Return augmenté (variable
-        //    NON projetée : `RETURN e.name ORDER BY e.seq`) ;
-        // 2. `property_projections` (+ UDF cognitives) : clés matérialisées APRÈS
-        //    coup quand la variable EST projetée (`RETURN e ORDER BY e.seq`, où
-        //    `needs_pre_return` vaut `false`). Avant #353, cette seconde source
-        //    n'était jamais retirée et la clé `e_seq` sortait comme colonne du
-        //    résultat — là où Neo4j n'en rend qu'une.
-        //
-        // On ne retire que lorsque l'entrée du tri est un RETURN : c'est là que
-        // l'ensemble des colonnes visibles est celui que l'utilisateur a demandé.
-        let colonnes_de_tri_apres_return =
-            if matches!(sort.input.as_ref(), LogicalOperator::Return(_)) {
-                #[cfg(feature = "cognitive")]
-                let udf = cognitive_projections.len();
-                #[cfg(not(feature = "cognitive"))]
-                let udf = 0_usize;
-                property_projections.len() + udf
-            } else {
-                0
-            };
-        let sort_extra_count = sort_extra_count + colonnes_de_tri_apres_return;
-        if sort_extra_count > 0 {
-            let keep_count = output_columns.len() - sort_extra_count;
-            let strip_projections: Vec<ProjectExpr> =
-                (0..keep_count).map(ProjectExpr::Column).collect();
-            let strip_types: Vec<LogicalType> = (0..keep_count).map(|_| LogicalType::Any).collect();
-            operator = Box::new(ProjectOperator::new(
-                operator,
-                strip_projections,
-                strip_types,
-            ));
-            output_columns.truncate(keep_count);
-        }
-
-        Ok((operator, output_columns))
-    }
-
-    /// Resolves a sort expression to a column index, using projected property columns.
-    pub(super) fn resolve_sort_expression_with_properties(
-        &self,
-        expr: &LogicalExpression,
-        variable_columns: &HashMap<String, usize>,
-    ) -> Result<usize> {
-        match expr {
-            LogicalExpression::Variable(name) => {
-                variable_columns.get(name).copied().ok_or_else(|| {
-                    Error::Internal(format!("Variable '{}' not found for ORDER BY", name))
-                })
-            }
-            LogicalExpression::Property { variable, property } => {
-                // Look up the projected property column (e.g., "p_age" for p.age)
-                let col_name = format!("{}_{}", variable, property);
-                variable_columns.get(&col_name).copied().ok_or_else(|| {
-                    Error::Internal(format!(
-                        "Property column '{}' not found for ORDER BY (from {}.{})",
-                        col_name, variable, property
-                    ))
-                })
-            }
-            LogicalExpression::FunctionCall { name, .. } => {
-                // Look for a projected cognitive/function column
-                let col_name = name.replace('.', "_");
-                variable_columns.get(&col_name).copied().ok_or_else(|| {
-                    Error::Internal(format!(
-                        "Function column '{}' not found for ORDER BY (from {}()). \
-                         Cognitive UDF columns are auto-projected when the cognitive feature is enabled.",
-                        col_name, name
-                    ))
-                })
-            }
-            _ => Err(Error::Internal(format!(
-                "Unsupported ORDER BY expression: {:?}",
-                expr
-            ))),
-        }
-    }
-
     /// (obrain#196, D1) Projection de sortie d'une colonne `collect(n)` /
     /// `collect(r)` d'entités : chaque identifiant de la liste est résolu en
     /// nœud ou en arête, comme `RETURN n` le fait hors agrégation. `None` pour
@@ -1513,32 +962,4 @@ impl super::Planner {
             })
             .collect()
     }
-}
-
-/// Une clé de tri qui est une EXPRESSION à évaluer (`ORDER BY 0 - n.v`,
-/// `ORDER BY n.v + 1`, CASE, `coalesce(n.v, 0)`, `toLower(n.s)`, `count(*)`…)
-/// — par opposition aux formes résolues par nom (`Variable`, `Property`,
-/// UDF cognitive `obrain.xxx(...)`). Ces clés sont projetées en colonne
-/// supplémentaire via le Return augmenté de `plan_sort`.
-///
-/// Un appel de fonction ORDINAIRE (nom sans point) est une expression comme
-/// une autre : le Return sait l'évaluer. Pour un agrégat (`ORDER BY count(*)`)
-/// cela ne vaut qu'en GQL, où l'agrégation vit dans le Return ; en Cypher
-/// l'agrégat passe par un `Aggregate` séparé et la clé n'y est pas rattachée
-/// (reste consigné, test `cypher_order_by_agregat` ignoré). Avant ce
-/// correctif, toute fonction était cherchée PAR NOM parmi les colonnes projetées, et
-/// `ORDER BY coalesce(t.priority, 0) DESC` (forme de Project Orchestrator)
-/// mourait en erreur interne « Function column 'coalesce' not found ». Les
-/// UDF cognitives (`obrain.energy(n)`) gardent leur chemin : projetées sous
-/// leur nom par `plan_sort` quand la feature `cognitive` est active.
-fn cle_de_tri_expression(expr: &LogicalExpression) -> bool {
-    matches!(
-        expr,
-        LogicalExpression::FunctionCall { name, .. } if !name.contains('.')
-    ) || matches!(
-        expr,
-        LogicalExpression::Binary { .. }
-            | LogicalExpression::Unary { .. }
-            | LogicalExpression::Case { .. }
-    )
 }
