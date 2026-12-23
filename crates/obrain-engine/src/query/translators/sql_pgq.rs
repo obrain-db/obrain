@@ -375,7 +375,12 @@ impl SqlPgqTranslator {
             ast::EdgeDirection::Undirected => ExpandDirection::Both,
         };
 
-        let (min_hops, max_hops) = (edge.min_hops.unwrap_or(1), edge.max_hops.or(Some(1)));
+        // Sans `*`, une relation. Avec `*` et sans borne haute, le motif va au bout.
+        let min_hops = edge.min_hops.unwrap_or(1);
+        let max_hops = match (edge.min_hops, edge.max_hops) {
+            (None, None) => Some(1),
+            (_, max) => max,
+        };
 
         // Set path_alias for variable-length patterns so path functions work
         let is_variable_length =
@@ -396,7 +401,12 @@ impl SqlPgqTranslator {
             max_hops,
             input: Box::new(input),
             path_alias,
-            path_mode: PathMode::Walk,
+            // La norme n'admet un motif sans borne que si ses chemins ne se répètent pas :
+            // sinon, un cycle en donne une infinité.
+            path_mode: match max_hops {
+                Some(_) => PathMode::Walk,
+                None => PathMode::Trail,
+            },
         });
 
         // Add label filter on the target node if present

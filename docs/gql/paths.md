@@ -34,6 +34,16 @@ MATCH (a:Person)-[:KNOWS*2..]->(b:Person)
 RETURN a.name, b.name
 ```
 
+Without an upper bound (`*`, `*2..`), the pattern follows every path to its end. By default a
+path never uses the same edge twice, so the search always terminates, but a densely connected
+graph can hold more paths than memory. A query that enumerates more than 5,000,000 paths from
+a single node fails with an error that says how to bound the pattern; it never returns a
+truncated result. Set the `OBRAIN_MAX_CHEMINS` environment variable to change this limit, or
+to `0` to remove it. In `WALK` mode a cycle holds infinitely many paths, and only this limit
+stops the search. Patterns with an upper bound are not limited.
+
+To ask only whether a node can be reached, prefer `shortestPath`.
+
 ## Path Variables
 
 ```sql
@@ -113,12 +123,12 @@ RETURN a.name, b.name
 Path modes restrict which traversals are valid. Place the mode keyword before the pattern.
 
 ```sql
--- WALK (default): repeated nodes and edges allowed
+-- WALK: repeated nodes and edges allowed
 MATCH path = WALK (a:Person)-[:KNOWS*]->(b:Person)
 WHERE a.name = 'Alix'
 RETURN b.name, length(path)
 
--- TRAIL: no edge can be visited more than once
+-- TRAIL (default): no edge can be visited more than once
 MATCH path = TRAIL (a:Person)-[:KNOWS*]->(b:Person)
 WHERE a.name = 'Alix'
 RETURN b.name, length(path)

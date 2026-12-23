@@ -570,7 +570,11 @@ impl<'a> Parser<'a> {
             // Optional *min..max for variable-length
             let (min, max) = if self.current.kind == TokenKind::Star {
                 self.advance();
-                self.parse_hop_range()?
+                match self.parse_hop_range()? {
+                    // `*` alone: one hop or more, with no upper bound.
+                    (None, None) => (Some(1), None),
+                    bornes => bornes,
+                }
             } else {
                 (None, None)
             };
