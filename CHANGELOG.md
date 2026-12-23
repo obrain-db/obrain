@@ -370,7 +370,6 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - **Ajouté** : un bout sans variable, quand une étiquette ou une propriété le décrit :
   `MERGE (a)-[:R]->(:B {id: 9})`.
 
-
 ### `ON CREATE SET` et `ON MATCH SET` jouent un vrai `SET` (obrain#551)
 
 - **Corrigé, Cypher et GQL** : ces deux actions ne regardaient pas la variable écrite.
@@ -393,6 +392,19 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   carte en paramètre, `SET t += $m`, où `m` la nomme, accents compris, et lui donne NULL.
 - **Ajouté** : `ON CREATE SET` et `ON MATCH SET` acceptent les étiquettes et les cartes, comme
   `SET`.
+
+### Un motif d'écriture s'écrit, ou il est refusé (obrain#557)
+
+- **Corrigé, Cypher et GQL** : `CREATE`, `INSERT` et `MERGE` refusent de décrire une variable
+  déjà liée. `MATCH (a) CREATE (a:B)-[:R]->(c:C)` créait un nœud `:B` relié à rien, et
+  `MATCH (a) MERGE (a:B)` faisait désigner à `a` un autre nœud. Une relation déjà liée est
+  refusée aussi.
+- **Corrigé, GQL** : `INSERT (n IS Person)` et `MERGE (n IS Person)` écrivent l'étiquette. Elle
+  se perdait, sans erreur.
+- **Changé** : `-[:R|S]->`, `-[:R*2]->`, `->?` et `WHERE` sont refusés dans un motif d'écriture.
+  Ils étaient ignorés.
+- **Ajouté** : un nœud sans étiquette s'écrit dans un chemin (`INSERT ({id: 1})-[:R]->()`). GQL
+  le refusait, et Cypher refusait `()`.
 
 ### Un filtre reste au-dessus de la clause qui lie ses variables (obrain#528)
 

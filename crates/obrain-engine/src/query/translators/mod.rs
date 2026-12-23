@@ -5,6 +5,7 @@
 
 pub(crate) mod common;
 mod ecritures;
+mod motif_ecriture;
 pub(crate) mod sous_requetes;
 pub(crate) mod tri;
 

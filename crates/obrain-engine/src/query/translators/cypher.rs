@@ -11,6 +11,7 @@ use super::common::{
     wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
 use super::ecritures::{Actions, CARTE, Ecriture};
+use super::motif_ecriture::{Liees, Relation};
 use super::sous_requetes::{
     Releveur, a_relever, contient_une_comprehension, partir_de_la_ligne, variables_a_importer,
 };
@@ -1807,6 +1808,9 @@ impl CypherTranslator {
             .variable
             .clone()
             .unwrap_or_else(|| format!("_merge_{}", 0));
+        if node.variable.is_some() && (!node.labels.is_empty() || !node.properties.is_empty()) {
+            Liees::a_l_entree("MERGE", &input).lier_un_noeud(&variable)?;
+        }
         let labels: Vec<String> = node.labels.clone();
 
         let actions = self.actions(&variable, merge_clause)?;
@@ -1835,9 +1839,17 @@ impl CypherTranslator {
         let avec_actions = merge_clause.on_create.is_some() || merge_clause.on_match.is_some();
         refuser_actions_sur_chemin(path.chain.len(), avec_actions)?;
 
-        let (mut depart, mut plan) = self.merge_path_end(&path.start, "source", input)?;
+        let mut liees = Liees::a_l_entree("MERGE", &input);
+        let (mut depart, mut plan) =
+            self.merge_path_end(&path.start, "source", input, &mut liees)?;
         for rel in &path.chain {
-            let (arrivee, entree) = self.merge_path_end(&rel.target, "target", plan)?;
+            liees.lier_une_relation(&Relation {
+                variable: rel.variable.as_ref(),
+                types: &rel.types,
+                repetee: rel.length.is_some(),
+                filtree: rel.where_clause.is_some(),
+            })?;
+            let (arrivee, entree) = self.merge_path_end(&rel.target, "target", plan, &mut liees)?;
 
             let variable = rel.variable.clone().unwrap_or_else(|| self.next_anon_var());
             self.register_edge_variable(&variable);
@@ -1879,6 +1891,7 @@ impl CypherTranslator {
         bout: &ast::NodePattern,
         role: &str,
         input: LogicalOperator,
+        liees: &mut Liees,
     ) -> Result<(String, LogicalOperator)> {
         let decrit = !bout.labels.is_empty() || !bout.properties.is_empty();
         let variable = match &bout.variable {
@@ -1889,6 +1902,7 @@ impl CypherTranslator {
         if !decrit {
             return Ok((variable, input));
         }
+        liees.lier_un_noeud(&variable)?;
         let plan = LogicalOperator::Merge(MergeOp {
             variable: variable.clone(),
             labels: bout.labels.clone(),
@@ -2372,159 +2386,104 @@ impl CypherTranslator {
         create_clause: &ast::CreateClause,
         input: Option<LogicalOperator>,
     ) -> Result<LogicalOperator> {
-        let mut plan = input;
+        let mut plan = input.unwrap_or(LogicalOperator::Empty);
+        let mut liees = Liees::a_l_entree("CREATE", &plan);
 
         for pattern in &create_clause.patterns {
-            plan = Some(self.translate_create_pattern(pattern, plan)?);
+            self.translate_create_pattern(pattern, &mut plan, &mut liees)?;
         }
 
-        plan.ok_or_else(|| {
-            Error::Query(QueryError::new(
+        if matches!(plan, LogicalOperator::Empty) {
+            return Err(Error::Query(QueryError::new(
                 QueryErrorKind::Semantic,
                 "Empty CREATE pattern",
-            ))
-        })
+            )));
+        }
+        Ok(plan)
     }
 
+    /// Ajoute à `plan` l'écriture d'un motif de `CREATE`.
     fn translate_create_pattern(
         &self,
         pattern: &ast::Pattern,
-        input: Option<LogicalOperator>,
-    ) -> Result<LogicalOperator> {
-        match pattern {
+        plan: &mut LogicalOperator,
+        liees: &mut Liees,
+    ) -> Result<()> {
+        let path = match pattern {
             ast::Pattern::Node(node) => {
-                let variable = node
-                    .variable
-                    .clone()
-                    .unwrap_or_else(|| self.next_anon_var());
-                let labels = node.labels.clone();
-                let properties: Vec<(String, LogicalExpression)> = node
-                    .properties
-                    .iter()
-                    .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-                    .collect::<Result<_>>()?;
-
-                Ok(LogicalOperator::CreateNode(CreateNodeOp {
-                    variable,
-                    labels,
-                    properties,
-                    input: input.map(Box::new),
-                }))
-            }
-            ast::Pattern::Path(path) => {
-                // If the source node is a pure variable reference (no labels, no
-                // properties), it was already bound by a previous MATCH clause, so
-                // we must NOT emit a CreateNodeOp for it — otherwise we would
-                // create a phantom empty node.
-                let mut current = if path.start.labels.is_empty()
-                    && path.start.properties.is_empty()
-                {
-                    if let Some(inp) = input {
-                        inp
-                    } else {
-                        self.translate_create_pattern(
-                            &ast::Pattern::Node(path.start.clone()),
-                            None,
-                        )?
-                    }
-                } else {
-                    self.translate_create_pattern(&ast::Pattern::Node(path.start.clone()), input)?
-                };
-
-                // Track the variable name of the "last node" we have seen so
-                // far.  When the source was a bare reference (no CreateNodeOp
-                // emitted), `get_last_node_variable` might not be able to find
-                // it in the operator tree, so we keep an explicit tracker.
-                let mut last_node_var: Option<String> =
-                    if path.start.labels.is_empty() && path.start.properties.is_empty() {
-                        path.start.variable.clone()
-                    } else {
-                        None
-                    };
-
-                for rel in &path.chain {
-                    let from_variable = if let Some(ref v) = last_node_var {
-                        v.clone()
-                    } else {
-                        self.get_last_node_variable(&Some(current.clone()))?
-                    };
-                    let to_variable = rel
-                        .target
-                        .variable
-                        .clone()
-                        .unwrap_or_else(|| self.next_anon_var());
-                    let edge_type = rel
-                        .types
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| "RELATED".to_string());
-
-                    let target_labels = rel.target.labels.clone();
-                    let target_props: Vec<(String, LogicalExpression)> = rel
-                        .target
-                        .properties
-                        .iter()
-                        .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-                        .collect::<Result<_>>()?;
-
-                    // Only create a new node for the target if it has labels or
-                    // properties (inline definition).  A bare variable reference
-                    // means the node was already bound by MATCH.
-                    if !target_labels.is_empty() || !target_props.is_empty() {
-                        current = LogicalOperator::CreateNode(CreateNodeOp {
-                            variable: to_variable.clone(),
-                            labels: target_labels,
-                            properties: target_props,
-                            input: Some(Box::new(current)),
-                        });
-                    }
-
-                    let edge_props: Vec<(String, LogicalExpression)> = rel
-                        .properties
-                        .iter()
-                        .map(|(k, v)| Ok((k.clone(), self.translate_expression(v)?)))
-                        .collect::<Result<_>>()?;
-
-                    // Sens de l'arête : `(a)<-[:R]-(b)` crée b -> a. Sans ce choix,
-                    // la flèche gauche était ignorée et l'arête allait toujours de la
-                    // gauche vers la droite (obrain : bug d'écriture, direction inversée).
-                    let (source, cible) = match rel.direction {
-                        ast::Direction::Incoming => (to_variable.clone(), from_variable),
-                        _ => (from_variable, to_variable.clone()),
-                    };
-                    current = LogicalOperator::CreateEdge(CreateEdgeOp {
-                        variable: rel.variable.clone(),
-                        from_variable: source,
-                        to_variable: cible,
-                        edge_type,
-                        properties: edge_props,
-                        input: Box::new(current),
-                    });
-
-                    // Update the tracker for the next iteration in a chained
-                    // path (e.g. (a)-[:R1]->(b)-[:R2]->(c)).
-                    last_node_var = Some(to_variable);
-                }
-
-                Ok(current)
+                self.create_path_node(node, true, plan, liees)?;
+                return Ok(());
             }
             ast::Pattern::NamedPath { pattern, .. } => {
-                self.translate_create_pattern(pattern, input)
+                return self.translate_create_pattern(pattern, plan, liees);
             }
+            ast::Pattern::Path(path) => path,
+        };
+
+        let mut depart = self.create_path_node(&path.start, path.chain.is_empty(), plan, liees)?;
+        for rel in &path.chain {
+            liees.lier_une_relation(&Relation {
+                variable: rel.variable.as_ref(),
+                types: &rel.types,
+                repetee: rel.length.is_some(),
+                filtree: rel.where_clause.is_some(),
+            })?;
+            let arrivee = self.create_path_node(&rel.target, false, plan, liees)?;
+
+            // Sens de l'arête : `(a)<-[:R]-(b)` crée b -> a. Sans ce choix,
+            // la flèche gauche était ignorée et l'arête allait toujours de la
+            // gauche vers la droite (obrain : bug d'écriture, direction inversée).
+            let (from_variable, to_variable) = match rel.direction {
+                ast::Direction::Incoming => (arrivee.clone(), depart),
+                ast::Direction::Outgoing | ast::Direction::Undirected => (depart, arrivee.clone()),
+            };
+            let entree = std::mem::replace(plan, LogicalOperator::Empty);
+            *plan = LogicalOperator::CreateEdge(CreateEdgeOp {
+                variable: rel.variable.clone(),
+                from_variable,
+                to_variable,
+                edge_type: (rel.types.first().cloned()).unwrap_or_else(|| "RELATED".to_string()),
+                properties: self.translate_properties(&rel.properties)?,
+                input: Box::new(entree),
+            });
+            depart = arrivee;
         }
+        Ok(())
+    }
+
+    /// Un nœud d'un motif de `CREATE` : sa variable, après l'avoir créé s'il le faut.
+    ///
+    /// Dans un chemin, `(a)` désigne un nœud déjà lié : le créer laisserait un nœud vide. S'il
+    /// ne l'est pas, le binder le dit.
+    fn create_path_node(
+        &self,
+        node: &ast::NodePattern,
+        seul: bool,
+        plan: &mut LogicalOperator,
+        liees: &mut Liees,
+    ) -> Result<String> {
+        let decrit = !node.labels.is_empty() || !node.properties.is_empty();
+        let variable = match &node.variable {
+            Some(variable) if !decrit && !seul => return Ok(variable.clone()),
+            Some(variable) => variable.clone(),
+            None => self.next_anon_var(),
+        };
+        liees.lier_un_noeud(&variable)?;
+
+        let entree = std::mem::replace(plan, LogicalOperator::Empty);
+        *plan = LogicalOperator::CreateNode(CreateNodeOp {
+            variable: variable.clone(),
+            labels: node.labels.clone(),
+            properties: self.translate_properties(&node.properties)?,
+            input: (!matches!(entree, LogicalOperator::Empty)).then(|| Box::new(entree)),
+        });
+        Ok(variable)
     }
 
     fn translate_create_statement(&self, create: &ast::CreateClause) -> Result<LogicalPlan> {
-        let mut plan: Option<LogicalOperator> = None;
-
-        for pattern in &create.patterns {
-            plan = Some(self.translate_create_pattern(pattern, plan)?);
-        }
-
-        let root = plan.ok_or_else(|| {
-            Error::Query(QueryError::new(QueryErrorKind::Semantic, "Empty CREATE"))
-        })?;
-        Ok(LogicalPlan::new(root))
+        Ok(LogicalPlan::new(
+            self.translate_create_clause(create, None)?,
+        ))
     }
 
     fn translate_delete(
@@ -3208,28 +3167,6 @@ impl CypherTranslator {
                 QueryErrorKind::Semantic,
                 "Cannot get variable from operator",
             ))),
-        }
-    }
-
-    fn get_last_node_variable(&self, plan: &Option<LogicalOperator>) -> Result<String> {
-        match plan {
-            Some(LogicalOperator::CreateNode(node)) => Ok(node.variable.clone()),
-            Some(LogicalOperator::NodeScan(scan)) => Ok(scan.variable.clone()),
-            Some(LogicalOperator::CreateEdge(edge)) => Ok(edge.to_variable.clone()),
-            Some(other) => self.get_last_node_variable(&self.extract_input(other)),
-            None => Err(Error::Query(QueryError::new(
-                QueryErrorKind::Semantic,
-                "No previous node variable",
-            ))),
-        }
-    }
-
-    fn extract_input(&self, plan: &LogicalOperator) -> Option<LogicalOperator> {
-        match plan {
-            LogicalOperator::CreateNode(n) => n.input.as_ref().map(|b| b.as_ref().clone()),
-            LogicalOperator::CreateEdge(e) => Some(e.input.as_ref().clone()),
-            LogicalOperator::Filter(f) => Some(f.input.as_ref().clone()),
-            _ => None,
         }
     }
 
@@ -4630,6 +4567,44 @@ mod tests {
             result.is_ok(),
             "size(PC) > 3 should translate: {:?}",
             result.err()
+        );
+    }
+
+    /// L'analyseur range tout `CREATE` dans une requête : `Statement::Create` et le chemin nommé
+    /// ne viennent que d'un arbre bâti à la main.
+    #[test]
+    fn une_instruction_create_traduit_un_chemin_nomme() {
+        let noeud = |variable: &str| ast::NodePattern {
+            variable: Some(variable.to_string()),
+            labels: vec!["P".to_string()],
+            properties: Vec::new(),
+            span: None,
+        };
+        let creer = |patterns| {
+            let traducteur = CypherTranslator::new(String::from("\u{1}t\u{1}"));
+            traducteur.translate_statement(&ast::Statement::Create(ast::CreateClause {
+                patterns,
+                span: None,
+            }))
+        };
+
+        let plan = creer(vec![ast::Pattern::NamedPath {
+            name: "p".to_string(),
+            path_function: None,
+            pattern: Box::new(ast::Pattern::Node(noeud("a"))),
+        }]);
+        let LogicalOperator::CreateNode(noeud) = plan.unwrap().root else {
+            panic!("un nœud à créer était attendu");
+        };
+        assert_eq!(
+            (noeud.variable.as_str(), noeud.labels),
+            ("a", vec!["P".to_string()])
+        );
+        assert!(
+            creer(Vec::new())
+                .unwrap_err()
+                .to_string()
+                .contains("Empty CREATE pattern")
         );
     }
 }
