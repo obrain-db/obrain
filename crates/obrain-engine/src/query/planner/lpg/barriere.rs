@@ -38,7 +38,7 @@ use super::genres::{Genre, Noms, noms_visibles};
 use super::{Planner, Restituer};
 use crate::query::plan::{
     AggregateOp, ExpandDirection, LogicalExpression as Ex, LogicalOperator as Lo,
-    MapProjectionEntry, NodeScanOp,
+    MapProjectionEntry, NodeScanOp, SortKey, SortOp,
 };
 
 /// Un ensemble de noms, ou « tout ».
@@ -461,10 +461,10 @@ fn entree_en_conflit(op: &Lo) -> Option<&Lo> {
                 .en_conflit_avec(&empreinte(&c.input))
                 .then_some(&*c.input);
         }
+        // Un tri isole lui-même ce qu'il lit ([`Planner::planifier_sous_un_tri`]).
         Lo::Project(_)
         | Lo::Return(_)
         | Lo::Filter(_)
-        | Lo::Sort(_)
         | Lo::Unwind(_)
         | Lo::Aggregate(_)
         | Lo::HorizontalAggregate(_) => {
@@ -785,6 +785,31 @@ impl Planner {
             let (eager, _prise) = EagerOperator::new(physique, None);
             (Box::new(eager) as Box<dyn Operator>, colonnes)
         }))
+    }
+
+    /// Planifie `entree`, que lisent un tri et, s'il est posé dessous, la projection qu'il
+    /// trie. Elle va au bout avant qu'ils ne commencent, si l'un d'eux lit ce que d'autres
+    /// lignes peuvent encore y écrire : ses clés se calculent au fil des lignes.
+    pub(super) fn planifier_sous_un_tri(
+        &self,
+        cles: &[SortKey],
+        projection: Option<&Lo>,
+        entree: &Lo,
+    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        let (physique, colonnes) = self.plan_ou_ligne_vide(entree)?;
+        let attend = self.barriere.ecritures_du_plan.get() > 0 && {
+            let tri = Lo::Sort(SortOp {
+                keys: cles.to_vec(),
+                input: Box::new(Lo::Empty),
+            });
+            (std::iter::once(&tri).chain(projection))
+                .any(|op| lit_une_entite_que_d_autres_lignes_ecrivent(op, entree))
+        };
+        if !attend {
+            return Ok((physique, colonnes));
+        }
+        let (eager, _prise) = EagerOperator::new(physique, None);
+        Ok((Box::new(eager), colonnes))
     }
 
     /// Marque la nature de l'entrée de `op` si `op` croise ce qu'elle fait, et compte `op`
@@ -1692,7 +1717,6 @@ mod tests_conflits {
                 Lo::Return(_) => "Return",
                 Lo::Project(_) => "Project",
                 Lo::Filter(_) => "Filter",
-                Lo::Sort(_) => "Sort",
                 Lo::Unwind(_) => "Unwind",
                 Lo::Aggregate(_) => "Aggregate",
                 _ => "une écriture",
@@ -1722,7 +1746,6 @@ mod tests_conflits {
             (PLUSIEURS, "RETURN sum(b.t)", vec!["Aggregate"]),
             (PLUSIEURS, "WITH b.t AS t RETURN t", vec!["Project"]),
             (PLUSIEURS, "WITH b WHERE b.t > 1 RETURN 1", vec!["Filter"]),
-            (PLUSIEURS, "WITH b ORDER BY b.t RETURN 1", vec!["Sort"]),
             (PLUSIEURS, "UNWIND [b.t] AS t RETURN t", vec!["Unwind"]),
             (PLUSIEURS, "RETURN [n IN [b] | n.t]", vec!["Return"]),
             (

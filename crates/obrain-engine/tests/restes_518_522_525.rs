@@ -186,9 +186,18 @@ fn une_clause_lit_apres_toutes_les_ecritures() {
             "WITH CASE WHEN b.t < 2100 THEN 1 ELSE 0 END AS avant RETURN sum(avant)",
             "0",
         ),
-        (LES_DEUX, "UNWIND [b.t] AS t RETURN count(DISTINCT t)", "1"),
+        (CYPHER, "UNWIND [b.t] AS t RETURN count(DISTINCT t)", "1"),
         (LES_DEUX, "WITH b AS c RETURN count(DISTINCT c.t)", "1"),
         (LES_DEUX, "RETURN b.t LIMIT 1", "2100"),
+        // Un tri lit la projection qu'il trie, et ce qu'elle lit.
+        (LES_DEUX, "RETURN DISTINCT b.t AS t ORDER BY t", "2100"),
+        (LES_DEUX, "RETURN b.t AS t ORDER BY t LIMIT 1", "2100"),
+        (LES_DEUX, "RETURN x.k AS k ORDER BY b.t, k LIMIT 1", "1"),
+        (
+            LES_DEUX,
+            "WITH b.t AS t ORDER BY t LIMIT 5 RETURN count(DISTINCT t)",
+            "1",
+        ),
         (
             CYPHER,
             "WITH b MATCH (b)<-[:S]-(y:X {k: 1}) RETURN count(DISTINCT b.t)",

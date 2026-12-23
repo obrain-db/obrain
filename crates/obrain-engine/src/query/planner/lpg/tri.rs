@@ -74,6 +74,9 @@ impl super::Planner {
     /// que sur un `Sort` DIRECT, et laisse toute autre forme au chemin
     /// générique.
     pub(super) fn plan_sort(&self, sort: &SortOp, limite: Option<usize>) -> Result<Planifie> {
+        if let Some(corrige) = self.separer_les_valeurs_d_un_tri(sort) {
+            return self.plan_sort(&corrige, limite);
+        }
         match sort.input.as_ref() {
             LogicalOperator::Return(ret) if ret.distinct => {
                 self.trier_un_return_distinct(ret, sort, limite)
@@ -84,7 +87,7 @@ impl super::Planner {
                     .map(|(nom, item)| (nom, item.expression.clone()))
                     .collect();
                 let (entree, colonnes) =
-                    self.trier_sous_la_projection(&mut rendus, &ret.input, &sort.keys, limite)?;
+                    self.trier_sous_la_projection(&mut rendus, sort, &ret.input, limite)?;
                 let items: Vec<ReturnItem> = (rendus.into_iter())
                     .map(|(nom, expression)| ReturnItem {
                         expression,
@@ -96,12 +99,12 @@ impl super::Planner {
             LogicalOperator::Project(projet) if !projet.pass_through_input => {
                 let mut rendus = rendus_par(&projet.projections);
                 let (entree, colonnes) =
-                    self.trier_sous_la_projection(&mut rendus, &projet.input, &sort.keys, limite)?;
+                    self.trier_sous_la_projection(&mut rendus, sort, &projet.input, limite)?;
                 let projections = projections(rendus);
                 self.plan_project_with_input(&projections, false, &projet.input, entree, colonnes)
             }
             entree => {
-                let planifiee = self.plan_operator(entree)?;
+                let planifiee = self.planifier_sous_un_tri(&sort.keys, None, entree)?;
                 let rendus = match entree {
                     LogicalOperator::Distinct(distinct) => match distinct.input.as_ref() {
                         LogicalOperator::Project(projet) => rendus_par(&projet.projections),
@@ -114,22 +117,24 @@ impl super::Planner {
         }
     }
 
-    /// Trie ce que lit une projection, et rend ce qu'elle doit lire à la place.
+    /// Trie `entree`, ce que lit la projection que `sort` trie, et rend ce que la projection
+    /// doit lire à la place.
     ///
     /// Une colonne de `rendus` que le tri a calculée devient une lecture de cette colonne :
     /// elle ne se calcule pas deux fois.
     fn trier_sous_la_projection(
         &self,
         rendus: &mut Rendus,
+        sort: &SortOp,
         entree: &LogicalOperator,
-        cles: &[SortKey],
         limite: Option<usize>,
     ) -> Result<Planifie> {
-        let (operateur, colonnes) = self.plan_ou_ligne_vide(entree)?;
+        let (operateur, colonnes) =
+            self.planifier_sous_un_tri(&sort.keys, Some(&sort.input), entree)?;
         let groupes = cles_de_groupe(entree);
         let mut calculs = Calculs::default();
-        let mut lues = Vec::with_capacity(cles.len());
-        for cle in cles {
+        let mut lues = Vec::with_capacity(sort.keys.len());
+        for cle in &sort.keys {
             let mut expression = cle.expression.clone();
             lire_les_colonnes(&mut expression, &groupes);
             lire_les_colonnes(&mut expression, rendus);
@@ -159,7 +164,8 @@ impl super::Planner {
         sort: &SortOp,
         limite: Option<usize>,
     ) -> Result<Planifie> {
-        let (operateur, colonnes) = self.plan_ou_ligne_vide(&ret.input)?;
+        let (operateur, colonnes) =
+            self.planifier_sous_un_tri(&sort.keys, Some(&sort.input), &ret.input)?;
         let items = self.sans_etoile(&ret.items, &colonnes);
         let rendus: Rendus = (items.iter())
             .map(|item| (nom_rendu(item.alias.as_ref(), &item.expression), item))

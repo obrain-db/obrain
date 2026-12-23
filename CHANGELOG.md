@@ -662,6 +662,22 @@ neuves du motif. `MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b) WHERE a.city = 'NYC'`
   entier. Leur taille totale est bornée à 16 Mio. Le format sur disque ne change pas.
 - Une lecture ou une écriture ordinaire coûte la même chose qu'avant.
 
+### Un nombre n'est plus lu comme le nœud de même identifiant (obrain#568)
+
+`UNWIND [1, 2] AS x RETURN x.n` rendait la propriété `n` des nœuds 1 et 2, que la requête ne
+désigne pas, sans erreur. `labels(x)`, `keys(x)`, `properties(x)`, `type(x)` et `x:P` aussi.
+
+- **Corrigé, Cypher et GQL** : sur une variable dont le plan prouve qu'elle est une valeur, ces
+  lectures donnent NULL, comme elles le faisaient déjà sur un texte ou un nombre à virgule.
+- **Changement visible** : `MATCH (p) WITH id(p) AS p RETURN p.n` rend NULL. Garder le nœud
+  (`WITH p`), ou le retrouver par `MATCH (q) WHERE id(q) = p`.
+- **Changement visible** : un motif qui part d'une valeur, d'une relation ou d'un chemin est
+  refusé partout, comme dans un `MATCH` : `UNWIND $cles AS x MATCH (x)-->(y)`, `OPTIONAL MATCH`,
+  `EXISTS`, `COUNT`, le corps d'un `CALL`.
+- **Corrigé** : `properties(carte)` rend la carte, et `carte {.*}` la copie. Ils valaient NULL et
+  une carte vide.
+- **Corrigé** : `ORDER BY` lit après toutes les écritures qui précèdent sa clause (#522).
+
 ### Atomicité des propriétés sous `kill -9` (obrain#164)
 
 - Un `SET` / `REMOVE` sur un nœud ou une arête EXISTANT, fait dans une

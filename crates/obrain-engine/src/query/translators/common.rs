@@ -976,11 +976,12 @@ fn collect_visible_variables(op: &LogicalOperator, vars: &mut HashMap<String, Va
             }
             for agg in &aggregate.aggregates {
                 if let Some(alias) = &agg.alias {
-                    // `min` / `max` / `sample` rendent un élément (un nœud
-                    // possible) ; tous les autres, un nombre, un texte ou une liste.
+                    // `min`, `max`, `sample` et la valeur d'un `VALUE { … }` rendent un
+                    // élément (un nœud possible) ; tous les autres, un nombre, un texte
+                    // ou une liste.
                     use crate::query::plan::AggregateFunction as F;
                     let kind = match agg.function {
-                        F::Min | F::Max | F::Sample => VariableKind::Other,
+                        F::Min | F::Max | F::Sample | F::Single => VariableKind::Other,
                         // `collect(n)` d'un nœud : une liste de nœuds.
                         F::Collect => agg.expression.as_ref().map_or(VariableKind::Scalar, |e| {
                             expression_kind(e, &entree).list_of()
