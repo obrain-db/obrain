@@ -5244,4 +5244,42 @@ mod tests {
             result.err()
         );
     }
+
+    /// L'analyseur range tout `CREATE` dans une requête : `Statement::Create` et le chemin nommé
+    /// ne viennent que d'un arbre bâti à la main.
+    #[test]
+    fn une_instruction_create_traduit_un_chemin_nomme() {
+        let noeud = |variable: &str| ast::NodePattern {
+            variable: Some(variable.to_string()),
+            labels: vec!["P".to_string()],
+            properties: Vec::new(),
+            span: None,
+        };
+        let creer = |patterns| {
+            let traducteur = CypherTranslator::new(String::from("\u{1}t\u{1}"));
+            traducteur.translate_statement(&ast::Statement::Create(ast::CreateClause {
+                patterns,
+                span: None,
+            }))
+        };
+
+        let plan = creer(vec![ast::Pattern::NamedPath {
+            name: "p".to_string(),
+            path_function: None,
+            pattern: Box::new(ast::Pattern::Node(noeud("a"))),
+        }]);
+        let LogicalOperator::CreateNode(noeud) = plan.unwrap().root else {
+            panic!("un nœud à créer était attendu");
+        };
+        assert_eq!(
+            (noeud.variable.as_str(), noeud.labels),
+            ("a", vec!["P".to_string()])
+        );
+        assert!(
+            creer(Vec::new())
+                .unwrap_err()
+                .to_string()
+                .contains("Empty CREATE pattern")
+        );
+    }
 }
