@@ -383,6 +383,17 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - **Ajouté** : une action lit l'entité qu'elle écrit. `ON MATCH SET t.n = t.n + 1` était refusé.
 - **Changé** : les éléments s'écrivent dans l'ordre, ligne par ligne.
 
+### GQL : `SET` joue ses éléments dans l'ordre (obrain#555)
+
+- **Corrigé** : une clause écrivait d'abord ses propriétés, puis ses cartes, puis ses
+  étiquettes. `SET t = {a: 1}, t.b = 2` perdait `b`, et `SET t += {a: 5}, t.a = t.a + 1`
+  laissait 5. Cypher avait déjà le bon ordre.
+- **Corrigé** : `SET` et `REMOVE` retirent les accents graves d'un nom. ``SET t.`b c` = 1``
+  écrivait une clé que ``t.`b c` `` ne relisait pas. Une clé déjà écrite ainsi se retire par une
+  carte en paramètre, `SET t += $m`, où `m` la nomme, accents compris, et lui donne NULL.
+- **Ajouté** : `ON CREATE SET` et `ON MATCH SET` acceptent les étiquettes et les cartes, comme
+  `SET`.
+
 ### Un filtre reste au-dessus de la clause qui lie ses variables (obrain#528)
 
 - **Corrigé, optimiseur** : `MATCH p = … WHERE length(p) …` rendait presque toujours zéro

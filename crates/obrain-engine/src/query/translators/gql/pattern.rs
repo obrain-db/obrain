@@ -140,23 +140,10 @@ impl GqlTranslator {
 
     /// Répartit `ON CREATE SET` et `ON MATCH SET` entre l'opérateur et ce qui le suit.
     fn actions(&self, variable: &str, merge_clause: &ast::MergeClause) -> Result<Actions> {
-        let ecritures = |affectations: Option<&Vec<ast::PropertyAssignment>>| {
-            (affectations.into_iter().flatten())
-                .map(|a| {
-                    Ok(Ecriture::Propriete {
-                        variable: a.variable.clone(),
-                        cle: a.property.clone(),
-                        valeur: self.translate_expression(&a.value)?,
-                        remplace: false,
-                        arete: false,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()
-        };
         Ok(Actions::repartir(
             variable,
-            ecritures(merge_clause.on_create.as_ref())?,
-            ecritures(merge_clause.on_match.as_ref())?,
+            self.ecritures(merge_clause.on_create.as_ref())?,
+            self.ecritures(merge_clause.on_match.as_ref())?,
         ))
     }
 
