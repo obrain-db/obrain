@@ -636,8 +636,9 @@ fn test_optional_match_where_right_side_preserves_left() {
 }
 
 #[test]
-fn test_optional_match_where_left_side_filters_correctly() {
-    // WHERE on left-side variable should filter left rows normally.
+fn test_optional_match_where_left_side_keeps_every_left_row() {
+    // The WHERE belongs to the optional pattern: a left row that does not satisfy it stays,
+    // completed with NULLs (obrain#509).
     let db = create_social_network();
     let session = db.session();
 
@@ -651,17 +652,17 @@ fn test_optional_match_where_left_side_filters_correctly() {
         )
         .unwrap();
 
-    // Only NYC persons: Alix+TechCorp, Gus+TechCorp (Harm is in London, filtered out)
-    assert_eq!(result.rows.len(), 2);
+    // Harm is in London: kept, without a company.
+    assert_eq!(result.rows.len(), 3);
     assert_eq!(result.rows[0][0], Value::String("Alix".into()));
     assert_eq!(result.rows[1][0], Value::String("Gus".into()));
+    assert_eq!(result.rows[2], [Value::String("Harm".into()), Value::Null]);
 }
 
 #[test]
 fn test_optional_match_where_mixed_predicates() {
-    // WHERE with both left-side and right-side predicates.
-    // Left predicate (a.city = 'NYC') filters left rows.
-    // Right predicate (c.name = 'TechCorp') becomes a join condition.
+    // WHERE with both left-side and right-side predicates: both are conditions of the
+    // optional pattern.
     let db = create_social_network();
     let session = db.session();
 
@@ -675,12 +676,12 @@ fn test_optional_match_where_mixed_predicates() {
         )
         .unwrap();
 
-    // Only NYC persons: Alix+TechCorp, Gus+TechCorp
-    assert_eq!(result.rows.len(), 2);
+    assert_eq!(result.rows.len(), 3);
     assert_eq!(result.rows[0][0], Value::String("Alix".into()));
     assert_eq!(result.rows[0][1], Value::String("TechCorp".into()));
     assert_eq!(result.rows[1][0], Value::String("Gus".into()));
     assert_eq!(result.rows[1][1], Value::String("TechCorp".into()));
+    assert_eq!(result.rows[2], [Value::String("Harm".into()), Value::Null]);
 }
 
 #[test]

@@ -4,15 +4,13 @@
 //! that can be optimized and executed.
 
 use super::common::{
-    AggregateItem, VariableKind, build_left_join_with_predicates, check_bound_kind,
-    combine_with_and, distinguer_relations, expression_kind, fermer_foreach,
-    finalize_aggregate_projection, is_aggregate_function, ouvrir_foreach, to_aggregate_function,
-    unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter, wrap_limit, wrap_return,
-    wrap_skip, wrap_sort,
+    AggregateItem, VariableKind, check_bound_kind, combine_with_and, distinguer_relations,
+    expression_kind, fermer_foreach, finalize_aggregate_projection, is_aggregate_function,
+    ouvrir_foreach, to_aggregate_function, unicite_a_confronter, visible_variables, wrap_distinct,
+    wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
 use super::sous_requetes::{
     Releveur, a_relever, contient_une_comprehension, partir_de_la_ligne, variables_a_importer,
-    variables_des_sous_requetes,
 };
 use crate::query::plan::{
     AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp, CallProcedureOp,
@@ -70,6 +68,9 @@ struct CypherTranslator {
     /// Alias des `shortestPath` d'`OPTIONAL MATCH` corrélés : le chemin n'a pas
     /// de colonne propre, seulement `_path_length_<alias>` (NULL sans chemin).
     chemins_courts: RefCell<HashSet<String>>,
+    /// La clause qui vient de se traduire, si c'était un `OPTIONAL MATCH` : un `WHERE` qui
+    /// la suit fait partie de son motif.
+    dernier_optionnel: RefCell<Option<ast::MatchClause>>,
     /// Counter for generating unique anonymous variable names.
     anon_counter: Cell<u32>,
     /// Alias-to-output-column-name mapping from the most recent RETURN/WITH clause.
@@ -91,11 +92,22 @@ struct CypherTranslator {
     marqueur_segment: String,
 }
 
+/// La ligne à laquelle s'ajoute l'`OPTIONAL MATCH` que `plan` vient de poser.
+fn ligne_d_un_optionnel(plan: LogicalOperator) -> LogicalOperator {
+    match plan {
+        LogicalOperator::LeftJoin(jointure) => *jointure.left,
+        // Un plus court chemin entre deux nœuds de la ligne.
+        LogicalOperator::Apply(recherche) => *recherche.input,
+        autre => autre,
+    }
+}
+
 impl CypherTranslator {
     fn new(marqueur_segment: String) -> Self {
         Self {
             edge_variables: RefCell::new(HashSet::new()),
             chemins_courts: RefCell::new(HashSet::new()),
+            dernier_optionnel: RefCell::new(None),
             anon_counter: Cell::new(0),
             return_aliases: RefCell::new(HashMap::new()),
             scope_kinds: RefCell::new(HashMap::new()),
@@ -346,8 +358,19 @@ impl CypherTranslator {
         // d'avant est rendue au retour (sous-requêtes imbriquées).
         let portee = input.as_ref().map(visible_variables).unwrap_or_default();
         let avant = self.scope_kinds.replace(portee);
-        let plan = self.translate_clause_in_scope(clause, input);
+        let plan = match (clause, self.dernier_optionnel.take()) {
+            (ast::Clause::Where(condition), Some(optionnel)) => self.translate_optional_match(
+                &optionnel,
+                Some(condition),
+                input.map(ligne_d_un_optionnel),
+            ),
+            _ => self.translate_clause_in_scope(clause, input),
+        };
         *self.scope_kinds.borrow_mut() = avant;
+        self.dernier_optionnel.replace(match clause {
+            ast::Clause::OptionalMatch(optionnel) => Some(optionnel.clone()),
+            _ => None,
+        });
         plan
     }
 
@@ -359,7 +382,7 @@ impl CypherTranslator {
         match clause {
             ast::Clause::Match(match_clause) => self.translate_match(match_clause, input),
             ast::Clause::OptionalMatch(match_clause) => {
-                self.translate_optional_match(match_clause, input)
+                self.translate_optional_match(match_clause, None, input)
             }
             ast::Clause::Where(where_clause) => self.translate_where(where_clause, input),
             ast::Clause::With(with_clause) => self.translate_with(with_clause, input),
@@ -1011,9 +1034,12 @@ impl CypherTranslator {
         self.translate_comma_patterns(&match_clause.patterns, input)
     }
 
+    /// Un `OPTIONAL MATCH` et son `WHERE`, qui fait partie du motif optionnel : sans
+    /// correspondance qui le satisfasse, la ligne reste, complétée de NULL (obrain#509).
     fn translate_optional_match(
         &self,
         match_clause: &ast::MatchClause,
+        condition: Option<&ast::WhereClause>,
         input: Option<LogicalOperator>,
     ) -> Result<LogicalOperator> {
         // OPTIONAL MATCH uses LEFT JOIN semantics. En tête de requête, la clause
@@ -1024,17 +1050,28 @@ impl CypherTranslator {
         // `OPTIONAL MATCH shortestPath((f)-[..]-(co))` dont les DEUX extrémités
         // sont déjà liées : une recherche par ligne de gauche, pas un produit
         // `NodeScan(f) x NodeScan(co)` apparié après coup (obrain#228).
-        if let Some((correle, alias)) = Self::optional_shortest_path_correle(match_clause, &input) {
+        if condition.is_none()
+            && let Some((correle, alias)) =
+                Self::optional_shortest_path_correle(match_clause, &input)
+        {
             self.chemins_courts.borrow_mut().insert(alias);
             return Ok(correle);
         }
 
-        // Build the right side with proper shared variable joins
-        let right = self.translate_comma_patterns(&match_clause.patterns, None)?;
+        // Le motif et sa condition : le corps d'une sous-requête de la ligne.
+        let corps = ast::Query {
+            clauses: std::iter::once(ast::Clause::Match(match_clause.clone()))
+                .chain(condition.cloned().map(ast::Clause::Where))
+                .collect(),
+            span: None,
+        };
+        let avant = self.scope_kinds.replace(visible_variables(&input));
+        let right = self.translate_sous_requete(&corps);
+        *self.scope_kinds.borrow_mut() = avant;
 
         Ok(LogicalOperator::LeftJoin(LeftJoinOp {
             left: Box::new(input),
-            right: Box::new(right),
+            right: Box::new(right?),
             condition: None,
         }))
     }
@@ -1111,44 +1148,6 @@ impl CypherTranslator {
             optional: true,
         });
         Some((apply, name.clone()))
-    }
-
-    /// Défait [`Self::optional_shortest_path_correle`] : rend la jointure
-    /// externe `LeftJoin(gauche, NodeScan(f) x NodeScan(co) -> ShortestPath)`
-    /// d'un `Apply` optionnel qu'il a produit. Un `WHERE` qui suit un
-    /// `OPTIONAL MATCH` est une condition de JOINTURE (une ligne sans
-    /// correspondance reste, à NULL) : il se classe sur un `LeftJoin`, pas sur
-    /// un `Apply`. `None` si `op` n'est pas un tel `Apply`.
-    fn decorreler_shortest_path(op: &LogicalOperator) -> Option<LogicalOperator> {
-        let LogicalOperator::Apply(apply) = op else {
-            return None;
-        };
-        let LogicalOperator::Project(projet) = apply.subplan.as_ref() else {
-            return None;
-        };
-        let LogicalOperator::ShortestPath(sp) = projet.input.as_ref() else {
-            return None;
-        };
-        if !apply.optional || !matches!(sp.input.as_ref(), LogicalOperator::ParameterScan(_)) {
-            return None;
-        }
-        let scan = |variable: &String, input: Option<Box<LogicalOperator>>| {
-            LogicalOperator::NodeScan(NodeScanOp {
-                variable: variable.clone(),
-                label: None,
-                input,
-                pushdown_hint: None,
-            })
-        };
-        let source = scan(&sp.source_var, None);
-        let cible = scan(&sp.target_var, Some(Box::new(source)));
-        let mut right = sp.clone();
-        right.input = Box::new(cible);
-        Some(LogicalOperator::LeftJoin(LeftJoinOp {
-            left: apply.input.clone(),
-            right: Box::new(LogicalOperator::ShortestPath(right)),
-            condition: None,
-        }))
     }
 
     fn translate_pattern(
@@ -1647,32 +1646,6 @@ impl CypherTranslator {
             ))
         })?;
 
-        // `OPTIONAL MATCH shortestPath` corrélé (obrain#228) : le `WHERE` est
-        // une condition de jointure, on revient à la jointure externe.
-        let input = Self::decorreler_shortest_path(&input).unwrap_or(input);
-
-        // Compréhension de motif dans le prédicat : réécrite comme dans un
-        // `RETURN` (Apply + collect), le filtre lit sa colonne (#195, famille 2).
-        // Sous un `OPTIONAL MATCH`, la réécriture se fait sur le côté DROIT de
-        // la jointure externe (#357) : l'Apply au-dessus de la jointure la
-        // masquerait.
-        if let LogicalOperator::LeftJoin(left_join) = input {
-            let predicate = self.translate_predicat(&where_clause.predicate)?;
-            let (right, predicate) = if contient_une_comprehension(&predicate) {
-                self.relever_a_droite(&left_join.left, *left_join.right, predicate)?
-            } else {
-                (*left_join.right, predicate)
-            };
-            // Les conjonctions dont toutes les variables viennent de la droite
-            // (dont la colonne de la compréhension) deviennent un filtre de
-            // droite : une ligne de gauche sans candidat sort avec des NULL.
-            let (join, post_filter) =
-                build_left_join_with_predicates(*left_join.left, right, Some(predicate));
-            return Ok(match post_filter {
-                Some(pf) => wrap_filter(join, pf),
-                None => join,
-            });
-        }
         self.filtrer(input, &where_clause.predicate)
     }
 
@@ -1690,35 +1663,6 @@ impl CypherTranslator {
             (input, predicate)
         };
         Ok(wrap_filter(input, predicate))
-    }
-
-    /// Relève, sur le côté DROIT d'une jointure externe, les sous-requêtes d'un prédicat
-    /// d'`OPTIONAL MATCH` qui contient une compréhension de motif (#357). La droite doit
-    /// produire toutes les variables qu'elles lisent ; une variable seulement à gauche est
-    /// refusée par une erreur de traduction nommée.
-    fn relever_a_droite(
-        &self,
-        gauche: &LogicalOperator,
-        droite: LogicalOperator,
-        predicate: LogicalExpression,
-    ) -> Result<(LogicalOperator, LogicalExpression)> {
-        let vars_droite = visible_variables(&droite);
-        if let Some(variable) = variables_des_sous_requetes(&predicate, &visible_variables(gauche))
-            .into_iter()
-            .filter(|v| !vars_droite.contains_key(v))
-            .min()
-        {
-            return Err(Error::Query(QueryError::new(
-                QueryErrorKind::Semantic,
-                format!(
-                    "compréhension de motif dans le WHERE d'un OPTIONAL MATCH, liée à \
-                     '{variable}' qui n'est produit que par la partie gauche : non prise en \
-                     charge. L'ancrer sur une variable de l'OPTIONAL MATCH, ou la placer \
-                     dans un WITH avant l'OPTIONAL MATCH."
-                ),
-            )));
-        }
-        self.releveur(|r| r.expression(droite, predicate))
     }
 
     /// Relève des sous-requêtes selon les règles de Cypher.
@@ -3253,19 +3197,20 @@ impl CypherTranslator {
                 expression: Box::new(self.translate_expression(expression)?),
             }),
             ast::Expression::Exists(inner_query) => {
-                let inner_plan = self.translate_exists_subquery(inner_query)?;
+                let inner_plan = self.translate_sous_requete(inner_query)?;
                 Ok(LogicalExpression::ExistsSubquery(Box::new(inner_plan)))
             }
             ast::Expression::CountSubquery(inner_query) => {
-                let inner_plan = self.translate_exists_subquery(inner_query)?;
+                let inner_plan = self.translate_sous_requete(inner_query)?;
                 Ok(LogicalExpression::CountSubquery(Box::new(inner_plan)))
             }
         }
     }
 
-    /// Traduit le corps d'un `EXISTS { … }` ou d'un `COUNT { … }` : seul, ou à partir de la
-    /// ligne externe s'il en lit une variable que son motif ne lie pas (obrain#525).
-    fn translate_exists_subquery(&self, query: &ast::Query) -> Result<LogicalOperator> {
+    /// Traduit le corps d'un `EXISTS { … }`, d'un `COUNT { … }` ou d'un `OPTIONAL MATCH` :
+    /// seul, ou à partir de la ligne externe s'il en lit une variable que son motif ne lie
+    /// pas (obrain#525).
+    fn translate_sous_requete(&self, query: &ast::Query) -> Result<LogicalOperator> {
         let seul = self.translate_corps(query, None)?;
         match self.depart_externe(&seul, None) {
             Some(depart) => self.translate_corps(query, Some(depart)),

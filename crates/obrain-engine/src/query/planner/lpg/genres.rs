@@ -561,6 +561,14 @@ fn collecter(op: &LogicalOperator, importes: &Noms, noms: &mut Noms) {
                 noms.extend(dedans);
             }
         }
+        // Le côté optionnel peut partir de la ligne : il en importe alors des noms, qui y
+        // désignent ce qu'ils désignent à gauche.
+        LO::LeftJoin(jointure) => {
+            collecter(&jointure.left, importes, noms);
+            for (nom, genre) in noms_visibles(&jointure.right, noms) {
+                noms.entry(nom).or_insert(genre);
+            }
+        }
         // Le côté droit ne fait que filtrer la gauche.
         LO::AntiJoin(jointure) => collecter(&jointure.left, importes, noms),
         LO::Join(jointure) if matches!(jointure.join_type, JoinType::Semi | JoinType::Anti) => {

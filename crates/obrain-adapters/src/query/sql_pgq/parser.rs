@@ -225,6 +225,7 @@ impl<'a> Parser<'a> {
             let expression = self.parse_expression()?;
             Some(WhereClause {
                 expression,
+                filter: false,
                 span: None,
             })
         } else {

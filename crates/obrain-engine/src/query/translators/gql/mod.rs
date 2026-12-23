@@ -10,11 +10,10 @@ use obrain_core::execution::operators::AggregateSemantics;
 use std::collections::{HashMap, HashSet};
 
 use super::common::{
-    AggregateItem, VariableKind, build_left_join_with_predicates, check_bound_kind,
-    combine_with_and, distinguer_relations, fermer_foreach, finalize_aggregate_projection,
-    is_aggregate_function, is_binary_set_function, ouvrir_foreach, to_aggregate_function,
-    unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter, wrap_limit, wrap_return,
-    wrap_skip, wrap_sort,
+    AggregateItem, VariableKind, check_bound_kind, combine_with_and, distinguer_relations,
+    fermer_foreach, finalize_aggregate_projection, is_aggregate_function, is_binary_set_function,
+    ouvrir_foreach, to_aggregate_function, unicite_a_confronter, visible_variables, wrap_distinct,
+    wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
 use super::sous_requetes::{
     Releveur, a_relever, contient_une_comprehension, partir_de_la_ligne, variables_a_importer,
@@ -179,17 +178,70 @@ impl GqlTranslator {
         Ok(wrap_filter(plan, predicate))
     }
 
-    /// Pose le `WHERE` d'un `MATCH` : au-dessus de `plan`, ou dans son côté optionnel.
-    fn filtrer_le_motif(
+    /// Ajoute un `MATCH`, optionnel ou non, à ce que rend `plan`.
+    fn ajouter_un_match(
         &self,
         plan: LogicalOperator,
-        predicat: &ast::Expression,
+        clause: &ast::MatchClause,
     ) -> Result<LogicalOperator> {
-        if !matches!(plan, LogicalOperator::LeftJoin(_)) {
-            return self.filtrer(plan, predicat);
+        if clause.optional {
+            return self.joindre_optionnel(plan, clause, None);
         }
-        let predicate = self.translate_sur(&plan, predicat, false)?;
-        Ok(self.apply_where_with_left_join_awareness(plan, predicate))
+        // Without prior input, a standard MATCH. Otherwise its NodeScan reads the plan (a
+        // nested loop join), keeping prior variables in scope for property filters.
+        let entree = match plan {
+            LogicalOperator::Empty => None,
+            plan => Some(plan),
+        };
+        self.translate_match_with_input(clause, entree)
+    }
+
+    /// Ajoute à `ligne` un `OPTIONAL MATCH` et son `WHERE`, qui fait partie du motif
+    /// optionnel : sans correspondance qui le satisfasse, la ligne reste, complétée de NULL
+    /// (obrain#509).
+    fn joindre_optionnel(
+        &self,
+        ligne: LogicalOperator,
+        optionnel: &ast::MatchClause,
+        condition: Option<&ast::WhereClause>,
+    ) -> Result<LogicalOperator> {
+        // Le motif et sa condition : le corps d'une sous-requête de la ligne.
+        let corps = |depart| {
+            let motif = self.translate_match_with_input(optionnel, depart)?;
+            match condition {
+                Some(condition) => self.filtrer(motif, &condition.expression),
+                None => Ok(motif),
+            }
+        };
+        let right = self.dans_la_portee(visible_variables(&ligne), false, || {
+            let seul = corps(None)?;
+            match self.depart_externe(&seul, None) {
+                Some(depart) => corps(Some(depart)),
+                None => Ok(seul),
+            }
+        })?;
+        Ok(LogicalOperator::LeftJoin(LeftJoinOp {
+            left: Box::new(ligne),
+            right: Box::new(right),
+            condition: None,
+        }))
+    }
+
+    /// Pose le `WHERE` qui suit les `MATCH`. `dernier` : la clause juste avant lui, si
+    /// c'est un `OPTIONAL MATCH`, dont il fait alors partie. Un `FILTER` n'en fait jamais
+    /// partie : c'est une instruction, qui filtre les lignes.
+    fn poser_where(
+        &self,
+        plan: LogicalOperator,
+        condition: &ast::WhereClause,
+        dernier: Option<&ast::MatchClause>,
+    ) -> Result<LogicalOperator> {
+        match (plan, dernier) {
+            (LogicalOperator::LeftJoin(jointure), Some(optionnel)) if !condition.filter => {
+                self.joindre_optionnel(*jointure.left, optionnel, Some(condition))
+            }
+            (plan, _) => self.filtrer(plan, &condition.expression),
+        }
     }
 
     fn translate_statement_full(&self, stmt: &ast::Statement) -> Result<GqlTranslationResult> {
@@ -404,6 +456,8 @@ impl GqlTranslator {
     ) -> Result<LogicalPlan> {
         let mut plan = depart;
         let mut where_applied = false;
+        // La clause précédente, si c'est un `OPTIONAL MATCH`.
+        let mut dernier: Option<&ast::MatchClause> = None;
 
         // Process clauses in source order for correct variable scoping.
         // When ordered_clauses is populated, use it; otherwise fall back to
@@ -429,48 +483,22 @@ impl GqlTranslator {
                     )
                 {
                     if let Some(where_clause) = &query.where_clause {
-                        plan = self.filtrer_le_motif(plan, &where_clause.expression)?;
+                        plan = self.poser_where(plan, where_clause, dernier)?;
                     }
                     where_applied = true;
                 }
+                let precedente = dernier.take();
 
                 match clause {
                     ast::QueryClause::Match(match_clause) => {
-                        if matches!(plan, LogicalOperator::Empty) && match_clause.optional {
-                            // OPTIONAL MATCH as the first clause: left join with
-                            // an implicit unit table so unmatched patterns produce
-                            // a single row of NULLs instead of zero rows.
-                            let match_plan = self.translate_match(match_clause)?;
-                            plan = LogicalOperator::LeftJoin(LeftJoinOp {
-                                left: Box::new(LogicalOperator::Empty),
-                                right: Box::new(match_plan),
-                                condition: None,
-                            });
-                        } else if matches!(plan, LogicalOperator::Empty) {
-                            // No prior input: standard MATCH
-                            plan = self.translate_match(match_clause)?;
-                        } else if match_clause.optional {
-                            // OPTIONAL MATCH: left join (prior vars on left, match on right)
-                            let match_plan = self.translate_match(match_clause)?;
-                            plan = LogicalOperator::LeftJoin(LeftJoinOp {
-                                left: Box::new(plan),
-                                right: Box::new(match_plan),
-                                condition: None,
-                            });
-                        } else {
-                            // Non-optional MATCH after prior clauses (UNWIND, etc.)
-                            // Pass current plan as input so the MATCH's NodeScan creates
-                            // a nested loop join, keeping prior variables (like UNWIND
-                            // variables) in scope for property filters.
-                            let input = std::mem::replace(&mut plan, LogicalOperator::Empty);
-                            plan = self.translate_match_with_input(match_clause, Some(input))?;
-                        }
+                        plan = self.ajouter_un_match(plan, match_clause)?;
+                        dernier = Some(match_clause).filter(|m| m.optional);
                     }
                     ast::QueryClause::With(with_clause) => {
                         plan = self.translate_with_clause(with_clause, plan)?;
                     }
                     ast::QueryClause::Where(where_clause) => {
-                        plan = self.filtrer_le_motif(plan, &where_clause.expression)?;
+                        plan = self.poser_where(plan, where_clause, precedente)?;
                     }
                     ast::QueryClause::Unwind(unwind_clause) => {
                         let expression = self.translate_expression(&unwind_clause.expression)?;
@@ -591,67 +619,11 @@ impl GqlTranslator {
                 }
             }
         } else {
-            // Legacy path: process MATCH, then UNWIND, then MERGE separately
-            // (2026-08-31) FIX CORRÉLATION INTER-MATCH (INCIDENT triangle-faux).
-            //
-            // L'ancien code combinait les clauses MATCH successives par un
-            // `Join(Cross, conditions: [])` — un PRODUIT CARTÉSIEN SANS
-            // conditions. Quand le 2e MATCH référençait une variable du 1er
-            // (ex. `MATCH (a)→(b)→(c) MATCH (c)→(a)`), le plan re-scannait
-            // `c` depuis zéro au lieu de le corréler : vérifié, `count(a)`
-            // d'un triangle passait de 33 (correct) à 10 778 (faux, ×326).
-            // On calcule les variables de la clause courante et on pose les
-            // égalités sur celles déjà liées par les clauses précédentes.
-            let mut clause_bound_vars: HashSet<String> = HashSet::new();
+            // Legacy path (a tree built without `ordered_clauses`, which the parser always
+            // fills): process MATCH, then UNWIND, then MERGE separately
             for match_clause in &query.match_clauses {
-                let match_plan = self.translate_match(match_clause)?;
-                // Variables introduites par cette clause (pour le prochain tour).
-                let clause_vars: HashSet<String> = match_clause
-                    .patterns
-                    .iter()
-                    .flat_map(|ap| Self::pattern_variables(&ap.pattern))
-                    .collect();
-                if matches!(plan, LogicalOperator::Empty) && match_clause.optional {
-                    plan = LogicalOperator::LeftJoin(LeftJoinOp {
-                        left: Box::new(LogicalOperator::Empty),
-                        right: Box::new(match_plan),
-                        condition: None,
-                    });
-                } else if matches!(plan, LogicalOperator::Empty) {
-                    plan = match_plan;
-                } else if match_clause.optional {
-                    plan = LogicalOperator::LeftJoin(LeftJoinOp {
-                        left: Box::new(plan),
-                        right: Box::new(match_plan),
-                        condition: None,
-                    });
-                } else {
-                    // Variables partagées avec les clauses précédentes → le
-                    // JOIN doit les égaliser (pas un Cross silencieux).
-                    let shared: Vec<String> = clause_vars
-                        .intersection(&clause_bound_vars)
-                        .cloned()
-                        .collect();
-                    let conditions: Vec<JoinCondition> = shared
-                        .iter()
-                        .map(|var| JoinCondition {
-                            left: LogicalExpression::Variable(var.clone()),
-                            right: LogicalExpression::Variable(var.clone()),
-                        })
-                        .collect();
-                    let join_type = if conditions.is_empty() {
-                        JoinType::Cross
-                    } else {
-                        JoinType::Inner
-                    };
-                    plan = LogicalOperator::Join(JoinOp {
-                        left: Box::new(plan),
-                        right: Box::new(match_plan),
-                        join_type,
-                        conditions,
-                    });
-                }
-                clause_bound_vars.extend(clause_vars.iter().cloned());
+                plan = self.ajouter_un_match(plan, match_clause)?;
+                dernier = Some(match_clause).filter(|m| m.optional);
             }
 
             for unwind_clause in &query.unwind_clauses {
@@ -672,7 +644,7 @@ impl GqlTranslator {
 
         // Apply WHERE filter (skip if already applied before a mutation clause)
         if !where_applied && let Some(where_clause) = &query.where_clause {
-            plan = self.filtrer_le_motif(plan, &where_clause.expression)?;
+            plan = self.poser_where(plan, where_clause, dernier)?;
         }
 
         // Legacy path: handle SET/REMOVE/CREATE/DELETE from individual fields.
@@ -1943,33 +1915,6 @@ impl GqlTranslator {
         (reecrits, simples, longues)
     }
 
-    fn translate_match(&self, match_clause: &ast::MatchClause) -> Result<LogicalOperator> {
-        self.translate_match_with_input(match_clause, None)
-    }
-
-    /// Applies a WHERE predicate with awareness of LeftJoin semantics.
-    ///
-    /// When the current plan ends with a LeftJoin (from OPTIONAL MATCH),
-    /// right-side predicates are pushed into the join instead of being
-    /// placed as a post-filter (which would incorrectly eliminate NULL rows).
-    fn apply_where_with_left_join_awareness(
-        &self,
-        plan: LogicalOperator,
-        predicate: LogicalExpression,
-    ) -> LogicalOperator {
-        if let LogicalOperator::LeftJoin(left_join) = plan {
-            let (join, post_filter) =
-                build_left_join_with_predicates(*left_join.left, *left_join.right, Some(predicate));
-            if let Some(pf) = post_filter {
-                wrap_filter(join, pf)
-            } else {
-                join
-            }
-        } else {
-            wrap_filter(plan, predicate)
-        }
-    }
-
     /// Translates a shortestPath pattern into a logical operator.
     fn translate_shortest_path(
         &self,
@@ -2467,21 +2412,15 @@ impl GqlTranslator {
         query: &ast::QueryStatement,
         depart: Option<LogicalOperator>,
     ) -> Result<LogicalOperator> {
-        let mut plan = depart;
+        let mut plan = depart.unwrap_or(LogicalOperator::Empty);
         for clause in &query.match_clauses {
-            plan = Some(if clause.optional {
-                LogicalOperator::LeftJoin(LeftJoinOp {
-                    left: Box::new(plan.unwrap_or(LogicalOperator::Empty)),
-                    right: Box::new(self.translate_match(clause)?),
-                    condition: None,
-                })
-            } else {
-                self.translate_match_with_input(clause, plan)?
-            });
+            plan = self.ajouter_un_match(plan, clause)?;
         }
-        let plan = plan.unwrap_or(LogicalOperator::Empty);
         match &query.where_clause {
-            Some(where_clause) => self.filtrer_le_motif(plan, &where_clause.expression),
+            Some(where_clause) => {
+                let dernier = query.match_clauses.last().filter(|m| m.optional);
+                self.poser_where(plan, where_clause, dernier)
+            }
             None => Ok(plan),
         }
     }

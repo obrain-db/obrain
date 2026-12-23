@@ -8,6 +8,7 @@ use super::{
     JoinOp, JoinType, LeapfrogJoinOperator, LogicalExpression, LogicalOperator, MultiWayJoinOp,
     Operator, OtherwiseOp, PhysicalJoinType, Result, UnionOp, common,
 };
+use crate::query::translators::sous_requetes::variables_importees;
 
 /// Un sous-plan corrélé : lui, ses colonnes, l'état où l'`Apply` dépose les valeurs qu'il
 /// importe, et le rang de celles-ci dans la ligne externe.
@@ -50,13 +51,9 @@ impl super::Planner {
                 let Some(inner) = scan.input.as_ref() else {
                     return Ok(());
                 };
-                let lignes_du_scan = match &scan.label {
-                    Some(label) => self.store.node_count_by_label(label),
-                    None => self.store.node_count(),
-                } as u128;
                 (
                     self.borne_inferieure(inner),
-                    lignes_du_scan.max(1),
+                    self.lignes_du_scan(scan.label.as_deref()),
                     "scan imbriqué (produit cartésien)",
                 )
             }
@@ -65,9 +62,52 @@ impl super::Planner {
                 self.borne_inferieure(&join.right),
                 "jointure sans condition",
             ),
+            // `OPTIONAL MATCH p = shortestPath((a)-[*]-(x:X))` : un chemin est cherché vers
+            // CHAQUE `x`, à chaque ligne de gauche.
+            LogicalOperator::LeftJoin(joint) => {
+                let Some(bouts) = variables_importees(&joint.right)
+                    .and_then(|importees| self.bouts_a_chercher(&joint.right, importees))
+                else {
+                    return Ok(());
+                };
+                (
+                    self.borne_inferieure(&joint.left),
+                    bouts,
+                    "plus court chemin vers un bout que la ligne ne lie pas",
+                )
+            }
             _ => return Ok(()),
         };
         Self::refuser_si_explosion(gauche, droite, forme)
+    }
+
+    /// Le nombre de nœuds vers lesquels `op` cherche un plus court chemin à chaque ligne,
+    /// quand un de ses bouts n'est pas dans la ligne, qui apporte `importees`.
+    fn bouts_a_chercher(&self, op: &LogicalOperator, importees: &[String]) -> Option<u128> {
+        let LogicalOperator::ShortestPath(chemin) = op else {
+            return (op.children().into_iter())
+                .find_map(|entree| self.bouts_a_chercher(entree, importees));
+        };
+        let mut entree = chemin.input.as_ref();
+        loop {
+            match entree {
+                LogicalOperator::NodeScan(scan) if !importees.contains(&scan.variable) => {
+                    return Some(self.lignes_du_scan(scan.label.as_deref()));
+                }
+                LogicalOperator::NodeScan(scan) => entree = scan.input.as_deref()?,
+                LogicalOperator::Filter(filtre) => entree = &filtre.input,
+                _ => return None,
+            }
+        }
+    }
+
+    /// Le nombre de nœuds que lit un scan, d'après les compteurs du store.
+    fn lignes_du_scan(&self, label: Option<&str>) -> u128 {
+        let n = match label {
+            Some(label) => self.store.node_count_by_label(label),
+            None => self.store.node_count(),
+        };
+        (n as u128).max(1)
     }
 
     /// Refuse un produit de `gauche` × `droite` paires au-delà du plafond.
@@ -126,11 +166,7 @@ impl super::Planner {
                 if let Some(inner) = &scan.input {
                     return self.borne_inferieure(inner);
                 }
-                let n = match &scan.label {
-                    Some(label) => self.store.node_count_by_label(label),
-                    None => self.store.node_count(),
-                };
-                (n as u128).max(1)
+                self.lignes_du_scan(scan.label.as_deref())
             }
             // Un parcours depuis un scan NON borné traverse toutes les arêtes du
             // store : le compteur d'arêtes est donc une borne inférieure EXACTE
