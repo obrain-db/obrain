@@ -16,9 +16,9 @@ use super::common::{
     to_aggregate_function, unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter,
     wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
-use super::ecritures::{Actions, Ecriture};
+use super::ecritures::{Actions, CARTE, Ecriture};
 use crate::query::plan::{
-    self as plan, AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp,
+    self as plan, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp,
     CallProcedureOp, CreateEdgeOp, CreateExternalEdgeOp, CreateNodeOp, DeleteNodeOp, EntityKind,
     ExceptOp, ExpandDirection, ExpandOp, HorizontalAggregateOp, IntersectOp, JoinCondition, JoinOp,
     JoinType, LeftJoinOp, LoadDataFormat, LoadDataOp, LogicalExpression, LogicalOperator,
@@ -1819,43 +1819,40 @@ impl GqlTranslator {
         })
     }
 
-    /// Pose les écritures d'une clause `SET` sur `plan`, dans l'ordre : propriétés,
-    /// cartes (`=` et `+=`), étiquettes.
+    /// Pose les écritures d'une clause `SET` sur `plan`, dans l'ordre du texte.
     fn translate_set_clause(
         &self,
         set_clause: &ast::SetClause,
-        mut plan: LogicalOperator,
+        plan: LogicalOperator,
     ) -> Result<LogicalOperator> {
-        for assignment in &set_clause.assignments {
-            let value = self.translate_expression(&assignment.value)?;
-            plan = LogicalOperator::SetProperty(SetPropertyOp {
-                variable: assignment.variable.clone(),
-                properties: vec![(assignment.property.clone(), value)],
-                replace: false,
-                is_edge: false,
-                remove: false,
-                input: Box::new(plan),
-            });
-        }
-        for map_assign in &set_clause.map_assignments {
-            let value = self.translate_expression(&map_assign.map_expr)?;
-            plan = LogicalOperator::SetProperty(SetPropertyOp {
-                variable: map_assign.variable.clone(),
-                properties: vec![("*".to_string(), value)],
-                replace: map_assign.replace,
-                is_edge: false,
-                remove: false,
-                input: Box::new(plan),
-            });
-        }
-        for label_op in &set_clause.label_operations {
-            plan = LogicalOperator::AddLabel(AddLabelOp {
-                variable: label_op.variable.clone(),
-                labels: label_op.labels.clone(),
-                input: Box::new(plan),
-            });
-        }
-        Ok(plan)
+        let ecritures = self.ecritures(Some(set_clause))?;
+        Ok((ecritures.into_iter()).fold(plan, |plan, ecriture| ecriture.poser(plan)))
+    }
+
+    /// Les écritures d'une clause `SET`, dans l'ordre. Rien sans elle : `MERGE` n'a pas
+    /// toujours ses deux actions.
+    fn ecritures(&self, set_clause: Option<&ast::SetClause>) -> Result<Vec<Ecriture>> {
+        let propriete = |variable: &str, cle: &str, valeur: &ast::Expression, remplace: bool| {
+            Ok(Ecriture::Propriete {
+                variable: variable.to_string(),
+                cle: cle.to_string(),
+                valeur: self.translate_expression(valeur)?,
+                remplace,
+                // Le planificateur le voit au genre de la variable.
+                arete: false,
+            })
+        };
+        let elements = set_clause.map_or(&[][..], |set| &set.items);
+        (elements.iter())
+            .map(|element| match element {
+                ast::SetItem::Property(a) => propriete(&a.variable, &a.property, &a.value, false),
+                ast::SetItem::Map(a) => propriete(&a.variable, CARTE, &a.map_expr, a.replace),
+                ast::SetItem::Labels(ajout) => Ok(Ecriture::Etiquettes {
+                    variable: ajout.variable.clone(),
+                    etiquettes: ajout.labels.clone(),
+                }),
+            })
+            .collect()
     }
 
     /// Translates `FOREACH (var IN list | clauses)`: an unwound list and its

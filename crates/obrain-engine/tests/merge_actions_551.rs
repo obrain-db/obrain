@@ -10,8 +10,6 @@ use obrain_common::types::{PropertyKey, Value};
 use obrain_engine::{ObrainDB, Session};
 
 const DEUX: &[&str] = &["cypher", "gql"];
-/// La grammaire GQL n'accepte que `variable.cle = valeur` dans ces deux actions.
-const CYPHER: &[&str] = &["cypher"];
 
 fn jouer(session: &Session, langage: &str, requete: &str) -> Result<Vec<Vec<Value>>, String> {
     let carte = BTreeMap::from([(PropertyKey::new("p"), Value::Int64(8))]);
@@ -118,7 +116,7 @@ fn une_action_lit_l_entite() {
 #[test]
 fn etiquettes_et_cartes_s_ecrivent() {
     verifier(
-        CYPHER,
+        DEUX,
         &[
             ("CREATE (:U {k: 7})", "U(k=7)"),
             (
@@ -141,14 +139,14 @@ fn etiquettes_et_cartes_s_ecrivent() {
     );
     // `=` remplace tout, propriétés du motif comprises.
     verifier(
-        CYPHER,
+        DEUX,
         &[(
             "MERGE (t:T {id: 1}) ON CREATE SET t = {a: 1}, t.b = 2",
             "T(a=1 b=2)",
         )],
     );
     verifier(
-        CYPHER,
+        DEUX,
         &[
             ("CREATE (:U), (:V)", "U() V()"),
             (
@@ -188,7 +186,7 @@ fn null_retire_la_cle() {
         ],
     );
     verifier(
-        CYPHER,
+        DEUX,
         &[
             (
                 "MERGE (t:T {id: 1}) ON CREATE SET t.id = null, t += {a: 1, b: null}",
@@ -237,7 +235,7 @@ fn les_lignes_ecrivent_dans_l_ordre() {
 #[test]
 fn une_action_se_joue_aussi_au_milieu_d_une_requete() {
     verifier(
-        CYPHER,
+        DEUX,
         &[
             (
                 "FOREACH (i IN [1, 2, 1] | \

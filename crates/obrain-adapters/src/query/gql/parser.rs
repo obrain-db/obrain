@@ -1069,87 +1069,74 @@ impl<'a> Parser<'a> {
         let span_start = self.current.span.start;
         self.expect(TokenKind::Set)?;
 
-        let mut assignments = Vec::new();
-        let mut map_assignments = Vec::new();
-        let mut label_operations = Vec::new();
-
-        loop {
-            // Parse variable name
-            if !self.is_identifier() {
-                return Err(self.error("Expected variable name in SET"));
-            }
-            let variable = self.current.text.clone();
+        let mut items = vec![self.parse_set_item()?];
+        while self.current.kind == TokenKind::Comma {
             self.advance();
-
-            // Check if this is a label operation (n:Label) or property assignment (n.prop = value)
-            // or map assignment (n = {map} or n += {map})
-            if self.current.kind == TokenKind::Colon {
-                // Label operation: SET n:Label1:Label2
-                let mut labels = Vec::new();
-                while self.current.kind == TokenKind::Colon {
-                    self.advance();
-                    if !self.is_label_or_type_name() {
-                        return Err(self.error("Expected label name after colon in SET"));
-                    }
-                    labels.push(self.current.text.clone());
-                    self.advance();
-                }
-                label_operations.push(LabelOperation { variable, labels });
-            } else if self.current.kind == TokenKind::Dot {
-                // Property assignment: SET n.prop = value
-                self.advance();
-
-                if !self.is_property_name() {
-                    return Err(self.error("Expected property name in SET"));
-                }
-                let property = self.current.text.clone();
-                self.advance();
-
-                self.expect(TokenKind::Eq)?;
-
-                let value = self.parse_expression()?;
-
-                assignments.push(PropertyAssignment {
-                    variable,
-                    property,
-                    value,
-                });
-            } else if self.current.kind == TokenKind::Eq {
-                // Map replace: SET n = {key: value, ...}
-                self.advance();
-                let map_expr = self.parse_expression()?;
-                map_assignments.push(MapAssignment {
-                    variable,
-                    map_expr,
-                    replace: true,
-                });
-            } else if self.current.kind == TokenKind::Plus {
-                // Map merge: SET n += {key: value, ...}
-                self.advance();
-                self.expect(TokenKind::Eq)?;
-                let map_expr = self.parse_expression()?;
-                map_assignments.push(MapAssignment {
-                    variable,
-                    map_expr,
-                    replace: false,
-                });
-            } else {
-                return Err(self.error("Expected '.', ':', '=', or '+=' after variable in SET"));
-            }
-
-            // Check for more assignments/operations
-            if self.current.kind != TokenKind::Comma {
-                break;
-            }
-            self.advance();
+            items.push(self.parse_set_item()?);
         }
 
         Ok(SetClause {
-            assignments,
-            map_assignments,
-            label_operations,
+            items,
             span: Some(SourceSpan::new(span_start, self.current.span.end, 1, 1)),
         })
+    }
+
+    /// Parses one item of a SET clause: `n.prop = value`, `n:Label1:Label2`, `n = {map}` or
+    /// `n += {map}`.
+    fn parse_set_item(&mut self) -> Result<SetItem> {
+        if !self.is_identifier() {
+            return Err(self.error("Expected variable name in SET"));
+        }
+        let variable = self.get_identifier_name();
+        self.advance();
+
+        match self.current.kind {
+            TokenKind::Colon => Ok(SetItem::Labels(LabelOperation {
+                variable,
+                labels: self.parse_label_names("SET")?,
+            })),
+            TokenKind::Dot => {
+                self.advance();
+                if !self.is_property_name() {
+                    return Err(self.error("Expected property name in SET"));
+                }
+                let property = self.get_identifier_name();
+                self.advance();
+                self.expect(TokenKind::Eq)?;
+                Ok(SetItem::Property(PropertyAssignment {
+                    variable,
+                    property,
+                    value: self.parse_expression()?,
+                }))
+            }
+            TokenKind::Eq | TokenKind::Plus => {
+                let replace = self.current.kind == TokenKind::Eq;
+                if !replace {
+                    self.advance();
+                }
+                self.expect(TokenKind::Eq)?;
+                Ok(SetItem::Map(MapAssignment {
+                    variable,
+                    map_expr: self.parse_expression()?,
+                    replace,
+                }))
+            }
+            _ => Err(self.error("Expected '.', ':', '=', or '+=' after variable in SET")),
+        }
+    }
+
+    /// Parses `:Label1:Label2`, at the first colon.
+    fn parse_label_names(&mut self, clause: &str) -> Result<Vec<String>> {
+        let mut labels = Vec::new();
+        while self.current.kind == TokenKind::Colon {
+            self.advance();
+            if !self.is_label_or_type_name() {
+                return Err(self.error(&format!("Expected label name after colon in {clause}")));
+            }
+            labels.push(self.get_identifier_name());
+            self.advance();
+        }
+        Ok(labels)
     }
 
     fn parse_remove_clause(&mut self) -> Result<RemoveClause> {
@@ -1164,21 +1151,13 @@ impl<'a> Parser<'a> {
             if !self.is_identifier() {
                 return Err(self.error("Expected variable name in REMOVE"));
             }
-            let variable = self.current.text.clone();
+            let variable = self.get_identifier_name();
             self.advance();
 
             // Check if this is a label removal (n:Label) or property removal (n.prop)
             if self.current.kind == TokenKind::Colon {
                 // Label removal: REMOVE n:Label1:Label2
-                let mut labels = Vec::new();
-                while self.current.kind == TokenKind::Colon {
-                    self.advance();
-                    if !self.is_label_or_type_name() {
-                        return Err(self.error("Expected label name after colon in REMOVE"));
-                    }
-                    labels.push(self.current.text.clone());
-                    self.advance();
-                }
+                let labels = self.parse_label_names("REMOVE")?;
                 label_operations.push(LabelOperation { variable, labels });
             } else if self.current.kind == TokenKind::Dot {
                 // Property removal: REMOVE n.prop
@@ -1187,7 +1166,7 @@ impl<'a> Parser<'a> {
                 if !self.is_property_name() {
                     return Err(self.error("Expected property name in REMOVE"));
                 }
-                let property = self.current.text.clone();
+                let property = self.get_identifier_name();
                 self.advance();
 
                 property_removals.push((variable, property));
@@ -1479,12 +1458,10 @@ impl<'a> Parser<'a> {
 
             if self.current.kind == TokenKind::Create {
                 self.advance();
-                self.expect(TokenKind::Set)?;
-                on_create = Some(self.parse_property_assignments()?);
+                on_create = Some(self.parse_set_clause()?);
             } else if self.current.kind == TokenKind::Match {
                 self.advance();
-                self.expect(TokenKind::Set)?;
-                on_match = Some(self.parse_property_assignments()?);
+                on_match = Some(self.parse_set_clause()?);
             } else {
                 return Err(self.error("Expected CREATE or MATCH after ON in MERGE"));
             }
@@ -1496,44 +1473,6 @@ impl<'a> Parser<'a> {
             on_match,
             span: Some(SourceSpan::new(span_start, self.current.span.end, 1, 1)),
         })
-    }
-
-    fn parse_property_assignments(&mut self) -> Result<Vec<PropertyAssignment>> {
-        let mut assignments = Vec::new();
-        loop {
-            // Parse variable.property = expression
-            if !self.is_identifier() {
-                return Err(self.error("Expected variable name"));
-            }
-            let variable = self.get_identifier_name();
-            self.advance();
-
-            self.expect(TokenKind::Dot)?;
-
-            if !self.is_label_or_type_name() {
-                return Err(self.error("Expected property name"));
-            }
-            let property = self.get_identifier_name();
-            self.advance();
-
-            self.expect(TokenKind::Eq)?;
-
-            let value = self.parse_expression()?;
-
-            assignments.push(PropertyAssignment {
-                variable,
-                property,
-                value,
-            });
-
-            // Check for more assignments
-            if self.current.kind != TokenKind::Comma {
-                break;
-            }
-            self.advance();
-        }
-
-        Ok(assignments)
     }
 
     fn parse_match_clause(&mut self) -> Result<MatchClause> {
