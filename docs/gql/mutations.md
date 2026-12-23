@@ -211,3 +211,23 @@ ON CREATE SET p.created = timestamp()
 ON MATCH SET p.lastSeen = timestamp()
 RETURN p
 ```
+
+A relationship is merged between two nodes. Without an arrow, a relationship in either
+direction matches, and a new one goes from left to right.
+
+```sql
+MATCH (a:Person {name: 'Alix'}), (b:Person {name: 'Gus'})
+MERGE (a)<-[r:KNOWS]-(b)
+ON CREATE SET r.since = 2024
+```
+
+A path is merged one step at a time: each node described by a label or a property is found or
+created on its own, then each relationship. `ON CREATE` and `ON MATCH` accept a single
+relationship.
+
+```sql
+-- Same as MERGE (a)-[:WORKS_AT]->(c:Company {name: 'Acme'})
+--         MERGE (c)-[:LOCATED_IN]->(:City {name: 'Lyon'})
+MATCH (a:Person {name: 'Alix'})
+MERGE (a)-[:WORKS_AT]->(c:Company {name: 'Acme'})-[:LOCATED_IN]->(:City {name: 'Lyon'})
+```

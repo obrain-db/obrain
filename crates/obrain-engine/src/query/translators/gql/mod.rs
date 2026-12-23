@@ -10,10 +10,11 @@ use obrain_core::execution::operators::AggregateSemantics;
 use std::collections::{HashMap, HashSet};
 
 use super::common::{
-    AggregateItem, VariableKind, build_left_join_with_predicates, check_bound_kind,
-    combine_with_and, fermer_foreach, finalize_aggregate_projection, is_aggregate_function,
-    is_binary_set_function, ouvrir_foreach, to_aggregate_function, unicite_a_confronter,
-    visible_variables, wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
+    AggregateItem, VariableKind, bout_de_merge_sans_description, build_left_join_with_predicates,
+    check_bound_kind, combine_with_and, fermer_foreach, finalize_aggregate_projection,
+    is_aggregate_function, is_binary_set_function, ouvrir_foreach, refuser_actions_sur_chemin,
+    to_aggregate_function, unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter,
+    wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
 use crate::query::plan::{
     self as plan, AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp,

@@ -605,6 +605,34 @@ pub(crate) fn fermer_foreach(entree: LogicalOperator, corps: LogicalOperator) ->
 }
 
 // ---------------------------------------------------------------------------
+// MERGE d'un chemin
+// ---------------------------------------------------------------------------
+
+/// Refuse `ON CREATE` et `ON MATCH` sur un chemin de plusieurs relations : chaque maillon
+/// est trouvé ou créé à son tour, le chemin entier n'est donc ni « créé » ni « trouvé ».
+pub(crate) fn refuser_actions_sur_chemin(relations: usize, actions: bool) -> Result<()> {
+    if relations > 1 && actions {
+        return Err(Error::Query(QueryError::new(
+            QueryErrorKind::Semantic,
+            "ON CREATE and ON MATCH apply to one relationship: write one MERGE for each \
+             relationship of the path",
+        )));
+    }
+    Ok(())
+}
+
+/// `MERGE (a)-[:R]->()` : rien ne dit quel nœud chercher, ni lequel créer.
+pub(crate) fn bout_de_merge_sans_description(role: &str) -> Error {
+    Error::Query(QueryError::new(
+        QueryErrorKind::Semantic,
+        format!(
+            "MERGE relationship pattern requires a {role} node: name it, or give it a label or \
+             a property"
+        ),
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // Plan node builder helpers
 // ---------------------------------------------------------------------------
 
