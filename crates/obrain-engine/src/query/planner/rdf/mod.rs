@@ -23,7 +23,7 @@ use crate::query::plan::{
     AddGraphOp, AggregateFunction as LogicalAggregateFunction, AggregateOp, AntiJoinOp, BindOp,
     ClearGraphOp, CopyGraphOp, CreateGraphOp, DeleteTripleOp, DistinctOp, DropGraphOp, FilterOp,
     InsertTripleOp, LeftJoinOp, LimitOp, LogicalExpression, LogicalOperator, LogicalPlan, ModifyOp,
-    MoveGraphOp, SkipOp, SortOp, TripleComponent, TripleScanOp, TripleTemplate,
+    MoveGraphOp, PathScanOp, SkipOp, SortOp, TripleComponent, TripleScanOp, TripleTemplate,
 };
 use crate::query::planner::{PhysicalPlan, convert_aggregate_function, convert_filter_expression};
 
@@ -31,6 +31,9 @@ use crate::query::planner::{PhysicalPlan, convert_aggregate_function, convert_fi
 use regex::Regex;
 #[cfg(all(feature = "regex-lite", not(feature = "regex")))]
 use regex_lite::Regex;
+
+mod chemins;
+use chemins::{Bout, Etat, Graphes, PathScanOperator};
 
 /// Default chunk size for morsel-driven execution.
 const DEFAULT_CHUNK_SIZE: usize = 1024;
@@ -421,6 +424,7 @@ impl RdfPlanner {
         self.profondeur_profil.set(profondeur + 1);
         let result = match op {
             LogicalOperator::TripleScan(scan) => self.plan_triple_scan(scan),
+            LogicalOperator::PathScan(scan) => self.plan_path_scan(scan),
             LogicalOperator::Filter(filter) => self.plan_filter(filter),
             LogicalOperator::Project(project) => self.plan_project(project),
             LogicalOperator::Limit(limit) => self.plan_limit(limit),
@@ -505,7 +509,102 @@ impl RdfPlanner {
             self.transaction_id,
         ));
 
-        Ok((operator, columns))
+        Ok(Self::one_column_per_variable(operator, columns))
+    }
+
+    /// `?x <p> ?x`: a variable written twice has one value. Keeps the rows where its columns
+    /// agree, and the first of them.
+    fn one_column_per_variable(
+        op: Box<dyn Operator>,
+        columns: Vec<String>,
+    ) -> (Box<dyn Operator>, Vec<String>) {
+        let mut kept: Vec<(String, usize)> = Vec::new();
+        let mut same: Vec<(usize, usize)> = Vec::new();
+        for (idx, name) in columns.iter().enumerate() {
+            match kept.iter().find(|(kept, _)| kept == name) {
+                Some((_, first)) => same.push((*first, idx)),
+                None => kept.push((name.clone(), idx)),
+            }
+        }
+        if same.is_empty() {
+            return (op, columns);
+        }
+        let filtered = Box::new(FilterOperator::new(op, Box::new(SameValues(same))));
+        let (columns, indices): (Vec<String>, Vec<usize>) = kept.into_iter().unzip();
+        let projections = indices.into_iter().map(ProjectExpr::Column).collect();
+        let schema = derive_rdf_schema(&columns);
+        let op = ProjectOperator::new(filtered, projections, schema);
+        (Box::new(op), columns)
+    }
+
+    /// Plans a property path of any length (`p+`, `p*`, `p?`).
+    fn plan_path_scan(&self, scan: &PathScanOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        use crate::query::planner::common;
+
+        let Some(input) = &scan.input else {
+            return Ok(self.path_scan(scan, None, Vec::new()));
+        };
+        let (entree, columns) = self.plan_operator(input)?;
+        let est_fixe = |bout: &TripleComponent| !matches!(bout, TripleComponent::Variable(_));
+        let est_lie = |bout: &TripleComponent| matches!(bout, TripleComponent::Variable(nom) if columns.contains(nom));
+        let (sujet, objet) = (&scan.subject, &scan.object);
+        // Suivre le chemin depuis chaque ligne, quand elle en dit le départ. Un bout écrit dans
+        // la requête donne le même parcours à toutes : le faire une fois, puis joindre.
+        let par_ligne = if est_fixe(sujet) || est_fixe(objet) {
+            est_fixe(sujet) && est_fixe(objet)
+        } else {
+            est_lie(sujet) || est_lie(objet)
+        };
+        if par_ligne {
+            return Ok(self.path_scan(scan, Some(entree), columns));
+        }
+        let (chemin, du_chemin) = self.path_scan(scan, None, Vec::new());
+        Ok(common::build_inner_join(
+            entree,
+            chemin,
+            &columns,
+            &du_chemin,
+            derive_rdf_schema,
+            None,
+        ))
+    }
+
+    /// The operator that follows a path for each row of `entree`, whose columns are `columns`.
+    fn path_scan(
+        &self,
+        scan: &PathScanOp,
+        entree: Option<Box<dyn Operator>>,
+        mut columns: Vec<String>,
+    ) -> (Box<dyn Operator>, Vec<String>) {
+        let mut bout = |composant: &TripleComponent| {
+            let TripleComponent::Variable(nom) = composant else {
+                return Bout::Fixe(component_to_term(composant).expect("a constant has a term"));
+            };
+            let colonne = columns.iter().position(|c| c == nom).unwrap_or_else(|| {
+                columns.push(nom.clone());
+                columns.len() - 1
+            });
+            Bout::Variable(colonne)
+        };
+        let (sujet, objet) = (bout(&scan.subject), bout(&scan.object));
+        let graphes = match scan.graph.as_ref().map(bout) {
+            None => Graphes::Defaut,
+            Some(Bout::Fixe(nom)) => Graphes::Nomme(term_to_string(&nom)),
+            Some(Bout::Variable(colonne)) => Graphes::Tous(colonne),
+        };
+        let operateur = PathScanOperator {
+            store: Arc::clone(&self.store),
+            transaction: self.transaction_id,
+            chemin: scan.path.clone(),
+            sujet,
+            objet,
+            graphes,
+            entree,
+            colonnes: columns.len(),
+            chunk_size: self.chunk_size,
+            etat: Etat::default(),
+        };
+        (Box::new(operateur), columns)
     }
 
     /// Builds a TriplePattern from a TripleScanOp.
@@ -1056,17 +1155,34 @@ impl RdfPlanner {
             return Err(Error::Internal("Empty UNION".to_string()));
         }
 
-        // For INSERT operations, we execute all operators in sequence
-        let mut operators: Vec<Box<dyn Operator>> = Vec::new();
-        let mut columns = Vec::new();
-
-        for (i, input) in union.inputs.iter().enumerate() {
+        // Each branch binds its own variables. The union has them all, in order of appearance ;
+        // a variable that a branch leaves unbound is NULL there (SPARQL 1.1, section 18.5).
+        let mut columns: Vec<String> = Vec::new();
+        let mut branches = Vec::with_capacity(union.inputs.len());
+        for input in &union.inputs {
             let (op, cols) = self.plan_operator(input)?;
-            operators.push(op);
-            if i == 0 {
-                columns = cols;
+            for name in &cols {
+                if !columns.contains(name) {
+                    columns.push(name.clone());
+                }
             }
+            branches.push((op, cols));
         }
+        let operators: Vec<Box<dyn Operator>> = (branches.into_iter())
+            .map(|(op, cols)| {
+                if cols == columns {
+                    return op;
+                }
+                let projections = (columns.iter())
+                    .map(|name| match cols.iter().position(|c| c == name) {
+                        Some(idx) => ProjectExpr::Column(idx),
+                        None => ProjectExpr::Constant(Value::Null),
+                    })
+                    .collect();
+                let types = vec![LogicalType::Any; columns.len()];
+                Box::new(ProjectOperator::new(op, projections, types)) as Box<dyn Operator>
+            })
+            .collect();
 
         if operators.len() == 1 {
             return Ok((
@@ -2840,6 +2956,16 @@ impl Operator for RdfTripleScanOperator {
 
     fn name(&self) -> &'static str {
         "RdfTripleScan"
+    }
+}
+
+/// Keeps the rows where each pair of columns holds the same value.
+struct SameValues(Vec<(usize, usize)>);
+
+impl Predicate for SameValues {
+    fn evaluate(&self, chunk: &DataChunk, row: usize) -> bool {
+        let value = |idx| chunk.column(idx).and_then(|column| column.get_value(row));
+        (self.0.iter()).all(|(first, second)| value(*first) == value(*second))
     }
 }
 

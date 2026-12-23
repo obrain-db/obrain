@@ -184,6 +184,9 @@ pub enum LogicalOperator {
     /// Scan RDF triples matching a pattern.
     TripleScan(TripleScanOp),
 
+    /// Nodes linked by a property path of any length (`p+`, `p*`, `p?`).
+    PathScan(PathScanOp),
+
     /// Union of multiple result sets.
     Union(UnionOp),
 
@@ -579,6 +582,7 @@ impl LogicalOperator {
             Self::NodeScan(_)
             | Self::EdgeScan(_)
             | Self::TripleScan(_)
+            | Self::PathScan(_)
             | Self::Expand(_)
             | Self::ShortestPath(_)
             | Self::Filter(_)
@@ -657,6 +661,7 @@ impl LogicalOperator {
             Self::NodeScan(op) => op.input.as_deref().into_iter().collect(),
             Self::EdgeScan(op) => op.input.as_deref().into_iter().collect(),
             Self::TripleScan(op) => op.input.as_deref().into_iter().collect(),
+            Self::PathScan(op) => op.input.as_deref().into_iter().collect(),
             Self::CreateNode(op) => op.input.as_deref().into_iter().collect(),
             Self::InsertTriple(op) => op.input.as_deref().into_iter().collect(),
             Self::DeleteTriple(op) => op.input.as_deref().into_iter().collect(),
@@ -786,6 +791,7 @@ impl LogicalOperator {
             | Self::CreatePropertyGraph(_)
             // RDF : des composants de triplet, pas des expressions.
             | Self::TripleScan(_)
+            | Self::PathScan(_)
             | Self::InsertTriple(_)
             | Self::DeleteTriple(_)
             | Self::Modify(_)
@@ -1287,6 +1293,18 @@ impl LogicalOperator {
                     "{indent}TripleScan ({s} {p} {o})",
                     s = fmt_triple_component(&op.subject),
                     p = fmt_triple_component(&op.predicate),
+                    o = fmt_triple_component(&op.object)
+                );
+                if let Some(input) = &op.input {
+                    input.fmt_tree(out, depth + 1);
+                }
+            }
+            Self::PathScan(op) => {
+                let _ = writeln!(
+                    out,
+                    "{indent}PathScan ({s} {p} {o})",
+                    s = fmt_triple_component(&op.subject),
+                    p = op.path,
                     o = fmt_triple_component(&op.object)
                 );
                 if let Some(input) = &op.input {
@@ -1860,6 +1878,80 @@ pub struct TripleScanOp {
     pub graph: Option<TripleComponent>,
     /// Input operator (for chained patterns).
     pub input: Option<Box<LogicalOperator>>,
+}
+
+/// Nodes linked by a property path of any length, followed in the RDF store.
+#[derive(Debug, Clone)]
+pub struct PathScanOp {
+    /// Start of the path (variable name, IRI, or literal).
+    pub subject: TripleComponent,
+    /// The path to follow.
+    pub path: RdfPath,
+    /// End of the path (variable name, IRI, or literal).
+    pub object: TripleComponent,
+    /// Named graph (optional).
+    pub graph: Option<TripleComponent>,
+    /// Rows that may already bind the subject, the object or the graph.
+    pub input: Option<Box<LogicalOperator>>,
+}
+
+/// A SPARQL property path (SPARQL 1.1, section 9.1).
+#[derive(Debug, Clone, PartialEq)]
+pub enum RdfPath {
+    /// `iri`
+    Predicate(String),
+    /// `^path`
+    Inverse(Box<RdfPath>),
+    /// `path1 / path2`
+    Sequence(Vec<RdfPath>),
+    /// `path1 | path2`
+    Alternative(Vec<RdfPath>),
+    /// `!(iri1 | ^iri2)`: any predicate but these. `None`: this direction is not followed.
+    Negated {
+        /// The predicates excluded from subject to object.
+        forward: Option<Vec<String>>,
+        /// The predicates excluded from object to subject.
+        inverse: Option<Vec<String>>,
+    },
+    /// `path?`, `path*` or `path+`.
+    Repeat {
+        /// The path to repeat.
+        path: Box<RdfPath>,
+        /// Whether a node reaches itself in zero steps.
+        zero: bool,
+        /// Whether the path may be followed more than once.
+        many: bool,
+    },
+}
+
+impl std::fmt::Display for RdfPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn join(paths: &[RdfPath], sign: &str) -> String {
+            let paths: Vec<String> = paths.iter().map(ToString::to_string).collect();
+            paths.join(sign)
+        }
+        match self {
+            Self::Predicate(iri) => write!(f, "<{iri}>"),
+            Self::Inverse(path) => write!(f, "^{path}"),
+            Self::Sequence(paths) => write!(f, "({})", join(paths, "/")),
+            Self::Alternative(paths) => write!(f, "({})", join(paths, "|")),
+            Self::Negated { forward, inverse } => {
+                let excluded: Vec<String> = (forward.iter().flatten())
+                    .map(|iri| format!("<{iri}>"))
+                    .chain(inverse.iter().flatten().map(|iri| format!("^<{iri}>")))
+                    .collect();
+                write!(f, "!({})", excluded.join("|"))
+            }
+            Self::Repeat { path, zero, many } => {
+                let sign = match (zero, many) {
+                    (true, true) => "*",
+                    (false, true) => "+",
+                    _ => "?",
+                };
+                write!(f, "{path}{sign}")
+            }
+        }
+    }
 }
 
 /// A component of a triple pattern.
