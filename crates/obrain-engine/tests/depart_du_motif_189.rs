@@ -92,9 +92,9 @@ struct Graphe {
     /// `None` : le nœud n'a pas de `k`.
     k: Vec<Option<i64>>,
     relations: Vec<Relation>,
-    /// Les identifiants de la base.
+    /// Les identifiants de la base, puis ceux d'un nœud supprimé et d'un nœud qui n'a jamais été.
     identifiants: Vec<i64>,
-    /// Le `CREATE` du graphe, pour rejouer un échec.
+    /// Ce qui crée le graphe, pour rejouer un échec.
     creation: String,
     db: ObrainDB,
 }
@@ -135,9 +135,26 @@ impl Graphe {
             let (de, vers, genre, w) = (r.de, r.vers, r.genre, r.w);
             let _ = write!(creation, ", (n{de})-[:{genre} {{w: {w}}}]->(n{vers})");
         }
-        graphe.db.session().execute_cypher(creation).unwrap();
-        let lus = jouer(&graphe.db, "MATCH (n) RETURN n.id, id(n)");
-        graphe.identifiants = lus.iter().map(|ligne| ligne[1].unwrap()).collect();
+        // Un nœud relié, puis supprimé : ni lui ni ses relations ne doivent revenir.
+        let _ = write!(
+            creation,
+            ";\nMATCH (n) WHERE n.id < 2 CREATE (n)-[:R {{w: 1}}]->(:A {{id: 1, k: 1, mort: true}});\n\
+             MATCH (m {{mort: true}}), (n:A) CREATE (m)-[:S {{w: 2}}]->(n)"
+        );
+        let session = graphe.db.session();
+        for instruction in graphe.creation.split(";\n") {
+            session.execute_cypher(instruction).unwrap();
+        }
+        let lire = |requete: &str| -> Vec<i64> {
+            let lues = jouer(&graphe.db, requete);
+            lues.iter().map(|ligne| ligne[1].unwrap()).collect()
+        };
+        graphe.identifiants = lire("MATCH (n) WHERE n.mort IS NULL RETURN n.id, id(n)");
+        let mort = lire("MATCH (n {mort: true}) RETURN n.id, id(n)")[0];
+        let supprimer = "MATCH (n {mort: true}) DETACH DELETE n";
+        session.execute_cypher(supprimer).unwrap();
+        graphe.creation.push_str(&format!(";\n{supprimer}"));
+        graphe.identifiants.extend([mort, mort + 40]);
         graphe
     }
 }
@@ -163,7 +180,7 @@ enum Condition {
     Ou(usize, usize),
     /// `r.w > v`
     Pese(usize, i64),
-    /// `id(x) = 12`, l'identifiant du nœud de ce rang.
+    /// `id(x) = 12`, l'identifiant de ce rang.
     Identifiant(usize, usize),
     /// `x = o`, ou `id(x) = id(o)`, pour un nœud `o` de la ligne.
     Meme(usize, &'static str, bool),
@@ -173,7 +190,7 @@ enum Condition {
     Existe(usize, bool),
     /// `NOT x:A`
     PasA(usize),
-    /// `id(x) IN [a, b, a]`, ou `id(x) >= a AND id(x) < b`, pour les nœuds de ces rangs.
+    /// `id(x) IN [a, b, a]`, ou `id(x) >= a AND id(x) < b`, pour les identifiants de ces rangs.
     Plusieurs(usize, usize, usize, bool),
 }
 
@@ -209,7 +226,7 @@ struct Ligne {
 
 impl Motif {
     fn tirer(alea: &mut Alea, graphe: &Graphe, dehors: &Ligne, longueurs: &[&'static str]) -> Self {
-        let n = graphe.k.len();
+        let (n, identifiants) = (graphe.k.len(), graphe.identifiants.len());
         let mut libres: Vec<&'static str> = dehors.noeuds.iter().map(|(nom, _)| *nom).collect();
         let mut noeuds: Vec<Noeud> = Vec::new();
         let sauts_voulus = 1 + alea.moins_de(3);
@@ -270,7 +287,7 @@ impl Motif {
                     2 => Condition::Parmi(x, alea.moins_de(3) as i64, alea.moins_de(3) as i64),
                     3 => Condition::Avant(x, y),
                     4 => Condition::Ou(x, y),
-                    5 => Condition::Identifiant(x, alea.moins_de(n)),
+                    5 => Condition::Identifiant(x, alea.moins_de(identifiants)),
                     6 if !dehors.noeuds.is_empty() => {
                         let (nom, _) = dehors.noeuds[alea.moins_de(dehors.noeuds.len())];
                         Condition::Meme(x, nom, alea.une_fois_sur(2))
@@ -279,7 +296,7 @@ impl Motif {
                     8 => Condition::Existe(x, !alea.une_fois_sur(3)),
                     9 => Condition::PasA(x),
                     10 => {
-                        let (a, b) = (alea.moins_de(n), alea.moins_de(n));
+                        let (a, b) = (alea.moins_de(identifiants), alea.moins_de(identifiants));
                         Condition::Plusieurs(x, a, b, alea.une_fois_sur(2))
                     }
                     _ if longueurs.len() > 1 => Condition::Avant(y, x),
