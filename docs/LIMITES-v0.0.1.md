@@ -66,6 +66,7 @@ Trois `#[ignore]` dont la raison était périmée (tests verts sur `main` e11bdd
 | Deux `FOREACH` séquentiels dans une requête : le second voit les lignes du premier (6 lignes au lieu de 4). | à trancher en V1-IGNORES | `obrain-engine/tests/spec_compliance.rs` : `gql_foreach_multiple_in_query` |
 | `t9_planner_rewrite_correctness::row_correctness_single_direction_no_peer_label` compare le planificateur à une référence lente sur un **jeu de données local** (store PO d'une machine de développement) : rouge hors de cette machine, non reproductible. | mesurée (2026-11-01) | `#[ignore]`, à réécrire sur une fixture |
 | Cypher, SPARQL, Gremlin, GraphQL, SQL/PGQ : derrière des features non activées par défaut, non couverts par la CI par défaut. | mesurée (ci.yml) | job `features` (compilation seule) |
+| SPARQL refuse, par une erreur, ce qu'il ne sait pas jouer : `FROM`, `SERVICE`, `WITH`, `USING`, `GRAPH ?g` dans un gabarit, les paramètres. Un décimal se calcule en double. `ASK` rend une ligne ou aucune, pas un booléen. | verrouillée | `obrain-engine/tests/sparql_termes_574.rs` : `ce_qui_n_est_pas_pris_en_charge_est_refuse`, `un_parametre_du_nom_d_une_variable_est_refuse`, `ask_rend_une_ligne_et_un_decimal_se_calcule_en_double` |
 
 ## Plateformes
 

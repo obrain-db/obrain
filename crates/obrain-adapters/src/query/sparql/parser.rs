@@ -13,6 +13,8 @@ pub struct Parser<'a> {
     current: Token,
     /// Source string for error reporting.
     source: &'a str,
+    /// The prefixes that the query declares.
+    prefixes: Vec<String>,
     /// Counter for generating unique blank node labels (RDF collections, `[ … ]`).
     collection_counter: u32,
     /// Profondeur de récursion courante des expressions (garde de pile).
@@ -29,6 +31,7 @@ impl<'a> Parser<'a> {
             lexer,
             current,
             source,
+            prefixes: Vec::new(),
             collection_counter: 0,
         }
     }
@@ -91,6 +94,7 @@ impl<'a> Parser<'a> {
             };
 
             let namespace = self.expect_iri()?;
+            self.prefixes.push(prefix.clone());
             prefixes.push(PrefixDeclaration { prefix, namespace });
         }
         Ok(prefixes)
@@ -2171,6 +2175,11 @@ impl<'a> Parser<'a> {
             return Err(self.error("expected prefixed name"));
         }
         let text = self.current.text.clone();
+        // Un nom au préfixe inconnu ne désigne rien : la requête ne trouvait rien, sans erreur.
+        let prefix = text.split(':').next().unwrap_or_default();
+        if !self.prefixes.iter().any(|known| known == prefix) {
+            return Err(self.error(&format!("prefix '{prefix}:' is not declared")));
+        }
         self.advance();
         // For now, store as-is; resolution happens during binding
         Ok(Iri::new(text))
@@ -2422,7 +2431,8 @@ mod tests {
 
     #[test]
     fn test_property_path() {
-        let query = parse("SELECT ?x WHERE { ?x foaf:knows+ ?y }").unwrap();
+        let query =
+            parse("PREFIX foaf: <http://f/> SELECT ?x WHERE { ?x foaf:knows+ ?y }").unwrap();
         assert!(matches!(query.query_form, QueryForm::Select(_)));
     }
 
@@ -2435,7 +2445,8 @@ mod tests {
 
     #[test]
     fn test_literal_with_datatype() {
-        let query = parse(r#"SELECT ?x WHERE { ?x ?y "42"^^xsd:integer }"#).unwrap();
+        let query = r#"PREFIX xsd: <http://x#> SELECT ?x WHERE { ?x ?y "42"^^xsd:integer }"#;
+        let query = parse(query).unwrap();
         assert!(matches!(query.query_form, QueryForm::Select(_)));
     }
 

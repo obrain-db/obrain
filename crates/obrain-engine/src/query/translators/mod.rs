@@ -15,6 +15,8 @@ pub mod gql;
 pub mod cypher;
 
 #[cfg(feature = "sparql")]
+mod iri;
+#[cfg(feature = "sparql")]
 pub mod sparql;
 
 #[cfg(feature = "gremlin")]

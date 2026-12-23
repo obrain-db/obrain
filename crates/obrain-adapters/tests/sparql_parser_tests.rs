@@ -286,6 +286,23 @@ mod tests {
         assert!(inconnue.unwrap_err().to_string().contains("FOO"));
     }
 
+    /// Un nom au préfixe inconnu ne désignait rien : la requête ne trouvait rien, sans erreur.
+    #[test]
+    fn un_prefixe_inconnu_est_une_erreur() {
+        for requete in [
+            "SELECT * WHERE { ?x foaf:name ?n }",
+            "PREFIX foaf: <http://f/> SELECT * WHERE { ?x :name ?n }",
+            "SELECT * WHERE { ?x ?p '1'^^xsd:integer }",
+            "INSERT DATA { <http://e/a> ex:n 1 }",
+        ] {
+            let erreur = sparql::parse(requete).unwrap_err().to_string();
+            assert!(erreur.contains("is not declared"), "{requete} : {erreur}");
+        }
+        let declares = "PREFIX : <http://e/> PREFIX foaf: <http://f/>
+                        SELECT * WHERE { ?x foaf:name :n }";
+        assert!(sparql::parse(declares).is_ok());
+    }
+
     /// Un `FILTER` seul entre accolades ne porte que sur elles.
     #[test]
     fn un_groupe_dans_un_groupe_garde_ses_accolades() {

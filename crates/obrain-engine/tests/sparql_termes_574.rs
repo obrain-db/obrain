@@ -848,6 +848,66 @@ fn les_fonctions_de_la_norme() {
     }
 }
 
+/// `BASE` était lu, puis ignoré : `<a>` ne désignait rien.
+#[test]
+fn un_iri_relatif_part_de_la_base() {
+    let db = base(TROIS);
+    let session = db.session();
+    for (requete, attendue) in [
+        (
+            "BASE <http://e/x/y> SELECT ?v WHERE { <../a> <../n> ?v }",
+            5,
+        ),
+        (
+            "BASE <http://e/> PREFIX p: <> SELECT ?v WHERE { p:b <n> ?v }",
+            7,
+        ),
+        (
+            "BASE <http://e/> SELECT ?v WHERE { ?x <n> ?v FILTER(?x = <c>) }",
+            10,
+        ),
+    ] {
+        let rendues = session.execute_sparql(requete).unwrap().rows;
+        assert_eq!(rendues, [[Value::Int64(attendue)]], "{requete}");
+    }
+}
+
+/// SPARQL n'a pas de paramètres : une valeur donnée pour `$v` était ignorée, sans erreur.
+#[test]
+fn un_parametre_du_nom_d_une_variable_est_refuse() {
+    let db = base(TROIS);
+    let session = db.session();
+    let jouer = |requete: &str, nom: &str| {
+        let params = std::collections::HashMap::from([(nom.to_string(), Value::Int64(5))]);
+        let directe = session.execute_sparql_with_params(requete, params.clone());
+        let nommee = session.execute_language(requete, "sparql", Some(params));
+        assert_eq!(directe.is_ok(), nommee.is_ok(), "{requete}");
+        directe.map(|resultat| resultat.rows.len())
+    };
+    let requete = "SELECT ?x WHERE { ?x <http://e/n> ?v FILTER(?v = $seuil) }";
+    let erreur = jouer(requete, "seuil").unwrap_err().to_string();
+    assert!(erreur.contains("$seuil est la variable ?seuil"), "{erreur}");
+    assert!(jouer(requete, "v").is_err());
+    let requete = "SELECT ?x WHERE { ?x <http://e/n> ?v }";
+    assert_eq!(jouer(requete, "autre").unwrap(), 3);
+}
+
+/// Deux limites, écrites dans `docs/LIMITES-v0.0.1.md`.
+#[test]
+fn ask_rend_une_ligne_et_un_decimal_se_calcule_en_double() {
+    let db = base(TROIS);
+    assert_eq!(lignes(&db, "ASK { ?x :n 5 }").len(), 1);
+    assert_eq!(lignes(&db, "ASK { ?x :n ?v }").len(), 1);
+    assert_eq!(lignes(&db, "ASK { ?x :n 6 }").len(), 0);
+    verifier(
+        &db,
+        &[(
+            "SELECT (0.1 + 0.2 AS ?s) WHERE { }",
+            &["0.30000000000000004"],
+        )],
+    );
+}
+
 /// Une forme que la base ne sait pas jouer est une erreur, plus une fausse réponse.
 #[test]
 fn ce_qui_n_est_pas_pris_en_charge_est_refuse() {
@@ -864,6 +924,7 @@ fn ce_qui_n_est_pas_pris_en_charge_est_refuse() {
         ("SELECT ?x WHERE { ?x :n ?v FILTER(:f(?v)) }", "http://e/f"),
         ("SELECT (xsd:byte(5) AS ?b) WHERE { }", "XMLSchema#byte"),
         ("SELECT (FOO(1) AS ?b) WHERE { }", "FOO"),
+        ("SELECT ?x WHERE { ?x inconnu:n ?v }", "inconnu:"),
         ("SELECT (STRLEN('a', 'b') AS ?b) WHERE { }", "2 argument(s)"),
         (
             "SELECT (REGEX('a', '(') AS ?b) WHERE { }",

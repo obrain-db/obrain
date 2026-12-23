@@ -230,9 +230,13 @@ impl Session {
 
     /// Executes a SPARQL query with parameters.
     ///
+    /// SPARQL has none : `$v` is the variable `?v`. A parameter with the name of a variable of the
+    /// query is refused, and any other one is ignored.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the query fails to parse or execute.
+    /// Returns an error if the query fails to parse or execute, or if a parameter has the name of
+    /// one of its variables.
     #[cfg(feature = "sparql")]
     pub fn execute_sparql_with_params(
         &self,
@@ -240,15 +244,14 @@ impl Session {
         params: std::collections::HashMap<String, Value>,
     ) -> Result<QueryResult> {
         use crate::query::{
-            Executor, optimizer::Optimizer, planner::rdf::RdfPlanner, processor::substitute_params,
-            translators::sparql,
+            Executor, optimizer::Optimizer, planner::rdf::RdfPlanner, translators::sparql,
         };
 
         #[cfg(all(feature = "metrics", not(target_arch = "wasm32")))]
         let start_time = Instant::now();
 
-        let mut logical_plan = sparql::translate(query)?;
-        substitute_params(&mut logical_plan, &params)?;
+        let logical_plan = sparql::translate(query)?;
+        sparql::refuser_les_parametres(query, &params)?;
 
         // Aucune règle d'un plan RDF ne lit de statistiques. Les calculer relisait toute la base
         // à chaque requête.

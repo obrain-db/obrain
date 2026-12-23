@@ -50,6 +50,31 @@ pub fn translate(query: &str) -> Result<LogicalPlan> {
     Ok(plan)
 }
 
+/// Refuse une valeur donnée pour une variable de `query`.
+///
+/// SPARQL n'a pas de paramètres : `$v` et `?v` y sont la même variable. La valeur était ignorée,
+/// sans erreur.
+pub(crate) fn refuser_les_parametres(
+    query: &str,
+    params: &crate::query::processor::QueryParams,
+) -> Result<()> {
+    let mut lexer = sparql::Lexer::new(query);
+    loop {
+        let jeton = lexer.next_token();
+        match jeton.kind {
+            sparql::TokenKind::Eof => return Ok(()),
+            sparql::TokenKind::Variable if params.contains_key(&jeton.text[1..]) => {
+                let nom = &jeton.text[1..];
+                return Err(erreur(format!(
+                    "${nom} est la variable ?{nom} : SPARQL n'a pas de paramètres, et la valeur \
+                     donnée serait ignorée. L'écrire dans la requête"
+                )));
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Translator from SPARQL AST to LogicalPlan.
 struct SparqlTranslator {
     /// Prefix mappings for IRI resolution.
@@ -187,8 +212,8 @@ impl SparqlTranslator {
         }
 
         for prefix in &query.prefixes {
-            self.prefixes
-                .insert(prefix.prefix.clone(), prefix.namespace.as_str().to_string());
+            let namespace = self.depuis_la_base(prefix.namespace.as_str());
+            self.prefixes.insert(prefix.prefix.clone(), namespace);
         }
 
         // Translate query form
@@ -1666,8 +1691,15 @@ impl SparqlTranslator {
             }
         }
 
-        // Return as-is if no prefix match or already a full IRI
-        iri_str.to_string()
+        self.depuis_la_base(iri_str)
+    }
+
+    /// L'IRI que désigne `reference`, d'après le `BASE` de la requête.
+    fn depuis_la_base(&self, reference: &str) -> String {
+        match &self.base {
+            Some(base) => super::iri::resoudre(base, reference),
+            None => reference.to_string(),
+        }
     }
 
     /// Le littéral que la requête écrit, avec son type et sa langue.

@@ -636,6 +636,31 @@ neuves du motif. `MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b) WHERE a.city = 'NYC'`
   textes, sauf ceux qui ont été réécrits depuis une lecture faussée.
 - **Ajouté** : les échappements `\uXXXX`, `\UXXXXXXXX`, `\b`, `\f` et `\'` de N-Triples se lisent.
 
+### SPARQL compare, trie, calcule et écrit de vrais termes (obrain#574)
+
+- **Corrigé** : une colonne ne gardait que le texte d'un terme. Un nombre se compare et se trie
+  comme un nombre, une date comme une date. `MAX`, `IN`, `LANG`, `DATATYPE` et `YEAR` répondent
+  juste. `INSERT DATA`, `INSERT … WHERE` et `CONSTRUCT` gardent la langue et le type.
+- **Corrigé** : une colonne calculée d'un `SELECT` sort. `BIND`, `OPTIONAL` et `MINUS` se jouent
+  dans l'ordre du texte, et un `FILTER` porte sur son groupe entier. `EXISTS` et le `FILTER` d'un
+  `OPTIONAL` lisent la ligne. Une variable sans valeur s'accorde avec toutes.
+- **Corrigé** : `CONSTRUCT` et `DESCRIBE` rendent des triplets, en trois colonnes `subject`,
+  `predicate` et `object`. `DELETE WHERE` retire tous les triplets de son motif, et pas seulement
+  ceux du premier. `BASE` s'applique.
+- **Changement visible, résultats** : un entier, un booléen, un double et une date sortent comme
+  tels, et non plus en texte. Un décimal sort en double s'il y tient, sinon en texte. `7 / 2`
+  vaut 3,5 et `SUM` d'entiers est un entier. Dans un tri, une variable sans valeur passe la
+  première.
+- **Changement visible** : `GRAPH ?g` ne lit plus le graphe par défaut, qui n'a pas de nom.
+- **Changement visible, erreurs nouvelles** : ces formes rendaient une fausse réponse, ou rien.
+  `FROM`, `SERVICE`, une fonction inconnue, `BNODE("x")`, un préfixe non déclaré, une variable
+  qui n'est ni une clé du `GROUP BY` ni dans un agrégat, une variable dans un `… DATA`, un
+  paramètre du nom d'une variable (SPARQL n'en a pas).
+- **Données déjà écrites** : un littéral que `INSERT DATA` a écrit sans son type ni sa langue
+  reste ainsi. Le réécrire le corrige.
+- **Plus rapide** : chaque requête relisait toute la base, pour des statistiques que rien
+  n'utilisait. Sur 70 000 triplets, quinze requêtes simples passent de 140 à 290 ms à 5 à 52 ms.
+
 ### Atomicité des propriétés sous `kill -9` (obrain#164)
 
 - Un `SET` / `REMOVE` sur un nœud ou une arête EXISTANT, fait dans une
