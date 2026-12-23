@@ -360,6 +360,28 @@ ligne *n* fois, une liste vide la faisait disparaître avec les écritures suiva
 - Le moteur refuse les mises à jour SPARQL avec `WITH <g>`, `USING` ou un graphe variable dans un gabarit. Il refuse aussi `CREATE GRAPH`, `DROP` et `CLEAR ALL` en transaction explicite. Pour `COPY`, `MOVE` et `ADD`, la source et la destination doivent être sans changements en attente (#520).
 - Après une erreur d'écriture ou de synchronisation, le journal abandonne les octets encore en tampon et refuse toute écriture jusqu'à la réouverture. Les octets déjà transmis au système peuvent avoir atteint le disque (#520).
 
+### Une sous-requête lit la ligne qui la joue (obrain#525)
+
+`EXISTS { … }`, `COUNT { … }` et une compréhension de motif étaient traduits seuls. Une
+variable externe que leur motif ne lie pas y valait NULL : `MATCH (a:A), (c:C) WHERE
+EXISTS { MATCH (a)-[:R]->(b) WHERE b.x = c.x }` ne trouvait rien, sans erreur.
+
+- **Corrigé, Cypher et GQL** : une sous-requête qui lit une telle variable part de la
+  ligne externe, dans un `WHERE`, un `WITH` ou un `RETURN`, emboîtée ou non. Une
+  compréhension dont plusieurs nœuds viennent de la ligne n'est plus refusée (#368). Un
+  motif qui finit sur un nœud de la ligne (`(c)-[:R]->(a)`) en repart à rebours : il ne
+  balaie pas tous les `c` à chaque ligne.
+- **Corrigé, optimiseur** : un `WHERE` à sous-requête reste au-dessus de la clause qui lie
+  ses variables (`MATCH (a)-[:R]->(b) WHERE EXISTS { (b)-[:S]->() }`).
+- **Corrigé, planificateur** : `WHERE COUNT { … }` confondait deux lignes externes
+  identiques. Une propriété de motif qui vient de la ligne (`MATCH (a)-[:R]->(b {x: c.x})`,
+  `a` et `c` déjà liés) trouve ses nœuds.
+- **Changement visible** : sur une variable NULL, `EXISTS { (b)-->() }` vaut faux et `COUNT`
+  vaut 0, comme pour tout autre motif ; ils valaient NULL, et `NOT EXISTS` perdait la ligne.
+- **Changement visible** : une compréhension de motif ne passe plus deux fois par la même
+  relation, comme un `MATCH` (#182).
+- **Reste ouvert** : `VALUE { … }` de GQL (#525).
+
 ### Atomicité des propriétés sous `kill -9` (obrain#164)
 
 - Un `SET` / `REMOVE` sur un nœud ou une arête EXISTANT, fait dans une

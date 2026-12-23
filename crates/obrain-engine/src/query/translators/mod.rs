@@ -4,6 +4,7 @@
 //! (GQL, Cypher, SPARQL, etc.) into the shared [`LogicalPlan`](crate::query::plan::LogicalPlan) IR.
 
 pub(crate) mod common;
+pub(crate) mod sous_requetes;
 
 pub mod gql;
 
