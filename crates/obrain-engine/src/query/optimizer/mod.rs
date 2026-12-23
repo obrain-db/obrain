@@ -26,6 +26,7 @@ use crate::query::plan::{
     MultiWayJoinOp, UnaryOp,
 };
 use crate::query::translators::common::{variable_porteuse, visible_variables};
+use crate::query::translators::sous_requetes::{lies_par_les_sous_requetes, noms_cites_par};
 use obrain_common::utils::error::Result;
 use std::collections::HashSet;
 
@@ -935,9 +936,14 @@ impl Optimizer {
 
             // Can push through Join to left/right side based on variables used
             LogicalOperator::Join(mut join) => {
-                let predicate_vars = self.extract_variables(&predicate);
+                let mut predicate_vars = self.extract_variables(&predicate);
                 let left_vars = self.collect_output_variables(&join.left);
                 let right_vars = self.collect_output_variables(&join.right);
+                // Ce que seule une sous-requête du prédicat lie n'est à chercher d'aucun côté.
+                let internes = lies_par_les_sous_requetes(&predicate);
+                predicate_vars.retain(|v| {
+                    left_vars.contains(v) || right_vars.contains(v) || !internes.contains(v)
+                });
 
                 // (obrain#528) Un côté reçoit le filtre s'il lie TOUTES ses variables, et
                 // l'autre aucune. « Au moins une » ne suffit pas : une variable dont on ne
@@ -1352,13 +1358,14 @@ impl Optimizer {
                 Self::collect_variables(list_expr, vars);
                 Self::collect_variables(predicate, vars);
             }
+            // Une sous-requête lit la ligne : son filtre ne passe pas sous la clause qui
+            // lie une de ses variables (obrain#525). Ses variables à elle n'y sont pas,
+            // les compter est sans effet.
             LogicalExpression::ExistsSubquery(_)
             | LogicalExpression::CountSubquery(_)
-            | LogicalExpression::ValueSubquery(_) => {
-                // Subqueries have their own variable scope
-            }
-            LogicalExpression::PatternComprehension { projection, .. } => {
-                Self::collect_variables(projection, vars);
+            | LogicalExpression::ValueSubquery(_)
+            | LogicalExpression::PatternComprehension { .. } => {
+                noms_cites_par(expr, vars);
             }
             LogicalExpression::MapProjection { base, entries } => {
                 vars.insert(base.clone());
@@ -1576,8 +1583,8 @@ mod tests {
         panic!("Expected Return -> Filter -> Expand -> NodeScan structure");
     }
 
-    /// (obrain#528) Jointure de `gauche` et d'un scan de `d`, sous un filtre `u = d.x`.
-    fn jointure_filtree(gauche: LogicalOperator) -> LogicalOperator {
+    /// (obrain#528) Jointure de `gauche` et d'un scan de `d`, sous un filtre.
+    fn jointure_filtree(gauche: LogicalOperator, predicate: LogicalExpression) -> LogicalOperator {
         let scan_d = LogicalOperator::NodeScan(NodeScanOp {
             variable: "d".to_string(),
             label: None,
@@ -1585,14 +1592,7 @@ mod tests {
             pushdown_hint: None,
         });
         let filtre = LogicalOperator::Filter(FilterOp {
-            predicate: LogicalExpression::Binary {
-                left: Box::new(LogicalExpression::Variable("u".to_string())),
-                op: BinaryOp::Eq,
-                right: Box::new(LogicalExpression::Property {
-                    variable: "d".to_string(),
-                    property: "x".to_string(),
-                }),
-            },
+            predicate,
             pushdown_hint: None,
             input: Box::new(LogicalOperator::Join(JoinOp {
                 left: Box::new(gauche),
@@ -1616,11 +1616,43 @@ mod tests {
             input: Box::new(LogicalOperator::Empty),
         });
         for gauche in [deroule, LogicalOperator::Empty] {
-            let LogicalOperator::Filter(filtre) = jointure_filtree(gauche) else {
+            let predicat = LogicalExpression::Binary {
+                left: Box::new(LogicalExpression::Variable("u".to_string())),
+                op: BinaryOp::Eq,
+                right: Box::new(LogicalExpression::Property {
+                    variable: "d".to_string(),
+                    property: "x".to_string(),
+                }),
+            };
+            let LogicalOperator::Filter(filtre) = jointure_filtree(gauche, predicat) else {
                 panic!("le filtre est descendu d'un côté");
             };
             assert!(matches!(*filtre.input, LogicalOperator::Join(_)));
         }
+    }
+
+    /// Un `EXISTS` qui ne lit que `d` descend du côté de `d` : `z` et `y`, que ses motifs
+    /// lient, ne sont qu'à lui (obrain#525). Celui qui lit aussi `u` reste sur la jointure.
+    #[cfg(feature = "cypher")]
+    #[test]
+    fn un_exists_descend_du_cote_du_noeud_qu_il_lit() {
+        let descend = |condition: &str| {
+            let requete = format!(
+                "MATCH (d) WHERE EXISTS {{ MATCH (d)-->(z) WHERE EXISTS {{ (z)-->(y) }} \
+                 AND {condition} }} RETURN d"
+            );
+            let plan = crate::query::translators::cypher::translate(&requete).unwrap();
+            let LogicalOperator::Return(retour) = plan.root else {
+                panic!("la racine n'est pas un `Return`");
+            };
+            let LogicalOperator::Filter(filtre) = *retour.input else {
+                panic!("le `WHERE` n'est pas un `Filter`");
+            };
+            let jointure = jointure_filtree(LogicalOperator::Empty, filtre.predicate);
+            matches!(jointure, LogicalOperator::Join(_))
+        };
+        assert!(descend("z.x = 1"));
+        assert!(!descend("z.x = u"));
     }
 
     #[test]

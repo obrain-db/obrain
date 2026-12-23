@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::query::plan::{
     AggregateFunction, AggregateOp, ApplyOp, BinaryOp, CountExpr, DistinctOp, FilterOp, LeftJoinOp,
-    LimitOp, LogicalExpression, LogicalOperator, ParameterScanOp, ReturnItem, ReturnOp, SkipOp,
-    SortKey, SortOp,
+    LimitOp, ListPredicateKind, LogicalExpression, LogicalOperator, ParameterScanOp, ReturnItem,
+    ReturnOp, SkipOp, SortKey, SortOp,
 };
 use obrain_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
 use obrain_core::execution::operators::AggregateSemantics;
@@ -151,10 +151,6 @@ impl VarGen {
     }
 }
 
-/// Combines a non-empty vector of predicates into a single AND expression.
-///
-/// Returns an error if the input is empty. Used by `build_property_predicate`
-/// in multiple translators.
 /// Une clause MATCH a-t-elle au moins une paire de relations à confronter
 /// pour l'unicité (#182) ? Les filtres posés sont : relation simple contre
 /// relation simple, et relation simple contre chaque arête d'une relation à
@@ -166,6 +162,48 @@ pub(crate) fn unicite_a_confronter(simples: &[String], longues: &[String]) -> bo
     simples.len() >= 2 || (!simples.is_empty() && !longues.is_empty())
 }
 
+/// Garde les lignes où les relations d'une clause sont deux à deux distinctes (#182) :
+/// `simples`, à un saut, entre elles, puis contre chaque arête des `longues`, de longueur
+/// variable (`all(x IN L WHERE x <> r)`). `nom_neuf` donne la variable de ces listes.
+pub(crate) fn distinguer_relations(
+    plan: LogicalOperator,
+    simples: &[String],
+    longues: &[String],
+    nom_neuf: &dyn Fn() -> String,
+) -> LogicalOperator {
+    let variable = |nom: &str| Box::new(LogicalExpression::Variable(nom.to_string()));
+    let differentes = |gauche: &str, droite: &str| LogicalExpression::Binary {
+        left: variable(gauche),
+        op: BinaryOp::Ne,
+        right: variable(droite),
+    };
+    let mut differences = Vec::new();
+    for (rang, relation) in simples.iter().enumerate() {
+        let autres = simples[rang + 1..].iter();
+        differences.extend(autres.map(|autre| differentes(relation, autre)));
+    }
+    for relation in simples {
+        for longue in longues {
+            let element = nom_neuf();
+            differences.push(LogicalExpression::ListPredicate {
+                kind: ListPredicateKind::All,
+                list_expr: variable(longue),
+                predicate: Box::new(differentes(&element, relation)),
+                variable: element,
+            });
+        }
+    }
+    match combine_with_and(differences) {
+        Ok(predicat) => wrap_filter(plan, predicat),
+        // Aucune paire.
+        Err(_) => plan,
+    }
+}
+
+/// Combines a non-empty vector of predicates into a single AND expression.
+///
+/// Returns an error if the input is empty. Used by `build_property_predicate`
+/// in multiple translators.
 pub(crate) fn combine_with_and(predicates: Vec<LogicalExpression>) -> Result<LogicalExpression> {
     predicates
         .into_iter()

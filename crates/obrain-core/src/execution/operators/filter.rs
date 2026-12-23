@@ -2287,6 +2287,11 @@ impl ExpressionPredicate {
                 // Get the start node (local NodeId, or remote Map — V2)
                 let col_idx = *self.variable_columns.get(start_var)?;
                 let col = chunk.column(col_idx)?;
+                // Un nœud NULL (`OPTIONAL MATCH` sans correspondance) n'a aucune
+                // relation : le motif ne trouve rien (obrain#525).
+                if col.is_null(row) {
+                    return Some(Value::Bool(false));
+                }
                 let (src_store, start_node_id) = self.subquery_source(col, row)?;
 
                 // Check if any matching edges exist
@@ -2329,6 +2334,9 @@ impl ExpressionPredicate {
             } => {
                 let col_idx = *self.variable_columns.get(start_var)?;
                 let col = chunk.column(col_idx)?;
+                if col.is_null(row) {
+                    return Some(Value::Int64(0));
+                }
                 let (src_store, start_node_id) = self.subquery_source(col, row)?;
 
                 let count = src_store

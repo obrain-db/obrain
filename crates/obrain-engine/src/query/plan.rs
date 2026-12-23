@@ -684,6 +684,87 @@ impl LogicalOperator {
         }
     }
 
+    /// Les expressions que porte cet opérateur, PRIS SEUL.
+    ///
+    /// Sans bras « autre » : une variante ajoutée ne compile pas sans dire les siennes.
+    /// `expressions_ne_ment_pas` vérifie qu'aucun champ n'est oublié.
+    pub(crate) fn expressions(&self) -> Vec<&LogicalExpression> {
+        fn valeurs(
+            cles: &[(String, LogicalExpression)],
+        ) -> impl Iterator<Item = &LogicalExpression> {
+            cles.iter().map(|(_, valeur)| valeur)
+        }
+        fn cotes(conditions: &[JoinCondition]) -> impl Iterator<Item = &LogicalExpression> {
+            conditions.iter().flat_map(|c| [&c.left, &c.right])
+        }
+        match self {
+            Self::Filter(op) => vec![&op.predicate],
+            Self::Unwind(op) => vec![&op.expression],
+            Self::Bind(op) => vec![&op.expression],
+            Self::Project(op) => op.projections.iter().map(|p| &p.expression).collect(),
+            Self::Return(op) => op.items.iter().map(|item| &item.expression).collect(),
+            Self::Sort(op) => op.keys.iter().map(|cle| &cle.expression).collect(),
+            Self::Aggregate(op) => (op.group_by.iter())
+                .chain(
+                    (op.aggregates.iter()).flat_map(|a| a.expression.iter().chain(&a.expression2)),
+                )
+                .chain(&op.having)
+                .collect(),
+            Self::Join(op) => cotes(&op.conditions).collect(),
+            Self::MultiWayJoin(op) => cotes(&op.conditions).collect(),
+            Self::LeftJoin(op) => op.condition.iter().collect(),
+            Self::CreateNode(op) => valeurs(&op.properties).collect(),
+            Self::CreateEdge(op) => valeurs(&op.properties).collect(),
+            Self::SetProperty(op) => valeurs(&op.properties).collect(),
+            Self::Merge(op) => valeurs(&op.match_properties)
+                .chain(valeurs(&op.on_create))
+                .chain(valeurs(&op.on_match))
+                .collect(),
+            Self::MergeRelationship(op) => valeurs(&op.match_properties)
+                .chain(valeurs(&op.on_create))
+                .chain(valeurs(&op.on_match))
+                .collect(),
+            Self::CallProcedure(op) => op.arguments.iter().collect(),
+
+            Self::NodeScan(_)
+            | Self::EdgeScan(_)
+            | Self::Expand(_)
+            | Self::ShortestPath(_)
+            | Self::ParameterScan(_)
+            | Self::Limit(_)
+            | Self::Skip(_)
+            | Self::Distinct(_)
+            | Self::MapCollect(_)
+            | Self::HorizontalAggregate(_)
+            | Self::AntiJoin(_)
+            | Self::Union(_)
+            | Self::Except(_)
+            | Self::Intersect(_)
+            | Self::Otherwise(_)
+            | Self::Apply(_)
+            | Self::Empty
+            | Self::CreateExternalEdge(_)
+            | Self::DeleteNode(_)
+            | Self::DeleteEdge(_)
+            | Self::AddLabel(_)
+            | Self::RemoveLabel(_)
+            | Self::LoadData(_)
+            | Self::CreatePropertyGraph(_)
+            // RDF : des composants de triplet, pas des expressions.
+            | Self::TripleScan(_)
+            | Self::InsertTriple(_)
+            | Self::DeleteTriple(_)
+            | Self::Modify(_)
+            | Self::ClearGraph(_)
+            | Self::CreateGraph(_)
+            | Self::DropGraph(_)
+            | Self::LoadGraph(_)
+            | Self::CopyGraph(_)
+            | Self::MoveGraph(_)
+            | Self::AddGraph(_) => Vec::new(),
+        }
+    }
+
     /// Returns a compact display label for this operator, used in PROFILE output.
     #[must_use]
     pub fn display_label(&self) -> String {
@@ -2391,6 +2472,114 @@ pub enum LogicalExpression {
     },
 }
 
+impl LogicalExpression {
+    /// Ses sous-expressions directes qui se calculent une fois, sur la ligne.
+    ///
+    /// Celles qui se calculent pour chaque élément d'une liste (le filtre et le résultat
+    /// d'une compréhension) n'en sont pas : elles lisent une variable que la ligne n'a pas.
+    /// Le corps d'une sous-requête non plus.
+    pub(crate) fn sur_la_ligne(&self) -> Vec<&LogicalExpression> {
+        match self {
+            Self::Binary { left, right, .. } => vec![&**left, &**right],
+            Self::Unary { operand, .. } => vec![&**operand],
+            Self::FunctionCall { args, .. } => args.iter().collect(),
+            Self::List(elements) => elements.iter().collect(),
+            Self::Map(champs) => champs.iter().map(|(_, valeur)| valeur).collect(),
+            Self::IndexAccess { base, index } => vec![&**base, &**index],
+            Self::SliceAccess { base, start, end } => std::iter::once(&**base)
+                .chain(start.as_deref())
+                .chain(end.as_deref())
+                .collect(),
+            Self::Case {
+                operand,
+                when_clauses,
+                else_clause,
+            } => operand
+                .as_deref()
+                .into_iter()
+                .chain(
+                    when_clauses
+                        .iter()
+                        .flat_map(|(quand, alors)| [quand, alors]),
+                )
+                .chain(else_clause.as_deref())
+                .collect(),
+            Self::ListComprehension { list_expr, .. } => vec![&**list_expr],
+            Self::ListPredicate { list_expr, .. } => vec![&**list_expr],
+            Self::Reduce { initial, list, .. } => vec![&**initial, &**list],
+            Self::MapProjection { entries, .. } => entries
+                .iter()
+                .filter_map(|entree| match entree {
+                    MapProjectionEntry::LiteralEntry(_, valeur) => Some(valeur),
+                    _ => None,
+                })
+                .collect(),
+            Self::Literal(_)
+            | Self::Variable(_)
+            | Self::Property { .. }
+            | Self::Parameter(_)
+            | Self::Labels(_)
+            | Self::Type(_)
+            | Self::Id(_)
+            | Self::ExistsSubquery(_)
+            | Self::CountSubquery(_)
+            | Self::ValueSubquery(_)
+            | Self::PatternComprehension { .. } => Vec::new(),
+        }
+    }
+
+    /// Les mêmes que [`Self::sur_la_ligne`], dans le même ordre, à modifier.
+    pub(crate) fn sur_la_ligne_mut(&mut self) -> Vec<&mut LogicalExpression> {
+        match self {
+            Self::Binary { left, right, .. } => vec![&mut **left, &mut **right],
+            Self::Unary { operand, .. } => vec![&mut **operand],
+            Self::FunctionCall { args, .. } => args.iter_mut().collect(),
+            Self::List(elements) => elements.iter_mut().collect(),
+            Self::Map(champs) => champs.iter_mut().map(|(_, valeur)| valeur).collect(),
+            Self::IndexAccess { base, index } => vec![&mut **base, &mut **index],
+            Self::SliceAccess { base, start, end } => std::iter::once(&mut **base)
+                .chain(start.as_deref_mut())
+                .chain(end.as_deref_mut())
+                .collect(),
+            Self::Case {
+                operand,
+                when_clauses,
+                else_clause,
+            } => operand
+                .as_deref_mut()
+                .into_iter()
+                .chain(
+                    when_clauses
+                        .iter_mut()
+                        .flat_map(|(quand, alors)| [quand, alors]),
+                )
+                .chain(else_clause.as_deref_mut())
+                .collect(),
+            Self::ListComprehension { list_expr, .. } => vec![&mut **list_expr],
+            Self::ListPredicate { list_expr, .. } => vec![&mut **list_expr],
+            Self::Reduce { initial, list, .. } => vec![&mut **initial, &mut **list],
+            Self::MapProjection { entries, .. } => entries
+                .iter_mut()
+                .filter_map(|entree| match entree {
+                    MapProjectionEntry::LiteralEntry(_, valeur) => Some(valeur),
+                    _ => None,
+                })
+                .collect(),
+            Self::Literal(_)
+            | Self::Variable(_)
+            | Self::Property { .. }
+            | Self::Parameter(_)
+            | Self::Labels(_)
+            | Self::Type(_)
+            | Self::Id(_)
+            | Self::ExistsSubquery(_)
+            | Self::CountSubquery(_)
+            | Self::ValueSubquery(_)
+            | Self::PatternComprehension { .. } => Vec::new(),
+        }
+    }
+}
+
 /// An entry in a map projection.
 #[derive(Debug, Clone)]
 pub enum MapProjectionEntry {
@@ -2748,6 +2937,84 @@ mod verrou_structurel {
             fautes.is_empty(),
             "children() ment, donc has_mutations() herite du mensonge :\n  - {}",
             fautes.join("\n  - ")
+        );
+    }
+
+    /// Les champs d'une struct qui portent une expression, directement ou par une struct
+    /// qui en porte une.
+    fn champs_a_expression(struct_op: &str) -> Vec<String> {
+        const PORTEURS: [&str; 6] = [
+            "LogicalExpression",
+            "<Projection>",
+            "<ReturnItem>",
+            "<SortKey>",
+            "<AggregateExpr>",
+            "<JoinCondition>",
+        ];
+        let entete = format!("pub struct {struct_op} {{");
+        if !SOURCE.contains(&entete) {
+            return Vec::new();
+        }
+        corps_de(&entete)
+            .lines()
+            .filter_map(|ligne| ligne.trim().strip_prefix("pub ")?.split_once(':'))
+            .filter(|(_, type_)| PORTEURS.iter().any(|porteur| type_.contains(porteur)))
+            .map(|(nom, _)| nom.trim().to_string())
+            .collect()
+    }
+
+    /// `expressions()` cite chaque champ qui porte une expression : une variable lue dans
+    /// un champ oublié passerait pour inconnue.
+    #[test]
+    fn expressions_ne_ment_pas() {
+        let corps = corps_de("pub(crate) fn expressions(&self) -> Vec<&LogicalExpression> {");
+        let mut porteurs = 0usize;
+        let mut fautes: Vec<String> = Vec::new();
+        for (variante, struct_op) in &variantes() {
+            let champs = struct_op
+                .as_deref()
+                .map(champs_a_expression)
+                .unwrap_or_default();
+            if champs.is_empty() {
+                continue;
+            }
+            porteurs += 1;
+            let Some(debut) = corps.find(&format!("Self::{variante}(op) =>")) else {
+                fautes.push(format!("{variante} : {champs:?}, aucun bras ne les rend"));
+                continue;
+            };
+            // Le bras va jusqu'au suivant.
+            let reste = &corps[debut + 6..];
+            let bras = &reste[..reste.find("Self::").unwrap_or(reste.len())];
+            for champ in &champs {
+                if !mentionne_champ(bras, champ) {
+                    fautes.push(format!("{variante} : le champ `{champ}` est oublié"));
+                }
+            }
+        }
+        assert!(
+            porteurs >= 15,
+            "ANTI-VACUITE : seulement {porteurs} variantes à expressions reconnues"
+        );
+        assert!(fautes.is_empty(), "  - {}", fautes.join("\n  - "));
+    }
+
+    /// `sur_la_ligne_mut` rend les mêmes sous-expressions que `sur_la_ligne`, dans le même
+    /// ordre.
+    #[test]
+    fn sur_la_ligne_mut_rend_les_memes() {
+        let compact = |corps: String| corps.split_whitespace().collect::<String>();
+        let lecture = corps_de("pub(crate) fn sur_la_ligne(&self) -> Vec<&LogicalExpression> {");
+        let ecriture =
+            corps_de("pub(crate) fn sur_la_ligne_mut(&mut self) -> Vec<&mut LogicalExpression> {");
+        assert_eq!(
+            compact(
+                ecriture
+                    .replace("&mut **", "&**")
+                    .replace("as_deref_mut()", "as_deref()")
+                    .replace("iter_mut()", "iter()")
+            ),
+            compact(lecture)
         );
     }
 
