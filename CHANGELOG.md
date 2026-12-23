@@ -256,6 +256,14 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   d'un écrivain unitaire). Reste hors garantie : la même entité écrite par deux
   processus (voir `docs/LIMITES-v0.0.1.md`).
 
+### `RETURN a, count(*)` rend un nœud (obrain#543)
+
+- **Corrigé, Cypher et GQL** : un `RETURN` qui agrège sans donner d'alias rendait
+  l'identifiant interne d'un nœud ou d'une relation, seul (`RETURN a, count(*)`,
+  `RETURN max(b)`) ou dans une liste (`RETURN collect(b)`). Avec un alias, il était juste.
+- **Corrigé** : `RETURN a, count(*) ORDER BY a.nom` rendait la clé de tri comme une colonne de
+  plus.
+
 ### Un filtre reste au-dessus de la clause qui lie ses variables (obrain#528)
 
 - **Corrigé, optimiseur** : `MATCH p = … WHERE length(p) …` rendait presque toujours zéro

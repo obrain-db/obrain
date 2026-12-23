@@ -2283,7 +2283,7 @@ impl CypherTranslator {
     fn extract_aggregates_and_groups_from_items(
         &self,
         items: &[ast::ProjectionItem],
-        always_project_aliases: bool,
+        pour_un_return: bool,
     ) -> Result<(
         Vec<AggregateExpr>,
         Vec<LogicalExpression>,
@@ -2334,12 +2334,8 @@ impl CypherTranslator {
         // La règle qui décide de la projection d'après-agrégat (alias, clés
         // calculées homonymes, agrégats sans alias) vaut pour `WITH` comme pour
         // `RETURN`, en Cypher comme en GQL : elle est dans `common`, pas ici.
-        let post_return = finalize_aggregate_projection(
-            &mut aggregates,
-            &group_by,
-            post_items,
-            always_project_aliases,
-        );
+        let post_return =
+            finalize_aggregate_projection(&mut aggregates, &group_by, post_items, pour_un_return);
         Ok((aggregates, group_by, post_return))
     }
     /// Hisse **chaque** agrégat contenu dans `expr` vers une variable `_agg_N`,

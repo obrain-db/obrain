@@ -3100,12 +3100,16 @@ mod tests {
         let result = translate(query);
         assert!(result.is_ok());
 
+        // The grouping key may be a node: only a Return turns its identifier into one (#543).
         let plan = result.unwrap();
-        if let LogicalOperator::Aggregate(agg) = &plan.root {
+        if let LogicalOperator::Return(ret) = &plan.root
+            && let LogicalOperator::Aggregate(agg) = ret.input.as_ref()
+        {
+            assert_eq!(ret.items.len(), 2);
             assert_eq!(agg.group_by.len(), 1); // n.city
             assert_eq!(agg.aggregates.len(), 1); // COUNT(n)
         } else {
-            panic!("Expected Aggregate operator");
+            panic!("Expected a Return over an Aggregate, got {:?}", plan.root);
         }
     }
 
