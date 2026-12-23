@@ -423,8 +423,7 @@ impl super::Planner {
         if reglage.as_deref() != Some("1") && !relie {
             let lignes = match super::optionnel_correle::lignes_d_ancrage(gauche) {
                 Some(ancrees) => self.borne_inferieure(gauche).max(ancrees),
-                // Sans ancre, elle a au plus une ligne par nœud de son étiquette.
-                None => (self.borne_superieure(gauche)).ok_or("gauche de taille inconnue")?,
+                None => (self.lignes_attendues(gauche)).ok_or("gauche de taille inconnue")?,
             };
             // Le motif part peut-être déjà d'un nœud que la requête désigne : il
             // n'y a alors pas de scan à éviter, mais un voisinage à comparer.
@@ -474,7 +473,12 @@ impl super::Planner {
         // L'état précédent est RESTAURÉ, pas effacé : ce sous-plan peut lui-même
         // se trouver dans un sous-plan corrélé.
         let precedent = self.correlated_param_state.replace(Some(Arc::clone(&etat)));
+        // Tout ce qu'il importe est un nœud du motif.
+        let importees = correle.importees.iter().cloned();
+        let noeuds = importees.map(|nom| (nom, Genre::Noeud)).collect();
+        let genres = self.genres_importes.replace(noeuds);
         let planifie = self.plan_operator(&correle.sous_plan);
+        *self.genres_importes.borrow_mut() = genres;
         *self.correlated_param_state.borrow_mut() = precedent;
         let (inner_op, inner_columns) = planifie?;
         let sous_plan = (inner_op, inner_columns, etat, indices);

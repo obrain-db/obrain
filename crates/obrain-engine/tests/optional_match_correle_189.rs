@@ -707,7 +707,7 @@ fn le_planificateur_garde_la_jointure_quand_elle_est_le_petit_cote() {
     );
     regler(Plan::Auto);
     let (auto, rejeux_auto) = travail(&db, traversee);
-    assert_eq!(rejeux_auto, (0, 0), "gauche de taille inconnue");
+    assert_eq!(rejeux_auto, (0, 0), "gauche aussi large que le scan évité");
     assert_eq!(auto, force);
 
     // 2. Le départ du motif a sa propre ancre sélective : la jointure part de
@@ -740,12 +740,12 @@ fn une_forme_refusee_garde_la_jointure_par_hachage() {
     let _verrou = PLAN.lock().unwrap_or_else(|e| e.into_inner());
     regler(Plan::Correle);
     let db = base_de_code(50);
-    // Un chemin nommé se lit depuis son départ : partir de l'arrivée, seule liée,
-    // l'inverserait.
+    // Un filtre à sous-requête reste à la jointure.
     let (resultat, rejeux) = travail(
         &db,
         "MATCH (m:File {path: 'f1'}) \
-         OPTIONAL MATCH c = (p:Project)-[:CONTAINS]->(m) RETURN length(c)",
+         OPTIONAL MATCH (p:Project)-[:CONTAINS]->(m) \
+         WHERE p.id = 'p1' OR EXISTS { (p)-[:ABSENT]->() } RETURN count(p)",
     );
     assert_eq!(resultat, vec![vec![i(1)]]);
     assert_eq!(
@@ -753,6 +753,16 @@ fn une_forme_refusee_garde_la_jointure_par_hachage() {
         (0, 0),
         "aucun rejeu : la jointure externe est restée"
     );
+    // Un chemin nommé part aussi de l'arrivée, seule liée, et se lit depuis son départ.
+    let (resultat, rejeux) = travail(
+        &db,
+        "MATCH (m:File {path: 'f1'}) \
+         OPTIONAL MATCH c = (p:Project)-[:CONTAINS]->(m) \
+         RETURN length(c), head(nodes(c)).id = p.id, last(nodes(c)).path = m.path",
+    );
+    let vrai = || Value::Bool(true);
+    assert_eq!(resultat, vec![vec![i(1), vrai(), vrai()]]);
+    assert_eq!(rejeux, (1, 1));
     // La variable liée peut être au MILIEU du motif : il part d'elle.
     let (resultat, rejeux) = travail(
         &db,
@@ -804,8 +814,8 @@ fn le_mode_bavard_ne_change_ni_le_plan_ni_le_resultat() {
     let _verrou = PLAN.lock().unwrap_or_else(|e| e.into_inner());
     regler(Plan::Auto);
     let db = base_de_code(50);
-    let refusee = "MATCH (m:File {path: 'f1'}) \
-         OPTIONAL MATCH q = (p:Project)-[:CONTAINS]->(m) RETURN count(q)";
+    let refusee = "MATCH (m:File {path: 'f1'}) OPTIONAL MATCH (p:Project)-[:CONTAINS]->(m) \
+         WHERE p.id = 'p1' OR EXISTS { (p)-[:ABSENT]->() } RETURN count(p)";
     let silencieux = (travail(&db, APPELANTS), travail(&db, refusee));
     // SAFETY : écrit sous le verrou `PLAN`, comme `regler`.
     unsafe { std::env::set_var("OBRAIN_DEBUG_OPTIONNEL", "1") };

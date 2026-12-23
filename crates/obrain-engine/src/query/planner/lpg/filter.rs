@@ -107,6 +107,10 @@ impl super::Planner {
         &self,
         filter: &FilterOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        self.avec_la_fermeture(filter, || self.plan_filter_pose(filter))
+    }
+
+    fn plan_filter_pose(&self, filter: &FilterOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
         // Check for complex EXISTS/NOT EXISTS patterns and rewrite as semi/anti join.
         // Simple single-hop EXISTS patterns are evaluated by the filter itself
         // (`LogicalOperator::saut_nu`).

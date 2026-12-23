@@ -193,25 +193,30 @@ impl super::Planner {
         }
     }
 
-    /// Combien de lignes produira `op` au plus, d'après les mêmes compteurs. `None` : rien ne le
-    /// borne, un saut par exemple.
-    pub(super) fn borne_superieure(&self, op: &LogicalOperator) -> Option<u128> {
+    /// Combien de lignes attendre de `op`, d'après les mêmes compteurs : ce qu'il lit au plus,
+    /// puis le degré moyen de chaque saut. `None` : on ne sait pas.
+    pub(super) fn lignes_attendues(&self, op: &LogicalOperator) -> Option<u128> {
         match op {
             LogicalOperator::NodeScan(scan) => match scan.input.as_deref() {
                 None => Some(self.lignes_du_scan(scan.label.as_deref())),
                 Some(entree) if super::optionnel_correle::donne(entree, &scan.variable) => {
-                    self.borne_superieure(entree)
+                    self.lignes_attendues(entree)
                 }
                 Some(_) => None,
             },
-            LogicalOperator::Filter(filtre) => self.borne_superieure(&filtre.input),
-            LogicalOperator::Project(projet) => self.borne_superieure(&projet.input),
-            LogicalOperator::Sort(tri) => self.borne_superieure(&tri.input),
-            LogicalOperator::Distinct(distinct) => self.borne_superieure(&distinct.input),
-            LogicalOperator::Limit(limite) => self.borne_superieure(&limite.input),
-            LogicalOperator::Skip(saut) => self.borne_superieure(&saut.input),
+            LogicalOperator::Expand(saut) if saut.une_seule_relation() => {
+                let depuis = super::ancrage::etiquette_sure(&saut.input, &saut.from_variable);
+                let degre = self.degre_moyen(depuis.as_deref(), saut.direction, &saut.edge_types);
+                Some((self.lignes_attendues(&saut.input)?).saturating_mul(degre))
+            }
+            LogicalOperator::Filter(filtre) => self.lignes_attendues(&filtre.input),
+            LogicalOperator::Project(projet) => self.lignes_attendues(&projet.input),
+            LogicalOperator::Sort(tri) => self.lignes_attendues(&tri.input),
+            LogicalOperator::Distinct(distinct) => self.lignes_attendues(&distinct.input),
+            LogicalOperator::Limit(limite) => self.lignes_attendues(&limite.input),
+            LogicalOperator::Skip(saut) => self.lignes_attendues(&saut.input),
             LogicalOperator::Aggregate(agregat) if agregat.group_by.is_empty() => Some(1),
-            LogicalOperator::Aggregate(agregat) => self.borne_superieure(&agregat.input),
+            LogicalOperator::Aggregate(agregat) => self.lignes_attendues(&agregat.input),
             _ => None,
         }
     }

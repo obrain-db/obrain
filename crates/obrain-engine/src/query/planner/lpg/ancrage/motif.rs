@@ -41,11 +41,20 @@ pub(super) struct Motif<'a> {
 impl<'a> Motif<'a> {
     /// `None` : le plan n'est pas un tel motif, ou un nœud y revient.
     pub(super) fn lire(plan: &'a Lo) -> Option<Self> {
-        let (mut sauts, mut filtres) = (Vec::new(), Vec::new());
+        Self::lire_au_plus(plan, usize::MAX)
+    }
+
+    /// Le motif que font les derniers sauts de `plan`, `combien` au plus, posé sur ce qui les
+    /// précède.
+    pub(super) fn lire_au_plus(plan: &'a Lo, combien: usize) -> Option<Self> {
+        let (mut sauts, mut filtres) = (Vec::<&ExpandOp>::new(), Vec::new());
         let mut dessous = plan;
         let mut sur_les_sauts = 0;
         let (depart, scan, entree) = loop {
             match dessous {
+                avant if sauts.len() == combien => {
+                    break (&*sauts.last()?.from_variable, None, Some(avant));
+                }
                 Lo::Expand(saut) => {
                     sauts.push(saut);
                     sur_les_sauts = filtres.len();
@@ -97,6 +106,33 @@ impl<'a> Motif<'a> {
             pas,
             conjoints,
             au_depart,
+        })
+    }
+
+    /// Ces sauts portent-ils un segment de chemin nommé ? Un chemin se prolonge par l'un de ses
+    /// bouts : ses segments se suivent, et rien ne les sépare.
+    pub(super) fn nomme(pas: &[Pas<'_>]) -> bool {
+        pas.iter().any(|pas| pas.saut.path_alias.is_some())
+    }
+
+    /// Combien des derniers sauts forment une branche, qui part d'un nœud du reste et en rejoint un
+    /// autre : `MATCH (p)-->(t)-->(d) MATCH (p)-->(q)-->(d)`. Au moins deux.
+    pub(super) fn branche_fermee(&self) -> Option<usize> {
+        (2..self.pas.len()).rev().find(|combien| {
+            let (reste, branche) = self.pas.split_at(self.pas.len() - combien);
+            if Self::nomme(reste) && Self::nomme(branche) {
+                return false;
+            }
+            let arrive = |pas: &[Pas<'_>], nom: &str| pas.iter().any(|p| p.saut.to_variable == nom);
+            let du_reste = |nom: &str| nom == self.depart || arrive(reste, nom);
+            let depart = branche[0].de;
+            let d_un_tenant = (branche.iter()).all(|p| p.de == depart || arrive(branche, p.de));
+            let rejoint = |pas: &Pas<'_>| {
+                let autre = |c| egaux(c, &pas.saut.to_variable);
+                let ailleurs = |nom: &str| nom != depart && du_reste(nom);
+                self.conjoints.iter().filter_map(autre).any(ailleurs)
+            };
+            d_un_tenant && branche.iter().any(rejoint)
         })
     }
 
@@ -226,6 +262,24 @@ fn egaux<'a>(conjoint: &'a Ex, noeud: &str) -> Option<&'a str> {
     }
 }
 
+/// `noeud = v`, ou `id(noeud) = id(v)` : `v`.
+pub(in crate::query::planner::lpg) fn meme_noeud_que<'a>(
+    conjoint: &'a Ex,
+    noeud: &str,
+) -> Option<&'a str> {
+    let par_l_identifiant = || match Planner::cle_d_identifiant(conjoint, noeud)?.1 {
+        Ex::Id(autre) => Some(&**autre),
+        Ex::FunctionCall { name, args, .. } if name.eq_ignore_ascii_case("id") => {
+            match args.as_slice() {
+                [Ex::Variable(autre)] => Some(&**autre),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    egaux(conjoint, noeud).or_else(par_l_identifiant)
+}
+
 /// `noeud = v`, où `v` est un nœud de la ligne : `v`.
 pub(super) fn meme_que<'a>(conjoint: &'a Ex, noeud: &str, dehors: &Noms) -> Option<&'a str> {
     egaux(conjoint, noeud).filter(|autre| matches!(dehors.get(*autre), Some(Genre::Noeud)))
@@ -324,7 +378,7 @@ pub(in crate::query::planner::lpg) fn colonnes_ecrites(plan: &Lo) -> Option<Vec<
 /// L'étiquette de `nom` dans chaque ligne de `plan` où il désigne un nœud, si la requête la dit.
 ///
 /// Une écriture peut la retirer, et les branches d'une union n'ont pas la même : on n'en dit rien.
-pub(super) fn etiquette_sure(plan: &Lo, nom: &str) -> Option<String> {
+pub(in crate::query::planner::lpg) fn etiquette_sure(plan: &Lo, nom: &str) -> Option<String> {
     let dessous = |plan: &Lo| etiquette_sure(plan, nom);
     match plan {
         Lo::NodeScan(scan) if scan.variable == nom && scan.label.is_some() => scan.label.clone(),

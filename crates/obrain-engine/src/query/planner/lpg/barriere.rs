@@ -831,11 +831,12 @@ impl Planner {
 
     /// `op` termine-t-il une chaîne d'expansions planifiée d'un bloc ? Le chemin factorisé ne
     /// connaît pas le bras externe d'une expansion : avec un registre de bases, il perdrait des
-    /// arêtes.
+    /// arêtes. Un saut qui rejoint un nœud déjà lié se planifie seul, pour le savoir.
     pub(super) fn chaine_factorisee(&self, op: &Lo) -> bool {
         self.factorized_execution
             && self.session_context.base_registry.is_none()
             && Self::count_expand_chain(op).0 >= 2
+            && !matches!(op, Lo::Expand(saut) if self.fermeture(saut).is_some())
             && !chaine_en_conflit(op)
     }
 

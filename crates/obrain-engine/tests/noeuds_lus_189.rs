@@ -1,13 +1,17 @@
-//! Une requête ne lit que les nœuds que sa ligne, son étiquette ou un index désignent (obrain#189).
+//! Une requête ne lit que les nœuds et les relations que sa ligne, son étiquette ou un index
+//! désignent (obrain#189).
 //!
-//! Aucune durée : on compte les nœuds balayés, ou les fois où un sous-plan est rejoué. Le
-//! réglage et ce second compteur sont ceux du processus : un verrou sérialise les tests.
+//! Aucune durée : on compte les nœuds balayés, les relations lues, ou les fois où un sous-plan est
+//! rejoué. Le réglage et ce dernier compteur sont ceux du processus : un verrou sérialise les
+//! tests.
 #![cfg(feature = "cypher")]
 
 use std::sync::{Mutex, MutexGuard};
 
 use obrain_common::types::{NodeId, Value};
-use obrain_core::execution::operators::{noeuds_balayes, travail_des_apply_optionnels};
+use obrain_core::execution::operators::{
+    noeuds_balayes, relations_lues, travail_des_apply_optionnels,
+};
 use obrain_engine::ObrainDB;
 
 static REGLAGE: Mutex<()> = Mutex::new(());
@@ -308,5 +312,64 @@ fn un_sous_plan_ne_se_rejoue_pas_pour_la_meme_valeur() {
         ("MATCH (n:Note) RETURN count(n)".into(), 10),
     ] {
         assert_eq!(jouer(&db, &requete), [[Some(attendu)]], "{requete}");
+    }
+}
+
+/// Un projet est relié à mille fichiers, et une personne les connaît tous. Un motif qui les
+/// rejoint les lisait en entier à chaque ligne.
+#[test]
+fn rejoindre_un_noeud_relie_a_tout_ne_le_relit_pas_a_chaque_ligne() {
+    let _seul = seul();
+    let db = ObrainDB::new_in_memory();
+    let s = db.session();
+    let (projet, personne) = (noeud(&db, "Projet", 5000), noeud(&db, "Personne", 6000));
+    let fichiers: Vec<_> = (0..1000).map(|id| noeud(&db, "Fichier", id)).collect();
+    for fichier in &fichiers {
+        s.create_edge(projet, *fichier, "CONTIENT");
+        s.create_edge(personne, *fichier, "CONNAIT");
+    }
+    for deux in fichiers[..40].chunks(2) {
+        s.create_edge(deux[0], deux[1], "VOISIN");
+    }
+    let taches: Vec<_> = (0..20).map(|id| noeud(&db, "Tache", 7000 + id)).collect();
+    for (rang, quatre) in taches.chunks(4).enumerate() {
+        let plan = noeud(&db, "Plan", 8000 + rang as i64);
+        s.create_edge(projet, plan, "A_PLAN");
+        for tache in quatre {
+            s.create_edge(plan, *tache, "A_TACHE");
+        }
+    }
+    for deux in taches.windows(2) {
+        s.create_edge(deux[0], deux[1], "DEPEND");
+    }
+    db.create_property_index("id");
+    for (requete, attendu, au_plus) in [
+        // Les deux bouts sont dans la ligne.
+        (
+            "MATCH (p:Projet {id: 5000}), (f:Fichier) WHERE f.id IN [1, 2, 3] \
+             MATCH (p)-[:CONTIENT]->(f) RETURN count(*)",
+            3,
+            20,
+        ),
+        // La seconde branche rejoint une tâche de la première : elle part d'elle.
+        (
+            "MATCH (p:Projet {id: 5000})-[:A_PLAN]->(:Plan)-[:A_TACHE]->(t)-[:DEPEND]->(d) \
+             MATCH (p)-[:A_PLAN]->(:Plan)-[:A_TACHE]->(d) RETURN count(*)",
+            19,
+            1_400,
+        ),
+        // Deux fichiers de la ligne, reliés par qui les connaît tous.
+        (
+            "MATCH (a:Fichier)-[:VOISIN]->(b:Fichier) WITH DISTINCT a, b \
+             OPTIONAL MATCH (q:Personne {id: 6000})-[:CONNAIT]->(a), (q)-[:CONNAIT]->(b) \
+             RETURN count(q)",
+            20,
+            1_400,
+        ),
+    ] {
+        let avant = relations_lues();
+        assert_eq!(jouer(&db, requete), [[Some(attendu)]], "{requete}");
+        let lues = relations_lues() - avant;
+        assert!(lues <= au_plus, "{lues} relations lues\n{requete}");
     }
 }

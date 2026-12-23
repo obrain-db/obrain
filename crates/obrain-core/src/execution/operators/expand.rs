@@ -10,7 +10,20 @@ use crate::graph::GraphStore;
 use obrain_common::types::{
     EdgeId, EpochId, LogicalType, NodeId, PropertyKey, TransactionId, Value,
 };
+use std::cell::Cell;
 use std::sync::Arc;
+
+thread_local! {
+    /// Relations lues par les `ExpandOperator` de CE thread, avant tout filtre : ce que coûte
+    /// vraiment un nœud relié à tout. Observabilité des tests.
+    static RELATIONS_LUES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Relations lues par les expansions d'un saut de ce thread depuis sa création (compteur
+/// monotone ; comparer deux lectures).
+pub fn relations_lues() -> u64 {
+    RELATIONS_LUES.with(Cell::get)
+}
 
 /// An expand operator that traverses edges from source nodes.
 ///
@@ -23,6 +36,8 @@ pub struct ExpandOperator {
     input: Box<dyn Operator>,
     /// Index of the source node column in input.
     source_column: usize,
+    /// See [`Self::with_target_column`].
+    target_column: Option<usize>,
     /// Direction of edge traversal.
     direction: Direction,
     /// Edge type filter (empty = match all types, multiple = match any).
@@ -78,6 +93,7 @@ impl ExpandOperator {
             store,
             input,
             source_column,
+            target_column: None,
             direction,
             edge_types,
             typed_prefilter_canonical: None,
@@ -114,6 +130,16 @@ impl ExpandOperator {
         };
         self.typed_prefilter_canonical = Some(resolved.clone());
         resolved
+    }
+
+    /// The target is already bound, by the input column `column`: only its edges are given. They
+    /// are read from the end that has fewer, so a hub costs what the other end costs.
+    ///
+    /// Asks for the incoming adjacency (`GraphStore::has_backward_adjacency`).
+    #[must_use]
+    pub fn with_target_column(mut self, column: usize) -> Self {
+        self.target_column = Some(column);
+        self
     }
 
     /// Sets the chunk capacity.
@@ -239,13 +265,12 @@ impl ExpandOperator {
             ));
         };
 
-        // Get visibility context.  When `read_only` is true we can skip the
-        // more expensive versioned lookups because the transaction has no
-        // pending writes: epoch-only visibility is sufficient and avoids
-        // walking MVCC version chains.
-        let epoch = self.viewing_epoch;
-        let transaction_id = self.transaction_id;
-        let use_versioned = !self.read_only;
+        // La cible que la ligne porte déjà. NULL ne se relie à rien.
+        let cible = match self.target_column.and_then(|c| chunk.column(c)) {
+            Some(col) if col.is_null(self.current_row) => return Ok(true),
+            Some(col) => col.get_node_id(self.current_row),
+            None => None,
+        };
 
         // (2026-08-31) PRÉ-FILTRE PAR DEGRÉ TYPÉ — le saut qui ferme l'écart
         // vs les serveurs in-memory (index adjacency par label).
@@ -300,51 +325,14 @@ impl ExpandOperator {
             }
         }
 
-        // Get edges from this node
-        let edges: Vec<(NodeId, EdgeId)> = self
-            .store
-            .edges_from(source_id, self.direction)
-            .into_iter()
-            .filter(|(target_id, edge_id)| {
-                // Filter by edge type if specified
-                let type_matches = if self.edge_types.is_empty() {
-                    true
-                } else {
-                    // Use versioned type lookup only when we need to see
-                    // PENDING (uncommitted) edges created by this transaction.
-                    let actual_type =
-                        if use_versioned && let (Some(ep), Some(tx)) = (epoch, transaction_id) {
-                            self.store.edge_type_versioned(*edge_id, ep, tx)
-                        } else {
-                            self.store.edge_type(*edge_id)
-                        };
-                    actual_type.is_some_and(|t| {
-                        self.edge_types
-                            .iter()
-                            .any(|et| t.as_str().eq_ignore_ascii_case(et.as_str()))
-                    })
-                };
-
-                if !type_matches {
-                    return false;
-                }
-
-                // Filter by visibility if we have epoch context
-                if let Some(epoch) = epoch {
-                    if use_versioned && let Some(tx) = transaction_id {
-                        self.store.is_edge_visible_versioned(*edge_id, epoch, tx)
-                            && self.store.is_node_visible_versioned(*target_id, epoch, tx)
-                    } else {
-                        self.store.is_edge_visible_at_epoch(*edge_id, epoch)
-                            && self.store.is_node_visible_at_epoch(*target_id, epoch)
-                    }
-                } else {
-                    true
-                }
-            })
-            .collect();
-
-        self.current_edges = edges;
+        self.current_edges = match cible {
+            Some(cible) => self.relations_vers(source_id, cible),
+            None => {
+                let mut relations = self.lire_les_relations(source_id, self.direction);
+                relations.retain(|(voisin, relation)| self.est_retenue(*voisin, *relation));
+                relations
+            }
+        };
         self.current_edge_idx = 0;
 
         // Aretes inter-bases (V2) : bras EXTERNE de l'expansion — les
@@ -356,6 +344,71 @@ impl ExpandOperator {
             self.charger_aretes_externes(&reg, None, &*primary, source_id)?;
         }
         Ok(true)
+    }
+
+    /// Les relations de `noeud` dans ce sens, sans autre condition.
+    fn lire_les_relations(&self, noeud: NodeId, sens: Direction) -> Vec<(NodeId, EdgeId)> {
+        let relations: Vec<_> = self.store.edges_from(noeud, sens).into_iter().collect();
+        RELATIONS_LUES.with(|lues| lues.set(lues.get() + relations.len() as u64));
+        relations
+    }
+
+    /// Celles qui vont de `source` à `cible`, lues depuis celui des deux qui en a le moins.
+    fn relations_vers(&self, source: NodeId, cible: NodeId) -> Vec<(NodeId, EdgeId)> {
+        let depuis_la_cible = match self.direction {
+            Direction::Outgoing => Direction::Incoming,
+            Direction::Incoming => Direction::Outgoing,
+            deux_sens => deux_sens,
+        };
+        let degre = |noeud, sens| match sens {
+            Direction::Outgoing => self.store.out_degree_by_type(noeud, None),
+            Direction::Incoming => self.store.in_degree_by_type(noeud, None),
+            Direction::Both | Direction::Undirected => {
+                self.store.out_degree_by_type(noeud, None)
+                    + self.store.in_degree_by_type(noeud, None)
+            }
+        };
+        let (bout, autre, sens) = if degre(cible, depuis_la_cible) < degre(source, self.direction) {
+            (cible, source, depuis_la_cible)
+        } else {
+            (source, cible, self.direction)
+        };
+        (self.lire_les_relations(bout, sens).into_iter())
+            .filter(|(voisin, relation)| *voisin == autre && self.est_retenue(cible, *relation))
+            .map(|(_, relation)| (cible, relation))
+            .collect()
+    }
+
+    /// Une relation de l'un des types demandés, visible, qui arrive à un nœud visible ?
+    fn est_retenue(&self, cible: NodeId, relation: EdgeId) -> bool {
+        // When `read_only` is true we can skip the more expensive versioned lookups because the
+        // transaction has no pending writes: epoch-only visibility is sufficient and avoids
+        // walking MVCC version chains.
+        let epoch = self.viewing_epoch;
+        let transaction = self.transaction_id.filter(|_| !self.read_only);
+        let du_type = self.edge_types.is_empty() || {
+            // Use versioned type lookup only when we need to see
+            // PENDING (uncommitted) edges created by this transaction.
+            let lu = match (epoch, transaction) {
+                (Some(ep), Some(tx)) => self.store.edge_type_versioned(relation, ep, tx),
+                _ => self.store.edge_type(relation),
+            };
+            lu.is_some_and(|lu| {
+                (self.edge_types.iter()).any(|demande| lu.as_str().eq_ignore_ascii_case(demande))
+            })
+        };
+        du_type
+            && match (epoch, transaction) {
+                (Some(ep), Some(tx)) => {
+                    self.store.is_edge_visible_versioned(relation, ep, tx)
+                        && self.store.is_node_visible_versioned(cible, ep, tx)
+                }
+                (Some(ep), None) => {
+                    self.store.is_edge_visible_at_epoch(relation, ep)
+                        && self.store.is_node_visible_at_epoch(cible, ep)
+                }
+                (None, _) => true,
+            }
     }
 
     /// Expansion complete depuis un noeud DISTANT (`slug`) : ses aretes

@@ -59,7 +59,7 @@ pub use aggregate::{HashAggregateOperator, SimpleAggregateOperator};
 pub use apply::{ApplyOperator, travail_des_apply_optionnels};
 pub use distinct::DistinctOperator;
 pub use eager::{EagerOperator, EcritureEnAttente, FinirLesEcrituresOperator, PrealableOperator};
-pub use expand::ExpandOperator;
+pub use expand::{ExpandOperator, relations_lues};
 pub use factorized_aggregate::{
     FactorizedAggregate, FactorizedAggregateOperator, FactorizedOperator,
 };

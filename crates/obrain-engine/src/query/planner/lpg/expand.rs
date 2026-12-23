@@ -1,7 +1,9 @@
 //! Relationship expansion and factorized chain planning.
 
+use super::ancrage::meme_noeud_que;
+use super::genres::Genre;
 use super::{
-    Arc, Error, ExecutionPathMode, ExpandDirection, ExpandOp, ExpandOperator, ExpandStep,
+    Arc, Error, ExecutionPathMode, ExpandDirection, ExpandOp, ExpandOperator, ExpandStep, FilterOp,
     GraphStore, LazyFactorizedChainOperator, LogicalOperator, Operator, PathMode, Result,
     VariableLengthExpandOperator,
 };
@@ -47,7 +49,53 @@ impl super::Planner {
         &self,
         expand: &ExpandOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        self.plan_expand_guided(expand, None)
+        self.plan_expand_guided(expand, self.fermeture(expand).as_deref())
+    }
+
+    /// Joue `planifier` en retenant sur quel nœud `filtre` ferme le saut qu'il porte, s'il en
+    /// ferme un : `(a)-->(b)` où la ligne donne déjà `b` se traduit par un saut vers un nœud
+    /// neuf, puis par leur égalité.
+    pub(super) fn avec_la_fermeture<T>(
+        &self,
+        filtre: &FilterOp,
+        planifier: impl FnOnce() -> T,
+    ) -> T {
+        let mut saut = &*filtre.input;
+        while let LogicalOperator::Filter(dessous) = saut {
+            saut = &dessous.input;
+        }
+        let ferme = match saut {
+            LogicalOperator::Expand(saut)
+                if saut.une_seule_relation() && saut.path_alias.is_none() =>
+            {
+                let mut conjoints = Vec::new();
+                Self::decouper_conjoints(&filtre.predicate, &mut conjoints);
+                let memes = conjoints
+                    .iter()
+                    .filter_map(|c| meme_noeud_que(c, &saut.to_variable));
+                let noeud = |nom: &&str| {
+                    matches!(
+                        self.genres_visibles(&saut.input).get(*nom),
+                        Some(Genre::Noeud)
+                    )
+                };
+                (memes.filter(noeud).next())
+                    .map(|nom| (std::ptr::from_ref(saut) as usize, nom.to_string()))
+            }
+            _ => None,
+        };
+        let avant = self.fermetures.borrow().len();
+        self.fermetures.borrow_mut().extend(ferme);
+        let planifie = planifier();
+        self.fermetures.borrow_mut().truncate(avant);
+        planifie
+    }
+
+    /// Le nœud déjà lié que `saut` rejoint, d'après les filtres posés sur lui.
+    pub(super) fn fermeture(&self, saut: &ExpandOp) -> Option<String> {
+        let ici = std::ptr::from_ref(saut) as usize;
+        let fermetures = self.fermetures.borrow();
+        (fermetures.iter().find(|(adresse, _)| *adresse == ici)).map(|(_, noeud)| noeud.clone())
     }
 
     /// Planifie une expansion. `target_variable` : variable DEJA liee dans
@@ -194,7 +242,7 @@ impl super::Planner {
             Box::new(expand_op)
         } else {
             // Use simple ExpandOperator for single-hop paths without named paths
-            let expand_op = ExpandOperator::new(
+            let mut expand_op = ExpandOperator::new(
                 Arc::clone(&self.store) as Arc<dyn GraphStore>,
                 input_op,
                 source_column,
@@ -206,6 +254,13 @@ impl super::Planner {
             // Aretes inter-bases (V2) : le registre multi-store voyage dans
             // le contexte de session — sans lui, comportement historique.
             .with_session_context(self.session_context.clone());
+            // Demandé en dernier : la première fois, la réponse se construit.
+            if let Some(cible) = target_variable
+                && let Some(colonne) = columns_before.iter().position(|c| c == cible)
+                && self.store.has_backward_adjacency()
+            {
+                expand_op = expand_op.with_target_column(colonne);
+            }
             Box::new(expand_op)
         };
 

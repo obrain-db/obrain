@@ -37,11 +37,13 @@ use crate::query::plan::{
 };
 use crate::query::translators::sous_requetes::variables_importees;
 use motif::{
-    Motif, Pas, a_reprendre, coupe_en_deux, etiqueter_le_scan, etiquette, etiquette_sure, filtrer,
+    Motif, Pas, a_reprendre, coupe_en_deux, etiqueter_le_scan, etiquette, filtrer,
     fixe_par_une_valeur, lues, meme_que, poser_sur, recoit_des_lignes, retirer_les_relectures,
     source_de, sous_le_motif, un_conjoint,
 };
-pub(super) use motif::{colonnes_ecrites, liste_ecrite, valeurs_enumerees};
+pub(super) use motif::{
+    colonnes_ecrites, etiquette_sure, liste_ecrite, meme_noeud_que, valeurs_enumerees,
+};
 
 /// Lire si peu de nœuds et de relations coûte moins qu'une erreur de choix.
 const PEU: u128 = 256;
@@ -213,7 +215,11 @@ impl super::Planner {
         change |= retirer_les_relectures(plan);
         change |= etiqueter_le_scan(plan);
         if let Some(motif) = Motif::lire(plan) {
-            if let Some(repris) = self.repartir(motif, autour) {
+            let branche = motif.branche_fermee();
+            let branche = || Motif::lire_au_plus(plan, branche?);
+            let repris =
+                (self.repartir(motif, autour)).or_else(|| self.repartir(branche()?, autour));
+            if let Some(repris) = repris {
                 *plan = repris;
                 change = true;
             }
@@ -405,11 +411,6 @@ impl super::Planner {
         autour: &Autour<'_>,
     ) -> Option<Lo> {
         let motif = &situation.motif;
-        // Un chemin nommé se prolonge par l'un de ses bouts : ses segments se suivent.
-        let nommes = motif.pas.iter().filter(|p| p.saut.path_alias.is_some());
-        if nommes.count() > 1 {
-            return None;
-        }
         let force = self.reglage().force();
         let ordre = motif.depuis(depart);
         // Chaque saut, dans le sens où on le fait.
@@ -455,6 +456,10 @@ impl super::Planner {
             };
             (motif.pas.iter().filter(y_est).map(|pas| Pas { ..*pas })).collect()
         };
+        let (en_deca, au_dela_du_moyeu) = (partie(false), partie(true));
+        if Motif::nomme(&en_deca) && Motif::nomme(&au_dela_du_moyeu) {
+            return None;
+        }
         let ecrit_au_dela = au_dela.contains(motif.depart);
         // Ce que la ligne porte reste dessous : le départ écrit, s'il en vient, doit y être.
         if ecrit_au_dela && motif.entree.is_some() {
@@ -467,7 +472,7 @@ impl super::Planner {
             borne: false,
             sans_scan: motif.sans_scan,
             entree: motif.entree,
-            pas: partie(false),
+            pas: en_deca,
             conjoints: Vec::new(),
             au_depart: 0,
         };
@@ -494,7 +499,7 @@ impl super::Planner {
             borne: false,
             sans_scan: !ecrit_au_dela,
             entree: Some(&dessous),
-            pas: partie(true),
+            pas: au_dela_du_moyeu,
             conjoints: plus_tard,
             au_depart: 0,
         };
@@ -886,7 +891,20 @@ impl super::Planner {
             } else {
                 (pas.de, &*saut.to_variable, saut.direction)
             };
-            let degre = self.degre(situation.noeud(de), sens, &saut.edge_types);
+            let mut degre = self.degre(situation.noeud(de), sens, &saut.edge_types);
+            // Rejoindre un nœud de la ligne se lit depuis celui des deux bouts qui en a le moins.
+            let arrivee = situation.noeud(vers);
+            let liee = matches!(
+                arrivee.acces,
+                Acces::ParLigne {
+                    plusieurs: false,
+                    ..
+                }
+            );
+            if liee && saut.une_seule_relation() {
+                let a_rebours = self.degre(arrivee, sens_inverse(sens), &saut.edge_types);
+                degre = degre.avec(a_rebours, u128::min);
+            }
             let mut atteintes = lignes.fois(degre);
             if (saut.min_hops, saut.max_hops) != (1, Some(1)) {
                 let suivant = self.degre_moyen(None, sens, &saut.edge_types).max(1);
@@ -958,7 +976,12 @@ impl super::Planner {
 
     /// Les relations de ces types que porte en moyenne un nœud de cette étiquette, si tous leurs
     /// départs l'ont. Un projet qui contient tout en a beaucoup ; un fichier, peu.
-    fn degre_moyen(&self, label: Option<&str>, sens: ExpandDirection, types: &[String]) -> u128 {
+    pub(super) fn degre_moyen(
+        &self,
+        label: Option<&str>,
+        sens: ExpandDirection,
+        types: &[String],
+    ) -> u128 {
         let relations = if types.is_empty() {
             Some(self.store.edge_count())
         } else {
