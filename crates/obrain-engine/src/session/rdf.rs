@@ -15,7 +15,10 @@ use obrain_core::graph::rdf::RdfStore;
 
 use crate::database::QueryResult;
 
-use super::{Nature, Session, SessionConfig};
+// `Nature` ne sert qu'à `execute_graphql_rdf_with_params` (feature `graphql`).
+#[cfg(feature = "graphql")]
+use super::Nature;
+use super::{Session, SessionConfig};
 
 impl Session {
     /// Creates a new session with RDF store and adaptive configuration.
@@ -329,25 +332,30 @@ impl Session {
     /// the in-memory apply, and the journal is synced. Without this, a committed
     /// triple vanished on reopen. Every graph is committed, default and named:
     /// named-graph writes are buffered in their own store.
-    pub(super) fn commit_rdf_transaction(&self, transaction_id: TransactionId) {
+    pub(super) fn commit_rdf_transaction(&self, transaction_id: TransactionId) -> Result<()> {
         #[cfg(all(feature = "rdf", feature = "wal"))]
         if let Some(wal) = &self.rdf_wal {
-            for (graph, store) in self.rdf_stores_with_pending() {
+            use obrain_adapters::storage::wal::WalRecord;
+            let mut ecrites = 0_usize;
+            let mut total = 0_usize;
+            let mut echec: Option<String> = None;
+            'journal: for (graph, store) in self.rdf_stores_with_pending() {
                 for (is_insert, triple) in store.pending_ops(transaction_id) {
+                    total += 1;
                     let (subject, predicate, object) = (
                         triple.subject().to_string(),
                         triple.predicate().to_string(),
                         triple.object().to_string(),
                     );
                     let record = if is_insert {
-                        obrain_adapters::storage::wal::WalRecord::InsertRdfTriple {
+                        WalRecord::InsertRdfTriple {
                             subject,
                             predicate,
                             object,
                             graph: graph.clone(),
                         }
                     } else {
-                        obrain_adapters::storage::wal::WalRecord::DeleteRdfTriple {
+                        WalRecord::DeleteRdfTriple {
                             subject,
                             predicate,
                             object,
@@ -355,12 +363,28 @@ impl Session {
                         }
                     };
                     if let Err(err) = wal.log(&record) {
-                        tracing::warn!("RDF WAL log failed at commit: {err}");
+                        echec = Some(err.to_string());
+                        break 'journal;
                     }
+                    ecrites += 1;
                 }
             }
-            if let Err(err) = wal.sync() {
-                tracing::warn!("RDF WAL sync failed at commit: {err}");
+            if echec.is_none()
+                && let Err(err) = wal.sync()
+            {
+                echec = Some(format!("synchronisation : {err}"));
+            }
+            if let Some(err) = echec {
+                // Rien n'est appliqué en mémoire : la transaction RDF est jetée, et le
+                // commit rend l'erreur au lieu d'un `Ok` faux. Des trames ont pu être
+                // écrites avant l'échec : l'état durable est INDÉTERMINÉ.
+                self.rollback_rdf_transaction(transaction_id);
+                return Err(obrain_common::utils::error::Error::Internal(format!(
+                    "journal RDF en échec au commit après {ecrites} trame(s) écrite(s) sur \
+                     {total} : rien n'est appliqué en mémoire, mais l'état durable de cette \
+                     transaction est indéterminé (un préfixe peut être rejoué à la \
+                     réouverture) : {err}"
+                )));
             }
         }
 
@@ -370,6 +394,7 @@ impl Session {
                 graph.commit_transaction(transaction_id);
             }
         }
+        Ok(())
     }
 
     /// Rolls back RDF transaction state.

@@ -7,7 +7,7 @@ use super::term::Term;
 use super::triple::{Triple, TriplePattern};
 use hashbrown::HashMap;
 use obrain_common::types::TransactionId;
-use obrain_common::utils::hash::FxHashSet;
+use obrain_common::utils::hash::{FxHashMap, FxHashSet};
 use parking_lot::RwLock;
 use std::sync::Arc;
 
@@ -745,6 +745,60 @@ impl RdfStore {
         self.named_graphs.write().remove(name).is_some()
     }
 
+    /// Crée un graphe nommé, en rendant INDIVISIBLES le contrôle d'existence et la
+    /// mutation du catalogue.
+    ///
+    /// `avant_mutation` s'exécute sous le verrou d'écriture du catalogue, APRÈS la
+    /// vérification (le graphe n'existe pas) et AVANT l'insertion : s'il échoue, rien
+    /// n'est créé et l'erreur est rendue. Il n'est pas appelé quand le graphe existe
+    /// déjà. Deux créations concurrentes du même graphe ne le journalisent donc pas
+    /// deux fois. Il ne doit prendre aucun verrou de ce store : il tient celui du
+    /// catalogue, un ordre inverse bloquerait.
+    ///
+    /// Renvoie `Ok(true)` si le graphe a été créé, `Ok(false)` s'il existait.
+    ///
+    /// # Errors
+    ///
+    /// L'erreur de `avant_mutation`.
+    pub fn try_create_graph<E>(
+        &self,
+        name: &str,
+        avant_mutation: impl FnOnce() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let mut graphs = self.named_graphs.write();
+        if graphs.contains_key(name) {
+            return Ok(false);
+        }
+        avant_mutation()?;
+        graphs.insert(
+            name.to_string(),
+            Arc::new(RdfStore::with_config(self.config.clone())),
+        );
+        Ok(true)
+    }
+
+    /// Supprime un graphe nommé : même contrat que [`Self::try_create_graph`].
+    /// `avant_mutation` n'est appelé que si le graphe existe.
+    ///
+    /// Renvoie `Ok(true)` si le graphe a été supprimé, `Ok(false)` s'il n'existait pas.
+    ///
+    /// # Errors
+    ///
+    /// L'erreur de `avant_mutation`.
+    pub fn try_drop_graph<E>(
+        &self,
+        name: &str,
+        avant_mutation: impl FnOnce() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let mut graphs = self.named_graphs.write();
+        if !graphs.contains_key(name) {
+            return Ok(false);
+        }
+        avant_mutation()?;
+        graphs.remove(name);
+        Ok(true)
+    }
+
     /// Returns all named graph IRIs.
     #[must_use]
     pub fn graph_names(&self) -> Vec<String> {
@@ -989,25 +1043,23 @@ impl RdfStore {
         if let Some(tx) = transaction_id {
             let buffer = self.tx_buffer.read();
             if let Some(ops) = buffer.buffers.get(&tx) {
-                // Collect pending deletes
-                let pending_deletes: FxHashSet<&Triple> = ops
-                    .iter()
-                    .filter_map(|op| match op {
-                        PendingOp::Delete(t) => Some(t),
-                        _ => None,
-                    })
-                    .collect();
-
-                // Filter out pending deletes from committed results
-                if !pending_deletes.is_empty() {
-                    results.retain(|t| !pending_deletes.contains(t.as_ref()));
+                // L'état d'un triplet est celui de sa DERNIÈRE opération : insérer puis
+                // supprimer le même triplet le laisse absent, comme le commit l'applique
+                // (dans l'ordre). Un triplet inséré deux fois, ou déjà validé, reste unique.
+                let mut dernier: FxHashMap<&Triple, bool> = FxHashMap::default();
+                for op in ops {
+                    match op {
+                        PendingOp::Insert(t) => dernier.insert(t, true),
+                        PendingOp::Delete(t) => dernier.insert(t, false),
+                    };
                 }
 
-                // Include pending inserts
-                for op in ops {
-                    if let PendingOp::Insert(triple) = op
-                        && pattern.matches(triple)
-                    {
+                // Retirer ce qui a une opération en attente ; les insertions retenues
+                // sont ajoutées plus bas, une seule fois.
+                results.retain(|t| !dernier.contains_key(t.as_ref()));
+
+                for (triple, insere) in dernier {
+                    if insere && pattern.matches(triple) {
                         results.push(Arc::new(triple.clone()));
                     }
                 }
@@ -1301,6 +1353,50 @@ mod tests {
         assert_eq!(store.len(), 0);
     }
 
+    /// obrain#520 : l'état d'un triplet en attente est celui de sa DERNIÈRE opération.
+    #[test]
+    fn test_find_with_pending_derniere_operation_gagne() {
+        let store = RdfStore::new();
+        let triples = sample_triples();
+        let tous = TriplePattern {
+            subject: None,
+            predicate: None,
+            object: None,
+        };
+        let tx = TransactionId::new(7);
+
+        // Inséré puis supprimé : absent (le commit l'applique dans cet ordre).
+        store.insert_in_transaction(tx, triples[0].clone());
+        store.remove_in_transaction(tx, triples[0].clone());
+        let visibles = store.find_with_pending(&tous, Some(tx));
+        assert_eq!(
+            visibles.len(),
+            0,
+            "inséré puis supprimé : rien ne devait rester visible, obtenu {visibles:?}"
+        );
+
+        // Supprimé puis réinséré : présent, une seule fois.
+        store.insert(triples[1].clone());
+        store.remove_in_transaction(tx, triples[1].clone());
+        store.insert_in_transaction(tx, triples[1].clone());
+        let r = store.find_with_pending(&tous, Some(tx));
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].as_ref(), &triples[1]);
+
+        // Inséré en attente alors qu'il est déjà validé : pas de doublon.
+        store.insert_in_transaction(tx, triples[1].clone());
+        assert_eq!(store.find_with_pending(&tous, Some(tx)).len(), 1);
+
+        // Une autre transaction, ou aucune, ne voit rien de tout cela.
+        assert_eq!(
+            store
+                .find_with_pending(&tous, Some(TransactionId::new(8)))
+                .len(),
+            1
+        );
+        assert_eq!(store.find_with_pending(&tous, None).len(), 1);
+    }
+
     #[test]
     fn test_find_with_pending_filters_deletes() {
         let store = RdfStore::new();
@@ -1351,6 +1447,85 @@ mod tests {
             .iter()
             .any(|t| t.as_ref() == &new_triple);
         assert!(found_new, "Pending insert should be visible");
+    }
+
+    #[test]
+    fn try_create_et_try_drop_ne_mutent_pas_si_le_callback_echoue() {
+        let store = RdfStore::new();
+        // Échec du callback : rien n'est créé.
+        let r: Result<bool, &str> = store.try_create_graph("g", || Err("journal"));
+        assert_eq!(r, Err("journal"));
+        assert!(store.graph("g").is_none());
+        // Succès : créé, le callback a été appelé une fois.
+        let mut appels = 0;
+        let r: Result<bool, &str> = store.try_create_graph("g", || {
+            appels += 1;
+            Ok(())
+        });
+        assert_eq!(r, Ok(true));
+        assert_eq!(appels, 1);
+        // Doublon : `Ok(false)`, callback JAMAIS appelé (même s'il échouerait).
+        let r: Result<bool, &str> = store.try_create_graph("g", || panic!("appelé sur un doublon"));
+        assert_eq!(r, Ok(false));
+        // Échec du callback à la suppression : le graphe reste.
+        let r: Result<bool, &str> = store.try_drop_graph("g", || Err("journal"));
+        assert_eq!(r, Err("journal"));
+        assert!(store.graph("g").is_some());
+        // Suppression : callback appelé une fois, le graphe disparaît.
+        let r: Result<bool, &str> = store.try_drop_graph("g", || Ok(()));
+        assert_eq!(r, Ok(true));
+        assert!(store.graph("g").is_none());
+        // Absence : `Ok(false)`, callback jamais appelé.
+        let r: Result<bool, &str> = store.try_drop_graph("g", || panic!("appelé sur une absence"));
+        assert_eq!(r, Ok(false));
+    }
+
+    #[test]
+    fn deux_creations_ou_deux_suppressions_concurrentes_n_en_reussissent_qu_une() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for _ in 0..50 {
+            let store = Arc::new(RdfStore::new());
+            let journal = Arc::new(AtomicUsize::new(0));
+            let creations: usize = (0..8)
+                .map(|_| {
+                    let (s, j) = (Arc::clone(&store), Arc::clone(&journal));
+                    std::thread::spawn(move || {
+                        s.try_create_graph("g", || {
+                            j.fetch_add(1, Ordering::SeqCst);
+                            Ok::<(), ()>(())
+                        })
+                        .unwrap()
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| usize::from(h.join().unwrap()))
+                .sum();
+            assert_eq!(creations, 1, "une seule création doit réussir");
+            assert_eq!(
+                journal.load(Ordering::SeqCst),
+                1,
+                "journalisée une seule fois"
+            );
+            journal.store(0, Ordering::SeqCst);
+            let suppressions: usize = (0..8)
+                .map(|_| {
+                    let (s, j) = (Arc::clone(&store), Arc::clone(&journal));
+                    std::thread::spawn(move || {
+                        s.try_drop_graph("g", || {
+                            j.fetch_add(1, Ordering::SeqCst);
+                            Ok::<(), ()>(())
+                        })
+                        .unwrap()
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| usize::from(h.join().unwrap()))
+                .sum();
+            assert_eq!(suppressions, 1, "une seule suppression doit réussir");
+            assert_eq!(journal.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[test]

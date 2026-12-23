@@ -4,6 +4,7 @@
 //! physical operators that execute against an LPG store.
 
 mod aggregate;
+mod barriere;
 mod expand;
 mod expression;
 mod filter;
@@ -141,6 +142,19 @@ pub struct Planner {
     /// Chaque entrée de profil la porte : c'est elle qui permet de rebâtir
     /// l'arbre de ce qui a été réellement planifié (#189).
     profondeur_profil: std::cell::Cell<usize>,
+    /// Un opérateur au-dessus de celui qu'on planifie peut cesser de tirer
+    /// avant la fin (`LIMIT`, jointure, `FINISH` = `LIMIT 0`) : une écriture
+    /// planifiée ici doit aller au bout d'elle-même (#516).
+    arret_possible_au_dessus: std::cell::Cell<bool>,
+    /// Nombre de lignes que la suite lira au plus (`LIMIT k` au-dessus, à
+    /// lignes constantes jusqu'ici) : borne ce qu'une écriture garde.
+    plafond_lignes: std::cell::Cell<Option<usize>>,
+    /// Barrière entre clauses (#522) : voir `barriere.rs`.
+    barriere: barriere::Etat,
+    /// Écritures enveloppées dans un `EagerOperator`, dans l'ordre de
+    /// planification : la racine du plan les épuise si personne ne l'a fait.
+    ecritures_en_attente:
+        std::cell::RefCell<Vec<obrain_core::execution::operators::EcritureEnAttente>>,
     /// Optional write tracker for recording writes during mutations.
     write_tracker: Option<obrain_core::execution::operators::SharedWriteTracker>,
     /// Session context for introspection functions (info, schema, current_schema, etc.).
@@ -215,6 +229,10 @@ impl Planner {
             profiling: std::cell::Cell::new(false),
             profile_entries: std::cell::RefCell::new(Vec::new()),
             profondeur_profil: std::cell::Cell::new(0),
+            arret_possible_au_dessus: std::cell::Cell::new(false),
+            plafond_lignes: std::cell::Cell::new(None),
+            barriere: barriere::Etat::default(),
+            ecritures_en_attente: std::cell::RefCell::new(Vec::new()),
             write_tracker: None,
             session_context: obrain_core::execution::operators::SessionContext::default(),
             read_only: false,
@@ -282,6 +300,10 @@ impl Planner {
             profiling: std::cell::Cell::new(false),
             profile_entries: std::cell::RefCell::new(Vec::new()),
             profondeur_profil: std::cell::Cell::new(0),
+            arret_possible_au_dessus: std::cell::Cell::new(false),
+            plafond_lignes: std::cell::Cell::new(None),
+            barriere: barriere::Etat::default(),
+            ecritures_en_attente: std::cell::RefCell::new(Vec::new()),
             write_tracker,
             session_context: obrain_core::execution::operators::SessionContext::default(),
             read_only: false,
@@ -523,20 +545,39 @@ impl Planner {
         }
     }
 
-    /// Planifie la racine d'un plan logique, avec ce que son langage demande.
-    fn planifier_la_racine(
-        &self,
-        logical_plan: &LogicalPlan,
-    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        self.boucles_dans_les_deux_sens
-            .set(logical_plan.loops_both_ways);
-        self.plan_operator(&logical_plan.root)
+    /// Planifie la racine d'un plan, avec ce que son langage demande.
+    ///
+    /// Si des écritures ont été enveloppées dans un `EagerOperator`, la racine
+    /// les épuise à la fin du flux : `LIMIT 0` ne tire pas son enfant et une
+    /// jointure à droite vide ne tire pas sa gauche, donc personne d'autre ne
+    /// le ferait (#516).
+    fn planifier_racine(&self, plan: &LogicalPlan) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        let racine = &plan.root;
+        self.boucles_dans_les_deux_sens.set(plan.loops_both_ways);
+        self.ecritures_en_attente.borrow_mut().clear();
+        self.arret_possible_au_dessus.set(false);
+        self.plafond_lignes.set(None);
+        self.barriere.initialiser(racine);
+        let resultat = self.plan_operator(racine);
+        let en_attente: Vec<_> = self.ecritures_en_attente.borrow_mut().drain(..).collect();
+        let (operator, columns) = resultat?;
+        if en_attente.is_empty() {
+            return Ok((operator, columns));
+        }
+        Ok((
+            Box::new(
+                obrain_core::execution::operators::FinirLesEcrituresOperator::new(
+                    operator, en_attente,
+                ),
+            ),
+            columns,
+        ))
     }
 
     /// Plans a logical plan into a physical operator.
     pub fn plan(&self, logical_plan: &LogicalPlan) -> Result<PhysicalPlan> {
         let _span = tracing::debug_span!("obrain::query::plan").entered();
-        let (operator, columns) = self.planifier_la_racine(logical_plan)?;
+        let (operator, columns) = self.planifier_racine(logical_plan)?;
         Ok(PhysicalPlan {
             operator,
             columns,
@@ -557,7 +598,7 @@ impl Planner {
         self.profile_entries.borrow_mut().clear();
         self.profondeur_profil.set(0);
 
-        let result = self.planifier_la_racine(logical_plan);
+        let result = self.planifier_racine(logical_plan);
 
         self.profiling.set(false);
         let (operator, columns) = result?;
@@ -575,7 +616,7 @@ impl Planner {
 
     /// Plans a logical plan with adaptive execution support.
     pub fn plan_adaptive(&self, logical_plan: &LogicalPlan) -> Result<PhysicalPlan> {
-        let (operator, columns) = self.planifier_la_racine(logical_plan)?;
+        let (operator, columns) = self.planifier_racine(logical_plan)?;
 
         let mut adaptive_context = AdaptiveContext::new();
         self.collect_cardinality_estimates(&logical_plan.root, &mut adaptive_context, 0);
@@ -817,6 +858,11 @@ impl Planner {
 
     /// Plans a single logical operator.
     fn plan_operator(&self, op: &LogicalOperator) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        // Barrière entre clauses (#522) : voir `barriere.rs`.
+        if let Some(isolee) = self.isoler_si_marquee(op) {
+            return isolee;
+        }
+        let _barriere = self.marquer_entree(op);
         // ── LE CONTRÔLE PASSE ICI, UNE SEULE FOIS ──────────────────────────
         // Toute planification descend par cette porte : c'est le seul endroit où
         // une explosion de liens peut être refusée AVANT d'être exécutée, et donc
@@ -827,6 +873,21 @@ impl Planner {
         // bas ; le garde remet la profondeur à la sortie, erreur comprise.
         let profondeur = self.profondeur_profil.get();
         let _niveau = NiveauDeProfil::descendre(&self.profondeur_profil);
+        // Ce que les opérateurs AU-DESSUS peuvent faire (#516) : décidé avant
+        // de planifier les enfants, qui en héritent, restitué en sortie.
+        let arret_au_dessus = self.arret_possible_au_dessus.get();
+        let _arret = ArretPossible::pour_les_enfants(
+            &self.arret_possible_au_dessus,
+            peut_cesser_de_tirer(op, arret_au_dessus),
+        );
+        // Borne de ce qu'une écriture doit garder : connue sous un `LIMIT k`,
+        // conservée tant que chaque opérateur rend une ligne par ligne reçue.
+        let plafond_au_dessus = self.plafond_lignes.get();
+        let _plafond = Restituer::poser(
+            &self.plafond_lignes,
+            plafond_pour_les_enfants(op, plafond_au_dessus),
+        );
+
         let result = match op {
             LogicalOperator::NodeScan(scan) => self.plan_node_scan(scan),
             LogicalOperator::Expand(expand) => {
@@ -913,7 +974,85 @@ impl Planner {
                 std::mem::discriminant(op)
             ))),
         };
+        let result = if arret_au_dessus && ecrit_par_lui_meme(op) {
+            result.map(|(physique, colonnes)| {
+                let (eager, prise) = obrain_core::execution::operators::EagerOperator::new(
+                    physique,
+                    plafond_au_dessus,
+                );
+                // Rangée dans le registre de la portée en cours : la racine du
+                // plan, ou la branche conditionnelle qui la contient.
+                self.ecritures_en_attente.borrow_mut().push(prise);
+                (Box::new(eager) as Box<dyn Operator>, colonnes)
+            })
+        } else {
+            result
+        };
         self.maybe_profile(result, op, profondeur)
+    }
+
+    /// Planifie le sous-plan d'un `Apply` : rejoué pour CHAQUE ligne externe
+    /// (paramètres posés, reset, tirage jusqu'au bout).
+    ///
+    /// Ses écritures ont leur registre propre. Il se vide à la fin du flux du
+    /// sous-plan, donc à chaque ligne externe réellement traitée, avec les
+    /// paramètres de CETTE ligne, et jamais pour une ligne qui n'a pas déclenché
+    /// le sous-plan. Ce que le sous-plan « peut cesser de tirer » ne dépend que
+    /// de ses propres `LIMIT` : l'`Apply` le tire jusqu'au bout. Un corps de
+    /// `FOREACH` sans `LIMIT` interne n'est donc ni enveloppé ni matérialisé.
+    pub(super) fn planifier_sous_plan_correle(
+        &self,
+        sous_plan: &LogicalOperator,
+    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        let _rejeu = self.barriere.entrer_rejeu();
+        let du_dehors = self.ecritures_en_attente.replace(Vec::new());
+        let _arret = ArretPossible::pour_les_enfants(&self.arret_possible_au_dessus, false);
+        let _plafond = Restituer::poser(&self.plafond_lignes, None);
+        let resultat = self.plan_operator(sous_plan);
+        let du_sous_plan = self.ecritures_en_attente.replace(du_dehors);
+        let (operator, columns) = resultat?;
+        if du_sous_plan.is_empty() {
+            return Ok((operator, columns));
+        }
+        Ok((
+            Box::new(
+                obrain_core::execution::operators::FinirLesEcrituresOperator::new(
+                    operator,
+                    du_sous_plan,
+                ),
+            ),
+            columns,
+        ))
+    }
+
+    /// Planifie une branche que le plan ne tire que SI l'autre côté le demande
+    /// (droite d'une jointure ou d'un `OTHERWISE`, entrées d'une union) : ses
+    /// écritures vont au bout d'elles-mêmes quand la branche est tirée, mais la
+    /// racine ne les force jamais — une branche non retenue ne doit rien écrire.
+    ///
+    /// Les écritures de la branche ont leur propre registre, épuisé quand le flux
+    /// DE LA BRANCHE se termine (donc seulement si elle a été tirée) : un
+    /// `LIMIT 0` dans la branche retenue ne les perd pas.
+    pub(super) fn planifier_branche_conditionnelle(
+        &self,
+        branche: &LogicalOperator,
+    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        let du_dehors = self.ecritures_en_attente.replace(Vec::new());
+        let resultat = self.plan_operator(branche);
+        let de_la_branche = self.ecritures_en_attente.replace(du_dehors);
+        let (operator, columns) = resultat?;
+        if de_la_branche.is_empty() {
+            return Ok((operator, columns));
+        }
+        Ok((
+            Box::new(
+                obrain_core::execution::operators::FinirLesEcrituresOperator::new(
+                    operator,
+                    de_la_branche,
+                ),
+            ),
+            columns,
+        ))
     }
 
     /// Plans a horizontal aggregate operator (per-row aggregation over a list column).
@@ -1040,6 +1179,114 @@ impl Operator for StaticResultOperator {
 /// Garde de profondeur pour le profil (#189) : `descendre` passe au niveau
 /// inférieur, la sortie de portée remonte — y compris sur un `?` ou un
 /// `return` anticipé de `plan_operator`.
+/// `op` écrit-il, lui ou quelque chose en dessous de lui ?
+fn contient_une_ecriture(op: &LogicalOperator) -> bool {
+    est_une_ecriture(op) || op.children().into_iter().any(contient_une_ecriture)
+}
+
+/// Une clause qui écrit À SA PLACE : une écriture, ou un `Apply` dont le
+/// sous-plan écrit (`FOREACH`, `CALL { … CREATE … }`). Le corps d'un `FOREACH`
+/// est rejoué ligne par ligne : si l'`Apply` n'est jamais tiré (`LIMIT 0`,
+/// `FINISH`, jointure à droite vide), aucune de ses écritures n'a lieu (#517).
+fn ecrit_par_lui_meme(op: &LogicalOperator) -> bool {
+    est_une_ecriture(op)
+        || matches!(op, LogicalOperator::Apply(a) if contient_une_ecriture(&a.subplan))
+}
+
+/// Clause d'écriture : elle change le graphe à mesure qu'on la tire.
+fn est_une_ecriture(op: &LogicalOperator) -> bool {
+    matches!(
+        op,
+        LogicalOperator::CreateNode(_)
+            | LogicalOperator::CreateEdge(_)
+            | LogicalOperator::CreateExternalEdge(_)
+            | LogicalOperator::DeleteNode(_)
+            | LogicalOperator::DeleteEdge(_)
+            | LogicalOperator::SetProperty(_)
+            | LogicalOperator::AddLabel(_)
+            | LogicalOperator::RemoveLabel(_)
+            | LogicalOperator::Merge(_)
+            | LogicalOperator::MergeRelationship(_)
+    )
+}
+
+/// Les enfants de `op` risquent-ils de ne pas être tirés jusqu'au bout ?
+/// `herite` : c'est déjà vrai plus haut, et cela le reste pour tout ce qui est
+/// en dessous — un tri ou un agrégat consomment tout leur flux, mais seulement
+/// s'ils sont tirés : sous un `LIMIT 0`, ils ne le sont jamais.
+fn peut_cesser_de_tirer(op: &LogicalOperator, herite: bool) -> bool {
+    match op {
+        LogicalOperator::Limit(_)
+        | LogicalOperator::Join(_)
+        | LogicalOperator::LeftJoin(_)
+        | LogicalOperator::AntiJoin(_)
+        | LogicalOperator::Apply(_)
+        | LogicalOperator::MultiWayJoin(_)
+        | LogicalOperator::Except(_)
+        | LogicalOperator::Intersect(_)
+        | LogicalOperator::Otherwise(_) => true,
+        // Un balayage qui porte une entrée est une jointure physique en boucle
+        // imbriquée (`plan_node_scan`) : sans ligne à droite, elle ne tire pas
+        // sa gauche.
+        LogicalOperator::NodeScan(scan) if scan.input.is_some() => true,
+        _ => herite,
+    }
+}
+
+/// Nombre de lignes que les enfants de `op` verront lire au plus. Un `LIMIT k`
+/// le fixe ; il se transmet à travers ce qui rend exactement une ligne par
+/// ligne reçue (projection, `RETURN` sans `DISTINCT`), et se perd ailleurs
+/// (filtre, tri, agrégat, jointure…) — et à TOUTE écriture : ce qu'une
+/// écriture livre à celle qui la suit n'est pas ce que lira le `LIMIT`.
+fn plafond_pour_les_enfants(op: &LogicalOperator, herite: Option<usize>) -> Option<usize> {
+    match op {
+        LogicalOperator::Limit(l) => l.count.try_value().ok(),
+        LogicalOperator::Return(r) if !r.distinct => herite,
+        LogicalOperator::Project(_) => herite,
+        _ => None,
+    }
+}
+
+/// Pose une valeur dans une cellule et restitue l'ancienne en sortie de portée.
+struct Restituer<'a, T: Copy> {
+    cellule: &'a std::cell::Cell<T>,
+    avant: T,
+}
+
+impl<'a, T: Copy> Restituer<'a, T> {
+    fn poser(cellule: &'a std::cell::Cell<T>, valeur: T) -> Self {
+        let avant = cellule.get();
+        cellule.set(valeur);
+        Self { cellule, avant }
+    }
+}
+
+impl<T: Copy> Drop for Restituer<'_, T> {
+    fn drop(&mut self) {
+        self.cellule.set(self.avant);
+    }
+}
+
+/// Restitue `arret_possible_au_dessus` en sortie de `plan_operator`, erreur comprise.
+struct ArretPossible<'a> {
+    cellule: &'a std::cell::Cell<bool>,
+    avant: bool,
+}
+
+impl<'a> ArretPossible<'a> {
+    fn pour_les_enfants(cellule: &'a std::cell::Cell<bool>, valeur: bool) -> Self {
+        let avant = cellule.get();
+        cellule.set(valeur);
+        Self { cellule, avant }
+    }
+}
+
+impl Drop for ArretPossible<'_> {
+    fn drop(&mut self) {
+        self.cellule.set(self.avant);
+    }
+}
+
 struct NiveauDeProfil<'a> {
     profondeur: &'a std::cell::Cell<usize>,
     avant: usize,
