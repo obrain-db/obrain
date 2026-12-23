@@ -15,7 +15,9 @@ use crate::query::plan::{
     BinaryOp, JoinOp, JoinType, LogicalExpression, LogicalOperator, LogicalPlan, ProjectOp,
     Projection, TripleComponent, TripleScanOp,
 };
+use crate::query::rdf_valeur;
 use obrain_adapters::query::graphql::{self, ast};
+use obrain_common::types::Value;
 use obrain_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
 use std::collections::HashMap;
 
@@ -301,11 +303,23 @@ impl GraphQLRdfTranslator {
 
             plan = self.join_patterns(plan, triple);
 
-            // Add filter for the value
+            // Un texte de GraphQL ne dit ni langue, ni type, ni si c'est un IRI : il se compare au
+            // texte du terme.
+            let (left, right) = match arg.value.to_value() {
+                Value::String(texte) => {
+                    let texte_du_terme = LogicalExpression::FunctionCall {
+                        name: "STR".to_string(),
+                        args: vec![LogicalExpression::Variable(object_var)],
+                        distinct: false,
+                    };
+                    (texte_du_terme, rdf_valeur::litteral(&texte, None, None))
+                }
+                valeur => (LogicalExpression::Variable(object_var), valeur),
+            };
             let filter = LogicalExpression::Binary {
-                left: Box::new(LogicalExpression::Variable(object_var)),
+                left: Box::new(left),
                 op: BinaryOp::Eq,
-                right: Box::new(LogicalExpression::Literal(arg.value.to_value())),
+                right: Box::new(LogicalExpression::Literal(right)),
             };
 
             plan = wrap_filter(plan, filter);

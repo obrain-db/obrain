@@ -196,9 +196,9 @@ impl Session {
         let start_time = Instant::now();
 
         let logical_plan = sparql::translate(query)?;
-        let rdf_stats = self.rdf_store.collect_statistics();
-        let optimizer = Optimizer::from_rdf_statistics(rdf_stats);
-        let optimized_plan = optimizer.optimize(logical_plan)?;
+        // Aucune règle d'un plan RDF ne lit de statistiques. Les calculer relisait toute la base
+        // à chaque requête.
+        let optimized_plan = Optimizer::new().optimize(logical_plan)?;
 
         // EXPLAIN: return the logical plan tree without executing
         if optimized_plan.explain {
@@ -250,9 +250,9 @@ impl Session {
         let mut logical_plan = sparql::translate(query)?;
         substitute_params(&mut logical_plan, &params)?;
 
-        let rdf_stats = self.rdf_store.collect_statistics();
-        let optimizer = Optimizer::from_rdf_statistics(rdf_stats);
-        let optimized_plan = optimizer.optimize(logical_plan)?;
+        // Aucune règle d'un plan RDF ne lit de statistiques. Les calculer relisait toute la base
+        // à chaque requête.
+        let optimized_plan = Optimizer::new().optimize(logical_plan)?;
 
         // EXPLAIN: return the logical plan tree without executing
         if optimized_plan.explain {

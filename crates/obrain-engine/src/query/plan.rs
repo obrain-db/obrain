@@ -1123,7 +1123,7 @@ impl LogicalOperator {
             }
             Self::LeftJoin(op) => {
                 if let Some(cond) = &op.condition {
-                    let _ = writeln!(out, "{indent}LeftJoin (condition: {cond:?})");
+                    let _ = writeln!(out, "{indent}LeftJoin (condition: {})", fmt_expr(cond));
                 } else {
                     let _ = writeln!(out, "{indent}LeftJoin");
                 }
@@ -1327,7 +1327,7 @@ fn fmt_expr(expr: &LogicalExpression) -> String {
     match expr {
         LogicalExpression::Variable(name) => name.clone(),
         LogicalExpression::Property { variable, property } => format!("{variable}.{property}"),
-        LogicalExpression::Literal(val) => format!("{val}"),
+        LogicalExpression::Literal(val) => fmt_constante(val),
         LogicalExpression::Binary { left, op, right } => {
             format!("{} {op:?} {}", fmt_expr(left), fmt_expr(right))
         }
@@ -1347,8 +1347,17 @@ fn fmt_triple_component(comp: &TripleComponent) -> String {
     match comp {
         TripleComponent::Variable(name) => format!("?{name}"),
         TripleComponent::Iri(iri) => format!("<{iri}>"),
-        TripleComponent::Literal(val) => format!("{val}"),
+        TripleComponent::Literal(val) => fmt_constante(val),
     }
+}
+
+/// Une constante de la requête. Un terme RDF s'écrit comme en N-Triples.
+fn fmt_constante(valeur: &Value) -> String {
+    #[cfg(any(feature = "rdf", feature = "sparql"))]
+    if let Some(terme) = super::rdf_valeur::lisible(valeur) {
+        return terme;
+    }
+    valeur.to_string()
 }
 
 /// Scan nodes from the graph.

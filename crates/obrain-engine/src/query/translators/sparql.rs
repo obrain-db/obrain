@@ -10,11 +10,13 @@ use crate::query::plan::{
     MoveGraphOp, PathScanOp, ProjectOp, Projection, RdfPath, SortKey, SortOrder, TripleComponent,
     TripleScanOp, TripleTemplate, UnaryOp, UnionOp,
 };
+use crate::query::plan_rdf;
+use crate::query::rdf_valeur;
 use obrain_adapters::query::sparql::{self, ast};
 use obrain_common::types::Value;
 use obrain_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
 use obrain_core::execution::operators::AggregateSemantics;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// What `a` stands for in a triple.
@@ -60,6 +62,95 @@ struct SparqlTranslator {
     graph_context_stack: Vec<TripleComponent>,
     /// Unique ID for this query (used for blank node scoping).
     query_id: u32,
+    /// Les sous-requêtes en cours de traduction, de la plus large à la plus étroite.
+    portees: Vec<Portee>,
+    /// Ce que peut lire une expression après un `GROUP BY`. `None` : hors d'un regroupement.
+    groupement: Option<Groupement>,
+}
+
+/// Une sous-requête ne montre que les variables qu'elle rend : une autre, du même nom que dans la
+/// requête qui l'entoure, n'a rien à voir avec elle.
+struct Portee {
+    numero: u32,
+    rendues: HashSet<String>,
+}
+
+/// Un regroupement : une expression y lit les clés et des agrégats, pas les lignes.
+#[derive(Default)]
+struct Groupement {
+    /// Les variables qui servent de clé.
+    cles: HashSet<String>,
+    /// Les clés calculées sans nom, et celui qu'on leur a donné.
+    calculees: Vec<(ast::Expression, String)>,
+    /// Les agrégats demandés, et la variable qui en porte le résultat.
+    agregats: Vec<(ast::AggregateExpression, String)>,
+    /// Ce que le `SELECT` nomme, qu'un `HAVING` ou un `ORDER BY` peut lire.
+    alias: HashSet<String>,
+}
+
+/// Une erreur de la requête.
+fn erreur(message: impl std::fmt::Display) -> Error {
+    Error::Query(QueryError::new(
+        QueryErrorKind::Semantic,
+        format!("SPARQL : {message}"),
+    ))
+}
+
+/// Ce qui se lit dans une variable.
+fn variable(nom: impl Into<String>) -> LogicalExpression {
+    LogicalExpression::Variable(nom.into())
+}
+
+fn appel(nom: &str, args: Vec<LogicalExpression>) -> LogicalExpression {
+    LogicalExpression::FunctionCall {
+        name: nom.to_string(),
+        args,
+        distinct: false,
+    }
+}
+
+/// `input`, où `variable` prend la valeur d'`expression`.
+fn lier(
+    input: LogicalOperator,
+    expression: LogicalExpression,
+    variable: String,
+) -> LogicalOperator {
+    LogicalOperator::Bind(BindOp {
+        expression,
+        variable,
+        input: Box::new(input),
+    })
+}
+
+/// Les colonnes que rend un `SELECT`.
+fn projeter(input: LogicalOperator, colonnes: Vec<(LogicalExpression, String)>) -> LogicalOperator {
+    LogicalOperator::Project(ProjectOp {
+        projections: (colonnes.into_iter())
+            .map(|(expression, nom)| Projection {
+                expression,
+                alias: Some(nom),
+            })
+            .collect(),
+        input: Box::new(input),
+        pass_through_input: false,
+    })
+}
+
+/// Toutes ces conditions à la fois.
+fn et(conditions: Vec<LogicalExpression>) -> Option<LogicalExpression> {
+    (conditions.into_iter()).reduce(|left, right| LogicalExpression::Binary {
+        left: Box::new(left),
+        op: BinaryOp::And,
+        right: Box::new(right),
+    })
+}
+
+/// Une expression, sans les parenthèses qui l'entourent.
+fn sans_parentheses(e: &ast::Expression) -> &ast::Expression {
+    match e {
+        ast::Expression::Bracketed(dedans) => sans_parentheses(dedans),
+        _ => e,
+    }
 }
 
 impl SparqlTranslator {
@@ -70,7 +161,23 @@ impl SparqlTranslator {
             anon_counter: 0,
             graph_context_stack: Vec::new(),
             query_id: QUERY_ID_COUNTER.fetch_add(1, Ordering::Relaxed),
+            portees: Vec::new(),
+            groupement: None,
         }
+    }
+
+    /// Le nom, dans le plan, d'une variable de la requête.
+    fn variable(&self, nom: &str) -> String {
+        // La sous-requête la plus étroite qui ne la rend pas la garde pour elle.
+        match self.portees.iter().rfind(|p| !p.rendues.contains(nom)) {
+            Some(portee) => format!("{}s{}_{nom}", plan_rdf::CACHEE, portee.numero),
+            None => nom.to_string(),
+        }
+    }
+
+    /// Un nom que la requête n'écrit pas.
+    fn nom_cache(&mut self, role: &str) -> String {
+        format!("{}{role}{}", plan_rdf::CACHEE, self.next_anon())
     }
 
     fn translate_query(&mut self, query: &ast::Query) -> Result<LogicalPlan> {
@@ -95,95 +202,199 @@ impl SparqlTranslator {
     }
 
     fn translate_select(&mut self, select: &ast::SelectQuery) -> Result<LogicalPlan> {
-        // Start with the WHERE clause pattern
+        Self::refuser_from(select.dataset.as_ref())?;
         let mut plan = self.translate_graph_pattern(&select.where_clause)?;
+        let modificateurs = &select.solution_modifiers;
+        let regroupe = modificateurs.group_by.is_some()
+            || modificateurs.having.is_some()
+            || Self::has_aggregates_in_projection(&select.projection)
+            || (modificateurs.order_by.iter().flatten())
+                .any(|cle| Self::contains_aggregate(&cle.expression));
 
-        // Check if projection contains aggregates (handles both explicit GROUP BY and implicit aggregation)
-        let has_aggregates = Self::has_aggregates_in_projection(&select.projection);
-
-        // Apply GROUP BY if present, OR create aggregate for implicit aggregation
-        if has_aggregates || select.solution_modifiers.group_by.is_some() {
-            let (aggregates, _group_exprs) = self.extract_aggregates_for_select(select)?;
-
-            // Get explicit GROUP BY expressions, or empty vec for whole-dataset aggregation
-            let group_by_exprs = if let Some(group_by) = &select.solution_modifiers.group_by {
-                group_by
-                    .iter()
-                    .map(|g| self.translate_group_condition(g))
-                    .collect::<Result<Vec<_>>>()?
-            } else {
-                // No GROUP BY means aggregate over entire dataset (empty group_by)
-                Vec::new()
-            };
-
-            // Translate HAVING: rewrite aggregate calls as variable references
-            // to the computed aggregate column aliases
-            let having_expr = if let Some(having) = &select.solution_modifiers.having {
-                let raw = self.translate_expression(having)?;
-                Some(Self::rewrite_aggregates_as_refs(&raw, &aggregates))
-            } else {
-                None
-            };
-
-            plan = LogicalOperator::Aggregate(AggregateOp {
-                semantics: AggregateSemantics::Sparql,
-                group_by: group_by_exprs,
-                aggregates,
-                input: Box::new(plan),
-                having: having_expr,
-            });
+        let mut cles_de_groupe = Vec::new();
+        let dehors = self.groupement.take();
+        if regroupe {
+            let (groupes, cles) = self.regrouper(plan, modificateurs.group_by.as_deref())?;
+            plan = groupes;
+            cles_de_groupe = cles;
         }
 
-        // Apply ORDER BY
-        if let Some(order_by) = &select.solution_modifiers.order_by {
-            let keys = order_by
-                .iter()
-                .map(|oc| {
-                    Ok(SortKey {
-                        expression: self.translate_expression(&oc.expression)?,
-                        order: match oc.direction {
-                            ast::SortDirection::Ascending => SortOrder::Ascending,
-                            ast::SortDirection::Descending => SortOrder::Descending,
-                        },
-                        nulls: None,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-
-            plan = wrap_sort(plan, keys);
-        }
-
-        // Apply projection before DISTINCT (so dedup operates on projected columns only)
-        if !has_aggregates {
-            let projections = self.translate_projection(&select.projection)?;
-            if !projections.is_empty() {
-                plan = LogicalOperator::Project(ProjectOp {
-                    projections,
-                    input: Box::new(plan),
-                    pass_through_input: false,
-                });
+        // Les expressions d'abord : elles disent quels agrégats calculer.
+        let mut calculs = Vec::new();
+        let mut colonnes = Vec::new();
+        match &select.projection {
+            ast::Projection::Wildcard if regroupe => {
+                return Err(erreur("SELECT * ne va pas avec un GROUP BY ou un agrégat"));
+            }
+            ast::Projection::Wildcard => {
+                colonnes = plan_rdf::liees(&plan);
+                colonnes.retain(|nom| !nom.starts_with(plan_rdf::CACHEE));
+            }
+            ast::Projection::Variables(vars) => {
+                for colonne in vars {
+                    let (nom, calcul) = self.translate_projected(&plan, colonne)?;
+                    calculs.extend(calcul.map(|calcul| (calcul, nom.clone())));
+                    colonnes.push(nom);
+                }
             }
         }
+        let having = (modificateurs.having.as_ref())
+            .map(|having| self.translate_expression(having))
+            .transpose()?;
+        let tri = self.translate_order(modificateurs)?;
 
-        // Apply DISTINCT/REDUCED (after projection, before OFFSET/LIMIT)
+        if let Some(groupement) = std::mem::replace(&mut self.groupement, dehors) {
+            plan = LogicalOperator::Aggregate(AggregateOp {
+                semantics: AggregateSemantics::Sparql,
+                group_by: cles_de_groupe.into_iter().map(variable).collect(),
+                aggregates: (groupement.agregats.iter())
+                    .map(|(agregat, nom)| self.translate_aggregate(agregat, nom))
+                    .collect::<Result<_>>()?,
+                input: Box::new(plan),
+                having: None,
+            });
+        }
+        for (calcul, nom) in calculs {
+            plan = lier(plan, calcul, nom);
+        }
+        if let Some(having) = having {
+            plan = wrap_filter(plan, having);
+        }
+        if !tri.is_empty() {
+            plan = wrap_sort(plan, tri);
+        }
+        // Une requête sans variable compte ses solutions, sans colonne.
+        if !colonnes.is_empty() {
+            let colonnes = colonnes.into_iter().map(|nom| (variable(&nom), nom));
+            plan = projeter(plan, colonnes.collect());
+        }
         if select.modifier == ast::SelectModifier::Distinct {
             plan = wrap_distinct(plan);
         }
+        Ok(LogicalPlan::new(Self::borner(plan, modificateurs)))
+    }
 
-        // Apply OFFSET
-        if let Some(offset) = select.solution_modifiers.offset {
+    /// Une colonne d'un `SELECT` : son nom, et l'expression à calculer s'il y en a une.
+    fn translate_projected(
+        &mut self,
+        plan: &LogicalOperator,
+        colonne: &ast::ProjectionVariable,
+    ) -> Result<(String, Option<LogicalExpression>)> {
+        let Some(alias) = &colonne.alias else {
+            let LogicalExpression::Variable(nom) =
+                self.translate_expression(&colonne.expression)?
+            else {
+                return Err(erreur(
+                    "une expression d'un SELECT doit avoir un nom (AS ?nom)",
+                ));
+            };
+            return Ok((nom, None));
+        };
+        let nom = self.variable(alias);
+        let deja_groupee = (self.groupement.as_ref())
+            .is_some_and(|g| g.cles.contains(&nom) || g.alias.contains(&nom));
+        if deja_groupee || (self.groupement.is_none() && plan_rdf::liees(plan).contains(&nom)) {
+            return Err(erreur(format!("AS ?{alias} : ?{alias} a déjà une valeur")));
+        }
+        // Un agrégat seul prend le nom de sa colonne.
+        if let (Some(groupement), ast::Expression::Aggregate(agregat)) =
+            (&mut self.groupement, sans_parentheses(&colonne.expression))
+            && !groupement
+                .agregats
+                .iter()
+                .any(|(connu, _)| connu == agregat)
+        {
+            groupement.agregats.push((agregat.clone(), nom.clone()));
+            groupement.alias.insert(nom.clone());
+            return Ok((nom, None));
+        }
+        let calcul = self.translate_expression(&colonne.expression)?;
+        if let Some(groupement) = &mut self.groupement {
+            groupement.alias.insert(nom.clone());
+        }
+        Ok((nom, Some(calcul)))
+    }
+
+    /// Prépare un `GROUP BY` : ses clés calculées le sont sous lui.
+    fn regrouper(
+        &mut self,
+        mut plan: LogicalOperator,
+        conditions: Option<&[ast::GroupCondition]>,
+    ) -> Result<(LogicalOperator, Vec<String>)> {
+        let mut groupement = Groupement::default();
+        let mut cles = Vec::new();
+        for condition in conditions.unwrap_or_default() {
+            let (expression, alias) = match condition {
+                ast::GroupCondition::Variable(nom) => {
+                    cles.push(self.variable(nom));
+                    continue;
+                }
+                ast::GroupCondition::Expression { expression, alias } => (expression, alias),
+                ast::GroupCondition::BuiltInCall(expression) => (expression, &None),
+            };
+            let nom = match (alias, sans_parentheses(expression)) {
+                (None, ast::Expression::Variable(nom)) => {
+                    cles.push(self.variable(nom));
+                    continue;
+                }
+                (Some(alias), _) => self.variable(alias),
+                (None, seule) => {
+                    let nom = self.nom_cache("cle");
+                    groupement.calculees.push((seule.clone(), nom.clone()));
+                    nom
+                }
+            };
+            let calcul = self.translate_expression(expression)?;
+            plan = lier(plan, calcul, nom.clone());
+            cles.push(nom);
+        }
+        groupement.cles = cles.iter().cloned().collect();
+        self.groupement = Some(groupement);
+        Ok((plan, cles))
+    }
+
+    fn translate_order(&mut self, modificateurs: &ast::SolutionModifiers) -> Result<Vec<SortKey>> {
+        (modificateurs.order_by.iter().flatten())
+            .map(|cle| {
+                Ok(SortKey {
+                    expression: self.translate_expression(&cle.expression)?,
+                    order: match cle.direction {
+                        ast::SortDirection::Ascending => SortOrder::Ascending,
+                        ast::SortDirection::Descending => SortOrder::Descending,
+                    },
+                    nulls: None,
+                })
+            })
+            .collect()
+    }
+
+    /// Applique `OFFSET`, puis `LIMIT`.
+    fn borner(
+        mut plan: LogicalOperator,
+        modificateurs: &ast::SolutionModifiers,
+    ) -> LogicalOperator {
+        if let Some(offset) = modificateurs.offset {
             plan = wrap_skip(plan, offset as usize);
         }
-
-        // Apply LIMIT
-        if let Some(limit) = select.solution_modifiers.limit {
+        if let Some(limit) = modificateurs.limit {
             plan = wrap_limit(plan, limit as usize);
         }
+        plan
+    }
 
-        Ok(LogicalPlan::new(plan))
+    /// `FROM` change le graphe que lit la requête. L'ignorer répondait pour un autre.
+    fn refuser_from(dataset: Option<&ast::DatasetClause>) -> Result<()> {
+        match dataset {
+            None => Ok(()),
+            Some(_) => Err(erreur(
+                "FROM et FROM NAMED ne sont pas pris en charge ; nommer le graphe avec \
+                 GRAPH <…> { … }",
+            )),
+        }
     }
 
     fn translate_ask(&mut self, ask: &ast::AskQuery) -> Result<LogicalPlan> {
+        Self::refuser_from(ask.dataset.as_ref())?;
         // ASK returns true if the pattern has any matches
         let plan = self.translate_graph_pattern(&ask.where_clause)?;
 
@@ -193,30 +404,191 @@ impl SparqlTranslator {
         Ok(LogicalPlan::new(plan))
     }
 
+    /// `CONSTRUCT` rend un triplet par ligne : `subject`, `predicate`, `object`.
     fn translate_construct(&mut self, construct: &ast::ConstructQuery) -> Result<LogicalPlan> {
-        // For CONSTRUCT, we need to evaluate the WHERE pattern and then
-        // produce triples according to the template
-        let plan = self.translate_graph_pattern(&construct.where_clause)?;
-
-        // Apply solution modifiers
-        let mut plan = plan;
-        if let Some(limit) = construct.solution_modifiers.limit {
-            plan = wrap_limit(plan, limit as usize);
+        Self::refuser_from(construct.dataset.as_ref())?;
+        let modificateurs = &construct.solution_modifiers;
+        if modificateurs.group_by.is_some() || modificateurs.having.is_some() {
+            return Err(erreur(
+                "un CONSTRUCT ne regroupe pas ; le faire dans une sous-requête",
+            ));
         }
+        let mut plan = self.translate_graph_pattern(&construct.where_clause)?;
+        let tri = self.translate_order(modificateurs)?;
+        if !tri.is_empty() {
+            plan = wrap_sort(plan, tri);
+        }
+        plan = Self::borner(plan, modificateurs);
 
-        // The template will be processed at execution time
-        Ok(LogicalPlan::new(plan))
+        let mut noeuds = HashMap::new();
+        let mut triplets = Vec::with_capacity(construct.template.len());
+        for triplet in &construct.template {
+            triplets.push([
+                self.translate_template_term(&triplet.subject, &mut noeuds)?,
+                self.translate_property_path(&triplet.predicate)?,
+                self.translate_template_term(&triplet.object, &mut noeuds)?,
+            ]);
+        }
+        plan = Self::avec_des_noeuds_neufs(plan, &noeuds);
+        Ok(LogicalPlan::new(self.rendre_des_triplets(plan, triplets)))
     }
 
-    fn translate_describe(&mut self, describe: &ast::DescribeQuery) -> Result<LogicalPlan> {
-        // DESCRIBE returns information about resources
-        if let Some(where_clause) = &describe.where_clause {
-            let plan = self.translate_graph_pattern(where_clause)?;
-            Ok(LogicalPlan::new(plan))
-        } else {
-            // DESCRIBE with just IRIs - create a scan for each resource
-            Ok(LogicalPlan::new(LogicalOperator::Empty))
+    /// Les triplets de ces gabarits, pour chaque ligne de `plan`, chacun une fois.
+    fn rendre_des_triplets(
+        &mut self,
+        plan: LogicalOperator,
+        triplets: Vec<[TripleComponent; 3]>,
+    ) -> LogicalOperator {
+        const COLONNES: [&str; 3] = ["subject", "predicate", "object"];
+        // Chaque ligne passe une fois par gabarit, et `numero` dit lequel.
+        let numero = self.nom_cache("gabarit");
+        let numeros = 0i64..;
+        let branches: Vec<LogicalOperator> = (numeros.clone().zip(&triplets))
+            .map(|(rang, _)| {
+                let rang = LogicalExpression::Literal(Value::Int64(rang));
+                lier(LogicalOperator::Empty, rang, numero.clone())
+            })
+            .collect();
+        if branches.is_empty() {
+            return Self::sans_solution();
         }
+        let lignes = LogicalOperator::Union(UnionOp { inputs: branches });
+        let mut plan = self.join_patterns(plan, lignes);
+        let caches: Vec<String> = COLONNES
+            .iter()
+            .map(|_| self.nom_cache("composant"))
+            .collect();
+        for (place, nom) in caches.iter().enumerate() {
+            let cas = (numeros.clone().zip(&triplets))
+                .map(|(rang, triplet)| {
+                    let ce_gabarit = LogicalExpression::Binary {
+                        left: Box::new(variable(&numero)),
+                        op: BinaryOp::Eq,
+                        right: Box::new(LogicalExpression::Literal(Value::Int64(rang))),
+                    };
+                    let valeur = match &triplet[place] {
+                        TripleComponent::Variable(nom) => variable(nom),
+                        TripleComponent::Iri(iri) => {
+                            LogicalExpression::Literal(rdf_valeur::iri(iri))
+                        }
+                        TripleComponent::Literal(valeur) => {
+                            LogicalExpression::Literal(valeur.clone())
+                        }
+                    };
+                    (ce_gabarit, valeur)
+                })
+                .collect();
+            let valeur = LogicalExpression::Case {
+                operand: None,
+                when_clauses: cas,
+                else_clause: None,
+            };
+            plan = lier(plan, valeur, nom.clone());
+        }
+        // Un sujet n'est pas un littéral, un prédicat est un IRI, et rien ne manque.
+        let [sujet, predicat, objet] = [&caches[0], &caches[1], &caches[2]].map(variable);
+        let valide = et(vec![
+            LogicalExpression::Unary {
+                op: UnaryOp::Not,
+                operand: Box::new(appel("ISLITERAL", vec![sujet])),
+            },
+            appel("ISIRI", vec![predicat]),
+            appel("BOUND", vec![objet]),
+        ]);
+        let plan = wrap_filter(plan, valide.expect("trois conditions"));
+        let colonnes = caches.iter().zip(COLONNES);
+        let colonnes = colonnes.map(|(cachee, nom)| (variable(cachee), nom.to_string()));
+        wrap_distinct(projeter(plan, colonnes.collect()))
+    }
+
+    /// Aucune solution, contrairement à [`LogicalOperator::Empty`], qui en a une.
+    fn sans_solution() -> LogicalOperator {
+        let jamais = LogicalExpression::Literal(Value::Bool(false));
+        wrap_filter(LogicalOperator::Empty, jamais)
+    }
+
+    /// Un terme d'un gabarit. Un nœud anonyme y est un nœud neuf, pour chaque solution.
+    fn translate_template_term(
+        &mut self,
+        terme: &ast::TripleTerm,
+        noeuds: &mut HashMap<String, String>,
+    ) -> Result<TripleComponent> {
+        let nom = match terme {
+            ast::TripleTerm::BlankNode(ast::BlankNode::Labeled(etiquette)) => etiquette.clone(),
+            ast::TripleTerm::BlankNode(ast::BlankNode::Anonymous(_)) => self.nom_cache("anonyme"),
+            _ => return self.translate_triple_term(terme),
+        };
+        let neuf = noeuds.entry(nom).or_insert_with(|| self.nom_cache("neuf"));
+        Ok(TripleComponent::Variable(neuf.clone()))
+    }
+
+    /// `plan`, où chaque solution a ses nœuds anonymes, un par étiquette.
+    fn avec_des_noeuds_neufs(
+        plan: LogicalOperator,
+        noeuds: &HashMap<String, String>,
+    ) -> LogicalOperator {
+        (noeuds.values()).fold(plan, |plan, nom| {
+            lier(plan, appel("BNODE", Vec::new()), nom.clone())
+        })
+    }
+
+    /// `DESCRIBE` rend les triplets dont une ressource est le sujet, dans le graphe par défaut.
+    fn translate_describe(&mut self, describe: &ast::DescribeQuery) -> Result<LogicalPlan> {
+        Self::refuser_from(describe.dataset.as_ref())?;
+        let plan = match &describe.where_clause {
+            Some(motif) => self.translate_graph_pattern(motif)?,
+            None => LogicalOperator::Empty,
+        };
+        let mut branches = Vec::new();
+        // `DESCRIBE *` : tout ce que lie le motif.
+        let mut variables = plan_rdf::liees(&plan);
+        variables.retain(|nom| !nom.starts_with(plan_rdf::CACHEE));
+        if !describe.resources.is_empty() {
+            variables.clear();
+        }
+        for ressource in &describe.resources {
+            match ressource {
+                ast::VariableOrIri::Variable(nom) => variables.push(self.variable(nom)),
+                ast::VariableOrIri::Iri(iri) => {
+                    let iri = TripleComponent::Iri(self.resolve_iri(iri));
+                    branches.push(self.decrire(LogicalOperator::Empty, iri));
+                }
+            }
+        }
+        for nom in variables {
+            let une_fois =
+                wrap_distinct(projeter(plan.clone(), vec![(variable(&nom), nom.clone())]));
+            // Une variable sans valeur ne désigne rien.
+            let liee = wrap_filter(une_fois, appel("BOUND", vec![variable(&nom)]));
+            branches.push(self.decrire(liee, TripleComponent::Variable(nom)));
+        }
+        let tous = LogicalOperator::Union(UnionOp { inputs: branches });
+        Ok(LogicalPlan::new(wrap_distinct(tous)))
+    }
+
+    /// Les triplets dont `sujet`, que lie `plan`, est le sujet.
+    fn decrire(&mut self, plan: LogicalOperator, sujet: TripleComponent) -> LogicalOperator {
+        let (predicat, objet) = (self.nom_cache("p"), self.nom_cache("o"));
+        let scan = LogicalOperator::TripleScan(TripleScanOp {
+            subject: sujet.clone(),
+            predicate: TripleComponent::Variable(predicat.clone()),
+            object: TripleComponent::Variable(objet.clone()),
+            graph: None,
+            input: None,
+        });
+        let sujet = match sujet {
+            TripleComponent::Variable(nom) => variable(nom),
+            TripleComponent::Iri(iri) => LogicalExpression::Literal(rdf_valeur::iri(&iri)),
+            TripleComponent::Literal(valeur) => LogicalExpression::Literal(valeur),
+        };
+        projeter(
+            self.join_patterns(plan, scan),
+            vec![
+                (sujet, "subject".to_string()),
+                (variable(predicat), "predicate".to_string()),
+                (variable(objet), "object".to_string()),
+            ],
+        )
     }
 
     // ==================== SPARQL Update Translation ====================
@@ -266,12 +638,26 @@ impl SparqlTranslator {
     }
 
     fn translate_insert_data(&mut self, data: &[ast::QuadPattern]) -> Result<LogicalPlan> {
-        // Build a sequence of InsertTriple operators
+        // Un nœud anonyme est un nœud que la base n'a pas encore. La même étiquette est le même.
+        let mut noeuds: HashMap<String, String> = HashMap::new();
+        let mut terme = |translator: &mut Self, terme: &ast::TripleTerm| {
+            let id = match terme {
+                ast::TripleTerm::BlankNode(ast::BlankNode::Labeled(etiquette)) => {
+                    let neuf = noeuds.entry(etiquette.clone());
+                    neuf.or_insert_with(rdf_valeur::noeud_neuf).clone()
+                }
+                ast::TripleTerm::BlankNode(ast::BlankNode::Anonymous(_)) => {
+                    rdf_valeur::noeud_neuf()
+                }
+                _ => return translator.translate_data_term("INSERT DATA", terme),
+            };
+            Ok(TripleComponent::Literal(rdf_valeur::anonyme(&id)))
+        };
         let mut ops = Vec::new();
         for quad in data {
-            let subject = self.translate_triple_term(&quad.triple.subject)?;
+            let subject = terme(self, &quad.triple.subject)?;
             let predicate = self.translate_property_path(&quad.triple.predicate)?;
-            let object = self.translate_triple_term(&quad.triple.object)?;
+            let object = terme(self, &quad.triple.object)?;
             let graph = quad.graph.as_ref().map(|g| self.resolve_variable_or_iri(g));
 
             ops.push(LogicalOperator::InsertTriple(InsertTripleOp {
@@ -282,28 +668,42 @@ impl SparqlTranslator {
                 input: None,
             }));
         }
+        Ok(Self::en_suite(ops))
+    }
 
-        // Combine all inserts into a sequence using Union
-        if ops.is_empty() {
-            Ok(LogicalPlan::new(LogicalOperator::Empty))
-        } else if ops.len() == 1 {
-            Ok(LogicalPlan::new(
-                ops.into_iter().next().expect("single-element iterator"),
-            ))
-        } else {
-            Ok(LogicalPlan::new(LogicalOperator::Union(UnionOp {
-                inputs: ops,
-            })))
+    /// Un terme d'un `INSERT DATA` ou d'un `DELETE DATA`, qui n'est pas une variable.
+    fn translate_data_term(
+        &mut self,
+        operation: &str,
+        terme: &ast::TripleTerm,
+    ) -> Result<TripleComponent> {
+        match terme {
+            ast::TripleTerm::Variable(nom) => Err(erreur(format!(
+                "{operation} ne prend pas de variable (?{nom}) ; écrire {} {{ … }} WHERE {{ … }}",
+                operation.trim_end_matches(" DATA"),
+            ))),
+            ast::TripleTerm::BlankNode(_) => Err(erreur(format!(
+                "{operation} ne prend pas de nœud anonyme : il ne désigne aucun nœud de la base"
+            ))),
+            _ => self.translate_triple_term(terme),
         }
     }
 
+    /// Ces écritures, l'une après l'autre.
+    fn en_suite(mut ops: Vec<LogicalOperator>) -> LogicalPlan {
+        LogicalPlan::new(match ops.len() {
+            0 => LogicalOperator::Empty,
+            1 => ops.remove(0),
+            _ => LogicalOperator::Union(UnionOp { inputs: ops }),
+        })
+    }
+
     fn translate_delete_data(&mut self, data: &[ast::QuadPattern]) -> Result<LogicalPlan> {
-        // Build a sequence of DeleteTriple operators
         let mut ops = Vec::new();
         for quad in data {
-            let subject = self.translate_triple_term(&quad.triple.subject)?;
+            let subject = self.translate_data_term("DELETE DATA", &quad.triple.subject)?;
             let predicate = self.translate_property_path(&quad.triple.predicate)?;
-            let object = self.translate_triple_term(&quad.triple.object)?;
+            let object = self.translate_data_term("DELETE DATA", &quad.triple.object)?;
             let graph = quad.graph.as_ref().map(|g| self.resolve_variable_or_iri(g));
 
             ops.push(LogicalOperator::DeleteTriple(DeleteTripleOp {
@@ -314,66 +714,41 @@ impl SparqlTranslator {
                 input: None,
             }));
         }
-
-        if ops.is_empty() {
-            Ok(LogicalPlan::new(LogicalOperator::Empty))
-        } else if ops.len() == 1 {
-            Ok(LogicalPlan::new(
-                ops.into_iter().next().expect("single-element iterator"),
-            ))
-        } else {
-            Ok(LogicalPlan::new(LogicalOperator::Union(UnionOp {
-                inputs: ops,
-            })))
-        }
+        Ok(Self::en_suite(ops))
     }
 
+    /// `DELETE WHERE { … }` : le motif est aussi le gabarit de ce qui est retiré.
+    ///
+    /// Le motif se lit une fois, avant toute suppression. Il se relisait pour chacun de ses
+    /// triplets, après avoir retiré les précédents : il ne trouvait alors plus rien.
     fn translate_delete_where(&mut self, pattern: &ast::GraphPattern) -> Result<LogicalPlan> {
-        // DELETE WHERE uses the pattern both for matching and deletion
-        // First, translate the pattern to get bindings
-        let match_plan = self.translate_graph_pattern(pattern)?;
-
-        // For DELETE WHERE, the WHERE pattern is the same as the delete template
-        // We extract triples from the pattern and create delete operations
-        let triples = Self::extract_triples_from_pattern(pattern);
-
-        // Build delete operators with the match plan as input
-        let mut ops = Vec::new();
-        for triple in &triples {
-            let subject = self.translate_triple_term(&triple.subject)?;
-            let predicate = self.translate_property_path(&triple.predicate)?;
-            let object = self.translate_triple_term(&triple.object)?;
-
-            ops.push(LogicalOperator::DeleteTriple(DeleteTripleOp {
-                subject,
-                predicate,
-                object,
-                graph: None, // Default graph
-                input: Some(Box::new(match_plan.clone())),
-            }));
-        }
-
-        if ops.is_empty() {
-            Ok(LogicalPlan::new(match_plan))
-        } else if ops.len() == 1 {
-            Ok(LogicalPlan::new(
-                ops.into_iter().next().expect("single-element iterator"),
-            ))
-        } else {
-            Ok(LogicalPlan::new(LogicalOperator::Union(UnionOp {
-                inputs: ops,
-            })))
-        }
+        let mut quads = Vec::new();
+        Self::quads_d_un_motif(pattern, None, &mut quads)?;
+        self.translate_modify(&None, &[], &Some(quads), &None, pattern)
     }
 
-    fn extract_triples_from_pattern(pattern: &ast::GraphPattern) -> Vec<ast::TriplePattern> {
+    /// Les triplets d'un `DELETE WHERE`, et leur graphe.
+    fn quads_d_un_motif(
+        pattern: &ast::GraphPattern,
+        graph: Option<&ast::VariableOrIri>,
+        quads: &mut Vec<ast::QuadPattern>,
+    ) -> Result<()> {
         match pattern {
-            ast::GraphPattern::Basic(triples) => triples.clone(),
-            ast::GraphPattern::Group(patterns) => patterns
-                .iter()
-                .flat_map(Self::extract_triples_from_pattern)
-                .collect(),
-            _ => Vec::new(),
+            ast::GraphPattern::Basic(triples) => {
+                quads.extend(triples.iter().map(|triple| ast::QuadPattern {
+                    graph: graph.cloned(),
+                    triple: triple.clone(),
+                }));
+                Ok(())
+            }
+            ast::GraphPattern::Group(patterns) => (patterns.iter())
+                .try_for_each(|pattern| Self::quads_d_un_motif(pattern, graph, quads)),
+            ast::GraphPattern::NamedGraph { graph, pattern } => {
+                Self::quads_d_un_motif(pattern, Some(graph), quads)
+            }
+            _ => Err(Self::mise_a_jour_non_prise_en_charge(
+                "DELETE WHERE ne prend que des triplets ; écrire DELETE { … } WHERE { … }",
+            )),
         }
     }
 
@@ -417,53 +792,42 @@ impl SparqlTranslator {
         }
 
         // Translate the WHERE clause - this will be evaluated once and shared
-        let where_plan = self.translate_graph_pattern(where_clause)?;
+        let mut where_plan = self.translate_graph_pattern(where_clause)?;
 
         let default_graph = with_graph.as_ref().map(|g| self.resolve_iri(g));
 
         // Build DELETE templates
         let mut delete_templates = Vec::new();
-        if let Some(delete_quads) = delete_template {
-            for quad in delete_quads {
-                let subject = self.translate_triple_term(&quad.triple.subject)?;
-                let predicate = self.translate_property_path(&quad.triple.predicate)?;
-                let object = self.translate_triple_term(&quad.triple.object)?;
-                let graph = quad
-                    .graph
-                    .as_ref()
-                    .map(|g| self.resolve_variable_or_iri(g))
-                    .or_else(|| default_graph.clone());
-
-                delete_templates.push(TripleTemplate {
-                    subject,
-                    predicate,
-                    object,
-                    graph,
-                });
+        for quad in delete_template.iter().flatten() {
+            let termes = [&quad.triple.subject, &quad.triple.object];
+            let anonyme = |terme: &ast::TripleTerm| matches!(terme, ast::TripleTerm::BlankNode(_));
+            if termes.into_iter().any(anonyme) {
+                return Err(Self::mise_a_jour_non_prise_en_charge(
+                    "un nœud anonyme, dans ce que retire un DELETE, ne désigne aucun nœud de la \
+                     base ; utiliser une variable",
+                ));
             }
+            let [subject, object] = termes.map(|terme| self.translate_triple_term(terme));
+            delete_templates.push(TripleTemplate {
+                subject: subject?,
+                predicate: self.translate_property_path(&quad.triple.predicate)?,
+                object: object?,
+                graph: self.graph_of_template(quad, default_graph.as_ref()),
+            });
         }
 
         // Build INSERT templates
+        let mut noeuds = HashMap::new();
         let mut insert_templates = Vec::new();
-        if let Some(insert_quads) = insert_template {
-            for quad in insert_quads {
-                let subject = self.translate_triple_term(&quad.triple.subject)?;
-                let predicate = self.translate_property_path(&quad.triple.predicate)?;
-                let object = self.translate_triple_term(&quad.triple.object)?;
-                let graph = quad
-                    .graph
-                    .as_ref()
-                    .map(|g| self.resolve_variable_or_iri(g))
-                    .or_else(|| default_graph.clone());
-
-                insert_templates.push(TripleTemplate {
-                    subject,
-                    predicate,
-                    object,
-                    graph,
-                });
-            }
+        for quad in insert_template.iter().flatten() {
+            insert_templates.push(TripleTemplate {
+                subject: self.translate_template_term(&quad.triple.subject, &mut noeuds)?,
+                predicate: self.translate_property_path(&quad.triple.predicate)?,
+                object: self.translate_template_term(&quad.triple.object, &mut noeuds)?,
+                graph: self.graph_of_template(quad, default_graph.as_ref()),
+            });
         }
+        where_plan = Self::avec_des_noeuds_neufs(where_plan, &noeuds);
 
         // Use ModifyOp which handles SPARQL MODIFY semantics correctly:
         // 1. Evaluate WHERE once
@@ -475,6 +839,17 @@ impl SparqlTranslator {
             where_clause: Box::new(where_plan),
             graph: default_graph,
         })))
+    }
+
+    /// Le graphe où écrit un gabarit.
+    fn graph_of_template(
+        &self,
+        quad: &ast::QuadPattern,
+        default_graph: Option<&String>,
+    ) -> Option<String> {
+        (quad.graph.as_ref())
+            .map(|g| self.resolve_variable_or_iri(g))
+            .or_else(|| default_graph.cloned())
     }
 
     fn translate_load(
@@ -576,152 +951,101 @@ impl SparqlTranslator {
         }
     }
 
-    fn translate_projection(&mut self, projection: &ast::Projection) -> Result<Vec<Projection>> {
-        match projection {
-            ast::Projection::Wildcard => Ok(Vec::new()), // Empty means select all
-            ast::Projection::Variables(vars) => vars
-                .iter()
-                .map(|pv| {
-                    Ok(Projection {
-                        expression: self.translate_expression(&pv.expression)?,
-                        alias: pv.alias.clone(),
-                    })
-                })
-                .collect(),
+    /// Un groupe, et la condition de ses `FILTER`, qui portent sur le groupe entier.
+    ///
+    /// Les autres éléments se jouent dans l'ordre du texte (SPARQL 1.1, section 18.2.2.6). Ils
+    /// étaient rangés par genre : un `BIND` se jouait avant l'`OPTIONAL` qui le précède.
+    fn translate_group(
+        &mut self,
+        patterns: &[ast::GraphPattern],
+    ) -> Result<(LogicalOperator, Option<LogicalExpression>)> {
+        let mut plan = LogicalOperator::Empty;
+        let mut filtres = Vec::new();
+        for pattern in patterns {
+            match pattern {
+                ast::GraphPattern::Filter(expr) => filtres.push(self.translate_expression(expr)?),
+                ast::GraphPattern::Optional(inner) => {
+                    // Le `FILTER` d'un `OPTIONAL` lit aussi ce qui le précède.
+                    let (right, condition) = match &**inner {
+                        ast::GraphPattern::Group(patterns) => self.translate_group(patterns)?,
+                        seul => self.translate_group(std::slice::from_ref(seul))?,
+                    };
+                    plan = LogicalOperator::LeftJoin(LeftJoinOp {
+                        left: Box::new(plan),
+                        right: Box::new(right),
+                        condition,
+                    });
+                }
+                ast::GraphPattern::Minus(inner) => {
+                    let right = self.translate_graph_pattern(inner)?;
+                    let gauche = plan_rdf::liees(&plan);
+                    // Le graphe d'un `GRAPH ?g { … }` n'est pas une variable de ce groupe.
+                    let graphe = match self.graph_context_stack.last() {
+                        Some(TripleComponent::Variable(nom)) => Some(nom.clone()),
+                        _ => None,
+                    };
+                    let partage = (plan_rdf::liees(&right).into_iter())
+                        .any(|nom| gauche.contains(&nom) && Some(&nom) != graphe.as_ref());
+                    // Sans variable en commun, un `MINUS` ne retire rien.
+                    if partage {
+                        plan = LogicalOperator::AntiJoin(AntiJoinOp {
+                            left: Box::new(plan),
+                            right: Box::new(right),
+                        });
+                    }
+                }
+                ast::GraphPattern::Bind {
+                    expression,
+                    variable,
+                } => {
+                    let nom = self.variable(variable);
+                    if plan_rdf::liees(&plan).contains(&nom) {
+                        return Err(erreur(format!(
+                            "BIND(… AS ?{variable}) : ?{variable} a déjà une valeur dans ce groupe"
+                        )));
+                    }
+                    let expression = self.translate_expression(expression)?;
+                    plan = lier(plan, expression, nom);
+                }
+                _ => {
+                    let autre = self.translate_graph_pattern(pattern)?;
+                    plan = self.join_patterns(plan, autre);
+                }
+            }
         }
+        Ok((plan, et(filtres)))
     }
 
     fn translate_graph_pattern(&mut self, pattern: &ast::GraphPattern) -> Result<LogicalOperator> {
+        // Le motif d'un `EXISTS` ne lit pas les groupes de la requête qui l'entoure.
+        let dehors = self.groupement.take();
+        let plan = self.translate_pattern(pattern);
+        self.groupement = dehors;
+        plan
+    }
+
+    fn translate_pattern(&mut self, pattern: &ast::GraphPattern) -> Result<LogicalOperator> {
         match pattern {
             ast::GraphPattern::Basic(triples) => self.translate_basic_pattern(triples),
 
             ast::GraphPattern::Group(patterns) => {
-                // Categorize patterns by type for proper composition
-                let mut basic_patterns: Vec<&ast::GraphPattern> = Vec::new();
-                let mut filter_exprs: Vec<&ast::Expression> = Vec::new();
-                let mut optional_patterns: Vec<&ast::GraphPattern> = Vec::new();
-                let mut minus_patterns: Vec<&ast::GraphPattern> = Vec::new();
-                let mut bind_patterns: Vec<(&ast::Expression, &String)> = Vec::new();
-
-                // Track NOT EXISTS / EXISTS patterns for join-level handling
-                let mut not_exists_patterns: Vec<&ast::GraphPattern> = Vec::new();
-                let mut exists_patterns: Vec<&ast::GraphPattern> = Vec::new();
-
-                for p in patterns {
-                    match p {
-                        ast::GraphPattern::Filter(expr) => {
-                            // Extract FILTER NOT EXISTS / FILTER EXISTS into join
-                            // operations instead of filter predicates, since the
-                            // physical filter does not support subquery evaluation.
-                            match expr {
-                                ast::Expression::NotExists(inner) => {
-                                    not_exists_patterns.push(inner);
-                                }
-                                ast::Expression::Exists(inner) => {
-                                    exists_patterns.push(inner);
-                                }
-                                _ => filter_exprs.push(expr),
-                            }
-                        }
-                        ast::GraphPattern::Optional(inner) => optional_patterns.push(inner),
-                        ast::GraphPattern::Minus(inner) => minus_patterns.push(inner),
-                        ast::GraphPattern::Bind {
-                            expression,
-                            variable,
-                        } => bind_patterns.push((expression, variable)),
-                        _ => basic_patterns.push(p),
-                    }
-                }
-
-                // 1. Translate and join basic/required patterns
-                let mut plan = LogicalOperator::Empty;
-                for p in basic_patterns {
-                    let p_plan = self.translate_graph_pattern(p)?;
-                    plan = self.join_patterns(plan, p_plan);
-                }
-
-                // 2. Apply BIND expressions (adds computed columns)
-                for (expression, variable) in bind_patterns {
-                    let expr = self.translate_expression(expression)?;
-                    plan = LogicalOperator::Bind(BindOp {
-                        expression: expr,
-                        variable: variable.clone(),
-                        input: Box::new(plan),
-                    });
-                }
-
-                // 3. Apply OPTIONAL patterns (left outer joins)
-                for inner in optional_patterns {
-                    let inner_plan = self.translate_graph_pattern(inner)?;
-                    if matches!(plan, LogicalOperator::Empty) {
-                        plan = inner_plan;
-                    } else {
-                        plan = LogicalOperator::LeftJoin(LeftJoinOp {
-                            left: Box::new(plan),
-                            right: Box::new(inner_plan),
-                            condition: None,
-                        });
-                    }
-                }
-
-                // 4. Apply MINUS patterns (anti joins)
-                for inner in minus_patterns {
-                    let inner_plan = self.translate_graph_pattern(inner)?;
-                    if !matches!(plan, LogicalOperator::Empty) {
-                        plan = LogicalOperator::AntiJoin(AntiJoinOp {
-                            left: Box::new(plan),
-                            right: Box::new(inner_plan),
-                        });
-                    }
-                }
-
-                // 4b. Apply FILTER NOT EXISTS as anti joins
-                for inner in not_exists_patterns {
-                    let inner_plan = self.translate_graph_pattern(inner)?;
-                    if !matches!(plan, LogicalOperator::Empty) {
-                        plan = LogicalOperator::AntiJoin(AntiJoinOp {
-                            left: Box::new(plan),
-                            right: Box::new(inner_plan),
-                        });
-                    }
-                }
-
-                // 4c. Apply FILTER EXISTS. The planner makes it a semi join: an inner join
-                // would repeat a solution once per match.
-                for inner in exists_patterns {
-                    let inner_plan = self.translate_graph_pattern(inner)?;
-                    if !matches!(plan, LogicalOperator::Empty) {
-                        let exists = LogicalExpression::ExistsSubquery(Box::new(inner_plan));
-                        plan = wrap_filter(plan, exists);
-                    }
-                }
-
-                // 5. Apply FILTER expressions last (they scope over entire group)
-                if !filter_exprs.is_empty() {
-                    let predicates: Vec<LogicalExpression> = filter_exprs
-                        .into_iter()
-                        .map(|e| self.translate_expression(e))
-                        .collect::<Result<Vec<_>>>()?;
-
-                    // Combine all predicates with AND
-                    let combined = predicates
-                        .into_iter()
-                        .reduce(|acc, pred| LogicalExpression::Binary {
-                            left: Box::new(acc),
-                            op: BinaryOp::And,
-                            right: Box::new(pred),
-                        })
-                        .expect("predicates non-empty after is_empty check");
-
-                    plan = wrap_filter(plan, combined);
-                }
-
-                Ok(plan)
+                let (plan, condition) = self.translate_group(patterns)?;
+                Ok(match condition {
+                    Some(condition) => wrap_filter(plan, condition),
+                    None => plan,
+                })
             }
 
-            ast::GraphPattern::Optional(inner) => {
-                // Standalone OPTIONAL - handled in Group translation, but support direct call
-                self.translate_graph_pattern(inner)
+            // Seuls dans leur groupe.
+            ast::GraphPattern::Optional(_)
+            | ast::GraphPattern::Minus(_)
+            | ast::GraphPattern::Filter(_)
+            | ast::GraphPattern::Bind { .. } => {
+                let (plan, condition) = self.translate_group(std::slice::from_ref(pattern))?;
+                Ok(match condition {
+                    Some(condition) => wrap_filter(plan, condition),
+                    None => plan,
+                })
             }
 
             ast::GraphPattern::Union(alternatives) => {
@@ -733,87 +1057,84 @@ impl SparqlTranslator {
                 Ok(LogicalOperator::Union(UnionOp { inputs }))
             }
 
-            ast::GraphPattern::Minus(inner) => {
-                // Standalone MINUS - handled in Group translation, but support direct call
-                self.translate_graph_pattern(inner)
-            }
-
-            ast::GraphPattern::Filter(expr) => {
-                // Standalone FILTER - handled in Group translation, but support direct call
-                // This can happen when Filter is the top-level pattern
-                let predicate = self.translate_expression(expr)?;
-                Ok(wrap_filter(LogicalOperator::Empty, predicate))
-            }
-
-            ast::GraphPattern::Bind {
-                expression,
-                variable,
-            } => {
-                // Standalone BIND - handled in Group translation, but support direct call
-                let expr = self.translate_expression(expression)?;
-                Ok(LogicalOperator::Bind(BindOp {
-                    expression: expr,
-                    variable: variable.clone(),
-                    input: Box::new(LogicalOperator::Empty),
-                }))
-            }
-
             ast::GraphPattern::NamedGraph { graph, pattern } => {
-                let graph_component = match graph {
-                    ast::VariableOrIri::Variable(name) => TripleComponent::Variable(name.clone()),
+                let graph = match graph {
+                    ast::VariableOrIri::Variable(name) => {
+                        TripleComponent::Variable(self.variable(name))
+                    }
                     ast::VariableOrIri::Iri(iri) => TripleComponent::Iri(self.resolve_iri(iri)),
                 };
-                self.graph_context_stack.push(graph_component);
+                self.graph_context_stack.push(graph.clone());
                 let plan = self.translate_graph_pattern(pattern);
                 self.graph_context_stack.pop();
-                plan
+                let plan = plan?;
+                match graph {
+                    // `GRAPH ?g { }` nomme les graphes.
+                    TripleComponent::Variable(nom) if !plan_rdf::liees(&plan).contains(&nom) => {
+                        let graphes = self.graphes_nommes(nom);
+                        Ok(self.join_patterns(graphes, plan))
+                    }
+                    _ => Ok(plan),
+                }
             }
 
             ast::GraphPattern::SubSelect(subquery) => {
-                let plan = self.translate_select(subquery)?;
-                Ok(plan.root)
+                let ast::Projection::Variables(vars) = &subquery.projection else {
+                    return Ok(self.translate_select(subquery)?.root);
+                };
+                let rendues = (vars.iter())
+                    .filter_map(|colonne| match (&colonne.alias, &colonne.expression) {
+                        (Some(alias), _) => Some(alias.clone()),
+                        (None, ast::Expression::Variable(nom)) => Some(nom.clone()),
+                        (None, _) => None,
+                    })
+                    .collect();
+                let numero = self.next_anon();
+                self.portees.push(Portee { numero, rendues });
+                let plan = self.translate_select(subquery);
+                self.portees.pop();
+                Ok(plan?.root)
             }
 
-            ast::GraphPattern::Service {
-                endpoint: _,
-                pattern,
-                silent: _,
-            } => {
-                // SERVICE queries remote endpoints - for now, translate the pattern
-                self.translate_graph_pattern(pattern)
-            }
+            ast::GraphPattern::Service { .. } => Err(erreur(
+                "SERVICE n'est pas pris en charge : cette base n'interroge pas un autre serveur",
+            )),
 
             ast::GraphPattern::InlineData(data) => {
                 // VALUES clause: each row becomes a chain of BIND operators
                 // starting from Empty, and all rows are combined with UNION.
-                if data.values.is_empty() {
-                    return Ok(LogicalOperator::Empty);
-                }
-                let mut branches = Vec::new();
+                let mut branches = Vec::with_capacity(data.values.len());
                 for row in &data.values {
                     let mut plan = LogicalOperator::Empty;
                     for (var, val) in data.variables.iter().zip(row.iter()) {
                         if let Some(dv) = val {
-                            let value = self.data_value_to_value(dv);
-                            plan = LogicalOperator::Bind(BindOp {
-                                expression: LogicalExpression::Literal(value),
-                                variable: var.clone(),
-                                input: Box::new(plan),
-                            });
+                            let valeur = LogicalExpression::Literal(self.data_value_to_value(dv));
+                            plan = lier(plan, valeur, self.variable(var));
                         }
                     }
                     branches.push(plan);
                 }
-                if branches.len() == 1 {
-                    Ok(branches
-                        .into_iter()
-                        .next()
-                        .expect("single-element iterator"))
-                } else {
-                    Ok(LogicalOperator::Union(UnionOp { inputs: branches }))
-                }
+                Ok(match branches.len() {
+                    0 => Self::sans_solution(),
+                    1 => branches.remove(0),
+                    _ => LogicalOperator::Union(UnionOp { inputs: branches }),
+                })
             }
         }
+    }
+
+    /// Le nom de chaque graphe nommé qui porte un triplet.
+    fn graphes_nommes(&mut self, nom: String) -> LogicalOperator {
+        let [subject, predicate, object] =
+            ["s", "p", "o"].map(|role| TripleComponent::Variable(self.nom_cache(role)));
+        let scan = LogicalOperator::TripleScan(TripleScanOp {
+            subject,
+            predicate,
+            object,
+            graph: Some(TripleComponent::Variable(nom.clone())),
+            input: None,
+        });
+        wrap_distinct(projeter(scan, vec![(variable(&nom), nom)]))
     }
 
     fn translate_basic_pattern(
@@ -978,11 +1299,10 @@ impl SparqlTranslator {
 
     fn translate_triple_term(&mut self, term: &ast::TripleTerm) -> Result<TripleComponent> {
         match term {
-            ast::TripleTerm::Variable(name) => Ok(TripleComponent::Variable(name.clone())),
+            ast::TripleTerm::Variable(name) => Ok(TripleComponent::Variable(self.variable(name))),
             ast::TripleTerm::Iri(iri) => Ok(TripleComponent::Iri(self.resolve_iri(iri))),
             ast::TripleTerm::Literal(lit) => {
-                let value = self.literal_to_value(lit);
-                Ok(TripleComponent::Literal(value))
+                Ok(TripleComponent::Literal(self.literal_to_value(lit)))
             }
             ast::TripleTerm::BlankNode(bnode) => {
                 // Treat blank nodes as variables, scoped by query_id
@@ -1005,7 +1325,7 @@ impl SparqlTranslator {
     fn translate_property_path(&mut self, path: &ast::PropertyPath) -> Result<TripleComponent> {
         match path {
             ast::PropertyPath::Predicate(iri) => Ok(TripleComponent::Iri(self.resolve_iri(iri))),
-            ast::PropertyPath::Variable(name) => Ok(TripleComponent::Variable(name.clone())),
+            ast::PropertyPath::Variable(name) => Ok(TripleComponent::Variable(self.variable(name))),
             ast::PropertyPath::RdfType => Ok(TripleComponent::Iri(RDF_TYPE.to_string())),
             // Complex property paths are not fully supported yet
             _ => Err(Error::Query(QueryError::new(
@@ -1016,11 +1336,17 @@ impl SparqlTranslator {
     }
 
     fn translate_expression(&mut self, expr: &ast::Expression) -> Result<LogicalExpression> {
+        // Une clé de groupe, écrite comme dans le `GROUP BY`, se lit dans sa colonne.
+        let cle = (self.groupement.as_ref())
+            .and_then(|g| g.calculees.iter().find(|(cle, _)| cle == expr));
+        if let Some((_, nom)) = cle {
+            return Ok(variable(nom));
+        }
         match expr {
-            ast::Expression::Variable(name) => Ok(LogicalExpression::Variable(name.clone())),
+            ast::Expression::Variable(name) => self.translate_variable(name),
 
-            ast::Expression::Iri(iri) => Ok(LogicalExpression::Literal(Value::String(
-                self.resolve_iri(iri).into(),
+            ast::Expression::Iri(iri) => Ok(LogicalExpression::Literal(rdf_valeur::iri(
+                &self.resolve_iri(iri),
             ))),
 
             ast::Expression::Literal(lit) => {
@@ -1073,11 +1399,7 @@ impl SparqlTranslator {
 
             ast::Expression::Bound(var) => {
                 // BOUND(?x) checks if variable is bound
-                Ok(LogicalExpression::FunctionCall {
-                    name: "BOUND".to_string(),
-                    args: vec![LogicalExpression::Variable(var.clone())],
-                    distinct: false,
-                })
+                Ok(appel("BOUND", vec![self.translate_variable(var)?]))
             }
 
             ast::Expression::Conditional {
@@ -1100,11 +1422,7 @@ impl SparqlTranslator {
                     .iter()
                     .map(|e| self.translate_expression(e))
                     .collect::<Result<Vec<_>>>()?;
-                Ok(LogicalExpression::FunctionCall {
-                    name: "COALESCE".to_string(),
-                    args,
-                    distinct: false,
-                })
+                Ok(appel("COALESCE", args))
             }
 
             ast::Expression::Exists(pattern) => {
@@ -1151,49 +1469,40 @@ impl SparqlTranslator {
                 })
             }
 
-            ast::Expression::Aggregate(agg) => self.translate_aggregate_expression(agg),
+            ast::Expression::Aggregate(agg) => {
+                let nom = self.nom_cache("agregat");
+                let Some(groupement) = &mut self.groupement else {
+                    return Err(erreur(
+                        "un agrégat se calcule dans un SELECT, un HAVING ou un ORDER BY",
+                    ));
+                };
+                // Chaque agrégat se calcule une fois.
+                let connu = groupement.agregats.iter().find(|(connu, _)| connu == agg);
+                if let Some((_, nom)) = connu {
+                    return Ok(variable(nom));
+                }
+                groupement.agregats.push((agg.clone(), nom.clone()));
+                Ok(variable(nom))
+            }
 
             ast::Expression::Bracketed(inner) => self.translate_expression(inner),
         }
     }
 
-    fn translate_aggregate_expression(
-        &mut self,
-        agg: &ast::AggregateExpression,
-    ) -> Result<LogicalExpression> {
-        let (func_name, distinct) = match agg {
-            ast::AggregateExpression::Count { distinct, .. } => ("COUNT", *distinct),
-            ast::AggregateExpression::Sum { distinct, .. } => ("SUM", *distinct),
-            ast::AggregateExpression::Average { distinct, .. } => ("AVG", *distinct),
-            ast::AggregateExpression::Minimum { .. } => ("MIN", false),
-            ast::AggregateExpression::Maximum { .. } => ("MAX", false),
-            ast::AggregateExpression::Sample { .. } => ("SAMPLE", false),
-            ast::AggregateExpression::GroupConcat { distinct, .. } => ("GROUP_CONCAT", *distinct),
-        };
-
-        let args = match agg {
-            ast::AggregateExpression::Count { expression, .. } => {
-                if let Some(expr) = expression {
-                    vec![self.translate_expression(expr)?]
-                } else {
-                    vec![]
-                }
+    /// Une variable. Après un `GROUP BY`, seules ses clés en ont une par groupe.
+    fn translate_variable(&self, nom: &str) -> Result<LogicalExpression> {
+        let lue = self.variable(nom);
+        match &self.groupement {
+            Some(groupement)
+                if !groupement.cles.contains(&lue) && !groupement.alias.contains(&lue) =>
+            {
+                Err(erreur(format!(
+                    "?{nom} n'est ni une clé du GROUP BY, ni dans un agrégat : elle a plusieurs \
+                     valeurs par groupe"
+                )))
             }
-            ast::AggregateExpression::Sum { expression, .. }
-            | ast::AggregateExpression::Average { expression, .. }
-            | ast::AggregateExpression::Minimum { expression, .. }
-            | ast::AggregateExpression::Maximum { expression, .. }
-            | ast::AggregateExpression::Sample { expression, .. }
-            | ast::AggregateExpression::GroupConcat { expression, .. } => {
-                vec![self.translate_expression(expression)?]
-            }
-        };
-
-        Ok(LogicalExpression::FunctionCall {
-            name: func_name.to_string(),
-            args,
-            distinct,
-        })
+            _ => Ok(variable(lue)),
+        }
     }
 
     fn translate_binary_op(&self, op: ast::BinaryOperator) -> BinaryOp {
@@ -1227,45 +1536,6 @@ impl SparqlTranslator {
             ast::FunctionName::BuiltIn(builtin) => format!("{:?}", builtin).to_uppercase(),
             ast::FunctionName::Custom(iri) => self.resolve_iri(iri),
         }
-    }
-
-    fn translate_group_condition(
-        &mut self,
-        cond: &ast::GroupCondition,
-    ) -> Result<LogicalExpression> {
-        match cond {
-            ast::GroupCondition::Variable(name) => Ok(LogicalExpression::Variable(name.clone())),
-            ast::GroupCondition::Expression { expression, .. } => {
-                self.translate_expression(expression)
-            }
-            ast::GroupCondition::BuiltInCall(expr) => self.translate_expression(expr),
-        }
-    }
-
-    fn extract_aggregates_for_select(
-        &mut self,
-        select: &ast::SelectQuery,
-    ) -> Result<(Vec<AggregateExpr>, Vec<LogicalExpression>)> {
-        let mut aggregates = Vec::new();
-        let mut group_by = Vec::new();
-
-        if let ast::Projection::Variables(vars) = &select.projection {
-            for pv in vars {
-                if self.is_aggregate_expression(&pv.expression) {
-                    if let Some(agg) = self.extract_aggregate(&pv.expression, &pv.alias)? {
-                        aggregates.push(agg);
-                    }
-                } else {
-                    group_by.push(self.translate_expression(&pv.expression)?);
-                }
-            }
-        }
-
-        Ok((aggregates, group_by))
-    }
-
-    fn is_aggregate_expression(&self, expr: &ast::Expression) -> bool {
-        matches!(expr, ast::Expression::Aggregate(_))
     }
 
     /// Recursively checks if an expression contains any aggregate function.
@@ -1308,140 +1578,53 @@ impl SparqlTranslator {
         }
     }
 
-    fn extract_aggregate(
+    /// Un agrégat, dont `nom` porte le résultat.
+    fn translate_aggregate(
         &mut self,
-        expr: &ast::Expression,
-        alias: &Option<String>,
-    ) -> Result<Option<AggregateExpr>> {
-        if let ast::Expression::Aggregate(agg) = expr {
-            let (func, expr_inner, distinct, separator) = match agg {
-                ast::AggregateExpression::Count {
-                    distinct,
-                    expression,
-                } => {
-                    // COUNT(?expr) uses CountNonNull to skip NULLs;
-                    // COUNT(*) (no expression) uses Count to count all rows.
-                    let func = if expression.is_some() {
-                        AggregateFunction::CountNonNull
-                    } else {
-                        AggregateFunction::Count
-                    };
-                    (
-                        func,
-                        expression.as_ref().map(|e| e.as_ref()),
-                        *distinct,
-                        None,
-                    )
-                }
-                ast::AggregateExpression::Sum {
-                    distinct,
-                    expression,
-                } => (
-                    AggregateFunction::Sum,
-                    Some(expression.as_ref()),
-                    *distinct,
-                    None,
-                ),
-                ast::AggregateExpression::Average {
-                    distinct,
-                    expression,
-                } => (
-                    AggregateFunction::Avg,
-                    Some(expression.as_ref()),
-                    *distinct,
-                    None,
-                ),
-                ast::AggregateExpression::Minimum { expression } => (
-                    AggregateFunction::Min,
-                    Some(expression.as_ref()),
-                    false,
-                    None,
-                ),
-                ast::AggregateExpression::Maximum { expression } => (
-                    AggregateFunction::Max,
-                    Some(expression.as_ref()),
-                    false,
-                    None,
-                ),
-                ast::AggregateExpression::Sample { expression } => (
-                    AggregateFunction::Sample,
-                    Some(expression.as_ref()),
-                    false,
-                    None,
-                ),
-                ast::AggregateExpression::GroupConcat {
-                    distinct,
-                    expression,
-                    separator,
-                } => (
-                    AggregateFunction::GroupConcat,
-                    Some(expression.as_ref()),
-                    *distinct,
-                    separator.clone(),
-                ),
-            };
-
-            let expression = if let Some(e) = expr_inner {
-                Some(self.translate_expression(e)?)
-            } else {
-                None
-            };
-
-            Ok(Some(AggregateExpr {
-                function: func,
-                expression,
-                expression2: None,
+        agregat: &ast::AggregateExpression,
+        nom: &str,
+    ) -> Result<AggregateExpr> {
+        use ast::AggregateExpression as Agregat;
+        let (function, argument, distinct) = match agregat {
+            // COUNT(?expr) skips what has no value; COUNT(*) counts all solutions.
+            Agregat::Count {
                 distinct,
-                alias: alias.clone(),
-                percentile: None, // SPARQL doesn't support percentile functions
-                separator,
-            }))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// Rewrites aggregate function calls in a HAVING expression as variable
-    /// references to the already-computed aggregate column aliases.
-    fn rewrite_aggregates_as_refs(
-        expr: &LogicalExpression,
-        aggregates: &[AggregateExpr],
-    ) -> LogicalExpression {
-        match expr {
-            LogicalExpression::FunctionCall { name, .. } => {
-                // Match aggregate function names to their aliases
-                let upper = name.to_uppercase();
-                if matches!(
-                    upper.as_str(),
-                    "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "SAMPLE" | "GROUP_CONCAT"
-                ) {
-                    // Find the matching aggregate by function name.
-                    // CountNonNull is the physical variant of COUNT(expr),
-                    // so treat it as matching "COUNT" for HAVING rewriting.
-                    for agg in aggregates {
-                        let agg_name = format!("{:?}", agg.function).to_uppercase();
-                        let matches_name =
-                            agg_name == upper || (upper == "COUNT" && agg_name == "COUNTNONNULL");
-                        if matches_name && agg.alias.is_some() {
-                            return LogicalExpression::Variable(
-                                agg.alias.clone().expect("alias checked by is_some guard"),
-                            );
-                        }
-                    }
-                }
-                expr.clone()
-            }
-            LogicalExpression::Binary { left, op, right } => LogicalExpression::Binary {
-                left: Box::new(Self::rewrite_aggregates_as_refs(left, aggregates)),
-                op: *op,
-                right: Box::new(Self::rewrite_aggregates_as_refs(right, aggregates)),
-            },
-            LogicalExpression::Unary { op, operand } => LogicalExpression::Unary {
-                op: *op,
-                operand: Box::new(Self::rewrite_aggregates_as_refs(operand, aggregates)),
-            },
-            _ => expr.clone(),
-        }
+                expression: Some(expression),
+            } => (AggregateFunction::CountNonNull, Some(expression), *distinct),
+            Agregat::Count {
+                distinct,
+                expression: None,
+            } => (AggregateFunction::Count, None, *distinct),
+            Agregat::Sum {
+                distinct,
+                expression,
+            } => (AggregateFunction::Sum, Some(expression), *distinct),
+            Agregat::Average {
+                distinct,
+                expression,
+            } => (AggregateFunction::Avg, Some(expression), *distinct),
+            Agregat::Minimum { expression } => (AggregateFunction::Min, Some(expression), false),
+            Agregat::Maximum { expression } => (AggregateFunction::Max, Some(expression), false),
+            Agregat::Sample { expression } => (AggregateFunction::Sample, Some(expression), false),
+            Agregat::GroupConcat {
+                distinct,
+                expression,
+                ..
+            } => (AggregateFunction::GroupConcat, Some(expression), *distinct),
+        };
+        let separator = match agregat {
+            Agregat::GroupConcat { separator, .. } => separator.clone(),
+            _ => None,
+        };
+        Ok(AggregateExpr {
+            function,
+            expression: argument.map(|e| self.translate_expression(e)).transpose()?,
+            expression2: None,
+            distinct,
+            alias: Some(nom.to_string()),
+            percentile: None, // SPARQL doesn't support percentile functions
+            separator,
+        })
     }
 
     fn join_patterns(&self, left: LogicalOperator, right: LogicalOperator) -> LogicalOperator {
@@ -1487,69 +1670,19 @@ impl SparqlTranslator {
         iri_str.to_string()
     }
 
+    /// Le littéral que la requête écrit, avec son type et sa langue.
     fn literal_to_value(&self, lit: &ast::Literal) -> Value {
-        // Check for typed literals
-        if let Some(datatype) = &lit.datatype {
-            let dt = self.resolve_iri(datatype);
-            match dt.as_str() {
-                "http://www.w3.org/2001/XMLSchema#integer"
-                | "http://www.w3.org/2001/XMLSchema#int"
-                | "http://www.w3.org/2001/XMLSchema#long" => {
-                    if let Ok(n) = lit.value.parse::<i64>() {
-                        return Value::Int64(n);
-                    }
-                }
-                "http://www.w3.org/2001/XMLSchema#decimal"
-                | "http://www.w3.org/2001/XMLSchema#double"
-                | "http://www.w3.org/2001/XMLSchema#float" => {
-                    if let Ok(n) = lit.value.parse::<f64>() {
-                        return Value::Float64(n);
-                    }
-                }
-                "http://www.w3.org/2001/XMLSchema#boolean" => {
-                    return Value::Bool(lit.value == "true" || lit.value == "1");
-                }
-                "http://www.w3.org/2001/XMLSchema#date" => {
-                    if let Some(d) = obrain_common::types::Date::parse(&lit.value) {
-                        return Value::Date(d);
-                    }
-                }
-                "http://www.w3.org/2001/XMLSchema#time" => {
-                    if let Some(t) = obrain_common::types::Time::parse(&lit.value) {
-                        return Value::Time(t);
-                    }
-                }
-                "http://www.w3.org/2001/XMLSchema#duration"
-                | "http://www.w3.org/2001/XMLSchema#dayTimeDuration"
-                | "http://www.w3.org/2001/XMLSchema#yearMonthDuration" => {
-                    if let Some(d) = obrain_common::types::Duration::parse(&lit.value) {
-                        return Value::Duration(d);
-                    }
-                }
-                "http://www.w3.org/2001/XMLSchema#dateTime" => {
-                    if let Some(pos) = lit.value.find('T')
-                        && let (Some(d), Some(t)) = (
-                            obrain_common::types::Date::parse(&lit.value[..pos]),
-                            obrain_common::types::Time::parse(&lit.value[pos + 1..]),
-                        )
-                    {
-                        return Value::Timestamp(obrain_common::types::Timestamp::from_date_time(
-                            d, t,
-                        ));
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        // Default to string
-        Value::String(lit.value.clone().into())
+        let datatype = lit
+            .datatype
+            .as_ref()
+            .map(|datatype| self.resolve_iri(datatype));
+        rdf_valeur::litteral(&lit.value, datatype.as_deref(), lit.language.as_deref())
     }
 
     /// Converts a SPARQL `DataValue` (from VALUES inline data) to a `Value`.
     fn data_value_to_value(&self, dv: &ast::DataValue) -> Value {
         match dv {
-            ast::DataValue::Iri(iri) => Value::String(self.resolve_iri(iri).into()),
+            ast::DataValue::Iri(iri) => rdf_valeur::iri(&self.resolve_iri(iri)),
             ast::DataValue::Literal(lit) => self.literal_to_value(lit),
         }
     }
@@ -1605,8 +1738,8 @@ impl SparqlTranslator {
                 .map(|iri| LogicalExpression::Binary {
                     left: Box::new(LogicalExpression::Variable(pred_var.clone())),
                     op: BinaryOp::Ne,
-                    right: Box::new(LogicalExpression::Literal(Value::String(
-                        translator.resolve_iri(iri).into(),
+                    right: Box::new(LogicalExpression::Literal(rdf_valeur::iri(
+                        &translator.resolve_iri(iri),
                     ))),
                 })
                 .collect();

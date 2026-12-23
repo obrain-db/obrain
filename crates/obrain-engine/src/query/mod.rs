@@ -17,9 +17,13 @@ pub mod cache;
 pub mod executor;
 pub mod optimizer;
 pub mod plan;
+#[cfg(any(feature = "rdf", feature = "sparql"))]
+pub(crate) mod plan_rdf;
 pub mod planner;
 pub mod processor;
 pub mod profile;
+#[cfg(any(feature = "rdf", feature = "sparql"))]
+pub(crate) mod rdf_valeur;
 pub mod translators;
 
 // Core exports
