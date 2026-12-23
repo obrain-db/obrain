@@ -909,16 +909,23 @@ impl super::Planner {
                 sp.edge_types.clone(),
                 direction,
             )
-            .with_all_paths(sp.all_paths),
+            .with_all_paths(sp.all_paths)
+            .with_hops(sp.min_hops, sp.max_hops)
+            .with_transaction_context(self.viewing_epoch, self.transaction_id)
+            .with_read_only(self.read_only),
         );
 
-        // Add path length column with the expected naming convention
-        // The translator expects _path_length_{alias} format for length(p) calls
-        let path_col_name = format!("_path_length_{}", sp.path_alias);
-        columns.push(path_col_name.clone());
-
-        // Mark path length as scalar so plan_return uses LogicalType::Any, not Node
-        self.scalar_columns.borrow_mut().insert(path_col_name);
+        // Les quatre colonnes d'un chemin nommé, comme après une expansion : `length(p)`,
+        // `nodes(p)` et `edges(p)` se lisent dans les leurs. Ce ne sont pas des nœuds.
+        for colonne in [
+            format!("_path_length_{}", sp.path_alias),
+            format!("_path_nodes_{}", sp.path_alias),
+            format!("_path_edges_{}", sp.path_alias),
+            sp.path_alias.clone(),
+        ] {
+            self.scalar_columns.borrow_mut().insert(colonne.clone());
+            columns.push(colonne);
+        }
 
         Ok((operator, columns))
     }

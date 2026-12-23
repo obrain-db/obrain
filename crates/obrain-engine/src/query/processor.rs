@@ -2095,6 +2095,8 @@ mod tests_couverture_processor {
                 direction: ExpandDirection::Both,
                 path_alias: "p".into(),
                 all_paths: false,
+                min_hops: 1,
+                max_hops: None,
             }),
             LogicalOperator::CreateExternalEdge(CreateExternalEdgeOp {
                 from_variable: "a".into(),

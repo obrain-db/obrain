@@ -4,10 +4,10 @@
 //! that can be optimized and executed.
 
 use super::common::{
-    AggregateItem, VariableKind, check_bound_kind, combine_with_and, distinguer_relations,
-    expression_kind, fermer_foreach, finalize_aggregate_projection, is_aggregate_function,
-    ouvrir_foreach, to_aggregate_function, unicite_a_confronter, visible_variables, wrap_distinct,
-    wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
+    AggregateItem, VariableKind, bornes_du_plus_court_chemin, check_bound_kind, combine_with_and,
+    distinguer_relations, expression_kind, fermer_foreach, finalize_aggregate_projection,
+    is_aggregate_function, ouvrir_foreach, to_aggregate_function, unicite_a_confronter,
+    visible_variables, wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
 use super::sous_requetes::{
     Releveur, a_relever, contient_une_comprehension, partir_de_la_ligne, variables_a_importer,
@@ -68,9 +68,6 @@ struct CypherTranslator {
     /// Variables bound to edges (from MATCH relationship patterns or MERGE relationships).
     /// Used to set `is_edge: true` on `SetPropertyOp` when the SET target is an edge variable.
     edge_variables: RefCell<HashSet<String>>,
-    /// Alias des `shortestPath` d'`OPTIONAL MATCH` corrélés : le chemin n'a pas
-    /// de colonne propre, seulement `_path_length_<alias>` (NULL sans chemin).
-    chemins_courts: RefCell<HashSet<String>>,
     /// La clause qui vient de se traduire, si c'était un `OPTIONAL MATCH` : un `WHERE` qui
     /// la suit fait partie de son motif.
     dernier_optionnel: RefCell<Option<ast::MatchClause>>,
@@ -108,7 +105,6 @@ impl CypherTranslator {
     fn new(marqueur_segment: String) -> Self {
         Self {
             edge_variables: RefCell::new(HashSet::new()),
-            chemins_courts: RefCell::new(HashSet::new()),
             dernier_optionnel: RefCell::new(None),
             anon_counter: Cell::new(0),
             clause_triee: Cell::new(ClauseTriee::default()),
@@ -995,10 +991,8 @@ impl CypherTranslator {
         // sont déjà liées : une recherche par ligne de gauche, pas un produit
         // `NodeScan(f) x NodeScan(co)` apparié après coup (obrain#228).
         if condition.is_none()
-            && let Some((correle, alias)) =
-                Self::optional_shortest_path_correle(match_clause, &input)
+            && let Some(correle) = Self::optional_shortest_path_correle(match_clause, &input)
         {
-            self.chemins_courts.borrow_mut().insert(alias);
             return Ok(correle);
         }
 
@@ -1023,17 +1017,17 @@ impl CypherTranslator {
     /// Corrèle un `OPTIONAL MATCH` d'un `shortestPath` / `allShortestPaths`
     /// dont les deux extrémités sont déjà liées à gauche : `Apply` optionnel
     /// qui importe ces deux variables, dont le sous-plan est la recherche sur
-    /// un `ParameterScan`. Le sous-plan ne rend que la colonne
-    /// `_path_length_<alias>` (les extrémités restent celles de gauche) ; sans
+    /// un `ParameterScan`. Le sous-plan ne rend que le chemin et les colonnes
+    /// qui le portent (les extrémités restent celles de gauche) ; sans
     /// chemin, l'`Apply` optionnel rend NULL.
     ///
     /// `None` pour tout autre motif (extrémité non liée, étiquette ou
-    /// propriétés en ligne, plusieurs motifs, plusieurs sauts) : l'appelant
+    /// propriétés en ligne, plusieurs motifs, plusieurs relations) : l'appelant
     /// garde alors la jointure externe.
     fn optional_shortest_path_correle(
         match_clause: &ast::MatchClause,
         input: &LogicalOperator,
-    ) -> Option<(LogicalOperator, String)> {
+    ) -> Option<LogicalOperator> {
         let [
             ast::Pattern::NamedPath {
                 name,
@@ -1065,7 +1059,7 @@ impl CypherTranslator {
             ast::Direction::Incoming => ExpandDirection::Incoming,
             ast::Direction::Undirected => ExpandDirection::Both,
         };
-        let longueur = format!("_path_length_{name}");
+        let (min_hops, max_hops) = Self::bornes_du_plus_court_chemin(path).ok()?;
         let recherche = LogicalOperator::ShortestPath(ShortestPathOp {
             input: Box::new(LogicalOperator::ParameterScan(ParameterScanOp {
                 columns: vec![source_var.clone(), target_var.clone()],
@@ -1076,12 +1070,22 @@ impl CypherTranslator {
             direction,
             path_alias: name.clone(),
             all_paths: matches!(func, ast::PathFunction::AllShortestPaths),
+            min_hops,
+            max_hops,
         });
+        let du_chemin = [
+            format!("_path_length_{name}"),
+            format!("_path_nodes_{name}"),
+            format!("_path_edges_{name}"),
+            name.clone(),
+        ];
         let sous_plan = LogicalOperator::Project(ProjectOp {
-            projections: vec![Projection {
-                expression: LogicalExpression::Variable(longueur.clone()),
-                alias: Some(longueur),
-            }],
+            projections: du_chemin
+                .map(|colonne| Projection {
+                    expression: LogicalExpression::Variable(colonne.clone()),
+                    alias: Some(colonne),
+                })
+                .into(),
             input: Box::new(recherche),
             pass_through_input: false,
         });
@@ -1091,7 +1095,17 @@ impl CypherTranslator {
             shared_variables: vec![source_var, target_var],
             optional: true,
         });
-        Some((apply, name.clone()))
+        Some(apply)
+    }
+
+    /// Les bornes d'un motif `shortestPath`, ou l'erreur qui dit ce qu'il ne suit pas.
+    fn bornes_du_plus_court_chemin(path: &ast::PathPattern) -> Result<(u32, Option<u32>)> {
+        let (min_hops, max_hops) = match path.chain.first().and_then(|rel| rel.length.as_ref()) {
+            Some(bornes) => (bornes.min.unwrap_or(1), bornes.max),
+            None => (1, Some(1)),
+        };
+        let conditionnee = path.chain.iter().any(|rel| !rel.properties.is_empty());
+        bornes_du_plus_court_chemin(path.chain.len(), conditionnee, min_hops, max_hops)
     }
 
     fn translate_pattern(
@@ -1365,86 +1379,31 @@ impl CypherTranslator {
             }
         };
 
-        // Scan for the source node first
-        let source_var = path
-            .start
-            .variable
-            .clone()
-            .unwrap_or_else(|| "_src".to_string());
-        let source_label = path.start.labels.first().cloned();
+        let (min_hops, max_hops) = Self::bornes_du_plus_court_chemin(path)?;
+        let rel = &path.chain[0];
 
-        let mut plan = LogicalOperator::NodeScan(NodeScanOp {
-            variable: source_var.clone(),
-            label: source_label,
-            input: input.map(Box::new),
-            pushdown_hint: None,
-        });
+        // Les deux bouts : un nœud déjà lié est réutilisé, ses étiquettes et ses propriétés
+        // sont vérifiées.
+        let source = self.translate_first_node(&path.start, input)?;
+        let source_var = Self::get_last_variable_or(&source, &path.start);
+        let bouts = self.translate_first_node(&rel.target, Some(source))?;
+        let target_var = Self::get_last_variable_or(&bouts, &rel.target);
 
-        // Apply property filters on the source node if any
-        for (key, value) in &path.start.properties {
-            let filter_expr = LogicalExpression::Binary {
-                left: Box::new(LogicalExpression::Property {
-                    variable: source_var.clone(),
-                    property: key.clone(),
-                }),
-                op: BinaryOp::Eq,
-                right: Box::new(self.translate_expression(value)?),
-            };
-            plan = wrap_filter(plan, filter_expr);
-        }
-
-        // Get the target node info from the relationship chain
-        // shortestPath typically has one relationship in the chain
-        if let Some(rel) = path.chain.first() {
-            let target_var = rel
-                .target
-                .variable
-                .clone()
-                .unwrap_or_else(|| "_tgt".to_string());
-            let target_label = rel.target.labels.first().cloned();
-
-            // Scan for target node
-            plan = LogicalOperator::NodeScan(NodeScanOp {
-                variable: target_var.clone(),
-                label: target_label,
-                input: Some(Box::new(plan)),
-                pushdown_hint: None,
-            });
-
-            // Apply property filters on the target node if any
-            for (key, value) in &rel.target.properties {
-                let filter_expr = LogicalExpression::Binary {
-                    left: Box::new(LogicalExpression::Property {
-                        variable: target_var.clone(),
-                        property: key.clone(),
-                    }),
-                    op: BinaryOp::Eq,
-                    right: Box::new(self.translate_expression(value)?),
-                };
-                plan = wrap_filter(plan, filter_expr);
-            }
-
-            let direction = match rel.direction {
+        Ok(LogicalOperator::ShortestPath(ShortestPathOp {
+            input: Box::new(bouts),
+            source_var,
+            target_var,
+            edge_types: rel.types.clone(),
+            direction: match rel.direction {
                 ast::Direction::Outgoing => ExpandDirection::Outgoing,
                 ast::Direction::Incoming => ExpandDirection::Incoming,
                 ast::Direction::Undirected => ExpandDirection::Both,
-            };
-
-            let edge_types = rel.types.clone();
-            let all_paths = matches!(path_function, ast::PathFunction::AllShortestPaths);
-
-            plan = LogicalOperator::ShortestPath(ShortestPathOp {
-                input: Box::new(plan),
-                source_var,
-                target_var,
-                edge_types,
-                direction,
-                path_alias: path_alias.to_string(),
-                all_paths,
-            });
-        }
-
-        Ok(plan)
+            },
+            path_alias: path_alias.to_string(),
+            all_paths: matches!(path_function, ast::PathFunction::AllShortestPaths),
+            min_hops,
+            max_hops,
+        }))
     }
 
     /// Parcourt une relation depuis `from_variable` jusqu'au nœud `to`.
@@ -2936,17 +2895,6 @@ impl CypherTranslator {
             }
             ast::Expression::Unary { op, operand } => {
                 let operand_expr = self.translate_expression(operand)?;
-                // `sp IS [NOT] NULL` sur un chemin court corrélé : le chemin
-                // n'existe que par sa longueur, NULL sans chemin.
-                let operand_expr = match (&operand_expr, op) {
-                    (
-                        LogicalExpression::Variable(v),
-                        ast::UnaryOp::IsNull | ast::UnaryOp::IsNotNull,
-                    ) if self.chemins_courts.borrow().contains(v) => {
-                        LogicalExpression::Variable(format!("_path_length_{v}"))
-                    }
-                    _ => operand_expr,
-                };
                 // Unary positive is identity: just return the operand
                 if *op == ast::UnaryOp::Pos {
                     return Ok(operand_expr);

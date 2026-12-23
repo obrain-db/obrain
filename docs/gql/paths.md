@@ -63,6 +63,10 @@ WHERE a.name = 'Alix' AND b.name = 'Dave'
 RETURN path
 ```
 
+The pattern has exactly one relationship, with a minimum length of 0 or 1 (`*`, `*1..5`,
+`*0..`) and no inline properties; anything else is refused. A pair of nodes without a path
+gives no row: use `OPTIONAL MATCH` to keep it.
+
 ## Path Filtering
 
 ```sql

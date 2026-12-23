@@ -36,6 +36,46 @@ struct AreteM {
     id: EdgeId,
 }
 
+/// Ce qu'une requête voit du store : son époque, sa transaction. Sans époque, tout.
+#[derive(Default)]
+pub(super) struct Vue {
+    pub(super) epoque: Option<EpochId>,
+    pub(super) transaction: Option<TransactionId>,
+    /// La transaction n'écrit pas : l'époque suffit.
+    pub(super) lecture_seule: bool,
+}
+
+/// Les relations de `noeud` que la requête voit, d'un des types demandés (`types` vide : de
+/// tous), avec le nœud à leur autre bout.
+pub(super) fn relations_visibles(
+    store: &dyn GraphStore,
+    noeud: NodeId,
+    direction: Direction,
+    types: &[String],
+    vue: &Vue,
+) -> Vec<(NodeId, EdgeId)> {
+    let bon_type = |arete: EdgeId| {
+        types.is_empty()
+            || store.edge_type(arete).is_some_and(|type_lu| {
+                (types.iter()).any(|t| type_lu.as_str().eq_ignore_ascii_case(t.as_str()))
+            })
+    };
+    let visible = |voisin: NodeId, arete: EdgeId| match (vue.epoque, vue.transaction) {
+        (None, _) => true,
+        (Some(epoque), Some(tx)) if !vue.lecture_seule => {
+            store.is_edge_visible_versioned(arete, epoque, tx)
+                && store.is_node_visible_versioned(voisin, epoque, tx)
+        }
+        (Some(epoque), _) => {
+            store.is_edge_visible_at_epoch(arete, epoque)
+                && store.is_node_visible_at_epoch(voisin, epoque)
+        }
+    };
+    (store.edges_from(noeud, direction).into_iter())
+        .filter(|&(voisin, arete)| bon_type(arete) && visible(voisin, arete))
+        .collect()
+}
+
 /// Path traversal mode controlling which paths are allowed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PathMode {
@@ -621,43 +661,18 @@ impl VariableLengthExpandOperator {
 
     /// Comme `get_edges`, dans la direction donnee.
     fn get_edges_dir(&self, node_id: NodeId, direction: Direction) -> Vec<(NodeId, EdgeId)> {
-        let epoch = self.viewing_epoch;
-        let transaction_id = self.transaction_id;
-        let use_versioned = !self.read_only;
-
-        self.store
-            .edges_from(node_id, direction)
-            .into_iter()
-            .filter(|(target_id, edge_id)| {
-                // Filter by edge type if specified
-                let type_matches = if self.edge_types.is_empty() {
-                    true
-                } else if let Some(actual_type) = self.store.edge_type(*edge_id) {
-                    self.edge_types
-                        .iter()
-                        .any(|t| actual_type.as_str().eq_ignore_ascii_case(t.as_str()))
-                } else {
-                    false
-                };
-
-                if !type_matches {
-                    return false;
-                }
-
-                // Filter by visibility
-                if let Some(epoch) = epoch {
-                    if use_versioned && let Some(tx) = transaction_id {
-                        self.store.is_edge_visible_versioned(*edge_id, epoch, tx)
-                            && self.store.is_node_visible_versioned(*target_id, epoch, tx)
-                    } else {
-                        self.store.is_edge_visible_at_epoch(*edge_id, epoch)
-                            && self.store.is_node_visible_at_epoch(*target_id, epoch)
-                    }
-                } else {
-                    true
-                }
-            })
-            .collect()
+        let vue = Vue {
+            epoque: self.viewing_epoch,
+            transaction: self.transaction_id,
+            lecture_seule: self.read_only,
+        };
+        relations_visibles(
+            self.store.as_ref(),
+            node_id,
+            direction,
+            &self.edge_types,
+            &vue,
+        )
     }
 
     /// Checks whether a candidate expansion is allowed under the current path mode.

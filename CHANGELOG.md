@@ -256,6 +256,24 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   d'un écrivain unitaire). Reste hors garantie : la même entité écrite par deux
   processus (voir `docs/LIMITES-v0.0.1.md`).
 
+### `shortestPath` suit son motif et rend son chemin (obrain#531)
+
+- **Corrigé, Cypher et GQL** : les bornes du motif comptent. `shortestPath((a)-[:R*1..2]->(b))`
+  rendait un chemin de trois relations, et `-[:R]->` un chemin de toute longueur.
+- **Corrigé** : un `MATCH` perd la ligne sans chemin, qui sortait à NULL. `EXISTS { MATCH p =
+  shortestPath(…) }` était donc toujours vrai. `OPTIONAL MATCH` la garde, à NULL.
+- **Corrigé** : `p` se lit comme le chemin d'un motif ordinaire. `RETURN p` et `count(p)`
+  échouaient, `nodes(p)` et `relationships(p)` valaient NULL, `p IS NULL` était vrai.
+- **Corrigé, Cypher** : les étiquettes et propriétés des deux bouts sont vérifiées, même sur
+  un nœud déjà lié.
+- **Changement visible** : d'un nœud à lui-même, il n'y a de chemin que pour `*0..`. Il
+  rendait 0 pour tout motif.
+- **Changement visible** : un motif à plusieurs relations, une condition sur la relation et
+  une longueur minimale de 2 ou plus sont refusés. Ils étaient ignorés, sans erreur.
+- **Plus rapide** : la recherche s'arrête dès que ses deux côtés se touchent. À 20 000 nœuds
+  et 80 000 relations, un chemin de 8 prend 0,5 à 0,7 ms, contre 35 à 56 ms. En GQL, deux
+  bouts déjà liés ne sont plus cherchés parmi tous les nœuds.
+
 ### Un filtre reste au-dessus de la clause qui lie ses variables (obrain#528)
 
 - **Corrigé, optimiseur** : `MATCH p = … WHERE length(p) …` rendait presque toujours zéro

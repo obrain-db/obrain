@@ -224,6 +224,34 @@ pub(crate) fn combine_with_and(predicates: Vec<LogicalExpression>) -> Result<Log
 // Variable extraction
 // ---------------------------------------------------------------------------
 
+/// Les bornes d'un `shortestPath`, s'il sait suivre son motif.
+///
+/// # Errors
+///
+/// Un motif à plusieurs relations, une condition sur la relation, une longueur minimale de 2
+/// ou plus : la recherche ne les voyait pas, et rendait d'autres chemins (obrain#531).
+pub(crate) fn bornes_du_plus_court_chemin(
+    relations: usize,
+    conditionnee: bool,
+    min_hops: u32,
+    max_hops: Option<u32>,
+) -> Result<(u32, Option<u32>)> {
+    let refus = if relations != 1 {
+        "un plus court chemin demande un motif à UNE relation, `(a)-[:T*]->(b)`"
+    } else if conditionnee {
+        "une condition ou des propriétés sur la relation d'un plus court chemin ne sont pas \
+         prises en charge (elles ne seraient pas vérifiées)"
+    } else if min_hops > 1 {
+        "la longueur minimale d'un plus court chemin est 0 ou 1"
+    } else {
+        return Ok((min_hops, max_hops));
+    };
+    Err(Error::Query(QueryError::new(
+        QueryErrorKind::Semantic,
+        refus,
+    )))
+}
+
 /// La variable de la requête qui porte la colonne `nom`. Les traducteurs lisent `length(p)`
 /// dans la colonne `_path_length_p` ; seule la clause qui lie `p` la pose, donc une
 /// expression qui la cite dépend de `p`.
