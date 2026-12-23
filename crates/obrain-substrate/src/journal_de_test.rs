@@ -81,3 +81,19 @@ fn un_evenement_deja_vu_par_un_autre_fil_se_lit_encore() {
     assert!(journal.contient(tracing::Level::WARN, "attention"));
     assert!(!journal.contient(tracing::Level::ERROR, "attention"));
 }
+
+/// Un événement émis dans un span est retenu comme les autres.
+#[test]
+fn un_evenement_se_lit_dans_un_span() {
+    let journal = Journal::default();
+    journal.ecouter(|| {
+        let span = tracing::info_span!("travail", n = tracing::field::Empty);
+        span.record("n", 3);
+        span.follows_from(span.id());
+        span.in_scope(|| tracing::error!("panne"));
+    });
+    assert_eq!(
+        journal.tout(),
+        [(tracing::Level::ERROR, "panne".to_string())]
+    );
+}
