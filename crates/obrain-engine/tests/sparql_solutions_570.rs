@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use obrain_common::types::Value;
 use obrain_core::graph::rdf::{Term, Triple};
-use obrain_engine::{Config, GraphModel, ObrainDB};
+use obrain_engine::{Config, GraphModel, ObrainDB, Session};
 
 /// Une base RDF. `a`, dans un triplet, s'écrit `<http://e/a>`.
 fn base(triplets: &str) -> ObrainDB {
@@ -19,10 +19,14 @@ fn base(triplets: &str) -> ObrainDB {
     db
 }
 
-/// Joue une requête, où `:a` est `<http://e/a>`. Les lignes, triées ; NULL s'y écrit `-`.
 fn jouer(db: &ObrainDB, requete: &str) -> Vec<String> {
+    jouer_dans(&db.session(), requete)
+}
+
+/// Joue une requête, où `:a` est `<http://e/a>`. Les lignes, triées ; NULL s'y écrit `-`.
+fn jouer_dans(session: &Session, requete: &str) -> Vec<String> {
     let requete = format!("PREFIX : <http://e/> {requete}");
-    let resultat = db.session().execute_sparql(&requete);
+    let resultat = session.execute_sparql(&requete);
     let resultat = resultat.unwrap_or_else(|e| panic!("{requete} : {e}"));
     let mut lignes: Vec<String> = (resultat.rows.iter())
         .map(|ligne| {
@@ -173,6 +177,42 @@ fn un_chemin_reste_dans_son_graphe() {
             ),
         ],
     );
+}
+
+/// Un chemin suit les triplets que la transaction ouverte a posés, et plus ceux qu'elle a retirés.
+#[test]
+fn un_chemin_lit_la_transaction_ouverte() {
+    let db = base(&format!("{CHAINE} . GRAPH :g {{ :a :s :b }}"));
+    let de_a = "SELECT ?x WHERE { :a :s+ ?x }";
+    let dans_g = "SELECT ?x ?y WHERE { GRAPH ?g { ?x :s+ ?y } }";
+    let mut session = db.session();
+    session.begin_transaction().unwrap();
+    for ecriture in [
+        "DELETE DATA { :c :s :d }",
+        "INSERT DATA { :c :s 7 . GRAPH :g { :b :s :e } }",
+        "INSERT { :a :vu ?x } WHERE { :a :s+ ?x }",
+    ] {
+        jouer_dans(&session, ecriture);
+    }
+    let pendant = [
+        (de_a, vec!["7", "b", "c"]),
+        ("SELECT ?x WHERE { :a :vu ?x }", vec!["7", "b", "c"]),
+        // Le littéral, retrouvé par son texte, n'est encore que dans la transaction.
+        (
+            "SELECT ?x WHERE { :c :s ?v . ?x :s+ ?v }",
+            vec!["a", "b", "c"],
+        ),
+        (dans_g, vec!["a b", "a e", "b e"]),
+    ];
+    for (requete, attendu) in &pendant {
+        assert_eq!(&jouer_dans(&session, requete), attendu, "{requete}");
+    }
+    verifier(&db, &[(de_a, &["b", "c", "d"]), (dans_g, &["a b"])]);
+
+    session.commit().unwrap();
+    for (requete, attendu) in &pendant {
+        assert_eq!(&jouer(&db, requete), attendu, "{requete}");
+    }
 }
 
 /// Les colonnes ne gardent que le texte d'un terme : un littéral se retrouve par lui.

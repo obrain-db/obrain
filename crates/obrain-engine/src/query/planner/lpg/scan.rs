@@ -62,6 +62,24 @@ impl super::Planner {
             // Add scan column to input columns
             input_columns.push(scan.variable.clone());
 
+            // Une jointure évalue sa droite (le balayage) avant de tirer sa gauche (la
+            // clause précédente) : si cette clause écrit ce que le balayage lit, elle va
+            // d'abord au bout, et le balayage attend (#522).
+            let (input_op, scan_operator): (Box<dyn Operator>, Box<dyn Operator>) =
+                if super::barriere::scan_en_conflit(scan) {
+                    let (eager, prise) =
+                        obrain_core::execution::operators::EagerOperator::new(input_op, None);
+                    (
+                        Box::new(eager),
+                        Box::new(obrain_core::execution::operators::PrealableOperator::new(
+                            scan_operator,
+                            prise,
+                        )),
+                    )
+                } else {
+                    (input_op, scan_operator)
+                };
+
             // Use nested loop join to combine input rows with scanned nodes
             let join_op = Box::new(NestedLoopJoinOperator::new(
                 input_op,
