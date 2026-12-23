@@ -4,6 +4,7 @@
 //! physical operators that execute against an LPG store.
 
 mod aggregate;
+mod ancrage;
 mod barriere;
 mod expand;
 mod expression;
@@ -570,7 +571,9 @@ impl Planner {
     /// jointure à droite vide ne tire pas sa gauche, donc personne d'autre ne
     /// le ferait (#516).
     fn planifier_racine(&self, plan: &LogicalPlan) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let racine = &plan.root;
+        // Avant tout le reste : ce qui suit lit le plan pour décider.
+        let reancre = self.partir_des_noeuds_fixes(&plan.root);
+        let racine = reancre.as_ref().unwrap_or(&plan.root);
         self.boucles_dans_les_deux_sens.set(plan.loops_both_ways);
         self.ecritures_en_attente.borrow_mut().clear();
         self.arret_possible_au_dessus.set(false);
@@ -593,6 +596,16 @@ impl Planner {
             ),
             columns,
         ))
+    }
+
+    /// Le plan que [`plan`](Self::plan) jouera, pour `EXPLAIN` : ses motifs partent d'où ils
+    /// partiront.
+    #[must_use]
+    pub(crate) fn tel_que_joue(&self, mut plan: LogicalPlan) -> LogicalPlan {
+        if let Some(racine) = self.partir_des_noeuds_fixes(&plan.root) {
+            plan.root = racine;
+        }
+        plan
     }
 
     /// Plans a logical plan into a physical operator.

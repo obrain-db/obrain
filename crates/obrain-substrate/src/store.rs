@@ -8446,7 +8446,7 @@ impl SubstrateStore {
     /// SUPPRIME est precisement le cas interessant, et `get_node` rend `None`
     /// des que le tombstone est pose. Le slot, lui, a tout garde.
     fn noeud_brut(&self, id: NodeId) -> Option<Node> {
-        if id.0 == 0 || id.0 as u32 >= self.next_node_id.load(Ordering::Acquire) {
+        if id.0 == 0 || id.0 >= u64::from(self.next_node_id.load(Ordering::Acquire)) {
             return None;
         }
         let rec = self.writer.read_node(id.0 as u32).ok().flatten()?;
@@ -8551,6 +8551,11 @@ impl SubstrateStore {
     /// lot ci-dessus, les surcharges unitaires) qui amortissent le test
     /// `visibilite_triviale` sur tout un lot ou le paient une fois par noeud.
     fn noeud_visible_pour(&self, id: NodeId, epoque: u64, tx: Option<u64>) -> bool {
+        // Un identifiant que la base n'a jamais donné n'est mort à aucune date : il passait
+        // pour vivant.
+        if !self.est_alloue(id) {
+            return false;
+        }
         if let Some(proprietaire) = self.en_attente_noeuds.get(&id)
             && tx != Some(*proprietaire.value())
         {
@@ -18775,7 +18780,7 @@ impl SubstrateStore {
     /// Read a node's energy column (`NodeRecord.energy`) as `f32` in `[0.0, 2.0)`.
     /// Returns `None` if the slot is unallocated or beyond the zone.
     pub fn get_node_energy_f32(&self, id: NodeId) -> SubstrateResult<Option<f32>> {
-        if id.0 == 0 || id.0 as u32 >= self.slot_high_water() {
+        if id.0 == 0 || id.0 >= u64::from(self.slot_high_water()) {
             return Ok(None);
         }
         Ok(self
@@ -18862,7 +18867,7 @@ impl SubstrateStore {
         &self,
         id: NodeId,
     ) -> SubstrateResult<Option<PackedScarUtilAff>> {
-        if id.0 == 0 || id.0 as u32 >= self.slot_high_water() {
+        if id.0 == 0 || id.0 >= u64::from(self.slot_high_water()) {
             return Ok(None);
         }
         Ok(self
@@ -19423,7 +19428,7 @@ impl SubstrateStore {
     /// `0` for the null sentinel, for slots past the high-water mark, and
     /// for nodes that belong to no engram.
     pub fn engram_bitset(&self, node_id: NodeId) -> SubstrateResult<u64> {
-        if node_id.0 == 0 || node_id.0 as u32 >= self.next_node_id.load(Ordering::Acquire) {
+        if node_id.0 == 0 || node_id.0 >= u64::from(self.next_node_id.load(Ordering::Acquire)) {
             return Ok(0);
         }
         self.writer.engram_bitset(node_id.0 as u32)
@@ -19439,7 +19444,7 @@ impl SubstrateStore {
     /// is the authoritative member list. Callers that want both should
     /// pair this with [`Self::set_engram_members`] on the resolved set.
     pub fn add_engram_bit(&self, node_id: NodeId, engram_id: u16) -> SubstrateResult<()> {
-        if node_id.0 == 0 || node_id.0 as u32 >= self.next_node_id.load(Ordering::Acquire) {
+        if node_id.0 == 0 || node_id.0 >= u64::from(self.next_node_id.load(Ordering::Acquire)) {
             return Err(SubstrateError::Internal(format!(
                 "add_engram_bit: NodeId({}) out of range",
                 node_id.0
@@ -19479,7 +19484,7 @@ impl SubstrateStore {
         query_nid: NodeId,
         k: usize,
     ) -> SubstrateResult<Vec<(NodeId, u32)>> {
-        if query_nid.0 == 0 || query_nid.0 as u32 >= self.next_node_id.load(Ordering::Acquire) {
+        if query_nid.0 == 0 || query_nid.0 >= u64::from(self.next_node_id.load(Ordering::Acquire)) {
             return Ok(Vec::new());
         }
         Ok(self
@@ -20869,19 +20874,21 @@ impl SubstrateStore {
         self.writer.rafraichir_zone_noeuds().is_ok()
     }
 
-    fn is_live_on_disk(&self, id: NodeId) -> bool {
+    /// La base a-t-elle donné cet identifiant à un nœud, vivant ou mort ?
+    fn est_alloue(&self, id: NodeId) -> bool {
         // Slot 0 is reserved; ids above the high-water mark are unallocated.
-        if id.0 == 0 {
-            return false;
-        }
         // (MP-3c) `id` au-delà de NOTRE miroir : soit réellement inalloué, soit
         // réservé par un PAIR depuis notre ouverture (notre projection de zone
         // est alors en retard). On relit la borne partagée ; si elle a dépassé
         // `id`, on reprojette la zone des nœuds avant de conclure « absent ».
         // Jamais sur le chemin chaud : `id < miroir` lit la zone directement.
-        if id.0 >= u64::from(self.next_node_id.load(Ordering::Acquire))
-            && !self.rafraichir_noeuds_si_pair_a_grandi(id.0)
-        {
+        id.0 != 0
+            && (id.0 < u64::from(self.next_node_id.load(Ordering::Acquire))
+                || self.rafraichir_noeuds_si_pair_a_grandi(id.0))
+    }
+
+    fn is_live_on_disk(&self, id: NodeId) -> bool {
+        if !self.est_alloue(id) {
             return false;
         }
         // (jalon 3) « Vivant » au sens des chemins de LECTURE = vivant ET
@@ -23706,7 +23713,7 @@ impl SubstrateStore {
         let mut out: Vec<(NodeId, EdgeId)> = Vec::with_capacity(paires.len());
         let _ = self.writer.with_node_zone_records(|lire| {
             for (far, eid) in paires {
-                let garder = if far.0 == 0 || far.0 as u32 >= hw {
+                let garder = if far.0 == 0 || far.0 >= u64::from(hw) {
                     true
                 } else {
                     match lire(far.0 as u32) {
@@ -23805,7 +23812,7 @@ impl SubstrateStore {
         let mut out: Vec<NodeId> = Vec::with_capacity(ids.len());
         let _ = self.writer.with_node_zone_records(|lire| {
             for id in ids {
-                if id.0 == 0 || id.0 as u32 >= hw {
+                if id.0 == 0 || id.0 >= u64::from(hw) {
                     continue;
                 }
                 if let Some(rec) = lire(id.0 as u32)
@@ -24378,7 +24385,7 @@ impl GraphStore for SubstrateStore {
         // enregistrement juste après : deux acquisitions du verrou de zone
         // par nœud, sur le chemin le plus fréquenté du moteur. On lit une
         // fois et on teste le bit sur l'enregistrement déjà en main.
-        if id.0 == 0 || id.0 as u32 >= self.next_node_id.load(Ordering::Acquire) {
+        if id.0 == 0 || id.0 >= u64::from(self.next_node_id.load(Ordering::Acquire)) {
             return None;
         }
         let rec = self.writer.read_node(id.0 as u32).ok().flatten()?;
@@ -24740,7 +24747,7 @@ impl GraphStore for SubstrateStore {
         let portee = self.portee_tenant();
         let _ = self.writer.with_node_zone_records(|lire| {
             for (i, id) in ids.iter().enumerate() {
-                if id.0 == 0 || id.0 as u32 >= hw {
+                if id.0 == 0 || id.0 >= u64::from(hw) {
                     continue;
                 }
                 if let Some(rec) = lire(id.0 as u32) {
@@ -24774,7 +24781,7 @@ impl GraphStore for SubstrateStore {
         key: &PropertyKey,
         epoch: EpochId,
     ) -> Option<Value> {
-        if id.0 == 0 || id.0 as u32 >= self.next_node_id.load(Ordering::Acquire) {
+        if id.0 == 0 || id.0 >= u64::from(self.next_node_id.load(Ordering::Acquire)) {
             return None;
         }
         if !self.noeud_vivant_a(id, epoch.0) || !self.tenant_visible_disque(id) {
@@ -24836,7 +24843,7 @@ impl GraphStore for SubstrateStore {
         let mut tetes: Vec<U48> = vec![U48::ZERO; ids.len()];
         let _ = self.writer.with_node_zone_records(|lire| {
             for (i, id) in ids.iter().enumerate() {
-                if id.0 == 0 || id.0 as u32 >= hw {
+                if id.0 == 0 || id.0 >= u64::from(hw) {
                     continue;
                 }
                 if let Some(rec) = lire(id.0 as u32) {
@@ -24980,7 +24987,7 @@ impl GraphStore for SubstrateStore {
         let mut tetes: Vec<U48> = vec![U48::ZERO; ids.len()];
         let _ = self.writer.with_node_zone_records(|lire| {
             for (i, id) in ids.iter().enumerate() {
-                if id.0 == 0 || id.0 as u32 >= hw {
+                if id.0 == 0 || id.0 >= u64::from(hw) {
                     continue;
                 }
                 if let Some(rec) = lire(id.0 as u32) {
@@ -25653,7 +25660,7 @@ impl GraphStore for SubstrateStore {
         let mut records: Vec<Option<crate::record::NodeRecord>> = vec![None; ids.len()];
         let _ = self.writer.with_node_zone_records(|lire| {
             for (i, id) in ids.iter().enumerate() {
-                if id.0 == 0 || id.0 as u32 >= hw {
+                if id.0 == 0 || id.0 >= u64::from(hw) {
                     continue;
                 }
                 if let Some(rec) = lire(id.0 as u32)

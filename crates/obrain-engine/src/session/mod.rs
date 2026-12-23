@@ -3056,7 +3056,10 @@ impl Session {
         // EXPLAIN: annotate pushdown hints and return the plan tree
         if optimized_plan.explain {
             use crate::query::processor::{annotate_pushdown_hints, explain_result};
-            let mut plan = optimized_plan;
+            let (epoque, transaction) = self.get_transaction_context();
+            let mut plan =
+                (self.create_planner_for_store(Arc::clone(&active), epoque, transaction))
+                    .tel_que_joue(optimized_plan);
             annotate_pushdown_hints(&mut plan.root, active.as_ref());
             return Ok(explain_result(&plan));
         }
@@ -3408,7 +3411,10 @@ impl Session {
         // EXPLAIN
         if optimized_plan.explain {
             use crate::query::processor::{annotate_pushdown_hints, explain_result};
-            let mut plan = optimized_plan;
+            let (epoque, transaction) = self.get_transaction_context();
+            let mut plan =
+                (self.create_planner_for_store(Arc::clone(&active), epoque, transaction))
+                    .tel_que_joue(optimized_plan);
             annotate_pushdown_hints(&mut plan.root, active.as_ref());
             return Ok(explain_result(&plan));
         }

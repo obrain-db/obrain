@@ -77,7 +77,7 @@ pub use filter::{
     compilations_de_regex,
 };
 pub use horizontal_aggregate::{EntityKind, HorizontalAggregateOperator};
-pub use index_seek::IndexSeekJoinOperator;
+pub use index_seek::{CibleDeSonde, IndexSeekJoinOperator};
 pub use join::{
     EqualityCondition, HashJoinOperator, HashKey, JoinCondition, JoinType, NestedLoopJoinOperator,
 };

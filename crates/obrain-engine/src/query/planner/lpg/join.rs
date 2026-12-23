@@ -102,7 +102,7 @@ impl super::Planner {
     }
 
     /// Le nombre de nœuds que lit un scan, d'après les compteurs du store.
-    fn lignes_du_scan(&self, label: Option<&str>) -> u128 {
+    pub(super) fn lignes_du_scan(&self, label: Option<&str>) -> u128 {
         let n = match label {
             Some(label) => self.store.node_count_by_label(label),
             None => self.store.node_count(),

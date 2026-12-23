@@ -57,21 +57,36 @@ impl super::Planner {
         }
     }
 
-    /// Les colonnes que rend un `RETURN` : `*` vaut pour toutes celles que la requête nomme.
+    /// Les colonnes que rend un `RETURN` : `*` vaut pour toutes celles que la requête nomme,
+    /// dans l'ordre où `entree` les écrit. Celui des colonnes suit le parcours du motif, qui part
+    /// d'où il lit le moins.
     pub(super) fn sans_etoile<'a>(
         &self,
         items: &'a [ReturnItem],
+        entree: &LogicalOperator,
         input_columns: &[String],
     ) -> Cow<'a, [ReturnItem]> {
         if !matches!(items, [ReturnItem { expression: LogicalExpression::Variable(n), .. }] if n == "*")
         {
             return Cow::Borrowed(items);
         }
-        input_columns
-            .iter()
-            // Skip internal columns, and the partial-path segment columns of a
-            // composed named path (obrain#189): marked by the query's marker.
-            .filter(|col| !col.starts_with('_') && !self.est_colonne_interne(col))
+        // Skip internal columns, and the partial-path segment columns of a
+        // composed named path (obrain#189): marked by the query's marker.
+        let visible = |col: &&String| !col.starts_with('_') && !self.est_colonne_interne(col);
+        let mut colonnes: Vec<&String> = Vec::with_capacity(input_columns.len());
+        for col in input_columns.iter().filter(visible) {
+            // Une jointure porte deux fois la variable qu'elle joint.
+            if !colonnes.contains(&col) {
+                colonnes.push(col);
+            }
+        }
+        if let Some(ecrites) = super::ancrage::colonnes_ecrites(entree) {
+            let rang = |col: &String| ecrites.iter().position(|ecrite| ecrite == col);
+            if colonnes.iter().all(|col| rang(col).is_some()) {
+                colonnes.sort_by_key(|col| rang(col));
+            }
+        }
+        (colonnes.into_iter())
             .map(|col| ReturnItem {
                 expression: LogicalExpression::Variable(col.clone()),
                 alias: None,
@@ -88,7 +103,7 @@ impl super::Planner {
         input_op: Box<dyn Operator>,
         input_columns: Vec<String>,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let items = &*self.sans_etoile(items, &input_columns);
+        let items = &*self.sans_etoile(items, entree, &input_columns);
 
         // Build variable to column index mapping
         let variable_columns: HashMap<String, usize> = input_columns

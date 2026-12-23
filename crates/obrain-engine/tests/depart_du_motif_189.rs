@@ -1,0 +1,1035 @@
+//! Un motif part du nœud d'où il lit le moins, où qu'il soit écrit (obrain#189).
+//!
+//! Trois sortes de preuves, aucune ne mesure une durée :
+//!
+//! 1. **oracle** : des motifs tirés au sort, dans onze contextes (`MATCH`, `UNWIND`, `WITH`,
+//!    `OPTIONAL MATCH`, `EXISTS`, `COUNT`, `CALL`…), rendent ce qu'énumère la force brute écrite
+//!    ici, que le plan garde le départ écrit, le quitte de force, ou choisisse ;
+//! 2. **différentiel** : les longueurs variables, sans oracle, rendent les mêmes lignes ;
+//! 3. **travail** : ce que chaque opérateur fait passer ne dépend plus de la taille du graphe.
+//!
+//! Le réglage est une variable d'environnement, lue à chaque planification : un verrou
+//! sérialise les tests de ce binaire.
+#![cfg(feature = "cypher")]
+
+use std::fmt::Write as _;
+use std::sync::{Mutex, MutexGuard};
+
+use obrain_common::types::Value;
+use obrain_engine::ObrainDB;
+
+static REGLAGE: Mutex<()> = Mutex::new(());
+
+fn seul() -> MutexGuard<'static, ()> {
+    REGLAGE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `OBRAIN_DEPART`, et `OBRAIN_OPTIONAL_CORRELE`.
+const REGLAGES: [(Option<&str>, Option<&str>); 5] = [
+    (Some("0"), Some("0")),
+    (Some("1"), Some("0")),
+    (Some("1"), Some("1")),
+    (Some("0"), Some("1")),
+    (None, None),
+];
+
+#[allow(unsafe_code)]
+fn regler((depart, optionnel): (Option<&str>, Option<&str>)) {
+    for (nom, valeur) in [
+        ("OBRAIN_DEPART", depart),
+        ("OBRAIN_OPTIONAL_CORRELE", optionnel),
+    ] {
+        // SAFETY : écrit sous `REGLAGE`, que tient chaque test de ce binaire.
+        unsafe {
+            match valeur {
+                Some(valeur) => std::env::set_var(nom, valeur),
+                None => std::env::remove_var(nom),
+            }
+        }
+    }
+}
+
+type Lignes = Vec<Vec<Option<i64>>>;
+
+fn jouer(db: &ObrainDB, requete: &str) -> Lignes {
+    let resultat = db.session().execute_cypher(requete);
+    let rendues = resultat.unwrap_or_else(|e| panic!("{requete}\n{e}")).rows;
+    let entier = |valeur: &Value| match valeur {
+        Value::Int64(entier) => Some(*entier),
+        Value::Null => None,
+        autre => panic!("{requete}\n{autre:?}"),
+    };
+    let mut lignes: Lignes = (rendues.iter())
+        .map(|ligne| ligne.iter().map(entier).collect())
+        .collect();
+    lignes.sort();
+    lignes
+}
+
+struct Alea(u64);
+
+impl Alea {
+    fn moins_de(&mut self, borne: usize) -> usize {
+        self.0 = (self.0.wrapping_mul(6_364_136_223_846_793_005)).wrapping_add(0x5851_F42D);
+        ((self.0 >> 33) % borne as u64) as usize
+    }
+
+    fn une_fois_sur(&mut self, n: usize) -> bool {
+        self.moins_de(n) == 0
+    }
+}
+
+struct Relation {
+    de: usize,
+    vers: usize,
+    genre: char,
+    w: i64,
+}
+
+/// Un graphe, et sa liste. Le rang d'un nœud est sa propriété `id`.
+struct Graphe {
+    etiquettes: Vec<char>,
+    /// `None` : le nœud n'a pas de `k`.
+    k: Vec<Option<i64>>,
+    relations: Vec<Relation>,
+    /// Les identifiants de la base.
+    identifiants: Vec<i64>,
+    /// Le `CREATE` du graphe, pour rejouer un échec.
+    creation: String,
+    db: ObrainDB,
+}
+
+impl Graphe {
+    /// Boucles et relations parallèles comprises.
+    fn tirer(alea: &mut Alea) -> Self {
+        let n = 4 + alea.moins_de(5);
+        let etiquettes = (0..n).map(|_| ['A', 'B'][alea.moins_de(2)]).collect();
+        let k = (0..n)
+            .map(|_| (!alea.une_fois_sur(5)).then(|| alea.moins_de(3) as i64))
+            .collect();
+        let relations = (0..n + alea.moins_de(2 * n))
+            .map(|_| Relation {
+                de: alea.moins_de(n),
+                vers: alea.moins_de(n),
+                genre: ['R', 'R', 'S'][alea.moins_de(3)],
+                w: alea.moins_de(4) as i64,
+            })
+            .collect();
+        let mut graphe = Self {
+            etiquettes,
+            k,
+            relations,
+            identifiants: Vec::new(),
+            creation: String::from("CREATE "),
+            db: ObrainDB::new_in_memory(),
+        };
+        graphe.db.create_property_index("id");
+        graphe.db.create_property_index("k");
+        let creation = &mut graphe.creation;
+        for (id, etiquette) in graphe.etiquettes.iter().enumerate() {
+            let virgule = if id == 0 { "" } else { ", " };
+            let k = graphe.k[id].map_or(String::new(), |k| format!(", k: {k}"));
+            let _ = write!(creation, "{virgule}(n{id}:{etiquette} {{id: {id}{k}}})");
+        }
+        for r in &graphe.relations {
+            let (de, vers, genre, w) = (r.de, r.vers, r.genre, r.w);
+            let _ = write!(creation, ", (n{de})-[:{genre} {{w: {w}}}]->(n{vers})");
+        }
+        graphe.db.session().execute_cypher(creation).unwrap();
+        let lus = jouer(&graphe.db, "MATCH (n) RETURN n.id, id(n)");
+        graphe.identifiants = lus.iter().map(|ligne| ligne[1].unwrap()).collect();
+        graphe
+    }
+}
+
+/// Une valeur de la requête : écrite, ou portée par la ligne d'avant.
+#[derive(Clone, Copy)]
+enum Terme {
+    Ecrit(i64),
+    /// `u`, une valeur.
+    Valeur,
+    /// `o.id`, ou `o.k`.
+    De(&'static str, char),
+}
+
+enum Condition {
+    /// `x.p = v`
+    Egale(usize, char, Terme),
+    /// `x.k IN [v, w]`
+    Parmi(usize, i64, i64),
+    /// `x.k < y.k`
+    Avant(usize, usize),
+    /// `(x.k = 1 OR y:A)`
+    Ou(usize, usize),
+    /// `r.w > v`
+    Pese(usize, i64),
+    /// `id(x) = 12`, l'identifiant du nœud de ce rang.
+    Identifiant(usize, usize),
+    /// `x = o`, ou `id(x) = id(o)`, pour un nœud `o` de la ligne.
+    Meme(usize, &'static str, bool),
+    /// `x.p > v`
+    Plus(usize, char, i64),
+    /// `x.k IS NOT NULL`, ou `x.k IS NULL`.
+    Existe(usize, bool),
+    /// `NOT x:A`
+    PasA(usize),
+    /// `id(x) IN [a, b, a]`, ou `id(x) >= a AND id(x) < b`, pour les nœuds de ces rangs.
+    Plusieurs(usize, usize, usize, bool),
+}
+
+struct Noeud {
+    nom: String,
+    /// Porté par la ligne d'avant.
+    lie: bool,
+    etiquette: Option<char>,
+    egal: Option<(char, Terme)>,
+}
+
+struct Saut {
+    de: usize,
+    vers: usize,
+    /// `1` : `-->` ; `-1` : `<--` ; `0` : `--`.
+    sens: i8,
+    genre: Option<char>,
+    longueur: &'static str,
+}
+
+struct Motif {
+    noeuds: Vec<Noeud>,
+    sauts: Vec<Saut>,
+    conditions: Vec<Condition>,
+}
+
+/// Ce que la ligne d'avant porte : `u`, puis le rang de chaque nœud lié.
+#[derive(Clone, Default)]
+struct Ligne {
+    u: Option<i64>,
+    noeuds: Vec<(&'static str, usize)>,
+}
+
+impl Motif {
+    fn tirer(alea: &mut Alea, graphe: &Graphe, dehors: &Ligne, longueurs: &[&'static str]) -> Self {
+        let n = graphe.k.len();
+        let mut libres: Vec<&'static str> = dehors.noeuds.iter().map(|(nom, _)| *nom).collect();
+        let mut noeuds: Vec<Noeud> = Vec::new();
+        let sauts_voulus = 1 + alea.moins_de(3);
+        let terme = |alea: &mut Alea, p: char| {
+            let borne = if p == 'i' { n } else { 3 };
+            match alea.moins_de(3) {
+                0 if dehors.u.is_some() => Terme::Valeur,
+                1 if !dehors.noeuds.is_empty() => {
+                    let (nom, _) = dehors.noeuds[alea.moins_de(dehors.noeuds.len())];
+                    Terme::De(nom, p)
+                }
+                _ => Terme::Ecrit(alea.moins_de(borne) as i64),
+            }
+        };
+        let mut noeud = |alea: &mut Alea, noeuds: &mut Vec<Noeud>, dernier: bool| {
+            // Tout nœud de la ligne finit par être repris par le motif.
+            let repris = !libres.is_empty() && (dernier || alea.une_fois_sur(2));
+            let lie = repris.then(|| libres.remove(alea.moins_de(libres.len())));
+            let p = ['i', 'k'][alea.moins_de(2)];
+            let egal = (lie.is_none() && alea.une_fois_sur(3)).then(|| (p, terme(alea, p)));
+            noeuds.push(Noeud {
+                nom: lie.map_or_else(|| format!("x{}", noeuds.len()), str::to_string),
+                lie: lie.is_some(),
+                etiquette: (lie.is_none() && alea.une_fois_sur(3))
+                    .then(|| ['A', 'B'][alea.moins_de(2)]),
+                egal,
+            });
+        };
+        noeud(alea, &mut noeuds, false);
+        let mut sauts = Vec::new();
+        while sauts.len() < sauts_voulus {
+            // Une chaîne le plus souvent, parfois une branche.
+            let de = if alea.une_fois_sur(3) {
+                alea.moins_de(noeuds.len())
+            } else {
+                noeuds.len() - 1
+            };
+            let vers = if noeuds.len() > 1 && alea.une_fois_sur(8) {
+                alea.moins_de(noeuds.len())
+            } else {
+                noeud(alea, &mut noeuds, sauts.len() + 1 >= sauts_voulus);
+                noeuds.len() - 1
+            };
+            sauts.push(Saut {
+                de,
+                vers,
+                sens: [1, 1, -1, -1, 0][alea.moins_de(5)],
+                genre: [None, Some('R'), Some('S')][alea.moins_de(3)],
+                longueur: longueurs[alea.moins_de(longueurs.len())],
+            });
+        }
+        let conditions = (0..alea.moins_de(3))
+            .map(|_| {
+                let (x, y) = (alea.moins_de(noeuds.len()), alea.moins_de(noeuds.len()));
+                let p = ['i', 'k'][alea.moins_de(2)];
+                match alea.moins_de(12) {
+                    0 | 1 => Condition::Egale(x, p, terme(alea, p)),
+                    2 => Condition::Parmi(x, alea.moins_de(3) as i64, alea.moins_de(3) as i64),
+                    3 => Condition::Avant(x, y),
+                    4 => Condition::Ou(x, y),
+                    5 => Condition::Identifiant(x, alea.moins_de(n)),
+                    6 if !dehors.noeuds.is_empty() => {
+                        let (nom, _) = dehors.noeuds[alea.moins_de(dehors.noeuds.len())];
+                        Condition::Meme(x, nom, alea.une_fois_sur(2))
+                    }
+                    7 => Condition::Plus(x, p, alea.moins_de(3) as i64),
+                    8 => Condition::Existe(x, !alea.une_fois_sur(3)),
+                    9 => Condition::PasA(x),
+                    10 => {
+                        let (a, b) = (alea.moins_de(n), alea.moins_de(n));
+                        Condition::Plusieurs(x, a, b, alea.une_fois_sur(2))
+                    }
+                    _ if longueurs.len() > 1 => Condition::Avant(y, x),
+                    _ => Condition::Pese(alea.moins_de(sauts.len()), alea.moins_de(4) as i64),
+                }
+            })
+            .collect();
+        Self {
+            noeuds,
+            sauts,
+            conditions,
+        }
+    }
+
+    /// Le motif et son `WHERE`, en Cypher. Chaque saut est une partie du motif.
+    fn texte(&self, graphe: &Graphe) -> String {
+        let propriete = |p: char| if p == 'i' { "id" } else { "k" };
+        let terme = |terme: Terme| match terme {
+            Terme::Ecrit(valeur) => valeur.to_string(),
+            Terme::Valeur => "u".to_string(),
+            Terme::De(nom, p) => format!("{nom}.{}", propriete(p)),
+        };
+        let mut ecrits = vec![false; self.noeuds.len()];
+        let mut noeud = |rang: usize| {
+            let n = &self.noeuds[rang];
+            if std::mem::replace(&mut ecrits[rang], true) {
+                return format!("({})", n.nom);
+            }
+            let etiquette = n.etiquette.map_or(String::new(), |e| format!(":{e}"));
+            let egal = n.egal.map_or(String::new(), |(p, v)| {
+                format!(" {{{}: {}}}", propriete(p), terme(v))
+            });
+            format!("({}{etiquette}{egal})", n.nom)
+        };
+        let mut texte = String::new();
+        let mut arrivee = None;
+        for (rang, saut) in self.sauts.iter().enumerate() {
+            let suite = arrivee == Some(saut.de);
+            if !suite {
+                let virgule = if rang == 0 { "" } else { ", " };
+                let _ = write!(texte, "{virgule}{}", noeud(saut.de));
+            }
+            let genre = saut.genre.map_or(String::new(), |g| format!(":{g}"));
+            let nom = if saut.longueur.is_empty() {
+                format!("r{rang}")
+            } else {
+                String::new()
+            };
+            let (avant, apres) = [("<-", "-"), ("-", "-"), ("-", "->")][(saut.sens + 1) as usize];
+            let vers = noeud(saut.vers);
+            let _ = write!(texte, "{avant}[{nom}{genre}{}]{apres}{vers}", saut.longueur);
+            arrivee = Some(saut.vers);
+        }
+        let conditions = self.conditions.iter().map(|condition| {
+            let nom = |rang: &usize| &self.noeuds[*rang].nom;
+            match condition {
+                Condition::Egale(x, p, v) => {
+                    format!("{}.{} = {}", nom(x), propriete(*p), terme(*v))
+                }
+                Condition::Parmi(x, v, w) => format!("{}.k IN [{v}, {w}]", nom(x)),
+                Condition::Avant(x, y) => format!("{}.k < {}.k", nom(x), nom(y)),
+                Condition::Ou(x, y) => format!("({}.k = 1 OR {}:A)", nom(x), nom(y)),
+                Condition::Pese(r, v) => format!("r{r}.w > {v}"),
+                Condition::Identifiant(x, rang) => {
+                    format!("id({}) = {}", nom(x), graphe.identifiants[*rang])
+                }
+                Condition::Meme(x, o, true) => format!("{} = {o}", nom(x)),
+                Condition::Meme(x, o, false) => format!("id({}) = id({o})", nom(x)),
+                Condition::Plus(x, p, v) => format!("{}.{} > {v}", nom(x), propriete(*p)),
+                Condition::Existe(x, true) => format!("{}.k IS NOT NULL", nom(x)),
+                Condition::Existe(x, false) => format!("{}.k IS NULL", nom(x)),
+                Condition::PasA(x) => format!("NOT {}:A", nom(x)),
+                Condition::Plusieurs(x, a, b, liste) => {
+                    let (a, b) = (graphe.identifiants[*a], graphe.identifiants[*b]);
+                    let x = nom(x);
+                    if *liste {
+                        format!("id({x}) IN [{a}, {b}, {a}]")
+                    } else {
+                        format!("id({x}) >= {a} AND id({x}) < {b}")
+                    }
+                }
+            }
+        });
+        for (rang, condition) in conditions.enumerate() {
+            let mot = if rang == 0 { "WHERE" } else { "AND" };
+            let _ = write!(texte, " {mot} {condition}");
+        }
+        texte
+    }
+
+    /// Ce que la requête rend du motif, et la même chose lue dans une correspondance.
+    fn rendu(&self) -> Vec<String> {
+        let noeuds = self.noeuds.iter().map(|n| format!("{}.id", n.nom));
+        let simples = self.sauts.iter().all(|saut| saut.longueur.is_empty());
+        let relations = (0..if simples { self.sauts.len() } else { 0 }).map(|r| format!("r{r}.w"));
+        noeuds.chain(relations).collect()
+    }
+
+    /// Les correspondances du motif pour cette ligne, énumérées une à une.
+    fn correspondances(&self, graphe: &Graphe, ligne: &Ligne) -> Lignes {
+        let propriete = |noeud: usize, p: char| match p {
+            'i' => Some(noeud as i64),
+            _ => graphe.k[noeud],
+        };
+        let de_la_ligne = |nom: &str| {
+            let trouve = ligne.noeuds.iter().find(|(autre, _)| *autre == nom);
+            trouve.map(|(_, rang)| *rang)
+        };
+        let terme = |terme: Terme| match terme {
+            Terme::Ecrit(valeur) => Some(valeur),
+            Terme::Valeur => ligne.u,
+            Terme::De(nom, p) => propriete(de_la_ligne(nom).unwrap(), p),
+        };
+        let egaux = |a: Option<i64>, b: Option<i64>| a.is_some() && a == b;
+        let convient = |rang: usize, candidat: usize| {
+            let noeud = &self.noeuds[rang];
+            (!noeud.lie || de_la_ligne(&noeud.nom) == Some(candidat))
+                && (noeud.etiquette).is_none_or(|e| graphe.etiquettes[candidat] == e)
+                && (noeud.egal).is_none_or(|(p, v)| egaux(propriete(candidat, p), terme(v)))
+        };
+        let mut partielles: Vec<(Vec<Option<usize>>, Vec<usize>)> = (0..graphe.k.len())
+            .filter(|candidat| convient(self.sauts[0].de, *candidat))
+            .map(|candidat| {
+                let mut noeuds = vec![None; self.noeuds.len()];
+                noeuds[self.sauts[0].de] = Some(candidat);
+                (noeuds, Vec::new())
+            })
+            .collect();
+        for saut in &self.sauts {
+            let mut suivantes = Vec::new();
+            for (noeuds, prises) in &partielles {
+                let depart = noeuds[saut.de].unwrap();
+                for (rang, r) in graphe.relations.iter().enumerate() {
+                    let genre = saut.genre.is_none_or(|genre| r.genre == genre);
+                    if prises.contains(&rang) || !genre {
+                        continue;
+                    }
+                    let mut arrivees = Vec::new();
+                    if saut.sens >= 0 && r.de == depart {
+                        arrivees.push(r.vers);
+                    }
+                    if saut.sens <= 0 && r.vers == depart && !(saut.sens == 0 && r.de == r.vers) {
+                        arrivees.push(r.de);
+                    }
+                    for arrivee in arrivees {
+                        let deja = noeuds[saut.vers];
+                        if deja.map_or(convient(saut.vers, arrivee), |deja| deja == arrivee) {
+                            let (mut noeuds, mut prises) = (noeuds.clone(), prises.clone());
+                            noeuds[saut.vers] = Some(arrivee);
+                            prises.push(rang);
+                            suivantes.push((noeuds, prises));
+                        }
+                    }
+                }
+            }
+            partielles = suivantes;
+        }
+        let garde = |noeuds: &[Option<usize>], prises: &[usize]| {
+            let k = |rang: &usize| graphe.k[noeuds[*rang].unwrap()];
+            self.conditions.iter().all(|condition| match condition {
+                Condition::Egale(x, p, v) => egaux(propriete(noeuds[*x].unwrap(), *p), terme(*v)),
+                Condition::Parmi(x, v, w) => k(x).is_some_and(|k| k == *v || k == *w),
+                Condition::Avant(x, y) => k(x).zip(k(y)).is_some_and(|(x, y)| x < y),
+                Condition::Ou(x, y) => {
+                    k(x) == Some(1) || graphe.etiquettes[noeuds[*y].unwrap()] == 'A'
+                }
+                Condition::Pese(r, v) => graphe.relations[prises[*r]].w > *v,
+                Condition::Identifiant(x, rang) => noeuds[*x] == Some(*rang),
+                Condition::Meme(x, o, _) => noeuds[*x] == de_la_ligne(o),
+                Condition::Plus(x, p, v) => {
+                    propriete(noeuds[*x].unwrap(), *p).is_some_and(|lue| lue > *v)
+                }
+                Condition::Existe(x, existe) => k(x).is_some() == *existe,
+                Condition::PasA(x) => graphe.etiquettes[noeuds[*x].unwrap()] != 'A',
+                Condition::Plusieurs(x, a, b, liste) => {
+                    let id = |rang: usize| graphe.identifiants[rang];
+                    let (x, a, b) = (id(noeuds[*x].unwrap()), id(*a), id(*b));
+                    if *liste {
+                        x == a || x == b
+                    } else {
+                        a <= x && x < b
+                    }
+                }
+            })
+        };
+        (partielles.into_iter())
+            .filter(|(noeuds, prises)| garde(noeuds, prises))
+            .map(|(noeuds, prises)| {
+                let ids = noeuds.iter().map(|noeud| Some(noeud.unwrap() as i64));
+                let poids = prises.iter().map(|rang| Some(graphe.relations[*rang].w));
+                ids.chain(poids).collect()
+            })
+            .collect()
+    }
+}
+
+/// Une requête autour d'un motif, et ce qu'elle doit rendre.
+fn tirer_une_requete(alea: &mut Alea, g: &Graphe, longueurs: &[&'static str]) -> (String, Lignes) {
+    let n = g.k.len();
+    let contexte = alea.moins_de(11);
+    // Les lignes d'avant, et ce qu'on en rend.
+    let (c, d) = (alea.moins_de(n), alea.moins_de(n));
+    let des = |e: char| (0..n).filter(move |rang| g.etiquettes[*rang] == e);
+    let un = |o: usize| Ligne {
+        u: None,
+        noeuds: vec![("o", o)],
+    };
+    let deux = |o: usize, q: usize| Ligne {
+        u: None,
+        noeuds: vec![("o", o), ("q", q)],
+    };
+    let (avant, lignes): (String, Vec<Ligne>) = match contexte {
+        0 => (String::new(), vec![Ligne::default()]),
+        1 => {
+            let us = [c as i64, d as i64, c as i64];
+            let lignes = us.map(|u| Ligne {
+                u: Some(u),
+                noeuds: Vec::new(),
+            });
+            (format!("UNWIND {us:?} AS u "), lignes.into())
+        }
+        2 => (format!("MATCH (o {{id: {c}}}) "), vec![un(c)]),
+        3 => ("MATCH (o:A) WITH o ".into(), des('A').map(un).collect()),
+        10 => (
+            format!("MATCH (o {{id: {c}}}), (q {{id: {d}}}) "),
+            vec![deux(c, d)],
+        ),
+        8 => (
+            "MATCH (o:A), (q:B) ".into(),
+            des('A')
+                .flat_map(|o| des('B').map(move |q| deux(o, q)))
+                .collect(),
+        ),
+        _ => ("MATCH (o:A) ".into(), des('A').map(un).collect()),
+    };
+    let modele = lignes.first().cloned().unwrap_or_else(|| match contexte {
+        8 => deux(0, 0),
+        _ => un(0),
+    });
+    let motif = Motif::tirer(alea, g, &modele, longueurs);
+    let texte = motif.texte(g);
+    let porte = |ligne: &Ligne| -> Vec<Option<i64>> {
+        let noeuds = ligne.noeuds.iter().map(|(_, rang)| Some(*rang as i64));
+        ligne.u.map(Some).into_iter().chain(noeuds).collect()
+    };
+    let mut rendu: Vec<String> = modele
+        .noeuds
+        .iter()
+        .map(|(o, _)| format!("{o}.id"))
+        .collect();
+    if modele.u.is_some() {
+        rendu.insert(0, "u".into());
+    }
+    let seuil = alea.moins_de(3);
+    // Un oracle ne sait énumérer que des sauts simples.
+    let simples = longueurs.len() == 1;
+    let correspondances = |ligne: &Ligne| {
+        if simples {
+            motif.correspondances(g, ligne)
+        } else {
+            Vec::new()
+        }
+    };
+    let garder = |garde: &dyn Fn(usize) -> bool| -> Lignes {
+        (lignes.iter())
+            .filter(|ligne| garde(correspondances(ligne).len()))
+            .map(porte)
+            .collect()
+    };
+    let ids = rendu.join(", ");
+    let (requete, mut attendues) = match contexte {
+        5 | 8 => (
+            format!("{avant}WHERE EXISTS {{ MATCH {texte} }} RETURN {ids}"),
+            garder(&|combien| combien > 0),
+        ),
+        6 => (
+            format!("{avant}WHERE NOT EXISTS {{ MATCH {texte} }} RETURN {ids}"),
+            garder(&|combien| combien == 0),
+        ),
+        7 => (
+            format!("{avant}WHERE COUNT {{ MATCH {texte} }} > {seuil} RETURN {ids}"),
+            garder(&|combien| combien > seuil),
+        ),
+        9 => (
+            format!(
+                "{avant}CALL {{ WITH o MATCH {texte} RETURN count(*) AS combien }} \
+                 RETURN {ids}, combien"
+            ),
+            (lignes.iter())
+                .map(|ligne| {
+                    let combien = correspondances(ligne).len() as i64;
+                    let mut rendue = porte(ligne);
+                    rendue.push(Some(combien));
+                    rendue
+                })
+                .collect(),
+        ),
+        _ => {
+            rendu.extend(motif.rendu());
+            let optionnel = contexte == 4;
+            let mut attendues = Vec::new();
+            for ligne in &lignes {
+                let mut trouvees = correspondances(ligne);
+                if optionnel && trouvees.is_empty() {
+                    // Un nœud de la ligne reste ce qu'il est ; le motif n'apporte rien.
+                    let noeuds = motif.noeuds.iter().map(|noeud| {
+                        let lie = ligne.noeuds.iter().find(|(nom, _)| *nom == noeud.nom);
+                        lie.map(|(_, rang)| *rang as i64)
+                    });
+                    let relations = motif.sauts.iter().map(|_| None);
+                    trouvees.push(noeuds.chain(relations).collect());
+                }
+                for trouvee in trouvees {
+                    attendues.push(porte(ligne).into_iter().chain(trouvee).collect());
+                }
+            }
+            let mot = if optionnel { "OPTIONAL MATCH" } else { "MATCH" };
+            (
+                format!("{avant}{mot} {texte} RETURN {}", rendu.join(", ")),
+                attendues,
+            )
+        }
+    };
+    attendues.sort();
+    (requete, attendues)
+}
+
+#[test]
+fn chaque_depart_rend_ce_qu_enumere_la_force_brute() {
+    let _seul = seul();
+    let mut alea = Alea(189);
+    let (mut requetes, mut pleines) = (0, 0);
+    for _ in 0..60 {
+        let graphe = Graphe::tirer(&mut alea);
+        for _ in 0..40 {
+            let (requete, attendues) = tirer_une_requete(&mut alea, &graphe, &[""]);
+            requetes += 1;
+            pleines += usize::from(!attendues.is_empty());
+            for reglage in REGLAGES {
+                regler(reglage);
+                let obtenues = jouer(&graphe.db, &requete);
+                let creation = &graphe.creation;
+                assert_eq!(obtenues, attendues, "{reglage:?}\n{creation}\n{requete}");
+            }
+        }
+    }
+    regler((None, None));
+    assert!(
+        pleines * 3 > requetes,
+        "trop de réponses vides : {pleines} pleines sur {requetes}"
+    );
+}
+
+#[test]
+fn une_longueur_variable_se_parcourt_dans_les_deux_sens() {
+    let _seul = seul();
+    let mut alea = Alea(1890);
+    let longueurs = ["", "*1..2", "*0..1", "*2..2", "*1..3"];
+    for _ in 0..40 {
+        let graphe = Graphe::tirer(&mut alea);
+        for _ in 0..30 {
+            let (requete, _) = tirer_une_requete(&mut alea, &graphe, &longueurs);
+            regler(REGLAGES[0]);
+            let ecrites = jouer(&graphe.db, &requete);
+            for reglage in &REGLAGES[1..] {
+                regler(*reglage);
+                let (obtenues, creation) = (jouer(&graphe.db, &requete), &graphe.creation);
+                assert_eq!(obtenues, ecrites, "{reglage:?}\n{creation}\n{requete}");
+            }
+        }
+    }
+    regler((None, None));
+}
+
+// ── Le travail, sur un dépôt de code ───────────────────────────────────────
+
+/// Un projet contient des fichiers, chacun une fonction, et `g0` a cinq appelantes.
+fn depot(fichiers: usize) -> ObrainDB {
+    let db = ObrainDB::new_in_memory();
+    for propriete in ["id", "path", "name"] {
+        db.create_property_index(propriete);
+    }
+    let texte = |valeur: String| Value::String(valeur.into());
+    let s = db.session();
+    let projet = s.create_node_with_props(&["Project"], [("id", texte("p".into()))]);
+    let fonctions: Vec<_> = (0..fichiers)
+        .map(|i| {
+            let fichier = s.create_node_with_props(&["File"], [("path", texte(format!("f{i}")))]);
+            let fonction =
+                s.create_node_with_props(&["Function"], [("name", texte(format!("g{i}")))]);
+            s.create_edge(projet, fichier, "CONTAINS");
+            s.create_edge(fichier, fonction, "CONTAINS");
+            fonction
+        })
+        .collect();
+    for i in 1..fichiers {
+        let appelee = if i <= 5 {
+            0
+        } else {
+            6 + (i * 7) % (fichiers - 6)
+        };
+        s.create_edge(fonctions[i], fonctions[appelee], "CALLS");
+    }
+    db
+}
+
+/// Les lignes que tous les opérateurs font passer, d'après `PROFILE`.
+fn lignes_passees(db: &ObrainDB, requete: &str) -> usize {
+    let profil = db.session().execute_cypher(&format!("PROFILE {requete}"));
+    let texte = format!("{:?}", profil.unwrap().rows);
+    (texte.split("rows=").skip(1))
+        .map(|suite| {
+            let chiffres = suite.split(|c: char| !c.is_ascii_digit()).next();
+            chiffres.unwrap().parse::<usize>().unwrap()
+        })
+        .sum()
+}
+
+#[test]
+fn le_travail_ne_suit_ni_le_graphe_ni_le_projet() {
+    let _seul = seul();
+    let (petit, grand) = (depot(400), depot(1600));
+    for (requete, attendu) in [
+        // Le nœud fixé est écrit en dernier.
+        (
+            "MATCH (c:Function)-[:CALLS]->(g:Function {name: 'g0'}) RETURN count(c)",
+            5,
+        ),
+        (
+            "MATCH (c:Function)-[:CALLS*1..2]->(g:Function {name: 'g0'}) RETURN count(c)",
+            5,
+        ),
+        // Les deux bouts le sont, et le premier écrit est relié à tout.
+        (
+            "MATCH (p:Project {id: 'p'})-[:CONTAINS]->(f:File {path: 'f7'}) RETURN count(f)",
+            1,
+        ),
+        (
+            "MATCH (p:Project {id: 'p'})-[:CONTAINS]->(f:File) WHERE f.path IN ['f1', 'f2'] \
+          RETURN count(f)",
+            2,
+        ),
+        (
+            "MATCH (p:Project {id: 'p'})-[:CONTAINS*1..2]->(g:Function {name: 'g7'}) \
+          RETURN count(g)",
+            1,
+        ),
+        (
+            "MATCH (p:Project {id: 'p'})-[:CONTAINS]->(f:File)-[:CONTAINS]->(c:Function)\
+          -[:CALLS]->(g:Function {name: 'g0'}) RETURN count(c)",
+            5,
+        ),
+        // Il l'est par la ligne d'avant.
+        (
+            "UNWIND ['f1', 'f2'] AS chemin \
+          MATCH (p:Project {id: 'p'})-[:CONTAINS]->(f:File {path: chemin}) RETURN count(f)",
+            2,
+        ),
+        (
+            "MATCH (p:Project) WHERE p.id = 'p' WITH p \
+          MATCH (p)-[:CONTAINS]->(f:File) WHERE f.path = 'f7' RETURN count(f)",
+            1,
+        ),
+        (
+            "MATCH (g:Function {name: 'g0'}) MATCH (c:Function)-[:CALLS*1..2]->(g) \
+          RETURN count(c)",
+            5,
+        ),
+        (
+            "MATCH (g:Function {name: 'g0'}) \
+          CALL { WITH g MATCH (c:Function)-[:CALLS]->(g) RETURN count(c) AS n } RETURN n",
+            5,
+        ),
+        // Il est désigné par son identifiant, écrit, à côté d'une autre ligne.
+        (
+            "UNWIND [1, 2] AS u MATCH (c:Function)-[:CALLS]->(g:Function) WHERE id(g) = 3 \
+             RETURN count(c)",
+            10,
+        ),
+        // Dans une sous-requête.
+        (
+            "MATCH (f:File {path: 'f7'}) \
+          WHERE EXISTS { (p:Project {id: 'p'})-[:CONTAINS]->(f) } RETURN count(f)",
+            1,
+        ),
+        (
+            "MATCH (f:File {path: 'f7'}) \
+          WHERE COUNT { (p:Project {id: 'p'})-[:CONTAINS]->(f) } > 0 RETURN count(f)",
+            1,
+        ),
+        (
+            "MATCH (p:Project {id: 'p'}) \
+          WHERE EXISTS { (p)-[:CONTAINS]->(f:File {path: 'f7'}) } RETURN count(p)",
+            1,
+        ),
+        (
+            "MATCH (p:Project {id: 'p'}) MATCH (g:Function {name: 'g0'})<-[:CALLS]-(c:Function) \
+          WHERE EXISTS { (p)-[:CONTAINS*1..2]->(c) } RETURN count(c)",
+            5,
+        ),
+        (
+            "MATCH (g:Function {name: 'g0'})<-[:CALLS]-(c:Function) \
+          WHERE NOT EXISTS { (p:Project {id: 'p'})-[:CONTAINS]->(:File)-[:CONTAINS]->(c) } \
+          RETURN count(c)",
+            0,
+        ),
+    ] {
+        for db in [&petit, &grand] {
+            assert_eq!(jouer(db, requete), [[Some(attendu)]], "{requete}");
+        }
+        let passees = [&petit, &grand].map(|db| lignes_passees(db, requete));
+        assert!(
+            passees[1] <= passees[0] && passees[1] < 80,
+            "{passees:?} lignes pour 400 puis 1600 fichiers\n{requete}"
+        );
+    }
+}
+
+/// Le départ écrit reste quand il lit moins : `g0` est appelée, `p` contient tout.
+#[test]
+fn le_depart_ecrit_reste_s_il_lit_moins() {
+    let _seul = seul();
+    let db = depot(1600);
+    for requete in [
+        "MATCH (g:Function {name: 'g0'})<-[:CONTAINS]-(f:File)<-[:CONTAINS]-(p:Project {id: 'p'}) \
+         RETURN count(p)",
+        "MATCH (g:Function {name: 'g0'}) WHERE EXISTS { \
+         (g)<-[:CONTAINS]-(:File)<-[:CONTAINS]-(p:Project {id: 'p'}) } RETURN count(g)",
+        "MATCH (p:Project {id: 'p'}) OPTIONAL MATCH (f:File {path: 'f7'})<-[:CONTAINS]-(p) \
+         RETURN count(f)",
+    ] {
+        assert_eq!(jouer(&db, requete), [[Some(1)]], "{requete}");
+        let passees = lignes_passees(&db, requete);
+        assert!(passees < 40, "{passees} lignes\n{requete}");
+    }
+}
+
+#[test]
+fn explain_dit_d_ou_part_le_motif() {
+    let _seul = seul();
+    let db = depot(400);
+    let expliquer = |requete: &str| {
+        let plan = db.session().execute_cypher(&format!("EXPLAIN {requete}"));
+        format!("{:?}", plan.unwrap().rows)
+    };
+    let plan = expliquer("MATCH (c:Function)-[:CALLS]->(g:Function {name: 'g0'}) RETURN c.name");
+    assert!(plan.contains("NodeScan (g:Function)"), "{plan}");
+    assert!(!plan.contains("NodeScan (c"), "{plan}");
+    let plan = expliquer("MATCH (g:Function {name: 'g0'})<-[:CALLS]-(c:Function) RETURN c.name");
+    assert!(plan.contains("NodeScan (g:Function)"), "{plan}");
+}
+
+/// `RETURN *` rend les colonnes dans l'ordre de la requête, d'où que parte le motif, et chacune
+/// une fois.
+#[test]
+fn les_colonnes_d_une_etoile_gardent_l_ordre_ecrit() {
+    let _seul = seul();
+    let db = depot(400);
+    let motif = "MATCH (c:Function)-[r:CALLS]->(g:Function {name: 'g0'})";
+    for (requete, attendues, combien) in [
+        (format!("{motif} RETURN *"), "c r g", 5),
+        (
+            format!("{motif} RETURN DISTINCT * ORDER BY g.name"),
+            "c r g",
+            5,
+        ),
+        (format!("{motif} WITH g, c RETURN *"), "g c", 5),
+        (
+            format!("{motif} WITH * ORDER BY c.name LIMIT 2 RETURN *"),
+            "c r g",
+            2,
+        ),
+        (format!("{motif} SET c.vue = true RETURN *"), "c r g", 5),
+        (
+            format!("UNWIND [1, 2] AS u {motif} RETURN *"),
+            "u c r g",
+            10,
+        ),
+        (
+            format!(
+                "{motif} RETURN * UNION ALL MATCH (c:Function {{name: 'g9'}})-[r]->(g) RETURN *"
+            ),
+            "c r g",
+            6,
+        ),
+        (
+            "MATCH (c)-[r:CALLS]->(g {name: 'g0'}) MATCH (f:File)-[s:CONTAINS]->(c) RETURN *"
+                .into(),
+            "c r g s f",
+            5,
+        ),
+        (
+            "MATCH (p:Project) WHERE p.id = 'p' WITH p \
+             MATCH (p)-[s:CONTAINS]->(f:File) WHERE f.path = 'f7' RETURN *"
+                .into(),
+            "p s f",
+            1,
+        ),
+    ] {
+        let rendu = db.session().execute_cypher(&requete).unwrap();
+        assert_eq!(rendu.columns.join(" "), attendues, "{requete}");
+        assert_eq!(rendu.rows.len(), combien, "{requete}");
+        // Chaque colonne porte ce que son nom désigne.
+        for (nom, valeur) in rendu.rows.iter().flat_map(|l| rendu.columns.iter().zip(l)) {
+            let relation = format!("{valeur:?}").contains("_type");
+            assert_eq!(
+                relation,
+                nom == "r" || nom == "s",
+                "{nom} = {valeur:?}\n{requete}"
+            );
+        }
+    }
+}
+
+/// Un chemin nommé et une liste de relations se lisent depuis le départ écrit : ils le gardent.
+#[test]
+fn un_chemin_nomme_garde_son_sens() {
+    let _seul = seul();
+    let db = ObrainDB::new_in_memory();
+    db.create_property_index("id");
+    let s = db.session();
+    s.execute_cypher(
+        "CREATE (a:N {id: 1})-[:T {w: 1}]->(b:N {id: 2})-[:T {w: 2}]->(c:N {id: 3}), \
+         (x:N {id: 4})-[:T {w: 3}]->(b)",
+    )
+    .unwrap();
+    for reglage in REGLAGES {
+        regler(reglage);
+        for (requete, attendu) in [
+            (
+                "MATCH p = (a:N {id: 1})-[:T*2..2]->(c:N {id: 3}) UNWIND nodes(p) AS n \
+                 RETURN n.id",
+                vec![1, 2, 3],
+            ),
+            (
+                "MATCH p = (a:N)-[:T*1..2]->(c:N {id: 3}) WHERE a.id = 1 \
+                 RETURN reduce(s = 0, n IN nodes(p) | s * 10 + n.id)",
+                vec![123],
+            ),
+            (
+                "MATCH (a:N)-[r:T*2..2]->(c:N {id: 3}) WHERE a.id = 4 UNWIND r AS x RETURN x.w",
+                vec![2, 3],
+            ),
+        ] {
+            let obtenu: Vec<i64> = jouer(&db, requete).iter().map(|l| l[0].unwrap()).collect();
+            assert_eq!(obtenu, attendu, "{reglage:?}\n{requete}");
+        }
+    }
+    regler((None, None));
+}
+
+/// La requête écrit sur le nœud d'où part maintenant le motif : elle voit quand même toutes ses
+/// lignes, et rien de ce qu'elle crée.
+#[test]
+fn une_ecriture_ne_deplace_pas_le_motif_qui_la_porte() {
+    let _seul = seul();
+    for reglage in REGLAGES {
+        regler(reglage);
+        let db = depot(400);
+        let motif = "MATCH (c:Function)-[r:CALLS]->(g:Function {name: 'g0'})";
+        let requete = format!("{motif} SET g.name = 'autre', c.vue = 1 RETURN count(*)");
+        assert_eq!(jouer(&db, &requete), [[Some(5)]], "{reglage:?}");
+        let vues = "MATCH (c:Function) WHERE c.vue = 1 RETURN count(c)";
+        assert_eq!(jouer(&db, vues), [[Some(5)]], "{reglage:?}");
+        let motif = "MATCH (c:Function)-[r:CALLS]->(g:Function {name: 'autre'})";
+        let requete = format!("{motif} CREATE (:Function {{name: 'autre'}})<-[:CALLS]-(c)");
+        jouer(&db, &requete);
+        assert_eq!(
+            jouer(&db, &format!("{motif} RETURN count(*)")),
+            [[Some(10)]]
+        );
+        jouer(&db, &format!("{motif} DELETE r"));
+        assert_eq!(jouer(&db, &format!("{motif} RETURN count(*)")), [[Some(0)]]);
+    }
+    regler((None, None));
+}
+
+/// `MERGE` cherche une relation depuis le bout qui en a le moins, et trouve la même.
+#[test]
+fn merge_trouve_la_relation_depuis_l_un_ou_l_autre_bout() {
+    let _seul = seul();
+    let db = depot(400);
+    let relations = |genre: &str| {
+        let requete = format!("MATCH (:Project)-[r:{genre}]-(:File) RETURN count(r)");
+        jouer(&db, &requete)[0][0].unwrap()
+    };
+    let bouts = "MATCH (p:Project {id: 'p'}) MATCH (f:File {path: 'f7'})";
+    for (requete, contient, autres) in [
+        // Déjà là, écrite dans un sens, dans l'autre, ou sans.
+        (format!("{bouts} MERGE (p)-[r:CONTAINS]->(f)"), 400, 0),
+        (format!("{bouts} MERGE (f)<-[r:CONTAINS]-(p)"), 400, 0),
+        (format!("{bouts} MERGE (p)-[r:CONTAINS]-(f)"), 400, 0),
+        (format!("{bouts} MERGE (f)-[r:CONTAINS]-(p)"), 400, 0),
+        // D'un autre type, avec une autre propriété, ou dans le sens qui manque.
+        (format!("{bouts} MERGE (p)-[r:SUIT]->(f)"), 400, 1),
+        (format!("{bouts} MERGE (p)-[r:SUIT]->(f)"), 400, 1),
+        (format!("{bouts} MERGE (p)-[r:SUIT {{w: 1}}]->(f)"), 400, 2),
+        (format!("{bouts} MERGE (p)-[r:SUIT {{w: 1}}]-(f)"), 400, 2),
+        (format!("{bouts} MERGE (f)-[r:SUIT]->(p)"), 400, 3),
+        // Créée par une ligne, trouvée par la suivante.
+        (
+            format!("UNWIND [1, 2, 3] AS u {bouts} MERGE (p)-[r:SUIT {{w: 9}}]->(f)"),
+            400,
+            4,
+        ),
+    ] {
+        jouer(&db, &format!("{requete} RETURN count(r)"));
+        assert_eq!(
+            (relations("CONTAINS"), relations("SUIT")),
+            (contient, autres),
+            "{requete}"
+        );
+    }
+}
+
+/// Un motif de sous-requête lit un nœud de la ligne avant de l'atteindre lui-même.
+#[test]
+fn une_sous_requete_lit_la_ligne_avant_de_la_rejoindre() {
+    let _seul = seul();
+    let db = ObrainDB::new_in_memory();
+    let s = db.session();
+    s.execute_cypher(
+        "CREATE (a:N {id: 1, k: 7}), (b:N {id: 2, k: 7}), (c:N {id: 3, k: 8}), \
+         (a)-[:T]->(b), (c)-[:T]->(b), (b)-[:T]->(c)",
+    )
+    .unwrap();
+    for (sous_requete, attendus) in [
+        ("EXISTS { MATCH (x {k: o.k})-->(o) }", vec![2]),
+        ("NOT EXISTS { MATCH (x {k: o.k})-->(o) }", vec![1, 3]),
+        ("COUNT { MATCH (x {k: o.k})-->(o) } = 1", vec![2]),
+        ("EXISTS { MATCH (x)-->(o) WHERE x.k = o.k }", vec![2]),
+    ] {
+        let requete = format!("MATCH (o:N) WHERE {sous_requete} RETURN o.id");
+        let obtenus: Vec<i64> = jouer(&db, &requete).iter().map(|l| l[0].unwrap()).collect();
+        assert_eq!(obtenus, attendus, "{requete}");
+    }
+}
+
+/// Une chaîne de sauts s'arrête au premier qui ne trouve rien, même posée sur une ligne dont la
+/// deuxième colonne est une relation : la requête échouait sur une erreur interne.
+#[test]
+fn une_chaine_sans_premier_saut_ne_rend_rien() {
+    let _seul = seul();
+    let db = ObrainDB::new_in_memory();
+    db.session()
+        .execute_cypher("CREATE (a:N {id: 1})-[:T]->(b:N {id: 2})-[:T]->(c:N {id: 3})")
+        .unwrap();
+    let avant = "MATCH (o:N)-[r]->(x) WITH o, r";
+    let requete = format!("{avant} MATCH (o)-[:U]->(y)-->(z) RETURN o.id");
+    assert_eq!(jouer(&db, &requete), Lignes::new());
+    let requete = format!("{avant} MATCH (o)-[:T]->(y)-->(z) RETURN o.id, z.id");
+    assert_eq!(jouer(&db, &requete), [[Some(1), Some(3)]]);
+}

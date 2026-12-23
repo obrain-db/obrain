@@ -433,7 +433,19 @@ impl QueryProcessor {
 
         // 4a. EXPLAIN: annotate pushdown hints and return the plan tree
         if optimized_plan.explain {
-            let mut plan = optimized_plan;
+            let (epoque, transaction) = match self.transaction_context {
+                Some((epoque, transaction)) => (epoque, Some(transaction)),
+                None => (self.transaction_manager.current_epoch(), None),
+            };
+            let planner = Planner::with_context(
+                Arc::clone(&self.graph_store),
+                Arc::clone(&self.transaction_manager),
+                transaction,
+                epoque,
+            );
+            let mut plan = planner
+                .with_session_context(self.session_context.clone())
+                .tel_que_joue(optimized_plan);
             annotate_pushdown_hints(&mut plan.root, self.graph_store.as_ref());
             return Ok(explain_result(&plan));
         }

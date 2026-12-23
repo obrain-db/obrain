@@ -163,7 +163,7 @@ impl super::Planner {
     ) -> Result<Planifie> {
         let (operateur, colonnes) =
             self.planifier_sous_un_tri(&sort.keys, Some(&sort.input), &ret.input)?;
-        let items = self.sans_etoile(&ret.items, &colonnes);
+        let items = self.sans_etoile(&ret.items, &ret.input, &colonnes);
         let rendus = rendus_d_un_retour(&items);
         let (operateur, colonnes) = self.plan_project_with_input(
             &projections(rendus.clone()),

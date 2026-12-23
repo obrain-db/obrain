@@ -723,6 +723,75 @@ impl LogicalOperator {
         }
     }
 
+    /// Les enfants que rend [`children`](Self::children), dans le même ordre, à réécrire.
+    pub(crate) fn children_mut(&mut self) -> Vec<&mut LogicalOperator> {
+        match self {
+            // Optional single input
+            Self::NodeScan(op) => op.input.as_deref_mut().into_iter().collect(),
+            Self::EdgeScan(op) => op.input.as_deref_mut().into_iter().collect(),
+            Self::TripleScan(op) => op.input.as_deref_mut().into_iter().collect(),
+            Self::PathScan(op) => op.input.as_deref_mut().into_iter().collect(),
+            Self::CreateNode(op) => op.input.as_deref_mut().into_iter().collect(),
+            Self::InsertTriple(op) => op.input.as_deref_mut().into_iter().collect(),
+            Self::DeleteTriple(op) => op.input.as_deref_mut().into_iter().collect(),
+
+            // Single required input
+            Self::Expand(op) => vec![&mut *op.input],
+            Self::Filter(op) => vec![&mut *op.input],
+            Self::Project(op) => vec![&mut *op.input],
+            Self::Aggregate(op) => vec![&mut *op.input],
+            Self::Limit(op) => vec![&mut *op.input],
+            Self::Skip(op) => vec![&mut *op.input],
+            Self::Sort(op) => vec![&mut *op.input],
+            Self::Distinct(op) => vec![&mut *op.input],
+            Self::Return(op) => vec![&mut *op.input],
+            Self::Unwind(op) => vec![&mut *op.input],
+            Self::Bind(op) => vec![&mut *op.input],
+            Self::MapCollect(op) => vec![&mut *op.input],
+            Self::ShortestPath(op) => vec![&mut *op.input],
+            Self::Merge(op) => vec![&mut *op.input],
+            Self::MergeRelationship(op) => vec![&mut *op.input],
+            Self::CreateEdge(op) => vec![&mut *op.input],
+            Self::CreateExternalEdge(op) => vec![&mut *op.input],
+            Self::DeleteNode(op) => vec![&mut *op.input],
+            Self::DeleteEdge(op) => vec![&mut *op.input],
+            Self::SetProperty(op) => vec![&mut *op.input],
+            Self::AddLabel(op) => vec![&mut *op.input],
+            Self::RemoveLabel(op) => vec![&mut *op.input],
+            Self::HorizontalAggregate(op) => vec![&mut *op.input],
+            Self::Modify(op) => vec![&mut *op.where_clause],
+
+            // Two children (left + right)
+            Self::Join(op) => vec![&mut *op.left, &mut *op.right],
+            Self::LeftJoin(op) => vec![&mut *op.left, &mut *op.right],
+            Self::AntiJoin(op) => vec![&mut *op.left, &mut *op.right],
+            Self::Except(op) => vec![&mut *op.left, &mut *op.right],
+            Self::Intersect(op) => vec![&mut *op.left, &mut *op.right],
+            Self::Otherwise(op) => vec![&mut *op.left, &mut *op.right],
+
+            // Two children (input + subplan)
+            Self::Apply(op) => vec![&mut *op.input, &mut *op.subplan],
+
+            // Vec children
+            Self::Union(op) => op.inputs.iter_mut().collect(),
+            Self::MultiWayJoin(op) => op.inputs.iter_mut().collect(),
+
+            // Leaf operators
+            Self::Empty
+            | Self::ParameterScan(_)
+            | Self::CallProcedure(_)
+            | Self::ClearGraph(_)
+            | Self::CreateGraph(_)
+            | Self::DropGraph(_)
+            | Self::LoadGraph(_)
+            | Self::CopyGraph(_)
+            | Self::MoveGraph(_)
+            | Self::AddGraph(_)
+            | Self::CreatePropertyGraph(_)
+            | Self::LoadData(_) => vec![],
+        }
+    }
+
     /// Les expressions que porte cet opérateur, PRIS SEUL.
     ///
     /// Sans bras « autre » : une variante ajoutée ne compile pas sans dire les siennes.
@@ -3364,6 +3433,24 @@ mod verrou_structurel {
             compact(
                 ecriture
                     .replace("&mut **", "&**")
+                    .replace("as_deref_mut()", "as_deref()")
+                    .replace("iter_mut()", "iter()")
+            ),
+            compact(lecture)
+        );
+    }
+
+    /// `children_mut` rend les mêmes enfants que `children`, dans le même ordre.
+    #[test]
+    fn children_mut_rend_les_memes() {
+        let compact = |corps: String| corps.split_whitespace().collect::<String>();
+        let lecture = corps_de("pub fn children(&self) -> Vec<&LogicalOperator> {");
+        let ecriture =
+            corps_de("pub(crate) fn children_mut(&mut self) -> Vec<&mut LogicalOperator> {");
+        assert_eq!(
+            compact(
+                ecriture
+                    .replace("&mut *", "&*")
                     .replace("as_deref_mut()", "as_deref()")
                     .replace("iter_mut()", "iter()")
             ),

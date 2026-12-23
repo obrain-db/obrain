@@ -181,6 +181,7 @@ pub(crate) fn variables_a_importer(
         let liees = visible_variables(corps);
         citees.iter().all(|nom| liees.contains_key(nom))
             && (citees.is_empty() || !cherche_un_plus_court_chemin(corps))
+            && !lit_avant_de_lier(corps, portee)
     };
     if seule {
         return None;
@@ -188,6 +189,23 @@ pub(crate) fn variables_a_importer(
     let mut importees: Vec<String> = citees.into_iter().collect();
     importees.sort_unstable();
     Some(importees)
+}
+
+/// `op` lit-il un nom de la ligne externe avant que son motif ne le lie ? Dans
+/// `(x {id: o.id})-->(o)`,
+/// `o` n'est encore rien quand `x` se compare à lui : jouée seule, la sous-requête était
+/// toujours vide, sans erreur.
+fn lit_avant_de_lier(op: &LogicalOperator, portee: &HashMap<String, VariableKind>) -> bool {
+    let mut lus = HashSet::new();
+    for expression in op.expressions() {
+        noms_cites_par(expression, &mut lus);
+    }
+    lus.retain(|nom| portee.contains_key(nom));
+    let lies = |nom: &String| {
+        (op.children().into_iter()).any(|entree| visible_variables(entree).contains_key(nom))
+    };
+    !lus.iter().all(lies)
+        || (op.children().into_iter()).any(|entree| lit_avant_de_lier(entree, portee))
 }
 
 fn cherche_un_plus_court_chemin(op: &LogicalOperator) -> bool {

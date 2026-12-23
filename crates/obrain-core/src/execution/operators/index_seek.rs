@@ -24,6 +24,11 @@
 //!   on retombe sur une comparaison generique coercee sur les candidats du
 //!   label (materialises UNE fois, paresseusement) — jamais un resultat
 //!   vide silencieux ;
+//! - la cle peut aussi designer le noeud par son identifiant : `id(b) = a.fk`,
+//!   `id(b) IN a.fks` ([`CibleDeSonde::Identifiant`]). C'est la forme d'un traitement
+//!   par lots (`UNWIND $ids AS i MATCH (n) WHERE id(n) = i`), qui relisait tous
+//!   les noeuds pour CHAQUE identifiant : 15 ms chacun a 128 000 noeuds
+//!   (obrain#189). Rien n'est cherche, il n'y a pas de repli ;
 //! - chaque candidat est reverifie : label (`node_has_label`, test de bit
 //!   O(1)) puis visibilite MVCC par ligne (`is_node_visible_versioned` /
 //!   `is_node_visible_at_epoch` — pas d'amortissement possible, l'epoque
@@ -69,6 +74,45 @@ fn is_index_probe_safe(v: &Value) -> bool {
     }
 }
 
+/// Ce que la cle d'une sonde designe, du cote interne.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CibleDeSonde {
+    /// Les noeuds dont cette propriete vaut la cle.
+    Propriete(String),
+    /// Le noeud dont la cle est l'identifiant.
+    Identifiant,
+    /// Les noeuds dont la cle, une liste, porte l'identifiant.
+    IdentifiantDansUneListe,
+}
+
+impl<P: Into<String>> From<P> for CibleDeSonde {
+    fn from(property: P) -> Self {
+        Self::Propriete(property.into())
+    }
+}
+
+/// Le noeud dont `id` rend une valeur egale a `cle`. Un flottant entier vaut cet entier ; un
+/// identifiant n'est jamais negatif, ni d'un autre type.
+fn noeud_designe(cle: &Value) -> Option<NodeId> {
+    let entier = match cle {
+        Value::Int64(entier) => *entier,
+        Value::Float64(f) => obrain_common::types::value_cmp::entier_egal_au_flottant(*f)?,
+        _ => return None,
+    };
+    u64::try_from(entier).ok().map(NodeId::new)
+}
+
+/// Les noeuds dont l'identifiant est dans la liste `cle`, chacun une fois.
+fn noeuds_enumeres(cle: &Value) -> Vec<NodeId> {
+    let Value::List(elements) = cle else {
+        return Vec::new();
+    };
+    let mut vus = obrain_common::utils::hash::FxHashSet::default();
+    (elements.iter().filter_map(noeud_designe))
+        .filter(|noeud| vus.insert(*noeud))
+        .collect()
+}
+
 /// Jointure indexee correlee : `outer ⋈ (b:label) ON b.property = key_expr(ligne)`.
 ///
 /// Modele d'execution calque sur `NestedLoopJoinOperator` (trait [`Operator`],
@@ -80,8 +124,8 @@ pub struct IndexSeekJoinOperator {
     outer: Box<dyn Operator>,
     /// Expression de cle, evaluee par ligne externe (colonnes externes seules).
     key_expr: ExpressionPredicate,
-    /// Propriete sondee sur le cote interne.
-    property: String,
+    /// Ce que la cle designe du cote interne.
+    cible: CibleDeSonde,
     /// Label optionnel du cote interne (reverifie par candidat).
     label: Option<String>,
     /// Store pour les sondes d'index et les tests de visibilite.
@@ -115,7 +159,7 @@ impl IndexSeekJoinOperator {
     pub fn new(
         outer: Box<dyn Operator>,
         key_expr: ExpressionPredicate,
-        property: impl Into<String>,
+        cible: impl Into<CibleDeSonde>,
         label: Option<String>,
         store: Arc<dyn GraphStore>,
         viewing_epoch: EpochId,
@@ -125,7 +169,7 @@ impl IndexSeekJoinOperator {
         Self {
             outer,
             key_expr,
-            property: property.into(),
+            cible: cible.into(),
             label,
             store,
             viewing_epoch,
@@ -145,6 +189,9 @@ impl IndexSeekJoinOperator {
     /// materialise une fois ; les proprietes sont relues par ligne car la
     /// visibilite MVCC depend de la transaction.
     fn generic_candidates(&mut self, key: &Value) -> Vec<NodeId> {
+        let CibleDeSonde::Propriete(property) = self.cible.clone() else {
+            return Vec::new();
+        };
         if self.fallback_pool.is_none() {
             let pool = match &self.label {
                 Some(label) => self.store.nodes_by_label(label),
@@ -154,7 +201,6 @@ impl IndexSeekJoinOperator {
         }
         let epoch = self.viewing_epoch;
         let tx = self.transaction_id;
-        let property = self.property.clone();
         self.fallback_pool
             .as_ref()
             .expect("fallback_pool vient d'etre materialise")
@@ -184,23 +230,27 @@ impl IndexSeekJoinOperator {
             Some(v) => v,
         };
 
-        let candidates = if is_index_probe_safe(&key) {
+        let designes = match &self.cible {
+            CibleDeSonde::Identifiant => Some(noeud_designe(&key).into_iter().collect()),
+            CibleDeSonde::IdentifiantDansUneListe => Some(noeuds_enumeres(&key)),
             // `find_nodes_by_property` integre son propre repli scan quand
             // l'index n'existe pas — pas de court-circuit ici.
-            let hits = self.store.find_nodes_by_property(&self.property, &key);
-            // L'index ignore les labels : reverification par test de bit,
-            // O(k) sur les candidats — jamais de balayage du label.
-            match &self.label {
-                Some(label) => hits
-                    .into_iter()
-                    .filter(|&n| self.store.node_has_label(n, label).unwrap_or(false))
-                    .collect(),
-                None => hits,
+            CibleDeSonde::Propriete(property) => {
+                is_index_probe_safe(&key).then(|| self.store.find_nodes_by_property(property, &key))
             }
-        } else {
+        };
+        let candidates = match designes {
+            Some(mut noeuds) => {
+                // Ni l'index ni un identifiant ne disent le label : reverification
+                // par test de bit, O(k) sur les candidats — jamais de balayage.
+                if let Some(label) = &self.label {
+                    noeuds.retain(|&n| self.store.node_has_label(n, label).unwrap_or(false));
+                }
+                noeuds
+            }
             // Valeur non projetable par `index_value_key` : le pool est
             // deja restreint au label.
-            self.generic_candidates(&key)
+            None => self.generic_candidates(&key),
         };
 
         // Visibilite MVCC : l'index peut porter des noeuds invisibles a
@@ -327,6 +377,36 @@ impl Operator for IndexSeekJoinOperator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn un_identifiant_designe_un_noeud_ou_aucun() {
+        for (cle, attendu) in [
+            (Value::Int64(5), Some(5)),
+            (Value::Int64(0), Some(0)),
+            (Value::Float64(5.0), Some(5)),
+            (Value::Float64(5.5), None),
+            (Value::Float64(f64::NAN), None),
+            (Value::Int64(-1), None),
+            (Value::from("5"), None),
+            (Value::Bool(true), None),
+            (Value::Null, None),
+            (Value::List(vec![Value::Int64(5)].into()), None),
+        ] {
+            assert_eq!(noeud_designe(&cle), attendu.map(NodeId::new), "{cle:?}");
+        }
+        let liste = Value::List(
+            vec![
+                Value::Int64(5),
+                Value::Null,
+                Value::from("6"),
+                Value::Int64(7),
+                Value::Float64(5.0),
+            ]
+            .into(),
+        );
+        assert_eq!(noeuds_enumeres(&liste), [NodeId::new(5), NodeId::new(7)]);
+        assert_eq!(noeuds_enumeres(&Value::Int64(5)), [NodeId::new(0); 0]);
+    }
 
     /// Une clé `Float64` ENTIÈRE se sonde par l'index, comme l'entier
     /// qu'elle égale ; un flottant non entier, NaN ou infini passe par le

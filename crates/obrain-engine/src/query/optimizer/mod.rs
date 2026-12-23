@@ -1218,6 +1218,13 @@ impl Optimizer {
     /// - ni sous-requête, ni compréhension, ni `reduce` (variables que
     ///   `collect_variables` ne voit pas toutes).
     fn conjoint_deplacable(expr: &LogicalExpression) -> bool {
+        Self::sans_risque(expr, &["coalesce"])
+    }
+
+    /// [`Self::conjoint_deplacable`], pour qui sait que ces `fonctions` ne tirent rien au sort et
+    /// n'échouent pas.
+    pub(crate) fn sans_risque(expr: &LogicalExpression, fonctions: &[&str]) -> bool {
+        let sans_risque = |expr: &LogicalExpression| Self::sans_risque(expr, fonctions);
         match expr {
             LogicalExpression::Variable(_)
             | LogicalExpression::Property { .. }
@@ -1242,12 +1249,12 @@ impl Optimizer {
                         | BinaryOp::Contains
                         | BinaryOp::In
                         | BinaryOp::Regex
-                ) && Self::conjoint_deplacable(left)
-                    && Self::conjoint_deplacable(right)
+                ) && sans_risque(left)
+                    && sans_risque(right)
             }
             LogicalExpression::Unary { op, operand } => {
                 matches!(op, UnaryOp::Not | UnaryOp::IsNull | UnaryOp::IsNotNull)
-                    && Self::conjoint_deplacable(operand)
+                    && sans_risque(operand)
             }
             LogicalExpression::FunctionCall {
                 name,
@@ -1255,10 +1262,12 @@ impl Optimizer {
                 distinct,
             } => {
                 !*distinct
-                    && name.eq_ignore_ascii_case("coalesce")
-                    && args.iter().all(Self::conjoint_deplacable)
+                    && fonctions.iter().any(|f| name.eq_ignore_ascii_case(f))
+                    && args.iter().all(sans_risque)
             }
-            LogicalExpression::List(items) => items.iter().all(Self::conjoint_deplacable),
+            LogicalExpression::List(items) => items.iter().all(sans_risque),
+            LogicalExpression::Id(_) => fonctions.contains(&"id"),
+            LogicalExpression::Type(_) => fonctions.contains(&"type"),
             _ => false,
         }
     }
