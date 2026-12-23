@@ -171,10 +171,10 @@ impl super::Planner {
                 })
             }
             LogicalExpression::ExistsSubquery(subplan) => {
-                Self::saut_a_evaluer("EXISTS", subplan).map(FilterExpression::ExistsSubquery)
+                (self.saut_a_evaluer("EXISTS", subplan)).map(FilterExpression::ExistsSubquery)
             }
             LogicalExpression::CountSubquery(subplan) => {
-                Self::saut_a_evaluer("COUNT", subplan).map(FilterExpression::CountSubquery)
+                (self.saut_a_evaluer("COUNT", subplan)).map(FilterExpression::CountSubquery)
             }
             LogicalExpression::ValueSubquery(_) => {
                 // VALUE subqueries should be lifted into Apply at the translator level
@@ -244,7 +244,7 @@ impl super::Planner {
 
     /// Le saut d'une sous-requête qu'une expression évalue elle-même, ligne par ligne
     /// ([`LogicalOperator::saut_seul`]).
-    fn saut_a_evaluer(clause: &str, subplan: &LogicalOperator) -> Result<SubqueryHop> {
+    fn saut_a_evaluer(&self, clause: &str, subplan: &LogicalOperator) -> Result<SubqueryHop> {
         let Some(saut) = subplan.saut_seul() else {
             return Err(Error::Query(QueryError::new(
                 QueryErrorKind::Semantic,

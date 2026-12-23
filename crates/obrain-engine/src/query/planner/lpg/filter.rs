@@ -120,9 +120,7 @@ impl super::Planner {
         // counted per outer row, then filtered. Anywhere else in the predicate (under an OR, a
         // XOR, a CASE), a subquery is computed in a column that the filter reads.
         let outer_vars = Self::collect_plan_variables(&filter.input);
-        if self
-            .extract_complex_exists(&filter.predicate, &outer_vars)
-            .is_some()
+        if Self::extract_complex_exists(&filter.predicate, &outer_vars).is_some()
             || Self::extract_count_comparison(&filter.predicate).is_some()
             || Self::a_une_sous_requete_a_calculer(&filter.predicate, &outer_vars)
         {
@@ -751,7 +749,6 @@ impl super::Planner {
     /// this function again on each remaining predicate, peeling off one EXISTS
     /// per level until only scalar predicates remain.
     fn extract_complex_exists<'a>(
-        &self,
         predicate: &'a LogicalExpression,
         outer_vars: &HashSet<String>,
     ) -> Option<(&'a LogicalOperator, bool, Option<LogicalExpression>)> {
@@ -800,7 +797,7 @@ impl super::Planner {
                 // Recurse into left subtree (handles left-leaning AND trees where
                 // EXISTS nodes are buried deeper than immediate children)
                 if let Some((subplan, negated, inner_remaining)) =
-                    self.extract_complex_exists(left, outer_vars)
+                    Self::extract_complex_exists(left, outer_vars)
                 {
                     let remaining = match inner_remaining {
                         Some(inner) => LogicalExpression::Binary {
@@ -814,7 +811,7 @@ impl super::Planner {
                 }
                 // Recurse into right subtree
                 if let Some((subplan, negated, inner_remaining)) =
-                    self.extract_complex_exists(right, outer_vars)
+                    Self::extract_complex_exists(right, outer_vars)
                 {
                     let remaining = match inner_remaining {
                         Some(inner) => LogicalExpression::Binary {
@@ -1100,7 +1097,7 @@ impl super::Planner {
         let mut reste = Some(predicate.clone());
         while let Some(predicate) = reste.take() {
             if let Some((subquery, is_negated, suite)) =
-                self.extract_complex_exists(&predicate, &lignes.noms)
+                Self::extract_complex_exists(&predicate, &lignes.noms)
             {
                 lignes = self.garder_si_exists(lignes, dehors, subquery, is_negated)?;
                 reste = suite;
