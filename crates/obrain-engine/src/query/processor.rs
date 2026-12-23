@@ -484,19 +484,14 @@ impl QueryProcessor {
         // ── UN SEUL CATALOGUE POUR LES DEUX DECISIONS (2026-08-24) ───
         //
         // `mute` ci-dessus CLASSE contre `self.catalog` ; ce planificateur
-        // EXECUTE. Sans cette ligne, il n'avait pas de catalogue du tout :
-        // les deux repondaient a partir de sources differentes. C'est
-        // inerte aujourd'hui — les cinq constructions de production du
-        // `QueryProcessor` n'appellent jamais `with_catalog`, donc les deux
-        // cotes voient un catalogue vide et s'accordent par accident. Le
-        // jour ou quelqu'un cablerait `with_catalog` d'un seul cote, une
-        // procedure utilisateur serait EXECUTEE par l'un et classee LECTURE
-        // par l'autre : la frontiere armerait le jeton sur une ecriture.
+        // EXECUTE. Il leur faut la meme source : sinon une procedure
+        // utilisateur serait EXECUTEE par l'un et classee LECTURE par
+        // l'autre, et la frontiere armerait le jeton sur une ecriture.
         //
-        // On ne laisse pas une divergence dormir en attendant ce jour-la :
-        // les deux consommateurs partagent desormais la meme source, et
-        // cabler le catalogue les servira tous les deux d'un coup.
-        .with_catalog(Arc::clone(&self.catalog))
+        // La session y met le sien (`Session::processeur`). Tant qu'elle ne le
+        // faisait pas, une requete a parametres ne voyait ni les procedures ni
+        // les contraintes de la base (obrain#559).
+        .avec_catalogue(Arc::clone(&self.catalog))
         // Aretes inter-bases (V2) : sans cette ligne, le planner du
         // processeur ignorait le registre multi-store (trou P1).
         .with_session_context(self.session_context.clone());

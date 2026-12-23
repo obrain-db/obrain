@@ -401,6 +401,17 @@ impl Planner {
         self
     }
 
+    /// Attache le catalogue de la base : ses procédures, et ses contraintes, que les écritures
+    /// de ce planificateur respecteront. Les deux vont ensemble : un planificateur qui n'avait
+    /// que le premier écrivait sans aucun contrôle (obrain#559).
+    #[must_use]
+    pub(crate) fn avec_catalogue(self, catalog: Arc<crate::catalog::Catalog>) -> Self {
+        let controleur = crate::catalog::CatalogConstraintValidator::new(Arc::clone(&catalog))
+            .with_store(Arc::clone(&self.store));
+        self.with_catalog(catalog)
+            .with_validator(Arc::new(controleur))
+    }
+
     /// Sets the catalog for user-defined procedure lookup.
     #[must_use]
     pub fn with_catalog(mut self, catalog: Arc<crate::catalog::Catalog>) -> Self {
