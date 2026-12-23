@@ -210,6 +210,44 @@ fn un_tri_ne_lit_pas_le_noeud_de_meme_numero() {
     ]);
 }
 
+/// Ce qu'une clause rend se trie dans sa colonne, même si l'alias a pris le nom de la variable
+/// que l'expression lit.
+#[test]
+fn une_cle_ecrite_comme_une_colonne_est_cette_colonne() {
+    verifier(&[
+        (
+            LES_DEUX,
+            "MATCH (p:P) RETURN p.n AS p ORDER BY p.n",
+            &["deux", "un"],
+        ),
+        (
+            LES_DEUX,
+            "MATCH (p:P) RETURN DISTINCT p.a AS p ORDER BY p.a DESC",
+            &["8", "7"],
+        ),
+        (
+            LES_DEUX,
+            "MATCH (p:P) WITH p.a AS p ORDER BY -p.a RETURN p",
+            &["8", "7"],
+        ),
+        (
+            LES_DEUX,
+            "MATCH (p:P) WITH DISTINCT p.a AS p ORDER BY -p.a RETURN p",
+            &["8", "7"],
+        ),
+        (
+            LES_DEUX,
+            "MATCH (p:P) RETURN p.a AS p, count(*) AS c ORDER BY p.a DESC",
+            &["8 1", "7 1"],
+        ),
+        (
+            LES_DEUX,
+            "UNWIND [{n: 2}, {n: 1}] AS x RETURN x.n AS x ORDER BY x.n",
+            &["1", "2"],
+        ),
+    ]);
+}
+
 /// Une carte et une date sont des valeurs qui ont des champs.
 #[test]
 fn une_carte_et_une_date_se_lisent() {

@@ -15,6 +15,7 @@ use obrain_common::types::Value;
 
 use super::genres::{Genre, Noms, genre_expression};
 use super::motifs::repris_par;
+use super::tri::lire_ce_que_rend;
 use crate::query::plan::{
     AggregateOp, LogicalExpression as Ex, LogicalOperator as Lo, MapProjectionEntry, ProjectOp,
     Projection, SortKey, SortOp,
@@ -175,7 +176,8 @@ impl super::Planner {
     /// `op`, dont les expressions ne prennent plus une valeur pour une entité. `None` : il n'y
     /// a rien à changer.
     pub(super) fn separer_les_valeurs(&self, op: &Lo) -> Option<Lo> {
-        if !self.lit_un_nom_calcule(op.expressions()) {
+        // Une clé de tri lit aussi ce que lit la projection dessous : `plan_sort` s'en charge.
+        if matches!(op, Lo::Sort(_)) || !self.lit_un_nom_calcule(op.expressions()) {
             return None;
         }
         let mut noms = Noms::new();
@@ -215,6 +217,10 @@ impl super::Planner {
         }
         noms.extend(self.genres_visibles(&sort.input));
         let mut keys: Vec<SortKey> = sort.keys.clone();
+        // `RETURN a.n AS a ORDER BY a.n` : cette clé est la colonne, pas une propriété d'elle.
+        for cle in &mut keys {
+            lire_ce_que_rend(&mut cle.expression, &sort.input);
+        }
         let relues = relire_toutes(keys.iter_mut().map(|cle| &mut cle.expression), &noms);
         (relues || projection.is_some()).then(|| SortOp {
             keys,

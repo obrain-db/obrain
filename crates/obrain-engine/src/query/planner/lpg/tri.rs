@@ -82,10 +82,7 @@ impl super::Planner {
                 self.trier_un_return_distinct(ret, sort, limite)
             }
             LogicalOperator::Return(ret) => {
-                let mut rendus: Rendus = (ret.items.iter())
-                    .map(|item| (nom_rendu(item.alias.as_ref(), &item.expression), item))
-                    .map(|(nom, item)| (nom, item.expression.clone()))
-                    .collect();
+                let mut rendus = rendus_d_un_retour(&ret.items);
                 let (entree, colonnes) =
                     self.trier_sous_la_projection(&mut rendus, sort, &ret.input, limite)?;
                 let items: Vec<ReturnItem> = (rendus.into_iter())
@@ -167,10 +164,7 @@ impl super::Planner {
         let (operateur, colonnes) =
             self.planifier_sous_un_tri(&sort.keys, Some(&sort.input), &ret.input)?;
         let items = self.sans_etoile(&ret.items, &colonnes);
-        let rendus: Rendus = (items.iter())
-            .map(|item| (nom_rendu(item.alias.as_ref(), &item.expression), item))
-            .map(|(nom, item)| (nom, item.expression.clone()))
-            .collect();
+        let rendus = rendus_d_un_retour(&items);
         let (operateur, colonnes) = self.plan_project_with_input(
             &projections(rendus.clone()),
             false,
@@ -316,6 +310,17 @@ fn nom_rendu(alias: Option<&String>, expression: &LogicalExpression) -> String {
         .unwrap_or_else(|| expression_to_string(expression))
 }
 
+fn rendus_d_un_retour(items: &[ReturnItem]) -> Rendus {
+    (items.iter())
+        .map(|item| {
+            (
+                nom_rendu(item.alias.as_ref(), &item.expression),
+                item.expression.clone(),
+            )
+        })
+        .collect()
+}
+
 fn rendus_par(projections: &[Projection]) -> Rendus {
     (projections.iter())
         .map(|p| {
@@ -345,6 +350,26 @@ fn cles_de_groupe(op: &LogicalOperator) -> Rendus {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// Réécrit une clé sur ce que rend `entree`, l'opérateur qu'elle trie : ce que la clause calcule
+/// se lit dans sa colonne, même si un alias a pris le nom d'une variable qu'elle lit.
+pub(super) fn lire_ce_que_rend(expression: &mut LogicalExpression, entree: &LogicalOperator) {
+    let (rendus, source) = match entree {
+        LogicalOperator::Return(ret) => (rendus_d_un_retour(&ret.items), Some(&*ret.input)),
+        LogicalOperator::Project(projet) if !projet.pass_through_input => {
+            (rendus_par(&projet.projections), Some(&*projet.input))
+        }
+        LogicalOperator::Distinct(distinct) => match &*distinct.input {
+            LogicalOperator::Project(projet) => (rendus_par(&projet.projections), None),
+            _ => (Vec::new(), None),
+        },
+        _ => (cles_de_groupe(entree), None),
+    };
+    if let Some(source) = source {
+        lire_les_colonnes(expression, &cles_de_groupe(source));
+    }
+    lire_les_colonnes(expression, &rendus);
 }
 
 /// La colonne où se lit `expression`.
