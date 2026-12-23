@@ -162,6 +162,37 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   partagé, un lecteur vivant voit les pages d'un pair, y compris au milieu d'un
   ajout.
 
+### Une écriture vise l'entité que la requête désigne, ou échoue (#511)
+
+- **Corrigé, planificateur** : `DELETE`, `SET` et `REMOVE` sur une relation
+  sortie d'une liste ou d'une expression (`UNWIND collect(r) AS q`,
+  `UNWIND relationships(p) AS q`, `FOREACH (q IN rs | …)`, `head(rs)`, `rs[0]`,
+  `coalesce(r, null)`, `CASE … THEN r END`, une carte `{e: r}`) écrivaient sur
+  le NŒUD de même identifiant ; `DETACH DELETE q` supprimait des nœuds. Aucune
+  erreur n'était levée. Deux alias échangés (`WITH r AS b, b AS r`) visaient
+  aussi la mauvaise entité.
+- **Corrigé, planificateur** : `UNWIND` évalue toute expression. Pour une
+  tranche, un `CASE`, une compréhension ou une concaténation, il déroulait la
+  PREMIÈRE COLONNE de l'entrée. `FOREACH (x IN CASE WHEN … THEN [1] ELSE [] END
+  | …)` n'écrivait donc rien.
+- **Changement visible, erreurs nouvelles** : une écriture dont la cible est
+  prouvée n'être pas une entité est refusée (`WITH n.x AS c DETACH DELETE c`
+  supprimait le nœud n° `n.x`), de même qu'une liste, une carte, ou un nom qui
+  désigne tantôt un nœud, tantôt une relation (`UNWIND [n, r] AS q`). Une
+  étiquette posée sur une relation, une relation prise pour extrémité d'une
+  relation à créer : refusées aussi.
+- **Changement visible au `RETURN`** : un nom qui désigne une entité rend
+  l'entité (`UNWIND collect(r) AS q RETURN q`, `WITH head(ns) AS n RETURN n`),
+  plus son identifiant brut. `RETURN nodes(p)`, `RETURN [a, b]` et
+  `RETURN coalesce(r, null)` ne changent pas.
+- **Clé calculée** : `WITH {a: r} AS m, n.k AS cle WITH m[cle] AS q DELETE q`
+  vise la relation. Si les champs de la carte ne sont pas tous d'une même sorte,
+  l'écriture est refusée avant d'avoir commencé.
+- **Comment** : `planner/lpg/genres.rs` lit dans le plan logique ce que désigne
+  chaque nom : nœud, arête, valeur, chemin, liste ou carte de ceux-là. Le résultat
+  d'un calcul n'est jamais tenu pour une entité. Seule la colonne d'une procédure
+  (`CALL … YIELD x`) garde la convention d'avant : un nœud.
+
 ### Une propriété se lit sur SON entité, quel que soit l'opérateur traversé (#507)
 
 - **Corrigé, moteur** : après un `WITH … ORDER BY`, `WITH DISTINCT`, `UNWIND`,
@@ -268,6 +299,30 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   lie toutes ses variables.
 - **Changement visible** : ces requêtes rendent désormais leurs lignes.
 
+### Après un filtre, une clause lit les lignes retenues (#515, #519)
+
+Un filtre ne recopie pas son lot, il y attache une sélection. Cinq opérateurs et
+les trois mises à jour SPARQL par motif lisaient les PREMIÈRES lignes du lot,
+retenues ou non. Le nombre de lignes était juste, les valeurs non.
+
+- **Corrigé, moteur** : `… WHERE n.x > 2 UNWIND l AS i` déroule les listes des
+  lignes que le `WHERE` garde. Une écriture derrière (`SET`, `FOREACH`) touchait un
+  nœud écarté.
+- **Corrigé, SPARQL** : `DELETE { … } WHERE { … FILTER(…) }`, `INSERT … WHERE` et
+  leur forme combinée visent les triplets que le `FILTER` garde (#519).
+- **Corrigé, moteur** : la liste déroulée reste lisible après `UNWIND`. Elle valait
+  NULL : `UNWIND ks AS k RETURN size(ks)` rendait NULL, et
+  `UNWIND ns AS a UNWIND ns AS b` ne rendait aucune ligne.
+- **Corrigé, noyau** : `LeapfrogJoinOperator` ne perd plus les lignes dont la clé est
+  dans une colonne `Any` ; `CognitiveBoostOperator`, `FactorizedExpandOperator` et la
+  jointure externe droite ou complète par hachage respectent la sélection. Aucune
+  requête Cypher ou GQL ne passe par ces quatre chemins aujourd'hui.
+- **Plus rapide** : `UNWIND` rend des lots de 2 048 lignes, et non un lot par
+  élément. `UNWIND range(1, 100000)` : 45 à 53 ms avant, 6 à 7 ms après.
+- **Contrat** : `crates/obrain-substrate/tests/operators_lignes_retenues.rs` joue
+  chaque opérateur sur un lot filtré et sur sa copie compacte, et compare les lignes
+  et le store.
+
 ### Index spatial en GQL (PR #282)
 
 - **Nouveau, GQL** : `point(lon, lat)` et `distance(a, b)` (mètres, haversine) ;
@@ -305,6 +360,24 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - **Performance** : mesures différées. Le protocole de `docs/BENCHMARKS.md` exige
   `m4max` à charge inférieure à 2 ; les chiffres obtenus sur dgx sont provisoires et
   antérieurs aux correctifs de revue.
+
+### `FOREACH` rend chaque ligne telle quelle (#517)
+
+`FOREACH` se comportait comme un `UNWIND` : une liste de *n* éléments répétait la
+ligne *n* fois, une liste vide la faisait disparaître avec les écritures suivantes.
+
+- **Corrigé, Cypher et GQL** : le corps est joué une fois par ligne, et la ligne
+  ressort une fois, inchangée. `FOREACH (_ IN CASE WHEN … THEN [1] ELSE [] END | …)`
+  ne retire plus de la requête les nœuds qui ne remplissent pas la condition, et deux
+  `FOREACH` à la suite sont indépendants.
+- **Changement visible** : une requête qui comptait sur les lignes répétées
+  (`FOREACH (x IN [1, 2] | …) RETURN count(*)`) rend maintenant le nombre de lignes
+  d'avant le `FOREACH`. La variable de boucle ne se lit plus après lui.
+- **Corrigé, GQL** : dans un `FOREACH`, `SET q += {…}`, `SET q = {…}` et
+  `SET q:Etiquette` étaient ignorés sans erreur.
+- **Corrigé, moteur** : un sous-plan corrélé qui en contient un autre (compréhension
+  de motif dans une branche d'un `CALL { … UNION … }`) ne perd plus la ligne importée.
+  C'était une erreur interne.
 
 ### Atomicité des propriétés sous `kill -9` (obrain#164)
 

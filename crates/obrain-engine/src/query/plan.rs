@@ -1384,6 +1384,9 @@ pub struct MultiWayJoinOp {
 }
 
 /// Aggregate with grouping.
+///
+/// With neither key nor function, it reads its whole input and returns one row
+/// without columns: that is how a `FOREACH` body ends.
 #[derive(Debug, Clone)]
 pub struct AggregateOp {
     /// Group by expressions.

@@ -25,7 +25,7 @@
 //! cargo test -p obrain-substrate --test operators_shortest_path
 //! ```
 
-use obrain_common::types::{EdgeId, LogicalType, NodeId, Value};
+use obrain_common::types::{EdgeId, EpochId, LogicalType, NodeId, TransactionId, Value};
 use obrain_common::utils::cancel::{self, CancelToken};
 use obrain_core::execution::chunk::DataChunkBuilder;
 use obrain_core::execution::operators::{
@@ -158,6 +158,46 @@ fn chaine(store: &SubstrateStore, n: usize) -> (Vec<NodeId>, Vec<EdgeId>) {
         .map(|w| store.create_edge(w[0], w[1], "NEXT"))
         .collect();
     (noeuds, aretes)
+}
+
+/// Un chemin ne passe que par les nœuds que voit la requête : ceux de son époque, et ceux que
+/// sa transaction a créés.
+#[test]
+fn un_chemin_ne_passe_que_par_les_noeuds_que_voit_la_requete() {
+    let longueur = |relais: (EpochId, TransactionId),
+                    vue: (EpochId, Option<TransactionId>),
+                    lecture_seule: bool| {
+        let store = fresh_store();
+        let ne = |(epoque, tx)| store.create_node_versioned(&["Node"], epoque, tx);
+        let ancien = (EpochId::new(1), TransactionId::SYSTEM);
+        let [source, a, b, cible] = [(); 4].map(|()| ne(ancien));
+        let relais = ne(relais);
+        for (de, vers) in [
+            (source, a),
+            (a, b),
+            (b, cible),
+            (source, relais),
+            (relais, cible),
+        ] {
+            store.create_edge(de, vers, "NEXT");
+        }
+        let mut op = (Motif::sortant().operateur(&store, un_lot(&[(source, cible)])))
+            .with_transaction_context(vue.0, vue.1)
+            .with_read_only(lecture_seule);
+        lignes(&mut op)[0].3.len()
+    };
+    let [epoque_3, epoque_5] = [3, 5].map(EpochId::new);
+    let [tx, autre_tx] = [42, 43].map(TransactionId::new);
+
+    let ne_a_5 = (epoque_5, TransactionId::SYSTEM);
+    assert_eq!(longueur(ne_a_5, (epoque_3, None), false), 3);
+    assert_eq!(longueur(ne_a_5, (epoque_5, None), false), 2);
+
+    let en_attente = (epoque_3, tx);
+    assert_eq!(longueur(en_attente, (epoque_3, Some(tx)), false), 2);
+    assert_eq!(longueur(en_attente, (epoque_3, Some(autre_tx)), false), 3);
+    // Une requête en lecture seule n'a rien écrit : son époque suffit.
+    assert_eq!(longueur(en_attente, (epoque_3, Some(tx)), true), 3);
 }
 
 #[test]

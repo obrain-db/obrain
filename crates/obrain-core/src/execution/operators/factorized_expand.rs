@@ -158,7 +158,10 @@ impl FactorizedExpandOperator {
     }
 
     /// Processes an input chunk and produces a factorized chunk with expansion.
-    fn process_chunk(&self, input: DataChunk) -> Result<FactorizedChunk, OperatorError> {
+    fn process_chunk(&self, mut input: DataChunk) -> Result<FactorizedChunk, OperatorError> {
+        // Les lignes sont parcourues par leur position, ici comme dans
+        // `FactorizedChunk` : il ne doit rester que celles qu'un filtre a retenues.
+        input.flatten();
         let source_col = input.column(self.source_column).ok_or_else(|| {
             OperatorError::ColumnNotFound(format!("Column {} not found", self.source_column))
         })?;

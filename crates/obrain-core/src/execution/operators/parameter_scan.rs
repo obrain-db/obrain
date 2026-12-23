@@ -126,16 +126,15 @@ impl Operator for ParameterScanOperator {
         }
         self.emitted = true;
 
-        // A single-row DataChunk with one column per parameter
+        // A single-row DataChunk with one column per parameter. Sans paramètre,
+        // c'est encore UNE ligne, sans colonne : la requête a une ligne en cours
+        // même quand elle n'a encore nommé aucune variable (`FOREACH … FOREACH …`).
         let Some(columns) = self.state.ligne_courante() else {
             return Ok(None);
         };
-
-        if columns.is_empty() {
-            return Ok(None);
-        }
-
-        Ok(Some(DataChunk::new(columns)))
+        let mut ligne = DataChunk::new(columns);
+        ligne.set_count(1);
+        Ok(Some(ligne))
     }
 
     fn reset(&mut self) {
@@ -186,6 +185,20 @@ mod tests {
         state.set_values(vec![Value::Int64(2)]);
         let chunk = op.next().unwrap().expect("should emit after reset");
         assert_eq!(chunk.column(0).unwrap().get_value(0), Some(Value::Int64(2)));
+    }
+
+    /// Une ligne sans variable est encore une ligne.
+    #[test]
+    fn sans_parametre_une_ligne_sans_colonne() {
+        let state = Arc::new(ParameterState::new(Vec::new()));
+        let mut op = ParameterScanOperator::new(Arc::clone(&state));
+        assert!(op.next().unwrap().is_none(), "aucune ligne posée");
+
+        op.reset();
+        state.set_values(Vec::new());
+        let lot = op.next().unwrap().expect("une ligne");
+        assert_eq!((lot.row_count(), lot.num_columns()), (1, 0));
+        assert!(op.next().unwrap().is_none());
     }
 
     #[test]

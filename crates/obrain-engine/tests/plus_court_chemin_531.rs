@@ -238,6 +238,7 @@ fn un_motif_qu_il_ne_suit_pas_est_refuse() {
         ("(a)-[:R*]->(x)-[:S*]->(b)", "UNE relation"),
         ("(a)-[:R* {w: 1}]->(b)", "propriétés"),
         ("(a)-[:R*2..5]->(b)", "longueur minimale"),
+        ("(a)", "path pattern"),
     ] {
         let requete =
             format!("MATCH (a:N {{k: 1}}), (b:N) MATCH p = shortestPath({motif}) RETURN b.k");

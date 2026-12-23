@@ -332,13 +332,16 @@ impl super::Planner {
         // de cartes casserait les chaînes inter-bases (cartes `_id` d'une
         // AUTRE base, voir #196) — et la colonne est notée « liste
         // d'entités » : seul le RETURN final résout ses éléments.
+        let noms = self.genres_visibles(&agg.input);
         let group_names = group_key_column_names(&agg.group_by);
         let cles_entites: Vec<&String> = agg
             .group_by
             .iter()
             .zip(&group_names)
             .filter_map(|(expr, nom)| match expr {
-                LogicalExpression::Variable(v) if v == nom && self.genre_entite(v).is_some() => {
+                LogicalExpression::Variable(v)
+                    if v == nom && self.sorte_d_entite(v, &noms).is_some() =>
+                {
                     Some(nom)
                 }
                 _ => None,
@@ -351,7 +354,8 @@ impl super::Planner {
             .filter_map(
                 |(agg_expr, nom)| match (&agg_expr.function, &agg_expr.expression) {
                     (LogicalAggregateFunction::Collect, Some(LogicalExpression::Variable(v))) => {
-                        self.genre_entite(v).map(|arete| (nom.clone(), arete))
+                        self.sorte_d_entite(v, &noms)
+                            .map(|arete| (nom.clone(), arete))
                     }
                     _ => None,
                 },
