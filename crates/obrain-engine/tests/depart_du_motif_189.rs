@@ -658,10 +658,15 @@ fn une_longueur_variable_se_parcourt_dans_les_deux_sens() {
 
 /// Un projet contient des fichiers, chacun une fonction, et `g0` a cinq appelantes.
 fn depot(fichiers: usize) -> ObrainDB {
-    let db = ObrainDB::new_in_memory();
+    let db = depot_sans_index(fichiers);
     for propriete in ["id", "path", "name"] {
         db.create_property_index(propriete);
     }
+    db
+}
+
+fn depot_sans_index(fichiers: usize) -> ObrainDB {
+    let db = ObrainDB::new_in_memory();
     let texte = |valeur: String| Value::String(valeur.into());
     let s = db.session();
     let projet = s.create_node_with_props(&["Project"], [("id", texte("p".into()))]);
@@ -794,6 +799,48 @@ fn le_travail_ne_suit_ni_le_graphe_ni_le_projet() {
         assert!(
             passees[1] <= passees[0] && passees[1] < 80,
             "{passees:?} lignes pour 400 puis 1600 fichiers\n{requete}"
+        );
+    }
+}
+
+/// Sans index déclaré, le magasin bâtit celui d'une propriété à la deuxième demande. Quitter un
+/// départ qui en attend un, ou l'attendre d'un autre, ne doit pas empêcher de le demander.
+#[test]
+fn un_index_bati_a_la_demande_finit_par_servir_le_choix() {
+    let _seul = seul();
+    for (requete, attendu) in [
+        (
+            "MATCH (f:File {path: 'f7'})<-[:CONTAINS]-(p:Project {id: 'p'}) RETURN count(p)",
+            1,
+        ),
+        (
+            "MATCH (p:Project {id: 'p'})-[:CONTAINS]->(f:File {path: 'f7'}) RETURN count(p)",
+            1,
+        ),
+        (
+            "UNWIND ['f1', 'f2'] AS chemin \
+          MATCH (f:File {path: chemin})<-[:CONTAINS]-(p:Project {id: 'p'}) RETURN count(p)",
+            2,
+        ),
+        (
+            "MATCH (p:Project {id: 'p'}) \
+          WHERE EXISTS { (p)-[:CONTAINS]->(f:File {path: 'f7'}) } RETURN count(p)",
+            1,
+        ),
+        (
+            "MATCH (p:Project {id: 'p'}) \
+          WHERE EXISTS { (f:File {path: 'f7'})<-[:CONTAINS]-(p) } RETURN count(p)",
+            1,
+        ),
+    ] {
+        let db = depot_sans_index(1600);
+        for _ in 0..3 {
+            assert_eq!(jouer(&db, requete), [[Some(attendu)]], "{requete}");
+        }
+        let passees = lignes_passees(&db, requete);
+        assert!(
+            passees < 40,
+            "{passees} lignes à la quatrième fois\n{requete}"
         );
     }
 }

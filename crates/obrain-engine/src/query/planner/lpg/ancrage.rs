@@ -94,11 +94,22 @@ impl Lecture {
     }
 }
 
+/// Ce que le `WHERE` garde des nœuds d'un balayage.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tri {
+    /// Tous.
+    Aucun,
+    /// Peu : une égalité, qu'aucun index ne sert encore.
+    Egalite,
+    /// On ne sait pas.
+    Autre,
+}
+
 /// Ce qui mène à un nœud du motif sans passer par le motif.
 #[derive(Clone)]
 enum Acces {
     /// Rien : il faut lire tous ceux de son étiquette.
-    Balayage,
+    Balayage(Tri),
     /// Un identifiant écrit, ou un index, qui désigne ceux-là.
     Designes(Vec<NodeId>),
     /// La ligne d'avant, qui le porte ou porte sa clé. Un seul par ligne, sauf si `plusieurs` ;
@@ -174,6 +185,25 @@ impl<'a> Motif<'a> {
         (ecrite.flatten()).or_else(|| self.conjoints.iter().find_map(|c| etiquette(c, noeud)))
     }
 
+    /// Ce que les filtres posés sur `noeud` garderaient d'un balayage.
+    fn tri_de(&self, noeud: &str, dehors: &Noms) -> Tri {
+        let mut tri = Tri::Aucun;
+        for conjoint in &self.conjoints {
+            let mut noms = lues(conjoint);
+            let seul = noms.remove(noeud) && noms.iter().all(|nom| dehors.contains_key(nom));
+            if !seul || etiquette(conjoint, noeud).is_some() {
+                continue;
+            }
+            if super::Planner::cle_de_propriete(conjoint, noeud).is_some()
+                || valeurs_enumerees(conjoint, noeud).is_some()
+            {
+                return Tri::Egalite;
+            }
+            tri = Tri::Autre;
+        }
+        tri
+    }
+
     /// Les sauts dans l'ordre où on les fait depuis `depart`. `true` : à rebours.
     fn depuis(&self, depart: &str) -> Vec<(&'a ExpandOp, bool)> {
         let mut rebours: Vec<(&ExpandOp, bool)> = Vec::new();
@@ -241,7 +271,10 @@ fn etiquette(conjoint: &Ex, noeud: &str) -> Option<String> {
 }
 
 /// `noeud.p IN [v, w]` : la propriété, et les valeurs écrites.
-fn valeurs_enumerees<'a>(conjoint: &'a Ex, noeud: &str) -> Option<(&'a str, Vec<&'a Value>)> {
+pub(super) fn valeurs_enumerees<'a>(
+    conjoint: &'a Ex,
+    noeud: &str,
+) -> Option<(&'a str, Vec<&'a Value>)> {
     let Ex::Binary {
         left,
         op: BinaryOp::In,
@@ -495,7 +528,7 @@ impl super::Planner {
             .map(|nom| Noeud {
                 nom: nom.clone(),
                 label: motif.etiquette_de(nom),
-                acces: Acces::Balayage,
+                acces: Acces::Balayage(Tri::Aucun),
             })
             .collect();
         let mut situation = Situation { motif, noeuds };
@@ -506,7 +539,7 @@ impl super::Planner {
             let plusieurs = false;
             (Acces::ParLigne { plusieurs, parmi }, sue)
         } else {
-            (self.acces(&depart, motif, &dehors, autour), None)
+            (self.acces(&depart, motif, &dehors, autour, false), None)
         };
         let ecrit = &mut situation.noeuds[0];
         ecrit.acces = acces;
@@ -517,12 +550,11 @@ impl super::Planner {
         }
         for rang in 1..situation.noeuds.len() {
             let nom = &situation.noeuds[rang].nom;
-            let acces = self.acces(nom, &situation.motif, &dehors, autour);
+            let acces = self.acces(nom, &situation.motif, &dehors, autour, true);
             situation.noeuds[rang].acces = acces;
         }
 
         // Combien de fois le motif se joue : une, ou une par ligne reçue.
-        let ecrite = self.lecture(&situation, &depart);
         let fois = |plan: &Lo| match lignes_d_ancrage(plan) {
             Some(lignes) if recoit_des_lignes(plan) => {
                 (autour.entree.and_then(lignes_d_ancrage)).map(|n| n.saturating_mul(lignes))
@@ -533,25 +565,43 @@ impl super::Planner {
             Some(fois) => PEU / fois.max(1),
             None => 0,
         };
-        let supportable = supportable.max(ecrite.attendue.min(PEU));
-        let (_, choisi) = (candidats.into_iter())
-            .filter(|noeud| !matches!(situation.noeud(noeud).acces, Acces::Balayage))
-            .map(|noeud| (self.lecture(&situation, &noeud), noeud))
-            .filter(|(lecture, _)| lecture.vaut_mieux_que(ecrite, supportable))
-            .min_by_key(|(lecture, _)| lecture.attendue)?;
-        self.partir_de(&situation.motif, &choisi, depart_lie, &dehors)
+        let choisir = |situation: &Situation<'_>| {
+            let ecrite = self.lecture(situation, &depart);
+            let supportable = supportable.max(ecrite.attendue.min(PEU));
+            (candidats.iter())
+                .filter(|nom| !matches!(situation.noeud(nom).acces, Acces::Balayage(_)))
+                .map(|nom| (self.lecture(situation, nom), nom))
+                .filter(|(lecture, _)| lecture.vaut_mieux_que(ecrite, supportable))
+                .min_by_key(|(lecture, _)| lecture.attendue)
+                .map(|(_, nom)| nom)
+        };
+        let mut choisi = choisir(&situation)?;
+        // Le départ écrit est cherché par une égalité qu'aucun index ne sert encore. Le quitter
+        // sans demander cet index le ferait quitter pour toujours, même s'il lit moins ensuite.
+        if matches!(situation.noeuds[0].acces, Acces::Balayage(Tri::Egalite)) {
+            let acces = self.acces(&depart, &situation.motif, &dehors, autour, true);
+            situation.noeuds[0].acces = acces;
+            choisi = choisir(&situation)?;
+        }
+        self.partir_de(&situation.motif, choisi, depart_lie, &dehors)
     }
 
-    /// Ce qui mène à `noeud` sans passer par `motif`.
-    fn acces(&self, noeud: &str, motif: &Motif<'_>, dehors: &Noms, autour: &Autour<'_>) -> Acces {
-        // Le départ écrit pose sa propre demande d'index quand on le planifie : la poser ici
-        // aussi le ferait bâtir deux fois plus tôt.
-        let batir = motif.scan.variable != noeud;
+    /// Ce qui mène à `noeud` sans passer par `motif`. `batir` : demander l'index qui manque. Le
+    /// magasin compte les demandes, et le bâtit à la deuxième ; le départ écrit pose la sienne
+    /// quand on le planifie.
+    fn acces(
+        &self,
+        noeud: &str,
+        motif: &Motif<'_>,
+        dehors: &Noms,
+        autour: &Autour<'_>,
+        batir: bool,
+    ) -> Acces {
         if let Some(designes) = self.designes(noeud, &motif.conjoints, batir) {
             return Acces::Designes(designes);
         }
         let entree = motif.scan.input.as_deref();
-        let mut acces = Acces::Balayage;
+        let mut acces = Acces::Balayage(motif.tri_de(noeud, dehors));
         for conjoint in &motif.conjoints {
             if let Some(autre) = meme_que(conjoint, noeud, dehors) {
                 return Acces::ParLigne {
@@ -680,8 +730,13 @@ impl super::Planner {
 
     /// Ce que lit `situation` depuis `depart`.
     fn lecture(&self, situation: &Situation<'_>, depart: &str) -> Lecture {
-        let mut lignes = self.combien(situation.noeud(depart));
-        let mut lues = lignes;
+        let premier = situation.noeud(depart);
+        let mut lignes = self.combien(premier);
+        // Un balayage lit tous les nœuds, même s'il en garde peu.
+        let mut lues = match premier.acces {
+            Acces::Balayage(_) => Lecture::exacte(lignes.au_plus),
+            _ => lignes,
+        };
         for (saut, a_rebours) in situation.motif.depuis(depart) {
             let (de, vers, sens) = if a_rebours {
                 let sens = sens_inverse(saut.direction);
@@ -703,7 +758,7 @@ impl super::Planner {
             lignes = atteintes.avec(lignes.fois(self.combien(situation.noeud(vers))), u128::min);
         }
         // Sur tous les nœuds d'une étiquette, la moyenne tient lieu de minimum.
-        if matches!(situation.noeud(depart).acces, Acces::Balayage) {
+        if matches!(premier.acces, Acces::Balayage(Tri::Aucun)) {
             lues.au_moins = lues.attendue;
         }
         lues
@@ -712,19 +767,22 @@ impl super::Planner {
     /// Combien de nœuds donne l'accès à `noeud`.
     fn combien(&self, noeud: &Noeud) -> Lecture {
         let tous = || self.lignes_du_scan(noeud.label.as_deref());
+        let peu = || Lecture {
+            au_moins: 0,
+            attendue: 1,
+            au_plus: tous(),
+        };
         match &noeud.acces {
-            Acces::Balayage => Lecture::exacte(tous()),
+            Acces::Balayage(Tri::Aucun) => Lecture::exacte(tous()),
+            Acces::Balayage(Tri::Autre) => Lecture {
+                au_moins: 0,
+                ..Lecture::exacte(tous())
+            },
             Acces::Designes(noeuds) => Lecture::exacte(noeuds.len() as u128),
             Acces::ParLigne {
                 plusieurs: false, ..
             } => Lecture::exacte(1),
-            Acces::ParLigne {
-                plusieurs: true, ..
-            } => Lecture {
-                au_moins: 0,
-                attendue: 1,
-                au_plus: tous(),
-            },
+            Acces::Balayage(Tri::Egalite) | Acces::ParLigne { .. } => peu(),
         }
     }
 
@@ -734,7 +792,7 @@ impl super::Planner {
         let (noeuds, un_seul) = match &noeud.acces {
             Acces::Designes(noeuds) => (Some(noeuds), false),
             Acces::ParLigne { parmi, .. } => (parmi.as_ref(), true),
-            Acces::Balayage => (None, false),
+            Acces::Balayage(_) => (None, false),
         };
         if let Some(noeuds) = noeuds
             && noeuds.len() <= DEGRES_LUS
@@ -875,10 +933,15 @@ impl super::Planner {
         let defaut = (*liees.iter().find(|nom| *nom == &depart).or(liees.last())?).clone();
         let relie = liees.len() > 1;
         let designes: Vec<_> = (motif.noeuds())
-            .map(|nom| self.designes(nom, &motif.conjoints, false))
+            .map(|nom| self.designes(nom, &motif.conjoints, nom != depart))
             .collect();
+        // Le départ écrit est cherché par une égalité qu'aucun index ne sert encore : jouée
+        // seule, `droite` le demande, et part ensuite de ce nœud.
+        let cherche = designes[0].is_none()
+            && !liees.contains(&depart)
+            && motif.tri_de(depart, &Noms::new()) == Tri::Egalite;
         // Le plus souvent, il n'y a rien à comparer.
-        if !relie && designes.iter().all(Option::is_none) {
+        if !relie && !cherche && designes.iter().all(Option::is_none) {
             return Some(Departs {
                 ancre: defaut,
                 relie,
@@ -895,7 +958,8 @@ impl super::Planner {
                 acces,
             };
             let label = motif.etiquette_de(nom);
-            let seul = designes.map_or(Acces::Balayage, Acces::Designes);
+            let tri = motif.tri_de(nom, &Noms::new());
+            let seul = designes.map_or(Acces::Balayage(tri), Acces::Designes);
             if liees.contains(&nom) {
                 let (parmi, sue) = self.connu(gauche, nom, &autour);
                 let acces = Acces::ParLigne {
@@ -929,6 +993,7 @@ impl super::Planner {
         let seul = (situation.noeuds.iter())
             .filter(|noeud| matches!(noeud.acces, Acces::Designes(_)))
             .map(|noeud| self.lecture(&situation, &noeud.nom))
+            .chain(cherche.then_some(Lecture::exacte(0)))
             .min_by_key(|lecture| lecture.attendue);
         Some(Departs {
             ancre,

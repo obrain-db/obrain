@@ -15,6 +15,7 @@ use crate::query::plan::{AggregateExpr, AggregateFunction, CountExpr};
 use crate::query::translators::common::wrap_limit;
 use crate::query::translators::sous_requetes::variables_importees;
 
+use super::ancrage::valeurs_enumerees;
 use obrain_core::execution::operators::{AggregateSemantics, CibleDeSonde};
 
 /// Égalité planifiée via le comparateur CANONIQUE — le même verdict que `=`
@@ -1586,41 +1587,19 @@ impl super::Planner {
         &self,
         filter: &FilterOp,
     ) -> Result<Option<(Box<dyn Operator>, Vec<String>)>> {
-        let (scan_variable, scan_label) = match filter.input.as_ref() {
-            LogicalOperator::NodeScan(scan) if scan.input.is_none() => {
-                (scan.variable.clone(), scan.label.clone())
-            }
-            _ => return Ok(None),
-        };
-
-        let LogicalExpression::Binary {
-            left,
-            op: BinaryOp::In,
-            right,
-        } = &filter.predicate
-        else {
+        let LogicalOperator::NodeScan(scan) = filter.input.as_ref() else {
             return Ok(None);
         };
-        let LogicalExpression::Property { variable, property } = left.as_ref() else {
+        let mut conjoints = Vec::new();
+        Self::decouper_conjoints(&filter.predicate, &mut conjoints);
+        // Une égalité servie par un index en désigne moins : elle passe avant.
+        let egale = |(nom, _): (String, Value)| self.store.has_property_index(&nom);
+        if (self
+            .extract_equality_conditions(&filter.predicate, &scan.variable)
+            .into_iter())
+        .any(egale)
+        {
             return Ok(None);
-        };
-        if variable != &scan_variable {
-            return Ok(None);
-        }
-        let LogicalExpression::List(items) = right.as_ref() else {
-            return Ok(None);
-        };
-
-        let mut wanted: Vec<Value> = Vec::with_capacity(items.len());
-        for item in items {
-            match item {
-                // A NULL element makes the predicate three-valued for
-                // non-matching rows. UNKNOWN and FALSE both exclude a row
-                // here, but the generic evaluator is the authority on that
-                // — we do not re-derive it.
-                LogicalExpression::Literal(v) if !v.is_null() => wanted.push(v.clone()),
-                _ => return Ok(None),
-            }
         }
 
         // ── Sans index : NE RIEN FAIRE ──
@@ -1629,10 +1608,19 @@ impl super::Planner {
         // propriété nœud par nœud, par symétrie avec la branche NON indexée
         // du chemin d'égalité. Mesuré sur la base `agent` : c'était PLUS
         // LENT que le chemin générique (585 ms contre 499 ms sur `id`).
-        // Sans gain démontré, on rend la main.
-        if !self.store.has_property_index(property) {
+        // Sans gain démontré, on rend la main. Un NULL dans la liste aussi :
+        // il rend le prédicat trivalué, et l'évaluateur en juge.
+        let servi = |conjoint: &LogicalExpression| {
+            valeurs_enumerees(conjoint, &scan.variable)
+                .is_some_and(|(property, _)| self.store.has_property_index(property))
+        };
+        let Some(rang) = conjoints.iter().position(servi) else {
             return Ok(None);
-        }
+        };
+        let choisi = conjoints.remove(rang);
+        let Some((property, wanted)) = valeurs_enumerees(&choisi, &scan.variable) else {
+            return Ok(None);
+        };
 
         // ── Avec index : une sonde par valeur, puis union ──
         //
@@ -1641,7 +1629,7 @@ impl super::Planner {
         // d'égalité utilisait l'index, le mien l'ignorait.
         let mut seen: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
         let mut matching_nodes: Vec<NodeId> = Vec::new();
-        for value in &wanted {
+        for value in wanted {
             for node_id in self.store.find_nodes_by_property(property, value) {
                 if seen.insert(node_id) {
                     matching_nodes.push(node_id);
@@ -1654,7 +1642,7 @@ impl super::Planner {
         // d'éviter (mesuré : 2 000 nœuds → 46 µs, 20 000 → 374 µs, soit
         // toujours linéaire). `node_has_label` teste UN candidat, et il y
         // en a au plus k.
-        if let Some(label) = &scan_label {
+        if let Some(label) = &scan.label {
             matching_nodes.retain(|n| self.store.node_has_label(*n, label).unwrap_or(false));
         }
 
@@ -1671,9 +1659,60 @@ impl super::Planner {
             matching_nodes.retain(|id| self.store.is_node_visible_at_epoch(*id, epoch));
         }
 
-        let columns = vec![scan_variable];
-        let op: Box<dyn Operator> = Box::new(NodeListOperator::new(matching_nodes, 2048));
-        Ok(Some((op, columns)))
+        let combien = matching_nodes.len() as u128;
+        let liste = Box::new(NodeListOperator::new(matching_nodes, 2048));
+        let Some((op, columns)) =
+            self.croiser_avec_l_entree(scan.input.as_deref(), liste, combien, &scan.variable)?
+        else {
+            return Ok(None);
+        };
+        match Self::recoler_conjoints(conjoints) {
+            None => Ok(Some((op, columns))),
+            Some(reste) => {
+                let reste = self.convert_expression(&reste)?;
+                let op = self.filtrer_par(op, &columns, reste);
+                Ok(Some((op, columns)))
+            }
+        }
+    }
+
+    /// Les nœuds de `liste`, chacun avec chaque ligne de l'entrée du scan qu'elle remplace.
+    /// `None` : l'entrée porte déjà `variable`.
+    fn croiser_avec_l_entree(
+        &self,
+        entree: Option<&LogicalOperator>,
+        liste: Box<dyn Operator>,
+        combien: u128,
+        variable: &str,
+    ) -> Result<Option<(Box<dyn Operator>, Vec<String>)>> {
+        let Some(entree) = entree else {
+            return Ok(Some((liste, vec![variable.to_string()])));
+        };
+        let (operateur, mut colonnes) = self.plan_operator(entree)?;
+        if colonnes.iter().any(|colonne| colonne == variable) {
+            return Ok(None);
+        }
+        // ── LE GARDE, ICI AUSSI (#482, cas M4) ─────────────────────
+        //
+        // Ce chemin planifie son scan imbriqué sans repasser par
+        // `plan_operator` : le garde d'explosion ne le voyait jamais.
+        // Mesuré le 09/12/2026 sur main dba3313d : `MATCH (a:File
+        // {project_id:'q'}), (b:File {project_id:'q'})`, 59 × 60
+        // lignes, n'était pas refusé sous un plafond de 50. Le
+        // produit croise l'entrée avec les k candidats EXACTS
+        // de la liste ; l'entrée vaut sa borne inférieure, exacte quand
+        // c'est un `Filter` matérialisé par ce même chemin.
+        Self::refuser_si_explosion(
+            self.borne_inferieure(entree),
+            combien,
+            "scan imbriqué filtré (produit cartésien)",
+        )?;
+        let mut schema = vec![LogicalType::Any; colonnes.len()];
+        schema.push(LogicalType::Node);
+        colonnes.push(variable.to_string());
+        let croise =
+            NestedLoopJoinOperator::new(operateur, liste, None, PhysicalJoinType::Cross, schema);
+        Ok(Some((Box::new(croise), colonnes)))
     }
 
     pub(super) fn try_plan_filter_with_property_index(
@@ -1891,44 +1930,15 @@ impl super::Planner {
         // deja liee dans l'input (CALL { WITH var MATCH (var)... }) : on
         // rend la main au chemin generique, exactement comme
         // plan_node_scan le fait pour son propre raccourci.
-        let (node_list_op, columns): (Box<dyn Operator>, Vec<String>) =
-            if let Some(input) = scan_input {
-                let (input_op, mut input_columns) = self.plan_operator(input)?;
-                if input_columns.contains(&scan_variable) {
-                    return Ok(None);
-                }
-                // ── LE GARDE, ICI AUSSI (#482, cas M4) ─────────────────────
-                //
-                // Ce chemin planifie son scan imbriqué sans repasser par
-                // `plan_operator` : le garde d'explosion ne le voyait jamais.
-                // Mesuré le 09/12/2026 sur main dba3313d : `MATCH (a:File
-                // {project_id:'q'}), (b:File {project_id:'q'})`, 59 × 60
-                // lignes, n'était pas refusé sous un plafond de 50. Le
-                // produit croise l'entrée avec les k candidats EXACTS
-                // ci-dessus ; l'entrée vaut sa borne inférieure, exacte quand
-                // c'est un `Filter` matérialisé par ce même chemin.
-                Self::refuser_si_explosion(
-                    self.borne_inferieure(input),
-                    matching_nodes_len,
-                    "scan imbriqué filtré (produit cartésien)",
-                )?;
-                let mut output_schema: Vec<LogicalType> =
-                    input_columns.iter().map(|_| LogicalType::Any).collect();
-                output_schema.push(LogicalType::Node);
-                input_columns.push(scan_variable.clone());
-                (
-                    Box::new(NestedLoopJoinOperator::new(
-                        input_op,
-                        node_list_op,
-                        None,
-                        PhysicalJoinType::Cross,
-                        output_schema,
-                    )),
-                    input_columns,
-                )
-            } else {
-                (node_list_op, vec![scan_variable.clone()])
-            };
+        let Some((node_list_op, columns)) = self.croiser_avec_l_entree(
+            scan_input,
+            node_list_op,
+            matching_nodes_len,
+            &scan_variable,
+        )?
+        else {
+            return Ok(None);
+        };
 
         // Check for remaining predicate parts that weren't pushed down
         // (e.g., range conditions in a compound predicate like `n.name = 'Alix' AND n.age > 30`)

@@ -649,8 +649,8 @@ fn le_cote_optionnel_suit_le_voisinage_pas_la_taille_du_graphe() {
 
 /// Partir de la variable liée n'est pas toujours le petit côté : le
 /// planificateur ne prend le plan corrélé que pour une gauche ANCRÉE (partie
-/// d'un scan fixé par une égalité), et jamais quand le départ du motif a sa
-/// propre ancre.
+/// d'un scan fixé par une égalité), et pas quand le départ du motif a sa
+/// propre ancre, d'où il lit moins.
 #[test]
 fn le_planificateur_garde_la_jointure_quand_elle_est_le_petit_cote() {
     let _verrou = PLAN.lock().unwrap_or_else(|e| e.into_inner());
@@ -688,16 +688,16 @@ fn le_planificateur_garde_la_jointure_quand_elle_est_le_petit_cote() {
     assert_eq!(auto, force);
 
     // 2. Le départ du motif a sa propre ancre sélective : la jointure part de
-    //    `g` par son nom ; retourner le chemin parcourrait tout le projet. Refus
-    //    de forme : même forcé, aucun rejeu.
+    //    `g` par son nom ; retourner le chemin parcourrait tout le projet. Le
+    //    planificateur le sait : `p` contient les 200 fichiers.
     let depart_ancre = "MATCH (p:Project {id: 'p1'}) \
          OPTIONAL MATCH (g:Function {name: 'fn1_1'})<-[:CONTAINS]-(h:File)<-[:CONTAINS]-(p) \
          RETURN count(g)";
-    for plan in [Plan::Correle, Plan::Auto] {
+    for (plan, rejeux) in [(Plan::Correle, (1, 1)), (Plan::Auto, (0, 0))] {
         regler(plan);
         assert_eq!(
             travail(&db, depart_ancre),
-            (vec![vec![i(1)]], (0, 0)),
+            (vec![vec![i(1)]], rejeux),
             "plan {plan:?}"
         );
     }
@@ -717,18 +717,27 @@ fn une_forme_refusee_garde_la_jointure_par_hachage() {
     let _verrou = PLAN.lock().unwrap_or_else(|e| e.into_inner());
     regler(Plan::Correle);
     let db = base_de_code(50);
-    // Variable liée au MILIEU du motif : ni départ ni arrivée, refus.
+    // Un chemin nommé se lit depuis son départ : partir de l'arrivée, seule liée,
+    // l'inverserait.
+    let (resultat, rejeux) = travail(
+        &db,
+        "MATCH (m:File {path: 'f1'}) \
+         OPTIONAL MATCH c = (p:Project)-[:CONTAINS]->(m) RETURN length(c)",
+    );
+    assert_eq!(resultat, vec![vec![i(1)]]);
+    assert_eq!(
+        rejeux,
+        (0, 0),
+        "aucun rejeu : la jointure externe est restée"
+    );
+    // La variable liée peut être au MILIEU du motif : il part d'elle.
     let (resultat, rejeux) = travail(
         &db,
         "MATCH (m:File {path: 'f1'}) \
          OPTIONAL MATCH (p:Project)-[:CONTAINS]->(m)-[:CONTAINS]->(g:Function) RETURN count(g)",
     );
     assert_eq!(resultat, vec![vec![i(3)]]);
-    assert_eq!(
-        rejeux,
-        (0, 0),
-        "aucun rejeu : la jointure externe est restée"
-    );
+    assert_eq!(rejeux, (1, 3));
     // OPTIONAL MATCH en tête de requête : rien n'est lié.
     let (resultat, rejeux) = travail(
         &db,
