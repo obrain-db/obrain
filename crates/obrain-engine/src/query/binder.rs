@@ -463,6 +463,7 @@ impl Binder {
                         is_edge: false,
                     },
                 );
+                self.lier_le_temoin(merge.created_flag.as_ref());
                 Ok(())
             }
             LogicalOperator::MergeRelationship(merge_rel) => {
@@ -501,6 +502,7 @@ impl Binder {
                         is_edge: true,
                     },
                 );
+                self.lier_le_temoin(merge_rel.created_flag.as_ref());
                 Ok(())
             }
             LogicalOperator::AddLabel(add_label) => {
@@ -687,6 +689,21 @@ impl Binder {
                 );
                 Ok(())
             }
+        }
+    }
+
+    /// Lie la colonne où un `MERGE` dit s'il a créé, quand il en a une.
+    fn lier_le_temoin(&mut self, created_flag: Option<&String>) {
+        if let Some(temoin) = created_flag {
+            self.context.add_variable(
+                temoin.clone(),
+                VariableInfo {
+                    name: temoin.clone(),
+                    data_type: LogicalType::Bool,
+                    is_node: false,
+                    is_edge: false,
+                },
+            );
         }
     }
 
@@ -1944,6 +1961,7 @@ mod tests {
                     "updated".to_string(),
                     LogicalExpression::Literal(obrain_common::types::Value::Bool(true)),
                 )],
+                created_flag: None,
                 input: Box::new(LogicalOperator::Empty),
             })),
         }));
@@ -1973,6 +1991,7 @@ mod tests {
                 },
             )],
             on_match: vec![],
+            created_flag: None,
             input: Box::new(LogicalOperator::Empty),
         }));
 
@@ -2799,6 +2818,7 @@ mod tests_couverture_binder {
                 match_properties: vec![("a".into(), int(1))],
                 on_create: vec![("b".into(), int(2))],
                 on_match: vec![("c".into(), on_match)],
+                created_flag: None,
                 input: Box::new(LogicalOperator::Join(JoinOp {
                     left: boxed_scan("a"),
                     right: boxed_scan("b"),

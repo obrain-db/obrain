@@ -1174,10 +1174,12 @@ fn collect_visible_variables(op: &LogicalOperator, vars: &mut HashMap<String, Va
         LO::Merge(merge) => {
             collect_visible_variables(&merge.input, vars);
             vars.insert(merge.variable.clone(), VariableKind::Node);
+            vars.extend((merge.created_flag.clone()).map(|temoin| (temoin, VariableKind::Scalar)));
         }
         LO::MergeRelationship(merge) => {
             collect_visible_variables(&merge.input, vars);
             vars.insert(merge.variable.clone(), VariableKind::Edge);
+            vars.extend((merge.created_flag.clone()).map(|temoin| (temoin, VariableKind::Scalar)));
         }
         LO::CallProcedure(call) => {
             for child in op.children() {

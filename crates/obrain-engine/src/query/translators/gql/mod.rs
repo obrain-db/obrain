@@ -16,6 +16,7 @@ use super::common::{
     to_aggregate_function, unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter,
     wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
+use super::ecritures::{Actions, Ecriture};
 use crate::query::plan::{
     self as plan, AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp,
     CallProcedureOp, CreateEdgeOp, CreateExternalEdgeOp, CreateNodeOp, DeleteNodeOp, EntityKind,

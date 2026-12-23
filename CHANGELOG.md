@@ -291,6 +291,18 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - **Ajouté** : un bout sans variable, quand une étiquette ou une propriété le décrit :
   `MERGE (a)-[:R]->(:B {id: 9})`.
 
+### `ON CREATE SET` et `ON MATCH SET` jouent un vrai `SET` (obrain#551)
+
+- **Corrigé, Cypher et GQL** : ces deux actions ne regardaient pas la variable écrite.
+  `MATCH (u:U) MERGE (t:T {id: 1}) ON CREATE SET u.n = 5` posait `n` sur `t`. De même sur les
+  deux bouts d'une relation.
+- **Corrigé, Cypher** : `ON CREATE SET t:Neuf`, `t += $carte` et `t += u` n'écrivaient rien, et
+  `t = {…}` gardait les autres propriétés, sans erreur.
+- **Corrigé** : une valeur NULL retire la clé, comme dans `SET`. La clé restait, à NULL, et
+  `keys(t)` la rendait.
+- **Ajouté** : une action lit l'entité qu'elle écrit. `ON MATCH SET t.n = t.n + 1` était refusé.
+- **Changé** : les éléments s'écrivent dans l'ordre, ligne par ligne.
+
 ### Un filtre reste au-dessus de la clause qui lie ses variables (obrain#528)
 
 - **Corrigé, optimiseur** : `MATCH p = … WHERE length(p) …` rendait presque toujours zéro
