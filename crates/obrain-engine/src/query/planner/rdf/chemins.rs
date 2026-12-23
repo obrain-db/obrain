@@ -21,10 +21,8 @@ use crate::query::plan::RdfPath;
 pub(super) enum Bout {
     /// Un terme écrit dans la requête.
     Fixe(Term),
-    /// Une colonne des lignes d'entrée.
-    Colonne(usize),
-    /// Une variable que rien ne lie encore : elle a sa colonne de sortie, après les autres.
-    Libre(usize),
+    /// La colonne d'une variable. Elle est NULL tant que rien ne la lie.
+    Variable(usize),
 }
 
 /// Les graphes où le chemin se suit. Un chemin ne passe pas d'un graphe à l'autre.
@@ -85,10 +83,16 @@ struct Suivi {
     a_rebours: bool,
 }
 
+/// Ce que l'on sait d'un bout : le terme, ou le texte qu'une colonne en a gardé.
 #[derive(Clone)]
-enum Arrivee {
+enum Connu {
     Terme(Term),
     Texte(String),
+}
+
+#[derive(Clone)]
+enum Arrivee {
+    Connue(Connu),
     /// Le nœud de départ : `?x p+ ?x`.
     Depart,
     Libre,
@@ -149,12 +153,11 @@ impl PathScanOperator {
                 ligne[*colonne] = Value::from(nom.as_str());
             }
             let connu = |bout: &Bout| match bout {
-                Bout::Fixe(terme) => Some(Arrivee::Terme(terme.clone())),
-                Bout::Colonne(colonne) => match &ligne[*colonne] {
+                Bout::Fixe(terme) => Some(Connu::Terme(terme.clone())),
+                Bout::Variable(colonne) => match &ligne[*colonne] {
                     Value::Null => None,
-                    valeur => Some(Arrivee::Texte(texte(valeur))),
+                    valeur => Some(Connu::Texte(texte(valeur))),
                 },
-                Bout::Libre(_) => None,
             };
             let (sujet, objet) = (connu(&self.sujet), connu(&self.objet));
             // On part du bout que l'on connaît ; sinon, de chaque nœud qui peut commencer.
@@ -162,13 +165,17 @@ impl PathScanOperator {
                 (Some(sujet), objet) => (
                     self.termes(&nom, &graphe, sujet),
                     false,
-                    objet.unwrap_or(Arrivee::Libre),
+                    objet.map_or(Arrivee::Libre, Arrivee::Connue),
                 ),
                 (None, Some(objet)) => (self.termes(&nom, &graphe, objet), true, Arrivee::Libre),
-                (None, None) if self.meme_variable() => {
-                    (departs(&graphe, &self.chemin), false, Arrivee::Depart)
+                (None, None) => {
+                    let arrivee = if self.meme_variable() {
+                        Arrivee::Depart
+                    } else {
+                        Arrivee::Libre
+                    };
+                    (departs(&graphe, &self.chemin), false, arrivee)
                 }
-                (None, None) => (departs(&graphe, &self.chemin), false, Arrivee::Libre),
             };
             for noeud in departs {
                 self.etat.a_suivre.push_back(Depart {
@@ -186,19 +193,14 @@ impl PathScanOperator {
 
     /// `?x p+ ?x`.
     fn meme_variable(&self) -> bool {
-        let colonne = |bout: &Bout| match bout {
-            Bout::Fixe(_) => None,
-            Bout::Colonne(colonne) | Bout::Libre(colonne) => Some(*colonne),
-        };
-        colonne(&self.sujet).is_some() && colonne(&self.sujet) == colonne(&self.objet)
+        matches!((&self.sujet, &self.objet), (Bout::Variable(x), Bout::Variable(y)) if x == y)
     }
 
     /// Les termes du graphe que désigne un bout connu.
-    fn termes(&mut self, nom: &Option<String>, graphe: &RdfStore, bout: Arrivee) -> Vec<Term> {
+    fn termes(&mut self, nom: &Option<String>, graphe: &RdfStore, bout: Connu) -> Vec<Term> {
         let texte = match bout {
-            Arrivee::Terme(terme) => return vec![terme],
-            Arrivee::Texte(texte) => texte,
-            Arrivee::Depart | Arrivee::Libre => return Vec::new(),
+            Connu::Terme(terme) => return vec![terme],
+            Connu::Texte(texte) => texte,
         };
         let noeud = match texte.strip_prefix("_:") {
             Some(id) => Term::blank(id),
@@ -277,8 +279,8 @@ impl Operator for PathScanOperator {
                 let convient = match &depart.arrivee {
                     Arrivee::Libre => true,
                     Arrivee::Depart => *terme == depart.suivi.noeud,
-                    Arrivee::Terme(voulu) => terme == voulu,
-                    Arrivee::Texte(voulu) => term_to_string(terme) == *voulu,
+                    Arrivee::Connue(Connu::Terme(voulu)) => terme == voulu,
+                    Arrivee::Connue(Connu::Texte(voulu)) => term_to_string(terme) == *voulu,
                 };
                 if !convient {
                     continue;
@@ -313,7 +315,7 @@ impl Operator for PathScanOperator {
 
 /// Donne à la variable d'un bout le terme trouvé, si rien ne la liait. Rend alors sa colonne.
 fn lier(ligne: &mut [Value], bout: &Bout, terme: &Term) -> Option<usize> {
-    let (Bout::Colonne(colonne) | Bout::Libre(colonne)) = bout else {
+    let Bout::Variable(colonne) = bout else {
         return None;
     };
     if !ligne[*colonne].is_null() {
@@ -452,5 +454,58 @@ fn atteints(graphe: &RdfStore, chemin: &RdfPath, depart: &Term, a_rebours: bool)
                 front = suivants;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use obrain_core::graph::rdf::Triple;
+
+    /// Une jointure peut rejouer son côté : le chemin repart alors de zéro.
+    #[test]
+    fn un_chemin_se_rejoue() {
+        let noeud = |nom: &str| Term::iri(format!("http://e/{nom}"));
+        let store = Arc::new(RdfStore::new());
+        for (sujet, objet) in [("a", "b"), ("b", "c")] {
+            store.insert(Triple::new(noeud(sujet), noeud("p"), noeud(objet)));
+        }
+        let chemin = RdfPath::Repeat {
+            path: Box::new(RdfPath::Predicate("http://e/p".to_string())),
+            zero: false,
+            many: true,
+        };
+        let scan = |entree, sujet, objet| PathScanOperator {
+            store: Arc::clone(&store),
+            chemin: chemin.clone(),
+            sujet,
+            objet,
+            graphes: Graphes::Defaut,
+            entree,
+            colonnes: 2,
+            // Une ligne à la fois : l'état passe d'un morceau à l'autre.
+            chunk_size: 1,
+            etat: Etat::default(),
+        };
+        let compter = |operateur: &mut dyn Operator| {
+            let mut lignes = 0;
+            while let Some(morceau) = operateur.next().unwrap() {
+                lignes += morceau.row_count();
+            }
+            lignes
+        };
+
+        let premier = scan(None, Bout::Fixe(noeud("a")), Bout::Variable(0));
+        let mut suite = scan(
+            Some(Box::new(premier)),
+            Bout::Variable(0),
+            Bout::Variable(1),
+        );
+        assert_eq!(suite.name(), "RdfPathScan");
+        // `a` mène à `b` et `c` ; `b` mène à `c`, et `c` à rien.
+        assert_eq!(compter(&mut suite), 1);
+        assert_eq!(compter(&mut suite), 0);
+        suite.reset();
+        assert_eq!(compter(&mut suite), 1);
     }
 }

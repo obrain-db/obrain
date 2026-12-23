@@ -2492,6 +2492,30 @@ mod tests_couverture_binder {
         })
     }
 
+    // --- RDF ---
+
+    #[test]
+    fn un_parcours_rdf_lie_ses_variables_et_celles_de_son_entree() {
+        use crate::query::plan::{PathScanOp, RdfPath, TripleScanOp};
+
+        let variable = |nom: &str| TripleComponent::Variable(nom.to_string());
+        let triplet = LogicalOperator::TripleScan(TripleScanOp {
+            subject: variable("s"),
+            predicate: variable("p"),
+            object: TripleComponent::Iri("http://e/o".to_string()),
+            graph: Some(variable("g")),
+            input: None,
+        });
+        let chemin = LogicalOperator::PathScan(PathScanOp {
+            subject: variable("s"),
+            path: RdfPath::Predicate("http://e/p".to_string()),
+            object: variable("x"),
+            graph: None,
+            input: Some(Box::new(triplet)),
+        });
+        assert_eq!(contexte(chemin).variable_names(), ["s", "p", "g", "x"]);
+    }
+
     // --- BindingContext ---
 
     #[test]

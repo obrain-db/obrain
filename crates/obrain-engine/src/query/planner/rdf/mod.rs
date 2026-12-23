@@ -338,10 +338,7 @@ impl RdfPlanner {
         };
         let (entree, columns) = self.plan_operator(input)?;
         let est_fixe = |bout: &TripleComponent| !matches!(bout, TripleComponent::Variable(_));
-        let est_lie = |bout: &TripleComponent| match bout {
-            TripleComponent::Variable(nom) => columns.contains(nom),
-            _ => false,
-        };
+        let est_lie = |bout: &TripleComponent| matches!(bout, TripleComponent::Variable(nom) if columns.contains(nom));
         let (sujet, objet) = (&scan.subject, &scan.object);
         // Suivre le chemin depuis chaque ligne, quand elle en dit le départ. Un bout écrit dans
         // la requête donne le même parcours à toutes : le faire une fois, puis joindre.
@@ -371,26 +368,21 @@ impl RdfPlanner {
         entree: Option<Box<dyn Operator>>,
         mut columns: Vec<String>,
     ) -> (Box<dyn Operator>, Vec<String>) {
-        let mut colonne = |nom: &String| match columns.iter().position(|c| c == nom) {
-            Some(colonne) => Bout::Colonne(colonne),
-            None => {
+        let mut bout = |composant: &TripleComponent| {
+            let TripleComponent::Variable(nom) = composant else {
+                return Bout::Fixe(component_to_term(composant).expect("a constant has a term"));
+            };
+            let colonne = columns.iter().position(|c| c == nom).unwrap_or_else(|| {
                 columns.push(nom.clone());
-                Bout::Libre(columns.len() - 1)
-            }
-        };
-        let mut bout = |composant: &TripleComponent| match composant {
-            TripleComponent::Variable(nom) => colonne(nom),
-            fixe => Bout::Fixe(component_to_term(fixe).expect("a constant has a term")),
+                columns.len() - 1
+            });
+            Bout::Variable(colonne)
         };
         let (sujet, objet) = (bout(&scan.subject), bout(&scan.object));
-        let graphes = match &scan.graph {
+        let graphes = match scan.graph.as_ref().map(bout) {
             None => Graphes::Defaut,
-            Some(TripleComponent::Variable(nom)) => match colonne(nom) {
-                Bout::Colonne(colonne) | Bout::Libre(colonne) => Graphes::Tous(colonne),
-                Bout::Fixe(_) => Graphes::Defaut,
-            },
-            Some(TripleComponent::Iri(nom)) => Graphes::Nomme(nom.clone()),
-            Some(TripleComponent::Literal(nom)) => Graphes::Nomme(value_to_string(nom)),
+            Some(Bout::Fixe(nom)) => Graphes::Nomme(term_to_string(&nom)),
+            Some(Bout::Variable(colonne)) => Graphes::Tous(colonne),
         };
         let operateur = PathScanOperator {
             store: Arc::clone(&self.store),
