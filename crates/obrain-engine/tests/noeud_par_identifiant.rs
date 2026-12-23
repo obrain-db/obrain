@@ -30,6 +30,27 @@ fn base() -> (ObrainDB, Vec<i64>) {
     (db, ids)
 }
 
+/// La même, créée sans requête : aucune date de naissance n'est alors tenue, et la visibilité se
+/// lit par un autre chemin.
+fn base_sans_transaction() -> (ObrainDB, Vec<i64>) {
+    let db = ObrainDB::new_in_memory();
+    let session = db.session();
+    let creer = |(nom, label, k): (&str, &str, i64)| {
+        let proprietes = [("nom", Value::from(nom)), ("k", Value::Int64(k))];
+        session.create_node_with_props(&[label], proprietes).0 as i64
+    };
+    let noeuds = [
+        ("a1", "A", 1),
+        ("b1", "B", 1),
+        ("a2", "A", 2),
+        ("b2", "B", 2),
+        ("a3", "A", 1),
+    ];
+    let ids = noeuds.map(creer).to_vec();
+    drop(session);
+    (db, ids)
+}
+
 fn noms(db: &ObrainDB, requete: &str) -> String {
     let rendu = db.session().execute_cypher(requete);
     let rendu = rendu.unwrap_or_else(|e| panic!("{requete}\n{e}"));
@@ -45,7 +66,20 @@ fn noms(db: &ObrainDB, requete: &str) -> String {
 
 #[test]
 fn l_etiquette_et_le_reste_du_where_se_verifient() {
+    let (db, ids) = base_sans_transaction();
+    verifier_chaque_forme(&db, &ids);
     let (db, ids) = base();
+    verifier_chaque_forme(&db, &ids);
+    // Une transaction ouverte ailleurs n'y change rien.
+    let mut autre = db.session();
+    autre.begin_transaction().unwrap();
+    autre
+        .execute_cypher("CREATE (:A {nom: 'en cours'})")
+        .unwrap();
+    verifier_chaque_forme(&db, &ids);
+}
+
+fn verifier_chaque_forme(db: &ObrainDB, ids: &[i64]) {
     let [a1, b1, a2, b2, a3] = ids[..] else {
         unreachable!()
     };
@@ -91,8 +125,16 @@ fn l_etiquette_et_le_reste_du_where_se_verifient() {
             format!("id(n) < {a2} AND id(n) < {fin} AND {a1} <= id(n)"),
             "a1 b1",
         ),
-        // Un identifiant que la base n'a jamais donné : ses 32 bits de poids faible n'en
-        // désignent pas un autre.
+        // La base réserve les identifiants par blocs : celui que personne n'a pris n'est pas un
+        // nœud sans propriété.
+        ("(n)", format!("id(n) = {fin}"), ""),
+        ("(n)", format!("id(n) IN [{}, {b1}, {fin}]", fin + 40), "b1"),
+        (
+            "(n)",
+            format!("id(n) >= {b2} AND id(n) < {}", fin + 2000),
+            "a3 b2",
+        ),
+        // Au-delà de ce qu'elle a réservé, ses 32 bits de poids faible n'en désignent pas un autre.
         ("(n)", format!("id(n) = {au_dela}"), ""),
         ("(n)", format!("id(n) IN [{au_dela}, {b1}]"), "b1"),
         (
@@ -109,21 +151,21 @@ fn l_etiquette_et_le_reste_du_where_se_verifient() {
         ("(n)", format!("id(n) > {} AND id(n) < {fin}", i64::MAX), ""),
     ] {
         let requete = format!("MATCH {motif} WHERE {conditions} RETURN n.nom");
-        assert_eq!(noms(&db, &requete), attendus, "{requete}");
+        assert_eq!(noms(db, &requete), attendus, "{requete}");
     }
     // Donné par la ligne d'avant, il suit les mêmes règles.
     for (motif, attendus) in [("(n)", "a1 b1 b1"), ("(n:B)", "b1 b1"), ("(n {k: 2})", "")] {
         let requete = format!(
-            "UNWIND [{a1}, {b1}, {b1}.0, {au_dela}, {b1}.5, -1, null, 'x'] AS i \
+            "UNWIND [{a1}, {b1}, {b1}.0, {fin}, {au_dela}, {b1}.5, -1, null, 'x'] AS i \
              MATCH {motif} WHERE id(n) = i RETURN n.nom"
         );
-        assert_eq!(noms(&db, &requete), attendus, "{requete}");
+        assert_eq!(noms(db, &requete), attendus, "{requete}");
     }
     let requete = format!(
-        "UNWIND [[{b1}, {a1}, {b1}, {au_dela}], [], null, [{b2}]] AS i \
+        "UNWIND [[{b1}, {a1}, {b1}, {fin}, {au_dela}], [], null, [{b2}]] AS i \
          MATCH (n:B) WHERE id(n) IN i RETURN n.nom"
     );
-    assert_eq!(noms(&db, &requete), "b1 b2", "{requete}");
+    assert_eq!(noms(db, &requete), "b1 b2", "{requete}");
 }
 
 #[test]

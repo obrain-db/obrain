@@ -278,9 +278,8 @@ impl super::Planner {
         //
         // soit un produit O(E)×O(E) avant de garder 19 968 lignes. En poussant le
         // prédicat dans chaque côté qui porte ses variables, chaque côté devient
-        // un motif À CIBLE CONTRAINTE — donc le retournement ci-dessus s'y
-        // applique, et les deux côtés partent de la GRAINE au lieu de tout
-        // balayer.
+        // un motif À CIBLE CONTRAINTE, que `ancrage` sait faire partir de cette
+        // cible : les deux côtés partent de la GRAINE au lieu de tout balayer.
         if let LogicalOperator::Join(_) = filter.input.as_ref()
             && let Some(result) = self.plan_filtre_pousse_dans_jointure(filter)?
         {

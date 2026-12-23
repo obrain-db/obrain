@@ -15,16 +15,19 @@
 //! Il réécrit le côté droit en sous-plan CORRÉLÉ : la variable liée arrive par
 //! un `ParameterScan` (une ligne par ligne de gauche) et le motif s'étend depuis
 //! elle. L'exécution est un `Apply` optionnel : une ligne de gauche sans
-//! correspondance sort complétée de NULL, comme la jointure externe.
+//! correspondance sort complétée de NULL, comme la jointure externe. Les
+//! sous-requêtes d'un `WHERE` et les motifs que [`super::ancrage`] fait partir
+//! d'un autre nœud passent par la même réécriture, `reancrer`.
 //!
-//! Deux formes sont réécrites, toutes deux sur une colonne vertébrale
-//! `Expand`/`Filter` posée sur un unique `NodeScan` :
+//! Le motif est une colonne vertébrale `Expand`/`Filter` posée sur un unique
+//! `NodeScan`. Il part d'un nœud que la gauche lie :
 //!
-//! - **ancrée au départ** : la variable du `NodeScan` est liée à gauche. Le
-//!   scan devient le `ParameterScan`, le reste du motif ne bouge pas ;
-//! - **ancrée à l'arrivée** : seul le dernier nœud d'un chemin de sauts simples
-//!   est lié. Le chemin est RETOURNÉ : on part de l'arrivée, chaque saut change
-//!   de sens, et chaque filtre du motif se pose dès que ses variables sont liées.
+//! - **le départ écrit** : le scan devient le `ParameterScan`, le reste du motif
+//!   ne bouge pas ;
+//! - **un autre nœud** : les sauts qui mènent de lui au départ écrit sont
+//!   RETOURNÉS, les autres gardent leur sens, et chaque filtre du motif se pose
+//!   dès que ses variables sont liées. Un chemin nommé et une liste de relations
+//!   se lisent depuis le départ : leur saut ne se retourne pas.
 //!
 //! Toute autre variable de nœud déjà liée est RENOMMÉE dans le sous-plan puis
 //! ramenée à la valeur de gauche par une égalité d'identifiants : c'est la clé
@@ -35,18 +38,18 @@
 //! Partir de la variable liée n'est pas toujours le petit côté. Deux cas
 //! mesurés gardent la jointure par hachage :
 //!
-//! - le départ du motif porte sa propre ancre sélective (`(g {name: 'x'})…(p)`
-//!   avec `p` lié) : la jointure part déjà de `g`, et retourner le chemin ferait
-//!   parcourir tout le voisinage de `p` — 107 ms contre 0,09 ms à 32 000
-//!   fichiers ;
+//! - le motif, joué seul, part d'un nœud que la requête désigne et lit moins
+//!   (`(g {name: 'x'})…(p)` avec `p` lié) : partir de `p` ferait parcourir tout
+//!   son voisinage — 107 ms contre 0,09 ms à 32 000 fichiers. L'inverse arrive
+//!   aussi, quand c'est `g` qui a le grand voisinage : [`super::ancrage`]
+//!   compare ce que lit chaque départ ;
 //! - la gauche n'a pas d'ancre (`MATCH (n:L) OPTIONAL MATCH (n)-->(m)`) :
 //!   rejouer le sous-plan coûte par LIGNE de gauche, quand la jointure balaie
 //!   une fois puis sonde. À 96 000 lignes de gauche, 427 ms contre 322 ms
 //!   (minima de cinq tours) ; sur une gauche plus large que le scan évité,
 //!   l'écart grandit avec elle. Le planificateur ne prend donc le plan corrélé
-//!   que si la gauche part d'un scan fixé par une égalité
-//!   ([`gauche_ancree`]) : une gauche de taille inconnue garde le plan
-//!   d'aujourd'hui.
+//!   que si la gauche part d'un petit nombre de lignes que le plan montre
+//!   ([`lignes_d_ancrage`]) : une gauche de taille inconnue garde la jointure.
 //!
 //! Toute forme non couverte rend un REFUS nommé et la jointure externe par
 //! hachage reste en place : perdre l'accélération est permis, changer la
@@ -101,8 +104,8 @@ fn a_le_label(variable: &str, label: &str) -> LogicalExpression {
 }
 
 /// `id(fraiche) = id(liee)` : l'égalité d'identifiants qui tient lieu de clé de
-/// jointure. Voir `reecrire_exists_correle` pour la raison de préférer `id(..)`
-/// à l'égalité de variables.
+/// jointure. Pas `fraiche = liee`, qui déclencherait l'expansion guidée par la
+/// cible, coûteuse depuis un nœud très relié.
 fn meme_noeud(fraiche: &str, liee: &str) -> LogicalExpression {
     let id = |nom: &str| LogicalExpression::FunctionCall {
         name: "id".to_string(),

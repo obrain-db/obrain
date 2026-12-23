@@ -8449,7 +8449,9 @@ impl SubstrateStore {
         if id.0 == 0 || id.0 >= u64::from(self.next_node_id.load(Ordering::Acquire)) {
             return None;
         }
-        let rec = self.writer.read_node(id.0 as u32).ok().flatten()?;
+        // Un trou n'est pas un noeud mort : personne n'y a jamais vecu.
+        let rec =
+            (self.writer.read_node(id.0 as u32).ok().flatten()).filter(NodeRecord::is_allocated)?;
         NOEUDS_HYDRATES.with(|c| c.set(c.get() + 1));
         let mut n = Node::new(id);
         n.labels = self.resolve_node_labels_from_bitset(rec.label_bitset);
@@ -8478,16 +8480,18 @@ impl SubstrateStore {
     /// suppriment en masse, c'etait la moitie du cout que je m'appretais a
     /// ajouter.
     fn deces_noeud(&self, id: NodeId) -> Option<u64> {
+        self.deces_si(id, || {
+            let rec = self.writer.read_node(id.0 as u32).ok().flatten();
+            rec.is_some_and(|r| r.is_tombstoned())
+        })
+    }
+
+    /// [`Self::deces_noeud`], pour qui sait deja si le slot porte le tombstone.
+    fn deces_si(&self, id: NodeId, mort: impl FnOnce() -> bool) -> Option<u64> {
         if let Some(e) = self.deces_noeuds.get(&id) {
             return Some(*e.value());
         }
-        let mort = self
-            .writer
-            .read_node(id.0 as u32)
-            .ok()
-            .flatten()
-            .is_some_and(|r| r.is_tombstoned());
-        mort.then_some(0)
+        mort().then_some(0)
     }
 
     fn deces_arete(&self, id: EdgeId) -> Option<u64> {
@@ -8551,22 +8555,28 @@ impl SubstrateStore {
     /// lot ci-dessus, les surcharges unitaires) qui amortissent le test
     /// `visibilite_triviale` sur tout un lot ou le paient une fois par noeud.
     fn noeud_visible_pour(&self, id: NodeId, epoque: u64, tx: Option<u64>) -> bool {
-        // Un identifiant que la base n'a jamais donné n'est mort à aucune date : il passait
-        // pour vivant.
-        if !self.est_alloue(id) {
-            return false;
-        }
         if let Some(proprietaire) = self.en_attente_noeuds.get(&id)
             && tx != Some(*proprietaire.value())
         {
             return false;
         }
+        // Un trou, identifiant réservé qu'aucun nœud n'a pris, n'est mort à aucune date : il
+        // passait pour vivant.
+        if !self.est_reserve(id) {
+            return false;
+        }
+        let Ok(Some(rec)) = self.writer.read_node(id.0 as u32) else {
+            return false;
+        };
         // (jalon 3) Le tenant N'A PAS de chemin rapide : il se teste aussi
         // sur la voie MVCC complete, par LE meme predicat que les scans
         // (`tenant::visible`). Sans ce test, les trois sites de
         // `visibilite_triviale` auraient rendu des verdicts differents pour
         // le meme (noeud, portee) selon que des cartes MVCC sont peuplees.
-        self.noeud_vivant_a(id, epoque) && self.tenant_visible_disque(id)
+        let naissance = self.naissances_noeuds.get(&id).map_or(0, |e| *e.value());
+        rec.is_allocated()
+            && Self::vivante_a(naissance, self.deces_si(id, || rec.is_tombstoned()), epoque)
+            && tenant::visible(rec.tenant_id, self.portee_tenant())
     }
 
     // ── (jalon 3) LE PRINCIPAL COTE SUBSTRAT ──────────────────────────────
@@ -20874,8 +20884,9 @@ impl SubstrateStore {
         self.writer.rafraichir_zone_noeuds().is_ok()
     }
 
-    /// La base a-t-elle donné cet identifiant à un nœud, vivant ou mort ?
-    fn est_alloue(&self, id: NodeId) -> bool {
+    /// Cet identifiant est-il dans la plage que la base a réservée ? Un nœud ne l'a pas forcément
+    /// pris : elle réserve par blocs.
+    fn est_reserve(&self, id: NodeId) -> bool {
         // Slot 0 is reserved; ids above the high-water mark are unallocated.
         // (MP-3c) `id` au-delà de NOTRE miroir : soit réellement inalloué, soit
         // réservé par un PAIR depuis notre ouverture (notre projection de zone
@@ -20888,7 +20899,7 @@ impl SubstrateStore {
     }
 
     fn is_live_on_disk(&self, id: NodeId) -> bool {
-        if !self.est_alloue(id) {
+        if !self.est_reserve(id) {
             return false;
         }
         // (jalon 3) « Vivant » au sens des chemins de LECTURE = vivant ET
@@ -44237,6 +44248,55 @@ mod tests {
                 "clé non demandée rendue par le lot sélectif : {m:?}"
             );
             assert_eq!(m.len(), 1, "le lot sélectif rend plus que demandé : {m:?}");
+        }
+    }
+
+    /// La base réserve les identifiants par blocs. Celui qu'aucun nœud n'a pris n'est ni vivant
+    /// ni mort : dès qu'une date de naissance était tenue, il passait pour un nœud sans propriété.
+    /// Et ses 32 bits de poids faible ne désignent pas un autre nœud.
+    #[test]
+    fn un_identifiant_qu_aucun_noeud_n_a_pris_n_existe_a_aucune_epoque() {
+        let (_td, s) = store();
+        let vivant = s.create_node(&["Doc"]);
+        let mort = s.create_node(&["Doc"]);
+        let trou = NodeId(mort.0 + 40);
+        let absents = [
+            trou,
+            NodeId(1 << 20),
+            NodeId((1 << 32) + vivant.0),
+            NodeId(0),
+        ];
+        assert!(s.est_reserve(trou), "sinon ce test ne dit rien du bloc");
+
+        let tx = TransactionId(41);
+        let verifier = |epoque: u64, attendus: &[NodeId]| {
+            let e = EpochId(epoque);
+            let tous = [&[vivant, mort][..], &absents].concat();
+            let gardes = |garde: &dyn Fn(NodeId) -> bool| -> Vec<NodeId> {
+                tous.iter().copied().filter(|id| garde(*id)).collect()
+            };
+            assert_eq!(gardes(&|id| s.is_node_visible_at_epoch(id, e)), attendus);
+            assert_eq!(
+                gardes(&|id| s.is_node_visible_versioned(id, e, tx)),
+                attendus
+            );
+            assert_eq!(gardes(&|id| s.get_node_at_epoch(id, e).is_some()), attendus);
+            assert_eq!(s.filter_visible_node_ids(&tous, e), attendus);
+        };
+        assert!(s.visibilite_triviale());
+        verifier(0, &[vivant, mort]);
+
+        s.sync_epoch(EpochId(5));
+        let en_attente = s.create_node_versioned(&["Doc"], EpochId(5), tx);
+        s.sync_epoch(EpochId(7));
+        assert!(s.delete_node(mort));
+        assert!(!s.visibilite_triviale());
+        verifier(6, &[vivant, mort]);
+        verifier(7, &[vivant]);
+        let vu_par = |tx| s.is_node_visible_versioned(en_attente, EpochId(7), tx);
+        assert!(vu_par(tx) && !vu_par(TransactionId(99)));
+        for absent in absents {
+            assert_eq!(s.get_node_history(absent).len(), 0, "{absent:?}");
         }
     }
 
