@@ -8,7 +8,7 @@ use std::hash::{BuildHasher, RandomState};
 use arcstr::ArcStr;
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry;
-use obrain_common::types::{LogicalType, Value};
+use obrain_common::types::{HashableValue, LogicalType, Value};
 
 use super::{Operator, OperatorResult};
 use crate::execution::DataChunk;
@@ -38,11 +38,13 @@ enum KeyPart {
     /// vague 3 comme le poste dominant du DISTINCT sur colonnes chaîne
     /// (banc_comparateurs, 100k lignes). Mêmes Eq/Hash (par contenu).
     String(ArcStr),
-    /// `ZonedDatetime` par son instant UTC (microsecondes) : deux écritures
-    /// du même instant (`…02:00+02:00`, `…00:00Z`) sont UNE valeur, comme
-    /// le disent `ZonedDatetime::eq` et `value_cmp::egalite_structurelle`
-    /// (obrain#183 : `datetime()` rend désormais une valeur zonée).
-    ZonedInstant(i64),
+    /// Toute autre valeur (liste, carte, chemin, vecteur, date…), comparée par son
+    /// contenu. Elle l'était par son texte de débogage, qui abrège les chemins, les
+    /// vecteurs et les octets : `DISTINCT` perdait des lignes (obrain#542).
+    ///
+    /// Un instant zoné vaut par son instant UTC : `…02:00+02:00` et `…00:00Z` sont une
+    /// valeur (obrain#183).
+    Valeur(HashableValue),
 }
 
 impl RowKey {
@@ -61,10 +63,7 @@ impl RowKey {
                         Value::Int64(i) => KeyPart::Int64(i, nature),
                         Value::Float64(f) => KeyPart::Float64Bits(f.to_bits()),
                         Value::String(s) => KeyPart::String(s.clone()),
-                        Value::ZonedDatetime(z) => {
-                            KeyPart::ZonedInstant(z.as_timestamp().as_micros())
-                        }
-                        _ => KeyPart::String(ArcStr::from(format!("{v:?}"))),
+                        autre => KeyPart::Valeur(HashableValue::new(autre)),
                     })
             })
             .collect();

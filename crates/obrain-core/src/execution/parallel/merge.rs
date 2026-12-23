@@ -6,7 +6,7 @@
 use crate::execution::chunk::DataChunk;
 use crate::execution::operators::OperatorError;
 use crate::execution::vector::ValueVector;
-use obrain_common::types::Value;
+use obrain_common::types::{HashableValue, Value};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
@@ -498,7 +498,7 @@ fn hash_row(row: &[Value]) -> u64 {
             Value::Int64(i) => i.hash(&mut hasher),
             Value::Float64(f) => f.to_bits().hash(&mut hasher),
             Value::String(s) => s.hash(&mut hasher),
-            _ => 0u8.hash(&mut hasher),
+            autre => HashableValue::from(autre).hash(&mut hasher),
         }
     }
     hasher.finish()
@@ -638,21 +638,17 @@ mod tests {
         assert_eq!(total_rows, 4); // 1, 2, 3, 4 (no duplicates)
     }
 
+    /// Les lignes ne se comparent que par ce nombre : deux listes différentes doivent en
+    /// avoir deux (obrain#542).
     #[test]
     fn test_hash_row_with_non_primitive_values() {
-        // Exercises the catch-all branch in hash_row for non-primitive Value types
-        let row1 = vec![Value::List(vec![Value::Int64(1)].into())];
-        let row2 = vec![Value::List(vec![Value::Int64(2)].into())];
-        let row3 = vec![Value::Bytes(vec![1, 2, 3].into())];
+        let liste = |n| vec![Value::List(vec![Value::Int64(n)].into())];
+        let octets = |o: u8| vec![Value::Bytes(vec![1, 2, o].into())];
 
-        // The catch-all hashes all non-primitive types to the same bucket (0u8)
-        let h1 = hash_row(&row1);
-        let h2 = hash_row(&row2);
-        let h3 = hash_row(&row3);
-
-        // All non-primitive types hash identically via the catch-all
-        assert_eq!(h1, h2);
-        assert_eq!(h2, h3);
+        assert_eq!(hash_row(&liste(1)), hash_row(&liste(1)));
+        assert_ne!(hash_row(&liste(1)), hash_row(&liste(2)));
+        assert_ne!(hash_row(&octets(3)), hash_row(&octets(4)));
+        assert_ne!(hash_row(&liste(1)), hash_row(&octets(3)));
     }
 
     #[test]

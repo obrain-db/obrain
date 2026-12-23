@@ -1,9 +1,10 @@
 //! Shared accumulator types for both pull-based and push-based aggregate operators.
 //!
-//! Provides the canonical definitions of [`AggregateFunction`], [`AggregateExpr`],
-//! and [`HashableValue`] used by both `aggregate.rs` (pull) and `push/aggregate.rs`.
+//! Provides the canonical definitions of [`AggregateFunction`] and [`AggregateExpr`] used by
+//! both `aggregate.rs` (pull) and `push/aggregate.rs`.
 
-use obrain_common::types::Value;
+/// What `DISTINCT` compares: a value by its content, not by an abridged text (obrain#542).
+pub use obrain_common::types::HashableValue;
 
 /// Aggregation function types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,46 +276,5 @@ impl AggregateExpr {
     pub fn with_alias(mut self, alias: impl Into<String>) -> Self {
         self.alias = Some(alias.into());
         self
-    }
-}
-
-/// A wrapper for [`Value`] that can be hashed (for DISTINCT tracking).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum HashableValue {
-    /// Null value.
-    Null,
-    /// Boolean value.
-    Bool(bool),
-    /// Integer value.
-    Int64(i64),
-    /// Float as raw bits (for deterministic hashing).
-    Float64Bits(u64),
-    /// String value.
-    String(String),
-    /// Zoned datetime, keyed by its UTC instant (microseconds) only: two
-    /// writings of the same instant (`…02:00+02:00`, `…00:00Z`) are one
-    /// value, as `ZonedDatetime`'s own `Eq` / `Hash` say.
-    ZonedInstant(i64),
-    /// Fallback for other types (uses Debug representation).
-    Other(String),
-}
-
-impl From<&Value> for HashableValue {
-    fn from(v: &Value) -> Self {
-        match v {
-            Value::Null => HashableValue::Null,
-            Value::Bool(b) => HashableValue::Bool(*b),
-            Value::Int64(i) => HashableValue::Int64(*i),
-            Value::Float64(f) => HashableValue::Float64Bits(f.to_bits()),
-            Value::String(s) => HashableValue::String(s.to_string()),
-            Value::ZonedDatetime(z) => HashableValue::ZonedInstant(z.as_timestamp().as_micros()),
-            other => HashableValue::Other(format!("{other:?}")),
-        }
-    }
-}
-
-impl From<Value> for HashableValue {
-    fn from(v: Value) -> Self {
-        Self::from(&v)
     }
 }

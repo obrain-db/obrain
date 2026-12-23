@@ -5,7 +5,7 @@ use crate::execution::operators::OperatorError;
 use crate::execution::pipeline::{ChunkSizeHint, PushOperator, Sink};
 use crate::execution::selection::SelectionVector;
 use crate::execution::vector::ValueVector;
-use obrain_common::types::Value;
+use obrain_common::types::{HashableValue, Value};
 use std::collections::HashSet;
 
 /// Hash key for distinct tracking.
@@ -50,7 +50,7 @@ fn hash_value(value: &Value) -> u64 {
         Value::Int64(i) => i.hash(&mut hasher),
         Value::Float64(f) => f.to_bits().hash(&mut hasher),
         Value::String(s) => s.hash(&mut hasher),
-        _ => 0u8.hash(&mut hasher),
+        autre => HashableValue::from(autre).hash(&mut hasher),
     }
     hasher.finish()
 }
@@ -273,6 +273,20 @@ mod tests {
 
         assert_eq!(sink.row_count(), 5);
         assert_eq!(distinct.unique_count(), 5);
+    }
+
+    /// Une date, une liste… se comparent par leur contenu (obrain#542).
+    #[test]
+    fn test_distinct_on_composite_values() {
+        let liste = |n| Value::List(vec![Value::Int64(n)].into());
+        let colonne = ValueVector::from_values(&[liste(1), liste(2), liste(1)]);
+        let mut distinct = DistinctPushOperator::new();
+        let mut sink = CollectorSink::new();
+        distinct
+            .push(DataChunk::new(vec![colonne]), &mut sink)
+            .unwrap();
+        distinct.finalize(&mut sink).unwrap();
+        assert_eq!(sink.row_count(), 2);
     }
 
     #[test]

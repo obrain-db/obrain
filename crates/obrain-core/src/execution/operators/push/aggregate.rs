@@ -7,7 +7,7 @@ use crate::execution::pipeline::{ChunkSizeHint, PushOperator, Sink};
 #[cfg(feature = "spill")]
 use crate::execution::spill::{PartitionedState, SpillManager};
 use crate::execution::vector::ValueVector;
-use obrain_common::types::Value;
+use obrain_common::types::{HashableValue, Value};
 use std::collections::HashMap;
 #[cfg(feature = "spill")]
 use std::io::{Read, Write};
@@ -146,7 +146,7 @@ fn hash_value(value: &Value) -> u64 {
         Value::Int64(i) => i.hash(&mut hasher),
         Value::Float64(f) => f.to_bits().hash(&mut hasher),
         Value::String(s) => s.hash(&mut hasher),
-        _ => 0u8.hash(&mut hasher),
+        autre => HashableValue::from(autre).hash(&mut hasher),
     }
     hasher.finish()
 }
@@ -814,6 +814,23 @@ mod tests {
 
         let chunks = sink.into_chunks();
         assert_eq!(chunks[0].len(), 2); // 2 groups
+    }
+
+    /// Une liste, une date… font un groupe par contenu (obrain#542).
+    #[test]
+    fn test_group_by_composite_values() {
+        let liste = |n| Value::List(vec![Value::Int64(n)].into());
+        let colonne = ValueVector::from_values(&[liste(1), liste(2), liste(1)]);
+        let mut agg = AggregatePushOperator::new(vec![0], vec![AggregateExpr::count_star()]);
+        let mut sink = CollectorSink::new();
+        agg.push(DataChunk::new(vec![colonne]), &mut sink).unwrap();
+        agg.finalize(&mut sink).unwrap();
+
+        let comptes = sink.into_chunks();
+        let comptes = comptes[0].column(1).unwrap();
+        let mut comptes = [comptes.get_value(0), comptes.get_value(1)];
+        comptes.sort_by_key(|n| n.as_ref().and_then(Value::as_int64));
+        assert_eq!(comptes, [Some(Value::Int64(1)), Some(Value::Int64(2))]);
     }
 
     #[test]
