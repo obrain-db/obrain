@@ -125,10 +125,22 @@ fn filtrer(predicate: LogicalExpression, input: LogicalOperator) -> LogicalOpera
 }
 
 /// Nom frais d'une variable liée autre que l'ancre, consigné dans `renommees`.
-fn frais(nom: &str, renommees: &mut Vec<String>) -> String {
-    let nom = format!("{nom}__opt{}", renommees.len() + 1);
-    renommees.push(nom.clone());
-    nom
+///
+/// Le nom ne doit être celui d'aucune variable de l'utilisateur : `pris` réunit les
+/// colonnes de gauche, ce que le motif produit, les alias de chemin et leurs
+/// colonnes cachées. Le premier suffixe libre est retenu, et réservé.
+fn frais(nom: &str, renommees: &mut Vec<String>, pris: &mut HashSet<String>) -> String {
+    let mut k = renommees.len() + 1;
+    let candidat = loop {
+        let c = format!("{nom}__opt{k}");
+        if !pris.contains(&c) {
+            break c;
+        }
+        k += 1;
+    };
+    pris.insert(candidat.clone());
+    renommees.push(candidat.clone());
+    candidat
 }
 
 /// Les conjoints d'un prédicat (`a AND b AND c` → `[a, b, c]`).
@@ -338,6 +350,16 @@ impl super::Planner {
         }
 
         let mut renommees: Vec<String> = Vec::new();
+        // Noms réservés : tout ce qu'un nom frais ne doit pas recouvrir.
+        let mut pris: HashSet<String> = gauche.iter().map(|v| (*v).to_owned()).collect();
+        pris.extend(produites.iter().cloned());
+        for e in &sauts {
+            if let Some(alias) = &e.path_alias {
+                for prefixe in ["", "_path_length_", "_path_nodes_", "_path_edges_"] {
+                    pris.insert(format!("{prefixe}{alias}"));
+                }
+            }
+        }
 
         if ancree_au_depart {
             // ── Ancrée au départ : le scan devient le ParameterScan.
@@ -354,7 +376,7 @@ impl super::Planner {
                     Etage::Saut(e) => {
                         let lie = liees.contains(&e.to_variable);
                         let cible = if lie {
-                            frais(&e.to_variable, &mut renommees)
+                            frais(&e.to_variable, &mut renommees, &mut pris)
                         } else {
                             e.to_variable.clone()
                         };
@@ -451,7 +473,7 @@ impl super::Planner {
             // déjà atteint, et on rejoint `from` par le sens opposé.
             let lie = liees.contains(&e.from_variable);
             let cible = if lie {
-                frais(&e.from_variable, &mut renommees)
+                frais(&e.from_variable, &mut renommees, &mut pris)
             } else {
                 e.from_variable.clone()
             };
@@ -1020,5 +1042,76 @@ mod tests {
             ExpandDirection::Outgoing
         );
         assert_eq!(sens_inverse(ExpandDirection::Both), ExpandDirection::Both);
+    }
+    /// Revue #508 : un nom « frais » ne doit entrer en collision avec aucun nom
+    /// du motif ni de la gauche. Les attendus ci-dessous sont écrits à la main ;
+    /// `b__opt1` appartient à l'utilisateur, le nom frais de `b` est donc `__opt2`.
+    #[test]
+    fn un_noeud_du_motif_nomme_comme_un_nom_frais_n_est_pas_ecrase() {
+        // MATCH (a)-[:T]->(b) OPTIONAL MATCH (a)-[:T]->(b)-[:T]->(b__opt1)
+        let droite = saut(
+            "b",
+            "b__opt1",
+            None,
+            ExpandDirection::Outgoing,
+            saut("a", "b", None, ExpandDirection::Outgoing, scan("a", None)),
+        );
+        let c = reancrer(&droite, &["a", "b"]).unwrap();
+        assert_eq!(
+            forme(&c.sous_plan),
+            "b->b__opt1 > meme(b,b__opt2) > a->b__opt2 > Param[a,b]"
+        );
+        assert_eq!(c.renommees, vec!["b__opt2"]);
+        assert!(!c.renommees.contains(&"b__opt1".to_string()));
+    }
+
+    #[test]
+    fn une_arete_nommee_comme_un_nom_frais_n_est_pas_ecrasee() {
+        let droite = saut(
+            "a",
+            "b",
+            Some("b__opt1"),
+            ExpandDirection::Outgoing,
+            scan("a", None),
+        );
+        let c = reancrer(&droite, &["a", "b"]).unwrap();
+        assert_eq!(c.renommees, vec!["b__opt2"]);
+    }
+
+    #[test]
+    fn un_alias_de_chemin_nomme_comme_un_nom_frais_n_est_pas_ecrase() {
+        let mut droite = saut("a", "b", None, ExpandDirection::Outgoing, scan("a", None));
+        if let LogicalOperator::Expand(e) = &mut droite {
+            e.path_alias = Some("b__opt1".into());
+        }
+        let c = reancrer(&droite, &["a", "b"]).unwrap();
+        assert_eq!(c.renommees, vec!["b__opt2"]);
+    }
+
+    #[test]
+    fn une_colonne_de_gauche_nommee_comme_un_nom_frais_n_est_pas_ecrasee() {
+        let droite = saut("a", "b", None, ExpandDirection::Outgoing, scan("a", None));
+        let c = reancrer(&droite, &["a", "b", "b__opt1"]).unwrap();
+        assert_eq!(c.renommees, vec!["b__opt2"]);
+    }
+
+    #[test]
+    fn le_retournement_reserve_aussi_ses_noms_frais() {
+        // (m__opt1)-[:T]->(m)-[:T]->(z), m et z liés : `m__opt1` est le départ libre.
+        let droite = saut(
+            "m",
+            "z",
+            None,
+            ExpandDirection::Outgoing,
+            saut(
+                "m__opt1",
+                "m",
+                None,
+                ExpandDirection::Outgoing,
+                scan("m__opt1", None),
+            ),
+        );
+        let c = reancrer(&droite, &["m", "z"]).unwrap();
+        assert_eq!(c.renommees, vec!["m__opt2"]);
     }
 }

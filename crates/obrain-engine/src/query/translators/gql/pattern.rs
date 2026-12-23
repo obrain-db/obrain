@@ -423,7 +423,9 @@ impl GqlTranslator {
                         });
                     }
 
-                    // Create edges and target nodes
+                    // Create edges and target nodes. Chaque relation part de l'arrivée de
+                    // la précédente, pas du départ du chemin (obrain#526).
+                    let mut depart = source_var;
                     for (edge_idx, edge) in path.edges.iter().enumerate() {
                         // Aretes inter-bases (V1) : cible = ref(...) —
                         // l'arete vit dans la base courante, la cible est
@@ -456,7 +458,7 @@ impl GqlTranslator {
                                 ))
                             })?;
                             plan = LogicalOperator::CreateExternalEdge(CreateExternalEdgeOp {
-                                from_variable: source_var.clone(),
+                                from_variable: depart.clone(),
                                 edge_type,
                                 to_host: reference.host.clone(),
                                 to_store: reference.store.clone(),
@@ -500,16 +502,10 @@ impl GqlTranslator {
 
                         // Determine direction
                         let (from_var, to_var) = match edge.direction {
-                            ast::EdgeDirection::Outgoing => (source_var.clone(), target_var),
-                            ast::EdgeDirection::Incoming => {
-                                let tv = edge
-                                    .target
-                                    .variable
-                                    .clone()
-                                    .unwrap_or_else(|| format!("_anon_{}", rand_id()));
-                                (tv, source_var.clone())
+                            ast::EdgeDirection::Incoming => (target_var.clone(), depart),
+                            ast::EdgeDirection::Outgoing | ast::EdgeDirection::Undirected => {
+                                (depart, target_var.clone())
                             }
-                            ast::EdgeDirection::Undirected => (source_var.clone(), target_var),
                         };
 
                         plan = LogicalOperator::CreateEdge(CreateEdgeOp {
@@ -520,6 +516,7 @@ impl GqlTranslator {
                             properties: edge_props,
                             input: Box::new(plan),
                         });
+                        depart = target_var;
                     }
                 }
                 ast::Pattern::Quantified { .. }
