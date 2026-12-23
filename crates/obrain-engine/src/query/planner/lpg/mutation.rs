@@ -56,14 +56,7 @@ impl super::Planner {
         columns.push(create.variable.clone());
 
         // Convert properties: resolve variables/property access from input columns
-        let properties: Vec<(String, PropertySource)> = create
-            .properties
-            .iter()
-            .map(|(name, expr)| {
-                let source = self.expression_to_property_source(expr, &columns)?;
-                Ok((name.clone(), source))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let properties = self.property_sources(&create.properties, &columns)?;
 
         let output_schema = self.derive_schema_from_columns(&columns);
 
@@ -127,14 +120,7 @@ impl super::Planner {
         });
 
         // Convert properties: resolve variables/property access from input columns
-        let properties: Vec<(String, PropertySource)> = create
-            .properties
-            .iter()
-            .map(|(name, expr)| {
-                let source = self.expression_to_property_source(expr, &columns)?;
-                Ok((name.clone(), source))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let properties = self.property_sources(&create.properties, &columns)?;
 
         let output_schema = self.derive_schema_from_columns(&columns);
 
@@ -653,56 +639,13 @@ impl super::Planner {
         };
 
         // Convert match properties to PropertySource (supports both constants and variables)
-        let match_properties: Vec<(String, PropertySource)> = merge
-            .match_properties
-            .iter()
-            .map(|(name, expr)| {
-                let source = self
-                    .expression_to_property_source(expr, &columns)
-                    .unwrap_or_else(|_| {
-                        // Fallback: try constant folding for complex expressions
-                        Self::try_fold_expression(expr).map_or(
-                            PropertySource::Constant(Value::Null),
-                            PropertySource::Constant,
-                        )
-                    });
-                (name.clone(), source)
-            })
-            .collect();
+        let match_properties = self.property_sources(&merge.match_properties, &columns)?;
 
         // Convert ON CREATE properties
-        let on_create_properties: Vec<(String, PropertySource)> = merge
-            .on_create
-            .iter()
-            .map(|(name, expr)| {
-                let source = self
-                    .expression_to_property_source(expr, &columns)
-                    .unwrap_or_else(|_| {
-                        Self::try_fold_expression(expr).map_or(
-                            PropertySource::Constant(Value::Null),
-                            PropertySource::Constant,
-                        )
-                    });
-                (name.clone(), source)
-            })
-            .collect();
+        let on_create_properties = self.property_sources(&merge.on_create, &columns)?;
 
         // Convert ON MATCH properties
-        let on_match_properties: Vec<(String, PropertySource)> = merge
-            .on_match
-            .iter()
-            .map(|(name, expr)| {
-                let source = self
-                    .expression_to_property_source(expr, &columns)
-                    .unwrap_or_else(|_| {
-                        Self::try_fold_expression(expr).map_or(
-                            PropertySource::Constant(Value::Null),
-                            PropertySource::Constant,
-                        )
-                    });
-                (name.clone(), source)
-            })
-            .collect();
+        let on_match_properties = self.property_sources(&merge.on_match, &columns)?;
 
         // Detect if the merge variable is already bound from the input.
         // If so, record its column index for NULL-reference checking at runtime.
@@ -774,53 +717,11 @@ impl super::Planner {
             })?;
 
         // Convert match properties to PropertySource (supports variables from input)
-        let match_properties: Vec<(String, PropertySource)> = merge_rel
-            .match_properties
-            .iter()
-            .map(|(name, expr)| {
-                let source = self
-                    .expression_to_property_source(expr, &columns)
-                    .unwrap_or_else(|_| {
-                        Self::try_fold_expression(expr).map_or(
-                            PropertySource::Constant(Value::Null),
-                            PropertySource::Constant,
-                        )
-                    });
-                (name.clone(), source)
-            })
-            .collect();
+        let match_properties = self.property_sources(&merge_rel.match_properties, &columns)?;
 
-        let on_create_properties: Vec<(String, PropertySource)> = merge_rel
-            .on_create
-            .iter()
-            .map(|(name, expr)| {
-                let source = self
-                    .expression_to_property_source(expr, &columns)
-                    .unwrap_or_else(|_| {
-                        Self::try_fold_expression(expr).map_or(
-                            PropertySource::Constant(Value::Null),
-                            PropertySource::Constant,
-                        )
-                    });
-                (name.clone(), source)
-            })
-            .collect();
+        let on_create_properties = self.property_sources(&merge_rel.on_create, &columns)?;
 
-        let on_match_properties: Vec<(String, PropertySource)> = merge_rel
-            .on_match
-            .iter()
-            .map(|(name, expr)| {
-                let source = self
-                    .expression_to_property_source(expr, &columns)
-                    .unwrap_or_else(|_| {
-                        Self::try_fold_expression(expr).map_or(
-                            PropertySource::Constant(Value::Null),
-                            PropertySource::Constant,
-                        )
-                    });
-                (name.clone(), source)
-            })
-            .collect();
+        let on_match_properties = self.property_sources(&merge_rel.on_match, &columns)?;
 
         // Add the edge variable to output columns and track it as an edge
         let edge_output_column = columns.len();
@@ -1574,6 +1475,22 @@ impl super::Planner {
         };
 
         Ok((operator, output_columns))
+    }
+
+    /// Les sources des propriétés d'une écriture, sur les colonnes `columns`.
+    fn property_sources(
+        &self,
+        properties: &[(String, LogicalExpression)],
+        columns: &[String],
+    ) -> Result<Vec<(String, PropertySource)>> {
+        (properties.iter())
+            .map(|(name, expr)| {
+                Ok((
+                    name.clone(),
+                    self.expression_to_property_source(expr, columns)?,
+                ))
+            })
+            .collect()
     }
 
     /// Converts a logical expression to a PropertySource.

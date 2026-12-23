@@ -327,6 +327,16 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - **Corrigé** : `RETURN a, count(*) ORDER BY a.nom` rendait la clé de tri comme une colonne de
   plus.
 
+### La première création d'une requête écrit ses propriétés calculées (obrain#549)
+
+- **Corrigé, Cypher et GQL** : quand un `CREATE`, un `INSERT` ou un `MERGE` ouvrait la requête,
+  son premier nœud ne gardait que ses constantes. `CREATE (:T {v: 1 + 1})` perdait `v` sans
+  erreur, et `MERGE (t:T {id: 1}) ON CREATE SET t.n = 1 + 1` écrivait NULL. Les valeurs déjà
+  perdues sont à réécrire.
+- **Changé** : une valeur qui échoue (`1 / 0`) fait échouer la requête, comme après une autre
+  clause. Dans un `MERGE`, une propriété que le moteur ne sait pas calculer (`{a: 1 + 1}`) est
+  une erreur ; elle devenait NULL.
+
 ### Un filtre reste au-dessus de la clause qui lie ses variables (obrain#528)
 
 - **Corrigé, optimiseur** : `MATCH p = … WHERE length(p) …` rendait presque toujours zéro

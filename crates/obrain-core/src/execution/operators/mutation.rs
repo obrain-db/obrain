@@ -12,6 +12,7 @@ use obrain_common::types::{
     EdgeId, EpochId, LogicalType, NodeId, PropertyKey, TransactionId, Value,
 };
 
+use super::single_row::ligne_sans_colonne;
 use super::{Operator, OperatorError, OperatorResult, SharedWriteTracker};
 use crate::execution::chunk::{DataChunk, DataChunkBuilder};
 use crate::graph::{GraphStore, GraphStoreMut};
@@ -317,6 +318,19 @@ impl std::fmt::Debug for PropertySource {
 }
 
 impl PropertySource {
+    /// Résout toutes les propriétés d'une écriture sur la ligne `row`, avant la première
+    /// écriture. `Err` : voir [`resolve`](Self::resolve).
+    pub(super) fn resolve_all(
+        properties: &[(String, Self)],
+        chunk: &crate::execution::chunk::DataChunk,
+        row: usize,
+        store: &dyn GraphStore,
+    ) -> Result<Vec<(String, Value)>, OperatorError> {
+        (properties.iter())
+            .map(|(name, source)| Ok((name.clone(), source.resolve(chunk, row, store)?)))
+            .collect()
+    }
+
     /// Resolves a property value from a data chunk row.
     ///
     /// `Err` ne signale JAMAIS une absence de valeur (elle vaut
@@ -508,18 +522,12 @@ impl Operator for CreateNodeOperator {
 
                 for row in chunk.selected_indices() {
                     // Resolve all property values first (before creating node)
-                    let mut resolved_props: Vec<(String, Value)> = self
-                        .properties
-                        .iter()
-                        .map(|(name, source)| {
-                            let value = source.resolve(
-                                &chunk,
-                                row,
-                                self.store.as_ref() as &dyn GraphStore,
-                            )?;
-                            Ok((name.clone(), value))
-                        })
-                        .collect::<Result<_, OperatorError>>()?;
+                    let mut resolved_props = PropertySource::resolve_all(
+                        &self.properties,
+                        &chunk,
+                        row,
+                        self.store.as_ref() as &dyn GraphStore,
+                    )?;
 
                     // Create the node with MVCC versioning
                     let label_refs: Vec<&str> = self.labels.iter().map(String::as_str).collect();
@@ -571,18 +579,12 @@ impl Operator for CreateNodeOperator {
             }
             self.executed = true;
 
-            // Resolve constant properties
-            let mut resolved_props: Vec<(String, Value)> = self
-                .properties
-                .iter()
-                .filter_map(|(name, source)| {
-                    if let PropertySource::Constant(value) = source {
-                        Some((name.clone(), value.clone()))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+            let mut resolved_props = PropertySource::resolve_all(
+                &self.properties,
+                &ligne_sans_colonne(),
+                0,
+                self.store.as_ref() as &dyn GraphStore,
+            )?;
 
             // Create the node with MVCC versioning
             let label_refs: Vec<&str> = self.labels.iter().map(String::as_str).collect();
