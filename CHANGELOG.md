@@ -426,6 +426,20 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   un nœud vide ; `UNWIND [1, 2, 0] AS x CREATE (:N {v: 10 / x})` en laissait deux. Seule
   l'instruction s'annule : ce que la transaction a écrit avant reste, et elle continue.
 
+### SPARQL : un point après un bloc ne fait plus boucler l'analyseur (obrain#571)
+
+- **Corrigé** : `OPTIONAL { … } .` faisait boucler l'analyseur sans fin. La mémoire se remplissait
+  en quelques secondes, et le système tuait le processus. `FILTER(…) .`, `BIND(…) .`, `{ … } .`,
+  `MINUS`, `VALUES`, `GRAPH` et `SERVICE` avaient le même effet, comme tout jeton inattendu dans un
+  groupe (`{ ?x ?p ?o ) }`).
+- Un point après un élément de groupe est lu, comme le veut la grammaire. Un jeton que rien ne
+  commence est une erreur de syntaxe.
+- **Corrigé** : une requête SPARQL qui commence par un commentaire accentué (`# ééé`) faisait
+  paniquer le traducteur. De même pour un texte `"""…"""` de GraphQL, indenté par une espace
+  insécable.
+- **Tests** : des centaines de milliers de requêtes abîmées, dans les six langages, vérifient que
+  chaque analyseur finit.
+
 ### Un filtre reste au-dessus de la clause qui lie ses variables (obrain#528)
 
 - **Corrigé, optimiseur** : `MATCH p = … WHERE length(p) …` rendait presque toujours zéro
