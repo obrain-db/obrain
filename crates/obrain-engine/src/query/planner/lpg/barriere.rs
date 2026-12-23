@@ -1058,6 +1058,8 @@ mod tests_conflits {
                 direction: ExpandDirection::Outgoing,
                 path_alias: "p".into(),
                 all_paths: false,
+                min_hops: 1,
+                max_hops: None,
             })
         };
         assert!(en_conflit(&arete_creee(chemin(&["T"]), "T")));
