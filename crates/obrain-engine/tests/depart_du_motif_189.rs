@@ -326,7 +326,7 @@ impl Motif {
             let lie = repris.then(|| libres.remove(alea.moins_de(libres.len())));
             let p = ['i', 'k'][alea.moins_de(2)];
             // Un nœud de la ligne peut recevoir une condition de plus.
-            let rarete = if lie.is_none() { 3 } else { 8 };
+            let rarete = if lie.is_none() { 3 } else { 5 };
             let egal = alea.une_fois_sur(rarete).then(|| (p, terme(alea, p)));
             noeuds.push(Noeud {
                 nom: lie.map_or_else(|| format!("{nom}{}", noeuds.len()), str::to_string),

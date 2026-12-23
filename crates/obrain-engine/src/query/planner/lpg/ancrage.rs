@@ -503,9 +503,9 @@ impl super::Planner {
         let mut change = reglage != Reglage::Ecrit
             && self.fondre_les_jointures(plan, &autour.noms, &|jointure, departs, fondue| {
                 if reglage.force() {
-                    return Some(true);
+                    return Some(fondue);
                 }
-                self.fondre_lit_moins(jointure, departs, fondue, autour)
+                self.fondue_si_elle_lit_moins(jointure, departs, fondue, autour)
             });
         change |= retirer_les_relectures(plan);
         if let Some(motif) = Motif::lire(plan) {
@@ -822,7 +822,7 @@ impl super::Planner {
     }
 
     /// Fond en un motif les deux côtés de chaque jointure interne sur laquelle `plan` empile ses
-    /// sauts, si `veut` le demande. Vrai s'il y en a eu une.
+    /// sauts. `veut` rend le motif à poser, ou `None` si elle reste. Vrai s'il y en a eu un.
     ///
     /// `MATCH (a)-->(b), (c {k: 1})-->(b)` se traduit par une jointure sur `b` : chaque côté
     /// lisait tout ce qu'il peut du graphe, même si l'autre n'a qu'une ligne.
@@ -830,7 +830,7 @@ impl super::Planner {
         &self,
         plan: &mut Lo,
         noms: &Noms,
-        veut: &dyn Fn(&JoinOp, &Departs, &Lo) -> Option<bool>,
+        veut: &dyn Fn(&JoinOp, &Departs, Lo) -> Option<Lo>,
     ) -> bool {
         let jointure = match plan {
             Lo::Expand(saut) => return self.fondre_les_jointures(&mut saut.input, noms, veut),
@@ -853,7 +853,7 @@ impl super::Planner {
         &self,
         jointure: &JoinOp,
         importes: &Noms,
-        veut: &dyn Fn(&JoinOp, &Departs, &Lo) -> Option<bool>,
+        veut: &dyn Fn(&JoinOp, &Departs, Lo) -> Option<Lo>,
     ) -> Option<Lo> {
         let (gauche, droite) = (&*jointure.left, &*jointure.right);
         // Elle apparie les deux côtés sur chaque nom qu'ils ont en commun, et sur rien d'autre.
@@ -880,30 +880,38 @@ impl super::Planner {
         let correle = Self::reancrer(droite, &noms, &valeurs, Some(&departs.ancre)).ok()?;
         let retourne = correle.retourne;
         let fondue = poser_sur(correle.sous_plan, gauche.clone());
-        let oui = veut(jointure, &departs, &fondue)?;
-        (oui && (!retourne || self.store.has_backward_adjacency())).then_some(fondue)
+        let fondue = veut(jointure, &departs, fondue)?;
+        (!retourne || self.store.has_backward_adjacency()).then_some(fondue)
     }
 
-    /// Le motif `fondue` lit-il moins que les deux côtés de `jointure`, lus chacun une fois ?
-    fn fondre_lit_moins(
+    /// `fondue`, si elle lit moins que les deux côtés de `jointure`, lus chacun une fois.
+    fn fondue_si_elle_lit_moins(
         &self,
         jointure: &JoinOp,
         departs: &Departs,
-        fondue: &Lo,
+        fondue: Lo,
         autour: &Autour<'_>,
-    ) -> Option<bool> {
+    ) -> Option<Lo> {
         let (gauche, droite) = (&*jointure.left, &*jointure.right);
         if Motif::lire(gauche).is_some_and(|motif| motif.entree.is_none()) {
             // Deux motifs : ils n'en font qu'un, s'il part alors d'un nœud désigné.
             let (a, _) = self.au_mieux(gauche, autour)?;
             let (b, _) = self.au_mieux(droite, autour)?;
-            let (ensemble, designe) = self.au_mieux(fondue, autour)?;
-            return Some(designe && ensemble.attendue <= a.attendue.saturating_add(b.attendue));
+            let (ensemble, depart) = self.au_mieux(&fondue, autour)?;
+            let depart =
+                depart.filter(|_| ensemble.attendue <= a.attendue.saturating_add(b.attendue))?;
+            let motif = Motif::lire(&fondue)?;
+            if depart == motif.depart {
+                return Some(fondue);
+            }
+            let dehors = Self::dehors(&motif, autour)?;
+            return self.partir_de(&motif, &depart, &[], &dehors);
         }
         // Des lignes, et un motif : la jointure le lit une fois en tout, et non par ligne.
         let lignes = lignes_d_ancrage(gauche)?.max(self.borne_inferieure(gauche));
-        let desire = departs.la_ligne_lit_moins(lignes);
-        Some(desire.unwrap_or_else(|| departs.le_depart_ecrit_lit_plus(lignes)))
+        let moins = (departs.la_ligne_lit_moins(lignes))
+            .unwrap_or_else(|| departs.le_depart_ecrit_lit_plus(lignes));
+        moins.then_some(fondue)
     }
 
     /// `plan` en un seul motif, quoi qu'il en coûte de le jouer seul. `None` : il l'est déjà, ou
@@ -913,7 +921,8 @@ impl super::Planner {
             return None;
         }
         let mut copie = plan.clone();
-        let mut change = self.fondre_les_jointures(&mut copie, &Noms::new(), &|_, _, _| Some(true));
+        let toujours = |_: &JoinOp, _: &Departs, fondue| Some(fondue);
+        let mut change = self.fondre_les_jointures(&mut copie, &Noms::new(), &toujours);
         change |= retirer_les_relectures(&mut copie);
         change.then_some(copie)
     }
@@ -932,9 +941,9 @@ impl super::Planner {
         copie
     }
 
-    /// Ce que lit le motif `plan` depuis le meilleur de ses départs, et si la requête désigne
-    /// celui-ci. Aucun index n'est demandé.
-    fn au_mieux(&self, plan: &Lo, autour: &Autour<'_>) -> Option<(Lecture, bool)> {
+    /// Ce que lit le motif `plan` depuis le meilleur de ses départs, et ce nœud, si la requête le
+    /// désigne. Aucun index n'est demandé.
+    fn au_mieux(&self, plan: &Lo, autour: &Autour<'_>) -> Option<(Lecture, Option<String>)> {
         let motif = Motif::lire(plan)?;
         let dehors = Self::dehors(&motif, autour)?;
         let mut situation = self.situer(motif, &dehors, autour);
@@ -942,7 +951,10 @@ impl super::Planner {
         let designe = |noeud: &Noeud| !matches!(noeud.acces, Acces::Balayage { .. });
         (situation.noeuds.iter().enumerate())
             .filter(|(rang, noeud)| *rang == 0 || designe(noeud))
-            .map(|(_, noeud)| (self.lecture(&situation, &noeud.nom), designe(noeud)))
+            .map(|(_, noeud)| {
+                let nom = designe(noeud).then(|| noeud.nom.clone());
+                (self.lecture(&situation, &noeud.nom), nom)
+            })
             .min_by_key(|(lecture, _)| lecture.attendue)
     }
 
@@ -1205,6 +1217,11 @@ impl super::Planner {
         let (mut fixent, mut dedans, mut a_la_fin) = (Vec::new(), Vec::new(), Vec::new());
         let sur_place = depart == motif.depart;
         let mut label = motif.label.filter(|_| sur_place).cloned();
+        // Le scan d'un nœud que la ligne porte déjà ne lit rien, pas même son étiquette.
+        let lie = lies.contains(&depart);
+        if lie {
+            fixent.extend(label.take().map(|label| a_l_etiquette(depart, &label)));
+        }
         for conjoint in &motif.conjoints {
             if let Some(autre) = meme_que(conjoint, depart, dehors) {
                 fixent.push(Ex::Binary {
@@ -1215,7 +1232,8 @@ impl super::Planner {
                 continue;
             }
             // L'étiquette va au scan, qui sait la vérifier sans expression.
-            if label.is_none()
+            if !lie
+                && label.is_none()
                 && let Some(lue) = etiquette(conjoint, depart)
             {
                 label = Some(lue);
