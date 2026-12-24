@@ -28,7 +28,7 @@
 //!
 //! ```text
 //!   0..4096      en-tête du side-car (magic "SPXP", version,
-//!                next_block_off u64)
+//!                next_block_off u64, octet 16 = reconstruction en cours)
 //!   4096..       pages de 4096 octets :
 //!                  0..4    magic de page "SXPG"
 //!                  4..8    crc32 (sur les octets 0..4 ++ 8..4096)
@@ -54,8 +54,8 @@
 
 use crate::error::{SubstrateError, SubstrateResult};
 use crate::file::ZoneFile;
-use crate::record::U48;
-use crate::simplex_zone::SimplexId;
+use crate::record::{SimplexRecord, U48};
+use crate::simplex_zone::{self, SimplexDirZone, SimplexHeapZone, SimplexId};
 use crate::writer::ensure_room;
 
 /// Nom du side-car des pages de postings.
@@ -92,6 +92,10 @@ pub const BLOCKS_PER_PAGE: usize = (POSTING_PAGE_SIZE - POSTING_PAGE_HEADER) / P
 pub const POSTING_REGION_OFFSET: usize = 4096;
 /// Offset du premier bloc allouable.
 pub const FIRST_BLOCK_OFFSET: u64 = (POSTING_REGION_OFFSET + POSTING_PAGE_HEADER) as u64;
+
+// Réservé (zéro) dans un index achevé. Un rejeu interrompu doit reprendre
+// la reconstruction même si les CRC des pages déjà refaites sont valides.
+const RECONSTRUCTION: usize = 16;
 
 /// Entrée de répertoire décodée.
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
@@ -302,6 +306,16 @@ impl SimplexIncidenceZone {
         node: u32,
         id: SimplexId,
     ) -> SubstrateResult<()> {
+        Self::verifier_disponible(posts)?;
+        Self::append_interne(inc, posts, node, id)
+    }
+
+    fn append_interne(
+        inc: &mut ZoneFile,
+        posts: &mut ZoneFile,
+        node: u32,
+        id: SimplexId,
+    ) -> SubstrateResult<()> {
         Self::init_dir(inc)?;
         Self::init_posts(posts)?;
         let mut e = Self::entry(inc, node)?.unwrap_or_default();
@@ -364,6 +378,7 @@ impl SimplexIncidenceZone {
         posts: &ZoneFile,
         node: u32,
     ) -> SubstrateResult<Vec<SimplexId>> {
+        Self::verifier_disponible(posts)?;
         let Some(e) = Self::entry(inc, node)? else {
             return Ok(Vec::new());
         };
@@ -386,6 +401,130 @@ impl SimplexIncidenceZone {
         Ok(out)
     }
 
+    /// Si le dernier bloc d'une page est en cours de publication, le
+    /// curseur désigne déjà la page suivante. Sans lien vers ce bloc, le
+    /// rejeu incrémental sauterait la page où l'écriture a été interrompue.
+    pub(crate) fn verifier_fin(posts: &ZoneFile) -> SubstrateResult<()> {
+        if posts.is_empty() {
+            return Ok(());
+        }
+        if posts.len() < POSTING_REGION_OFFSET as u64 {
+            return Err(SubstrateError::WalBadFrame(
+                "en-tête de postings tronqué".into(),
+            ));
+        }
+        let suivant = Self::next_block_off(posts)?;
+        if suivant > FIRST_BLOCK_OFFSET
+            && suivant % POSTING_PAGE_SIZE as u64 == POSTING_PAGE_HEADER as u64
+        {
+            Self::check_block(posts, suivant - POSTING_PAGE_SIZE as u64)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reconstruction_en_cours(posts: &ZoneFile) -> bool {
+        posts.as_slice().get(RECONSTRUCTION) == Some(&1)
+    }
+
+    fn verifier_disponible(posts: &ZoneFile) -> SubstrateResult<()> {
+        if Self::reconstruction_en_cours(posts) {
+            return Err(SubstrateError::WalBadFrame(
+                "reconstruction de l'incidence simpliciale interrompue, rejeu requis".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Une page de postings peut porter les chaînes de 127 nœuds, y compris
+    /// ceux d'avant le checkpoint. Sa seule source de reconstruction est le
+    /// répertoire entier, une fois les états absolus du WAL appliqués.
+    pub(crate) fn reconstruire(
+        dir: &ZoneFile,
+        heap: &ZoneFile,
+        inc: &mut ZoneFile,
+        posts: &mut ZoneFile,
+    ) -> SubstrateResult<()> {
+        let fin = SimplexDirZone::high_water(dir)?;
+        if fin as usize
+            > (dir.as_slice().len() - simplex_zone::SIMPLEX_HEADER_SIZE) / SimplexRecord::SIZE
+        {
+            return Err(SubstrateError::WalBadFrame(
+                "répertoire simplicial tronqué".into(),
+            ));
+        }
+        // Valider avant de remplacer quoi que ce soit. Deux parcours pour
+        // ne conserver en mémoire que les membres d'un seul simplexe.
+        for id in 0..fin {
+            Self::membres_vivants(dir, heap, id)?;
+        }
+        Self::init_dir(inc)?;
+        Self::init_posts(posts)?;
+        posts.as_slice_mut()[RECONSTRUCTION] = 1;
+        posts.msync()?;
+        posts.fsync()?;
+
+        inc.as_slice_mut()[INCIDENCE_HEADER_SIZE..].fill(0);
+        // alloc_block initialise à zéro chaque page au premier bloc utilisé.
+        Self::set_next_block_off(posts, FIRST_BLOCK_OFFSET);
+        for id in 0..fin {
+            for membre in Self::membres_vivants(dir, heap, id)? {
+                Self::append_interne(inc, posts, membre, id)?;
+            }
+        }
+        // Persister aussi les records qui viennent d'être matérialisés.
+        // Sans eux le prochain rejeu doublerait leurs postings.
+        for zone in [dir, heap, &*inc, &*posts] {
+            zone.msync()?;
+            zone.fsync()?;
+        }
+        posts.as_slice_mut()[RECONSTRUCTION] = 0;
+        posts.msync()?;
+        posts.fsync()
+    }
+
+    fn membres_vivants(
+        dir: &ZoneFile,
+        heap: &ZoneFile,
+        id: SimplexId,
+    ) -> SubstrateResult<Vec<u32>> {
+        let invalide = || {
+            SubstrateError::WalBadFrame(format!(
+                "simplexe {id} incohérent pendant la reconstruction de l'incidence"
+            ))
+        };
+        let rec = SimplexDirZone::read(dir, id)?.ok_or_else(invalide)?;
+        if rec.is_tombstoned() {
+            // Le compactage peut déjà avoir réutilisé son emplacement.
+            return Ok(Vec::new());
+        }
+        simplex_zone::validate_flags(rec.kind, rec.flags)?;
+        let n = usize::from(rec.member_count);
+        let membres = if rec.is_hyperedge() {
+            let fin =
+                rec.payload_off() + u64::from(rec.member_count) * 4 + u64::from(rec.props_len());
+            if fin > SimplexHeapZone::payload_used(heap)?
+                || fin > heap.len() - simplex_zone::SIMPLEX_HEADER_SIZE as u64
+            {
+                return Err(invalide());
+            }
+            // Seuls les membres sont nécessaires, pas les propriétés.
+            SimplexHeapZone::read_snapshot(heap, rec.payload_off(), n, 0)?.0
+        } else {
+            if rec.type_id != 0 || n > SimplexRecord::INLINE_MAX_MEMBERS {
+                return Err(invalide());
+            }
+            rec.inline_members()
+        };
+        let (stockes, tries) = simplex_zone::canonicalize_members(rec.kind, rec.flags, &membres)?;
+        if membres != stockes
+            || (rec.is_hyperedge()
+                && rec.stored_key_hash() != simplex_zone::key_hash_members(&tries))
+        {
+            return Err(invalide());
+        }
+        Ok(membres)
+    }
+
     /// Réécrit TOUTES les chaînes en ne gardant que les postings pour
     /// lesquels `garder(node, id)` est vrai. Ordre déterministe (nœuds
     /// croissants, postings dans leur ordre d'origine) — I4. La région de
@@ -395,6 +534,7 @@ impl SimplexIncidenceZone {
         posts: &mut ZoneFile,
         garder: impl Fn(u32, SimplexId) -> bool,
     ) -> SubstrateResult<()> {
+        Self::verifier_disponible(posts)?;
         if (inc.len() as usize) < INCIDENCE_HEADER_SIZE {
             return Ok(());
         }

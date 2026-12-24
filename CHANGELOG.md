@@ -129,6 +129,18 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   variable »).
 - Une base déjà remplie par cette forme garde ses mauvaises relations.
 
+### Reprise après une écriture interrompue de l'incidence des simplexes
+
+Le rejeu reconstruit les liens entre nœuds et simplexes si le CRC d'une
+page de cet index est invalide. Il vérifie d'abord les simplexes vivants,
+y compris ceux d'avant le checkpoint. Une interruption de la reconstruction
+laisse un témoin dans l'en-tête des postings jusqu'à la reprise suivante.
+Les contrôles d'intégrité du WAL restent inchangés.
+
+Une ouverture en lecture seule répare sa copie privée. Pour réparer le disque,
+il faut une ouverture exclusive. Si les données nécessaires sont incohérentes
+ou si la réparation échoue, l'ouverture renvoie `ReconstructionIncidence`.
+
 ### Import en lot des nœuds : carriers packés sur activation explicite (#181)
 
 - **Ajouté, substrat** : avec `OBRAIN_PROPS_SLOTS_512=1`, `bulk_import_node_props`
