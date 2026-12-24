@@ -1325,8 +1325,22 @@ pub(crate) fn point_de_reprise(nom: &str) {
 pub(crate) fn point_de_reprise(_nom: &str) {}
 
 /// Nombre d'emplacements dont une zone peut manquer sans que l'ouverture en
-/// lecture seule la dise tronquée (slots réservés, pas encore écrits au flush).
-const TOLERANCE_ZONE_TRONQUEE: u64 = 64;
+/// lecture seule la dise tronquée : UN BLOC D'ALLOCATION.
+///
+/// Le dictionnaire n'enregistre pas le dernier emplacement écrit mais la borne
+/// RÉSERVÉE (`build_dict_snapshot` prend le maximum du miroir local et de la
+/// borne partagée), et un écrivain réserve par blocs de
+/// [`TAILLE_BLOC_ALLOCATION`]. La borne est donc en avance d'un bloc au plus sur
+/// le dernier emplacement écrit : le dernier bloc réservé l'a été pour une
+/// création, qui écrit aussitôt son premier emplacement. Le fichier, lui, ne
+/// couvre que ce qui est écrit, à sa croissance près.
+///
+/// Avec une tolérance de 64, plus petite que le bloc, une base SAINE dont la
+/// zone était sur le point de grandir était refusée et dite tronquée, sans
+/// écrivain vivant et après une fermeture propre (mesuré : de 52 481 à 52 632
+/// nœuds, de 78 849 à 78 949 nœuds, de 29 185 à 29 239 arêtes ; la fenêtre
+/// précède chaque croissance du fichier).
+const TOLERANCE_ZONE_TRONQUEE: u64 = TAILLE_BLOC_ALLOCATION;
 
 /// Refuse l'ouverture en lecture seule si `substrate.nodes` ou `substrate.edges`
 /// est plus court que ce que le dictionnaire annonce. O(1) : deux `metadata`.
@@ -10944,9 +10958,10 @@ impl SubstrateStore {
         // tronqué ou restauré partiellement : la lire rendrait une base amputée
         // SANS ERREUR (mesuré à la relecture de #118 : `substrate.nodes` réduit à
         // 60 000 octets, 1 499 nœuds rendus sur 2 000). Deux appels `metadata`,
-        // O(1). Tolérance de `TOLERANCE_ZONE_TRONQUEE` emplacements : des slots
-        // réservés mais pas encore écrits au moment du flush. Ce qui n'est PAS
-        // vu, assumé : une troncature de moins de cette tolérance.
+        // O(1). Tolérance de `TOLERANCE_ZONE_TRONQUEE` emplacements, un bloc
+        // d'allocation : le dictionnaire annonce la borne réservée, en avance
+        // d'un bloc au plus sur ce qui est écrit. Ce qui n'est PAS vu, assumé :
+        // une troncature de moins de cette tolérance.
         if lecture_seule {
             let g = substrate.lock();
             if !g.is_memory() {
