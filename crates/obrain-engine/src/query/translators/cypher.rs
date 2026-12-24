@@ -1799,7 +1799,15 @@ impl CypherTranslator {
         // If there's no input, create an implicit single row (Empty with one result)
         let input = input.unwrap_or(LogicalOperator::Empty);
 
-        let expression = self.translate_expression(&unwind_clause.expression)?;
+        // Comme dans WITH, calculer les sous-requêtes sur la ligne courante
+        // avant de dérouler la liste. Une compréhension de motif ne peut pas
+        // être évaluée directement par l'opérateur UNWIND (#588).
+        let expression = self.translate_projection(&unwind_clause.expression)?;
+        let (input, expression) = if a_relever(&expression, &input) {
+            self.releveur(|r| r.expression(input, expression))?
+        } else {
+            (input, expression)
+        };
 
         Ok(LogicalOperator::Unwind(UnwindOp {
             expression,
@@ -3111,7 +3119,7 @@ impl CypherTranslator {
         Some(partir_de_la_ligne(importees, &portee))
     }
 
-    /// Traduit un élément de `RETURN` ou de `WITH`.
+    /// Traduit un élément de `RETURN`, de `WITH` ou la liste d'un `UNWIND`.
     fn translate_projection(&self, expression: &ast::Expression) -> Result<LogicalExpression> {
         self.en_relevant(true, || self.translate_expression(expression))
     }
