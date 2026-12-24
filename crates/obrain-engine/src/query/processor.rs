@@ -758,6 +758,10 @@ impl QueryProcessor {
 
         // 2. Substitute parameters if provided
         if let Some(params) = params {
+            #[cfg(feature = "sparql")]
+            if language == QueryLanguage::Sparql {
+                crate::query::translators::sparql::refuser_les_parametres(query, params)?;
+            }
             substitute_params(&mut logical_plan, params)?;
         }
 
