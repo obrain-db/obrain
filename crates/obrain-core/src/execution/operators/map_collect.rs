@@ -3,7 +3,7 @@
 //! Reads all rows from a child operator and collects key-value pairs
 //! into a single `Value::Map`. Used for Gremlin `groupCount()` semantics.
 
-use super::{Operator, OperatorResult};
+use super::{Operator, OperatorError, OperatorResult};
 use crate::execution::DataChunk;
 use obrain_common::types::{LogicalType, PropertyKey, Value};
 use std::collections::BTreeMap;
@@ -15,6 +15,7 @@ pub struct MapCollectOperator {
     key_col: usize,
     value_col: usize,
     done: bool,
+    unique_keys: bool,
 }
 
 impl MapCollectOperator {
@@ -26,7 +27,15 @@ impl MapCollectOperator {
             key_col,
             value_col,
             done: false,
+            unique_keys: false,
         }
+    }
+
+    /// Rejects duplicate map keys when each input row represents a distinct group.
+    #[must_use]
+    pub fn with_unique_keys(mut self) -> Self {
+        self.unique_keys = true;
+        self
     }
 }
 
@@ -49,7 +58,11 @@ impl Operator for MapCollectOperator {
                         Value::String(s) => PropertyKey::from(s.as_str()),
                         other => PropertyKey::from(format!("{other}").as_str()),
                     };
-                    map.insert(key_str, v);
+                    if map.insert(key_str, v).is_some() && self.unique_keys {
+                        return Err(OperatorError::Execution(
+                            "Distinct group keys have the same text representation".to_string(),
+                        ));
+                    }
                 }
             }
         }
