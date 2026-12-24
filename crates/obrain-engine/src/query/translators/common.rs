@@ -1619,23 +1619,21 @@ mod tests_couverture_helpers {
 
     #[test]
     fn expression_kind_litteraux_et_valeurs_calculees() {
-        let entree = HashMap::new();
+        let entree = genres(&[("n", VariableKind::Node), ("m", VariableKind::Scalar)]);
         assert_eq!(
             expression_kind(&LogicalExpression::Literal(Value::Null), &entree),
             VariableKind::Other,
             "NULL n'a pas de genre"
         );
         assert_eq!(expression_kind(&int(1), &entree), VariableKind::Scalar);
-        assert_eq!(
-            expression_kind(
-                &LogicalExpression::Property {
-                    variable: "n".into(),
-                    property: "age".into(),
-                },
-                &entree
-            ),
-            VariableKind::Scalar
-        );
+        // La propriété d'un nœud est une valeur ; ce que porte une carte peut être un nœud.
+        for (porteuse, genre) in [("n", VariableKind::Scalar), ("m", VariableKind::Other)] {
+            let propriete = LogicalExpression::Property {
+                variable: porteuse.into(),
+                property: "age".into(),
+            };
+            assert_eq!(expression_kind(&propriete, &entree), genre, "{porteuse}");
+        }
         assert_eq!(
             expression_kind(&LogicalExpression::List(vec![int(1)]), &entree),
             VariableKind::Scalar
