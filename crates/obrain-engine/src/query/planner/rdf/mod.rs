@@ -31,6 +31,7 @@ use crate::query::planner::common::expression_to_string;
 use crate::query::rdf_valeur;
 
 mod chemins;
+mod decimal;
 mod expressions;
 mod operateurs;
 mod termes;

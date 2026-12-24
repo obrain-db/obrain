@@ -236,6 +236,19 @@ impl SparqlTranslator {
             || (modificateurs.order_by.iter().flatten())
                 .any(|cle| Self::contains_aggregate(&cle.expression));
 
+        // Le `VALUES` final se joint aux solutions une fois groupées (SPARQL 1.1, 18.2.4.3).
+        // Sans groupe, autant le joindre au motif : ce qu'il lie se rend, et se calcule.
+        let mut donnees = None;
+        if let Some(values) = &select.values {
+            let values = ast::GraphPattern::InlineData(values.clone());
+            let values = self.translate_graph_pattern(&values)?;
+            if regroupe {
+                donnees = Some(values);
+            } else {
+                plan = self.join_patterns(plan, values);
+            }
+        }
+
         let mut cles_de_groupe = Vec::new();
         let dehors = self.groupement.take();
         if regroupe {
@@ -284,6 +297,9 @@ impl SparqlTranslator {
         }
         if let Some(having) = having {
             plan = wrap_filter(plan, having);
+        }
+        if let Some(donnees) = donnees {
+            plan = self.join_patterns(plan, donnees);
         }
         if !tri.is_empty() {
             plan = wrap_sort(plan, tri);
@@ -420,13 +436,14 @@ impl SparqlTranslator {
 
     fn translate_ask(&mut self, ask: &ast::AskQuery) -> Result<LogicalPlan> {
         Self::refuser_from(ask.dataset.as_ref())?;
-        // ASK returns true if the pattern has any matches
-        let plan = self.translate_graph_pattern(&ask.where_clause)?;
-
-        // Limit to 1 result for efficiency
-        let plan = wrap_limit(plan, 1);
-
-        Ok(LogicalPlan::new(plan))
+        // Une ligne, une colonne : vrai si le motif a une solution. C'est la première trouvée qui
+        // le dit ; les autres ne sont pas cherchées.
+        let motif = self.translate_graph_pattern(&ask.where_clause)?;
+        let nom = self.nom_cache("ask");
+        let trouve = LogicalExpression::ExistsSubquery(Box::new(motif));
+        let plan = lier(LogicalOperator::Empty, trouve, nom.clone());
+        let colonne = (variable(nom), "boolean".to_string());
+        Ok(LogicalPlan::new(projeter(plan, vec![colonne])))
     }
 
     /// `CONSTRUCT` rend un triplet par ligne : `subject`, `predicate`, `object`.
@@ -1827,7 +1844,7 @@ impl SparqlTranslator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::query::plan::{LimitOp, SkipOp, SortOp};
+    use crate::query::plan::{SkipOp, SortOp};
 
     // === Basic SELECT Tests ===
 
@@ -1919,15 +1936,19 @@ mod tests {
         assert!(result.is_ok());
 
         let plan = result.unwrap();
-        // ASK should have a Limit(1)
-        fn find_limit(op: &LogicalOperator) -> Option<&LimitOp> {
-            match op {
-                LogicalOperator::Limit(l) => Some(l),
-                _ => None,
-            }
-        }
-        let limit = find_limit(&plan.root).expect("Expected Limit");
-        assert_eq!(limit.count, 1);
+        // Une colonne, qui dit si le motif a une solution.
+        let LogicalOperator::Project(projection) = &plan.root else {
+            panic!("ASK rend une colonne : {:?}", plan.root)
+        };
+        assert_eq!(projection.projections.len(), 1);
+        assert_eq!(projection.projections[0].alias.as_deref(), Some("boolean"));
+        let LogicalOperator::Bind(liaison) = &*projection.input else {
+            panic!("une valeur calculée : {:?}", projection.input)
+        };
+        assert!(matches!(
+            liaison.expression,
+            LogicalExpression::ExistsSubquery(_)
+        ));
     }
 
     // === Solution Modifiers Tests ===

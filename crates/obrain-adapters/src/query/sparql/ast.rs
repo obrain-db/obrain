@@ -204,6 +204,9 @@ pub struct SelectQuery {
     pub where_clause: GraphPattern,
     /// Solution modifiers (GROUP BY, ORDER BY, etc.).
     pub solution_modifiers: SolutionModifiers,
+    /// The `VALUES` block after the modifiers: joined to the solutions once they are grouped,
+    /// before they are sorted and cut.
+    pub values: Option<InlineDataClause>,
 }
 
 /// A CONSTRUCT query.

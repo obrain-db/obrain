@@ -1247,20 +1247,141 @@ fn une_lecture_s_arrete_a_son_echeance() {
     assert_eq!(store.find(&ecrits).len(), 999);
 }
 
-/// Deux limites, écrites dans `docs/LIMITES-v0.0.1.md`.
+/// `ASK` rend un booléen, sur une ligne, que son motif ait une solution ou non (#592).
 #[test]
-fn ask_rend_une_ligne_et_un_decimal_se_calcule_en_double() {
+fn ask_rend_un_booleen() {
     let db = base(TROIS);
-    assert_eq!(lignes(&db, "ASK { ?x :n 5 }").len(), 1);
-    assert_eq!(lignes(&db, "ASK { ?x :n ?v }").len(), 1);
-    assert_eq!(lignes(&db, "ASK { ?x :n 6 }").len(), 0);
     verifier(
         &db,
-        &[(
-            "SELECT (0.1 + 0.2 AS ?s) WHERE { }",
-            &["0.30000000000000004"],
-        )],
+        &[
+            ("ASK { ?x :n 5 }", &["true"]),
+            ("ASK { ?x :n ?v }", &["true"]),
+            ("ASK { ?x :n 600 }", &["false"]),
+            ("ASK { ?x :n ?v FILTER(?v > 500) }", &["false"]),
+            ("ASK { }", &["true"]),
+            ("ASK { ?x :n ?v } VALUES ?v { 600 700 }", &["false"]),
+            ("ASK { ?x :n ?v } VALUES ?v { 600 5 }", &["true"]),
+        ],
     );
+}
+
+/// `0.1 + 0.2` vaut `0.3` : un décimal se calcule exactement, un double reste un double (#592).
+#[test]
+fn un_decimal_se_calcule_exactement() {
+    let db = base(TROIS);
+    for (expression, attendu) in [
+        ("0.1 + 0.2", "0.3"),
+        ("0.1 + 0.2 = 0.3", "true"),
+        ("1.1 * 1.1 = 1.21", "true"),
+        ("1 - 0.9 = 0.1", "true"),
+        ("0.1e0 + 0.2e0 = 0.3e0", "false"),
+        // Un décimal et un double se comparent en doubles.
+        ("0.1 = 1e-1", "true"),
+        ("DATATYPE(1.5 + 1.5) = xsd:decimal", "true"),
+        ("DATATYPE(1 / 2) = xsd:decimal", "true"),
+        ("DATATYPE(-(1.5)) = xsd:decimal", "true"),
+        ("DATATYPE(1.5 + 1e0) = xsd:double", "true"),
+        ("DATATYPE(ROUND(1.5)) = xsd:decimal", "true"),
+        ("STR(1.5 + 1.5)", "3.0"),
+        ("1.5 + 1.5", "3"),
+        ("1 / 2", "0.5"),
+        ("ROUND(-2.5)", "-2"),
+        ("CEIL(0.1 + 0.2)", "1"),
+        ("xsd:integer(2.9)", "2"),
+        ("ABS(-1.5)", "1.5"),
+        // Un quotient sans fin garde les chiffres d'un double, et se rend comme un nombre.
+        ("1 / 3", "0.3333333333333333"),
+        ("IF(0.0, 'vrai', 'faux')", "faux"),
+    ] {
+        let requete = format!("SELECT ({expression} AS ?s) WHERE {{ }}");
+        verifier(&db, &[(&requete, &[attendu])]);
+    }
+    let db = base(":a :p 0.1 . :b :p 0.2 . :c :p 0.3 . :d :p 0.30 .");
+    verifier(
+        &db,
+        &[
+            ("SELECT (SUM(?p) AS ?s) WHERE { ?x :p ?p }", &["0.9"]),
+            (
+                "SELECT (AVG(?p) = 0.225 AS ?s) WHERE { ?x :p ?p }",
+                &["true"],
+            ),
+            // Un décimal calculé rejoint le même décimal écrit.
+            (
+                "SELECT ?x WHERE { BIND(0.1 + 0.2 AS ?p) ?x :p ?p }",
+                &[":c"],
+            ),
+            (
+                "SELECT ?x WHERE { ?x :p ?p FILTER(?p = 0.1 + 0.2) } ORDER BY ?x",
+                &[":c", ":d"],
+            ),
+        ],
+    );
+}
+
+/// Un double divisé par zéro est infini ; un entier et un décimal sont une erreur (#592).
+#[test]
+fn seul_un_double_se_divise_par_zero() {
+    let db = base(TROIS);
+    for (expression, attendu) in [
+        ("STR(1.0e0 / 0)", "INF"),
+        ("STR(-1.0e0 / 0)", "-INF"),
+        ("STR(0e0 / 0)", "NaN"),
+        ("STR(1 / 0e0)", "INF"),
+        ("COALESCE(1 / 0, 'erreur')", "erreur"),
+        ("COALESCE(1.0 / 0, 'erreur')", "erreur"),
+        ("1e0 / 0 > 1e300", "true"),
+    ] {
+        let requete = format!("SELECT ({expression} AS ?s) WHERE {{ }}");
+        verifier(&db, &[(&requete, &[attendu])]);
+    }
+}
+
+/// `VALUES` après le motif et ses modificateurs (#592).
+#[test]
+fn values_peut_finir_la_requete() {
+    let db = base(":a :p 1 . :b :p 2 . :c :p 3 . :c :p 2 .");
+    verifier(
+        &db,
+        &[
+            ("SELECT ?x WHERE { ?x :p ?v } VALUES ?v { 1 }", &[":a"]),
+            // La borne vient après.
+            (
+                "SELECT ?x ?v WHERE { ?x :p ?v } ORDER BY DESC(?v) LIMIT 1 VALUES ?v { 1 }",
+                &[":a 1"],
+            ),
+            (
+                "SELECT ?x ?v WHERE { ?x :p ?v } ORDER BY ?x ?v VALUES (?x ?v) { (:c UNDEF) (:b 2) }",
+                &[":b 2", ":c 2", ":c 3"],
+            ),
+            // Joint après le groupe : le compte n'en dépend pas.
+            (
+                "SELECT ?x (COUNT(?v) AS ?n) WHERE { ?x :p ?v } GROUP BY ?x ORDER BY ?x VALUES ?x { :c :a }",
+                &[":a 1", ":c 2"],
+            ),
+            (
+                "SELECT ?x WHERE { { SELECT ?x WHERE { ?x :p ?v } VALUES ?v { 3 } } }",
+                &[":c"],
+            ),
+            (
+                "SELECT ?v WHERE { } ORDER BY ?v VALUES ?v { 7 8 }",
+                &["7", "8"],
+            ),
+        ],
+    );
+    for (requete, triplets) in [
+        (
+            "CONSTRUCT { ?x :q ?v } WHERE { ?x :p ?v } VALUES ?v { 2 }",
+            2,
+        ),
+        ("DESCRIBE ?x WHERE { ?x :p ?v } VALUES ?v { 3 }", 2),
+        ("DESCRIBE ?x VALUES ?x { :a }", 1),
+        (
+            "DESCRIBE ?x WHERE { ?x :p ?v } ORDER BY ?x LIMIT 1 VALUES ?v { 3 }",
+            2,
+        ),
+    ] {
+        assert_eq!(lignes(&db, requete).len(), triplets, "{requete}");
+    }
 }
 
 /// Une forme que la base ne sait pas jouer est une erreur, plus une fausse réponse.
