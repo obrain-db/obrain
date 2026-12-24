@@ -175,7 +175,21 @@ impl CypherTranslator {
     /// réouverture). Le traducteur, lui, connaît le genre (`VariableKind`) :
     /// il le pose par une enveloppe identité que l'évaluateur reconnaît.
     fn etiquette_genre_liste(&self, liste: LogicalExpression) -> LogicalExpression {
-        let nom = match expression_kind(&liste, &self.scope_kinds.borrow()) {
+        let portee = self.scope_kinds.borrow();
+        let genre = match &liste {
+            // Le genre global des listes littérales est scalaire, mais dans
+            // [x IN [n, m] WHERE x:A | ...] chaque élément peut être prouvé.
+            LogicalExpression::List(elements)
+                if !elements.is_empty()
+                    && elements
+                        .iter()
+                        .all(|e| expression_kind(e, &portee) == VariableKind::Node) =>
+            {
+                VariableKind::NodeList
+            }
+            _ => expression_kind(&liste, &portee),
+        };
+        let nom = match genre {
             VariableKind::NodeList => "__genre_noeuds",
             VariableKind::EdgeList => "__genre_aretes",
             _ => return liste,
@@ -1046,6 +1060,21 @@ impl CypherTranslator {
         })
     }
 
+    /// Les disjonctions et négations se testent sur le nœud, qu'il vienne
+    /// d'un balayage, d'un saut ou d'une variable déjà liée.
+    fn filtrer_etiquettes(
+        &self,
+        node: &ast::NodePattern,
+        variable: &str,
+        plan: LogicalOperator,
+    ) -> Result<LogicalOperator> {
+        let Some(labels) = &node.label_expression else {
+            return Ok(plan);
+        };
+        let predicate = labels.predicate(&ast::Expression::Variable(variable.to_string()));
+        Ok(wrap_filter(plan, self.translate_expression(&predicate)?))
+    }
+
     /// Contraintes qu'un motif de nœud écrit (labels, propriétés), posées en
     /// filtres sur une variable qui existe déjà dans `plan`.
     fn filter_node_constraints(
@@ -1054,6 +1083,7 @@ impl CypherTranslator {
         variable: &str,
         mut plan: LogicalOperator,
     ) -> Result<LogicalOperator> {
+        plan = self.filtrer_etiquettes(node, variable, plan)?;
         for label in &node.labels {
             plan = wrap_filter(
                 plan,
@@ -1152,7 +1182,9 @@ impl CypherTranslator {
         let [rel] = path.chain.as_slice() else {
             return None;
         };
-        let nu = |n: &ast::NodePattern| n.labels.is_empty() && n.properties.is_empty();
+        let nu = |n: &ast::NodePattern| {
+            n.labels.is_empty() && n.label_expression.is_none() && n.properties.is_empty()
+        };
         if !nu(&path.start) || !nu(&rel.target) {
             return None;
         }
@@ -1288,6 +1320,8 @@ impl CypherTranslator {
                 plan = wrap_filter(plan, predicate);
             }
         }
+
+        plan = self.filtrer_etiquettes(node, &variable, plan)?;
 
         // Add filter for inline properties (e.g., {city: 'NYC'})
         if !node.properties.is_empty() {
@@ -1873,6 +1907,17 @@ impl CypherTranslator {
         }))
     }
 
+    /// CREATE et MERGE ont besoin d'une liste précise d'étiquettes à écrire.
+    fn verifier_etiquettes_ecrites(node: &ast::NodePattern) -> Result<()> {
+        if node.label_expression.is_some() {
+            return Err(Error::Query(QueryError::new(
+                QueryErrorKind::Semantic,
+                "CREATE and MERGE require a conjunction of node labels",
+            )));
+        }
+        Ok(())
+    }
+
     fn translate_merge_statement(&self, merge: &ast::MergeClause) -> Result<LogicalPlan> {
         let op = self.translate_merge(merge, None)?;
         Ok(LogicalPlan::new(op))
@@ -1916,6 +1961,7 @@ impl CypherTranslator {
             },
         };
 
+        Self::verifier_etiquettes_ecrites(node)?;
         let variable = node
             .variable
             .clone()
@@ -2005,6 +2051,7 @@ impl CypherTranslator {
         input: LogicalOperator,
         liees: &mut Liees,
     ) -> Result<(String, LogicalOperator)> {
+        Self::verifier_etiquettes_ecrites(bout)?;
         let decrit = !bout.labels.is_empty() || !bout.properties.is_empty();
         let variable = match &bout.variable {
             Some(variable) => variable.clone(),
@@ -2605,6 +2652,7 @@ impl CypherTranslator {
         plan: &mut LogicalOperator,
         liees: &mut Liees,
     ) -> Result<String> {
+        Self::verifier_etiquettes_ecrites(node)?;
         let decrit = !node.labels.is_empty() || !node.properties.is_empty();
         let variable = match &node.variable {
             Some(variable) if !decrit && !seul => return Ok(variable.clone()),
@@ -4774,6 +4822,7 @@ mod tests {
         let noeud = |variable: &str| ast::NodePattern {
             variable: Some(variable.to_string()),
             labels: vec!["P".to_string()],
+            label_expression: None,
             properties: Vec::new(),
             span: None,
         };
