@@ -109,7 +109,7 @@ Key-value pairs. Keys are strings, values can be any type.
 RETURN {name: 'Alix', age: 30, active: true}
 
 -- Property access
-WITH {name: 'Alix', age: 30} AS person
+FOR person IN [{name: 'Alix', age: 30}]
 RETURN person.name, person.age
 ```
 

@@ -1,19 +1,19 @@
 {
   "dialect": {
     "name": "ObrainDB",
-    "version": "0.5.22",
+    "version": "0.0.1",
     "language": "GQL",
     "standard": "ISO/IEC 39075:2024",
     "homepage": "https://obrain.dev",
     "repository": "https://github.com/obrain-db/obrain"
   },
-  "generated": "2026-03-14T15:38:27Z",
+  "generated": "2026-12-24T17:35:27Z",
   "summary": {
     "total_features": 151,
-    "supported": 126,
-    "partial": 1,
-    "not_supported": 24,
-    "tested": 30
+    "supported": 119,
+    "partial": 6,
+    "not_supported": 26,
+    "tested": 34
   },
   "features": [
     {
@@ -52,7 +52,7 @@
       "id": "G006",
       "name": "KEEP clause: path mode prefix",
       "category": "Pattern Features",
-      "status": "supported",
+      "status": "not_supported",
       "tested": false,
       "test_count": 0
     },
@@ -60,7 +60,7 @@
       "id": "G007",
       "name": "KEEP clause: path search prefix",
       "category": "Pattern Features",
-      "status": "supported",
+      "status": "not_supported",
       "tested": false,
       "test_count": 0
     },
@@ -188,23 +188,23 @@
       "id": "G035",
       "name": "Quantified paths",
       "category": "Pattern Features",
-      "status": "supported",
-      "tested": false,
-      "test_count": 0
+      "status": "partial",
+      "tested": true,
+      "test_count": 1
     },
     {
       "id": "G036",
       "name": "Quantified edges",
       "category": "Pattern Features",
-      "status": "supported",
-      "tested": false,
-      "test_count": 0
+      "status": "partial",
+      "tested": true,
+      "test_count": 1
     },
     {
       "id": "G037",
       "name": "Questioned paths",
       "category": "Pattern Features",
-      "status": "supported",
+      "status": "partial",
       "tested": false,
       "test_count": 0
     },
@@ -308,17 +308,17 @@
       "id": "G060",
       "name": "Bounded graph pattern quantifiers",
       "category": "Pattern Features",
-      "status": "supported",
-      "tested": false,
-      "test_count": 0
+      "status": "partial",
+      "tested": true,
+      "test_count": 1
     },
     {
       "id": "G061",
       "name": "Unbounded graph pattern quantifiers",
       "category": "Pattern Features",
-      "status": "supported",
-      "tested": false,
-      "test_count": 0
+      "status": "partial",
+      "tested": true,
+      "test_count": 1
     },
     {
       "id": "G074",

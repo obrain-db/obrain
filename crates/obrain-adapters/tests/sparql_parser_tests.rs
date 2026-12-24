@@ -245,4 +245,172 @@ mod tests {
         let result = sparql::parse(query);
         assert!(result.is_ok());
     }
+
+    /// La requête `PREFIX : <http://e/> requete`.
+    fn lire(requete: &str) -> ast::QueryForm {
+        sparql::parse(&format!("PREFIX : <http://e/> {requete}"))
+            .unwrap_or_else(|erreur| panic!("{requete} : {erreur}"))
+            .query_form
+    }
+
+    /// Le `WHERE` d'un `SELECT`.
+    fn motif(texte: &str) -> ast::GraphPattern {
+        match lire(&format!("SELECT * WHERE {{ {texte} }}")) {
+            ast::QueryForm::Select(select) => select.where_clause,
+            autre => panic!("{texte} : {autre:?}"),
+        }
+    }
+
+    fn triplets(texte: &str) -> Vec<ast::TriplePattern> {
+        match motif(texte) {
+            ast::GraphPattern::Basic(triplets) => triplets,
+            autre => panic!("{texte} : {autre:?}"),
+        }
+    }
+
+    /// `IF` était lu comme un nom préfixé, et refusé (obrain#574).
+    #[test]
+    fn un_mot_sans_deux_points_est_une_fonction() {
+        let ast::GraphPattern::Group(elements) = motif("?x :n ?v BIND(IF(?v > 1, 'a', 'b') AS ?o)")
+        else {
+            panic!("deux éléments");
+        };
+        assert!(matches!(
+            &elements[1],
+            ast::GraphPattern::Bind {
+                expression: ast::Expression::Conditional { .. },
+                ..
+            }
+        ));
+        let inconnue = sparql::parse("SELECT * WHERE { ?x ?p ?v FILTER(FOO(?v)) }");
+        assert!(inconnue.unwrap_err().to_string().contains("FOO"));
+    }
+
+    /// Un nom au préfixe inconnu ne désignait rien : la requête ne trouvait rien, sans erreur.
+    #[test]
+    fn un_prefixe_inconnu_est_une_erreur() {
+        for requete in [
+            "SELECT * WHERE { ?x foaf:name ?n }",
+            "PREFIX foaf: <http://f/> SELECT * WHERE { ?x :name ?n }",
+            "SELECT * WHERE { ?x ?p '1'^^xsd:integer }",
+            "INSERT DATA { <http://e/a> ex:n 1 }",
+        ] {
+            let erreur = sparql::parse(requete).unwrap_err().to_string();
+            assert!(erreur.contains("is not declared"), "{requete} : {erreur}");
+        }
+        let declares = "PREFIX : <http://e/> PREFIX foaf: <http://f/>
+                        SELECT * WHERE { ?x foaf:name :n }";
+        assert!(sparql::parse(declares).is_ok());
+    }
+
+    /// Un `FILTER` seul entre accolades ne porte que sur elles.
+    #[test]
+    fn un_groupe_dans_un_groupe_garde_ses_accolades() {
+        for seul in [
+            "FILTER(?v > 1)",
+            "BIND(1 AS ?u)",
+            "OPTIONAL { ?x :m ?w }",
+            "MINUS { ?x :m ?w }",
+        ] {
+            let ast::GraphPattern::Group(elements) = motif(&format!("?x :n ?v {{ {seul} }}"))
+            else {
+                panic!("{seul}");
+            };
+            assert!(
+                matches!(&elements[1], ast::GraphPattern::Group(dedans) if dedans.len() == 1),
+                "{seul} : {elements:?}"
+            );
+        }
+        assert!(matches!(motif("{ ?x :n ?v }"), ast::GraphPattern::Basic(_)));
+    }
+
+    /// `[ :p ?o ]` pose un triplet sur un nœud, partout où un nœud s'écrit.
+    #[test]
+    fn un_noeud_entre_crochets_porte_ses_triplets() {
+        let ecrits = triplets("[ :p ?o ] . [ :q [ :r 1 ] ; :s 2 ] :t ?u . ?x :v [ ] , [ :w 3 ]");
+        assert_eq!(ecrits.len(), 8);
+        let predicats = |sujet: &ast::TripleTerm| {
+            (ecrits.iter())
+                .filter(|triplet| triplet.subject == *sujet)
+                .map(|triplet| format!("{:?}", triplet.predicate))
+                .collect::<Vec<_>>()
+        };
+        let combien: Vec<usize> = (ecrits.iter())
+            .map(|triplet| predicats(&triplet.subject).len())
+            .collect();
+        // `:q`, `:s` et `:t` partent du même nœud, et `:v` deux fois de `?x`.
+        assert_eq!(combien.iter().filter(|n| **n == 3).count(), 3, "{ecrits:?}");
+        assert_eq!(combien.iter().filter(|n| **n == 2).count(), 2, "{ecrits:?}");
+        assert_eq!(combien.iter().filter(|n| **n == 1).count(), 3, "{ecrits:?}");
+        // Un nœud sans crochets ni liste demande un prédicat.
+        assert!(sparql::parse("SELECT * WHERE { ?x }").is_err());
+        assert!(sparql::parse("SELECT * WHERE { [ ] }").is_err());
+    }
+
+    #[test]
+    fn un_nombre_garde_son_signe() {
+        let nombre = |texte: &str| match &triplets(&format!("?x :n {texte}"))[0].object {
+            ast::TripleTerm::Literal(litteral) => litteral.value.clone(),
+            autre => panic!("{texte} : {autre:?}"),
+        };
+        for texte in ["-5", "+5", "-1.5", "+1.5", "-2e3", "7"] {
+            assert_eq!(nombre(texte), texte);
+        }
+        // Un `+` qui n'est pas collé à un chiffre suit un chemin.
+        for texte in ["?x :n+ 5", "?x :n + 5", "?x :n+ ?y"] {
+            let chemin = &triplets(texte)[0].predicate;
+            assert!(matches!(chemin, ast::PropertyPath::OneOrMore(_)), "{texte}");
+        }
+        // Une variable entre parenthèses a des lignes entre parenthèses.
+        for (texte, lignes) in [
+            ("VALUES ?v { -1 2 UNDEF }", 3),
+            ("VALUES (?v) { (-1) (UNDEF) }", 2),
+            ("VALUES (?v ?w) { (-1 'a') }", 1),
+        ] {
+            let ast::GraphPattern::InlineData(donnees) = motif(texte) else {
+                panic!("{texte}");
+            };
+            assert_eq!(donnees.values.len(), lignes, "{texte}");
+            assert!(
+                format!("{:?}", donnees.values[0]).contains("\"-1\""),
+                "{texte} : {donnees:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn une_fonction_regroupe_et_range_sans_parentheses() {
+        let ast::QueryForm::Select(select) = lire(
+            "SELECT (COUNT(*) AS ?c) WHERE { ?x :n ?v } GROUP BY STR(?v) ?x ORDER BY STRLEN(?x) ?x",
+        ) else {
+            panic!("un SELECT");
+        };
+        let modificateurs = select.solution_modifiers;
+        let cles = modificateurs.group_by.unwrap();
+        assert!(matches!(
+            &cles[0],
+            ast::GroupCondition::BuiltInCall(_) | ast::GroupCondition::Expression { .. }
+        ));
+        assert_eq!(cles[1], ast::GroupCondition::Variable("x".to_string()));
+        assert_eq!(modificateurs.order_by.unwrap().len(), 2);
+    }
+
+    /// `CONSTRUCT WHERE { … }` : le motif est aussi le gabarit.
+    #[test]
+    fn construct_where_a_son_motif_pour_gabarit() {
+        let ast::QueryForm::Construct(construct) =
+            lire("CONSTRUCT WHERE { ?x :n ?v . ?x :m ?w } LIMIT 5")
+        else {
+            panic!("un CONSTRUCT");
+        };
+        let ast::GraphPattern::Basic(motif) = construct.where_clause else {
+            panic!("des triplets");
+        };
+        assert_eq!(construct.template, motif);
+        assert_eq!(motif.len(), 2);
+        assert_eq!(construct.solution_modifiers.limit, Some(5));
+        let refusee = "CONSTRUCT WHERE { ?x ?p ?v FILTER(?v > 1) }";
+        let erreur = sparql::parse(refusee).unwrap_err().to_string();
+        assert!(erreur.contains("triples only"), "{erreur}");
+    }
 }
