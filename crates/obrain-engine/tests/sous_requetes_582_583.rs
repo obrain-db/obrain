@@ -3,6 +3,7 @@
 //! - Un nœud ou une relation rendus par `CALL { … RETURN x }` restent un nœud et une relation
 //!   pour la clause qui suit (obrain#582). Ils devenaient la carte de leurs propriétés : le
 //!   `MATCH` suivant échouait, `OPTIONAL MATCH` ne trouvait rien, `type(r)` valait NULL.
+//! - Une compréhension de motif garde un élément par motif trouvé, NULL compris (obrain#583).
 #![cfg(feature = "cypher")]
 
 use obrain_common::types::Value;
@@ -147,4 +148,63 @@ fn en_gql_aussi() {
         db.session().execute(requete).unwrap().rows,
         entiers(VOISINS)
     );
+    let liste = "MATCH (a:A) RETURN [(a)-[:R]->(b) | b.absente] AS l";
+    let nuls = Value::List(vec![Value::Null, Value::Null].into());
+    assert_eq!(db.session().execute(liste).unwrap().rows, [[nuls]]);
+}
+
+#[test]
+fn une_comprehension_de_motif_garde_ses_elements_nuls() {
+    let db = ObrainDB::new_in_memory();
+    jouer(
+        &db,
+        "CREATE (a:A {id: 1})-[:R {w: 1}]->(:B {id: 2}), (a)-[:R]->(:B), (:A {id: 9})",
+    );
+    let triee = |requete: &str| {
+        let mut lignes = jouer(&db, requete);
+        for ligne in &mut lignes {
+            if let Some(Value::List(liste)) = ligne.last() {
+                let mut elements = liste.to_vec();
+                elements.sort_by_key(|element| format!("{element:?}"));
+                *ligne.last_mut().unwrap() = Value::List(elements.into());
+            }
+        }
+        lignes
+    };
+    let liste = |elements: &[Value]| Value::List(elements.to_vec().into());
+    let (deux, nul) = (Value::Int64(2), Value::Null);
+    // Le nœud sans `id` compte : deux motifs trouvés, deux éléments.
+    let deux_elements = liste(&[deux.clone(), nul.clone()]);
+    let par_noeud = triee("MATCH (a:A) RETURN a.id, [(a)-[:R]->(b) | b.id] ORDER BY a.id");
+    assert_eq!(
+        par_noeud,
+        [
+            vec![Value::Int64(1), deux_elements],
+            vec![Value::Int64(9), liste(&[])]
+        ]
+    );
+    for (requete, attendu) in [
+        ("MATCH (a:A {id: 1}) RETURN size([(a)-[:R]->(b) | b.id])", 2),
+        ("MATCH (a:A {id: 1}) RETURN size([(a)-[:R]->(b) | b])", 2),
+        ("MATCH (a:A {id: 1}) RETURN size([(a)-[r:R]->() | r.w])", 2),
+        // Le filtre de la compréhension, lui, écarte ce qu'il doit.
+        (
+            "MATCH (a:A {id: 1}) RETURN size([(a)-[:R]->(b) WHERE b.id IS NOT NULL | b.id])",
+            1,
+        ),
+        ("MATCH (a:A {id: 9}) RETURN size([(a)-[:R]->(b) | b.id])", 0),
+        // La condition qui compte les voisins ne perd plus le nœud.
+        (
+            "MATCH (a:A) WHERE size([(a)-[:R]->(b) | b.id]) = 2 RETURN a.id",
+            1,
+        ),
+    ] {
+        assert_eq!(jouer(&db, requete), entiers(&[&[attendu]]), "{requete}");
+    }
+    // Les nœuds d'une compréhension restent des nœuds.
+    let voisins = "MATCH (a:A {id: 1}) WITH [(a)-[:R]->(b) | b] AS bs UNWIND bs AS b \
+                   MATCH (b)<-[:R]-(c) RETURN count(c)";
+    assert_eq!(jouer(&db, voisins), entiers(&[&[2]]));
+    let poids = triee("MATCH (a:A {id: 1}) RETURN [(a)-[r:R]->() | r.w]");
+    assert_eq!(poids, [[liste(&[Value::Int64(1), nul])]]);
 }
