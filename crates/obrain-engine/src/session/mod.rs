@@ -2940,6 +2940,13 @@ impl Session {
     /// # }
     /// ```
     pub fn execute(&self, query: &str) -> Result<QueryResult> {
+        // Une requête longue se joue sur une pile à sa mesure (obrain#586).
+        crate::query::pile::a_la_mesure(query, crate::query::pile::Ecriture::Clauses, || {
+            self.execute_sur_place(query)
+        })
+    }
+
+    fn execute_sur_place(&self, query: &str) -> Result<QueryResult> {
         self.require_lpg("GQL")?;
         self.note_requete_pour_audit(query);
         let marqueur = crate::query::plan::marqueur_segment_pour(query);
@@ -3320,6 +3327,17 @@ impl Session {
         query: &str,
         params: std::collections::HashMap<String, Value>,
     ) -> Result<QueryResult> {
+        // Une requête longue se joue sur une pile à sa mesure (obrain#586).
+        crate::query::pile::a_la_mesure(query, crate::query::pile::Ecriture::Clauses, || {
+            self.execute_with_params_sur_place(query, params)
+        })
+    }
+
+    fn execute_with_params_sur_place(
+        &self,
+        query: &str,
+        params: std::collections::HashMap<String, Value>,
+    ) -> Result<QueryResult> {
         self.require_lpg("GQL")?;
         self.refuser_texte_gql_en_lecture_seule(query)?;
         self.note_requete_pour_audit(query);
@@ -3342,6 +3360,14 @@ impl Session {
     /// Returns an error if the query fails to parse or execute.
     #[cfg(feature = "cypher")]
     pub fn execute_cypher(&self, query: &str) -> Result<QueryResult> {
+        // Une requête longue se joue sur une pile à sa mesure (obrain#586).
+        crate::query::pile::a_la_mesure(query, crate::query::pile::Ecriture::Clauses, || {
+            self.execute_cypher_sur_place(query)
+        })
+    }
+
+    #[cfg(feature = "cypher")]
+    fn execute_cypher_sur_place(&self, query: &str) -> Result<QueryResult> {
         let marqueur = crate::query::plan::marqueur_segment_pour(query);
         self.note_requete_pour_audit(query);
         use crate::query::{
@@ -3509,6 +3535,14 @@ impl Session {
     /// ```
     #[cfg(feature = "gremlin")]
     pub fn execute_gremlin(&self, query: &str) -> Result<QueryResult> {
+        // Une requête longue se joue sur une pile à sa mesure (obrain#586).
+        crate::query::pile::a_la_mesure(query, crate::query::pile::Ecriture::Etapes, || {
+            self.execute_gremlin_sur_place(query)
+        })
+    }
+
+    #[cfg(feature = "gremlin")]
+    fn execute_gremlin_sur_place(&self, query: &str) -> Result<QueryResult> {
         use crate::query::{Executor, binder::Binder, optimizer::Optimizer, translators::gremlin};
 
         #[cfg(all(feature = "metrics", not(target_arch = "wasm32")))]
@@ -3566,6 +3600,18 @@ impl Session {
         query: &str,
         params: std::collections::HashMap<String, Value>,
     ) -> Result<QueryResult> {
+        // Une requête longue se joue sur une pile à sa mesure (obrain#586).
+        crate::query::pile::a_la_mesure(query, crate::query::pile::Ecriture::Etapes, || {
+            self.execute_gremlin_with_params_sur_place(query, params)
+        })
+    }
+
+    #[cfg(feature = "gremlin")]
+    fn execute_gremlin_with_params_sur_place(
+        &self,
+        query: &str,
+        params: std::collections::HashMap<String, Value>,
+    ) -> Result<QueryResult> {
         use crate::query::processor::QueryLanguage;
 
         #[cfg(all(feature = "metrics", not(target_arch = "wasm32")))]
@@ -3616,6 +3662,14 @@ impl Session {
     /// ```
     #[cfg(feature = "graphql")]
     pub fn execute_graphql(&self, query: &str) -> Result<QueryResult> {
+        // Une requête longue se joue sur une pile à sa mesure (obrain#586).
+        crate::query::pile::a_la_mesure(query, crate::query::pile::Ecriture::Clauses, || {
+            self.execute_graphql_sur_place(query)
+        })
+    }
+
+    #[cfg(feature = "graphql")]
+    fn execute_graphql_sur_place(&self, query: &str) -> Result<QueryResult> {
         use crate::query::{Executor, binder::Binder, optimizer::Optimizer, translators::graphql};
 
         #[cfg(all(feature = "metrics", not(target_arch = "wasm32")))]
@@ -3659,6 +3713,18 @@ impl Session {
     /// Returns an error if the query fails to parse or execute.
     #[cfg(feature = "graphql")]
     pub fn execute_graphql_with_params(
+        &self,
+        query: &str,
+        params: std::collections::HashMap<String, Value>,
+    ) -> Result<QueryResult> {
+        // Une requête longue se joue sur une pile à sa mesure (obrain#586).
+        crate::query::pile::a_la_mesure(query, crate::query::pile::Ecriture::Clauses, || {
+            self.execute_graphql_with_params_sur_place(query, params)
+        })
+    }
+
+    #[cfg(feature = "graphql")]
+    fn execute_graphql_with_params_sur_place(
         &self,
         query: &str,
         params: std::collections::HashMap<String, Value>,
@@ -3714,6 +3780,14 @@ impl Session {
     /// ```
     #[cfg(feature = "sql-pgq")]
     pub fn execute_sql(&self, query: &str) -> Result<QueryResult> {
+        // Une requête longue se joue sur une pile à sa mesure (obrain#586).
+        crate::query::pile::a_la_mesure(query, crate::query::pile::Ecriture::Clauses, || {
+            self.execute_sql_sur_place(query)
+        })
+    }
+
+    #[cfg(feature = "sql-pgq")]
+    fn execute_sql_sur_place(&self, query: &str) -> Result<QueryResult> {
         use crate::query::{
             Executor, binder::Binder, cache::CacheKey, optimizer::Optimizer, plan::LogicalOperator,
             processor::QueryLanguage, translators::sql_pgq,
@@ -3793,6 +3867,18 @@ impl Session {
         query: &str,
         params: std::collections::HashMap<String, Value>,
     ) -> Result<QueryResult> {
+        // Une requête longue se joue sur une pile à sa mesure (obrain#586).
+        crate::query::pile::a_la_mesure(query, crate::query::pile::Ecriture::Clauses, || {
+            self.execute_sql_with_params_sur_place(query, params)
+        })
+    }
+
+    #[cfg(feature = "sql-pgq")]
+    fn execute_sql_with_params_sur_place(
+        &self,
+        query: &str,
+        params: std::collections::HashMap<String, Value>,
+    ) -> Result<QueryResult> {
         use crate::query::processor::QueryLanguage;
 
         #[cfg(all(feature = "metrics", not(target_arch = "wasm32")))]
@@ -3857,10 +3943,20 @@ impl Session {
                     self.refuser_texte_cypher_en_lecture_seule(query)?;
                     let has_mutations = self.query_looks_like_mutation(query, &[]);
                     let active = self.active_store();
-                    let result = self.with_auto_commit(Nature::Texte(has_mutations), || {
-                        self.processeur(&active)?
-                            .process(query, QueryLanguage::Cypher, Some(&p))
-                    });
+                    // Une requête longue se joue sur une pile à sa mesure (obrain#586).
+                    let result = crate::query::pile::a_la_mesure(
+                        query,
+                        crate::query::pile::Ecriture::Clauses,
+                        || {
+                            self.with_auto_commit(Nature::Texte(has_mutations), || {
+                                self.processeur(&active)?.process(
+                                    query,
+                                    QueryLanguage::Cypher,
+                                    Some(&p),
+                                )
+                            })
+                        },
+                    );
 
                     #[cfg(feature = "metrics")]
                     {
