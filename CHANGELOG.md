@@ -289,6 +289,14 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   et 80 000 relations, un chemin de 8 prend 0,5 à 0,7 ms, contre 35 à 56 ms. En GQL, deux
   bouts déjà liés ne sont plus cherchés parmi tous les nœuds.
 
+### Unicité des arêtes dans les longs motifs MATCH (#586)
+
+En Cypher et en GQL, les comparaisons entre arêtes d'un même motif sont
+regroupées en arbre équilibré à la traduction et après la poussée des
+filtres. Pour 160 sauts simples, les 12 720 paires sont toujours vérifiées
+avec 14 niveaux de `AND` au lieu de 12 719. La profondeur du plan lui-même
+dépend toujours du nombre de sauts.
+
 ### Un motif sans direction compte une boucle une fois (obrain#537)
 
 - **Corrigé, Cypher, GQL et SQL/PGQ** : `(a)-[r]-(b)` rendait deux fois une relation d'un nœud
