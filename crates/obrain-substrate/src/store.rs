@@ -11432,6 +11432,9 @@ impl SubstrateStore {
                         "OUVERTURE EN LECTURE SEULE REFUSEE depuis le rejeu WAL");
                     return Err(e);
                 }
+                // Une reconstruction interrompue peut laisser des chaînes
+                // manquantes même pour les simplexes d'avant le checkpoint.
+                Err(e @ SubstrateError::ReconstructionIncidence(_)) => return Err(e),
                 Err(e) => tracing::warn!(error = %e,
                     "rejeu WAL impossible a l'ouverture — la base reste utilisable sur son dernier checkpoint"),
             }

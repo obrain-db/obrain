@@ -68,6 +68,10 @@ pub enum SubstrateError {
     #[error("schema CRC mismatch: claimed {claimed:#x}, actual {actual:#x}")]
     SchemaCrcMismatch { claimed: u32, actual: u32 },
 
+    /// L'index simplicial ne peut pas être publié dans un état partiel.
+    #[error("reconstruction de l'incidence simpliciale impossible : {0}")]
+    ReconstructionIncidence(#[source] Box<SubstrateError>),
+
     #[error("WAL encode failed: {0}")]
     WalEncode(String),
 
