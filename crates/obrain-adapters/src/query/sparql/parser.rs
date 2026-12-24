@@ -186,12 +186,27 @@ impl<'a> Parser<'a> {
         let resources = self.parse_describe_resources()?;
         let dataset = self.parse_dataset_clause()?;
 
-        let where_clause =
-            if self.current.kind == TokenKind::Where || self.current.kind == TokenKind::LeftBrace {
-                Some(self.parse_where_clause()?)
+        let where_clause = if matches!(self.current.kind, TokenKind::Where | TokenKind::LeftBrace) {
+            let motif = self.parse_where_clause()?;
+            // Le tri et les bornes choisissent les solutions avant la description.
+            // Chaque ressource retenue peut encore rendre plusieurs triplets.
+            if matches!(
+                self.current.kind,
+                TokenKind::Order | TokenKind::Limit | TokenKind::Offset
+            ) {
+                Some(GraphPattern::SubSelect(Box::new(SelectQuery {
+                    modifier: SelectModifier::None,
+                    projection: Projection::Wildcard,
+                    dataset: None,
+                    where_clause: motif,
+                    solution_modifiers: self.parse_solution_modifiers()?,
+                })))
             } else {
-                None
-            };
+                Some(motif)
+            }
+        } else {
+            None
+        };
 
         Ok(DescribeQuery {
             resources,
@@ -1206,10 +1221,16 @@ impl<'a> Parser<'a> {
         Ok(path)
     }
 
-    /// `?x :n +5` : un signe collé à un chiffre est celui d'un nombre, pas d'un chemin `:n+`.
+    /// Dans `?x :n +5` ou `?x :n +.5`, le signe appartient au nombre.
     fn is_signed_number(&self) -> bool {
-        (self.source.get(self.current.span.end..))
-            .is_some_and(|after| after.starts_with(|c: char| c.is_ascii_digit()))
+        self.source
+            .get(self.current.span.end..)
+            .is_some_and(|after| {
+                after
+                    .strip_prefix('.')
+                    .unwrap_or(after)
+                    .starts_with(|c: char| c.is_ascii_digit())
+            })
     }
 
     /// Garde de pile : un chemin de propriété entre parenthèses se rappelle lui-même.
@@ -1367,11 +1388,37 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_having(&mut self) -> Result<Option<Expression>> {
+        // Toutes les contraintes doivent tenir. Garder l'ordre du texte dans un arbre
+        // équilibré pour que sa profondeur ne croisse pas d'un niveau par contrainte.
+        fn conjonction(suite: &mut impl Iterator<Item = Expression>, n: usize) -> Expression {
+            if n == 1 {
+                return suite.next().expect("une contrainte de HAVING");
+            }
+            Expression::Binary {
+                left: Box::new(conjonction(suite, n / 2)),
+                operator: BinaryOperator::And,
+                right: Box::new(conjonction(suite, n - n / 2)),
+            }
+        }
+
         if self.current.kind != TokenKind::Having {
             return Ok(None);
         }
         self.advance();
-        Ok(Some(self.parse_constraint()?))
+        let mut contraintes = vec![self.parse_constraint()?];
+        while !matches!(
+            self.current.kind,
+            TokenKind::Order
+                | TokenKind::Limit
+                | TokenKind::Offset
+                | TokenKind::Values
+                | TokenKind::RightBrace
+                | TokenKind::Eof
+        ) {
+            contraintes.push(self.parse_constraint()?);
+        }
+        let n = contraintes.len();
+        Ok(Some(conjonction(&mut contraintes.into_iter(), n)))
     }
 
     fn parse_order_by(&mut self) -> Result<Option<Vec<OrderCondition>>> {

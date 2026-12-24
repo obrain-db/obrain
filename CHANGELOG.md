@@ -565,6 +565,14 @@ ligne *n* fois, une liste vide la faisait disparaître avec les écritures suiva
   textes, sauf ceux qui ont été réécrits depuis une lecture faussée.
 - **Ajouté** : les échappements `\uXXXX`, `\UXXXXXXXX`, `\b`, `\f` et `\'` de N-Triples se lisent.
 
+### SPARQL accepte `.5`, plusieurs conditions de `HAVING` et le tri dans `DESCRIBE` (#592)
+
+- Un nombre peut commencer par un point suivi d'un chiffre. Le point seul termine
+  toujours un triplet. Un exposant sans chiffre est refusé.
+- Un groupe doit remplir toutes les conditions écrites après `HAVING`.
+- Dans `DESCRIBE ?s WHERE { … } ORDER BY ?s LIMIT 1`, la limite porte sur les solutions
+  du motif. La description peut donc rendre plusieurs triplets pour la ressource retenue.
+
 ### SPARQL compare, trie, calcule et écrit de vrais termes (obrain#574)
 
 - **Corrigé** : une colonne ne gardait que le texte d'un terme. Un nombre se compare et se trie
