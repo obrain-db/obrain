@@ -2451,6 +2451,30 @@ impl CypherTranslator {
         Ok(plan)
     }
 
+    /// La variable de l'entité en cours n'est pas encore liée quand on calcule
+    /// ses propriétés. Les motifs précédents restent lisibles (#549), et une
+    /// variable locale de compréhension de liste peut porter le même nom.
+    fn proprietes_de_creation(
+        &self,
+        variable: Option<&str>,
+        proprietes: &[(String, ast::Expression)],
+        liees: &Liees,
+    ) -> Result<Vec<(String, LogicalExpression)>> {
+        let mut valeurs = self.translate_properties(proprietes)?;
+        if let Some(nom) = variable {
+            for (cle, valeur) in &mut valeurs {
+                let mut se_lit = false;
+                valeur.pour_chaque_nom(&mut |lu| se_lit |= lu == nom);
+                if se_lit {
+                    return liees.refuser(&format!(
+                        "cannot read '{nom}' while creating it. Use SET to assign '{nom}.{cle}' afterwards"
+                    ));
+                }
+            }
+        }
+        Ok(valeurs)
+    }
+
     /// Ajoute à `plan` l'écriture d'un motif de `CREATE`.
     fn translate_create_pattern(
         &self,
@@ -2477,6 +2501,9 @@ impl CypherTranslator {
                 repetee: rel.length.is_some(),
                 filtree: rel.where_clause.is_some(),
             })?;
+            let Some(edge_type) = rel.types.first().filter(|t| !t.is_empty()) else {
+                return liees.refuser("requires a relationship type");
+            };
             let arrivee = self.create_path_node(&rel.target, false, plan, liees)?;
 
             // Sens de l'arête : `(a)<-[:R]-(b)` crée b -> a. Sans ce choix,
@@ -2491,8 +2518,12 @@ impl CypherTranslator {
                 variable: rel.variable.clone(),
                 from_variable,
                 to_variable,
-                edge_type: (rel.types.first().cloned()).unwrap_or_else(|| "RELATED".to_string()),
-                properties: self.translate_properties(&rel.properties)?,
+                edge_type: edge_type.clone(),
+                properties: self.proprietes_de_creation(
+                    rel.variable.as_deref(),
+                    &rel.properties,
+                    liees,
+                )?,
                 input: Box::new(entree),
             });
             depart = arrivee;
@@ -2523,7 +2554,11 @@ impl CypherTranslator {
         *plan = LogicalOperator::CreateNode(CreateNodeOp {
             variable: variable.clone(),
             labels: node.labels.clone(),
-            properties: self.translate_properties(&node.properties)?,
+            properties: self.proprietes_de_creation(
+                node.variable.as_deref(),
+                &node.properties,
+                liees,
+            )?,
             input: (!matches!(entree, LogicalOperator::Empty)).then(|| Box::new(entree)),
         });
         Ok(variable)
