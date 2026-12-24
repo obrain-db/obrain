@@ -47,6 +47,27 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   suffit à classer (`p.id = $id`, deux nœuds d'un motif, `p.id = ligne.id` après
   `UNWIND $lignes AS ligne`).
 
+### Une requête longue ne déborde plus la pile (#586)
+
+- **Corrigé, moteur** : un `OR` de 600 termes, un `CREATE` de 500 paires ou un
+  motif de 60 sauts demandaient plus que les 2 Mio de pile d'un fil de travail :
+  le processus s'arrêtait, sans erreur à rattraper. À l'entrée d'une requête,
+  son texte donne un majorant de ce que ses chaînes demandent ; si la pile qui
+  reste est plus courte, la requête se joue sur une pile neuve, rendue à la fin.
+  Sur un fil de 2 Mio passent maintenant un `OR` de 10 000 termes, 30 000
+  additions, 1 000 `WITH`, 150 sauts, 3 000 étapes Gremlin, et la requête de
+  l'issue. Les six langages sont couverts, par leurs treize points d'entrée.
+- **Corrigé, moteur** : un plan très profond gardé en cache se libère lui aussi
+  sur une pile à sa mesure, quand le cache est vidé, quand une requête courte
+  l'en fait sortir, et quand la base se ferme.
+- **Coût** : rien pour une requête de moins de 512 octets. Au-delà, une lecture
+  de son texte. Une requête qui change de pile paie 13 µs.
+- **Dépendance** : `stacker`, hors wasm32.
+- **Reste** : au-delà de 256 Mio de pile (environ 30 000 maillons), une requête
+  déborde comme avant. Sur wasm32, rien ne change. Une écriture qui s'empile sans
+  crochets et que `tests/pile_longue_586.rs` ne joue pas n'est pas comptée. La
+  planification d'un long motif reste plus que linéaire (14 s pour 300 sauts).
+
 ### Un long `CREATE` se planifie plus vite (#586)
 
 - **Plus rapide, moteur** : la barrière qui sépare une écriture de la lecture
@@ -54,8 +75,6 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   l'empreinte de tout le plan sous lui. Elle est calculée une fois par plan. Un
   `CREATE` de 2 000 nœuds et 2 000 relations écrit d'un bloc passe de 2,07 s à
   0,83 s ; à 4 000, de 9,82 s à 3,39 s.
-- **Non corrigé** : une requête très longue (un `OR` de 600 termes, un `CREATE`
-  de 500 paires) épuise toujours la pile de 2 Mio. Voir #586.
 
 ### Cypher : `CALL` et `LOAD CSV` gardent les variables d'avant (#587)
 
