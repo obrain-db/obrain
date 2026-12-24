@@ -666,14 +666,14 @@ pub(super) fn chaine_en_conflit(chaine: &Lo) -> bool {
 }
 
 /// L'agrégat `agregat` doit-il attendre que son entrée soit allée au bout ?
-pub(super) fn agregat_en_conflit(agregat: &AggregateOp) -> bool {
+fn agregat_en_conflit(agregat: &AggregateOp) -> bool {
     entree_en_conflit(&Lo::Aggregate(agregat.clone())).is_some()
 }
 
 /// Le balayage `scan`, qui porte une entrée, lit-il ce que cette entrée écrit ? Il lit des
 /// nœuds d'une étiquette, et la suite lit leurs propriétés : toute écriture de propriété,
 /// d'étiquette concernée ou de suppression compte. Aucune copie du balayage.
-pub(super) fn scan_en_conflit(scan: &NodeScanOp) -> bool {
+fn scan_en_conflit(scan: &NodeScanOp) -> bool {
     let Some(entree) = scan.input.as_deref() else {
         return false;
     };
@@ -743,6 +743,9 @@ pub(super) struct Etat {
     rejeu: std::cell::Cell<usize>,
     /// Ce que TOUTES les écritures du plan écrivent (seuls les champs `ecrit_*` servent).
     ecrit_par_le_plan: std::cell::RefCell<Empreinte>,
+    /// Le plan lu à la racine n'écrit rien : aucune lecture n'y croise une écriture, et aucun
+    /// opérateur n'a à être analysé. Faux tant qu'aucune racine n'a été lue.
+    lecture_seule: std::cell::Cell<bool>,
 }
 
 impl Etat {
@@ -751,8 +754,25 @@ impl Etat {
         self.entree.set(None);
         self.ecrivains_au_dessus.set(0);
         self.rejeu.set(0);
-        self.ecritures_du_plan.set(compter_ecritures(racine));
-        *self.ecrit_par_le_plan.borrow_mut() = empreinte(racine);
+        // Une lecture, le cas de loin le plus courant, se reconnaît en une passe.
+        let ecrit = empreinte(racine);
+        let lecture_seule =
+            ecrit.ecrit_noeuds.vide() && ecrit.ecrit_aretes.vide() && ecrit.ecrit_props.vide();
+        let ecritures = if lecture_seule {
+            0
+        } else {
+            compter_ecritures(racine)
+        };
+        self.lecture_seule.set(lecture_seule);
+        self.ecritures_du_plan.set(ecritures);
+        *self.ecrit_par_le_plan.borrow_mut() = ecrit;
+    }
+
+    /// Le plan en cours n'écrit rien. La barrière ordonne des lectures et des écritures : sans
+    /// écriture, elle n'a rien à chercher. Ses analyses coûtaient 11 % des instructions d'une
+    /// lecture ponctuelle (obrain#189).
+    pub(super) fn lecture_seule(&self) -> bool {
+        self.lecture_seule.get()
     }
 
     /// Le temps de planifier le sous-plan d'un `Apply`, rejoué à chaque ligne externe.
@@ -768,6 +788,16 @@ pub(super) struct GardeBarriere<'a> {
 }
 
 impl Planner {
+    /// [`agregat_en_conflit`], que rien n'a à chercher dans un plan qui n'écrit pas.
+    pub(super) fn agregat_en_conflit(&self, agregat: &AggregateOp) -> bool {
+        !self.barriere.lecture_seule() && agregat_en_conflit(agregat)
+    }
+
+    /// [`scan_en_conflit`], que rien n'a à chercher dans un plan qui n'écrit pas.
+    pub(super) fn scan_en_conflit(&self, scan: &NodeScanOp) -> bool {
+        !self.barriere.lecture_seule() && scan_en_conflit(scan)
+    }
+
     /// Si `op` est l'entrée marquée par sa clause, la planifier puis la faire aller au bout
     /// avant que la clause ne tire sa première ligne.
     pub(super) fn isoler_si_marquee(
@@ -815,6 +845,12 @@ impl Planner {
     /// comprise. Pas pour une chaîne d'expansions factorisée (elle planifie sa base elle-même).
     pub(super) fn marquer_entree(&self, op: &Lo) -> GardeBarriere<'_> {
         let b = &self.barriere;
+        if b.lecture_seule() {
+            return GardeBarriere {
+                _marque: None,
+                _ecrivain: None,
+            };
+        }
         let ecrivain = ecrit(op)
             .then(|| Restituer::poser(&b.ecrivains_au_dessus, b.ecrivains_au_dessus.get() + 1));
         let marque = if self.chaine_factorisee(op) {
@@ -837,7 +873,7 @@ impl Planner {
             && self.session_context.base_registry.is_none()
             && Self::count_expand_chain(op).0 >= 2
             && !matches!(op, Lo::Expand(saut) if self.fermeture(saut).is_some())
-            && !chaine_en_conflit(op)
+            && (self.barriere.lecture_seule() || !chaine_en_conflit(op))
     }
 
     /// Une lecture faite À LA PLANIFICATION (index, compteur, extrémité ordonnée) voit le
@@ -878,7 +914,7 @@ impl Planner {
         op_gauche: Box<dyn Operator>,
         op_droite: Box<dyn Operator>,
     ) -> (Box<dyn Operator>, Box<dyn Operator>) {
-        if !jointure_en_conflit(gauche, droite) {
+        if self.barriere.lecture_seule() || !jointure_en_conflit(gauche, droite) {
             return (op_gauche, op_droite);
         }
         let (eager, prise) = EagerOperator::new(op_gauche, None);
@@ -896,7 +932,7 @@ impl Planner {
         droite: &Lo,
         op_gauche: Box<dyn Operator>,
     ) -> Box<dyn Operator> {
-        if !jointure_en_conflit(gauche, droite) {
+        if self.barriere.lecture_seule() || !jointure_en_conflit(gauche, droite) {
             return op_gauche;
         }
         let (eager, _prise) = EagerOperator::new(op_gauche, None);
@@ -953,6 +989,27 @@ mod tests {
             input: Box::new(entree),
             pushdown_hint: None,
         })
+    }
+
+    /// Un plan qui n'écrit rien se reconnaît à sa racine, pas avant : un planificateur qui n'a
+    /// lu aucune racine analyse tout.
+    #[test]
+    fn une_lecture_se_reconnait_a_la_racine() {
+        let etat = Etat::default();
+        assert!(!etat.lecture_seule());
+        let un = Ex::Literal(Value::Int64(1));
+        etat.initialiser(&filtre(
+            scan("a", "P"),
+            bin(prop("a", "k"), BinaryOp::Eq, un),
+        ));
+        assert!(etat.lecture_seule());
+        assert_eq!(etat.ecritures_du_plan.get(), 0);
+        assert!(etat.ecrit_par_le_plan.borrow().ecrit_props.vide());
+        // Une écriture, où qu'elle soit, et la barrière reprend ses analyses.
+        etat.initialiser(&filtre(set(scan("b", "P"), "k"), prop("b", "k")));
+        assert!(!etat.lecture_seule());
+        assert_eq!(etat.ecritures_du_plan.get(), 1);
+        assert!(!etat.ecrit_par_le_plan.borrow().ecrit_props.vide());
     }
 
     #[test]

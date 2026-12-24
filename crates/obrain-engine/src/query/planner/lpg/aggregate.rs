@@ -64,7 +64,7 @@ impl super::Planner {
         if agg.group_by.is_empty()
             && self.chaine_factorisee(&agg.input)
             && self.is_simple_aggregate(agg)
-            && !super::barriere::agregat_en_conflit(agg)
+            && !self.agregat_en_conflit(agg)
             && let Ok((op, cols)) = self.plan_factorized_aggregate(agg)
         {
             return Ok((op, cols));

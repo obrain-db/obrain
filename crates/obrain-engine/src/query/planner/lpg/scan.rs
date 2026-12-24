@@ -62,7 +62,7 @@ impl super::Planner {
             // Add scan column to input columns
             input_columns.push(scan.variable.clone());
 
-            let (input_op, scan_operator) = Self::attendre_l_entree(scan, input_op, scan_operator);
+            let (input_op, scan_operator) = self.attendre_l_entree(scan, input_op, scan_operator);
 
             // Use nested loop join to combine input rows with scanned nodes
             let join_op = Box::new(NestedLoopJoinOperator::new(
@@ -84,12 +84,13 @@ impl super::Planner {
     /// précédente : si cette clause écrit ce que le balayage lit, elle va d'abord au bout, et le
     /// balayage attend (#522).
     pub(super) fn attendre_l_entree(
+        &self,
         scan: &NodeScanOp,
         gauche: Box<dyn Operator>,
         droite: Box<dyn Operator>,
     ) -> (Box<dyn Operator>, Box<dyn Operator>) {
         use obrain_core::execution::operators::{EagerOperator, PrealableOperator};
-        if !super::barriere::scan_en_conflit(scan) {
+        if !self.scan_en_conflit(scan) {
             return (gauche, droite);
         }
         let (gauche, prise) = EagerOperator::new(gauche, None);

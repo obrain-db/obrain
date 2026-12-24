@@ -80,6 +80,13 @@ pub struct ExpandOperator {
     session_context: SessionContext,
 }
 
+/// Faux sous `OBRAIN_DISABLE_TYPED_DEGREE_PREFILTER`, lu une fois par processus : c'est un
+/// interrupteur posé au lancement, et il était relu à chaque ligne de départ.
+fn prefiltre_des_degres() -> bool {
+    static LU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LU.get_or_init(|| std::env::var_os("OBRAIN_DISABLE_TYPED_DEGREE_PREFILTER").is_none())
+}
+
 impl ExpandOperator {
     /// Creates a new expand operator.
     pub fn new(
@@ -294,7 +301,7 @@ impl ExpandOperator {
         // Le kill switch restore le chemin scan complet (correct, plus lent)
         // sans redéploiement ; le remède définitif est `obrain repair
         // degrees` (rebuild des sidecars depuis un scan des arêtes).
-        if std::env::var_os("OBRAIN_DISABLE_TYPED_DEGREE_PREFILTER").is_none()
+        if prefiltre_des_degres()
             && self.edge_types.len() == 1
             && self.store.supports_typed_degree()
             && self.direction == Direction::Outgoing

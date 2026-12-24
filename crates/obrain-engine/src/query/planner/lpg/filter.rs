@@ -1,5 +1,6 @@
 //! Filter planning with zone map pre-filtering and index lookups.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use super::genres::Noms;
@@ -389,7 +390,7 @@ impl super::Planner {
             })),
             pushdown_hint: None,
         }))?;
-        let (gauche, droite) = Self::attendre_l_entree(scan, gauche, droite);
+        let (gauche, droite) = self.attendre_l_entree(scan, gauche, droite);
         let mut schema = vec![LogicalType::Any; colonnes.len()];
         schema.push(LogicalType::Node);
         colonnes.push(scan.variable.clone());
@@ -837,7 +838,7 @@ impl super::Planner {
             Some((mut jouee, importees)) => {
                 // La première ligne suffit à dire qu'il y en a une.
                 if existe {
-                    jouee = wrap_limit(jouee, CountExpr::Literal(1));
+                    jouee = Cow::Owned(wrap_limit(jouee.into_owned(), CountExpr::Literal(1)));
                 }
                 self.compter_par_apply(op, &columns, dehors, &jouee, &importees, &compte)?
             }
@@ -868,20 +869,20 @@ impl super::Planner {
     /// Une sous-requête dont le motif part d'un nœud de la ligne énumérait ce motif dans tout le
     /// graphe, pour n'en garder que les lignes de ce nœud. Mesuré sur une fonction qui a cinq
     /// appelants : 24, 106 puis 484 ms à 2 000, 8 000 et 32 000 fichiers (obrain#189).
-    fn depuis_la_ligne(
+    fn depuis_la_ligne<'s>(
         &self,
         lignes: &LignesExternes<'_>,
         dehors: &Noms,
-        subquery: &LogicalOperator,
-    ) -> Option<(LogicalOperator, Vec<String>)> {
+        subquery: &'s LogicalOperator,
+    ) -> Option<(Cow<'s, LogicalOperator>, Vec<String>)> {
         if let Some(importees) = variables_importees(subquery) {
             let importees = importees.to_vec();
-            let sous_plan = self.repartir_par_ligne(subquery, lignes.plan, dehors);
+            let sous_plan = self.repartir_par_ligne(Cow::Borrowed(subquery), lignes.plan, dehors);
             return Some((sous_plan, importees));
         }
         let motif = self.motif_depuis_la_ligne(lignes.plan, subquery, &lignes.columns, true);
         let (correle, _) = motif.ok()?;
-        let sous_plan = self.repartir_par_ligne(&correle.sous_plan, lignes.plan, dehors);
+        let sous_plan = self.repartir_par_ligne(Cow::Owned(correle.sous_plan), lignes.plan, dehors);
         Some((sous_plan, correle.importees))
     }
 

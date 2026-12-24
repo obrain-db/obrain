@@ -372,6 +372,26 @@ enum ReponsePre {
     Inconnue,
 }
 
+/// Les réglages que ce module lit dans l'environnement, lus une fois par processus.
+///
+/// Chaque prédicat construit les relisait : seize `getenv` pour une lecture ponctuelle de huit
+/// filtres, 3 % de ses instructions. Ce sont des interrupteurs posés au lancement.
+mod reglages {
+    use std::sync::OnceLock;
+
+    /// `OBRAIN_VERDICTS_TEXTE=0` coupe la voie des verdicts.
+    pub(super) fn verdicts_texte() -> bool {
+        static LU: OnceLock<bool> = OnceLock::new();
+        *LU.get_or_init(|| std::env::var("OBRAIN_VERDICTS_TEXTE").map_or(true, |v| v != "0"))
+    }
+
+    /// `OBRAIN_FILTRE_TRACE` : compter le chemin de lecture des cellules.
+    pub(super) fn trace() -> bool {
+        static LU: OnceLock<bool> = OnceLock::new();
+        *LU.get_or_init(|| std::env::var_os("OBRAIN_FILTRE_TRACE").is_some())
+    }
+}
+
 /// Trace opt-in du chemin de lecture des cellules (`OBRAIN_FILTRE_TRACE=1`).
 ///
 /// Elle existe parce qu'un banc ne dit pas POURQUOI : sur le snapshot figé, la
@@ -1212,7 +1232,7 @@ impl ExpressionPredicate {
         // (mêmes résultats, pas seulement mêmes tests) ; la seconde est de
         // mesurer les deux dans le MÊME binaire, donc sous la même charge.
         let mut predicats: Vec<(String, String, BinaryFilterOp, String)> = Vec::new();
-        if std::env::var("OBRAIN_VERDICTS_TEXTE").map_or(true, |v| v != "0") {
+        if reglages::verdicts_texte() {
             collecte_predicats_texte(&expression, &mut predicats);
         }
         let mut occurrences: Vec<(String, String, usize, usize)> = Vec::new();
@@ -1247,10 +1267,7 @@ impl ExpressionPredicate {
                 actif: true,
             })
             .collect();
-        trace_filtre::ACTIVE.store(
-            std::env::var_os("OBRAIN_FILTRE_TRACE").is_some(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        trace_filtre::ACTIVE.store(reglages::trace(), std::sync::atomic::Ordering::Relaxed);
         Self {
             expression,
             variable_columns,
@@ -1314,7 +1331,7 @@ impl ExpressionPredicate {
     /// risque de cycle : le store ne rappelle JAMAIS un prédicat, et un prédicat
     /// n'appartient qu'à un opérateur, lui-même tenu par un seul fil.
     fn pre_extraire_chunk(&self, chunk: &DataChunk) {
-        let trace = std::env::var_os("OBRAIN_FILTRE_TRACE").is_some();
+        let trace = reglages::trace();
         self.pre_extraire_verdicts(chunk);
         let debut = web_time::Instant::now();
         let mut entrees = self.props_chunk.lock().unwrap_or_else(|e| e.into_inner());

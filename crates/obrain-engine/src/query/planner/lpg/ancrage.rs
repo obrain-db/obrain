@@ -27,6 +27,7 @@
 
 mod motif;
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use obrain_common::types::{NodeId, Value};
@@ -677,17 +678,23 @@ impl super::Planner {
     }
 
     /// `sous_plan`, joué pour chaque ligne d'`entree`, dont les noms désignent `noms` : ses
-    /// motifs partent d'où ils lisent le moins.
-    pub(super) fn repartir_par_ligne(&self, sous_plan: &Lo, entree: &Lo, noms: &Noms) -> Lo {
-        let mut copie = sous_plan.clone();
-        if a_reprendre(sous_plan) {
-            let autour = Autour {
-                entree: Some(entree),
-                noms: noms.clone(),
-            };
-            self.repartir_dans(&mut copie, &autour);
+    /// motifs partent d'où ils lisent le moins. Il n'est copié que s'il a un autre départ.
+    pub(super) fn repartir_par_ligne<'a>(
+        &self,
+        sous_plan: Cow<'a, Lo>,
+        entree: &Lo,
+        noms: &Noms,
+    ) -> Cow<'a, Lo> {
+        if !a_reprendre(&sous_plan) {
+            return sous_plan;
         }
-        copie
+        let autour = Autour {
+            entree: Some(entree),
+            noms: noms.clone(),
+        };
+        let mut repris = sous_plan.into_owned();
+        self.repartir_dans(&mut repris, &autour);
+        Cow::Owned(repris)
     }
 
     /// Ce que lit le motif `plan` depuis le meilleur de ses départs, et ce nœud, si la requête le
