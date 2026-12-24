@@ -178,6 +178,9 @@ impl NomsDuPlan {
     fn est_a_examiner(&self, e: &Ex) -> bool {
         match e {
             Ex::Binary { left, op, right } if est_une_comparaison(*op) => {
+                if rend_un_identifiant(left) || rend_un_identifiant(right) {
+                    return false;
+                }
                 let gauche = self.sorte(left);
                 let droite = match (&**right, op) {
                     // `x IN [a, b]` compare `x` à chaque élément.
@@ -249,7 +252,8 @@ impl NomsDuPlan {
     fn sorte_d_un_appel(&self, nom: &str, args: &[Ex]) -> Sorte {
         let est = |noms: &[&str]| noms.iter().any(|n| nom.eq_ignore_ascii_case(n));
         if est(&["startnode", "endnode"]) {
-            Sorte::Noeud
+            // L'identifiant d'un nœud (obrain#180) : ni un nœud, ni une valeur comme une autre.
+            Sorte::Inconnue
         } else if est(&["coalesce"]) {
             self.sorte_commune(args)
         } else if est(&["nullif"]) {
@@ -825,7 +829,7 @@ fn de_natures_differentes(a: &Genre, b: &Genre) -> bool {
 /// Retrouver un nœud par son identifiant s'écrit `id(p) = 1`, qui n'est pas touché : `id(p)`
 /// est une valeur.
 fn comparer_une_entite(gauche: &Ex, op: BinaryOp, droite: &Ex, noms: &Noms) -> Option<Ex> {
-    if !est_une_comparaison(op) {
+    if !est_une_comparaison(op) || rend_un_identifiant(gauche) || rend_un_identifiant(droite) {
         return None;
     }
     let (genre_gauche, genre_droite) = (
@@ -883,6 +887,20 @@ fn comparer_une_entite(gauche: &Ex, op: BinaryOp, droite: &Ex, noms: &Noms) -> O
         }
         _ => nul(),
     })
+}
+
+/// `e` passe-t-elle par `startNode(r)` ou `endNode(r)` ?
+///
+/// Ces deux fonctions rendent l'identifiant du nœud, un entier (obrain#180,
+/// `tests/start_end_node.rs`). Il se compare à un nœud, `startNode(r) = a`, comme à un
+/// identifiant lu plus tôt, `startNode(r) = 12` : une comparaison qui en porte un se joue
+/// comme avant, sur les identifiants.
+fn rend_un_identifiant(e: &Ex) -> bool {
+    matches!(e, Ex::FunctionCall { name, .. }
+        if name.eq_ignore_ascii_case("startnode") || name.eq_ignore_ascii_case("endnode"))
+        || (e.sur_la_ligne().into_iter())
+            .chain(par_element(e))
+            .any(rend_un_identifiant)
 }
 
 /// `nom`, sous une forme où l'évaluateur ne cherche pas d'entité : `CASE ELSE nom END`.
@@ -1130,6 +1148,10 @@ mod tests {
             "MATCH (p:A) WHERE p.id IN [1, 2] OR p.id IN $ids RETURN p",
             "MATCH (a)-[r]->(b) WHERE startNode(r) = a RETURN a",
             "MATCH (a), (b) WHERE a IN [b] RETURN a",
+            // `startNode` et `endNode` rendent un identifiant (obrain#180) : comme avant.
+            "MATCH (a)-[r]->(b) WHERE startNode(r) = 1 RETURN a",
+            "MATCH (a)-[r]->(b) WHERE endNode(r) IN [1, 2] OR 1 = startNode(r) RETURN a",
+            "MATCH (a)-[r]->(b) WHERE coalesce(startNode(r), a) = 1 RETURN a",
             // Un nom calculé à partir de valeurs en est une.
             "UNWIND $lignes AS ligne MATCH (p:A) WHERE p.id = ligne.id RETURN p",
             "UNWIND split($texte, ',') AS mot MATCH (p:A) WHERE p.nom = mot RETURN p",
@@ -1156,7 +1178,6 @@ mod tests {
             "MATCH (n) WITH {a: n} AS carte WITH carte.a AS m MATCH (p) WHERE p.id = m RETURN p",
             "MATCH (n) WITH {a: n} AS carte WHERE carte.a = 1 RETURN carte",
             // Une expression qui rend un nœud, face à un nombre.
-            "MATCH (a)-[r]->(b) WHERE startNode(r) = 1 RETURN a",
             "MATCH (a), (b) WHERE coalesce(a, b) = 1 RETURN a",
             "MATCH (n) WHERE CASE WHEN n.k THEN n END = 1 RETURN n",
             "MATCH (n) WITH collect(n) AS tous WHERE head(tous) = 1 RETURN tous",

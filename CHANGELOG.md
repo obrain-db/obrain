@@ -33,13 +33,16 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - **Corrigé, moteur** : `MATCH (p:A) WHERE p = 1` rendait le nœud dont
   l'identifiant interne est 1. `p IN [1, 2]`, `p = $x`, la comparaison d'un nœud
   à une relation de même numéro, et les mêmes comparaisons quand le nœud sort
-  d'une expression (`startNode(r) = 1`, `coalesce(a, b) = 1`, `head(l) = 1`,
-  `carte.n = 1`, `1 IN [p]`) étaient touchées. Quand le plan prouve qu'un côté
+  d'une expression (`coalesce(a, b) = 1`, `head(l) = 1`, `carte.n = 1`,
+  `1 IN [p]`) étaient touchées. Quand le plan prouve qu'un côté
   est un nœud ou une relation et que l'autre n'en est pas un, la comparaison vaut
   faux pour `=` et `IN`, vrai pour `<>`, NULL pour un ordre, et NULL dès qu'un
   des deux est NULL.
 - **Changement visible** : comparer un nœud à son identifiant ne le retrouve
   plus. Écrire `id(p) = 1`, `id(p) IN $ids`.
+- **Inchangé** : `startNode(r)` et `endNode(r)` rendent l'identifiant du nœud,
+  un entier (#180). `startNode(r) = a` et `startNode(r) = 12` se jouent comme
+  avant, sur les identifiants.
 - **Coût** : aucune recherche n'est lancée pour une comparaison que son écriture
   suffit à classer (`p.id = $id`, deux nœuds d'un motif, `p.id = ligne.id` après
   `UNWIND $lignes AS ligne`).
