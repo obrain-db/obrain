@@ -353,11 +353,11 @@ mod tests {
             ast::TripleTerm::Literal(litteral) => litteral.value.clone(),
             autre => panic!("{texte} : {autre:?}"),
         };
-        for texte in ["-5", "+5", "-1.5", "+1.5", "-2e3", "7"] {
+        for texte in ["-5", "+5", "-1.5", "+1.5", "-2e3", "7", ".5", "-.5", "+.5"] {
             assert_eq!(nombre(texte), texte);
         }
-        // Un `+` qui n'est pas collé à un chiffre suit un chemin.
-        for texte in ["?x :n+ 5", "?x :n + 5", "?x :n+ ?y"] {
+        // Un `+` séparé du nombre suit un chemin.
+        for texte in ["?x :n+ 5", "?x :n + 5", "?x :n+ ?y", "?x :n+ .5"] {
             let chemin = &triplets(texte)[0].predicate;
             assert!(matches!(chemin, ast::PropertyPath::OneOrMore(_)), "{texte}");
         }
@@ -376,6 +376,73 @@ mod tests {
                 "{texte} : {donnees:?}"
             );
         }
+    }
+
+    #[test]
+    fn having_reunit_toutes_les_contraintes() {
+        let select = "SELECT ?x WHERE { ?x :n ?v } GROUP BY ?x HAVING";
+        let ast::QueryForm::Select(requete) = lire(&format!(
+            "{select} (COUNT(*) > 0) (COUNT(*) < 5) ORDER BY ?x LIMIT 1"
+        )) else {
+            panic!("un SELECT");
+        };
+        let suite = requete.solution_modifiers;
+        assert_eq!(suite.limit, Some(1));
+        assert_eq!(suite.order_by.unwrap().len(), 1);
+        assert!(matches!(
+            suite.having,
+            Some(ast::Expression::Binary {
+                operator: ast::BinaryOperator::And,
+                ..
+            })
+        ));
+        lire(&format!(
+            "{select} BOUND(?x) EXISTS {{ ?x :m ?o }} OFFSET 1"
+        ));
+        lire(&format!(
+            "SELECT * WHERE {{ {{ {select} (true) (false) }} }}"
+        ));
+        for suite in [
+            "",
+            "ORDER BY ?x",
+            "(true) ()",
+            "(true) HAVING (false)",
+            "(true) ?x",
+        ] {
+            let requete = format!("PREFIX : <http://e/> {select} {suite}");
+            assert!(sparql::parse(&requete).is_err(), "{requete}");
+        }
+    }
+
+    #[test]
+    fn having_garde_l_ordre_et_une_profondeur_logarithmique() {
+        fn visiter(expr: &ast::Expression, feuilles: &mut Vec<String>) -> usize {
+            match expr {
+                ast::Expression::Binary {
+                    left,
+                    operator: ast::BinaryOperator::And,
+                    right,
+                } => 1 + visiter(left, feuilles).max(visiter(right, feuilles)),
+                ast::Expression::Literal(lit) => {
+                    feuilles.push(lit.value.clone());
+                    0
+                }
+                _ => panic!("une contrainte ou une conjonction"),
+            }
+        }
+        let nombres: Vec<_> = (0..257).map(|i| i.to_string()).collect();
+        let conditions = nombres.join(") (");
+        let ast::QueryForm::Select(requete) =
+            lire(&format!("SELECT ?x WHERE {{}} HAVING ({conditions})"))
+        else {
+            panic!("un SELECT");
+        };
+        let mut feuilles = Vec::new();
+        assert_eq!(
+            visiter(&requete.solution_modifiers.having.unwrap(), &mut feuilles),
+            9
+        );
+        assert_eq!(feuilles, nombres);
     }
 
     #[test]
