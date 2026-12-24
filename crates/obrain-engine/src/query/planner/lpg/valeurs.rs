@@ -66,11 +66,16 @@ pub(super) struct NomsDuPlan {
     /// Aucune comparaison du plan, sous-plans compris, ne demande d'examen : c'est le cas de
     /// presque toutes les requêtes, et la question ne se repose plus opérateur par opérateur.
     rien_a_examiner: bool,
-    /// Le plan lit-il la propriété d'une expression sans dire ce qu'elle est
-    /// ([`est_un_acces_sans_genre`]) ?
+    appels: Appels,
+}
+
+/// Les appels d'un plan que l'évaluateur ne sait pas jouer seul. Presque aucun plan n'en a.
+#[derive(Clone, Copy, Default)]
+struct Appels {
+    /// L'un lit la propriété d'une expression sans dire ce qu'elle est
+    /// ([`est_un_acces_sans_genre`]).
     acces_sans_genre: bool,
-    /// Le plan demande-t-il ses étiquettes, son type… à une expression
-    /// ([`demande_une_entite`]) ?
+    /// L'un demande ses étiquettes, son type… à une expression ([`demande_une_entite`]).
     demande_une_entite: bool,
 }
 
@@ -101,8 +106,7 @@ impl NomsDuPlan {
             cartes_possibles,
             colonnes_sans_nom,
             comparaisons,
-            acces_sans_genre,
-            demande_une_entite,
+            appels,
             ..
         } = releve;
         let entites = noeuds.iter().chain(&aretes);
@@ -120,8 +124,7 @@ impl NomsDuPlan {
                 calcules,
                 suspects,
                 cartes_possibles: cartes_possibles.iter().map(ToString::to_string).collect(),
-                acces_sans_genre,
-                demande_une_entite,
+                appels,
                 ..Self::default()
             };
             noms.rien_a_examiner = !(comparaisons.iter()).any(|c| noms.est_a_examiner(c));
@@ -161,8 +164,7 @@ impl NomsDuPlan {
             cartes_possibles: cartes_possibles.iter().map(ToString::to_string).collect(),
             tout_examiner: colonnes_sans_nom,
             rien_a_examiner: false,
-            acces_sans_genre,
-            demande_une_entite,
+            appels,
         };
         // Second tour : `WITH coalesce(p.rang, 0) AS rang`, `UNWIND $ids AS id`. La définition
         // est lue avec les noms du premier tour, qui ne dépendent d'aucune autre.
@@ -351,9 +353,7 @@ struct Releve<'a> {
     colonnes_sans_nom: bool,
     /// Les comparaisons du plan, où qu'elles soient.
     comparaisons: Vec<&'a Ex>,
-    /// Une expression du plan est un [`est_un_acces_sans_genre`], ou un [`demande_une_entite`].
-    acces_sans_genre: bool,
-    demande_une_entite: bool,
+    appels: Appels,
 }
 
 impl<'a> Releve<'a> {
@@ -496,8 +496,8 @@ impl<'a> Releve<'a> {
         if matches!(e, Ex::Binary { op, .. } if est_une_comparaison(*op)) {
             self.comparaisons.push(e);
         }
-        self.acces_sans_genre |= est_un_acces_sans_genre(e);
-        self.demande_une_entite |= demande_une_entite(e);
+        self.appels.acces_sans_genre |= est_un_acces_sans_genre(e);
+        self.appels.demande_une_entite |= demande_une_entite(e);
         match e {
             Ex::ListComprehension { variable, .. }
             | Ex::ListPredicate { variable, .. }
@@ -644,7 +644,7 @@ impl super::Planner {
                     .chain(par_element(e))
                     .any(contient)
         }
-        self.noms_du_plan.borrow().acces_sans_genre && expressions.into_iter().any(contient)
+        self.noms_du_plan.borrow().appels.acces_sans_genre && expressions.into_iter().any(contient)
     }
 }
 
@@ -658,7 +658,8 @@ impl super::Planner {
         fn contient(e: &Ex) -> bool {
             demande_une_entite(e) || e.sur_la_ligne().into_iter().any(contient)
         }
-        self.noms_du_plan.borrow().demande_une_entite && expressions.into_iter().any(contient)
+        self.noms_du_plan.borrow().appels.demande_une_entite
+            && expressions.into_iter().any(contient)
     }
 }
 
@@ -694,7 +695,8 @@ fn nommer_les_entites(op: &Lo, noms: &Noms) -> Option<Lo> {
                 .find(|c| format!("{:?}", c.expression) == ecrite)
                 .and_then(|c| c.alias.clone());
             let nom = deja.unwrap_or_else(|| {
-                let nom = (0..)
+                // Un de plus que de noms pris : l'un d'eux est libre.
+                let nom = (0..=noms.len() + colonnes.len())
                     .map(|n| format!("_entite_{n}"))
                     .find(|nom| {
                         !noms.contains_key(nom)

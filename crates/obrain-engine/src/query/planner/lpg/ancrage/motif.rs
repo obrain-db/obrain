@@ -379,35 +379,65 @@ pub(in crate::query::planner::lpg) fn colonnes_ecrites(plan: &Lo) -> Option<Vec<
 ///
 /// Une écriture peut la retirer, et les branches d'une union n'ont pas la même : on n'en dit rien.
 pub(in crate::query::planner::lpg) fn etiquette_sure(plan: &Lo, nom: &str) -> Option<String> {
-    let dessous = |plan: &Lo| etiquette_sure(plan, nom);
+    etiquette_donnee(plan, nom).flatten()
+}
+
+/// La même, et si `plan` donne `nom` : `None` s'il ne le donne pas.
+///
+/// Les deux se lisent du même parcours. Chercher d'abord si la gauche d'un optionnel donne
+/// `nom`, puis redescendre y lire son étiquette, relisait à chaque niveau tout ce qui le précède
+/// (obrain#635).
+fn etiquette_donnee(plan: &Lo, nom: &str) -> Option<Option<String>> {
+    let dessous = |plan: &Lo| etiquette_donnee(plan, nom);
+    let sans_etiquette = || donne(plan, nom).then_some(None);
     match plan {
-        Lo::NodeScan(scan) if scan.variable == nom && scan.label.is_some() => scan.label.clone(),
-        Lo::NodeScan(scan) => scan.input.as_deref().and_then(dessous),
+        Lo::NodeScan(scan) => {
+            let entree = scan.input.as_deref().and_then(dessous);
+            if scan.variable != nom {
+                return entree;
+            }
+            Some(scan.label.clone().or_else(|| entree.flatten()))
+        }
         Lo::Filter(filtre) => {
             let mut conjoints = Vec::new();
             Planner::decouper_conjoints(&filtre.predicate, &mut conjoints);
-            let ici = conjoints.iter().find_map(|c| etiquette(c, nom));
-            ici.or_else(|| dessous(&filtre.input))
+            match conjoints.iter().find_map(|c| etiquette(c, nom)) {
+                Some(ici) => Some(Some(ici)),
+                None => dessous(&filtre.input),
+            }
         }
-        Lo::Expand(saut) => dessous(&saut.input),
+        Lo::Expand(saut) => {
+            let lie = saut.to_variable == nom
+                || saut.edge_variable.as_deref() == Some(nom)
+                || saut.path_alias.as_deref() == Some(nom);
+            dessous(&saut.input).or_else(|| lie.then_some(None))
+        }
         Lo::Sort(tri) => dessous(&tri.input),
         Lo::Limit(limite) => dessous(&limite.input),
         Lo::Skip(saut) => dessous(&saut.input),
         Lo::Distinct(distinct) => dessous(&distinct.input),
-        Lo::Unwind(u) if u.variable != nom => dessous(&u.input),
+        Lo::Unwind(u) if u.variable != nom => dessous(&u.input).or_else(sans_etiquette),
         Lo::Aggregate(a) => {
             let cle = |e: &Ex| matches!(e, Ex::Variable(v) if v == nom);
-            (a.group_by.iter().any(cle)).then(|| dessous(&a.input))?
+            if a.group_by.iter().any(cle) {
+                dessous(&a.input)
+            } else {
+                sans_etiquette()
+            }
         }
-        Lo::Project(projet) => etiquette_sure(&projet.input, source_de(projet, nom)?),
+        Lo::Project(projet) => (source_de(projet, nom))
+            .and_then(|source| etiquette_donnee(&projet.input, source))
+            .or_else(sans_etiquette),
         // Un nœud de gauche reste, que l'optionnel lui trouve ou non son étiquette. Un nœud que
         // seul l'optionnel apporte est NULL s'il ne trouve rien, et NULL ne se joint à rien.
-        Lo::LeftJoin(j) if donne(&j.left, nom) => dessous(&j.left),
-        Lo::LeftJoin(j) => dessous(&j.right),
+        Lo::LeftJoin(j) => dessous(&j.left).or_else(|| dessous(&j.right)),
         Lo::Join(j) if j.join_type == JoinType::Inner => {
-            dessous(&j.left).or_else(|| dessous(&j.right))
+            match (dessous(&j.left), dessous(&j.right)) {
+                (None, None) => None,
+                (gauche, droite) => Some(gauche.flatten().or_else(|| droite.flatten())),
+            }
         }
-        _ => None,
+        _ => sans_etiquette(),
     }
 }
 
@@ -529,6 +559,17 @@ pub(super) fn a_reprendre(plan: &Lo) -> bool {
     }
     fn chercher(plan: &Lo, noeuds: &Noeuds<'_>) -> bool {
         let dit = |c: &Ex| {
+            // `r1 <> r2` ne fixe aucun nœud. Un motif de cent sauts en a cinq mille, à lire pour
+            // chacun de ses nœuds (obrain#635).
+            if matches!(
+                c,
+                Ex::Binary {
+                    op: BinaryOp::Ne,
+                    ..
+                }
+            ) {
+                return false;
+            }
             let par = |noeud: &&str| fixe_par_une_valeur(c, noeud) || egaux(c, noeud).is_some();
             let etiquete = |noeud: &&str| etiquette(c, noeud).is_some();
             noeuds.arrivees.iter().any(par) || noeuds.nus.iter().any(etiquete)

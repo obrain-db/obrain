@@ -467,6 +467,20 @@ fn collecter(op: &LogicalOperator, importes: &Noms, noms: &mut Noms) {
             noms.insert(liaison.variable.clone(), genre);
         }
         LO::Project(projection) => {
+            // Celle qui garde son entrée y ajoute ses colonnes. En recopier les noms à chaque
+            // étage coûtait le cube du nombre de `LET` (obrain#635).
+            if projection.pass_through_input && noms.is_empty() {
+                collecter(&projection.input, importes, noms);
+                let genres: Vec<Genre> = (projection.projections.iter())
+                    .map(|item| genre_expression(&item.expression, noms))
+                    .collect();
+                for (item, genre) in projection.projections.iter().zip(genres) {
+                    let nom = (item.alias.clone())
+                        .unwrap_or_else(|| expression_to_string(&item.expression));
+                    noms.insert(nom, genre);
+                }
+                return;
+            }
             let entree = noms_visibles(&projection.input, importes);
             if projection.pass_through_input {
                 noms.extend(entree.clone());
