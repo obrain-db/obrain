@@ -604,6 +604,8 @@ impl Planner {
         motifs::verifier(racine, &noms.suspects)?;
         self.noms_calcules.replace(noms.calcules);
         let resultat = self.plan_operator(racine);
+        // `racine` peut être un plan réancré, qui meurt avec cet appel.
+        self.barriere.oublier_le_plan();
         let en_attente: Vec<_> = self.ecritures_en_attente.borrow_mut().drain(..).collect();
         let (operator, columns) = resultat?;
         if en_attente.is_empty() {
