@@ -5047,7 +5047,8 @@ impl Session {
                 Arc::clone(&self.transaction_manager),
             )?
             .with_catalog(Arc::clone(&self.catalog))
-            .with_session_context(self.build_session_context(Arc::clone(store)));
+            .with_session_context(self.build_session_context(Arc::clone(store)))
+            .with_query_cache(Arc::clone(&self.query_cache), self.current_graph());
         let (viewing_epoch, transaction_id) = self.get_transaction_context();
         if let Some(transaction_id) = transaction_id {
             processeur = processeur.with_transaction_context(viewing_epoch, transaction_id);
