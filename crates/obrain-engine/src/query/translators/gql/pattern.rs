@@ -362,6 +362,10 @@ impl GqlTranslator {
                 }
 
                 liees.lier_une_relation(&Self::relation_a_ecrire(edge))?;
+                // Sans type, la relation en recevait un vide, qu'aucun motif ne nomme (obrain#588).
+                let Some(edge_type) = edge.types.first().filter(|t| !t.is_empty()).cloned() else {
+                    return liees.refuser("requires a relationship type");
+                };
                 let arrivee = self.insert_node(&edge.target, false, &mut plan, &mut liees)?;
                 let (from_variable, to_variable) = match edge.direction {
                     ast::EdgeDirection::Incoming => (arrivee.clone(), derniere),
@@ -374,7 +378,7 @@ impl GqlTranslator {
                     variable: edge.variable.clone(),
                     from_variable,
                     to_variable,
-                    edge_type: edge.types.first().cloned().unwrap_or_default(),
+                    edge_type,
                     properties: self.translate_properties(&edge.properties)?,
                     input: Box::new(entree),
                 });

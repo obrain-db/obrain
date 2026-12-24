@@ -6,6 +6,63 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### GQL : `LET` en tête, et sous-requête dans un `LET` (#636)
+
+- **Corrigé, GQL** : `LET x = 1 RETURN x` était une erreur de syntaxe. `LET`
+  peut ouvrir une requête, comme `FOR`.
+- **Corrigé, GQL** : la valeur d'un `LET` peut être n'importe quel
+  `EXISTS { … }`, `COUNT { … }` ou `VALUE { … }`.
+
+### `labels`, `type`, `id` d'une entité calculée (#631)
+
+- **Corrigé, Cypher et GQL** : `labels(startNode(r))`, `id(head(l))`,
+  `type(relationships(p)[0])`, `properties(m.n)` valaient NULL, et
+  `WHERE startNode(r):A` ne gardait aucune ligne, sans erreur. `id`,
+  `elementId`, `labels`, `type`, `keys`, `properties` et `:Etiquette` lisent
+  l'entité que leur argument calcule, quand le plan prouve que c'en est une.
+- **Inchangé** : `startNode(r)` et `endNode(r)` rendent un identifiant (#180).
+
+### Cypher : `CALL (x) { }`, `COLLECT { }`, sous-requêtes dans `SET` et `CREATE` (#588)
+
+- **Ajouté, Cypher** : `CALL (x, y) { … }`, `CALL (*) { … }` et `CALL () { … }`.
+  Une variable importée ainsi reste lisible après un `WITH` du corps, sauf un
+  `WITH` qui agrège : il faut alors la nommer dedans.
+- **Ajouté, Cypher** : `COLLECT { MATCH … RETURN x }`, partout où s'écrit une
+  expression. Les NULL y restent, à la différence de `collect()`.
+- **Corrigé, Cypher et GQL** : un `SET` accepte n'importe quel `EXISTS { … }` ou
+  `COUNT { … }`, et plus seulement un saut nu. En Cypher, `CREATE` aussi : ses
+  sous-requêtes sont calculées avant que la clause n'écrive.
+- **Corrigé, Cypher et GQL** : `WITH {a: a} AS m WITH m.a AS q MATCH (q)-->(x)`
+  était refusé. Un motif part d'un nœud ou d'une relation tirés d'une carte.
+- **Changement visible, GQL** : `INSERT (a)-[r]->(b)`, sans type, est refusé,
+  comme `CREATE` en Cypher. Il écrivait une relation de type vide.
+
+### La propriété d'un nombre n'est plus celle d'un nœud (#568, suite)
+
+- **Corrigé, moteur** : `a.ref.x`, où `a.ref` vaut 2, rendait la propriété `x`
+  du nœud 2, sans erreur. De même `(1 + 1).x`, `a.l[0].x`, `head(a.l).x` et
+  `m.k.x` pour une carte `m`. Un `SET` ou un `CREATE` écrivait cette valeur, un
+  `WHERE` filtrait dessus. #568 l'avait corrigé pour une variable (`v.x`).
+- **Changement visible** : lire la propriété d'un entier est une erreur, comme
+  c'en était déjà une pour un texte (« accès à la propriété 'x' d'une valeur de
+  type INT64 »).
+- **Corrigé, GQL** : `startNode(r).id` et `endNode(r).id` rendaient une erreur
+  interne quand un nœud et une relation portaient le même identifiant.
+
+### SPARQL : décimaux exacts, `ASK` booléen, `VALUES` final (#592)
+
+- **Changement visible** : `ASK` rend une ligne d'une colonne, `boolean`, vraie
+  ou fausse. Il rendait une ligne ou aucune : un appelant qui comptait les
+  lignes doit lire la valeur.
+- **Corrigé** : un `xsd:decimal` se calcule exactement. `0.1 + 0.2 = 0.3` est
+  vrai, `datatype(1 / 2)` est `xsd:decimal`. Un double reste un double.
+- **Corrigé** : un double divisé par zéro vaut `INF`, `-INF` ou `NaN`. Un entier
+  ou un décimal divisé par zéro reste une erreur.
+- **Ajouté** : `VALUES` après le motif et ses modificateurs, pour les quatre
+  formes de requête et les sous-requêtes. Avec un `GROUP BY`, il se joint aux
+  groupes. `obrain_adapters::query::sparql::ast::SelectQuery` a un champ
+  `values`.
+
 ### GQL : agrégats dans un `CASE`, `GROUP BY` sur un nom, listes de nœuds (#589)
 
 - **Corrigé, moteur** : un agrégat écrit dans un `CASE` (`CASE WHEN count(*) > 1

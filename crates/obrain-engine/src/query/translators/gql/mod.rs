@@ -17,7 +17,7 @@ use super::common::{
     to_aggregate_function, unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter,
     wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
-use super::ecritures::{Actions, CARTE, Ecriture};
+use super::ecritures::{Actions, CARTE, Ecriture, poser_en_relevant};
 use super::motif_ecriture::{Liees, Relation};
 use super::sous_requetes::{
     Releveur, a_relever, oblige_a_relever, partir_de_la_ligne, variables_a_importer,
@@ -585,9 +585,14 @@ impl GqlTranslator {
                         // variables as additional columns in the current pipeline.
                         let mut projections = Vec::new();
                         for (name, expr) in bindings {
-                            let logical_expr = self.translate_expression(expr)?;
+                            // Une sous-requête est relevée sous le `LET`, comme sous un `RETURN`.
+                            let mut expression = self.translate_sur(&plan, expr, true)?;
+                            if a_relever(&expression, &plan) {
+                                (plan, expression) =
+                                    self.releveur(|r| r.expression(plan, expression))?;
+                            }
                             projections.push(Projection {
-                                expression: logical_expr,
+                                expression,
                                 alias: Some(name.clone()),
                             });
                         }
@@ -1676,8 +1681,17 @@ impl GqlTranslator {
         set_clause: &ast::SetClause,
         plan: LogicalOperator,
     ) -> Result<LogicalOperator> {
-        let ecritures = self.ecritures(Some(set_clause))?;
-        Ok((ecritures.into_iter()).fold(plan, |plan, ecriture| ecriture.poser(plan)))
+        // Comme [`Self::translate_sur`] : la portée ne se calcule que pour une sous-requête.
+        let avant = self.reperage.replace(Some(false));
+        let sans_portee = self.ecritures(Some(set_clause));
+        let ecritures = if self.reperage.replace(avant) == Some(false) {
+            sans_portee?
+        } else {
+            self.dans_la_portee(visible_variables(&plan), true, || {
+                self.ecritures(Some(set_clause))
+            })?
+        };
+        self.releveur(|r| poser_en_relevant(&r, plan, ecritures))
     }
 
     /// Les écritures d'une clause `SET`, dans l'ordre. Rien sans elle : `MERGE` n'a pas

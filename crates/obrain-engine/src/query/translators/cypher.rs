@@ -11,10 +11,11 @@ use super::common::{
     refuser_actions_sur_chemin, to_aggregate_function, unicite_a_confronter, visible_variables,
     wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
-use super::ecritures::{Actions, CARTE, Ecriture};
+use super::ecritures::{Actions, CARTE, Ecriture, poser_en_relevant};
 use super::motif_ecriture::{Liees, Relation};
 use super::sous_requetes::{
-    Releveur, a_relever, oblige_a_relever, partir_de_la_ligne, variables_a_importer,
+    Releveur, a_relever, a_relever_pour_ecrire, noms_cites_par, oblige_a_relever,
+    partir_de_la_ligne, variables_a_importer,
 };
 use super::tri::{
     ClauseTriee, portee_des_cles, premier_agregat_libre, rattacher_les_agregats, relever_la_cle,
@@ -389,6 +390,11 @@ impl CypherTranslator {
             ast::Clause::CallSubqueryUnion { branches, all } => {
                 self.translate_call_subquery_union(branches, *all, input)
             }
+            ast::Clause::CallScopedSubquery {
+                scope,
+                branches,
+                all,
+            } => self.translate_call_a_portee(scope, branches, *all, input),
             ast::Clause::ForEach(foreach) => self.translate_foreach(foreach, input),
             ast::Clause::LoadCsv(load_csv) => Ok(self.translate_load_csv(load_csv, input)),
         }
@@ -528,6 +534,85 @@ impl CypherTranslator {
         Self::appliquer_sous_requete(shared_variables.unwrap_or_default(), subplan, rend, input)
     }
 
+    /// `CALL (a, b) { … }` : ce que le corps lit de la ligne externe est écrit devant lui
+    /// (obrain#588). C'est `CALL { WITH a, b … }`, à une différence près : `a` et `b` restent
+    /// lisibles dans tout le corps, après ses `WITH` aussi.
+    fn translate_call_a_portee(
+        &self,
+        portee: &ast::CallScope,
+        branches: &[ast::Query],
+        all: bool,
+        input: Option<LogicalOperator>,
+    ) -> Result<LogicalOperator> {
+        let visibles = input.as_ref().map(visible_variables).unwrap_or_default();
+        let importees: Vec<String> = match portee {
+            ast::CallScope::All => {
+                let mut noms: Vec<String> = (visibles.into_keys())
+                    .filter(|nom| !nom.starts_with('_'))
+                    .collect();
+                noms.sort_unstable();
+                noms
+            }
+            ast::CallScope::Variables(noms) => {
+                if let Some(inconnue) = noms.iter().find(|nom| !visibles.contains_key(*nom)) {
+                    return Err(Error::Query(QueryError::new(
+                        QueryErrorKind::Semantic,
+                        format!("Undefined variable '{inconnue}' in the scope of CALL"),
+                    )));
+                }
+                noms.clone()
+            }
+        };
+        let reprise = |nom: &String| ast::ProjectionItem {
+            expression: ast::Expression::Variable(nom.clone()),
+            alias: None,
+            span: None,
+        };
+        let ecrit = |item: &ast::ProjectionItem, nom: &String| match (&item.alias, &item.expression)
+        {
+            (Some(alias), _) => alias == nom,
+            (None, ast::Expression::Variable(variable)) => variable == nom,
+            _ => false,
+        };
+        let branches: Vec<ast::Query> = (branches.iter())
+            .map(|branche| {
+                let mut branche = branche.clone();
+                for clause in &mut branche.clauses {
+                    // Un `WITH` qui agrège rend une ligne même sans entrée : reprendre une
+                    // variable en ferait une clé de groupe, et cette ligne disparaîtrait.
+                    if let ast::Clause::With(with) = clause
+                        && !with.is_wildcard
+                        && !(with.items.iter()).any(|item| contains_aggregate(&item.expression))
+                    {
+                        let manquantes: Vec<ast::ProjectionItem> = (importees.iter())
+                            .filter(|nom| !with.items.iter().any(|item| ecrit(item, nom)))
+                            .map(reprise)
+                            .collect();
+                        with.items.extend(manquantes);
+                    }
+                }
+                // L'import, tel que le lit [`Self::translate_subquery_branch`]. Sans aucune
+                // variable, il dit que le `WITH` qui suit n'en est pas un.
+                let import = ast::WithClause {
+                    distinct: false,
+                    items: importees.iter().map(reprise).collect(),
+                    is_wildcard: false,
+                    where_clause: None,
+                    span: None,
+                };
+                // Sans clause avant lui, le corps n'a pas de ligne externe à importer.
+                if input.is_some() {
+                    branche.clauses.insert(0, ast::Clause::With(import));
+                }
+                branche
+            })
+            .collect();
+        match &branches[..] {
+            [seule] => self.translate_call_subquery(seule, input),
+            _ => self.translate_call_subquery_union(&branches, all, input),
+        }
+    }
+
     /// Traduit une branche de sous-requête. Un `WITH` d'import en tête (avec
     /// une liaison, sur une entrée externe) est remplacé par un `ParameterScan`.
     /// Renvoie les variables importées et le sous-plan.
@@ -545,7 +630,10 @@ impl CypherTranslator {
 
         if has_input && let Some(ast::Clause::With(with_clause)) = inner.clauses.first() {
             shared_variables = self.variables_importees(with_clause)?;
-            if !shared_variables.is_empty() {
+            if with_clause.items.is_empty() && !with_clause.is_wildcard {
+                // `CALL () { … }` : rien n'est importé.
+                clauses_iter.next();
+            } else if !shared_variables.is_empty() {
                 // Skip the importing WITH and start from a ParameterScan
                 clauses_iter.next();
                 inner_plan = Some(LogicalOperator::ParameterScan(ParameterScanOp {
@@ -2599,7 +2687,12 @@ impl CypherTranslator {
         let mut plan = input.unwrap_or(LogicalOperator::Empty);
         let mut liees = Liees::a_l_entree("CREATE", &plan);
 
-        for pattern in &create_clause.patterns {
+        // Un motif de mille nœuds aux propriétés littérales n'est ni copié ni relu.
+        let mut patterns = std::borrow::Cow::Borrowed(&create_clause.patterns);
+        if patterns.iter().any(peut_lire_une_sous_requete) {
+            self.calculer_avant_de_creer(patterns.to_mut(), &mut plan, &liees)?;
+        }
+        for pattern in patterns.iter() {
             self.translate_create_pattern(pattern, &mut plan, &mut liees)?;
         }
 
@@ -2610,6 +2703,73 @@ impl CypherTranslator {
             )));
         }
         Ok(plan)
+    }
+
+    /// Calcule sous le `CREATE` les propriétés qui lisent une sous-requête : chacune devient
+    /// une colonne de `plan`, que le motif lit à la place (obrain#588). Toutes le sont avant
+    /// que rien ne soit créé : aucune ne voit ce que la clause écrit.
+    fn calculer_avant_de_creer(
+        &self,
+        patterns: &mut [ast::Pattern],
+        plan: &mut LogicalOperator,
+        liees: &Liees,
+    ) -> Result<()> {
+        fn valeurs<'a>(
+            pattern: &'a mut ast::Pattern,
+            creees: &mut HashSet<String>,
+            lues: &mut Vec<&'a mut ast::Expression>,
+        ) {
+            match pattern {
+                ast::Pattern::Node(node) => {
+                    creees.extend(node.variable.clone());
+                    lues.extend(node.properties.iter_mut().map(|(_, valeur)| valeur));
+                }
+                ast::Pattern::NamedPath { pattern, .. } => valeurs(pattern, creees, lues),
+                ast::Pattern::Path(chemin) => {
+                    creees.extend(chemin.start.variable.clone());
+                    lues.extend(chemin.start.properties.iter_mut().map(|(_, valeur)| valeur));
+                    for rel in &mut chemin.chain {
+                        creees.extend(rel.variable.clone());
+                        creees.extend(rel.target.variable.clone());
+                        lues.extend(rel.properties.iter_mut().map(|(_, valeur)| valeur));
+                        lues.extend(rel.target.properties.iter_mut().map(|(_, valeur)| valeur));
+                    }
+                }
+            }
+        }
+        let mut creees = HashSet::new();
+        let mut lues = Vec::new();
+        for pattern in patterns {
+            valeurs(pattern, &mut creees, &mut lues);
+        }
+        let avant = visible_variables(plan);
+        creees.retain(|nom| !avant.contains_key(nom));
+        for lue in lues {
+            let expression = self.en_relevant(true, || self.translate_expression(lue))?;
+            if !a_relever_pour_ecrire(&expression, plan) {
+                continue;
+            }
+            let mut citees = HashSet::new();
+            noms_cites_par(&expression, &mut citees);
+            if let Some(nom) = citees.intersection(&creees).min() {
+                return liees.refuser(&format!(
+                    "cannot read '{nom}' in a subquery while creating it. Use SET afterwards"
+                ));
+            }
+            let entree = std::mem::replace(plan, LogicalOperator::Empty);
+            let (entree, expression) = self.releveur(|r| r.expression(entree, expression))?;
+            let colonne = self.next_anon_var();
+            *plan = LogicalOperator::Project(ProjectOp {
+                projections: vec![Projection {
+                    expression,
+                    alias: Some(colonne.clone()),
+                }],
+                input: Box::new(entree),
+                pass_through_input: true,
+            });
+            *lue = ast::Expression::Variable(colonne);
+        }
+        Ok(())
     }
 
     /// La variable de l'entité en cours n'est pas encore liée quand on calcule
@@ -2778,8 +2938,8 @@ impl CypherTranslator {
             ))
         })?;
 
-        let ecritures = self.ecritures(Some(set_clause))?;
-        Ok((ecritures.into_iter()).fold(input, |plan, ecriture| ecriture.poser(plan)))
+        let ecritures = self.en_relevant(true, || self.ecritures(Some(set_clause)))?;
+        self.releveur(|r| poser_en_relevant(&r, input, ecritures))
     }
 
     /// Les écritures d'une clause `SET`, dans l'ordre. Rien sans elle : `MERGE` n'a pas
@@ -3199,6 +3359,7 @@ impl CypherTranslator {
                 let inner_plan = self.translate_sous_requete(inner_query)?;
                 Ok(LogicalExpression::ExistsSubquery(Box::new(inner_plan)))
             }
+            ast::Expression::CollectSubquery(corps) => self.translate_collect(corps),
             ast::Expression::CountSubquery(inner_query) => {
                 let inner_plan = self.translate_sous_requete(inner_query)?;
                 Ok(LogicalExpression::CountSubquery(Box::new(inner_plan)))
@@ -3246,6 +3407,89 @@ impl CypherTranslator {
                 QueryErrorKind::Semantic,
                 "EXISTS subquery requires at least one MATCH clause",
             ))
+        })
+    }
+
+    /// `COLLECT { MATCH … RETURN x }` : la liste de sa seule colonne, dans l'ordre de ses
+    /// lignes, NULL compris. C'est ce que rend une compréhension de motif, dont le motif
+    /// serait une requête entière (obrain#588).
+    fn translate_collect(&self, corps: &ast::Query) -> Result<LogicalExpression> {
+        let refuser = |raison: &str| {
+            Err(Error::Query(QueryError::new(
+                QueryErrorKind::Semantic,
+                raison,
+            )))
+        };
+        let mut corps = corps.clone();
+        let Some(retour) = (corps.clauses.iter()).position(|c| matches!(c, ast::Clause::Return(_)))
+        else {
+            return refuser("COLLECT { … } demande un RETURN");
+        };
+        let tri = |c: &ast::Clause| {
+            matches!(
+                c,
+                ast::Clause::OrderBy(_) | ast::Clause::Skip(_) | ast::Clause::Limit(_)
+            )
+        };
+        if !corps.clauses[retour + 1..].iter().all(tri) {
+            return refuser("COLLECT { … } finit par son RETURN");
+        }
+        let ecrit = |c: &ast::Clause| {
+            matches!(
+                c,
+                ast::Clause::Create(_)
+                    | ast::Clause::Merge(_)
+                    | ast::Clause::Delete(_)
+                    | ast::Clause::Set(_)
+                    | ast::Clause::Remove(_)
+                    | ast::Clause::ForEach(_)
+            )
+        };
+        if corps.clauses.iter().any(ecrit) {
+            return refuser(
+                "COLLECT { … } n'écrit rien : CREATE, MERGE, SET, REMOVE et DELETE y sont refusés",
+            );
+        }
+        let colonne = match &mut corps.clauses[retour] {
+            ast::Clause::Return(ast::ReturnClause {
+                items: ast::ReturnItems::Explicit(colonnes),
+                ..
+            }) if colonnes.len() == 1 => {
+                let colonne = &mut colonnes[0];
+                match (&colonne.alias, &colonne.expression) {
+                    (Some(alias), _) => alias.clone(),
+                    (None, ast::Expression::Variable(nom)) => nom.clone(),
+                    // Le tri qui suit peut répéter l'expression : il la retrouve sous son nom.
+                    (None, _) => {
+                        let nom = self.next_anon_var();
+                        colonne.alias = Some(nom.clone());
+                        nom
+                    }
+                }
+            }
+            _ => return refuser("COLLECT { … } rend une seule colonne : RETURN x"),
+        };
+
+        // Les clauses du corps ont leur propre état de tri et d'`OPTIONAL MATCH`.
+        let triee = self.clause_triee.take();
+        let traduire = |depart: Option<LogicalOperator>| -> Result<LogicalOperator> {
+            let mut plan = depart;
+            for clause in &corps.clauses {
+                plan =
+                    Some(self.en_relevant(false, || self.translate_clause(clause, plan.take()))?);
+            }
+            Ok(plan.unwrap_or(LogicalOperator::Empty))
+        };
+        let plan = traduire(None).and_then(|seul| {
+            match self.en_relevant(true, || self.depart_externe(&seul, None)) {
+                Some(depart) => traduire(Some(depart)),
+                None => Ok(seul),
+            }
+        });
+        self.clause_triee.set(triee);
+        Ok(LogicalExpression::PatternComprehension {
+            subplan: Box::new(plan?),
+            projection: Box::new(LogicalExpression::Variable(colonne)),
         })
     }
 
@@ -3533,6 +3777,33 @@ fn contains_aggregate(expr: &ast::Expression) -> bool {
             contains_aggregate(initial) || contains_aggregate(list)
         }
         _ => false,
+    }
+}
+
+/// Une propriété de ce motif peut-elle contenir une sous-requête ? Une valeur littérale, un
+/// paramètre, une variable et une propriété n'en contiennent pas ; pour le reste, il faut la
+/// traduire.
+fn peut_lire_une_sous_requete(pattern: &ast::Pattern) -> bool {
+    fn valeur(e: &ast::Expression) -> bool {
+        match e {
+            ast::Expression::Literal(_)
+            | ast::Expression::Parameter(_)
+            | ast::Expression::Variable(_) => false,
+            ast::Expression::PropertyAccess { base, .. } => valeur(base),
+            ast::Expression::List(elements) => elements.iter().any(valeur),
+            ast::Expression::Map(entrees) => entrees.iter().any(|(_, e)| valeur(e)),
+            _ => true,
+        }
+    }
+    let lues = |proprietes: &[(String, ast::Expression)]| proprietes.iter().any(|(_, e)| valeur(e));
+    match pattern {
+        ast::Pattern::Node(node) => lues(&node.properties),
+        ast::Pattern::NamedPath { pattern, .. } => peut_lire_une_sous_requete(pattern),
+        ast::Pattern::Path(chemin) => {
+            lues(&chemin.start.properties)
+                || (chemin.chain.iter())
+                    .any(|rel| lues(&rel.properties) || lues(&rel.target.properties))
+        }
     }
 }
 
