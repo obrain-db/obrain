@@ -468,10 +468,13 @@ impl<'a> Lexer<'a> {
             } else {
                 // Line comment: "-- " (with space/tab) to disambiguate from undirected edge "--"
                 let rest = self.rest();
+                // `//` : le commentaire de ligne de la norme (GB03). Deux barres ne forment
+                // aucun opérateur ; dans un texte entre quotes, elles ne passent pas par ici.
                 let is_line_comment = rest.starts_with("-- ")
                     || rest.starts_with("--\t")
                     || rest.starts_with("--\n")
-                    || rest.starts_with("--\r");
+                    || rest.starts_with("--\r")
+                    || rest.starts_with("//");
                 if is_line_comment {
                     while self.position < self.input.len() && self.current_char() != '\n' {
                         self.position += self.current_char().len_utf8();

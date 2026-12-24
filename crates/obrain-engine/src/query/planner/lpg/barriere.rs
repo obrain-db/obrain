@@ -29,7 +29,8 @@
 //! une barrière. Une entrée isolée est gardée en mémoire en entier, donc la mémoire croît
 //! avec le nombre de lignes.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use obrain_common::utils::error::Result;
 use obrain_core::execution::operators::{EagerOperator, Operator, PrealableOperator};
@@ -55,6 +56,14 @@ impl Ens {
     fn vide(&self) -> bool {
         !self.tout && self.noms.is_empty()
     }
+    fn absorber(&mut self, autre: &Ens) {
+        self.tout |= autre.tout;
+        for nom in &autre.noms {
+            if !self.noms.contains(nom) {
+                self.noms.insert(nom.clone());
+            }
+        }
+    }
     fn se_croise(&self, autre: &Ens) -> bool {
         if self.vide() || autre.vide() {
             return false;
@@ -65,6 +74,12 @@ impl Ens {
 
 /// Marque d'un nœud sans étiquette.
 const SANS_ETIQUETTE: &str = "\u{0}";
+
+#[cfg(test)]
+thread_local! {
+    /// (test) Opérateurs dont l'empreinte propre a été lue par ce fil.
+    static OPERATEURS_LUS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Ce qu'un sous-plan lit et ce qu'il écrit.
 #[derive(Default, Debug)]
@@ -285,6 +300,8 @@ impl Empreinte {
 
     /// Ce que l'opérateur `op` lui-même lit et écrit, sans ses enfants.
     fn propre(&mut self, op: &Lo) {
+        #[cfg(test)]
+        OPERATEURS_LUS.with(|lus| lus.set(lus.get() + 1));
         match op {
             Lo::NodeScan(s) => {
                 match &s.label {
@@ -420,10 +437,25 @@ impl Empreinte {
 
     /// Ce que le sous-plan `op` lit et écrit, enfants compris.
     fn descendre(&mut self, op: &Lo) {
-        self.propre(op);
-        for enfant in op.children() {
-            self.descendre(enfant);
+        // Sans récursion : une clause `CREATE` de mille éléments fait une chaîne de deux
+        // mille opérateurs (obrain#586).
+        let mut a_lire = vec![op];
+        while let Some(op) = a_lire.pop() {
+            self.propre(op);
+            a_lire.extend(op.children());
         }
+    }
+
+    /// Ajoute à cette empreinte ce que `autre` lit et écrit.
+    fn absorber(&mut self, autre: &Empreinte) {
+        self.lit_noeuds.absorber(&autre.lit_noeuds);
+        self.lit_aretes.absorber(&autre.lit_aretes);
+        self.lit_props.absorber(&autre.lit_props);
+        self.ecrit_noeuds.absorber(&autre.ecrit_noeuds);
+        self.ecrit_aretes.absorber(&autre.ecrit_aretes);
+        self.ecrit_props.absorber(&autre.ecrit_props);
+        self.ecrit_props_existants
+            .absorber(&autre.ecrit_props_existants);
     }
 }
 
@@ -431,6 +463,59 @@ fn empreinte(op: &Lo) -> Empreinte {
     let mut e = Empreinte::default();
     e.descendre(op);
     e
+}
+
+/// L'adresse d'un opérateur du plan en cours : la clé de [`Empreintes`].
+fn adresse(op: &Lo) -> usize {
+    std::ptr::from_ref(op) as usize
+}
+
+/// L'empreinte de CHAQUE sous-plan du plan en cours de planification, calculée une fois.
+///
+/// `entree_en_conflit` compare chaque opérateur à l'empreinte de son entrée. La recalculer à
+/// chaque opérateur relisait tout le sous-arbre : sur une chaîne de `n` écritures (un `CREATE`
+/// de `n` éléments), `n²/2` lectures. Mesuré à 700 nœuds et 700 relations : 58 % des
+/// instructions de la requête (obrain#586).
+///
+/// La clé est l'adresse de l'opérateur. Elle ne vaut que pour les opérateurs du plan lu par
+/// [`Etat::initialiser`], que le planificateur emprunte et ne déplace pas, et que le temps de
+/// le planifier : la table est vidée à la sortie ([`Etat::oublier_le_plan`]). Un opérateur
+/// bâti en cours de route (réécriture, chaîne recomposée) n'y est pas, et ne peut pas y être
+/// pris pour un autre : il vit à une adresse qu'aucun opérateur du plan n'occupe. Son
+/// empreinte est calculée à la demande, comme avant.
+#[derive(Default)]
+struct Empreintes(HashMap<usize, Arc<Empreinte>>);
+
+impl Empreintes {
+    /// Les empreintes de tous les sous-plans de `racine`, des feuilles vers la racine.
+    fn du_plan(racine: &Lo) -> Self {
+        let mut du_haut_vers_le_bas = Vec::new();
+        let mut a_lire = vec![racine];
+        while let Some(op) = a_lire.pop() {
+            du_haut_vers_le_bas.push(op);
+            a_lire.extend(op.children());
+        }
+        let mut table = HashMap::with_capacity(du_haut_vers_le_bas.len());
+        // Un enfant est toujours rangé après son parent : à rebours, il est connu avant lui.
+        for op in du_haut_vers_le_bas.into_iter().rev() {
+            let mut e = Empreinte::default();
+            e.propre(op);
+            for enfant in op.children() {
+                let connue: &Arc<Empreinte> = &table[&adresse(enfant)];
+                e.absorber(connue);
+            }
+            table.insert(adresse(op), Arc::new(e));
+        }
+        Self(table)
+    }
+
+    /// L'empreinte du sous-plan `op` : lue si `op` est du plan, calculée sinon.
+    fn de(&self, op: &Lo) -> Arc<Empreinte> {
+        match self.0.get(&adresse(op)) {
+            Some(connue) => Arc::clone(connue),
+            None => Arc::new(empreinte(op)),
+        }
+    }
 }
 
 fn empreinte_propre(op: &Lo) -> Empreinte {
@@ -443,6 +528,11 @@ fn empreinte_propre(op: &Lo) -> Empreinte {
 /// qu'elle fait. Un balayage à entrée (`MATCH` qui suit une clause) est traité à part, dans
 /// `plan_node_scan` : sa jointure a besoin d'un ordre, voir [`scan_en_conflit`].
 fn entree_en_conflit(op: &Lo) -> Option<&Lo> {
+    entree_en_conflit_avec(op, &Empreintes::default())
+}
+
+/// [`entree_en_conflit`], les empreintes des sous-plans étant lues dans `connues`.
+fn entree_en_conflit_avec<'a>(op: &'a Lo, connues: &Empreintes) -> Option<&'a Lo> {
     let entree: &Lo = match op {
         Lo::CreateNode(c) => c.input.as_deref()?,
         Lo::CreateEdge(c) => &c.input,
@@ -457,8 +547,8 @@ fn entree_en_conflit(op: &Lo) -> Option<&Lo> {
         // Une sous-requête (`CALL { … }`, corps de `FOREACH`) lit et écrit ce que son plan
         // lit et écrit ; son entrée est tirée par lots.
         Lo::Apply(c) => {
-            return empreinte(&c.subplan)
-                .en_conflit_avec(&empreinte(&c.input))
+            return (connues.de(&c.subplan))
+                .en_conflit_avec(&connues.de(&c.input))
                 .then_some(&*c.input);
         }
         // Un tri isole lui-même ce qu'il lit ([`Planner::planifier_sous_un_tri`]).
@@ -474,7 +564,7 @@ fn entree_en_conflit(op: &Lo) -> Option<&Lo> {
         _ => return None,
     };
     empreinte_propre(op)
-        .en_conflit_avec(&empreinte(entree))
+        .en_conflit_avec(&connues.de(entree))
         .then_some(entree)
 }
 
@@ -628,7 +718,7 @@ fn a_une_ligne_par_entite(op: &Lo, nom: &str) -> bool {
         Lo::Expand(saut) => {
             saut.edge_variable.as_deref() == Some(nom)
                 && saut.direction != ExpandDirection::Both
-                && (saut.min_hops, saut.max_hops) == (1, Some(1))
+                && saut.une_seule_relation()
                 && a_une_ligne_par_entite(&saut.input, &saut.from_variable)
         }
         Lo::Filter(_)
@@ -666,14 +756,14 @@ pub(super) fn chaine_en_conflit(chaine: &Lo) -> bool {
 }
 
 /// L'agrégat `agregat` doit-il attendre que son entrée soit allée au bout ?
-pub(super) fn agregat_en_conflit(agregat: &AggregateOp) -> bool {
+fn agregat_en_conflit(agregat: &AggregateOp) -> bool {
     entree_en_conflit(&Lo::Aggregate(agregat.clone())).is_some()
 }
 
 /// Le balayage `scan`, qui porte une entrée, lit-il ce que cette entrée écrit ? Il lit des
 /// nœuds d'une étiquette, et la suite lit leurs propriétés : toute écriture de propriété,
 /// d'étiquette concernée ou de suppression compte. Aucune copie du balayage.
-pub(super) fn scan_en_conflit(scan: &NodeScanOp) -> bool {
+fn scan_en_conflit(scan: &NodeScanOp) -> bool {
     let Some(entree) = scan.input.as_deref() else {
         return false;
     };
@@ -717,11 +807,13 @@ fn ecrit(op: &Lo) -> bool {
 
 /// Combien d'écritures porte le plan (une variante non analysée compte pour une).
 fn compter_ecritures(op: &Lo) -> usize {
-    usize::from(ecrit(op))
-        + op.children()
-            .into_iter()
-            .map(compter_ecritures)
-            .sum::<usize>()
+    let mut ecritures = 0;
+    let mut a_lire = vec![op];
+    while let Some(op) = a_lire.pop() {
+        ecritures += usize::from(ecrit(op));
+        a_lire.extend(op.children());
+    }
+    ecritures
 }
 
 /// Nature de l'entrée à isoler pendant la planification de sa clause. Les clauses visées
@@ -743,6 +835,11 @@ pub(super) struct Etat {
     rejeu: std::cell::Cell<usize>,
     /// Ce que TOUTES les écritures du plan écrivent (seuls les champs `ecrit_*` servent).
     ecrit_par_le_plan: std::cell::RefCell<Empreinte>,
+    /// Le plan lu à la racine n'écrit rien : aucune lecture n'y croise une écriture, et aucun
+    /// opérateur n'a à être analysé. Faux tant qu'aucune racine n'a été lue.
+    lecture_seule: std::cell::Cell<bool>,
+    /// Les empreintes des sous-plans du plan en cours, s'il écrit. Vide hors planification.
+    empreintes: std::cell::RefCell<Empreintes>,
 }
 
 impl Etat {
@@ -751,8 +848,31 @@ impl Etat {
         self.entree.set(None);
         self.ecrivains_au_dessus.set(0);
         self.rejeu.set(0);
-        self.ecritures_du_plan.set(compter_ecritures(racine));
-        *self.ecrit_par_le_plan.borrow_mut() = empreinte(racine);
+        // Une lecture, le cas de loin le plus courant, se reconnaît en une passe.
+        let ecrit = empreinte(racine);
+        let lecture_seule =
+            ecrit.ecrit_noeuds.vide() && ecrit.ecrit_aretes.vide() && ecrit.ecrit_props.vide();
+        let (ecritures, empreintes) = if lecture_seule {
+            (0, Empreintes::default())
+        } else {
+            (compter_ecritures(racine), Empreintes::du_plan(racine))
+        };
+        self.lecture_seule.set(lecture_seule);
+        self.ecritures_du_plan.set(ecritures);
+        *self.ecrit_par_le_plan.borrow_mut() = ecrit;
+        *self.empreintes.borrow_mut() = empreintes;
+    }
+
+    /// À la sortie du plan lu par [`Self::initialiser`] : ses adresses ne valent plus rien.
+    pub(super) fn oublier_le_plan(&self) {
+        *self.empreintes.borrow_mut() = Empreintes::default();
+    }
+
+    /// Le plan en cours n'écrit rien. La barrière ordonne des lectures et des écritures : sans
+    /// écriture, elle n'a rien à chercher. Ses analyses coûtaient 11 % des instructions d'une
+    /// lecture ponctuelle (obrain#189).
+    pub(super) fn lecture_seule(&self) -> bool {
+        self.lecture_seule.get()
     }
 
     /// Le temps de planifier le sous-plan d'un `Apply`, rejoué à chaque ligne externe.
@@ -768,6 +888,16 @@ pub(super) struct GardeBarriere<'a> {
 }
 
 impl Planner {
+    /// [`agregat_en_conflit`], que rien n'a à chercher dans un plan qui n'écrit pas.
+    pub(super) fn agregat_en_conflit(&self, agregat: &AggregateOp) -> bool {
+        !self.barriere.lecture_seule() && agregat_en_conflit(agregat)
+    }
+
+    /// [`scan_en_conflit`], que rien n'a à chercher dans un plan qui n'écrit pas.
+    pub(super) fn scan_en_conflit(&self, scan: &NodeScanOp) -> bool {
+        !self.barriere.lecture_seule() && scan_en_conflit(scan)
+    }
+
     /// Si `op` est l'entrée marquée par sa clause, la planifier puis la faire aller au bout
     /// avant que la clause ne tire sa première ligne.
     pub(super) fn isoler_si_marquee(
@@ -815,12 +945,18 @@ impl Planner {
     /// comprise. Pas pour une chaîne d'expansions factorisée (elle planifie sa base elle-même).
     pub(super) fn marquer_entree(&self, op: &Lo) -> GardeBarriere<'_> {
         let b = &self.barriere;
+        if b.lecture_seule() {
+            return GardeBarriere {
+                _marque: None,
+                _ecrivain: None,
+            };
+        }
         let ecrivain = ecrit(op)
             .then(|| Restituer::poser(&b.ecrivains_au_dessus, b.ecrivains_au_dessus.get() + 1));
         let marque = if self.chaine_factorisee(op) {
             None
         } else {
-            entree_en_conflit(op)
+            entree_en_conflit_avec(op, &b.empreintes.borrow())
                 .map(|entree| Restituer::poser(&b.entree, Some(std::mem::discriminant(entree))))
         };
         GardeBarriere {
@@ -831,12 +967,13 @@ impl Planner {
 
     /// `op` termine-t-il une chaîne d'expansions planifiée d'un bloc ? Le chemin factorisé ne
     /// connaît pas le bras externe d'une expansion : avec un registre de bases, il perdrait des
-    /// arêtes.
+    /// arêtes. Un saut qui rejoint un nœud déjà lié se planifie seul, pour le savoir.
     pub(super) fn chaine_factorisee(&self, op: &Lo) -> bool {
         self.factorized_execution
             && self.session_context.base_registry.is_none()
             && Self::count_expand_chain(op).0 >= 2
-            && !chaine_en_conflit(op)
+            && !matches!(op, Lo::Expand(saut) if self.fermeture(saut).is_some())
+            && (self.barriere.lecture_seule() || !chaine_en_conflit(op))
     }
 
     /// Une lecture faite À LA PLANIFICATION (index, compteur, extrémité ordonnée) voit le
@@ -877,7 +1014,7 @@ impl Planner {
         op_gauche: Box<dyn Operator>,
         op_droite: Box<dyn Operator>,
     ) -> (Box<dyn Operator>, Box<dyn Operator>) {
-        if !jointure_en_conflit(gauche, droite) {
+        if self.barriere.lecture_seule() || !jointure_en_conflit(gauche, droite) {
             return (op_gauche, op_droite);
         }
         let (eager, prise) = EagerOperator::new(op_gauche, None);
@@ -895,7 +1032,7 @@ impl Planner {
         droite: &Lo,
         op_gauche: Box<dyn Operator>,
     ) -> Box<dyn Operator> {
-        if !jointure_en_conflit(gauche, droite) {
+        if self.barriere.lecture_seule() || !jointure_en_conflit(gauche, droite) {
             return op_gauche;
         }
         let (eager, _prise) = EagerOperator::new(op_gauche, None);
@@ -952,6 +1089,27 @@ mod tests {
             input: Box::new(entree),
             pushdown_hint: None,
         })
+    }
+
+    /// Un plan qui n'écrit rien se reconnaît à sa racine, pas avant : un planificateur qui n'a
+    /// lu aucune racine analyse tout.
+    #[test]
+    fn une_lecture_se_reconnait_a_la_racine() {
+        let etat = Etat::default();
+        assert!(!etat.lecture_seule());
+        let un = Ex::Literal(Value::Int64(1));
+        etat.initialiser(&filtre(
+            scan("a", "P"),
+            bin(prop("a", "k"), BinaryOp::Eq, un),
+        ));
+        assert!(etat.lecture_seule());
+        assert_eq!(etat.ecritures_du_plan.get(), 0);
+        assert!(etat.ecrit_par_le_plan.borrow().ecrit_props.vide());
+        // Une écriture, où qu'elle soit, et la barrière reprend ses analyses.
+        etat.initialiser(&filtre(set(scan("b", "P"), "k"), prop("b", "k")));
+        assert!(!etat.lecture_seule());
+        assert_eq!(etat.ecritures_du_plan.get(), 1);
+        assert!(!etat.ecrit_par_le_plan.borrow().ecrit_props.vide());
     }
 
     #[test]
@@ -1021,6 +1179,136 @@ mod tests {
             bin(prop("b", "v"), BinaryOp::Eq, Ex::Literal(Value::Int64(0))),
         );
         assert!(entree_en_conflit(&l).is_none());
+    }
+
+    /// Tous les opérateurs d'un plan, racine comprise.
+    fn tous(racine: &Lo) -> Vec<&Lo> {
+        let mut vus = Vec::new();
+        let mut a_lire = vec![racine];
+        while let Some(op) = a_lire.pop() {
+            vus.push(op);
+            a_lire.extend(op.children());
+        }
+        vus
+    }
+
+    /// `CREATE (n0:L0), (n1:L1), …` : une chaîne de `n` créations, chacune sur la précédente.
+    fn creations(n: usize, etiquette: impl Fn(usize) -> String) -> Lo {
+        (0..n).fold(Lo::Empty, |entree, i| {
+            Lo::CreateNode(CreateNodeOp {
+                variable: format!("n{i}"),
+                labels: vec![etiquette(i)],
+                properties: vec![("i".into(), Ex::Literal(Value::Int64(i as i64)))],
+                input: Some(Box::new(entree)),
+            })
+        })
+    }
+
+    /// La table rend, pour chaque opérateur d'un plan, la décision que rend le calcul direct.
+    #[test]
+    fn les_empreintes_connues_rendent_les_memes_decisions() {
+        let lit_v = bin(prop("b", "v"), BinaryOp::Eq, Ex::Literal(Value::Int64(0)));
+        let plans = [
+            // Une lecture qui croise l'écriture posée dessus, puis une qui ne la croise pas.
+            set(filtre(scan("b", "P"), lit_v.clone()), "v"),
+            set(filtre(scan("b", "P"), lit_v.clone()), "autre"),
+            // Deux écritures l'une sur l'autre, et un filtre entre elles.
+            set(filtre(set(scan("b", "P"), "v"), lit_v.clone()), "w"),
+            set(set(filtre(scan("b", "P"), lit_v), "w"), "v"),
+            // Des créations en chaîne : rien ne s'y croise.
+            creations(40, |i| format!("L{}", i % 3)),
+        ];
+        for plan in &plans {
+            let connues = Empreintes::du_plan(plan);
+            for op in tous(plan) {
+                let directe = entree_en_conflit(op).map(adresse);
+                let lue = entree_en_conflit_avec(op, &connues).map(adresse);
+                assert_eq!(lue, directe, "{op:?}");
+                // Et l'empreinte lue est celle du sous-plan, pas d'un autre.
+                assert_eq!(
+                    format!("{:?}", trier(&connues.de(op))),
+                    format!("{:?}", trier(&empreinte(op))),
+                    "{op:?}"
+                );
+            }
+        }
+    }
+
+    /// Une empreinte dans un ordre fixe, pour la comparer.
+    fn trier(e: &Empreinte) -> Vec<(bool, Vec<&String>)> {
+        [
+            &e.lit_noeuds,
+            &e.lit_aretes,
+            &e.lit_props,
+            &e.ecrit_noeuds,
+            &e.ecrit_aretes,
+            &e.ecrit_props,
+            &e.ecrit_props_existants,
+        ]
+        .map(|ens| {
+            let mut noms: Vec<&String> = ens.noms.iter().collect();
+            noms.sort();
+            (ens.tout, noms)
+        })
+        .to_vec()
+    }
+
+    /// Un opérateur qui n'est pas du plan lu n'est pas pris pour un autre : son empreinte est
+    /// calculée, pas lue à l'adresse d'un voisin.
+    #[test]
+    fn un_operateur_hors_du_plan_est_calcule() {
+        let plan = set(scan("b", "P"), "v");
+        let connues = Empreintes::du_plan(&plan);
+        let ailleurs = set(scan("c", "Q"), "w");
+        assert!(connues.de(&ailleurs).ecrit_props.noms.contains("w"));
+        assert!(!connues.de(&ailleurs).ecrit_props.noms.contains("v"));
+        assert!(
+            Empreintes::default()
+                .de(&plan)
+                .ecrit_props
+                .noms
+                .contains("v")
+        );
+    }
+
+    /// Le coût : sur une chaîne de `n` écritures, chaque opérateur est lu un nombre de fois
+    /// qui ne dépend pas de `n`. Sans la table, chaque décision relisait tout le sous-arbre :
+    /// `n²/2` lectures (obrain#586).
+    #[test]
+    fn une_chaine_d_ecritures_se_lit_en_temps_lineaire() {
+        let lus_pour = |n: usize, avec_la_table: bool| {
+            let plan = creations(n, |_| "X".into());
+            let chaine = tous(&plan);
+            OPERATEURS_LUS.with(|lus| lus.set(0));
+            let connues = if avec_la_table {
+                Empreintes::du_plan(&plan)
+            } else {
+                Empreintes::default()
+            };
+            for op in chaine {
+                assert!(entree_en_conflit_avec(op, &connues).is_none());
+            }
+            OPERATEURS_LUS.with(std::cell::Cell::get)
+        };
+        // `n` créations et la feuille vide : une lecture pour la table, une par décision.
+        assert_eq!(lus_pour(100, true), 201);
+        assert_eq!(lus_pour(1_000, true), 2_001);
+        // Sans elle : la somme des hauteurs.
+        assert_eq!(lus_pour(100, false), 100 + 100 * 101 / 2);
+    }
+
+    /// Mille étiquettes différentes : chaque sous-plan garde les siennes, et rien que les
+    /// siennes.
+    #[test]
+    fn chaque_sous_plan_garde_ses_etiquettes() {
+        let plan = creations(1_000, |i| format!("L{i}"));
+        let connues = Empreintes::du_plan(&plan);
+        let chaine = tous(&plan);
+        // `chaine[0]` est la racine (la dernière création), `chaine[999]` la première.
+        assert_eq!(connues.de(chaine[0]).ecrit_noeuds.noms.len(), 1_000);
+        assert_eq!(connues.de(chaine[990]).ecrit_noeuds.noms.len(), 10);
+        assert!(connues.de(chaine[999]).ecrit_noeuds.noms.contains("L0"));
+        assert!(!connues.de(chaine[999]).ecrit_noeuds.noms.contains("L1"));
     }
 }
 
@@ -1129,9 +1417,11 @@ mod tests_conflits {
             edge_types: types.iter().map(|t| (*t).to_string()).collect(),
             min_hops: 1,
             max_hops: Some(1),
+            repeated: false,
             input: Box::new(entree),
             path_alias: None,
             path_mode: PathMode::Walk,
+            backwards: false,
         })
     }
 

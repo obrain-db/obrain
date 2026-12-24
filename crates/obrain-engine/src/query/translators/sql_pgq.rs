@@ -399,6 +399,7 @@ impl SqlPgqTranslator {
             edge_types,
             min_hops,
             max_hops,
+            repeated: false,
             input: Box::new(input),
             path_alias,
             // La norme n'admet un motif sans borne que si ses chemins ne se répètent pas :
@@ -407,6 +408,7 @@ impl SqlPgqTranslator {
                 Some(_) => PathMode::Walk,
                 None => PathMode::Trail,
             },
+            backwards: false,
         });
 
         // Add label filter on the target node if present

@@ -6,6 +6,66 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### GQL : ce que le guide écrit se joue (#590)
+
+- **Corrigé, analyseur** : aucune contrainte ne se déclarait par GQL
+  (« Expected FOR after constraint name »), `FOR` étant un mot-clé.
+  `CREATE CONSTRAINT [nom] FOR (p:Person) REQUIRE p.email IS UNIQUE` se lit,
+  avec `IS NODE KEY`, `IS NOT NULL` et `EXISTS`, ainsi que la forme
+  `ON (p.email) UNIQUE`. `IF NOT EXISTS` s'écrit avant ou après le nom.
+- **Corrigé, analyseur** : `HAVING` se lit après `GROUP BY` et avant
+  `ORDER BY`. Il n'était lu qu'en fin de requête.
+- **Corrigé, moteur** : `HAVING count(p) > 100` rendait « fonction inconnue :
+  count », et `HAVING p.dept <> 'a'` ne rendait aucune ligne. La condition lit un
+  agrégat qu'elle écrit, une clé du groupe, ou le nom que le RETURN leur donne.
+- **Corrigé, moteur** : sans agrégat dans le RETURN, `GROUP BY` et `HAVING`
+  étaient ignorés sans erreur, et la requête rendait une ligne par ligne lue.
+- **Changement visible** : `RETURN p.dept GROUP BY p.dept` rend une ligne par
+  groupe. `RETURN * GROUP BY …` et `RETURN * HAVING …` sont refusés, ainsi qu'un
+  agrégat écrit dans un `CASE` du `HAVING`.
+- **Ajouté, analyseur** : `//` ouvre un commentaire de ligne (GB03).
+- **Guide** : après les chemins et la matrice de conformité, le reste de
+  `docs/gql` ne montre plus de forme refusée (types de relation, tranche de
+  liste, `LET`, `WITH` en tête de requête, index, contraintes).
+
+### Un nœud n'est égal à aucune valeur (#584)
+
+- **Corrigé, moteur** : `MATCH (p:A) WHERE p = 1` rendait le nœud dont
+  l'identifiant interne est 1. `p IN [1, 2]`, `p = $x`, la comparaison d'un nœud
+  à une relation de même numéro, et les mêmes comparaisons quand le nœud sort
+  d'une expression (`coalesce(a, b) = 1`, `head(l) = 1`, `carte.n = 1`,
+  `1 IN [p]`) étaient touchées. Quand le plan prouve qu'un côté
+  est un nœud ou une relation et que l'autre n'en est pas un, la comparaison vaut
+  faux pour `=` et `IN`, vrai pour `<>`, NULL pour un ordre, et NULL dès qu'un
+  des deux est NULL.
+- **Changement visible** : comparer un nœud à son identifiant ne le retrouve
+  plus. Écrire `id(p) = 1`, `id(p) IN $ids`.
+- **Inchangé** : `startNode(r)` et `endNode(r)` rendent l'identifiant du nœud,
+  un entier (#180). `startNode(r) = a` et `startNode(r) = 12` se jouent comme
+  avant, sur les identifiants.
+- **Coût** : aucune recherche n'est lancée pour une comparaison que son écriture
+  suffit à classer (`p.id = $id`, deux nœuds d'un motif, `p.id = ligne.id` après
+  `UNWIND $lignes AS ligne`).
+
+### Un long `CREATE` se planifie plus vite (#586)
+
+- **Plus rapide, moteur** : la barrière qui sépare une écriture de la lecture
+  qu'elle pourrait modifier recalculait, pour chaque opérateur d'écriture,
+  l'empreinte de tout le plan sous lui. Elle est calculée une fois par plan. Un
+  `CREATE` de 2 000 nœuds et 2 000 relations écrit d'un bloc passe de 2,07 s à
+  0,83 s ; à 4 000, de 9,82 s à 3,39 s.
+- **Non corrigé** : une requête très longue (un `OR` de 600 termes, un `CREATE`
+  de 500 paires) épuise toujours la pile de 2 Mio. Voir #586.
+
+### Cypher : `CALL` et `LOAD CSV` gardent les variables d'avant (#587)
+
+- **Corrigé, moteur** : `MATCH (a:A) CALL db.labels() YIELD label RETURN a.id,
+  label` et `UNWIND [1, 2] AS i LOAD CSV FROM '…' AS row RETURN i, row` étaient
+  refusées par « Undefined variable ». La procédure est jouée pour chaque ligne
+  d'avant ; les lignes du fichier sont croisées avec elles.
+- **Corrigé** : `LOAD CSV FROM 'file:///tmp/f.csv'` lit `/tmp/f.csv`. L'adresse
+  était prise pour un nom de fichier.
+
 ### Cache de plans : une clé qui ne confond plus deux requêtes (#581)
 
 - **Corrigé, moteur** : deux requêtes dont le texte ne diffère que par des
@@ -138,17 +198,155 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   synthétique, résultat inchangé : `MATCH (f:Function {name: …}) OPTIONAL MATCH
   (caller:Function)-[:CALLS]->(f)` passe de 10 → 45 → 225 ms à 0,1 ms, à 2 000,
   8 000 et 32 000 fichiers.
-- Deux formes : variable liée au départ du motif, ou à l'arrivée d'un chemin de
-  sauts simples (le chemin est alors retourné). Les autres gardent la jointure.
-- Le plan corrélé n'est pris que pour une gauche ANCRÉE, partie d'un scan fixé
-  par une égalité (`MATCH (f {name: $x}) … OPTIONAL MATCH …`). Une gauche de
-  taille inconnue garde la jointure, comme avant ; de même un motif optionnel
-  dont le départ a sa propre égalité.
+- Le motif part de n'importe lequel de ses nœuds liés, celui d'où il lit le moins,
+  chemin nommé compris.
+- Le plan corrélé est pris quand la gauche a peu de lignes : partie d'un scan fixé
+  par une égalité (`MATCH (f {name: $x}) … OPTIONAL MATCH …`), ou peu nombreuses
+  d'après les compteurs. La jointure reste quand le motif part d'un autre nœud
+  fixé, d'où il lit moins.
 - `OBRAIN_OPTIONAL_CORRELE=0` coupe la réécriture, `=1` la force dès que la forme
   le permet ; `OBRAIN_DEBUG_OPTIONNEL=1` imprime le choix et la raison d'un refus.
 - Sous `PROFILE`, la jointure par hachage reste en place pour l'instant.
 - Non mesuré sur une base réelle. La sémantique d'un `WHERE` d'`OPTIONAL MATCH`
   ne change pas.
+
+### Un motif part du nœud d'où il lit le moins (#189)
+
+- **Corrigé, réponses fausses par identifiant** (Cypher et GQL) :
+  - `MATCH (n:B) WHERE id(n) = 1` rendait le nœud 1 sans regarder son étiquette, et
+    `DELETE n` l'effaçait. `id(n) IN [1, 2]` de même.
+  - `WHERE id(n) < 1000 AND n.age > 30` rendait tout l'intervalle : ni l'âge ni
+    l'étiquette n'étaient lus. De plusieurs bornes, la dernière écrite l'emportait.
+  - `id(n) = 3 AND id(n) = 2` rendait un nœud, `id(n) IN [4, 4]` le même deux fois, et
+    `id(n) = 4294967300` le nœud 4.
+  - Un nœud créé par une transaction encore ouverte ailleurs se lisait par son
+    identifiant.
+- **Corrigé** : `(a)-[:R*1..1]->(b)-[:T]->(c)` ne rendait aucune ligne. Un chemin d'une
+  seule relation, à côté d'une autre relation, était toujours écarté.
+- **Corrigé** : dans `MATCH (a)-[*1..2]->(b)-[*1..2]->(c)`, les deux parties pouvaient passer
+  par la même relation. Une clause `MATCH` ne reprend jamais une relation ; seules les
+  relations simples étaient vérifiées. `MATCH REPEATABLE ELEMENTS` (GQL) le permet toujours.
+- **Corrigé, Cypher** : la variable de `-[r*1..1]->` est une liste, comme celle de
+  `-[r*1..2]->` : `size(r)` rendait NULL, et `UNWIND r` aucune ligne.
+- **Corrigé, Cypher** : `[x IN r | x.w]`, pour un `r` de longueur variable, et
+  `[t IN a + b WHERE t.etat = 'fait']`, pour deux listes de nœuds, échouaient dès qu'un
+  nœud et une relation avaient le même identifiant.
+- **Corrigé** : `EXISTS { MATCH (x {k: o.k})-->(o) }` était toujours faux.
+- **Corrigé** : `MATCH (o)-[r]->(x) WITH o, r MATCH (o)-[:ABSENT]->(y)-->(z)` échouait
+  (« Expected node ID in source column »).
+- **Corrigé** : `MATCH (a)-->(b) MATCH (c {k: 1})-->(b) RETURN *` rendait `b` deux fois.
+- **Corrigé, substrat** : un identifiant réservé qu'aucun nœud n'a pris passait pour un
+  nœud vivant (`is_node_visible_at_epoch`, `get_node_at_epoch`).
+- **Changé, planificateur** : un motif partait du premier nœud écrit. Il part de celui
+  d'où il lit le moins, parmi ceux que la requête désigne : par un identifiant, par une
+  propriété indexée, ou par la ligne d'avant. Leur degré se lit en temps constant ; celui
+  des autres s'estime d'après les comptes par type et par étiquette. C'est vrai dans
+  `MATCH`, `OPTIONAL MATCH`, `EXISTS`, `COUNT` et `CALL`, à longueur variable aussi. Un
+  chemin nommé et une liste de relations gardent l'ordre écrit.
+- **Changé** : les chemins séparés par des virgules forment un seul motif. Un nœud relié à
+  tout se traverse en dernier, depuis ses deux côtés ; le rejoindre se lit depuis l'autre
+  bout.
+- **Changé** : l'étiquette d'un nœud se lit où que la requête la dise, dans le `WHERE` ou
+  dans la clause d'avant : `MATCH (c:Chat) WHERE NOT EXISTS { (c)-[:VIENT_DE]->() }` lisait
+  tous les nœuds du graphe. Un index ne sert que s'il désigne moins de nœuds qu'elle n'en
+  porte.
+- **Changé** : une sous-requête qui ne fait que lire ne se rejoue pas pour deux lignes de
+  suite qui lui donnent les mêmes valeurs.
+- **Changé** : une liste donnée en paramètre sert l'index (`f.path IN $chemins`,
+  `id(n) IN $ids`) ; tous les nœuds étaient lus.
+- **Changé** : `WHERE id(n) = $id` choisit le départ même si l'arrivée porte une
+  étiquette, et `f.id = $id AND EXISTS { (f)-->() }` choisit `f` avant la sous-requête.
+- **Changé** : dans `MATCH (a:L {k: 1}), (b:L {k: 2})` sans index, les `b` se filtrent une
+  fois, avant le produit. Le garde du produit cartésien comptait toute l'étiquette et
+  refusait à tort une requête qui rend une ligne (#482).
+- Mesuré, meilleur de deux passages de chaque version : 510 lectures de Project
+  Orchestrator, sur un graphe synthétique de 72 288 nœuds et 548 575 relations, passent de
+  35,3 s à 6,0 s au total. 123 sont au moins deux fois plus rapides, 72 dix fois.
+- Ce qui est plus lent, meilleur de trois passages sur des graphes de 60 et de 1 000
+  fichiers : 17 et 16 lectures ponctuelles, d'au moins 15 % et 20 µs. Elles le sont de 15 à
+  39 %, restent sous 0,54 ms et perdent au plus 0,135 ms : choisir leur départ pèse à la
+  planification.
+- **Plus rapide, `MERGE`** (#585) : `MERGE` d'un nœud demande l'index de sa propriété,
+  comme le fait `MATCH`. Une étiquette qu'il était seul à écrire n'en avait jamais : chaque
+  ligne relisait tous ses nœuds. `UNWIND range(1, N) AS i MERGE (:K {id: i})`, base en
+  mémoire : 0,8 s puis 3,2 s, 17 s et 62 s pour 1 000, 2 000, 4 000 et 8 000 lignes ;
+  12, 24, 49 et 101 ms maintenant. La recherche est celle d'une contrainte d'unicité :
+  bornée à l'étiquette, et par la propriété qui désigne le moins de nœuds.
+- **Plus rapide, lectures** : une requête qui n'écrit rien ne passe plus par l'analyse
+  qui ordonne lectures et écritures (11 % des instructions d'une lecture ponctuelle), et
+  trois interrupteurs de l'environnement (`OBRAIN_VERDICTS_TEXTE`, `OBRAIN_FILTRE_TRACE`,
+  `OBRAIN_DISABLE_TYPED_DEGREE_PREFILTER`) sont lus une fois par processus, et non à
+  chaque filtre construit et à chaque ligne de départ d'un parcours.
+- **Plus rapide, `WHERE n:A OR n:B`** : une disjonction d'étiquettes sur un même nœud lit
+  ce nœud une fois par ligne, et non une fois par étiquette (la table de vérité à trois
+  valeurs évalue ses deux côtés, sans court-circuit). Sur une lecture de Project
+  Orchestrator qui filtre 12 000 lignes sur trois étiquettes (`compute_coupling_matrix`),
+  le filtre passe de 3,6 à 1,0 ms. `OBRAIN_ETIQUETTES_GROUPEES=0` garde l'évaluation
+  étiquette par étiquette.
+- **Plus rapide, agrégats** : des lignes qui se suivent et portent la même clé de groupe ne
+  passent plus par la table des groupes. Une liste portée par un `WITH`
+  (`WITH notes, collect(…)`) était hachée et comparée en entier à chaque ligne. Sur la même
+  lecture, l'agrégat passe de 11,3 à 1,5 ms, et la lecture entière de 35,9 à 20,4 ms.
+- **Changement visible** : ces trois interrupteurs ne se changent plus en cours de
+  processus.
+- **Changement visible** : les colonnes de `RETURN *` ne suivent plus le plan.
+  `MATCH (a)-[r]->(b {k: 1}) RETURN *` rend `a r b`, et non `b r a`. Sans `ORDER BY`,
+  l'ordre des lignes peut changer.
+- **Changement visible** : `EXPLAIN` montre le départ que le plan prendra, et l'accès
+  choisi entre l'index et l'étiquette.
+- `OBRAIN_DEPART=0` garde le départ écrit. `OBRAIN_DEBUG_FLIP` disparaît.
+- Encore linéaires : un préfixe (`STARTS WITH`) à l'autre bout du motif, et une liste
+  calculée par la requête (`n.id IN collect(…)`).
+
+### Ce qu'une sous-requête rend à la requête qui la porte (#582, #583)
+
+- **Corrigé, Cypher et GQL** : un nœud ou une relation rendus par
+  `CALL { … RETURN x }` restent un nœud et une relation pour la clause qui
+  suit. Ils devenaient la carte de leurs propriétés : `MATCH (x)<-[:R]-(y)`
+  échouait (« Expected node ID in source column »), `SET x.p = 1` et `DELETE r`
+  aussi, `MATCH (y)-[:R]->(x)` était refusé (« Variable 'x' is not a node »).
+  Sans erreur, `OPTIONAL MATCH (x)…` ne trouvait rien, `type(r)` valait NULL et
+  `MATCH (s)-[r]->(t)` ne rendait aucune ligne.
+- **Corrigé, Cypher et GQL** : une compréhension de motif garde un élément par
+  motif trouvé, NULL compris. `[(a)-[:R]->(b) | b.id]` perdait les voisins sans
+  `id`, et `WHERE size([(a)-[:R]->(b) | b.id]) = 2` ne rendait pas le nœud.
+- **Changement visible** : `CALL { … RETURN x } RETURN x.p` lisait la carte du
+  nœud tel qu'il était au moment du `CALL` ; il lit le nœud, donc ce qu'une
+  écriture placée entre les deux y a changé.
+- Le résultat d'une requête ne change pas : `RETURN x` rend toujours le nœud
+  avec ses propriétés.
+
+### GQL : `NEXT` passe ses lignes à la requête qui suit (#601)
+
+- **Corrigé** : `gauche NEXT droite` traduisait la droite seule, puis la croisait avec la
+  gauche. L'exemple du guide (`… RETURN friend NEXT MATCH (friend) WHERE friend.age > 25
+  RETURN friend.name, friend.age`) rendait six lignes et trois colonnes pour un ami de plus
+  de 25 ans. Une colonne de gauche lue à droite était une erreur (`RETURN x … NEXT RETURN x`).
+- **Corrigé, perte de données** : `MATCH (a:A {id: 1}) RETURN a NEXT DETACH DELETE a`
+  supprimait tous les nœuds de la base. Il supprime le nœud que la gauche désigne.
+- La droite part maintenant des lignes que rend la gauche : ses colonnes y sont liées sous
+  leur nom (valeurs, nœuds, relations), comme après un `WITH`, et le résultat est celui de
+  la droite seule. `NEXT` se place devant une requête, un `INSERT` ou un `DELETE`.
+- **Changements visibles** : le résultat ne porte plus les colonnes de gauche ; une
+  variable que la gauche ne rend pas ne se lit plus à droite ; `NEXT` devant
+  `CALL procédure()` est refusé par une erreur, il rendait un produit.
+- Inchangé, refusé à la syntaxe : `NEXT` devant `SET`, `FILTER` ou `LET`, et après un
+  `UNION`.
+
+### GQL : un `DELETE` écrit seul est refusé (#602)
+
+- **Corrigé, perte de données** : `DETACH DELETE a`, écrit seul, supprimait tous les nœuds de
+  la base. Sa cible n'est liée à rien ; le traducteur posait sous son nom un balayage de
+  tous les nœuds.
+- **Changement visible** : un `DELETE` sans `MATCH` (ni `NEXT`) devant lui est une erreur,
+  « Standalone DELETE requires a preceding MATCH clause », comme en Cypher. Rien n'est
+  supprimé. Pour vider une base : `MATCH (n) DETACH DELETE n`.
+
+### GQL — cible de `DELETE` ambiguë après `WITH` ou `NEXT`
+
+- Si deux colonnes portent le nom de la cible, le moteur refuse la suppression
+  avant toute écriture. Avec `RETURN id(b) AS x, a AS x NEXT DETACH DELETE x`,
+  il pouvait prendre l'identifiant de `b` pour celui de `a` et supprimer `b`.
 
 ### Écriture partagée : la MÊME entité depuis deux processus (MP-3b)
 
@@ -270,6 +468,27 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   écrivains, un écrivain tué -9 en pleine pose, et un import en lot concurrent
   d'un écrivain unitaire). Reste hors garantie : la même entité écrite par deux
   processus (voir `docs/LIMITES-v0.0.1.md`).
+
+### Lecture seule : une base saine n'est plus dite tronquée avant la croissance d'une zone (#597)
+
+- **Corrigé, substrat** : une base saine pouvait être refusée à l'ouverture en
+  lecture seule, par « fichier tronqué ou restauré partiellement… Restaurez la
+  zone depuis une sauvegarde », alors qu'elle s'ouvrait en écriture avec tous
+  ses nœuds. Sans écrivain vivant, après une fermeture propre. Mesuré sur
+  `main` : de 52 481 à 52 632 nœuds, de 78 849 à 78 949 nœuds, de 29 185 à
+  29 239 arêtes. La fenêtre précède chaque croissance du fichier de zone.
+- **Cause** : la garde compare la taille de `substrate.nodes` et de
+  `substrate.edges` à ce que le dictionnaire annonce. Or le dictionnaire
+  annonce la borne réservée, et un écrivain réserve par blocs de 256
+  emplacements. La garde n'en tolérait que 64 d'avance.
+- **Correctif** : la tolérance est le bloc d'allocation
+  (`TAILLE_BLOC_ALLOCATION`). Une troncature de plus d'un bloc est toujours
+  refusée. Une troncature de moins d'un bloc n'est pas vue (elle ne l'était pas
+  en dessous de 64 emplacements).
+- **Limite connue** (#605) : une copie incomplète qui s'arrête à moins d'un bloc
+  sous la borne réservée s'ouvre, amputée d'au plus 255 entités, sans erreur. La
+  garde compare à la réservation : l'étendue écrite n'est persistée nulle part.
+  Un test en fixe la frontière, par identité et par contenu.
 
 ### `shortestPath` suit son motif et rend son chemin (obrain#531)
 

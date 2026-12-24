@@ -4,6 +4,7 @@
 //! and physical execution. Both GQL and Cypher queries are translated to this
 //! common representation.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use obrain_common::types::Value;
@@ -430,7 +431,7 @@ impl LogicalOperator {
         let Self::NodeScan(depart) = &*saut.input else {
             return None;
         };
-        let un_saut = saut.min_hops == 1 && saut.max_hops == Some(1) && saut.path_alias.is_none();
+        let un_saut = saut.une_seule_relation() && saut.path_alias.is_none();
         let sans_detail = depart.label.is_none()
             && depart.variable == saut.from_variable
             && matches!(depart.input.as_deref(), None | Some(Self::ParameterScan(_)));
@@ -706,6 +707,75 @@ impl LogicalOperator {
             // Vec children
             Self::Union(op) => op.inputs.iter().collect(),
             Self::MultiWayJoin(op) => op.inputs.iter().collect(),
+
+            // Leaf operators
+            Self::Empty
+            | Self::ParameterScan(_)
+            | Self::CallProcedure(_)
+            | Self::ClearGraph(_)
+            | Self::CreateGraph(_)
+            | Self::DropGraph(_)
+            | Self::LoadGraph(_)
+            | Self::CopyGraph(_)
+            | Self::MoveGraph(_)
+            | Self::AddGraph(_)
+            | Self::CreatePropertyGraph(_)
+            | Self::LoadData(_) => vec![],
+        }
+    }
+
+    /// Les enfants que rend [`children`](Self::children), dans le même ordre, à réécrire.
+    pub(crate) fn children_mut(&mut self) -> Vec<&mut LogicalOperator> {
+        match self {
+            // Optional single input
+            Self::NodeScan(op) => op.input.as_deref_mut().into_iter().collect(),
+            Self::EdgeScan(op) => op.input.as_deref_mut().into_iter().collect(),
+            Self::TripleScan(op) => op.input.as_deref_mut().into_iter().collect(),
+            Self::PathScan(op) => op.input.as_deref_mut().into_iter().collect(),
+            Self::CreateNode(op) => op.input.as_deref_mut().into_iter().collect(),
+            Self::InsertTriple(op) => op.input.as_deref_mut().into_iter().collect(),
+            Self::DeleteTriple(op) => op.input.as_deref_mut().into_iter().collect(),
+
+            // Single required input
+            Self::Expand(op) => vec![&mut *op.input],
+            Self::Filter(op) => vec![&mut *op.input],
+            Self::Project(op) => vec![&mut *op.input],
+            Self::Aggregate(op) => vec![&mut *op.input],
+            Self::Limit(op) => vec![&mut *op.input],
+            Self::Skip(op) => vec![&mut *op.input],
+            Self::Sort(op) => vec![&mut *op.input],
+            Self::Distinct(op) => vec![&mut *op.input],
+            Self::Return(op) => vec![&mut *op.input],
+            Self::Unwind(op) => vec![&mut *op.input],
+            Self::Bind(op) => vec![&mut *op.input],
+            Self::MapCollect(op) => vec![&mut *op.input],
+            Self::ShortestPath(op) => vec![&mut *op.input],
+            Self::Merge(op) => vec![&mut *op.input],
+            Self::MergeRelationship(op) => vec![&mut *op.input],
+            Self::CreateEdge(op) => vec![&mut *op.input],
+            Self::CreateExternalEdge(op) => vec![&mut *op.input],
+            Self::DeleteNode(op) => vec![&mut *op.input],
+            Self::DeleteEdge(op) => vec![&mut *op.input],
+            Self::SetProperty(op) => vec![&mut *op.input],
+            Self::AddLabel(op) => vec![&mut *op.input],
+            Self::RemoveLabel(op) => vec![&mut *op.input],
+            Self::HorizontalAggregate(op) => vec![&mut *op.input],
+            Self::Modify(op) => vec![&mut *op.where_clause],
+
+            // Two children (left + right)
+            Self::Join(op) => vec![&mut *op.left, &mut *op.right],
+            Self::LeftJoin(op) => vec![&mut *op.left, &mut *op.right],
+            Self::AntiJoin(op) => vec![&mut *op.left, &mut *op.right],
+            Self::Except(op) => vec![&mut *op.left, &mut *op.right],
+            Self::Intersect(op) => vec![&mut *op.left, &mut *op.right],
+            Self::Otherwise(op) => vec![&mut *op.left, &mut *op.right],
+
+            // Two children (input + subplan)
+            Self::Apply(op) => vec![&mut *op.input, &mut *op.subplan],
+
+            // Vec children
+            Self::Union(op) => op.inputs.iter_mut().collect(),
+            Self::MultiWayJoin(op) => op.inputs.iter_mut().collect(),
 
             // Leaf operators
             Self::Empty
@@ -1061,7 +1131,7 @@ impl LogicalOperator {
                     ExpandDirection::Both => "--",
                 };
                 let hops = match (op.min_hops, op.max_hops) {
-                    (1, Some(1)) => String::new(),
+                    (1, Some(1)) if !op.repeated => String::new(),
                     (min, Some(max)) if min == max => format!("*{min}"),
                     (min, Some(max)) => format!("*{min}..{max}"),
                     (min, None) => format!("*{min}.."),
@@ -1510,6 +1580,28 @@ pub(crate) fn alias_segment(base: &str, rang: usize, marqueur: &str) -> String {
     format!("{base}{marqueur}{rang}")
 }
 
+/// Le chemin que nomme l'alias d'un segment, et le rang où celui-ci s'écrit. Le segment que le plan
+/// parcourt en dernier porte le nom seul : son rang est celui qui manque ([`rang_qui_manque`]).
+#[must_use]
+pub(crate) fn lire_alias_de_segment<'a>(
+    alias: &'a str,
+    marqueur: &str,
+) -> (&'a str, Option<usize>) {
+    match alias.split_once(marqueur) {
+        Some((base, rang)) => (base, rang.parse().ok()),
+        None => (alias, None),
+    }
+}
+
+/// Le premier rang que n'a aucun des `autres` segments du chemin.
+#[must_use]
+pub(crate) fn rang_qui_manque(autres: &HashSet<usize>) -> usize {
+    let mut rangs = 0..=autres.len();
+    rangs
+        .find(|rang| !autres.contains(rang))
+        .unwrap_or_default()
+}
+
 /// Expand from nodes to their neighbors.
 #[derive(Debug, Clone)]
 pub struct ExpandOp {
@@ -1527,6 +1619,9 @@ pub struct ExpandOp {
     pub min_hops: u32,
     /// Maximum hops (for variable-length patterns).
     pub max_hops: Option<u32>,
+    /// `-[r*1..1]->`: the edge variable is the list of the path's relationships, as with any
+    /// written length, even though there is always one.
+    pub repeated: bool,
     /// Input operator.
     pub input: Box<LogicalOperator>,
     /// Path alias for variable-length patterns (e.g., `p` in `p = (a)-[*1..3]->(b)`).
@@ -1534,6 +1629,16 @@ pub struct ExpandOp {
     pub path_alias: Option<String>,
     /// Path traversal mode (WALK, TRAIL, SIMPLE, ACYCLIC).
     pub path_mode: PathMode,
+    /// The pattern is written from `to_variable` to `from_variable`: the list of relationships
+    /// and the named path are given in that order.
+    pub backwards: bool,
+}
+
+impl ExpandOp {
+    /// A single relationship, which the edge variable designates itself.
+    pub(crate) fn une_seule_relation(&self) -> bool {
+        self.min_hops == 1 && self.max_hops == Some(1) && !self.repeated
+    }
 }
 
 /// Direction for edge expansion.
@@ -3380,6 +3485,81 @@ mod verrou_structurel {
         );
     }
 
+    /// `children_mut` rend les mêmes enfants que `children`, dans le même ordre.
+    #[test]
+    fn children_mut_rend_les_memes() {
+        let compact = |corps: String| corps.split_whitespace().collect::<String>();
+        let lecture = corps_de("pub fn children(&self) -> Vec<&LogicalOperator> {");
+        let ecriture =
+            corps_de("pub(crate) fn children_mut(&mut self) -> Vec<&mut LogicalOperator> {");
+        assert_eq!(
+            compact(
+                ecriture
+                    .replace("&mut *", "&*")
+                    .replace("as_deref_mut()", "as_deref()")
+                    .replace("iter_mut()", "iter()")
+            ),
+            compact(lecture)
+        );
+    }
+
+    /// Les mêmes encore, sur des plans : l'analyse du texte ne joue aucun bras.
+    #[cfg(all(feature = "cypher", feature = "sparql"))]
+    #[test]
+    fn children_mut_atteint_chaque_operateur() {
+        use super::LogicalOperator;
+        use crate::query::translators::{cypher, gql, sparql};
+        use std::collections::HashSet;
+        use std::mem::{Discriminant, discriminant};
+        use std::ptr::from_ref;
+
+        fn comparer(op: &mut LogicalOperator, vus: &mut HashSet<Discriminant<LogicalOperator>>) {
+            let lus: Vec<_> = op.children().into_iter().map(from_ref).collect();
+            if !lus.is_empty() {
+                vus.insert(discriminant(op));
+            }
+            let enfants = op.children_mut();
+            let ecrits: Vec<_> = enfants.iter().map(|enfant| from_ref(&**enfant)).collect();
+            assert_eq!(ecrits, lus);
+            for enfant in enfants {
+                comparer(enfant, vus);
+            }
+        }
+
+        let mut plans = Vec::new();
+        for requete in [
+            "MATCH (a:A)-[r:R]->(b) WHERE a.k = 1 WITH DISTINCT a, count(b) AS n ORDER BY n SKIP 1 \
+             LIMIT 2 UNWIND [1] AS u CREATE (a)-[:S]->(c:C) SET c.k = u SET c:D REMOVE c:C \
+             RETURN c",
+            "MATCH (a), (b) OPTIONAL MATCH p = shortestPath((a)-[*]-(b)) CALL { WITH a MATCH (a)-->(c) \
+             RETURN c } MERGE (d:D) MERGE (a)-[:T]->(d) RETURN p UNION MATCH (p)-[r]-() DELETE r \
+             DETACH DELETE p RETURN p",
+        ] {
+            plans.push(cypher::translate(requete).unwrap());
+        }
+        for requete in [
+            "MATCH (a) RETURN a EXCEPT MATCH (a:A) RETURN a",
+            "MATCH (a) RETURN a INTERSECT MATCH (a:A) RETURN a",
+            "MATCH (a) RETURN a OTHERWISE MATCH (a:A) RETURN a",
+            "MATCH (a) LET x = a.k RETURN x",
+        ] {
+            plans.push(gql::translate(requete).unwrap());
+        }
+        for requete in [
+            "SELECT ?s WHERE { ?s ?p ?o MINUS { ?s <http://ex/a> ?o } }",
+            "INSERT DATA { <http://ex/a> <http://ex/b> 1 }",
+            "DELETE DATA { <http://ex/a> <http://ex/b> 1 }",
+            "DELETE { ?s ?p 1 } INSERT { ?s ?p 2 } WHERE { ?s ?p 1 }",
+        ] {
+            plans.push(sparql::translate(requete).unwrap());
+        }
+        let mut vus = HashSet::new();
+        for mut plan in plans {
+            comparer(&mut plan.root, &mut vus);
+        }
+        assert!(vus.len() > 25, "{} opérateurs", vus.len());
+    }
+
     /// `expressions_mut` rend les mêmes expressions qu'`expressions`, dans le même ordre.
     #[test]
     fn expressions_mut_rend_les_memes() {
@@ -3497,9 +3677,11 @@ mod tests_couverture_plan {
             edge_types: types.iter().map(|t| (*t).to_string()).collect(),
             min_hops: min,
             max_hops: max,
+            repeated: false,
             input: boxed_scan("a"),
             path_alias: None,
             path_mode: PathMode::Walk,
+            backwards: false,
         })
     }
 
@@ -3927,9 +4109,11 @@ mod tests_couverture_plan {
                             edge_types: vec!["KNOWS".into()],
                             min_hops: 1,
                             max_hops: Some(3),
+                            repeated: false,
                             input: Box::new(scan("n", Some("Person"))),
                             path_alias: None,
                             path_mode: PathMode::Walk,
+                            backwards: false,
                         })),
                     })),
                 })),

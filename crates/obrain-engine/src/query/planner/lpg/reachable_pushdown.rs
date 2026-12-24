@@ -212,8 +212,7 @@ fn parse_homogeneous_chain(agg_input: &LogicalOperator) -> Option<HomogeneousCha
                 if need_filter {
                     return None;
                 }
-                let single_hop = expand.min_hops == 1 && expand.max_hops == Some(1);
-                if !single_hop
+                if !expand.une_seule_relation()
                     || !matches!(expand.direction, ExpandDirection::Outgoing)
                     || expand.path_alias.is_some()
                     || !matches!(expand.path_mode, PathMode::Walk)
@@ -449,9 +448,11 @@ mod tests {
             edge_types: vec![edge_type.to_string()],
             min_hops,
             max_hops,
+            repeated: false,
             input: Box::new(input),
             path_alias: path_alias.map(String::from),
             path_mode,
+            backwards: false,
         })
     }
 
@@ -962,9 +963,11 @@ mod tests {
             edge_types: vec![edge_type.to_string()],
             min_hops: 1,
             max_hops: Some(1),
+            repeated: false,
             input: Box::new(input),
             path_alias: None,
             path_mode: PathMode::Walk,
+            backwards: false,
         })
     }
 

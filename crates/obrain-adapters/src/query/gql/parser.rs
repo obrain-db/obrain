@@ -595,7 +595,11 @@ impl<'a> Parser<'a> {
 
         // Parse optional RETURN clause (only valid after YIELD)
         let return_clause = if yield_items.is_some() && self.current.kind == TokenKind::Return {
-            Some(self.parse_return_clause()?)
+            let (clause, having) = self.parse_return_clause()?;
+            if having.is_some() {
+                return Err(self.error("HAVING is not supported after CALL ... YIELD ... RETURN"));
+            }
+            Some(clause)
         } else {
             None
         };
@@ -940,8 +944,11 @@ impl<'a> Parser<'a> {
         }
 
         // Parse RETURN, FINISH, or SELECT clause
+        let mut having_apres_group_by = None;
         let return_clause = if self.current.kind == TokenKind::Return {
-            self.parse_return_clause()?
+            let (clause, having) = self.parse_return_clause()?;
+            having_apres_group_by = having;
+            clause
         } else if self.is_identifier() && self.get_identifier_name().eq_ignore_ascii_case("FINISH")
         {
             // FINISH: consume input, return empty result
@@ -961,7 +968,9 @@ impl<'a> Parser<'a> {
         {
             // SELECT: SQL-style projection, parsed as RETURN
             self.advance(); // consume SELECT
-            self.parse_select_clause()?
+            let (clause, having) = self.parse_select_clause()?;
+            having_apres_group_by = having;
+            clause
         } else if !set_clauses.is_empty()
             || !remove_clauses.is_empty()
             || !merge_clauses.is_empty()
@@ -987,11 +996,16 @@ impl<'a> Parser<'a> {
             return Err(self.error("Expected RETURN, FINISH, or SELECT"));
         };
 
-        // Parse optional HAVING clause (after RETURN, filters aggregate results)
+        // `HAVING` filtre les groupes. Il s'écrit après le `GROUP BY` (lu plus haut), ou en
+        // fin de requête, la seule place acceptée jusque-là. Dans les deux cas il s'applique
+        // aux groupes, avant le tri et la limite.
         let having_clause = if self.current.kind == TokenKind::Having {
+            if having_apres_group_by.is_some() {
+                return Err(self.error("HAVING is written twice"));
+            }
             Some(self.parse_having_clause()?)
         } else {
-            None
+            having_apres_group_by
         };
 
         Ok(QueryStatement {
@@ -2745,7 +2759,9 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_return_clause(&mut self) -> Result<ReturnClause> {
+    /// `RETURN … [GROUP BY …] [HAVING …] [ORDER BY …] [SKIP …] [LIMIT …]`. La condition d'un
+    /// `HAVING` écrit après le `GROUP BY` est rendue à part : c'est la requête qui la porte.
+    fn parse_return_clause(&mut self) -> Result<(ReturnClause, Option<HavingClause>)> {
         self.expect(TokenKind::Return)?;
 
         let distinct = if self.current.kind == TokenKind::Distinct {
@@ -2787,6 +2803,13 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
 
+        // `GROUP BY … HAVING … ORDER BY …` : la place que SQL donne à `HAVING`.
+        let having = if self.current.kind == TokenKind::Having {
+            Some(self.parse_having_clause()?)
+        } else {
+            None
+        };
+
         let order_by = if self.current.kind == TokenKind::Order {
             Some(self.parse_order_by()?)
         } else {
@@ -2809,7 +2832,7 @@ impl<'a> Parser<'a> {
             None
         };
 
-        Ok(ReturnClause {
+        let clause = ReturnClause {
             distinct,
             items,
             is_wildcard,
@@ -2819,12 +2842,13 @@ impl<'a> Parser<'a> {
             limit,
             is_finish: false,
             span: None,
-        })
+        };
+        Ok((clause, having))
     }
 
     /// Parses a SELECT clause (SQL-style projection, same semantics as RETURN).
     /// Called after SELECT token has already been consumed.
-    fn parse_select_clause(&mut self) -> Result<ReturnClause> {
+    fn parse_select_clause(&mut self) -> Result<(ReturnClause, Option<HavingClause>)> {
         let distinct = if self.current.kind == TokenKind::Distinct {
             self.advance();
             true
@@ -2853,6 +2877,13 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
 
+        // `GROUP BY … HAVING … ORDER BY …` : la place que SQL donne à `HAVING`.
+        let having = if self.current.kind == TokenKind::Having {
+            Some(self.parse_having_clause()?)
+        } else {
+            None
+        };
+
         let order_by = if self.current.kind == TokenKind::Order {
             Some(self.parse_order_by()?)
         } else {
@@ -2875,7 +2906,7 @@ impl<'a> Parser<'a> {
             None
         };
 
-        Ok(ReturnClause {
+        let clause = ReturnClause {
             distinct,
             items,
             is_wildcard: false,
@@ -2885,7 +2916,8 @@ impl<'a> Parser<'a> {
             limit,
             is_finish: false,
             span: None,
-        })
+        };
+        Ok((clause, having))
     }
 
     fn parse_return_item(&mut self) -> Result<ReturnItem> {
@@ -4844,11 +4876,11 @@ impl<'a> Parser<'a> {
                     .get_identifier_name()
                     .eq_ignore_ascii_case("CONSTRAINT") =>
             {
-                // CREATE CONSTRAINT [name] FOR (n:Label) ON (n.prop) UNIQUE|NOT NULL
+                // CREATE CONSTRAINT [IF NOT EXISTS] [name] [IF NOT EXISTS] FOR (n:Label) …
                 self.advance(); // consume CONSTRAINT
 
                 // Optional IF NOT EXISTS
-                let if_not_exists = self.try_parse_if_not_exists();
+                let mut if_not_exists = self.try_parse_if_not_exists();
 
                 // Optional constraint name
                 let name = if self.is_identifier()
@@ -4860,6 +4892,11 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
+
+                // La place que Cypher donne à `IF NOT EXISTS` : après le nom.
+                if !if_not_exists && name.is_some() {
+                    if_not_exists = self.try_parse_if_not_exists();
+                }
 
                 self.parse_create_constraint_body(name, if_not_exists)
             }
@@ -5130,14 +5167,25 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parses the body of CREATE CONSTRAINT: `FOR (n:Label) ON (n.prop) kind`.
+    /// Parses the body of CREATE CONSTRAINT, in either of its two spellings:
+    ///
+    /// - `FOR (n:Label) REQUIRE n.prop IS UNIQUE` — also `(n.a, n.b) IS NODE KEY`,
+    ///   `n.prop IS NOT NULL`, `n.prop EXISTS`. C'est la forme de Cypher et du guide.
+    /// - `FOR (n:Label) ON (n.prop, …) UNIQUE | NOT NULL | NODE KEY | EXISTS`.
+    ///
+    /// `FOR` est un mot-clé : le lexer le rend en `TokenKind::For`. La condition d'origine
+    /// exigeait un identifiant nommé « FOR » et ne pouvait donc jamais être satisfaite : par
+    /// GQL, aucune contrainte ne se déclarait (« Expected FOR after constraint name »), sous
+    /// aucune des deux formes. `parse_create_index_body` avait le même défaut, corrigé le
+    /// 2026-08-06.
     fn parse_create_constraint_body(
         &mut self,
         name: Option<String>,
         if_not_exists: bool,
     ) -> Result<SchemaStatement> {
-        // Expect FOR
-        if !self.is_identifier() || !self.get_identifier_name().eq_ignore_ascii_case("FOR") {
+        let est_mot_cle_for = self.current.kind == TokenKind::For
+            || (self.is_identifier() && self.get_identifier_name().eq_ignore_ascii_case("FOR"));
+        if !est_mot_cle_for {
             return Err(self.error("Expected FOR after constraint name"));
         }
         self.advance();
@@ -5157,11 +5205,25 @@ impl<'a> Parser<'a> {
         self.advance();
         self.expect(TokenKind::RParen)?;
 
-        // Expect ON
-        self.expect(TokenKind::On)?;
+        let forme_require =
+            self.is_identifier() && self.get_identifier_name().eq_ignore_ascii_case("REQUIRE");
+        let entre_parentheses = if forme_require {
+            self.advance();
+            // `REQUIRE n.prop …` ou `REQUIRE (n.a, n.b) …`.
+            let ouvertes = self.current.kind == TokenKind::LParen;
+            if ouvertes {
+                self.advance();
+            }
+            ouvertes
+        } else if self.current.kind == TokenKind::On {
+            self.advance();
+            self.expect(TokenKind::LParen)?;
+            true
+        } else {
+            return Err(self.error("Expected REQUIRE or ON after the FOR clause"));
+        };
 
-        // Parse (n.property, ...)
-        self.expect(TokenKind::LParen)?;
+        // Parse n.property, ...
         let mut properties = Vec::new();
         loop {
             if !self.is_identifier() {
@@ -5170,7 +5232,7 @@ impl<'a> Parser<'a> {
             let prop_var = self.get_identifier_name();
             self.advance();
             self.expect(TokenKind::Dot)?;
-            if !self.is_identifier() {
+            if !self.is_property_name() {
                 return Err(self.error("Expected property name"));
             }
             if !prop_var.eq_ignore_ascii_case(&var_name) {
@@ -5181,16 +5243,33 @@ impl<'a> Parser<'a> {
             let prop = self.get_identifier_name();
             self.advance();
             properties.push(prop);
-            if self.current.kind != TokenKind::Comma {
+            // Sans parenthèses, une seule propriété : la virgule ne lui appartient pas.
+            if !entre_parentheses || self.current.kind != TokenKind::Comma {
                 break;
             }
             self.advance();
         }
-        self.expect(TokenKind::RParen)?;
+        if entre_parentheses {
+            self.expect(TokenKind::RParen)?;
+        }
 
-        // Parse constraint kind: UNIQUE, NOT NULL, NODE KEY
-        let constraint_kind = if self.is_identifier()
-            && self.get_identifier_name().eq_ignore_ascii_case("UNIQUE")
+        // `REQUIRE … IS UNIQUE`, `IS NOT NULL`, `IS NODE KEY` ; `EXISTS` s'écrit sans `IS`.
+        // Après `ON (…)`, la nature s'écrit seule.
+        let avec_is = forme_require && self.current.kind == TokenKind::Is;
+        if avec_is {
+            self.advance();
+        }
+        let attendu = if forme_require {
+            "Expected IS UNIQUE, IS NOT NULL, IS NODE KEY, or EXISTS"
+        } else {
+            "Expected UNIQUE, NOT NULL, NODE KEY, or EXISTS"
+        };
+        let constraint_kind = if self.current.kind == TokenKind::Exists && !avec_is {
+            self.advance();
+            ConstraintKind::Exists
+        } else if forme_require && !avec_is {
+            return Err(self.error(attendu));
+        } else if self.is_identifier() && self.get_identifier_name().eq_ignore_ascii_case("UNIQUE")
         {
             self.advance();
             ConstraintKind::Unique
@@ -5208,11 +5287,8 @@ impl<'a> Parser<'a> {
             }
             self.advance();
             ConstraintKind::NodeKey
-        } else if self.current.kind == TokenKind::Exists {
-            self.advance();
-            ConstraintKind::Exists
         } else {
-            return Err(self.error("Expected UNIQUE, NOT NULL, NODE KEY, or EXISTS"));
+            return Err(self.error(attendu));
         };
 
         Ok(SchemaStatement::CreateConstraint(
@@ -10352,6 +10428,210 @@ mod tests {
             }
         } else {
             panic!("Expected Query statement");
+        }
+    }
+
+    // --- Ce que le guide écrit et que l'analyseur refusait (obrain#590) ---
+
+    fn contrainte(requete: &str) -> CreateConstraintStatement {
+        match Parser::new(requete).parse() {
+            Ok(Statement::Schema(SchemaStatement::CreateConstraint(c))) => c,
+            autre => panic!("{requete}\n{autre:?}"),
+        }
+    }
+
+    /// `FOR` est un mot-clé : par GQL, aucune contrainte ne se déclarait. Les deux formes se
+    /// lisent, celle de Cypher et du guide (`REQUIRE … IS …`) et celle de `ON (…)`.
+    #[test]
+    fn une_contrainte_se_declare_sous_ses_deux_formes() {
+        use ConstraintKind::{Exists, NodeKey, NotNull, Unique};
+        for (requete, nom, nature, proprietes) in [
+            (
+                "CREATE CONSTRAINT FOR (p:Person) REQUIRE p.email IS UNIQUE",
+                None,
+                Unique,
+                vec!["email"],
+            ),
+            (
+                "CREATE CONSTRAINT cle FOR (p:Person) REQUIRE (p.firstName, p.lastName) IS NODE KEY",
+                Some("cle"),
+                NodeKey,
+                vec!["firstName", "lastName"],
+            ),
+            (
+                "CREATE CONSTRAINT FOR (p:Person) REQUIRE p.name IS NOT NULL",
+                None,
+                NotNull,
+                vec!["name"],
+            ),
+            (
+                "CREATE CONSTRAINT FOR (p:Person) REQUIRE p.email EXISTS",
+                None,
+                Exists,
+                vec!["email"],
+            ),
+            (
+                "CREATE CONSTRAINT u FOR (p:Person) REQUIRE (p.email) IS UNIQUE",
+                Some("u"),
+                Unique,
+                vec!["email"],
+            ),
+            (
+                "CREATE CONSTRAINT u FOR (p:Person) ON (p.email) UNIQUE",
+                Some("u"),
+                Unique,
+                vec!["email"],
+            ),
+            (
+                "CREATE CONSTRAINT FOR (p:Person) ON (p.a, p.b) NODE KEY",
+                None,
+                NodeKey,
+                vec!["a", "b"],
+            ),
+            (
+                "CREATE CONSTRAINT FOR (p:Person) ON (p.name) NOT NULL",
+                None,
+                NotNull,
+                vec!["name"],
+            ),
+            (
+                "CREATE CONSTRAINT FOR (p:Person) ON (p.name) EXISTS",
+                None,
+                Exists,
+                vec!["name"],
+            ),
+            // Une propriété peut porter le nom d'un mot-clé.
+            (
+                "CREATE CONSTRAINT FOR (s:Step) REQUIRE s.order IS UNIQUE",
+                None,
+                Unique,
+                vec!["order"],
+            ),
+        ] {
+            let lue = contrainte(requete);
+            assert_eq!(lue.name.as_deref(), nom, "{requete}");
+            assert_eq!(lue.constraint_kind, nature, "{requete}");
+            assert_eq!(
+                lue.label,
+                if requete.contains(":Step") {
+                    "Step"
+                } else {
+                    "Person"
+                }
+            );
+            assert_eq!(lue.properties, proprietes, "{requete}");
+            assert!(!lue.if_not_exists, "{requete}");
+        }
+        // `IF NOT EXISTS` se lit avant le nom, ou après comme en Cypher.
+        for requete in [
+            "CREATE CONSTRAINT IF NOT EXISTS u FOR (p:Person) REQUIRE p.email IS UNIQUE",
+            "CREATE CONSTRAINT u IF NOT EXISTS FOR (p:Person) REQUIRE p.email IS UNIQUE",
+            "CREATE CONSTRAINT IF NOT EXISTS FOR (p:Person) REQUIRE p.email IS UNIQUE",
+        ] {
+            assert!(contrainte(requete).if_not_exists, "{requete}");
+        }
+    }
+
+    #[test]
+    fn une_contrainte_mal_ecrite_dit_ce_qui_manque() {
+        for (requete, message) in [
+            (
+                "CREATE CONSTRAINT u (p:Person) REQUIRE p.email IS UNIQUE",
+                "Expected FOR after constraint name",
+            ),
+            (
+                "CREATE CONSTRAINT u FOR (p:Person) p.email IS UNIQUE",
+                "Expected REQUIRE or ON after the FOR clause",
+            ),
+            (
+                "CREATE CONSTRAINT u FOR (p:Person) REQUIRE q.email IS UNIQUE",
+                "does not match FOR variable 'p'",
+            ),
+            (
+                "CREATE CONSTRAINT u FOR (p:Person) REQUIRE p.email UNIQUE",
+                "Expected IS UNIQUE, IS NOT NULL, IS NODE KEY, or EXISTS",
+            ),
+            (
+                "CREATE CONSTRAINT u FOR (p:Person) REQUIRE p.email IS EXISTS",
+                "Expected IS UNIQUE, IS NOT NULL, IS NODE KEY, or EXISTS",
+            ),
+            (
+                "CREATE CONSTRAINT u FOR (p:Person) REQUIRE p.a, p.b IS UNIQUE",
+                "Expected IS UNIQUE, IS NOT NULL, IS NODE KEY, or EXISTS",
+            ),
+            (
+                "CREATE CONSTRAINT u FOR (p:Person) ON (p.email) IS UNIQUE",
+                "Expected UNIQUE, NOT NULL, NODE KEY, or EXISTS",
+            ),
+            (
+                "CREATE CONSTRAINT u FOR (p:Person) ON (p.email)",
+                "Expected UNIQUE, NOT NULL, NODE KEY, or EXISTS",
+            ),
+        ] {
+            let erreur = match Parser::new(requete).parse() {
+                Err(e) => e.to_string(),
+                Ok(lu) => panic!("{requete}\n{lu:?}"),
+            };
+            assert!(erreur.contains(message), "{requete}\n{erreur}");
+        }
+    }
+
+    /// `HAVING` se lit à la place de SQL, entre `GROUP BY` et `ORDER BY`, et toujours en fin
+    /// de requête. Écrit deux fois, il est refusé.
+    #[test]
+    fn having_se_lit_apres_group_by() {
+        let requete = |texte: &str| match Parser::new(texte).parse() {
+            Ok(Statement::Query(q)) => q,
+            autre => panic!("{texte}\n{autre:?}"),
+        };
+        for texte in [
+            "MATCH (p:P) RETURN p.d, count(p) AS n GROUP BY p.d HAVING n > 1 ORDER BY n DESC LIMIT 3",
+            "MATCH (p:P) RETURN p.d, count(p) AS n GROUP BY p.d ORDER BY n DESC LIMIT 3 HAVING n > 1",
+            "MATCH (p:P) RETURN p.d, count(p) AS n HAVING n > 1 ORDER BY n DESC",
+            "MATCH (p:P) SELECT p.d, count(p) AS n GROUP BY p.d HAVING n > 1 ORDER BY n DESC",
+            "MATCH (p:P) RETURN p.d, count(p) AS n GROUP BY p.d HAVING n > 1",
+        ] {
+            let q = requete(texte);
+            assert!(q.having_clause.is_some(), "{texte}");
+            assert_eq!(
+                q.return_clause.order_by.is_some(),
+                texte.contains("ORDER BY"),
+                "{texte}"
+            );
+            assert_eq!(
+                q.return_clause.limit.is_some(),
+                texte.contains("LIMIT"),
+                "{texte}"
+            );
+        }
+        let sans = requete("MATCH (p:P) RETURN p.d, count(p) AS n GROUP BY p.d ORDER BY n");
+        assert!(sans.having_clause.is_none());
+        let deux = "MATCH (p:P) RETURN p.d, count(p) AS n GROUP BY p.d HAVING n > 1 ORDER BY n HAVING n > 2";
+        let erreur = Parser::new(deux).parse().unwrap_err().to_string();
+        assert!(erreur.contains("HAVING is written twice"), "{erreur}");
+    }
+
+    /// `//` ouvre un commentaire de ligne, comme `-- ` (GB03).
+    #[test]
+    fn deux_barres_ouvrent_un_commentaire() {
+        for texte in [
+            "RETURN 1 // un commentaire",
+            "// en tête\nRETURN 1",
+            "MATCH (n) // les nœuds\nRETURN n // tous\n",
+            "RETURN 1 //",
+            "RETURN 4 / 2 // une division, puis un commentaire",
+        ] {
+            let lu = Parser::new(texte).parse();
+            assert!(matches!(lu, Ok(Statement::Query(_))), "{texte}\n{lu:?}");
+        }
+        // Dans un texte, deux barres restent deux barres.
+        let lu = Parser::new("RETURN 'http://exemple.test' AS adresse").parse();
+        match lu {
+            Ok(Statement::Query(q)) => match &q.return_clause.items[0].expression {
+                Expression::Literal(Literal::String(s)) => assert_eq!(s, "http://exemple.test"),
+                autre => panic!("{autre:?}"),
+            },
+            autre => panic!("{autre:?}"),
         }
     }
 }

@@ -230,3 +230,65 @@ fn predicat_de_liste_apres_with() {
         ]]
     );
 }
+
+/// `get_milestone_progress` de Project Orchestrator réunit deux listes de tâches. La réunion
+/// n'avait plus de genre, et la requête échouait dès qu'une tâche avait l'identifiant d'une
+/// relation.
+#[test]
+fn une_reunion_de_listes_garde_son_genre() {
+    let db = ObrainDB::new_in_memory();
+    db.session()
+        .execute_cypher(
+            "CREATE (m:M {id: 'm'})-[:A]->(:T {status: 'C'}), (m)-[:A]->(t:T {status: 'P'}), \
+             (p:P)-[:VISE]->(m), (p)-[:A]->(t), (p)-[:A]->(:T {status: 'C'})",
+        )
+        .unwrap();
+    let debut = "MATCH (m:M {id: 'm'}) OPTIONAL MATCH (m)-[:A]->(t1:T) \
+         OPTIONAL MATCH (p:P)-[:VISE]->(m), (p)-[:A]->(t2:T) \
+         WITH m, collect(DISTINCT t1) AS a, collect(DISTINCT t2) AS b";
+    for reunion in [
+        "a + [y IN b WHERE NOT y IN a]",
+        "[] + a + [y IN b WHERE NOT y IN a]",
+    ] {
+        let rows = requete(
+            &db,
+            &format!(
+                "{debut} WITH {reunion} AS tasks RETURN size(tasks), \
+                 size([t IN tasks WHERE t.status = 'C']), any(t IN tasks WHERE t.status = 'P'), \
+                 reduce(n = 0, t IN tasks | CASE WHEN t.status = 'C' THEN n + 1 ELSE n END)"
+            ),
+        );
+        let attendu = [3, 2]
+            .map(Value::Int64)
+            .into_iter()
+            .chain([Value::Bool(true), Value::Int64(2)]);
+        assert_eq!(rows, vec![attendu.collect::<Vec<_>>()], "{reunion}");
+    }
+}
+
+/// La variable d'une relation de longueur variable est une liste de relations.
+#[test]
+fn une_longueur_variable_donne_des_relations() {
+    let db = base();
+    for (retour, attendu) in [
+        ("[x IN r | x.k]", Value::List(vec![s("e1"), s("e2")].into())),
+        ("all(x IN r WHERE x.k STARTS WITH 'e')", Value::Bool(true)),
+        ("r[1].k", s("e2")),
+        ("reduce(t = '', x IN r | t + x.k)", s("e1e2")),
+        ("[x IN tail(r) | x.k][0]", s("e2")),
+    ] {
+        let requete =
+            format!("MATCH (root:ChatSession {{id: $id}})<-[r:SPAWNED_BY*2]-(c) RETURN {retour}");
+        assert_eq!(lignes(&db, &requete), vec![vec![attendu]], "{requete}");
+        // Dans un `WHERE` aussi, où la relation n'est pas encore passée par un `WITH`.
+        let requete = format!(
+            "MATCH (root:ChatSession {{id: $id}})<-[r:SPAWNED_BY*2]-(c) \
+             WHERE ({retour}) IS NOT NULL WITH r AS relations RETURN size(relations)"
+        );
+        assert_eq!(
+            lignes(&db, &requete),
+            vec![vec![Value::Int64(2)]],
+            "{requete}"
+        );
+    }
+}
