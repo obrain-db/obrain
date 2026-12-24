@@ -803,6 +803,20 @@ impl CypherTranslator {
         // vaut mieux par son index). Sans variable partagée : chaîné, produit.
         let mut plan: Option<LogicalOperator> = input;
         for (index, pattern) in patterns.iter().enumerate() {
+            // Le chemin d'un seul nœud lie deux variables de genres différents.
+            if let ast::Pattern::NamedPath {
+                name,
+                pattern,
+                path_function: None,
+            } = pattern
+                && let ast::Pattern::Node(node) = pattern.as_ref()
+                && (bound.contains_key(name) || node.variable.as_ref() == Some(name))
+            {
+                return Err(Error::Query(QueryError::new(
+                    QueryErrorKind::Semantic,
+                    format!("Path variable '{name}' is already bound"),
+                )));
+            }
             // Une variable déjà liée à une valeur qui n'est PAS un nœud (ou une
             // arête) ne peut pas l'être dans le motif : erreur de type, comme
             // sous Neo4j — au lieu de joindre l'entier 1 au nœud n° 1.
@@ -931,6 +945,7 @@ impl CypherTranslator {
             ast::Pattern::NamedPath { name, pattern, .. } => {
                 !bound.contains_key(name)
                     && match pattern.as_ref() {
+                        ast::Pattern::Node(node) => start_ok(node),
                         ast::Pattern::Path(path) => {
                             start_ok(&path.start)
                                 && path.chain.iter().all(|rel| {
@@ -1475,7 +1490,35 @@ impl CypherTranslator {
         path_alias: Option<String>,
     ) -> Result<LogicalOperator> {
         match pattern {
-            ast::Pattern::Node(node_pattern) => self.translate_first_node(node_pattern, input),
+            ast::Pattern::Node(node) => {
+                let Some(alias) = path_alias else {
+                    return self.translate_first_node(node, input);
+                };
+                // p = (a) équivaut à p = (a)-[*0..0]->() (#588). La borne
+                // haute nulle dispense de lire les voisins et le même opérateur
+                // fournit p, sa longueur et ses deux listes, comme pour tout chemin.
+                let chemin = ast::PathPattern {
+                    start: node.clone(),
+                    chain: vec![ast::RelationshipPattern {
+                        variable: None,
+                        types: Vec::new(),
+                        direction: ast::Direction::Outgoing,
+                        length: Some(ast::LengthRange {
+                            min: Some(0),
+                            max: Some(0),
+                        }),
+                        properties: Vec::new(),
+                        where_clause: None,
+                        target: ast::NodePattern {
+                            variable: Some(format!("_{}cible_{alias}", self.marqueur_segment)),
+                            ..Default::default()
+                        },
+                        span: None,
+                    }],
+                    span: node.span,
+                };
+                self.translate_path_pattern_with_alias(&chemin, input, Some(alias))
+            }
             ast::Pattern::Path(path_pattern) => {
                 self.translate_path_pattern_with_alias(path_pattern, input, path_alias)
             }

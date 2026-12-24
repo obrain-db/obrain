@@ -517,6 +517,12 @@ simple liste d'étiquettes.
   et 80 000 relations, un chemin de 8 prend 0,5 à 0,7 ms, contre 35 à 56 ms. En GQL, deux
   bouts déjà liés ne sont plus cherchés parmi tous les nœuds.
 
+### Cypher accepte les chemins d'un seul nœud (#588)
+
+`MATCH p = (a:A)` lie maintenant `p` à un chemin de longueur zéro pour chaque
+nœud retenu. `nodes(p)` contient ce seul nœud et `relationships(p)` est vide.
+Si le motif d'un `OPTIONAL MATCH` ne trouve rien, le chemin reste nul.
+
 ### Un motif sans direction compte une boucle une fois (obrain#537)
 
 - **Corrigé, Cypher, GQL et SQL/PGQ** : `(a)-[r]-(b)` rendait deux fois une relation d'un nœud
