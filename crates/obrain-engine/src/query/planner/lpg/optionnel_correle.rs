@@ -624,7 +624,7 @@ fn renommer_les_segments(plan: &mut LogicalOperator, marqueur: &str) {
             .map(|segment| lire_alias_de_segment(segment, marqueur).1)
             .collect();
         if let Some(sans_rang) = rangs.iter().position(Option::is_none) {
-            let rang = rang_qui_manque(|rang| rangs.contains(&Some(rang)));
+            let rang = rang_qui_manque(&rangs.iter().copied().flatten().collect());
             *segments[sans_rang] = alias_segment(&chemin, rang, marqueur);
         }
         *segments[0] = chemin;

@@ -174,7 +174,7 @@ impl Graphe {
         let mort = lire("MATCH (n {mort: true}) RETURN n.id, id(n)")[0];
         let supprimer = "MATCH (n {mort: true}) DETACH DELETE n";
         session.execute_cypher(supprimer).unwrap();
-        graphe.creation.push_str(&format!(";\n{supprimer}"));
+        let _ = write!(graphe.creation, ";\n{supprimer}");
         graphe.identifiants.extend([mort, mort + 40]);
         let mut donner = |nom: String, valeurs: &[i64]| {
             let liste: Vec<Value> = valeurs.iter().copied().map(Value::Int64).collect();

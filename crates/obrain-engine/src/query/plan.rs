@@ -4,6 +4,7 @@
 //! and physical execution. Both GQL and Cypher queries are translated to this
 //! common representation.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use obrain_common::types::Value;
@@ -1583,10 +1584,13 @@ pub(crate) fn lire_alias_de_segment<'a>(
     }
 }
 
-/// Le premier rang qu'aucun autre segment du chemin n'a `pris`.
+/// Le premier rang que n'a aucun des `autres` segments du chemin.
 #[must_use]
-pub(crate) fn rang_qui_manque(pris: impl Fn(usize) -> bool) -> usize {
-    (0..).find(|rang| !pris(*rang)).unwrap_or_default()
+pub(crate) fn rang_qui_manque(autres: &HashSet<usize>) -> usize {
+    let mut rangs = 0..=autres.len();
+    rangs
+        .find(|rang| !autres.contains(rang))
+        .unwrap_or_default()
 }
 
 /// Expand from nodes to their neighbors.

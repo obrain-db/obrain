@@ -26,7 +26,7 @@ fn morceaux_voisins(
             },
         )
         .collect();
-    let rang = rang.unwrap_or_else(|| rang_qui_manque(|rang| parcourus.contains_key(&rang)));
+    let rang = rang.unwrap_or_else(|| rang_qui_manque(&parcourus.keys().copied().collect()));
     // Un morceau est dans la colonne de celui de ses segments qui a été parcouru le dernier.
     let morceau = |rangs: &mut dyn Iterator<Item = usize>| {
         rangs.map_while(|rang| parcourus.get(&rang).copied()).max()
@@ -96,16 +96,13 @@ impl super::Planner {
             {
                 let mut conjoints = Vec::new();
                 Self::decouper_conjoints(&filtre.predicate, &mut conjoints);
-                let memes = conjoints
-                    .iter()
-                    .filter_map(|c| meme_noeud_que(c, &saut.to_variable));
                 let noeud = |nom: &&str| {
-                    matches!(
-                        self.genres_visibles(&saut.input).get(*nom),
-                        Some(Genre::Noeud)
-                    )
+                    let genres = self.genres_visibles(&saut.input);
+                    matches!(genres.get(*nom), Some(Genre::Noeud))
                 };
-                (memes.filter(noeud).next())
+                (conjoints.iter())
+                    .filter_map(|conjoint| meme_noeud_que(conjoint, &saut.to_variable))
+                    .find(noeud)
                     .map(|nom| (std::ptr::from_ref(saut) as usize, nom.to_string()))
             }
             _ => None,
