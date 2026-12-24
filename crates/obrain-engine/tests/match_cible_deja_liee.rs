@@ -690,7 +690,7 @@ fn cible_liee_depuis_un_noeud_indexe(langage: Langage) {
     );
 }
 
-/// Le plan de la forme ci-dessus part du nœud indexé et joint sur `f`.
+/// Le plan de la forme ci-dessus part du nœud indexé, et ne balaie pas les fichiers.
 #[test]
 fn le_noeud_indexe_est_le_depart_du_plan() {
     let db = base();
@@ -698,8 +698,9 @@ fn le_noeud_indexe_est_le_depart_du_plan() {
         &db,
         "MATCH (f:File) MATCH (c:Commit {sha: 'c3'})-[:TOUCHES]->(f) RETURN f.path",
     );
-    assert!(p.contains("Join"), "{p}");
     assert!(p.contains("Expand (c)->[:TOUCHES]->(f)"), "{p}");
+    assert!(p.contains("NodeScan (c:Commit)"), "{p}");
+    assert!(!p.contains("NodeScan (f"), "{p}");
 }
 
 /// Les clauses d'écriture suivent un `WITH` : `WITH … MERGE … SET … RETURN`

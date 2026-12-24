@@ -11,9 +11,9 @@
 //! devient un Filter POSE AU-DESSUS de l'Expand, que le planificateur
 //! physique ne sait pas re-ancrer. Le plan balaie donc tous les noeuds.
 //!
-//! La reecriture visee : reconnaitre Filter(pred-sur-b, Expand{a->b, 1 saut,
-//! NodeScan(a) libre}) et re-planifier ancre sur b (seek indexe) avec
-//! l'Expand INVERSE (Direction::Incoming, natif dans le substrat).
+//! La reecriture : planifier depuis b (seek indexe) avec l'Expand INVERSE
+//! (Direction::Incoming, natif dans le substrat). Elle vit dans
+//! `planner/lpg/ancrage.rs` et couvre tout motif, pas seulement un saut.
 //!
 //! CE FICHIER N'OPTIMISE RIEN. Il pose le contrat d'egalite que la
 //! reecriture devra tenir — et il doit etre VERT sur le code d'AVANT,
@@ -414,8 +414,8 @@ fn deux_sauts_b_contraint_au_bout() {
 // La machine ment sous charge (BANCS.md : -39/+64 pct sur code identique) ;
 // le NOMBRE DE SLOTS-NOEUDS LUS, lui, est deterministe. La preuve est
 // DIFFERENTIELLE, sur le meme store et la meme forme de requete :
-//   - propriete INDEXEE  → la reecriture tire  → seek,     ~0 slot ;
-//   - propriete non indexee → pas de reecriture → balayage, >= N slots.
+//   - egalite, servie par un index  → le motif part de `b` → seek, ~0 slot ;
+//   - prefixe, qu'aucun index ne sert → depart ecrit → balayage, >= N slots.
 // Le second membre est le temoin interne de ce que valait l'ancien plan.
 
 #[test]
@@ -429,19 +429,13 @@ fn preuve_comptable_seek_contre_balayage() {
         &t.db,
         "MATCH (a)-[r]->(b {qualified_name: 'cible'}) RETURN a.nom, type(r) LIMIT 1",
     );
-    let _ = paires(
-        &t.db,
-        "MATCH (a)-[r]->(b {nom: 'hub'}) RETURN a.nom, type(r) LIMIT 1",
-    );
+    let balayage = "MATCH (a)-[r]->(b) WHERE b.nom STARTS WITH 'hub' RETURN a.nom, type(r)";
+    let _ = paires(&t.db, balayage);
 
-    // TEMOIN : contrainte sur une propriete NON indexee — la regle ne
-    // s'applique pas, l'ancien plan balaie tous les noeuds.
-    let (temoin, slots_balayage) = mesurer_slots(|| {
-        paires_triees(
-            &t.db,
-            "MATCH (a)-[r]->(b {nom: 'hub'}) RETURN a.nom, type(r)",
-        )
-    });
+    // TEMOIN : un prefixe, qu'aucun index ne sert, ne designe pas `b` : le plan
+    // balaie tous les noeuds. Une egalite n'en serait plus un : le magasin batit
+    // l'index de sa propriete a la deuxieme demande.
+    let (temoin, slots_balayage) = mesurer_slots(|| paires_triees(&t.db, balayage));
     assert_eq!(
         temoin,
         t.entrantes("hub", None),
@@ -494,7 +488,7 @@ fn preuve_comptable_seek_contre_balayage() {
 // entrante LIMIT 30 (319 572 ms sous charge). Ce banc reconstruit cette
 // echelle : 375 000 noeuds libres, un hub a 10 000 aretes entrantes,
 // 100 000 aretes de bruit. L'AVANT est mesure par procuration : la meme
-// forme de requete sur une propriete NON indexee emprunte exactement
+// forme de requete avec un prefixe, que rien n'indexe, emprunte exactement
 // l'ancien plan (balayage + expansion + filtre). Slots comptes, temps
 // donne a titre INDICATIF seulement (machine partagee, charge 20+).
 //
@@ -538,12 +532,12 @@ fn banc_echelle_du_defaut() {
 
     // Chauffe : plans + OnceLock incoming_heads (balayage O(E), une fois).
     let _ = compte("MATCH (a)-[r]->(b {qualified_name: 'plan:racine'}) RETURN count(r)");
-    let _ = compte("MATCH (a)-[r]->(b {nom: 'hub'}) RETURN count(r)");
+    let balayage = "MATCH (a)-[r]->(b) WHERE b.nom STARTS WITH 'hub' RETURN count(r)";
+    let _ = compte(balayage);
 
-    // AVANT, par procuration (nom non indexe -> ancien plan).
+    // AVANT, par procuration (un prefixe, qu'aucun index ne sert -> ancien plan).
     let debut = web_time::Instant::now();
-    let (compte_avant, slots_avant) =
-        mesurer_slots(|| compte("MATCH (a)-[r]->(b {nom: 'hub'}) RETURN count(r)"));
+    let (compte_avant, slots_avant) = mesurer_slots(|| compte(balayage));
     let t_avant = debut.elapsed();
 
     // APRES (qualified_name indexe -> re-ancrage sur b).
@@ -562,7 +556,7 @@ fn banc_echelle_du_defaut() {
     let t_limit = debut.elapsed();
 
     eprintln!("── banc echelle du defaut ({n} noeuds, hub a {entrantes_hub} entrantes) ──");
-    eprintln!("AVANT  (proxy non indexe) : {slots_avant:>7} slots lus, {t_avant:?} (indicatif)");
+    eprintln!("AVANT  (prefixe, balayage): {slots_avant:>7} slots lus, {t_avant:?} (indicatif)");
     eprintln!("APRES  (re-ancrage indexe): {slots_apres:>7} slots lus, {t_apres:?} (indicatif)");
     eprintln!("LIMIT 30 + a.k            : {t_limit:?} (indicatif)");
 

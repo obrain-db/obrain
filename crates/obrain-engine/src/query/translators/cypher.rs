@@ -4,12 +4,12 @@
 //! that can be optimized and executed.
 
 use super::common::{
-    AggregateItem, VariableKind, bornes_du_plus_court_chemin, bout_de_merge_sans_description,
-    check_bound_kind, collect_expression_variables, combine_with_and, distinguer_relations,
-    expression_kind, fermer_foreach, finalize_aggregate_projection, is_aggregate_function,
-    jouer_pour_ses_ecritures, ouvrir_foreach, refuser_actions_sur_chemin, to_aggregate_function,
-    unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter, wrap_limit, wrap_return,
-    wrap_skip, wrap_sort,
+    AggregateItem, RelationLongue, VariableKind, bornes_du_plus_court_chemin,
+    bout_de_merge_sans_description, check_bound_kind, collect_expression_variables,
+    combine_with_and, distinguer_relations, expression_kind, fermer_foreach,
+    finalize_aggregate_projection, is_aggregate_function, jouer_pour_ses_ecritures, ouvrir_foreach,
+    refuser_actions_sur_chemin, to_aggregate_function, unicite_a_confronter, visible_variables,
+    wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
 use super::ecritures::{Actions, CARTE, Ecriture};
 use super::motif_ecriture::{Liees, Relation};
@@ -93,6 +93,32 @@ struct CypherTranslator {
     /// (obrain#189) Marqueur des alias internes de segment : absent du texte de
     /// la requete (voir `marqueur_segment_pour`).
     marqueur_segment: String,
+}
+
+/// Le chemin d'un fichier écrit comme une adresse `file:` : `file:///tmp/f.csv` désigne
+/// `/tmp/f.csv`. C'est la seule forme que Neo4j accepte pour `LOAD CSV` ; elle était prise
+/// pour un nom de fichier (obrain#587). Un chemin nu reste tel quel. Les `%20` ne sont pas
+/// décodés.
+fn chemin_local(adresse: &str) -> &str {
+    let Some(reste) = adresse.strip_prefix("file:") else {
+        return adresse;
+    };
+    // `file:///chemin`, `file://localhost/chemin` : l'autorité, vide ou locale, tombe.
+    // `file:/chemin` n'en a pas. Un autre hôte ne désigne pas un fichier d'ici : l'adresse
+    // reste entière, et l'ouverture échoue en la nommant.
+    let chemin = match reste.strip_prefix("//") {
+        Some(apres) if apres.starts_with('/') => apres,
+        Some(apres) => match apres.strip_prefix("localhost") {
+            Some(chemin) if chemin.starts_with('/') => chemin,
+            _ => return adresse,
+        },
+        None => reste,
+    };
+    // `file:///C:/dossier` : `/C:/dossier` n'est pas un chemin de Windows, `C:/dossier` si.
+    match chemin.as_bytes() {
+        [b'/', lettre, b':', ..] if lettre.is_ascii_alphabetic() => &chemin[1..],
+        _ => chemin,
+    }
 }
 
 /// La ligne à laquelle s'ajoute l'`OPTIONAL MATCH` que `plan` vient de poser.
@@ -364,24 +390,46 @@ impl CypherTranslator {
                 self.translate_call_subquery_union(branches, *all, input)
             }
             ast::Clause::ForEach(foreach) => self.translate_foreach(foreach, input),
-            ast::Clause::LoadCsv(load_csv) => self.translate_load_csv(load_csv),
+            ast::Clause::LoadCsv(load_csv) => Ok(self.translate_load_csv(load_csv, input)),
         }
     }
 
-    fn translate_load_csv(&self, load_csv: &ast::LoadCsvClause) -> Result<LogicalOperator> {
-        Ok(LogicalOperator::LoadData(LoadDataOp {
+    /// `LOAD CSV … AS ligne`. Après une clause, chaque ligne d'avant est croisée avec chaque
+    /// ligne du fichier : l'entrée était abandonnée, et `UNWIND … AS i LOAD CSV … RETURN i`
+    /// ne connaissait plus `i` (obrain#587).
+    fn translate_load_csv(
+        &self,
+        load_csv: &ast::LoadCsvClause,
+        input: Option<LogicalOperator>,
+    ) -> LogicalOperator {
+        let fichier = LogicalOperator::LoadData(LoadDataOp {
             format: LoadDataFormat::Csv,
             with_headers: load_csv.with_headers,
-            path: load_csv.path.clone(),
+            path: chemin_local(&load_csv.path).to_string(),
             variable: load_csv.variable.clone(),
             field_terminator: load_csv.field_terminator,
-        }))
+        });
+        match input {
+            Some(entree) if !matches!(entree, LogicalOperator::Empty) => {
+                LogicalOperator::Join(JoinOp {
+                    left: Box::new(entree),
+                    right: Box::new(fichier),
+                    join_type: JoinType::Cross,
+                    conditions: Vec::new(),
+                })
+            }
+            _ => fichier,
+        }
     }
 
+    /// `CALL procédure(…) YIELD …`. Après une clause, la procédure est jouée pour chaque ligne
+    /// d'avant, qui garde ses variables : l'entrée était abandonnée, et
+    /// `MATCH (a) CALL db.labels() YIELD label RETURN a.id, label` ne connaissait plus `a`
+    /// (obrain#587). C'est le plan que GQL bâtit déjà pour la même requête.
     fn translate_call_clause(
         &self,
         call: &ast::CallClause,
-        _input: Option<LogicalOperator>,
+        input: Option<LogicalOperator>,
     ) -> Result<LogicalOperator> {
         let arguments = call
             .arguments
@@ -399,11 +447,22 @@ impl CypherTranslator {
                 .collect()
         });
 
-        Ok(LogicalOperator::CallProcedure(CallProcedureOp {
+        let appel = LogicalOperator::CallProcedure(CallProcedureOp {
             name: call.procedure_name.clone(),
             arguments,
             yield_items,
-        }))
+        });
+        Ok(match input {
+            Some(entree) if !matches!(entree, LogicalOperator::Empty) => {
+                LogicalOperator::Apply(ApplyOp {
+                    input: Box::new(entree),
+                    subplan: Box::new(appel),
+                    shared_variables: Vec::new(),
+                    optional: false,
+                })
+            }
+            _ => appel,
+        })
     }
 
     /// Translates `CALL { subquery }` to an Apply operator.
@@ -652,29 +711,31 @@ impl CypherTranslator {
     fn unicite_des_relations(
         patterns: &[ast::Pattern],
         nommer: &dyn Fn() -> String,
-    ) -> (Vec<ast::Pattern>, Vec<String>, Vec<String>) {
+    ) -> (Vec<ast::Pattern>, Vec<String>, Vec<RelationLongue>) {
         fn nommer_chaine(
             pattern: &mut ast::Pattern,
             nommer: &dyn Fn() -> String,
             simples: &mut Vec<String>,
-            longues: &mut Vec<String>,
+            longues: &mut Vec<RelationLongue>,
         ) {
             match pattern {
                 ast::Pattern::Path(path) => {
                     for rel in &mut path.chain {
                         if rel.variable.is_none() {
+                            // Anonyme, `-[*1..1]->` ne dit rien de plus que `-->`.
+                            rel.length = rel.length.take().filter(|l| !une_seule_relation(l));
                             rel.variable = Some(nommer());
                         }
                         let Some(v) = rel.variable.clone() else {
                             continue;
                         };
-                        let liste = if rel.length.is_none() {
-                            &mut *simples
-                        } else {
-                            &mut *longues
-                        };
-                        if !liste.contains(&v) {
-                            liste.push(v);
+                        if !donne_une_liste(rel) {
+                            if !simples.contains(&v) {
+                                simples.push(v);
+                            }
+                        } else if longues.iter().all(|longue| longue.nom != v) {
+                            let types = rel.types.clone();
+                            longues.push(RelationLongue { nom: v, types });
                         }
                     }
                 }
@@ -717,7 +778,7 @@ impl CypherTranslator {
         let (reecrits, relations, longues) =
             Self::unicite_des_relations(patterns, &|| self.next_anon_var());
         let patterns: &[ast::Pattern] = &reecrits;
-        for relation in relations.iter().chain(longues.iter()) {
+        for relation in (relations.iter()).chain(longues.iter().map(|longue| &longue.nom)) {
             self.register_edge_variable(relation);
         }
 
@@ -786,10 +847,10 @@ impl CypherTranslator {
                 }
                 for rel in &path.chain {
                     if let Some(v) = &rel.variable {
-                        let kind = if rel.length.is_none() {
-                            VariableKind::Edge
+                        let kind = if donne_une_liste(rel) {
+                            VariableKind::EdgeList
                         } else {
-                            VariableKind::Other
+                            VariableKind::Edge
                         };
                         kinds.insert(v.clone(), kind);
                     }
@@ -1573,6 +1634,7 @@ impl CypherTranslator {
             edge_types: rel.types.clone(),
             min_hops,
             max_hops,
+            repeated: rel.variable.is_some() && donne_une_liste(rel),
             input: Box::new(input),
             path_alias,
             // Isomorphisme de relations (obrain#182) : dans un chemin de
@@ -1584,6 +1646,7 @@ impl CypherTranslator {
             } else {
                 PathMode::Walk
             },
+            backwards: false,
         });
 
         if let Some(bound_variable) = &closes_on {
@@ -2498,6 +2561,30 @@ impl CypherTranslator {
         Ok(plan)
     }
 
+    /// La variable de l'entité en cours n'est pas encore liée quand on calcule
+    /// ses propriétés. Les motifs précédents restent lisibles (#549), et une
+    /// variable locale de compréhension de liste peut porter le même nom.
+    fn proprietes_de_creation(
+        &self,
+        variable: Option<&str>,
+        proprietes: &[(String, ast::Expression)],
+        liees: &Liees,
+    ) -> Result<Vec<(String, LogicalExpression)>> {
+        let mut valeurs = self.translate_properties(proprietes)?;
+        if let Some(nom) = variable {
+            for (cle, valeur) in &mut valeurs {
+                let mut se_lit = false;
+                valeur.pour_chaque_nom(&mut |lu| se_lit |= lu == nom);
+                if se_lit {
+                    return liees.refuser(&format!(
+                        "cannot read '{nom}' while creating it. Use SET to assign '{nom}.{cle}' afterwards"
+                    ));
+                }
+            }
+        }
+        Ok(valeurs)
+    }
+
     /// Ajoute à `plan` l'écriture d'un motif de `CREATE`.
     fn translate_create_pattern(
         &self,
@@ -2524,6 +2611,9 @@ impl CypherTranslator {
                 repetee: rel.length.is_some(),
                 filtree: rel.where_clause.is_some(),
             })?;
+            let Some(edge_type) = rel.types.first().filter(|t| !t.is_empty()) else {
+                return liees.refuser("requires a relationship type");
+            };
             let arrivee = self.create_path_node(&rel.target, false, plan, liees)?;
 
             // Sens de l'arête : `(a)<-[:R]-(b)` crée b -> a. Sans ce choix,
@@ -2538,8 +2628,12 @@ impl CypherTranslator {
                 variable: rel.variable.clone(),
                 from_variable,
                 to_variable,
-                edge_type: (rel.types.first().cloned()).unwrap_or_else(|| "RELATED".to_string()),
-                properties: self.translate_properties(&rel.properties)?,
+                edge_type: edge_type.clone(),
+                properties: self.proprietes_de_creation(
+                    rel.variable.as_deref(),
+                    &rel.properties,
+                    liees,
+                )?,
                 input: Box::new(entree),
             });
             depart = arrivee;
@@ -2571,7 +2665,11 @@ impl CypherTranslator {
         *plan = LogicalOperator::CreateNode(CreateNodeOp {
             variable: variable.clone(),
             labels: node.labels.clone(),
-            properties: self.translate_properties(&node.properties)?,
+            properties: self.proprietes_de_creation(
+                node.variable.as_deref(),
+                &node.properties,
+                liees,
+            )?,
             input: (!matches!(entree, LogicalOperator::Empty)).then(|| Box::new(entree)),
         });
         Ok(variable)
@@ -3119,7 +3217,10 @@ impl CypherTranslator {
                 let nommer = || self.next_anon_var();
                 let (motifs, simples, longues) =
                     Self::unicite_des_relations(std::slice::from_ref(pattern), &nommer);
-                for relation in simples.iter().chain(&longues) {
+                for relation in simples
+                    .iter()
+                    .chain(longues.iter().map(|longue| &longue.nom))
+                {
                     self.register_edge_variable(relation);
                 }
                 let entree = self.entree_ancre_comprehension(pattern);
@@ -3306,6 +3407,19 @@ impl CypherTranslator {
     }
 }
 
+/// `*1` ou `*1..1` : un chemin d'une seule relation.
+fn une_seule_relation(longueur: &ast::LengthRange) -> bool {
+    longueur.min.unwrap_or(1) == 1 && longueur.max == Some(1)
+}
+
+/// La variable de `rel` est la liste des relations d'un chemin dès qu'une longueur est écrite,
+/// même `*1..1`. Ses propriétés et son `WHERE` filtrent une relation : une seule reste alors
+/// elle-même.
+fn donne_une_liste(rel: &ast::RelationshipPattern) -> bool {
+    let filtree = !rel.properties.is_empty() || rel.where_clause.is_some();
+    (rel.length.as_ref()).is_some_and(|l| !(filtree && une_seule_relation(l)))
+}
+
 /// Checks if an AST expression contains an aggregate function call.
 fn contains_aggregate(expr: &ast::Expression) -> bool {
     match expr {
@@ -3377,6 +3491,30 @@ mod tests {
     use crate::query::plan::{FilterOp, LimitOp, SkipOp, SortOp};
 
     // === Basic MATCH Tests ===
+
+    /// `file:` devant un chemin : l'autorité vide ou locale tombe, le chemin reste (obrain#587).
+    #[test]
+    fn une_adresse_file_rend_son_chemin() {
+        for (adresse, chemin) in [
+            ("/tmp/f.csv", "/tmp/f.csv"),
+            ("f.csv", "f.csv"),
+            ("file:///tmp/f.csv", "/tmp/f.csv"),
+            ("file:/tmp/f.csv", "/tmp/f.csv"),
+            ("file://localhost/tmp/f.csv", "/tmp/f.csv"),
+            ("file:///C:/donnees/f.csv", "C:/donnees/f.csv"),
+            ("file:f.csv", "f.csv"),
+            // Un autre hôte que celui-ci : l'adresse reste entière.
+            ("file://ailleurs/tmp/f.csv", "file://ailleurs/tmp/f.csv"),
+            ("file://localhost.test/f.csv", "file://localhost.test/f.csv"),
+            ("file://f.csv", "file://f.csv"),
+            // Ce qui n'est pas une adresse `file:` n'est pas touché.
+            ("https://exemple.test/f.csv", "https://exemple.test/f.csv"),
+            ("fichier:///tmp/f.csv", "fichier:///tmp/f.csv"),
+            ("", ""),
+        ] {
+            assert_eq!(chemin_local(adresse), chemin, "{adresse}");
+        }
+    }
 
     #[test]
     fn test_translate_simple_match() {
@@ -4332,10 +4470,16 @@ mod tests {
         // The PatternComprehension is rewritten to Apply + Aggregate(Collect) + ParameterScan
         if let LogicalOperator::Return(ret) = &plan.root {
             assert_eq!(ret.items.len(), 1);
-            // Expression should now be a Variable reference (not PatternComprehension)
+            // The expression now reads the column the Apply adds: each element was collected
+            // in a one-element list, so that a NULL element is kept (#583), and is taken out.
             assert!(
-                matches!(&ret.items[0].expression, LogicalExpression::Variable(_)),
-                "Expected Variable after rewrite, got {:?}",
+                matches!(
+                    &ret.items[0].expression,
+                    LogicalExpression::ListComprehension { list_expr, map_expr, filter_expr: None, .. }
+                        if matches!(&**list_expr, LogicalExpression::Variable(_))
+                            && matches!(&**map_expr, LogicalExpression::IndexAccess { .. })
+                ),
+                "Expected the collected column after rewrite, got {:?}",
                 ret.items[0].expression
             );
             // The input should be an Apply operator
@@ -4616,8 +4760,12 @@ mod tests {
                 assert_eq!(name, "size");
                 assert_eq!(args.len(), 1);
                 assert!(
-                    matches!(&args[0], LogicalExpression::Variable(_)),
-                    "Expected Variable inside size() after rewrite, got {:?}",
+                    matches!(
+                        &args[0],
+                        LogicalExpression::ListComprehension { list_expr, .. }
+                            if matches!(&**list_expr, LogicalExpression::Variable(_))
+                    ),
+                    "Expected the collected column inside size() after rewrite, got {:?}",
                     args[0]
                 );
             } else {

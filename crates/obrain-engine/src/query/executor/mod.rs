@@ -11,6 +11,7 @@ use web_time::Instant;
 
 use crate::config::AdaptiveConfig;
 use crate::database::QueryResult;
+use crate::query::planner::common::refus_du_produit;
 use obrain_common::types::{LogicalType, Value};
 use obrain_common::utils::error::{Error, QueryError, Result};
 use obrain_core::execution::operators::{Operator, OperatorError};
@@ -445,6 +446,9 @@ fn convert_operator_error(err: OperatorError) -> Error {
         }
         OperatorError::WriteConflict(msg) => {
             Error::Transaction(obrain_common::utils::error::TransactionError::WriteConflict(msg))
+        }
+        OperatorError::ProductTooLarge { left, right, max } => {
+            refus_du_produit("scan imbriqué filtré (produit cartésien)", left, right, max)
         }
         // Une annulation traverse la frontiere sans changer de nature : elle
         // NE DOIT PAS devenir `Error::Internal`, qui est la categorie

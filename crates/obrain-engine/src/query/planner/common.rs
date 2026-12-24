@@ -7,12 +7,27 @@
 
 use crate::query::plan::LogicalExpression;
 use obrain_common::types::LogicalType;
-use obrain_common::utils::error::{Error, Result};
+use obrain_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
 use obrain_core::execution::operators::{
     DistinctOperator, ExceptOperator, HashJoinOperator, IntersectOperator,
     JoinType as PhysicalJoinType, LimitOperator, Operator, OtherwiseOperator, ProjectExpr,
     ProjectOperator, SkipOperator, UnionOperator,
 };
+
+/// Le refus d'un produit d'au moins `gauche` × `droite` paires, plus que le `plafond`.
+pub(crate) fn refus_du_produit(forme: &str, gauche: u128, droite: u128, plafond: u128) -> Error {
+    let paires = gauche.saturating_mul(droite);
+    let message = format!(
+        "{forme} refusé : au moins {gauche} × {droite} = {paires} paires (plafond {plafond}). \
+         Ce produit est calculé EN ENTIER avant tout appariement : même si les parties \
+         partagent des variables, elles ne sont appariées qu'après coup. \
+         Mesuré le 2026-09-12 sur runtime-dev : 1 251 348 arêtes × 406 335 nœuds a fait \
+         tomber le serveur, sans message. Reliez les parties par une variable commune \
+         (le planificateur en fait alors une jointure amorcée par la graine), bornez par un \
+         LIMIT, ou comptez autrement. `OBRAIN_MAX_PRODUIT=0` lève ce garde."
+    );
+    QueryError::new(QueryErrorKind::Semantic, message).into()
+}
 
 /// Builds a LIMIT physical operator.
 pub(crate) fn build_limit(
