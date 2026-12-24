@@ -2280,4 +2280,57 @@ mod tests {
         let lot = lots_de_cles(&[vec![Value::Int64(3)]]).remove(0);
         assert!(!GroupKey::from_row(&lot, 0, &[0, 1]).est_la_meme(&cles[3]));
     }
+
+    /// Un lot dont certaines lignes sont écartées par sa sélection : la clé « précédente »
+    /// est celle de la dernière ligne RETENUE, pas de la dernière ligne du lot.
+    #[test]
+    fn une_selection_ne_melange_pas_les_groupes_qui_se_suivent() {
+        use crate::execution::SelectionVector;
+        let liste = Value::List(vec![Value::Int64(1)].into());
+        let autre = Value::List(vec![Value::Int64(2)].into());
+        // Lignes :      0      1      2      3      4      5      6      7
+        let cles = vec![
+            liste.clone(),
+            autre.clone(),
+            liste.clone(),
+            liste.clone(),
+            autre.clone(),
+            autre.clone(),
+            liste.clone(),
+            autre.clone(),
+        ];
+        for (retenues, attendus) in [
+            // Tout le lot : la référence.
+            (vec![0usize, 1, 2, 3, 4, 5, 6, 7], reference(&cles)),
+            // Les lignes de `autre` écartées : un seul groupe, quatre lignes qui se suivent.
+            (vec![0, 2, 3, 6], vec![(vec![liste.clone()], 4)]),
+            // Une ligne écartée ENTRE deux lignes de la même clé.
+            (
+                vec![0, 2, 4, 5],
+                vec![(vec![liste.clone()], 2), (vec![autre.clone()], 2)],
+            ),
+            // La première ligne écartée ; aucune ligne retenue.
+            (
+                vec![1, 2, 3],
+                vec![(vec![autre.clone()], 1), (vec![liste.clone()], 2)],
+            ),
+            (vec![], vec![]),
+        ] {
+            let mut lot = lots_de_cles(std::slice::from_ref(&cles)).remove(0);
+            lot.set_selection(SelectionVector::from_predicate(cles.len(), |i| {
+                retenues.contains(&i)
+            }));
+            let (groupes, _) = grouper(vec![lot], vec![0]);
+            assert_eq!(affichees(&groupes), affichees(&attendus), "{retenues:?}");
+        }
+        // Deux lots, la sélection du second écartant sa première ligne : la clé précédente
+        // vient du premier lot.
+        let mut second =
+            lots_de_cles(&[vec![autre.clone(), liste.clone(), liste.clone()]]).remove(0);
+        second.set_selection(SelectionVector::from_predicate(3, |i| i != 0));
+        let premier = lots_de_cles(&[vec![liste.clone(), liste.clone()]]).remove(0);
+        let (groupes, passages) = grouper(vec![premier, second], vec![0]);
+        assert_eq!(affichees(&groupes), affichees(&[(vec![liste], 4)]));
+        assert_eq!(passages, 2);
+    }
 }
