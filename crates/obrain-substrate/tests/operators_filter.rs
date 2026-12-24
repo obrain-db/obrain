@@ -3107,3 +3107,86 @@ fn une_disjonction_d_etiquettes_lit_chaque_noeud_une_fois() {
     };
     assert_eq!(lectures(et), 2 * lignes);
 }
+
+/// Un nœud distant matérialisé en carte conserve le contrat hasLabel même
+/// sous un opérateur booléen ; l'absence de liste est inconnue, pas fausse.
+#[test]
+fn disjonction_d_etiquettes_sur_cartes_et_logique_ternaire() {
+    use std::collections::BTreeMap;
+
+    let carte = |labels: Option<Value>| {
+        let mut map = BTreeMap::new();
+        if let Some(labels) = labels {
+            map.insert(PropertyKey::new("_labels"), labels);
+        }
+        Value::Map(map.into())
+    };
+    let lignes = [
+        (
+            carte(Some(Value::List(vec![Value::String("B".into())].into()))),
+            Value::Bool(true),
+        ),
+        (
+            carte(Some(Value::List(vec![Value::String("C".into())].into()))),
+            Value::Bool(false),
+        ),
+        (carte(Some(Value::List(vec![].into()))), Value::Bool(false)),
+        (carte(None), Value::Null),
+        (carte(Some(Value::String("A".into()))), Value::Null),
+        (carte(Some(Value::Null)), Value::Null),
+    ];
+    let mut builder = DataChunkBuilder::new(&[LogicalType::Any]);
+    for (valeur, _) in &lignes {
+        builder.column_mut(0).unwrap().push_value(valeur.clone());
+        builder.advance_row();
+    }
+    let chunk = builder.finish();
+    let store: Arc<dyn GraphStore> = Arc::new(SubstrateStore::open_tempfile().unwrap());
+    let eval = |expression, ligne| {
+        ExpressionPredicate::new(
+            expression,
+            HashMap::from([("n".to_string(), 0)]),
+            Arc::clone(&store),
+        )
+        .eval_at(&chunk, ligne)
+    };
+    let combine = |op, droite| FilterExpression::Binary {
+        left: Box::new(une_des("n", &["A", "B"])),
+        op,
+        right: Box::new(FilterExpression::Literal(droite)),
+    };
+    for (ligne, (valeur, attendue)) in lignes.iter().enumerate() {
+        let col = chunk.column(0).unwrap();
+        assert_eq!(col.get_value(ligne).as_ref(), Some(valeur));
+        assert_eq!(col.get_node_id(ligne), None);
+        let feuilles = [
+            eval(etiquette("n", "A"), ligne),
+            eval(etiquette("n", "B"), ligne),
+        ];
+        assert_eq!(disjonction(&feuilles), *attendue);
+        assert_eq!(
+            eval(une_des("n", &["A", "B"]), ligne).as_ref(),
+            Some(attendue)
+        );
+        for (op, droite, resultat) in [
+            (BinaryFilterOp::And, Value::Bool(true), attendue.clone()),
+            (BinaryFilterOp::Or, Value::Bool(false), attendue.clone()),
+            (BinaryFilterOp::And, Value::Bool(false), Value::Bool(false)),
+            (BinaryFilterOp::Or, Value::Bool(true), Value::Bool(true)),
+        ] {
+            assert_eq!(
+                eval(combine(op, droite), ligne),
+                Some(resultat),
+                "ligne {ligne}"
+            );
+        }
+        let inverse = match attendue {
+            Value::Bool(b) => Value::Bool(!*b),
+            _ => Value::Null,
+        };
+        assert_eq!(
+            eval(unary(UnaryFilterOp::Not, une_des("n", &["A", "B"])), ligne),
+            Some(inverse),
+        );
+    }
+}
