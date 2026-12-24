@@ -6,24 +6,6 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
-### Ce qu'une sous-requête rend à la requête qui la porte (#582, #583)
-
-- **Corrigé, Cypher et GQL** : un nœud ou une relation rendus par
-  `CALL { … RETURN x }` restent un nœud et une relation pour la clause qui
-  suit. Ils devenaient la carte de leurs propriétés : `MATCH (x)<-[:R]-(y)`
-  échouait (« Expected node ID in source column »), `SET x.p = 1` et `DELETE r`
-  aussi, `MATCH (y)-[:R]->(x)` était refusé (« Variable 'x' is not a node »).
-  Sans erreur, `OPTIONAL MATCH (x)…` ne trouvait rien, `type(r)` valait NULL et
-  `MATCH (s)-[r]->(t)` ne rendait aucune ligne.
-- **Corrigé, Cypher et GQL** : une compréhension de motif garde un élément par
-  motif trouvé, NULL compris. `[(a)-[:R]->(b) | b.id]` perdait les voisins sans
-  `id`, et `WHERE size([(a)-[:R]->(b) | b.id]) = 2` ne rendait pas le nœud.
-- **Changement visible** : `CALL { … RETURN x } RETURN x.p` lisait la carte du
-  nœud tel qu'il était au moment du `CALL` ; il lit le nœud, donc ce qu'une
-  écriture placée entre les deux y a changé.
-- Le résultat d'une requête ne change pas : `RETURN x` rend toujours le nœud
-  avec ses propriétés.
-
 ### Flux de commits durables inter-processus (prototype, lecture seule)
 
 - **Ajouté, substrat** : `obrain_substrate::flux_commits` (`FluxCommits`,
@@ -226,6 +208,24 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - `OBRAIN_DEPART=0` garde le départ écrit. `OBRAIN_DEBUG_FLIP` disparaît.
 - Encore linéaires : un préfixe (`STARTS WITH`) à l'autre bout du motif, et une liste
   calculée par la requête (`n.id IN collect(…)`).
+
+### Ce qu'une sous-requête rend à la requête qui la porte (#582, #583)
+
+- **Corrigé, Cypher et GQL** : un nœud ou une relation rendus par
+  `CALL { … RETURN x }` restent un nœud et une relation pour la clause qui
+  suit. Ils devenaient la carte de leurs propriétés : `MATCH (x)<-[:R]-(y)`
+  échouait (« Expected node ID in source column »), `SET x.p = 1` et `DELETE r`
+  aussi, `MATCH (y)-[:R]->(x)` était refusé (« Variable 'x' is not a node »).
+  Sans erreur, `OPTIONAL MATCH (x)…` ne trouvait rien, `type(r)` valait NULL et
+  `MATCH (s)-[r]->(t)` ne rendait aucune ligne.
+- **Corrigé, Cypher et GQL** : une compréhension de motif garde un élément par
+  motif trouvé, NULL compris. `[(a)-[:R]->(b) | b.id]` perdait les voisins sans
+  `id`, et `WHERE size([(a)-[:R]->(b) | b.id]) = 2` ne rendait pas le nœud.
+- **Changement visible** : `CALL { … RETURN x } RETURN x.p` lisait la carte du
+  nœud tel qu'il était au moment du `CALL` ; il lit le nœud, donc ce qu'une
+  écriture placée entre les deux y a changé.
+- Le résultat d'une requête ne change pas : `RETURN x` rend toujours le nœud
+  avec ses propriétés.
 
 ### Écriture partagée : la MÊME entité depuis deux processus (MP-3b)
 
