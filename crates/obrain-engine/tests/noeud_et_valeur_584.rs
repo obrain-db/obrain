@@ -362,10 +362,6 @@ fn une_expression_qui_rend_un_noeud_non_plus() {
     let db = base();
     for i in identifiants(&db) {
         for requete in [
-            // Le bout d'une relation.
-            format!(
-                "MATCH ()-[r:R]->() WHERE startNode(r) = {i} OR endNode(r) = {i} RETURN count(*)"
-            ),
             // Le premier qui n'est pas nul.
             format!("MATCH (p:A) WHERE coalesce(p, p) = {i} RETURN count(*)"),
             // Une branche d'un CASE.
@@ -404,5 +400,60 @@ fn une_expression_qui_rend_un_noeud_non_plus() {
         "MATCH (p:A) WITH p AS q WHERE q.id = 7 RETURN count(*)",
     ] {
         assert_eq!(un(&db, requete), 1, "{requete}");
+    }
+}
+
+/// `startNode(r)` et `endNode(r)` rendent l'identifiant du nœud, un entier (obrain#180,
+/// `start_end_node.rs`). Il se compare à un nœud comme à un identifiant lu plus tôt : ces
+/// comparaisons se jouent comme avant, dans les deux langages.
+#[test]
+fn le_bout_d_une_relation_reste_un_identifiant() {
+    let db = base();
+    let depart = un(&db, "MATCH (a:A {id: 7}) RETURN id(a)");
+    let arrivee = un(&db, "MATCH (b:A {id: 8}) RETURN id(b)");
+    for (requete, attendu) in [
+        // Face à un identifiant.
+        (
+            format!("MATCH ()-[r:R]->() WHERE startNode(r) = {depart} RETURN count(*)"),
+            1,
+        ),
+        (
+            format!("MATCH ()-[r:R]->() WHERE endNode(r) = {arrivee} RETURN count(*)"),
+            1,
+        ),
+        (
+            format!("MATCH ()-[r:R]->() WHERE startNode(r) = {arrivee} RETURN count(*)"),
+            0,
+        ),
+        (
+            format!(
+                "MATCH ()-[r:R]->() WHERE startNode(r) IN [{depart}] AND endNode(r) <> {depart} RETURN count(*)"
+            ),
+            1,
+        ),
+        (
+            format!("MATCH ()-[r:R]->() WHERE {arrivee} = endNode(r) RETURN count(*)"),
+            1,
+        ),
+        // Face à un nœud, ou à son identifiant.
+        (
+            "MATCH (a:A)-[r:R]->(b:A) WHERE startNode(r) = a AND endNode(r) = b AND startNode(r) <> b RETURN count(*)"
+                .to_string(),
+            1,
+        ),
+        (
+            "MATCH (a:A)-[r:R]->(b:A) WHERE startNode(r) = id(a) AND endNode(r) = id(b) RETURN count(*)"
+                .to_string(),
+            1,
+        ),
+        (
+            "MATCH (a:A)-[r:R]->(b:A) WHERE endNode(r) = a RETURN count(*)".to_string(),
+            0,
+        ),
+    ] {
+        for langue in ["cypher", "gql"] {
+            let rendu = lignes(&db, langue, &requete);
+            assert_eq!(rendu, [[Value::Int64(attendu)]], "{langue} : {requete}");
+        }
     }
 }
