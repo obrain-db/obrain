@@ -35,6 +35,8 @@ pub struct SelectStatement {
     pub table_alias: Option<String>,
     /// Optional SQL-level WHERE clause (references output columns).
     pub where_clause: Option<Expression>,
+    /// Output columns of GRAPH_TABLE used as SQL grouping keys.
+    pub group_by: Vec<Expression>,
     /// Optional ORDER BY clause.
     pub order_by: Option<Vec<SortItem>>,
     /// Optional LIMIT.

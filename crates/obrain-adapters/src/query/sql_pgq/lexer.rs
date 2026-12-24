@@ -27,6 +27,8 @@ pub enum TokenKind {
     From,
     /// WHERE
     Where,
+    /// GROUP
+    Group,
     /// AS
     As,
     /// ORDER
@@ -470,6 +472,7 @@ impl<'a> Lexer<'a> {
         // SQL/PGQ-specific keywords
         match upper {
             "SELECT" => Some(TokenKind::Select),
+            "GROUP" => Some(TokenKind::Group),
             "FROM" => Some(TokenKind::From),
             "OFFSET" => Some(TokenKind::Offset),
             "BETWEEN" => Some(TokenKind::Between),
