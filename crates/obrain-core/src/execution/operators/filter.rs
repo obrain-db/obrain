@@ -14,6 +14,7 @@ use obrain_common::types::{
 use regex::Regex;
 #[cfg(all(feature = "regex-lite", not(feature = "regex")))]
 use regex_lite::Regex;
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -3505,6 +3506,75 @@ impl ExpressionPredicate {
         self.eval_expr(expr, chunk, row)
     }
 
+    /// `hasLabel(nœud, étiquette)` : ce que deviennent `n:A` et `WHERE n:A OR n:B`. Évalué à
+    /// chaque ligne, souvent plusieurs fois : appelé sans passer par le nom de la fonction.
+    fn a_l_etiquette(
+        &self,
+        args: &[FilterExpression],
+        chunk: &DataChunk,
+        row: usize,
+    ) -> Option<Value> {
+        // hasLabel(node, label) - checks if a node has a specific label
+        if args.len() != 2 {
+            return None;
+        }
+        // First arg is the node variable
+        let node_id = if let FilterExpression::Variable(var) = &args[0] {
+            let col_idx = *self.variable_columns.get(var)?;
+            let col = chunk.column(col_idx)?;
+            match col.get_node_id(row) {
+                Some(id) => id,
+                None => {
+                    // Aretes inter-bases (V2) : noeud DISTANT
+                    // materialise en Map — ses labels voyagent dans
+                    // `_labels`, son store n'est pas ici.
+                    if let Some(Value::Map(map)) = col.get_value(row)
+                        && let Some(Value::List(labels)) = map.get(&PropertyKey::new("_labels"))
+                    {
+                        let Value::String(label) = self.eval_expr(&args[1], chunk, row)? else {
+                            return None;
+                        };
+                        return Some(Value::Bool(labels.iter().any(
+                            |l| matches!(l, Value::String(s) if s.as_str() == label.as_str()),
+                        )));
+                    }
+                    return None;
+                }
+            }
+        } else {
+            return None;
+        };
+        // Second arg is the label to check
+        let Value::String(label) = self.eval_expr(&args[1], chunk, row)? else {
+            return None;
+        };
+        // Check if the node has this label.
+        //
+        // T12 label pushdown : `hasLabel()` is what label predicates
+        // (`WHERE s:Function OR s:Struct …`) compile to. Resolving
+        // the FULL node here bulk-hydrates every property (85 on PO
+        // File nodes) to test one bit — measured 21.7 s on
+        // list_project_symbols. Route through the store's O(1)
+        // label read instead; keep the versioned resolve for MVCC.
+        // Fast path FIRST, regardless of epoch context — mirrors the
+        // `Property` access pattern above (T17k): sessions always set
+        // viewing_epoch = Some(EpochId(0)) as the read-only baseline,
+        // so gating the fast path on `viewing_epoch.is_none()` means
+        // it never fires in a real session and every hasLabel
+        // bulk-hydrates the node. Fall back to the versioned resolve
+        // only when the scalar path misses (historical reads).
+        if let Some(b) = self.store.node_has_label(node_id, label.as_str()) {
+            return Some(Value::Bool(b));
+        }
+        if self.viewing_epoch.is_some()
+            && let Some(node) = self.resolve_node(node_id)
+        {
+            let has_label = node.labels.iter().any(|l| l.as_str() == label.as_str());
+            return Some(Value::Bool(has_label));
+        }
+        None
+    }
+
     fn eval_function(
         &self,
         name: &str,
@@ -3512,7 +3582,23 @@ impl ExpressionPredicate {
         chunk: &DataChunk,
         row: usize,
     ) -> Option<Value> {
-        match name.to_lowercase().as_str() {
+        // Le test d'étiquette, de loin le plus appelé, sous le nom que lui donnent les
+        // traducteurs.
+        if name == "hasLabel" {
+            return self.a_l_etiquette(args, chunk, row);
+        }
+        // Le nom en minuscules, sans allocation : il était alloué à chaque appel, donc à chaque
+        // ligne, et pesait plus que le test d'étiquette qu'il précède (obrain#189).
+        let mut tampon = [0u8; 48];
+        let minuscules = match tampon.get_mut(..name.len()) {
+            Some(copie) if name.is_ascii() => {
+                copie.copy_from_slice(name.as_bytes());
+                copie.make_ascii_lowercase();
+                std::str::from_utf8(copie).map_or(Cow::Borrowed(name), Cow::Borrowed)
+            }
+            _ => Cow::Owned(name.to_lowercase()),
+        };
+        match &*minuscules {
             "id" => {
                 if args.len() != 1 {
                     return None;
@@ -3721,69 +3807,7 @@ impl ExpressionPredicate {
                     _ => None,
                 }
             }
-            "haslabel" => {
-                // hasLabel(node, label) - checks if a node has a specific label
-                if args.len() != 2 {
-                    return None;
-                }
-                // First arg is the node variable
-                let node_id = if let FilterExpression::Variable(var) = &args[0] {
-                    let col_idx = *self.variable_columns.get(var)?;
-                    let col = chunk.column(col_idx)?;
-                    match col.get_node_id(row) {
-                        Some(id) => id,
-                        None => {
-                            // Aretes inter-bases (V2) : noeud DISTANT
-                            // materialise en Map — ses labels voyagent dans
-                            // `_labels`, son store n'est pas ici.
-                            if let Some(Value::Map(map)) = col.get_value(row)
-                                && let Some(Value::List(labels)) =
-                                    map.get(&PropertyKey::new("_labels"))
-                            {
-                                let Value::String(label) = self.eval_expr(&args[1], chunk, row)?
-                                else {
-                                    return None;
-                                };
-                                return Some(Value::Bool(labels.iter().any(|l| {
-                                    matches!(l, Value::String(s) if s.as_str() == label.as_str())
-                                })));
-                            }
-                            return None;
-                        }
-                    }
-                } else {
-                    return None;
-                };
-                // Second arg is the label to check
-                let Value::String(label) = self.eval_expr(&args[1], chunk, row)? else {
-                    return None;
-                };
-                // Check if the node has this label.
-                //
-                // T12 label pushdown : `hasLabel()` is what label predicates
-                // (`WHERE s:Function OR s:Struct …`) compile to. Resolving
-                // the FULL node here bulk-hydrates every property (85 on PO
-                // File nodes) to test one bit — measured 21.7 s on
-                // list_project_symbols. Route through the store's O(1)
-                // label read instead; keep the versioned resolve for MVCC.
-                // Fast path FIRST, regardless of epoch context — mirrors the
-                // `Property` access pattern above (T17k): sessions always set
-                // viewing_epoch = Some(EpochId(0)) as the read-only baseline,
-                // so gating the fast path on `viewing_epoch.is_none()` means
-                // it never fires in a real session and every hasLabel
-                // bulk-hydrates the node. Fall back to the versioned resolve
-                // only when the scalar path misses (historical reads).
-                if let Some(b) = self.store.node_has_label(node_id, label.as_str()) {
-                    return Some(Value::Bool(b));
-                }
-                if self.viewing_epoch.is_some()
-                    && let Some(node) = self.resolve_node(node_id)
-                {
-                    let has_label = node.labels.iter().any(|l| l.as_str() == label.as_str());
-                    return Some(Value::Bool(has_label));
-                }
-                None
-            }
+            "haslabel" => self.a_l_etiquette(args, chunk, row),
             "istyped" => {
                 // isTyped(value, type_name) - checks if a value has a specific GQL type
                 if args.len() != 2 {

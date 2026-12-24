@@ -24376,10 +24376,15 @@ impl GraphStore for SubstrateStore {
         // label-list allocation, no string compares. Measured impact: the
         // WHERE `s:Function OR s:Struct OR s:Trait OR s:Enum` filter over
         // 199k candidate rows evaluates up to 4 hasLabel per row.
-        if !self.is_live_on_disk(id) {
+        // Une seule lecture de l'enregistrement : `is_live_on_disk` le lisait pour sa
+        // visibilité, puis on le relisait pour ses étiquettes.
+        if !self.est_reserve(id) {
             return None;
         }
         let rec = self.writer.read_node(id.0 as u32).ok().flatten()?;
+        if !rec.est_visible_pour(self.portee_tenant()) {
+            return None;
+        }
         let Some(bit) = self.labels.read().bit_for(label) else {
             // Unknown label on this base: the node exists, the label
             // cannot be present.

@@ -373,3 +373,39 @@ fn rejoindre_un_noeud_relie_a_tout_ne_le_relit_pas_a_chaque_ligne() {
         assert!(lues <= au_plus, "{lues} relations lues\n{requete}");
     }
 }
+
+/// Le nom d'une fonction se lit sans égard à la casse, sans être recopié en mémoire à chaque
+/// ligne : celui du test d'étiquette, un nom court, un nom long.
+#[test]
+fn le_nom_d_une_fonction_se_lit_sans_egard_a_la_casse() {
+    let _seul = seul();
+    let db = ObrainDB::new_in_memory();
+    (db.session())
+        .execute_cypher("CREATE (:A {id: 1, t: 'x'}), (:B {id: 2, t: 'y'}), (:C {id: 3, t: 'z'})")
+        .unwrap();
+    for (requete, attendu) in [
+        ("MATCH (n) WHERE n:A OR n:B RETURN count(n)", 2),
+        ("MATCH (n) WHERE NOT (n:A OR n:B) RETURN count(n)", 1),
+        (
+            "MATCH (n) WHERE toUpper(n.t) = 'X' OR TOUPPER(n.t) = 'Y' RETURN count(n)",
+            2,
+        ),
+        (
+            "MATCH (n) WHERE ToUpper(n.t) = 'Z' AND size(n.t) = 1 RETURN count(n)",
+            1,
+        ),
+    ] {
+        assert_eq!(jouer(&db, requete), [[Some(attendu)]], "{requete}");
+    }
+    // Une fonction inconnue est nommée, quelle que soit la forme de son nom.
+    let long = "UneFonctionDontLeNomDepasseDeLoinCeQueGardeLeTamponDeLecture";
+    for nom in ["Inconnue", long] {
+        let requete = format!("MATCH (n:A) WHERE {nom}(n.t) = 1 RETURN count(n)");
+        let refus = db
+            .session()
+            .execute_cypher(&requete)
+            .unwrap_err()
+            .to_string();
+        assert!(refus.contains(&nom.to_lowercase()), "{requete}\n{refus}");
+    }
+}
