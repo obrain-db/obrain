@@ -409,3 +409,41 @@ fn le_nom_d_une_fonction_se_lit_sans_egard_a_la_casse() {
         assert!(refus.contains(&nom.to_lowercase()), "{requete}\n{refus}");
     }
 }
+
+/// Un nœud cherché par une valeur de la ligne se cherche à chaque ligne. Dès que la requête en
+/// déroule plusieurs, elle demande l'index tout de suite : la première d'un processus relisait
+/// l'étiquette pour chaque ligne, et seule la suivante le bâtissait.
+#[test]
+fn une_liste_deroulee_demande_l_index_des_la_premiere_requete() {
+    let _seul = seul();
+    let db = ObrainDB::new_in_memory();
+    let creer = "UNWIND range(1, 300) AS i CREATE (:K {cle: i, autre: i, tiers: i, rang: i})";
+    db.session().execute_cypher(creer).unwrap();
+    for (propriete, requete, attendu) in [
+        (
+            "cle",
+            "UNWIND range(1, 100) AS i MATCH (k:K {cle: i}) RETURN count(k)",
+            100,
+        ),
+        (
+            "autre",
+            "UNWIND [7, 8, 9000] AS i MATCH (k:K {autre: i}) RETURN count(k)",
+            2,
+        ),
+        (
+            "tiers",
+            "UNWIND [7, 8] AS i WITH i MATCH (k:K {tiers: i}) RETURN count(k)",
+            2,
+        ),
+    ] {
+        assert!(!db.has_property_index(propriete), "{propriete}");
+        assert_eq!(jouer(&db, requete), [[Some(attendu)]], "{requete}");
+        assert!(db.has_property_index(propriete), "{requete}");
+    }
+    // Une seule ligne ne demande rien de plus qu'avant : l'index vient à la deuxième requête.
+    let seule = "UNWIND [7] AS i MATCH (k:K {rang: i}) RETURN count(k)";
+    assert_eq!(jouer(&db, seule), [[Some(1)]]);
+    assert!(!db.has_property_index("rang"));
+    assert_eq!(jouer(&db, seule), [[Some(1)]]);
+    assert!(db.has_property_index("rang"));
+}
