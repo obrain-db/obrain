@@ -434,7 +434,7 @@ impl QueryProcessor {
         let start_time = web_time::Instant::now();
 
         // 1. Parse and translate to logical plan
-        let mut logical_plan = self.traduction(query, language)?;
+        let mut logical_plan = self.traduction(query, language, params)?;
 
         // 2. Substitute parameters if provided
         if let Some(params) = params {
@@ -584,7 +584,20 @@ impl QueryProcessor {
     }
 
     /// Le plan de `query`, avant ses paramètres : repris du cache quand la base en a un.
-    fn traduction(&self, query: &str, language: QueryLanguage) -> Result<LogicalPlan> {
+    fn traduction(
+        &self,
+        query: &str,
+        language: QueryLanguage,
+        _params: Option<&QueryParams>,
+    ) -> Result<LogicalPlan> {
+        // GraphQL peut retirer un argument ou choisir un ordre suivant la valeur d'une
+        // variable. Ne jamais partager ce plan entre deux jeux de paramètres.
+        #[cfg(feature = "graphql")]
+        if language == QueryLanguage::GraphQL
+            && let Some(params) = _params.filter(|p| !p.is_empty())
+        {
+            return crate::query::translators::graphql::translate_with_params(query, params);
+        }
         let Some((cache, graphe)) = &self.traductions else {
             return self.translate_lpg(query, language);
         };
