@@ -1,34 +1,23 @@
 //! Filter planning with zone map pre-filtering and index lookups.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use super::genres::Noms;
 use super::{
-    AggregateOp, ApplyOperator, Arc, BinaryOp, EmptyOperator, ExpandDirection, ExpandOp,
-    ExpressionPredicate, FilterExpression, FilterOp, FilterOperator, GraphStore,
-    HashAggregateOperator, HashJoinOperator, HashMap, IndexSeekJoinOperator, JoinOp, JoinType,
-    LogicalExpression, LogicalOperator, LogicalType, NestedLoopJoinOperator, NodeId,
-    NodeListOperator, NodeScanOp, Operator, PathMode, PhysicalAggregateExpr, PhysicalJoinType,
-    ProjectExpr, ProjectOperator, RangeBounds, Result, UnaryOp, Value,
+    AggregateOp, ApplyOperator, Arc, BinaryOp, EmptyOperator, ExpressionPredicate,
+    FilterExpression, FilterOp, FilterOperator, GraphStore, HashAggregateOperator,
+    HashJoinOperator, HashMap, IndexSeekJoinOperator, JoinOp, JoinType, LogicalExpression,
+    LogicalOperator, LogicalType, NestedLoopJoinOperator, NodeId, NodeListOperator, Operator,
+    PhysicalAggregateExpr, PhysicalJoinType, ProjectExpr, ProjectOperator, RangeBounds, Result,
+    UnaryOp, Value,
 };
 use crate::query::plan::{AggregateExpr, AggregateFunction, CountExpr};
 use crate::query::translators::common::wrap_limit;
 use crate::query::translators::sous_requetes::variables_importees;
 
-use obrain_core::execution::operators::AggregateSemantics;
-
-/// Plafond de sauts pour lesquels on retourne un motif à longueur VARIABLE.
-///
-/// Défaut mesuré le 2026-09-12 : `MATCH (a)-[*1..2]->(b) WHERE id(b) IN [315447]
-/// RETURN count(a)` sur `runtime-dev` — 23 696 arêtes entrantes sur la cible —
-/// **tournait encore après 150 s**, sans que le délai de requête l'arrête. Le
-/// parcours partait de TOUS les nœuds du graphe ; amorcé par la cible et mené en
-/// entrant, il ne touche plus que ce qui mène à elle.
-///
-/// Le plafond existe parce que le coût d'un retournement croît en O(degré^sauts)
-/// DEPUIS LA GRAINE : au-delà de quelques sauts il n'est plus une garantie, et on
-/// préfère laisser le plan générique que promettre une borne qu'on ne tient pas.
-const PLAFOND_SAUTS_RETOURNEMENT: u32 = 4;
+use super::ancrage::{liste_ecrite, valeurs_enumerees};
+use obrain_core::execution::operators::{AggregateSemantics, CibleDeSonde};
 
 /// Égalité planifiée via le comparateur CANONIQUE — le même verdict que `=`
 /// dans l'évaluateur (correctif E). L'ancien dialecte local (Int64↔Float64
@@ -56,7 +45,7 @@ fn values_equal_coerced(a: &Value, b: &Value) -> bool {
 /// d'origine, balayage compris. Il perd une accélération ; il ne peut pas
 /// gagner une ligne fausse, puisque le chemin d'origine est celui qui fait
 /// autorité.
-fn trop_de_candidats(candidats: usize, total: usize, variable: &str) -> bool {
+pub(super) fn trop_de_candidats(candidats: usize, total: usize, variable: &str) -> bool {
     if total == 0 {
         return false;
     }
@@ -70,13 +59,46 @@ fn trop_de_candidats(candidats: usize, total: usize, variable: &str) -> bool {
     candidats > plafond
 }
 
+/// Lit dans un conjoint une cle du noeud d'un scan : ce qu'elle designe, et ce qui la donne.
+type CleDuConjoint =
+    for<'a> fn(&'a LogicalExpression, &str) -> Option<(CibleDeSonde, &'a LogicalExpression)>;
+
 /// Les lignes d'un `WHERE` à sous-requêtes, à mesure qu'on les filtre.
-struct LignesExternes {
+struct LignesExternes<'a> {
     op: Box<dyn Operator>,
+    /// Le plan d'où elles viennent, avant ce filtre.
+    plan: &'a LogicalOperator,
     /// Ses colonnes.
     columns: Vec<String>,
     /// Les variables que le plan lie : au moins ses colonnes.
     noms: HashSet<String>,
+}
+
+/// `entree` déroule-t-elle une liste que la requête écrit, de deux éléments ou plus : une
+/// liste, un paramètre qui en vaut une, ou `range(a, b)` ? Ce qui la suit est alors joué
+/// plusieurs fois.
+fn plusieurs_lignes(entree: &LogicalOperator) -> bool {
+    let entier = |e: &LogicalExpression| match e {
+        LogicalExpression::Literal(Value::Int64(n)) => Some(*n),
+        _ => None,
+    };
+    match entree {
+        LogicalOperator::Unwind(deroule) => match &deroule.expression {
+            LogicalExpression::List(elements) => elements.len() >= 2,
+            LogicalExpression::Literal(Value::List(elements)) => elements.len() >= 2,
+            LogicalExpression::FunctionCall { name, args, .. }
+                if name.eq_ignore_ascii_case("range") =>
+            {
+                match args.as_slice() {
+                    [de, a] => entier(de).zip(entier(a)).is_some_and(|(de, a)| a > de),
+                    _ => false,
+                }
+            }
+            _ => false,
+        },
+        LogicalOperator::Project(projet) => plusieurs_lignes(&projet.input),
+        _ => false,
+    }
 }
 
 /// La colonne `compte` d'une sous-requête comptée. Une jointure y laisse NULL quand elle ne rend
@@ -92,7 +114,7 @@ fn compte_ou_zero(compte: &str) -> LogicalExpression {
     }
 }
 
-impl LignesExternes {
+impl LignesExternes<'_> {
     /// Les mêmes, après un opérateur qui n'en change pas les colonnes.
     fn avec(self, suite: impl FnOnce(Box<dyn Operator>) -> Box<dyn Operator>) -> Self {
         Self {
@@ -113,6 +135,10 @@ impl super::Planner {
         &self,
         filter: &FilterOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        self.avec_la_fermeture(filter, || self.plan_filter_pose(filter))
+    }
+
+    fn plan_filter_pose(&self, filter: &FilterOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
         // Check for complex EXISTS/NOT EXISTS patterns and rewrite as semi/anti join.
         // Simple single-hop EXISTS patterns are evaluated by the filter itself
         // (`LogicalOperator::saut_nu`).
@@ -120,14 +146,28 @@ impl super::Planner {
         // counted per outer row, then filtered. Anywhere else in the predicate (under an OR, a
         // XOR, a CASE), a subquery is computed in a column that the filter reads.
         let outer_vars = Self::collect_plan_variables(&filter.input);
-        if Self::extract_complex_exists(&filter.predicate, &outer_vars).is_some()
-            || Self::extract_count_comparison(&filter.predicate).is_some()
-            || Self::a_une_sous_requete_a_calculer(&filter.predicate, &outer_vars)
-        {
+        if Self::se_joue_a_part(&filter.predicate, &outer_vars) {
+            // `f.name = 'x' AND EXISTS { … }` : ce qui ne lit que la ligne la choisit d'abord, par
+            // un index s'il y en a un. La sous-requête se jouait pour toutes les autres.
+            if let Some((sur_la_ligne, reste)) =
+                Self::separer_les_sous_requetes(&filter.predicate, &outer_vars)
+            {
+                let entree = FilterOp {
+                    predicate: sur_la_ligne,
+                    input: filter.input.clone(),
+                    pushdown_hint: filter.pushdown_hint.clone(),
+                };
+                return self.plan_filter(&FilterOp {
+                    predicate: reste,
+                    input: Box::new(LogicalOperator::Filter(entree)),
+                    pushdown_hint: None,
+                });
+            }
             let dehors = self.genres_visibles(&filter.input);
             let (op, columns) = self.plan_operator(&filter.input)?;
             let lignes = LignesExternes {
                 op,
+                plan: &filter.input,
                 columns,
                 noms: outer_vars,
             };
@@ -253,24 +293,6 @@ impl super::Planner {
         // seraient deux vérités à tenir — et la plus rapide n'est pas la plus
         // récente.
 
-        // (chantier VOISINAGE-ENTRANT) Traversee 1-saut dont la CIBLE porte
-        // la contrainte indexee : re-ancrage sur la cible, Expand inverse.
-        if let Some(result) = self.try_plan_reancrage_entrant(filter)? {
-            return Ok(result);
-        }
-
-        // ── RETOURNER LE MOTIF QUAND L'IDENTIFIANT DE LA CIBLE EST CONTRAINT ─
-        // `id(b) = X` / `id(b) IN [...]` sur la CIBLE d'une expansion ne peut
-        // pas descendre sous elle : `b` n'y est pas encore lié. Sans cette
-        // branche, le motif entier retombe sur un SCAN COMPLET DE LA TABLE DES
-        // ARÊTES — mesuré 216 à 923 ms sur `runtime-dev`, alors que la même
-        // contrainte sur la SOURCE est poussée sous le scan et coûte 85 µs.
-        if let LogicalOperator::Expand(expand) = filter.input.as_ref()
-            && let Some(result) = self.plan_retournement_sur_cible_id(&filter.predicate, expand)?
-        {
-            return Ok(result);
-        }
-
         // ── POUSSER LE FILTRE DANS LES DEUX CÔTÉS D'UNE JOINTURE ─────────────
         // Défaut mesuré le 2026-09-12 : deux écritures de la MÊME requête à
         // 360× d'écart sur `runtime-dev`. En chaîne, le filtre tombe entre les
@@ -285,9 +307,8 @@ impl super::Planner {
         //
         // soit un produit O(E)×O(E) avant de garder 19 968 lignes. En poussant le
         // prédicat dans chaque côté qui porte ses variables, chaque côté devient
-        // un motif À CIBLE CONTRAINTE — donc le retournement ci-dessus s'y
-        // applique, et les deux côtés partent de la GRAINE au lieu de tout
-        // balayer.
+        // un motif À CIBLE CONTRAINTE, que `ancrage` sait faire partir de cette
+        // cible : les deux côtés partent de la GRAINE au lieu de tout balayer.
         if let LogicalOperator::Join(_) = filter.input.as_ref()
             && let Some(result) = self.plan_filtre_pousse_dans_jointure(filter)?
         {
@@ -303,10 +324,14 @@ impl super::Planner {
     /// Le filtre sans raccourci qui lise le magasin à la planification : l'entrée planifiée
     /// telle quelle, puis un `FilterOperator`.
     fn plan_filter_ordinaire(&self, filter: &FilterOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (input_op, columns) = match filter.input.as_ref() {
-            LogicalOperator::Expand(expand)
-                if expand.min_hops != 1 || expand.max_hops != Some(1) =>
-            {
+        if let Some((lignes, reste)) = self.croiser_les_noeuds_filtres(filter)? {
+            return match reste {
+                Some(reste) => self.garder(lignes, &reste),
+                None => Ok(lignes),
+            };
+        }
+        let lignes = match filter.input.as_ref() {
+            LogicalOperator::Expand(expand) if !expand.une_seule_relation() => {
                 match Self::variable_de_fermeture(&filter.predicate, &expand.to_variable) {
                     Some(cible) => self.plan_expand_guided(expand, Some(&cible))?,
                     None => self.plan_operator(&filter.input)?,
@@ -314,7 +339,15 @@ impl super::Planner {
             }
             _ => self.plan_operator(&filter.input)?,
         };
+        self.garder(lignes, &filter.predicate)
+    }
 
+    /// Celles de ces lignes que `predicat` garde.
+    fn garder(
+        &self,
+        (input_op, columns): (Box<dyn Operator>, Vec<String>),
+        predicat: &LogicalExpression,
+    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         // Build variable to column index mapping
         let variable_columns: HashMap<String, usize> = columns
             .iter()
@@ -323,7 +356,7 @@ impl super::Planner {
             .collect();
 
         // Convert logical expression to filter expression
-        let filter_expr = self.convert_expression(&filter.predicate)?;
+        let filter_expr = self.convert_expression(predicat)?;
 
         // Create the predicate
         let predicate = ExpressionPredicate::new(
@@ -338,6 +371,62 @@ impl super::Planner {
         let operator = Box::new(FilterOperator::new(input_op, Box::new(predicate)));
 
         Ok((operator, columns))
+    }
+
+    /// `MATCH (a:L {k: 1}), (b:L {k: 2})` : chaque `a` se croise avec les `b` que le filtre garde.
+    /// Il se croisait avec tous les nœuds de l'étiquette, filtrés paire par paire, et le produit
+    /// était refusé sur leur nombre (obrain#482). Rend ces lignes, et ce que le filtre a encore à
+    /// vérifier ; `None` : il ne dit rien du nœud seul.
+    #[allow(clippy::type_complexity)]
+    fn croiser_les_noeuds_filtres(
+        &self,
+        filter: &FilterOp,
+    ) -> Result<Option<((Box<dyn Operator>, Vec<String>), Option<LogicalExpression>)>> {
+        let LogicalOperator::NodeScan(scan) = filter.input.as_ref() else {
+            return Ok(None);
+        };
+        let Some(entree) = scan.input.as_deref() else {
+            return Ok(None);
+        };
+        let mut conjoints = Vec::new();
+        Self::decouper_conjoints(&filter.predicate, &mut conjoints);
+        let (seuls, reste): (Vec<_>, Vec<_>) = conjoints.into_iter().partition(|conjoint| {
+            let mut lues = HashSet::new();
+            Self::collect_expression_variables(conjoint, &mut lues);
+            crate::query::Optimizer::conjoint_deplacable(conjoint)
+                && lues.len() == 1
+                && lues.contains(&scan.variable)
+        });
+        let Some(predicate) = Self::recoler_conjoints(seuls) else {
+            return Ok(None);
+        };
+        if super::optionnel_correle::donne(entree, &scan.variable) {
+            return Ok(None);
+        }
+        let (gauche, mut colonnes) = self.plan_operator(entree)?;
+        if colonnes.contains(&scan.variable) {
+            return Ok(None);
+        }
+        let (droite, _) = self.plan_operator(&LogicalOperator::Filter(FilterOp {
+            predicate,
+            input: Box::new(LogicalOperator::NodeScan(super::NodeScanOp {
+                variable: scan.variable.clone(),
+                label: scan.label.clone(),
+                input: None,
+                pushdown_hint: None,
+            })),
+            pushdown_hint: None,
+        }))?;
+        let (gauche, droite) = self.attendre_l_entree(scan, gauche, droite);
+        let mut schema = vec![LogicalType::Any; colonnes.len()];
+        schema.push(LogicalType::Node);
+        colonnes.push(scan.variable.clone());
+        // Combien le filtre en garde ne se sait qu'à l'exécution : le garde attend de les avoir lus.
+        let croisees =
+            NestedLoopJoinOperator::new(gauche, droite, None, PhysicalJoinType::Cross, schema)
+                .with_max_pairs(self.borne_inferieure(entree), Self::plafond_produit());
+        let croisees: Box<dyn Operator> = Box::new(croisees);
+        Ok(Some(((croisees, colonnes), Self::recoler_conjoints(reste))))
     }
 
     /// Variable `t` telle qu'un conjoint du predicat dise `to = t` (ou `t = to`).
@@ -366,221 +455,8 @@ impl super::Planner {
         }
     }
 
-    // ── RETOURNER LE MOTIF QUAND L'IDENTIFIANT DE LA CIBLE EST CONTRAINT ─────
-    //
-    // Défaut mesuré le 2026-09-12 sur `runtime-dev` (389 147 nœuds, 1 248 011
-    // arêtes). Pour `MATCH (a)-[r]->(b) WHERE id(b) IN [1]`, le plan disait :
-    //
-    // ```text
-    // Filter (id(b) In [1])        ← ne PEUT PAS descendre : `b` n'existe pas
-    //   Expand (a)->[:*]->(b)         encore sous l'expansion
-    //     NodeScan (a:*)           ← scan de TOUS les nœuds, puis O(E)
-    // ```
-    //
-    // soit **216 à 923 ms**, quand la même contrainte sur la SOURCE
-    // (`id(a) IN […]`) est poussée sous le scan et coûte **85 µs**. Le coût
-    // était CONSTANT quel que soit le nœud visé — 849-850 ms pour quatre nœuds
-    // différents, que la réponse fasse 0, 1 ou 2 lignes — ce qui interdisait de
-    // l'attribuer à une requête ou à une donnée.
-    //
-    // On retourne donc l'ORDRE D'EXÉCUTION du motif : la CIBLE devient la graine
-    // (le seek d'id existant s'applique alors de lui-même) et la traversée se
-    // fait en ENTRANT — `edges_from(b, Incoming)`, donc `incoming_heads` +
-    // chaîne `next_to`, en **O(degré)** au lieu de O(E). Aucune liaison ne
-    // change : l'ensemble des triplets `(a, r, b)` vérifiant `(b)<-[r]-(a)` est
-    // EXACTEMENT celui qui vérifie `(a)-[r]->(b)` — c'est d'ailleurs le plan que
-    // produit déjà la forme écrite `MATCH (b)<-[r]-(a)`.
-    //
-    // Préconditions CONSERVATRICES : si l'une manque, on rend `None` et le plan
-    // générique reste en place — donc jamais un résultat modifié.
-    fn plan_retournement_sur_cible_id(
-        &self,
-        predicate: &LogicalExpression,
-        expand: &ExpandOp,
-    ) -> Result<Option<(Box<dyn Operator>, Vec<String>)>> {
-        // ── UN REFUS DOIT DIRE POURQUOI ─────────────────────────────────────
-        // Sans cela, un retournement qui ne se déclenche pas se diagnostique à
-        // l'aveugle — c'est exactement ce qui s'est produit sur la longueur
-        // variable. Poser `OBRAIN_DEBUG_FLIP=1` sur le processus hôte.
-        let mut refus: &str = "";
-        let sauts_max = expand.max_hops.unwrap_or(1);
-        // ── L'ORDRE DES REFUS EST UN COÛT (2026-09-13) ─────────────────────
-        //
-        // `has_backward_adjacency()` ne lit pas un drapeau : il CONSTRUIT
-        // l'index des arêtes entrantes. MESURÉ dans le log d'une requête à
-        // motif d'arêtes :
-        //
-        // ```text
-        // lazy build of incoming_heads completed elapsed_ms=309 edges_scanned=1158525
-        // ```
-        //
-        // 309 ms pour balayer 1 158 525 arêtes, payés AU PLAN — et payés par
-        // TOUTE requête à motif d'arêtes, puisque cette vérification était en
-        // TÊTE de la chaîne de refus. Or la plupart des motifs n'ont aucune
-        // contrainte d'id sur la cible (C6 du corpus réel) : le retournement est
-        // refusé de toute façon, deux lignes plus bas, pour une raison purement
-        // syntaxique. On payait donc 309 ms d'index pour rendre un refus qui ne
-        // regarde même pas la base.
-        //
-        // Les refus GRATUITS sont donc examinés d'abord, et la capacité — qui
-        // coûte — est demandée EN DERNIER, quand le retournement est sur le
-        // point d'être construit. Le contrôle lui-même est inchangé : on ne
-        // retourne toujours que sur une capacité CONSTATÉE.
-        if expand.direction != ExpandDirection::Outgoing {
-            refus = "sens non sortant";
-        } else if expand.min_hops != 1 || sauts_max < 1 {
-            refus = "borne basse de sauts";
-        } else if sauts_max > PLAFOND_SAUTS_RETOURNEMENT {
-            refus = "sauts au-delà du plafond de retournement";
-        } else if expand.path_alias.is_some() {
-            refus = "chemin nommé";
-        } else if expand.path_mode != PathMode::Walk {
-            refus = "mode de chemin non Walk";
-        } else if expand.from_variable == expand.to_variable {
-            refus = "auto-nœud";
-        } else if sauts_max > 1 && expand.edge_variable.is_some() {
-            refus = "arête liée sur une longueur variable (ordre du chemin)";
-        } else if !matches!(expand.input.as_ref(), LogicalOperator::NodeScan(_)) {
-            refus = "entrée non-NodeScan";
-        } else if let LogicalOperator::NodeScan(scan) = expand.input.as_ref() {
-            if scan.variable != expand.from_variable {
-                refus = "scan d'une autre variable";
-            } else if scan.input.is_some() {
-                refus = "scan avec entrée propre";
-            } else if !Self::contraint_l_id_de(predicate, &expand.to_variable) {
-                refus = "aucune contrainte d'id sur la cible";
-            }
-        }
-        // ── LE REFUS COÛTEUX, EN DERNIER ────────────────────────────────────
-        // Voir le pavé en tête de la chaîne : cette vérification CONSTRUIT
-        // l'index des arêtes entrantes (309 ms mesurés, 1 158 525 arêtes
-        // balayées), et elle n'a de sens que si le retournement est par ailleurs
-        // possible. Placée en tête, elle faisait payer ce balayage à toute
-        // requête à motif d'arêtes — pour rendre, le plus souvent, un refus qui
-        // ne regarde même pas la base.
-        if refus.is_empty() && !self.store.has_backward_adjacency() {
-            refus = "adjacence entrante non vérifiée sur cette base";
-        }
-        if std::env::var_os("OBRAIN_DEBUG_FLIP").is_some() {
-            eprintln!(
-                "[flip] {} — {} -> {} dir={:?} sauts={}..{:?} mode={:?} arete={:?}",
-                if refus.is_empty() { "RETOURNÉ" } else { refus },
-                expand.from_variable,
-                expand.to_variable,
-                expand.direction,
-                expand.min_hops,
-                expand.max_hops,
-                expand.path_mode,
-                expand.edge_variable,
-            );
-        }
-        if !refus.is_empty() {
-            return Ok(None);
-        }
-        // L'entrée doit être un `NodeScan` NU de la source : avec une entrée
-        // propre, on abandonnerait un opérateur porteur de variables.
-        let LogicalOperator::NodeScan(scan) = expand.input.as_ref() else {
-            return Ok(None);
-        };
-        if scan.variable != expand.from_variable || scan.input.is_some() {
-            return Ok(None);
-        }
-        // Le label de la graine n'est PAS une raison de renoncer : c'est un
-        // simple filtre `hasLabel(a, L)`, que le plan retourné applique
-        // AU-DESSUS de l'expansion — exactement le plan de la forme écrite
-        // `MATCH (b)<-[r]-(a:L)`. Le refuser laissait 134 ms sur la table
-        // (`MATCH (a:`Function`)-[r]->(b) WHERE id(b) IN […]`) là où la
-        // retournement en coûte 14.
-        let filtre_label = scan
-            .label
-            .as_ref()
-            .map(|label| LogicalExpression::FunctionCall {
-                name: "hasLabel".into(),
-                args: vec![
-                    LogicalExpression::Variable(expand.from_variable.clone()),
-                    LogicalExpression::Literal(Value::from(label.as_str())),
-                ],
-                distinct: false,
-            });
-        if !Self::contraint_l_id_de(predicate, &expand.to_variable) {
-            return Ok(None);
-        }
-        // Le prédicat se DÉCOUPE : ce qui contraint l'identifiant de la cible
-        // amorce le seek, tout le reste reste AU-DESSUS de l'expansion
-        // retournée, où `a`, `b` et `r` sont tous liés.
-        let cible = expand.to_variable.clone();
-        let mut conjoints = Vec::new();
-        Self::decouper_conjoints(predicate, &mut conjoints);
-        let (graine, mut reste): (Vec<_>, Vec<_>) = conjoints
-            .into_iter()
-            .partition(|c| Self::contraint_l_id_de(c, &cible));
-        let Some(graine) = Self::recoler_conjoints(graine) else {
-            return Ok(None);
-        };
-        if let Some(filtre) = filtre_label {
-            reste.push(filtre);
-        }
-        let source = expand.from_variable.clone();
-        let retourne = LogicalOperator::Expand(ExpandOp {
-            from_variable: cible.clone(),
-            to_variable: source,
-            edge_variable: expand.edge_variable.clone(),
-            direction: ExpandDirection::Incoming,
-            edge_types: expand.edge_types.clone(),
-            // Les SAUTS sont ceux du motif d'origine : le retournement change le
-            // SENS du parcours, jamais la longueur des chemins demandés.
-            min_hops: expand.min_hops,
-            max_hops: expand.max_hops,
-            input: Box::new(LogicalOperator::Filter(FilterOp {
-                predicate: graine,
-                pushdown_hint: None,
-                input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
-                    variable: cible,
-                    label: None,
-                    input: None,
-                    pushdown_hint: None,
-                })),
-            })),
-            path_alias: None,
-            path_mode: PathMode::Walk,
-        });
-        let retourne = match Self::recoler_conjoints(reste) {
-            Some(restant) => LogicalOperator::Filter(FilterOp {
-                predicate: restant,
-                pushdown_hint: None,
-                input: Box::new(retourne),
-            }),
-            None => retourne,
-        };
-        // On REPASSE par le planificateur : le seek d'id et l'expansion
-        // entrante y sont déjà gérés — c'est le plan de la forme écrite en
-        // miroir, on ne réimplémente rien.
-        let (op, columns) = self.plan_operator(&retourne)?;
-        Ok(Some((op, columns)))
-    }
-
-    /// Ce prédicat contraint-il l'identifiant de `var` ?
-    ///
-    /// On délègue aux appariements MAISON (`extract_id_in_list`,
-    /// `extract_id_equality`), avec leurs gardes : une seconde définition, plus
-    /// permissive, finirait par accepter une forme que le seek refuse, et
-    /// changerait la sémantique au lieu de l'accélérer.
-    fn contraint_l_id_de(predicate: &LogicalExpression, var: &str) -> bool {
-        match predicate {
-            LogicalExpression::Binary {
-                left,
-                op: BinaryOp::And,
-                right,
-            } => Self::contraint_l_id_de(left, var) || Self::contraint_l_id_de(right, var),
-            _ => {
-                Self::extract_id_in_list(predicate, var).is_some()
-                    || Self::extract_id_equality(predicate, var).is_some()
-            }
-        }
-    }
-
     /// Découpe un prédicat en conjoints de premier niveau (`A AND B AND C`).
-    fn decouper_conjoints(expr: &LogicalExpression, out: &mut Vec<LogicalExpression>) {
+    pub(super) fn decouper_conjoints(expr: &LogicalExpression, out: &mut Vec<LogicalExpression>) {
         match expr {
             LogicalExpression::Binary {
                 left,
@@ -595,7 +471,7 @@ impl super::Planner {
     }
 
     /// Recolle des conjoints en un seul prédicat (`None` si la liste est vide).
-    fn recoler_conjoints(mut c: Vec<LogicalExpression>) -> Option<LogicalExpression> {
+    pub(super) fn recoler_conjoints(mut c: Vec<LogicalExpression>) -> Option<LogicalExpression> {
         if c.is_empty() {
             return None;
         }
@@ -676,7 +552,8 @@ impl super::Planner {
             join_type: join.join_type,
             conditions: join.conditions.clone(),
         });
-        let (operator, columns) = self.plan_operator(&nouveau)?;
+        // Chaque côté porte maintenant ce qui fixe l'un de ses nœuds : il part de lui.
+        let (operator, columns) = self.planifier_seule(&nouveau)?;
         Ok(Some((operator, columns)))
     }
 
@@ -751,18 +628,11 @@ impl super::Planner {
     ///
     /// Returns `(subquery, is_negated, remaining_predicate)`.
     ///
-    /// At the top level (standalone EXISTS / NOT EXISTS), only complex patterns
-    /// that the filter cannot evaluate itself (`LogicalOperator::saut_nu`) are
-    /// extracted. Within AND trees, ALL EXISTS patterns are extracted regardless
-    /// of complexity: when multiple EXISTS subqueries share a WHERE clause, every
-    /// one must go through the semi-join path so the recursive handler in
-    /// `plan_exists_as_semi_join` can chain them.
-    ///
-    /// The Cypher translator builds left-leaning AND trees from sequential WHERE
-    /// predicates, so EXISTS nodes sit at the right child of AND nodes at various
-    /// depths. The recursive semi-join handler (`plan_exists_as_semi_join`) calls
-    /// this function again on each remaining predicate, peeling off one EXISTS
-    /// per level until only scalar predicates remain.
+    /// Only complex patterns, that the filter cannot evaluate itself
+    /// (`LogicalOperator::saut_nu`), are extracted, at the top level as under an
+    /// `AND`. Extracting the simple one of `f.id = 3 AND EXISTS { (f)-->() }` made
+    /// the join read every relationship of the graph, and every `f`, before
+    /// looking at the identifier (obrain#189).
     fn extract_complex_exists<'a>(
         predicate: &'a LogicalExpression,
         outer_vars: &HashSet<String>,
@@ -799,16 +669,6 @@ impl super::Planner {
                 left,
                 right,
             } => {
-                // In AND context, extract ANY EXISTS (simple or complex).
-                // When multiple EXISTS appear in the same WHERE, extracting the
-                // first one (even if simple) lets the recursive semi-join handler
-                // find and extract the remaining complex ones from the rest.
-                if let Some((subplan, negated)) = Self::extract_exists_from_expr(left) {
-                    return Some((subplan, negated, Some(right.as_ref().clone())));
-                }
-                if let Some((subplan, negated)) = Self::extract_exists_from_expr(right) {
-                    return Some((subplan, negated, Some(left.as_ref().clone())));
-                }
                 // Recurse into left subtree (handles left-leaning AND trees where
                 // EXISTS nodes are buried deeper than immediate children)
                 if let Some((subplan, negated, inner_remaining)) =
@@ -844,193 +704,6 @@ impl super::Planner {
         }
     }
 
-    /// Saut simple d'un chemin non nommé : la forme que `count_expand_chain` compte.
-    fn saut_simple(e: &ExpandOp) -> bool {
-        e.min_hops == 1 && e.max_hops == Some(1) && e.path_alias.is_none()
-    }
-
-    /// (2026-11-23, obrain#189) Réécrit le sous-motif d'un EXISTS en sous-requête
-    /// CORRÉLÉE, quand son point de départ est déjà lié par le scope externe.
-    ///
-    /// Le défaut qu'elle ferme : `EXISTS { MATCH (n)<-[:CONTAINS*1..2]-(p) }` avec
-    /// `n` et `p` déjà liés passait par la semi-jointure par hachage, qui planifie
-    /// le sous-motif comme NON corrélé : elle énumère `(x)<-[:CONTAINS*1..2]-(y)`
-    /// pour TOUS les nœuds du graphe avant de joindre sur `(n, p)`. Coût du graphe,
-    /// pas du voisinage : mesuré 44 → 156 → 641 ms pour 2 000 → 8 000 → 32 000
-    /// fichiers, résultat constant, alors que la traversée seule coûte 0,1 ms.
-    ///
-    /// Forme acceptée : une colonne vertébrale `Expand`/`Filter` posée sur un unique
-    /// `NodeScan` SANS label ni entrée dont la variable est externe. Ce `NodeScan`
-    /// devient un `ParameterScan` : la ligne externe amorce la traversée. Chaque
-    /// extrémité déjà liée dans le scope externe est RENOMMÉE dans le sous-motif
-    /// (`<nom>__ex<k>`) puis ramenée à la valeur externe par un filtre d'égalité :
-    /// c'est la sémantique de la semi-jointure (bug #95-2, l'extrémité compte), sans
-    /// son énumération globale.
-    ///
-    /// Rend `None` (le chemin semi-jointure d'origine, qui fait autorité) pour toute
-    /// forme non couverte : label sur le départ, entrée chaînée, variable d'arête
-    /// externe, départ égal à une extrémité, saut qui ne part pas de la colonne
-    /// vertébrale, filtre qui lit une variable étrangère au motif. Perdre
-    /// l'accélération est permis ; changer la réponse ne l'est pas.
-    ///
-    /// Rend aussi le nom des paramètres à importer (départ, puis extrémités liées).
-    fn reecrire_exists_correle(
-        subplan: &LogicalOperator,
-        outer_vars: &HashSet<String>,
-    ) -> Option<(LogicalOperator, Vec<String>)> {
-        // Passe 1 : descendre la colonne vertébrale, de l'extérieur vers le départ.
-        let mut pile: Vec<&LogicalOperator> = Vec::new();
-        let mut courant = subplan;
-        let depart = loop {
-            match courant {
-                LogicalOperator::Expand(e) => {
-                    // (obrain#360) Deux sauts simples CONSÉCUTIFS que rien ne sépare
-                    // sont planifiés en chaîne factorisée (`count_expand_chain`). Cette
-                    // chaîne ne rejouait pas sa source après `reset` (corrigé, obrain#376) :
-                    // `EXISTS { (n)<-[]-(m)<-[]-(p) }` réécrit rendait {} au lieu des
-                    // fonctions du projet. Le repli est conservé par prudence : il garde
-                    // l'ancien chemin d'exécution, éprouvé. (Un nœud
-                    // étiqueté ou filtré entre les deux sauts pose un `Filter` qui
-                    // casse la chaîne : c'est la forme que l'issue vise.)
-                    if let LogicalOperator::Expand(interieur) = e.input.as_ref()
-                        && Self::saut_simple(e)
-                        && Self::saut_simple(interieur)
-                        && Self::continues_chain(e, interieur)
-                    {
-                        return None;
-                    }
-                    pile.push(courant);
-                    courant = &e.input;
-                }
-                LogicalOperator::Filter(f) => {
-                    pile.push(courant);
-                    courant = &f.input;
-                }
-                LogicalOperator::NodeScan(scan) => {
-                    if scan.input.is_some() || scan.label.is_some() {
-                        return None;
-                    }
-                    break scan.variable.clone();
-                }
-                _ => return None,
-            }
-        };
-        if !outer_vars.contains(&depart) {
-            return None;
-        }
-
-        // Variables produites par la colonne vertébrale, et extrémités déjà liées.
-        let mut produites: HashSet<String> = HashSet::from([depart.clone()]);
-        let mut extremites: Vec<String> = Vec::new();
-        for op in pile.iter().rev() {
-            if let LogicalOperator::Expand(e) = op {
-                if !produites.contains(&e.from_variable) {
-                    return None;
-                }
-                if e.edge_variable
-                    .as_ref()
-                    .is_some_and(|v| outer_vars.contains(v))
-                {
-                    return None;
-                }
-                if outer_vars.contains(&e.to_variable) {
-                    if e.to_variable == depart || extremites.contains(&e.to_variable) {
-                        return None;
-                    }
-                    extremites.push(e.to_variable.clone());
-                }
-                produites.insert(e.to_variable.clone());
-                // (obrain#360) Les variables d'arête sont produites elles aussi : le
-                // traducteur pose l'unicité des relations (#182) en `Filter(_anon_0 <>
-                // _anon_1)` dès que le motif a deux sauts simples ou plus. Sans elles,
-                // ce filtre « lisait une variable étrangère » et toute chaîne à
-                // intermédiaire étiqueté retombait sur la semi-jointure.
-                if let Some(ev) = &e.edge_variable {
-                    produites.insert(ev.clone());
-                }
-            }
-        }
-        for op in &pile {
-            if let LogicalOperator::Filter(f) = op {
-                let mut vues = HashSet::new();
-                Self::collect_expression_variables(&f.predicate, &mut vues);
-                if vues.iter().any(|v| !produites.contains(v)) {
-                    return None;
-                }
-            }
-        }
-
-        // Sans extrémité liée, la réécriture n'apporte rien au coût (l'énumération
-        // était déjà bornée par le départ) et l'`ApplyOperator` corrélé perd les
-        // colonnes d'arête du motif externe : `RETURN r.c` rendait NULL (#184).
-        // On garde donc la semi-jointure d'origine dans ce cas.
-        if extremites.is_empty() {
-            return None;
-        }
-
-        // Passe 2 : reconstruire de bas en haut, le départ devenant un ParameterScan.
-        let mut parametres = vec![depart];
-        parametres.extend(extremites.iter().cloned());
-        let mut plan = LogicalOperator::ParameterScan(crate::query::plan::ParameterScanOp {
-            columns: parametres.clone(),
-        });
-        let mut rang = 0usize;
-        for op in pile.iter().rev() {
-            if let LogicalOperator::Expand(e) = op {
-                let lie = extremites.contains(&e.to_variable);
-                let to_variable = if lie {
-                    rang += 1;
-                    format!("{}__ex{rang}", e.to_variable)
-                } else {
-                    e.to_variable.clone()
-                };
-                plan = LogicalOperator::Expand(ExpandOp {
-                    from_variable: e.from_variable.clone(),
-                    to_variable: to_variable.clone(),
-                    edge_variable: e.edge_variable.clone(),
-                    direction: e.direction,
-                    edge_types: e.edge_types.clone(),
-                    min_hops: e.min_hops,
-                    max_hops: e.max_hops,
-                    input: Box::new(plan),
-                    path_alias: e.path_alias.clone(),
-                    path_mode: e.path_mode,
-                });
-                if lie {
-                    // `id(fraîche) = id(externe)` et NON `fraîche = externe` :
-                    // `variable_de_fermeture` reconnaît `Filter(to = t)` sur une
-                    // expansion de longueur variable et la planifie GUIDÉE par la
-                    // cible, ce qui calcule d'abord la portée inverse DEPUIS `t`
-                    // — ici le projet, tout son sous-arbre. Mesuré : c'était le
-                    // coût restant (30 ms à 32 000 fichiers, croissant avec le
-                    // graphe). Partir du petit côté (le départ lié) ne coûte que
-                    // son voisinage ; l'égalité d'identifiants garde la sémantique.
-                    let id = |nom: String| LogicalExpression::FunctionCall {
-                        name: "id".to_string(),
-                        args: vec![LogicalExpression::Variable(nom)],
-                        distinct: false,
-                    };
-                    plan = LogicalOperator::Filter(FilterOp {
-                        predicate: LogicalExpression::Binary {
-                            left: Box::new(id(to_variable)),
-                            op: BinaryOp::Eq,
-                            right: Box::new(id(e.to_variable.clone())),
-                        },
-                        input: Box::new(plan),
-                        pushdown_hint: None,
-                    });
-                }
-            } else if let LogicalOperator::Filter(f) = op {
-                plan = LogicalOperator::Filter(FilterOp {
-                    predicate: f.predicate.clone(),
-                    input: Box::new(plan),
-                    pushdown_hint: f.pushdown_hint.clone(),
-                });
-            }
-        }
-        Some((plan, parametres))
-    }
-
     /// Sur-approximation syntaxique des variables liees par un plan logique.
     ///
     /// Sert au routage EXISTS fast-path / semi-join AVANT toute
@@ -1038,7 +711,7 @@ impl super::Planner {
     /// motif simple part en semi-join (correct, un peu moins direct) ;
     /// sous-approximer raterait une extremite liee et garderait la fast
     /// path fausse.
-    fn collect_plan_variables(op: &LogicalOperator) -> HashSet<String> {
+    pub(super) fn collect_plan_variables(op: &LogicalOperator) -> HashSet<String> {
         let mut vars = HashSet::new();
         Self::collect_plan_variables_into(op, &mut vars);
         vars
@@ -1081,30 +754,31 @@ impl super::Planner {
         }
     }
 
-    /// Helper: extracts EXISTS or NOT EXISTS from a single expression node.
-    /// Returns `(subplan, is_negated)`.
-    fn extract_exists_from_expr(expr: &LogicalExpression) -> Option<(&LogicalOperator, bool)> {
-        match expr {
-            LogicalExpression::ExistsSubquery(subplan) => Some((subplan.as_ref(), false)),
-            LogicalExpression::Unary {
-                op: UnaryOp::Not,
-                operand,
-            } => {
-                if let LogicalExpression::ExistsSubquery(subplan) = operand.as_ref() {
-                    Some((subplan.as_ref(), true))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
+    /// Les conjoints de `predicate` que le filtre évalue seul, puis ceux qui portent une
+    /// sous-requête à jouer. `None` s'il manque les uns ou les autres.
+    fn separer_les_sous_requetes(
+        predicate: &LogicalExpression,
+        noms: &HashSet<String>,
+    ) -> Option<(LogicalExpression, LogicalExpression)> {
+        let mut conjoints = Vec::new();
+        Self::decouper_conjoints(predicate, &mut conjoints);
+        let (jouees, sur_la_ligne) =
+            (conjoints.into_iter()).partition(|conjoint| Self::se_joue_a_part(conjoint, noms));
+        Self::recoler_conjoints(sur_la_ligne).zip(Self::recoler_conjoints(jouees))
+    }
+
+    /// `predicate` porte-t-il une sous-requête que [`Self::filtrer_les_lignes`] joue à part ?
+    fn se_joue_a_part(predicate: &LogicalExpression, noms: &HashSet<String>) -> bool {
+        Self::extract_complex_exists(predicate, noms).is_some()
+            || Self::extract_count_comparison(predicate).is_some()
+            || Self::a_une_sous_requete_a_calculer(predicate, noms)
     }
 
     /// Garde les lignes externes qui satisfont `predicate`, sous-requêtes comprises : un
     /// `EXISTS` ou un `COUNT` à la fois, puis ce qui reste, par un filtre.
     fn filtrer_les_lignes(
         &self,
-        lignes: LignesExternes,
+        lignes: LignesExternes<'_>,
         dehors: &Noms,
         predicate: &LogicalExpression,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
@@ -1158,12 +832,12 @@ impl super::Planner {
     /// Une disjonction était réécrite en union de ses branches, puis dédoublonnée : elle
     /// perdait les lignes en double, et chaque branche rejouait l'entrée, écritures comprises
     /// (obrain#565).
-    fn calculer_les_sous_requetes(
+    fn calculer_les_sous_requetes<'a>(
         &self,
-        lignes: LignesExternes,
+        lignes: LignesExternes<'a>,
         dehors: &Noms,
         predicate: &mut LogicalExpression,
-    ) -> Result<LignesExternes> {
+    ) -> Result<LignesExternes<'a>> {
         let (subquery, existe) = match predicate {
             LogicalExpression::ExistsSubquery(subquery) => (&**subquery, true),
             LogicalExpression::CountSubquery(subquery) => (&**subquery, false),
@@ -1179,32 +853,23 @@ impl super::Planner {
             return Ok(lignes);
         }
 
-        let LignesExternes { op, columns, noms } = lignes;
+        let depuis_la_ligne = self.depuis_la_ligne(&lignes, dehors, subquery);
+        let LignesExternes {
+            op,
+            plan,
+            columns,
+            noms,
+        } = lignes;
         let compte = format!("_sous_requete_{}", columns.len());
-        // La première ligne suffit à dire qu'il y en a une.
-        let premiere =
-            |subquery: &LogicalOperator| wrap_limit(subquery.clone(), CountExpr::Literal(1));
-        let (op, columns) = if let Some(importees) = variables_importees(subquery) {
-            let jouee = if existe {
-                premiere(subquery)
-            } else {
-                subquery.clone()
-            };
-            self.compter_par_apply(op, &columns, dehors, &jouee, importees, &compte)?
-        } else if let Some((correle, importees)) = existe
-            .then(|| Self::reecrire_exists_correle(subquery, &noms))
-            .flatten()
-        {
-            self.compter_par_apply(
-                op,
-                &columns,
-                dehors,
-                &premiere(&correle),
-                &importees,
-                &compte,
-            )?
-        } else {
-            self.compter_par_jointure(op, &columns, subquery, &compte)?
+        let (op, columns) = match depuis_la_ligne {
+            Some((mut jouee, importees)) => {
+                // La première ligne suffit à dire qu'il y en a une.
+                if existe {
+                    jouee = Cow::Owned(wrap_limit(jouee.into_owned(), CountExpr::Literal(1)));
+                }
+                self.compter_par_apply(op, &columns, dehors, &jouee, &importees, &compte)?
+            }
+            None => self.compter_par_jointure(op, &columns, plan, subquery, &compte)?,
         };
 
         let nombre = compte_ou_zero(&compte);
@@ -1217,7 +882,35 @@ impl super::Planner {
         } else {
             nombre
         };
-        Ok(LignesExternes { op, columns, noms })
+        Ok(LignesExternes {
+            op,
+            plan,
+            columns,
+            noms,
+        })
+    }
+
+    /// Le plan de `subquery` qui part de la ligne externe, et ce qu'il en importe. `None` : la
+    /// jouer une fois, seule, puis la joindre, coûte moins, ou est la seule voie.
+    ///
+    /// Une sous-requête dont le motif part d'un nœud de la ligne énumérait ce motif dans tout le
+    /// graphe, pour n'en garder que les lignes de ce nœud. Mesuré sur une fonction qui a cinq
+    /// appelants : 24, 106 puis 484 ms à 2 000, 8 000 et 32 000 fichiers (obrain#189).
+    fn depuis_la_ligne<'s>(
+        &self,
+        lignes: &LignesExternes<'_>,
+        dehors: &Noms,
+        subquery: &'s LogicalOperator,
+    ) -> Option<(Cow<'s, LogicalOperator>, Vec<String>)> {
+        if let Some(importees) = variables_importees(subquery) {
+            let importees = importees.to_vec();
+            let sous_plan = self.repartir_par_ligne(Cow::Borrowed(subquery), lignes.plan, dehors);
+            return Some((sous_plan, importees));
+        }
+        let motif = self.motif_depuis_la_ligne(lignes.plan, subquery, &lignes.columns, true);
+        let (correle, _) = motif.ok()?;
+        let sous_plan = self.repartir_par_ligne(Cow::Owned(correle.sous_plan), lignes.plan, dehors);
+        Some((sous_plan, correle.importees))
     }
 
     /// Les lignes de `op`, réduites à leurs premières colonnes, `columns`.
@@ -1257,23 +950,20 @@ impl super::Planner {
     /// Une sous-requête qui part de la ligne externe est jouée pour chacune, jusqu'à sa
     /// première ligne. Les autres sont évaluées une fois, seules, puis jointes sur les
     /// variables communes (semi-jointure ou anti-jointure par hachage).
-    fn garder_si_exists(
+    fn garder_si_exists<'a>(
         &self,
-        lignes: LignesExternes,
+        lignes: LignesExternes<'a>,
         dehors: &Noms,
         subquery: &LogicalOperator,
         is_negated: bool,
-    ) -> Result<LignesExternes> {
-        if let Some(importees) = variables_importees(subquery) {
-            return self.garder_par_apply(lignes, dehors, subquery, importees, is_negated);
-        }
-        // (obrain#189) Départ du sous-motif déjà lié : sous-requête corrélée, au lieu
-        // d'énumérer le sous-motif de tout le graphe pour le joindre ensuite.
-        if let Some((correle, importees)) = Self::reecrire_exists_correle(subquery, &lignes.noms) {
-            return self.garder_par_apply(lignes, dehors, &correle, &importees, is_negated);
+    ) -> Result<LignesExternes<'a>> {
+        if let Some((jouee, importees)) = self.depuis_la_ligne(&lignes, dehors, subquery) {
+            return self.garder_par_apply(lignes, dehors, &jouee, &importees, is_negated);
         }
 
-        let (right_op, right_columns) = self.plan_operator(subquery)?;
+        let restreinte = Self::restreindre_a_la_ligne(subquery, lignes.plan);
+        let (right_op, right_columns) =
+            self.planifier_seule(restreinte.as_ref().unwrap_or(subquery))?;
         let (probe_keys, build_keys) = Self::cles_communes(&lignes.columns, &right_columns);
         let schema = self.derive_schema_joint(&lignes.columns);
         let join_type = if is_negated {
@@ -1288,22 +978,33 @@ impl super::Planner {
         }))
     }
 
+    /// Planifie un plan que la racine n'a pas vu, sous-requête d'une expression par exemple, et
+    /// qui se joue seul : ses motifs partent eux aussi d'où ils lisent le moins.
+    fn planifier_seule(&self, plan: &LogicalOperator) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        match self.partir_des_noeuds_fixes(plan) {
+            Some(reancre) => self.plan_operator(&reancre),
+            None => self.plan_operator(plan),
+        }
+    }
+
     /// [`Self::garder_si_exists`] pour une sous-requête qui importe `importees` de la ligne
     /// externe.
-    fn garder_par_apply(
+    fn garder_par_apply<'a>(
         &self,
-        lignes: LignesExternes,
+        lignes: LignesExternes<'a>,
         dehors: &Noms,
         subquery: &LogicalOperator,
         importees: &[String],
         is_negated: bool,
-    ) -> Result<LignesExternes> {
+    ) -> Result<LignesExternes<'a>> {
         let (inner_op, _, param_state, rangs) =
             self.plan_sous_plan_correle(subquery, importees, &lignes.columns, dehors)?;
+        let memoire = Self::se_rejoue(subquery);
         Ok(lignes.avec(|op| {
             Box::new(
                 ApplyOperator::new_correlated(op, inner_op, param_state, rangs)
-                    .with_exists_mode(!is_negated),
+                    .with_exists_mode(!is_negated)
+                    .with_memoire(memoire),
             )
         }))
     }
@@ -1388,25 +1089,27 @@ impl super::Planner {
 
     /// Garde les lignes externes dont le nombre de lignes de `subquery` se compare à
     /// `threshold` comme le dit `op`.
-    fn garder_si_compte(
+    fn garder_si_compte<'a>(
         &self,
-        lignes: LignesExternes,
+        lignes: LignesExternes<'a>,
         dehors: &Noms,
         subquery: &LogicalOperator,
         op: BinaryOp,
         threshold: &LogicalExpression,
-    ) -> Result<LignesExternes> {
+    ) -> Result<LignesExternes<'a>> {
         const COMPTE: &str = "_count_subquery_";
+        let depuis_la_ligne = self.depuis_la_ligne(&lignes, dehors, subquery);
         let LignesExternes {
             op: lignes_op,
+            plan,
             columns,
             noms,
         } = lignes;
-        let (compte_op, avec_compte) = match variables_importees(subquery) {
-            Some(importees) => {
-                self.compter_par_apply(lignes_op, &columns, dehors, subquery, importees, COMPTE)?
+        let (compte_op, avec_compte) = match depuis_la_ligne {
+            Some((jouee, importees)) => {
+                self.compter_par_apply(lignes_op, &columns, dehors, &jouee, &importees, COMPTE)?
             }
-            None => self.compter_par_jointure(lignes_op, &columns, subquery, COMPTE)?,
+            None => self.compter_par_jointure(lignes_op, &columns, plan, subquery, COMPTE)?,
         };
 
         let filtre = self.convert_expression(&LogicalExpression::Binary {
@@ -1417,7 +1120,12 @@ impl super::Planner {
         let gardees = self.filtrer_par(compte_op, &avec_compte, filtre);
         // Le compte ne sort pas : une autre sous-requête peut suivre.
         let op = self.garder_les_premieres(gardees, &columns);
-        Ok(LignesExternes { op, columns, noms })
+        Ok(LignesExternes {
+            op,
+            plan,
+            columns,
+            noms,
+        })
     }
 
     /// Ajoute aux lignes externes la colonne `compte`, le nombre de lignes de `subquery`,
@@ -1448,9 +1156,8 @@ impl super::Planner {
         });
         let (inner_op, _, etat, rangs) =
             self.plan_sous_plan_correle(&resume, importees, left_columns, dehors)?;
-        let op = Box::new(ApplyOperator::new_correlated(
-            left_op, inner_op, etat, rangs,
-        ));
+        let apply = ApplyOperator::new_correlated(left_op, inner_op, etat, rangs);
+        let op = Box::new(apply.with_memoire(Self::se_rejoue(subquery)));
         let mut columns = left_columns.to_vec();
         columns.push(compte.to_string());
         Ok((op, columns))
@@ -1465,10 +1172,13 @@ impl super::Planner {
         &self,
         left_op: Box<dyn Operator>,
         left_columns: &[String],
+        gauche: &LogicalOperator,
         subquery: &LogicalOperator,
         compte: &str,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (right_op, right_columns) = self.plan_operator(subquery)?;
+        let restreinte = Self::restreindre_a_la_ligne(subquery, gauche);
+        let (right_op, right_columns) =
+            self.planifier_seule(restreinte.as_ref().unwrap_or(subquery))?;
         let (probe_keys, build_keys) = Self::cles_communes(left_columns, &right_columns);
 
         let cles: Vec<String> = (build_keys.iter())
@@ -1594,165 +1304,82 @@ impl super::Planner {
         }
     }
 
-    /// Tries to use a property index for filter optimization.
-    ///
-    /// When a filter predicate is an equality check on an indexed property,
-    /// and the input is a simple NodeScan, we can use the index to look up
-    /// matching nodes directly instead of scanning all nodes.
-    /// Optimizes `WHERE id(n) = X` into a direct O(1) node seek.
-    ///
-    /// Instead of scanning all nodes and filtering, this directly looks up
-    /// the node by its internal ID using `store.get_node()`.
-    ///
-    /// Also handles `WHERE id(n) = X AND <other predicates>` by extracting
-    /// the id condition and wrapping remaining predicates in a FilterOperator.
-    ///
-    /// Also handles range patterns like `WHERE id(n) < X` or `WHERE id(n) >= X AND id(n) < Y`.
+    /// Les nœuds que `WHERE id(n) = X` désigne, sans rien balayer. Une liste (`id(n) IN [...]`) et
+    /// un petit intervalle (`id(n) >= X AND id(n) < Y`) en désignent aussi. L'étiquette, la
+    /// visibilité et les autres conjoints se vérifient sur eux.
     pub(super) fn try_plan_filter_with_id_lookup(
         &self,
         filter: &FilterOp,
     ) -> Result<Option<(Box<dyn Operator>, Vec<String>)>> {
         // Only optimize if input is a simple NodeScan (not nested)
-        let scan_variable = match filter.input.as_ref() {
-            LogicalOperator::NodeScan(scan) if scan.input.is_none() => scan.variable.clone(),
+        let scan = match filter.input.as_ref() {
+            LogicalOperator::NodeScan(scan) if scan.input.is_none() => scan,
             _ => return Ok(None),
         };
-
-        // Try to extract id() equality from the predicate
-        if let Some((variable, node_id)) =
-            Self::extract_id_equality(&filter.predicate, &scan_variable)
-        {
-            // Direct O(1) lookup
-            let node_exists = if let Some(tx) = self.transaction_id {
-                self.store
-                    .get_node_versioned(node_id, self.viewing_epoch, tx)
-                    .is_some()
-            } else {
-                self.store
-                    .get_node_at_epoch(node_id, self.viewing_epoch)
-                    .is_some()
+        let (variable, predicate) = (&scan.variable, &filter.predicate);
+        // `id(n) = 42`, puis `id(n) IN [a, b, c]`, puis `id(n) >= a AND id(n) < b`. Sans la
+        // deuxième, le motif entier retombait sur un scan complet de la table des arêtes
+        // (~137 ms par requête, même pour un seul id sur 4,8 M arêtes) au lieu de 0,35 ms :
+        // c'était le goulot des BFS multi-centres.
+        let designes = Self::extract_id_equality(predicate, variable)
+            .map(|(_, id)| vec![id])
+            .or_else(|| Self::extract_id_in_list(predicate, variable).map(|(_, ids)| ids))
+            .or_else(|| {
+                self.extract_id_range(predicate, variable)
+                    .map(|(_, ids)| ids)
+            });
+        let Some(mut noeuds) = designes else {
+            return Ok(None);
+        };
+        // Une liste peut répéter un identifiant : le nœud ne sort qu'une fois.
+        let mut vus = HashSet::new();
+        noeuds.retain(|&id| {
+            let visible = match self.transaction_id {
+                Some(tx) => self
+                    .store
+                    .is_node_visible_versioned(id, self.viewing_epoch, tx),
+                None => self.store.is_node_visible_at_epoch(id, self.viewing_epoch),
             };
-
-            let columns = vec![variable.clone()];
-
-            if !node_exists {
-                let schema = vec![LogicalType::Node];
-                return Ok(Some((Box::new(EmptyOperator::new(schema)), columns)));
-            }
-
-            let node_list_op: Box<dyn Operator> =
-                Box::new(NodeListOperator::new(vec![node_id], 2048));
-
-            // Check for remaining predicates (e.g., `id(n) = 42 AND n.age > 30`)
-            if let Some(remaining) =
-                Self::extract_remaining_after_id(&filter.predicate, &scan_variable)
-            {
-                let variable_columns: HashMap<String, usize> = columns
-                    .iter()
-                    .enumerate()
-                    .map(|(i, name)| (name.clone(), i))
-                    .collect();
-                let filter_expr = self.convert_expression(&remaining)?;
-                let predicate = ExpressionPredicate::new(
-                    filter_expr,
-                    variable_columns,
-                    Arc::clone(&self.store) as Arc<dyn GraphStore>,
-                )
-                .with_transaction_context(self.viewing_epoch, self.transaction_id)
-                .with_session_context(self.session_context.clone());
-                let filtered = Box::new(FilterOperator::new(node_list_op, Box::new(predicate)));
-                return Ok(Some((filtered, columns)));
-            }
-
-            return Ok(Some((node_list_op, columns)));
-        }
-
-        // Try to extract id() membership: id(n) IN [a, b, c] (multi-seed seek).
-        // Sans cette branche, le motif entier retombe sur un scan complet de
-        // la table des arêtes (~137 ms par requête, même pour 1 seul id sur
-        // 4,8 M arêtes) au lieu de l'expansion par adjacence utilisée pour
-        // `id(n) = X` (0,35 ms) — c'est le goulot des BFS multi-centres.
-        if let Some((variable, list_ids)) =
-            Self::extract_id_in_list(&filter.predicate, &scan_variable)
-        {
-            // Filtre MVCC (même sémantique que le seek égalité ci-dessus).
-            let epoch = self.viewing_epoch;
-            let tx_id = self.transaction_id;
-            let visible_ids: Vec<NodeId> = list_ids
-                .into_iter()
-                .filter(|&id| {
-                    if let Some(tx) = tx_id {
-                        self.store.get_node_versioned(id, epoch, tx).is_some()
-                    } else {
-                        self.store.get_node_at_epoch(id, epoch).is_some()
-                    }
+            // L'identifiant ne dit pas l'étiquette : `MATCH (n:File) WHERE id(n) = 4` rendait le
+            // nœud 4 même s'il était d'une autre. Un nœud supprimé depuis cette époque a gardé la
+            // sienne.
+            let a_l_etiquette = |label: &String| {
+                (self.store.node_has_label(id, label)).unwrap_or_else(|| {
+                    let noeud = self.store.get_node_at_epoch(id, self.viewing_epoch);
+                    noeud.is_some_and(|noeud| noeud.has_label(label))
                 })
-                .collect();
-
-            let columns = vec![variable];
-
-            // Prédicats restants éventuels (`id(n) IN [...] AND n.age > 30`) :
-            // le membre In reste dans `remaining` (redondant mais correct — le
-            // NodeListOperator a déjà filtré sur la liste).
-            if let Some(remaining) =
-                Self::extract_remaining_after_id(&filter.predicate, &scan_variable)
-            {
-                let variable_columns: HashMap<String, usize> = columns
-                    .iter()
-                    .enumerate()
-                    .map(|(i, name)| (name.clone(), i))
-                    .collect();
-                let filter_expr = self.convert_expression(&remaining)?;
-                let predicate = ExpressionPredicate::new(
-                    filter_expr,
-                    variable_columns,
-                    Arc::clone(&self.store) as Arc<dyn GraphStore>,
-                )
-                .with_transaction_context(self.viewing_epoch, self.transaction_id)
-                .with_session_context(self.session_context.clone());
-                let node_list_op: Box<dyn Operator> =
-                    Box::new(NodeListOperator::new(visible_ids, 2048));
-                let filtered = Box::new(FilterOperator::new(node_list_op, Box::new(predicate)));
-                return Ok(Some((filtered, columns)));
+            };
+            visible && vus.insert(id) && scan.label.as_ref().is_none_or(a_l_etiquette)
+        });
+        let liste = Box::new(NodeListOperator::new(noeuds, 2048));
+        let columns = vec![variable.clone()];
+        if !matches!(
+            predicate,
+            LogicalExpression::Binary {
+                op: BinaryOp::And,
+                ..
             }
-
-            let node_list_op: Box<dyn Operator> =
-                Box::new(NodeListOperator::new(visible_ids, 2048));
-            return Ok(Some((node_list_op, columns)));
+        ) {
+            return Ok(Some((liste, columns)));
         }
-
-        // Try to extract id() range conditions: id(n) < X, id(n) >= X, etc.
-        if let Some((variable, range_ids)) =
-            self.extract_id_range(&filter.predicate, &scan_variable)
-        {
-            // Filter by MVCC visibility
-            let epoch = self.viewing_epoch;
-            let tx_id = self.transaction_id;
-            let visible_ids: Vec<NodeId> = range_ids
-                .into_iter()
-                .filter(|&id| {
-                    if let Some(tx) = tx_id {
-                        self.store.get_node_versioned(id, epoch, tx).is_some()
-                    } else {
-                        self.store.get_node_at_epoch(id, epoch).is_some()
-                    }
-                })
-                .collect();
-
-            let columns = vec![variable];
-            let node_list_op: Box<dyn Operator> =
-                Box::new(NodeListOperator::new(visible_ids, 2048));
-            return Ok(Some((node_list_op, columns)));
-        }
-
-        Ok(None)
+        // Le prédicat est relu en entier : ses autres conjoints peuvent écarter un nœud. Ils
+        // étaient ignorés à côté d'un intervalle (`id(n) < 1000 AND n.age > 30`).
+        let relu = ExpressionPredicate::new(
+            self.convert_expression(predicate)?,
+            HashMap::from([(variable.clone(), 0)]),
+            Arc::clone(&self.store) as Arc<dyn GraphStore>,
+        )
+        .with_transaction_context(self.viewing_epoch, self.transaction_id)
+        .with_session_context(self.session_context.clone());
+        let filtres = Box::new(FilterOperator::new(liste, Box::new(relu)));
+        Ok(Some((filtres, columns)))
     }
 
     /// Extracts `id(variable) = <int_literal>` from a predicate.
     ///
     /// Handles both top-level equality and equality within AND chains.
     /// Returns `(variable_name, NodeId)` if found.
-    fn extract_id_equality(
+    pub(super) fn extract_id_equality(
         predicate: &LogicalExpression,
         target_variable: &str,
     ) -> Option<(String, NodeId)> {
@@ -1829,7 +1456,7 @@ impl super::Planner {
     /// Extracts `id(var) IN [literals]` from a predicate (top-level ou dans
     /// une chaîne AND). Retourne `(variable, ids)` quand le prédicat porte un
     /// membre `In` sur la variable cible.
-    fn extract_id_in_list(
+    pub(super) fn extract_id_in_list(
         predicate: &LogicalExpression,
         target_variable: &str,
     ) -> Option<(String, Vec<NodeId>)> {
@@ -1862,71 +1489,23 @@ impl super::Planner {
         if var != target_variable {
             return None;
         }
-        let LogicalExpression::List(items) = right else {
-            return None;
-        };
+        let valeurs = liste_ecrite(right)?;
         // Garde : une liste démesurée ne doit pas matérialiser un vecteur fou
         // (miroir du plafond de `extract_id_range`).
-        if items.len() > 100_000 {
+        if valeurs.len() > 100_000 {
             return None;
         }
-        let mut ids: Vec<NodeId> = Vec::with_capacity(items.len());
-        for item in items {
-            match item {
-                LogicalExpression::Literal(Value::Int64(id)) if *id >= 0 => {
-                    ids.push(NodeId::new(*id as u64));
-                }
-                _ => return None,
-            }
-        }
+        let ids = valeurs.into_iter().map(|valeur| match valeur {
+            Value::Int64(id) => u64::try_from(*id).ok().map(NodeId::new),
+            _ => None,
+        });
+        let ids: Vec<NodeId> = ids.collect::<Option<_>>()?;
         Some((var.to_string(), ids))
     }
 
     /// Checks if an expression is an id() call on the target variable.
-    #[allow(dead_code)]
     fn is_id_expression(expr: &LogicalExpression, target_variable: &str) -> bool {
         Self::extract_id_variable(expr).is_some_and(|var| var == target_variable)
-    }
-
-    /// Extracts remaining predicates after removing the `id(n) = X` part.
-    fn extract_remaining_after_id(
-        predicate: &LogicalExpression,
-        target_variable: &str,
-    ) -> Option<LogicalExpression> {
-        match predicate {
-            LogicalExpression::Binary {
-                left,
-                op: BinaryOp::And,
-                right,
-            } => {
-                let left_remaining = Self::extract_remaining_after_id(left, target_variable);
-                let right_remaining = Self::extract_remaining_after_id(right, target_variable);
-
-                match (left_remaining, right_remaining) {
-                    (Some(l), Some(r)) => Some(LogicalExpression::Binary {
-                        left: Box::new(l),
-                        op: BinaryOp::And,
-                        right: Box::new(r),
-                    }),
-                    (Some(l), None) => Some(l),
-                    (None, Some(r)) => Some(r),
-                    (None, None) => None,
-                }
-            }
-            LogicalExpression::Binary {
-                left,
-                op: BinaryOp::Eq,
-                right,
-            } => {
-                // If this is the id() = X condition, remove it
-                if Self::match_id_eq_literal(left, right, target_variable).is_some() {
-                    None
-                } else {
-                    Some(predicate.clone())
-                }
-            }
-            _ => Some(predicate.clone()),
-        }
     }
 
     /// Extracts id() range conditions like `id(n) < 1000` or `id(n) >= 0 AND id(n) < 1000`.
@@ -1971,6 +1550,10 @@ impl super::Planner {
         upper: &mut Option<i64>,
         variable: &mut String,
     ) -> bool {
+        // De plusieurs bornes, la plus étroite.
+        let abaisser = |upper: &mut Option<i64>, borne: i64| {
+            *upper = Some(upper.map_or(borne, |avant| avant.min(borne)));
+        };
         match predicate {
             LogicalExpression::Binary {
                 left,
@@ -1993,19 +1576,19 @@ impl super::Planner {
                     *variable = var.to_string();
                     return match op {
                         BinaryOp::Lt => {
-                            *upper = Some(*val);
+                            abaisser(upper, *val);
                             true
                         }
                         BinaryOp::Le => {
-                            *upper = Some(*val + 1);
+                            abaisser(upper, val.saturating_add(1));
                             true
                         }
                         BinaryOp::Gt => {
-                            *lower = *val + 1;
+                            *lower = (*lower).max(val.saturating_add(1));
                             true
                         }
                         BinaryOp::Ge => {
-                            *lower = *val;
+                            *lower = (*lower).max(*val);
                             true
                         }
                         _ => false,
@@ -2018,19 +1601,19 @@ impl super::Planner {
                     *variable = var.to_string();
                     return match op {
                         BinaryOp::Lt => {
-                            *lower = *val + 1;
+                            *lower = (*lower).max(val.saturating_add(1));
                             true
                         }
                         BinaryOp::Le => {
-                            *lower = *val;
+                            *lower = (*lower).max(*val);
                             true
                         }
                         BinaryOp::Gt => {
-                            *upper = Some(*val);
+                            abaisser(upper, *val);
                             true
                         }
                         BinaryOp::Ge => {
-                            *upper = Some(*val + 1);
+                            abaisser(upper, val.saturating_add(1));
                             true
                         }
                         _ => false,
@@ -2068,47 +1651,25 @@ impl super::Planner {
     /// below: no index, no rewrite.
     ///
     /// Bails out (→ generic path) when anything about the shape is not
-    /// certain : non-literal element, NULL in the list (three-valued
-    /// logic), compound predicate, nested scan, unindexed property.
+    /// certain : computed element, NULL in the list (three-valued logic),
+    /// property that the store cannot index.
     pub(super) fn try_plan_filter_with_in_list(
         &self,
         filter: &FilterOp,
     ) -> Result<Option<(Box<dyn Operator>, Vec<String>)>> {
-        let (scan_variable, scan_label) = match filter.input.as_ref() {
-            LogicalOperator::NodeScan(scan) if scan.input.is_none() => {
-                (scan.variable.clone(), scan.label.clone())
-            }
-            _ => return Ok(None),
-        };
-
-        let LogicalExpression::Binary {
-            left,
-            op: BinaryOp::In,
-            right,
-        } = &filter.predicate
-        else {
+        let LogicalOperator::NodeScan(scan) = filter.input.as_ref() else {
             return Ok(None);
         };
-        let LogicalExpression::Property { variable, property } = left.as_ref() else {
+        let mut conjoints = Vec::new();
+        Self::decouper_conjoints(&filter.predicate, &mut conjoints);
+        // Une égalité servie par un index en désigne moins : elle passe avant.
+        let egale = |(nom, _): (String, Value)| self.store.has_property_index(&nom);
+        if (self
+            .extract_equality_conditions(&filter.predicate, &scan.variable)
+            .into_iter())
+        .any(egale)
+        {
             return Ok(None);
-        };
-        if variable != &scan_variable {
-            return Ok(None);
-        }
-        let LogicalExpression::List(items) = right.as_ref() else {
-            return Ok(None);
-        };
-
-        let mut wanted: Vec<Value> = Vec::with_capacity(items.len());
-        for item in items {
-            match item {
-                // A NULL element makes the predicate three-valued for
-                // non-matching rows. UNKNOWN and FALSE both exclude a row
-                // here, but the generic evaluator is the authority on that
-                // — we do not re-derive it.
-                LogicalExpression::Literal(v) if !v.is_null() => wanted.push(v.clone()),
-                _ => return Ok(None),
-            }
         }
 
         // ── Sans index : NE RIEN FAIRE ──
@@ -2117,8 +1678,23 @@ impl super::Planner {
         // propriété nœud par nœud, par symétrie avec la branche NON indexée
         // du chemin d'égalité. Mesuré sur la base `agent` : c'était PLUS
         // LENT que le chemin générique (585 ms contre 499 ms sur `id`).
-        // Sans gain démontré, on rend la main.
-        if !self.store.has_property_index(property) {
+        // Sans gain démontré, on rend la main. Un NULL dans la liste, ou une
+        // valeur qu'aucun index ne sert, aussi : l'évaluateur en juge.
+        let servi = |conjoint: &LogicalExpression| {
+            valeurs_enumerees(conjoint, &scan.variable)
+                .is_some_and(|(property, _)| self.indexee(property, true))
+        };
+        let Some(rang) = conjoints.iter().position(servi) else {
+            return Ok(None);
+        };
+        let choisi = conjoints.remove(rang);
+        let Some((property, wanted)) = valeurs_enumerees(&choisi, &scan.variable) else {
+            return Ok(None);
+        };
+        // `status IN ['active', 'emerging']` désigne la moitié de la base : ceux de l'étiquette
+        // se lisent alors plus vite.
+        let designes = self.combien_enumeres(property, &wanted);
+        if designes.is_some_and(|n| n > self.lignes_du_scan(scan.label.as_deref())) {
             return Ok(None);
         }
 
@@ -2129,7 +1705,8 @@ impl super::Planner {
         // d'égalité utilisait l'index, le mien l'ignorait.
         let mut seen: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
         let mut matching_nodes: Vec<NodeId> = Vec::new();
-        for value in &wanted {
+        let combien_de_valeurs = wanted.len().max(1);
+        for value in wanted {
             for node_id in self.store.find_nodes_by_property(property, value) {
                 if seen.insert(node_id) {
                     matching_nodes.push(node_id);
@@ -2142,8 +1719,17 @@ impl super::Planner {
         // d'éviter (mesuré : 2 000 nœuds → 46 µs, 20 000 → 374 µs, soit
         // toujours linéaire). `node_has_label` teste UN candidat, et il y
         // en a au plus k.
-        if let Some(label) = &scan_label {
+        if let Some(label) = &scan.label {
             matching_nodes.retain(|n| self.store.node_has_label(*n, label).unwrap_or(false));
+        }
+        // La garde du chemin d'égalité, pour chaque valeur : `status IN ['a', 'b']` peut désigner
+        // la moitié des nœuds, qu'un balayage lit plus vite.
+        if trop_de_candidats(
+            matching_nodes.len() / combien_de_valeurs,
+            self.store.node_count(),
+            "OBRAIN_EGALITE_CANDIDATS_MAX",
+        ) {
+            return Ok(None);
         }
 
         // Visibilité MVCC : l'index peut porter des nœuds non visibles à
@@ -2159,9 +1745,94 @@ impl super::Planner {
             matching_nodes.retain(|id| self.store.is_node_visible_at_epoch(*id, epoch));
         }
 
-        let columns = vec![scan_variable];
-        let op: Box<dyn Operator> = Box::new(NodeListOperator::new(matching_nodes, 2048));
-        Ok(Some((op, columns)))
+        let combien = matching_nodes.len() as u128;
+        let liste = Box::new(NodeListOperator::new(matching_nodes, 2048));
+        let Some((op, columns)) =
+            self.croiser_avec_l_entree(scan.input.as_deref(), liste, combien, &scan.variable)?
+        else {
+            return Ok(None);
+        };
+        match Self::recoler_conjoints(conjoints) {
+            None => Ok(Some((op, columns))),
+            Some(reste) => {
+                let reste = self.convert_expression(&reste)?;
+                let op = self.filtrer_par(op, &columns, reste);
+                Ok(Some((op, columns)))
+            }
+        }
+    }
+
+    /// Les nœuds de `liste`, chacun avec chaque ligne de l'entrée du scan qu'elle remplace.
+    /// `None` : l'entrée porte déjà `variable`.
+    fn croiser_avec_l_entree(
+        &self,
+        entree: Option<&LogicalOperator>,
+        liste: Box<dyn Operator>,
+        combien: u128,
+        variable: &str,
+    ) -> Result<Option<(Box<dyn Operator>, Vec<String>)>> {
+        let Some(entree) = entree else {
+            return Ok(Some((liste, vec![variable.to_string()])));
+        };
+        let (operateur, mut colonnes) = self.plan_operator(entree)?;
+        if colonnes.iter().any(|colonne| colonne == variable) {
+            return Ok(None);
+        }
+        // ── LE GARDE, ICI AUSSI (#482, cas M4) ─────────────────────
+        //
+        // Ce chemin planifie son scan imbriqué sans repasser par
+        // `plan_operator` : le garde d'explosion ne le voyait jamais.
+        // Mesuré le 09/12/2026 sur main dba3313d : `MATCH (a:File
+        // {project_id:'q'}), (b:File {project_id:'q'})`, 59 × 60
+        // lignes, n'était pas refusé sous un plafond de 50. Le
+        // produit croise l'entrée avec les k candidats EXACTS
+        // de la liste ; l'entrée vaut sa borne inférieure, exacte quand
+        // c'est un `Filter` matérialisé par ce même chemin.
+        Self::refuser_si_explosion(
+            self.borne_inferieure(entree),
+            combien,
+            "scan imbriqué filtré (produit cartésien)",
+        )?;
+        let mut schema = vec![LogicalType::Any; colonnes.len()];
+        schema.push(LogicalType::Node);
+        colonnes.push(variable.to_string());
+        let croise =
+            NestedLoopJoinOperator::new(operateur, liste, None, PhysicalJoinType::Cross, schema);
+        Ok(Some((Box::new(croise), colonnes)))
+    }
+
+    /// Combien de nœuds l'index désigne pour ces égalités : la plus sélective compte, le magasin
+    /// part d'elle. `None` : il ne sait pas les compter, ou bâtira l'index de l'une d'elles s'il
+    /// est interrogé. Elle peut être la plus sélective.
+    pub(super) fn combien_egaux(&self, egalites: &[(String, Value)], batir: bool) -> Option<u128> {
+        let mut le_moins = None;
+        for (nom, valeur) in egalites {
+            if self.indexee(nom, batir) {
+                let combien = u128::from(self.store.combien_par_index(nom, valeur)?);
+                le_moins = Some(le_moins.map_or(combien, |n: u128| n.min(combien)));
+            }
+        }
+        le_moins
+    }
+
+    /// Combien l'index de `propriete` en désigne pour toutes ces valeurs.
+    pub(super) fn combien_enumeres(&self, propriete: &str, valeurs: &[&Value]) -> Option<u128> {
+        (valeurs.iter())
+            .map(|valeur| self.store.combien_par_index(propriete, valeur))
+            .map(|combien| combien.map(u128::from))
+            .sum()
+    }
+
+    /// L'étiquette porte-t-elle moins de nœuds que l'index n'en désigne pour ces égalités ?
+    pub(super) fn l_etiquette_lit_moins(
+        &self,
+        egalites: &[(String, Value)],
+        label: Option<&str>,
+    ) -> bool {
+        label.is_some_and(|label| {
+            let designes = self.combien_egaux(egalites, true);
+            designes.is_some_and(|n| n > self.lignes_du_scan(Some(label)))
+        })
     }
 
     pub(super) fn try_plan_filter_with_property_index(
@@ -2211,17 +1882,18 @@ impl super::Planner {
         // l'index existe) ; le substrat la compte par propriété et ne
         // construit qu'à la Nième demande (2 par défaut) — la première
         // requête d'un processus jetable balaie comme avant.
-        let has_indexed_condition = conditions.iter().any(|(prop, _)| {
-            self.store.has_property_index(prop) || self.store.peut_indexer_propriete(prop)
-        });
+        let has_indexed_condition = conditions.iter().any(|(prop, _)| self.indexee(prop, true));
+        // `(s:Skill {project_id: $p})` lisait tout le projet pour y trouver vingt compétences.
+        let par_index = has_indexed_condition
+            && !self.l_etiquette_lit_moins(&conditions, scan_label.as_deref());
 
         // Without an index we can still optimize when there's a label constraint:
         // label-first scan + property check avoids DataChunk/expression overhead.
-        if !has_indexed_condition && scan_label.is_none() {
+        if !par_index && scan_label.is_none() {
             return Ok(None);
         }
 
-        let mut matching_nodes = if has_indexed_condition {
+        let mut matching_nodes = if par_index {
             // Use index-based batch lookup
             let conditions_ref: Vec<(&str, Value)> = conditions
                 .iter()
@@ -2270,7 +1942,7 @@ impl super::Planner {
             }
             nodes
         } else {
-            // No index but we have a label: scan label first, then check properties.
+            // No index worth reading, but a label: scan label first, then check properties.
             // This is more efficient than ScanOperator → DataChunk → FilterOperator
             // because it avoids DataChunk materialization and expression evaluation.
             let label = scan_label.as_ref().expect("label checked above");
@@ -2379,44 +2051,15 @@ impl super::Planner {
         // deja liee dans l'input (CALL { WITH var MATCH (var)... }) : on
         // rend la main au chemin generique, exactement comme
         // plan_node_scan le fait pour son propre raccourci.
-        let (node_list_op, columns): (Box<dyn Operator>, Vec<String>) =
-            if let Some(input) = scan_input {
-                let (input_op, mut input_columns) = self.plan_operator(input)?;
-                if input_columns.contains(&scan_variable) {
-                    return Ok(None);
-                }
-                // ── LE GARDE, ICI AUSSI (#482, cas M4) ─────────────────────
-                //
-                // Ce chemin planifie son scan imbriqué sans repasser par
-                // `plan_operator` : le garde d'explosion ne le voyait jamais.
-                // Mesuré le 09/12/2026 sur main dba3313d : `MATCH (a:File
-                // {project_id:'q'}), (b:File {project_id:'q'})`, 59 × 60
-                // lignes, n'était pas refusé sous un plafond de 50. Le
-                // produit croise l'entrée avec les k candidats EXACTS
-                // ci-dessus ; l'entrée vaut sa borne inférieure, exacte quand
-                // c'est un `Filter` matérialisé par ce même chemin.
-                Self::refuser_si_explosion(
-                    self.borne_inferieure(input),
-                    matching_nodes_len,
-                    "scan imbriqué filtré (produit cartésien)",
-                )?;
-                let mut output_schema: Vec<LogicalType> =
-                    input_columns.iter().map(|_| LogicalType::Any).collect();
-                output_schema.push(LogicalType::Node);
-                input_columns.push(scan_variable.clone());
-                (
-                    Box::new(NestedLoopJoinOperator::new(
-                        input_op,
-                        node_list_op,
-                        None,
-                        PhysicalJoinType::Cross,
-                        output_schema,
-                    )),
-                    input_columns,
-                )
-            } else {
-                (node_list_op, vec![scan_variable.clone()])
-            };
+        let Some((node_list_op, columns)) = self.croiser_avec_l_entree(
+            scan_input,
+            node_list_op,
+            matching_nodes_len,
+            &scan_variable,
+        )?
+        else {
+            return Ok(None);
+        };
 
         // Check for remaining predicate parts that weren't pushed down
         // (e.g., range conditions in a compound predicate like `n.name = 'Alix' AND n.age > 30`)
@@ -2660,164 +2303,6 @@ impl super::Planner {
         }
     }
 
-    /// (chantier VOISINAGE-ENTRANT, 2026-09-12) Re-ancre une traversee
-    /// 1-saut sur le noeud CIBLE quand c'est lui qui porte la contrainte
-    /// d'egalite indexee.
-    ///
-    /// Le traducteur ancre TOUJOURS sur la source du motif
-    /// (`translate_path_pattern_with_alias`) : pour
-    /// `MATCH (a)-[r]->(b {qualified_name: 'QN'})`, le plan logique est
-    /// `Filter(b.qn = 'QN', Expand(a->b, NodeScan(a)))` — balayage COMPLET
-    /// des noeuds, expansion de toutes leurs aretes, filtre a la fin.
-    /// Mesure du superviseur sur runtime-dev : 319 572 ms, contre 0,19 ms
-    /// pour la MEME requete dans le sens sortant (facteur ~1,7 million).
-    ///
-    /// La traversee inverse est pourtant NATIVE : `edges_from(b, Incoming)`
-    /// remonte la chaine entrante de b dans le substrat
-    /// (`walk_incoming_chain`), et `ExpandOperator` la sert deja pour la
-    /// syntaxe `(b {qn})<-[r]-(a)`, qui place b en source. Ce qui manquait
-    /// est la REGLE DE PLAN qui symetrise les deux ecritures : reconnaitre
-    ///
-    ///   Filter*(preds, Expand{a->b, 1 saut, input: NodeScan(a) LIBRE})
-    ///
-    /// ou au moins un predicat porte une egalite INDEXEE sur b, et
-    /// re-planifier
-    ///
-    ///   Filter*(preds sur a/r, Expand{b->a, direction INVERSEE,
-    ///                        input: Filter*(preds sur b, NodeScan(b))})
-    ///
-    /// Le `Filter(NodeScan(b))` interne est alors pris en charge par
-    /// `try_plan_filter_with_property_index` : seek indexe, k candidats au
-    /// lieu de N noeuds.
-    ///
-    /// Garde-fous, dans l'ordre des pieges du chantier :
-    /// - UN saut exact (min=1, max=1) sans alias de chemin — inverser un
-    ///   saut variable est un autre chantier ;
-    /// - `NodeScan(a)` LIBRE : sans label, sans input, sans hint. Si a est
-    ///   contraint (piege n3 : deux extremites indexees), la forme ne
-    ///   matche pas et le plan historique — ancre sur a — fait foi. Choix
-    ///   conservateur : sans cardinalites, on ne demenage pas un ancrage
-    ///   qui fonctionne ;
-    /// - la contrainte de b doit etre une egalite sur propriete INDEXEE :
-    ///   sans index, ancrer sur b echangerait un balayage contre un autre ;
-    /// - les predicats referencant a ou r RESTENT au-dessus de l'Expand
-    ///   inverse (piege n2) : un LIMIT au sommet ne coupe qu'apres eux —
-    ///   le meme desarmement que le chantier SCAN, obtenu par la structure
-    ///   et non par un compteur. Le plan reconstruit ne porte AUCUN hint
-    ///   de cap : `LimitOperator` garde seul le contrat de sortie.
-    ///
-    /// L'ordre des colonnes change ([b, r, a] au lieu de [a, r, b]) ; les
-    /// consommateurs resolvent par NOM via le vecteur de colonnes rendu,
-    /// jamais par position.
-    fn try_plan_reancrage_entrant(
-        &self,
-        filter: &FilterOp,
-    ) -> Result<Option<(Box<dyn Operator>, Vec<String>)>> {
-        // 1. Descendre la pile de Filters jusqu'a un Expand, predicats en main.
-        let mut preds: Vec<&LogicalExpression> = vec![&filter.predicate];
-        let mut cursor: &LogicalOperator = filter.input.as_ref();
-        while let LogicalOperator::Filter(f) = cursor {
-            preds.push(&f.predicate);
-            cursor = f.input.as_ref();
-        }
-        let LogicalOperator::Expand(expand) = cursor else {
-            return Ok(None);
-        };
-
-        // 2. La forme : un saut exact, sans alias, source LIBRE et distincte.
-        if expand.min_hops != 1 || expand.max_hops != Some(1) || expand.path_alias.is_some() {
-            return Ok(None);
-        }
-        if expand.from_variable == expand.to_variable {
-            return Ok(None);
-        }
-        let LogicalOperator::NodeScan(scan) = expand.input.as_ref() else {
-            return Ok(None);
-        };
-        if scan.label.is_some()
-            || scan.input.is_some()
-            || scan.pushdown_hint.is_some()
-            || scan.variable != expand.from_variable
-        {
-            return Ok(None);
-        }
-        let cible = &expand.to_variable;
-
-        // 3. Partition des predicats : ceux qui ne referencent QUE b
-        //    descendront sous l'Expand inverse ; tous les autres (a, r,
-        //    melanges, ou sans variable) restent au-dessus.
-        let mut preds_cible: Vec<LogicalExpression> = Vec::new();
-        let mut preds_dessus: Vec<LogicalExpression> = Vec::new();
-        for p in preds {
-            let mut vars = HashSet::new();
-            Self::collect_expression_variables(p, &mut vars);
-            if !vars.is_empty() && vars.iter().all(|v| v == cible) {
-                preds_cible.push(p.clone());
-            } else {
-                preds_dessus.push(p.clone());
-            }
-        }
-
-        // 4. Au moins une egalite INDEXEE sur b — sinon, statu quo.
-        let indexee = preds_cible.iter().any(|p| {
-            self.extract_equality_conditions(p, cible)
-                .iter()
-                .any(|(prop, _)| self.store.has_property_index(prop))
-        });
-        if !indexee {
-            return Ok(None);
-        }
-
-        // 5. Reconstruction, ancree sur b. Les predicats sont re-empiles
-        //    dans leur ordre d'origine (collectes haut->bas, re-poses
-        //    bas->haut).
-        let mut interne = LogicalOperator::NodeScan(NodeScanOp {
-            variable: cible.clone(),
-            label: None,
-            input: None,
-            pushdown_hint: None,
-        });
-        for p in preds_cible.into_iter().rev() {
-            interne = LogicalOperator::Filter(FilterOp {
-                predicate: p,
-                input: Box::new(interne),
-                pushdown_hint: None,
-            });
-        }
-
-        let direction_inverse = match expand.direction {
-            ExpandDirection::Outgoing => ExpandDirection::Incoming,
-            ExpandDirection::Incoming => ExpandDirection::Outgoing,
-            ExpandDirection::Both => ExpandDirection::Both,
-        };
-        let mut plan = LogicalOperator::Expand(ExpandOp {
-            from_variable: cible.clone(),
-            to_variable: expand.from_variable.clone(),
-            edge_variable: expand.edge_variable.clone(),
-            direction: direction_inverse,
-            edge_types: expand.edge_types.clone(),
-            min_hops: 1,
-            max_hops: Some(1),
-            input: Box::new(interne),
-            path_alias: None,
-            path_mode: expand.path_mode,
-        });
-        for p in preds_dessus.into_iter().rev() {
-            plan = LogicalOperator::Filter(FilterOp {
-                predicate: p,
-                input: Box::new(plan),
-                pushdown_hint: None,
-            });
-        }
-
-        // Le plan re-ancre repasse par la planification normale : le
-        // Filter(NodeScan(b)) interne y devient une NodeList indexee, et
-        // l'Expand inverse un ExpandOperator(Incoming) — les deux chemins
-        // existants, simplement recombines.
-        let (op, columns) = self.plan_operator(&plan)?;
-        Ok(Some((op, columns)))
-    }
-
     /// (chantier #95) Planifie une jointure correlee par sonde d'index.
     ///
     /// Reconnait `Filter(pred, NodeScan{var, label, input: Some(outer)})` ou
@@ -2828,6 +2313,10 @@ impl super::Planner {
     /// ligne externe au lieu du produit cartesien
     /// `NestedLoopJoin(Cross, ScanOperator)` — le repli historique
     /// materialisait |externe| x |label| paires puis filtrait par ligne.
+    ///
+    /// Un conjoint `id(var) = expr`, ou `id(var) IN expr`, passe avant : la ligne dit alors quel
+    /// noeud c'est, sans rien chercher (obrain#189). `UNWIND $ids AS i MATCH (n) WHERE id(n) = i`
+    /// relisait tous les noeuds pour chaque identifiant.
     ///
     /// Garde-fous :
     /// - propriete NON indexee et que le substrat ne sait pas (encore)
@@ -2855,18 +2344,26 @@ impl super::Planner {
         };
         let scan_variable = scan.variable.clone();
 
-        let Some((property, key_logical, remaining)) =
-            Self::split_correlated_equality(&filter.predicate, &scan_variable)
-        else {
+        // Avec plusieurs bases, un identifiant n'en designe un noeud que dans la sienne.
+        let une_base = self.session_context.base_registry.is_none();
+        let par_identifiant = une_base
+            .then(|| {
+                Self::separer_la_cle(&filter.predicate, &scan_variable, Self::cle_d_identifiant)
+            })
+            .flatten();
+        let Some((cible, key_logical, remaining)) = par_identifiant.or_else(|| {
+            Self::separer_la_cle(&filter.predicate, &scan_variable, Self::cle_de_propriete)
+        }) else {
             return Ok(None);
         };
 
         // La cle doit etre correlee : au moins une variable, et rien que des
         // variables externes. Un litteral pur (zero variable) appartient au
-        // chemin d'index par litteral.
+        // chemin d'index par litteral. Un identifiant ecrit n'en a pas : celui-la
+        // le sert, une fois par ligne externe.
         let mut key_vars: HashSet<String> = HashSet::new();
         Self::collect_expression_variables(&key_logical, &mut key_vars);
-        if key_vars.is_empty() {
+        if key_vars.is_empty() && matches!(cible, CibleDeSonde::Propriete(_)) {
             return Ok(None);
         }
 
@@ -2880,8 +2377,15 @@ impl super::Planner {
         // après la garde de corrélation ci-dessus : elle compte la demande)
         // laisse le substrat bâtir l'index à la Nième demande, comme pour
         // `try_plan_filter_with_property_index`.
-        if !(self.store.has_property_index(&property)
-            || self.store.peut_indexer_propriete(&property))
+        //
+        // La sonde se rejoue à chaque ligne externe. Dès qu'il y en a plusieurs, relire
+        // l'étiquette pour chacune coûte plus que bâtir l'index une fois : la demande compte
+        // alors double, et la première requête d'un processus n'attend plus la suivante
+        // (2 000 lignes sur 4 000 nœuds : 3,4 s, puis 7 ms).
+        if let CibleDeSonde::Propriete(property) = &cible
+            && !(self.store.has_property_index(property)
+                || self.store.peut_indexer_propriete(property)
+                || (plusieurs_lignes(outer) && self.store.peut_indexer_propriete(property)))
         {
             return Ok(None);
         }
@@ -2918,7 +2422,7 @@ impl super::Planner {
         let join_op: Box<dyn Operator> = Box::new(IndexSeekJoinOperator::new(
             outer_op,
             key_expr,
-            property,
+            cible,
             scan.label.clone(),
             Arc::clone(&self.store) as Arc<dyn GraphStore>,
             self.viewing_epoch,
@@ -2947,72 +2451,93 @@ impl super::Planner {
         Ok(Some((join_op, columns)))
     }
 
-    /// Cherche dans un arbre AND un conjoint `scan_var.prop = expr` (ou son
-    /// symetrique) avec `expr` ne referencant pas `scan_var`.
+    /// Cherche dans un arbre AND un conjoint dont `cle` sait tirer une cle de `scan_variable`.
     ///
-    /// Retourne `(prop, expr, predicat_residuel)` — le residuel est le reste
+    /// Retourne `(cible, expr, predicat_residuel)` — le residuel est le reste
     /// de l'arbre AND, `None` quand le conjoint etait le predicat entier.
-    fn split_correlated_equality(
+    fn separer_la_cle(
         predicate: &LogicalExpression,
         scan_variable: &str,
-    ) -> Option<(String, LogicalExpression, Option<LogicalExpression>)> {
-        match predicate {
+        cle: CleDuConjoint,
+    ) -> Option<(CibleDeSonde, LogicalExpression, Option<LogicalExpression>)> {
+        let LogicalExpression::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } = predicate
+        else {
+            let (cible, expression) = cle(predicate, scan_variable)?;
+            // La cle se lit sur la ligne externe, qui n'a pas encore ce noeud.
+            let mut lues = HashSet::new();
+            Self::collect_expression_variables(expression, &mut lues);
+            return (!lues.contains(scan_variable)).then(|| (cible, expression.clone(), None));
+        };
+        let avec = |reste: Option<LogicalExpression>, autre: &LogicalExpression, avant: bool| {
+            let Some(reste) = reste else {
+                return autre.clone();
+            };
+            let (left, right) = if avant {
+                (reste, autre.clone())
+            } else {
+                (autre.clone(), reste)
+            };
             LogicalExpression::Binary {
-                left,
+                left: Box::new(left),
                 op: BinaryOp::And,
-                right,
-            } => {
-                if let Some((prop, key, rem)) = Self::split_correlated_equality(left, scan_variable)
-                {
-                    let remaining = match rem {
-                        Some(r) => LogicalExpression::Binary {
-                            left: Box::new(r),
-                            op: BinaryOp::And,
-                            right: right.clone(),
-                        },
-                        None => right.as_ref().clone(),
-                    };
-                    return Some((prop, key, Some(remaining)));
-                }
-                if let Some((prop, key, rem)) =
-                    Self::split_correlated_equality(right, scan_variable)
-                {
-                    let remaining = match rem {
-                        Some(r) => LogicalExpression::Binary {
-                            left: left.clone(),
-                            op: BinaryOp::And,
-                            right: Box::new(r),
-                        },
-                        None => left.as_ref().clone(),
-                    };
-                    return Some((prop, key, Some(remaining)));
-                }
-                None
+                right: Box::new(right),
             }
+        };
+        if let Some((cible, trouvee, reste)) = Self::separer_la_cle(left, scan_variable, cle) {
+            return Some((cible, trouvee, Some(avec(reste, right, true))));
+        }
+        let (cible, trouvee, reste) = Self::separer_la_cle(right, scan_variable, cle)?;
+        Some((cible, trouvee, Some(avec(reste, left, false))))
+    }
+
+    /// `scan_variable.p = expr`, ou son symetrique.
+    pub(super) fn cle_de_propriete<'a>(
+        conjoint: &'a LogicalExpression,
+        scan_variable: &str,
+    ) -> Option<(CibleDeSonde, &'a LogicalExpression)> {
+        let LogicalExpression::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } = conjoint
+        else {
+            return None;
+        };
+        [(left, right), (right, left)]
+            .into_iter()
+            .find_map(|(lue, cle)| match &**lue {
+                LogicalExpression::Property { variable, property } if variable == scan_variable => {
+                    Some((CibleDeSonde::Propriete(property.clone()), &**cle))
+                }
+                _ => None,
+            })
+    }
+
+    /// `id(scan_variable) = expr`, son symetrique, ou `id(scan_variable) IN expr`.
+    pub(super) fn cle_d_identifiant<'a>(
+        conjoint: &'a LogicalExpression,
+        scan_variable: &str,
+    ) -> Option<(CibleDeSonde, &'a LogicalExpression)> {
+        let est_lu = |e: &LogicalExpression| Self::is_id_expression(e, scan_variable);
+        match conjoint {
             LogicalExpression::Binary {
                 left,
                 op: BinaryOp::Eq,
                 right,
-            } => {
-                let references_scan_var = |expr: &LogicalExpression| {
-                    let mut vars = HashSet::new();
-                    Self::collect_expression_variables(expr, &mut vars);
-                    vars.contains(scan_variable)
-                };
-                match (left.as_ref(), right.as_ref()) {
-                    (LogicalExpression::Property { variable, property }, other)
-                        if variable == scan_variable && !references_scan_var(other) =>
-                    {
-                        Some((property.clone(), other.clone(), None))
-                    }
-                    (other, LogicalExpression::Property { variable, property })
-                        if variable == scan_variable && !references_scan_var(other) =>
-                    {
-                        Some((property.clone(), other.clone(), None))
-                    }
-                    _ => None,
-                }
-            }
+            } => match (est_lu(left), est_lu(right)) {
+                (true, false) => Some((CibleDeSonde::Identifiant, &**right)),
+                (false, true) => Some((CibleDeSonde::Identifiant, &**left)),
+                _ => None,
+            },
+            LogicalExpression::Binary {
+                left,
+                op: BinaryOp::In,
+                right,
+            } if est_lu(left) => Some((CibleDeSonde::IdentifiantDansUneListe, &**right)),
             _ => None,
         }
     }
@@ -4046,240 +3571,4 @@ fn plafond_materialisation() -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(1024)
     })
-}
-
-/// Réécriture corrélée du sous-motif d'un EXISTS (obrain#189) : la forme acceptée
-/// et CHAQUE repli vers la semi-jointure d'origine.
-#[cfg(test)]
-mod tests_exists_correle {
-    use super::*;
-    use crate::query::plan::{
-        ExpandDirection, ExpandOp, FilterOp, LogicalExpression, LogicalOperator, NodeScanOp,
-        ParameterScanOp,
-    };
-
-    fn externes(noms: &[&str]) -> HashSet<String> {
-        noms.iter().map(|s| (*s).to_string()).collect()
-    }
-
-    fn scan(variable: &str) -> LogicalOperator {
-        LogicalOperator::NodeScan(NodeScanOp {
-            variable: variable.to_string(),
-            label: None,
-            input: None,
-            pushdown_hint: None,
-        })
-    }
-
-    fn expand(from: &str, to: &str, edge: Option<&str>, input: LogicalOperator) -> LogicalOperator {
-        LogicalOperator::Expand(ExpandOp {
-            from_variable: from.to_string(),
-            to_variable: to.to_string(),
-            edge_variable: edge.map(str::to_string),
-            direction: ExpandDirection::Incoming,
-            edge_types: vec!["CONTAINS".to_string()],
-            min_hops: 1,
-            max_hops: Some(2),
-            input: Box::new(input),
-            path_alias: None,
-            path_mode: PathMode::default(),
-        })
-    }
-
-    fn filtre(predicat: LogicalExpression, input: LogicalOperator) -> LogicalOperator {
-        LogicalOperator::Filter(FilterOp {
-            predicate: predicat,
-            input: Box::new(input),
-            pushdown_hint: None,
-        })
-    }
-
-    fn a_label(variable: &str) -> LogicalExpression {
-        LogicalExpression::FunctionCall {
-            name: "hasLabel".to_string(),
-            args: vec![
-                LogicalExpression::Variable(variable.to_string()),
-                LogicalExpression::Literal(Value::String("File".into())),
-            ],
-            distinct: false,
-        }
-    }
-
-    /// Colonnes du `ParameterScan` au pied du plan réécrit.
-    fn colonnes_du_pied(plan: &LogicalOperator) -> Vec<String> {
-        match plan {
-            LogicalOperator::ParameterScan(ParameterScanOp { columns }) => columns.clone(),
-            LogicalOperator::Expand(e) => colonnes_du_pied(&e.input),
-            LogicalOperator::Filter(f) => colonnes_du_pied(&f.input),
-            autre => panic!("pied inattendu : {autre:?}"),
-        }
-    }
-
-    #[test]
-    fn depart_externe_sans_extremite_liee_reste_sur_la_semi_jointure() {
-        // Pas d'extrémité liée : la réécriture refuse (cf. #184, colonnes d'arête).
-        refuse(&expand("n", "x", None, scan("n")), &["n"]);
-    }
-
-    #[test]
-    fn extremite_liee_est_renommee_et_verifiee_par_egalite_d_identifiants() {
-        let sous_plan = expand("n", "p", None, scan("n"));
-        let (plan, params) =
-            super::super::Planner::reecrire_exists_correle(&sous_plan, &externes(&["n", "p"]))
-                .expect("forme couverte");
-        assert_eq!(params, vec!["n".to_string(), "p".to_string()]);
-        assert_eq!(
-            colonnes_du_pied(&plan),
-            vec!["n".to_string(), "p".to_string()]
-        );
-        // `Filter(id(p__ex1) = id(p))` au sommet, jamais `Variable = Variable` (qui
-        // déclencherait l'expansion guidée par la cible, coûteuse depuis un projet).
-        let LogicalOperator::Filter(f) = &plan else {
-            panic!("Filter attendu au sommet : {plan:?}");
-        };
-        let LogicalExpression::Binary { left, op, right } = &f.predicate else {
-            panic!("égalité attendue : {:?}", f.predicate);
-        };
-        assert_eq!(*op, BinaryOp::Eq);
-        for (cote, nom) in [(left, "p__ex1"), (right, "p")] {
-            match cote.as_ref() {
-                LogicalExpression::FunctionCall { name, args, .. } => {
-                    assert_eq!(name, "id");
-                    assert!(matches!(&args[0], LogicalExpression::Variable(v) if v == nom));
-                }
-                autre => panic!("id(...) attendu : {autre:?}"),
-            }
-        }
-        let LogicalOperator::Expand(e) = f.input.as_ref() else {
-            panic!("Expand attendu sous le filtre");
-        };
-        assert_eq!(e.to_variable, "p__ex1");
-    }
-
-    #[test]
-    fn deux_extremites_liees_recoivent_deux_noms_distincts() {
-        // (n)<-[]-(m)<-[]-(p), m et p déjà liés.
-        let sous_plan = expand("m", "p", None, expand("n", "m", None, scan("n")));
-        let (plan, params) =
-            super::super::Planner::reecrire_exists_correle(&sous_plan, &externes(&["n", "m", "p"]))
-                .expect("forme couverte");
-        assert_eq!(params, vec!["n", "m", "p"]);
-        let rendu = format!("{plan:?}");
-        assert!(rendu.contains("m__ex1"), "{rendu}");
-        assert!(rendu.contains("p__ex2"), "{rendu}");
-    }
-
-    #[test]
-    fn un_filtre_sur_la_colonne_vertebrale_est_conserve() {
-        // Extrémité `x` liée : la forme est couverte, le filtre survit à la réécriture.
-        let sous_plan = filtre(a_label("x"), expand("n", "x", None, scan("n")));
-        let (plan, _) =
-            super::super::Planner::reecrire_exists_correle(&sous_plan, &externes(&["n", "x"]))
-                .expect("forme couverte");
-        assert!(matches!(plan, LogicalOperator::Filter(_)));
-    }
-
-    fn difference(a: &str, b: &str) -> LogicalExpression {
-        LogicalExpression::Binary {
-            left: Box::new(LogicalExpression::Variable(a.to_string())),
-            op: BinaryOp::Ne,
-            right: Box::new(LogicalExpression::Variable(b.to_string())),
-        }
-    }
-
-    #[test]
-    fn l_unicite_des_relations_lit_des_variables_d_arete_produites_par_le_motif() {
-        // (n)<-[e0]-(x:File)<-[e1]-(p) : le traducteur pose `Filter(e0 <> e1)` au
-        // sommet (obrain#360). Les variables d'arête sont produites par le motif.
-        let sous_plan = filtre(
-            difference("e0", "e1"),
-            expand(
-                "x",
-                "p",
-                Some("e1"),
-                filtre(a_label("x"), expand("n", "x", Some("e0"), scan("n"))),
-            ),
-        );
-        let (plan, params) =
-            super::super::Planner::reecrire_exists_correle(&sous_plan, &externes(&["n", "p"]))
-                .expect("forme couverte");
-        assert_eq!(params, vec!["n".to_string(), "p".to_string()]);
-        let rendu = format!("{plan:?}");
-        assert!(rendu.contains("e0") && rendu.contains("e1"), "{rendu}");
-    }
-
-    #[test]
-    fn repli_si_le_filtre_lit_une_variable_etrangere_au_motif() {
-        let sous_plan = filtre(
-            difference("e0", "inconnue"),
-            expand("n", "p", Some("e0"), scan("n")),
-        );
-        refuse(&sous_plan, &["n", "p"]);
-    }
-
-    fn refuse(sous_plan: &LogicalOperator, externes_: &[&str]) {
-        assert!(
-            super::super::Planner::reecrire_exists_correle(sous_plan, &externes(externes_))
-                .is_none(),
-            "devait retomber sur la semi-jointure : {sous_plan:?}"
-        );
-    }
-
-    #[test]
-    fn repli_si_le_depart_n_est_pas_externe() {
-        refuse(&expand("n", "x", None, scan("n")), &["autre"]);
-    }
-
-    #[test]
-    fn repli_si_le_depart_porte_un_label() {
-        let mut depart = scan("n");
-        if let LogicalOperator::NodeScan(s) = &mut depart {
-            s.label = Some("File".to_string());
-        }
-        refuse(&expand("n", "x", None, depart), &["n"]);
-    }
-
-    #[test]
-    fn repli_si_le_depart_est_un_scan_chaine() {
-        let mut depart = scan("n");
-        if let LogicalOperator::NodeScan(s) = &mut depart {
-            s.input = Some(Box::new(scan("m")));
-        }
-        refuse(&expand("n", "x", None, depart), &["n"]);
-    }
-
-    #[test]
-    fn repli_sur_un_operateur_hors_colonne_vertebrale() {
-        let hors = LogicalOperator::ParameterScan(ParameterScanOp {
-            columns: vec!["n".to_string()],
-        });
-        refuse(&hors, &["n"]);
-    }
-
-    #[test]
-    fn repli_si_la_variable_d_arete_est_externe() {
-        refuse(&expand("n", "x", Some("r"), scan("n")), &["n", "r"]);
-    }
-
-    #[test]
-    fn repli_si_l_extremite_boucle_sur_le_depart() {
-        refuse(&expand("n", "n", None, scan("n")), &["n"]);
-    }
-
-    #[test]
-    fn repli_si_la_meme_extremite_est_liee_deux_fois() {
-        let sous_plan = expand("p", "p", None, expand("n", "p", None, scan("n")));
-        refuse(&sous_plan, &["n", "p"]);
-    }
-
-    #[test]
-    fn repli_si_un_saut_ne_part_pas_de_la_colonne_vertebrale() {
-        refuse(&expand("ailleurs", "x", None, scan("n")), &["n"]);
-    }
-
-    #[test]
-    fn repli_si_un_filtre_lit_une_variable_etrangere_au_motif() {
-        let sous_plan = filtre(a_label("etranger"), expand("n", "x", None, scan("n")));
-        refuse(&sous_plan, &["n"]);
-    }
 }

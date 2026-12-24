@@ -4,6 +4,7 @@
 //! physical operators that execute against an LPG store.
 
 mod aggregate;
+mod ancrage;
 mod barriere;
 mod expand;
 mod expression;
@@ -139,6 +140,18 @@ pub struct Planner {
     pub(super) marqueur_segment: std::cell::RefCell<Option<String>>,
     /// Voir `LogicalPlan::loops_both_ways`.
     boucles_dans_les_deux_sens: std::cell::Cell<bool>,
+    /// Combien de nœuds porte chaque étiquette demandée par ce plan, et combien en tout.
+    noeuds_par_label: std::cell::RefCell<HashMap<Option<String>, u128>>,
+    /// D'où partent les motifs, d'après `OBRAIN_DEPART`.
+    depart: std::cell::OnceCell<ancrage::Reglage>,
+    /// Ce que désignent les égalités déjà rencontrées dans ce plan.
+    designations: std::cell::RefCell<Vec<ancrage::Designation>>,
+    /// Les sauts, par leur adresse, qu'un filtre en cours de planification ferme sur ce nœud.
+    fermetures: std::cell::RefCell<Vec<(usize, String)>>,
+    /// Les noms frais déjà donnés à un nœud repris de la ligne.
+    noms_frais: std::cell::RefCell<std::collections::HashSet<String>>,
+    /// Le plan est à montrer, pas à jouer.
+    pour_explain: std::cell::Cell<bool>,
     /// When true, each physical operator is wrapped in `ProfiledOperator`.
     profiling: std::cell::Cell<bool>,
     /// Profile entries collected during planning (post-order).
@@ -231,6 +244,12 @@ impl Planner {
             restriction_scan: std::cell::RefCell::new(None),
             marqueur_segment: std::cell::RefCell::new(None),
             limit_scan_cap: std::cell::RefCell::new(None),
+            noeuds_par_label: std::cell::RefCell::default(),
+            depart: std::cell::OnceCell::new(),
+            designations: std::cell::RefCell::default(),
+            fermetures: std::cell::RefCell::default(),
+            noms_frais: std::cell::RefCell::default(),
+            pour_explain: std::cell::Cell::new(false),
             boucles_dans_les_deux_sens: std::cell::Cell::new(false),
             profiling: std::cell::Cell::new(false),
             profile_entries: std::cell::RefCell::new(Vec::new()),
@@ -303,6 +322,12 @@ impl Planner {
             restriction_scan: std::cell::RefCell::new(None),
             marqueur_segment: std::cell::RefCell::new(None),
             limit_scan_cap: std::cell::RefCell::new(None),
+            noeuds_par_label: std::cell::RefCell::default(),
+            depart: std::cell::OnceCell::new(),
+            designations: std::cell::RefCell::default(),
+            fermetures: std::cell::RefCell::default(),
+            noms_frais: std::cell::RefCell::default(),
+            pour_explain: std::cell::Cell::new(false),
             boucles_dans_les_deux_sens: std::cell::Cell::new(false),
             profiling: std::cell::Cell::new(false),
             profile_entries: std::cell::RefCell::new(Vec::new()),
@@ -485,9 +510,7 @@ impl Planner {
                 // (obrain#189) Une expansion nommee (chemin de motif) n'entre
                 // jamais dans une chaine factorisee : elle porte son propre
                 // chemin, que la chaine ignore.
-                let is_single_hop = expand.min_hops == 1
-                    && expand.max_hops == Some(1)
-                    && expand.path_alias.is_none();
+                let is_single_hop = expand.une_seule_relation() && expand.path_alias.is_none();
 
                 if is_single_hop {
                     if let LogicalOperator::Expand(inner) = expand.input.as_ref()
@@ -516,8 +539,7 @@ impl Planner {
 
         while let LogicalOperator::Expand(expand) = current {
             // (obrain#189) Une expansion nommee n'appartient pas a la chaine.
-            let is_single_hop =
-                expand.min_hops == 1 && expand.max_hops == Some(1) && expand.path_alias.is_none();
+            let is_single_hop = expand.une_seule_relation() && expand.path_alias.is_none();
             if !is_single_hop {
                 break;
             }
@@ -570,7 +592,9 @@ impl Planner {
     /// jointure à droite vide ne tire pas sa gauche, donc personne d'autre ne
     /// le ferait (#516).
     fn planifier_racine(&self, plan: &LogicalPlan) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let racine = &plan.root;
+        // Avant tout le reste : ce qui suit lit le plan pour décider.
+        let reancre = self.partir_des_noeuds_fixes(&plan.root);
+        let racine = reancre.as_ref().unwrap_or(&plan.root);
         self.boucles_dans_les_deux_sens.set(plan.loops_both_ways);
         self.ecritures_en_attente.borrow_mut().clear();
         self.arret_possible_au_dessus.set(false);
@@ -593,6 +617,17 @@ impl Planner {
             ),
             columns,
         ))
+    }
+
+    /// Le plan que [`plan`](Self::plan) jouera, pour `EXPLAIN` : ses motifs partent d'où ils
+    /// partiront.
+    #[must_use]
+    pub(crate) fn tel_que_joue(&self, mut plan: LogicalPlan) -> LogicalPlan {
+        self.pour_explain.set(true);
+        if let Some(racine) = self.partir_des_noeuds_fixes(&plan.root) {
+            plan.root = racine;
+        }
+        plan
     }
 
     /// Plans a logical plan into a physical operator.
@@ -1710,6 +1745,7 @@ mod tests {
                 edge_types: vec!["KNOWS".to_string()],
                 min_hops: 1,
                 max_hops: Some(1),
+                repeated: false,
                 input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                     variable: "a".to_string(),
                     label: Some("Person".to_string()),
@@ -1718,6 +1754,7 @@ mod tests {
                 })),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             })),
         }));
 
@@ -1757,6 +1794,7 @@ mod tests {
                 edge_types: vec!["KNOWS".to_string()],
                 min_hops: 1,
                 max_hops: Some(1),
+                repeated: false,
                 input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                     variable: "a".to_string(),
                     label: None,
@@ -1765,6 +1803,7 @@ mod tests {
                 })),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             })),
         }));
 
@@ -2545,6 +2584,7 @@ mod tests {
                 edge_types: vec!["KNOWS".to_string()],
                 min_hops: 1,
                 max_hops: Some(1),
+                repeated: false,
                 input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                     variable: "a".to_string(),
                     label: None,
@@ -2553,6 +2593,7 @@ mod tests {
                 })),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             })),
         }));
 
@@ -2798,6 +2839,7 @@ mod tests {
                 edge_types: vec!["KNOWS".to_string()],
                 min_hops: 1,
                 max_hops: Some(3),
+                repeated: false,
                 input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                     variable: "a".to_string(),
                     label: None,
@@ -2806,6 +2848,7 @@ mod tests {
                 })),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             })),
         }));
 
@@ -2840,6 +2883,7 @@ mod tests {
                 edge_types: vec!["KNOWS".to_string()],
                 min_hops: 1,
                 max_hops: Some(3),
+                repeated: false,
                 input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                     variable: "a".to_string(),
                     label: None,
@@ -2848,6 +2892,7 @@ mod tests {
                 })),
                 path_alias: Some("p".to_string()),
                 path_mode: PathMode::Walk,
+                backwards: false,
             })),
         }));
 
@@ -2883,6 +2928,7 @@ mod tests {
                 edge_types: vec!["KNOWS".to_string()],
                 min_hops: 1,
                 max_hops: Some(1),
+                repeated: false,
                 input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                     variable: "a".to_string(),
                     label: None,
@@ -2891,6 +2937,7 @@ mod tests {
                 })),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             })),
         }));
 
@@ -2925,6 +2972,7 @@ mod tests {
                 edge_types: vec!["KNOWS".to_string()],
                 min_hops: 1,
                 max_hops: Some(1),
+                repeated: false,
                 input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                     variable: "a".to_string(),
                     label: None,
@@ -2933,6 +2981,7 @@ mod tests {
                 })),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             })),
         }));
 
@@ -2990,6 +3039,7 @@ mod tests {
                 edge_types: vec![],
                 min_hops: 1,
                 max_hops: Some(1),
+                repeated: false,
                 input: Box::new(LogicalOperator::Expand(ExpandOp {
                     from_variable: "a".to_string(),
                     to_variable: "b".to_string(),
@@ -2998,6 +3048,7 @@ mod tests {
                     edge_types: vec![],
                     min_hops: 1,
                     max_hops: Some(1),
+                    repeated: false,
                     input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                         variable: "a".to_string(),
                         label: None,
@@ -3006,8 +3057,11 @@ mod tests {
                     })),
                     path_alias: None,
                     path_mode: PathMode::Walk,
+                    backwards: false,
                 })),
                 path_alias: None,
+
+                backwards: false,
                 path_mode: PathMode::Walk,
             })),
         }));

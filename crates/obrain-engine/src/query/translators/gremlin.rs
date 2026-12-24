@@ -517,9 +517,11 @@ impl GremlinTranslator {
                     edge_types: vec![],
                     min_hops: 1,
                     max_hops: Some(1),
+                    repeated: false,
                     input: Box::new(plan),
                     path_alias: None,
                     path_mode: PathMode::Walk,
+                    backwards: false,
                 });
 
                 // Filter by edge IDs if specified
@@ -570,9 +572,11 @@ impl GremlinTranslator {
                     edge_types,
                     min_hops: 1,
                     max_hops: Some(1),
+                    repeated: false,
                     input: Box::new(input),
                     path_alias: None,
                     path_mode: PathMode::Walk,
+                    backwards: false,
                 });
                 Ok((plan, Some(target_var)))
             }
@@ -587,9 +591,11 @@ impl GremlinTranslator {
                     edge_types,
                     min_hops: 1,
                     max_hops: Some(1),
+                    repeated: false,
                     input: Box::new(input),
                     path_alias: None,
                     path_mode: PathMode::Walk,
+                    backwards: false,
                 });
                 Ok((plan, Some(target_var)))
             }
@@ -604,9 +610,11 @@ impl GremlinTranslator {
                     edge_types,
                     min_hops: 1,
                     max_hops: Some(1),
+                    repeated: false,
                     input: Box::new(input),
                     path_alias: None,
                     path_mode: PathMode::Walk,
+                    backwards: false,
                 });
                 Ok((plan, Some(target_var)))
             }
@@ -622,9 +630,11 @@ impl GremlinTranslator {
                     edge_types,
                     min_hops: 1,
                     max_hops: Some(1),
+                    repeated: false,
                     input: Box::new(input),
                     path_alias: None,
                     path_mode: PathMode::Walk,
+                    backwards: false,
                 });
                 Ok((plan, Some(edge_var)))
             }
@@ -640,9 +650,11 @@ impl GremlinTranslator {
                     edge_types,
                     min_hops: 1,
                     max_hops: Some(1),
+                    repeated: false,
                     input: Box::new(input),
                     path_alias: None,
                     path_mode: PathMode::Walk,
+                    backwards: false,
                 });
                 Ok((plan, Some(edge_var)))
             }
@@ -658,9 +670,11 @@ impl GremlinTranslator {
                     edge_types,
                     min_hops: 1,
                     max_hops: Some(1),
+                    repeated: false,
                     input: Box::new(input),
                     path_alias: None,
                     path_mode: PathMode::Walk,
+                    backwards: false,
                 });
                 Ok((plan, Some(edge_var)))
             }
@@ -1753,6 +1767,7 @@ impl GremlinTranslator {
                         edge_types,
                         min_hops: 1,
                         max_hops: Some(1),
+                        repeated: false,
                         input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                             variable: current_var.to_string(),
                             label: None,
@@ -1761,6 +1776,7 @@ impl GremlinTranslator {
                         })),
                         path_alias: None,
                         path_mode: PathMode::Walk,
+                        backwards: false,
                     });
                     predicates.push(LogicalExpression::ExistsSubquery(Box::new(expand)));
                 }

@@ -510,6 +510,23 @@ pub trait GraphStore: Send + Sync {
             .map(|ls| ls.iter().any(|l| l.as_str() == label))
     }
 
+    /// Returns whether the node carries AT LEAST ONE of `labels`. `None` when the node
+    /// does not exist.
+    ///
+    /// C'est ce que demande `WHERE n:A OR n:B OR n:C`, une fois par ligne. La version par
+    /// défaut pose la question étiquette par étiquette ; un magasin qui garde les
+    /// étiquettes d'un nœud dans son enregistrement le lit une seule fois.
+    ///
+    /// `labels` est supposée non vide : vide, la version par défaut rend `Some(false)` sans
+    /// consulter le nœud.
+    fn node_has_any_label(&self, id: NodeId, labels: &[&str]) -> Option<bool> {
+        let mut une = false;
+        for label in labels {
+            une |= self.node_has_label(id, label)?;
+        }
+        Some(une)
+    }
+
     // --- Filtered search ---
 
     /// Finds all nodes with a specific property value. Uses indexes when available.
@@ -642,6 +659,15 @@ pub trait GraphStore: Send + Sync {
     /// construire un index qu'elle n'a pas.
     fn peut_indexer_propriete(&self, _propriete: &str) -> bool {
         false
+    }
+
+    /// Combien de nœuds, au plus, l'index de `property` désigne pour `value`, sans les lire.
+    /// `None` : il n'est pas prêt, ou ne sait pas chercher cette valeur.
+    ///
+    /// Tout un projet porte le même `project_id`. Demander ses nœuds pour savoir s'ils sont
+    /// nombreux coûtait plus que la requête.
+    fn combien_par_index(&self, _property: &str, _value: &Value) -> Option<u64> {
+        None
     }
 
     /// Les nœuds qui satisfont un prédicat TEXTE, quand l'implémentation sait y
@@ -935,6 +961,14 @@ pub trait GraphStore: Send + Sync {
     /// would re-walk every edge once per type.
     fn edge_counts_by_type(&self) -> Option<std::collections::HashMap<String, usize>> {
         None
+    }
+
+    /// The count of [`edge_counts_by_type`](Self::edge_counts_by_type) for one type. A planner
+    /// asks it for every pattern it weighs: a store that keeps counters answers without
+    /// building the map.
+    fn edge_count_by_type(&self, edge_type: &str) -> Option<usize> {
+        let comptes = self.edge_counts_by_type()?;
+        Some(comptes.get(edge_type).copied().unwrap_or(0))
     }
 
     /// Comptes par type d'arête **tels que le PARCOURS générique les voit** —

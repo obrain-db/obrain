@@ -14,6 +14,7 @@ use obrain_common::types::{
 use regex::Regex;
 #[cfg(all(feature = "regex-lite", not(feature = "regex")))]
 use regex_lite::Regex;
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -370,6 +371,154 @@ enum ReponsePre {
     Absente,
     /// Rien d'exploitable : le prédicat suit la route scalaire, inchangée.
     Inconnue,
+}
+
+/// Les réglages que ce module lit dans l'environnement, lus une fois par processus.
+///
+/// Chaque prédicat construit les relisait : seize `getenv` pour une lecture ponctuelle de huit
+/// filtres, 3 % de ses instructions. Ce sont des interrupteurs posés au lancement.
+mod reglages {
+    use std::sync::OnceLock;
+
+    /// `OBRAIN_VERDICTS_TEXTE=0` coupe la voie des verdicts.
+    pub(super) fn verdicts_texte() -> bool {
+        static LU: OnceLock<bool> = OnceLock::new();
+        *LU.get_or_init(|| std::env::var("OBRAIN_VERDICTS_TEXTE").map_or(true, |v| v != "0"))
+    }
+
+    /// `OBRAIN_FILTRE_TRACE` : compter le chemin de lecture des cellules.
+    pub(super) fn trace() -> bool {
+        static LU: OnceLock<bool> = OnceLock::new();
+        *LU.get_or_init(|| std::env::var_os("OBRAIN_FILTRE_TRACE").is_some())
+    }
+
+    /// `OBRAIN_ETIQUETTES_GROUPEES=0` laisse `n:A OR n:B` s'évaluer étiquette par
+    /// étiquette. Sert à comparer les deux voies dans le même binaire.
+    pub(super) fn etiquettes_groupees() -> bool {
+        static LU: OnceLock<bool> = OnceLock::new();
+        *LU.get_or_init(|| std::env::var("OBRAIN_ETIQUETTES_GROUPEES").map_or(true, |v| v != "0"))
+    }
+}
+
+thread_local! {
+    /// (obrain#189) Questions d'étiquettes que les prédicats de CE fil ont posées au
+    /// magasin. Observabilité des tests : trois lectures par ligne là où une suffit se
+    /// voient ici, pas seulement au chronomètre.
+    static LECTURES_D_ETIQUETTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Questions d'étiquettes posées au magasin par les prédicats de ce fil depuis sa création
+/// (compteur monotone ; comparer deux lectures).
+pub fn lectures_d_etiquettes() -> u64 {
+    LECTURES_D_ETIQUETTES.with(std::cell::Cell::get)
+}
+
+fn noter_une_lecture_d_etiquettes() {
+    LECTURES_D_ETIQUETTES.with(|c| c.set(c.get() + 1));
+}
+
+/// Nom de la fonction interne qui remplace `hasLabel(n, 'A') OR hasLabel(n, 'B') OR …` :
+/// le nœud, puis ses étiquettes. Le caractère de contrôle le garde hors de portée d'une
+/// requête.
+const UNE_DES_ETIQUETTES: &str = "\u{1}uneDesEtiquettes";
+
+/// Au-delà, la disjonction reste telle qu'écrite (les noms tiennent dans un tableau fixe).
+const ETIQUETTES_GROUPEES_MAX: usize = 8;
+
+/// `hasLabel(variable, 'Étiquette')`, tel que l'écrivent les traducteurs.
+fn test_d_etiquette(expr: &FilterExpression) -> Option<(&str, &FilterExpression)> {
+    let FilterExpression::FunctionCall { name, args } = expr else {
+        return None;
+    };
+    match args.as_slice() {
+        [FilterExpression::Variable(variable), etiquette]
+            if name == "hasLabel"
+                && matches!(etiquette, FilterExpression::Literal(Value::String(_))) =>
+        {
+            Some((variable.as_str(), etiquette))
+        }
+        _ => None,
+    }
+}
+
+/// Les feuilles d'un arbre de `OR` dont TOUTES sont des tests d'étiquette sur la même
+/// variable. `false` dès qu'une feuille est autre chose.
+fn feuilles_d_etiquettes<'e>(
+    expr: &'e FilterExpression,
+    variable: &mut Option<&'e str>,
+    etiquettes: &mut Vec<&'e FilterExpression>,
+) -> bool {
+    if let FilterExpression::Binary {
+        left,
+        op: BinaryFilterOp::Or,
+        right,
+    } = expr
+    {
+        return feuilles_d_etiquettes(left, variable, etiquettes)
+            && feuilles_d_etiquettes(right, variable, etiquettes);
+    }
+    let Some((nom, etiquette)) = test_d_etiquette(expr) else {
+        return false;
+    };
+    if variable.is_some_and(|deja| deja != nom) {
+        return false;
+    }
+    *variable = Some(nom);
+    etiquettes.push(etiquette);
+    true
+}
+
+/// Remplace chaque disjonction de tests d'étiquette sur un même nœud par UN appel qui
+/// lit le nœud une fois (voir [`ExpressionPredicate::a_une_des_etiquettes`]).
+///
+/// Seule l'ossature booléenne est parcourue (`AND`, `OR`, `XOR`, `NOT`) : c'est là que
+/// les traducteurs posent `n:A OR n:B`. La valeur rendue est celle de la disjonction
+/// d'origine, ligne pour ligne : vrai si une étiquette est portée, faux si aucune ne
+/// l'est, NULL si le nœud ne se lit pas.
+fn regrouper_les_etiquettes(expr: FilterExpression) -> FilterExpression {
+    match expr {
+        FilterExpression::Binary {
+            left,
+            op: BinaryFilterOp::Or,
+            right,
+        } => {
+            let (mut variable, mut etiquettes) = (None, Vec::new());
+            if feuilles_d_etiquettes(&left, &mut variable, &mut etiquettes)
+                && feuilles_d_etiquettes(&right, &mut variable, &mut etiquettes)
+                && etiquettes.len() <= ETIQUETTES_GROUPEES_MAX
+                && let Some(variable) = variable
+            {
+                let mut args = vec![FilterExpression::Variable(variable.to_string())];
+                args.extend(etiquettes.into_iter().cloned());
+                return FilterExpression::FunctionCall {
+                    name: UNE_DES_ETIQUETTES.to_string(),
+                    args,
+                };
+            }
+            FilterExpression::Binary {
+                left: Box::new(regrouper_les_etiquettes(*left)),
+                op: BinaryFilterOp::Or,
+                right: Box::new(regrouper_les_etiquettes(*right)),
+            }
+        }
+        FilterExpression::Binary { left, op, right }
+            if matches!(op, BinaryFilterOp::And | BinaryFilterOp::Xor) =>
+        {
+            FilterExpression::Binary {
+                left: Box::new(regrouper_les_etiquettes(*left)),
+                op,
+                right: Box::new(regrouper_les_etiquettes(*right)),
+            }
+        }
+        FilterExpression::Unary {
+            op: UnaryFilterOp::Not,
+            operand,
+        } => FilterExpression::Unary {
+            op: UnaryFilterOp::Not,
+            operand: Box::new(regrouper_les_etiquettes(*operand)),
+        },
+        autre => autre,
+    }
 }
 
 /// Trace opt-in du chemin de lecture des cellules (`OBRAIN_FILTRE_TRACE=1`).
@@ -1211,8 +1360,13 @@ impl ExpressionPredicate {
         // prouver que les lignes rendues sont IDENTIQUES avec et sans cette voie
         // (mêmes résultats, pas seulement mêmes tests) ; la seconde est de
         // mesurer les deux dans le MÊME binaire, donc sous la même charge.
+        let expression = if reglages::etiquettes_groupees() {
+            regrouper_les_etiquettes(expression)
+        } else {
+            expression
+        };
         let mut predicats: Vec<(String, String, BinaryFilterOp, String)> = Vec::new();
-        if std::env::var("OBRAIN_VERDICTS_TEXTE").map_or(true, |v| v != "0") {
+        if reglages::verdicts_texte() {
             collecte_predicats_texte(&expression, &mut predicats);
         }
         let mut occurrences: Vec<(String, String, usize, usize)> = Vec::new();
@@ -1247,10 +1401,7 @@ impl ExpressionPredicate {
                 actif: true,
             })
             .collect();
-        trace_filtre::ACTIVE.store(
-            std::env::var_os("OBRAIN_FILTRE_TRACE").is_some(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        trace_filtre::ACTIVE.store(reglages::trace(), std::sync::atomic::Ordering::Relaxed);
         Self {
             expression,
             variable_columns,
@@ -1314,7 +1465,7 @@ impl ExpressionPredicate {
     /// risque de cycle : le store ne rappelle JAMAIS un prédicat, et un prédicat
     /// n'appartient qu'à un opérateur, lui-même tenu par un seul fil.
     fn pre_extraire_chunk(&self, chunk: &DataChunk) {
-        let trace = std::env::var_os("OBRAIN_FILTRE_TRACE").is_some();
+        let trace = reglages::trace();
         self.pre_extraire_verdicts(chunk);
         let debut = web_time::Instant::now();
         let mut entrees = self.props_chunk.lock().unwrap_or_else(|e| e.into_inner());
@@ -3488,6 +3639,157 @@ impl ExpressionPredicate {
         self.eval_expr(expr, chunk, row)
     }
 
+    /// `hasLabel(nœud, étiquette)` : ce que deviennent `n:A` et `WHERE n:A OR n:B`. Évalué à
+    /// chaque ligne, souvent plusieurs fois : appelé sans passer par le nom de la fonction.
+    fn a_l_etiquette(
+        &self,
+        args: &[FilterExpression],
+        chunk: &DataChunk,
+        row: usize,
+    ) -> Option<Value> {
+        // hasLabel(node, label) - checks if a node has a specific label
+        if args.len() != 2 {
+            return None;
+        }
+        // First arg is the node variable
+        let node_id = if let FilterExpression::Variable(var) = &args[0] {
+            let col_idx = *self.variable_columns.get(var)?;
+            let col = chunk.column(col_idx)?;
+            match col.get_node_id(row) {
+                Some(id) => id,
+                None => {
+                    // Aretes inter-bases (V2) : noeud DISTANT
+                    // materialise en Map — ses labels voyagent dans
+                    // `_labels`, son store n'est pas ici.
+                    if let Some(Value::Map(map)) = col.get_value(row)
+                        && let Some(Value::List(labels)) = map.get(&PropertyKey::new("_labels"))
+                    {
+                        let Value::String(label) = self.eval_expr(&args[1], chunk, row)? else {
+                            return None;
+                        };
+                        return Some(Value::Bool(labels.iter().any(
+                            |l| matches!(l, Value::String(s) if s.as_str() == label.as_str()),
+                        )));
+                    }
+                    return None;
+                }
+            }
+        } else {
+            return None;
+        };
+        // Second arg is the label to check
+        let Value::String(label) = self.eval_expr(&args[1], chunk, row)? else {
+            return None;
+        };
+        // Check if the node has this label.
+        //
+        // T12 label pushdown : `hasLabel()` is what label predicates
+        // (`WHERE s:Function OR s:Struct …`) compile to. Resolving
+        // the FULL node here bulk-hydrates every property (85 on PO
+        // File nodes) to test one bit — measured 21.7 s on
+        // list_project_symbols. Route through the store's O(1)
+        // label read instead; keep the versioned resolve for MVCC.
+        // Fast path FIRST, regardless of epoch context — mirrors the
+        // `Property` access pattern above (T17k): sessions always set
+        // viewing_epoch = Some(EpochId(0)) as the read-only baseline,
+        // so gating the fast path on `viewing_epoch.is_none()` means
+        // it never fires in a real session and every hasLabel
+        // bulk-hydrates the node. Fall back to the versioned resolve
+        // only when the scalar path misses (historical reads).
+        noter_une_lecture_d_etiquettes();
+        if let Some(b) = self.store.node_has_label(node_id, label.as_str()) {
+            return Some(Value::Bool(b));
+        }
+        if self.viewing_epoch.is_some()
+            && let Some(node) = self.resolve_node(node_id)
+        {
+            let has_label = node.labels.iter().any(|l| l.as_str() == label.as_str());
+            return Some(Value::Bool(has_label));
+        }
+        None
+    }
+
+    /// `n:A OR n:B OR …` sur un même nœud, regroupé par [`regrouper_les_etiquettes`] :
+    /// `args` porte la variable puis les étiquettes.
+    ///
+    /// Le nœud est lu UNE fois, pour toutes ses étiquettes, là où la disjonction le lisait
+    /// une fois par étiquette et pour chaque ligne (aucun court-circuit : la table de vérité
+    /// à trois valeurs évalue ses deux côtés).
+    ///
+    /// La valeur est celle de la disjonction : `true` si une étiquette est portée, `false`
+    /// si aucune ne l'est, NULL si le nœud ne se lit pas. Les tests d'un même nœud se lisent
+    /// tous ou ne se lisent pas : il n'y a pas de cas mêlé.
+    fn a_une_des_etiquettes(
+        &self,
+        args: &[FilterExpression],
+        chunk: &DataChunk,
+        row: usize,
+    ) -> Option<Value> {
+        let (variable, etiquettes) = args.split_first()?;
+        let noeud = match variable {
+            FilterExpression::Variable(var) => (self.variable_columns.get(var))
+                .and_then(|&col| chunk.column(col))
+                .and_then(|col| col.get_node_id(row)),
+            _ => None,
+        };
+        let Some(noeud) = noeud else {
+            // Pas un identifiant de nœud : valeur absente, ou nœud d'une autre base porté
+            // en carte avec ses étiquettes. Le test étiquette par étiquette sait les deux.
+            return Some(self.une_des_etiquettes_une_a_une(variable, etiquettes, chunk, row));
+        };
+        let mut noms = [""; ETIQUETTES_GROUPEES_MAX];
+        let mut n = 0;
+        for etiquette in etiquettes {
+            let FilterExpression::Literal(Value::String(nom)) = etiquette else {
+                return Some(self.une_des_etiquettes_une_a_une(variable, etiquettes, chunk, row));
+            };
+            let Some(place) = noms.get_mut(n) else {
+                return Some(self.une_des_etiquettes_une_a_une(variable, etiquettes, chunk, row));
+            };
+            *place = nom.as_str();
+            n += 1;
+        }
+        noter_une_lecture_d_etiquettes();
+        if let Some(b) = self.store.node_has_any_label(noeud, &noms[..n]) {
+            return Some(Value::Bool(b));
+        }
+        // Lecture historique : même repli que pour une étiquette seule.
+        if self.viewing_epoch.is_some()
+            && let Some(node) = self.resolve_node(noeud)
+        {
+            let une = (node.labels.iter()).any(|l| noms[..n].contains(&l.as_str()));
+            return Some(Value::Bool(une));
+        }
+        Some(Value::Null)
+    }
+
+    /// La disjonction d'origine, une étiquette après l'autre, avec sa table de vérité.
+    fn une_des_etiquettes_une_a_une(
+        &self,
+        variable: &FilterExpression,
+        etiquettes: &[FilterExpression],
+        chunk: &DataChunk,
+        row: usize,
+    ) -> Value {
+        let mut toutes_lues = true;
+        for etiquette in etiquettes {
+            let paire = [variable.clone(), etiquette.clone()];
+            match self
+                .a_l_etiquette(&paire, chunk, row)
+                .and_then(|v| v.as_bool())
+            {
+                Some(true) => return Value::Bool(true),
+                Some(false) => {}
+                None => toutes_lues = false,
+            }
+        }
+        if toutes_lues {
+            Value::Bool(false)
+        } else {
+            Value::Null
+        }
+    }
+
     fn eval_function(
         &self,
         name: &str,
@@ -3495,7 +3797,26 @@ impl ExpressionPredicate {
         chunk: &DataChunk,
         row: usize,
     ) -> Option<Value> {
-        match name.to_lowercase().as_str() {
+        // Le test d'étiquette, de loin le plus appelé, sous le nom que lui donnent les
+        // traducteurs.
+        if name == "hasLabel" {
+            return self.a_l_etiquette(args, chunk, row);
+        }
+        if name == UNE_DES_ETIQUETTES {
+            return self.a_une_des_etiquettes(args, chunk, row);
+        }
+        // Le nom en minuscules, sans allocation : il était alloué à chaque appel, donc à chaque
+        // ligne, et pesait plus que le test d'étiquette qu'il précède (obrain#189).
+        let mut tampon = [0u8; 48];
+        let minuscules = match tampon.get_mut(..name.len()) {
+            Some(copie) if name.is_ascii() => {
+                copie.copy_from_slice(name.as_bytes());
+                copie.make_ascii_lowercase();
+                std::str::from_utf8(copie).map_or(Cow::Borrowed(name), Cow::Borrowed)
+            }
+            _ => Cow::Owned(name.to_lowercase()),
+        };
+        match &*minuscules {
             "id" => {
                 if args.len() != 1 {
                     return None;
@@ -3704,69 +4025,7 @@ impl ExpressionPredicate {
                     _ => None,
                 }
             }
-            "haslabel" => {
-                // hasLabel(node, label) - checks if a node has a specific label
-                if args.len() != 2 {
-                    return None;
-                }
-                // First arg is the node variable
-                let node_id = if let FilterExpression::Variable(var) = &args[0] {
-                    let col_idx = *self.variable_columns.get(var)?;
-                    let col = chunk.column(col_idx)?;
-                    match col.get_node_id(row) {
-                        Some(id) => id,
-                        None => {
-                            // Aretes inter-bases (V2) : noeud DISTANT
-                            // materialise en Map — ses labels voyagent dans
-                            // `_labels`, son store n'est pas ici.
-                            if let Some(Value::Map(map)) = col.get_value(row)
-                                && let Some(Value::List(labels)) =
-                                    map.get(&PropertyKey::new("_labels"))
-                            {
-                                let Value::String(label) = self.eval_expr(&args[1], chunk, row)?
-                                else {
-                                    return None;
-                                };
-                                return Some(Value::Bool(labels.iter().any(|l| {
-                                    matches!(l, Value::String(s) if s.as_str() == label.as_str())
-                                })));
-                            }
-                            return None;
-                        }
-                    }
-                } else {
-                    return None;
-                };
-                // Second arg is the label to check
-                let Value::String(label) = self.eval_expr(&args[1], chunk, row)? else {
-                    return None;
-                };
-                // Check if the node has this label.
-                //
-                // T12 label pushdown : `hasLabel()` is what label predicates
-                // (`WHERE s:Function OR s:Struct …`) compile to. Resolving
-                // the FULL node here bulk-hydrates every property (85 on PO
-                // File nodes) to test one bit — measured 21.7 s on
-                // list_project_symbols. Route through the store's O(1)
-                // label read instead; keep the versioned resolve for MVCC.
-                // Fast path FIRST, regardless of epoch context — mirrors the
-                // `Property` access pattern above (T17k): sessions always set
-                // viewing_epoch = Some(EpochId(0)) as the read-only baseline,
-                // so gating the fast path on `viewing_epoch.is_none()` means
-                // it never fires in a real session and every hasLabel
-                // bulk-hydrates the node. Fall back to the versioned resolve
-                // only when the scalar path misses (historical reads).
-                if let Some(b) = self.store.node_has_label(node_id, label.as_str()) {
-                    return Some(Value::Bool(b));
-                }
-                if self.viewing_epoch.is_some()
-                    && let Some(node) = self.resolve_node(node_id)
-                {
-                    let has_label = node.labels.iter().any(|l| l.as_str() == label.as_str());
-                    return Some(Value::Bool(has_label));
-                }
-                None
-            }
+            "haslabel" => self.a_l_etiquette(args, chunk, row),
             "istyped" => {
                 // isTyped(value, type_name) - checks if a value has a specific GQL type
                 if args.len() != 2 {
@@ -5977,5 +6236,172 @@ fn value_to_string(val: &Value) -> Option<String> {
         Value::String(s) => Some(s.to_string()),
         Value::Null => None,
         _ => Some(format!("{val}")),
+    }
+}
+
+#[cfg(test)]
+mod tests_etiquettes_groupees {
+    use super::*;
+
+    fn etiquette(variable: &str, nom: &str) -> FilterExpression {
+        FilterExpression::FunctionCall {
+            name: "hasLabel".to_string(),
+            args: vec![
+                FilterExpression::Variable(variable.to_string()),
+                FilterExpression::Literal(Value::String(nom.into())),
+            ],
+        }
+    }
+
+    fn binaire(
+        gauche: FilterExpression,
+        op: BinaryFilterOp,
+        droite: FilterExpression,
+    ) -> FilterExpression {
+        FilterExpression::Binary {
+            left: Box::new(gauche),
+            op,
+            right: Box::new(droite),
+        }
+    }
+
+    fn ou(gauche: FilterExpression, droite: FilterExpression) -> FilterExpression {
+        binaire(gauche, BinaryFilterOp::Or, droite)
+    }
+
+    fn groupe(variable: &str, noms: &[&str]) -> FilterExpression {
+        let mut args = vec![FilterExpression::Variable(variable.to_string())];
+        args.extend(
+            (noms.iter()).map(|nom| FilterExpression::Literal(Value::String((*nom).into()))),
+        );
+        FilterExpression::FunctionCall {
+            name: UNE_DES_ETIQUETTES.to_string(),
+            args,
+        }
+    }
+
+    fn propriete() -> FilterExpression {
+        binaire(
+            FilterExpression::Property {
+                variable: "n".to_string(),
+                property: "p".to_string(),
+            },
+            BinaryFilterOp::Eq,
+            FilterExpression::Literal(Value::Int64(1)),
+        )
+    }
+
+    /// `FilterExpression` ne se compare pas : on compare ce qu'elle affiche.
+    fn meme(obtenue: &FilterExpression, attendue: &FilterExpression) {
+        assert_eq!(format!("{obtenue:?}"), format!("{attendue:?}"));
+    }
+
+    #[test]
+    fn une_disjonction_d_etiquettes_devient_un_seul_test_dans_l_ordre_ecrit() {
+        // Les deux formes d'arbre que donne `a OR b OR c`.
+        let a_gauche = ou(
+            ou(etiquette("n", "A"), etiquette("n", "B")),
+            etiquette("n", "C"),
+        );
+        let a_droite = ou(
+            etiquette("n", "A"),
+            ou(etiquette("n", "B"), etiquette("n", "C")),
+        );
+        for ecrite in [a_gauche, a_droite] {
+            meme(
+                &regrouper_les_etiquettes(ecrite),
+                &groupe("n", &["A", "B", "C"]),
+            );
+        }
+        meme(
+            &regrouper_les_etiquettes(ou(etiquette("n", "A"), etiquette("n", "A"))),
+            &groupe("n", &["A", "A"]),
+        );
+    }
+
+    #[test]
+    fn le_regroupement_suit_l_ossature_booleenne() {
+        let deux = || ou(etiquette("n", "A"), etiquette("n", "B"));
+        // Sous un AND, sous un XOR, sous un NOT, et à côté d'un autre test dans un OR.
+        for op in [BinaryFilterOp::And, BinaryFilterOp::Xor, BinaryFilterOp::Or] {
+            meme(
+                &regrouper_les_etiquettes(binaire(deux(), op, propriete())),
+                &binaire(groupe("n", &["A", "B"]), op, propriete()),
+            );
+            meme(
+                &regrouper_les_etiquettes(binaire(propriete(), op, deux())),
+                &binaire(propriete(), op, groupe("n", &["A", "B"])),
+            );
+        }
+        let non = |operand| FilterExpression::Unary {
+            op: UnaryFilterOp::Not,
+            operand: Box::new(operand),
+        };
+        meme(
+            &regrouper_les_etiquettes(non(deux())),
+            &non(groupe("n", &["A", "B"])),
+        );
+    }
+
+    #[test]
+    fn ce_qui_n_est_pas_une_disjonction_d_etiquettes_d_un_meme_noeud_reste_tel_quel() {
+        let inchangees = [
+            // Une étiquette seule : elle a déjà sa voie.
+            etiquette("n", "A"),
+            // Deux nœuds différents.
+            ou(etiquette("n", "A"), etiquette("m", "B")),
+            // Une conjonction.
+            binaire(
+                etiquette("n", "A"),
+                BinaryFilterOp::And,
+                etiquette("n", "B"),
+            ),
+            // Une étiquette qui n'est pas écrite en toutes lettres.
+            ou(
+                etiquette("n", "A"),
+                FilterExpression::FunctionCall {
+                    name: "hasLabel".to_string(),
+                    args: vec![
+                        FilterExpression::Variable("n".to_string()),
+                        FilterExpression::Variable("nom".to_string()),
+                    ],
+                },
+            ),
+            // Une autre fonction, un autre nombre d'arguments.
+            ou(
+                etiquette("n", "A"),
+                FilterExpression::FunctionCall {
+                    name: "hasLabel".to_string(),
+                    args: vec![FilterExpression::Variable("n".to_string())],
+                },
+            ),
+            // Sous autre chose que l'ossature booléenne.
+            FilterExpression::Unary {
+                op: UnaryFilterOp::IsNull,
+                operand: Box::new(ou(etiquette("n", "A"), etiquette("n", "B"))),
+            },
+            FilterExpression::List(vec![ou(etiquette("n", "A"), etiquette("n", "B"))]),
+        ];
+        for ecrite in inchangees {
+            meme(&regrouper_les_etiquettes(ecrite.clone()), &ecrite);
+        }
+        // Plus d'étiquettes que le tableau n'en tient : la plus grande disjonction qui y tient
+        // est regroupée, la dernière étiquette reste à part.
+        let noms: Vec<String> = (0..=ETIQUETTES_GROUPEES_MAX)
+            .map(|i| format!("L{i}"))
+            .collect();
+        let longue = (noms.iter().skip(1)).fold(etiquette("n", &noms[0]), |arbre, nom| {
+            ou(arbre, etiquette("n", nom))
+        });
+        let tenues: Vec<&str> = (noms.iter().take(ETIQUETTES_GROUPEES_MAX))
+            .map(String::as_str)
+            .collect();
+        meme(
+            &regrouper_les_etiquettes(longue),
+            &ou(
+                groupe("n", &tenues),
+                etiquette("n", &noms[ETIQUETTES_GROUPEES_MAX]),
+            ),
+        );
     }
 }

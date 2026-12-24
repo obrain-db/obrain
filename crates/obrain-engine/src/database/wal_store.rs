@@ -166,6 +166,11 @@ impl GraphStore for WalGraphStore {
         self.inner.node_has_label(id, label)
     }
 
+    fn node_has_any_label(&self, id: NodeId, labels: &[&str]) -> Option<bool> {
+        // Same wrapper rule as get_node_labels above.
+        self.inner.node_has_any_label(id, labels)
+    }
+
     fn get_edge_property(&self, id: EdgeId, key: &PropertyKey) -> Option<Value> {
         self.inner.get_edge_property(id, key)
     }
@@ -318,6 +323,10 @@ impl GraphStore for WalGraphStore {
         self.inner.has_property_index(property)
     }
 
+    fn combien_par_index(&self, property: &str, value: &Value) -> Option<u64> {
+        self.inner.combien_par_index(property, value)
+    }
+
     fn find_nodes_by_property(&self, property: &str, value: &Value) -> Vec<NodeId> {
         self.inner.find_nodes_by_property(property, value)
     }
@@ -395,6 +404,10 @@ impl GraphStore for WalGraphStore {
 
     fn edge_counts_by_type(&self) -> Option<std::collections::HashMap<String, usize>> {
         self.inner.edge_counts_by_type()
+    }
+
+    fn edge_count_by_type(&self, edge_type: &str) -> Option<usize> {
+        self.inner.edge_count_by_type(edge_type)
     }
 
     fn nb_types_distincts(&self) -> Option<usize> {
@@ -720,6 +733,23 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    /// Les tests d'étiquette sont délégués au store interne, pour une étiquette comme pour
+    /// plusieurs : la version par défaut du trait relirait le nœud entier à chaque fois.
+    #[test]
+    fn les_tests_d_etiquette_sont_delegues() {
+        let (ws, _wal) = setup();
+        let ab = ws.create_node(&["A", "B"]);
+        let c = ws.create_node(&["C"]);
+        assert_eq!(ws.node_has_label(ab, "A"), Some(true));
+        assert_eq!(ws.node_has_label(ab, "C"), Some(false));
+        assert_eq!(ws.node_has_any_label(ab, &["C", "B"]), Some(true));
+        assert_eq!(ws.node_has_any_label(c, &["A", "B"]), Some(false));
+        assert_eq!(ws.node_has_any_label(c, &["Inconnue", "C"]), Some(true));
+        assert!(ws.delete_node(c));
+        assert_eq!(ws.node_has_label(c, "C"), None);
+        assert_eq!(ws.node_has_any_label(c, &["C"]), None);
     }
 
     #[test]

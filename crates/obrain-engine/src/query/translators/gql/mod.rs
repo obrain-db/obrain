@@ -10,9 +10,9 @@ use obrain_core::execution::operators::AggregateSemantics;
 use std::collections::{HashMap, HashSet};
 
 use super::common::{
-    AggregateItem, VariableKind, bornes_du_plus_court_chemin, bout_de_merge_sans_description,
-    check_bound_kind, combine_with_and, distinguer_relations, fermer_foreach,
-    finalize_aggregate_projection, is_aggregate_function, is_binary_set_function,
+    AggregateItem, RelationLongue, VariableKind, bornes_du_plus_court_chemin,
+    bout_de_merge_sans_description, check_bound_kind, combine_with_and, distinguer_relations,
+    fermer_foreach, finalize_aggregate_projection, is_aggregate_function, is_binary_set_function,
     jouer_pour_ses_ecritures, motif_d_un_selecteur, ouvrir_foreach, refuser_actions_sur_chemin,
     to_aggregate_function, unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter,
     wrap_limit, wrap_return, wrap_skip, wrap_sort,
@@ -1021,15 +1021,12 @@ impl GqlTranslator {
                 }
                 for edge in &path.edges {
                     if let Some(v) = &edge.variable {
-                        let single_hop = edge.min_hops.is_none() && edge.max_hops.is_none();
-                        kinds.insert(
-                            v.clone(),
-                            if single_hop {
-                                VariableKind::Edge
-                            } else {
-                                VariableKind::Other
-                            },
-                        );
+                        let genre = if donne_une_liste(edge) {
+                            VariableKind::EdgeList
+                        } else {
+                            VariableKind::Edge
+                        };
+                        kinds.insert(v.clone(), genre);
                     }
                     if let Some(v) = &edge.target.variable {
                         kinds.insert(v.clone(), VariableKind::Node);
@@ -1792,9 +1789,9 @@ impl GqlTranslator {
     fn unicite_des_relations_gql(
         &self,
         patterns: &[ast::AliasedPattern],
-    ) -> (Vec<ast::AliasedPattern>, Vec<String>, Vec<String>) {
+    ) -> (Vec<ast::AliasedPattern>, Vec<String>, Vec<RelationLongue>) {
         let mut reecrits = patterns.to_vec();
-        let (mut simples, mut longues): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+        let (mut simples, mut longues) = (Vec::new(), Vec::<RelationLongue>::new());
         for aliased in &mut reecrits {
             if aliased.path_function.is_some() {
                 continue;
@@ -1804,20 +1801,19 @@ impl GqlTranslator {
                     if edge.questioned {
                         continue;
                     }
-                    let single_hop = edge.min_hops.is_none() && edge.max_hops.is_none();
                     if edge.variable.is_none() {
                         edge.variable = Some(nom_de_relation());
                     }
                     let Some(v) = edge.variable.clone() else {
                         continue;
                     };
-                    let liste = if single_hop {
-                        &mut simples
-                    } else {
-                        &mut longues
-                    };
-                    if !liste.contains(&v) {
-                        liste.push(v);
+                    if !donne_une_liste(edge) {
+                        if !simples.contains(&v) {
+                            simples.push(v);
+                        }
+                    } else if longues.iter().all(|longue| longue.nom != v) {
+                        let types = edge.types.clone();
+                        longues.push(RelationLongue { nom: v, types });
                     }
                 }
             }
@@ -2322,6 +2318,13 @@ fn mode_de_parcours(mode: ast::PathMode) -> PathMode {
         ast::PathMode::Simple => PathMode::Simple,
         ast::PathMode::Acyclic => PathMode::Acyclic,
     }
+}
+
+/// La variable de `edge` est-elle la liste des relations d'un chemin ? `-[e*1..1]->` n'en a qu'une,
+/// et `e` la désigne.
+fn donne_une_liste(edge: &ast::EdgePattern) -> bool {
+    let ecrite = edge.min_hops.is_some() || edge.max_hops.is_some();
+    ecrite && (edge.min_hops.unwrap_or(1), edge.max_hops) != (1, Some(1))
 }
 
 /// Nom interne d'une relation anonyme, ou d'une arête d'une relation de longueur variable.

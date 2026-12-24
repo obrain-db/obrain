@@ -4,12 +4,12 @@
 //! that can be optimized and executed.
 
 use super::common::{
-    AggregateItem, VariableKind, bornes_du_plus_court_chemin, bout_de_merge_sans_description,
-    check_bound_kind, collect_expression_variables, combine_with_and, distinguer_relations,
-    expression_kind, fermer_foreach, finalize_aggregate_projection, is_aggregate_function,
-    jouer_pour_ses_ecritures, ouvrir_foreach, refuser_actions_sur_chemin, to_aggregate_function,
-    unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter, wrap_limit, wrap_return,
-    wrap_skip, wrap_sort,
+    AggregateItem, RelationLongue, VariableKind, bornes_du_plus_court_chemin,
+    bout_de_merge_sans_description, check_bound_kind, collect_expression_variables,
+    combine_with_and, distinguer_relations, expression_kind, fermer_foreach,
+    finalize_aggregate_projection, is_aggregate_function, jouer_pour_ses_ecritures, ouvrir_foreach,
+    refuser_actions_sur_chemin, to_aggregate_function, unicite_a_confronter, visible_variables,
+    wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
 use super::ecritures::{Actions, CARTE, Ecriture};
 use super::motif_ecriture::{Liees, Relation};
@@ -638,29 +638,31 @@ impl CypherTranslator {
     fn unicite_des_relations(
         patterns: &[ast::Pattern],
         nommer: &dyn Fn() -> String,
-    ) -> (Vec<ast::Pattern>, Vec<String>, Vec<String>) {
+    ) -> (Vec<ast::Pattern>, Vec<String>, Vec<RelationLongue>) {
         fn nommer_chaine(
             pattern: &mut ast::Pattern,
             nommer: &dyn Fn() -> String,
             simples: &mut Vec<String>,
-            longues: &mut Vec<String>,
+            longues: &mut Vec<RelationLongue>,
         ) {
             match pattern {
                 ast::Pattern::Path(path) => {
                     for rel in &mut path.chain {
                         if rel.variable.is_none() {
+                            // Anonyme, `-[*1..1]->` ne dit rien de plus que `-->`.
+                            rel.length = rel.length.take().filter(|l| !une_seule_relation(l));
                             rel.variable = Some(nommer());
                         }
                         let Some(v) = rel.variable.clone() else {
                             continue;
                         };
-                        let liste = if rel.length.is_none() {
-                            &mut *simples
-                        } else {
-                            &mut *longues
-                        };
-                        if !liste.contains(&v) {
-                            liste.push(v);
+                        if !donne_une_liste(rel) {
+                            if !simples.contains(&v) {
+                                simples.push(v);
+                            }
+                        } else if longues.iter().all(|longue| longue.nom != v) {
+                            let types = rel.types.clone();
+                            longues.push(RelationLongue { nom: v, types });
                         }
                     }
                 }
@@ -703,7 +705,7 @@ impl CypherTranslator {
         let (reecrits, relations, longues) =
             Self::unicite_des_relations(patterns, &|| self.next_anon_var());
         let patterns: &[ast::Pattern] = &reecrits;
-        for relation in relations.iter().chain(longues.iter()) {
+        for relation in (relations.iter()).chain(longues.iter().map(|longue| &longue.nom)) {
             self.register_edge_variable(relation);
         }
 
@@ -772,10 +774,10 @@ impl CypherTranslator {
                 }
                 for rel in &path.chain {
                     if let Some(v) = &rel.variable {
-                        let kind = if rel.length.is_none() {
-                            VariableKind::Edge
+                        let kind = if donne_une_liste(rel) {
+                            VariableKind::EdgeList
                         } else {
-                            VariableKind::Other
+                            VariableKind::Edge
                         };
                         kinds.insert(v.clone(), kind);
                     }
@@ -1539,6 +1541,7 @@ impl CypherTranslator {
             edge_types: rel.types.clone(),
             min_hops,
             max_hops,
+            repeated: rel.variable.is_some() && donne_une_liste(rel),
             input: Box::new(input),
             path_alias,
             // Isomorphisme de relations (obrain#182) : dans un chemin de
@@ -1550,6 +1553,7 @@ impl CypherTranslator {
             } else {
                 PathMode::Walk
             },
+            backwards: false,
         });
 
         if let Some(bound_variable) = &closes_on {
@@ -2995,7 +2999,7 @@ impl CypherTranslator {
                 accumulator: accumulator.clone(),
                 initial: Box::new(self.translate_expression(initial)?),
                 variable: variable.clone(),
-                list: Box::new(self.translate_expression(list)?),
+                list: Box::new(self.etiquette_genre_liste(self.translate_expression(list)?)),
                 expression: Box::new(self.translate_expression(expression)?),
             }),
             ast::Expression::Exists(inner_query) => {
@@ -3071,7 +3075,10 @@ impl CypherTranslator {
                 let nommer = || self.next_anon_var();
                 let (motifs, simples, longues) =
                     Self::unicite_des_relations(std::slice::from_ref(pattern), &nommer);
-                for relation in simples.iter().chain(&longues) {
+                for relation in simples
+                    .iter()
+                    .chain(longues.iter().map(|longue| &longue.nom))
+                {
                     self.register_edge_variable(relation);
                 }
                 let entree = self.entree_ancre_comprehension(pattern);
@@ -3256,6 +3263,19 @@ impl CypherTranslator {
             pushdown_hint: None,
         }))
     }
+}
+
+/// `*1` ou `*1..1` : un chemin d'une seule relation.
+fn une_seule_relation(longueur: &ast::LengthRange) -> bool {
+    longueur.min.unwrap_or(1) == 1 && longueur.max == Some(1)
+}
+
+/// La variable de `rel` est la liste des relations d'un chemin dès qu'une longueur est écrite,
+/// même `*1..1`. Ses propriétés et son `WHERE` filtrent une relation : une seule reste alors
+/// elle-même.
+fn donne_une_liste(rel: &ast::RelationshipPattern) -> bool {
+    let filtree = !rel.properties.is_empty() || rel.where_clause.is_some();
+    (rel.length.as_ref()).is_some_and(|l| !(filtree && une_seule_relation(l)))
 }
 
 /// Checks if an AST expression contains an aggregate function call.
