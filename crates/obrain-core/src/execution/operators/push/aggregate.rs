@@ -96,6 +96,7 @@ impl Accumulator {
             | AggregateFunction::PercentileCont
             | AggregateFunction::GroupConcat
             | AggregateFunction::Sample
+            | AggregateFunction::Single
             | AggregateFunction::CovarSamp
             | AggregateFunction::CovarPop
             | AggregateFunction::Corr

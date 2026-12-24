@@ -44,6 +44,29 @@ pub(crate) fn composant_temporel(valeur: &Value, nom: &str) -> Option<i64> {
     }
 }
 
+/// `valeur[index]` : un rang dans une liste ou un texte (négatif : depuis la fin), une clé d'une
+/// carte, un composant d'une date. Un entier n'y désigne pas un nœud : c'est une valeur.
+fn valeur_a_l_index(valeur: &Value, index: &Value) -> Option<Value> {
+    let rang = |i: i64, longueur: usize| {
+        let i = if i < 0 { longueur as i64 + i } else { i };
+        usize::try_from(i).ok()
+    };
+    match (valeur, index) {
+        (Value::List(elements), Value::Int64(i)) => {
+            elements.get(rang(*i, elements.len())?).cloned()
+        }
+        (Value::String(texte), Value::Int64(i)) => {
+            let lettre = texte.chars().nth(rang(*i, texte.chars().count())?)?;
+            Some(Value::String(lettre.to_string().into()))
+        }
+        (Value::Map(carte), Value::String(cle)) => {
+            carte.get(&PropertyKey::new(cle.as_str())).cloned()
+        }
+        (valeur, Value::String(cle)) => composant_temporel(valeur, cle).map(Value::Int64),
+        _ => None,
+    }
+}
+
 /// Composant d'une date ou d'un datetime : `year`, `month`, `day`, `hour`,
 /// `minute`, `second`, `millisecond`, `microsecond`, `nanosecond` (les heures
 /// d'un datetime à fuseau se lisent dans ce fuseau). `None` si le nom n'existe
@@ -2042,54 +2065,24 @@ impl ExpressionPredicate {
                 }
                 let base_val = self.eval_expr(base, chunk, row)?;
                 let index_val = self.eval_expr(index, chunk, row)?;
-                match (&base_val, &index_val) {
-                    (Value::List(items), Value::Int64(i)) => {
-                        let idx = if *i < 0 {
-                            // Negative indexing from end
-                            let len = items.len() as i64;
-                            (len + i) as usize
-                        } else {
-                            *i as usize
-                        };
-                        items.get(idx).cloned()
+                // Node/edge bracket access: n['name']. T17k : use the scalar store
+                // accessor (targeted zone lookup) instead of bulk-hydrating via
+                // `resolve_node` — same rationale as the FilterExpression::Property
+                // branch above.
+                if let Value::String(key) = &index_val
+                    && let FilterExpression::Variable(var) = base.as_ref()
+                    && let Some(&col_idx) = self.variable_columns.get(var)
+                    && let Some(col) = chunk.column(col_idx)
+                {
+                    let prop_key = PropertyKey::new(key.as_str());
+                    if let Some(node_id) = col.get_node_id(row) {
+                        return self.store.get_node_property(node_id, &prop_key);
                     }
-                    (Value::String(s), Value::Int64(i)) => {
-                        let idx = if *i < 0 {
-                            let len = s.len() as i64;
-                            (len + i) as usize
-                        } else {
-                            *i as usize
-                        };
-                        s.chars()
-                            .nth(idx)
-                            .map(|c| Value::String(c.to_string().into()))
+                    if let Some(edge_id) = col.get_edge_id(row) {
+                        return self.store.get_edge_property(edge_id, &prop_key);
                     }
-                    (Value::Map(m), Value::String(key)) => {
-                        let prop_key = PropertyKey::new(key.as_str());
-                        m.get(&prop_key).cloned()
-                    }
-                    (_, Value::String(key)) => {
-                        // Node/edge bracket access: n['name']. T17k :
-                        // use the scalar store accessor (targeted zone
-                        // lookup) instead of bulk-hydrating via
-                        // `resolve_node` — same rationale as the
-                        // FilterExpression::Property branch above.
-                        if let FilterExpression::Variable(var) = base.as_ref()
-                            && let Some(&col_idx) = self.variable_columns.get(var)
-                            && let Some(col) = chunk.column(col_idx)
-                        {
-                            let prop_key = PropertyKey::new(key.as_str());
-                            if let Some(node_id) = col.get_node_id(row) {
-                                return self.store.get_node_property(node_id, &prop_key);
-                            }
-                            if let Some(edge_id) = col.get_edge_id(row) {
-                                return self.store.get_edge_property(edge_id, &prop_key);
-                            }
-                        }
-                        None
-                    }
-                    _ => None,
                 }
+                valeur_a_l_index(&base_val, &index_val)
             }
             FilterExpression::SliceAccess { base, start, end } => {
                 let base_val = self.eval_expr(base, chunk, row)?;
@@ -2777,33 +2770,7 @@ impl ExpressionPredicate {
             FilterExpression::IndexAccess { base, index } => {
                 let base_val = recurse(base)?;
                 let index_val = recurse(index)?;
-                match (&base_val, &index_val) {
-                    (Value::List(items), Value::Int64(i)) => {
-                        let idx = if *i < 0 {
-                            let len = items.len() as i64;
-                            (len + i) as usize
-                        } else {
-                            *i as usize
-                        };
-                        items.get(idx).cloned()
-                    }
-                    (Value::String(s), Value::Int64(i)) => {
-                        let idx = if *i < 0 {
-                            let len = s.len() as i64;
-                            (len + i) as usize
-                        } else {
-                            *i as usize
-                        };
-                        s.chars()
-                            .nth(idx)
-                            .map(|c| Value::String(c.to_string().into()))
-                    }
-                    (Value::Map(m), Value::String(key)) => {
-                        let prop_key = PropertyKey::new(key.as_str());
-                        m.get(&prop_key).cloned()
-                    }
-                    _ => None,
-                }
+                valeur_a_l_index(&base_val, &index_val)
             }
             // For expressions not referencing the local variables, resolve
             // from the outer scope (chunk/row)
@@ -2955,6 +2922,13 @@ impl ExpressionPredicate {
                     .filter_map(|i| self.eval_comprehension_expr(i, item, variable, ctx, genre))
                     .collect();
                 Some(Value::List(values.into()))
+            }
+            // `x[…]` sur l'élément. Une clé absente vaut NULL, comme pour `x.cle` : rien ne
+            // sort de la liste en silence.
+            FilterExpression::IndexAccess { base, index } => {
+                let lire = |e| self.eval_comprehension_expr(e, item, variable, ctx, genre);
+                let lue = valeur_a_l_index(&lire(base)?, &lire(index)?);
+                Some(lue.unwrap_or(Value::Null))
             }
             FilterExpression::Case {
                 operand,
@@ -4283,7 +4257,11 @@ impl ExpressionPredicate {
                         return Some(Value::Map(Arc::new(map)));
                     }
                 }
-                None
+                // Les propriétés d'une carte sont la carte.
+                match self.eval_expr(&args[0], chunk, row)? {
+                    carte @ Value::Map(_) => Some(carte),
+                    _ => None,
+                }
             }
             "trim" => {
                 if args.len() == 1 {

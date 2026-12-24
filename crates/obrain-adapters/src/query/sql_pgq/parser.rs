@@ -430,6 +430,8 @@ impl<'a> Parser<'a> {
         Ok(AliasedPattern {
             alias: None,
             path_function: None,
+            search_prefix: None,
+            path_mode: None,
             keep: None,
             pattern,
         })

@@ -807,6 +807,10 @@ impl Optimizer {
                 distinct.input = Box::new(self.push_filters_down(*distinct.input));
                 LogicalOperator::Distinct(distinct)
             }
+            LogicalOperator::ShortestPath(mut chemin) => {
+                chemin.input = Box::new(self.push_filters_down(*chemin.input));
+                LogicalOperator::ShortestPath(chemin)
+            }
             LogicalOperator::Expand(mut expand) => {
                 expand.input = Box::new(self.push_filters_down(*expand.input));
                 LogicalOperator::Expand(expand)
@@ -932,6 +936,31 @@ impl Optimizer {
                         }),
                         None => LogicalOperator::Expand(expand),
                     }
+                }
+            }
+
+            // Un plus court chemin n'ajoute à sa ligne que le chemin : ce qui ne lit pas le chemin
+            // descend dessous. Sans cela, `MATCH p = ANY SHORTEST (a)-[*]->(b) WHERE a.nom = $x`
+            // cherchait un chemin entre tous les nœuds, puis n'en gardait qu'un (obrain#569).
+            LogicalOperator::ShortestPath(mut chemin) => {
+                let (dessus, dessous): (Vec<_>, Vec<_>) =
+                    (Self::conjonctions(&predicate).into_iter()).partition(|conjoint| {
+                        (self.extract_variables(conjoint).iter()).any(|nom| {
+                            variable_porteuse(nom) == chemin.path_alias
+                                || chemin.edge_variable.as_ref() == Some(nom)
+                        })
+                    });
+                if let Some(a_pousser) = Self::conjonction(dessous) {
+                    chemin.input = Box::new(self.try_push_filter_into(a_pousser, *chemin.input));
+                }
+                let chemin = LogicalOperator::ShortestPath(chemin);
+                match Self::conjonction(dessus) {
+                    Some(reste) => LogicalOperator::Filter(FilterOp {
+                        predicate: reste,
+                        pushdown_hint: None,
+                        input: Box::new(chemin),
+                    }),
+                    None => chemin,
                 }
             }
 

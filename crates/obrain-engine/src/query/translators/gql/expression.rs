@@ -169,18 +169,12 @@ impl GqlTranslator {
                 })
             }
             ast::Expression::ValueSubquery { query } => {
-                // VALUE { subquery } returns a scalar from the inner query.
-                // If the inner RETURN is a count() aggregate over an edge pattern,
-                // use CountSubquery (optimized path that handles correlation).
-                // Otherwise, translate the full query and use ValueSubquery + Apply.
-                if Self::is_count_aggregate_return(&query.return_clause) {
+                if Self::est_un_compte(query) {
                     let inner_plan = self.translate_subquery_to_operator(query)?;
                     Ok(LogicalExpression::CountSubquery(Box::new(inner_plan)))
                 } else {
-                    let inner_logical_plan = self.translate_query(query)?;
-                    Ok(LogicalExpression::ValueSubquery(Box::new(
-                        inner_logical_plan.root,
-                    )))
+                    let corps = self.translate_valeur(query)?;
+                    Ok(LogicalExpression::ValueSubquery(Box::new(corps)))
                 }
             }
             ast::Expression::ListComprehension {
