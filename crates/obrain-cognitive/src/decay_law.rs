@@ -473,16 +473,28 @@ mod tests_branches_limites {
         assert_eq!(law.half_lives_to(0.5, 1.0), 0.0);
     }
 
-    /// `energy_now` lit l'ancre à l'instant courant : une ancre posée
-    /// « maintenant » avec une énergie 1,0 se relit ≈ 1,0.
+    /// `energy_now` lit l'ancre à l'instant courant : entre deux lectures de
+    /// l'horloge, l'énergie lue est entre celles de ces deux instants.
+    ///
+    /// Le test comparait `energy_now` à 1,0 à 1e-9 près. Avec une demi-vie
+    /// d'une heure, cela ne laissait que 5 µs entre la pose de l'ancre et sa
+    /// lecture : une machine de CI chargée le faisait échouer (obrain#593).
     #[test]
     fn energy_now_lit_l_ancre_a_l_instant_courant() {
         let h = Duration::from_secs(3600);
-        let ancre = EnergyAnchor::new(1.0, unix_micros(), h);
+        let pose = unix_micros();
+        let ancre = EnergyAnchor::new(1.0, pose, h);
+        let lue = ancre.energy_now();
+        let apres = unix_micros();
+        assert_eq!(ancre.energy_at(pose), 1.0, "ancre fraîche = 1,0");
         assert!(
-            (ancre.energy_now() - 1.0).abs() < 1e-9,
-            "ancre fraîche = 1,0"
+            ancre.energy_at(apres) <= lue && lue <= 1.0,
+            "{lue} hors de [{}, 1] : l'ancre n'est pas lue à l'instant courant",
+            ancre.energy_at(apres)
         );
+        // Et elle décroît : une heure plus tard, il en reste la moitié.
+        let plus_tard = ancre.energy_at(pose + 3_600_000_000);
+        assert!((plus_tard - 0.5).abs() < 1e-9, "{plus_tard}");
     }
 
     /// `materialized` avance l'ancre à `now` (t_ref = now) et conserve la
