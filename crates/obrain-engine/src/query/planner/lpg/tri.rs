@@ -82,6 +82,7 @@ impl super::Planner {
                 self.trier_un_return_distinct(ret, sort, limite)
             }
             LogicalOperator::Return(ret) => {
+                let (interieur, _clause) = self.entrer_dans_un_retour();
                 let mut rendus = rendus_d_un_retour(&ret.items);
                 let (entree, colonnes) =
                     self.trier_sous_la_projection(&mut rendus, sort, &ret.input, limite)?;
@@ -91,6 +92,10 @@ impl super::Planner {
                         alias: Some(nom),
                     })
                     .collect();
+                // Trié dans un `CALL { … }` que suit une clause, il garde ses nœuds (#582).
+                if interieur {
+                    return self.projeter_un_retour(&items, &ret.input, entree, colonnes);
+                }
                 self.plan_return_with_input(&items, &ret.input, entree, colonnes)
             }
             LogicalOperator::Project(projet) if !projet.pass_through_input => {
@@ -161,6 +166,7 @@ impl super::Planner {
         sort: &SortOp,
         limite: Option<usize>,
     ) -> Result<Planifie> {
+        let (interieur, _clause) = self.entrer_dans_un_retour();
         let (operateur, colonnes) =
             self.planifier_sous_un_tri(&sort.keys, Some(&sort.input), &ret.input)?;
         let items = self.sans_etoile(&ret.items, &ret.input, &colonnes);
@@ -177,6 +183,10 @@ impl super::Planner {
         let retour = sort.input.as_ref();
         let (operateur, colonnes) =
             self.trier_la_sortie(&rendus, retour, distinctes, &sort.keys, limite)?;
+        // Dans un `CALL { … }` que suit une clause, les entités restent des entités (#582).
+        if interieur {
+            return Ok((operateur, colonnes));
+        }
         let items: Vec<ReturnItem> = (rendus.into_iter())
             .map(|(nom, _)| ReturnItem {
                 expression: LogicalExpression::Variable(nom),

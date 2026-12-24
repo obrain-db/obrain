@@ -173,7 +173,7 @@ fn graph_explicite_du_gabarit_n_ecrit_que_dans_ce_graphe() {
     // Les liaisons viennent du graphe par défaut (1…5), l'écriture va dans <g>.
     assert_eq!(apres.vieux_g.len(), 5);
     assert!(
-        apres.vieux_g.iter().any(|l| l.ends_with("\"1\")")),
+        apres.vieux_g.iter().any(|l| l.ends_with("|Int64(1)")),
         "{apres:?}"
     );
     db.close().unwrap();

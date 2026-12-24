@@ -17,6 +17,28 @@ use super::{
 use super::{CallProcedureOp, GraphStoreMut, StaticResultOperator};
 use crate::query::translators::sous_requetes::variables_importees;
 
+/// DELETE doit lire l'identifiant et le genre de la même colonne. Si deux
+/// alias coïncident, la première position et le dernier genre peuvent diverger.
+fn delete_column(columns: &[String], name: &str) -> Result<usize> {
+    let mut targets = columns
+        .iter()
+        .enumerate()
+        .filter(|(_, col)| col.as_str() == name);
+    let Some((index, _)) = targets.next() else {
+        return Err(Error::Query(QueryError::new(
+            QueryErrorKind::Semantic,
+            format!("Undefined variable '{name}' in DELETE"),
+        )));
+    };
+    if targets.next().is_some() {
+        return Err(Error::Query(QueryError::new(
+            QueryErrorKind::Semantic,
+            format!("Ambiguous variable '{name}' in DELETE. Use distinct aliases."),
+        )));
+    }
+    Ok(index)
+}
+
 impl super::Planner {
     /// Schéma de sortie d'un opérateur de mutation qui laisse passer ses
     /// colonnes d'entrée : chaque colonne garde SON type. Déclarer `Node`
@@ -218,15 +240,7 @@ impl super::Planner {
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         let (input_op, columns) = self.plan_operator(&delete.input)?;
 
-        let col_idx = columns
-            .iter()
-            .position(|c| c == &delete.variable)
-            .ok_or_else(|| {
-                Error::Internal(format!(
-                    "Variable '{}' not found for delete",
-                    delete.variable
-                ))
-            })?;
+        let col_idx = delete_column(&columns, &delete.variable)?;
 
         // Preserve input columns so downstream RETURN/aggregate can reference
         // the deleted variable (e.g., DETACH DELETE n RETURN count(n)).
@@ -267,15 +281,7 @@ impl super::Planner {
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         let (input_op, columns) = self.plan_operator(&delete.input)?;
 
-        let edge_column = columns
-            .iter()
-            .position(|c| c == &delete.variable)
-            .ok_or_else(|| {
-                Error::Internal(format!(
-                    "Variable '{}' not found for delete",
-                    delete.variable
-                ))
-            })?;
+        let edge_column = delete_column(&columns, &delete.variable)?;
 
         // Preserve input columns so downstream clauses can reference the
         // deleted variable (same pass-through pattern as delete_node).
@@ -1815,6 +1821,24 @@ impl super::Planner {
                 }
             }
             _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, QueryErrorKind, delete_column};
+
+    #[test]
+    fn delete_column_requires_only_the_target_to_be_unique() {
+        let columns = ["x".to_owned(), "x".to_owned(), "y".to_owned()];
+        assert_eq!(delete_column(&columns, "y").unwrap(), 2);
+        for name in ["x", "missing"] {
+            let Error::Query(err) = delete_column(&columns, name).unwrap_err() else {
+                panic!("expected a query error for {name}");
+            };
+            assert_eq!(err.kind, QueryErrorKind::Semantic);
+            assert!(err.message.contains(name));
         }
     }
 }

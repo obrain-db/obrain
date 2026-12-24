@@ -167,6 +167,10 @@ pub struct Planner {
     /// Nombre de lignes que la suite lira au plus (`LIMIT k` au-dessus, à
     /// lignes constantes jusqu'ici) : borne ce qu'une écriture garde.
     plafond_lignes: std::cell::Cell<Option<usize>>,
+    /// L'opérateur qu'on planifie est sous un `RETURN` ou sous une écriture : un `RETURN`
+    /// rencontré là n'est pas le dernier mot de la requête (#582), voir
+    /// [`Self::plan_retour_interieur`].
+    sous_une_clause: std::cell::Cell<bool>,
     /// Barrière entre clauses (#522) : voir `barriere.rs`.
     barriere: barriere::Etat,
     /// Écritures enveloppées dans un `EagerOperator`, dans l'ordre de
@@ -256,6 +260,7 @@ impl Planner {
             profondeur_profil: std::cell::Cell::new(0),
             arret_possible_au_dessus: std::cell::Cell::new(false),
             plafond_lignes: std::cell::Cell::new(None),
+            sous_une_clause: std::cell::Cell::new(false),
             barriere: barriere::Etat::default(),
             ecritures_en_attente: std::cell::RefCell::new(Vec::new()),
             write_tracker: None,
@@ -334,6 +339,7 @@ impl Planner {
             profondeur_profil: std::cell::Cell::new(0),
             arret_possible_au_dessus: std::cell::Cell::new(false),
             plafond_lignes: std::cell::Cell::new(None),
+            sous_une_clause: std::cell::Cell::new(false),
             barriere: barriere::Etat::default(),
             ecritures_en_attente: std::cell::RefCell::new(Vec::new()),
             write_tracker,
@@ -599,6 +605,7 @@ impl Planner {
         self.ecritures_en_attente.borrow_mut().clear();
         self.arret_possible_au_dessus.set(false);
         self.plafond_lignes.set(None);
+        self.sous_une_clause.set(false);
         self.barriere.initialiser(racine);
         let noms = valeurs::NomsDuPlan::lire(racine);
         motifs::verifier(racine, &noms.suspects)?;
@@ -949,6 +956,10 @@ impl Planner {
             &self.plafond_lignes,
             plafond_pour_les_enfants(op, plafond_au_dessus),
         );
+        // Ce `RETURN` est-il le dernier mot de la requête ? Décidé avant de planifier les
+        // enfants, qui en héritent, restitué en sortie.
+        let interieur = self.sous_une_clause.get();
+        let _clause = Restituer::poser(&self.sous_une_clause, interieur || lit_ses_lignes(op));
 
         let result = match op {
             LogicalOperator::NodeScan(scan) => self.plan_node_scan(scan),
@@ -958,6 +969,7 @@ impl Planner {
                 }
                 self.plan_expand(expand)
             }
+            LogicalOperator::Return(ret) if interieur => self.plan_retour_interieur(ret),
             LogicalOperator::Return(ret) => self.plan_return(ret),
             LogicalOperator::Filter(filter) => self.plan_filter(filter),
             LogicalOperator::Project(project) => self.plan_project(project),
@@ -1263,6 +1275,40 @@ fn est_une_ecriture(op: &LogicalOperator) -> bool {
             | LogicalOperator::Merge(_)
             | LogicalOperator::MergeRelationship(_)
     )
+}
+
+/// `op` lit-il les lignes de son entrée pour ce qu'elles désignent : un `RETURN`, qui les
+/// rend, un agrégat, qui les résume (`RETURN count(y)` n'est qu'un agrégat), ou une écriture,
+/// qui les change ? Un `RETURN` planifié sous lui n'est alors pas le résultat de la requête,
+/// mais l'entrée d'une clause : il garde ses nœuds et ses relations.
+///
+/// Toute autre racine laisse le `RETURN` qu'elle porte rendre ses entités, comme avant : les
+/// autres langages finissent leurs plans autrement.
+fn lit_ses_lignes(op: &LogicalOperator) -> bool {
+    matches!(
+        op,
+        LogicalOperator::Return(_)
+            | LogicalOperator::Aggregate(_)
+            | LogicalOperator::CreateNode(_)
+            | LogicalOperator::CreateEdge(_)
+            | LogicalOperator::DeleteNode(_)
+            | LogicalOperator::DeleteEdge(_)
+            | LogicalOperator::SetProperty(_)
+            | LogicalOperator::AddLabel(_)
+            | LogicalOperator::RemoveLabel(_)
+            | LogicalOperator::Merge(_)
+            | LogicalOperator::MergeRelationship(_)
+    )
+}
+
+impl Planner {
+    /// Le `RETURN` qu'on planifie ici est-il l'entrée d'une clause, et non le résultat de la
+    /// requête ? Tout ce qu'il porte le devient, jusqu'à ce que le garde soit lâché. Pour qui
+    /// planifie un `RETURN` sans passer par `plan_operator` : un tri planifie le sien.
+    pub(super) fn entrer_dans_un_retour(&self) -> (bool, impl Drop + '_) {
+        let interieur = self.sous_une_clause.get();
+        (interieur, Restituer::poser(&self.sous_une_clause, true))
+    }
 }
 
 /// Les enfants de `op` risquent-ils de ne pas être tirés jusqu'au bout ?

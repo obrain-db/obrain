@@ -57,6 +57,45 @@ impl super::Planner {
         }
     }
 
+    /// Un `RETURN` que suit une clause : celui d'un `CALL { … }`, ou d'un énoncé GQL que
+    /// prolonge `NEXT`. Ses colonnes servent d'entrée, comme celles d'un `WITH` : un nœud y
+    /// reste un nœud.
+    ///
+    /// Rendu comme le résultat de la requête, il devenait la carte de ses propriétés. Le
+    /// `MATCH` qui en partait échouait (« Expected node ID in source column »), un `SET` aussi,
+    /// `OPTIONAL MATCH` ne trouvait rien et `type(r)` valait NULL, sans erreur (obrain#582).
+    pub(super) fn plan_retour_interieur(
+        &self,
+        ret: &ReturnOp,
+    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        let (input_op, input_columns) = self.plan_ou_ligne_vide(&ret.input)?;
+        let (operator, columns) =
+            self.projeter_un_retour(&ret.items, &ret.input, input_op, input_columns)?;
+        if !ret.distinct {
+            return Ok((operator, columns));
+        }
+        let schema = self.derive_schema_from_columns(&columns);
+        Ok(common::build_distinct(operator, columns, None, schema))
+    }
+
+    /// Les colonnes d'un `RETURN` intérieur, sur une entrée déjà planifiée : celles d'un `WITH`.
+    pub(super) fn projeter_un_retour(
+        &self,
+        items: &[ReturnItem],
+        entree: &LogicalOperator,
+        input_op: Box<dyn Operator>,
+        input_columns: Vec<String>,
+    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        let projetees: Vec<Projection> = (self.sans_etoile(items, entree, &input_columns))
+            .iter()
+            .map(|item| Projection {
+                expression: item.expression.clone(),
+                alias: item.alias.clone(),
+            })
+            .collect();
+        self.plan_project_with_input(&projetees, false, entree, input_op, input_columns)
+    }
+
     /// Les colonnes que rend un `RETURN` : `*` vaut pour toutes celles que la requête nomme,
     /// dans l'ordre où `entree` les écrit. Celui des colonnes suit le parcours du motif, qui part
     /// d'où il lit le moins.

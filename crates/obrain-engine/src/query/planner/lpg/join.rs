@@ -537,6 +537,18 @@ impl super::Planner {
         sur && plan.children().into_iter().all(Self::se_rejoue)
     }
 
+    /// Les colonnes que rend le sous-plan d'un `Apply` sont des valeurs, quand son `RETURN` est
+    /// le résultat de la requête : il a rendu chaque nœud comme la carte de ses propriétés. Sous
+    /// une clause, il a gardé ses nœuds et noté lui-même ce que désigne chaque colonne (#582).
+    fn noter_les_colonnes_d_un_sous_plan(&self, colonnes: &[String]) {
+        if self.sous_une_clause.get() {
+            return;
+        }
+        for colonne in colonnes {
+            self.scalar_columns.borrow_mut().insert(colonne.clone());
+        }
+    }
+
     /// Plans an APPLY (lateral join) operator.
     ///
     /// When `shared_variables` is non-empty, creates a correlated Apply that
@@ -555,9 +567,7 @@ impl super::Planner {
             let (inner_op, inner_columns) = planifie?;
             // Inner subquery RETURN materializes values (PropertyAccess, NodeResolve,
             // aggregates, etc.), so all its output columns are scalar.
-            for col in &inner_columns {
-                self.scalar_columns.borrow_mut().insert(col.clone());
-            }
+            self.noter_les_colonnes_d_un_sous_plan(&inner_columns);
             let inner_col_count = inner_columns.len();
             let mut columns = outer_columns;
             columns.extend(inner_columns);
@@ -580,9 +590,7 @@ impl super::Planner {
 
         // Inner subquery RETURN materializes values, so register as scalar
         // to prevent the outer RETURN from misinterpreting them as node IDs.
-        for col in &inner_columns {
-            self.scalar_columns.borrow_mut().insert(col.clone());
-        }
+        self.noter_les_colonnes_d_un_sous_plan(&inner_columns);
 
         // Build correlated Apply
         let mut columns = outer_columns;
