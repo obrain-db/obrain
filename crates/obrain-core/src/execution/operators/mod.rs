@@ -74,7 +74,7 @@ pub use factorized_filter::{
 pub use filter::{
     BinaryFilterOp, ExpressionPredicate, FilterExpression, FilterOperator, LazyValue,
     ListPredicateKind, Predicate, SessionContext, SubqueryHop, UnaryFilterOp,
-    compilations_de_regex,
+    compilations_de_regex, lectures_d_etiquettes,
 };
 pub use horizontal_aggregate::{EntityKind, HorizontalAggregateOperator};
 pub use index_seek::{CibleDeSonde, IndexSeekJoinOperator};

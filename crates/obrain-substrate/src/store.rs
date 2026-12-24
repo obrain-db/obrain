@@ -24393,6 +24393,25 @@ impl GraphStore for SubstrateStore {
         Some(rec.label_bitset & (1u64 << bit) != 0)
     }
 
+    fn node_has_any_label(&self, id: NodeId, labels: &[&str]) -> Option<bool> {
+        // Même lecture que `node_has_label`, une seule fois pour toutes les étiquettes :
+        // un enregistrement, un verrou du registre, un masque. Une étiquette inconnue de
+        // cette base n'ajoute aucun bit.
+        if !self.est_reserve(id) {
+            return None;
+        }
+        let rec = self.writer.read_node(id.0 as u32).ok().flatten()?;
+        if !rec.est_visible_pour(self.portee_tenant()) {
+            return None;
+        }
+        let registre = self.labels.read();
+        let masque = labels
+            .iter()
+            .filter_map(|label| registre.bit_for(label))
+            .fold(0u64, |masque, bit| masque | (1u64 << bit));
+        Some(rec.label_bitset & masque != 0)
+    }
+
     fn get_node(&self, id: NodeId) -> Option<Node> {
         // (2026-08-07) UNE SEULE lecture au lieu de deux.
         //

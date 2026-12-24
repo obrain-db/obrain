@@ -510,6 +510,23 @@ pub trait GraphStore: Send + Sync {
             .map(|ls| ls.iter().any(|l| l.as_str() == label))
     }
 
+    /// Returns whether the node carries AT LEAST ONE of `labels`. `None` when the node
+    /// does not exist.
+    ///
+    /// C'est ce que demande `WHERE n:A OR n:B OR n:C`, une fois par ligne. La version par
+    /// défaut pose la question étiquette par étiquette ; un magasin qui garde les
+    /// étiquettes d'un nœud dans son enregistrement le lit une seule fois.
+    ///
+    /// `labels` est supposée non vide : vide, la version par défaut rend `Some(false)` sans
+    /// consulter le nœud.
+    fn node_has_any_label(&self, id: NodeId, labels: &[&str]) -> Option<bool> {
+        let mut une = false;
+        for label in labels {
+            une |= self.node_has_label(id, label)?;
+        }
+        Some(une)
+    }
+
     // --- Filtered search ---
 
     /// Finds all nodes with a specific property value. Uses indexes when available.
