@@ -465,3 +465,73 @@ fn une_troncature_d_un_peu_plus_d_un_bloc_est_toujours_refusee() {
         "refus non nommé : {erreur}"
     );
 }
+
+/// Copie `base` dans un dossier neuf, puis ramène `substrate.nodes` à `emplacements`.
+fn copie_tronquee(base: &Path, emplacements: u64) -> tempfile::TempDir {
+    let td = tempfile::tempdir().unwrap();
+    for entree in std::fs::read_dir(base).unwrap() {
+        let entree = entree.unwrap();
+        if entree.file_type().unwrap().is_file() {
+            std::fs::copy(entree.path(), td.path().join(entree.file_name())).unwrap();
+        }
+    }
+    let taille = obrain_substrate::record::NodeRecord::SIZE as u64;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(td.path().join("substrate.nodes"))
+        .unwrap()
+        .set_len(emplacements * taille)
+        .unwrap();
+    td
+}
+
+/// LIMITE CONNUE, dite ici par identité et par contenu : la garde compare le fichier à la
+/// borne RÉSERVÉE, pas à ce qui était écrit, qu'aucun fichier ne garde. Une copie
+/// incomplète qui s'arrête à moins d'un bloc sous la borne s'ouvre donc, amputée, sans
+/// erreur. Ce test fixe la frontière exacte de ce que la garde voit ; le jour où l'étendue
+/// écrite sera persistée (obrain#605), il devra changer.
+#[test]
+fn limite_connue_une_copie_incomplete_a_moins_d_un_bloc_de_la_borne_s_ouvre_amputee() {
+    let td = tempfile::tempdir().unwrap();
+    let chemin = td.path().join("complete");
+    base_de(&chemin, 60_000);
+    let taille = obrain_substrate::record::NodeRecord::SIZE;
+    let (annonces, _) = annonces_et_contenus(&chemin, "substrate.nodes", taille);
+    // 60 000 nœuds écrits aux emplacements 1 à 60 000 ; la borne réservée est au-delà.
+    assert!(
+        annonces > 60_001 && annonces <= 60_001 + 256,
+        "borne {annonces}"
+    );
+    let ecrits = 60_001u64;
+
+    // Un emplacement de plus qu'un bloc sous la borne : refusée.
+    let copie = copie_tronquee(&chemin, annonces - 257);
+    assert!(SubstrateStore::open_read_only(copie.path()).is_err());
+
+    // Coupée au-delà du dernier nœud écrit : rien n'est perdu, et rien n'est refusé.
+    // L'ancienne tolérance (64) refusait cette copie dès qu'il lui manquait 65 emplacements
+    // réservés, écrits ou non.
+    let copie = copie_tronquee(&chemin, ecrits);
+    let lecteur = SubstrateStore::open_read_only(copie.path()).expect("copie complète");
+    assert_eq!(lecteur.node_count(), 60_000);
+    drop(lecteur);
+
+    // Coupée à un bloc sous la borne, dans les nœuds écrits : ouverte, et amputée.
+    let garde = annonces - 256;
+    assert!(garde < ecrits, "la coupe doit tomber dans les nœuds écrits");
+    let copie = copie_tronquee(&chemin, garde);
+    let lecteur = SubstrateStore::open_read_only(copie.path()).expect("la garde ne la voit pas");
+    let presents = lecteur.node_ids();
+    // Par identité : les nœuds des emplacements coupés manquent, et eux seuls.
+    let attendus: Vec<NodeId> = (1..garde).map(NodeId).collect();
+    assert_eq!(presents, attendus);
+    assert_eq!(lecteur.node_count() as u64, garde - 1);
+    assert!(
+        (lecteur.node_count() as u64) < 60_000,
+        "des nœuds écrits sont perdus"
+    );
+    // Par contenu : ceux qui restent gardent leur étiquette et leur arête vers le précédent.
+    let dernier = NodeId(garde - 1);
+    assert_eq!(lecteur.node_has_label(dernier, "Personne"), Some(true));
+    assert_eq!(lecteur.out_degree(dernier), 1);
+}

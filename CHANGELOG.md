@@ -272,6 +272,10 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   (`TAILLE_BLOC_ALLOCATION`). Une troncature de plus d'un bloc est toujours
   refusée. Une troncature de moins d'un bloc n'est pas vue (elle ne l'était pas
   en dessous de 64 emplacements).
+- **Limite connue** (#605) : une copie incomplète qui s'arrête à moins d'un bloc
+  sous la borne réservée s'ouvre, amputée d'au plus 255 entités, sans erreur. La
+  garde compare à la réservation : l'étendue écrite n'est persistée nulle part.
+  Un test en fixe la frontière, par identité et par contenu.
 
 ### `shortestPath` suit son motif et rend son chemin (obrain#531)
 
