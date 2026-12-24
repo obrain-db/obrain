@@ -3185,8 +3185,10 @@ fn disjonction_d_etiquettes_sur_cartes_et_logique_ternaire() {
             _ => Value::Null,
         };
         assert_eq!(
-            eval(unary(UnaryFilterOp::Not, une_des("n", &["A", "B"])), ligne),
-            Some(inverse),
+            // NOT returns None for unknown; projection materializes it as NULL.
+            eval(unary(UnaryFilterOp::Not, une_des("n", &["A", "B"])), ligne)
+                .unwrap_or(Value::Null),
+            inverse,
         );
     }
 }
