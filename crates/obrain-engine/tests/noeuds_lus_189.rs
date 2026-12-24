@@ -10,7 +10,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use obrain_common::types::{NodeId, Value};
 use obrain_core::execution::operators::{
-    noeuds_balayes, relations_lues, travail_des_apply_optionnels,
+    lectures_d_etiquettes, noeuds_balayes, relations_lues, travail_des_apply_optionnels,
 };
 use obrain_engine::ObrainDB;
 
@@ -446,4 +446,72 @@ fn une_liste_deroulee_demande_l_index_des_la_premiere_requete() {
     assert!(!db.has_property_index("rang"));
     assert_eq!(jouer(&db, seule), [[Some(1)]]);
     assert!(db.has_property_index("rang"));
+}
+
+/// `n:A OR n:B OR n:C` pose une question d'étiquettes par ligne, pas une par étiquette, et
+/// rend les mêmes lignes : seule, sous un `NOT`, à côté d'un autre test, avec une étiquette
+/// que la base ne connaît pas, dans un `RETURN`, sur une variable restée NULL.
+#[test]
+fn une_disjonction_d_etiquettes_pose_une_question_par_ligne() {
+    let _seul = seul();
+    let db = ObrainDB::new_in_memory();
+    // Une source reliée à 40 nœuds : 10 :A, 10 :B dont 5 aussi :C, 10 :C, 10 :D.
+    (db.session())
+        .execute_cypher(
+            "CREATE (s:Source {id: 0}) WITH s UNWIND range(1, 40) AS i \
+             CREATE (s)-[:R]->(n:Cible {id: i}) \
+             FOREACH (_ IN CASE WHEN i <= 10 THEN [1] ELSE [] END | SET n:A) \
+             FOREACH (_ IN CASE WHEN i > 10 AND i <= 20 THEN [1] ELSE [] END | SET n:B) \
+             FOREACH (_ IN CASE WHEN i > 15 AND i <= 30 THEN [1] ELSE [] END | SET n:C) \
+             FOREACH (_ IN CASE WHEN i > 30 THEN [1] ELSE [] END | SET n:D)",
+        )
+        .unwrap();
+    let motif = "MATCH (:Source)-[:R]->(n)";
+    for (condition, attendu) in [
+        ("n:A OR n:B OR n:C", 30),
+        ("n:A OR n:B", 20),
+        ("NOT (n:A OR n:B)", 20),
+        ("(n:A OR n:D) AND n.id <> 1", 19),
+        ("n:A OR n:D OR n.id = 25", 21),
+        ("n:A OR n:Inconnue", 10),
+        ("n:Inconnue OR n:AutreInconnue", 0),
+        ("n:B AND (n:C OR n:D)", 5),
+        ("(n:A OR n:B) XOR (n:B OR n:C)", 20),
+    ] {
+        let requete = format!("{motif} WHERE {condition} RETURN count(n)");
+        assert_eq!(jouer(&db, &requete), [[Some(attendu)]], "{requete}");
+    }
+    // Dans un RETURN : vrai, faux, et NULL sur une variable qu'un OPTIONAL MATCH n'a pas liée.
+    assert_eq!(
+        jouer(
+            &db,
+            &format!("{motif} RETURN sum(CASE WHEN n:B OR n:C THEN 1 ELSE 0 END)")
+        ),
+        [[Some(20)]]
+    );
+    assert_eq!(
+        jouer(
+            &db,
+            "MATCH (s:Source) OPTIONAL MATCH (s)-[:ABSENTE]->(x) \
+             RETURN CASE WHEN (x:A OR x:B) IS NULL THEN 1 ELSE 0 END"
+        ),
+        [[Some(1)]]
+    );
+
+    // Une question par ligne. Les 40 voisins passent le filtre un par un.
+    let questions = |condition: &str| {
+        let requete = format!("{motif} WHERE {condition} RETURN count(n)");
+        let avant = lectures_d_etiquettes();
+        jouer(&db, &requete);
+        lectures_d_etiquettes() - avant
+    };
+    // Étiquette par étiquette (`OBRAIN_ETIQUETTES_GROUPEES=0`), ces trois formes en posent
+    // 120, 80 et 80.
+    for condition in [
+        "n:A OR n:B OR n:C",
+        "n:A OR n:B",
+        "(n:A OR n:D) AND n.id <> 1",
+    ] {
+        assert_eq!(questions(condition), 40, "{condition}");
+    }
 }

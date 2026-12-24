@@ -166,6 +166,11 @@ impl GraphStore for WalGraphStore {
         self.inner.node_has_label(id, label)
     }
 
+    fn node_has_any_label(&self, id: NodeId, labels: &[&str]) -> Option<bool> {
+        // Same wrapper rule as get_node_labels above.
+        self.inner.node_has_any_label(id, labels)
+    }
+
     fn get_edge_property(&self, id: EdgeId, key: &PropertyKey) -> Option<Value> {
         self.inner.get_edge_property(id, key)
     }

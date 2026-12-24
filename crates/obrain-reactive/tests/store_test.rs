@@ -2019,3 +2019,31 @@ fn les_defauts_du_trait_graph_store_mut_sont_exerces() {
     assert!(!store.edge_created_by_other_transaction(EdgeId(1), tx));
     store.commit_transaction_properties_with_observation(tx, EpochId(0));
 }
+
+// ========================================================================
+// Tests d'étiquettes : la version par défaut du trait
+// ========================================================================
+
+/// Le magasin instrumenté ne redéfinit pas les tests d'étiquette : il répond par la version
+/// par défaut du trait, étiquette par étiquette, comme le magasin qu'il enveloppe.
+#[test]
+fn plusieurs_etiquettes_se_testent_par_defaut_une_a_une() {
+    let store = new_store();
+    let ab = store.create_node(&["A", "B"]);
+    let c = store.create_node(&["C"]);
+    let supprime = store.create_node(&["A"]);
+    assert!(store.delete_node(supprime));
+    let ensembles: [&[&str]; 5] = [&["A"], &["B", "C"], &["D", "E"], &["D", "A"], &["Inconnue"]];
+    for noeud in [ab, c, supprime, NodeId(1_000_000)] {
+        for noms in ensembles {
+            assert_eq!(
+                store.node_has_any_label(noeud, noms),
+                store.inner().node_has_any_label(noeud, noms),
+                "{noeud:?} {noms:?}"
+            );
+        }
+    }
+    assert_eq!(store.node_has_any_label(ab, &["C", "B"]), Some(true));
+    assert_eq!(store.node_has_any_label(c, &["A", "B"]), Some(false));
+    assert_eq!(store.node_has_any_label(supprime, &["A"]), None);
+}

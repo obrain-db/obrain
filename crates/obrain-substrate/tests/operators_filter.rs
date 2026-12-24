@@ -2883,3 +2883,227 @@ fn test_eval_exists_function() {
     });
     assert_eq!(result, Some(Value::Bool(false)));
 }
+
+// ── Une disjonction d'étiquettes lit le nœud une fois (obrain#189) ────────
+
+fn etiquette(variable: &str, nom: &str) -> FilterExpression {
+    FilterExpression::FunctionCall {
+        name: "hasLabel".to_string(),
+        args: vec![
+            FilterExpression::Variable(variable.to_string()),
+            FilterExpression::Literal(Value::String(nom.into())),
+        ],
+    }
+}
+
+/// `v:A OR v:B OR …`, tel que l'écrit un traducteur.
+fn une_des(variable: &str, noms: &[&str]) -> FilterExpression {
+    (noms.iter().skip(1)).fold(etiquette(variable, noms[0]), |arbre, nom| {
+        FilterExpression::Binary {
+            left: Box::new(arbre),
+            op: BinaryFilterOp::Or,
+            right: Box::new(etiquette(variable, nom)),
+        }
+    })
+}
+
+/// Le magasin, ses nœuds dans l'ordre des lignes, et le chunk : colonne 0 les nœuds,
+/// colonne 1 des entiers.
+fn noeuds_etiquetes() -> (
+    Arc<SubstrateStore>,
+    Vec<obrain_common::types::NodeId>,
+    DataChunk,
+) {
+    use obrain_core::graph::GraphStoreMut;
+    let store = Arc::new(SubstrateStore::open_tempfile().unwrap());
+    let mut noeuds = vec![
+        store.create_node(&["A"]),
+        store.create_node(&["B"]),
+        store.create_node(&["A", "C"]),
+        store.create_node(&["D"]),
+        store.create_node(&[]),
+    ];
+    // Supprimé à l'époque 5 : illisible au présent, encore là pour une lecture datée d'avant.
+    let supprime = store.create_node(&["A"]);
+    store.sync_epoch(obrain_common::types::EpochId(5));
+    assert!(store.delete_node(supprime));
+    noeuds.push(supprime);
+    // Un identifiant que la base n'a jamais donné.
+    noeuds.push(obrain_common::types::NodeId(1_000_000));
+    let mut builder = DataChunkBuilder::new(&[LogicalType::Node, LogicalType::Int64]);
+    for noeud in &noeuds {
+        builder.column_mut(0).unwrap().push_node_id(*noeud);
+        builder.column_mut(1).unwrap().push_value(Value::Int64(7));
+        builder.advance_row();
+    }
+    (store, noeuds, builder.finish())
+}
+
+fn colonnes_n_et_v() -> HashMap<String, usize> {
+    HashMap::from([("n".to_string(), 0), ("v".to_string(), 1)])
+}
+
+/// La valeur d'une disjonction d'après sa table de vérité à trois valeurs.
+fn disjonction(feuilles: &[Option<Value>]) -> Value {
+    let lues: Vec<Option<bool>> = (feuilles.iter())
+        .map(|f| f.as_ref().and_then(Value::as_bool))
+        .collect();
+    if lues.contains(&Some(true)) {
+        Value::Bool(true)
+    } else if lues.iter().all(|l| *l == Some(false)) {
+        Value::Bool(false)
+    } else {
+        Value::Null
+    }
+}
+
+/// Regroupée, une disjonction d'étiquettes rend à chaque ligne ce que rendaient ses tests
+/// pris un à un : sur un nœud, un nœud supprimé, un identifiant inconnu, une valeur qui
+/// n'est pas un nœud, une variable sans colonne ; avec une étiquette inconnue de la base ;
+/// à l'instant présent et dans une lecture datée.
+#[test]
+fn une_disjonction_d_etiquettes_vaut_ses_tests_un_a_un() {
+    use obrain_common::types::EpochId;
+    let (store, noeuds, chunk) = noeuds_etiquetes();
+    let lecteur: Arc<dyn GraphStore> = store;
+    let ensembles: [&[&str]; 7] = [
+        &["A", "B"],
+        &["B", "C", "D"],
+        &["D", "Inconnue"],
+        &["Inconnue", "AutreInconnue"],
+        &["A", "A"],
+        &["A", "B", "C", "D", "E", "F", "G", "H"],
+        &["Z1", "Z2", "Z3", "Z4", "Z5", "Z6", "Z7", "Z8", "A"],
+    ];
+    let mut datees_differentes = 0;
+    for noms in ensembles {
+        for variable in ["n", "v", "absente"] {
+            for datee in [false, true] {
+                let predicat = |expression| {
+                    let p = ExpressionPredicate::new(
+                        expression,
+                        colonnes_n_et_v(),
+                        Arc::clone(&lecteur),
+                    );
+                    if datee {
+                        p.with_transaction_context(EpochId(3), None)
+                    } else {
+                        p
+                    }
+                };
+                let groupee = predicat(une_des(variable, noms));
+                let feuilles: Vec<ExpressionPredicate> = (noms.iter())
+                    .map(|nom| predicat(etiquette(variable, nom)))
+                    .collect();
+                for ligne in 0..noeuds.len() {
+                    let une_a_une: Vec<Option<Value>> = (feuilles.iter())
+                        .map(|f| f.eval_at(&chunk, ligne))
+                        .collect();
+                    let attendue = disjonction(&une_a_une);
+                    assert_eq!(
+                        groupee.eval_at(&chunk, ligne),
+                        Some(attendue.clone()),
+                        "{noms:?} sur {variable}, ligne {ligne}, datée {datee} : {une_a_une:?}"
+                    );
+                    assert_eq!(
+                        groupee.evaluate(&chunk, ligne),
+                        attendue == Value::Bool(true),
+                        "{noms:?} sur {variable}, ligne {ligne}, datée {datee}"
+                    );
+                }
+                if datee && variable == "n" {
+                    // Le nœud supprimé (avant-dernière ligne) : illisible au présent.
+                    let ligne = noeuds.len() - 2;
+                    let presente = ExpressionPredicate::new(
+                        une_des(variable, noms),
+                        colonnes_n_et_v(),
+                        Arc::clone(&lecteur),
+                    );
+                    if groupee.eval_at(&chunk, ligne) != presente.eval_at(&chunk, ligne) {
+                        datees_differentes += 1;
+                    }
+                }
+            }
+        }
+    }
+    // Quelques valeurs dites en clair, pour que le test ne compare pas deux erreurs.
+    let vaut = |noms: &[&str], ligne: usize| {
+        ExpressionPredicate::new(une_des("n", noms), colonnes_n_et_v(), Arc::clone(&lecteur))
+            .eval_at(&chunk, ligne)
+    };
+    assert_eq!(vaut(&["A", "B"], 0), Some(Value::Bool(true)));
+    assert_eq!(vaut(&["B", "C"], 2), Some(Value::Bool(true)));
+    assert_eq!(vaut(&["A", "B", "C"], 3), Some(Value::Bool(false)));
+    assert_eq!(vaut(&["A", "B"], 4), Some(Value::Bool(false)));
+    assert_eq!(vaut(&["A", "B"], 5), Some(Value::Null), "nœud supprimé");
+    assert_eq!(
+        vaut(&["A", "B"], 6),
+        Some(Value::Null),
+        "identifiant inconnu"
+    );
+    // La lecture datée a bien pris le repli : elle voit le nœud supprimé depuis.
+    assert!(
+        datees_differentes > 0,
+        "aucune lecture datée ne diffère du présent"
+    );
+    let datee = ExpressionPredicate::new(
+        une_des("n", &["A", "B"]),
+        colonnes_n_et_v(),
+        Arc::clone(&lecteur),
+    )
+    .with_transaction_context(EpochId(3), None);
+    assert_eq!(datee.eval_at(&chunk, 5), Some(Value::Bool(true)));
+}
+
+/// Le magasin répond pour plusieurs étiquettes comme il répond pour chacune.
+#[test]
+fn le_magasin_teste_plusieurs_etiquettes_en_une_lecture() {
+    let (store, noeuds, _) = noeuds_etiquetes();
+    let ensembles: [&[&str]; 6] = [
+        &["A"],
+        &["A", "B"],
+        &["C", "D"],
+        &["Inconnue"],
+        &["Inconnue", "D"],
+        &["A", "B", "C", "D", "Inconnue"],
+    ];
+    for noeud in noeuds {
+        for noms in ensembles {
+            let une_a_une: Option<bool> = (noms.iter())
+                .map(|nom| store.node_has_label(noeud, nom))
+                .try_fold(false, |une, lue| lue.map(|lue| une || lue));
+            assert_eq!(
+                store.node_has_any_label(noeud, noms),
+                une_a_une,
+                "{noeud:?} {noms:?}"
+            );
+        }
+    }
+}
+
+/// Une disjonction regroupée pose UNE question au magasin par ligne ; ses tests pris un à
+/// un en posaient une par étiquette.
+#[test]
+fn une_disjonction_d_etiquettes_lit_chaque_noeud_une_fois() {
+    use obrain_core::execution::operators::lectures_d_etiquettes;
+    let (store, noeuds, chunk) = noeuds_etiquetes();
+    let lecteur: Arc<dyn GraphStore> = store;
+    let lectures = |expression| {
+        let p = ExpressionPredicate::new(expression, colonnes_n_et_v(), Arc::clone(&lecteur));
+        let avant = lectures_d_etiquettes();
+        for ligne in 0..noeuds.len() {
+            let _ = p.eval_at(&chunk, ligne);
+        }
+        lectures_d_etiquettes() - avant
+    };
+    let lignes = noeuds.len() as u64;
+    assert_eq!(lectures(une_des("n", &["A", "B", "C"])), lignes);
+    assert_eq!(lectures(etiquette("n", "A")), lignes);
+    // Sous un AND, le regroupement tient encore.
+    let et = FilterExpression::Binary {
+        left: Box::new(une_des("n", &["A", "B"])),
+        op: BinaryFilterOp::And,
+        right: Box::new(une_des("n", &["C", "D"])),
+    };
+    assert_eq!(lectures(et), 2 * lignes);
+}
