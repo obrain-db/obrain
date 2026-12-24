@@ -244,6 +244,26 @@ fn un_delete_apres_next_ne_supprime_que_ce_que_la_gauche_designe() {
 }
 
 #[test]
+fn next_refuse_de_supprimer_une_cible_ambigue() {
+    let db = base();
+    let refus = db
+        .session()
+        .execute(&format!(
+            "{AMIS} RETURN id(friend) AS x, p AS x NEXT DETACH DELETE x"
+        ))
+        .unwrap_err();
+    assert!(
+        refus.to_string().contains("Ambiguous variable 'x'"),
+        "{refus}"
+    );
+    assert_eq!(
+        lignes(&db, "MATCH (n:Person) RETURN n.name"),
+        [[t("Alix")], [t("Gus")], [t("Mia")], [t("Vincent")]]
+    );
+    assert_eq!(un(&db, "MATCH ()-[r:KNOWS]->() RETURN count(r)"), 2);
+}
+
+#[test]
 fn un_insert_apres_next_s_attache_aux_noeuds_de_gauche() {
     let db = base();
     // Seul : une fois par ligne de gauche, attaché au nœud de la ligne.
