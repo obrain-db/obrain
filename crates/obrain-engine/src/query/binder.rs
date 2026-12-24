@@ -1387,6 +1387,7 @@ mod tests {
                 edge_types: vec!["KNOWS".to_string()],
                 min_hops: 1,
                 max_hops: Some(1),
+                repeated: false,
                 input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                     variable: "a".to_string(),
                     label: Some("Person".to_string()),
@@ -1395,6 +1396,7 @@ mod tests {
                 })),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             })),
         }));
 
@@ -1430,6 +1432,7 @@ mod tests {
                 edge_types: vec![],
                 min_hops: 1,
                 max_hops: Some(1),
+                repeated: false,
                 input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                     variable: "a".to_string(),
                     label: None,
@@ -1438,6 +1441,7 @@ mod tests {
                 })),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             })),
         }));
 
@@ -2247,6 +2251,7 @@ mod tests {
                 edge_types: vec![],
                 min_hops: 1,
                 max_hops: Some(1),
+                repeated: false,
                 input: Box::new(LogicalOperator::Unwind(UnwindOp {
                     expression: LogicalExpression::List(vec![]),
                     variable: "x".to_string(),
@@ -2256,6 +2261,7 @@ mod tests {
                 })),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             })),
         }));
 
@@ -3010,9 +3016,11 @@ mod tests_couverture_binder {
             edge_types: vec![],
             min_hops: 1,
             max_hops: Some(3),
+            repeated: false,
             input: boxed_scan("n"),
             path_alias: Some("p".into()),
             path_mode: PathMode::Trail,
+            backwards: false,
         }));
         assert_eq!(ctx.get("r").unwrap().data_type, LogicalType::Edge);
         assert!(ctx.get("m").unwrap().is_node);

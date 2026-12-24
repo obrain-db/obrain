@@ -723,6 +723,26 @@ impl GroupKey {
         GroupKey(parts)
     }
 
+    /// `autre` est-elle la MÊME clé, sans lire le contenu d'une liste ou d'une carte ?
+    ///
+    /// Plus stricte que [`Self::rejoint`] : mêmes valeurs et mêmes natures ; une liste ou
+    /// une carte n'est la même que si c'est le même objet en mémoire. Un « non » ne dit rien
+    /// (deux listes égales mais distinctes répondent non) ; un « oui » garantit que les deux
+    /// lignes tombent dans le même groupe.
+    fn est_la_meme(&self, autre: &Self) -> bool {
+        self.0.len() == autre.0.len()
+            && (self.0.iter().zip(&autre.0)).all(|(a, b)| match (a, b) {
+                (GroupKeyPart::Valeur(a), GroupKeyPart::Valeur(b)) => {
+                    match (a.inner(), b.inner()) {
+                        (Value::List(a), Value::List(b)) => std::sync::Arc::ptr_eq(a, b),
+                        (Value::Map(a), Value::Map(b)) => std::sync::Arc::ptr_eq(a, b),
+                        _ => false,
+                    }
+                }
+                (a, b) => a == b,
+            })
+    }
+
     /// `autre` est-elle une ligne de ce groupe ? Oui si leurs parties sont égales, à la
     /// nature près des identifiants dont une colonne ne l'a pas dite.
     fn rejoint(&self, autre: &Self) -> bool {
@@ -772,6 +792,12 @@ impl GroupKey {
             }
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lignes de CE fil dont le groupe a été cherché dans la table (haché puis comparé).
+    static PASSAGES_PAR_LA_TABLE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Hash-based aggregate operator.
@@ -831,38 +857,65 @@ impl HashAggregateOperator {
 
     /// Performs the aggregation.
     fn aggregate(&mut self) -> Result<(), OperatorError> {
+        // La clé de la dernière ligne passée par la table, et le rang de son groupe.
+        let mut precedente: Option<(GroupKey, usize)> = None;
         while let Some(chunk) = self.child.next()? {
             super::verifier_annulation()?;
 
             for row in chunk.selected_indices() {
                 let key = GroupKey::from_row(&chunk, row, &self.group_columns);
 
-                // Get or create aggregate states for this group
-                let hash = self.groups.hasher().hash_one(&key);
-                let states = match self
-                    .groups
-                    .raw_entry_mut_v1()
-                    .from_hash(hash, |groupe| groupe.rejoint(&key))
-                {
-                    RawEntryMut::Occupied(mut groupe) => {
-                        groupe.key_mut().retenir_les_natures(&key);
-                        groupe.into_mut()
+                // Get or create aggregate states for this group.
+                //
+                // Les lignes d'un même groupe arrivent le plus souvent à la suite (une
+                // expansion rend les voisins d'un nœud d'affilée ; une valeur portée par un
+                // `WITH` est la même sur toutes les lignes). La clé de la ligne précédente
+                // et le rang de son groupe suffisent alors : ni hachage ni comparaison de
+                // contenu, qui lisent une liste entière quand la clé en est une.
+                let meme_groupe = (precedente.as_ref())
+                    .filter(|(cle, _)| cle.est_la_meme(&key))
+                    .map(|(_, rang)| *rang);
+                let rang = if let Some(rang) = meme_groupe {
+                    rang
+                } else {
+                    #[cfg(test)]
+                    PASSAGES_PAR_LA_TABLE.with(|c| c.set(c.get() + 1));
+                    let hash = self.groups.hasher().hash_one(&key);
+                    match self
+                        .groups
+                        .raw_entry_mut_v1()
+                        .from_hash(hash, |groupe| groupe.rejoint(&key))
+                    {
+                        RawEntryMut::Occupied(mut groupe) => {
+                            groupe.key_mut().retenir_les_natures(&key);
+                            let rang = groupe.index();
+                            precedente = Some((key, rang));
+                            rang
+                        }
+                        RawEntryMut::Vacant(libre) => {
+                            let states = self
+                                .aggregates
+                                .iter()
+                                .map(|agg| {
+                                    AggregateState::new(
+                                        agg.function,
+                                        agg.distinct,
+                                        agg.percentile,
+                                        agg.separator.as_deref(),
+                                    )
+                                })
+                                .collect();
+                            let rang = libre.index();
+                            libre.insert_hashed_nocheck(hash, key, states);
+                            // La clé est partie dans la table : la ligne suivante du même
+                            // groupe passera une fois par la table, puis par ici.
+                            precedente = None;
+                            rang
+                        }
                     }
-                    RawEntryMut::Vacant(libre) => {
-                        let states = self
-                            .aggregates
-                            .iter()
-                            .map(|agg| {
-                                AggregateState::new(
-                                    agg.function,
-                                    agg.distinct,
-                                    agg.percentile,
-                                    agg.separator.as_deref(),
-                                )
-                            })
-                            .collect();
-                        libre.insert_hashed_nocheck(hash, key, states).1
-                    }
+                };
+                let Some((_, states)) = self.groups.get_index_mut(rang) else {
+                    continue;
                 };
 
                 // Update each aggregate
@@ -1981,5 +2034,303 @@ mod tests {
         // Population stdev of single value is 0
         let stdev = result.column(0).unwrap().get_float64(0).unwrap();
         assert!((stdev - 0.0).abs() < 0.01);
+    }
+
+    // ── Les lignes d'un même groupe qui se suivent (obrain#189) ──────────────
+
+    /// Des lots d'une colonne de clés (colonne 0) et d'un 1 par ligne (colonne 1).
+    fn lots_de_cles(lots: &[Vec<Value>]) -> Vec<DataChunk> {
+        (lots.iter())
+            .map(|cles| {
+                let mut builder = DataChunkBuilder::new(&[LogicalType::Any, LogicalType::Int64]);
+                for cle in cles {
+                    builder.column_mut(0).unwrap().push_value(cle.clone());
+                    builder.column_mut(1).unwrap().push_int64(1);
+                    builder.advance_row();
+                }
+                builder.finish()
+            })
+            .collect()
+    }
+
+    /// Les groupes dans l'ordre où l'opérateur les rend, avec leur nombre de lignes, et le
+    /// nombre de lignes passées par la table.
+    fn grouper(lots: Vec<DataChunk>, colonnes: Vec<usize>) -> (Vec<(Vec<Value>, i64)>, u64) {
+        let largeur = colonnes.len();
+        let mut schema = vec![LogicalType::Any; largeur];
+        schema.push(LogicalType::Int64);
+        let mut agg = HashAggregateOperator::new(
+            Box::new(MockOperator::new(lots)),
+            colonnes,
+            vec![AggregateExpr::count_star()],
+            schema,
+        );
+        let avant = PASSAGES_PAR_LA_TABLE.with(std::cell::Cell::get);
+        let mut groupes = Vec::new();
+        while let Some(chunk) = agg.next().unwrap() {
+            for row in chunk.selected_indices() {
+                let cle = (0..largeur)
+                    .map(|c| {
+                        chunk
+                            .column(c)
+                            .unwrap()
+                            .get_value(row)
+                            .unwrap_or(Value::Null)
+                    })
+                    .collect();
+                groupes.push((cle, chunk.column(largeur).unwrap().get_int64(row).unwrap()));
+            }
+        }
+        (
+            groupes,
+            PASSAGES_PAR_LA_TABLE.with(std::cell::Cell::get) - avant,
+        )
+    }
+
+    /// Le regroupement de référence : par contenu, dans l'ordre de première apparition.
+    fn reference(cles: &[Value]) -> Vec<(Vec<Value>, i64)> {
+        let mut groupes: Vec<(HashableValue, i64)> = Vec::new();
+        for cle in cles {
+            let cle = HashableValue::new(cle.clone());
+            match groupes.iter_mut().find(|(connue, _)| *connue == cle) {
+                Some((_, n)) => *n += 1,
+                None => groupes.push((cle, 1)),
+            }
+        }
+        (groupes.into_iter())
+            .map(|(cle, n)| (vec![cle.into_inner()], n))
+            .collect()
+    }
+
+    fn affichees(groupes: &[(Vec<Value>, i64)]) -> Vec<String> {
+        groupes.iter().map(|g| format!("{g:?}")).collect()
+    }
+
+    #[test]
+    fn des_lignes_qui_se_suivent_tombent_dans_le_groupe_que_donnerait_la_table() {
+        let liste = Value::List(vec![Value::Int64(1), Value::String("a".into())].into());
+        // Même contenu, autre objet : la table seule peut dire que c'est le même groupe.
+        let jumelle = Value::List(vec![Value::Int64(1), Value::String("a".into())].into());
+        let autre = Value::List(vec![Value::Int64(2)].into());
+        let avec_nan = Value::List(vec![Value::Float64(f64::NAN)].into());
+        let carte = |v: i64| {
+            Value::Map(std::sync::Arc::new(std::collections::BTreeMap::from([(
+                obrain_common::types::PropertyKey::new("k"),
+                Value::Int64(v),
+            )])))
+        };
+        let (carte_1, carte_2) = (carte(1), carte(2));
+        let texte = |t: &str| Value::String(t.into());
+        let suites: Vec<Vec<Value>> = vec![
+            [1, 1, 1, 2, 2, 1, 1, 3].map(Value::Int64).to_vec(),
+            vec![texte("a"), texte("a"), texte("b"), texte("a"), texte("")],
+            vec![
+                liste.clone(),
+                liste.clone(),
+                jumelle.clone(),
+                liste.clone(),
+                autre.clone(),
+                liste.clone(),
+                jumelle,
+            ],
+            vec![avec_nan.clone(), avec_nan.clone(), avec_nan],
+            vec![
+                carte_1.clone(),
+                carte_1.clone(),
+                carte_2.clone(),
+                carte(1),
+                carte_2,
+            ],
+            vec![Value::Null, Value::Null, Value::Int64(1), Value::Null],
+            [0.0, 0.0, -0.0, f64::NAN, f64::NAN, 0.0]
+                .map(Value::Float64)
+                .to_vec(),
+            vec![
+                Value::Bool(true),
+                Value::Bool(true),
+                Value::Bool(false),
+                Value::Int64(1),
+            ],
+            vec![Value::Int64(1), texte("1"), Value::Int64(1), liste, autre],
+        ];
+        for suite in suites {
+            let attendus = affichees(&reference(&suite));
+            // En un lot, puis coupée à chaque endroit : la clé précédente passe d'un lot à l'autre.
+            for coupe in 0..=suite.len() {
+                let lots = if coupe == 0 || coupe == suite.len() {
+                    vec![suite.clone()]
+                } else {
+                    vec![suite[..coupe].to_vec(), suite[coupe..].to_vec()]
+                };
+                let (groupes, _) = grouper(lots_de_cles(&lots), vec![0]);
+                assert_eq!(affichees(&groupes), attendus, "{suite:?} coupée à {coupe}");
+            }
+        }
+    }
+
+    #[test]
+    fn une_cle_repetee_ne_passe_que_deux_fois_par_la_table() {
+        // Une liste portée par 1 000 lignes : c'est `WITH liste, collect(…)`.
+        let liste = Value::List((0..500).map(Value::Int64).collect::<Vec<_>>().into());
+        let (groupes, passages) = grouper(lots_de_cles(&[vec![liste; 1_000]]), vec![0]);
+        assert_eq!(groupes.len(), 1);
+        assert_eq!(groupes[0].1, 1_000);
+        // La première ligne crée le groupe, la deuxième le retrouve ; les suivantes le tiennent.
+        assert_eq!(passages, 2);
+
+        // Des groupes rendus à la suite, comme les voisins d'un nœud après l'autre.
+        let groupees: Vec<Value> = (0..1_000).map(|i| Value::Int64(i / 10)).collect();
+        let (groupes, passages) = grouper(lots_de_cles(&[groupees]), vec![0]);
+        assert_eq!(groupes.len(), 100);
+        assert!(groupes.iter().all(|(_, n)| *n == 10));
+        assert_eq!(passages, 200);
+
+        // Des clés toutes différentes : chacune passe par la table, une fois.
+        let distinctes: Vec<Value> = (0..300).map(Value::Int64).collect();
+        let (groupes, passages) = grouper(lots_de_cles(&[distinctes]), vec![0]);
+        assert_eq!(groupes.len(), 300);
+        assert_eq!(passages, 300);
+    }
+
+    #[test]
+    fn deux_colonnes_de_cle_qui_se_suivent() {
+        let paire = |a: i64, b: &str| (Value::Int64(a), Value::String(b.into()));
+        let lignes = [
+            paire(1, "a"),
+            paire(1, "a"),
+            paire(1, "b"),
+            paire(1, "a"),
+            paire(2, "a"),
+            paire(2, "a"),
+        ];
+        let mut builder =
+            DataChunkBuilder::new(&[LogicalType::Any, LogicalType::Any, LogicalType::Int64]);
+        for (a, b) in &lignes {
+            builder.column_mut(0).unwrap().push_value(a.clone());
+            builder.column_mut(1).unwrap().push_value(b.clone());
+            builder.column_mut(2).unwrap().push_int64(1);
+            builder.advance_row();
+        }
+        let (groupes, passages) = grouper(vec![builder.finish()], vec![0, 1]);
+        assert_eq!(
+            affichees(&groupes),
+            affichees(&[
+                (vec![Value::Int64(1), Value::String("a".into())], 3),
+                (vec![Value::Int64(1), Value::String("b".into())], 1),
+                (vec![Value::Int64(2), Value::String("a".into())], 2),
+            ])
+        );
+        // (1,a) créé, (1,a) retrouvé, (1,b) créé, (1,a) retrouvé, (2,a) créé, (2,a) retrouvé.
+        assert_eq!(passages, 6);
+    }
+
+    #[test]
+    fn un_noeud_et_une_arete_de_meme_numero_qui_se_suivent_restent_deux_groupes() {
+        use obrain_common::types::{EdgeId, NodeId};
+        let lot = |pousser: &dyn Fn(&mut ValueVector), lignes: usize| {
+            let schema = [LogicalType::Any, LogicalType::Int64];
+            let mut builder = DataChunkBuilder::new(&schema);
+            for _ in 0..lignes {
+                pousser(builder.column_mut(0).unwrap());
+                builder.column_mut(1).unwrap().push_int64(1);
+                builder.advance_row();
+            }
+            builder.finish()
+        };
+        let noeuds = |n| lot(&|c: &mut ValueVector| c.push_node_id(NodeId(7)), n);
+        let aretes = |n| lot(&|c: &mut ValueVector| c.push_edge_id(EdgeId(7)), n);
+        let entiers = |n| lot(&|c: &mut ValueVector| c.push_value(Value::Int64(7)), n);
+        let comptes = |lots| {
+            let (groupes, _) = grouper(lots, vec![0]);
+            groupes.into_iter().map(|(_, n)| n).collect::<Vec<_>>()
+        };
+        // Un nœud et une arête : deux clés, où qu'elles se suivent.
+        assert_eq!(
+            comptes(vec![noeuds(2), aretes(3), noeuds(1), aretes(1)]),
+            [3, 4]
+        );
+        // Un entier sans nature rejoint le groupe de même numéro déjà ouvert.
+        assert_eq!(comptes(vec![noeuds(2), entiers(3), noeuds(1)]), [6]);
+        assert_eq!(comptes(vec![entiers(2), entiers(1), aretes(2)]), [5]);
+    }
+
+    #[test]
+    fn la_meme_cle_se_reconnait_sans_lire_une_liste() {
+        let liste = Value::List(vec![Value::Int64(1)].into());
+        let cle = |valeurs: &[Value]| {
+            let lot = lots_de_cles(&[valeurs.to_vec()]).remove(0);
+            (0..valeurs.len())
+                .map(|row| GroupKey::from_row(&lot, row, &[0]))
+                .collect::<Vec<_>>()
+        };
+        let egale = Value::List(vec![Value::Int64(1)].into());
+        let cles = cle(&[
+            liste.clone(),
+            liste,
+            egale,
+            Value::Int64(3),
+            Value::Int64(3),
+        ]);
+        assert!(cles[0].est_la_meme(&cles[1]), "le même objet");
+        assert!(!cles[0].est_la_meme(&cles[2]), "égale, mais un autre objet");
+        assert!(cles[0].rejoint(&cles[2]), "la table, elle, les réunit");
+        assert!(cles[3].est_la_meme(&cles[4]));
+        assert!(!cles[2].est_la_meme(&cles[3]));
+        // Deux colonnes contre une : jamais la même.
+        let lot = lots_de_cles(&[vec![Value::Int64(3)]]).remove(0);
+        assert!(!GroupKey::from_row(&lot, 0, &[0, 1]).est_la_meme(&cles[3]));
+    }
+
+    /// Un lot dont certaines lignes sont écartées par sa sélection : la clé « précédente »
+    /// est celle de la dernière ligne RETENUE, pas de la dernière ligne du lot.
+    #[test]
+    fn une_selection_ne_melange_pas_les_groupes_qui_se_suivent() {
+        use crate::execution::SelectionVector;
+        let liste = Value::List(vec![Value::Int64(1)].into());
+        let autre = Value::List(vec![Value::Int64(2)].into());
+        // Lignes :      0      1      2      3      4      5      6      7
+        let cles = vec![
+            liste.clone(),
+            autre.clone(),
+            liste.clone(),
+            liste.clone(),
+            autre.clone(),
+            autre.clone(),
+            liste.clone(),
+            autre.clone(),
+        ];
+        for (retenues, attendus) in [
+            // Tout le lot : la référence.
+            (vec![0usize, 1, 2, 3, 4, 5, 6, 7], reference(&cles)),
+            // Les lignes de `autre` écartées : un seul groupe, quatre lignes qui se suivent.
+            (vec![0, 2, 3, 6], vec![(vec![liste.clone()], 4)]),
+            // Une ligne écartée ENTRE deux lignes de la même clé.
+            (
+                vec![0, 2, 4, 5],
+                vec![(vec![liste.clone()], 2), (vec![autre.clone()], 2)],
+            ),
+            // La première ligne écartée ; aucune ligne retenue.
+            (
+                vec![1, 2, 3],
+                vec![(vec![autre.clone()], 1), (vec![liste.clone()], 2)],
+            ),
+            (vec![], vec![]),
+        ] {
+            let mut lot = lots_de_cles(std::slice::from_ref(&cles)).remove(0);
+            lot.set_selection(SelectionVector::from_predicate(cles.len(), |i| {
+                retenues.contains(&i)
+            }));
+            let (groupes, _) = grouper(vec![lot], vec![0]);
+            assert_eq!(affichees(&groupes), affichees(&attendus), "{retenues:?}");
+        }
+        // Deux lots, la sélection du second écartant sa première ligne : la clé précédente
+        // vient du premier lot.
+        let mut second =
+            lots_de_cles(&[vec![autre.clone(), liste.clone(), liste.clone()]]).remove(0);
+        second.set_selection(SelectionVector::from_predicate(3, |i| i != 0));
+        let premier = lots_de_cles(&[vec![liste.clone(), liste.clone()]]).remove(0);
+        let (groupes, passages) = grouper(vec![premier, second], vec![0]);
+        assert_eq!(affichees(&groupes), affichees(&[(vec![liste], 4)]));
+        assert_eq!(passages, 2);
     }
 }

@@ -318,7 +318,8 @@ impl super::Planner {
             let dehors = self.genres_visibles(&left_join.left);
             let sous_plan =
                 self.plan_sous_plan_correle(&left_join.right, importees, &left_columns, &dehors)?;
-            return Ok(self.jouer_par_ligne(left_op, left_columns, sous_plan, &[]));
+            let memoire = Self::se_rejoue(&left_join.right);
+            return Ok(self.jouer_par_ligne(left_op, left_columns, sous_plan, &[], memoire));
         }
         // Une variable de nœud du motif déjà liée à gauche : le motif part
         // d'elle, ligne de gauche par ligne de gauche, au lieu d'être énuméré
@@ -328,9 +329,14 @@ impl super::Planner {
                 self.gauche_entiere_avant_droite(&left_join.left, &left_join.right, left_op);
             return self.plan_optionnel_correle(left_op, left_columns, &correle, indices);
         }
-        let (right_op, right_columns) = self.planifier_branche_conditionnelle(&left_join.right)?;
+        // Joué seul, il part lui aussi d'où il lit le moins.
+        let restreint = Self::restreindre_a_la_ligne(&left_join.right, &left_join.left);
+        let droite = restreint.as_ref().unwrap_or(&left_join.right);
+        let seul = self.partir_des_noeuds_fixes(droite);
+        let droite = seul.as_ref().unwrap_or(droite);
+        let (right_op, right_columns) = self.planifier_branche_conditionnelle(droite)?;
         let (left_op, right_op) =
-            self.gauche_avant_droite(&left_join.left, &left_join.right, left_op, right_op);
+            self.gauche_avant_droite(&left_join.left, droite, left_op, right_op);
         // Schéma de JOINTURE : une colonne d'arête garde son type, sinon une
         // expression sur sa propriété lit le nœud de même identifiant (#184).
         let schema_fn = |cols: &[String]| self.derive_schema_joint(cols);
@@ -351,36 +357,59 @@ impl super::Planner {
         left_join: &LeftJoinOp,
         left_columns: &[String],
     ) -> Option<(super::optionnel_correle::OptionnelCorrele, Vec<usize>)> {
-        let bavard = std::env::var_os("OBRAIN_DEBUG_OPTIONNEL").is_some();
-        let refuser = |raison: &str| {
-            if bavard {
-                eprintln!("[optionnel] jointure externe gardée — {raison}");
-            }
-            None
+        let correle = if left_join.condition.is_some() {
+            Err("condition de jointure explicite")
+        } else if self.profiling.get() {
+            // Le profil de `main` attend un opérateur physique par nœud du plan
+            // logique : le sous-plan réécrit n'a pas la même forme. Sous PROFILE,
+            // la jointure externe reste donc en place.
+            Err("PROFILE en cours")
+        } else {
+            self.motif_depuis_la_ligne(&left_join.left, &left_join.right, left_columns, false)
         };
+        if std::env::var_os("OBRAIN_DEBUG_OPTIONNEL").is_some() {
+            match &correle {
+                Ok((correle, _)) => eprintln!(
+                    "[optionnel] corrélé sur {:?}, chemin retourné : {}",
+                    correle.importees, correle.retourne
+                ),
+                Err(raison) => eprintln!("[optionnel] jointure externe gardée — {raison}"),
+            }
+        }
+        correle.ok()
+    }
+
+    /// Le sous-plan de `droite` qui part, pour chaque ligne de `gauche`, d'un nœud qu'elle lie, et
+    /// l'indice de chaque variable qu'il importe dans `left_columns`. `Err` dit pourquoi une
+    /// jointure, qui énumère `droite` une fois, reste préférable.
+    ///
+    /// `relie_suffit` : partir de la ligne dès que `droite` relie deux de ses nœuds, quel que soit
+    /// le nombre de lignes. Jouée seule, elle énumérerait toutes les paires du graphe.
+    pub(super) fn motif_depuis_la_ligne(
+        &self,
+        gauche: &LogicalOperator,
+        droite: &LogicalOperator,
+        left_columns: &[String],
+        relie_suffit: bool,
+    ) -> std::result::Result<(super::optionnel_correle::OptionnelCorrele, Vec<usize>), &'static str>
+    {
         // `0` : jamais ; `1` : dès que la forme le permet, sans regarder la
         // taille de la gauche ; absente : le choix ci-dessous.
         let reglage = std::env::var("OBRAIN_OPTIONAL_CORRELE").ok();
         if reglage.as_deref() == Some("0") {
-            return refuser("OBRAIN_OPTIONAL_CORRELE=0");
+            return Err("OBRAIN_OPTIONAL_CORRELE=0");
         }
-        if left_join.condition.is_some() {
-            return refuser("condition de jointure explicite");
-        }
-        // Le profil de `main` attend un opérateur physique par nœud du plan
-        // logique : le sous-plan réécrit n'a pas la même forme. Sous PROFILE,
-        // la jointure externe reste donc en place.
-        if self.profiling.get() {
-            return refuser("PROFILE en cours");
-        }
-        let correle = match Self::reancrer_optionnel(
-            &left_join.right,
+        // `(a)-->(b), (a)-->(c)` se traduit en deux morceaux : ils partent ensemble de la ligne.
+        let entier = self.en_un_motif(droite);
+        let droite = entier.as_ref().unwrap_or(droite);
+        let departs = self.departs_sur_la_ligne(gauche, droite, left_columns);
+        let correle = self.reancrer_dans_ce_plan(
+            droite,
             left_columns,
             &self.scalar_columns.borrow(),
-        ) {
-            Ok(correle) => correle,
-            Err(raison) => return refuser(raison),
-        };
+            departs.as_ref().map(|departs| &*departs.ancre),
+        )?;
+        let relie = relie_suffit && departs.as_ref().is_some_and(|departs| departs.relie);
         // Rejouer le sous-plan coûte par LIGNE de gauche ; la jointure par
         // hachage balaie le scan de départ une fois, puis sonde. Le plan corrélé
         // n'est donc pris que pour une gauche ANCRÉE (partie d'un scan fixé par
@@ -391,39 +420,41 @@ impl super::Planner {
         // grandit avec la gauche. Même ancrée, une gauche que
         // `borne_inferieure` sait plus large que la moitié du scan évité la
         // garde aussi.
-        if reglage.as_deref() != Some("1") {
-            if !super::optionnel_correle::gauche_ancree(&left_join.left) {
-                return refuser("gauche sans ancre : sa taille est inconnue");
-            }
-            let balayees = match &correle.label_du_scan {
-                Some(label) => self.store.node_count_by_label(label),
-                None => self.store.node_count(),
-            } as u128;
-            if self.borne_inferieure(&left_join.left).saturating_mul(2) > balayees {
-                return refuser("gauche aussi large que le scan évité");
+        if reglage.as_deref() != Some("1") && !relie {
+            let lignes = match super::optionnel_correle::lignes_d_ancrage(gauche) {
+                Some(ancrees) => self.borne_inferieure(gauche).max(ancrees),
+                None => (self.lignes_attendues(gauche)).ok_or("gauche de taille inconnue")?,
+            };
+            // Le motif part peut-être déjà d'un nœud que la requête désigne : il
+            // n'y a alors pas de scan à éviter, mais un voisinage à comparer.
+            match (departs.as_ref()).and_then(|departs| departs.la_ligne_lit_moins(lignes)) {
+                Some(true) => {}
+                Some(false) => return Err("le motif part d'un nœud fixé, qui lit moins"),
+                None => {
+                    let label = (correle.label_du_scan.clone())
+                        .or_else(|| Self::etiquette_apportee(droite, gauche));
+                    let balayees = self.lignes_du_scan(label.as_deref());
+                    let ecrit_lit_plus =
+                        departs.is_some_and(|departs| departs.le_depart_ecrit_lit_plus(lignes));
+                    if lignes.saturating_mul(2) > balayees && !ecrit_lit_plus {
+                        return Err("gauche aussi large que le scan évité");
+                    }
+                }
             }
         }
         // Un chemin retourné se parcourt en ENTRANT pour un saut écrit en
         // sortant : on ne s'y engage que sur une adjacence entrante constatée.
         // Demandé en dernier : la vérification peut construire l'index.
         if correle.retourne && !self.store.has_backward_adjacency() {
-            return refuser("adjacence entrante non vérifiée sur cette base");
+            return Err("adjacence entrante non vérifiée sur cette base");
         }
         let indices: Option<Vec<usize>> = correle
             .importees
             .iter()
             .map(|variable| left_columns.iter().position(|c| c == variable))
             .collect();
-        let Some(indices) = indices else {
-            return refuser("variable importée absente des colonnes de gauche");
-        };
-        if bavard {
-            eprintln!(
-                "[optionnel] corrélé sur {:?}, chemin retourné : {}",
-                correle.importees, correle.retourne
-            );
-        }
-        Some((correle, indices))
+        let indices = indices.ok_or("variable importée absente des colonnes de gauche")?;
+        Ok((correle, indices))
     }
 
     /// Planifie le côté optionnel corrélé : un `Apply` optionnel qui rejoue le
@@ -442,11 +473,23 @@ impl super::Planner {
         // L'état précédent est RESTAURÉ, pas effacé : ce sous-plan peut lui-même
         // se trouver dans un sous-plan corrélé.
         let precedent = self.correlated_param_state.replace(Some(Arc::clone(&etat)));
+        // Tout ce qu'il importe est un nœud du motif.
+        let importees = correle.importees.iter().cloned();
+        let noeuds = importees.map(|nom| (nom, Genre::Noeud)).collect();
+        let genres = self.genres_importes.replace(noeuds);
         let planifie = self.plan_operator(&correle.sous_plan);
+        *self.genres_importes.borrow_mut() = genres;
         *self.correlated_param_state.borrow_mut() = precedent;
         let (inner_op, inner_columns) = planifie?;
         let sous_plan = (inner_op, inner_columns, etat, indices);
-        Ok(self.jouer_par_ligne(left_op, left_columns, sous_plan, &correle.renommees))
+        let memoire = Self::se_rejoue(&correle.sous_plan);
+        Ok(self.jouer_par_ligne(
+            left_op,
+            left_columns,
+            sous_plan,
+            &correle.renommees,
+            memoire,
+        ))
     }
 
     /// Joue un côté optionnel pour chaque ligne de gauche ; une ligne sans
@@ -460,6 +503,7 @@ impl super::Planner {
         left_columns: Vec<String>,
         (inner_op, inner_columns, etat, rangs): SousPlanCorrele,
         renommees: &[String],
+        memoire: bool,
     ) -> (Box<dyn Operator>, Vec<String>) {
         let mut toutes = left_columns.clone();
         toutes.extend(inner_columns.iter().cloned());
@@ -467,7 +511,8 @@ impl super::Planner {
             left_op, inner_op, etat, rangs,
         )
         .with_optional(inner_columns.len())
-        .with_output_schema(self.derive_schema_joint(&toutes));
+        .with_output_schema(self.derive_schema_joint(&toutes))
+        .with_memoire(memoire);
 
         let mut garder: Vec<usize> = (0..left_columns.len()).collect();
         let mut sortie = left_columns;

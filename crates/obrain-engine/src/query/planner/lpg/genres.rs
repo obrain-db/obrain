@@ -425,10 +425,9 @@ fn collecter(op: &LogicalOperator, importes: &Noms, noms: &mut Noms) {
             collecter(&saut.input, importes, noms);
             noms.insert(saut.to_variable.clone(), Genre::Noeud);
             if let Some(arete) = &saut.edge_variable {
-                let un_seul_saut = saut.min_hops == 1 && saut.max_hops == Some(1);
                 noms.insert(
                     arete.clone(),
-                    if un_seul_saut {
+                    if saut.une_seule_relation() {
                         Genre::Arete
                     } else {
                         Genre::Arete.en_liste()
