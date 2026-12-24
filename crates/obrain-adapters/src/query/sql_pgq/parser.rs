@@ -113,6 +113,17 @@ impl<'a> Parser<'a> {
             None
         };
 
+        let mut group_by = Vec::new();
+        if self.current.kind == TokenKind::Group {
+            self.advance();
+            self.expect(TokenKind::By)?;
+            group_by.push(self.parse_expression()?);
+            while self.current.kind == TokenKind::Comma {
+                self.advance();
+                group_by.push(self.parse_expression()?);
+            }
+        }
+
         // Optional ORDER BY clause
         let order_by = if self.current.kind == TokenKind::Order {
             self.advance();
@@ -143,6 +154,7 @@ impl<'a> Parser<'a> {
             graph_table,
             table_alias,
             where_clause,
+            group_by,
             order_by,
             limit,
             offset,
@@ -922,9 +934,16 @@ impl<'a> Parser<'a> {
 
                     let mut args = Vec::new();
                     if self.current.kind == TokenKind::Star {
-                        // Handle COUNT(*)
+                        // COUNT(*) n'a pas d'expression à évaluer. Garder la variable
+                        // "*" pour la véritable colonne entre guillemets de COUNT("*").
+                        if !name.eq_ignore_ascii_case("count") || distinct {
+                            return Err(self.error("Only COUNT(*) accepts a star"));
+                        }
                         self.advance();
-                        args.push(Expression::Variable("*".to_string()));
+                    } else if self.current.kind == TokenKind::RParen
+                        && name.eq_ignore_ascii_case("count")
+                    {
+                        return Err(self.error("COUNT expects * or an expression"));
                     } else if self.current.kind != TokenKind::RParen {
                         args.push(self.parse_expression()?);
                         while self.current.kind == TokenKind::Comma {
@@ -1057,6 +1076,7 @@ impl<'a> Parser<'a> {
             TokenKind::Identifier
                 | TokenKind::QuotedIdentifier
                 // Contextual keywords that can be used as identifiers
+                | TokenKind::Group
                 | TokenKind::Asc
                 | TokenKind::Desc
                 | TokenKind::Offset
