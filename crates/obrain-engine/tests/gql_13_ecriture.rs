@@ -1473,6 +1473,30 @@ fn set_puis_remove_dans_cet_ordre_laisse_le_noeud_sans_la_cle() {
 // emporte le voisin passe sans bruit un test qui ne regarde que sa cible.
 // ===========================================================================
 
+/// Une colonne scalaire (l'identifiant du voisin) et un nœud portent le
+/// même alias. Choisir la première colonne supprimerait le voisin.
+#[test]
+fn delete_refuse_une_cible_ambigue_avant_toute_ecriture() {
+    let db = ObrainDB::new_in_memory();
+    ecrire(
+        &db,
+        &["INSERT (:A {id: 'g'})-[:VERS {poids: 3}]->(:B {id: 'd'})"],
+    );
+    for requete in [
+        "MATCH (a:A)-[:VERS]->(b:B) WITH id(b) AS x, a AS x DETACH DELETE x",
+        "MATCH (a:A)-[:VERS]->(b:B) WITH b AS x, a AS x DETACH DELETE x",
+    ] {
+        let err = db.session().execute(requete).unwrap_err();
+        assert!(err.to_string().contains("Ambiguous variable 'x'"), "{err}");
+        assert_eq!(identifiants(&db, "A"), ens(&["g"]));
+        assert_eq!(identifiants(&db, "B"), ens(&["d"]));
+        assert_eq!(
+            scalaire(&db, "MATCH (:A)-[r:VERS]->(:B) RETURN r.poids"),
+            Value::Int64(3)
+        );
+    }
+}
+
 /// INTENTION : `DELETE` d'un nœud sans arête le fait disparaître, et lui seul.
 #[test]
 fn delete_d_un_noeud_isole_le_supprime_et_epargne_les_autres() {
