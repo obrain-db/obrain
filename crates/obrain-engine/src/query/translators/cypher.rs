@@ -95,6 +95,32 @@ struct CypherTranslator {
     marqueur_segment: String,
 }
 
+/// Le chemin d'un fichier écrit comme une adresse `file:` : `file:///tmp/f.csv` désigne
+/// `/tmp/f.csv`. C'est la seule forme que Neo4j accepte pour `LOAD CSV` ; elle était prise
+/// pour un nom de fichier (obrain#587). Un chemin nu reste tel quel. Les `%20` ne sont pas
+/// décodés.
+fn chemin_local(adresse: &str) -> &str {
+    let Some(reste) = adresse.strip_prefix("file:") else {
+        return adresse;
+    };
+    // `file:///chemin`, `file://localhost/chemin` : l'autorité, vide ou locale, tombe.
+    // `file:/chemin` n'en a pas. Un autre hôte ne désigne pas un fichier d'ici : l'adresse
+    // reste entière, et l'ouverture échoue en la nommant.
+    let chemin = match reste.strip_prefix("//") {
+        Some(apres) if apres.starts_with('/') => apres,
+        Some(apres) => match apres.strip_prefix("localhost") {
+            Some(chemin) if chemin.starts_with('/') => chemin,
+            _ => return adresse,
+        },
+        None => reste,
+    };
+    // `file:///C:/dossier` : `/C:/dossier` n'est pas un chemin de Windows, `C:/dossier` si.
+    match chemin.as_bytes() {
+        [b'/', lettre, b':', ..] if lettre.is_ascii_alphabetic() => &chemin[1..],
+        _ => chemin,
+    }
+}
+
 /// La ligne à laquelle s'ajoute l'`OPTIONAL MATCH` que `plan` vient de poser.
 fn ligne_d_un_optionnel(plan: LogicalOperator) -> LogicalOperator {
     match plan {
@@ -350,24 +376,46 @@ impl CypherTranslator {
                 self.translate_call_subquery_union(branches, *all, input)
             }
             ast::Clause::ForEach(foreach) => self.translate_foreach(foreach, input),
-            ast::Clause::LoadCsv(load_csv) => self.translate_load_csv(load_csv),
+            ast::Clause::LoadCsv(load_csv) => Ok(self.translate_load_csv(load_csv, input)),
         }
     }
 
-    fn translate_load_csv(&self, load_csv: &ast::LoadCsvClause) -> Result<LogicalOperator> {
-        Ok(LogicalOperator::LoadData(LoadDataOp {
+    /// `LOAD CSV … AS ligne`. Après une clause, chaque ligne d'avant est croisée avec chaque
+    /// ligne du fichier : l'entrée était abandonnée, et `UNWIND … AS i LOAD CSV … RETURN i`
+    /// ne connaissait plus `i` (obrain#587).
+    fn translate_load_csv(
+        &self,
+        load_csv: &ast::LoadCsvClause,
+        input: Option<LogicalOperator>,
+    ) -> LogicalOperator {
+        let fichier = LogicalOperator::LoadData(LoadDataOp {
             format: LoadDataFormat::Csv,
             with_headers: load_csv.with_headers,
-            path: load_csv.path.clone(),
+            path: chemin_local(&load_csv.path).to_string(),
             variable: load_csv.variable.clone(),
             field_terminator: load_csv.field_terminator,
-        }))
+        });
+        match input {
+            Some(entree) if !matches!(entree, LogicalOperator::Empty) => {
+                LogicalOperator::Join(JoinOp {
+                    left: Box::new(entree),
+                    right: Box::new(fichier),
+                    join_type: JoinType::Cross,
+                    conditions: Vec::new(),
+                })
+            }
+            _ => fichier,
+        }
     }
 
+    /// `CALL procédure(…) YIELD …`. Après une clause, la procédure est jouée pour chaque ligne
+    /// d'avant, qui garde ses variables : l'entrée était abandonnée, et
+    /// `MATCH (a) CALL db.labels() YIELD label RETURN a.id, label` ne connaissait plus `a`
+    /// (obrain#587). C'est le plan que GQL bâtit déjà pour la même requête.
     fn translate_call_clause(
         &self,
         call: &ast::CallClause,
-        _input: Option<LogicalOperator>,
+        input: Option<LogicalOperator>,
     ) -> Result<LogicalOperator> {
         let arguments = call
             .arguments
@@ -385,11 +433,22 @@ impl CypherTranslator {
                 .collect()
         });
 
-        Ok(LogicalOperator::CallProcedure(CallProcedureOp {
+        let appel = LogicalOperator::CallProcedure(CallProcedureOp {
             name: call.procedure_name.clone(),
             arguments,
             yield_items,
-        }))
+        });
+        Ok(match input {
+            Some(entree) if !matches!(entree, LogicalOperator::Empty) => {
+                LogicalOperator::Apply(ApplyOp {
+                    input: Box::new(entree),
+                    subplan: Box::new(appel),
+                    shared_variables: Vec::new(),
+                    optional: false,
+                })
+            }
+            _ => appel,
+        })
     }
 
     /// Translates `CALL { subquery }` to an Apply operator.
@@ -3349,6 +3408,30 @@ mod tests {
     use crate::query::plan::{FilterOp, LimitOp, SkipOp, SortOp};
 
     // === Basic MATCH Tests ===
+
+    /// `file:` devant un chemin : l'autorité vide ou locale tombe, le chemin reste (obrain#587).
+    #[test]
+    fn une_adresse_file_rend_son_chemin() {
+        for (adresse, chemin) in [
+            ("/tmp/f.csv", "/tmp/f.csv"),
+            ("f.csv", "f.csv"),
+            ("file:///tmp/f.csv", "/tmp/f.csv"),
+            ("file:/tmp/f.csv", "/tmp/f.csv"),
+            ("file://localhost/tmp/f.csv", "/tmp/f.csv"),
+            ("file:///C:/donnees/f.csv", "C:/donnees/f.csv"),
+            ("file:f.csv", "f.csv"),
+            // Un autre hôte que celui-ci : l'adresse reste entière.
+            ("file://ailleurs/tmp/f.csv", "file://ailleurs/tmp/f.csv"),
+            ("file://localhost.test/f.csv", "file://localhost.test/f.csv"),
+            ("file://f.csv", "file://f.csv"),
+            // Ce qui n'est pas une adresse `file:` n'est pas touché.
+            ("https://exemple.test/f.csv", "https://exemple.test/f.csv"),
+            ("fichier:///tmp/f.csv", "fichier:///tmp/f.csv"),
+            ("", ""),
+        ] {
+            assert_eq!(chemin_local(adresse), chemin, "{adresse}");
+        }
+    }
 
     #[test]
     fn test_translate_simple_match() {
