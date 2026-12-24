@@ -19,7 +19,7 @@ Ce que la v0.0.1 GÈLE, et où chaque fait se vérifie :
 | `EdgeRecord` | **36 octets** | `record.rs` : `EdgeRecord::SIZE` |
 | Zones mmap (`Zone`) | nodes, edges, props, strings, tier0, tier1, tier2, hilbert, community, zorder, engram_members, engram_bitset, simplex_dir, simplex_incidence — fichiers `substrate.<zone>` ; plus `substrate.zgrid` | `file.rs` : `enum Zone`, module `zone` |
 | Journal | `substrate.wal` (frames : en-tête 28 octets + payload bincode + CRC32 ; opcodes dans `wal.rs::WalKind`, **ajouts en fin de table uniquement**), `substrate.checkpoint`, `substrate.dirlock` (verrou de processus, fcntl) | `wal.rs`, `wal_io.rs`, `file.rs` |
-| Sidecars versionnés chacun | `substrate.dict` (`DictSnapshot`, `FORMAT_VERSION = 7`, accepte 1..=7), `substrate.props` / `substrate.edge_props` (`PropertiesSnapshotV1`, version 1 — **une autre version ou un CRC faux est une ERREUR d'ouverture**, plus un snapshot vide, depuis le 2026-11-01), `substrate.props.v2` + `substrate.props.heap.v2` (zone de propriétés v2), `substrate.props.idx.v2`, `substrate.props.ord.idx.v2`, `substrate.props.eq.idx.v2`, `substrate.degrees.node.u32`, `substrate.alloc`, `substrate.synapse_incidence` / `substrate.synapse_postings` | constantes `*_FILENAME` des modules respectifs |
+| Sidecars versionnés chacun | `substrate.dict` (`DictSnapshot`, `FORMAT_VERSION = 8`, accepte 1..=8, écrit v7 sans reçu), `substrate.props` / `substrate.edge_props` (`PropertiesSnapshotV1`, version 1 — **une autre version ou un CRC faux est une ERREUR d'ouverture**, plus un snapshot vide, depuis le 2026-11-01), `substrate.props.v2` + `substrate.props.heap.v2` (zone de propriétés v2), `substrate.props.idx.v2`, `substrate.props.ord.idx.v2`, `substrate.props.eq.idx.v2`, `substrate.degrees.node.u32`, `substrate.alloc`, `substrate.synapse_incidence` / `substrate.synapse_postings` | constantes `*_FILENAME` des modules respectifs |
 | Migration | table de production **1 → 2 → 3 → 4** (`migration.rs::table()`), exécutée en place à l'ouverture sous verrou exclusif, idempotente, étape par étape (kill -9 au milieu : la version meta ne bouge pas, reprise à l'ouverture suivante — tests `migration_versionnee.rs`). L'étape 3 → 4 (format 4, #431) ajoute une empreinte d'association aux poids d'engrammes : chaque entrée existante est reclassée à la lecture — ambiguë (positionnelle, préservée sans certification), vérifiable (liée, empreinte cohérente) ou corrompue (cardinalité incohérente ou empreinte divergente). Voir `migration_3_vers_4` | `migration.rs` |
 | Version plus récente que le binaire | **refus** net à l'ouverture (`UnsupportedVersion`) ; rien n'est touché | `migration.rs` |
 | Rétrograder un binaire | **checkpoint forcé AVANT tout downgrade** : un binaire antérieur s'arrête sur un opcode WAL inconnu (0x54/0x55 repermutations V2 ; 0x56–0x58 frontières de transaction, D-DUR 2026-11-01) | `slot_remap.rs` §« Retrograder un binaire », `wal.rs` |
@@ -32,6 +32,45 @@ Ce que la v0.0.1 GÈLE, et où chaque fait se vérifie :
 | `reserved` non nul | aucun avertissement implémenté (la §12 le promettait) | — |
 
 Ce que la v0.0.1 ne promet PAS : la compatibilité ascendante d'un `substrate.wal` non checkpointé entre versions mineures du binaire (règle du checkpoint forcé) ; la lecture d'un répertoire écrit par un binaire plus récent.
+
+### Étendues physiques dans `substrate.dict` (#605)
+
+La v8 ajoute quatre `u64` little-endian après `wal_offset_at_flush`, avant
+le bourrage à quatre octets et le CRC32C. Le dictionnaire et ces 32 octets
+sont publiés ensemble par renommage du fichier temporaire synchronisé.
+
+| Champ | Signification |
+|---|---|
+| `noeuds` | Nombre minimal d'emplacements de 40 octets dans `substrate.nodes` |
+| `aretes` | Nombre minimal d'emplacements de 36 octets dans `substrate.edges` |
+| `ancre_wal` | Ancre du segment du journal au point de mesure |
+| `fin_wal` | Fin en octets dans ce segment, marqueur de commit ou de checkpoint compris |
+
+Une zone vide vaut zéro. Sinon le minimum inclut la sentinelle 0 et va
+jusqu'au dernier enregistrement non nul, même supprimé. Les réservations
+bornent la recherche à rebours. La mesure porte uniquement sur la longueur
+physique. Elle ne garantit ni l'identité ni le contenu des enregistrements.
+La borne de rejeu `wal_offset_at_flush` reste distincte de `fin_wal`.
+
+Sur une base neuve ou déjà munie d'un reçu, un écrivain exclusif mesure les
+zones synchronisées au flush ou au checkpoint. Si l'écrivain est partagé,
+si une transaction reste en vol ou si la mesure est instable, le reçu
+précédent reste un minimum. Ce minimum est contrôlé aussi avant le rejeu
+en écriture pour éviter d'entériner une troncature.
+
+En lecture seule, `SubstrateStore::etendues_verifiees_a_ouverture()` rend
+`Some` si le segment et la fin correspondent au journal. Les flushs sans
+mutation peuvent ajouter des marqueurs `NoOp` sans réécrire le dictionnaire.
+Le lecteur accepte jusqu'à 4 096 octets de ces trames valides après la fin
+annoncée pour borner le coût du contrôle. Au-delà, ou sans concordance, il
+rend `None` et maintient aussi la garde historique d'un bloc sous la
+réservation. Il ne balaie aucune des deux zones.
+
+Les dictionnaires v1 à v7 restent lisibles sans reçu et une simple ouverture,
+un flush ou un checkpoint ne les promeut pas en v8. Mettre à jour tous les
+lecteurs et écrivains avant d'utiliser la v8. Un lecteur limité à la v7
+refuse la v8, même après un checkpoint. Le format de `substrate.meta` reste
+en version 4. Voir `dict.rs`, `etendue.rs` et `store.rs`.
 
 ---
 
