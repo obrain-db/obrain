@@ -685,20 +685,97 @@ fn une_source_incoherente_refuse_la_reconstruction() {
         w.msync_zones().unwrap();
     }
     let sub = SubstrateFile::open(&chemin).unwrap();
+    let mut dir = sub.open_zone(Zone::SimplexDir).unwrap();
+    let original = SimplexDirZone::read(&dir, 0).unwrap().unwrap();
     {
-        let mut dir = sub.open_zone(Zone::SimplexDir).unwrap();
-        let mut rec = SimplexDirZone::read(&dir, 0).unwrap().unwrap();
-        rec.set_stored_key_hash(rec.stored_key_hash() ^ 1);
-        SimplexDirZone::write_raw(&mut dir, 0, &rec).unwrap();
-        dir.msync().unwrap();
         let mut posts = sub.open_named_zone(SIMPLEX_POSTINGS_FILENAME).unwrap();
         posts.as_slice_mut()[POSTING_REGION_OFFSET + 4] ^= 1;
         posts.msync().unwrap();
     }
     let avant = octets_utiles(&chemin, SIMPLEX_POSTINGS_FILENAME);
+    let verifier_refus = || {
+        assert!(matches!(
+            replay_from(&sub, debut),
+            Err(obrain_substrate::SubstrateError::ReconstructionIncidence(_))
+        ));
+        assert_eq!(octets_utiles(&chemin, SIMPLEX_POSTINGS_FILENAME), avant);
+    };
+    let mut cle = original;
+    cle.set_stored_key_hash(cle.stored_key_hash() ^ 1);
+    let mut hors_tas = original;
+    hors_tas.set_payload_off(4);
+    let mut trop_de_membres = original;
+    trop_de_membres.kind = simplex_kind::TRIANGLE;
+    trop_de_membres.type_id = 0;
+    trop_de_membres.member_count = 6;
+    for rec in [cle, hors_tas, trop_de_membres, Default::default()] {
+        SimplexDirZone::write_raw(&mut dir, 0, &rec).unwrap();
+        dir.msync().unwrap();
+        verifier_refus();
+    }
+
+    // Le répertoire prétend couvrir plus de slots que le fichier.
+    SimplexDirZone::write_raw(&mut dir, 0, &original).unwrap();
+    dir.as_slice_mut()[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+    dir.msync().unwrap();
+    verifier_refus();
+}
+
+/// Un en-tête tronqué n'est pas une page à CRC invalide. L'erreur reste
+/// visible et le rejeu ne doit pas étendre le fichier pour le réinitialiser.
+#[test]
+fn le_rejeu_refuse_un_entete_de_postings_tronque() {
+    let td = tempfile::tempdir().unwrap();
+    let chemin = td.path().join("kb");
+    {
+        let sub = SubstrateFile::create(&chemin).unwrap();
+        let w = Writer::new(sub, SyncMode::EveryCommit).unwrap();
+        ecrire_lot(&w, 1);
+        w.msync_zones().unwrap();
+    }
+    let fichier = chemin.join(SIMPLEX_POSTINGS_FILENAME);
+    std::fs::write(&fichier, b"SPXP").unwrap();
+    let sub = SubstrateFile::open(&chemin).unwrap();
     assert!(matches!(
-        replay_from(&sub, debut),
-        Err(obrain_substrate::SubstrateError::ReconstructionIncidence(_))
+        replay_from(&sub, 0),
+        Err(obrain_substrate::SubstrateError::WalBadFrame(_))
     ));
-    assert_eq!(octets_utiles(&chemin, SIMPLEX_POSTINGS_FILENAME), avant);
+    assert_eq!(std::fs::read(fichier).unwrap(), b"SPXP");
+}
+
+#[test]
+fn refus_de_reconstruire_remonte_jusqu_a_l_ouverture_partagee() {
+    use obrain_substrate::simplex_incidence::POSTING_REGION_OFFSET;
+    use obrain_substrate::{SubstrateError, SubstrateStore};
+
+    let td = tempfile::tempdir().unwrap();
+    let chemin = td.path().join("kb");
+    {
+        let sub = SubstrateFile::create(&chemin).unwrap();
+        let w = Writer::new(sub, SyncMode::EveryCommit).unwrap();
+        w.upsert_simplex(simplex_kind::TRIANGLE, 0, 0, &[1, 2, 3], &[])
+            .unwrap();
+        w.commit().unwrap();
+        w.msync_zones().unwrap();
+    }
+    {
+        let sub = SubstrateFile::open(&chemin).unwrap();
+        let mut posts = sub.open_named_zone(SIMPLEX_POSTINGS_FILENAME).unwrap();
+        posts.as_slice_mut()[POSTING_REGION_OFFSET + 4] ^= 1;
+        posts.msync().unwrap();
+    }
+    assert!(matches!(
+        SubstrateStore::open_shared_write(&chemin),
+        Err(SubstrateError::ReconstructionIncidence(_))
+    ));
+    drop(SubstrateStore::open(&chemin).unwrap());
+    let sub = SubstrateFile::open(&chemin).unwrap();
+    let inc = sub.open_zone(Zone::SimplexIncidence).unwrap();
+    let posts = sub.open_named_zone(SIMPLEX_POSTINGS_FILENAME).unwrap();
+    for n in 1..=3 {
+        assert_eq!(
+            SimplexIncidenceZone::postings(&inc, &posts, n).unwrap(),
+            [0]
+        );
+    }
 }
