@@ -9,12 +9,36 @@ use super::{
 impl super::Planner {
     /// Combien de chemins un motif sans borne haute peut énumérer depuis un nœud, avant
     /// d'échouer. `OBRAIN_MAX_CHEMINS` le règle ; `0` lève la limite.
-    fn plafond_chemins() -> Option<usize> {
+    pub(super) fn plafond_chemins() -> Option<usize> {
         let choisi = std::env::var("OBRAIN_MAX_CHEMINS").ok();
         match choisi.and_then(|v| v.trim().parse::<usize>().ok()) {
             Some(0) => None,
             Some(limite) => Some(limite),
             None => Some(5_000_000),
+        }
+    }
+
+    /// Retient ce que porte la colonne `nom` de la relation d'un motif : une relation, ou la
+    /// liste de celles d'un chemin (`plusieurs`).
+    pub(super) fn noter_une_relation(&self, nom: &str, plusieurs: bool, nommee: bool) {
+        self.edge_columns.borrow_mut().insert(nom.to_string());
+        if plusieurs {
+            (self.group_list_variables.borrow_mut()).insert(nom.to_string());
+            if nommee {
+                // Liste d'identifiants d'aretes : `RETURN rs` resout chaque
+                // element (EdgeListResolve), comme `collect(r)`.
+                self.edge_list_columns.borrow_mut().insert(nom.to_string());
+            }
+        }
+    }
+
+    /// Le mode de parcours, tel que l'exécution le connaît.
+    pub(super) fn mode_de_parcours(mode: PathMode) -> ExecutionPathMode {
+        match mode {
+            PathMode::Walk => ExecutionPathMode::Walk,
+            PathMode::Trail => ExecutionPathMode::Trail,
+            PathMode::Simple => ExecutionPathMode::Simple,
+            PathMode::Acyclic => ExecutionPathMode::Acyclic,
         }
     }
 
@@ -75,12 +99,7 @@ impl super::Planner {
             } else {
                 1
             };
-            let exec_path_mode = match expand.path_mode {
-                PathMode::Walk => ExecutionPathMode::Walk,
-                PathMode::Trail => ExecutionPathMode::Trail,
-                PathMode::Simple => ExecutionPathMode::Simple,
-                PathMode::Acyclic => ExecutionPathMode::Acyclic,
-            };
+            let exec_path_mode = Self::mode_de_parcours(expand.path_mode);
 
             let mut expand_op = VariableLengthExpandOperator::new(
                 Arc::clone(&self.store) as Arc<dyn GraphStore>,
@@ -198,19 +217,11 @@ impl super::Planner {
             self.anon_edge_counter.set(count + 1);
             format!("_anon_edge_{}", count)
         });
-        self.edge_columns.borrow_mut().insert(edge_col_name.clone());
-        if is_variable_length {
-            self.group_list_variables
-                .borrow_mut()
-                .insert(edge_col_name.clone());
-            if expand.edge_variable.is_some() {
-                // Liste d'identifiants d'aretes : `RETURN rs` resout chaque
-                // element (EdgeListResolve), comme `collect(r)`.
-                self.edge_list_columns
-                    .borrow_mut()
-                    .insert(edge_col_name.clone());
-            }
-        }
+        self.noter_une_relation(
+            &edge_col_name,
+            is_variable_length,
+            expand.edge_variable.is_some(),
+        );
         columns.push(edge_col_name);
 
         columns.push(expand.to_variable.clone());

@@ -120,7 +120,11 @@ impl StatsInstantane {
     /// croissance, l'écart est celui du rembourrage ×1,5.
     #[must_use]
     pub fn octets_par_slot(&self) -> Option<f64> {
-        (self.slots_noeuds > 0).then(|| self.octets_total as f64 / self.slots_noeuds as f64)
+        if self.slots_noeuds == 0 {
+            None
+        } else {
+            Some(self.octets_total as f64 / self.slots_noeuds as f64)
+        }
     }
 }
 

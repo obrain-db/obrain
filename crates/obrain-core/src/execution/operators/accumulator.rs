@@ -43,6 +43,9 @@ pub enum AggregateFunction {
     GroupConcat,
     /// Return an arbitrary value from the group (SAMPLE).
     Sample,
+    /// The value of a group's only row, NULL included, or NULL without a row. A second row is
+    /// an error (`VALUE { … }`).
+    Single,
     /// Sample covariance (COVAR_SAMP(y, x)).
     CovarSamp,
     /// Population covariance (COVAR_POP(y, x)).

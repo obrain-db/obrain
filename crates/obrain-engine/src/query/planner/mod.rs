@@ -129,6 +129,7 @@ pub fn convert_aggregate_function(func: LogicalAggregateFunction) -> PhysicalAgg
         LogicalAggregateFunction::PercentileCont => PhysicalAggregateFunction::PercentileCont,
         LogicalAggregateFunction::GroupConcat => PhysicalAggregateFunction::GroupConcat,
         LogicalAggregateFunction::Sample => PhysicalAggregateFunction::Sample,
+        LogicalAggregateFunction::Single => PhysicalAggregateFunction::Single,
         LogicalAggregateFunction::CovarSamp => PhysicalAggregateFunction::CovarSamp,
         LogicalAggregateFunction::CovarPop => PhysicalAggregateFunction::CovarPop,
         LogicalAggregateFunction::Corr => PhysicalAggregateFunction::Corr,

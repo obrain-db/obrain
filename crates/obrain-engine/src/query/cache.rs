@@ -44,7 +44,7 @@ use crate::query::processor::QueryLanguage;
 /// Cache key combining query text, language, and active graph.
 #[derive(Clone, Eq, PartialEq, Hash)]
 pub struct CacheKey {
-    /// The query string (normalized).
+    /// The query string, as written (see [`normalize_query`]).
     query: String,
     /// The query language.
     language: QueryLanguage,
@@ -90,12 +90,15 @@ impl CacheKey {
     }
 }
 
-/// Normalizes a query string for caching.
+/// Le texte qui sert de clé : celui de la requête, aux blancs des deux bouts près.
 ///
-/// Removes extra whitespace and normalizes case for keywords.
+/// Les blancs intérieurs sont gardés tels quels. Les réduire à un espace confondait deux
+/// requêtes qui ne diffèrent que dans un littéral (`'a  b'` et `'a b'`), ou par le retour à la
+/// ligne qui ferme un commentaire : la seconde recevait le plan de la première, donc sa
+/// réponse. Savoir où un blanc compte demande l'analyse lexicale de chaque langage ; deux
+/// écritures d'une même requête coûtent une entrée de cache de plus, rien d'autre.
 fn normalize_query(query: &str) -> String {
-    // Simple normalization: collapse whitespace
-    query.split_whitespace().collect::<Vec<_>>().join(" ")
+    query.trim().to_string()
 }
 
 /// Entry in the cache with metadata.
@@ -149,16 +152,18 @@ impl<K: Clone + Eq + Hash, V: Clone> LruCache<K, V> {
     }
 
     fn get(&mut self, key: &K) -> Option<V> {
-        if let Some(entry) = self.entries.get_mut(key) {
-            // Move to end of access order (most recently used)
-            if let Some(pos) = self.access_order.iter().position(|k| k == key) {
-                self.access_order.remove(pos);
-            }
-            self.access_order.push(key.clone());
-            Some(entry.access())
-        } else {
-            None
+        let entry = self.entries.get_mut(key)?;
+        // La clé passe à la fin de l'ordre d'accès, où sont les plus récentes. C'est par là
+        // qu'on la cherche : une requête rejouée y est déjà, et n'a pas à bouger. Cherchée par
+        // le début, elle coûtait une comparaison par entrée du cache, puis une copie de son texte.
+        let dernier = self.access_order.len().saturating_sub(1);
+        if let Some(pos) = self.access_order.iter().rposition(|k| k == key)
+            && pos != dernier
+        {
+            let cle = self.access_order.remove(pos);
+            self.access_order.push(cle);
         }
+        Some(entry.access())
     }
 
     fn put(&mut self, key: K, value: V) {
@@ -494,11 +499,158 @@ mod tests {
 
     #[test]
     fn test_cache_key_normalization() {
-        let key1 = CacheKey::new("MATCH  (n)  RETURN n", test_language());
-        let key2 = CacheKey::new("MATCH (n) RETURN n", test_language());
+        let cle = |texte: &str| CacheKey::new(texte, test_language());
+        // Les blancs des deux bouts ne comptent pas.
+        assert!(cle("  MATCH (n) RETURN n\n") == cle("MATCH (n) RETURN n"));
+        assert_eq!(cle("\tRETURN 1 ").query(), "RETURN 1");
+        // Ceux d'un littéral comptent : ce sont deux requêtes.
+        assert!(cle("RETURN 'a  b'") != cle("RETURN 'a b'"));
+        assert!(
+            cle("MATCH (n) WHERE n.nom = \"a\tb\" RETURN n")
+                != cle("MATCH (n) WHERE n.nom = \"a b\" RETURN n")
+        );
+        assert!(cle("MATCH (n:`A  B`) RETURN n") != cle("MATCH (n:`A B`) RETURN n"));
+        // Le retour à la ligne qui ferme un commentaire aussi.
+        assert!(cle("RETURN 1 // un\n AS x") != cle("RETURN 1 // un AS x"));
+        // Hors de ces cas, deux écritures d'une requête sont deux clés : on ne devine pas.
+        assert!(cle("MATCH  (n)  RETURN n") != cle("MATCH (n) RETURN n"));
+        // La langue et le graphe distinguent toujours deux clés de même texte.
+        let ailleurs = CacheKey::with_graph("RETURN 1", test_language(), Some("g".to_string()));
+        assert!(ailleurs != cle("RETURN 1"));
+        assert_eq!(ailleurs.language(), test_language());
+    }
 
-        // Both should normalize to the same key
-        assert_eq!(key1.query(), key2.query());
+    /// La seule valeur de la première ligne.
+    fn valeur(resultat: &crate::database::QueryResult) -> obrain_common::types::Value {
+        resultat.rows[0][0].clone()
+    }
+
+    /// Deux requêtes qui ne diffèrent que par les blancs d'un littéral rendaient la même
+    /// réponse, celle de la première jouée : `count` valait 0 pour un nœud qui existe.
+    #[test]
+    fn deux_litteraux_differents_ont_chacun_leur_reponse() {
+        use obrain_common::types::Value;
+        let db = crate::ObrainDB::new_in_memory();
+        let session = db.session();
+        session
+            .execute("INSERT (:N {nom: 'a b'}), (:N {nom: 'a b'}), (:N {nom: 'a  b'})")
+            .unwrap();
+        let joue = |texte: &str| valeur(&session.execute(texte).unwrap());
+        assert_eq!(
+            joue("MATCH (n:N {nom: 'a  b'}) RETURN count(n)"),
+            Value::Int64(1)
+        );
+        assert_eq!(
+            joue("MATCH (n:N {nom: 'a b'}) RETURN count(n)"),
+            Value::Int64(2)
+        );
+        assert_eq!(
+            joue("MATCH (n:N {nom: 'a   b'}) RETURN count(n)"),
+            Value::Int64(0)
+        );
+        assert_eq!(joue("RETURN 'x  y'"), Value::from("x  y"));
+        assert_eq!(joue("RETURN 'x y'"), Value::from("x y"));
+        // Rejouée telle quelle, une requête retrouve son plan, et sa réponse.
+        let avant = db.query_cache().stats().optimized_hits;
+        assert_eq!(
+            joue("MATCH (n:N {nom: 'a b'}) RETURN count(n)"),
+            Value::Int64(2)
+        );
+        assert_eq!(joue("  RETURN 'x  y'\n"), Value::from("x  y"));
+        assert_eq!(db.query_cache().stats().optimized_hits, avant + 2);
+    }
+
+    #[cfg(feature = "cypher")]
+    #[test]
+    fn deux_litteraux_differents_en_cypher() {
+        use obrain_common::types::Value;
+        let db = crate::ObrainDB::new_in_memory();
+        let session = db.session();
+        let joue = |texte: &str| session.execute_cypher(texte).unwrap();
+        assert_eq!(valeur(&joue("RETURN \"x  y\" AS s")), Value::from("x  y"));
+        assert_eq!(valeur(&joue("RETURN \"x y\" AS s")), Value::from("x y"));
+        // Le retour à la ligne ferme le commentaire : `AS x` nomme la colonne, ou n'est pas lu.
+        assert_eq!(joue("RETURN 1 // un\n AS x").columns, ["x"]);
+        assert_ne!(joue("RETURN 1 // un AS x").columns, ["x"]);
+    }
+
+    #[cfg(feature = "sql-pgq")]
+    #[test]
+    fn deux_litteraux_differents_en_sql() {
+        let db = crate::ObrainDB::new_in_memory();
+        let session = db.session();
+        session
+            .execute("INSERT (:P {g: 'a  b'}), (:P {g: 'a b'}), (:P {g: 'a b'})")
+            .unwrap();
+        let lignes = |g: &str| {
+            let texte =
+                format!("SELECT * FROM GRAPH_TABLE (MATCH (n:P {{g: '{g}'}}) COLUMNS (n.g AS g))");
+            session.execute_sql(&texte).unwrap().rows.len()
+        };
+        assert_eq!((lignes("a  b"), lignes("a b"), lignes("a   b")), (1, 2, 0));
+    }
+
+    /// Une requête à paramètres n'était jamais mise en cache : son texte était analysé à
+    /// chaque appel. Sa traduction est gardée ; ses valeurs sont posées après, à chaque appel.
+    #[test]
+    fn une_requete_a_parametres_garde_sa_traduction_pas_ses_valeurs() {
+        use obrain_common::types::Value;
+        let db = crate::ObrainDB::new_in_memory();
+        let session = db.session();
+        let avec = |id: i64| HashMap::from([("id".to_string(), Value::Int64(id))]);
+        let ecrit = "INSERT (:N {id: $id})";
+        for id in [1, 2, 3] {
+            session.execute_with_params(ecrit, avec(id)).unwrap();
+        }
+        let lit = "MATCH (n:N) WHERE n.id >= $id RETURN count(n)";
+        let compte = |id: i64| valeur(&session.execute_with_params(lit, avec(id)).unwrap());
+        let avant = db.query_cache().stats();
+        let comptes = [compte(1), compte(3), compte(4), compte(2)];
+        assert_eq!(comptes, [3, 1, 0, 2].map(Value::Int64));
+        let apres = db.query_cache().stats();
+        assert_eq!(apres.parsed_misses - avant.parsed_misses, 1);
+        assert_eq!(apres.parsed_hits - avant.parsed_hits, 3);
+        // Les trois écritures ont partagé une traduction, pas une valeur.
+        assert_eq!(avant.parsed_hits, 2);
+        // Un littéral distingue deux textes ici aussi.
+        let texte = |nom: &str| format!("MATCH (n:N) WHERE n.id = $id RETURN '{nom}'");
+        let rendu = |nom: &str| valeur(&session.execute_with_params(&texte(nom), avec(1)).unwrap());
+        assert_eq!(rendu("a  b"), Value::from("a  b"));
+        assert_eq!(rendu("a b"), Value::from("a b"));
+        // Une requête refusée n'entre pas dans le cache, et le reste à chaque appel.
+        let taille = db.query_cache().stats().parsed_size;
+        for _ in 0..2 {
+            assert!(
+                session
+                    .execute_with_params("MATCH (n RETURN n", avec(1))
+                    .is_err()
+            );
+        }
+        assert_eq!(db.query_cache().stats().parsed_size, taille);
+        // Vidé, le cache retraduit.
+        db.clear_plan_cache();
+        assert_eq!(compte(2), Value::Int64(2));
+        assert_eq!(db.query_cache().stats().parsed_size, 1);
+    }
+
+    /// Relire une entrée la met à l'abri de l'éviction, qu'elle soit la plus récente ou non.
+    #[test]
+    fn une_entree_relue_est_la_derniere_a_sortir() {
+        let mut cache: LruCache<&str, u8> = LruCache::new(3);
+        for (cle, valeur) in [("a", 1), ("b", 2), ("c", 3)] {
+            cache.put(cle, valeur);
+        }
+        // `c` est déjà la plus récente : l'ordre ne change pas. Puis `a` le devient.
+        assert_eq!(cache.get(&"c"), Some(3));
+        assert_eq!(cache.access_order, ["a", "b", "c"]);
+        assert_eq!(cache.get(&"a"), Some(1));
+        assert_eq!(cache.access_order, ["b", "c", "a"]);
+        assert_eq!(cache.get(&"absente"), None);
+        // La plus ancienne sort : `b`, que personne n'a relue.
+        cache.put("d", 4);
+        assert_eq!((cache.get(&"b"), cache.get(&"a")), (None, Some(1)));
+        assert_eq!(cache.access_order, ["c", "d", "a"]);
+        assert_eq!(cache.len(), 3);
     }
 
     #[test]

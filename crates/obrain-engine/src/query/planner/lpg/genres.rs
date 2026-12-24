@@ -42,7 +42,8 @@ use obrain_common::types::{LogicalType, Value};
 use obrain_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
 
 use crate::query::plan::{
-    AggregateFunction, BinaryOp, JoinType, LogicalExpression, LogicalOperator, MapProjectionEntry,
+    AggregateFunction, BinaryOp, JoinType, LoadDataFormat, LogicalExpression, LogicalOperator,
+    MapProjectionEntry,
 };
 use crate::query::planner::common::{
     default_aggregate_column_name, expression_to_string, group_key_column_names,
@@ -150,7 +151,21 @@ impl Genre {
             (a @ Self::Carte(..), b @ Self::Carte(..)) => a.ou_carte(&b),
             // Une procédure rend un nœud, par convention.
             (Self::Inconnu, Self::Noeud) | (Self::Noeud, Self::Inconnu) => Self::Inconnu,
+            // Un nombre ou une carte de nombres : aucune entité, d'un côté ni de l'autre.
+            (a, b) if a.est_sans_entite() && b.est_sans_entite() => Self::Valeur,
             _ => Self::Melange,
+        }
+    }
+
+    /// Il n'y a dans cette valeur, preuve faite, aucune entité.
+    fn est_sans_entite(&self) -> bool {
+        match self {
+            Self::Valeur | Self::Nul => true,
+            Self::Liste(element) => element.est_sans_entite(),
+            Self::Carte(champs, reste) => {
+                reste.est_sans_entite() && champs.values().all(Self::est_sans_entite)
+            }
+            Self::Noeud | Self::Arete | Self::Chemin | Self::Melange | Self::Inconnu => false,
         }
     }
 
@@ -190,6 +205,13 @@ pub(super) fn genre_expression(expression: &LogicalExpression, noms: &Noms) -> G
         E::Property { variable, property } => noms
             .get(variable)
             .map_or(Genre::Inconnu, |genre| genre.champ(property)),
+        // `UNWIND $lignes AS ligne` : chaque élément est une carte, jamais un nombre.
+        E::Literal(Value::List(elements))
+            if !elements.is_empty() && elements.iter().all(|e| matches!(e, Value::Map(_))) =>
+        {
+            carte_de_valeurs().en_liste()
+        }
+        E::Literal(Value::Map(_)) => carte_de_valeurs(),
         // Un littéral ou un paramètre vient du texte de la requête ou de
         // l'appelant : il ne porte pas d'entité.
         E::Literal(_)
@@ -323,6 +345,11 @@ pub(super) fn genre_expression(expression: &LogicalExpression, noms: &Noms) -> G
     }
 }
 
+/// Une carte dont on ne connaît pas les clés, et dont aucune ne porte d'entité.
+fn carte_de_valeurs() -> Genre {
+    Genre::Carte(BTreeMap::new(), Box::new(Genre::Valeur))
+}
+
 /// Un `reduce` dont l'accumulateur change encore de genre après ce nombre de tours
 /// (`reduce(l = [], x IN xs | [l])`) n'en a pas.
 const TOURS_DE_REDUCE: usize = 8;
@@ -415,6 +442,14 @@ fn collecter(op: &LogicalOperator, importes: &Noms, noms: &mut Noms) {
         LO::ShortestPath(recherche) => {
             collecter(&recherche.input, importes, noms);
             noms.insert(recherche.path_alias.clone(), Genre::Chemin);
+            if let Some(relation) = &recherche.edge_variable {
+                let genre = if recherche.une_seule_relation() {
+                    Genre::Arete
+                } else {
+                    Genre::Arete.en_liste()
+                };
+                noms.insert(relation.clone(), genre);
+            }
         }
         LO::Unwind(deroule) => {
             collecter(&deroule.input, importes, noms);
@@ -464,7 +499,10 @@ fn collecter(op: &LogicalOperator, importes: &Noms, noms: &mut Noms) {
                     }
                     // Rendent une des valeurs lues.
                     (
-                        AggregateFunction::Min | AggregateFunction::Max | AggregateFunction::Sample,
+                        AggregateFunction::Min
+                        | AggregateFunction::Max
+                        | AggregateFunction::Sample
+                        | AggregateFunction::Single,
                         Some(e),
                     ) => genre_expression(e, &entree),
                     _ => Genre::Valeur,
@@ -542,7 +580,12 @@ fn collecter(op: &LogicalOperator, importes: &Noms, noms: &mut Noms) {
             }
         }
         LO::LoadData(lecture) => {
-            noms.insert(lecture.variable.clone(), Genre::Valeur);
+            let ligne = match lecture.format {
+                LoadDataFormat::Csv if lecture.with_headers => carte_de_valeurs(),
+                LoadDataFormat::Csv => Genre::Valeur.en_liste(),
+                _ => Genre::Valeur,
+            };
+            noms.insert(lecture.variable.clone(), ligne);
         }
         LO::ParameterScan(parametres) => {
             for nom in &parametres.columns {
@@ -1012,6 +1055,37 @@ mod tests {
         ] {
             assert_eq!(g(&expression), attendu, "{expression:?}");
         }
+    }
+
+    /// Des valeurs de plusieurs formes restent des valeurs ; une entité parmi elles, non.
+    #[test]
+    fn des_valeurs_de_formes_differentes() {
+        let melees = |genres: Vec<Genre>| genres.into_iter().fold(Genre::Nul, Genre::ou);
+        let nombres = || liste(Genre::Valeur);
+        let champs = || carte(&[("k", Genre::Valeur)]);
+        assert_eq!(melees(vec![Genre::Valeur, champs()]), Genre::Valeur);
+        assert_eq!(melees(vec![nombres(), Genre::Valeur]), Genre::Valeur);
+        assert_eq!(melees(vec![champs(), nombres()]), Genre::Valeur);
+        for entite in [
+            Genre::Noeud,
+            Genre::Chemin,
+            liste(Genre::Arete),
+            carte(&[("e", Genre::Noeud)]),
+            carte_et(&[], Genre::Melange),
+        ] {
+            let genre = melees(vec![Genre::Valeur, entite]);
+            assert_eq!(genre, Genre::Melange);
+        }
+        // `$lignes` : une liste de cartes, dont les champs sont des valeurs.
+        let ligne = Value::Map(std::sync::Arc::new(BTreeMap::new()));
+        let lignes = LogicalExpression::Literal(Value::List(vec![ligne.clone()].into()));
+        let genre = genre_expression(&lignes, &Noms::new());
+        assert_eq!(genre, liste(carte_et(&[], Genre::Valeur)));
+        let seule = LogicalExpression::Literal(ligne);
+        assert_eq!(
+            genre_expression(&seule, &Noms::new()),
+            carte_et(&[], Genre::Valeur)
+        );
     }
 
     #[test]
