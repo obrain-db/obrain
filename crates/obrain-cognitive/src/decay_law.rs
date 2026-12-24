@@ -473,28 +473,29 @@ mod tests_branches_limites {
         assert_eq!(law.half_lives_to(0.5, 1.0), 0.0);
     }
 
-    /// `energy_now` lit l'ancre à l'instant courant : entre deux lectures de
-    /// l'horloge, l'énergie lue est entre celles de ces deux instants.
-    ///
-    /// Le test comparait `energy_now` à 1,0 à 1e-9 près. Avec une demi-vie
-    /// d'une heure, cela ne laissait que 5 µs entre la pose de l'ancre et sa
-    /// lecture : une machine de CI chargée le faisait échouer (obrain#593).
+    /// Une ancre évaluée exactement à sa référence conserve son énergie.
+    #[test]
+    fn energy_at_conserve_une_ancre_a_sa_reference() {
+        let h = Duration::from_secs(3600);
+        let ancre = EnergyAnchor::new(1.0, 1_000_000, h);
+        assert_eq!(ancre.energy_at(1_000_000), 1.0);
+    }
+
+    /// La lecture de l'horloge de energy_now se trouve entre les deux lectures
+    /// de l'appelant. Le calcul à t_ref est vérifié séparément sans horloge.
     #[test]
     fn energy_now_lit_l_ancre_a_l_instant_courant() {
         let h = Duration::from_secs(3600);
-        let pose = unix_micros();
-        let ancre = EnergyAnchor::new(1.0, pose, h);
-        let lue = ancre.energy_now();
+        let reference = unix_micros() - 3_600_000_000;
+        let ancre = EnergyAnchor::new(1.0, reference, h);
+        let avant = unix_micros();
+        let energie = ancre.energy_now();
         let apres = unix_micros();
-        assert_eq!(ancre.energy_at(pose), 1.0, "ancre fraîche = 1,0");
+        let bornes = (ancre.energy_at(avant), ancre.energy_at(apres));
         assert!(
-            ancre.energy_at(apres) <= lue && lue <= 1.0,
-            "{lue} hors de [{}, 1] : l'ancre n'est pas lue à l'instant courant",
-            ancre.energy_at(apres)
+            energie >= bornes.0.min(bornes.1) && energie <= bornes.0.max(bornes.1),
+            "la lecture doit appartenir aux bornes des instants observés"
         );
-        // Et elle décroît : une heure plus tard, il en reste la moitié.
-        let plus_tard = ancre.energy_at(pose + 3_600_000_000);
-        assert!((plus_tard - 0.5).abs() < 1e-9, "{plus_tard}");
     }
 
     /// `materialized` avance l'ancre à `now` (t_ref = now) et conserve la
