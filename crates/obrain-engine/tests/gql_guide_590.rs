@@ -261,14 +261,15 @@ fn having_lit_un_agregat_ou_une_cle_du_groupe() {
         lignes(&db, "MATCH (p:Person) RETURN count(p) HAVING count(p) > 6"),
         Vec::<Vec<Value>>::new()
     );
-    // Ce qui ne se lit pas est refusé en le disant.
-    assert!(
-        refuse(
+    // Un agrégat écrit dans un `CASE` se lit aussi (obrain#589).
+    assert_eq!(
+        effectifs(
             &db,
             "MATCH (p:Person) RETURN p.dept, count(p) AS n HAVING CASE WHEN count(p) > 1 THEN true ELSE false END"
-        )
-        .contains("inside CASE")
+        ),
+        b_et_c
     );
+    // Ce qui ne se lit pas est refusé en le disant.
     assert!(
         refuse(&db, "MATCH (p:Person) RETURN * HAVING count(p) > 1")
             .contains("need named RETURN items")
