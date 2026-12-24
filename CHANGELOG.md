@@ -6,6 +6,23 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Cache de plans : une clé qui ne confond plus deux requêtes (#581)
+
+- **Corrigé, moteur** : deux requêtes dont le texte ne diffère que par des
+  blancs à l'intérieur d'un littéral (`'a b'` et `'a  b'`), ou par le retour à
+  la ligne qui ferme un commentaire, partageaient un plan : la seconde rendait
+  la réponse de la première, sans erreur. GQL, Cypher et SQL/PGQ étaient
+  touchés. La clé du cache garde le texte tel qu'il est écrit, aux blancs des
+  deux bouts près.
+- **Changement visible** : deux écritures d'une même requête, qui ne diffèrent
+  que par leurs blancs hors de tout littéral, ont chacune leur entrée de cache.
+- **Plus rapide** : une requête à paramètres garde sa traduction dans ce cache.
+  Son texte était analysé à chaque appel. Ses valeurs sont posées après, à
+  chaque appel. Les compteurs `cache_hits`, `cache_misses` et `cache_size` de
+  `metrics()` comptent maintenant ces requêtes.
+- **Plus rapide** : relire l'entrée la plus récente du cache ne parcourt plus
+  toutes ses entrées.
+
 ### Flux de commits durables inter-processus (prototype, lecture seule)
 
 - **Ajouté, substrat** : `obrain_substrate::flux_commits` (`FluxCommits`,
