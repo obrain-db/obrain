@@ -695,6 +695,61 @@ fn construct_rend_des_triplets() {
 }
 
 #[test]
+fn un_decimal_peut_commencer_par_un_point() {
+    verifier(
+        &base(TROIS),
+        &[
+            ("SELECT (.5 + 1 AS ?x) WHERE {}", &["1.5"]),
+            (
+                "SELECT ?x WHERE { VALUES ?x { .5 -.25 .5e2 } } ORDER BY ?x",
+                &["-0.25", "0.5", "50"],
+            ),
+            (
+                "SELECT ?s WHERE { ?s :n 5. ?s :m ?v FILTER(?v > .5) }",
+                &[":a"],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn toutes_les_conditions_du_having_s_appliquent() {
+    let db = base(TROIS);
+    verifier(
+        &db,
+        &[
+            (
+                "SELECT ?s WHERE { ?s :n ?v } GROUP BY ?s HAVING (SUM(?v) > 5) (MAX(?v) < 10) ORDER BY ?s",
+                &[":b"],
+            ),
+            (
+                "SELECT (COUNT(*) AS ?n) WHERE { ?s :n ?v } HAVING (COUNT(*) > 0) (COUNT(*) < 3)",
+                &[],
+            ),
+        ],
+    );
+    assert!(essayer(&db, "SELECT ?s WHERE { ?s :n ?v } GROUP BY ?s HAVING").is_err());
+}
+
+#[test]
+fn describe_limite_les_solutions_avant_de_lire_leurs_triplets() {
+    let db = base(TROIS);
+    let mut triplets = lignes(
+        &db,
+        "DESCRIBE ?s WHERE { ?s :n ?v } ORDER BY DESC(?v) LIMIT 1",
+    );
+    triplets.sort();
+    assert_eq!(triplets, [":c :n 10", ":c :y :b"]);
+    let mut apres = lignes(
+        &db,
+        "DESCRIBE ?s WHERE { ?s :n ?v } ORDER BY ?v OFFSET 2 LIMIT 1",
+    );
+    apres.sort();
+    assert_eq!(apres, triplets);
+    verifier(&db, &[("DESCRIBE ?s WHERE { ?s :n ?v } LIMIT 0", &[])]);
+}
+
+#[test]
 fn describe_rend_les_triplets_d_une_ressource() {
     let db = base(TROIS);
     let tries = |requete: &str| {

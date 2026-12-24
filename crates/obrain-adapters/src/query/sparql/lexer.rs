@@ -328,6 +328,7 @@ impl<'a> Lexer<'a> {
                 self.advance();
                 TokenKind::RightBrace
             }
+            '.' if self.peek_char().is_ascii_digit() => self.scan_number(),
             '.' => {
                 self.advance();
                 TokenKind::Dot
@@ -665,6 +666,9 @@ impl<'a> Lexer<'a> {
                 if self.current_char() == '+' || self.current_char() == '-' {
                     self.advance();
                 }
+                if !self.current_char().is_ascii_digit() {
+                    return TokenKind::Error;
+                }
             } else {
                 break;
             }
@@ -901,6 +905,26 @@ mod tests {
                 TokenKind::Eof,
             ]
         );
+    }
+
+    #[test]
+    fn un_point_commence_un_decimal_ou_termine_un_triplet() {
+        assert_eq!(
+            lex_all(".5 .5e-2 . 1. .5."),
+            [
+                TokenKind::Decimal,
+                TokenKind::Double,
+                TokenKind::Dot,
+                TokenKind::Integer,
+                TokenKind::Dot,
+                TokenKind::Decimal,
+                TokenKind::Dot,
+                TokenKind::Eof,
+            ]
+        );
+        for invalide in [".5e", ".5E+", ".5e-"] {
+            assert_eq!(lex_all(invalide), [TokenKind::Error, TokenKind::Eof]);
+        }
     }
 
     #[test]
