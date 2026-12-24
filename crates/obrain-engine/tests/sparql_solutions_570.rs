@@ -215,7 +215,7 @@ fn un_chemin_lit_la_transaction_ouverte() {
     }
 }
 
-/// Les colonnes ne gardent que le texte d'un terme : un littéral se retrouve par lui.
+/// Un littéral est un nœud comme un autre, avec sa langue et son type.
 #[test]
 fn un_chemin_passe_par_les_litteraux() {
     let db = base(":a :s :b . :a :n 5 . :b :n \"cinq\"@fr . :c :n 5");

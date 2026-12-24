@@ -121,6 +121,11 @@ impl Session {
         let optimizer = Optimizer::from_graph_store(&*active);
         let optimized_plan = optimizer.optimize(logical_plan)?;
 
+        // Une lecture s'arrête à son échéance, ou quand l'appelant l'annule. Une écriture va au bout.
+        let _frontiere = obrain_common::utils::cancel::frontiere(
+            Some(optimized_plan.root.has_mutations()),
+            self.query_deadline(),
+        );
         let planner = RdfPlanner::new(Arc::clone(&self.rdf_store))
             .with_transaction_id(*self.current_transaction.lock());
         #[cfg(all(feature = "rdf", feature = "wal"))]
@@ -196,9 +201,9 @@ impl Session {
         let start_time = Instant::now();
 
         let logical_plan = sparql::translate(query)?;
-        let rdf_stats = self.rdf_store.collect_statistics();
-        let optimizer = Optimizer::from_rdf_statistics(rdf_stats);
-        let optimized_plan = optimizer.optimize(logical_plan)?;
+        // Aucune règle d'un plan RDF ne lit de statistiques. Les calculer relisait toute la base
+        // à chaque requête.
+        let optimized_plan = Optimizer::new().optimize(logical_plan)?;
 
         // EXPLAIN: return the logical plan tree without executing
         if optimized_plan.explain {
@@ -206,6 +211,11 @@ impl Session {
             return Ok(explain_result(&optimized_plan));
         }
 
+        // Une lecture s'arrête à son échéance, ou quand l'appelant l'annule. Une écriture va au bout.
+        let _frontiere = obrain_common::utils::cancel::frontiere(
+            Some(optimized_plan.root.has_mutations()),
+            self.query_deadline(),
+        );
         let planner = RdfPlanner::new(Arc::clone(&self.rdf_store))
             .with_transaction_id(*self.current_transaction.lock());
         #[cfg(all(feature = "rdf", feature = "wal"))]
@@ -230,9 +240,13 @@ impl Session {
 
     /// Executes a SPARQL query with parameters.
     ///
+    /// SPARQL has none : `$v` is the variable `?v`. A parameter with the name of a variable of the
+    /// query is refused, and any other one is ignored.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the query fails to parse or execute.
+    /// Returns an error if the query fails to parse or execute, or if a parameter has the name of
+    /// one of its variables.
     #[cfg(feature = "sparql")]
     pub fn execute_sparql_with_params(
         &self,
@@ -240,19 +254,18 @@ impl Session {
         params: std::collections::HashMap<String, Value>,
     ) -> Result<QueryResult> {
         use crate::query::{
-            Executor, optimizer::Optimizer, planner::rdf::RdfPlanner, processor::substitute_params,
-            translators::sparql,
+            Executor, optimizer::Optimizer, planner::rdf::RdfPlanner, translators::sparql,
         };
 
         #[cfg(all(feature = "metrics", not(target_arch = "wasm32")))]
         let start_time = Instant::now();
 
-        let mut logical_plan = sparql::translate(query)?;
-        substitute_params(&mut logical_plan, &params)?;
+        let logical_plan = sparql::translate(query)?;
+        sparql::refuser_les_parametres(query, &params)?;
 
-        let rdf_stats = self.rdf_store.collect_statistics();
-        let optimizer = Optimizer::from_rdf_statistics(rdf_stats);
-        let optimized_plan = optimizer.optimize(logical_plan)?;
+        // Aucune règle d'un plan RDF ne lit de statistiques. Les calculer relisait toute la base
+        // à chaque requête.
+        let optimized_plan = Optimizer::new().optimize(logical_plan)?;
 
         // EXPLAIN: return the logical plan tree without executing
         if optimized_plan.explain {
@@ -260,6 +273,11 @@ impl Session {
             return Ok(explain_result(&optimized_plan));
         }
 
+        // Une lecture s'arrête à son échéance, ou quand l'appelant l'annule. Une écriture va au bout.
+        let _frontiere = obrain_common::utils::cancel::frontiere(
+            Some(optimized_plan.root.has_mutations()),
+            self.query_deadline(),
+        );
         let planner = RdfPlanner::new(Arc::clone(&self.rdf_store))
             .with_transaction_id(*self.current_transaction.lock());
         #[cfg(all(feature = "rdf", feature = "wal"))]
