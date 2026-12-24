@@ -248,6 +248,23 @@ WHERE a.name = 'Alix' AND b.name = 'Dave'
 RETURN a, b
 ```
 
+The choice is made for each pair of endpoints, among all the paths the pattern matches:
+`SHORTEST 3` gives up to three rows per pair, and `ANY` one. `ANY` and `ANY k` leave the choice
+to the engine, which takes the shortest. Between paths of the same length, it takes any.
+
+- A prefix belongs to its own pattern. It is written before the pattern, or after the name of
+  the path: `MATCH p = ANY SHORTEST (a)-[:KNOWS*]->(b), q = (b)-[:LIKES]->(c)`. `GROUP` can stand
+  for `GROUPS`, and a [path mode](#path-modes) and the word `PATH` or `PATHS` can follow:
+  `SHORTEST 2 SIMPLE PATHS`.
+- The pattern has exactly one relationship, of any length, without inline properties. Anything
+  else is refused. To filter on relationship properties, name the path and use `WHERE`, or match
+  all the paths and sort them.
+- `WHERE` comes after the choice: `MATCH p = ANY SHORTEST … WHERE length(p) = 3` is empty when the
+  shortest path has two relationships. A condition on an endpoint is still applied first, since
+  it cannot change the choice.
+- Without an upper bound, a pair of endpoints that needs more than 5,000,000 paths to be
+  explored fails with an error, as in [variable-length patterns](paths.md#variable-length-patterns).
+
 ## Path Modes
 
 Path modes restrict which paths are valid during traversal. Place the mode keyword before the pattern.

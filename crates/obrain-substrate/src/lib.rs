@@ -31,6 +31,7 @@
 pub mod blob_column;
 pub mod blob_column_registry;
 pub mod borne_allocation;
+mod chaines_longues;
 pub mod checkpoint;
 pub mod compteurs;
 pub mod degree_column;

@@ -815,20 +815,22 @@ impl super::Planner {
         let direction = self.sens(sp.direction);
 
         // Create the shortest path operator
-        let operator: Box<dyn Operator> = Box::new(
-            ShortestPathOperator::new(
-                Arc::clone(&self.store) as Arc<dyn GraphStore>,
-                input_op,
-                source_column,
-                target_column,
-                sp.edge_types.clone(),
-                direction,
-            )
-            .with_all_paths(sp.all_paths)
-            .with_hops(sp.min_hops, sp.max_hops)
-            .with_transaction_context(self.viewing_epoch, self.transaction_id)
-            .with_read_only(self.read_only),
-        );
+        let mut operator = ShortestPathOperator::new(
+            Arc::clone(&self.store) as Arc<dyn GraphStore>,
+            input_op,
+            source_column,
+            target_column,
+            sp.edge_types.clone(),
+            direction,
+        )
+        .with_all_paths(sp.all_paths)
+        .with_count(sp.selection.count)
+        .with_path_mode(Self::mode_de_parcours(sp.selection.path_mode))
+        .with_cycles(sp.selection.cycles)
+        .with_hops(sp.min_hops, sp.max_hops)
+        .with_path_limit(sp.max_hops.map_or_else(Self::plafond_chemins, |_| None))
+        .with_transaction_context(self.viewing_epoch, self.transaction_id)
+        .with_read_only(self.read_only);
 
         // Les quatre colonnes d'un chemin nommé, comme après une expansion : `length(p)`,
         // `nodes(p)` et `edges(p)` se lisent dans les leurs. Ce ne sont pas des nœuds.
@@ -841,8 +843,14 @@ impl super::Planner {
             self.scalar_columns.borrow_mut().insert(colonne.clone());
             columns.push(colonne);
         }
+        if let Some(relation) = &sp.edge_variable {
+            let une_seule = sp.une_seule_relation();
+            operator = operator.with_edge_column(une_seule);
+            self.noter_une_relation(relation, !une_seule, true);
+            columns.push(relation.clone());
+        }
 
-        Ok((operator, columns))
+        Ok((Box::new(operator), columns))
     }
 
     /// Plans a CALL procedure operator.

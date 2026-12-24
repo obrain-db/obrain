@@ -415,6 +415,11 @@ pub struct AliasedPattern {
     pub alias: Option<String>,
     /// Optional path function wrapping the pattern.
     pub path_function: Option<PathFunction>,
+    /// Which of the matching paths to keep: `p = ANY SHORTEST (a)-[*]->(b)`. A prefix written
+    /// before the first pattern (`MATCH ANY SHORTEST (a)…, (c)…`) is that pattern's alone.
+    pub search_prefix: Option<PathSearchPrefix>,
+    /// Path mode of this pattern. `None`: the mode of its clause.
+    pub path_mode: Option<PathMode>,
     /// Per-pattern KEEP clause (ISO GQL sec 16.5).
     pub keep: Option<MatchMode>,
     /// The underlying pattern.

@@ -1,5 +1,5 @@
-//! Les sous-requêtes d'une expression : `EXISTS { … }`, `COUNT { … }`, une compréhension de
-//! motif (`[(a)-->(b) | b.nom]`).
+//! Les sous-requêtes d'une expression : `EXISTS { … }`, `COUNT { … }`, `VALUE { … }`, une
+//! compréhension de motif (`[(a)-->(b) | b.nom]`).
 //!
 //! Une sous-requête se joue pour chaque ligne externe, avec ses variables. Deux questions
 //! ont ici la même réponse en Cypher et en GQL.
@@ -11,10 +11,10 @@
 //! NULL, et la sous-requête était toujours vide, sans erreur (obrain#525). Elle doit partir
 //! de la ligne externe, comme le corps d'un `CALL { WITH n … }`.
 //!
-//! **Qui la joue ?** Dans un `WHERE`, le planificateur en fait une semi-jointure. Dans une
-//! projection, et à côté d'une compréhension de motif, elle est relevée ici
-//! ([`Releveur`]) : un `Apply` posé sous la clause en calcule le résultat dans une colonne,
-//! que l'expression lit à sa place.
+//! **Qui la joue ?** Dans un `WHERE`, le planificateur fait d'`EXISTS` et de `COUNT` une
+//! semi-jointure. Dans une projection, et à côté d'une compréhension de motif ou d'un
+//! `VALUE`, elle est relevée ici ([`Releveur`]) : un `Apply` posé sous la clause en calcule le
+//! résultat dans une colonne, que l'expression lit à sa place.
 
 use std::collections::{HashMap, HashSet};
 
@@ -53,6 +53,7 @@ fn noms_cites(op: &LogicalOperator, noms: &mut HashSet<String>) {
         }
         LogicalOperator::ShortestPath(chemin) => {
             noms.extend([chemin.source_var.clone(), chemin.target_var.clone()]);
+            noms.extend(chemin.edge_variable.clone());
         }
         LogicalOperator::ParameterScan(scan) => noms.extend(scan.columns.iter().cloned()),
         // Les autres ne citent un nom que dans leurs expressions.
@@ -253,9 +254,9 @@ fn premier_noeud(motif: &LogicalOperator) -> Option<&String> {
 /// lit une variable que la ligne, `entree`, n'a pas.
 pub(crate) fn a_relever(expression: &LogicalExpression, entree: &LogicalOperator) -> bool {
     match expression {
-        LogicalExpression::PatternComprehension { .. } | LogicalExpression::ExistsSubquery(_) => {
-            true
-        }
+        LogicalExpression::PatternComprehension { .. }
+        | LogicalExpression::ExistsSubquery(_)
+        | LogicalExpression::ValueSubquery(_) => true,
         LogicalExpression::CountSubquery(corps) => !se_compte_sur_la_ligne(corps, entree),
         autre => (autre.sur_la_ligne().into_iter()).any(|partie| a_relever(partie, entree)),
     }
@@ -266,14 +267,13 @@ pub(crate) fn contient_une_sous_requete(expression: &LogicalExpression) -> bool 
     !sous_requetes(expression).is_empty()
 }
 
-/// Cette expression contient-elle une compréhension de motif ? Dans un `WHERE`, elle seule
-/// oblige à relever : `EXISTS` et `COUNT` y ont leur semi-jointure.
-pub(crate) fn contient_une_comprehension(expression: &LogicalExpression) -> bool {
-    matches!(expression, LogicalExpression::PatternComprehension { .. })
-        || expression
-            .sur_la_ligne()
-            .into_iter()
-            .any(contient_une_comprehension)
+/// Dans un `WHERE`, cette expression oblige-t-elle à relever ? `EXISTS` et `COUNT` y ont leur
+/// semi-jointure ; une compréhension de motif et `VALUE` n'ont rien.
+pub(crate) fn oblige_a_relever(expression: &LogicalExpression) -> bool {
+    matches!(
+        expression,
+        LogicalExpression::PatternComprehension { .. } | LogicalExpression::ValueSubquery(_)
+    ) || (expression.sur_la_ligne().into_iter()).any(oblige_a_relever)
 }
 
 /// Le saut nu, `(n)-[:T]->()`, que `COUNT { … }` compte sur la ligne `entree`, sans sous-plan.
@@ -370,6 +370,13 @@ impl Releveur<'_> {
                     right: Box::new(Ex::Literal(Value::Int64(0))),
                 }
             }
+            Ex::ValueSubquery(corps) => {
+                let valeur = alias();
+                let seule = colonne_rendue(&corps).cloned().map(Ex::Variable);
+                let resume = agregat(AggregateFunction::Single, seule, &valeur);
+                self.poser(entree, *corps, resume)?;
+                Ex::Variable(valeur)
+            }
             mut autre => {
                 for sous_expression in autre.sur_la_ligne_mut() {
                     self.relever(entree, sous_expression, None)?;
@@ -397,6 +404,11 @@ impl Releveur<'_> {
             }))
         };
         let input = Box::new(std::mem::replace(entree, LogicalOperator::Empty));
+        // Elle ouvre la requête : son résultat en est la première ligne.
+        if matches!(*input, LogicalOperator::Empty) {
+            *entree = *resumer(corps, resume);
+            return Ok(());
+        }
         // Elle part déjà de la ligne externe.
         if let Some(importees) = variables_importees(&corps) {
             *entree = LogicalOperator::Apply(ApplyOp {
@@ -445,6 +457,22 @@ impl Releveur<'_> {
             }),
         };
         Ok(())
+    }
+}
+
+/// La colonne que rend le corps d'un `VALUE { … }`. Il n'en a qu'une, et elle a un alias.
+fn colonne_rendue(corps: &LogicalOperator) -> Option<&String> {
+    match corps {
+        LogicalOperator::Return(retour) => retour.items.first()?.alias.as_ref(),
+        LogicalOperator::Project(projection) => projection.projections.first()?.alias.as_ref(),
+        LogicalOperator::Aggregate(agregat) => agregat.aggregates.first()?.alias.as_ref(),
+        LogicalOperator::Sort(_)
+        | LogicalOperator::Skip(_)
+        | LogicalOperator::Limit(_)
+        | LogicalOperator::Distinct(_) => {
+            corps.children().first().copied().and_then(colonne_rendue)
+        }
+        _ => None,
     }
 }
 
@@ -679,7 +707,9 @@ mod tests {
             edge_types: Vec::new(),
             direction: ExpandDirection::Outgoing,
             path_alias: "p".to_string(),
+            edge_variable: None,
             all_paths: false,
+            selection: Default::default(),
             min_hops: 1,
             max_hops: None,
         });
