@@ -1085,6 +1085,14 @@ fn substitute_in_operator(op: &mut LogicalOperator, params: &QueryParams) -> Res
                 if let Some(expr) = &mut agg_expr.expression {
                     substitute_in_expression(expr, params)?;
                 }
+                if let Some(expr) = &mut agg_expr.expression2 {
+                    substitute_in_expression(expr, params)?;
+                }
+            }
+            // `HAVING count(*) > $m` : la condition restait avec son paramètre, et le
+            // planificateur rendait « Parameters not yet supported in filters » (obrain#589).
+            if let Some(having) = &mut agg.having {
+                substitute_in_expression(having, params)?;
             }
             substitute_in_operator(&mut agg.input, params)?;
         }

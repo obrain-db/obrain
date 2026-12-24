@@ -166,38 +166,30 @@ impl GqlTranslator {
                 whens,
                 else_clause,
             } => {
-                // Find the first aggregate inside the CASE branches and extract it.
-                // (Comportement historique conservé : les agrégats du CASE sont
-                // enregistrés mais l'expression rendue est le CASE traduit tel
-                // quel.)
-                for (cond, then) in whens {
-                    if contains_aggregate(cond) {
-                        let _ =
-                            self.extract_wrapped_aggregates_into(cond, synthetic_alias, aggs)?;
-                        return self.translate_expression(expr);
+                // Chaque agrégat du CASE est tiré dehors, où qu'il soit : opérande, condition
+                // ou branche. Ils étaient enregistrés, mais le CASE rendu gardait ses appels,
+                // que l'évaluateur ne connaît pas (« fonction inconnue : count », obrain#589).
+                let mut partie = |e: &ast::Expression| -> Result<LogicalExpression> {
+                    if contains_aggregate(e) {
+                        self.extract_wrapped_aggregates_into(e, synthetic_alias, aggs)
+                    } else {
+                        self.translate_expression(e)
                     }
-                    if contains_aggregate(then) {
-                        let _ =
-                            self.extract_wrapped_aggregates_into(then, synthetic_alias, aggs)?;
-                        return self.translate_expression(expr);
-                    }
+                };
+                let operand = input.as_ref().map(|e| partie(e)).transpose()?.map(Box::new);
+                let mut when_clauses = Vec::with_capacity(whens.len());
+                for (condition, valeur) in whens {
+                    when_clauses.push((partie(condition)?, partie(valeur)?));
                 }
-                if let Some(el) = else_clause
-                    && contains_aggregate(el)
-                {
-                    let _ = self.extract_wrapped_aggregates_into(el, synthetic_alias, aggs)?;
-                    return self.translate_expression(expr);
-                }
-                if let Some(inp) = input
-                    && contains_aggregate(inp)
-                {
-                    let _ = self.extract_wrapped_aggregates_into(inp, synthetic_alias, aggs)?;
-                    return self.translate_expression(expr);
-                }
-                Err(Error::Query(QueryError::new(
-                    QueryErrorKind::Semantic,
-                    "Unsupported expression wrapping an aggregate",
-                )))
+                let else_clause = (else_clause.as_ref())
+                    .map(|e| partie(e))
+                    .transpose()?
+                    .map(Box::new);
+                Ok(LogicalExpression::Case {
+                    operand,
+                    when_clauses,
+                    else_clause,
+                })
             }
             _ => Err(Error::Query(QueryError::new(
                 QueryErrorKind::Semantic,

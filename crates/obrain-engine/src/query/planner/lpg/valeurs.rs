@@ -749,27 +749,61 @@ fn relire(e: &mut Ex, noms: &Noms) -> bool {
             filter_expr,
             map_expr,
         } => {
+            let dit = dire_le_genre_des_elements(list_expr, noms);
             let noms = dedans(variable, list_expr);
             relire_toutes(
                 filter_expr.iter_mut().chain([map_expr]).map(|e| &mut **e),
                 &noms,
-            )
+            ) || dit
         }
         Ex::ListPredicate {
             variable,
             list_expr,
             predicate,
             ..
-        } => relire(predicate, &dedans(variable, list_expr)),
+        } => {
+            let dit = dire_le_genre_des_elements(list_expr, noms);
+            relire(predicate, &dedans(variable, list_expr)) || dit
+        }
         Ex::Reduce {
             variable,
             list,
             expression,
             ..
-        } => relire(expression, &dedans(variable, list)),
+        } => {
+            let dit = dire_le_genre_des_elements(list, noms);
+            relire(expression, &dedans(variable, list)) || dit
+        }
         _ => false,
     };
     relire_toutes(e.sur_la_ligne_mut(), noms) || change
+}
+
+/// Pose sur la liste que parcourt une compréhension le genre de ses éléments, quand le plan
+/// le prouve. Vrai si la liste a changé.
+///
+/// Dans une liste, un nœud ou une relation n'est que son identifiant, et les deux séries se
+/// recoupent : devant `x.nom`, l'évaluateur ne sait pas lequel lire (« l'identifiant 1 désigne
+/// à la fois un nœud et une arête »). Le traducteur Cypher pose cette enveloppe lui-même ;
+/// celui de GQL ne suit pas le genre d'une liste nommée par un `WITH` (obrain#589). Le plan,
+/// lui, le sait pour toutes les langues.
+fn dire_le_genre_des_elements(liste: &mut Ex, noms: &Noms) -> bool {
+    const ENVELOPPES: [&str; 2] = ["__genre_noeuds", "__genre_aretes"];
+    if matches!(liste, Ex::FunctionCall { name, .. } if ENVELOPPES.contains(&name.as_str())) {
+        return false;
+    }
+    let enveloppe = match genre_expression(liste, noms) {
+        Genre::Liste(element) if *element == Genre::Noeud => ENVELOPPES[0],
+        Genre::Liste(element) if *element == Genre::Arete => ENVELOPPES[1],
+        _ => return false,
+    };
+    let nue = std::mem::replace(liste, Ex::Literal(Value::Null));
+    *liste = Ex::FunctionCall {
+        name: enveloppe.into(),
+        args: vec![nue],
+        distinct: false,
+    };
+    true
 }
 
 /// `e` contient-elle ce que seuls les ensembles de noms savent classer : une variable nue, ou

@@ -6,6 +6,29 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### GQL : agrégats dans un `CASE`, `GROUP BY` sur un nom, listes de nœuds (#589)
+
+- **Corrigé, moteur** : un agrégat écrit dans un `CASE` (`CASE WHEN count(*) > 1
+  THEN … END`) rendait « fonction inconnue : count ». Une clé du groupe écrite
+  dans le même calcul qu'un agrégat (`n.g || ':' || count(*)`) se lit dans sa
+  colonne.
+- **Corrigé, moteur** : `HAVING count(*) > $m` rendait « Parameters not yet
+  supported in filters ». Le paramètre est posé dans la condition, et dans le
+  second argument d'un agrégat.
+- **Corrigé, moteur** : `RETURN n.g AS g, count(*) GROUP BY g`, la forme de la
+  norme, rendait « Undefined variable 'g' ».
+- **Corrigé, moteur** : `RETURN sum(e.w)` sur `-[e:T*1..2]->` rendait huit
+  colonnes, dont celles, internes, du chemin. Il n'en rend qu'une.
+- **Corrigé, moteur** : `[x IN l | x.id]`, où `l` vient de `collect(a)`, rendait
+  « l'identifiant 1 désigne à la fois un nœud et une arête ». Le plan dit à
+  l'évaluateur ce que sont les éléments de la liste, pour toutes les langues.
+- **Changement visible** : un agrégat pris sur une relation de longueur variable,
+  écrit à côté d'une clé de groupe ou d'un autre agrégat, ou dans un `WITH`, est
+  refusé par une erreur qui dit d'écrire `reduce(…)`. `RETURN sum(e.w), count(*)`
+  ne rendait que le compte et `WITH c, sum(e.w) AS s` rendait NULL, sans erreur ;
+  `RETURN c.id, sum(e.w)` rendait une erreur interne. Un agrégat dans un `CASE`
+  du `HAVING` n'est plus refusé.
+
 ### GQL : ce que le guide écrit se joue (#590)
 
 - **Corrigé, analyseur** : aucune contrainte ne se déclarait par GQL
