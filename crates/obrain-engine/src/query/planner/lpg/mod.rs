@@ -1172,7 +1172,15 @@ impl Planner {
     fn plan_map_collect(&self, mc: &MapCollectOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
         use obrain_core::execution::operators::AggregateSemantics;
 
-        let (child_op, child_columns) = self.plan_operator(&mc.input)?;
+        // La carte enferme ce que rend son entrée : plus rien n'y suivra un identifiant. Un
+        // `RETURN` placé juste dessous est donc le dernier mot sur ses colonnes, même si un
+        // autre opérateur est au-dessus de la carte : il rend des nœuds, pas des entiers (#591).
+        let (child_op, child_columns) = {
+            let au_dessus = self.sous_une_clause.get();
+            let dernier_mot = matches!(mc.input.as_ref(), LogicalOperator::Return(_));
+            let _clause = Restituer::poser(&self.sous_une_clause, au_dessus && !dernier_mot);
+            self.plan_operator(&mc.input)?
+        };
         let key_idx = child_columns
             .iter()
             .position(|c| c == &mc.key_var)
