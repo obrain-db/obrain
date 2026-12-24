@@ -106,15 +106,15 @@ RETURN path
 
 ## ISO Path Quantifiers
 
-The ISO standard uses curly-brace syntax as an alternative to `*m..n`. See [Pattern Matching](patterns.md#iso-path-quantifiers) for the full comparison.
+The ISO standard uses curly-brace syntax as an alternative to `*m..n`. Obrain reads it after a parenthesized path pattern. See [Pattern Matching](patterns.md#iso-path-quantifiers) for the full comparison.
 
 ```sql
 -- ISO: 2 to 4 hops
-MATCH (a:Person)-[:KNOWS]{2,4}(b:Person)
+MATCH ((a:Person)-[:KNOWS]->(b:Person)){2,4}
 RETURN a.name, b.name
 
 -- ISO: exactly 3 hops
-MATCH (a:Person)-[:KNOWS]{3}(b:Person)
+MATCH ((a:Person)-[:KNOWS]->(b:Person)){3}
 RETURN a.name, b.name
 ```
 

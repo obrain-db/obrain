@@ -82,13 +82,15 @@ RETURN a.name, b.name
 
 ```sql
 -- Match any of multiple types
-MATCH (a)-[:KNOWS|:WORKS_WITH]->(b)
+MATCH (a)-[:KNOWS|WORKS_WITH]->(b)
 RETURN a.name, b.name
 
 -- Match with type variable
-MATCH (a)-[r:KNOWS|:WORKS_WITH]->(b)
+MATCH (a)-[r:KNOWS|WORKS_WITH]->(b)
 RETURN a.name, type(r), b.name
 ```
+
+The colon is written once, before the first type: `[:KNOWS|:WORKS_WITH]` is a syntax error.
 
 ## Optional Patterns
 
@@ -179,7 +181,7 @@ RETURN a.name, b.name
 
 ## ISO Path Quantifiers
 
-The ISO standard uses curly-brace syntax `{m,n}` for path quantifiers, as an alternative to the Cypher-style `*m..n`:
+The ISO standard uses curly-brace syntax `{m,n}` for path quantifiers, as an alternative to the Cypher-style `*m..n`. Obrain reads the curly braces after a parenthesized path pattern, and `*m..n` inside the relationship brackets:
 
 | ISO Syntax | Cypher Syntax | Meaning |
 |------------|---------------|---------|
@@ -190,11 +192,11 @@ The ISO standard uses curly-brace syntax `{m,n}` for path quantifiers, as an alt
 
 ```sql
 -- ISO: exactly 2 hops
-MATCH (a:Person)-[:KNOWS]{2}(b:Person)
+MATCH ((a:Person)-[:KNOWS]->(b:Person)){2}
 RETURN a.name, b.name
 
 -- ISO: 1 to 3 hops
-MATCH (a:Person)-[:KNOWS]{1,3}(b:Person)
+MATCH ((a:Person)-[:KNOWS]->(b:Person)){1,3}
 RETURN a.name, b.name
 
 -- Cypher equivalent: 1 to 3 hops

@@ -37,7 +37,7 @@ Per the standard, minimum conformance requires:
 | SKIP / OFFSET | Supported | Both keywords accepted |
 | LIMIT / FETCH FIRST n ROWS | Supported | Both forms |
 | GROUP BY | Supported | Explicit grouping |
-| HAVING | Supported | Aggregate result filtering |
+| HAVING | Supported | Filters the groups. Written after `GROUP BY`, before `ORDER BY`; reads an aggregate, a group key or a RETURN name |
 | FINISH | Supported | Consume input, return empty |
 | EXPLAIN | Supported | Returns query plan |
 
@@ -69,7 +69,7 @@ Per the standard, minimum conformance requires:
 | CREATE EDGE TYPE | Supported | With property definitions |
 | DROP EDGE TYPE | Supported | |
 | ALTER NODE/EDGE/GRAPH TYPE | Supported | ADD/DROP property, ADD/DROP type |
-| CREATE INDEX | Supported | Property, text, vector, B-tree |
+| CREATE INDEX | Partial | `USING SPATIAL` creates an index. Property, text, vector and B-tree statements parse and are refused: the storage maintains those indexes itself |
 | CREATE CONSTRAINT | Supported | UNIQUE, NOT NULL, NODE KEY, EXISTS |
 | CREATE PROCEDURE | Supported | Params, returns, GQL body |
 
@@ -166,17 +166,17 @@ Per the standard, minimum conformance requires:
 |---------|--------|-------|
 | DIFFERENT EDGES | Supported | |
 | REPEATABLE ELEMENTS | Supported | |
-| KEEP clause (per-pattern) | Supported | |
+| KEEP clause (per-pattern) | Partial | `KEEP DIFFERENT EDGES` and `KEEP REPEATABLE ELEMENTS`, written after the pattern. A path mode or search prefix after `KEEP` is not read: write it before the pattern (`MATCH TRAIL …`, `MATCH ANY SHORTEST …`) |
 
 ### Quantifiers (Section 16.11)
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| `{m,n}` bounded | Supported | |
-| `{m,}` lower-bounded | Supported | |
-| `{n}` fixed | Supported | Normalized to `{n,n}` |
-| `*` (0 or more) | Supported | Normalized to `{0,}` |
-| `+` (1 or more) | Supported | Normalized to `{1,}` |
+| `{m,n}` bounded | Partial | After a parenthesized pattern, `((a)-[:T]->(b)){2,5}`. After a relationship (`-[:T]->{2,5}`) it is not read: write `-[:T*2..5]->` |
+| `{m,}` lower-bounded | Partial | Same placement; `-[:T*2..]->` inside the brackets |
+| `{n}` fixed | Partial | Same placement. Normalized to `{n,n}`; `-[:T*3]->` inside the brackets |
+| `*` (0 or more) | Not supported | As a postfix quantifier. Write `-[:T*0..]->` |
+| `+` (1 or more) | Not supported | As a postfix quantifier. Write `-[:T*]->`, or `{1,}` after a parenthesized pattern |
 | `?` questioned | Supported | 0 or 1 hop |
 | Parenthesized quantified `((a)-[e]->(b)){2,5}` | Supported | |
 
@@ -262,8 +262,8 @@ Per the standard, minimum conformance requires:
 | G003 | Explicit REPEATABLE ELEMENTS | Supported |
 | G004 | Path variables | Supported |
 | G005 | Path search prefix in path pattern | Supported |
-| G006 | KEEP clause: path mode prefix | Supported |
-| G007 | KEEP clause: path search prefix | Supported |
+| G006 | KEEP clause: path mode prefix | **Not yet** (written before the pattern instead) |
+| G007 | KEEP clause: path search prefix | **Not yet** (written before the pattern instead) |
 | G010 | Explicit WALK keyword | Supported |
 | G011 | Advanced path modes: TRAIL | Supported |
 | G012 | Advanced path modes: SIMPLE | Supported |
@@ -280,7 +280,7 @@ Per the standard, minimum conformance requires:
 | G032 | Path pattern union | Supported |
 | G033 | Path pattern union: var-length operands | Supported |
 | G035 | Quantified paths | Supported |
-| G036 | Quantified edges | Supported |
+| G036 | Quantified edges | Partial: `*m..n` inside the brackets, not the postfix `{m,n}` |
 | G037 | Questioned paths | Supported |
 | G038 | Parenthesized path pattern expression | Supported |
 | G039 | Simplified path pattern: full defaulting | Supported |
@@ -295,7 +295,7 @@ Per the standard, minimum conformance requires:
 | G050 | Parenthesized path: WHERE clause | Supported |
 | G051 | Parenthesized path: non-local predicates | **Not yet** |
 | G060 | Bounded graph pattern quantifiers | Supported |
-| G061 | Unbounded graph pattern quantifiers | Supported |
+| G061 | Unbounded graph pattern quantifiers | Partial: `{m,}` after a parenthesized pattern, not `*` or `+` |
 | G074 | Label expression: wildcard label | Supported |
 | G080 | Simplified path pattern: basic defaulting | Supported |
 | G081 | Simplified path pattern: full overrides | Supported |
@@ -389,6 +389,7 @@ Per the standard, minimum conformance requires:
 |----|---------|--------|
 | GP01 | Inline procedure | Supported |
 | GP02 | Inline procedure with implicit nested variable scope | Supported |
+| GP03 | Inline procedure with explicit nested variable scope, `CALL (x) { … }` | **Not yet** (write `CALL { WITH x … }`) |
 | GP04 | Named procedure calls | Supported |
 | GP05 | Procedure-local value variable definitions | **Not yet** |
 | GP17 | Binding variable definition block | **Not yet** |
@@ -469,8 +470,8 @@ GQL uses three-valued logic where comparisons involving NULL produce UNKNOWN (no
    preserved as first-class predicate AST nodes. Semantics are equivalent.
 
 2. **KEEP clause representation**: The standard specifies `KEEP <path pattern prefix>` wrapping
-   all patterns. Obrain implements KEEP as a per-pattern match mode flag, which is simpler but
-   semantically equivalent.
+   all patterns. Obrain reads `KEEP` after a pattern, with a match mode only (`DIFFERENT EDGES`,
+   `REPEATABLE ELEMENTS`). Path modes and search prefixes are written before the pattern.
 
 3. **Variable scope validation**: The standard defines degree-of-exposure categories (unconditional
    singleton, conditional singleton, etc.) at parse time. Obrain defers variable scope validation

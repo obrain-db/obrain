@@ -123,8 +123,18 @@ Bind local variables within an expression. The variables are scoped to the expre
 MATCH (p:Person)
 RETURN p.name,
     LET base = p.salary,
-        bonus = base * 0.1
-    IN base + bonus
+        rate = 0.1
+    IN base + base * rate
+    END AS total_compensation
+```
+
+The bindings of one `LET` are independent: `LET base = p.salary, bonus = base * 0.1` fails with `Undefined variable 'base'`. Nest a second `LET` to build on the first:
+
+```sql
+MATCH (p:Person)
+RETURN p.name,
+    LET base = p.salary
+    IN LET bonus = base * 0.1 IN base + bonus END
     END AS total_compensation
 ```
 
@@ -264,7 +274,7 @@ Create and access map (dictionary) values:
 RETURN {name: 'Alix', age: 30, active: true} AS person
 
 -- Access map properties
-WITH {name: 'Alix', age: 30} AS person
+FOR person IN [{name: 'Alix', age: 30}]
 RETURN person.name, person.age
 
 -- Maps in mutations
