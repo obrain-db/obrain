@@ -847,13 +847,23 @@ impl Binder {
                             _ => continue,
                         }
                     };
+                    // Une variable rendue telle quelle désigne toujours ce qu'elle désignait
+                    // dans le sous-plan, qui vient d'être lié : un nœud reste un nœud (#582).
+                    let rendue = match &item.expression {
+                        LogicalExpression::Variable(nom) => ctx.get(nom),
+                        _ => None,
+                    };
+                    let (data_type, is_node, is_edge) = match rendue {
+                        Some(info) => (info.data_type.clone(), info.is_node, info.is_edge),
+                        None => (LogicalType::Any, false, false),
+                    };
                     ctx.add_variable(
                         col_name.clone(),
                         VariableInfo {
                             name: col_name,
-                            data_type: LogicalType::Any,
-                            is_node: false,
-                            is_edge: false,
+                            data_type,
+                            is_node,
+                            is_edge,
                         },
                     );
                 }
@@ -918,13 +928,20 @@ impl Binder {
             self.validate_return_item(item)?;
             if let Some(ref alias) = item.alias {
                 let data_type = self.infer_expression_type(&item.expression);
+                // `RETURN z AS x` : `x` désigne ce que désignait `z`. La clause qui suit le
+                // `CALL { … }` peut en partir (#582).
+                let (is_node, is_edge) = match &item.expression {
+                    LogicalExpression::Variable(nom) => (self.context.get(nom))
+                        .map_or((false, false), |info| (info.is_node, info.is_edge)),
+                    _ => (false, false),
+                };
                 self.context.add_variable(
                     alias.clone(),
                     VariableInfo {
                         name: alias.clone(),
                         data_type,
-                        is_node: false,
-                        is_edge: false,
+                        is_node,
+                        is_edge,
                     },
                 );
                 self.renommer_un_chemin(&item.expression, alias);
@@ -2879,7 +2896,14 @@ mod tests_couverture_binder {
         for colonne in ["alias_m", "m", "m.name"] {
             assert!(ctx.contains(colonne), "{colonne} visible après Apply");
         }
-        assert_eq!(ctx.get("alias_m").unwrap().data_type, LogicalType::Any);
+        // Une variable rendue telle quelle garde ce qu'elle désigne (#582) ; une propriété
+        // est une valeur.
+        for colonne in ["alias_m", "m"] {
+            let info = ctx.get(colonne).unwrap();
+            assert_eq!((&info.data_type, info.is_node), (&LogicalType::Node, true));
+        }
+        let info = ctx.get("m.name").unwrap();
+        assert_eq!((&info.data_type, info.is_node), (&LogicalType::Any, false));
 
         let agregat = LogicalOperator::Aggregate(AggregateOp {
             group_by: vec![],
