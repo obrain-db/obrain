@@ -114,7 +114,7 @@ Per the standard, minimum conformance requires:
 | EXCEPT / EXCEPT ALL | Supported | |
 | INTERSECT / INTERSECT ALL | Supported | |
 | OTHERWISE | Supported | Fallback if left is empty |
-| NEXT (linear composition) | Supported | Output feeds into next |
+| NEXT (linear composition) | Supported | Output feeds into next. Before a query, INSERT or DELETE; not before CALL procedure, SET, FILTER or LET, nor after UNION |
 
 ## Graph Patterns (Section 16)
 

@@ -304,6 +304,9 @@ impl GqlTranslator {
         right: &ast::Statement,
     ) -> Result<LogicalPlan> {
         let left_plan = self.translate_statement(left)?;
+        if op == ast::CompositeOp::Next {
+            return self.translate_next(left_plan, right);
+        }
         let right_plan = self.translate_statement(right)?;
 
         match op {
@@ -341,17 +344,38 @@ impl GqlTranslator {
                 });
                 Ok(LogicalPlan::new(root))
             }
-            ast::CompositeOp::Next => {
-                // NEXT (linear composition): output of left feeds as input to right.
-                // Translate as Apply: for each row from left, execute right with bound variables.
-                let root = LogicalOperator::Apply(ApplyOp {
-                    input: Box::new(left_plan.root),
-                    subplan: Box::new(right_plan.root),
-                    shared_variables: Vec::new(),
-                    optional: false,
-                });
-                Ok(LogicalPlan::new(root))
+            // Traité plus haut, avant que la droite ne soit traduite seule.
+            ast::CompositeOp::Next => self.translate_next(left_plan, right),
+        }
+    }
+
+    /// `gauche NEXT droite` (composition linéaire) : les lignes que rend la gauche sont
+    /// celles d'où part la droite, ses colonnes y sont liées sous leur nom, et le résultat
+    /// est celui de la droite seule.
+    ///
+    /// La droite se traduit donc à partir du `RETURN` de la gauche, par le même chemin que
+    /// toute requête : ce `RETURN` y joue le rôle d'un `WITH`. Elle était traduite seule,
+    /// puis croisée avec la gauche : `MATCH (a) RETURN a NEXT MATCH (a)-->(b)` relisait
+    /// tous les `a`, et les colonnes de gauche restaient dans le résultat (obrain#601).
+    fn translate_next(&self, gauche: LogicalPlan, droite: &ast::Statement) -> Result<LogicalPlan> {
+        use ast::DataModificationStatement as Ecriture;
+        match droite {
+            ast::Statement::Query(suite) => self.translate_query_depuis(suite, gauche.root, false),
+            // Une écriture seule lit elle aussi les lignes de gauche. Traduite seule,
+            // `… RETURN a NEXT DETACH DELETE a` supprimait TOUS les nœuds de la base : sans
+            // ligne d'entrée, un `DELETE a` balaie tous les nœuds sous le nom `a`.
+            ast::Statement::DataModification(Ecriture::Delete(delete)) => {
+                self.translate_delete_depuis(delete, Some(gauche.root))
             }
+            ast::Statement::DataModification(Ecriture::Insert(insert)) => {
+                self.translate_insert_depuis(insert, gauche.root)
+            }
+            _ => Err(Error::Query(QueryError::new(
+                QueryErrorKind::Semantic,
+                "NEXT n'est pris en charge que devant une requête (MATCH … RETURN, RETURN …), \
+                 un INSERT ou un DELETE : devant une autre instruction, les lignes de gauche ne \
+                 lui seraient pas passées",
+            ))),
         }
     }
 
@@ -1936,6 +1960,15 @@ impl GqlTranslator {
     }
 
     fn translate_delete(&self, delete: &ast::DeleteStatement) -> Result<LogicalPlan> {
+        self.translate_delete_depuis(delete, None)
+    }
+
+    /// `DELETE` seul (`entree` absente), ou lisant les lignes de `entree` (après `NEXT`).
+    fn translate_delete_depuis(
+        &self,
+        delete: &ast::DeleteStatement,
+        entree: Option<LogicalOperator>,
+    ) -> Result<LogicalPlan> {
         // DELETE requires a preceding MATCH clause to identify what to delete.
         // For standalone DELETE, we need to scan and delete the specified variables.
         // This is typically used as: MATCH (n:Label) DELETE n
@@ -1954,11 +1987,13 @@ impl GqlTranslator {
         };
 
         // Create a scan to find the entities to delete
-        let scan = LogicalOperator::NodeScan(NodeScanOp {
-            variable: first_var.clone(),
-            label: None,
-            input: None,
-            pushdown_hint: None,
+        let scan = entree.unwrap_or_else(|| {
+            LogicalOperator::NodeScan(NodeScanOp {
+                variable: first_var.clone(),
+                label: None,
+                input: None,
+                pushdown_hint: None,
+            })
         });
 
         let plan = self.translate_delete_targets(&delete.targets, delete.detach, scan)?;
@@ -2052,6 +2087,15 @@ impl GqlTranslator {
     }
 
     fn translate_insert(&self, insert: &ast::InsertStatement) -> Result<LogicalPlan> {
+        self.translate_insert_depuis(insert, LogicalOperator::Empty)
+    }
+
+    /// `INSERT` seul (`entree` vide), ou une fois par ligne de `entree` (après `NEXT`).
+    fn translate_insert_depuis(
+        &self,
+        insert: &ast::InsertStatement,
+        entree: LogicalOperator,
+    ) -> Result<LogicalPlan> {
         if insert.patterns.is_empty() {
             return Err(Error::Query(QueryError::new(
                 QueryErrorKind::Semantic,
@@ -2059,8 +2103,7 @@ impl GqlTranslator {
             )));
         }
 
-        let (plan, last_variable) =
-            self.ecrire_les_motifs(&insert.patterns, LogicalOperator::Empty)?;
+        let (plan, last_variable) = self.ecrire_les_motifs(&insert.patterns, entree)?;
         let ret = wrap_return(
             plan,
             vec![ReturnItem {

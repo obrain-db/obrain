@@ -239,6 +239,24 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - Le résultat d'une requête ne change pas : `RETURN x` rend toujours le nœud
   avec ses propriétés.
 
+### GQL : `NEXT` passe ses lignes à la requête qui suit (#601)
+
+- **Corrigé** : `gauche NEXT droite` traduisait la droite seule, puis la croisait avec la
+  gauche. L'exemple du guide (`… RETURN friend NEXT MATCH (friend) WHERE friend.age > 25
+  RETURN friend.name, friend.age`) rendait six lignes et trois colonnes pour un ami de plus
+  de 25 ans. Une colonne de gauche lue à droite était une erreur (`RETURN x … NEXT RETURN x`).
+- **Corrigé, perte de données** : `MATCH (a:A {id: 1}) RETURN a NEXT DETACH DELETE a`
+  supprimait tous les nœuds de la base. Il supprime le nœud que la gauche désigne.
+- La droite part maintenant des lignes que rend la gauche : ses colonnes y sont liées sous
+  leur nom (valeurs, nœuds, relations), comme après un `WITH`, et le résultat est celui de
+  la droite seule. `NEXT` se place devant une requête, un `INSERT` ou un `DELETE`.
+- **Changements visibles** : le résultat ne porte plus les colonnes de gauche ; une
+  variable que la gauche ne rend pas ne se lit plus à droite ; `NEXT` devant
+  `CALL procédure()` est refusé par une erreur, il rendait un produit.
+- Inchangé, refusé à la syntaxe : `NEXT` devant `SET`, `FILTER` ou `LET`, et après un
+  `UNION`. Un `DELETE` écrit seul, sans `MATCH` ni `NEXT`, balaie toujours tous les nœuds
+  (#602).
+
 ### Écriture partagée : la MÊME entité depuis deux processus (MP-3b)
 
 - **Corrigé, substrat** : deux processus qui écrivaient le même nœud ou la
