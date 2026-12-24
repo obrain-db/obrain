@@ -179,28 +179,35 @@ RETURN a.name, b.name
 
 ## ISO Path Quantifiers
 
-The ISO standard uses curly-brace syntax `{m,n}` for path quantifiers, as an alternative to the Cypher-style `*m..n`:
+For an edge, Obrain reads the bounds inside `[...]`. The parser rejects bounds
+after `]` or `->`, including `-[:KNOWS]{2}(b)` and `-[:KNOWS]->{2}(b)`.
+It also rejects postfix `->*` and `->+`. Use `-[:KNOWS*0..]->` for zero or
+more hops and `-[:KNOWS*]->` for one or more.
 
-| ISO Syntax | Cypher Syntax | Meaning |
-|------------|---------------|---------|
+| Brace bounds | Cypher bounds | Meaning |
+|--------------|---------------|---------|
 | `{2,5}` | `*2..5` | 2 to 5 hops |
 | `{3}` | `*3` | Exactly 3 hops |
 | `{2,}` | `*2..` | At least 2 hops |
-| `{,5}` | `*..5` | At most 5 hops |
+| `{,5}` | `*..5` | 1 to 5 hops |
 
 ```sql
--- ISO: exactly 2 hops
-MATCH (a:Person)-[:KNOWS]{2}(b:Person)
+-- Exactly 2 hops
+MATCH (a:Person)-[:KNOWS{2}]->(b:Person)
 RETURN a.name, b.name
 
--- ISO: 1 to 3 hops
-MATCH (a:Person)-[:KNOWS]{1,3}(b:Person)
+-- Repeat the whole single-edge pattern 1 to 3 times
+MATCH ((a:Person)-[:KNOWS]->(b:Person)){1,3}
 RETURN a.name, b.name
 
 -- Cypher equivalent: 1 to 3 hops
 MATCH (a:Person)-[:KNOWS*1..3]->(b:Person)
 RETURN a.name, b.name
 ```
+
+The parenthesized pattern must stand on its own. The parser rejects concatenation
+such as `(x) ((a)-[:T]->(b)){1,2} (y)`. The engine evaluates a multi-edge pattern
+in parentheses only once, regardless of the bounds.
 
 ## Questioned Edge
 
