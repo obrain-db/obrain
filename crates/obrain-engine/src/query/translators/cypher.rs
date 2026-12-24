@@ -4304,10 +4304,16 @@ mod tests {
         // The PatternComprehension is rewritten to Apply + Aggregate(Collect) + ParameterScan
         if let LogicalOperator::Return(ret) = &plan.root {
             assert_eq!(ret.items.len(), 1);
-            // Expression should now be a Variable reference (not PatternComprehension)
+            // The expression now reads the column the Apply adds: each element was collected
+            // in a one-element list, so that a NULL element is kept (#583), and is taken out.
             assert!(
-                matches!(&ret.items[0].expression, LogicalExpression::Variable(_)),
-                "Expected Variable after rewrite, got {:?}",
+                matches!(
+                    &ret.items[0].expression,
+                    LogicalExpression::ListComprehension { list_expr, map_expr, filter_expr: None, .. }
+                        if matches!(&**list_expr, LogicalExpression::Variable(_))
+                            && matches!(&**map_expr, LogicalExpression::IndexAccess { .. })
+                ),
+                "Expected the collected column after rewrite, got {:?}",
                 ret.items[0].expression
             );
             // The input should be an Apply operator
@@ -4588,8 +4594,12 @@ mod tests {
                 assert_eq!(name, "size");
                 assert_eq!(args.len(), 1);
                 assert!(
-                    matches!(&args[0], LogicalExpression::Variable(_)),
-                    "Expected Variable inside size() after rewrite, got {:?}",
+                    matches!(
+                        &args[0],
+                        LogicalExpression::ListComprehension { list_expr, .. }
+                            if matches!(&**list_expr, LogicalExpression::Variable(_))
+                    ),
+                    "Expected the collected column inside size() after rewrite, got {:?}",
                     args[0]
                 );
             } else {

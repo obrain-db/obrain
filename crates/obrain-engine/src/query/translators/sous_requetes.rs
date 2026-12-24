@@ -354,14 +354,26 @@ impl Releveur<'_> {
         use LogicalExpression as Ex;
         let alias = || alias.cloned().unwrap_or_else(self.nom_neuf);
         *expression = match std::mem::replace(expression, Ex::Literal(Value::Null)) {
+            // Une compréhension garde un élément par motif trouvé, NULL compris, et `collect`
+            // écarte les NULL (#583). Chaque élément est donc collecté dans une liste d'un
+            // élément, qui n'est jamais NULL, puis en est tiré.
             Ex::PatternComprehension {
                 subplan,
                 projection,
             } => {
-                let liste = alias();
-                let resume = agregat(AggregateFunction::Collect, Some(*projection), &liste);
+                let (enveloppes, enveloppe) = ((self.nom_neuf)(), (self.nom_neuf)());
+                let element = Ex::List(vec![*projection]);
+                let resume = agregat(AggregateFunction::Collect, Some(element), &enveloppes);
                 self.poser(entree, *subplan, resume)?;
-                Ex::Variable(liste)
+                Ex::ListComprehension {
+                    variable: enveloppe.clone(),
+                    list_expr: Box::new(Ex::Variable(enveloppes)),
+                    filter_expr: None,
+                    map_expr: Box::new(Ex::IndexAccess {
+                        base: Box::new(Ex::Variable(enveloppe)),
+                        index: Box::new(Ex::Literal(Value::Int64(0))),
+                    }),
+                }
             }
             Ex::CountSubquery(corps) if !se_compte_sur_la_ligne(&corps, entree) => {
                 let compte = alias();
