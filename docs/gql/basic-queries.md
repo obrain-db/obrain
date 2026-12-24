@@ -169,6 +169,20 @@ MATCH (friend) WHERE friend.age > 25
 RETURN friend.name, friend.age
 ```
 
+The right-hand query starts from the rows the left-hand query returns. Their columns are bound under their names, like after a `WITH`: a variable the left-hand query does not return is out of scope. The result is the right-hand query's alone.
+
+`NEXT` can be followed by a query, an `INSERT` or a `DELETE`:
+
+```sql
+-- Delete only the node the left-hand query designates
+MATCH (p:Person {name: 'Vincent'})
+RETURN p
+NEXT
+DETACH DELETE p
+```
+
+Not supported yet: `NEXT` before `CALL procedure()`, `SET`, `FILTER` or `LET`, and after a `UNION`.
+
 ## WITH Clause
 
 The `WITH` clause creates an intermediate result that can be filtered or transformed before continuing the query.

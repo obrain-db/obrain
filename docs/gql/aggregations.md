@@ -64,10 +64,13 @@ RETURN min(p.price), max(p.price)
 MATCH (p:Person)
 RETURN collect(p.name)
 
--- Collect with limit
+-- Collect at most five
 MATCH (p:Person)
-RETURN collect(p.name)[0..5]
+WITH p LIMIT 5
+RETURN collect(p.name)
 ```
+
+GQL has no list slice (`list[0..5]` is a syntax error): limit the rows before collecting them. A single element is read by its index, `collect(p.name)[0]`.
 
 ## Grouping
 

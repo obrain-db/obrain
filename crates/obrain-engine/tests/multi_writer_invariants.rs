@@ -100,6 +100,63 @@ fn reouverture_ro_idempotente_apres_rejeu() {
     assert_eq!(r2.node_count(), 40, "rejeu #2 : idempotent, pas de doublon");
 }
 
+/// Separates the count returned by the public API from the actual identities
+/// read from a disposable fixture, on both sides of a completed checkpoint.
+/// The shared writer is idle during each observation: this is not a replacement
+/// for I10, which still checks the concurrent reader with its original limits.
+#[test]
+fn lecture_ro_inventaire_et_compteur_aux_frontieres_stables() {
+    use obrain_common::types::Value;
+
+    let td = tempfile::tempdir().unwrap();
+    let chemin = td.path().join("mw-ro-inventaire");
+    drop(creer_store(&chemin));
+    let writer = ObrainDB::open_shared_write(&chemin).expect("writer partagé");
+    let session = writer.session();
+
+    let verifier = |phase: &str, total: i64| {
+        let attendu: Vec<Vec<Value>> = (0..total).map(|id| vec![Value::Int64(id)]).collect();
+        for ouverture in 1..=2 {
+            let lecteur = ObrainDB::open_read_only(&chemin).expect("lecteur RO");
+            let compte = lecteur.node_count();
+            let lignes = lecteur
+                .session()
+                .execute("MATCH (n:TemoinRo) RETURN n.id ORDER BY n.id")
+                .expect("inventaire des identités")
+                .rows;
+            assert_eq!(lignes, attendu, "{phase}, ouverture {ouverture}");
+            assert_eq!(
+                compte,
+                lignes.len(),
+                "{phase}, ouverture {ouverture}: compteur distinct de l'inventaire"
+            );
+        }
+    };
+
+    for id in 0..7 {
+        session
+            .execute(&format!("CREATE (:TemoinRo {{id: {id}}})"))
+            .expect("écriture acceptée");
+    }
+    writer.flush_wal().expect("WAL durable");
+    verifier("avant premier checkpoint", 7);
+    writer.checkpoint().expect("premier checkpoint");
+    verifier("après premier checkpoint", 7);
+
+    for id in 7..13 {
+        session
+            .execute(&format!("CREATE (:TemoinRo {{id: {id}}})"))
+            .expect("écriture acceptée");
+    }
+    writer.flush_wal().expect("WAL durable");
+    verifier("après nouvelles écritures, avant second checkpoint", 13);
+    writer.checkpoint().expect("second checkpoint");
+    verifier("après second checkpoint", 13);
+    drop(session);
+    drop(writer);
+    verifier("après fermeture du writer", 13);
+}
+
 // ============================================================================
 // I4 — un 2ᵉ writer exclusif est refusé pendant un writer partagé
 // ============================================================================

@@ -18,7 +18,7 @@ use std::sync::Arc;
 use obrain_common::types::{EdgeId, LogicalType, NodeId, PropertyKey, TransactionId, Value};
 use obrain_core::execution::operators::{
     ActivationMap, AddLabelOperator, AggregateExpr, AggregateFunction, ApplyOperator,
-    BinaryFilterOp, BoostMode, CognitiveBoostOperator, CreateEdgeOperator,
+    BinaryFilterOp, BoostMode, CibleDeSonde, CognitiveBoostOperator, CreateEdgeOperator,
     CreateExternalEdgeOperator, CreateNodeOperator, DeleteEdgeOperator, DeleteNodeOperator,
     DistinctOperator, EntityKind, EqualityCondition, ExceptOperator, ExpandOperator, ExpandStep,
     ExpressionPredicate, FactorizedExpandOperator, FilterExpression, FilterOperator,
@@ -610,7 +610,7 @@ fn expansions_et_chemins() {
                 HashMap::from([("v".to_string(), SCALAIRE)]),
                 b.lecture(),
             ),
-            "v",
+            CibleDeSonde::Propriete("v".into()),
             Some("N".into()),
             b.lecture(),
             b.store.current_epoch(),

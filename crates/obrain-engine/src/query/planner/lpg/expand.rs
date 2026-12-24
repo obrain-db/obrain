@@ -1,10 +1,38 @@
 //! Relationship expansion and factorized chain planning.
 
+use super::ancrage::meme_noeud_que;
+use super::genres::Genre;
 use super::{
-    Arc, Error, ExecutionPathMode, ExpandDirection, ExpandOp, ExpandOperator, ExpandStep,
-    GraphStore, LazyFactorizedChainOperator, LogicalOperator, Operator, PathMode, Result,
+    Arc, Error, ExecutionPathMode, ExpandDirection, ExpandOp, ExpandOperator, ExpandStep, FilterOp,
+    GraphStore, HashMap, LazyFactorizedChainOperator, LogicalOperator, Operator, PathMode, Result,
     VariableLengthExpandOperator,
 };
+use crate::query::plan::{lire_alias_de_segment, rang_qui_manque};
+
+/// Les colonnes où sont les morceaux d'un chemin nommé que le segment `alias` prolonge : celui qui
+/// s'écrit juste avant lui, et celui qui le suit. Le plan les parcourt dans n'importe quel ordre.
+fn morceaux_voisins(
+    alias: &str,
+    marqueur: &str,
+    colonnes: &[String],
+) -> (Option<usize>, Option<usize>) {
+    let (chemin, rang) = lire_alias_de_segment(alias, marqueur);
+    // Le rang des segments déjà parcourus, et la colonne de chacun.
+    let parcourus: HashMap<usize, usize> = (colonnes.iter().enumerate())
+        .filter_map(
+            |(colonne, nom)| match lire_alias_de_segment(nom, marqueur) {
+                (du_chemin, Some(rang)) if du_chemin == chemin => Some((rang, colonne)),
+                _ => None,
+            },
+        )
+        .collect();
+    let rang = rang.unwrap_or_else(|| rang_qui_manque(&parcourus.keys().copied().collect()));
+    // Un morceau est dans la colonne de celui de ses segments qui a été parcouru le dernier.
+    let morceau = |rangs: &mut dyn Iterator<Item = usize>| {
+        rangs.map_while(|rang| parcourus.get(&rang).copied()).max()
+    };
+    (morceau(&mut (0..rang).rev()), morceau(&mut (rang + 1..)))
+}
 
 impl super::Planner {
     /// Combien de chemins un motif sans borne haute peut énumérer depuis un nœud, avant
@@ -47,7 +75,50 @@ impl super::Planner {
         &self,
         expand: &ExpandOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        self.plan_expand_guided(expand, None)
+        self.plan_expand_guided(expand, self.fermeture(expand).as_deref())
+    }
+
+    /// Joue `planifier` en retenant sur quel nœud `filtre` ferme le saut qu'il porte, s'il en
+    /// ferme un : `(a)-->(b)` où la ligne donne déjà `b` se traduit par un saut vers un nœud
+    /// neuf, puis par leur égalité.
+    pub(super) fn avec_la_fermeture<T>(
+        &self,
+        filtre: &FilterOp,
+        planifier: impl FnOnce() -> T,
+    ) -> T {
+        let mut saut = &*filtre.input;
+        while let LogicalOperator::Filter(dessous) = saut {
+            saut = &dessous.input;
+        }
+        let ferme = match saut {
+            LogicalOperator::Expand(saut)
+                if saut.une_seule_relation() && saut.path_alias.is_none() =>
+            {
+                let mut conjoints = Vec::new();
+                Self::decouper_conjoints(&filtre.predicate, &mut conjoints);
+                let noeud = |nom: &&str| {
+                    let genres = self.genres_visibles(&saut.input);
+                    matches!(genres.get(*nom), Some(Genre::Noeud))
+                };
+                (conjoints.iter())
+                    .filter_map(|conjoint| meme_noeud_que(conjoint, &saut.to_variable))
+                    .find(noeud)
+                    .map(|nom| (std::ptr::from_ref(saut) as usize, nom.to_string()))
+            }
+            _ => None,
+        };
+        let avant = self.fermetures.borrow().len();
+        self.fermetures.borrow_mut().extend(ferme);
+        let planifie = planifier();
+        self.fermetures.borrow_mut().truncate(avant);
+        planifie
+    }
+
+    /// Le nœud déjà lié que `saut` rejoint, d'après les filtres posés sur lui.
+    pub(super) fn fermeture(&self, saut: &ExpandOp) -> Option<String> {
+        let ici = std::ptr::from_ref(saut) as usize;
+        let fermetures = self.fermetures.borrow();
+        (fermetures.iter().find(|(adresse, _)| *adresse == ici)).map(|(_, noeud)| noeud.clone())
     }
 
     /// Planifie une expansion. `target_variable` : variable DEJA liee dans
@@ -77,8 +148,7 @@ impl super::Planner {
         let direction = self.sens(expand.direction);
 
         // Check if this is a variable-length path
-        let is_variable_length =
-            expand.min_hops != 1 || expand.max_hops.is_none() || expand.max_hops != Some(1);
+        let is_variable_length = !expand.une_seule_relation();
 
         // Use VariableLengthExpandOperator when multi-hop OR when a named path
         // needs path detail columns (length, nodes, edges)
@@ -141,6 +211,9 @@ impl super::Planner {
             if is_variable_length && expand.edge_variable.is_some() {
                 expand_op = expand_op.with_edge_list_output();
             }
+            if expand.backwards {
+                expand_op = expand_op.with_backwards();
+            }
 
             // If a path alias is set, enable path length and detail output
             if needs_path_details {
@@ -149,27 +222,13 @@ impl super::Planner {
                     .with_path_detail_output();
 
                 // (obrain#189) Un segment de motif nomme compose (`p` + marqueur + `i`)
-                // reprend le chemin deja parcouru par le segment precedent,
-                // c'est-a-dire la colonne `p` + marqueur + `k` la plus haute presente
-                // dans l'entree : sans cela chaque segment repartait de sa
-                // source et la colonne `p` ne gardait que le dernier.
+                // reprend les morceaux du chemin deja parcourus qui le touchent : sans
+                // cela chaque segment repartait de sa source et la colonne `p` ne
+                // gardait que le dernier.
                 let marqueur = self.marqueur_segment.borrow().clone();
-                let prefixe = match (expand.path_alias.as_deref(), marqueur.as_deref()) {
+                let (avant, apres) = match (expand.path_alias.as_deref(), marqueur.as_deref()) {
                     (Some(alias), Some(marqueur)) => {
-                        let base = alias.split(marqueur).next().unwrap_or(alias);
-                        columns_before
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(idx, nom)| {
-                                let k = nom
-                                    .strip_prefix(base)?
-                                    .strip_prefix(marqueur)?
-                                    .parse::<usize>()
-                                    .ok()?;
-                                Some((k, idx))
-                            })
-                            .max()
-                            .map(|(_, idx)| idx)
+                        morceaux_voisins(alias, marqueur, &columns_before)
                     }
                     // Sans marqueur, un alias portant la forme réservée (U+0001) ne peut
                     // venir que d'un point d'appel sans texte : refus explicite, jamais une
@@ -182,17 +241,20 @@ impl super::Planner {
                         )
                         .into());
                     }
-                    _ => None,
+                    _ => (None, None),
                 };
-                if let Some(colonne) = prefixe {
+                if let Some(colonne) = avant {
                     expand_op = expand_op.with_path_prefix(colonne);
+                }
+                if let Some(colonne) = apres {
+                    expand_op = expand_op.with_path_suffix(colonne);
                 }
             }
 
             Box::new(expand_op)
         } else {
             // Use simple ExpandOperator for single-hop paths without named paths
-            let expand_op = ExpandOperator::new(
+            let mut expand_op = ExpandOperator::new(
                 Arc::clone(&self.store) as Arc<dyn GraphStore>,
                 input_op,
                 source_column,
@@ -204,6 +266,13 @@ impl super::Planner {
             // Aretes inter-bases (V2) : le registre multi-store voyage dans
             // le contexte de session — sans lui, comportement historique.
             .with_session_context(self.session_context.clone());
+            // Demandé en dernier : la première fois, la réponse se construit.
+            if let Some(cible) = target_variable
+                && let Some(colonne) = columns_before.iter().position(|c| c == cible)
+                && self.store.has_backward_adjacency()
+            {
+                expand_op = expand_op.with_target_column(colonne);
+            }
             Box::new(expand_op)
         };
 
@@ -331,5 +400,34 @@ impl super::Planner {
         }
 
         Ok((Box::new(lazy_op), columns))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::morceaux_voisins;
+
+    /// `p = (a)-->(b)-->(c)-->(d)-->(e)` : les segments portent leur rang, sauf le dernier
+    /// parcouru. Chacun prolonge ce qui le touche, dans la colonne où ce morceau est entier.
+    #[test]
+    fn un_segment_prolonge_les_morceaux_qui_le_touchent() {
+        let voisins = |alias: &str, colonnes: &[&str]| {
+            let colonnes: Vec<String> = colonnes.iter().map(ToString::to_string).collect();
+            morceaux_voisins(alias, "#", &colonnes)
+        };
+        // Dans l'ordre écrit, puis à l'envers.
+        assert_eq!(voisins("p#0", &["a"]), (None, None));
+        assert_eq!(voisins("p#1", &["a", "p#0", "b"]), (Some(1), None));
+        assert_eq!(voisins("p", &["p#0", "p#1", "p#2"]), (Some(2), None));
+        assert_eq!(voisins("p#2", &["e", "p#3"]), (None, Some(1)));
+        assert_eq!(voisins("p", &["p#3", "p#2", "p#1"]), (None, Some(2)));
+        // Du milieu : les deux bouts d'abord, puis ce qui les rejoint.
+        assert_eq!(voisins("p#0", &["p#3"]), (None, None));
+        assert_eq!(voisins("p#2", &["p#3", "p#0"]), (None, Some(0)));
+        assert_eq!(voisins("p", &["p#3", "p#0", "p#2"]), (Some(1), Some(2)));
+        // Le morceau qu'un segment a rejoint est dans la colonne de celui-ci.
+        assert_eq!(voisins("p", &["p#2", "p#0", "p#1"]), (Some(2), None));
+        // Les segments d'un autre chemin n'en sont pas.
+        assert_eq!(voisins("p", &["q#0", "pp#0", "q"]), (None, None));
     }
 }

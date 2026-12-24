@@ -668,6 +668,8 @@ pub struct NestedLoopJoinOperator {
     current_left_matched: bool,
     /// Current row in the current right chunk.
     current_right_row: usize,
+    /// See [`Self::with_max_pairs`]: the rows expected on the left, and the pairs allowed.
+    max_pairs: Option<(u128, u128)>,
 }
 
 /// Trait for join conditions.
@@ -744,14 +746,31 @@ impl NestedLoopJoinOperator {
             current_right_chunk: 0,
             current_right_row: 0,
             current_left_matched: false,
+            max_pairs: None,
         }
+    }
+
+    /// Refuses the product, before its first row, if the right side makes more than `max` pairs
+    /// with `left` rows, which the left side is known to give at least. For a right side whose
+    /// rows only its reading can count.
+    #[must_use]
+    pub fn with_max_pairs(mut self, left: u128, max: u128) -> Self {
+        self.max_pairs = Some((left, max));
+        self
     }
 
     /// Materializes the right side.
     fn materialize_right(&mut self) -> Result<(), OperatorError> {
+        let mut right: u128 = 0;
         while let Some(chunk) = self.right.next()? {
             super::verifier_annulation()?;
 
+            right += chunk.row_count() as u128;
+            if let Some((left, max)) = self.max_pairs
+                && left.saturating_mul(right) > max
+            {
+                return Err(OperatorError::ProductTooLarge { left, right, max });
+            }
             self.right_chunks.push(chunk);
         }
         self.right_materialized = true;

@@ -181,6 +181,7 @@ pub(crate) fn variables_a_importer(
         let liees = visible_variables(corps);
         citees.iter().all(|nom| liees.contains_key(nom))
             && (citees.is_empty() || !cherche_un_plus_court_chemin(corps))
+            && !lit_avant_de_lier(corps, portee)
     };
     if seule {
         return None;
@@ -188,6 +189,22 @@ pub(crate) fn variables_a_importer(
     let mut importees: Vec<String> = citees.into_iter().collect();
     importees.sort_unstable();
     Some(importees)
+}
+
+/// `op` lit-il un nom de la ligne externe avant que son motif ne le lie ? Dans
+/// `(x {id: o.id})-->(o)`, `o` n'est encore rien quand `x` se compare à lui : jouée seule, la
+/// sous-requête était toujours vide, sans erreur.
+fn lit_avant_de_lier(op: &LogicalOperator, portee: &HashMap<String, VariableKind>) -> bool {
+    let mut lus = HashSet::new();
+    for expression in op.expressions() {
+        noms_cites_par(expression, &mut lus);
+    }
+    lus.retain(|nom| portee.contains_key(nom));
+    let lies = |nom: &String| {
+        (op.children().into_iter()).any(|entree| visible_variables(entree).contains_key(nom))
+    };
+    !lus.iter().all(lies)
+        || (op.children().into_iter()).any(|entree| lit_avant_de_lier(entree, portee))
 }
 
 fn cherche_un_plus_court_chemin(op: &LogicalOperator) -> bool {
@@ -337,14 +354,26 @@ impl Releveur<'_> {
         use LogicalExpression as Ex;
         let alias = || alias.cloned().unwrap_or_else(self.nom_neuf);
         *expression = match std::mem::replace(expression, Ex::Literal(Value::Null)) {
+            // Une compréhension garde un élément par motif trouvé, NULL compris, et `collect`
+            // écarte les NULL (#583). Chaque élément est donc collecté dans une liste d'un
+            // élément, qui n'est jamais NULL, puis en est tiré.
             Ex::PatternComprehension {
                 subplan,
                 projection,
             } => {
-                let liste = alias();
-                let resume = agregat(AggregateFunction::Collect, Some(*projection), &liste);
+                let (enveloppes, enveloppe) = ((self.nom_neuf)(), (self.nom_neuf)());
+                let element = Ex::List(vec![*projection]);
+                let resume = agregat(AggregateFunction::Collect, Some(element), &enveloppes);
                 self.poser(entree, *subplan, resume)?;
-                Ex::Variable(liste)
+                Ex::ListComprehension {
+                    variable: enveloppe.clone(),
+                    list_expr: Box::new(Ex::Variable(enveloppes)),
+                    filter_expr: None,
+                    map_expr: Box::new(Ex::IndexAccess {
+                        base: Box::new(Ex::Variable(enveloppe)),
+                        index: Box::new(Ex::Literal(Value::Int64(0))),
+                    }),
+                }
             }
             Ex::CountSubquery(corps) if !se_compte_sur_la_ligne(&corps, entree) => {
                 let compte = alias();

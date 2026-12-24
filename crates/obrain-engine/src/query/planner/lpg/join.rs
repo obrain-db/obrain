@@ -8,6 +8,7 @@ use super::{
     JoinOp, JoinType, LeapfrogJoinOperator, LogicalExpression, LogicalOperator, MultiWayJoinOp,
     Operator, OtherwiseOp, PhysicalJoinType, Result, UnionOp, common,
 };
+use crate::query::Optimizer;
 use crate::query::translators::sous_requetes::variables_importees;
 
 /// Un sous-plan corrélé : lui, ses colonnes, l'état où l'`Apply` dépose les valeurs qu'il
@@ -102,12 +103,18 @@ impl super::Planner {
     }
 
     /// Le nombre de nœuds que lit un scan, d'après les compteurs du store.
-    fn lignes_du_scan(&self, label: Option<&str>) -> u128 {
-        let n = match label {
-            Some(label) => self.store.node_count_by_label(label),
-            None => self.store.node_count(),
-        };
-        (n as u128).max(1)
+    ///
+    /// Un magasin restreint à un principal les compte à chaque demande : chaque compte n'est
+    /// demandé qu'une fois par plan.
+    pub(super) fn lignes_du_scan(&self, label: Option<&str>) -> u128 {
+        let cle = label.map(str::to_string);
+        *(self.noeuds_par_label.borrow_mut().entry(cle)).or_insert_with(|| {
+            let n = match label {
+                Some(label) => self.store.node_count_by_label(label),
+                None => self.store.node_count(),
+            };
+            (n as u128).max(1)
+        })
     }
 
     /// Refuse un produit de `gauche` × `droite` paires au-delà du plafond.
@@ -117,25 +124,11 @@ impl super::Planner {
     /// son scan imbriqué sans repasser par `plan_operator` (#482, cas M4 : un
     /// vrai produit caché derrière un `Filter` échappait au garde).
     pub(super) fn refuser_si_explosion(gauche: u128, droite: u128, forme: &str) -> Result<()> {
-        let paires = gauche.saturating_mul(droite);
         let plafond = Self::plafond_produit();
-        if paires <= plafond {
+        if gauche.saturating_mul(droite) <= plafond {
             return Ok(());
         }
-        use obrain_common::utils::error::{QueryError, QueryErrorKind};
-        Err(QueryError::new(
-            QueryErrorKind::Semantic,
-            format!(
-                "{forme} refusé : au moins {gauche} × {droite} = {paires} paires (plafond {plafond}). \
-                 Ce produit est calculé EN ENTIER avant tout appariement : même si les parties \
-                 partagent des variables, elles ne sont appariées qu'après coup. \
-                 Mesuré le 2026-09-12 sur runtime-dev : 1 251 348 arêtes × 406 335 nœuds a fait \
-                 tomber le serveur, sans message. Reliez les parties par une variable commune \
-                 (le planificateur en fait alors une jointure amorcée par la graine), bornez par un \
-                 LIMIT, ou comptez autrement. `OBRAIN_MAX_PRODUIT=0` lève ce garde."
-            ),
-        )
-        .into())
+        Err(common::refus_du_produit(forme, gauche, droite, plafond))
     }
 
     /// Plafond du nombre de paires qu'une jointure SANS condition peut produire.
@@ -183,6 +176,34 @@ impl super::Planner {
             // nombre de lignes est connu, pas estimé (#482, cas M4).
             LogicalOperator::Filter(filter) => self.cardinalite_exacte_de(filter).unwrap_or(1),
             _ => 1,
+        }
+    }
+
+    /// Combien de lignes attendre de `op`, d'après les mêmes compteurs : ce qu'il lit au plus,
+    /// puis le degré moyen de chaque saut. `None` : on ne sait pas.
+    pub(super) fn lignes_attendues(&self, op: &LogicalOperator) -> Option<u128> {
+        match op {
+            LogicalOperator::NodeScan(scan) => match scan.input.as_deref() {
+                None => Some(self.lignes_du_scan(scan.label.as_deref())),
+                Some(entree) if super::optionnel_correle::donne(entree, &scan.variable) => {
+                    self.lignes_attendues(entree)
+                }
+                Some(_) => None,
+            },
+            LogicalOperator::Expand(saut) if saut.une_seule_relation() => {
+                let depuis = super::ancrage::etiquette_sure(&saut.input, &saut.from_variable);
+                let degre = self.degre_moyen(depuis.as_deref(), saut.direction, &saut.edge_types);
+                Some((self.lignes_attendues(&saut.input)?).saturating_mul(degre))
+            }
+            LogicalOperator::Filter(filtre) => self.lignes_attendues(&filtre.input),
+            LogicalOperator::Project(projet) => self.lignes_attendues(&projet.input),
+            LogicalOperator::Sort(tri) => self.lignes_attendues(&tri.input),
+            LogicalOperator::Distinct(distinct) => self.lignes_attendues(&distinct.input),
+            LogicalOperator::Limit(limite) => self.lignes_attendues(&limite.input),
+            LogicalOperator::Skip(saut) => self.lignes_attendues(&saut.input),
+            LogicalOperator::Aggregate(agregat) if agregat.group_by.is_empty() => Some(1),
+            LogicalOperator::Aggregate(agregat) => self.lignes_attendues(&agregat.input),
+            _ => None,
         }
     }
 
@@ -494,6 +515,40 @@ impl super::Planner {
         Ok((colonnes, rangs))
     }
 
+    /// Rejoué pour les mêmes valeurs, `plan` rend-il les mêmes lignes ? Oui s'il ne fait que lire,
+    /// et si rien n'y est tiré au sort : ce qu'il calcule est alors sur la liste des expressions
+    /// qu'un filtre peut déplacer.
+    pub(super) fn se_rejoue(plan: &LogicalOperator) -> bool {
+        let sur = match plan {
+            LogicalOperator::ParameterScan(_)
+            | LogicalOperator::NodeScan(_)
+            | LogicalOperator::Expand(_)
+            | LogicalOperator::Join(_)
+            | LogicalOperator::Limit(_)
+            | LogicalOperator::Distinct(_) => true,
+            LogicalOperator::Filter(filtre) => Optimizer::conjoint_deplacable(&filtre.predicate),
+            LogicalOperator::Return(retour) => {
+                (retour.items.iter()).all(|item| Optimizer::conjoint_deplacable(&item.expression))
+            }
+            LogicalOperator::Project(projet) => (projet.projections.iter())
+                .all(|colonne| Optimizer::conjoint_deplacable(&colonne.expression)),
+            _ => false,
+        };
+        sur && plan.children().into_iter().all(Self::se_rejoue)
+    }
+
+    /// Les colonnes que rend le sous-plan d'un `Apply` sont des valeurs, quand son `RETURN` est
+    /// le résultat de la requête : il a rendu chaque nœud comme la carte de ses propriétés. Sous
+    /// une clause, il a gardé ses nœuds et noté lui-même ce que désigne chaque colonne (#582).
+    fn noter_les_colonnes_d_un_sous_plan(&self, colonnes: &[String]) {
+        if self.sous_une_clause.get() {
+            return;
+        }
+        for colonne in colonnes {
+            self.scalar_columns.borrow_mut().insert(colonne.clone());
+        }
+    }
+
     /// Plans an APPLY (lateral join) operator.
     ///
     /// When `shared_variables` is non-empty, creates a correlated Apply that
@@ -512,9 +567,7 @@ impl super::Planner {
             let (inner_op, inner_columns) = planifie?;
             // Inner subquery RETURN materializes values (PropertyAccess, NodeResolve,
             // aggregates, etc.), so all its output columns are scalar.
-            for col in &inner_columns {
-                self.scalar_columns.borrow_mut().insert(col.clone());
-            }
+            self.noter_les_colonnes_d_un_sous_plan(&inner_columns);
             let inner_col_count = inner_columns.len();
             let mut columns = outer_columns;
             columns.extend(inner_columns);
@@ -537,16 +590,15 @@ impl super::Planner {
 
         // Inner subquery RETURN materializes values, so register as scalar
         // to prevent the outer RETURN from misinterpreting them as node IDs.
-        for col in &inner_columns {
-            self.scalar_columns.borrow_mut().insert(col.clone());
-        }
+        self.noter_les_colonnes_d_un_sous_plan(&inner_columns);
 
         // Build correlated Apply
         let mut columns = outer_columns;
         let inner_col_count = inner_columns.len();
         columns.extend(inner_columns);
         let mut op =
-            ApplyOperator::new_correlated(outer_op, inner_op, param_state, param_col_indices);
+            ApplyOperator::new_correlated(outer_op, inner_op, param_state, param_col_indices)
+                .with_memoire(Self::se_rejoue(&apply.subplan));
         if apply.optional {
             op = op.with_optional(inner_col_count);
         }
