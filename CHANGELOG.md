@@ -6,6 +6,28 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### GQL : ce que le guide écrit se joue (#590)
+
+- **Corrigé, analyseur** : aucune contrainte ne se déclarait par GQL
+  (« Expected FOR after constraint name »), `FOR` étant un mot-clé.
+  `CREATE CONSTRAINT [nom] FOR (p:Person) REQUIRE p.email IS UNIQUE` se lit,
+  avec `IS NODE KEY`, `IS NOT NULL` et `EXISTS`, ainsi que la forme
+  `ON (p.email) UNIQUE`. `IF NOT EXISTS` s'écrit avant ou après le nom.
+- **Corrigé, analyseur** : `HAVING` se lit après `GROUP BY` et avant
+  `ORDER BY`. Il n'était lu qu'en fin de requête.
+- **Corrigé, moteur** : `HAVING count(p) > 100` rendait « fonction inconnue :
+  count », et `HAVING p.dept <> 'a'` ne rendait aucune ligne. La condition lit un
+  agrégat qu'elle écrit, une clé du groupe, ou le nom que le RETURN leur donne.
+- **Corrigé, moteur** : sans agrégat dans le RETURN, `GROUP BY` et `HAVING`
+  étaient ignorés sans erreur, et la requête rendait une ligne par ligne lue.
+- **Changement visible** : `RETURN p.dept GROUP BY p.dept` rend une ligne par
+  groupe. `RETURN * GROUP BY …` et `RETURN * HAVING …` sont refusés, ainsi qu'un
+  agrégat écrit dans un `CASE` du `HAVING`.
+- **Ajouté, analyseur** : `//` ouvre un commentaire de ligne (GB03).
+- **Guide** : après les chemins et la matrice de conformité, le reste de
+  `docs/gql` ne montre plus de forme refusée (types de relation, tranche de
+  liste, `LET`, `WITH` en tête de requête, index, contraintes).
+
 ### Cache de plans : une clé qui ne confond plus deux requêtes (#581)
 
 - **Corrigé, moteur** : deux requêtes dont le texte ne diffère que par des

@@ -37,7 +37,7 @@ Per the standard, minimum conformance requires:
 | SKIP / OFFSET | Supported | Both keywords accepted |
 | LIMIT / FETCH FIRST n ROWS | Supported | Both forms |
 | GROUP BY | Supported | Explicit grouping |
-| HAVING | Supported | Aggregate result filtering |
+| HAVING | Supported | Filters the groups. Written after `GROUP BY`, before `ORDER BY`; reads an aggregate, a group key or a RETURN name |
 | FINISH | Supported | Consume input, return empty |
 | EXPLAIN | Supported | Returns query plan |
 
@@ -69,7 +69,7 @@ Per the standard, minimum conformance requires:
 | CREATE EDGE TYPE | Supported | With property definitions |
 | DROP EDGE TYPE | Supported | |
 | ALTER NODE/EDGE/GRAPH TYPE | Supported | ADD/DROP property, ADD/DROP type |
-| CREATE INDEX | Supported | Property, text, vector, B-tree |
+| CREATE INDEX | Partial | `USING SPATIAL` creates an index. Property, text, vector and B-tree statements parse and are refused: the storage maintains those indexes itself |
 | CREATE CONSTRAINT | Supported | UNIQUE, NOT NULL, NODE KEY, EXISTS |
 | CREATE PROCEDURE | Supported | Params, returns, GQL body |
 
@@ -441,7 +441,7 @@ Per the standard, minimum conformance requires:
 |----|---------|--------|
 | GB01 | Long identifiers | Supported |
 | GB02 | Double minus sign comments | Supported (use a space after `--`) |
-| GB03 | Double solidus comments | **Not yet** (use `-- comment` or `/* comment */` in place of `// comment`) |
+| GB03 | Double solidus comments | Supported |
 | GL01 | Hexadecimal literals | **Supported** |
 | GL02 | Octal literals | **Supported** |
 | GL03 | Binary literals | **Supported** |
