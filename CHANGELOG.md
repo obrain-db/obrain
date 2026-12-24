@@ -890,6 +890,12 @@ EXISTS { MATCH (a)-[:R]->(b) WHERE b.x = c.x }` ne trouvait rien, sans erreur.
 - **Changement visible** : une compréhension de motif ne passe plus deux fois par la même
   relation, comme un `MATCH` (#182).
 
+### Cypher déroule une compréhension de motif dans `UNWIND` (#588)
+
+`UNWIND [(a)-[:R]->(b)-[:R]->(c) | c.id] AS x` calcule la liste sur chaque
+ligne d'entrée, comme dans un `WITH`. Les valeurs répétées restent présentes
+et une liste vide ne produit aucune ligne.
+
 ### Le `WHERE` d'un `OPTIONAL MATCH` ne retire plus de lignes (obrain#509)
 
 Ce `WHERE` fait partie du motif optionnel : sans correspondance qui le satisfasse, la ligne
