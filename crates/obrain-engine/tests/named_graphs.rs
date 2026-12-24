@@ -197,7 +197,7 @@ mod tests {
     }
 
     #[test]
-    fn graph_variable_scans_all_graphs() {
+    fn graph_variable_scans_every_named_graph() {
         let db = rdf_db();
         let session = db.session();
 
@@ -228,7 +228,7 @@ mod tests {
             ));
         }
 
-        // GRAPH ?g scans all graphs (default + named)
+        // GRAPH ?g scans every named graph, not the default one (SPARQL 1.1, section 13.3.2)
         let result = session
             .execute_sparql(
                 r#"SELECT ?g ?s ?name WHERE {
@@ -237,11 +237,7 @@ mod tests {
             )
             .unwrap();
 
-        assert!(
-            result.row_count() >= 3,
-            "Expected >= 3 rows from all graphs, got {}",
-            result.row_count()
-        );
+        assert_eq!(result.row_count(), 2, "Alix is in the default graph");
     }
 
     // ==================== INSERT DATA + GRAPH clause ====================

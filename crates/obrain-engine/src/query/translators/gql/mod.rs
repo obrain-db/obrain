@@ -36,6 +36,7 @@ use crate::query::plan::{
 };
 #[cfg(test)]
 use crate::query::plan::{FilterOp, LimitOp, SkipOp};
+use crate::query::planner::common::{default_aggregate_column_name, group_key_column_names};
 use obrain_adapters::query::gql::{self, ast};
 use obrain_common::types::Value;
 use obrain_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
@@ -706,13 +707,24 @@ impl GqlTranslator {
             return Ok(LogicalPlan::new(plan));
         }
 
-        // Check if RETURN contains aggregate functions
+        // Check if RETURN contains aggregate functions. Un `GROUP BY` ou un `HAVING` font aussi
+        // de la requête une requête à groupes : sans agrégat dans le RETURN, ils étaient
+        // ignorés sans un mot, et toutes les lignes sortaient (obrain#590).
+        let groupes_ecrits =
+            !query.return_clause.group_by.is_empty() || query.having_clause.is_some();
+        if groupes_ecrits && query.return_clause.is_wildcard {
+            return Err(Error::Query(QueryError::new(
+                QueryErrorKind::Semantic,
+                "GROUP BY and HAVING need named RETURN items, not RETURN *",
+            )));
+        }
         let has_aggregates = !query.return_clause.is_wildcard
-            && query
-                .return_clause
-                .items
-                .iter()
-                .any(|item| contains_aggregate(&item.expression));
+            && (groupes_ecrits
+                || query
+                    .return_clause
+                    .items
+                    .iter()
+                    .any(|item| contains_aggregate(&item.expression)));
 
         if has_aggregates {
             // Extract aggregate and group-by expressions.
@@ -762,11 +774,71 @@ impl GqlTranslator {
                     .collect::<Result<Vec<_>>>()?
             };
 
-            // Translate HAVING clause if present
-            let having = if let Some(having_clause) = &query.having_clause {
-                Some(self.translate_expression(&having_clause.expression)?)
-            } else {
-                None
+            // Translate HAVING clause if present. La condition se joue sur les colonnes de
+            // l'agrégat, lues par leur nom. Un agrégat qu'elle écrit (`HAVING count(p) > 100`)
+            // est donc calculé avec ceux du RETURN, sous un nom à lui ; une clé du groupe se lit
+            // dans sa colonne, qu'elle soit écrite par son expression (`p.dept`) ou par le nom
+            // que le RETURN lui donne. Seul le nom d'un agrégat du RETURN passait : le reste
+            // rendait « fonction inconnue : count » ou, pour une clé, aucune ligne (obrain#590).
+            let visibles = regular_aggregates.len();
+            let having = match &query.having_clause {
+                Some(clause) => {
+                    let mut condition = if contains_aggregate(&clause.expression) {
+                        agregat_lisible_par_having(&clause.expression)?;
+                        let mut du_having = Vec::new();
+                        let condition = self.extract_wrapped_aggregates_into(
+                            &clause.expression,
+                            "_having",
+                            &mut du_having,
+                        )?;
+                        regular_aggregates.append(&mut du_having);
+                        condition
+                    } else {
+                        self.translate_expression(&clause.expression)?
+                    };
+                    let noms = group_key_column_names(&group_by);
+                    let mut cles: Vec<(LogicalExpression, String)> =
+                        group_by.iter().cloned().zip(noms.iter().cloned()).collect();
+                    for item in &query.return_clause.items {
+                        let Some(alias) = &item.alias else { continue };
+                        if contains_aggregate(&item.expression) {
+                            continue;
+                        }
+                        let ecrite = self.translate_expression(&item.expression)?;
+                        if let Some(rang) = group_by.iter().position(|c| c.s_ecrit_comme(&ecrite)) {
+                            cles.push((
+                                LogicalExpression::Variable(alias.clone()),
+                                noms[rang].clone(),
+                            ));
+                        }
+                    }
+                    lire_les_cles_du_groupe(&mut condition, &cles);
+                    Some(condition)
+                }
+                None => None,
+            };
+            // Les agrégats du `HAVING` ne sont pas rendus. Sans projection d'après-agrégat
+            // (`RETURN count(p) HAVING count(p) > 5`), celle-ci rend les seuls agrégats écrits.
+            let post_return = match post_return {
+                None if regular_aggregates.len() > visibles => Some(
+                    regular_aggregates[..visibles]
+                        .iter_mut()
+                        .enumerate()
+                        .map(|(rang, agregat)| {
+                            let visible = (agregat.alias.clone())
+                                .unwrap_or_else(|| default_aggregate_column_name(agregat.function));
+                            let colonne = agregat
+                                .alias
+                                .get_or_insert_with(|| format!("_agg_direct_{rang}"))
+                                .clone();
+                            ReturnItem {
+                                expression: LogicalExpression::Variable(colonne),
+                                alias: Some(visible),
+                            }
+                        })
+                        .collect(),
+                ),
+                autre => autre,
             };
 
             let agg_op = if regular_aggregates.is_empty() && group_by.is_empty() {
@@ -2268,6 +2340,46 @@ fn rand_id() -> u32 {
 }
 
 use aggregate::contains_aggregate;
+
+/// Dans la condition d'un `HAVING`, une clé du groupe se lit dans sa colonne : `cles` donne,
+/// pour chaque écriture de la clé (son expression, ou le nom que le RETURN lui donne), le nom
+/// de cette colonne.
+fn lire_les_cles_du_groupe(e: &mut LogicalExpression, cles: &[(LogicalExpression, String)]) {
+    if let Some((_, colonne)) = cles.iter().find(|(cle, _)| cle.s_ecrit_comme(e)) {
+        *e = LogicalExpression::Variable(colonne.clone());
+        return;
+    }
+    for partie in e.sur_la_ligne_mut() {
+        lire_les_cles_du_groupe(partie, cles);
+    }
+}
+
+/// Les agrégats d'un `HAVING` sont tirés hors de la condition à travers un opérateur ou un
+/// appel de fonction. Sous un `CASE`, ils resteraient des appels que l'évaluateur ne connaît
+/// pas : la requête est refusée en le disant.
+///
+/// # Errors
+///
+/// Un agrégat est écrit dans un `CASE`.
+fn agregat_lisible_par_having(e: &ast::Expression) -> Result<()> {
+    match e {
+        ast::Expression::Binary { left, right, .. } => {
+            agregat_lisible_par_having(left)?;
+            agregat_lisible_par_having(right)
+        }
+        ast::Expression::Unary { operand, .. } => agregat_lisible_par_having(operand),
+        ast::Expression::FunctionCall { args, .. } => {
+            args.iter().try_for_each(agregat_lisible_par_having)
+        }
+        ast::Expression::Case { .. } if contains_aggregate(e) => {
+            Err(Error::Query(QueryError::new(
+                QueryErrorKind::Semantic,
+                "HAVING: an aggregate inside CASE is not supported. Name it in RETURN and test the name",
+            )))
+        }
+        _ => Ok(()),
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -2333,4 +2333,110 @@ mod tests {
         assert_eq!(affichees(&groupes), affichees(&[(vec![liste], 4)]));
         assert_eq!(passages, 2);
     }
+
+    #[test]
+    fn les_agregats_ordonnes_retrouvent_les_groupes_non_contigus() {
+        let liste = |nombres: &[i64]| {
+            Value::List(
+                nombres
+                    .iter()
+                    .copied()
+                    .map(Value::Int64)
+                    .collect::<Vec<_>>()
+                    .into(),
+            )
+        };
+        let cles = [liste(&[1]), liste(&[2]), liste(&[3])];
+        let lignes = [
+            (2, None),
+            (2, Some(12)),
+            (2, Some(5)),
+            (2, Some(9)),
+            (1, Some(31)),
+            (1, None),
+            (1, Some(11)),
+            (2, Some(8)),
+            (2, Some(3)),
+            (2, None),
+            (3, None),
+            (3, None),
+            (3, None),
+        ];
+        let jouer = |lots: &[&[(usize, Option<i64>)]], partagees: bool| {
+            let lots: Vec<DataChunk> = lots
+                .iter()
+                .map(|lot| {
+                    let mut builder = DataChunkBuilder::new(&[LogicalType::Any, LogicalType::Any]);
+                    for &(g, v) in *lot {
+                        // Same contents, shared Arc only on the fast path.
+                        let cle = if partagees {
+                            cles[g - 1].clone()
+                        } else {
+                            liste(&[g as i64])
+                        };
+                        builder.column_mut(0).unwrap().push_value(cle);
+                        builder
+                            .column_mut(1)
+                            .unwrap()
+                            .push_value(v.map_or(Value::Null, Value::Int64));
+                        builder.advance_row();
+                    }
+                    builder.finish()
+                })
+                .collect();
+            let mut agg = HashAggregateOperator::new(
+                Box::new(MockOperator::new(lots)),
+                vec![0],
+                vec![
+                    AggregateExpr::first(1),
+                    AggregateExpr::last(1),
+                    AggregateExpr::collect(1),
+                ],
+                vec![LogicalType::Any; 4],
+            );
+            let avant = PASSAGES_PAR_LA_TABLE.with(std::cell::Cell::get);
+            let mut groupes: Vec<Vec<Value>> = Vec::new();
+            while let Some(chunk) = agg.next().unwrap() {
+                for row in chunk.selected_indices() {
+                    groupes.push(
+                        (0..4)
+                            .map(|c| {
+                                chunk
+                                    .column(c)
+                                    .unwrap()
+                                    .get_value(row)
+                                    .unwrap_or(Value::Null)
+                            })
+                            .collect(),
+                    );
+                }
+            }
+            (
+                groupes,
+                PASSAGES_PAR_LA_TABLE.with(std::cell::Cell::get) - avant,
+            )
+        };
+
+        // Literal independent oracle: order of first appearance, first and last
+        // non-null values, and complete ordered collect (not a Debug rendering).
+        let val = Value::Int64;
+        let attendus = vec![
+            vec![cles[1].clone(), val(12), val(3), liste(&[12, 5, 9, 8, 3])],
+            vec![cles[0].clone(), val(31), val(11), liste(&[31, 11])],
+            vec![cles[2].clone(), Value::Null, Value::Null, liste(&[])],
+        ];
+        for coupe in 0..=lignes.len() {
+            let lots = [&lignes[..coupe], &[], &lignes[coupe..]];
+            let (vite, passages_vite) = jouer(&lots, true);
+            let (table, passages_table) = jouer(&lots, false);
+            assert_eq!(table, attendus, "table, coupe {coupe}");
+            assert_eq!(vite, attendus, "voie rapide, coupe {coupe}");
+            assert_eq!(passages_table, lignes.len() as u64);
+            assert_eq!(passages_vite, 7, "voie rapide réellement exercée");
+        }
+
+        // GROUP BY with no input rows produces no groups or table accesses.
+        assert_eq!(jouer(&[&[], &[]], true), (Vec::<Vec<Value>>::new(), 0));
+        assert_eq!(jouer(&[&[], &[]], false), (Vec::<Vec<Value>>::new(), 0));
+    }
 }

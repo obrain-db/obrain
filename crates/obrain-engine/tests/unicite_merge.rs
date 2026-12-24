@@ -83,18 +83,28 @@ fn merge_perdant_attend_le_porteur_actif_et_reutilise_son_noeud() {
         .expect("set sous transaction explicite (tient l ecriture)");
 
     let db2 = std::sync::Arc::clone(&db);
+    let (signal_depart, depart) = std::sync::mpsc::channel();
     let perdant = std::thread::spawn(move || {
         let s = db2.session();
         let debut = std::time::Instant::now();
+        signal_depart.send(()).expect("signaler le départ du MERGE");
         let r = s.execute("MERGE (n:Porteur {id: \x27x\x27}) SET n.v = 2 RETURN n.id");
-        (r, debut.elapsed())
+        (r, debut, std::time::Instant::now())
     });
 
+    // Le temps de démarrage du fil et de sa session ne doit pas réduire l'attente mesurée.
+    depart.recv().expect("départ du MERGE");
     std::thread::sleep(std::time::Duration::from_millis(150));
+    let debut_commit = std::time::Instant::now();
     porteur.commit().expect("commit du porteur");
-    let (r, attente) = perdant.join().unwrap();
+    let (r, debut, fin) = perdant.join().unwrap();
     let r = r.expect("le MERGE perdant doit reussir une fois le porteur valide");
     assert_eq!(r.rows.len(), 1);
+    assert!(
+        fin >= debut_commit,
+        "MERGE terminé avant le début du commit du porteur"
+    );
+    let attente = fin.duration_since(debut);
     assert!(
         attente >= std::time::Duration::from_millis(100),
         "le perdant a du ATTENDRE le porteur (conflit write-write detecte), attente {attente:?}"
