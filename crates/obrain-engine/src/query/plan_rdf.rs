@@ -18,6 +18,10 @@ use crate::query::planner::common::expression_to_string;
 /// Le début du nom d'une variable que la requête n'écrit pas, ou qu'elle ne voit pas d'ici.
 pub(crate) const CACHEE: &str = "_:";
 
+/// Appel interne : `IRI` avec le `BASE` de la requête comme second argument.
+/// Les chevrons le distinguent d'un nom de fonction qui serait lui-même un IRI.
+pub(crate) const IRI_BASE: &str = "IRI<BASE>";
+
 /// Les variables que lie `op`, dans l'ordre où la requête les rencontre.
 pub(crate) fn liees(op: &Lo) -> Vec<String> {
     let mut noms = Vec::new();

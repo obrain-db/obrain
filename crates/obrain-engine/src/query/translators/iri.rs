@@ -1,7 +1,7 @@
 //! L'IRI que désigne une référence relative, depuis celui d'un `BASE` (RFC 3986, section 5.2).
 
 /// L'IRI que désigne `reference` depuis `base`. Une référence qui a un schéma se suffit.
-pub(super) fn resoudre(base: &str, reference: &str) -> String {
+pub(in crate::query) fn resoudre(base: &str, reference: &str) -> String {
     let (Some((schema, suite)), None) = (schema(base), self::schema(reference)) else {
         return reference.to_string();
     };

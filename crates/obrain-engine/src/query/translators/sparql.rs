@@ -1411,10 +1411,21 @@ impl SparqlTranslator {
                 arguments,
             } => {
                 let name = self.translate_function_name(function);
-                let args = arguments
+                let mut args = arguments
                     .iter()
                     .map(|a| self.translate_expression(a))
                     .collect::<Result<Vec<_>>>()?;
+                // IRI et URI peuvent lire une variable. La référence ne sera donc connue
+                // que sur la ligne. Laisser au planificateur les appels d'arité incorrecte.
+                if matches!(
+                    function,
+                    ast::FunctionName::BuiltIn(ast::BuiltInFunction::Iri)
+                ) && args.len() == 1
+                    && let Some(base) = &self.base
+                {
+                    args.push(LogicalExpression::Literal(Value::from(base.as_str())));
+                    return Ok(appel(plan_rdf::IRI_BASE, args));
+                }
                 Ok(LogicalExpression::FunctionCall {
                     name,
                     args,

@@ -835,6 +835,155 @@ fn graph_nomme_les_graphes() {
     );
 }
 
+/// SPARQL 1.1, §17.4.3.1. La compatibilité des deux arguments dépend de leur ordre.
+#[test]
+fn les_fonctions_de_chaine_respectent_la_langue_du_motif() {
+    let db = base(":a :nom 'chat'@fr . :b :nom 'chat'@en");
+    for fonction in ["STRSTARTS", "STRENDS", "CONTAINS", "STRBEFORE", "STRAFTER"] {
+        for arguments in [
+            "'chat'@fr, 'ch'@en",
+            "'chat', 'ch'@fr",
+            "123, '1'",
+            "'123', 1",
+            ":chat, 'ch'",
+        ] {
+            let requete = format!("SELECT ({fonction}({arguments}) AS ?resultat) WHERE {{}}");
+            let resultat = db
+                .session()
+                .execute_sparql(&format!("{PREFIXES} {requete}"))
+                .unwrap();
+            assert_eq!(resultat.rows, [[Value::Null]], "{requete}");
+        }
+    }
+
+    verifier(
+        &db,
+        &[
+            (
+                "SELECT ?x WHERE { ?x :nom ?nom FILTER(STRSTARTS(?nom, 'ch'@FR)) }",
+                &[":a"],
+            ),
+            (
+                "SELECT ?x WHERE { ?x :nom ?nom FILTER(STRENDS(?nom, 'at'^^xsd:string)) } ORDER BY ?x",
+                &[":a", ":b"],
+            ),
+            (
+                "SELECT (CONTAINS('été'@fr, 'té') AS ?ok) WHERE {}",
+                &["true"],
+            ),
+            (
+                "SELECT (STRBEFORE('chat'@fr, 'at'@fr) AS ?s) (LANG(STRBEFORE('chat'@fr, 'at')) AS ?l) WHERE {}",
+                &["ch fr"],
+            ),
+            (
+                "SELECT (STRAFTER('chat'@fr, 'ch') AS ?s) (LANG(STRAFTER('chat'@fr, 'ch'@fr)) AS ?l) WHERE {}",
+                &["at fr"],
+            ),
+            (
+                "SELECT (LANG(STRBEFORE('chat'@fr, 'absent')) AS ?l) WHERE {}",
+                &[""],
+            ),
+            (
+                "SELECT (COALESCE(STRSTARTS('chat'@fr, 'ch'@en), false) AS ?ok) WHERE {}",
+                &["false"],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn les_grands_entiers_se_comparent_et_se_trient_sans_arrondi() {
+    let db = base(
+        r#":a :n "9223372036854775809"^^xsd:integer .
+           :b :n "9223372036854775808"^^xsd:integer .
+           :c :n "9223372036854775807"^^xsd:integer .
+           :d :n "-9223372036854775808"^^xsd:integer .
+           :e :n "-9223372036854775809"^^xsd:integer .
+           :f :n "-9223372036854775810"^^xsd:integer"#,
+    );
+    verifier(
+        &db,
+        &[
+            (
+                "SELECT ?x WHERE { ?x :n ?v } ORDER BY ?v",
+                &[":f", ":e", ":d", ":c", ":b", ":a"],
+            ),
+            (
+                "SELECT (MIN(?v) AS ?min) (MAX(?v) AS ?max) WHERE { ?x :n ?v }",
+                &["-9223372036854775810 9223372036854775809"],
+            ),
+            (
+                "SELECT ?x WHERE { ?x :n ?v FILTER(?v = '+009223372036854775809'^^xsd:integer) }",
+                &[":a"],
+            ),
+            (
+                "SELECT ?x WHERE { ?x :n ?v FILTER(?v < '-9223372036854775808'^^xsd:integer) } ORDER BY ?v",
+                &[":f", ":e"],
+            ),
+            (
+                "SELECT ?v WHERE { VALUES ?v { -9223372036854775809 -9223372036854775810 } FILTER(?v = -9223372036854775809) }",
+                &["-9223372036854775809"],
+            ),
+            (
+                "SELECT ?x WHERE { ?x :n ?v FILTER(ABS(?v) = 9223372036854775809) } ORDER BY ?x",
+                &[":a", ":e"],
+            ),
+            (
+                "SELECT ?x WHERE { ?x :n ?v FILTER(-?v = 9223372036854775808) }",
+                &[":d"],
+            ),
+            (
+                "SELECT ?x WHERE { ?x :n ?v FILTER(ROUND(?v) = ?v && CEIL(?v) = ?v && FLOOR(?v) = ?v) } ORDER BY ?x",
+                &[":a", ":b", ":c", ":d", ":e", ":f"],
+            ),
+            (
+                "SELECT ?x WHERE { ?x :n ?v FILTER(?v > '9223372036854775808'^^xsd:double) }",
+                &[":a"],
+            ),
+        ],
+    );
+}
+
+/// SPARQL 1.1, §17.4.2.8. IRI et son synonyme URI lisent la même base que <…>,
+/// même si la référence n'est connue qu'au moment de lire chaque ligne.
+#[test]
+fn iri_et_uri_resolvent_une_reference_depuis_la_base() {
+    let db = base(TROIS);
+    let session = db.session();
+    for fonction in ["IRI", "URI"] {
+        for (argument, attendu) in [
+            ("'../a'", "http://e/a"),
+            ("'#ici'", "http://e/x/y#ici"),
+            ("'https://autre/a'", "https://autre/a"),
+            ("<../b>", "http://e/b"),
+            ("CONCAT('../', 'c')", "http://e/c"),
+        ] {
+            let requete = format!(
+                "BASE <http://e/x/y> SELECT (sameTerm({fonction}({argument}), <{attendu}>) AS ?ok) WHERE {{}}"
+            );
+            let resultat = session.execute_sparql(&requete).unwrap();
+            assert_eq!(resultat.rows, [[Value::Bool(true)]], "{requete}");
+        }
+        let requete = format!(
+            "BASE <http://e/x/y> SELECT ?v WHERE {{ VALUES ?ref {{ '../a' '../b' }} \
+             BIND({fonction}(?ref) AS ?s) ?s <../n> ?v }} ORDER BY ?v"
+        );
+        let resultat = session.execute_sparql(&requete).unwrap();
+        assert_eq!(resultat.rows, [[Value::Int64(5)], [Value::Int64(7)]]);
+        for argument in ["42", "'a'@fr", "BNODE()", "?absente"] {
+            let requete =
+                format!("BASE <http://e/> SELECT ({fonction}({argument}) AS ?iri) WHERE {{}}");
+            let resultat = session.execute_sparql(&requete).unwrap();
+            assert_eq!(resultat.rows, [[Value::Null]], "{requete}");
+        }
+        for arguments in ["", "'a', 'b'"] {
+            let requete =
+                format!("BASE <http://e/> SELECT ({fonction}({arguments}) AS ?iri) WHERE {{}}");
+            assert!(session.execute_sparql(&requete).is_err(), "{requete}");
+        }
+    }
+}
+
 #[test]
 fn les_fonctions_de_la_norme() {
     let db = base(":a :n 1");
