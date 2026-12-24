@@ -75,26 +75,15 @@ jobs:
       # ZÉRO avertissement (2026-11-09) : le cliquet `clippy-baseline` est retiré,
       # tout avertissement clippy (lints rustc compris) fait échouer la PR.
       - name: Version de la chaîne
-        run: rustc --version && cargo clippy --version
-      - name: Clippy, tout le workspace, sans arrêt (sonde)
-        run: |
-          cargo clippy --workspace --all-targets --all-features --keep-going --message-format=json > "$RUNNER_TEMP/clippy.json" 2> "$RUNNER_TEMP/clippy.err" || true
-          echo "===== SONDE-CLIPPY-DEBUT"
-          jq -r 'select(.reason=="compiler-message") | .message | select(.level=="warning" or .level=="error") | select(.code != null) | [.code.code, (.spans | map(select(.is_primary)) | .[0].file_name // "-"), ((.spans | map(select(.is_primary)) | .[0].line_start // 0)|tostring), .level, .message] | @tsv' "$RUNNER_TEMP/clippy.json" | sort -u
-          echo "===== SONDE-CLIPPY-FIN"
-          echo "===== SONDE-RENDU-DEBUT"
-          jq -r 'select(.reason=="compiler-message") | .message | select(.level=="warning" or .level=="error") | select(.code != null) | .rendered' "$RUNNER_TEMP/clippy.json" | awk '!vu[$0]++' | head -3000
-          echo "===== SONDE-RENDU-FIN"
-          echo "===== SONDE-CARGO-DEBUT"
-          grep -E "^(error|warning)" "$RUNNER_TEMP/clippy.err" | sort | uniq -c | sort -rn | head -60
-          echo "===== SONDE-CARGO-FIN"
+        run: rustc --version && rustdoc --version
       # La documentation doit se construire SANS avertissement : liens intra-doc
       # cassés, liens vers des items privés, HTML non fermé.
       - name: Rustdoc, sans arrêt (sonde)
         run: |
           cargo doc --no-deps --all-features --keep-going --message-format=json > "$RUNNER_TEMP/doc.json" 2> "$RUNNER_TEMP/doc.err" || true
           echo "===== SONDE-DOC-DEBUT"
-          jq -r 'select(.reason=="compiler-message") | .message | select(.level=="warning" or .level=="error") | .rendered' "$RUNNER_TEMP/doc.json" | awk '!vu[$0]++' | head -800
+          jq -r 'select(.reason=="compiler-message") | .message | select(.level=="warning" or .level=="error") | [(.code.code // "-"), (.spans | map(select(.is_primary)) | .[0].file_name // "-"), ((.spans | map(select(.is_primary)) | .[0].line_start // 0)|tostring), ((.spans | map(select(.is_primary)) | .[0].text[0].text // "-")), .message] | @tsv' "$RUNNER_TEMP/doc.json" | sort -u
+          jq -r 'select(.reason=="compiler-message") | .message | select(.level=="warning" or .level=="error") | .rendered' "$RUNNER_TEMP/doc.json" | head -400
           grep -E "^(error|warning)" "$RUNNER_TEMP/doc.err" | sort | uniq -c | sort -rn | head -30
           echo "===== SONDE-DOC-FIN"
       - name: Nettoyage du répertoire temporaire du job
