@@ -23,6 +23,7 @@ use regex::Regex;
 use regex_lite::Regex;
 
 use super::RdfPlanner;
+use super::decimal::Decimal;
 use super::termes::{Nature, Nombre, canonique, date, en_terme, heure};
 use crate::query::plan::{BinaryOp, LogicalExpression, LogicalOperator, UnaryOp};
 use crate::query::plan_rdf;
@@ -390,6 +391,7 @@ fn oppose(nature: Nature<'_>) -> Option<Value> {
     Some(match nature.en_nombre()? {
         Nombre::Entier(i64::MIN) => entier(&i64::MIN.unsigned_abs().to_string()),
         Nombre::Entier(n) => Value::Int64(-n),
+        Nombre::Decimal(d) => Nombre::Decimal(d.oppose()?).en_valeur(),
         Nombre::Reel(x) => Value::Float64(-x),
     })
 }
@@ -426,7 +428,9 @@ fn binaire(gauche: &Expression, op: BinaryOp, droite: &Expression, ligne: Ligne)
 }
 
 /// `a op b`, pour l'une des quatre opérations. Deux entiers restent entiers, sauf une division
-/// qui ne tombe pas juste. Un entier trop grand est une erreur, pas une valeur approchée.
+/// qui ne tombe pas juste : elle rend un décimal. Un entier trop grand est une erreur, pas une
+/// valeur approchée. Un décimal est exact, tant qu'il tient dans 38 chiffres ; un quotient sans
+/// fin garde les chiffres d'un double. Dès qu'un double entre dans le calcul, c'en est un.
 pub(super) fn calculer(op: BinaryOp, a: Nombre, b: Nombre) -> Option<Nombre> {
     use BinaryOp as Op;
     if let (Nombre::Entier(a), Nombre::Entier(b)) = (a, b) {
@@ -441,14 +445,27 @@ pub(super) fn calculer(op: BinaryOp, a: Nombre, b: Nombre) -> Option<Nombre> {
             return entier.map(Nombre::Entier);
         }
     }
-    let (a, b) = (a.en_double(), b.en_double());
-    Some(Nombre::Reel(match op {
-        Op::Add => a + b,
-        Op::Sub => a - b,
-        Op::Mul => a * b,
-        _ if b != 0.0 => a / b,
-        _ => return None,
-    }))
+    let en_doubles = || {
+        let (a, b) = (a.en_double(), b.en_double());
+        match op {
+            Op::Add => a + b,
+            Op::Sub => a - b,
+            Op::Mul => a * b,
+            // Par zéro : `INF`, `-INF` ou `NaN`.
+            _ => a / b,
+        }
+    };
+    let (Some(x), Some(y)) = (a.exact(), b.exact()) else {
+        return Some(Nombre::Reel(en_doubles()));
+    };
+    let exact = match op {
+        Op::Add => x.plus(y),
+        Op::Sub => y.oppose().and_then(|y| x.plus(y)),
+        Op::Mul => x.fois(y),
+        _ if y.est_nul() => return None,
+        _ => x.divise_par(y),
+    };
+    (exact.or_else(|| Decimal::proche(en_doubles()))).map(Nombre::Decimal)
 }
 
 fn appeler(nom: &str, args: &[Expression], motif: Option<&Regex>, ligne: Ligne) -> Option<Value> {
@@ -582,6 +599,16 @@ fn appeler(nom: &str, args: &[Expression], motif: Option<&Regex>, ligne: Ligne) 
             Some(match (nature.en_nombre()?, nom) {
                 (Nombre::Entier(n), "ABS") if n < 0 => return oppose(nature),
                 (Nombre::Entier(n), _) => Value::Int64(n),
+                (Nombre::Decimal(d), nom) => {
+                    let rendu = match nom {
+                        "ABS" if d < Decimal::entier(0) => d.oppose()?,
+                        "ABS" => d,
+                        "CEIL" => d.plafond(),
+                        "FLOOR" => d.plancher(),
+                        _ => d.arrondi(),
+                    };
+                    Nombre::Decimal(rendu).en_valeur()
+                }
                 (Nombre::Reel(x), "ABS") => Value::Float64(x.abs()),
                 (Nombre::Reel(x), "CEIL") => Value::Float64(x.ceil()),
                 (Nombre::Reel(x), "FLOOR") => Value::Float64(x.floor()),
@@ -601,8 +628,8 @@ fn appeler(nom: &str, args: &[Expression], motif: Option<&Regex>, ligne: Ligne) 
             if heure.nanosecond() == 0 {
                 return entier(heure.second());
             }
-            let fraction = f64::from(heure.nanosecond()) / 1e9;
-            Some(Value::Float64(f64::from(heure.second()) + fraction))
+            let nanos = i128::from(heure.second()) * 1_000_000_000 + i128::from(heure.nanosecond());
+            Decimal::new(nanos, 9).map(|secondes| Nombre::Decimal(secondes).en_valeur())
         }
         "TIMEZONE" => {
             let decalage = heure(&valeur(0)?)?.offset_seconds()?;
@@ -639,10 +666,15 @@ fn convertir(type_: &str, valeur: &Value) -> Option<Value> {
         (_, Nature::Iri(_) | Nature::Anonyme(_) | Nature::Rien) => None,
         (
             "boolean",
-            Nature::Entier(_) | Nature::GrandEntier(_) | Nature::Reel(_) | Nature::Booleen(_),
+            Nature::Entier(_)
+            | Nature::GrandEntier(_)
+            | Nature::Decimal(_)
+            | Nature::Reel(_)
+            | Nature::Booleen(_),
         ) => booleen(nature.vrai()?),
         ("integer", Nature::Booleen(b)) => Some(Value::Int64(b.into())),
         ("integer", Nature::Entier(n)) => Some(Value::Int64(n)),
+        ("integer", Nature::Decimal(d)) => i64::try_from(d.tronque()).ok().map(Value::Int64),
         ("integer", Nature::Reel(x)) => {
             const BORNE: f64 = 9_223_372_036_854_775_808.0;
             ((-BORNE..BORNE).contains(&x)).then_some(Value::Int64(x as i64))
@@ -655,8 +687,12 @@ fn convertir(type_: &str, valeur: &Value) -> Option<Value> {
                 None,
             ))
         }
+        ("decimal", Nature::Decimal(_)) => Some(valeur.clone()),
         ("decimal", Nature::Reel(x)) if !x.is_finite() => None,
-        ("decimal" | "double" | "float", Nature::Entier(_) | Nature::Reel(_)) => {
+        (
+            "decimal" | "double" | "float",
+            Nature::Entier(_) | Nature::Decimal(_) | Nature::Reel(_),
+        ) => {
             let nombre = nature.en_nombre()?.en_double().to_string();
             Some(rdf_valeur::litteral(
                 &nombre,
@@ -821,14 +857,46 @@ mod tests {
     #[test]
     fn un_calcul_reste_exact_ou_echoue() {
         use Nombre::{Entier, Reel};
+        let decimal = |texte| Nombre::Decimal(Decimal::lire(texte).unwrap());
         for (op, a, b, attendu) in [
             (BinaryOp::Add, Entier(2), Entier(3), Some(Entier(5))),
             (BinaryOp::Sub, Entier(2), Reel(0.5), Some(Reel(1.5))),
             (BinaryOp::Mul, Reel(0.5), Entier(4), Some(Reel(2.0))),
             (BinaryOp::Div, Entier(6), Entier(2), Some(Entier(3))),
-            (BinaryOp::Div, Entier(7), Entier(2), Some(Reel(3.5))),
+            (BinaryOp::Div, Entier(7), Entier(2), Some(decimal("3.5"))),
+            (
+                BinaryOp::Div,
+                Entier(1),
+                Entier(3),
+                Some(decimal("0.3333333333333333")),
+            ),
+            (
+                BinaryOp::Add,
+                decimal("0.1"),
+                decimal("0.2"),
+                Some(decimal("0.3")),
+            ),
+            (
+                BinaryOp::Sub,
+                Entier(1),
+                decimal("0.9"),
+                Some(decimal("0.1")),
+            ),
+            (BinaryOp::Mul, decimal("0.5"), Reel(3.0), Some(Reel(1.5))),
+            (BinaryOp::Div, decimal("1.5"), Entier(0), None),
+            (
+                BinaryOp::Div,
+                Entier(1),
+                Reel(0.0),
+                Some(Reel(f64::INFINITY)),
+            ),
             (BinaryOp::Div, Entier(7), Entier(0), None),
-            (BinaryOp::Div, Reel(7.0), Reel(0.0), None),
+            (
+                BinaryOp::Div,
+                Reel(-7.0),
+                Reel(0.0),
+                Some(Reel(f64::NEG_INFINITY)),
+            ),
             (BinaryOp::Add, Entier(i64::MAX), Entier(1), None),
             (BinaryOp::Sub, Entier(i64::MIN), Entier(1), None),
             (BinaryOp::Mul, Entier(i64::MAX), Entier(2), None),

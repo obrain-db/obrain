@@ -6,6 +6,20 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### SPARQL : décimaux exacts, `ASK` booléen, `VALUES` final (#592)
+
+- **Changement visible** : `ASK` rend une ligne d'une colonne, `boolean`, vraie
+  ou fausse. Il rendait une ligne ou aucune : un appelant qui comptait les
+  lignes doit lire la valeur.
+- **Corrigé** : un `xsd:decimal` se calcule exactement. `0.1 + 0.2 = 0.3` est
+  vrai, `datatype(1 / 2)` est `xsd:decimal`. Un double reste un double.
+- **Corrigé** : un double divisé par zéro vaut `INF`, `-INF` ou `NaN`. Un entier
+  ou un décimal divisé par zéro reste une erreur.
+- **Ajouté** : `VALUES` après le motif et ses modificateurs, pour les quatre
+  formes de requête et les sous-requêtes. Avec un `GROUP BY`, il se joint aux
+  groupes. `obrain_adapters::query::sparql::ast::SelectQuery` a un champ
+  `values`.
+
 ### GQL : agrégats dans un `CASE`, `GROUP BY` sur un nom, listes de nœuds (#589)
 
 - **Corrigé, moteur** : un agrégat écrit dans un `CASE` (`CASE WHEN count(*) > 1
