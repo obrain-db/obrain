@@ -2,9 +2,9 @@
 //!
 //! L'unicité des relations d'une clause MATCH (#182, PR #190) nomme les
 //! relations anonymes pour poser des filtres `r_i <> r_j`. Quand la clause
-//! n'a aucune paire à confronter (une seule relation, ou seulement des
-//! relations variables), ce nom ne pose aucun filtre : il fait seulement
-//! matérialiser la liste d'arêtes du chemin. Mesuré sur
+//! n'a aucune paire à confronter (une seule relation, ou des relations
+//! variables dont les types s'excluent), ce nom ne pose aucun filtre : il fait
+//! seulement matérialiser la liste d'arêtes du chemin. Mesuré sur
 //! `aretes_inter_bases_bench`, `-[:DOCUMENTS*1..2]->` : p50 intra 1,16 ms
 //! avant #190, 1,97 ms après, 1,23 ms avec ce correctif.
 //!
@@ -72,13 +72,56 @@ fn gql_une_relation_variable_seule_n_est_pas_nommee() {
     );
 }
 
+/// Une arête n'a qu'un type : deux relations variables ne se croisent que si leurs types se
+/// recoupent.
 #[test]
-fn deux_relations_variables_sans_relation_simple_ne_sont_pas_nommees() {
-    let plan = plan_cypher("MATCH (a:N)-[:T*1..2]->(b)-[:T*1..2]->(c) RETURN count(c)");
-    assert!(
-        !relation_anonyme_nommee(&plan),
-        "seules les paires simple/simple et simple/variable sont confrontées\n{plan}"
-    );
+fn deux_relations_variables_se_nomment_si_leurs_types_se_recoupent() {
+    for (motif, nommees) in [
+        ("(a:N)-[:T*1..2]->(b)-[:U*1..2]->(c)", false),
+        ("(a:N)-[:T*1..2]->(b)-[:T*1..2]->(c)", true),
+        ("(a:N)-[:T*1..2]->(b)-[:T|U*1..2]->(c)", true),
+        ("(a:N)-[:T*1..2]->(b)-[*1..2]->(c)", true),
+    ] {
+        let requete = format!("MATCH {motif} RETURN count(c)");
+        for plan in [plan_cypher(&requete), plan_gql(&requete)] {
+            assert_eq!(relation_anonyme_nommee(&plan), nommees, "{motif}\n{plan}");
+        }
+    }
+}
+
+/// Sur le triangle a→b→c→a, les deux parties prennent trois arêtes à elles deux : 1 et 1, 1 et 2,
+/// 2 et 1. Avec 2 et 2, l'une servirait deux fois.
+#[test]
+fn deux_relations_variables_ne_partagent_pas_une_arete() {
+    let db = base();
+    let s = db.session();
+    let compter = |langage: &str, requete: &str| {
+        let rendu = s.execute_language(requete, langage, None);
+        rendu
+            .unwrap_or_else(|e| panic!("{langage} {requete}\n{e}"))
+            .rows[0][0]
+            .clone()
+    };
+    for langage in ["cypher", "gql"] {
+        for motif in [
+            "(a:N)-[:T*1..2]->(b)-[:T*1..2]->(c)",
+            "(a:N)-[:T*1..2]->(b), (b)-[:T*1..2]->(c)",
+            "(a:N)-[r:T*1..2]->(b)-[s:T*1..2]->(c)",
+        ] {
+            let requete = format!("MATCH {motif} RETURN count(c)");
+            assert_eq!(
+                compter(langage, &requete),
+                Value::Int64(9),
+                "{langage} {motif}"
+            );
+        }
+    }
+    // Deux clauses, elles, peuvent reprendre une arête.
+    let deux_clauses = "MATCH (a:N)-[:T*1..2]->(b) MATCH (b)-[:T*1..2]->(c) RETURN count(c)";
+    assert_eq!(compter("cypher", deux_clauses), Value::Int64(12));
+    let repetables =
+        "MATCH REPEATABLE ELEMENTS (a:N)-[:T*1..2]->(b)-[:T*1..2]->(c) RETURN count(c)";
+    assert_eq!(compter("gql", repetables), Value::Int64(12));
 }
 
 #[test]

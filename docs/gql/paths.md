@@ -13,7 +13,7 @@ GQL supports variable-length paths for traversing the graph.
 ## Variable-Length Patterns
 
 ```sql
--- Any number of hops
+-- One or more hops
 MATCH (a:Person)-[:KNOWS*]->(b:Person)
 RETURN a.name, b.name
 
@@ -25,7 +25,7 @@ RETURN a.name, b.name
 MATCH (a:Person)-[:KNOWS*1..3]->(b:Person)
 RETURN a.name, b.name
 
--- Up to 5 hops
+-- 1 to 5 hops
 MATCH (a:Person)-[:KNOWS*..5]->(b:Person)
 RETURN a.name, b.name
 
@@ -106,15 +106,16 @@ RETURN path
 
 ## ISO Path Quantifiers
 
-The ISO standard uses curly-brace syntax as an alternative to `*m..n`. See [Pattern Matching](patterns.md#iso-path-quantifiers) for the full comparison.
+Obrain accepts brace bounds **inside the edge brackets**. For bounds on a whole
+parenthesized path, see [Pattern Matching](patterns.md#iso-path-quantifiers).
 
 ```sql
--- ISO: 2 to 4 hops
-MATCH (a:Person)-[:KNOWS]{2,4}(b:Person)
+-- 2 to 4 hops
+MATCH (a:Person)-[:KNOWS{2,4}]->(b:Person)
 RETURN a.name, b.name
 
--- ISO: exactly 3 hops
-MATCH (a:Person)-[:KNOWS]{3}(b:Person)
+-- Exactly 3 hops
+MATCH (a:Person)-[:KNOWS{3}]->(b:Person)
 RETURN a.name, b.name
 ```
 
@@ -176,7 +177,9 @@ RETURN a.name, b.name
 
 ## Path Search Prefixes
 
-Search prefixes control how many matching paths are returned. See [Pattern Matching](patterns.md#path-search-prefixes) for the complete list.
+Place the search prefix before the pattern, after any path alias. The parser rejects
+`KEEP ANY SHORTEST` after the pattern. See [Pattern Matching](patterns.md#path-search-prefixes)
+for the complete list.
 
 ```sql
 -- ANY SHORTEST: any one shortest path

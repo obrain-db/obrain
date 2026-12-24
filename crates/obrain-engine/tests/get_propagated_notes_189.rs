@@ -93,9 +93,10 @@ fn la_bfs_d_une_source_n_est_pas_refaite_par_note() {
     db.session().execute_cypher(REQUETE).expect("requête");
     let enumeres = chemins_enumeres() - avant;
     // Sans partage : NOTES (saut LINKED_TO) + NOTES * INTERMEDIAIRES chemins.
-    // Avec : NOTES + INTERMEDIAIRES (la BFS du hub, faite une seule fois).
+    // Avec : NOTES + INTERMEDIAIRES (la BFS du hub, faite une seule fois). Depuis la cible, le
+    // chemin vide s'y ajoute.
     assert!(
-        enumeres <= (NOTES + 2 * INTERMEDIAIRES) as u64,
+        enumeres <= (NOTES + 2 * INTERMEDIAIRES + 1) as u64,
         "{enumeres} chemins énumérés : la BFS du hub est refaite pour chacune des {NOTES} notes"
     );
 }
