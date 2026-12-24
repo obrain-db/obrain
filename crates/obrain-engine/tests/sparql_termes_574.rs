@@ -177,6 +177,74 @@ fn objets(db: &ObrainDB, predicat: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// La réserve de la revue de #578 : `2026-12-23+01:00` et `2026-12-23+02:00` sont deux jours,
+/// qui ne commencent pas au même instant. La base les garde, les rend et les compare comme tels.
+#[test]
+fn deux_jours_de_decalages_differents_restent_deux_jours() {
+    let db = base(
+        r#":a :d "2026-12-23+01:00"^^xsd:date . :b :d "2026-12-23+02:00"^^xsd:date .
+           :c :d "2026-12-23"^^xsd:date . :e :d "2026-12-23Z"^^xsd:date"#,
+    );
+    let xsd = "http://www.w3.org/2001/XMLSchema#";
+    let ecrits = objets(&db, "d");
+    let attendus = [
+        "2026-12-23",
+        "2026-12-23+01:00",
+        "2026-12-23+02:00",
+        "2026-12-23Z",
+    ];
+    let attendus = attendus.map(|jour| format!("\"{jour}\"^^<{xsd}date>"));
+    assert_eq!(ecrits, BTreeSet::from(attendus));
+    verifier(
+        &db,
+        &[
+            // Dans l'ordre où ils commencent ; `:c` et `:e` commencent ensemble.
+            (
+                "SELECT ?x ?d WHERE { ?x :d ?d } ORDER BY ?d ?x",
+                &[
+                    ":b 2026-12-23+02:00",
+                    ":a 2026-12-23+01:00",
+                    ":c 2026-12-23",
+                    ":e 2026-12-23Z",
+                ],
+            ),
+            (
+                "SELECT ?x ?y WHERE { ?x :d ?u . ?y :d ?v FILTER(?u = ?v && STR(?x) < STR(?y)) }",
+                &[":c :e"],
+            ),
+            (
+                "SELECT ?x WHERE { ?x :d ?d FILTER(?d = '2026-12-23+01:00'^^xsd:date) }",
+                &[":a"],
+            ),
+            (
+                "SELECT ?x WHERE { ?x :d ?d FILTER(?d < '2026-12-23'^^xsd:date) } ORDER BY ?x",
+                &[":a", ":b"],
+            ),
+            // Quatre termes, même quand deux ont la même valeur.
+            (
+                "SELECT (COUNT(DISTINCT ?d) AS ?n) WHERE { ?x :d ?d }",
+                &["4"],
+            ),
+            (
+                "SELECT (COUNT(*) AS ?n) WHERE { ?x :d ?d FILTER(DATATYPE(?d) = xsd:date) }",
+                &["4"],
+            ),
+            (
+                "SELECT (STR(MIN(?d)) AS ?min) (STR(MAX(?d)) AS ?max) WHERE { ?x :d ?d FILTER(?x != :e) }",
+                &["2026-12-23+02:00 2026-12-23"],
+            ),
+        ],
+    );
+    // Ce qui se copie est ce qui a été lu, décalage compris.
+    lignes(&db, "INSERT { ?x :copie ?d } WHERE { ?x :d ?d }");
+    assert_eq!(objets(&db, "copie"), ecrits);
+    lignes(
+        &db,
+        "DELETE DATA { :a :copie '2026-12-23+02:00'^^xsd:date }",
+    );
+    assert_eq!(objets(&db, "copie"), ecrits, "ce n'est pas le terme de :a");
+}
+
 const TERMES: &str = r#"5, -5, 1.10, 1e3, true, "5", "Alix"@fr, "2026-12-23"^^xsd:date, "07"^^xsd:integer,
     "x"^^:type, :iri, "http://e/iri", "été", "un \"mot\"\n\\", "\u0001Ihttp://e/ruse""#;
 
@@ -836,6 +904,32 @@ fn les_fonctions_de_la_norme() {
             "xsd:date('2026-12-23T10:00:00'^^xsd:dateTime)",
             "2026-12-23",
         ),
+        // Le jour garde le décalage de l'instant.
+        (
+            "xsd:date('2026-12-23T23:30:00+02:00'^^xsd:dateTime)",
+            "2026-12-23+02:00",
+        ),
+        (
+            "STR(xsd:date('2026-12-23T10:00:00Z'^^xsd:dateTime))",
+            "2026-12-23Z",
+        ),
+        (
+            "DATATYPE(xsd:date('2026-12-23T23:30:00-05:00'^^xsd:dateTime)) = xsd:date",
+            "true",
+        ),
+        (
+            "'2026-12-23+01:00'^^xsd:date = '2026-12-23+02:00'^^xsd:date",
+            "false",
+        ),
+        (
+            "'2026-12-23+01:00'^^xsd:date > '2026-12-23+02:00'^^xsd:date",
+            "true",
+        ),
+        (
+            "'2026-12-23Z'^^xsd:date = '2026-12-23+00:00'^^xsd:date",
+            "true",
+        ),
+        ("DAY('2026-12-23-05:00'^^xsd:date)", "23"),
         ("xsd:time('2026-12-23T10:00:00'^^xsd:dateTime)", "10:00:00"),
         ("YEAR(xsd:dateTime('2026-12-23T10:00:00Z'))", "2026"),
         ("xsd:date(:a)", "-"),

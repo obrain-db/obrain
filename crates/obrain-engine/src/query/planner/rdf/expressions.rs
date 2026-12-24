@@ -597,7 +597,18 @@ fn convertir(type_: &str, valeur: &Value) -> Option<Value> {
                 None,
             ))
         }
-        ("date", Nature::Instant(_)) => Some(Value::Date(date(valeur)?)),
+        ("date", Nature::Instant(_)) => {
+            let jour = date(valeur)?;
+            // Le jour garde le décalage de l'instant, que `Value::Date` ne sait pas dire.
+            Some(match heure(valeur)?.offset_seconds() {
+                Some(decalage) => rdf_valeur::litteral(
+                    &format!("{jour}{}", decalage_ecrit(decalage)),
+                    Some(&format!("{XSD}date")),
+                    None,
+                ),
+                None => Value::Date(jour),
+            })
+        }
         ("time", Nature::Instant(_)) => Some(Value::Time(heure(valeur)?)),
         _ => relu(),
     }

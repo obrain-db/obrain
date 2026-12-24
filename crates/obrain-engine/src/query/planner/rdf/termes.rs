@@ -78,7 +78,9 @@ pub(super) fn rendue(valeur: Value) -> Value {
             }
             Nature::Reel(x) => Value::Float64(x),
             Nature::Booleen(b) => Value::Bool(b),
-            Nature::Date(d) => Value::Date(d),
+            Nature::Date(jour, None) => Value::Date(jour),
+            // `Value::Date` n'a pas de décalage : le texte le garde.
+            Nature::Date(_, Some(_)) => Value::from(texte),
             Nature::Heure(_) => Time::parse(texte.trim()).map_or(Value::from(texte), Value::Time),
             Nature::Instant(t) => match ZonedDatetime::parse(texte.trim()) {
                 Some(avec_decalage) => Value::ZonedDatetime(avec_decalage),
@@ -109,7 +111,8 @@ pub(super) enum Nature<'a> {
     Entier(i64),
     Reel(f64),
     Booleen(bool),
-    Date(Date),
+    /// Un jour, et le décalage qu'il écrit : `2026-12-23+01:00` n'est pas `2026-12-23+02:00`.
+    Date(Date, Option<i32>),
     Heure(Time),
     Instant(Timestamp),
     Duree(Duration),
@@ -134,7 +137,7 @@ impl<'a> Nature<'a> {
             Value::Int64(n) => Self::Entier(*n),
             Value::Float64(x) => Self::Reel(*x),
             Value::Bool(b) => Self::Booleen(*b),
-            Value::Date(d) => Self::Date(*d),
+            Value::Date(d) => Self::Date(*d, None),
             Value::Time(t) => Self::Heure(en_utc(*t)),
             Value::Timestamp(t) => Self::Instant(*t),
             Value::ZonedDatetime(t) => Self::Instant(t.as_timestamp()),
@@ -147,7 +150,10 @@ impl<'a> Nature<'a> {
         Some(match datatype.strip_prefix(XSD)? {
             "decimal" | "double" | "float" => Self::Reel(reel(texte)?),
             "boolean" => Self::Booleen(booleen(texte)?),
-            "date" => Self::Date(Date::parse(sans_decalage(texte))?),
+            "date" => {
+                let (jour, decalage) = jour_et_decalage(texte)?;
+                Self::Date(jour, decalage)
+            }
             "time" => Self::Heure(en_utc(Time::parse(texte)?)),
             "dateTime" | "dateTimeStamp" => {
                 let (date, heure) = texte.split_once('T')?;
@@ -214,7 +220,7 @@ impl<'a> Nature<'a> {
             (Self::Texte(a), Self::Texte(b)) => Some(a.cmp(b)),
             (Self::Langue(a, l), Self::Langue(b, m)) if l.eq_ignore_ascii_case(m) => Some(a.cmp(b)),
             (Self::Booleen(a), Self::Booleen(b)) => Some(a.cmp(&b)),
-            (Self::Date(a), Self::Date(b)) => Some(a.cmp(&b)),
+            (Self::Date(a, x), Self::Date(b, y)) => Some(debut(a, x).cmp(&debut(b, y))),
             (Self::Heure(a), Self::Heure(b)) => Some(a.cmp(&b)),
             (Self::Instant(a), Self::Instant(b)) => Some(a.cmp(&b)),
             (Self::Duree(a), Self::Duree(b)) => Some(mois_et_temps(a).cmp(&mois_et_temps(b))),
@@ -251,7 +257,7 @@ impl<'a> Nature<'a> {
             Self::Iri(_) => 2,
             Self::Entier(_) | Self::Reel(_) => 3,
             Self::Booleen(_) => 4,
-            Self::Date(_) => 5,
+            Self::Date(..) => 5,
             Self::Heure(_) => 6,
             Self::Instant(_) => 7,
             Self::Duree(_) => 8,
@@ -365,13 +371,38 @@ fn en_utc(heure: Time) -> Time {
     }
 }
 
-/// La date `2026-12-23+01:00`, sans son décalage.
-fn sans_decalage(texte: &str) -> &str {
-    let jour = texte.get(..10).unwrap_or(texte);
-    match texte.get(10..) {
-        Some(suite) if suite == "Z" || suite.starts_with(['+', '-']) => jour,
-        _ => texte,
-    }
+/// L'instant où commence un jour, en secondes : deux `xsd:date` se comparent par lui, comme le
+/// veut `op:date-equal`. Un jour sans décalage se compare aux autres comme s'il était en UTC,
+/// règle que suivent déjà les heures et les instants.
+fn debut(jour: Date, decalage: Option<i32>) -> i64 {
+    i64::from(jour.as_days()) * 86_400 - i64::from(decalage.unwrap_or(0))
+}
+
+/// Le jour d'un `xsd:date`, et son décalage en secondes s'il en écrit un : `Z`, `+01:00`.
+fn jour_et_decalage(texte: &str) -> Option<(Date, Option<i32>)> {
+    let coupe = texte.len().checked_sub(6);
+    let (jour, decalage) = match coupe.and_then(|ici| texte.split_at_checked(ici)) {
+        _ if texte.ends_with('Z') => (&texte[..texte.len() - 1], Some(0)),
+        Some((jour, ecrit)) if ecrit.as_bytes()[3] == b':' => (jour, Some(decalage(ecrit)?)),
+        _ => (texte, None),
+    };
+    Some((Date::parse(jour)?, decalage))
+}
+
+/// Le décalage `+01:00` ou `-05:30`, en secondes. Il ne dépasse pas quatorze heures.
+fn decalage(ecrit: &str) -> Option<i32> {
+    let signe = match ecrit.as_bytes()[0] {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let (heures, minutes) = ecrit[1..].split_once(':')?;
+    let nombre = |chiffres: &str| {
+        let deux = chiffres.len() == 2 && chiffres.bytes().all(|b| b.is_ascii_digit());
+        deux.then(|| chiffres.parse::<i32>().ok()).flatten()
+    };
+    let minutes = nombre(heures)? * 60 + nombre(minutes).filter(|minutes| *minutes < 60)?;
+    (minutes <= 14 * 60).then_some(signe * minutes * 60)
 }
 
 /// Le texte d'un littéral d'où lire une date, ou une heure.
@@ -406,9 +437,10 @@ pub(super) fn date(valeur: &Value) -> Option<Date> {
         Value::ZonedDatetime(instant) => Some(instant.to_local_date()),
         _ => {
             let texte = texte_temporel(valeur)?;
-            Date::parse(sans_decalage(
-                texte.split_once('T').map_or(texte, |(date, _)| date),
-            ))
+            match texte.split_once('T') {
+                Some((jour, _)) => Date::parse(jour),
+                None => jour_et_decalage(texte).map(|(jour, _)| jour),
+            }
         }
     }
 }
@@ -500,8 +532,14 @@ mod tests {
             (typee("INF", "double"), Value::Float64(f64::INFINITY)),
             (typee("1", "boolean"), Value::Bool(true)),
             (
-                typee("2026-12-23Z", "date"),
+                typee("2026-12-23", "date"),
                 Value::Date(Date::parse("2026-12-23").unwrap()),
+            ),
+            // `Value::Date` perdrait le décalage.
+            (typee("2026-12-23Z", "date"), Value::from("2026-12-23Z")),
+            (
+                typee("2026-12-23+01:00", "date"),
+                Value::from("2026-12-23+01:00"),
             ),
             (
                 typee("P1D", "duration"),
@@ -582,6 +620,59 @@ mod tests {
                 Some(Less),
                 Some(false),
             ),
+            // Deux jours se comparent par l'instant où ils commencent : celui de `+01:00` commence
+            // une heure après celui de `+02:00`.
+            (
+                typee("2026-12-23+01:00", "date"),
+                typee("2026-12-23+02:00", "date"),
+                Some(Greater),
+                Some(false),
+            ),
+            (
+                typee("2026-12-23Z", "date"),
+                typee("2026-12-23+00:00", "date"),
+                Some(Equal),
+                Some(true),
+            ),
+            (
+                typee("2026-12-24+14:00", "date"),
+                typee("2026-12-23-10:00", "date"),
+                Some(Equal),
+                Some(true),
+            ),
+            // Sans décalage, un jour se compare comme s'il était en UTC.
+            (
+                typee("2026-12-23", "date"),
+                typee("2026-12-23Z", "date"),
+                Some(Equal),
+                Some(true),
+            ),
+            (
+                typee("2026-12-23", "date"),
+                typee("2026-12-23+01:00", "date"),
+                Some(Greater),
+                Some(false),
+            ),
+            (
+                Value::Date(Date::parse("2026-12-23").unwrap()),
+                typee("2026-12-23-01:00", "date"),
+                Some(Less),
+                Some(false),
+            ),
+            // Le 23 à `+14:00` commence avant le 22 à `-11:00`.
+            (
+                typee("2026-12-23+14:00", "date"),
+                typee("2026-12-22-11:00", "date"),
+                Some(Less),
+                Some(false),
+            ),
+            // Un décalage mal écrit ne fait pas une date : on ne sait pas les comparer.
+            (
+                typee("2026-12-23+25:00", "date"),
+                typee("2026-12-23+26:00", "date"),
+                None,
+                None,
+            ),
             (
                 typee("2026-01-02T10:00:00+02:00", "dateTime"),
                 typee("2026-01-02T08:00:00Z", "dateTime"),
@@ -661,6 +752,8 @@ mod tests {
             Value::Float64(f64::NAN),
             Value::Bool(false),
             typee("2026-12-23", "date"),
+            typee("2026-12-23+01:00", "date"),
+            typee("2026-12-23-01:00", "date"),
             typee("09:00:00", "time"),
             typee("10:00:00+02:00", "time"),
             typee("08:30:00Z", "time"),
@@ -688,8 +781,52 @@ mod tests {
         let range = |a: usize, b: usize| natures[a].ranger(natures[b]);
         assert_eq!(range(9, 10), Ordering::Equal);
         assert_eq!(range(10, 11), Ordering::Less);
+        // Le jour de `+01:00` commence avant celui sans décalage, celui de `-01:00` après.
+        assert_eq!(
+            (range(17, 16), range(16, 18)),
+            (Ordering::Less, Ordering::Less)
+        );
         // Sans valeur, puis un nœud anonyme, un IRI, un littéral.
         assert!((0..4).all(|i| range(i, i + 1).is_lt()));
+    }
+
+    /// Le témoin de la revue de #578 : deux jours de décalages différents ne sont pas égaux, et
+    /// un décalage ne s'écrit que `Z` ou `±hh:mm`, quatorze heures au plus.
+    #[test]
+    fn un_jour_garde_son_decalage() {
+        let jour = Date::parse("2026-12-23").unwrap();
+        let (a, b) = (
+            typee("2026-12-23+01:00", "date"),
+            typee("2026-12-23+02:00", "date"),
+        );
+        assert_ne!(Nature::de(&a).egale(Nature::de(&b)), Some(true));
+        for (texte, decalage) in [
+            ("2026-12-23", Some(None)),
+            ("2026-12-23Z", Some(Some(0))),
+            ("2026-12-23+01:00", Some(Some(3_600))),
+            ("2026-12-23-05:30", Some(Some(-19_800))),
+            ("2026-12-23+14:00", Some(Some(50_400))),
+            ("2026-12-23+14:01", None),
+            ("2026-12-23+01:60", None),
+            ("2026-12-23+1:00", None),
+            ("2026-12-23+0100", None),
+            ("2026-12-23 01:00", None),
+            ("2026-12-23é01:00", None),
+            ("2026-12-23+aa:00", None),
+            ("2026-12-23+01:bb", None),
+            ("2026-13-01Z", None),
+            ("Z", None),
+        ] {
+            let attendue = match decalage {
+                Some(decalage) => Nature::Date(jour, decalage),
+                None => Nature::Autre(texte, "http://www.w3.org/2001/XMLSchema#date"),
+            };
+            assert_eq!(Nature::de(&typee(texte, "date")), attendue, "{texte}");
+        }
+        assert_eq!(
+            Nature::de(&typee("-0044-03-15Z", "date")),
+            Nature::Date(Date::parse("-0044-03-15").unwrap(), Some(0))
+        );
     }
 
     #[test]

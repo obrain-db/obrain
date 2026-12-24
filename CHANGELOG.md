@@ -580,6 +580,11 @@ ligne *n* fois, une liste vide la faisait disparaître avec les écritures suiva
   tels, et non plus en texte. Un décimal sort en double s'il y tient, sinon en texte. `7 / 2`
   vaut 3,5 et `SUM` d'entiers est un entier. Dans un tri, une variable sans valeur passe la
   première.
+- **Dates et décalages** : deux `xsd:date` se comparent par l'instant où leur jour commence
+  (`op:date-equal`). `"2026-12-23+01:00"` et `"2026-12-23+02:00"` sont donc deux jours
+  différents, que la base garde, rend et trie comme tels. Sans décalage, un jour se compare
+  comme s'il était en UTC, règle que suivent aussi les heures et les instants. Un jour qui écrit
+  son décalage sort en texte, décalage compris ; `xsd:date(…)` garde celui de l'instant.
 - **Changement visible** : `GRAPH ?g` ne lit plus le graphe par défaut, qui n'a pas de nom.
 - **Changement visible, erreurs nouvelles** : ces formes rendaient une fausse réponse, ou rien.
   `FROM`, `SERVICE`, une fonction inconnue, `BNODE("x")`, un préfixe non déclaré, une variable
