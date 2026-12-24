@@ -80,6 +80,8 @@ web-time = "1"
 # restaient sourds. Natif seulement (sous wasm32 le scheduler est synchrone) ;
 # activé par la feature `cognitive`.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Une requête longue se joue sur une pile à sa mesure (obrain#586).
+stacker.workspace = true
 tokio = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]

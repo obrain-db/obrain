@@ -434,7 +434,7 @@ impl QueryProcessor {
         let start_time = web_time::Instant::now();
 
         // 1. Parse and translate to logical plan
-        let mut logical_plan = self.traduction(query, language)?;
+        let mut logical_plan = self.traduction(query, language, params)?;
 
         // 2. Substitute parameters if provided
         if let Some(params) = params {
@@ -596,7 +596,20 @@ impl QueryProcessor {
     }
 
     /// Le plan de `query`, avant ses paramètres : repris du cache quand la base en a un.
-    fn traduction(&self, query: &str, language: QueryLanguage) -> Result<LogicalPlan> {
+    fn traduction(
+        &self,
+        query: &str,
+        language: QueryLanguage,
+        _params: Option<&QueryParams>,
+    ) -> Result<LogicalPlan> {
+        // GraphQL peut retirer un argument ou choisir un ordre suivant la valeur d'une
+        // variable. Ne jamais partager ce plan entre deux jeux de paramètres.
+        #[cfg(feature = "graphql")]
+        if language == QueryLanguage::GraphQL
+            && let Some(params) = _params.filter(|p| !p.is_empty())
+        {
+            return crate::query::translators::graphql::translate_with_params(query, params);
+        }
         let Some((cache, graphe)) = &self.traductions else {
             return self.translate_lpg(query, language);
         };
@@ -1085,6 +1098,14 @@ fn substitute_in_operator(op: &mut LogicalOperator, params: &QueryParams) -> Res
                 if let Some(expr) = &mut agg_expr.expression {
                     substitute_in_expression(expr, params)?;
                 }
+                if let Some(expr) = &mut agg_expr.expression2 {
+                    substitute_in_expression(expr, params)?;
+                }
+            }
+            // `HAVING count(*) > $m` : la condition restait avec son paramètre, et le
+            // planificateur rendait « Parameters not yet supported in filters » (obrain#589).
+            if let Some(having) = &mut agg.having {
+                substitute_in_expression(having, params)?;
             }
             substitute_in_operator(&mut agg.input, params)?;
         }

@@ -1924,6 +1924,23 @@ impl ExpressionPredicate {
         }
     }
 
+    /// Dans `[x IN nodes(p) WHERE x:A | x.v]`, x est l'élément courant.
+    /// Ne pas chercher une colonne homonyme ni assimiler un entier à un nœud.
+    fn etiquette_de_l_element(
+        &self,
+        element: &Value,
+        genre: GenreElement,
+        etiquette: &Value,
+    ) -> Option<Value> {
+        if matches!(element, Value::Int64(_)) && genre != GenreElement::Noeud {
+            return None;
+        }
+        let Value::List(labels) = self.fonction_element_sur_valeur("labels", element)? else {
+            return None;
+        };
+        Some(Value::Bool(labels.contains(etiquette)))
+    }
+
     /// Propriété d'un élément de liste dont le GENRE est connu.
     fn propriete_d_un_element(
         &self,
@@ -2824,6 +2841,13 @@ impl ExpressionPredicate {
                 _ => None,
             },
             FilterExpression::FunctionCall { name, args }
+                if name.eq_ignore_ascii_case("haslabel")
+                    && matches!(args.as_slice(), [FilterExpression::Variable(var), _] if var == item_name) =>
+            {
+                let etiquette = recurse(&args[1])?;
+                self.etiquette_de_l_element(item_val, genre, &etiquette)
+            }
+            FilterExpression::FunctionCall { name, args }
                 if name.eq_ignore_ascii_case("type") && args.len() == 1 =>
             {
                 match recurse(&args[0])? {
@@ -3009,6 +3033,14 @@ impl ExpressionPredicate {
                     Value::Int64(id) => self.propriete_d_un_element(*id, property, genre),
                     _ => None,
                 }
+            }
+            FilterExpression::FunctionCall { name, args }
+                if name.eq_ignore_ascii_case("haslabel")
+                    && matches!(args.as_slice(), [FilterExpression::Variable(var), _] if var == variable) =>
+            {
+                let etiquette =
+                    self.eval_comprehension_expr(&args[1], item, variable, ctx, genre)?;
+                self.etiquette_de_l_element(item, genre, &etiquette)
             }
             // `[r IN relationships(p) | type(r)]` — le traducteur en fait
             // une FONCTION `type(...)`, pas le variant `Type`.

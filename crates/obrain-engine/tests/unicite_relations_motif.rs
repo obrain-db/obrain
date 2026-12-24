@@ -165,6 +165,25 @@ fn cycle() -> ObrainDB {
     db
 }
 
+/// #586. Au treizième saut, le motif reprendrait sa première arête.
+/// Le filtre d'unicité doit rester complet après sa poussée sous les sauts.
+#[test]
+fn un_motif_long_peut_fermer_un_cycle_mais_pas_reprendre_la_premiere_arete() {
+    let db = ObrainDB::new_in_memory();
+    let chaine = "-[:R]->()".repeat(11);
+    db.session()
+        .execute_cypher(&format!("CREATE (a:X){chaine}-[:R]->(a)"))
+        .unwrap();
+    let tour = format!("MATCH (a:X){chaine}-[:R]->()");
+    for langage in LANGAGES {
+        assert_eq!(compter(&db, langage, &format!("{tour} RETURN count(*)")), 1);
+        assert_eq!(
+            compter(&db, langage, &format!("{tour}-[:R]->() RETURN count(*)")),
+            0
+        );
+    }
+}
+
 /// Longueur variable : la même relation ne sert pas deux fois dans un chemin
 /// (cas signalé par PO dans le fil de #182). Neo4j : `*2..2` sur la boucle
 /// rend 0 ; `*1..3` rend 1 (le seul chemin d'une arête).

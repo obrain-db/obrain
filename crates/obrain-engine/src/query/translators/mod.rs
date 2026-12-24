@@ -14,8 +14,8 @@ pub mod gql;
 #[cfg(feature = "cypher")]
 pub mod cypher;
 
-#[cfg(feature = "sparql")]
-mod iri;
+#[cfg(any(feature = "sparql", feature = "rdf"))]
+pub(super) mod iri;
 #[cfg(feature = "sparql")]
 pub mod sparql;
 

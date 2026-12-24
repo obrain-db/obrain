@@ -248,19 +248,12 @@ pub(crate) fn distinguer_relations(
 /// Returns an error if the input is empty. Used by `build_property_predicate`
 /// in multiple translators.
 pub(crate) fn combine_with_and(predicates: Vec<LogicalExpression>) -> Result<LogicalExpression> {
-    predicates
-        .into_iter()
-        .reduce(|acc, pred| LogicalExpression::Binary {
-            left: Box::new(acc),
-            op: BinaryOp::And,
-            right: Box::new(pred),
-        })
-        .ok_or_else(|| {
-            Error::Query(QueryError::new(
-                QueryErrorKind::Semantic,
-                "Empty property predicate",
-            ))
-        })
+    LogicalExpression::conjonction(predicates).ok_or_else(|| {
+        Error::Query(QueryError::new(
+            QueryErrorKind::Semantic,
+            "Empty property predicate",
+        ))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1351,6 +1344,43 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// #586. Inspecter le filtre sans récursion, y compris si une régression
+    /// lui rend ses 12 719 niveaux de AND.
+    #[test]
+    fn unicite_du_motif_long_conserve_les_paires_dans_l_ordre_a_profondeur_bornee() {
+        let noms: Vec<_> = (0..160).map(|i| format!("r{i}")).collect();
+        let plan = distinguer_relations(LogicalOperator::Empty, &noms, &[], &|| unreachable!());
+        let LogicalOperator::Filter(filtre) = plan else {
+            panic!("filtre d'unicité attendu");
+        };
+        let mut paires = noms
+            .iter()
+            .enumerate()
+            .flat_map(|(i, a)| noms[i + 1..].iter().map(move |b| (a, b)));
+        let mut pile = vec![(filtre.predicate, 0)];
+        let mut hauteur = 0;
+        while let Some((expr, niveau)) = pile.pop() {
+            let LogicalExpression::Binary { left, op, right } = expr else {
+                panic!("expression binaire attendue");
+            };
+            if op == BinaryOp::And {
+                pile.push((*right, niveau + 1));
+                pile.push((*left, niveau + 1));
+            } else {
+                assert_eq!(op, BinaryOp::Ne);
+                let (LogicalExpression::Variable(a), LogicalExpression::Variable(b)) =
+                    (*left, *right)
+                else {
+                    panic!("deux arêtes attendues");
+                };
+                assert_eq!(paires.next(), Some((&a, &b)));
+                hauteur = hauteur.max(niveau);
+            }
+        }
+        assert_eq!(paires.next(), None);
+        assert_eq!(hauteur, 14); // ceil(log2(160 × 159 / 2))
     }
 
     // --- collect_expression_variables ---

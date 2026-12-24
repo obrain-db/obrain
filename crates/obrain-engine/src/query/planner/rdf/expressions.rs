@@ -173,10 +173,7 @@ impl Expression {
             Self::Colonne(rang) => ligne(*rang).filter(|valeur| *valeur != Value::Null),
             Self::Binaire(gauche, op, droite) => binaire(gauche, *op, droite, ligne),
             Self::Non(condition) => booleen(!condition.vraie(ligne)?),
-            Self::Oppose(nombre) => {
-                let nombre = Nature::de(&nombre.valeur(ligne)?).en_nombre()?;
-                calculer(BinaryOp::Sub, Nombre::Entier(0), nombre).map(Nombre::en_valeur)
-            }
+            Self::Oppose(nombre) => oppose(Nature::de(&nombre.valeur(ligne)?)),
             // Vrai dès qu'un élément est égal ; sinon une erreur, si l'un en est une.
             Self::Dans(x, elements) => {
                 let x = x.valeur(ligne)?;
@@ -311,8 +308,16 @@ fn arite(nom: &str) -> Option<(usize, usize)> {
         | "TZ" | "MD5" | "SHA1" | "SHA256" | "SHA384" | "SHA512" => (1, 1),
         "XSD:string" | "XSD:boolean" | "XSD:integer" | "XSD:decimal" | "XSD:double"
         | "XSD:float" | "XSD:dateTime" | "XSD:date" | "XSD:time" => (1, 1),
-        "LANGMATCHES" | "STRSTARTS" | "STRENDS" | "CONTAINS" | "STRBEFORE" | "STRAFTER"
-        | "STRDT" | "STRLANG" | "SAMETERM" => (2, 2),
+        "LANGMATCHES"
+        | "STRSTARTS"
+        | "STRENDS"
+        | "CONTAINS"
+        | "STRBEFORE"
+        | "STRAFTER"
+        | "STRDT"
+        | "STRLANG"
+        | "SAMETERM"
+        | plan_rdf::IRI_BASE => (2, 2),
         "SUBSTR" | "REGEX" => (2, 3),
         "REPLACE" => (3, 4),
         "CONCAT" | "COALESCE" => (0, usize::MAX),
@@ -340,6 +345,53 @@ fn texte_de(valeur: &Value) -> Option<(String, Option<String>)> {
             litteral.language().map(ToString::to_string),
         )),
     }
+}
+
+/// SPARQL 1.1, §17.4.3.1. Un motif sans langue se cherche dans toute chaîne.
+/// Un motif avec langue exige la même langue sur la chaîne de départ.
+fn chercher(nom: &str, source: Nature<'_>, motif: Nature<'_>) -> Option<Value> {
+    let (texte, langue) = match source {
+        Nature::Texte(t) => (t, None),
+        Nature::Langue(t, l) => (t, Some(l)),
+        _ => return None,
+    };
+    let cherche = match motif {
+        Nature::Texte(t) => t,
+        Nature::Langue(t, l) if langue.is_some_and(|m| m.eq_ignore_ascii_case(l)) => t,
+        _ => return None,
+    };
+    match nom {
+        "STRSTARTS" => booleen(texte.starts_with(cherche)),
+        "STRENDS" => booleen(texte.ends_with(cherche)),
+        "CONTAINS" => booleen(texte.contains(cherche)),
+        "STRBEFORE" | "STRAFTER" => {
+            let Some((avant, apres)) = texte.split_once(cherche) else {
+                return Some(simple(""));
+            };
+            let partie = if nom == "STRBEFORE" { avant } else { apres };
+            Some(rdf_valeur::litteral(partie, None, langue))
+        }
+        _ => None,
+    }
+}
+
+/// Le signe de `-9223372036854775809` fait partie du terme dans VALUES, mais
+/// c'est un opérateur dans FILTER. Les deux écritures doivent rester égales.
+fn oppose(nature: Nature<'_>) -> Option<Value> {
+    let entier = |texte: &str| rdf_valeur::litteral(texte, Some(&format!("{XSD}integer")), None);
+    if let Nature::GrandEntier(texte) = nature {
+        let chiffres = texte.trim_start_matches(['+', '-', '0']);
+        return Some(if texte.starts_with('-') {
+            entier(chiffres)
+        } else {
+            entier(&format!("-{chiffres}"))
+        });
+    }
+    Some(match nature.en_nombre()? {
+        Nombre::Entier(i64::MIN) => entier(&i64::MIN.unsigned_abs().to_string()),
+        Nombre::Entier(n) => Value::Int64(-n),
+        Nombre::Reel(x) => Value::Float64(-x),
+    })
 }
 
 fn binaire(gauche: &Expression, op: BinaryOp, droite: &Expression, ligne: Ligne) -> Option<Value> {
@@ -411,7 +463,6 @@ fn appeler(nom: &str, args: &[Expression], motif: Option<&Regex>, ligne: Ligne) 
             langue.as_deref(),
         ))
     };
-    let textes = |lien: fn(&str, &str) -> bool| booleen(lien(&texte(0)?.0, &texte(1)?.0));
     let litteral = |valeur: &Value| match en_terme(valeur)? {
         Term::Literal(litteral) => Some(litteral),
         Term::Iri(_) | Term::BlankNode(_) => None,
@@ -435,9 +486,23 @@ fn appeler(nom: &str, args: &[Expression], motif: Option<&Regex>, ligne: Ligne) 
         "ISNUMERIC" => booleen(Nature::de(&valeur(0)?).est_un_nombre()),
         "SAMETERM" => booleen(en_terme(&valeur(0)?)? == en_terme(&valeur(1)?)?),
         "LANG" => Some(Value::from(litteral(&valeur(0)?)?.language().unwrap_or(""))),
-        "LANGMATCHES" => textes(langue_correspond),
+        "LANGMATCHES" => booleen(langue_correspond(&texte(0)?.0, &texte(1)?.0)),
         "DATATYPE" => Some(rdf_valeur::iri(litteral(&valeur(0)?)?.datatype())),
-        "IRI" => Some(rdf_valeur::iri(&texte(0)?.0)),
+        "IRI" | plan_rdf::IRI_BASE => {
+            let argument = valeur(0)?;
+            match Nature::de(&argument) {
+                Nature::Iri(_) => Some(argument),
+                Nature::Texte(reference) => {
+                    if let Some(Expression::Constante(Value::String(base))) = args.get(1) {
+                        let iri = crate::query::translators::iri::resoudre(base, reference);
+                        Some(rdf_valeur::iri(&iri))
+                    } else {
+                        Some(rdf_valeur::iri(reference))
+                    }
+                }
+                _ => None,
+            }
+        }
         "STRDT" => {
             let Term::Iri(datatype) = en_terme(&valeur(1)?)? else {
                 return None;
@@ -480,16 +545,8 @@ fn appeler(nom: &str, args: &[Expression], motif: Option<&Regex>, ligne: Ligne) 
                     .collect()
             })
         }
-        "STRSTARTS" => textes(|a, b| a.starts_with(b)),
-        "STRENDS" => textes(|a, b| a.ends_with(b)),
-        "CONTAINS" => textes(|a, b| a.contains(b)),
-        "STRBEFORE" | "STRAFTER" => {
-            let ((texte, langue), (cherche, _)) = (texte(0)?, texte(1)?);
-            let Some((avant, apres)) = texte.split_once(&cherche) else {
-                return Some(Value::from(""));
-            };
-            let partie = if nom == "STRBEFORE" { avant } else { apres };
-            Some(rdf_valeur::litteral(partie, None, langue.as_deref()))
+        "STRSTARTS" | "STRENDS" | "CONTAINS" | "STRBEFORE" | "STRAFTER" => {
+            chercher(nom, Nature::de(&valeur(0)?), Nature::de(&valeur(1)?))
         }
         "REGEX" | "REPLACE" => {
             let compile;
@@ -513,8 +570,17 @@ fn appeler(nom: &str, args: &[Expression], motif: Option<&Regex>, ligne: Ligne) 
 
         // Les nombres.
         "ABS" | "CEIL" | "FLOOR" | "ROUND" => {
-            Some(match (Nature::de(&valeur(0)?).en_nombre()?, nom) {
-                (Nombre::Entier(n), "ABS") => Value::Int64(n.checked_abs()?),
+            let argument = valeur(0)?;
+            let nature = Nature::de(&argument);
+            if let Nature::GrandEntier(texte) = nature {
+                return if nom == "ABS" && texte.starts_with('-') {
+                    oppose(nature)
+                } else {
+                    Some(argument)
+                };
+            }
+            Some(match (nature.en_nombre()?, nom) {
+                (Nombre::Entier(n), "ABS") if n < 0 => return oppose(nature),
                 (Nombre::Entier(n), _) => Value::Int64(n),
                 (Nombre::Reel(x), "ABS") => Value::Float64(x.abs()),
                 (Nombre::Reel(x), "CEIL") => Value::Float64(x.ceil()),
@@ -571,9 +637,10 @@ fn convertir(type_: &str, valeur: &Value) -> Option<Value> {
     };
     match (type_, nature) {
         (_, Nature::Iri(_) | Nature::Anonyme(_) | Nature::Rien) => None,
-        ("boolean", Nature::Entier(_) | Nature::Reel(_) | Nature::Booleen(_)) => {
-            booleen(nature.vrai()?)
-        }
+        (
+            "boolean",
+            Nature::Entier(_) | Nature::GrandEntier(_) | Nature::Reel(_) | Nature::Booleen(_),
+        ) => booleen(nature.vrai()?),
         ("integer", Nature::Booleen(b)) => Some(Value::Int64(b.into())),
         ("integer", Nature::Entier(n)) => Some(Value::Int64(n)),
         ("integer", Nature::Reel(x)) => {

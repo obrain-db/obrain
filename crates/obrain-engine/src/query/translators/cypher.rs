@@ -175,7 +175,21 @@ impl CypherTranslator {
     /// réouverture). Le traducteur, lui, connaît le genre (`VariableKind`) :
     /// il le pose par une enveloppe identité que l'évaluateur reconnaît.
     fn etiquette_genre_liste(&self, liste: LogicalExpression) -> LogicalExpression {
-        let nom = match expression_kind(&liste, &self.scope_kinds.borrow()) {
+        let portee = self.scope_kinds.borrow();
+        let genre = match &liste {
+            // Le genre global des listes littérales est scalaire, mais dans
+            // [x IN [n, m] WHERE x:A | ...] chaque élément peut être prouvé.
+            LogicalExpression::List(elements)
+                if !elements.is_empty()
+                    && elements
+                        .iter()
+                        .all(|e| expression_kind(e, &portee) == VariableKind::Node) =>
+            {
+                VariableKind::NodeList
+            }
+            _ => expression_kind(&liste, &portee),
+        };
+        let nom = match genre {
             VariableKind::NodeList => "__genre_noeuds",
             VariableKind::EdgeList => "__genre_aretes",
             _ => return liste,
@@ -789,6 +803,20 @@ impl CypherTranslator {
         // vaut mieux par son index). Sans variable partagée : chaîné, produit.
         let mut plan: Option<LogicalOperator> = input;
         for (index, pattern) in patterns.iter().enumerate() {
+            // Le chemin d'un seul nœud lie deux variables de genres différents.
+            if let ast::Pattern::NamedPath {
+                name,
+                pattern,
+                path_function: None,
+            } = pattern
+                && let ast::Pattern::Node(node) = pattern.as_ref()
+                && (bound.contains_key(name) || node.variable.as_ref() == Some(name))
+            {
+                return Err(Error::Query(QueryError::new(
+                    QueryErrorKind::Semantic,
+                    format!("Path variable '{name}' is already bound"),
+                )));
+            }
             // Une variable déjà liée à une valeur qui n'est PAS un nœud (ou une
             // arête) ne peut pas l'être dans le motif : erreur de type, comme
             // sous Neo4j — au lieu de joindre l'entier 1 au nœud n° 1.
@@ -917,6 +945,7 @@ impl CypherTranslator {
             ast::Pattern::NamedPath { name, pattern, .. } => {
                 !bound.contains_key(name)
                     && match pattern.as_ref() {
+                        ast::Pattern::Node(node) => start_ok(node),
                         ast::Pattern::Path(path) => {
                             start_ok(&path.start)
                                 && path.chain.iter().all(|rel| {
@@ -1046,6 +1075,21 @@ impl CypherTranslator {
         })
     }
 
+    /// Les disjonctions et négations se testent sur le nœud, qu'il vienne
+    /// d'un balayage, d'un saut ou d'une variable déjà liée.
+    fn filtrer_etiquettes(
+        &self,
+        node: &ast::NodePattern,
+        variable: &str,
+        plan: LogicalOperator,
+    ) -> Result<LogicalOperator> {
+        let Some(labels) = &node.label_expression else {
+            return Ok(plan);
+        };
+        let predicate = labels.predicate(&ast::Expression::Variable(variable.to_string()));
+        Ok(wrap_filter(plan, self.translate_expression(&predicate)?))
+    }
+
     /// Contraintes qu'un motif de nœud écrit (labels, propriétés), posées en
     /// filtres sur une variable qui existe déjà dans `plan`.
     fn filter_node_constraints(
@@ -1054,6 +1098,7 @@ impl CypherTranslator {
         variable: &str,
         mut plan: LogicalOperator,
     ) -> Result<LogicalOperator> {
+        plan = self.filtrer_etiquettes(node, variable, plan)?;
         for label in &node.labels {
             plan = wrap_filter(
                 plan,
@@ -1152,7 +1197,9 @@ impl CypherTranslator {
         let [rel] = path.chain.as_slice() else {
             return None;
         };
-        let nu = |n: &ast::NodePattern| n.labels.is_empty() && n.properties.is_empty();
+        let nu = |n: &ast::NodePattern| {
+            n.labels.is_empty() && n.label_expression.is_none() && n.properties.is_empty()
+        };
         if !nu(&path.start) || !nu(&rel.target) {
             return None;
         }
@@ -1288,6 +1335,8 @@ impl CypherTranslator {
                 plan = wrap_filter(plan, predicate);
             }
         }
+
+        plan = self.filtrer_etiquettes(node, &variable, plan)?;
 
         // Add filter for inline properties (e.g., {city: 'NYC'})
         if !node.properties.is_empty() {
@@ -1441,7 +1490,35 @@ impl CypherTranslator {
         path_alias: Option<String>,
     ) -> Result<LogicalOperator> {
         match pattern {
-            ast::Pattern::Node(node_pattern) => self.translate_first_node(node_pattern, input),
+            ast::Pattern::Node(node) => {
+                let Some(alias) = path_alias else {
+                    return self.translate_first_node(node, input);
+                };
+                // p = (a) équivaut à p = (a)-[*0..0]->() (#588). La borne
+                // haute nulle dispense de lire les voisins et le même opérateur
+                // fournit p, sa longueur et ses deux listes, comme pour tout chemin.
+                let chemin = ast::PathPattern {
+                    start: node.clone(),
+                    chain: vec![ast::RelationshipPattern {
+                        variable: None,
+                        types: Vec::new(),
+                        direction: ast::Direction::Outgoing,
+                        length: Some(ast::LengthRange {
+                            min: Some(0),
+                            max: Some(0),
+                        }),
+                        properties: Vec::new(),
+                        where_clause: None,
+                        target: ast::NodePattern {
+                            variable: Some(format!("_{}cible_{alias}", self.marqueur_segment)),
+                            ..Default::default()
+                        },
+                        span: None,
+                    }],
+                    span: node.span,
+                };
+                self.translate_path_pattern_with_alias(&chemin, input, Some(alias))
+            }
             ast::Pattern::Path(path_pattern) => {
                 self.translate_path_pattern_with_alias(path_pattern, input, path_alias)
             }
@@ -1862,7 +1939,15 @@ impl CypherTranslator {
         // If there's no input, create an implicit single row (Empty with one result)
         let input = input.unwrap_or(LogicalOperator::Empty);
 
-        let expression = self.translate_expression(&unwind_clause.expression)?;
+        // Comme dans WITH, calculer les sous-requêtes sur la ligne courante
+        // avant de dérouler la liste. Une compréhension de motif ne peut pas
+        // être évaluée directement par l'opérateur UNWIND (#588).
+        let expression = self.translate_projection(&unwind_clause.expression)?;
+        let (input, expression) = if a_relever(&expression, &input) {
+            self.releveur(|r| r.expression(input, expression))?
+        } else {
+            (input, expression)
+        };
 
         Ok(LogicalOperator::Unwind(UnwindOp {
             expression,
@@ -1871,6 +1956,17 @@ impl CypherTranslator {
             offset_var: None,
             input: Box::new(input),
         }))
+    }
+
+    /// CREATE et MERGE ont besoin d'une liste précise d'étiquettes à écrire.
+    fn verifier_etiquettes_ecrites(node: &ast::NodePattern) -> Result<()> {
+        if node.label_expression.is_some() {
+            return Err(Error::Query(QueryError::new(
+                QueryErrorKind::Semantic,
+                "CREATE and MERGE require a conjunction of node labels",
+            )));
+        }
+        Ok(())
     }
 
     fn translate_merge_statement(&self, merge: &ast::MergeClause) -> Result<LogicalPlan> {
@@ -1916,6 +2012,7 @@ impl CypherTranslator {
             },
         };
 
+        Self::verifier_etiquettes_ecrites(node)?;
         let variable = node
             .variable
             .clone()
@@ -2005,6 +2102,7 @@ impl CypherTranslator {
         input: LogicalOperator,
         liees: &mut Liees,
     ) -> Result<(String, LogicalOperator)> {
+        Self::verifier_etiquettes_ecrites(bout)?;
         let decrit = !bout.labels.is_empty() || !bout.properties.is_empty();
         let variable = match &bout.variable {
             Some(variable) => variable.clone(),
@@ -2514,6 +2612,30 @@ impl CypherTranslator {
         Ok(plan)
     }
 
+    /// La variable de l'entité en cours n'est pas encore liée quand on calcule
+    /// ses propriétés. Les motifs précédents restent lisibles (#549), et une
+    /// variable locale de compréhension de liste peut porter le même nom.
+    fn proprietes_de_creation(
+        &self,
+        variable: Option<&str>,
+        proprietes: &[(String, ast::Expression)],
+        liees: &Liees,
+    ) -> Result<Vec<(String, LogicalExpression)>> {
+        let mut valeurs = self.translate_properties(proprietes)?;
+        if let Some(nom) = variable {
+            for (cle, valeur) in &mut valeurs {
+                let mut se_lit = false;
+                valeur.pour_chaque_nom(&mut |lu| se_lit |= lu == nom);
+                if se_lit {
+                    return liees.refuser(&format!(
+                        "cannot read '{nom}' while creating it. Use SET to assign '{nom}.{cle}' afterwards"
+                    ));
+                }
+            }
+        }
+        Ok(valeurs)
+    }
+
     /// Ajoute à `plan` l'écriture d'un motif de `CREATE`.
     fn translate_create_pattern(
         &self,
@@ -2540,6 +2662,9 @@ impl CypherTranslator {
                 repetee: rel.length.is_some(),
                 filtree: rel.where_clause.is_some(),
             })?;
+            let Some(edge_type) = rel.types.first().filter(|t| !t.is_empty()) else {
+                return liees.refuser("requires a relationship type");
+            };
             let arrivee = self.create_path_node(&rel.target, false, plan, liees)?;
 
             // Sens de l'arête : `(a)<-[:R]-(b)` crée b -> a. Sans ce choix,
@@ -2554,8 +2679,12 @@ impl CypherTranslator {
                 variable: rel.variable.clone(),
                 from_variable,
                 to_variable,
-                edge_type: (rel.types.first().cloned()).unwrap_or_else(|| "RELATED".to_string()),
-                properties: self.translate_properties(&rel.properties)?,
+                edge_type: edge_type.clone(),
+                properties: self.proprietes_de_creation(
+                    rel.variable.as_deref(),
+                    &rel.properties,
+                    liees,
+                )?,
                 input: Box::new(entree),
             });
             depart = arrivee;
@@ -2574,6 +2703,7 @@ impl CypherTranslator {
         plan: &mut LogicalOperator,
         liees: &mut Liees,
     ) -> Result<String> {
+        Self::verifier_etiquettes_ecrites(node)?;
         let decrit = !node.labels.is_empty() || !node.properties.is_empty();
         let variable = match &node.variable {
             Some(variable) if !decrit && !seul => return Ok(variable.clone()),
@@ -2586,7 +2716,11 @@ impl CypherTranslator {
         *plan = LogicalOperator::CreateNode(CreateNodeOp {
             variable: variable.clone(),
             labels: node.labels.clone(),
-            properties: self.translate_properties(&node.properties)?,
+            properties: self.proprietes_de_creation(
+                node.variable.as_deref(),
+                &node.properties,
+                liees,
+            )?,
             input: (!matches!(entree, LogicalOperator::Empty)).then(|| Box::new(entree)),
         });
         Ok(variable)
@@ -3177,7 +3311,7 @@ impl CypherTranslator {
         Some(partir_de_la_ligne(importees, &portee))
     }
 
-    /// Traduit un élément de `RETURN` ou de `WITH`.
+    /// Traduit un élément de `RETURN`, de `WITH` ou la liste d'un `UNWIND`.
     fn translate_projection(&self, expression: &ast::Expression) -> Result<LogicalExpression> {
         self.en_relevant(true, || self.translate_expression(expression))
     }
@@ -4739,6 +4873,7 @@ mod tests {
         let noeud = |variable: &str| ast::NodePattern {
             variable: Some(variable.to_string()),
             labels: vec!["P".to_string()],
+            label_expression: None,
             properties: Vec::new(),
             span: None,
         };

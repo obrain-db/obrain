@@ -6,6 +6,29 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### GQL : agrégats dans un `CASE`, `GROUP BY` sur un nom, listes de nœuds (#589)
+
+- **Corrigé, moteur** : un agrégat écrit dans un `CASE` (`CASE WHEN count(*) > 1
+  THEN … END`) rendait « fonction inconnue : count ». Une clé du groupe écrite
+  dans le même calcul qu'un agrégat (`n.g || ':' || count(*)`) se lit dans sa
+  colonne.
+- **Corrigé, moteur** : `HAVING count(*) > $m` rendait « Parameters not yet
+  supported in filters ». Le paramètre est posé dans la condition, et dans le
+  second argument d'un agrégat.
+- **Corrigé, moteur** : `RETURN n.g AS g, count(*) GROUP BY g`, la forme de la
+  norme, rendait « Undefined variable 'g' ».
+- **Corrigé, moteur** : `RETURN sum(e.w)` sur `-[e:T*1..2]->` rendait huit
+  colonnes, dont celles, internes, du chemin. Il n'en rend qu'une.
+- **Corrigé, moteur** : `[x IN l | x.id]`, où `l` vient de `collect(a)`, rendait
+  « l'identifiant 1 désigne à la fois un nœud et une arête ». Le plan dit à
+  l'évaluateur ce que sont les éléments de la liste, pour toutes les langues.
+- **Changement visible** : un agrégat pris sur une relation de longueur variable,
+  écrit à côté d'une clé de groupe ou d'un autre agrégat, ou dans un `WITH`, est
+  refusé par une erreur qui dit d'écrire `reduce(…)`. `RETURN sum(e.w), count(*)`
+  ne rendait que le compte et `WITH c, sum(e.w) AS s` rendait NULL, sans erreur ;
+  `RETURN c.id, sum(e.w)` rendait une erreur interne. Un agrégat dans un `CASE`
+  du `HAVING` n'est plus refusé.
+
 ### GQL : ce que le guide écrit se joue (#590)
 
 - **Corrigé, analyseur** : aucune contrainte ne se déclarait par GQL
@@ -47,6 +70,27 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   suffit à classer (`p.id = $id`, deux nœuds d'un motif, `p.id = ligne.id` après
   `UNWIND $lignes AS ligne`).
 
+### Une requête longue ne déborde plus la pile (#586)
+
+- **Corrigé, moteur** : un `OR` de 600 termes, un `CREATE` de 500 paires ou un
+  motif de 60 sauts demandaient plus que les 2 Mio de pile d'un fil de travail :
+  le processus s'arrêtait, sans erreur à rattraper. À l'entrée d'une requête,
+  son texte donne un majorant de ce que ses chaînes demandent ; si la pile qui
+  reste est plus courte, la requête se joue sur une pile neuve, rendue à la fin.
+  Sur un fil de 2 Mio passent maintenant un `OR` de 10 000 termes, 30 000
+  additions, 1 000 `WITH`, 150 sauts, 3 000 étapes Gremlin, et la requête de
+  l'issue. Les six langages sont couverts, par leurs treize points d'entrée.
+- **Corrigé, moteur** : un plan très profond gardé en cache se libère lui aussi
+  sur une pile à sa mesure, quand le cache est vidé, quand une requête courte
+  l'en fait sortir, et quand la base se ferme.
+- **Coût** : rien pour une requête de moins de 512 octets. Au-delà, une lecture
+  de son texte. Une requête qui change de pile paie 13 µs.
+- **Dépendance** : `stacker`, hors wasm32.
+- **Reste** : au-delà de 256 Mio de pile (environ 30 000 maillons), une requête
+  déborde comme avant. Sur wasm32, rien ne change. Une écriture qui s'empile sans
+  crochets et que `tests/pile_longue_586.rs` ne joue pas n'est pas comptée. La
+  planification d'un long motif reste plus que linéaire (14 s pour 300 sauts).
+
 ### Un long `CREATE` se planifie plus vite (#586)
 
 - **Plus rapide, moteur** : la barrière qui sépare une écriture de la lecture
@@ -54,8 +98,6 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   l'empreinte de tout le plan sous lui. Elle est calculée une fois par plan. Un
   `CREATE` de 2 000 nœuds et 2 000 relations écrit d'un bloc passe de 2,07 s à
   0,83 s ; à 4 000, de 9,82 s à 3,39 s.
-- **Non corrigé** : une requête très longue (un `OR` de 600 termes, un `CREATE`
-  de 500 paires) épuise toujours la pile de 2 Mio. Voir #586.
 
 ### Cypher : `CALL` et `LOAD CSV` gardent les variables d'avant (#587)
 
@@ -128,6 +170,30 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - **Corrigé, GQL** : `MATCH (a) CREATE (a)<-[:S]-(:V)` était refusé (« Undefined
   variable »).
 - Une base déjà remplie par cette forme garde ses mauvaises relations.
+
+### Reprise après une écriture interrompue de l'incidence des simplexes
+
+Le rejeu reconstruit les liens entre nœuds et simplexes si le CRC d'une
+page de cet index est invalide. Il vérifie d'abord les simplexes vivants,
+y compris ceux d'avant le checkpoint. Une interruption de la reconstruction
+laisse un témoin dans l'en-tête des postings jusqu'à la reprise suivante.
+Les contrôles d'intégrité du WAL restent inchangés.
+
+Une ouverture en lecture seule répare sa copie privée. Pour réparer le disque,
+il faut une ouverture exclusive. Si les données nécessaires sont incohérentes
+ou si la réparation échoue, l'ouverture renvoie `ReconstructionIncidence`.
+
+### Incidence des simplexes : un bloc chaîné n'est plus détaché (#627)
+
+- **Corrigé, substrat** : un arrêt brutal pouvait tomber après l'écriture d'un
+  posting dans un bloc neuf, et avant celle du répertoire. Le rejeu retrouvait
+  le posting et ne touchait à rien ; l'écriture suivante pour ce nœud écrasait
+  le lien vers ce bloc, et le simplexe n'était plus trouvé par ce membre, sans
+  erreur. Une écriture suit maintenant les liens jusqu'à la vraie queue de la
+  chaîne, et y écrit : le répertoire se remet d'accord à cette écriture.
+- **Changement visible** : un lien qui ne mène pas à un bloc alloué de la
+  chaîne (hors de ce qui est alloué, de travers, ou en boucle) est refusé par
+  une erreur, au lieu d'être écrasé.
 
 ### Import en lot des nœuds : carriers packés sur activation explicite (#181)
 
@@ -490,6 +556,15 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   garde compare à la réservation : l'étendue écrite n'est persistée nulle part.
   Un test en fixe la frontière, par identité et par contenu.
 
+### Cypher accepte les expressions d'étiquettes de nœuds (#588)
+
+`MATCH (n:Struct|Trait|Enum)` garde une ligne par nœud, même si plusieurs étiquettes
+conviennent. Dans un motif ou un `WHERE`, `!` précède `&`, qui précède `|`.
+Dans une compréhension, écrire `[n IN l WHERE n:(A|B) | n.v]` pour distinguer
+l'alternative du séparateur de projection. Les constructions manuelles du
+`NodePattern` Cypher en Rust doivent fournir `label_expression: None` pour une
+simple liste d'étiquettes.
+
 ### `shortestPath` suit son motif et rend son chemin (obrain#531)
 
 - **Corrigé, Cypher et GQL** : les bornes du motif comptent. `shortestPath((a)-[:R*1..2]->(b))`
@@ -507,6 +582,20 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - **Plus rapide** : la recherche s'arrête dès que ses deux côtés se touchent. À 20 000 nœuds
   et 80 000 relations, un chemin de 8 prend 0,5 à 0,7 ms, contre 35 à 56 ms. En GQL, deux
   bouts déjà liés ne sont plus cherchés parmi tous les nœuds.
+
+### Cypher accepte les chemins d'un seul nœud (#588)
+
+`MATCH p = (a:A)` lie maintenant `p` à un chemin de longueur zéro pour chaque
+nœud retenu. `nodes(p)` contient ce seul nœud et `relationships(p)` est vide.
+Si le motif d'un `OPTIONAL MATCH` ne trouve rien, le chemin reste nul.
+
+### Unicité des arêtes dans les longs motifs MATCH (#586)
+
+En Cypher et en GQL, les comparaisons entre arêtes d'un même motif sont
+regroupées en arbre équilibré à la traduction et après la poussée des
+filtres. Pour 160 sauts simples, les 12 720 paires sont toujours vérifiées
+avec 14 niveaux de `AND` au lieu de 12 719. La profondeur du plan lui-même
+dépend toujours du nombre de sauts.
 
 ### Un motif sans direction compte une boucle une fois (obrain#537)
 
@@ -535,6 +624,13 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - **Plus rapide** : les chemins s'énumèrent au fil de la lecture, un `LIMIT` arrête donc la
   recherche.
 
+### Gremlin regroupe les résultats de `group()` (#591)
+
+`group().by('g')` rend une carte de listes et `group().by('g').by(count())` une carte
+d'effectifs. Une entrée vide donne une carte vide. Les clés des cartes d'Obrain sont
+textuelles. Quand deux groupes distincts ont la même clé textuelle, `group()` et
+`groupCount()` signalent la collision pour éviter de perdre l'un des groupes.
+
 ### `DISTINCT` et le regroupement comparent une valeur par son contenu (obrain#542)
 
 - **Corrigé, Cypher et GQL** : `DISTINCT`, une clé de groupe, `count(DISTINCT …)` et
@@ -552,6 +648,15 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   qu'un nœud n'avait pas de relation (« expected Int64 (edge ID), found Null »). `DELETE`,
   `SET` et `REMOVE` passent maintenant la ligne dont la cible est NULL, et écrivent les
   autres.
+
+### SQL/PGQ regroupe les lignes de `GRAPH_TABLE` (#591)
+
+`GROUP BY` accepte les colonnes de la table, qualifiées ou non. Les agrégats de
+`COLUMNS` se calculent avant le filtre du `SELECT` extérieur. Ceux du `SELECT`
+se calculent après ce filtre et avant le tri, le décalage et la limite.
+Les constructions manuelles de `SelectStatement` doivent renseigner le nouveau champ
+`group_by` avec une liste vide en l'absence de clause. Dans l'arbre SQL/PGQ,
+`COUNT(*)` n'a plus d'argument. La variable `"*"` désigne la colonne de ce nom.
 
 ### `RETURN a, count(*)` rend un nœud (obrain#543)
 
@@ -627,6 +732,12 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - **Ajouté** : `ON CREATE SET` et `ON MATCH SET` acceptent les étiquettes et les cartes, comme
   `SET`.
 
+### Cypher valide les propriétés et le type des relations de `CREATE` (#588)
+
+La création d'une relation exige un type explicite. Une propriété qui lit le nœud ou
+la relation en cours de création est refusée avant toute écriture. Une entité déjà
+créée par un motif précédent reste lisible et un `MATCH` peut omettre le type.
+
 ### Un motif d'écriture s'écrit, ou il est refusé (obrain#557)
 
 - **Corrigé, Cypher et GQL** : `CREATE`, `INSERT` et `MERGE` refusent de décrire une variable
@@ -639,6 +750,13 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   Ils étaient ignorés.
 - **Ajouté** : un nœud sans étiquette s'écrit dans un chemin (`INSERT ({id: 1})-[:R]->()`). GQL
   le refusait, et Cypher refusait `()`.
+
+### GraphQL lit les variables de la requête (#591)
+
+Les arguments GraphQL sur le graphe de propriétés utilisent les paramètres de l'appel.
+Seule l'absence d'une valeur active la valeur par défaut. Une variable obligatoire absente
+ou nulle fait échouer la requête avant toute écriture. Deux appels paramétrés ne partagent
+plus un plan dont le filtre, le tri ou la pagination dépendent des valeurs fournies.
 
 ### Une requête à paramètres respecte les contraintes (obrain#559)
 
@@ -799,6 +917,14 @@ ligne *n* fois, une liste vide la faisait disparaître avec les écritures suiva
   textes, sauf ceux qui ont été réécrits depuis une lecture faussée.
 - **Ajouté** : les échappements `\uXXXX`, `\UXXXXXXXX`, `\b`, `\f` et `\'` de N-Triples se lisent.
 
+### SPARQL accepte `.5`, plusieurs conditions de `HAVING` et le tri dans `DESCRIBE` (#592)
+
+- Un nombre peut commencer par un point suivi d'un chiffre. Le point seul termine
+  toujours un triplet. Un exposant sans chiffre est refusé.
+- Un groupe doit remplir toutes les conditions écrites après `HAVING`.
+- Dans `DESCRIBE ?s WHERE { … } ORDER BY ?s LIMIT 1`, la limite porte sur les solutions
+  du motif. La description peut donc rendre plusieurs triplets pour la ressource retenue.
+
 ### SPARQL compare, trie, calcule et écrit de vrais termes (obrain#574)
 
 - **Corrigé** : une colonne ne gardait que le texte d'un terme. Un nombre se compare et se trie
@@ -809,7 +935,14 @@ ligne *n* fois, une liste vide la faisait disparaître avec les écritures suiva
   `OPTIONAL` lisent la ligne. Une variable sans valeur s'accorde avec toutes.
 - **Corrigé** : `CONSTRUCT` et `DESCRIBE` rendent des triplets, en trois colonnes `subject`,
   `predicate` et `object`. `DELETE WHERE` retire tous les triplets de son motif, et pas seulement
-  ceux du premier. `BASE` s'applique.
+  ceux du premier. `IRI` et `URI` appliquent le même `BASE` que les références entre
+  chevrons, même quand une variable donne le texte à résoudre.
+- Les comparaisons, `ORDER BY`, `MIN` et `MAX` distinguent deux `xsd:integer` voisins au-delà
+  de 64 bits. Ces entiers sortent en texte. Les quatre opérations arithmétiques sur ces
+  valeurs restent en double précision.
+- `STRSTARTS`, `STRENDS`, `CONTAINS`, `STRBEFORE` et `STRAFTER` exigent deux chaînes.
+  Si le motif porte une langue, la première chaîne doit porter la même. En cas d'erreur,
+  la variable du `SELECT` reste sans valeur.
 - **Changement visible, résultats** : un entier, un booléen, un double et une date sortent comme
   tels, et non plus en texte. Un décimal sort en double s'il y tient, sinon en texte. `7 / 2`
   vaut 3,5 et `SUM` d'entiers est un entier. Dans un tri, une variable sans valeur passe la
@@ -853,6 +986,12 @@ EXISTS { MATCH (a)-[:R]->(b) WHERE b.x = c.x }` ne trouvait rien, sans erreur.
   vaut 0, comme pour tout autre motif ; ils valaient NULL, et `NOT EXISTS` perdait la ligne.
 - **Changement visible** : une compréhension de motif ne passe plus deux fois par la même
   relation, comme un `MATCH` (#182).
+
+### Cypher déroule une compréhension de motif dans `UNWIND` (#588)
+
+`UNWIND [(a)-[:R]->(b)-[:R]->(c) | c.id] AS x` calcule la liste sur chaque
+ligne d'entrée, comme dans un `WITH`. Les valeurs répétées restent présentes
+et une liste vide ne produit aucune ligne.
 
 ### Le `WHERE` d'un `OPTIONAL MATCH` ne retire plus de lignes (obrain#509)
 
