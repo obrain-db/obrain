@@ -304,6 +304,12 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   « Standalone DELETE requires a preceding MATCH clause », comme en Cypher. Rien n'est
   supprimé. Pour vider une base : `MATCH (n) DETACH DELETE n`.
 
+### GQL — cible de `DELETE` ambiguë après `WITH` ou `NEXT`
+
+- Si deux colonnes portent le nom de la cible, le moteur refuse la suppression
+  avant toute écriture. Avec `RETURN id(b) AS x, a AS x NEXT DETACH DELETE x`,
+  il pouvait prendre l'identifiant de `b` pour celui de `a` et supprimer `b`.
+
 ### Écriture partagée : la MÊME entité depuis deux processus (MP-3b)
 
 - **Corrigé, substrat** : deux processus qui écrivaient le même nœud ou la
