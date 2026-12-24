@@ -379,65 +379,90 @@ pub(in crate::query::planner::lpg) fn colonnes_ecrites(plan: &Lo) -> Option<Vec<
 ///
 /// Une écriture peut la retirer, et les branches d'une union n'ont pas la même : on n'en dit rien.
 pub(in crate::query::planner::lpg) fn etiquette_sure(plan: &Lo, nom: &str) -> Option<String> {
-    etiquette_donnee(plan, nom).flatten()
+    ce_que_donne(plan, nom).etiquette()
 }
 
-/// La même, et si `plan` donne `nom` : `None` s'il ne le donne pas.
-///
-/// Les deux se lisent du même parcours. Chercher d'abord si la gauche d'un optionnel donne
-/// `nom`, puis redescendre y lire son étiquette, relisait à chaque niveau tout ce qui le précède
-/// (obrain#635).
-fn etiquette_donnee(plan: &Lo, nom: &str) -> Option<Option<String>> {
-    let dessous = |plan: &Lo| etiquette_donnee(plan, nom);
-    let sans_etiquette = || donne(plan, nom).then_some(None);
+/// Ce qu'un plan dit d'un nom.
+enum Donne {
+    /// Il ne le donne pas.
+    Rien,
+    /// Il le donne, et ne dit pas son étiquette.
+    Nu,
+    Etiquete(String),
+}
+
+impl Donne {
+    fn etiquette(self) -> Option<String> {
+        match self {
+            Self::Etiquete(etiquette) => Some(etiquette),
+            Self::Rien | Self::Nu => None,
+        }
+    }
+
+    /// `autre`, si celui-ci ne donne pas le nom.
+    fn ou(self, autre: impl FnOnce() -> Self) -> Self {
+        match self {
+            Self::Rien => autre(),
+            donne => donne,
+        }
+    }
+}
+
+/// Que dit `plan` de `nom` ? S'il le donne et son étiquette se lisent du même parcours. Chercher
+/// d'abord si la gauche d'un optionnel donne `nom`, puis redescendre y lire son étiquette,
+/// relisait à chaque niveau tout ce qui le précède (obrain#635).
+fn ce_que_donne(plan: &Lo, nom: &str) -> Donne {
+    let dessous = |plan: &Lo| ce_que_donne(plan, nom);
+    let si = |donne: bool| if donne { Donne::Nu } else { Donne::Rien };
+    let releve = || si(donne(plan, nom));
     match plan {
         Lo::NodeScan(scan) => {
-            let entree = scan.input.as_deref().and_then(dessous);
-            if scan.variable != nom {
-                return entree;
+            if let (true, Some(etiquette)) = (scan.variable == nom, &scan.label) {
+                return Donne::Etiquete(etiquette.clone());
             }
-            Some(scan.label.clone().or_else(|| entree.flatten()))
+            let entree = scan.input.as_deref().map_or(Donne::Rien, dessous);
+            entree.ou(|| si(scan.variable == nom))
         }
         Lo::Filter(filtre) => {
             let mut conjoints = Vec::new();
             Planner::decouper_conjoints(&filtre.predicate, &mut conjoints);
             match conjoints.iter().find_map(|c| etiquette(c, nom)) {
-                Some(ici) => Some(Some(ici)),
+                Some(ici) => Donne::Etiquete(ici),
                 None => dessous(&filtre.input),
             }
         }
-        Lo::Expand(saut) => {
-            let lie = saut.to_variable == nom
-                || saut.edge_variable.as_deref() == Some(nom)
-                || saut.path_alias.as_deref() == Some(nom);
-            dessous(&saut.input).or_else(|| lie.then_some(None))
-        }
+        Lo::Expand(saut) => dessous(&saut.input).ou(|| {
+            let lies = [&saut.edge_variable, &saut.path_alias];
+            si(saut.to_variable == nom || lies.iter().any(|lie| lie.as_deref() == Some(nom)))
+        }),
         Lo::Sort(tri) => dessous(&tri.input),
         Lo::Limit(limite) => dessous(&limite.input),
         Lo::Skip(saut) => dessous(&saut.input),
         Lo::Distinct(distinct) => dessous(&distinct.input),
-        Lo::Unwind(u) if u.variable != nom => dessous(&u.input).or_else(sans_etiquette),
+        Lo::Unwind(u) if u.variable != nom => dessous(&u.input).ou(releve),
         Lo::Aggregate(a) => {
             let cle = |e: &Ex| matches!(e, Ex::Variable(v) if v == nom);
             if a.group_by.iter().any(cle) {
                 dessous(&a.input)
             } else {
-                sans_etiquette()
+                releve()
             }
         }
-        Lo::Project(projet) => (source_de(projet, nom))
-            .and_then(|source| etiquette_donnee(&projet.input, source))
-            .or_else(sans_etiquette),
+        Lo::Project(projet) => match source_de(projet, nom) {
+            Some(source) => ce_que_donne(&projet.input, source).ou(releve),
+            None => releve(),
+        },
         // Un nœud de gauche reste, que l'optionnel lui trouve ou non son étiquette. Un nœud que
         // seul l'optionnel apporte est NULL s'il ne trouve rien, et NULL ne se joint à rien.
-        Lo::LeftJoin(j) => dessous(&j.left).or_else(|| dessous(&j.right)),
-        Lo::Join(j) if j.join_type == JoinType::Inner => {
-            match (dessous(&j.left), dessous(&j.right)) {
-                (None, None) => None,
-                (gauche, droite) => Some(gauche.flatten().or_else(|| droite.flatten())),
-            }
-        }
-        _ => sans_etiquette(),
+        Lo::LeftJoin(j) => dessous(&j.left).ou(|| dessous(&j.right)),
+        Lo::Join(j) if j.join_type == JoinType::Inner => match dessous(&j.left) {
+            Donne::Nu => match dessous(&j.right) {
+                Donne::Rien => Donne::Nu,
+                droite => droite,
+            },
+            gauche => gauche.ou(|| dessous(&j.right)),
+        },
+        _ => releve(),
     }
 }
 
