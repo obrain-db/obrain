@@ -575,7 +575,14 @@ ligne *n* fois, une liste vide la faisait disparaître avec les écritures suiva
   `OPTIONAL` lisent la ligne. Une variable sans valeur s'accorde avec toutes.
 - **Corrigé** : `CONSTRUCT` et `DESCRIBE` rendent des triplets, en trois colonnes `subject`,
   `predicate` et `object`. `DELETE WHERE` retire tous les triplets de son motif, et pas seulement
-  ceux du premier. `BASE` s'applique.
+  ceux du premier. `IRI` et `URI` appliquent le même `BASE` que les références entre
+  chevrons, même quand une variable donne le texte à résoudre.
+- Les comparaisons, `ORDER BY`, `MIN` et `MAX` distinguent deux `xsd:integer` voisins au-delà
+  de 64 bits. Ces entiers sortent en texte. Les quatre opérations arithmétiques sur ces
+  valeurs restent en double précision.
+- `STRSTARTS`, `STRENDS`, `CONTAINS`, `STRBEFORE` et `STRAFTER` exigent deux chaînes.
+  Si le motif porte une langue, la première chaîne doit porter la même. En cas d'erreur,
+  la variable du `SELECT` reste sans valeur.
 - **Changement visible, résultats** : un entier, un booléen, un double et une date sortent comme
   tels, et non plus en texte. Un décimal sort en double s'il y tient, sinon en texte. `7 / 2`
   vaut 3,5 et `SUM` d'entiers est un entier. Dans un tri, une variable sans valeur passe la
