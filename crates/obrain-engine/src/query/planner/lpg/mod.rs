@@ -1121,6 +1121,8 @@ impl Planner {
 
     /// Plans a `MapCollect` operator that collapses grouped rows into a single Map value.
     fn plan_map_collect(&self, mc: &MapCollectOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        use obrain_core::execution::operators::AggregateSemantics;
+
         let (child_op, child_columns) = self.plan_operator(&mc.input)?;
         let key_idx = child_columns
             .iter()
@@ -1140,9 +1142,20 @@ impl Planner {
                     mc.value_var, child_columns
                 ))
             })?;
-        let operator = Box::new(MapCollectOperator::new(child_op, key_idx, value_idx));
+        // Les clés de group() et groupCount() sont déjà distinctes. Si deux
+        // d'entre elles s'écrivent pareil (1 et "1"), la carte perdrait un groupe.
+        let groups = match mc.input.as_ref() {
+            LogicalOperator::Return(ret) => ret.input.as_ref(),
+            other => other,
+        };
+        let mut operator = MapCollectOperator::new(child_op, key_idx, value_idx);
+        if let LogicalOperator::Aggregate(agg) = groups
+            && agg.semantics == AggregateSemantics::TinkerPop
+        {
+            operator = operator.with_unique_keys();
+        }
         self.scalar_columns.borrow_mut().insert(mc.alias.clone());
-        Ok((operator, vec![mc.alias.clone()]))
+        Ok((Box::new(operator), vec![mc.alias.clone()]))
     }
 }
 

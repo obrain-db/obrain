@@ -316,6 +316,13 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - **Plus rapide** : les chemins s'énumèrent au fil de la lecture, un `LIMIT` arrête donc la
   recherche.
 
+### Gremlin regroupe les résultats de `group()` (#591)
+
+`group().by('g')` rend une carte de listes et `group().by('g').by(count())` une carte
+d'effectifs. Une entrée vide donne une carte vide. Les clés des cartes d'Obrain sont
+textuelles. Quand deux groupes distincts ont la même clé textuelle, `group()` et
+`groupCount()` signalent la collision pour éviter de perdre l'un des groupes.
+
 ### `DISTINCT` et le regroupement comparent une valeur par son contenu (obrain#542)
 
 - **Corrigé, Cypher et GQL** : `DISTINCT`, une clé de groupe, `count(DISTINCT …)` et
