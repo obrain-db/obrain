@@ -271,6 +271,15 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   d'un écrivain unitaire). Reste hors garantie : la même entité écrite par deux
   processus (voir `docs/LIMITES-v0.0.1.md`).
 
+### Cypher accepte les expressions d'étiquettes de nœuds (#588)
+
+`MATCH (n:Struct|Trait|Enum)` garde une ligne par nœud, même si plusieurs étiquettes
+conviennent. Dans un motif ou un `WHERE`, `!` précède `&`, qui précède `|`.
+Dans une compréhension, écrire `[n IN l WHERE n:(A|B) | n.v]` pour distinguer
+l'alternative du séparateur de projection. Les constructions manuelles du
+`NodePattern` Cypher en Rust doivent fournir `label_expression: None` pour une
+simple liste d'étiquettes.
+
 ### `shortestPath` suit son motif et rend son chemin (obrain#531)
 
 - **Corrigé, Cypher et GQL** : les bornes du motif comptent. `shortestPath((a)-[:R*1..2]->(b))`

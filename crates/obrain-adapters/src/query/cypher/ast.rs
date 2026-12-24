@@ -194,13 +194,79 @@ pub enum PathFunction {
     AllShortestPaths,
 }
 
+/// Expression d'étiquettes d'un nœud, comme `:(Struct|Trait)&!Externe`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LabelExpression {
+    /// Une étiquette.
+    Label(String),
+    /// Toutes ces conditions sont requises (`&` ou `:`).
+    Conjunction(Vec<Self>),
+    /// Au moins une condition est requise (`|`).
+    Disjunction(Vec<Self>),
+    /// La condition doit être fausse (`!`).
+    Negation(Box<Self>),
+}
+
+impl LabelExpression {
+    /// Le prédicat de `MATCH (n:A|B)` est celui de `WHERE n:A|B`.
+    #[must_use]
+    pub fn predicate(&self, base: &Expression) -> Expression {
+        // Une longue suite d'étiquettes donne un arbre de profondeur logarithmique.
+        fn combine(terms: &[LabelExpression], op: BinaryOp, base: &Expression) -> Expression {
+            match terms {
+                [] => Expression::Literal(Literal::Bool(op == BinaryOp::And)),
+                [term] => term.predicate(base),
+                _ => {
+                    let (left, right) = terms.split_at(terms.len() / 2);
+                    Expression::Binary {
+                        left: Box::new(combine(left, op, base)),
+                        op,
+                        right: Box::new(combine(right, op, base)),
+                    }
+                }
+            }
+        }
+
+        match self {
+            Self::Label(name) => Expression::FunctionCall {
+                name: "hasLabel".to_string(),
+                distinct: false,
+                args: vec![
+                    base.clone(),
+                    Expression::Literal(Literal::String(name.clone())),
+                ],
+            },
+            Self::Conjunction(terms) => combine(terms, BinaryOp::And, base),
+            Self::Disjunction(terms) => combine(terms, BinaryOp::Or, base),
+            Self::Negation(inner) => Expression::Unary {
+                op: UnaryOp::Not,
+                operand: Box::new(inner.predicate(base)),
+            },
+        }
+    }
+
+    /// Une conjonction positive garde le chemin d'accès par étiquette du moteur.
+    pub(super) fn plain_labels(&self, labels: &mut Vec<String>) -> bool {
+        match self {
+            Self::Label(name) => {
+                labels.push(name.clone());
+                true
+            }
+            Self::Conjunction(terms) => terms.iter().all(|term| term.plain_labels(labels)),
+            Self::Disjunction(_) | Self::Negation(_) => false,
+        }
+    }
+}
+
 /// A node pattern like (n:Person {name: 'Alix'}).
 #[derive(Debug, Clone)]
 pub struct NodePattern {
     /// Variable name (optional).
     pub variable: Option<String>,
-    /// Labels to match.
+    /// Étiquettes requises ensemble, pour `:A`, `:A:B` ou `:A&B`.
     pub labels: Vec<String>,
+    /// Prédicat complet en présence de `|` ou de `!`. Dans ce cas `labels` est vide.
+    pub label_expression: Option<LabelExpression>,
     /// Property map (literal properties for matching/creating).
     pub properties: Vec<(String, Expression)>,
     /// Source span.
