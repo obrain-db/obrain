@@ -6,6 +6,12 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Une requête très longue se prépare vite (#635)
+
+- **Corrigé, moteur** : la préparation croissait comme le cube de la longueur.
+  Un motif de 300 sauts passe de 11 s à 0,6 s, 600 `OPTIONAL MATCH` de 12,5 s à
+  0,5 s, 1 000 `LET` de 17 s à 0,3 s (base vide, machine à 2 cœurs).
+
 ### GQL : `LET` en tête, et sous-requête dans un `LET` (#636)
 
 - **Corrigé, GQL** : `LET x = 1 RETURN x` était une erreur de syntaxe. `LET`

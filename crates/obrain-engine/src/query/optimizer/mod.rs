@@ -22,8 +22,8 @@ pub use cost::{Cost, CostModel};
 pub use join_order::{BitSet, DPccp, JoinGraph, JoinGraphBuilder, JoinPlan};
 
 use crate::query::plan::{
-    BinaryOp, FilterOp, JoinCondition, JoinType, LogicalExpression, LogicalOperator, LogicalPlan,
-    MultiWayJoinOp, UnaryOp,
+    BinaryOp, ExpandOp, FilterOp, JoinCondition, JoinType, LogicalExpression, LogicalOperator,
+    LogicalPlan, MultiWayJoinOp, UnaryOp,
 };
 use crate::query::translators::common::{variable_porteuse, visible_variables};
 use crate::query::translators::sous_requetes::{lies_par_les_sous_requetes, noms_cites_par};
@@ -530,8 +530,11 @@ impl Optimizer {
         // First, recursively optimize children
         let op = self.reorder_joins_recursive(op);
 
-        // Then, if this is a join tree, try to optimize it
-        if let Some((relations, conditions)) = self.extract_join_tree(&op)
+        // Then, if this is a join tree, try to optimize it. Seule une jointure en est un :
+        // chercher sous chaque saut d'un motif copiait à chaque fois tout ce qui le précède
+        // (obrain#635).
+        if matches!(op, LogicalOperator::Join(_))
+            && let Some((relations, conditions)) = self.extract_join_tree(&op)
             && relations.len() >= 2
             && let Some(optimized) = self.optimize_join_order(&relations, &conditions)
         {
@@ -628,6 +631,8 @@ impl Optimizer {
         conditions: &mut Vec<JoinInfo>,
     ) -> bool {
         match op {
+            // L'ordre d'une jointure externe, ou d'une semi-jointure, compte.
+            LogicalOperator::Join(join) if join.join_type != JoinType::Inner => false,
             LogicalOperator::Join(join) => {
                 // Collect from both sides
                 let left_ok = self.collect_join_tree(&join.left, relations, conditions);
@@ -659,8 +664,16 @@ impl Optimizer {
                 true
             }
             LogicalOperator::Filter(filter) => {
-                // A filter on a base relation is still part of the join tree
-                self.collect_join_tree(&filter.input, relations, conditions)
+                // A filter on a base relation is part of it: the whole of it is the relation.
+                // Seule son entrée l'était, et le prédicat aurait disparu du plan rebâti.
+                let variable = match &*filter.input {
+                    LogicalOperator::NodeScan(scan) => &scan.variable,
+                    LogicalOperator::EdgeScan(scan) => &scan.variable,
+                    LogicalOperator::Expand(expand) => &expand.to_variable,
+                    _ => return false,
+                };
+                relations.push((variable.clone(), op.clone()));
+                true
             }
             LogicalOperator::Expand(expand) => {
                 // Expand is a special case - it's like a join with the adjacency
@@ -882,18 +895,9 @@ impl Optimizer {
 
             // Can push through Expand if predicate doesn't use variables introduced by this expand
             LogicalOperator::Expand(mut expand) => {
-                // Variables introduced by this expand are:
-                // - The target variable (to_variable)
-                // - The edge variable (if any)
-                // - The path alias (if any)
-                let mut introduced_vars = vec![&expand.to_variable];
-                if let Some(ref edge_var) = expand.edge_variable {
-                    introduced_vars.push(edge_var);
-                }
-                if let Some(ref path_alias) = expand.path_alias {
-                    introduced_vars.push(path_alias);
-                }
-
+                // Variables introduced by an expand are its target, its edge variable and
+                // its path alias.
+                //
                 // ── CONJOINT PAR CONJOINT, ET NON « TOUT OU RIEN » (2026-09-13) ──
                 //
                 // DÉFAUT MESURÉ, corpus réel des requêtes MCP. La règle rendait
@@ -912,37 +916,62 @@ impl Optimizer {
                 // sous l'expansion (critère IDENTIQUE, `collect_variables`, qu'on
                 // sait couvrir toutes les formes de l'énumération), le reste est
                 // recomposé en `AND` au-dessus. Rien n'est retiré du prédicat.
-                let mut dessous: Vec<LogicalExpression> = Vec::new();
-                let mut dessus: Vec<LogicalExpression> = Vec::new();
-                for conjoint in Self::conjonctions(&predicate) {
-                    let vars = self.extract_variables(&conjoint);
-                    if vars.iter().any(|v| introduced_vars.contains(&v)) {
-                        dessus.push(conjoint);
-                    } else {
-                        dessous.push(conjoint);
-                    }
-                }
-                if dessous.is_empty() {
-                    // Rien de poussable : comportement inchangé, au bit près.
-                    LogicalOperator::Filter(FilterOp {
-                        predicate,
-                        pushdown_hint: None,
-                        input: Box::new(LogicalOperator::Expand(expand)),
+                //
+                // Une chaîne d'expansions se descend d'un trait : les conjoints et leurs
+                // variables ne se relèvent qu'une fois. Un motif de cent sauts en a cinq
+                // mille (deux relations y diffèrent toujours), et les recomposer à chaque
+                // saut coûtait le cube de sa longueur (obrain#635).
+                let conjoints = Self::conjonctions(&predicate);
+                let mut a_placer: Vec<(LogicalExpression, HashSet<String>)> = conjoints
+                    .into_iter()
+                    .map(|conjoint| {
+                        let vars = self.extract_variables(&conjoint);
+                        (conjoint, vars)
                     })
-                } else {
-                    // Ne pas garder tous les anciens arbres pendant la récursion.
-                    drop(predicate);
-                    let a_pousser = LogicalExpression::conjonction(dessous).expect("non vide");
-                    expand.input = Box::new(self.try_push_filter_into(a_pousser, *expand.input));
-                    match LogicalExpression::conjonction(dessus) {
-                        Some(reste) => LogicalOperator::Filter(FilterOp {
-                            predicate: reste,
+                    .collect();
+                // Ne pas garder tous les anciens arbres pendant la récursion.
+                drop(predicate);
+                let composer = |conjoints: Vec<(LogicalExpression, HashSet<String>)>| {
+                    LogicalExpression::conjonction(conjoints.into_iter().map(|(c, _)| c).collect())
+                };
+                // Les expansions traversées, chacune avec ce qui reste au-dessus d'elle.
+                let mut traversees: Vec<(ExpandOp, Option<LogicalExpression>)> = Vec::new();
+                let mut plan = loop {
+                    let introduite = |nom: &String| {
+                        *nom == expand.to_variable
+                            || expand.edge_variable.as_ref() == Some(nom)
+                            || expand.path_alias.as_ref() == Some(nom)
+                    };
+                    let (dessus, dessous): (Vec<_>, Vec<_>) =
+                        (a_placer.into_iter()).partition(|(_, vars)| vars.iter().any(introduite));
+                    let entree = std::mem::replace(&mut *expand.input, LogicalOperator::Empty);
+                    let descend = !dessous.is_empty();
+                    traversees.push((expand, composer(dessus)));
+                    match entree {
+                        LogicalOperator::Expand(suivante) if descend => {
+                            expand = suivante;
+                            a_placer = dessous;
+                        }
+                        entree => {
+                            break match composer(dessous) {
+                                Some(a_pousser) => self.try_push_filter_into(a_pousser, entree),
+                                None => entree,
+                            };
+                        }
+                    }
+                };
+                while let Some((mut expand, reste)) = traversees.pop() {
+                    *expand.input = plan;
+                    plan = LogicalOperator::Expand(expand);
+                    if let Some(predicate) = reste {
+                        plan = LogicalOperator::Filter(FilterOp {
+                            predicate,
                             pushdown_hint: None,
-                            input: Box::new(LogicalOperator::Expand(expand)),
-                        }),
-                        None => LogicalOperator::Expand(expand),
+                            input: Box::new(plan),
+                        });
                     }
                 }
+                plan
             }
 
             // Un plus court chemin n'ajoute à sa ligne que le chemin : ce qui ne lit pas le chemin
@@ -2720,6 +2749,61 @@ mod tests_filtres_empiles {
             path_mode: PathMode::Walk,
             backwards: false,
         })
+    }
+
+    /// Chaque conjoint s'arrête juste au-dessus du saut qui lie sa dernière variable, où que la
+    /// descente ait commencé (obrain#635).
+    #[test]
+    fn un_filtre_descend_une_chaine_de_sauts_conjoint_par_conjoint() {
+        let chaine = expand(
+            "c",
+            "d",
+            1,
+            1,
+            expand(
+                "b",
+                "c",
+                1,
+                1,
+                expand("a", "b", 1, 1, scan("a", None, None)),
+            ),
+        );
+        let egal = |g: &str, d: &str| bin(prop(g, "x"), BinaryOp::Ne, prop(d, "x"));
+        let predicat = et(
+            et(egal("a", "d"), egal("a", "b")),
+            et(egal("b", "c"), bin(prop("a", "x"), BinaryOp::Eq, lit("v"))),
+        );
+        let plan = Optimizer::new().push_filters_down(filtre(predicat, chaine));
+        assert_eq!(
+            forme(&plan),
+            "Filter[a,d] > Expand[c->d] > Filter[b,c] > Expand[b->c] > Filter[a,b] > \
+             Expand[a->b] > Filter[a] > NodeScan[a]"
+        );
+    }
+
+    /// Rebâtir un arbre de jointures garde le prédicat de chaque relation, et ne touche pas à une
+    /// jointure externe.
+    #[test]
+    fn reordonner_des_jointures_ne_perd_ni_filtre_ni_type() {
+        let joindre = |join_type| {
+            LogicalOperator::Join(JoinOp {
+                left: Box::new(filtre(
+                    bin(prop("a", "x"), BinaryOp::Eq, lit("v")),
+                    scan("a", None, None),
+                )),
+                right: Box::new(scan("b", None, None)),
+                join_type,
+                conditions: vec![JoinCondition {
+                    left: var("a"),
+                    right: var("b"),
+                }],
+            })
+        };
+        let interne = Optimizer::new().reorder_joins(joindre(JoinType::Inner));
+        assert!(forme(&interne).contains("Filter[a]"), "{interne:?}");
+        let externe = joindre(JoinType::Left);
+        let rendue = Optimizer::new().reorder_joins(externe.clone());
+        assert_eq!(format!("{rendue:?}"), format!("{externe:?}"));
     }
 
     /// Forme compacte : `Filter[vars triées]`, `Expand[de->vers]`, …
