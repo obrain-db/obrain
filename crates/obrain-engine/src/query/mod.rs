@@ -16,6 +16,7 @@ pub mod binder;
 pub mod cache;
 pub mod executor;
 pub mod optimizer;
+pub(crate) mod pile;
 pub mod plan;
 // Le traducteur SPARQL et le planificateur RDF n'en lisent chacun qu'une partie.
 #[cfg(any(feature = "rdf", feature = "sparql"))]

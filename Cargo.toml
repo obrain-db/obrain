@@ -68,6 +68,7 @@ arcstr = { version = "1", features = ["serde"] }
 
 # Memory & I/O
 memmap2 = "0.9"
+stacker = "0.1"
 bytemuck = { version = "1", features = ["derive"] }
 bytes = "1"
 byteorder = "1"

@@ -109,6 +109,14 @@ impl Session {
     /// Returns an error if the query fails to parse or execute.
     #[cfg(feature = "graphql")]
     pub fn execute_graphql_rdf(&self, query: &str) -> Result<QueryResult> {
+        // Une requête longue se joue sur une pile à sa mesure (obrain#586).
+        crate::query::pile::a_la_mesure(query, crate::query::pile::Ecriture::Clauses, || {
+            self.execute_graphql_rdf_sur_place(query)
+        })
+    }
+
+    #[cfg(feature = "graphql")]
+    fn execute_graphql_rdf_sur_place(&self, query: &str) -> Result<QueryResult> {
         use crate::query::{
             Executor, optimizer::Optimizer, planner::rdf::RdfPlanner, translators::graphql_rdf,
         };
@@ -159,6 +167,18 @@ impl Session {
         query: &str,
         params: std::collections::HashMap<String, Value>,
     ) -> Result<QueryResult> {
+        // Une requête longue se joue sur une pile à sa mesure (obrain#586).
+        crate::query::pile::a_la_mesure(query, crate::query::pile::Ecriture::Clauses, || {
+            self.execute_graphql_rdf_with_params_sur_place(query, params)
+        })
+    }
+
+    #[cfg(feature = "graphql")]
+    fn execute_graphql_rdf_with_params_sur_place(
+        &self,
+        query: &str,
+        params: std::collections::HashMap<String, Value>,
+    ) -> Result<QueryResult> {
         use crate::query::processor::QueryLanguage;
 
         #[cfg(all(feature = "metrics", not(target_arch = "wasm32")))]
@@ -193,6 +213,14 @@ impl Session {
     /// Returns an error if the query fails to parse or execute.
     #[cfg(feature = "sparql")]
     pub fn execute_sparql(&self, query: &str) -> Result<QueryResult> {
+        // Une requête longue se joue sur une pile à sa mesure (obrain#586).
+        crate::query::pile::a_la_mesure(query, crate::query::pile::Ecriture::Triplets, || {
+            self.execute_sparql_sur_place(query)
+        })
+    }
+
+    #[cfg(feature = "sparql")]
+    fn execute_sparql_sur_place(&self, query: &str) -> Result<QueryResult> {
         use crate::query::{
             Executor, optimizer::Optimizer, planner::rdf::RdfPlanner, translators::sparql,
         };
@@ -249,6 +277,18 @@ impl Session {
     /// one of its variables.
     #[cfg(feature = "sparql")]
     pub fn execute_sparql_with_params(
+        &self,
+        query: &str,
+        params: std::collections::HashMap<String, Value>,
+    ) -> Result<QueryResult> {
+        // Une requête longue se joue sur une pile à sa mesure (obrain#586).
+        crate::query::pile::a_la_mesure(query, crate::query::pile::Ecriture::Triplets, || {
+            self.execute_sparql_with_params_sur_place(query, params)
+        })
+    }
+
+    #[cfg(feature = "sparql")]
+    fn execute_sparql_with_params_sur_place(
         &self,
         query: &str,
         params: std::collections::HashMap<String, Value>,
