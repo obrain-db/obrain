@@ -564,8 +564,23 @@ impl Binder {
             | LogicalOperator::LoadGraph(_)
             | LogicalOperator::CopyGraph(_)
             | LogicalOperator::MoveGraph(_)
-            | LogicalOperator::AddGraph(_)
-            | LogicalOperator::HorizontalAggregate(_) => Ok(()),
+            | LogicalOperator::AddGraph(_) => Ok(()),
+            // L'agrégat pris sur la liste d'un chemin ne liait ni son entrée ni sa colonne : la
+            // projection qui le suit ne connaissait aucune variable (`RETURN c.id, sum(e.w)` :
+            // « Undefined variable 'c' », obrain#589).
+            LogicalOperator::HorizontalAggregate(agregat) => {
+                self.bind_operator(&agregat.input)?;
+                self.context.add_variable(
+                    agregat.alias.clone(),
+                    VariableInfo {
+                        name: agregat.alias.clone(),
+                        data_type: LogicalType::Any,
+                        is_node: false,
+                        is_edge: false,
+                    },
+                );
+                Ok(())
+            }
             LogicalOperator::MapCollect(mc) => {
                 self.bind_operator(&mc.input)?;
                 self.context.add_variable(
@@ -2997,7 +3012,7 @@ mod tests_couverture_binder {
     }
 
     #[test]
-    fn operateurs_de_graphe_et_agregat_horizontal_ne_lient_rien() {
+    fn operateurs_de_graphe_ne_lient_rien_et_agregat_horizontal_lie_sa_colonne() {
         let vide = contexte(LogicalOperator::ClearGraph(ClearGraphOp {
             graph: None,
             silent: true,
@@ -3011,7 +3026,7 @@ mod tests_couverture_binder {
             },
         ));
         assert!(vide.is_empty());
-        let vide = contexte(LogicalOperator::HorizontalAggregate(
+        let lie = contexte(LogicalOperator::HorizontalAggregate(
             HorizontalAggregateOp {
                 list_column: "l".into(),
                 entity_kind: EntityKind::Node,
@@ -3022,10 +3037,9 @@ mod tests_couverture_binder {
                 input: boxed_scan("n"),
             },
         ));
-        assert!(
-            vide.is_empty(),
-            "l'agrégat horizontal ne lie même pas son entrée"
-        );
+        // Son entrée et sa colonne : la projection qui le suit les lit (obrain#589).
+        assert!(lie.get("n").is_some(), "l'entrée est liée");
+        assert_eq!(lie.get("a").unwrap().data_type, LogicalType::Any);
     }
 
     // --- bind_expand : variables d'arête et de chemin ---
