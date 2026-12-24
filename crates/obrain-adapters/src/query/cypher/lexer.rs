@@ -151,6 +151,10 @@ pub enum TokenKind {
     DotDot,
     /// |
     Pipe,
+    /// Label conjunction (`&`).
+    Ampersand,
+    /// Label negation (`!`).
+    Exclamation,
     /// $
     Dollar,
 
@@ -251,6 +255,8 @@ impl<'a> Lexer<'a> {
             ';' => TokenKind::Semicolon,
             ',' => TokenKind::Comma,
             '|' => TokenKind::Pipe,
+            '&' => TokenKind::Ampersand,
+            '!' => TokenKind::Exclamation,
             '$' => TokenKind::Dollar,
             '^' => TokenKind::Caret,
             '%' => TokenKind::Percent,

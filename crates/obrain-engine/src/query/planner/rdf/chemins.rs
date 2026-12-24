@@ -9,13 +9,15 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use obrain_common::types::{LogicalType, TransactionId, Value};
-use obrain_common::utils::hash::{FxHashMap, FxHashSet};
+use obrain_common::utils::cancel::{self, Cancelled};
+use obrain_common::utils::hash::FxHashSet;
 use obrain_core::execution::DataChunk;
 use obrain_core::execution::operators::{Operator, OperatorError};
 use obrain_core::graph::rdf::{RdfStore, Term, Triple, TriplePattern};
 
-use super::term_to_string;
+use super::termes::{en_terme, en_valeur};
 use crate::query::plan::RdfPath;
+use crate::query::rdf_valeur;
 
 /// Un bout du chemin.
 pub(super) enum Bout {
@@ -38,13 +40,6 @@ struct Graphe {
     store: Arc<RdfStore>,
     transaction: Option<TransactionId>,
 }
-
-/// Les termes d'un graphe que le texte d'une colonne peut désigner.
-///
-/// Une colonne RDF ne garde que le texte d'un terme. Un IRI et un nœud anonyme s'en déduisent ;
-/// un littéral a pu perdre son type ou sa langue, et se cherche parmi ceux du graphe.
-#[derive(Default)]
-struct Litteraux(Option<FxHashMap<String, Vec<Term>>>);
 
 /// Le chemin entre deux bouts, pour chaque ligne d'entrée.
 pub(super) struct PathScanOperator {
@@ -72,7 +67,6 @@ pub(super) struct Etat {
     a_suivre: VecDeque<Depart>,
     /// Le dernier départ suivi. Des lignes qui se suivent partent souvent du même nœud.
     dernier: Option<(Suivi, Arc<Vec<Term>>)>,
-    litteraux: FxHashMap<Option<String>, Litteraux>,
 }
 
 #[derive(Clone)]
@@ -91,16 +85,9 @@ struct Suivi {
     a_rebours: bool,
 }
 
-/// Ce que l'on sait d'un bout : le terme, ou le texte qu'une colonne en a gardé.
-#[derive(Clone)]
-enum Connu {
-    Terme(Term),
-    Texte(String),
-}
-
 #[derive(Clone)]
 enum Arrivee {
-    Connue(Connu),
+    Connue(Term),
     /// Le nœud de départ : `?x p+ ?x`.
     Depart,
     Libre,
@@ -140,12 +127,9 @@ impl PathScanOperator {
             Graphes::Defaut => vec![None],
             Graphes::Nomme(nom) => vec![Some(nom.clone())],
             Graphes::Tous(colonne) => {
-                let voulu = match &ligne[*colonne] {
-                    Value::Null => None,
-                    valeur => Some(texte(valeur)),
-                };
+                let voulu = en_terme(&ligne[*colonne]);
                 let mut noms = self.store.graph_names();
-                noms.retain(|nom| voulu.as_ref().is_none_or(|voulu| voulu == nom));
+                noms.retain(|nom| voulu.as_ref().is_none_or(|v| *v == Term::iri(nom.as_str())));
                 noms.sort_unstable();
                 noms.into_iter().map(Some).collect()
             }
@@ -157,24 +141,21 @@ impl PathScanOperator {
             };
             let mut ligne = ligne.to_vec();
             if let (Graphes::Tous(colonne), Some(nom)) = (&self.graphes, &nom) {
-                ligne[*colonne] = Value::from(nom.as_str());
+                ligne[*colonne] = rdf_valeur::iri(nom);
             }
             let connu = |bout: &Bout| match bout {
-                Bout::Fixe(terme) => Some(Connu::Terme(terme.clone())),
-                Bout::Variable(colonne) => match &ligne[*colonne] {
-                    Value::Null => None,
-                    valeur => Some(Connu::Texte(texte(valeur))),
-                },
+                Bout::Fixe(terme) => Some(terme.clone()),
+                Bout::Variable(colonne) => en_terme(&ligne[*colonne]),
             };
             let (sujet, objet) = (connu(&self.sujet), connu(&self.objet));
             // On part du bout que l'on connaît ; sinon, de chaque nœud qui peut commencer.
             let (departs, a_rebours, arrivee) = match (sujet, objet) {
                 (Some(sujet), objet) => (
-                    self.termes(&nom, &graphe, sujet),
+                    vec![sujet],
                     false,
                     objet.map_or(Arrivee::Libre, Arrivee::Connue),
                 ),
-                (None, Some(objet)) => (self.termes(&nom, &graphe, objet), true, Arrivee::Libre),
+                (None, Some(objet)) => (vec![objet], true, Arrivee::Libre),
                 (None, None) => {
                     let arrivee = if self.meme_variable() {
                         Arrivee::Depart
@@ -215,54 +196,18 @@ impl PathScanOperator {
         matches!((&self.sujet, &self.objet), (Bout::Variable(x), Bout::Variable(y)) if x == y)
     }
 
-    /// Les termes du graphe que désigne un bout connu.
-    fn termes(&mut self, nom: &Option<String>, graphe: &Graphe, bout: Connu) -> Vec<Term> {
-        let texte = match bout {
-            Connu::Terme(terme) => return vec![terme],
-            Connu::Texte(texte) => texte,
-        };
-        let noeud = match texte.strip_prefix("_:") {
-            Some(id) => Term::blank(id),
-            None => Term::iri(texte.as_str()),
-        };
-        if !(graphe.trouver(Some(&noeud), None, None)).is_empty()
-            || !(graphe.trouver(None, None, Some(&noeud))).is_empty()
-        {
-            return vec![noeud];
-        }
-        let litteraux = self.etat.litteraux.entry(nom.clone()).or_default();
-        let par_texte = litteraux.0.get_or_insert_with(|| {
-            let mut par_texte = FxHashMap::<String, Vec<Term>>::default();
-            let triplets = graphe.trouver(None, None, None);
-            for terme in distincts(triplets.iter().map(|t| t.object().clone())) {
-                if matches!(terme, Term::Literal(_)) {
-                    par_texte
-                        .entry(term_to_string(&terme))
-                        .or_default()
-                        .push(terme);
-                }
-            }
-            par_texte
-        });
-        // Inconnu du graphe, un nœud n'y mène qu'à lui-même, par un chemin de longueur zéro.
-        par_texte
-            .get(&texte)
-            .cloned()
-            .unwrap_or_else(|| vec![noeud])
-    }
-
-    fn atteints(&mut self, suivi: &Suivi) -> Arc<Vec<Term>> {
+    fn atteints(&mut self, suivi: &Suivi) -> Result<Arc<Vec<Term>>, Cancelled> {
         if let Some((dernier, atteints)) = &self.etat.dernier
             && dernier == suivi
         {
-            return Arc::clone(atteints);
+            return Ok(Arc::clone(atteints));
         }
-        let graphe = self.graphe(suivi.graphe.as_deref());
-        let atteints = Arc::new(graphe.map_or_else(Vec::new, |graphe| {
-            graphe.atteints(&self.chemin, &suivi.noeud, suivi.a_rebours)
-        }));
+        let atteints = Arc::new(match self.graphe(suivi.graphe.as_deref()) {
+            Some(graphe) => graphe.atteints(&self.chemin, &suivi.noeud, suivi.a_rebours)?,
+            None => Vec::new(),
+        });
         self.etat.dernier = Some((suivi.clone(), Arc::clone(&atteints)));
-        atteints
+        Ok(atteints)
     }
 }
 
@@ -278,7 +223,7 @@ impl Operator for PathScanOperator {
                 }
                 break;
             };
-            let atteints = self.atteints(&depart.suivi);
+            let atteints = self.atteints(&depart.suivi)?;
             let mut ligne = depart.ligne;
             let (de, vers) = if depart.suivi.a_rebours {
                 (&self.objet, &self.sujet)
@@ -290,8 +235,7 @@ impl Operator for PathScanOperator {
                 let convient = match &depart.arrivee {
                     Arrivee::Libre => true,
                     Arrivee::Depart => *terme == depart.suivi.noeud,
-                    Arrivee::Connue(Connu::Terme(voulu)) => terme == voulu,
-                    Arrivee::Connue(Connu::Texte(voulu)) => term_to_string(terme) == *voulu,
+                    Arrivee::Connue(voulu) => terme == voulu,
                 };
                 if !convient {
                     continue;
@@ -332,16 +276,8 @@ fn lier(ligne: &mut [Value], bout: &Bout, terme: &Term) -> Option<usize> {
     if !ligne[*colonne].is_null() {
         return None;
     }
-    ligne[*colonne] = Value::from(term_to_string(terme));
+    ligne[*colonne] = en_valeur(terme);
     Some(*colonne)
-}
-
-/// Le texte d'une valeur, tel que les colonnes RDF le comparent.
-fn texte(valeur: &Value) -> String {
-    match valeur {
-        Value::String(texte) => texte.to_string(),
-        autre => autre.to_string(),
-    }
 }
 
 /// Chaque terme une fois, dans l'ordre de sa première venue.
@@ -403,7 +339,15 @@ impl Graphe {
 
     /// Les nœuds que `chemin` atteint depuis `depart`, chacun une fois. `a_rebours` : ceux d'où
     /// il mène à `depart`.
-    fn atteints(&self, chemin: &RdfPath, depart: &Term, a_rebours: bool) -> Vec<Term> {
+    ///
+    /// Un parcours peut visiter tout le graphe : chaque nœud suivi est l'occasion de s'arrêter.
+    fn atteints(
+        &self,
+        chemin: &RdfPath,
+        depart: &Term,
+        a_rebours: bool,
+    ) -> Result<Vec<Term>, Cancelled> {
+        cancel::check()?;
         let voisins = |predicat: Option<&str>, a_rebours: bool| {
             if a_rebours {
                 self.trouver(None, predicat, Some(depart))
@@ -411,32 +355,37 @@ impl Graphe {
                 self.trouver(Some(depart), predicat, None)
             }
         };
-        match chemin {
+        Ok(match chemin {
             RdfPath::Predicate(predicat) => {
                 let triplets = voisins(Some(predicat), a_rebours);
                 distincts(triplets.iter().map(|t| bout_atteint(t, a_rebours)))
             }
-            RdfPath::Inverse(chemin) => self.atteints(chemin, depart, !a_rebours),
+            RdfPath::Inverse(chemin) => self.atteints(chemin, depart, !a_rebours)?,
             RdfPath::Sequence(etapes) => {
                 let mut noeuds = vec![depart.clone()];
                 for i in 0..etapes.len() {
                     let etape = &etapes[if a_rebours { etapes.len() - 1 - i } else { i }];
-                    noeuds = distincts(
-                        (noeuds.iter()).flat_map(|noeud| self.atteints(etape, noeud, a_rebours)),
-                    );
+                    noeuds = self.nouveaux(etape, &noeuds, a_rebours, &mut FxHashSet::default())?;
                 }
                 noeuds
             }
             RdfPath::Alternative(choix) => {
-                distincts((choix.iter()).flat_map(|un| self.atteints(un, depart, a_rebours)))
+                let mut vus = FxHashSet::default();
+                let mut atteints = Vec::new();
+                for un in choix {
+                    let depart = std::slice::from_ref(depart);
+                    atteints.extend(self.nouveaux(un, depart, a_rebours, &mut vus)?);
+                }
+                atteints
             }
             RdfPath::Negated { forward, inverse } => {
                 let sauf = |exclus: &Option<Vec<String>>, a_rebours: bool| -> Vec<Term> {
                     let Some(exclus) = exclus else {
                         return Vec::new();
                     };
+                    let est_exclu = |predicat: &Term| matches!(predicat, Term::Iri(iri) if exclus.iter().any(|e| e == iri.as_str()));
                     (voisins(None, a_rebours).iter())
-                        .filter(|t| !exclus.contains(&term_to_string(t.predicate())))
+                        .filter(|t| !est_exclu(t.predicate()))
                         .map(|t| bout_atteint(t, a_rebours))
                         .collect()
                 };
@@ -451,18 +400,31 @@ impl Graphe {
                 }
                 let mut front = vec![depart.clone()];
                 loop {
-                    let suivants: Vec<Term> = (front.iter())
-                        .flat_map(|noeud| self.atteints(path, noeud, a_rebours))
-                        .filter(|noeud| vus.insert(noeud.clone()))
-                        .collect();
+                    let suivants = self.nouveaux(path, &front, a_rebours, &mut vus)?;
                     atteints.extend(suivants.iter().cloned());
                     if !*many || suivants.is_empty() {
-                        return atteints;
+                        break atteints;
                     }
                     front = suivants;
                 }
             }
+        })
+    }
+
+    /// Ce que `chemin` atteint depuis ces nœuds, et que `vus` n'avait pas.
+    fn nouveaux(
+        &self,
+        chemin: &RdfPath,
+        noeuds: &[Term],
+        a_rebours: bool,
+        vus: &mut FxHashSet<Term>,
+    ) -> Result<Vec<Term>, Cancelled> {
+        let mut nouveaux = Vec::new();
+        for noeud in noeuds {
+            let atteints = self.atteints(chemin, noeud, a_rebours)?;
+            nouveaux.extend((atteints.into_iter()).filter(|terme| vus.insert(terme.clone())));
         }
+        Ok(nouveaux)
     }
 }
 

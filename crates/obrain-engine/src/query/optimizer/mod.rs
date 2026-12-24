@@ -30,6 +30,10 @@ use crate::query::translators::sous_requetes::{lies_par_les_sous_requetes, noms_
 use obrain_common::utils::error::Result;
 use std::collections::HashSet;
 
+/// Celles qui ne tirent rien au sort, et rendent NULL plutôt que d'échouer : un filtre qui n'en
+/// appelle pas d'autre peut changer de place.
+const FONCTIONS_SURES: [&str; 4] = ["coalesce", "hasLabel", "id", "type"];
+
 /// Information about a join condition for join reordering.
 #[derive(Debug, Clone)]
 struct JoinInfo {
@@ -1216,16 +1220,19 @@ impl Optimizer {
     /// évitée. Liste BLANCHE, volontairement étroite :
     /// - pas d'arithmétique (`/ 0`, débordement d'`i64` refusent la requête :
     ///   `WHERE x <> 0 WITH x WHERE 10 / x > 1` doit rester gardé) ;
-    /// - fonctions : `coalesce` seule (`rand()`, `timestamp()`… exclues) ;
+    /// - fonctions : celles de [`FONCTIONS_SURES`] (`rand()`, `timestamp()`… exclues) ;
     /// - ni sous-requête, ni compréhension, ni `reduce` (variables que
     ///   `collect_variables` ne voit pas toutes).
-    fn conjoint_deplacable(expr: &LogicalExpression) -> bool {
+    pub(crate) fn conjoint_deplacable(expr: &LogicalExpression) -> bool {
+        let sans_risque = Self::conjoint_deplacable;
         match expr {
             LogicalExpression::Variable(_)
             | LogicalExpression::Property { .. }
             | LogicalExpression::Literal(_)
             | LogicalExpression::Parameter(_)
-            | LogicalExpression::Labels(_) => true,
+            | LogicalExpression::Labels(_)
+            | LogicalExpression::Id(_)
+            | LogicalExpression::Type(_) => true,
             LogicalExpression::Binary { left, op, right } => {
                 matches!(
                     op,
@@ -1244,12 +1251,12 @@ impl Optimizer {
                         | BinaryOp::Contains
                         | BinaryOp::In
                         | BinaryOp::Regex
-                ) && Self::conjoint_deplacable(left)
-                    && Self::conjoint_deplacable(right)
+                ) && sans_risque(left)
+                    && sans_risque(right)
             }
             LogicalExpression::Unary { op, operand } => {
                 matches!(op, UnaryOp::Not | UnaryOp::IsNull | UnaryOp::IsNotNull)
-                    && Self::conjoint_deplacable(operand)
+                    && sans_risque(operand)
             }
             LogicalExpression::FunctionCall {
                 name,
@@ -1257,10 +1264,10 @@ impl Optimizer {
                 distinct,
             } => {
                 !*distinct
-                    && name.eq_ignore_ascii_case("coalesce")
-                    && args.iter().all(Self::conjoint_deplacable)
+                    && FONCTIONS_SURES.iter().any(|f| name.eq_ignore_ascii_case(f))
+                    && args.iter().all(sans_risque)
             }
-            LogicalExpression::List(items) => items.iter().all(Self::conjoint_deplacable),
+            LogicalExpression::List(items) => items.iter().all(sans_risque),
             _ => false,
         }
     }
@@ -1509,6 +1516,7 @@ mod tests {
                     edge_types: vec!["KNOWS".to_string()],
                     min_hops: 1,
                     max_hops: Some(1),
+                    repeated: false,
                     input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                         variable: "a".to_string(),
                         label: Some("Person".to_string()),
@@ -1517,6 +1525,7 @@ mod tests {
                     })),
                     path_alias: None,
                     path_mode: PathMode::Walk,
+                    backwards: false,
                 })),
             })),
         }));
@@ -1568,6 +1577,7 @@ mod tests {
                     edge_types: vec!["KNOWS".to_string()],
                     min_hops: 1,
                     max_hops: Some(1),
+                    repeated: false,
                     input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                         variable: "a".to_string(),
                         label: Some("Person".to_string()),
@@ -1576,6 +1586,7 @@ mod tests {
                     })),
                     path_alias: None,
                     path_mode: PathMode::Walk,
+                    backwards: false,
                 })),
             })),
         }));
@@ -2703,9 +2714,11 @@ mod tests_filtres_empiles {
             edge_types: vec!["IMPORTS".into()],
             min_hops: min,
             max_hops: Some(max),
+            repeated: false,
             input: Box::new(input),
             path_alias: (min != 1 || max != 1).then(|| "path".to_string()),
             path_mode: PathMode::Walk,
+            backwards: false,
         })
     }
 

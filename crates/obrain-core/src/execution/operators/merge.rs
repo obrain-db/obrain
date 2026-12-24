@@ -15,7 +15,21 @@ use crate::graph::{GraphStore, GraphStoreMut};
 use obrain_common::types::{
     EdgeId, EpochId, LogicalType, NodeId, PropertyKey, TransactionId, Value,
 };
+use std::cell::Cell;
 use std::sync::Arc;
+
+thread_local! {
+    /// (obrain#585) Nœuds qu'un `MERGE` de CE fil a regardés pour trouver son porteur.
+    /// Observabilité des tests : une étiquette relue à chaque ligne se voit ici, pas
+    /// seulement au chronomètre.
+    static CANDIDATS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Nœuds regardés par les `MERGE` de ce fil depuis sa création (compteur monotone ; comparer
+/// deux lectures).
+pub fn candidats_de_merge() -> u64 {
+    CANDIDATS.with(Cell::get)
+}
 
 /// Configuration for a node merge operation.
 pub struct MergeConfig {
@@ -170,18 +184,36 @@ impl MergeOperator {
     /// materialiser chaque noeud. La boucle de verification en dessous
     /// reste inchangee : labels ET toutes les proprietes sont recontrolees
     /// sur chaque candidat, l'index n'est qu'un accelerateur.
+    ///
+    /// L'index est DEMANDÉ, comme le fait un `MATCH` : le magasin compte les demandes d'une
+    /// propriété et bâtit son index à la deuxième. Tant que `MERGE` ne prenait que l'index déjà
+    /// bâti, une étiquette qu'il était seul à écrire n'en avait jamais : chaque ligne relisait
+    /// tous ses nœuds, et un import de 8 000 lignes prenait plus d'une minute (obrain#585).
+    /// La recherche est celle d'une contrainte d'unicité : complète, bornée à l'étiquette, et
+    /// par la propriété qui désigne le moins de nœuds.
     fn porteurs_du_motif(&self, resolved_match_props: &[(String, Value)]) -> Vec<NodeId> {
-        let candidates: Vec<NodeId> = if let Some((key, value)) = resolved_match_props
-            .iter()
-            .find(|(k, _)| self.store.has_property_index(k))
-        {
-            self.store.find_nodes_by_property(key, value)
-        } else if let Some(first_label) = self.config.labels.first() {
-            self.store.nodes_by_label(first_label)
-        } else {
-            self.store.node_ids()
+        let indexable = |(cle, _): &(String, Value)| {
+            self.store.has_property_index(cle) || self.store.peut_indexer_propriete(cle)
+        };
+        let candidates: Vec<NodeId> = match self.config.labels.first() {
+            Some(label) if resolved_match_props.iter().any(indexable) => {
+                let conditions: Vec<(&str, Value)> = (resolved_match_props.iter())
+                    .map(|(cle, valeur)| (cle.as_str(), valeur.clone()))
+                    .collect();
+                (self.store).find_nodes_by_properties_for_label(label, &conditions)
+            }
+            Some(label) => self.store.nodes_by_label(label),
+            // Sans étiquette, rien ne borne la recherche : un index déjà bâti, ou tout.
+            None => {
+                let indexee = |(cle, _): &&(String, Value)| self.store.has_property_index(cle);
+                match resolved_match_props.iter().find(indexee) {
+                    Some((cle, valeur)) => self.store.find_nodes_by_property(cle, valeur),
+                    None => self.store.node_ids(),
+                }
+            }
         };
 
+        CANDIDATS.with(|c| c.set(c.get() + candidates.len() as u64));
         let mut porteurs = Vec::new();
         for node_id in candidates {
             if let Some(node) = self.store.get_node(node_id) {
@@ -617,6 +649,30 @@ impl MergeRelationshipOperator {
         self
     }
 
+    /// Une relation se cherche parmi celles d'un de ses deux bouts. Faut-il les lire depuis `dst` ?
+    ///
+    /// Les lire depuis `src` relisait tous les fichiers d'un projet pour lui en relier un de plus :
+    /// 3 ms par `MERGE` à 32 000 fichiers, et un import en carré du nombre de fichiers (obrain#189).
+    fn l_arrivee_est_moins_reliee(&self, src: NodeId, dst: NodeId) -> bool {
+        const PEU: usize = 64;
+        if !self.store.supports_typed_degree() {
+            return false;
+        }
+        let (sortantes, entrantes) = if self.config.undirected {
+            let toutes = |noeud| {
+                self.store.out_degree_by_type(noeud, None)
+                    + self.store.in_degree_by_type(noeud, None)
+            };
+            (toutes(src), toutes(dst))
+        } else {
+            (
+                self.store.out_degree_by_type(src, None),
+                self.store.in_degree_by_type(dst, None),
+            )
+        };
+        sortantes > PEU && entrantes < sortantes / 2 && self.store.has_backward_adjacency()
+    }
+
     /// Tries to find a matching relationship between source and target.
     fn find_matching_edge(
         &self,
@@ -626,14 +682,17 @@ impl MergeRelationshipOperator {
     ) -> Option<EdgeId> {
         use crate::graph::Direction;
 
-        let sens: &[Direction] = if self.config.undirected {
-            &[Direction::Outgoing, Direction::Incoming]
-        } else {
-            &[Direction::Outgoing]
+        let a_rebours = self.l_arrivee_est_moins_reliee(src, dst);
+        let (depuis, vers) = if a_rebours { (dst, src) } else { (src, dst) };
+        let sens: &[Direction] = match (self.config.undirected, a_rebours) {
+            (false, false) => &[Direction::Outgoing],
+            (false, true) => &[Direction::Incoming],
+            (true, false) => &[Direction::Outgoing, Direction::Incoming],
+            (true, true) => &[Direction::Incoming, Direction::Outgoing],
         };
         let entre_les_deux = sens.iter().flat_map(|&sens| {
-            (self.store.edges_from(src, sens).into_iter())
-                .filter(|&(voisin, _)| voisin == dst)
+            (self.store.edges_from(depuis, sens).into_iter())
+                .filter(|&(voisin, _)| voisin == vers)
                 .map(|(_, edge_id)| edge_id)
         });
         for edge_id in entre_les_deux {

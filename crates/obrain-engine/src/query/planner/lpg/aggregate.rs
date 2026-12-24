@@ -64,7 +64,7 @@ impl super::Planner {
         if agg.group_by.is_empty()
             && self.chaine_factorisee(&agg.input)
             && self.is_simple_aggregate(agg)
-            && !super::barriere::agregat_en_conflit(agg)
+            && !self.agregat_en_conflit(agg)
             && let Ok((op, cols)) = self.plan_factorized_aggregate(agg)
         {
             return Ok((op, cols));
@@ -776,8 +776,7 @@ impl super::Planner {
             && let LogicalOperator::Expand(exp) = agg.input.as_ref()
             && let Some(var_arete) = exp.edge_variable.as_deref()
             && count_var.is_none_or(|v| v == var_arete)
-            && exp.min_hops == 1
-            && exp.max_hops == Some(1)
+            && exp.une_seule_relation()
             && exp.path_alias.is_none()
             && exp.path_mode == crate::query::plan::PathMode::Walk
             && exp.direction == crate::query::plan::ExpandDirection::Outgoing
@@ -1238,8 +1237,7 @@ impl super::Planner {
                 return None;
             };
             if exp.edge_variable.as_deref() != Some(variable)
-                || exp.min_hops != 1
-                || exp.max_hops != Some(1)
+                || !exp.une_seule_relation()
                 || exp.path_alias.is_some()
                 || exp.path_mode != super::PathMode::Walk
                 || exp.direction != ExpandDirection::Outgoing

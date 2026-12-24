@@ -281,6 +281,8 @@ pub struct FactorizedExpandChain {
     source: Option<Box<dyn Operator>>,
     /// Accumulated factorized result.
     current_result: Option<FactorizedChunk>,
+    /// Étapes déjà faites. Chacune ajoute un niveau, sauf si elle ne trouve aucune relation.
+    etapes: usize,
     /// Transaction context.
     transaction_id: Option<TransactionId>,
     viewing_epoch: Option<EpochId>,
@@ -295,6 +297,7 @@ impl FactorizedExpandChain {
             store,
             source: Some(source),
             current_result: None,
+            etapes: 0,
             transaction_id: None,
             viewing_epoch: None,
             read_only: false,
@@ -357,10 +360,21 @@ impl FactorizedExpandChain {
             // Expand the deepest level of the factorized result
             // This adds a new level without flattening - the key to memory savings
             if let Some(mut factorized) = self.current_result.take() {
-                self.expand_deepest_level(&mut factorized, source_column, direction, edge_types)?;
+                // Une étape sans relation n'a pas ajouté son niveau. Le plus profond est alors
+                // celui d'avant, dont `source_column` désigne autre chose : une relation, et la
+                // requête échouait sur une erreur interne.
+                if factorized.level_count() == self.etapes + 1 {
+                    self.expand_deepest_level(
+                        &mut factorized,
+                        source_column,
+                        direction,
+                        edge_types,
+                    )?;
+                }
                 self.current_result = Some(factorized);
             }
         }
+        self.etapes += 1;
 
         Ok(self)
     }
