@@ -13,7 +13,9 @@ pub struct Parser<'a> {
     current: Token,
     /// Source string for error reporting.
     source: &'a str,
-    /// Counter for generating unique blank node labels (used by RDF collections).
+    /// The prefixes that the query declares.
+    prefixes: Vec<String>,
+    /// Counter for generating unique blank node labels (RDF collections, `[ … ]`).
     collection_counter: u32,
     /// Profondeur de récursion courante des expressions (garde de pile).
     profondeur: usize,
@@ -29,11 +31,12 @@ impl<'a> Parser<'a> {
             lexer,
             current,
             source,
+            prefixes: Vec::new(),
             collection_counter: 0,
         }
     }
 
-    /// Generates a unique blank node label for RDF collection desugaring.
+    /// Generates a unique blank node label for RDF collection and `[ … ]` desugaring.
     fn next_collection_blank(&mut self) -> String {
         let id = self.collection_counter;
         self.collection_counter += 1;
@@ -91,6 +94,7 @@ impl<'a> Parser<'a> {
             };
 
             let namespace = self.expect_iri()?;
+            self.prefixes.push(prefix.clone());
             prefixes.push(PrefixDeclaration { prefix, namespace });
         }
         Ok(prefixes)
@@ -139,9 +143,21 @@ impl<'a> Parser<'a> {
     fn parse_construct_query(&mut self) -> Result<ConstructQuery> {
         self.expect(TokenKind::Construct)?;
 
-        let template = self.parse_construct_template()?;
+        // `CONSTRUCT WHERE { … }` : le motif est aussi le gabarit.
+        let template = if self.current.kind == TokenKind::LeftBrace {
+            Some(self.parse_construct_template()?)
+        } else {
+            None
+        };
         let dataset = self.parse_dataset_clause()?;
         let where_clause = self.parse_where_clause()?;
+        let template = match (template, &where_clause) {
+            (Some(template), _) => template,
+            (None, GraphPattern::Basic(triples)) => triples.clone(),
+            (None, _) => {
+                return Err(self.error("CONSTRUCT WHERE takes triples only"));
+            }
+        };
         let solution_modifiers = self.parse_solution_modifiers()?;
 
         Ok(ConstructQuery {
@@ -649,14 +665,24 @@ impl<'a> Parser<'a> {
 
         self.expect(TokenKind::RightBrace)?;
 
-        if patterns.len() == 1 {
-            Ok(patterns
-                .into_iter()
-                .next()
-                .expect("len == 1 guarantees at least one element"))
+        // Un élément qui se joue sur ce qui le précède, ou un filtre, ne porte que sur son
+        // groupe : sans ses accolades, il porterait sur celui qui l'entoure.
+        let seul = match patterns.as_slice() {
+            [pattern] => !matches!(
+                pattern,
+                GraphPattern::Group(_)
+                    | GraphPattern::Optional(_)
+                    | GraphPattern::Minus(_)
+                    | GraphPattern::Filter(_)
+                    | GraphPattern::Bind { .. }
+            ),
+            _ => false,
+        };
+        Ok(if seul {
+            patterns.remove(0)
         } else {
-            Ok(GraphPattern::Group(patterns))
-        }
+            GraphPattern::Group(patterns)
+        })
     }
 
     fn parse_graph_pattern_element(&mut self) -> Result<GraphPattern> {
@@ -787,7 +813,8 @@ impl<'a> Parser<'a> {
         let mut variables = Vec::new();
 
         // Parse variable list
-        if self.current.kind == TokenKind::LeftParen {
+        let parenthesized = self.current.kind == TokenKind::LeftParen;
+        if parenthesized {
             self.advance();
             while self.current.kind == TokenKind::Variable {
                 variables.push(self.expect_variable_name()?);
@@ -802,12 +829,12 @@ impl<'a> Parser<'a> {
         let mut values = Vec::new();
 
         while self.current.kind != TokenKind::RightBrace {
-            if variables.len() == 1 {
+            if !parenthesized {
                 // Single variable - values listed directly
                 let value = self.parse_data_value()?;
                 values.push(vec![value]);
             } else {
-                // Multiple variables - parenthesized rows
+                // Parenthesized variables - parenthesized rows
                 self.expect(TokenKind::LeftParen)?;
                 let mut row = Vec::new();
                 for _ in 0..variables.len() {
@@ -844,8 +871,12 @@ impl<'a> Parser<'a> {
                 let literal = self.parse_literal()?;
                 Ok(Some(DataValue::Literal(literal)))
             }
-            TokenKind::Integer | TokenKind::Decimal | TokenKind::Double => {
-                let literal = self.parse_numeric_literal()?;
+            TokenKind::Integer
+            | TokenKind::Decimal
+            | TokenKind::Double
+            | TokenKind::Plus
+            | TokenKind::MinusOp => {
+                let literal = self.parse_signed_numeric_literal()?;
                 Ok(Some(DataValue::Literal(literal)))
             }
             TokenKind::True | TokenKind::False => {
@@ -897,14 +928,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_triples_same_subject(&mut self, triples: &mut Vec<TriplePattern>) -> Result<()> {
-        // Handle RDF collection in subject position: (item1 item2) pred obj .
-        let subject = if self.current.kind == TokenKind::LeftParen {
-            self.parse_collection(triples)?
-        } else {
-            self.parse_var_or_term()?
-        };
-        self.parse_property_list_not_empty(&subject, triples)?;
-        Ok(())
+        // `[ :p ?o ]` et `(1 2)` disent déjà quelque chose de leur nœud : la suite est libre.
+        let before = triples.len();
+        let subject = self.parse_object(triples)?;
+        if triples.len() > before && !self.is_verb() {
+            return Ok(());
+        }
+        self.parse_property_list_not_empty(&subject, triples)
     }
 
     fn parse_property_list_not_empty(
@@ -986,8 +1016,8 @@ impl<'a> Parser<'a> {
             }
 
             // Create an anonymous blank node as subject
-            let blank_subject =
-                TripleTerm::BlankNode(BlankNode::Labeled(format!("_:b{}", triples.len())));
+            let label = self.next_collection_blank();
+            let blank_subject = TripleTerm::BlankNode(BlankNode::Labeled(label));
             self.parse_property_list_not_empty(&blank_subject, triples)?;
             self.expect(TokenKind::RightBracket)?;
 
@@ -1087,34 +1117,16 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Ok(TripleTerm::BlankNode(BlankNode::Labeled(label)))
             }
-            TokenKind::LeftBracket => {
-                self.advance();
-                if self.current.kind == TokenKind::RightBracket {
-                    self.advance();
-                    Ok(TripleTerm::BlankNode(BlankNode::Anonymous(vec![])))
-                } else {
-                    // Property list - simplified handling
-                    let mut props = Vec::new();
-                    while self.current.kind != TokenKind::RightBracket {
-                        let pred = self.parse_verb()?;
-                        let obj = self.parse_var_or_term()?;
-                        props.push((pred, obj));
-                        if self.current.kind == TokenKind::Semicolon {
-                            self.advance();
-                        } else {
-                            break;
-                        }
-                    }
-                    self.expect(TokenKind::RightBracket)?;
-                    Ok(TripleTerm::BlankNode(BlankNode::Anonymous(props)))
-                }
-            }
             TokenKind::String | TokenKind::LongString => {
                 let literal = self.parse_literal()?;
                 Ok(TripleTerm::Literal(literal))
             }
-            TokenKind::Integer | TokenKind::Decimal | TokenKind::Double => {
-                let literal = self.parse_numeric_literal()?;
+            TokenKind::Integer
+            | TokenKind::Decimal
+            | TokenKind::Double
+            | TokenKind::Plus
+            | TokenKind::MinusOp => {
+                let literal = self.parse_signed_numeric_literal()?;
                 Ok(TripleTerm::Literal(literal))
             }
             TokenKind::True | TokenKind::False => {
@@ -1180,7 +1192,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 path = PropertyPath::ZeroOrMore(Box::new(path));
             }
-            TokenKind::Plus => {
+            TokenKind::Plus if !self.is_signed_number() => {
                 self.advance();
                 path = PropertyPath::OneOrMore(Box::new(path));
             }
@@ -1192,6 +1204,12 @@ impl<'a> Parser<'a> {
         }
 
         Ok(path)
+    }
+
+    /// `?x :n +5` : un signe collé à un chiffre est celui d'un nombre, pas d'un chemin `:n+`.
+    fn is_signed_number(&self) -> bool {
+        (self.source.get(self.current.span.end..))
+            .is_some_and(|after| after.starts_with(|c: char| c.is_ascii_digit()))
     }
 
     /// Garde de pile : un chemin de propriété entre parenthèses se rappelle lui-même.
@@ -1311,7 +1329,9 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::By)?;
 
         let mut conditions = Vec::new();
-        while self.current.kind == TokenKind::Variable || self.current.kind == TokenKind::LeftParen
+        while self.current.kind == TokenKind::Variable
+            || self.current.kind == TokenKind::LeftParen
+            || self.is_built_in_function()
         {
             conditions.push(self.parse_group_condition()?);
         }
@@ -1383,6 +1403,8 @@ impl<'a> Parser<'a> {
                 let expr = self.parse_expression()?;
                 self.expect(TokenKind::RightParen)?;
                 (expr, SortDirection::Ascending)
+            } else if self.is_built_in_function() {
+                (self.parse_built_in_function()?, SortDirection::Ascending)
             } else {
                 break;
             };
@@ -1612,6 +1634,10 @@ impl<'a> Parser<'a> {
                 } else {
                     Ok(Expression::Iri(iri))
                 }
+            }
+            // Un mot sans « : » n'est pas un nom préfixé, mais une fonction de SPARQL.
+            TokenKind::PrefixedName if !self.current.text.contains(':') => {
+                self.parse_built_in_function()
             }
             TokenKind::PrefixedName => {
                 let iri = self.parse_prefixed_iri()?;
@@ -2105,6 +2131,19 @@ impl<'a> Parser<'a> {
         Ok(Literal::typed(text, datatype))
     }
 
+    /// `-5` : le signe fait partie du nombre, dans un triplet et dans un `VALUES`.
+    fn parse_signed_numeric_literal(&mut self) -> Result<Literal> {
+        let sign = match self.current.kind {
+            TokenKind::Plus => "+",
+            TokenKind::MinusOp => "-",
+            _ => return self.parse_numeric_literal(),
+        };
+        self.advance();
+        let mut literal = self.parse_numeric_literal()?;
+        literal.value.insert_str(0, sign);
+        Ok(literal)
+    }
+
     fn parse_boolean_literal(&mut self) -> Result<Literal> {
         let value = match self.current.kind {
             TokenKind::True => "true",
@@ -2136,6 +2175,11 @@ impl<'a> Parser<'a> {
             return Err(self.error("expected prefixed name"));
         }
         let text = self.current.text.clone();
+        // Un nom au préfixe inconnu ne désigne rien : la requête ne trouvait rien, sans erreur.
+        let prefix = text.split(':').next().unwrap_or_default();
+        if !self.prefixes.iter().any(|known| known == prefix) {
+            return Err(self.error(&format!("prefix '{prefix}:' is not declared")));
+        }
         self.advance();
         // For now, store as-is; resolution happens during binding
         Ok(Iri::new(text))
@@ -2387,7 +2431,8 @@ mod tests {
 
     #[test]
     fn test_property_path() {
-        let query = parse("SELECT ?x WHERE { ?x foaf:knows+ ?y }").unwrap();
+        let query =
+            parse("PREFIX foaf: <http://f/> SELECT ?x WHERE { ?x foaf:knows+ ?y }").unwrap();
         assert!(matches!(query.query_form, QueryForm::Select(_)));
     }
 
@@ -2400,7 +2445,8 @@ mod tests {
 
     #[test]
     fn test_literal_with_datatype() {
-        let query = parse(r#"SELECT ?x WHERE { ?x ?y "42"^^xsd:integer }"#).unwrap();
+        let query = r#"PREFIX xsd: <http://x#> SELECT ?x WHERE { ?x ?y "42"^^xsd:integer }"#;
+        let query = parse(query).unwrap();
         assert!(matches!(query.query_form, QueryForm::Select(_)));
     }
 

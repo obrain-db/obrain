@@ -594,6 +594,48 @@ ligne *n* fois, une liste vide la faisait disparaître avec les écritures suiva
 - Le moteur refuse les mises à jour SPARQL avec `WITH <g>`, `USING` ou un graphe variable dans un gabarit. Il refuse aussi `CREATE GRAPH`, `DROP` et `CLEAR ALL` en transaction explicite. Pour `COPY`, `MOVE` et `ADD`, la source et la destination doivent être sans changements en attente (#520).
 - Après une erreur d'écriture ou de synchronisation, le journal abandonne les octets encore en tampon et refuse toute écriture jusqu'à la réouverture. Les octets déjà transmis au système peuvent avoir atteint le disque (#520).
 
+### Un texte RDF accentué survit à la réouverture (obrain#574)
+
+- **Corrigé, données** : le journal RDF et le chargeur N-Triples relisaient un littéral octet
+  par octet. « été » revenait « Ã©tÃ© » après une fermeture, sans erreur, et l'écriture suivante
+  le gardait ainsi. Le journal, lui, est juste : une base relue par cette version retrouve ses
+  textes, sauf ceux qui ont été réécrits depuis une lecture faussée.
+- **Ajouté** : les échappements `\uXXXX`, `\UXXXXXXXX`, `\b`, `\f` et `\'` de N-Triples se lisent.
+
+### SPARQL compare, trie, calcule et écrit de vrais termes (obrain#574)
+
+- **Corrigé** : une colonne ne gardait que le texte d'un terme. Un nombre se compare et se trie
+  comme un nombre, une date comme une date. `MAX`, `IN`, `LANG`, `DATATYPE` et `YEAR` répondent
+  juste. `INSERT DATA`, `INSERT … WHERE` et `CONSTRUCT` gardent la langue et le type.
+- **Corrigé** : une colonne calculée d'un `SELECT` sort. `BIND`, `OPTIONAL` et `MINUS` se jouent
+  dans l'ordre du texte, et un `FILTER` porte sur son groupe entier. `EXISTS` et le `FILTER` d'un
+  `OPTIONAL` lisent la ligne. Une variable sans valeur s'accorde avec toutes.
+- **Corrigé** : `CONSTRUCT` et `DESCRIBE` rendent des triplets, en trois colonnes `subject`,
+  `predicate` et `object`. `DELETE WHERE` retire tous les triplets de son motif, et pas seulement
+  ceux du premier. `BASE` s'applique.
+- **Changement visible, résultats** : un entier, un booléen, un double et une date sortent comme
+  tels, et non plus en texte. Un décimal sort en double s'il y tient, sinon en texte. `7 / 2`
+  vaut 3,5 et `SUM` d'entiers est un entier. Dans un tri, une variable sans valeur passe la
+  première.
+- **Dates et décalages** : deux `xsd:date` se comparent par l'instant où leur jour commence
+  (`op:date-equal`). `"2026-12-23+01:00"` et `"2026-12-23+02:00"` sont donc deux jours
+  différents, que la base garde, rend et trie comme tels. Sans décalage, un jour se compare
+  comme s'il était en UTC, règle que suivent aussi les heures et les instants. C'est une
+  convention d'Obrain : XML Schema ne donne pas d'ordre dans ces cas
+  (`docs/LIMITES-v0.0.1.md`). Un jour qui écrit son décalage sort en texte, décalage compris ;
+  `xsd:date(…)` garde celui de l'instant.
+- **Changement visible** : `GRAPH ?g` ne lit plus le graphe par défaut, qui n'a pas de nom.
+- **Changement visible, erreurs nouvelles** : ces formes rendaient une fausse réponse, ou rien.
+  `FROM`, `SERVICE`, une fonction inconnue, `BNODE("x")`, un préfixe non déclaré, une variable
+  qui n'est ni une clé du `GROUP BY` ni dans un agrégat, une variable dans un `… DATA`, un
+  paramètre du nom d'une variable (SPARQL n'en a pas).
+- **Ajouté** : une lecture SPARQL s'annule, et s'arrête à l'échéance de `with_query_timeout`, au
+  milieu d'une jointure, d'un tri, d'un agrégat ou d'un chemin. Une écriture va au bout.
+- **Données déjà écrites** : un littéral que `INSERT DATA` a écrit sans son type ni sa langue
+  reste ainsi. Le réécrire le corrige.
+- **Plus rapide** : chaque requête relisait toute la base, pour des statistiques que rien
+  n'utilisait. Sur 70 000 triplets, quinze requêtes simples passent de 140 à 290 ms à 5 à 52 ms.
+
 ### Une sous-requête lit la ligne qui la joue (obrain#525)
 
 `EXISTS { … }`, `COUNT { … }` et une compréhension de motif étaient traduits seuls. Une
