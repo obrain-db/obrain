@@ -253,7 +253,7 @@ fn enfant_ecrit_des_simplexes_en_boucle() {
         // Écriture ATOMIQUE par rename : le kill -9 peut tomber n'importe
         // où, le parent ne doit jamais lire un fichier tronqué.
         let tmp = Path::new(&dir).join("progress.tmp");
-        std::fs::write(&tmp, format!("{i}")).unwrap();
+        std::fs::write(&tmp, (i + 1).to_string()).unwrap();
         std::fs::rename(&tmp, Path::new(&dir).join("progress")).unwrap();
         i += 1;
     }
@@ -350,8 +350,8 @@ fn kill_9_pendant_ecriture_reouverture_saine() {
         for &m in &members {
             let postings = SimplexIncidenceZone::postings(&inc, &posts, m).unwrap();
             assert!(
-                postings.contains(&id),
-                "incidence incohérente après kill -9 : nœud {m} sans le simplexe {id}"
+                postings == [id],
+                "incidence incohérente après kill -9 : nœud {m}, simplexe {id}, trouvé {postings:?}"
             );
         }
     }
@@ -489,5 +489,293 @@ fn rejeu_repose_l_incidence_d_un_record_deja_present() {
     for m in [10u32, 20, 30] {
         let p = SimplexIncidenceZone::postings(&inc, &posts, m).unwrap();
         assert_eq!(p, vec![0], "nœud {m} : incidence absente après rejeu");
+    }
+}
+
+/// La page partagée par plusieurs chaînes a changé, mais le processus est
+/// mort avant de mettre son CRC à jour. Le premier lot précède le rejeu.
+#[test]
+fn rejeu_reconstruit_une_page_d_incidence_interrompue() {
+    use obrain_substrate::simplex_incidence::{POSTING_BLOCK_HEADER, POSTING_REGION_OFFSET};
+
+    let td = tempfile::tempdir().unwrap();
+    let chemin = td.path().join("kb");
+    let (debut, ancien_crc);
+    {
+        let sub = SubstrateFile::create(&chemin).unwrap();
+        let wal = sub.wal_path();
+        let w = Writer::new(sub, SyncMode::EveryCommit).unwrap();
+        w.upsert_simplex(simplex_kind::TRIANGLE, 0, 0, &[10, 20, 30], &[])
+            .unwrap();
+        w.upsert_simplex(
+            simplex_kind::HYPEREDGE,
+            3,
+            simplex_flags::ORDERED,
+            &[60, 10, 50],
+            b"avant",
+        )
+        .unwrap();
+        w.upsert_simplex(simplex_kind::HYPEREDGE, 3, 0, &[10, 20, 80], b"retire")
+            .unwrap();
+        w.tombstone_simplex(2).unwrap();
+        w.commit().unwrap();
+        w.compact_simplexes().unwrap();
+        w.msync_zones().unwrap();
+        debut = std::fs::metadata(wal).unwrap().len();
+        let posts = octets_utiles(&chemin, SIMPLEX_POSTINGS_FILENAME);
+        ancien_crc = posts[POSTING_REGION_OFFSET + 4..POSTING_REGION_OFFSET + 8].to_vec();
+        w.upsert_simplex(simplex_kind::TRIANGLE, 0, 0, &[10, 40, 50], &[])
+            .unwrap();
+        w.commit().unwrap();
+        w.msync_zones().unwrap();
+    }
+    assert!(debut > 0);
+    {
+        let sub = SubstrateFile::open(&chemin).unwrap();
+        let inc = sub.open_zone(Zone::SimplexIncidence).unwrap();
+        let mut posts = sub.open_named_zone(SIMPLEX_POSTINGS_FILENAME).unwrap();
+        let bloc = SimplexIncidenceZone::entry(&inc, 10).unwrap().unwrap().head as usize;
+        let page = &mut posts.as_slice_mut()[POSTING_REGION_OFFSET..];
+        page[4..8].copy_from_slice(&ancien_crc);
+        // Un id du lot antérieur est illisible. Recalculer le CRC sur la
+        // page abîmée au lieu de reconstruire les chaînes ne suffit pas.
+        posts.as_slice_mut()[bloc + POSTING_BLOCK_HEADER] ^= 0x40;
+        posts.msync().unwrap();
+        assert!(matches!(
+            SimplexIncidenceZone::postings(&inc, &posts, 10),
+            Err(obrain_substrate::SubstrateError::WalCrcMismatch { .. })
+        ));
+    }
+
+    // Une lecture seule peut réparer sa vue privée, sans rien publier.
+    let abime = octets_utiles(&chemin, SIMPLEX_POSTINGS_FILENAME);
+    let incidence = octets_utiles(&chemin, "substrate.simplex_incidence");
+    {
+        let sub = SubstrateFile::open_read_only(&chemin).unwrap();
+        replay_from(&sub, debut).unwrap();
+        let inc = sub.open_zone(Zone::SimplexIncidence).unwrap();
+        let posts = sub.open_named_zone(SIMPLEX_POSTINGS_FILENAME).unwrap();
+        assert_eq!(
+            SimplexIncidenceZone::postings(&inc, &posts, 10).unwrap(),
+            [0, 1, 3]
+        );
+    }
+    {
+        // Un écrivain partagé ne peut pas remplacer les chaînes d'un pair actif.
+        let sub = SubstrateFile::open_shared_write(&chemin).unwrap();
+        assert!(matches!(
+            replay_from(&sub, debut),
+            Err(obrain_substrate::SubstrateError::ReconstructionIncidence(_))
+        ));
+    }
+    assert_eq!(octets_utiles(&chemin, SIMPLEX_POSTINGS_FILENAME), abime);
+    assert_eq!(
+        octets_utiles(&chemin, "substrate.simplex_incidence"),
+        incidence
+    );
+
+    let rejouer = || {
+        let sub = SubstrateFile::open(&chemin).unwrap();
+        let stats = replay_from(&sub, debut).unwrap();
+        assert_eq!(stats.decode_errors, 0);
+        let inc = sub.open_zone(Zone::SimplexIncidence).unwrap();
+        let posts = sub.open_named_zone(SIMPLEX_POSTINGS_FILENAME).unwrap();
+        for (m, ids) in [
+            (10, vec![0, 1, 3]),
+            (20, vec![0]),
+            (30, vec![0]),
+            (40, vec![3]),
+            (50, vec![1, 3]),
+            (60, vec![1]),
+            (80, vec![]),
+        ] {
+            assert_eq!(
+                SimplexIncidenceZone::postings(&inc, &posts, m).unwrap(),
+                ids,
+                "nœud {m}"
+            );
+        }
+        FICHIERS_SIMPLICIAUX
+            .iter()
+            .map(|f| octets_utiles(&chemin, f))
+            .collect::<Vec<_>>()
+    };
+    let apres = rejouer();
+    assert_eq!(apres, rejouer(), "le second rejeu ne doit rien changer");
+}
+
+/// Au dernier bloc d'une page, le curseur d'allocation passe déjà à la page
+/// suivante. Si la chaîne neuve n'est pas encore reliée au nœud, aucune
+/// trame après le checkpoint ne relit spontanément l'ancienne page.
+#[test]
+fn arret_au_dernier_bloc_avant_la_publication_du_lien() {
+    use obrain_substrate::simplex_incidence::{
+        BLOCKS_PER_PAGE, FIRST_BLOCK_OFFSET, INCIDENCE_ENTRY_SIZE, INCIDENCE_HEADER_SIZE,
+        POSTING_BLOCK_SIZE, POSTING_PAGE_SIZE,
+    };
+    let td = tempfile::tempdir().unwrap();
+    let chemin = td.path().join("kb");
+    let debut;
+    let avant = (BLOCKS_PER_PAGE - 1) as u32;
+    assert_eq!(avant % 3, 0);
+    {
+        let sub = SubstrateFile::create(&chemin).unwrap();
+        let wal = sub.wal_path();
+        let w = Writer::new(sub, SyncMode::EveryCommit).unwrap();
+        for n in (0..avant).step_by(3) {
+            w.upsert_simplex(simplex_kind::TRIANGLE, 0, 0, &[n, n + 1, n + 2], &[])
+                .unwrap();
+        }
+        w.commit().unwrap();
+        w.msync_zones().unwrap();
+        debut = std::fs::metadata(wal).unwrap().len();
+        w.upsert_simplex(
+            simplex_kind::TRIANGLE,
+            0,
+            0,
+            &[avant, avant + 1, avant + 2],
+            &[],
+        )
+        .unwrap();
+        w.commit().unwrap();
+        w.msync_zones().unwrap();
+    }
+    let sub = SubstrateFile::open(&chemin).unwrap();
+    {
+        let mut inc = sub.open_zone(Zone::SimplexIncidence).unwrap();
+        let mut posts = sub.open_named_zone(SIMPLEX_POSTINGS_FILENAME).unwrap();
+        let suivant = FIRST_BLOCK_OFFSET + POSTING_PAGE_SIZE as u64;
+        posts.as_slice_mut()[8..16].copy_from_slice(&suivant.to_le_bytes());
+        let dernier = FIRST_BLOCK_OFFSET as usize + (BLOCKS_PER_PAGE - 1) * POSTING_BLOCK_SIZE;
+        posts.as_slice_mut()[dernier + 6] = 0;
+        inc.as_slice_mut()[INCIDENCE_HEADER_SIZE + avant as usize * INCIDENCE_ENTRY_SIZE..].fill(0);
+        inc.msync().unwrap();
+        posts.msync().unwrap();
+    }
+    replay_from(&sub, debut).unwrap();
+    let inc = sub.open_zone(Zone::SimplexIncidence).unwrap();
+    let posts = sub.open_named_zone(SIMPLEX_POSTINGS_FILENAME).unwrap();
+    for m in 0..avant + 3 {
+        assert_eq!(
+            SimplexIncidenceZone::postings(&inc, &posts, m).unwrap(),
+            [m / 3]
+        );
+    }
+}
+
+/// La réparation ne doit pas remplacer un index par un autre issu de
+/// membres invalides, même si les trames de la fenêtre sont toutes lisibles.
+#[test]
+fn une_source_incoherente_refuse_la_reconstruction() {
+    use obrain_substrate::simplex_incidence::POSTING_REGION_OFFSET;
+    let td = tempfile::tempdir().unwrap();
+    let chemin = td.path().join("kb");
+    let debut;
+    {
+        let sub = SubstrateFile::create(&chemin).unwrap();
+        let wal = sub.wal_path();
+        let w = Writer::new(sub, SyncMode::EveryCommit).unwrap();
+        w.upsert_simplex(simplex_kind::HYPEREDGE, 3, 0, &[1, 2, 3], &[])
+            .unwrap();
+        w.commit().unwrap();
+        debut = std::fs::metadata(wal).unwrap().len();
+        w.upsert_simplex(simplex_kind::TRIANGLE, 0, 0, &[1, 4, 5], &[])
+            .unwrap();
+        w.commit().unwrap();
+        w.msync_zones().unwrap();
+    }
+    let sub = SubstrateFile::open(&chemin).unwrap();
+    let mut dir = sub.open_zone(Zone::SimplexDir).unwrap();
+    let original = SimplexDirZone::read(&dir, 0).unwrap().unwrap();
+    {
+        let mut posts = sub.open_named_zone(SIMPLEX_POSTINGS_FILENAME).unwrap();
+        posts.as_slice_mut()[POSTING_REGION_OFFSET + 4] ^= 1;
+        posts.msync().unwrap();
+    }
+    let avant = octets_utiles(&chemin, SIMPLEX_POSTINGS_FILENAME);
+    let verifier_refus = || {
+        assert!(matches!(
+            replay_from(&sub, debut),
+            Err(obrain_substrate::SubstrateError::ReconstructionIncidence(_))
+        ));
+        assert_eq!(octets_utiles(&chemin, SIMPLEX_POSTINGS_FILENAME), avant);
+    };
+    let mut cle = original;
+    cle.set_stored_key_hash(cle.stored_key_hash() ^ 1);
+    let mut hors_tas = original;
+    hors_tas.set_payload_off(4);
+    let mut trop_de_membres = original;
+    trop_de_membres.kind = simplex_kind::TRIANGLE;
+    trop_de_membres.type_id = 0;
+    trop_de_membres.member_count = 6;
+    for rec in [cle, hors_tas, trop_de_membres, Default::default()] {
+        SimplexDirZone::write_raw(&mut dir, 0, &rec).unwrap();
+        dir.msync().unwrap();
+        verifier_refus();
+    }
+
+    // Le répertoire prétend couvrir plus de slots que le fichier.
+    SimplexDirZone::write_raw(&mut dir, 0, &original).unwrap();
+    dir.as_slice_mut()[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+    dir.msync().unwrap();
+    verifier_refus();
+}
+
+/// Un en-tête tronqué n'est pas une page à CRC invalide. L'erreur reste
+/// visible et le rejeu ne doit pas étendre le fichier pour le réinitialiser.
+#[test]
+fn le_rejeu_refuse_un_entete_de_postings_tronque() {
+    let td = tempfile::tempdir().unwrap();
+    let chemin = td.path().join("kb");
+    {
+        let sub = SubstrateFile::create(&chemin).unwrap();
+        let w = Writer::new(sub, SyncMode::EveryCommit).unwrap();
+        ecrire_lot(&w, 1);
+        w.msync_zones().unwrap();
+    }
+    let fichier = chemin.join(SIMPLEX_POSTINGS_FILENAME);
+    std::fs::write(&fichier, b"SPXP").unwrap();
+    let sub = SubstrateFile::open(&chemin).unwrap();
+    assert!(matches!(
+        replay_from(&sub, 0),
+        Err(obrain_substrate::SubstrateError::WalBadFrame(_))
+    ));
+    assert_eq!(std::fs::read(fichier).unwrap(), b"SPXP");
+}
+
+#[test]
+fn refus_de_reconstruire_remonte_jusqu_a_l_ouverture_partagee() {
+    use obrain_substrate::simplex_incidence::POSTING_REGION_OFFSET;
+    use obrain_substrate::{SubstrateError, SubstrateStore};
+
+    let td = tempfile::tempdir().unwrap();
+    let chemin = td.path().join("kb");
+    {
+        let sub = SubstrateFile::create(&chemin).unwrap();
+        let w = Writer::new(sub, SyncMode::EveryCommit).unwrap();
+        w.upsert_simplex(simplex_kind::TRIANGLE, 0, 0, &[1, 2, 3], &[])
+            .unwrap();
+        w.commit().unwrap();
+        w.msync_zones().unwrap();
+    }
+    {
+        let sub = SubstrateFile::open(&chemin).unwrap();
+        let mut posts = sub.open_named_zone(SIMPLEX_POSTINGS_FILENAME).unwrap();
+        posts.as_slice_mut()[POSTING_REGION_OFFSET + 4] ^= 1;
+        posts.msync().unwrap();
+    }
+    assert!(matches!(
+        SubstrateStore::open_shared_write(&chemin),
+        Err(SubstrateError::ReconstructionIncidence(_))
+    ));
+    drop(SubstrateStore::open(&chemin).unwrap());
+    let sub = SubstrateFile::open(&chemin).unwrap();
+    let inc = sub.open_zone(Zone::SimplexIncidence).unwrap();
+    let posts = sub.open_named_zone(SIMPLEX_POSTINGS_FILENAME).unwrap();
+    for n in 1..=3 {
+        assert_eq!(
+            SimplexIncidenceZone::postings(&inc, &posts, n).unwrap(),
+            [0]
+        );
     }
 }

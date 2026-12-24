@@ -17,9 +17,10 @@
 //! ops) are accepted but counted as `skipped` for now — they'll be wired in
 //! as T6/T7/T8 land on top of this replay primitive.
 
-use crate::error::SubstrateResult;
+use crate::error::{SubstrateError, SubstrateResult};
 use crate::file::{SubstrateFile, Zone, ZoneFile};
 use crate::record::{EdgeRecord, NodeRecord, U48};
+use crate::simplex_incidence::SimplexIncidenceZone;
 use crate::wal::{WalPayload, WalRecord};
 use crate::wal_io::WalReader;
 use crate::writer::{
@@ -347,7 +348,9 @@ fn replay_from_avec(
                     &mut simplex,
                     &mut touches,
                     &ecartes,
-                )? {
+                )
+                .map_err(|e| simplex.erreur(e))?
+                {
                     Applied::Yes => stats.applied += 1,
                     Applied::Skipped => stats.skipped_unsupported += 1,
                 }
@@ -469,7 +472,8 @@ fn replay_from_avec(
                     &mut simplex,
                     &mut touches,
                     &ecartes,
-                )?;
+                )
+                .map_err(|e| simplex.erreur(e))?;
                 stats.entites_en_vol_ecartees += 1;
             }
             for node_id in noeuds {
@@ -493,7 +497,8 @@ fn replay_from_avec(
                     &mut simplex,
                     &mut touches,
                     &ecartes,
-                )?;
+                )
+                .map_err(|e| simplex.erreur(e))?;
                 stats.entites_en_vol_ecartees += 1;
             }
             tracing::warn!(
@@ -523,6 +528,10 @@ fn replay_from_avec(
         );
     }
 
+    simplex
+        .synchroniser(substrate)
+        .map_err(|e| simplex.erreur(e))?;
+
     // Msync + fsync whatever zones we touched so the replay state is durable.
     if let Some(zf) = nodes.as_ref() {
         zf.msync()?;
@@ -548,19 +557,6 @@ fn replay_from_avec(
         zf.msync()?;
         zf.fsync()?;
     }
-    for zf in [
-        simplex.dir.as_ref(),
-        simplex.heap.as_ref(),
-        simplex.incidence.as_ref(),
-        simplex.postings.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        zf.msync()?;
-        zf.fsync()?;
-    }
-
     // ── AUDIT 2026-07-25 : bilan de sante des ancres apres rejeu ──
     // Scan lineaire de la zone nodes : compte les coquilles (labels sans
     // ancre de props) et les ancres pendantes (pointant hors de l etendue
@@ -927,6 +923,7 @@ struct SimplexReplayZones {
     heap: Option<ZoneFile>,
     incidence: Option<ZoneFile>,
     postings: Option<ZoneFile>,
+    refaire_incidence: bool,
 }
 
 impl SimplexReplayZones {
@@ -936,11 +933,100 @@ impl SimplexReplayZones {
             self.heap =
                 Some(substrate.open_named_zone(crate::simplex_zone::SIMPLEX_HEAP_FILENAME)?);
             self.incidence = Some(substrate.open_zone(Zone::SimplexIncidence)?);
-            self.postings = Some(
-                substrate.open_named_zone(crate::simplex_incidence::SIMPLEX_POSTINGS_FILENAME)?,
-            );
+            let posts =
+                substrate.open_named_zone(crate::simplex_incidence::SIMPLEX_POSTINGS_FILENAME)?;
+            self.refaire_incidence = SimplexIncidenceZone::reconstruction_en_cours(&posts)
+                || Self::crc_invalide(SimplexIncidenceZone::verifier_fin(&posts))?;
+            self.postings = Some(posts);
         }
         Ok(())
+    }
+
+    /// Seul le CRC de l'index dérivé est récupérable ici. Les erreurs
+    /// de décodage du WAL gardent leur propre frontière de rejeu.
+    fn crc_invalide(resultat: SubstrateResult<()>) -> SubstrateResult<bool> {
+        match resultat {
+            Ok(()) => Ok(false),
+            Err(e @ SubstrateError::WalCrcMismatch { .. }) => {
+                warn!(error = %e, "CRC de page d'incidence invalide, reconstruction après rejeu");
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn erreur(&self, erreur: SubstrateError) -> SubstrateError {
+        if self.refaire_incidence {
+            SubstrateError::ReconstructionIncidence(Box::new(erreur))
+        } else {
+            erreur
+        }
+    }
+
+    fn poster(
+        &mut self,
+        id: crate::simplex_zone::SimplexId,
+        membres: &[u32],
+        applique: crate::simplex_zone::AppliedSimplex,
+    ) -> SubstrateResult<()> {
+        if self.refaire_incidence {
+            return Ok(());
+        }
+        let nouveau = applique == crate::simplex_zone::AppliedSimplex::Materialized;
+        if !nouveau
+            && crate::simplex_zone::SimplexDirZone::read(self.dir.as_ref().unwrap(), id)?
+                .is_none_or(|rec| rec.is_tombstoned())
+        {
+            return Ok(());
+        }
+        let inc = self.incidence.as_mut().unwrap();
+        let posts = self.postings.as_mut().unwrap();
+        for &m in membres {
+            // Si le record existe déjà, le processus a pu s'arrêter entre
+            // deux membres. Compléter les chaînes valides sans doublonner.
+            let resultat = if nouveau {
+                SimplexIncidenceZone::append(inc, posts, m, id)
+            } else {
+                SimplexIncidenceZone::ensure_posted(inc, posts, m, id)
+            };
+            if Self::crc_invalide(resultat)? {
+                self.refaire_incidence = true;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn synchroniser(&mut self, substrate: &SubstrateFile) -> SubstrateResult<()> {
+        if !self.refaire_incidence {
+            for zf in [
+                self.dir.as_ref(),
+                self.heap.as_ref(),
+                self.incidence.as_ref(),
+                self.postings.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                zf.msync()?;
+                zf.fsync()?;
+            }
+
+            return Ok(());
+        }
+        // La reconstruction synchronise elle-même les quatre zones avant
+        // d'effacer son témoin. Une poignée RO travaille sur une copie privée.
+        if substrate.est_ecriture_partagee() && !substrate.est_lecture_seule() {
+            return Err(SubstrateError::WalBadFrame(
+                "la reconstruction de l'incidence requiert une ouverture exclusive".into(),
+            ));
+        }
+        SimplexIncidenceZone::reconstruire(
+            self.dir.as_ref().unwrap(),
+            self.heap.as_ref().unwrap(),
+            self.incidence.as_mut().unwrap(),
+            self.postings.as_mut().unwrap(),
+        )
     }
 }
 
@@ -1345,38 +1431,7 @@ fn apply(
                 members,
                 props,
             )?;
-            if applied == crate::simplex_zone::AppliedSimplex::Materialized {
-                for &m in members {
-                    crate::simplex_incidence::SimplexIncidenceZone::append(
-                        simplex.incidence.as_mut().unwrap(),
-                        simplex.postings.as_mut().unwrap(),
-                        m,
-                        *simplex_id,
-                    )?;
-                }
-            } else {
-                // Record DÉJÀ présent (Unchanged/Rewritten) : c'est l'état d'un
-                // kill -9 pendant la pose des postings (le record du répertoire
-                // est écrit avant eux). Un record vivant doit avoir son
-                // incidence complète : on comble les manques, sans doublon.
-                // Un tombstone n'est pas reposté (ses postings peuvent avoir été
-                // réclamés par compact_simplexes).
-                let vivant = crate::simplex_zone::SimplexDirZone::read(
-                    simplex.dir.as_ref().unwrap(),
-                    *simplex_id,
-                )?
-                .is_some_and(|rec| !rec.is_tombstoned());
-                if vivant {
-                    for &m in members {
-                        crate::simplex_incidence::SimplexIncidenceZone::ensure_posted(
-                            simplex.incidence.as_mut().unwrap(),
-                            simplex.postings.as_mut().unwrap(),
-                            m,
-                            *simplex_id,
-                        )?;
-                    }
-                }
-            }
+            simplex.poster(*simplex_id, members, applied)?;
             Ok(Applied::Yes)
         }
 
@@ -2322,6 +2377,58 @@ mod tests {
             engram_tag: 0,
             _pad: [0; 2],
         }
+    }
+
+    #[test]
+    fn le_rejeu_reprend_une_reconstruction_interrompue() {
+        use crate::simplex_incidence::{POSTING_REGION_OFFSET, SIMPLEX_POSTINGS_FILENAME};
+
+        let dir = tempdir().unwrap();
+        let chemin = dir.path().join("kb");
+        let debut;
+        {
+            let sub = SubstrateFile::create(&chemin).unwrap();
+            let wal = sub.wal_path();
+            let w = Writer::new(sub, SyncMode::EveryCommit).unwrap();
+            w.upsert_simplex(crate::record::simplex_kind::TRIANGLE, 0, 0, &[1, 2, 3], &[])
+                .unwrap();
+            w.commit().unwrap();
+            debut = std::fs::metadata(wal).unwrap().len();
+            w.upsert_simplex(crate::record::simplex_kind::TRIANGLE, 0, 0, &[1, 4, 5], &[])
+                .unwrap();
+            w.commit().unwrap();
+            w.msync_zones().unwrap();
+        }
+        {
+            let sub = SubstrateFile::open(&chemin).unwrap();
+            let mut posts = sub.open_named_zone(SIMPLEX_POSTINGS_FILENAME).unwrap();
+            posts.as_slice_mut()[POSTING_REGION_OFFSET + 4] ^= 1;
+            posts.msync().unwrap();
+            // La première chaîne est à nouveau valide. Échouer en publiant
+            // la deuxième, que le WAL récent ne mentionne pas.
+            crate::writer::armer_echec_ensure_room("substrate.simplex_incidence", 1);
+            assert!(matches!(
+                replay_from(&sub, debut),
+                Err(SubstrateError::ReconstructionIncidence(_))
+            ));
+            assert!(crate::writer::echec_ensure_room_a_tire());
+            assert!(SimplexIncidenceZone::reconstruction_en_cours(&posts));
+            let inc = sub.open_zone(Zone::SimplexIncidence).unwrap();
+            assert!(SimplexIncidenceZone::postings(&inc, &posts, 1).is_err());
+        }
+        let sub = SubstrateFile::open(&chemin).unwrap();
+        replay_from(&sub, debut).unwrap();
+        let posts = sub.open_named_zone(SIMPLEX_POSTINGS_FILENAME).unwrap();
+        let inc = sub.open_zone(Zone::SimplexIncidence).unwrap();
+        assert!(!SimplexIncidenceZone::reconstruction_en_cours(&posts));
+        assert_eq!(
+            SimplexIncidenceZone::postings(&inc, &posts, 1).unwrap(),
+            [0, 1]
+        );
+        assert_eq!(
+            SimplexIncidenceZone::postings(&inc, &posts, 2).unwrap(),
+            [0]
+        );
     }
 
     #[test]
