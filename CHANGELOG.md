@@ -204,6 +204,10 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   Orchestrator qui filtre 12 000 lignes sur trois étiquettes (`compute_coupling_matrix`),
   le filtre passe de 3,6 à 1,0 ms. `OBRAIN_ETIQUETTES_GROUPEES=0` garde l'évaluation
   étiquette par étiquette.
+- **Plus rapide, agrégats** : des lignes qui se suivent et portent la même clé de groupe ne
+  passent plus par la table des groupes. Une liste portée par un `WITH`
+  (`WITH notes, collect(…)`) était hachée et comparée en entier à chaque ligne. Sur la même
+  lecture, l'agrégat passe de 11,3 à 1,5 ms, et la lecture entière de 35,9 à 20,4 ms.
 - **Changement visible** : ces trois interrupteurs ne se changent plus en cours de
   processus.
 - **Changement visible** : les colonnes de `RETURN *` ne suivent plus le plan.
