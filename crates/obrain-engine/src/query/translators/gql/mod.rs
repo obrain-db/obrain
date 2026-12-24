@@ -763,6 +763,8 @@ impl GqlTranslator {
             // variable-length paths) from regular aggregates.
             let glv = self.group_list_variables.borrow();
             let mut regular_aggregates = Vec::new();
+            // Les agrégats pris sur la liste d'un chemin, avec le nom de leur colonne.
+            let mut horizontaux: Vec<(String, AggregateFunction)> = Vec::new();
             for agg_expr in aggregates {
                 if let Some(ref expr) = agg_expr.expression
                     && let LogicalExpression::Property { variable, property } = expr
@@ -771,6 +773,7 @@ impl GqlTranslator {
                     let alias = agg_expr.alias.clone().unwrap_or_else(|| {
                         format!("{:?}_{}", agg_expr.function, property).to_lowercase()
                     });
+                    horizontaux.push((alias.clone(), agg_expr.function));
                     plan = LogicalOperator::HorizontalAggregate(HorizontalAggregateOp {
                         semantics: AggregateSemantics::Gql,
                         list_column: format!("_path_edges_{}", path_alias),
@@ -786,15 +789,30 @@ impl GqlTranslator {
             }
             drop(glv);
 
-            // Use explicit GROUP BY if provided, otherwise use auto-detected
+            // Use explicit GROUP BY if provided, otherwise use auto-detected.
+            // `RETURN n.g AS g, count(*) GROUP BY g`, la forme de la norme : `g` est le nom que
+            // le RETURN donne, pas une variable de l'entrée. Il rendait « Undefined variable 'g' »
+            // (obrain#589). Une variable de l'entrée qui porte ce nom garde la priorité.
             let group_by = if query.return_clause.group_by.is_empty() {
                 auto_group_by
             } else {
+                let visibles = visible_variables(&plan);
                 query
                     .return_clause
                     .group_by
                     .iter()
-                    .map(|e| self.translate_expression(e))
+                    .map(|e| {
+                        let nommee = match e {
+                            ast::Expression::Variable(nom) if !visibles.contains_key(nom) => {
+                                (query.return_clause.items.iter()).find(|item| {
+                                    item.alias.as_ref() == Some(nom)
+                                        && !contains_aggregate(&item.expression)
+                                })
+                            }
+                            _ => None,
+                        };
+                        self.translate_expression(nommee.map_or(e, |item| &item.expression))
+                    })
                     .collect::<Result<Vec<_>>>()?
             };
 
@@ -804,11 +822,48 @@ impl GqlTranslator {
             // dans sa colonne, qu'elle soit écrite par son expression (`p.dept`) ou par le nom
             // que le RETURN lui donne. Seul le nom d'un agrégat du RETURN passait : le reste
             // rendait « fonction inconnue : count » ou, pour une clé, aucune ligne (obrain#590).
+            // Un agrégat pris sur la liste d'un chemin se lit ligne par ligne. À côté d'une clé
+            // de groupe ou d'un autre agrégat, sa colonne ne traversait pas l'opérateur
+            // d'agrégat : `RETURN sum(e.w), count(*)` ne rendait que le compte, sans erreur, et
+            // `RETURN c.id, sum(e.w)` une erreur interne. Ce que la requête doit alors valoir
+            // (une somme par chemin, ou par groupe) n'est pas décidé : elle est refusée en le
+            // disant (obrain#589).
+            let seuls = regular_aggregates.is_empty() && group_by.is_empty();
+            if !horizontaux.is_empty() && !seuls {
+                return Err(agregat_de_chemin_mal_place());
+            }
             let visibles = regular_aggregates.len();
+            // Après l'agrégat, une clé du groupe se lit dans sa colonne. `cles` donne, pour
+            // chaque écriture d'une clé (son expression, ou le nom que le RETURN lui donne), le
+            // nom de cette colonne. Il sert à la condition d'un `HAVING` et aux items du RETURN
+            // qui enveloppent un agrégat (`CASE WHEN n.g = 'a' THEN 0 ELSE count(*) END`).
+            let enveloppe = |e: &ast::Expression| {
+                contains_aggregate(e)
+                    && !matches!(e, ast::Expression::FunctionCall { name, .. } if is_aggregate_function(name))
+            };
+            let mut cles: Vec<(LogicalExpression, String)> = Vec::new();
+            if query.having_clause.is_some()
+                || (query.return_clause.items.iter()).any(|item| enveloppe(&item.expression))
+            {
+                let noms = group_key_column_names(&group_by);
+                cles = group_by.iter().cloned().zip(noms.iter().cloned()).collect();
+                for item in &query.return_clause.items {
+                    let Some(alias) = &item.alias else { continue };
+                    if contains_aggregate(&item.expression) {
+                        continue;
+                    }
+                    let ecrite = self.translate_expression(&item.expression)?;
+                    if let Some(rang) = group_by.iter().position(|c| c.s_ecrit_comme(&ecrite)) {
+                        cles.push((
+                            LogicalExpression::Variable(alias.clone()),
+                            noms[rang].clone(),
+                        ));
+                    }
+                }
+            }
             let having = match &query.having_clause {
                 Some(clause) => {
                     let mut condition = if contains_aggregate(&clause.expression) {
-                        agregat_lisible_par_having(&clause.expression)?;
                         let mut du_having = Vec::new();
                         let condition = self.extract_wrapped_aggregates_into(
                             &clause.expression,
@@ -820,22 +875,6 @@ impl GqlTranslator {
                     } else {
                         self.translate_expression(&clause.expression)?
                     };
-                    let noms = group_key_column_names(&group_by);
-                    let mut cles: Vec<(LogicalExpression, String)> =
-                        group_by.iter().cloned().zip(noms.iter().cloned()).collect();
-                    for item in &query.return_clause.items {
-                        let Some(alias) = &item.alias else { continue };
-                        if contains_aggregate(&item.expression) {
-                            continue;
-                        }
-                        let ecrite = self.translate_expression(&item.expression)?;
-                        if let Some(rang) = group_by.iter().position(|c| c.s_ecrit_comme(&ecrite)) {
-                            cles.push((
-                                LogicalExpression::Variable(alias.clone()),
-                                noms[rang].clone(),
-                            ));
-                        }
-                    }
                     lire_les_cles_du_groupe(&mut condition, &cles);
                     Some(condition)
                 }
@@ -844,6 +883,23 @@ impl GqlTranslator {
             // Les agrégats du `HAVING` ne sont pas rendus. Sans projection d'après-agrégat
             // (`RETURN count(p) HAVING count(p) > 5`), celle-ci rend les seuls agrégats écrits.
             let post_return = match post_return {
+                // `RETURN sum(e.w)` sur une relation de longueur variable : l'agrégat se lit
+                // sur chaque ligne, dans la liste du chemin, et aucun opérateur d'agrégat ne
+                // referme les colonnes. Sans projection, la requête rendait aussi les colonnes
+                // de l'entrée et celles, internes, du chemin (obrain#589).
+                None if regular_aggregates.is_empty()
+                    && group_by.is_empty()
+                    && !horizontaux.is_empty() =>
+                {
+                    Some(
+                        (horizontaux.iter())
+                            .map(|(colonne, fonction)| ReturnItem {
+                                expression: LogicalExpression::Variable(colonne.clone()),
+                                alias: Some(default_aggregate_column_name(*fonction)),
+                            })
+                            .collect(),
+                    )
+                }
                 None if regular_aggregates.len() > visibles => Some(
                     regular_aggregates[..visibles]
                         .iter_mut()
@@ -878,7 +934,10 @@ impl GqlTranslator {
                 })
             };
 
-            if let Some(return_items) = post_return {
+            if let Some(mut return_items) = post_return {
+                for item in &mut return_items {
+                    lire_les_cles_du_groupe(&mut item.expression, &cles);
+                }
                 plan = wrap_return(agg_op, return_items, query.return_clause.distinct);
             } else {
                 plan = agg_op;
@@ -1328,6 +1387,17 @@ impl GqlTranslator {
         if has_aggregates {
             let (aggregates, group_by, post_return) =
                 self.extract_aggregates_and_groups(&with_clause.items, false)?;
+            // `WITH c, sum(e.w) AS poids` sur `-[e:T*1..2]->` : `e` est la liste des relations
+            // du chemin, et l'agrégat ordinaire d'un `WITH` rendait NULL, sans erreur
+            // (obrain#589).
+            let glv = self.group_list_variables.borrow();
+            if aggregates.iter().any(|agregat| {
+                matches!(&agregat.expression, Some(LogicalExpression::Property { variable, .. })
+                    if glv.contains_key(variable))
+            }) {
+                return Err(agregat_de_chemin_mal_place());
+            }
+            drop(glv);
             plan = LogicalOperator::Aggregate(AggregateOp {
                 semantics: AggregateSemantics::Gql,
                 group_by,
@@ -2348,6 +2418,17 @@ fn rand_id() -> u32 {
 
 use aggregate::contains_aggregate;
 
+/// Un agrégat pris sur la liste d'un chemin se lit chemin par chemin, et seulement quand il
+/// est seul dans un RETURN. Ailleurs, il ne rendait pas ce qu'on attend, sans le dire.
+fn agregat_de_chemin_mal_place() -> Error {
+    Error::Query(QueryError::new(
+        QueryErrorKind::Semantic,
+        "An aggregate over a variable-length relationship is read path by path: it can only be \
+         written alone, in RETURN. Next to a group key or another aggregate, or in WITH, write \
+         reduce(total = 0, x IN e | total + x.w) instead",
+    ))
+}
+
 /// Dans la condition d'un `HAVING`, une clé du groupe se lit dans sa colonne : `cles` donne,
 /// pour chaque écriture de la clé (son expression, ou le nom que le RETURN lui donne), le nom
 /// de cette colonne.
@@ -2358,33 +2439,6 @@ fn lire_les_cles_du_groupe(e: &mut LogicalExpression, cles: &[(LogicalExpression
     }
     for partie in e.sur_la_ligne_mut() {
         lire_les_cles_du_groupe(partie, cles);
-    }
-}
-
-/// Les agrégats d'un `HAVING` sont tirés hors de la condition à travers un opérateur ou un
-/// appel de fonction. Sous un `CASE`, ils resteraient des appels que l'évaluateur ne connaît
-/// pas : la requête est refusée en le disant.
-///
-/// # Errors
-///
-/// Un agrégat est écrit dans un `CASE`.
-fn agregat_lisible_par_having(e: &ast::Expression) -> Result<()> {
-    match e {
-        ast::Expression::Binary { left, right, .. } => {
-            agregat_lisible_par_having(left)?;
-            agregat_lisible_par_having(right)
-        }
-        ast::Expression::Unary { operand, .. } => agregat_lisible_par_having(operand),
-        ast::Expression::FunctionCall { args, .. } => {
-            args.iter().try_for_each(agregat_lisible_par_having)
-        }
-        ast::Expression::Case { .. } if contains_aggregate(e) => {
-            Err(Error::Query(QueryError::new(
-                QueryErrorKind::Semantic,
-                "HAVING: an aggregate inside CASE is not supported. Name it in RETURN and test the name",
-            )))
-        }
-        _ => Ok(()),
     }
 }
 
