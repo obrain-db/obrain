@@ -7,12 +7,12 @@
     "homepage": "https://obrain.dev",
     "repository": "https://github.com/obrain-db/obrain"
   },
-  "generated": "2026-12-24T17:05:08Z",
+  "generated": "2026-12-24T17:35:27Z",
   "summary": {
     "total_features": 151,
-    "supported": 118,
+    "supported": 119,
     "partial": 6,
-    "not_supported": 27,
+    "not_supported": 26,
     "tested": 34
   },
   "features": [
@@ -492,7 +492,7 @@
       "id": "GB03",
       "name": "Double solidus comments",
       "category": "Lexical Features",
-      "status": "not_supported",
+      "status": "supported",
       "tested": false,
       "test_count": 0
     },
