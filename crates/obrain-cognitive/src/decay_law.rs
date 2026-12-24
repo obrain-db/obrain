@@ -473,15 +473,28 @@ mod tests_branches_limites {
         assert_eq!(law.half_lives_to(0.5, 1.0), 0.0);
     }
 
-    /// `energy_now` lit l'ancre à l'instant courant : une ancre posée
-    /// « maintenant » avec une énergie 1,0 se relit ≈ 1,0.
+    /// Une ancre évaluée exactement à sa référence conserve son énergie.
+    #[test]
+    fn energy_at_conserve_une_ancre_a_sa_reference() {
+        let h = Duration::from_secs(3600);
+        let ancre = EnergyAnchor::new(1.0, 1_000_000, h);
+        assert_eq!(ancre.energy_at(1_000_000), 1.0);
+    }
+
+    /// La lecture de l'horloge de energy_now se trouve entre les deux lectures
+    /// de l'appelant. Le calcul à t_ref est vérifié séparément sans horloge.
     #[test]
     fn energy_now_lit_l_ancre_a_l_instant_courant() {
         let h = Duration::from_secs(3600);
-        let ancre = EnergyAnchor::new(1.0, unix_micros(), h);
+        let reference = unix_micros() - 3_600_000_000;
+        let ancre = EnergyAnchor::new(1.0, reference, h);
+        let avant = unix_micros();
+        let energie = ancre.energy_now();
+        let apres = unix_micros();
+        let bornes = (ancre.energy_at(avant), ancre.energy_at(apres));
         assert!(
-            (ancre.energy_now() - 1.0).abs() < 1e-9,
-            "ancre fraîche = 1,0"
+            energie >= bornes.0.min(bornes.1) && energie <= bornes.0.max(bornes.1),
+            "la lecture doit appartenir aux bornes des instants observés"
         );
     }
 
