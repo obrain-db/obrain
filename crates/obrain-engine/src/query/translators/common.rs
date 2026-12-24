@@ -799,6 +799,17 @@ pub(crate) fn expression_kind(
         }
         // NULL est lié sans être d'aucun genre.
         LogicalExpression::Literal(obrain_common::types::Value::Null) => VariableKind::Other,
+        // La propriété d'un nœud ou d'une relation est une valeur. Celle d'une carte est ce que
+        // la carte porte, un nœud peut-être (obrain#588) : le planificateur, qui suit ses
+        // clés, tranchera.
+        LogicalExpression::Property { variable, .. }
+            if !matches!(
+                entree.get(variable),
+                Some(VariableKind::Node | VariableKind::Edge)
+            ) =>
+        {
+            VariableKind::Other
+        }
         LogicalExpression::Literal(_)
         | LogicalExpression::Property { .. }
         | LogicalExpression::Binary { .. }

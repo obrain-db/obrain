@@ -6,6 +6,21 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Cypher : `CALL (x) { }`, `COLLECT { }`, sous-requêtes dans `SET` et `CREATE` (#588)
+
+- **Ajouté, Cypher** : `CALL (x, y) { … }`, `CALL (*) { … }` et `CALL () { … }`.
+  Une variable importée ainsi reste lisible après un `WITH` du corps, sauf un
+  `WITH` qui agrège : il faut alors la nommer dedans.
+- **Ajouté, Cypher** : `COLLECT { MATCH … RETURN x }`, partout où s'écrit une
+  expression. Les NULL y restent, à la différence de `collect()`.
+- **Corrigé, Cypher et GQL** : un `SET` accepte n'importe quel `EXISTS { … }` ou
+  `COUNT { … }`, et plus seulement un saut nu. En Cypher, `CREATE` aussi : ses
+  sous-requêtes sont calculées avant que la clause n'écrive.
+- **Corrigé, Cypher et GQL** : `WITH {a: a} AS m WITH m.a AS q MATCH (q)-->(x)`
+  était refusé. Un motif part d'un nœud ou d'une relation tirés d'une carte.
+- **Changement visible, GQL** : `INSERT (a)-[r]->(b)`, sans type, est refusé,
+  comme `CREATE` en Cypher. Il écrivait une relation de type vide.
+
 ### La propriété d'un nombre n'est plus celle d'un nœud (#568, suite)
 
 - **Corrigé, moteur** : `a.ref.x`, où `a.ref` vaut 2, rendait la propriété `x`

@@ -279,6 +279,25 @@ pub(crate) fn a_relever(expression: &LogicalExpression, entree: &LogicalOperator
     }
 }
 
+/// Cette valeur, que `SET` ou `CREATE` écrit, contient-elle une sous-requête à relever ? Le
+/// saut nu, `EXISTS` compris, s'y évalue sur la ligne, sans sous-plan.
+pub(crate) fn a_relever_pour_ecrire(
+    expression: &LogicalExpression,
+    entree: &LogicalOperator,
+) -> bool {
+    match expression {
+        LogicalExpression::PatternComprehension { .. } | LogicalExpression::ValueSubquery(_) => {
+            true
+        }
+        LogicalExpression::CountSubquery(corps) | LogicalExpression::ExistsSubquery(corps) => {
+            !se_compte_sur_la_ligne(corps, entree)
+        }
+        autre => {
+            (autre.sur_la_ligne().into_iter()).any(|partie| a_relever_pour_ecrire(partie, entree))
+        }
+    }
+}
+
 /// Cette expression contient-elle une sous-requête, où que ce soit ?
 pub(crate) fn contient_une_sous_requete(expression: &LogicalExpression) -> bool {
     !sous_requetes(expression).is_empty()
