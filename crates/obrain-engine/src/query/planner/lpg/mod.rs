@@ -1170,7 +1170,17 @@ impl Planner {
 
     /// Plans a `MapCollect` operator that collapses grouped rows into a single Map value.
     fn plan_map_collect(&self, mc: &MapCollectOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (child_op, child_columns) = self.plan_operator(&mc.input)?;
+        use obrain_core::execution::operators::AggregateSemantics;
+
+        // La carte enferme ce que rend son entrée : plus rien n'y suivra un identifiant. Un
+        // `RETURN` placé juste dessous est donc le dernier mot sur ses colonnes, même si un
+        // autre opérateur est au-dessus de la carte : il rend des nœuds, pas des entiers (#591).
+        let (child_op, child_columns) = {
+            let au_dessus = self.sous_une_clause.get();
+            let dernier_mot = matches!(mc.input.as_ref(), LogicalOperator::Return(_));
+            let _clause = Restituer::poser(&self.sous_une_clause, au_dessus && !dernier_mot);
+            self.plan_operator(&mc.input)?
+        };
         let key_idx = child_columns
             .iter()
             .position(|c| c == &mc.key_var)
@@ -1189,9 +1199,20 @@ impl Planner {
                     mc.value_var, child_columns
                 ))
             })?;
-        let operator = Box::new(MapCollectOperator::new(child_op, key_idx, value_idx));
+        // Les clés de group() et groupCount() sont déjà distinctes. Si deux
+        // d'entre elles s'écrivent pareil (1 et "1"), la carte perdrait un groupe.
+        let groups = match mc.input.as_ref() {
+            LogicalOperator::Return(ret) => ret.input.as_ref(),
+            other => other,
+        };
+        let mut operator = MapCollectOperator::new(child_op, key_idx, value_idx);
+        if let LogicalOperator::Aggregate(agg) = groups
+            && agg.semantics == AggregateSemantics::TinkerPop
+        {
+            operator = operator.with_unique_keys();
+        }
         self.scalar_columns.borrow_mut().insert(mc.alias.clone());
-        Ok((operator, vec![mc.alias.clone()]))
+        Ok((Box::new(operator), vec![mc.alias.clone()]))
     }
 }
 
