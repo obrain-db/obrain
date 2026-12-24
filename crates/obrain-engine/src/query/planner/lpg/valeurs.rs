@@ -416,10 +416,12 @@ fn sans_entite(nom: &str) -> Ex {
     }
 }
 
-#[cfg(all(test, feature = "cypher"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::query::translators::{cypher, gql};
+    #[cfg(feature = "cypher")]
+    use crate::query::translators::cypher;
+    use crate::query::translators::gql;
 
     fn var(nom: &str) -> Ex {
         Ex::Variable(nom.into())
@@ -542,6 +544,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "cypher")]
     fn cypher(requete: &str) -> NomsDuPlan {
         NomsDuPlan::lire(&(cypher::translate(requete)).unwrap().root)
     }
@@ -555,6 +558,7 @@ mod tests {
     }
 
     /// Un nom est calculé par la clause qui le donne, ou par celle dont une autre le tient.
+    #[cfg(feature = "cypher")]
     #[test]
     fn les_noms_calcules_d_un_plan() {
         for (requete, attendus) in [
@@ -592,6 +596,10 @@ mod tests {
         ] {
             assert_eq!(tries(&cypher(requete).calcules), attendus, "{requete}");
         }
+    }
+
+    #[test]
+    fn les_noms_calcules_d_un_plan_gql() {
         let plan =
             gql::translate("FOR x IN [1] WITH ORDINALITY i LET y = x, z = 1 RETURN y").unwrap();
         let noms = NomsDuPlan::lire(&plan.root);
@@ -599,6 +607,7 @@ mod tests {
     }
 
     /// Un motif ne reprend d'ordinaire que des nœuds et des relations : rien à vérifier.
+    #[cfg(feature = "cypher")]
     #[test]
     fn les_noms_suspects_d_un_plan() {
         for (requete, attendus) in [
