@@ -195,7 +195,7 @@ pub enum PathFunction {
 }
 
 /// A node pattern like (n:Person {name: 'Alix'}).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NodePattern {
     /// Variable name (optional).
     pub variable: Option<String>,
