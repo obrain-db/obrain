@@ -121,17 +121,79 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   synthétique, résultat inchangé : `MATCH (f:Function {name: …}) OPTIONAL MATCH
   (caller:Function)-[:CALLS]->(f)` passe de 10 → 45 → 225 ms à 0,1 ms, à 2 000,
   8 000 et 32 000 fichiers.
-- Deux formes : variable liée au départ du motif, ou à l'arrivée d'un chemin de
-  sauts simples (le chemin est alors retourné). Les autres gardent la jointure.
-- Le plan corrélé n'est pris que pour une gauche ANCRÉE, partie d'un scan fixé
-  par une égalité (`MATCH (f {name: $x}) … OPTIONAL MATCH …`). Une gauche de
-  taille inconnue garde la jointure, comme avant ; de même un motif optionnel
-  dont le départ a sa propre égalité.
+- Le motif part de n'importe lequel de ses nœuds liés, celui d'où il lit le moins,
+  chemin nommé compris.
+- Le plan corrélé est pris quand la gauche a peu de lignes : partie d'un scan fixé
+  par une égalité (`MATCH (f {name: $x}) … OPTIONAL MATCH …`), ou peu nombreuses
+  d'après les compteurs. La jointure reste quand le motif part d'un autre nœud
+  fixé, d'où il lit moins.
 - `OBRAIN_OPTIONAL_CORRELE=0` coupe la réécriture, `=1` la force dès que la forme
   le permet ; `OBRAIN_DEBUG_OPTIONNEL=1` imprime le choix et la raison d'un refus.
 - Sous `PROFILE`, la jointure par hachage reste en place pour l'instant.
 - Non mesuré sur une base réelle. La sémantique d'un `WHERE` d'`OPTIONAL MATCH`
   ne change pas.
+
+### Un motif part du nœud d'où il lit le moins (#189)
+
+- **Corrigé, réponses fausses par identifiant** (Cypher et GQL) :
+  - `MATCH (n:B) WHERE id(n) = 1` rendait le nœud 1 sans regarder son étiquette, et
+    `DELETE n` l'effaçait. `id(n) IN [1, 2]` de même.
+  - `WHERE id(n) < 1000 AND n.age > 30` rendait tout l'intervalle : ni l'âge ni
+    l'étiquette n'étaient lus. De plusieurs bornes, la dernière écrite l'emportait.
+  - `id(n) = 3 AND id(n) = 2` rendait un nœud, `id(n) IN [4, 4]` le même deux fois, et
+    `id(n) = 4294967300` le nœud 4.
+  - Un nœud créé par une transaction encore ouverte ailleurs se lisait par son
+    identifiant.
+- **Corrigé** : `(a)-[:R*1..1]->(b)-[:T]->(c)` ne rendait aucune ligne. Un chemin d'une
+  seule relation, à côté d'une autre relation, était toujours écarté.
+- **Corrigé** : dans `MATCH (a)-[*1..2]->(b)-[*1..2]->(c)`, les deux parties pouvaient passer
+  par la même relation. Une clause `MATCH` ne reprend jamais une relation ; seules les
+  relations simples étaient vérifiées. `MATCH REPEATABLE ELEMENTS` (GQL) le permet toujours.
+- **Corrigé, Cypher** : la variable de `-[r*1..1]->` est une liste, comme celle de
+  `-[r*1..2]->` : `size(r)` rendait NULL, et `UNWIND r` aucune ligne.
+- **Corrigé, Cypher** : `[x IN r | x.w]`, pour un `r` de longueur variable, et
+  `[t IN a + b WHERE t.etat = 'fait']`, pour deux listes de nœuds, échouaient dès qu'un
+  nœud et une relation avaient le même identifiant.
+- **Corrigé** : `EXISTS { MATCH (x {k: o.k})-->(o) }` était toujours faux.
+- **Corrigé** : `MATCH (o)-[r]->(x) WITH o, r MATCH (o)-[:ABSENT]->(y)-->(z)` échouait
+  (« Expected node ID in source column »).
+- **Corrigé** : `MATCH (a)-->(b) MATCH (c {k: 1})-->(b) RETURN *` rendait `b` deux fois.
+- **Corrigé, substrat** : un identifiant réservé qu'aucun nœud n'a pris passait pour un
+  nœud vivant (`is_node_visible_at_epoch`, `get_node_at_epoch`).
+- **Changé, planificateur** : un motif partait du premier nœud écrit. Il part de celui
+  d'où il lit le moins, parmi ceux que la requête désigne : par un identifiant, par une
+  propriété indexée, ou par la ligne d'avant. Leur degré se lit en temps constant ; celui
+  des autres s'estime d'après les comptes par type et par étiquette. C'est vrai dans
+  `MATCH`, `OPTIONAL MATCH`, `EXISTS`, `COUNT` et `CALL`, à longueur variable aussi. Un
+  chemin nommé et une liste de relations gardent l'ordre écrit.
+- **Changé** : les chemins séparés par des virgules forment un seul motif. Un nœud relié à
+  tout se traverse en dernier, depuis ses deux côtés ; le rejoindre se lit depuis l'autre
+  bout.
+- **Changé** : l'étiquette d'un nœud se lit où que la requête la dise, dans le `WHERE` ou
+  dans la clause d'avant : `MATCH (c:Chat) WHERE NOT EXISTS { (c)-[:VIENT_DE]->() }` lisait
+  tous les nœuds du graphe. Un index ne sert que s'il désigne moins de nœuds qu'elle n'en
+  porte.
+- **Changé** : une sous-requête qui ne fait que lire ne se rejoue pas pour deux lignes de
+  suite qui lui donnent les mêmes valeurs.
+- **Changé** : une liste donnée en paramètre sert l'index (`f.path IN $chemins`,
+  `id(n) IN $ids`) ; tous les nœuds étaient lus.
+- **Changé** : `WHERE id(n) = $id` choisit le départ même si l'arrivée porte une
+  étiquette, et `f.id = $id AND EXISTS { (f)-->() }` choisit `f` avant la sous-requête.
+- **Changé** : dans `MATCH (a:L {k: 1}), (b:L {k: 2})` sans index, les `b` se filtrent une
+  fois, avant le produit. Le garde du produit cartésien comptait toute l'étiquette et
+  refusait à tort une requête qui rend une ligne (#482).
+- Mesuré, meilleur de deux passages de chaque version : 510 lectures de Project
+  Orchestrator, sur un graphe synthétique de 72 288 nœuds et 548 575 relations, passent de
+  35,3 s à 6,0 s au total. 123 sont au moins deux fois plus rapides, 72 dix fois. 8 sont
+  plus lentes de 30 à 60 %, toutes sous 0,6 ms : leur plan coûte jusqu'à 0,1 ms de plus.
+- **Changement visible** : les colonnes de `RETURN *` ne suivent plus le plan.
+  `MATCH (a)-[r]->(b {k: 1}) RETURN *` rend `a r b`, et non `b r a`. Sans `ORDER BY`,
+  l'ordre des lignes peut changer.
+- **Changement visible** : `EXPLAIN` montre le départ que le plan prendra, et l'accès
+  choisi entre l'index et l'étiquette.
+- `OBRAIN_DEPART=0` garde le départ écrit. `OBRAIN_DEBUG_FLIP` disparaît.
+- Encore linéaires : un préfixe (`STARTS WITH`) à l'autre bout du motif, et une liste
+  calculée par la requête (`n.id IN collect(…)`).
 
 ### Écriture partagée : la MÊME entité depuis deux processus (MP-3b)
 
