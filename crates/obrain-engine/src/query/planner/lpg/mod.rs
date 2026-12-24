@@ -10,6 +10,7 @@ mod expression;
 mod filter;
 mod genres;
 mod join;
+mod motifs;
 mod mutation;
 mod optionnel_correle;
 mod prefix_range;
@@ -19,6 +20,7 @@ mod scan;
 mod spatial_filter;
 mod tri;
 mod typed_degree_rewrite;
+mod valeurs;
 
 #[cfg(feature = "algos")]
 use crate::query::plan::CallProcedureOp;
@@ -117,6 +119,8 @@ pub struct Planner {
     /// corrélé en cours importe (les colonnes de son `ParameterScan`). Posé par
     /// `plan_apply`, lu par [`Self::genres_visibles`].
     genres_importes: std::cell::RefCell<genres::Noms>,
+    /// Les noms du plan qui peuvent désigner une valeur, relevés à la racine (`valeurs.rs`).
+    noms_calcules: std::cell::RefCell<std::collections::HashSet<String>>,
     /// (NATIF-J6) Restriction du prochain NodeScan NU d'une variable a une
     /// liste EXACTE de NodeId — les k rendus par l'index ordonne par valeur pour
     /// `ORDER BY <prop> LIMIT k`. Pose par `try_plan_order_by_index` juste avant
@@ -223,6 +227,7 @@ impl Planner {
             correlated_param_state: std::cell::RefCell::new(None),
             group_list_variables: std::cell::RefCell::new(std::collections::HashSet::new()),
             genres_importes: std::cell::RefCell::new(genres::Noms::new()),
+            noms_calcules: std::cell::RefCell::default(),
             restriction_scan: std::cell::RefCell::new(None),
             marqueur_segment: std::cell::RefCell::new(None),
             limit_scan_cap: std::cell::RefCell::new(None),
@@ -294,6 +299,7 @@ impl Planner {
             correlated_param_state: std::cell::RefCell::new(None),
             group_list_variables: std::cell::RefCell::new(std::collections::HashSet::new()),
             genres_importes: std::cell::RefCell::new(genres::Noms::new()),
+            noms_calcules: std::cell::RefCell::default(),
             restriction_scan: std::cell::RefCell::new(None),
             marqueur_segment: std::cell::RefCell::new(None),
             limit_scan_cap: std::cell::RefCell::new(None),
@@ -570,6 +576,9 @@ impl Planner {
         self.arret_possible_au_dessus.set(false);
         self.plafond_lignes.set(None);
         self.barriere.initialiser(racine);
+        let noms = valeurs::NomsDuPlan::lire(racine);
+        motifs::verifier(racine, &noms.suspects)?;
+        self.noms_calcules.replace(noms.calcules);
         let resultat = self.plan_operator(racine);
         let en_attente: Vec<_> = self.ecritures_en_attente.borrow_mut().drain(..).collect();
         let (operator, columns) = resultat?;
@@ -874,6 +883,10 @@ impl Planner {
         if let Some(isolee) = self.isoler_si_marquee(op) {
             return isolee;
         }
+        // Un nombre ne se lit pas comme le nœud de même identifiant (#568) : voir `valeurs.rs`.
+        if let Some(corrige) = self.separer_les_valeurs(op) {
+            return self.plan_operator(&corrige);
+        }
         let _barriere = self.marquer_entree(op);
         // ── LE CONTRÔLE PASSE ICI, UNE SEULE FOIS ──────────────────────────
         // Toute planification descend par cette porte : c'est le seul endroit où
@@ -903,15 +916,8 @@ impl Planner {
         let result = match op {
             LogicalOperator::NodeScan(scan) => self.plan_node_scan(scan),
             LogicalOperator::Expand(expand) => {
-                // Aretes inter-bases (V2) : la chaine factorisee ne connait
-                // pas le bras externe de l'expansion — avec un registre
-                // multi-store attache, on reste sur ExpandOperator pour ne
-                // perdre aucune arete.
-                if self.factorized_execution && self.session_context.base_registry.is_none() {
-                    let (chain_len, _base) = Self::count_expand_chain(op);
-                    if chain_len >= 2 {
-                        return self.maybe_profile(self.plan_expand_chain(op), op, profondeur);
-                    }
+                if self.chaine_factorisee(op) {
+                    return self.maybe_profile(self.plan_expand_chain(op), op, profondeur);
                 }
                 self.plan_expand(expand)
             }

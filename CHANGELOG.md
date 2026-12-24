@@ -41,8 +41,6 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - Coût mesuré : +14 % sur la première écriture d'une session sur une chaîne
   existante (une relecture de la chaîne), rien de mesurable ensuite. En
   écriture partagée la chaîne est relue à chaque écriture.
-- Non traité : la lecture d'une clé très souvent réécrite parcourt toute sa
-  chaîne, avant comme après ce changement.
 
 ### GQL : un chemin créé après une autre clause garde sa forme (#526)
 
@@ -551,7 +549,7 @@ ligne *n* fois, une liste vide la faisait disparaître avec les écritures suiva
 - En Cypher et en GQL, limiter les résultats ou terminer sans en rendre ne tronque plus les écritures. Cette correction couvre aussi les boucles `FOREACH` et les sous-requêtes corrélées (#516, #517).
 - Après un import par `WITH`, un `CALL` GQL exécute les clauses de son corps dans l'ordre, y compris les écritures, le tri et les limites. L'import initial accepte les variables simples ou `*`. Les imports complexes sont refusés avant exécution (#518).
 - Une écriture dont la cible ne peut pas être identifiée comme nœud ou comme relation est refusée avant exécution. Le moteur reconnaît les colonnes d'entités déclarées par les procédures prises en charge (#511).
-- Quand une clause lit ce que l'autre modifie, le moteur sépare leur exécution pour éviter que les lots interfèrent. Il peut alors conserver des lignes en mémoire. Les balayages d'arêtes avec entrée et les chaînes d'expansions factorisées restent hors de cette correction (#522).
+- Quand une clause lit ce que l'autre modifie, le moteur sépare leur exécution pour éviter que les lots interfèrent. Il peut alors conserver des lignes en mémoire. Les balayages d'arêtes avec entrée restent hors de cette correction (#522).
 - Une lecture par clé qui suit une écriture garde l'index tant que cette écriture ne change ni l'étiquette balayée ni les propriétés lues sur des nœuds existants (`CREATE`, `MERGE` d'un nœud d'une autre étiquette, `SET` d'une autre propriété). `SET n += {…}` et `SET n = m` comptent comme l'écriture de n'importe quelle propriété : la lecture suivante n'utilise alors pas l'index (#522, #524).
 - Dans une base RDF persistante dotée d'un journal, les écritures SPARQL en validation automatique synchronisent le journal avant de modifier la mémoire. En transaction, les changements de triplets restent en attente jusqu'à la validation et sont visibles par la transaction elle-même. Le moteur signale les erreurs de journalisation (#520).
 - Le moteur refuse les mises à jour SPARQL avec `WITH <g>`, `USING` ou un graphe variable dans un gabarit. Il refuse aussi `CREATE GRAPH`, `DROP` et `CLEAR ALL` en transaction explicite. Pour `COPY`, `MOVE` et `ADD`, la source et la destination doivent être sans changements en attente (#520).
@@ -577,7 +575,6 @@ EXISTS { MATCH (a)-[:R]->(b) WHERE b.x = c.x }` ne trouvait rien, sans erreur.
   vaut 0, comme pour tout autre motif ; ils valaient NULL, et `NOT EXISTS` perdait la ligne.
 - **Changement visible** : une compréhension de motif ne passe plus deux fois par la même
   relation, comme un `MATCH` (#182).
-- **Reste ouvert** : `VALUE { … }` de GQL (#525).
 
 ### Le `WHERE` d'un `OPTIONAL MATCH` ne retire plus de lignes (obrain#509)
 
@@ -627,6 +624,73 @@ neuves du motif. `MATCH (a:A) OPTIONAL MATCH (a)-[:R]->(b) WHERE a.city = 'NYC'`
   propose de le calculer dans un `WITH`.
 - **API, `obrain-core`** : `FilterExpression::ExistsSubquery` et `CountSubquery` portent un
   `SubqueryHop`.
+
+### Une clause lit après toutes les écritures qui la précèdent (obrain#522)
+
+- **Corrigé, Cypher et GQL** : `MATCH (x)-[:S]->(b) SET b.t = x.k RETURN count(DISTINCT b.t)`
+  rendait 2 au-delà de 2 048 lignes. Une projection, un filtre, un tri ou un agrégat lisait ce
+  que le lot en cours avait écrit, pas la dernière valeur.
+- **Corrigé** : une chaîne de deux relations ou plus lit celles que la clause d'avant crée.
+- Les lignes attendent alors en mémoire. Quand chaque entité n'a qu'une ligne
+  (`MATCH (n:X) SET n.t = 1 RETURN n.t`), le flux reste au fil de l'eau.
+- **Mémoire** : `LOAD CSV … CREATE` ne garde plus tout le fichier en mémoire.
+
+### `CALL { … }` : un corps sans `RETURN` garde les lignes (obrain#518)
+
+- **Corrigé, Cypher et GQL** : `MATCH (a) CALL { WITH a MATCH (b) SET b.vu = 1 } RETURN count(a)`
+  comptait une ligne par `b`, et zéro sans aucun `b`. La ligne externe ressort une fois.
+- **Ajouté, Cypher** : `MERGE`, `DELETE`, `REMOVE`, `FOREACH`, `LOAD CSV` et un `CALL` emboîté
+  dans un `CALL { … }`.
+- **Changement visible, Cypher** : `CALL { WITH a, a.k AS k … }` est refusé. `k` était laissé de
+  côté sans erreur.
+
+### GQL : `VALUE { … }` se calcule pour sa ligne (obrain#525)
+
+- **Corrigé** : `VALUE { MATCH (a)-[r:R]->(b) RETURN sum(r.w) }` rendait la même somme pour toutes
+  les lignes, et `RETURN b.x` multipliait les lignes. Le corps part maintenant de la ligne, et rend
+  NULL s'il n'a rien.
+- **Changement visible** : un corps qui rend plusieurs lignes est une erreur. La choisir par
+  `LIMIT 1`, ou les agréger.
+- **Ajouté** : `VALUE` dans un `WHERE`, un `WITH`, un `ORDER BY` ou une expression ; un corps avec
+  `WITH`, `FOR` ou sans `MATCH`.
+
+### Une clé souvent réécrite se lit sans parcourir sa chaîne (obrain#510)
+
+- **Corrigé, substrat** : lire une propriété d'un nœud dont une clé a été réécrite 50 000 fois
+  prenait 1,3 ms, quelle que soit la clé lue. Il faut 7 µs.
+- Les chaînes de plus de quatre unités ont un résumé, en mémoire, dès leur deuxième lecture en
+  entier. Leur taille totale est bornée à 16 Mio. Le format sur disque ne change pas.
+- Une lecture ou une écriture ordinaire coûte la même chose qu'avant.
+
+### Un nombre n'est plus lu comme le nœud de même identifiant (obrain#568)
+
+`UNWIND [1, 2] AS x RETURN x.n` rendait la propriété `n` des nœuds 1 et 2, que la requête ne
+désigne pas, sans erreur. `labels(x)`, `keys(x)`, `properties(x)`, `type(x)` et `x:P` aussi.
+
+- **Corrigé, Cypher et GQL** : sur une variable dont le plan prouve qu'elle est une valeur, ces
+  lectures donnent NULL, comme elles le faisaient déjà sur un texte ou un nombre à virgule.
+- **Changement visible** : `MATCH (p) WITH id(p) AS p RETURN p.n` rend NULL. Garder le nœud
+  (`WITH p`), ou le retrouver par `MATCH (q) WHERE id(q) = p`.
+- **Changement visible** : un motif qui part d'une valeur, d'une relation ou d'un chemin est
+  refusé partout, comme dans un `MATCH` : `UNWIND $cles AS x MATCH (x)-->(y)`, `OPTIONAL MATCH`,
+  `EXISTS`, `COUNT`, le corps d'un `CALL`.
+- **Corrigé** : `properties(carte)` rend la carte, et `carte {.*}` la copie. Ils valaient NULL et
+  une carte vide.
+- **Corrigé** : `ORDER BY` lit après toutes les écritures qui précèdent sa clause (#522).
+
+### GQL : `ANY`, `SHORTEST k` et leurs groupes rendent le bon nombre de chemins (obrain#569)
+
+- **Corrigé** : `ANY` et `ANY k` rendaient tous les chemins, et `SHORTEST k`, `SHORTEST k GROUPS`
+  un seul. Chacun choisit maintenant ses chemins pour chaque couple de bouts.
+- **Ajouté** : `MATCH p = ANY SHORTEST (a)-[:R*]->(b)`, la forme de la norme et de la
+  documentation ; un mode (`SHORTEST 2 SIMPLE`), `PATHS` et `GROUP` après un préfixe ; une longueur
+  minimale (`ANY (a)-[:R*3..]->(b)`).
+- **Corrigé, Cypher et GQL** : `-[r:R*]->` lie `r` aussi sous un préfixe et dans `shortestPath`.
+- **Corrigé, optimiseur** : `MATCH p = shortestPath((a:P)-[*]->(b:P)) WHERE a.nom = 'x'` filtre `a`
+  avant la recherche, et non après avoir relié tous les nœuds deux à deux.
+- **Changement visible** : un préfixe ne vaut que pour son motif, plus pour toute la clause. `ANY`
+  sur un motif à plusieurs relations est refusé, au lieu d'être laissé de côté. Sous `ANY SHORTEST`
+  et `ALL SHORTEST`, un nœud est relié à lui-même par une boucle du graphe, comme sans préfixe.
 
 ### Atomicité des propriétés sous `kill -9` (obrain#164)
 
