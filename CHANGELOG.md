@@ -81,6 +81,18 @@ Une ouverture en lecture seule répare sa copie privée. Pour réparer le disque
 il faut une ouverture exclusive. Si les données nécessaires sont incohérentes
 ou si la réparation échoue, l'ouverture renvoie `ReconstructionIncidence`.
 
+### Incidence des simplexes : un bloc chaîné n'est plus détaché (#627)
+
+- **Corrigé, substrat** : un arrêt brutal pouvait tomber après l'écriture d'un
+  posting dans un bloc neuf, et avant celle du répertoire. Le rejeu retrouvait
+  le posting et ne touchait à rien ; l'écriture suivante pour ce nœud écrasait
+  le lien vers ce bloc, et le simplexe n'était plus trouvé par ce membre, sans
+  erreur. Une écriture suit maintenant les liens jusqu'à la vraie queue de la
+  chaîne, et y écrit : le répertoire se remet d'accord à cette écriture.
+- **Changement visible** : un lien qui ne mène pas à un bloc alloué de la
+  chaîne (hors de ce qui est alloué, de travers, ou en boucle) est refusé par
+  une erreur, au lieu d'être écrasé.
+
 ### Import en lot des nœuds : carriers packés sur activation explicite (#181)
 
 - **Ajouté, substrat** : avec `OBRAIN_PROPS_SLOTS_512=1`, `bulk_import_node_props`

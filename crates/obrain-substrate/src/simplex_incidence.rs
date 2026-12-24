@@ -249,6 +249,16 @@ impl SimplexIncidenceZone {
         Ok(off)
     }
 
+    /// `off` est-il le début d'un bloc déjà alloué ? `fin` est le curseur
+    /// d'allocation : tout bloc alloué est en deçà.
+    fn est_un_bloc_alloue(off: u64, fin: u64) -> bool {
+        let dans_la_page = off.wrapping_sub(Self::page_of(off) + POSTING_PAGE_HEADER as u64);
+        (FIRST_BLOCK_OFFSET..fin).contains(&off)
+            && off >= Self::page_of(off) + POSTING_PAGE_HEADER as u64
+            && dans_la_page.is_multiple_of(POSTING_BLOCK_SIZE as u64)
+            && dans_la_page / (POSTING_BLOCK_SIZE as u64) < BLOCKS_PER_PAGE as u64
+    }
+
     /// Recalcule et écrit le CRC32 d'une page (octets 0..4 ++ 8..4096).
     fn stamp_crc(zf: &mut ZoneFile, page_off: u64) {
         let crc = {
@@ -326,7 +336,28 @@ impl SimplexIncidenceZone {
             e.tail = b;
             b
         } else {
-            let (used, _next) = Self::check_block(posts, e.tail)?;
+            let (mut used, mut next) = Self::check_block(posts, e.tail)?;
+            // La queue du répertoire a un suivant : une écriture s'est arrêtée
+            // après avoir chaîné un bloc neuf et avant d'écrire le répertoire
+            // (obrain#627). Écraser ce lien détacherait le bloc, et le posting
+            // qu'il porte peut-être déjà. La vraie queue est au bout des liens.
+            if next != 0 {
+                let fin = Self::next_block_off(posts)?;
+                let mut pas = (fin / POSTING_BLOCK_SIZE as u64).max(1);
+                while next != 0 {
+                    if pas == 0 || !Self::est_un_bloc_alloue(next, fin) {
+                        return Err(SubstrateError::WalBadFrame(format!(
+                            "chaîne de postings du nœud {node} : le lien vers {next} \
+                             ne mène pas à un bloc de cette chaîne"
+                        )));
+                    }
+                    pas -= 1;
+                    e.tail = next;
+                    (used, next) = Self::check_block(posts, next)?;
+                    // Ce que ce bloc porte n'était pas compté.
+                    e.count += used as u32;
+                }
+            }
             if used >= POSTINGS_PER_BLOCK {
                 let b = Self::alloc_block(posts)?;
                 // Chaîner l'ancienne queue vers la neuve.
@@ -680,6 +711,151 @@ mod tests {
         posts.as_slice_mut()[e.head as usize + POSTING_BLOCK_HEADER] ^= 0xFF;
         let err = SimplexIncidenceZone::postings(&inc, &posts, 1).unwrap_err();
         assert!(matches!(err, SubstrateError::WalCrcMismatch { .. }));
+    }
+
+    /// Remplit le bloc de queue du nœud 3, puis joue l'écriture de `id` jusqu'à
+    /// celle du répertoire, exclue : l'état que laisse un `kill -9` à cet instant.
+    /// Rend l'entrée du répertoire, restée comme avant cette écriture.
+    fn arret_avant_le_repertoire(
+        inc: &mut ZoneFile,
+        posts: &mut ZoneFile,
+        id: SimplexId,
+    ) -> IncidenceEntry {
+        for i in 0..POSTINGS_PER_BLOCK as u32 {
+            SimplexIncidenceZone::append(inc, posts, 3, i).unwrap();
+        }
+        let avant = SimplexIncidenceZone::entry(inc, 3).unwrap().unwrap();
+        SimplexIncidenceZone::append(inc, posts, 3, id).unwrap();
+        SimplexIncidenceZone::write_entry(inc, 3, avant).unwrap();
+        avant
+    }
+
+    /// obrain#627. Le posting d'une écriture interrompue avant celle du
+    /// répertoire survit au rejeu, puis à l'écriture suivante.
+    #[test]
+    fn un_bloc_chaine_n_est_pas_detache_par_l_ecriture_suivante() {
+        let (_s, mut inc, mut posts) = zones();
+        let avant = arret_avant_le_repertoire(&mut inc, &mut posts, 100);
+        let blocs = SimplexIncidenceZone::next_block_off(&posts).unwrap();
+        // Le rejeu trouve le posting : il n'écrit rien, et le répertoire garde
+        // l'ancienne queue.
+        SimplexIncidenceZone::ensure_posted(&mut inc, &mut posts, 3, 100).unwrap();
+        assert_eq!(SimplexIncidenceZone::entry(&inc, 3).unwrap(), Some(avant));
+        // La vie reprend : le bloc chaîné est la queue, 100 y reste.
+        SimplexIncidenceZone::append(&mut inc, &mut posts, 3, 101).unwrap();
+        assert_eq!(
+            SimplexIncidenceZone::postings(&inc, &posts, 3).unwrap(),
+            [0, 1, 2, 3, 4, 5, 100, 101]
+        );
+        // Le répertoire dit de nouveau vrai, et aucun bloc de plus n'est alloué.
+        let apres = SimplexIncidenceZone::entry(&inc, 3).unwrap().unwrap();
+        assert_eq!((apres.head, apres.count), (avant.head, 8));
+        assert_ne!(apres.tail, avant.tail);
+        assert_eq!(SimplexIncidenceZone::next_block_off(&posts).unwrap(), blocs);
+        // Et la suite s'écrit comme d'habitude, jusqu'au bloc d'après.
+        for id in 102..110 {
+            SimplexIncidenceZone::append(&mut inc, &mut posts, 3, id).unwrap();
+        }
+        let tous = SimplexIncidenceZone::postings(&inc, &posts, 3).unwrap();
+        assert_eq!(tous.len(), 16);
+        assert_eq!(
+            tous[6..],
+            [100, 101, 102, 103, 104, 105, 106, 107, 108, 109]
+        );
+        let fin = SimplexIncidenceZone::entry(&inc, 3).unwrap().unwrap();
+        assert_eq!(fin.count, 16);
+    }
+
+    /// L'arrêt peut aussi tomber avant l'écriture du posting : le bloc chaîné
+    /// est vide. Le rejeu y pose le posting, sans allouer un bloc de plus.
+    #[test]
+    fn un_bloc_chaine_vide_recoit_le_posting_du_rejeu() {
+        let (_s, mut inc, mut posts) = zones();
+        let avant = arret_avant_le_repertoire(&mut inc, &mut posts, 100);
+        // Défaire l'écriture du posting : le bloc reste chaîné, et vide.
+        let (_, chaine) = SimplexIncidenceZone::check_block(&posts, avant.tail).unwrap();
+        let b = chaine as usize;
+        posts.as_slice_mut()[b + 6] = 0;
+        posts.as_slice_mut()[b + POSTING_BLOCK_HEADER..b + POSTING_BLOCK_SIZE].fill(0);
+        SimplexIncidenceZone::stamp_crc(&mut posts, SimplexIncidenceZone::page_of(chaine));
+        let blocs = SimplexIncidenceZone::next_block_off(&posts).unwrap();
+
+        SimplexIncidenceZone::ensure_posted(&mut inc, &mut posts, 3, 100).unwrap();
+        assert_eq!(
+            SimplexIncidenceZone::postings(&inc, &posts, 3).unwrap(),
+            [0, 1, 2, 3, 4, 5, 100]
+        );
+        let apres = SimplexIncidenceZone::entry(&inc, 3).unwrap().unwrap();
+        assert_eq!((apres.tail, apres.count), (chaine, 7));
+        assert_eq!(SimplexIncidenceZone::next_block_off(&posts).unwrap(), blocs);
+        // Un second rejeu ne double rien.
+        SimplexIncidenceZone::ensure_posted(&mut inc, &mut posts, 3, 100).unwrap();
+        assert_eq!(SimplexIncidenceZone::entry(&inc, 3).unwrap(), Some(apres));
+    }
+
+    /// Un lien qui ne mène pas à un bloc de la chaîne est refusé, et rien
+    /// n'est écrit : ni hors de ce qui est alloué, ni de travers, ni en rond.
+    #[test]
+    fn un_lien_invalide_est_refuse_sans_rien_ecrire() {
+        type Lien = fn(&ZoneFile, u64) -> u64;
+        let liens: [Lien; 4] = [
+            // Au-delà du curseur d'allocation.
+            |posts, _queue| SimplexIncidenceZone::next_block_off(posts).unwrap(),
+            // Au milieu d'un bloc.
+            |_, queue| queue + 4,
+            // Dans l'en-tête d'une page.
+            |_, queue| SimplexIncidenceZone::page_of(queue) + 4,
+            // Sur lui-même : une boucle.
+            |_, queue| queue,
+        ];
+        for lien in liens {
+            let (_s, mut inc, mut posts) = zones();
+            for id in 0..POSTINGS_PER_BLOCK as u32 {
+                SimplexIncidenceZone::append(&mut inc, &mut posts, 3, id).unwrap();
+            }
+            let avant = SimplexIncidenceZone::entry(&inc, 3).unwrap().unwrap();
+            let cible = lien(&posts, avant.tail);
+            let queue = avant.tail as usize;
+            posts.as_slice_mut()[queue..queue + 6].copy_from_slice(&U48::from_u64(cible).0);
+            SimplexIncidenceZone::stamp_crc(&mut posts, SimplexIncidenceZone::page_of(avant.tail));
+            let image = posts.as_slice().to_vec();
+
+            let err = SimplexIncidenceZone::append(&mut inc, &mut posts, 3, 100).unwrap_err();
+            assert!(
+                matches!(err, SubstrateError::WalBadFrame(_)),
+                "{cible} : {err}"
+            );
+            assert_eq!(SimplexIncidenceZone::entry(&inc, 3).unwrap(), Some(avant));
+            assert!(posts.as_slice() == image.as_slice(), "{cible}");
+        }
+    }
+
+    #[test]
+    fn est_un_bloc_alloue_ne_reconnait_que_les_debuts_de_bloc() {
+        let premier = FIRST_BLOCK_OFFSET;
+        let fin = premier + 3 * POSTING_BLOCK_SIZE as u64;
+        let alloue = |off| SimplexIncidenceZone::est_un_bloc_alloue(off, fin);
+        assert!(alloue(premier) && alloue(premier + 32) && alloue(premier + 64));
+        // Le curseur lui-même, l'en-tête du fichier, celui d'une page, un milieu de bloc.
+        for off in [
+            fin,
+            0,
+            8,
+            POSTING_REGION_OFFSET as u64,
+            premier + 1,
+            premier + 16,
+        ] {
+            assert!(!alloue(off), "{off}");
+        }
+        // Le remplissage de fin de page n'est pas un bloc.
+        let loin = 3 * POSTING_PAGE_SIZE as u64;
+        let dernier = POSTING_REGION_OFFSET as u64
+            + (POSTING_PAGE_HEADER + (BLOCKS_PER_PAGE - 1) * POSTING_BLOCK_SIZE) as u64;
+        assert!(SimplexIncidenceZone::est_un_bloc_alloue(dernier, loin));
+        assert!(!SimplexIncidenceZone::est_un_bloc_alloue(
+            dernier + 32,
+            loin
+        ));
     }
 
     #[test]
