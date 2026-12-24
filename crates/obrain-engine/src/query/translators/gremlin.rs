@@ -9,6 +9,7 @@ use crate::query::plan::{
     LogicalExpression, LogicalOperator, LogicalPlan, MapCollectOp, NodeScanOp, PathMode, ProjectOp,
     Projection, ReturnItem, SetPropertyOp, SortKey, SortOrder, UnaryOp, UnionOp, UnwindOp,
 };
+use crate::query::planner::common::group_key_column_names;
 use obrain_adapters::query::gremlin::{self, ast};
 use obrain_common::types::Value;
 use obrain_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
@@ -88,7 +89,9 @@ impl GremlinTranslator {
         }
 
         // Process each step
-        for step in &stmt.steps {
+        let mut steps = stmt.steps.as_slice();
+        while let [step, rest @ ..] = steps {
+            steps = rest;
             // Handle edge creation steps specially
             if let Some(ref mut edge) = pending_edge {
                 match step {
@@ -264,7 +267,19 @@ impl GremlinTranslator {
                 continue;
             }
 
-            let (new_plan, new_var) = self.translate_step(step, plan, &current_var)?;
+            let (new_plan, new_var) = if matches!(step, ast::Step::Group(_)) {
+                // Les deux by() de group() décrivent la clé puis la valeur du même agrégat.
+                let n = steps
+                    .iter()
+                    .take_while(|s| matches!(s, ast::Step::By(_)))
+                    .count();
+                let (modifiers, rest) = steps.split_at(n);
+                steps = rest;
+                return_items_override = None;
+                self.translate_group(plan, &current_var, modifiers)?
+            } else {
+                self.translate_step(step, plan, &current_var)?
+            };
             plan = new_plan;
 
             // When a Project step with multiple projections is produced,
@@ -1164,6 +1179,12 @@ impl GremlinTranslator {
                 Ok((plan, Some(new_var)))
             }
 
+            // Seule la traversée principale lit ensemble group() et ses modulateurs.
+            ast::Step::Group(_) => Err(Error::Query(QueryError::new(
+                QueryErrorKind::Semantic,
+                "group() is not supported in a nested traversal",
+            ))),
+
             // GroupCount: group by a key and count occurrences
             ast::Step::GroupCount(_label) => {
                 // GroupCount groups by current_var and counts
@@ -1426,6 +1447,96 @@ impl GremlinTranslator {
 
             _ => Ok((input, None)),
         }
+    }
+
+    /// `group().by(key).by(value)` regroupe les lignes avant de les réunir en une carte.
+    /// Sans second `by()`, Gremlin collecte les éléments de chaque groupe dans une liste.
+    fn translate_group(
+        &self,
+        input: LogicalOperator,
+        current_var: &str,
+        modifiers: &[ast::Step],
+    ) -> Result<(LogicalOperator, Option<String>)> {
+        use ast::{ByModifier as By, Step, TokenType};
+
+        let invalid = |message| Error::Query(QueryError::new(QueryErrorKind::Semantic, message));
+        let (key, value) = match modifiers {
+            [] => (&By::Identity, &By::Identity),
+            [Step::By(key)] => (key, &By::Identity),
+            [Step::By(key), Step::By(value)] => (key, value),
+            _ => return Err(invalid("group() accepts at most two by() modulators")),
+        };
+        let project = |modifier: &By| match modifier {
+            By::Identity | By::Key(_) | By::Token(TokenType::Id) => {
+                Ok(self.translate_by_modifier(modifier, current_var))
+            }
+            By::Token(TokenType::Label) => Ok(LogicalExpression::IndexAccess {
+                base: Box::new(LogicalExpression::Labels(current_var.to_string())),
+                index: Box::new(LogicalExpression::Literal(Value::Int64(0))),
+            }),
+            By::Traversal(steps) => match steps.as_slice() {
+                [Step::Values(keys)] if keys.len() == 1 => Ok(LogicalExpression::Property {
+                    variable: current_var.to_string(),
+                    property: keys[0].clone(),
+                }),
+                _ => Err(invalid("Unsupported traversal in group().by()")),
+            },
+            _ => Err(invalid("Unsupported by() modulator for group()")),
+        };
+        let key = project(key)?;
+        // Un by() qui ne produit pas de clé exclut cet élément du groupe.
+        let input = if matches!(key, LogicalExpression::Variable(_)) {
+            input
+        } else {
+            wrap_filter(
+                input,
+                LogicalExpression::Unary {
+                    op: UnaryOp::IsNotNull,
+                    operand: Box::new(key.clone()),
+                },
+            )
+        };
+        let (function, expression) = match value {
+            By::Traversal(steps) if matches!(steps.as_slice(), [Step::Count]) => {
+                (AggregateFunction::Count, None)
+            }
+            By::Traversal(steps) if matches!(steps.as_slice(), [Step::Fold]) => {
+                (AggregateFunction::Collect, Some(project(&By::Identity)?))
+            }
+            _ => (AggregateFunction::Collect, Some(project(value)?)),
+        };
+        let group_by = vec![key];
+        let key_var = group_key_column_names(&group_by).remove(0);
+        let value_var = format!("{key_var}.values");
+        let grouped = LogicalOperator::Aggregate(AggregateOp {
+            semantics: AggregateSemantics::TinkerPop,
+            group_by,
+            aggregates: vec![AggregateExpr {
+                function,
+                expression,
+                expression2: None,
+                distinct: false,
+                alias: Some(value_var.clone()),
+                percentile: None,
+                separator: None,
+            }],
+            input: Box::new(input),
+            having: None,
+        });
+        // Un collect de sommets ou d'arêtes porte encore leurs identifiants.
+        // Les résoudre comme en sortie de fold(), avant de les enfermer dans la carte.
+        let items = [&key_var, &value_var].map(|name| ReturnItem {
+            expression: LogicalExpression::Variable(name.clone()),
+            alias: None,
+        });
+        let alias = "_group".to_string();
+        let map = LogicalOperator::MapCollect(MapCollectOp {
+            key_var,
+            value_var,
+            alias: alias.clone(),
+            input: Box::new(wrap_return(grouped, items.into(), false)),
+        });
+        Ok((map, Some(alias)))
     }
 
     fn translate_has_step(&self, has: &ast::HasStep, var: &str) -> Result<LogicalExpression> {
