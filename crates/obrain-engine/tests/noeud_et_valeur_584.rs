@@ -5,6 +5,7 @@
 //! d'une comparaison est une entité et que l'autre n'en est pas une, la comparaison vaut ce
 //! qu'elle doit : faux pour `=`, vrai pour `<>`, NULL pour un ordre, et NULL dès qu'un des
 //! deux est NULL.
+#![cfg(feature = "cypher")]
 
 use obrain_common::types::Value;
 use obrain_engine::ObrainDB;
