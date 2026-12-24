@@ -144,3 +144,26 @@ fn une_valeur_est_sa_propre_cle_et_fold_collecte_le_groupe() {
             .is_err()
     );
 }
+
+/// Le groupe rend des éléments, pas leurs identifiants : relations comprises, et là même où un
+/// nœud et une relation portent le même identifiant.
+#[test]
+fn group_rend_les_elements_et_non_leurs_identifiants() {
+    let db = ObrainDB::new_in_memory();
+    db.session()
+        .execute("CREATE (:P {g: 'a'})-[:R {w: 1}]->(:P {g: 'b'})")
+        .unwrap();
+    let seul = |requete: &str, cle: &str| {
+        let groupes = carte(&db, requete);
+        let liste = groupes[&PropertyKey::from(cle)].as_list().unwrap();
+        assert_eq!(liste.len(), 1, "{requete}");
+        liste[0].clone()
+    };
+    let sommet = seul("g.V().group().by('g')", "a");
+    let sommet = sommet.as_map().expect("un sommet, pas un entier");
+    assert_eq!(sommet[&PropertyKey::from("g")], Value::from("a"));
+    let arete = seul("g.E().group().by('w')", "1");
+    let arete = arete.as_map().expect("une relation, pas un entier");
+    assert_eq!(arete[&PropertyKey::from("w")], Value::Int64(1));
+    assert_eq!(arete[&PropertyKey::from("_type")], Value::from("R"));
+}
