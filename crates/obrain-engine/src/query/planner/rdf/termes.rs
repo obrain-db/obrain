@@ -72,7 +72,7 @@ pub(super) fn rendue(valeur: Value) -> Value {
         Ecrit::Anonyme(id) => Value::String(format!("_:{id}").into()),
         Ecrit::Type { texte, datatype } => match Nature::de(&valeur) {
             Nature::Entier(n) => Value::Int64(n),
-            // Un double n'a pas toujours assez de chiffres pour un décimal, ou un grand entier.
+            // Un double n'a pas toujours assez de chiffres pour un décimal.
             Nature::Reel(_) if !est_un_double(datatype) && chiffres(texte) > 15 => {
                 Value::from(texte)
             }
@@ -109,6 +109,8 @@ pub(super) enum Nature<'a> {
     /// Un texte, et sa langue.
     Langue(&'a str, &'a str),
     Entier(i64),
+    /// Hors de l'intervalle de `i64`. Le texte garde tous les chiffres pour la comparaison.
+    GrandEntier(&'a str),
     Reel(f64),
     Booleen(bool),
     /// Un jour, et le décalage qu'il écrit : `2026-12-23+01:00` n'est pas `2026-12-23+02:00`.
@@ -146,7 +148,7 @@ impl<'a> Nature<'a> {
         }
     }
 
-    fn d_un_type(texte: &str, datatype: &str) -> Option<Self> {
+    fn d_un_type(texte: &'a str, datatype: &str) -> Option<Self> {
         Some(match datatype.strip_prefix(XSD)? {
             "decimal" | "double" | "float" => Self::Reel(reel(texte)?),
             "boolean" => Self::Booleen(booleen(texte)?),
@@ -169,15 +171,7 @@ impl<'a> Nature<'a> {
             | "positiveInteger" | "nonPositiveInteger" | "negativeInteger" | "unsignedLong"
             | "unsignedInt" | "unsignedShort" | "unsignedByte" => match texte.parse() {
                 Ok(n) => Self::Entier(n),
-                // Un entier qui ne tient pas dans 64 bits.
-                Err(_)
-                    if texte
-                        .trim_start_matches(['+', '-'])
-                        .bytes()
-                        .all(|b| b.is_ascii_digit()) =>
-                {
-                    Self::Reel(reel(texte)?)
-                }
+                Err(_) if ecriture_entiere(texte) => Self::GrandEntier(texte),
                 Err(_) => return None,
             },
             _ => return None,
@@ -186,7 +180,7 @@ impl<'a> Nature<'a> {
 
     /// Ce terme est-il un nombre ?
     pub(super) fn est_un_nombre(self) -> bool {
-        matches!(self, Self::Entier(_) | Self::Reel(_))
+        matches!(self, Self::Entier(_) | Self::GrandEntier(_) | Self::Reel(_))
     }
 
     /// Le nombre que vaut ce terme. Un texte simple qui en a la forme en vaut un : des données
@@ -194,6 +188,8 @@ impl<'a> Nature<'a> {
     pub(super) fn en_nombre(self) -> Option<Nombre> {
         match self {
             Self::Entier(n) => Some(Nombre::Entier(n)),
+            // Seul le calcul passe encore en double au-delà de 64 bits.
+            Self::GrandEntier(texte) => reel(texte).map(Nombre::Reel),
             Self::Reel(x) => Some(Nombre::Reel(x)),
             Self::Texte(texte) => {
                 let texte = texte.trim();
@@ -208,6 +204,7 @@ impl<'a> Nature<'a> {
         match self {
             Self::Booleen(b) => Some(b),
             Self::Entier(n) => Some(n != 0),
+            Self::GrandEntier(_) => Some(true),
             Self::Reel(x) => Some(x != 0.0 && !x.is_nan()),
             Self::Texte(texte) | Self::Langue(texte, _) => Some(!texte.is_empty()),
             _ => None,
@@ -224,6 +221,8 @@ impl<'a> Nature<'a> {
             (Self::Heure(a), Self::Heure(b)) => Some(a.cmp(&b)),
             (Self::Instant(a), Self::Instant(b)) => Some(a.cmp(&b)),
             (Self::Duree(a), Self::Duree(b)) => Some(mois_et_temps(a).cmp(&mois_et_temps(b))),
+            (Self::GrandEntier(n), b) => comparer_grand_entier(n, b),
+            (a, Self::GrandEntier(n)) => comparer_grand_entier(n, a).map(Ordering::reverse),
             (a, b) if a.est_un_nombre() || b.est_un_nombre() => {
                 a.en_nombre()?.comparer(b.en_nombre()?)
             }
@@ -255,7 +254,7 @@ impl<'a> Nature<'a> {
             Self::Rien => 0,
             Self::Anonyme(_) => 1,
             Self::Iri(_) => 2,
-            Self::Entier(_) | Self::Reel(_) => 3,
+            Self::Entier(_) | Self::GrandEntier(_) | Self::Reel(_) => 3,
             Self::Booleen(_) => 4,
             Self::Date(..) => 5,
             Self::Heure(_) => 6,
@@ -321,9 +320,47 @@ impl Nombre {
     }
 }
 
+const BORNE: f64 = 9_223_372_036_854_775_808.0;
+
+fn ecriture_entiere(texte: &str) -> bool {
+    let chiffres = texte.strip_prefix(['+', '-']).unwrap_or(texte);
+    !chiffres.is_empty() && chiffres.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `n` déborde de `i64`. Son signe suffit face à tout nombre de cet intervalle.
+/// Face à un autre grand entier, comparer les chiffres significatifs, d'abord leur nombre.
+fn comparer_grand_entier(n: &str, autre: Nature<'_>) -> Option<Ordering> {
+    let negatif = n.starts_with('-');
+    let signe = if negatif {
+        Ordering::Less
+    } else {
+        Ordering::Greater
+    };
+    let comparer = |m: &str| {
+        if negatif != m.starts_with('-') {
+            return signe;
+        }
+        let a = n.trim_start_matches(['+', '-', '0']);
+        let b = m.trim_start_matches(['+', '-', '0']);
+        let ordre = a.len().cmp(&b.len()).then_with(|| a.cmp(b));
+        if negatif { ordre.reverse() } else { ordre }
+    };
+    match autre {
+        Nature::GrandEntier(m) => Some(comparer(m)),
+        Nature::Texte(m) if ecriture_entiere(m.trim()) => Some(comparer(m.trim())),
+        _ => match autre.en_nombre()? {
+            Nombre::Entier(_) => Some(signe),
+            Nombre::Reel(x) if !x.is_finite() => 0.0_f64.partial_cmp(&x),
+            Nombre::Reel(x) if x.abs() < BORNE => Some(signe),
+            // À partir de 2^63, chaque double fini est entier. La précision explicite
+            // écrit sa valeur exacte, là où `to_string()` en arrondirait la fin.
+            Nombre::Reel(x) => Some(comparer(&format!("{x:.0}"))),
+        },
+    }
+}
+
 /// Compare sans arrondir l'entier : l'ordre reste total, ce qu'un tri demande.
 fn entier_contre_reel(n: i64, x: f64) -> Option<Ordering> {
-    const BORNE: f64 = 9_223_372_036_854_775_808.0;
     if x.is_nan() {
         return None;
     }
@@ -758,6 +795,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn les_entiers_hors_de_i64_gardent_tous_leurs_chiffres() {
+        use Ordering::{Equal, Greater, Less};
+        let entier = |texte: &str| typee(texte, "integer");
+        let grand = entier("9223372036854775809");
+        let immense = entier(&"9".repeat(400));
+        for (a, b, ordre) in [
+            (grand.clone(), entier("+009223372036854775809"), Equal),
+            (grand.clone(), entier("9223372036854775808"), Greater),
+            (grand.clone(), Value::from("9223372036854775808"), Greater),
+            (grand.clone(), Value::Int64(i64::MAX), Greater),
+            (grand.clone(), Value::Float64(BORNE), Greater),
+            (entier("9223372036854775808"), Value::Float64(BORNE), Equal),
+            (entier("-9223372036854775809"), Value::Int64(i64::MIN), Less),
+            (entier("-9223372036854775809"), Value::Float64(-BORNE), Less),
+            (entier("-9223372036854775809"), grand.clone(), Less),
+            (
+                entier("-9223372036854775810"),
+                entier("-09223372036854775809"),
+                Less,
+            ),
+            (immense.clone(), Value::Float64(f64::INFINITY), Less),
+            (immense, Value::Float64(f64::MAX), Greater),
+        ] {
+            let (a, b) = (Nature::de(&a), Nature::de(&b));
+            assert_eq!(a.comparer(b), Some(ordre), "{a:?} {b:?}");
+            assert_eq!(b.comparer(a), Some(ordre.reverse()));
+            assert_eq!(a.egale(b), Some(ordre.is_eq()));
+        }
+        for texte in ["", "+", "--9223372036854775809", "9223372036854775809x"] {
+            assert!(!Nature::de(&entier(texte)).est_un_nombre());
+        }
+        assert_eq!(Nature::de(&grand).vrai(), Some(true));
+        assert_eq!(Nature::de(&grand).en_nombre(), Some(Nombre::Reel(BORNE)));
+    }
+
     /// Un tri panique si son ordre se contredit : chaque triplet de termes le vérifie.
     #[test]
     fn l_ordre_d_un_tri_est_total() {
@@ -793,6 +866,9 @@ mod tests {
             Value::from("b"),
             typee("a", "inconnu"),
             typee("b", "inconnu"),
+            typee("-9223372036854775809", "integer"),
+            typee("9223372036854775808", "integer"),
+            typee("9223372036854775809", "integer"),
         ];
         let natures: Vec<Nature> = termes.iter().map(Nature::de).collect();
         for a in &natures {
