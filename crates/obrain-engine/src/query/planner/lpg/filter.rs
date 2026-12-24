@@ -74,6 +74,33 @@ struct LignesExternes<'a> {
     noms: HashSet<String>,
 }
 
+/// `entree` déroule-t-elle une liste que la requête écrit, de deux éléments ou plus : une
+/// liste, un paramètre qui en vaut une, ou `range(a, b)` ? Ce qui la suit est alors joué
+/// plusieurs fois.
+fn plusieurs_lignes(entree: &LogicalOperator) -> bool {
+    let entier = |e: &LogicalExpression| match e {
+        LogicalExpression::Literal(Value::Int64(n)) => Some(*n),
+        _ => None,
+    };
+    match entree {
+        LogicalOperator::Unwind(deroule) => match &deroule.expression {
+            LogicalExpression::List(elements) => elements.len() >= 2,
+            LogicalExpression::Literal(Value::List(elements)) => elements.len() >= 2,
+            LogicalExpression::FunctionCall { name, args, .. }
+                if name.eq_ignore_ascii_case("range") =>
+            {
+                match args.as_slice() {
+                    [de, a] => entier(de).zip(entier(a)).is_some_and(|(de, a)| a > de),
+                    _ => false,
+                }
+            }
+            _ => false,
+        },
+        LogicalOperator::Project(projet) => plusieurs_lignes(&projet.input),
+        _ => false,
+    }
+}
+
 /// La colonne `compte` d'une sous-requête comptée. Une jointure y laisse NULL quand elle ne rend
 /// rien.
 fn compte_ou_zero(compte: &str) -> LogicalExpression {
@@ -2350,9 +2377,15 @@ impl super::Planner {
         // après la garde de corrélation ci-dessus : elle compte la demande)
         // laisse le substrat bâtir l'index à la Nième demande, comme pour
         // `try_plan_filter_with_property_index`.
+        //
+        // La sonde se rejoue à chaque ligne externe. Dès qu'il y en a plusieurs, relire
+        // l'étiquette pour chacune coûte plus que bâtir l'index une fois : la demande compte
+        // alors double, et la première requête d'un processus n'attend plus la suivante
+        // (2 000 lignes sur 4 000 nœuds : 3,4 s, puis 7 ms).
         if let CibleDeSonde::Propriete(property) = &cible
             && !(self.store.has_property_index(property)
-                || self.store.peut_indexer_propriete(property))
+                || self.store.peut_indexer_propriete(property)
+                || (plusieurs_lignes(outer) && self.store.peut_indexer_propriete(property)))
         {
             return Ok(None);
         }
