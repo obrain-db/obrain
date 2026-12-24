@@ -373,7 +373,8 @@ fn en_utc(heure: Time) -> Time {
 
 /// L'instant où commence un jour, en secondes : deux `xsd:date` se comparent par lui, comme le
 /// veut `op:date-equal`. Un jour sans décalage se compare aux autres comme s'il était en UTC,
-/// règle que suivent déjà les heures et les instants.
+/// règle que suivent déjà les heures et les instants. C'est une convention, pas XML Schema, qui
+/// ne tranche pas ces cas : `docs/LIMITES-v0.0.1.md`.
 fn debut(jour: Date, decalage: Option<i32>) -> i64 {
     i64::from(jour.as_days()) * 86_400 - i64::from(decalage.unwrap_or(0))
 }
@@ -678,6 +679,33 @@ mod tests {
                 typee("2026-01-02T08:00:00Z", "dateTime"),
                 Some(Equal),
                 Some(true),
+            ),
+            // Sans décalage, une heure et un instant se comparent aussi comme s'ils étaient en
+            // UTC. Ces quatre couples sont de ceux que XML Schema laisse sans ordre : quatorze
+            // heures au plus les séparent.
+            (
+                typee("09:00:00", "time"),
+                typee("09:00:00Z", "time"),
+                Some(Equal),
+                Some(true),
+            ),
+            (
+                typee("09:00:00", "time"),
+                typee("10:00:00+02:00", "time"),
+                Some(Greater),
+                Some(false),
+            ),
+            (
+                typee("2026-12-23T10:00:00", "dateTime"),
+                typee("2026-12-23T11:00:00+01:00", "dateTime"),
+                Some(Equal),
+                Some(true),
+            ),
+            (
+                typee("2026-12-23T10:00:00", "dateTime"),
+                typee("2026-12-23T10:00:00+01:00", "dateTime"),
+                Some(Greater),
+                Some(false),
             ),
             (
                 typee("P1D", "duration"),
