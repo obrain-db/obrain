@@ -16,6 +16,7 @@ use obrain_core::graph::GraphStoreMut;
 use crate::catalog::Catalog;
 use crate::database::QueryResult;
 use crate::query::binder::Binder;
+use crate::query::cache::{CacheKey, QueryCache};
 use crate::query::executor::Executor;
 use crate::query::optimizer::Optimizer;
 use crate::query::plan::{LogicalExpression, LogicalOperator, LogicalPlan};
@@ -151,6 +152,9 @@ pub struct QueryProcessor {
     #[cfg(feature = "vector-index")]
     index_vectoriels_nommes:
         Option<Arc<dyn crate::database::vector_query_nodes::IndexVectorielsNommes>>,
+    /// Le cache de plans de la base et le graphe courant de la session : une requête à
+    /// paramètres y retrouve sa traduction, qui ne dépend que de son texte.
+    traductions: Option<(Arc<QueryCache>, Option<String>)>,
 }
 
 impl QueryProcessor {
@@ -186,6 +190,7 @@ impl QueryProcessor {
             #[cfg(feature = "hybrid-search")]
             recherche_hybride: None,
             index_spatiaux: None,
+            traductions: None,
             #[cfg(feature = "vector-index")]
             index_vectoriels_nommes: None,
         }
@@ -219,6 +224,7 @@ impl QueryProcessor {
             #[cfg(feature = "hybrid-search")]
             recherche_hybride: None,
             index_spatiaux: None,
+            traductions: None,
             #[cfg(feature = "vector-index")]
             index_vectoriels_nommes: None,
         }
@@ -253,6 +259,7 @@ impl QueryProcessor {
             #[cfg(feature = "hybrid-search")]
             recherche_hybride: None,
             index_spatiaux: None,
+            traductions: None,
             #[cfg(feature = "vector-index")]
             index_vectoriels_nommes: None,
         })
@@ -279,6 +286,16 @@ impl QueryProcessor {
         context: obrain_core::execution::operators::SessionContext,
     ) -> Self {
         self.session_context = context;
+        self
+    }
+
+    /// Donne le cache de plans de la base, et le graphe courant de la session.
+    ///
+    /// Les valeurs des paramètres sont posées après la traduction : celle-ci est la même à
+    /// chaque appel, et l'analyse du texte en est la plus grosse part.
+    #[must_use]
+    pub fn with_query_cache(mut self, cache: Arc<QueryCache>, graph: Option<String>) -> Self {
+        self.traductions = Some((cache, graph));
         self
     }
 
@@ -417,7 +434,7 @@ impl QueryProcessor {
         let start_time = web_time::Instant::now();
 
         // 1. Parse and translate to logical plan
-        let mut logical_plan = self.translate_lpg(query, language)?;
+        let mut logical_plan = self.traduction(query, language)?;
 
         // 2. Substitute parameters if provided
         if let Some(params) = params {
@@ -578,6 +595,20 @@ impl QueryProcessor {
         Ok(result)
     }
 
+    /// Le plan de `query`, avant ses paramètres : repris du cache quand la base en a un.
+    fn traduction(&self, query: &str, language: QueryLanguage) -> Result<LogicalPlan> {
+        let Some((cache, graphe)) = &self.traductions else {
+            return self.translate_lpg(query, language);
+        };
+        let cle = CacheKey::with_graph(query, language, graphe.clone());
+        if let Some(plan) = cache.get_parsed(&cle) {
+            return Ok(plan);
+        }
+        let plan = self.translate_lpg(query, language)?;
+        cache.put_parsed(cle, plan.clone());
+        Ok(plan)
+    }
+
     /// Translates an LPG query to a logical plan.
     fn translate_lpg(&self, query: &str, language: QueryLanguage) -> Result<LogicalPlan> {
         let _span = tracing::debug_span!("obrain::query::parse", ?language).entered();
@@ -677,6 +708,7 @@ impl QueryProcessor {
             #[cfg(feature = "hybrid-search")]
             recherche_hybride: None,
             index_spatiaux: None,
+            traductions: None,
             #[cfg(feature = "vector-index")]
             index_vectoriels_nommes: None,
             // (2026-08-14) CE CHAMP MANQUAIT, et le trou n'etait visible que
