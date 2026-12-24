@@ -583,6 +583,15 @@ textuelles. Quand deux groupes distincts ont la même clé textuelle, `group()` 
   `SET` et `REMOVE` passent maintenant la ligne dont la cible est NULL, et écrivent les
   autres.
 
+### SQL/PGQ regroupe les lignes de `GRAPH_TABLE` (#591)
+
+`GROUP BY` accepte les colonnes de la table, qualifiées ou non. Les agrégats de
+`COLUMNS` se calculent avant le filtre du `SELECT` extérieur. Ceux du `SELECT`
+se calculent après ce filtre et avant le tri, le décalage et la limite.
+Les constructions manuelles de `SelectStatement` doivent renseigner le nouveau champ
+`group_by` avec une liste vide en l'absence de clause. Dans l'arbre SQL/PGQ,
+`COUNT(*)` n'a plus d'argument. La variable `"*"` désigne la colonne de ce nom.
+
 ### `RETURN a, count(*)` rend un nœud (obrain#543)
 
 - **Corrigé, Cypher et GQL** : un `RETURN` qui agrège sans donner d'alias rendait
