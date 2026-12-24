@@ -269,7 +269,7 @@ fn un_delete_data_refuse_ne_disparait_pas_apres_une_ecriture_suivante_et_la_reou
     if code == Some(ECRITURE_SUIVANTE_ACQUITTEE) {
         // Toute écriture ultérieure confirmée est présente, et rien d'autre n'a bougé.
         let mut attendu = depart;
-        attendu.push(format!("defaut:[String(\"{P}z\"), String(\"77\")]"));
+        attendu.push(format!("defaut:[String(\"{P}z\"), Int64(77)]"));
         attendu.sort();
         assert_eq!(rouvert, attendu, "jeu initial plus l'écriture confirmée");
     } else {
@@ -347,7 +347,7 @@ fn un_commit_apres_une_panne_du_journal_echoue_par_l_erreur_rdf_et_une_base_sain
     ecrire(&db, &format!("INSERT DATA {{ <{P}z> <{P}age> 77 . }}")).expect("écriture saine");
     db.close().expect("fermeture saine");
     let mut attendu = depart;
-    attendu.push(format!("defaut:[String(\"{P}z\"), String(\"77\")]"));
+    attendu.push(format!("defaut:[String(\"{P}z\"), Int64(77)]"));
     attendu.sort();
     assert_eq!(
         contenu(&ouvrir(&chemin)),

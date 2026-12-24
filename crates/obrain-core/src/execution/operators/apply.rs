@@ -65,6 +65,8 @@ pub struct ApplyOperator {
     /// tout sort en `Any`, le comportement d'origine. Voir
     /// [`ApplyOperator::with_output_schema`].
     output_schema: Option<Vec<LogicalType>>,
+    /// Voir [`ApplyOperator::with_memoire`].
+    memoire: bool,
     /// Buffered outer rows waiting to be combined with inner results.
     state: ApplyState,
 }
@@ -79,6 +81,8 @@ enum ApplyState {
         outer_row: usize,
         /// Accumulated output rows (combined outer + inner).
         output: Sortie,
+        /// La dernière ligne jouée, et ce que le sous-plan a rendu pour elle.
+        jouee: Option<(usize, Vec<DataChunk>)>,
     },
     /// All outer input exhausted.
     Done,
@@ -147,6 +151,9 @@ impl Sortie {
 /// Au-delà de ce nombre de lignes accumulées, l'opérateur rend un lot.
 const LIGNES_PAR_LOT: usize = 1024;
 
+/// Au-delà de ce nombre de lignes, ce que le sous-plan a rendu n'est pas gardé.
+const LIGNES_GARDEES: usize = 65_536;
+
 impl ApplyOperator {
     /// Creates a new Apply operator (uncorrelated: no parameter injection).
     pub fn new(outer: Box<dyn Operator>, inner: Box<dyn Operator>) -> Self {
@@ -159,6 +166,7 @@ impl ApplyOperator {
             inner_column_count: 0,
             exists_mode: None,
             output_schema: None,
+            memoire: false,
             state: ApplyState::Init,
         }
     }
@@ -182,6 +190,7 @@ impl ApplyOperator {
             inner_column_count: 0,
             exists_mode: None,
             output_schema: None,
+            memoire: false,
             state: ApplyState::Init,
         }
     }
@@ -215,6 +224,17 @@ impl ApplyOperator {
         self.output_schema = Some(schema);
         self
     }
+
+    /// Une ligne qui importe les mêmes valeurs que celle d'avant relit ce que le sous-plan a
+    /// rendu, au lieu de le rejouer. À ne demander que pour un sous-plan qui n'écrit rien et ne
+    /// tire rien au sort.
+    ///
+    /// Les lignes qui se suivent viennent souvent du même nœud : `MATCH (m)-->(t) OPTIONAL
+    /// MATCH (p)-->(m)` jouait le second motif depuis `m` une fois par `t` (obrain#189).
+    pub fn with_memoire(mut self, memoire: bool) -> Self {
+        self.memoire = memoire;
+        self
+    }
 }
 
 impl Operator for ApplyOperator {
@@ -229,6 +249,7 @@ impl Operator for ApplyOperator {
                             outer_chunk: chunk,
                             outer_row: 0,
                             output: Sortie::default(),
+                            jouee: None,
                         };
                     }
                     None => {
@@ -240,36 +261,68 @@ impl Operator for ApplyOperator {
                     outer_chunk,
                     outer_row,
                     output,
+                    jouee,
                 } => {
                     let selected: Vec<usize> = outer_chunk.selected_indices().collect();
                     while *outer_row < selected.len() {
                         let row = selected[*outer_row];
                         let externe = (&*outer_chunk, row);
+                        let memes_valeurs = |avant: usize| {
+                            (self.param_col_indices.iter())
+                                .filter_map(|&indice| outer_chunk.column(indice))
+                                .all(|colonne| colonne.lignes_egales(avant, row))
+                        };
+                        let deja = jouee.take().filter(|(avant, _)| memes_valeurs(*avant));
 
-                        // Inject the outer row into the inner plan's parameter state
-                        if let Some(ref param_state) = self.param_state {
-                            param_state.set_row(outer_chunk, row, &self.param_col_indices);
+                        if deja.is_none() {
+                            // Inject the outer row into the inner plan's parameter state
+                            if let Some(ref param_state) = self.param_state {
+                                param_state.set_row(outer_chunk, row, &self.param_col_indices);
+                            }
+
+                            // Reset and run inner plan for this outer row
+                            self.inner.reset();
                         }
-
-                        // Reset and run inner plan for this outer row
-                        self.inner.reset();
 
                         // EXISTS mode: check for row existence without appending inner columns
                         if let Some(keep_matches) = self.exists_mode {
-                            let has_results = self.inner.next()?.is_some();
+                            let lots = match deja {
+                                Some((_, lots)) => lots,
+                                None => self.inner.next()?.into_iter().collect(),
+                            };
+                            let has_results = !lots.is_empty();
                             if has_results == keep_matches {
                                 output.ajouter(externe, None, 0, schema);
                             }
+                            *jouee = self.memoire.then_some((row, lots));
                         } else {
                             let pre_len = output.lignes;
-                            while let Some(inner_chunk) = self.inner.next()? {
-                                for inner_row in inner_chunk.selected_indices() {
-                                    let interne = Some((&inner_chunk, inner_row));
-                                    output.ajouter(externe, interne, 0, schema);
+                            let rejouee = deja.is_none();
+                            let mut recopier = |lot: &DataChunk| {
+                                for inner_row in lot.selected_indices() {
+                                    output.ajouter(externe, Some((lot, inner_row)), 0, schema);
                                 }
+                                output.lignes - pre_len
+                            };
+                            if let Some((_, lots)) = deja {
+                                for lot in &lots {
+                                    recopier(lot);
+                                }
+                                *jouee = Some((row, lots));
+                            } else {
+                                let mut lots = self.memoire.then(Vec::new);
+                                while let Some(lot) = self.inner.next()? {
+                                    if recopier(&lot) > LIGNES_GARDEES {
+                                        lots = None;
+                                    }
+                                    if let Some(lots) = &mut lots {
+                                        lots.push(lot);
+                                    }
+                                }
+                                *jouee = lots.map(|lots| (row, lots));
                             }
 
-                            if self.optional && self.param_state.is_some() {
+                            if rejouee && self.optional && self.param_state.is_some() {
                                 REJEUX_OPTIONNELS.fetch_add(1, Ordering::Relaxed);
                                 LIGNES_OPTIONNELLES
                                     .fetch_add((output.lignes - pre_len) as u64, Ordering::Relaxed);
@@ -312,5 +365,167 @@ impl Operator for ApplyOperator {
 
     fn name(&self) -> &'static str {
         "Apply"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ParameterScanOperator;
+    use super::*;
+    use obrain_common::types::{EdgeId, NodeId};
+    use std::sync::atomic::AtomicUsize;
+
+    /// Des lots déjà faits.
+    struct Lots(std::vec::IntoIter<DataChunk>);
+
+    impl Operator for Lots {
+        fn next(&mut self) -> OperatorResult {
+            Ok(self.0.next())
+        }
+        fn reset(&mut self) {}
+        fn name(&self) -> &'static str {
+            "Lots"
+        }
+    }
+
+    /// Rend la valeur importée `fois` fois, et compte combien de fois il est joué.
+    struct Repete {
+        importee: ParameterScanOperator,
+        fois: usize,
+        joues: Arc<AtomicUsize>,
+    }
+
+    impl Operator for Repete {
+        fn next(&mut self) -> OperatorResult {
+            let Some(lot) = self.importee.next()? else {
+                return Ok(None);
+            };
+            let importee = lot.column(0).and_then(|c| c.get_value(0));
+            if self.fois == 0 || importee.is_none_or(|v| v.is_null()) {
+                return Ok(None);
+            }
+            let mut colonne = ValueVector::with_capacity(LogicalType::Any, self.fois);
+            for _ in 0..self.fois {
+                lot.column(0).unwrap().copy_row_to(0, &mut colonne);
+            }
+            Ok(Some(DataChunk::new(vec![colonne])))
+        }
+        fn reset(&mut self) {
+            self.joues.fetch_add(1, Ordering::Relaxed);
+            self.importee.reset();
+        }
+        fn name(&self) -> &'static str {
+            "Repete"
+        }
+    }
+
+    fn apply(lots: Vec<DataChunk>, fois: usize) -> (ApplyOperator, Arc<AtomicUsize>) {
+        let etat = Arc::new(ParameterState::new(vec!["x".into()]));
+        let joues = Arc::new(AtomicUsize::new(0));
+        let interne = Repete {
+            importee: ParameterScanOperator::new(Arc::clone(&etat)),
+            fois,
+            joues: Arc::clone(&joues),
+        };
+        let externe = Box::new(Lots(lots.into_iter()));
+        let apply = ApplyOperator::new_correlated(externe, Box::new(interne), etat, vec![0]);
+        (apply, joues)
+    }
+
+    fn lignes(mut op: ApplyOperator) -> Vec<Vec<Option<Value>>> {
+        let mut rendues = Vec::new();
+        while let Some(lot) = op.next().unwrap() {
+            for ligne in lot.selected_indices() {
+                let valeur = |c: usize| lot.column(c).and_then(|c| c.get_value(ligne));
+                rendues.push((0..lot.num_columns()).map(valeur).collect());
+            }
+        }
+        rendues
+    }
+
+    fn colonne(valeurs: &[Value]) -> DataChunk {
+        let mut colonne = ValueVector::with_capacity(LogicalType::Any, valeurs.len());
+        for valeur in valeurs {
+            colonne.push_value(valeur.clone());
+        }
+        DataChunk::new(vec![colonne])
+    }
+
+    /// Des lignes qui se suivent et importent la même valeur jouent le sous-plan une fois, et
+    /// rendent ce qu'elles rendraient chacune.
+    #[test]
+    fn des_lignes_de_meme_valeur_jouent_le_sous_plan_une_fois() {
+        let externes = || {
+            let un = [1, 1, 1, 2, 1, 1].map(Value::Int64);
+            let nul = [Value::Null, Value::Null, Value::Int64(3)];
+            vec![colonne(&un), colonne(&nul)]
+        };
+        for reglage in ["", "optionnel", "exists"] {
+            let construire = |memoire: bool| {
+                let (op, joues) = apply(externes(), 2);
+                let op = match reglage {
+                    "optionnel" => op.with_optional(1),
+                    "exists" => op.with_exists_mode(true),
+                    _ => op,
+                };
+                (op.with_memoire(memoire), joues)
+            };
+            let (sans, joues_sans) = construire(false);
+            let (avec, joues_avec) = construire(true);
+            let attendues = lignes(sans);
+            assert!(attendues.len() > 6, "{reglage}");
+            assert_eq!(lignes(avec), attendues, "{reglage}");
+            assert_eq!(joues_sans.load(Ordering::Relaxed), 9, "{reglage}");
+            // 1, 2 et 1, puis NULL et 3 au lot suivant.
+            assert_eq!(joues_avec.load(Ordering::Relaxed), 5, "{reglage}");
+        }
+    }
+
+    /// Le nœud 5 et la relation 5 ne sont pas la même valeur, ni 0,0 et -0,0.
+    #[test]
+    fn deux_lignes_sont_egales_si_leur_valeur_l_est() {
+        let egales = |colonne: ValueVector| colonne.lignes_egales(0, 1);
+        let de = |ty: LogicalType, valeurs: [Value; 2]| {
+            let mut colonne = ValueVector::with_capacity(ty, 2);
+            for valeur in valeurs {
+                colonne.push_value(valeur);
+            }
+            colonne
+        };
+        for (ty, a, b) in [
+            (LogicalType::Bool, Value::Bool(true), Value::Bool(false)),
+            (LogicalType::Int64, Value::Int64(1), Value::Int64(2)),
+            (
+                LogicalType::Float64,
+                Value::Float64(0.0),
+                Value::Float64(-0.0),
+            ),
+            (LogicalType::String, Value::from("a"), Value::from("b")),
+            (LogicalType::Any, Value::Int64(1), Value::Float64(1.0)),
+            (LogicalType::Any, Value::Int64(1), Value::Null),
+        ] {
+            assert!(!egales(de(ty.clone(), [a.clone(), b])), "{ty:?}");
+            assert!(egales(de(ty.clone(), [a.clone(), a])), "{ty:?}");
+        }
+        assert!(egales(de(LogicalType::Any, [Value::Null, Value::Null])));
+        let mut noeuds = ValueVector::with_capacity(LogicalType::Node, 2);
+        let mut relations = ValueVector::with_capacity(LogicalType::Edge, 2);
+        for id in [5, 5] {
+            noeuds.push_node_id(NodeId::new(id));
+            relations.push_edge_id(EdgeId::new(id));
+        }
+        assert!(egales(noeuds) && egales(relations));
+    }
+
+    /// Un résultat trop grand n'est pas gardé : le sous-plan se rejoue.
+    #[test]
+    fn un_grand_resultat_ne_se_garde_pas() {
+        let externes = vec![colonne(&[Value::Int64(1), Value::Int64(1)])];
+        let (op, joues) = apply(externes, LIGNES_GARDEES + 1);
+        assert_eq!(
+            lignes(op.with_memoire(true)).len(),
+            2 * (LIGNES_GARDEES + 1)
+        );
+        assert_eq!(joues.load(Ordering::Relaxed), 2);
     }
 }

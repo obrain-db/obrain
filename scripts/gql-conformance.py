@@ -6,7 +6,7 @@ the conformance matrix in ``docs/gql/conformance.md``.
 
 Usage:
     python scripts/gql-conformance.py report      # Human-readable coverage report
-    python scripts/gql-conformance.py dialect      # Generate docs/gql-dialect.json
+    python scripts/gql-conformance.py dialect      # Generate docs/gql/gql-dialect.json
     python scripts/gql-conformance.py validate     # CI check: valid IDs, exit code
 """
 
@@ -269,7 +269,7 @@ def cmd_dialect(
             "language": "GQL",
             "standard": "ISO/IEC 39075:2024",
             "homepage": "https://obrain.dev",
-            "repository": "https://github.com/this-rs/obrain",
+            "repository": "https://github.com/obrain-db/obrain",
         },
         "generated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "summary": {
@@ -338,7 +338,7 @@ def main() -> None:
         "--output",
         type=Path,
         default=None,
-        help="Output path for dialect JSON (default: docs/gql-dialect.json)",
+        help="Output path for dialect JSON (default: docs/gql/gql-dialect.json)",
     )
     args = parser.parse_args()
 
@@ -363,7 +363,7 @@ def main() -> None:
     if args.command == "report":
         cmd_report(features, coverage)
     elif args.command == "dialect":
-        output = args.output or (project_root / "docs" / "gql-dialect.json")
+        output = args.output or conformance_path.with_name("gql-dialect.json")
         version = read_version(cargo_toml)
         cmd_dialect(features, coverage, version, output)
     elif args.command == "validate":

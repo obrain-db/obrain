@@ -11,8 +11,8 @@ use super::common::{
 use crate::query::plan::{
     AggregateExpr, AggregateOp, BinaryOp, CallProcedureOp, CreatePropertyGraphOp, ExpandDirection,
     ExpandOp, LeftJoinOp, LogicalExpression, LogicalOperator, LogicalPlan, NodeScanOp, PathMode,
-    ProcedureYield, PropertyGraphEdgeTable, PropertyGraphNodeTable, ReturnItem, SortKey, SortOrder,
-    UnaryOp,
+    ProcedureYield, ProjectOp, Projection, PropertyGraphEdgeTable, PropertyGraphNodeTable,
+    ReturnItem, SortKey, SortOrder, UnaryOp,
 };
 use obrain_adapters::query::sql_pgq::{self, ast};
 use obrain_common::types::Value;
@@ -24,6 +24,149 @@ pub fn translate(query: &str) -> Result<LogicalPlan> {
     let statement = sql_pgq::parse(query)?;
     let translator = SqlPgqTranslator::new();
     translator.translate_statement(&statement)
+}
+
+fn erreur(message: impl Into<String>) -> Error {
+    Error::Query(QueryError::new(QueryErrorKind::Semantic, message))
+}
+
+fn contient_agregat(expr: &LogicalExpression) -> bool {
+    matches!(expr, LogicalExpression::FunctionCall { name, .. } if is_aggregate_function(name))
+        || expr.sur_la_ligne().into_iter().any(contient_agregat)
+}
+
+/// Hors regroupement, le filtre et le tri s'exécutent sur le graphe. Chaque
+/// référence à une colonne de GRAPH_TABLE y reprend l'expression de COLUMNS.
+/// Ne pas redescendre dans une expression ainsi substituée.
+fn resoudre_colonnes(
+    expr: &mut LogicalExpression,
+    colonnes: &hashbrown::HashMap<String, LogicalExpression>,
+) {
+    if colonnes.is_empty() {
+        return;
+    }
+    if let LogicalExpression::Variable(nom) = expr
+        && let Some(source) = colonnes.get(nom)
+    {
+        *expr = source.clone();
+    } else {
+        for enfant in expr.sur_la_ligne_mut() {
+            resoudre_colonnes(enfant, colonnes);
+        }
+    }
+}
+
+/// Une constante reste dans la projection. La prendre pour une clé ferait
+/// disparaître la ligne de SELECT 1, COUNT(*) sur une entrée vide.
+fn lit_une_colonne(expr: &LogicalExpression) -> bool {
+    matches!(
+        expr,
+        LogicalExpression::Variable(_) | LogicalExpression::Property { .. }
+    ) || expr.sur_la_ligne().into_iter().any(lit_une_colonne)
+}
+
+/// Chaque expression de sortie relit sa clé ou ses agrégats par leur nom.
+/// Une clé explicite peut ne pas figurer dans le SELECT, et inversement une
+/// colonne ordinaire ne peut pas se glisser dans un GROUP BY explicite.
+fn regrouper(
+    input: LogicalOperator,
+    sortie: &mut [ReturnItem],
+    cles: Vec<String>,
+) -> Result<LogicalOperator> {
+    use crate::query::planner::common::{expression_to_string, group_key_column_names};
+    let explicites = !cles.is_empty();
+    let mut group_by: Vec<_> = cles.into_iter().map(LogicalExpression::Variable).collect();
+    let mut aggregates = Vec::new();
+    let cle_implicite = |expr: &LogicalExpression| !contient_agregat(expr) && lit_une_colonne(expr);
+    if !explicites {
+        group_by.extend(
+            sortie
+                .iter()
+                .filter(|c| cle_implicite(&c.expression))
+                .map(|c| c.expression.clone()),
+        );
+    }
+    let noms = group_key_column_names(&group_by);
+    let mut positions = noms.iter();
+    for col in sortie {
+        let expr = &mut col.expression;
+        if !explicites && cle_implicite(expr) {
+            let nom = positions
+                .next()
+                .expect("une colonne par clé de regroupement");
+            *expr = LogicalExpression::Variable(nom.clone());
+        } else {
+            if col.alias.is_none() {
+                col.alias = Some(expression_to_string(expr));
+            }
+            extraire(expr, &noms, &mut aggregates)?;
+        }
+    }
+    Ok(LogicalOperator::Aggregate(AggregateOp {
+        semantics: AggregateSemantics::Gql,
+        group_by,
+        aggregates,
+        input: Box::new(input),
+        having: None,
+    }))
+}
+
+/// Remplace chaque appel, même dans une expression, par la colonne de résultat
+/// de l'agrégat. Les noms de sortie SQL restent réservés à la projection finale.
+fn extraire(
+    expr: &mut LogicalExpression,
+    cles: &[String],
+    agregats: &mut Vec<AggregateExpr>,
+) -> Result<()> {
+    use crate::query::plan::AggregateFunction;
+    if let LogicalExpression::FunctionCall {
+        name,
+        args,
+        distinct,
+    } = expr
+        && let Some(mut function) = to_aggregate_function(name)
+    {
+        if args.iter().any(contient_agregat) {
+            return Err(erreur("Nested aggregates are not allowed"));
+        }
+        let expression = match args.as_slice() {
+            [] if function == AggregateFunction::Count && !*distinct => None,
+            [arg] => {
+                if function == AggregateFunction::Count {
+                    function = AggregateFunction::CountNonNull;
+                }
+                Some(arg.clone())
+            }
+            _ => return Err(erreur(format!("{name} expects one argument"))),
+        };
+        // Même un nom interne peut être écrit entre guillemets dans GROUP BY.
+        let mut alias = format!("#sql:{}", agregats.len());
+        while cles.contains(&alias) {
+            alias.push('_');
+        }
+        agregats.push(AggregateExpr {
+            function,
+            expression,
+            expression2: None,
+            distinct: *distinct,
+            alias: Some(alias.clone()),
+            percentile: None,
+            separator: None,
+        });
+        *expr = LogicalExpression::Variable(alias);
+    } else {
+        match expr {
+            LogicalExpression::Variable(nom) if !cles.contains(nom) => {
+                return Err(erreur(format!("Column '{nom}' is not in GROUP BY")));
+            }
+            LogicalExpression::Property { .. } => return Err(erreur("Expected a GROUP BY column")),
+            _ => {}
+        }
+        for enfant in expr.sur_la_ligne_mut() {
+            extraire(enfant, cles, agregats)?;
+        }
+    }
+    Ok(())
 }
 
 /// SQL/PGQ AST to logical plan translator.
@@ -43,29 +186,10 @@ impl SqlPgqTranslator {
     }
 
     fn translate_select(&self, select: &ast::SelectStatement) -> Result<LogicalPlan> {
-        // Build the column alias → original expression map for resolving SQL references.
-        // SQL WHERE/ORDER BY reference output column aliases (e.g., `g.age`), which must
-        // be resolved back to graph expressions (e.g., `a.age`) for the binder/planner.
-        let column_map: hashbrown::HashMap<&str, &ast::Expression> = select
-            .graph_table
-            .columns
-            .items
-            .iter()
-            .map(|col| (col.alias.as_str(), &col.expression))
-            .collect();
-        let table_alias = select.table_alias.as_deref();
-
-        // Plan structure: Limit → Skip → Return → Sort → Filter → NodeScan/Expand
-        //
-        // SQL WHERE and ORDER BY operate on output column aliases, but the binder/planner
-        // need graph-level expressions. We resolve aliases back to graph expressions and
-        // place Filter/Sort *below* the Return (COLUMNS) projection.
-
-        // 1. Translate MATCH patterns → NodeScan + Expand
-        let mut plan = self.translate_match(&select.graph_table.match_clause)?;
-
-        // 1b. Translate optional matches → LeftJoin
-        for opt_match in &select.graph_table.optional_matches {
+        let table = &select.graph_table;
+        let alias = select.table_alias.as_deref();
+        let mut plan = self.translate_match(&table.match_clause)?;
+        for opt_match in &table.optional_matches {
             let right = self.translate_match(opt_match)?;
             plan = LogicalOperator::LeftJoin(LeftJoinOp {
                 left: Box::new(plan),
@@ -74,23 +198,144 @@ impl SqlPgqTranslator {
             });
         }
 
-        // 2. Translate SQL WHERE → Filter (below Return)
-        if let Some(where_expr) = &select.where_clause {
-            let predicate = self.translate_sql_expression(where_expr, table_alias, &column_map)?;
-            plan = wrap_filter(plan, predicate);
-        }
-
-        // 3. Translate ORDER BY → Sort (below Return)
-        if let Some(order_by) = &select.order_by {
-            let keys: Vec<SortKey> = order_by
+        // Les deux niveaux ont chacun leurs propres groupes. Dans COLUMNS les
+        // expressions ordinaires servent de clés, comme dans un RETURN de GQL.
+        let mut colonnes = table
+            .columns
+            .items
+            .iter()
+            .map(|col| {
+                Ok(ReturnItem {
+                    expression: self.translate_expression(&col.expression, None)?,
+                    alias: Some(col.alias.clone()),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let interne = colonnes.iter().any(|c| contient_agregat(&c.expression));
+        let mut sortie = match &select.select_list {
+            ast::SelectList::All => table
+                .columns
+                .items
+                .iter()
+                .map(|col| ReturnItem {
+                    expression: LogicalExpression::Variable(col.alias.clone()),
+                    alias: None,
+                })
+                .collect(),
+            ast::SelectList::Columns(items) => items
                 .iter()
                 .map(|item| {
+                    Ok(ReturnItem {
+                        expression: self.translate_expression(&item.expression, alias)?,
+                        alias: item.alias.clone(),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
+        };
+        let externe =
+            !select.group_by.is_empty() || sortie.iter().any(|c| contient_agregat(&c.expression));
+
+        // Un WHERE extérieur doit voir les résultats du regroupement intérieur.
+        // Sans regroupement, conserver le filtre et le tri près du parcours.
+        let mut references = hashbrown::HashMap::new();
+        if interne || externe {
+            let mut noms = hashbrown::HashSet::new();
+            for col in &table.columns.items {
+                if !noms.insert(&col.alias) {
+                    return Err(erreur(format!(
+                        "Ambiguous GRAPH_TABLE column '{}'",
+                        col.alias
+                    )));
+                }
+            }
+            if interne {
+                plan = regrouper(plan, &mut colonnes, Vec::new())?;
+            }
+            plan = LogicalOperator::Project(ProjectOp {
+                pass_through_input: false,
+                projections: colonnes
+                    .into_iter()
+                    .map(|item| Projection {
+                        expression: item.expression,
+                        alias: item.alias,
+                    })
+                    .collect(),
+                input: Box::new(plan),
+            });
+        } else {
+            let toutes = matches!(select.select_list, ast::SelectList::All);
+            if !toutes || select.where_clause.is_some() || select.order_by.is_some() {
+                for col in &colonnes {
+                    let nom = col.alias.as_ref().expect("COLUMNS exige un alias");
+                    if references
+                        .insert(nom.clone(), col.expression.clone())
+                        .is_some()
+                    {
+                        return Err(erreur(format!("Ambiguous GRAPH_TABLE column '{nom}'")));
+                    }
+                }
+            }
+            if toutes {
+                // SELECT * conserve les colonnes dans l'ordre, y compris les homonymes.
+                sortie = colonnes;
+            } else {
+                for item in &mut sortie {
+                    if item.alias.is_none()
+                        && let LogicalExpression::Variable(nom) = &item.expression
+                    {
+                        item.alias = Some(nom.clone());
+                    }
+                    resoudre_colonnes(&mut item.expression, &references);
+                }
+            }
+        }
+
+        if let Some(condition) = &select.where_clause {
+            let mut condition = self.translate_expression(condition, alias)?;
+            resoudre_colonnes(&mut condition, &references);
+            if contient_agregat(&condition) {
+                return Err(erreur("Aggregate functions are not allowed in WHERE"));
+            }
+            plan = wrap_filter(plan, condition);
+        }
+        if externe {
+            let mut cles = Vec::new();
+            for expr in &select.group_by {
+                let LogicalExpression::Variable(nom) = self.translate_expression(expr, alias)?
+                else {
+                    return Err(erreur("GROUP BY expects a GRAPH_TABLE column"));
+                };
+                if !table.columns.items.iter().any(|col| col.alias == nom) {
+                    return Err(erreur(format!("Unknown GROUP BY column '{nom}'")));
+                }
+                if !cles.contains(&nom) {
+                    cles.push(nom);
+                }
+            }
+            plan = regrouper(plan, &mut sortie, cles)?;
+        }
+        if let Some(order_by) = &select.order_by {
+            let keys = order_by
+                .iter()
+                .map(|item| {
+                    let mut expression = self.translate_expression(&item.expression, alias)?;
+                    if let ast::Expression::Variable(nom) = &item.expression
+                        && let Some(col) = sortie.iter().find(|c| c.alias.as_ref() == Some(nom))
+                    {
+                        expression = col.expression.clone();
+                    } else if let LogicalOperator::Aggregate(agg) = &mut plan {
+                        // La clé de tri peut contenir un agrégat absent du SELECT.
+                        let noms =
+                            crate::query::planner::common::group_key_column_names(&agg.group_by);
+                        extraire(&mut expression, &noms, &mut agg.aggregates)?;
+                    } else {
+                        resoudre_colonnes(&mut expression, &references);
+                        if contient_agregat(&expression) {
+                            return Err(erreur("ORDER BY aggregate requires a grouped query"));
+                        }
+                    }
                     Ok(SortKey {
-                        expression: self.translate_sql_expression(
-                            &item.expression,
-                            table_alias,
-                            &column_map,
-                        )?,
+                        expression,
                         order: match item.direction {
                             ast::SortDirection::Asc => SortOrder::Ascending,
                             ast::SortDirection::Desc => SortOrder::Descending,
@@ -99,100 +344,15 @@ impl SqlPgqTranslator {
                     })
                 })
                 .collect::<Result<_>>()?;
-
             plan = wrap_sort(plan, keys);
         }
-
-        // 4. Translate OFFSET → Skip (below Return, after Sort)
         if let Some(offset) = select.offset {
             plan = wrap_skip(plan, offset as usize);
         }
-
-        // 5. Translate LIMIT → Limit (below Return, after Skip)
         if let Some(limit) = select.limit {
             plan = wrap_limit(plan, limit as usize);
         }
-
-        // 6. Translate COLUMNS clause → Return (outermost projection)
-        plan = self.translate_columns(&select.graph_table.columns, plan)?;
-
-        // 7. Handle outer SELECT list with aggregates (e.g., SELECT COUNT(*) AS total)
-        if let ast::SelectList::Columns(items) = &select.select_list {
-            let has_aggregates = items.iter().any(|item| {
-                matches!(
-                    &item.expression,
-                    ast::Expression::FunctionCall { name, .. }
-                    if is_aggregate_function(name)
-                )
-            });
-
-            if has_aggregates {
-                let mut aggregates = Vec::new();
-                let mut group_by = Vec::new();
-
-                for item in items {
-                    let alias = item.alias.clone();
-                    match &item.expression {
-                        ast::Expression::FunctionCall {
-                            name,
-                            args,
-                            distinct,
-                        } if is_aggregate_function(name) => {
-                            let agg_fn = to_aggregate_function(name).expect(
-                                "aggregate function validated by is_aggregate_function guard",
-                            );
-                            let expr = if args.len() == 1 {
-                                let arg = &args[0];
-                                if matches!(arg, ast::Expression::Variable(v) if v == "*") {
-                                    None // COUNT(*)
-                                } else {
-                                    Some(self.translate_expression(arg, None)?)
-                                }
-                            } else {
-                                None
-                            };
-                            aggregates.push(AggregateExpr {
-                                function: agg_fn,
-                                expression: expr,
-                                expression2: None,
-                                distinct: *distinct,
-                                alias,
-                                percentile: None,
-                                separator: None,
-                            });
-                        }
-                        _ => {
-                            // Non-aggregate in SELECT with aggregates → group by
-                            let expr = self.translate_expression(&item.expression, None)?;
-                            group_by.push(expr);
-                        }
-                    }
-                }
-
-                plan = LogicalOperator::Aggregate(AggregateOp {
-                    semantics: AggregateSemantics::Gql,
-                    group_by,
-                    aggregates,
-                    input: Box::new(plan),
-                    having: None,
-                });
-
-                // Wrap with Return for the aggregate result
-                let return_items: Vec<ReturnItem> = items
-                    .iter()
-                    .map(|item| {
-                        let alias = item.alias.clone().unwrap_or_else(|| "result".to_string());
-                        ReturnItem {
-                            expression: LogicalExpression::Variable(alias.clone()),
-                            alias: Some(alias),
-                        }
-                    })
-                    .collect();
-                plan = wrap_return(plan, return_items, false);
-            }
-        }
-
-        Ok(LogicalPlan::new(plan))
+        Ok(LogicalPlan::new(wrap_return(plan, sortie, false)))
     }
 
     // ==================== CALL Translation ====================
@@ -399,6 +559,7 @@ impl SqlPgqTranslator {
             edge_types,
             min_hops,
             max_hops,
+            repeated: false,
             input: Box::new(input),
             path_alias,
             // La norme n'admet un motif sans borne que si ses chemins ne se répètent pas :
@@ -407,6 +568,7 @@ impl SqlPgqTranslator {
                 Some(_) => PathMode::Walk,
                 None => PathMode::Trail,
             },
+            backwards: false,
         });
 
         // Add label filter on the target node if present
@@ -427,131 +589,7 @@ impl SqlPgqTranslator {
         }
     }
 
-    // ==================== COLUMNS Translation ====================
-
-    fn translate_columns(
-        &self,
-        columns: &ast::ColumnsClause,
-        input: LogicalOperator,
-    ) -> Result<LogicalOperator> {
-        let items: Vec<ReturnItem> = columns
-            .items
-            .iter()
-            .map(|col| {
-                Ok(ReturnItem {
-                    expression: self.translate_expression(&col.expression, None)?,
-                    alias: Some(col.alias.clone()),
-                })
-            })
-            .collect::<Result<_>>()?;
-
-        Ok(wrap_return(input, items, false))
-    }
-
     // ==================== Expression Translation ====================
-
-    /// Translates a SQL-level expression (WHERE, ORDER BY) that references output columns.
-    ///
-    /// When the expression references `g.age` (table alias + column name), this resolves
-    /// the column alias back to the original graph expression from the COLUMNS clause
-    /// (e.g., `n.age`). This ensures the binder can validate the expression.
-    fn translate_sql_expression(
-        &self,
-        expr: &ast::Expression,
-        table_alias: Option<&str>,
-        column_map: &hashbrown::HashMap<&str, &ast::Expression>,
-    ) -> Result<LogicalExpression> {
-        match expr {
-            ast::Expression::Literal(lit) => self.translate_literal(lit),
-            ast::Expression::Variable(name) => {
-                // Check if this variable name is a column alias
-                if let Some(original_expr) = column_map.get(name.as_str()) {
-                    return self.translate_expression(original_expr, None);
-                }
-                Ok(LogicalExpression::Variable(name.clone()))
-            }
-            ast::Expression::Parameter(name) => Ok(LogicalExpression::Parameter(name.clone())),
-            ast::Expression::PropertyAccess { variable, property } => {
-                // If `variable` is the table alias, resolve `property` as a column alias
-                if let Some(alias) = table_alias
-                    && variable == alias
-                {
-                    if let Some(original_expr) = column_map.get(property.as_str()) {
-                        return self.translate_expression(original_expr, None);
-                    }
-                    // Column not found in COLUMNS clause - use as variable reference
-                    return Ok(LogicalExpression::Variable(property.clone()));
-                }
-                Ok(LogicalExpression::Property {
-                    variable: variable.clone(),
-                    property: property.clone(),
-                })
-            }
-            ast::Expression::Binary { left, op, right } => {
-                let left_expr = self.translate_sql_expression(left, table_alias, column_map)?;
-                let right_expr = self.translate_sql_expression(right, table_alias, column_map)?;
-                let binary_op = self.translate_binary_op(*op)?;
-                Ok(LogicalExpression::Binary {
-                    left: Box::new(left_expr),
-                    op: binary_op,
-                    right: Box::new(right_expr),
-                })
-            }
-            ast::Expression::Unary { op, operand } => {
-                let operand_expr =
-                    self.translate_sql_expression(operand, table_alias, column_map)?;
-                // Unary positive is identity: just return the operand
-                if *op == ast::UnaryOp::Pos {
-                    return Ok(operand_expr);
-                }
-                let unary_op = self.translate_unary_op(*op)?;
-                Ok(LogicalExpression::Unary {
-                    op: unary_op,
-                    operand: Box::new(operand_expr),
-                })
-            }
-            ast::Expression::FunctionCall {
-                name,
-                args,
-                distinct,
-            } => {
-                // Special handling for path functions in SQL context
-                if args.len() == 1
-                    && let ast::Expression::Variable(var_name) = &args[0]
-                {
-                    match name.to_uppercase().as_str() {
-                        "LENGTH" => {
-                            return Ok(LogicalExpression::Variable(format!(
-                                "_path_length_{var_name}"
-                            )));
-                        }
-                        "NODES" => {
-                            return Ok(LogicalExpression::Variable(format!(
-                                "_path_nodes_{var_name}"
-                            )));
-                        }
-                        "EDGES" => {
-                            return Ok(LogicalExpression::Variable(format!(
-                                "_path_edges_{var_name}"
-                            )));
-                        }
-                        _ => {}
-                    }
-                }
-
-                let translated_args: Vec<LogicalExpression> = args
-                    .iter()
-                    .map(|a| self.translate_sql_expression(a, table_alias, column_map))
-                    .collect::<Result<_>>()?;
-                Ok(LogicalExpression::FunctionCall {
-                    name: name.clone(),
-                    args: translated_args,
-                    distinct: *distinct,
-                })
-            }
-            _ => self.translate_expression(expr, table_alias),
-        }
-    }
 
     /// Translates a GQL AST expression to a logical expression.
     ///

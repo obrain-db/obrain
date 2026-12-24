@@ -434,7 +434,7 @@ impl QueryProcessor {
         let start_time = web_time::Instant::now();
 
         // 1. Parse and translate to logical plan
-        let mut logical_plan = self.traduction(query, language)?;
+        let mut logical_plan = self.traduction(query, language, params)?;
 
         // 2. Substitute parameters if provided
         if let Some(params) = params {
@@ -450,7 +450,19 @@ impl QueryProcessor {
 
         // 4a. EXPLAIN: annotate pushdown hints and return the plan tree
         if optimized_plan.explain {
-            let mut plan = optimized_plan;
+            let (epoque, transaction) = match self.transaction_context {
+                Some((epoque, transaction)) => (epoque, Some(transaction)),
+                None => (self.transaction_manager.current_epoch(), None),
+            };
+            let planner = Planner::with_context(
+                Arc::clone(&self.graph_store),
+                Arc::clone(&self.transaction_manager),
+                transaction,
+                epoque,
+            );
+            let mut plan = planner
+                .with_session_context(self.session_context.clone())
+                .tel_que_joue(optimized_plan);
             annotate_pushdown_hints(&mut plan.root, self.graph_store.as_ref());
             return Ok(explain_result(&plan));
         }
@@ -584,7 +596,20 @@ impl QueryProcessor {
     }
 
     /// Le plan de `query`, avant ses paramètres : repris du cache quand la base en a un.
-    fn traduction(&self, query: &str, language: QueryLanguage) -> Result<LogicalPlan> {
+    fn traduction(
+        &self,
+        query: &str,
+        language: QueryLanguage,
+        _params: Option<&QueryParams>,
+    ) -> Result<LogicalPlan> {
+        // GraphQL peut retirer un argument ou choisir un ordre suivant la valeur d'une
+        // variable. Ne jamais partager ce plan entre deux jeux de paramètres.
+        #[cfg(feature = "graphql")]
+        if language == QueryLanguage::GraphQL
+            && let Some(params) = _params.filter(|p| !p.is_empty())
+        {
+            return crate::query::translators::graphql::translate_with_params(query, params);
+        }
         let Some((cache, graphe)) = &self.traductions else {
             return self.translate_lpg(query, language);
         };
@@ -758,6 +783,10 @@ impl QueryProcessor {
 
         // 2. Substitute parameters if provided
         if let Some(params) = params {
+            #[cfg(feature = "sparql")]
+            if language == QueryLanguage::Sparql {
+                crate::query::translators::sparql::refuser_les_parametres(query, params)?;
+            }
             substitute_params(&mut logical_plan, params)?;
         }
 
@@ -911,13 +940,24 @@ fn infer_pushdown(
     #[allow(clippy::wildcard_imports)]
     use crate::query::plan::*;
 
+    // Un index qui désigne plus de nœuds que l'étiquette n'en porte n'est pas lu.
+    let l_etiquette_lit_moins = |prop: &str, cotes: [&LogicalExpression; 2]| {
+        let valeur = cotes.into_iter().find_map(|cote| match cote {
+            LogicalExpression::Literal(valeur) => Some(valeur),
+            _ => None,
+        });
+        let designes = valeur.and_then(|valeur| store.combien_par_index(prop, valeur));
+        (scan.label.as_ref().zip(designes))
+            .is_some_and(|(label, n)| n > store.node_count_by_label(label) as u64)
+    };
+
     match predicate {
         // Equality: n.prop = value
         LogicalExpression::Binary { left, op, right } if *op == BinaryOp::Eq => {
             if let Some(prop) = extract_property_name(left, &scan.variable)
                 .or_else(|| extract_property_name(right, &scan.variable))
             {
-                if store.has_property_index(&prop) {
+                if store.has_property_index(&prop) && !l_etiquette_lit_moins(&prop, [left, right]) {
                     return Some(PushdownHint::IndexLookup { property: prop });
                 }
                 if scan.label.is_some() {
@@ -944,12 +984,20 @@ fn infer_pushdown(
             }
             None
         }
-        // AND: check the left side (first conjunct) for pushdown
+        // AND: an index lookup on either side, otherwise what the first conjunct gives
         LogicalExpression::Binary {
             left,
             op: BinaryOp::And,
-            ..
-        } => infer_pushdown(left, scan, store),
+            right,
+        } => {
+            let par_index =
+                |acces: &PushdownHint| matches!(acces, PushdownHint::IndexLookup { .. });
+            let gauche = infer_pushdown(left, scan, store);
+            if gauche.as_ref().is_some_and(par_index) {
+                return gauche;
+            }
+            (infer_pushdown(right, scan, store).filter(par_index)).or(gauche)
+        }
         _ => {
             // Any other predicate on a labeled scan gets label-first
             if scan.label.is_some() {
@@ -2089,9 +2137,11 @@ mod tests_couverture_processor {
                 edge_types: vec![],
                 min_hops: 1,
                 max_hops: Some(1),
+                repeated: false,
                 input: filtre_sur_p(),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             }),
             LogicalOperator::Distinct(DistinctOp {
                 input: filtre_sur_p(),
@@ -2737,9 +2787,11 @@ mod tests_couverture_processor {
                 edge_types: vec![],
                 min_hops: 1,
                 max_hops: Some(1),
+                repeated: false,
                 input: filtre_indexe(),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             }),
             LogicalOperator::NodeScan(NodeScanOp {
                 variable: "m".into(),
