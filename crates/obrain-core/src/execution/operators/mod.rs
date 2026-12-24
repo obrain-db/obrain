@@ -85,7 +85,10 @@ pub use leapfrog_join::LeapfrogJoinOperator;
 pub use limit::{LimitOperator, LimitSkipOperator, SkipOperator};
 pub use load_data::{LoadDataFormat, LoadDataOperator};
 pub use map_collect::MapCollectOperator;
-pub use merge::{MergeConfig, MergeOperator, MergeRelationshipConfig, MergeRelationshipOperator};
+pub use merge::{
+    MergeConfig, MergeOperator, MergeRelationshipConfig, MergeRelationshipOperator,
+    candidats_de_merge,
+};
 pub use mutation::{
     AddLabelOperator, ConstraintValidator, CreateEdgeOperator, CreateExternalEdgeOperator,
     CreateNodeOperator, DeleteEdgeOperator, DeleteNodeOperator, PropertySource,

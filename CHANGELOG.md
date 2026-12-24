@@ -185,7 +185,21 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - Mesuré, meilleur de deux passages de chaque version : 510 lectures de Project
   Orchestrator, sur un graphe synthétique de 72 288 nœuds et 548 575 relations, passent de
   35,3 s à 6,0 s au total. 123 sont au moins deux fois plus rapides, 72 dix fois. 8 sont
-  plus lentes de 30 à 60 %, toutes sous 0,6 ms : leur plan coûte jusqu'à 0,1 ms de plus.
+  plus lentes de 17 à 48 %, toutes sous 0,6 ms : choisir leur départ coûte jusqu'à 0,06 ms
+  de plus à la planification.
+- **Plus rapide, `MERGE`** (#585) : `MERGE` d'un nœud demande l'index de sa propriété,
+  comme le fait `MATCH`. Une étiquette qu'il était seul à écrire n'en avait jamais : chaque
+  ligne relisait tous ses nœuds. `UNWIND range(1, N) AS i MERGE (:K {id: i})`, base en
+  mémoire : 0,8 s puis 3,2 s, 17 s et 62 s pour 1 000, 2 000, 4 000 et 8 000 lignes ;
+  12, 24, 49 et 101 ms maintenant. La recherche est celle d'une contrainte d'unicité :
+  bornée à l'étiquette, et par la propriété qui désigne le moins de nœuds.
+- **Plus rapide, lectures** : une requête qui n'écrit rien ne passe plus par l'analyse
+  qui ordonne lectures et écritures (11 % des instructions d'une lecture ponctuelle), et
+  trois interrupteurs de l'environnement (`OBRAIN_VERDICTS_TEXTE`, `OBRAIN_FILTRE_TRACE`,
+  `OBRAIN_DISABLE_TYPED_DEGREE_PREFILTER`) sont lus une fois par processus, et non à
+  chaque filtre construit et à chaque ligne de départ d'un parcours.
+- **Changement visible** : ces trois interrupteurs ne se changent plus en cours de
+  processus.
 - **Changement visible** : les colonnes de `RETURN *` ne suivent plus le plan.
   `MATCH (a)-[r]->(b {k: 1}) RETURN *` rend `a r b`, et non `b r a`. Sans `ORDER BY`,
   l'ordre des lignes peut changer.
