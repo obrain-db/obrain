@@ -256,6 +256,23 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   d'un écrivain unitaire). Reste hors garantie : la même entité écrite par deux
   processus (voir `docs/LIMITES-v0.0.1.md`).
 
+### Lecture seule : une base saine n'est plus dite tronquée avant la croissance d'une zone (#597)
+
+- **Corrigé, substrat** : une base saine pouvait être refusée à l'ouverture en
+  lecture seule, par « fichier tronqué ou restauré partiellement… Restaurez la
+  zone depuis une sauvegarde », alors qu'elle s'ouvrait en écriture avec tous
+  ses nœuds. Sans écrivain vivant, après une fermeture propre. Mesuré sur
+  `main` : de 52 481 à 52 632 nœuds, de 78 849 à 78 949 nœuds, de 29 185 à
+  29 239 arêtes. La fenêtre précède chaque croissance du fichier de zone.
+- **Cause** : la garde compare la taille de `substrate.nodes` et de
+  `substrate.edges` à ce que le dictionnaire annonce. Or le dictionnaire
+  annonce la borne réservée, et un écrivain réserve par blocs de 256
+  emplacements. La garde n'en tolérait que 64 d'avance.
+- **Correctif** : la tolérance est le bloc d'allocation
+  (`TAILLE_BLOC_ALLOCATION`). Une troncature de plus d'un bloc est toujours
+  refusée. Une troncature de moins d'un bloc n'est pas vue (elle ne l'était pas
+  en dessous de 64 emplacements).
+
 ### `shortestPath` suit son motif et rend son chemin (obrain#531)
 
 - **Corrigé, Cypher et GQL** : les bornes du motif comptent. `shortestPath((a)-[:R*1..2]->(b))`

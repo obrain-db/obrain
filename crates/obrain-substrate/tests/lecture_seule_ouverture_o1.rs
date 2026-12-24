@@ -339,3 +339,129 @@ fn les_degres_de_la_chaine_sont_ceux_de_la_fabrication() {
     assert_eq!(s.out_degree(dernier), 1);
     assert_eq!(s.in_degree(dernier), 0);
 }
+
+// ── UNE BASE SAINE DONT UNE ZONE VA GRANDIR ───────────────────────────────
+//
+// Un écrivain réserve ses emplacements par blocs et le dictionnaire enregistre
+// la borne RÉSERVÉE, en avance d'un bloc au plus sur le dernier emplacement
+// écrit. Quand la zone est sur le point de grandir, son fichier ne couvre pas
+// encore la fin du bloc. La garde de troncature tolérait moins qu'un bloc :
+// elle refusait alors une base saine, en la disant tronquée.
+
+/// Ce que le dictionnaire annonce et ce que le fichier de zone contient, en
+/// emplacements.
+fn annonces_et_contenus(chemin: &Path, zone: &str, taille_record: usize) -> (u64, u64) {
+    let d = DictSnapshot::load(&chemin.join("substrate.dict")).expect("dict");
+    let annonces = if zone == "substrate.nodes" {
+        d.next_node_id
+    } else {
+        d.next_edge_id
+    };
+    let octets = std::fs::metadata(chemin.join(zone)).expect("zone").len();
+    (annonces, octets / taille_record as u64)
+}
+
+/// Fait grandir la base jusqu'à ce que le dictionnaire annonce au moins
+/// `avance` emplacements de plus que `zone` n'en contient, puis rend le nombre
+/// d'entités créées. Aucune taille de fichier n'est supposée : la fenêtre est
+/// cherchée, elle se trouve avant chaque croissance de la zone.
+fn grandir_jusqu_a_la_fenetre(
+    s: &SubstrateStore,
+    chemin: &Path,
+    zone: &str,
+    taille_record: usize,
+    avance: u64,
+    mut creer: impl FnMut(&SubstrateStore),
+) -> u64 {
+    let mut crees = 0u64;
+    loop {
+        s.flush().expect("flush");
+        let (annonces, contenus) = annonces_et_contenus(chemin, zone, taille_record);
+        if annonces >= contenus + avance {
+            return crees;
+        }
+        assert!(
+            crees < 400_000,
+            "aucune fenêtre trouvée avant 400 000 entités"
+        );
+        // Loin de la fin du fichier, on avance d'un coup ; près d'elle, pas à pas.
+        let libres = contenus.saturating_sub(annonces);
+        let pas = if libres > 1_024 { libres - 1_024 } else { 32 };
+        for _ in 0..pas {
+            creer(s);
+        }
+        crees += pas;
+    }
+}
+
+#[test]
+fn une_base_saine_dont_la_zone_des_noeuds_va_grandir_s_ouvre() {
+    let td = tempfile::tempdir().unwrap();
+    let chemin = td.path().join("noeuds-avant-croissance");
+    let s = SubstrateStore::create(&chemin).expect("création");
+    let taille = obrain_substrate::record::NodeRecord::SIZE;
+    // 65 emplacements d'avance : un de plus que l'ancienne tolérance.
+    let n = grandir_jusqu_a_la_fenetre(&s, &chemin, "substrate.nodes", taille, 65, |s| {
+        s.create_node(&["Personne"]);
+    });
+    s.close().expect("close");
+    let (annonces, contenus) = annonces_et_contenus(&chemin, "substrate.nodes", taille);
+    assert!(
+        annonces >= contenus + 65,
+        "la fermeture a refermé la fenêtre : {annonces} annoncés, {contenus} contenus"
+    );
+    let avant = lister(&chemin);
+
+    let lecteur = SubstrateStore::open_read_only(&chemin)
+        .unwrap_or_else(|e| panic!("base saine de {n} nœuds refusée : {e}"));
+    assert_eq!(lecteur.node_count() as u64, n);
+    drop(lecteur);
+    assert_eq!(lister(&chemin), avant, "l'ouverture a modifié le dossier");
+}
+
+#[test]
+fn une_base_saine_dont_la_zone_des_aretes_va_grandir_s_ouvre() {
+    let td = tempfile::tempdir().unwrap();
+    let chemin = td.path().join("aretes-avant-croissance");
+    let s = SubstrateStore::create(&chemin).expect("création");
+    let (a, b) = (s.create_node(&["Personne"]), s.create_node(&["Personne"]));
+    let taille = obrain_substrate::record::EdgeRecord::SIZE;
+    let n = grandir_jusqu_a_la_fenetre(&s, &chemin, "substrate.edges", taille, 65, |s| {
+        s.create_edge(a, b, "CONNAIT");
+    });
+    s.close().expect("close");
+    let (annonces, contenus) = annonces_et_contenus(&chemin, "substrate.edges", taille);
+    assert!(
+        annonces >= contenus + 65,
+        "la fermeture a refermé la fenêtre : {annonces} annoncés, {contenus} contenus"
+    );
+
+    let lecteur = SubstrateStore::open_read_only(&chemin)
+        .unwrap_or_else(|e| panic!("base saine de {n} arêtes refusée : {e}"));
+    assert_eq!(lecteur.edge_count() as u64, n);
+}
+
+/// La garde voit toujours un fichier ramené à plus d'un bloc sous la borne
+/// annoncée : ici 300 emplacements sous elle, dont des nœuds écrits.
+#[test]
+fn une_troncature_d_un_peu_plus_d_un_bloc_est_toujours_refusee() {
+    let td = tempfile::tempdir().unwrap();
+    let chemin = td.path().join("tronquee-d-un-bloc");
+    base_de(&chemin, 60_000);
+    let taille = obrain_substrate::record::NodeRecord::SIZE as u64;
+    let (annonces, _) = annonces_et_contenus(&chemin, "substrate.nodes", taille as usize);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(chemin.join("substrate.nodes"))
+        .unwrap()
+        .set_len((annonces - 300) * taille)
+        .unwrap();
+    let erreur = match SubstrateStore::open_read_only(&chemin) {
+        Ok(s) => panic!("ouverture acceptée : {} nœuds rendus", s.node_count()),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        erreur.contains("substrate.nodes") && erreur.contains("tronqué"),
+        "refus non nommé : {erreur}"
+    );
+}
