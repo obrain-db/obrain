@@ -669,6 +669,13 @@ créée par un motif précédent reste lisible et un `MATCH` peut omettre le typ
 - **Ajouté** : un nœud sans étiquette s'écrit dans un chemin (`INSERT ({id: 1})-[:R]->()`). GQL
   le refusait, et Cypher refusait `()`.
 
+### GraphQL lit les variables de la requête (#591)
+
+Les arguments GraphQL sur le graphe de propriétés utilisent les paramètres de l'appel.
+Seule l'absence d'une valeur active la valeur par défaut. Une variable obligatoire absente
+ou nulle fait échouer la requête avant toute écriture. Deux appels paramétrés ne partagent
+plus un plan dont le filtre, le tri ou la pagination dépendent des valeurs fournies.
+
 ### Une requête à paramètres respecte les contraintes (obrain#559)
 
 - **Corrigé** : `execute_with_params`, `execute_language(…, Some(params))` et leurs variantes
