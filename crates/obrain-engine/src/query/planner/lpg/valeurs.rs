@@ -13,6 +13,11 @@
 //! 1, et rendait le nœud qui porte cet identifiant. Un nœud n'est égal à aucun nombre. Quand
 //! le plan prouve qu'un côté d'une comparaison est une entité et que l'autre n'en est pas une,
 //! la comparaison est réécrite en ce qu'elle vaut : voir [`comparer_une_entite`].
+//!
+//! Derrière une expression, l'accès à une propriété est un appel, `__component(a.ref, 'x')`, et
+//! l'évaluateur y lisait de même l'entité qui porte l'entier obtenu : `a.ref.x`, pour `ref`
+//! valant 2, rendait la propriété `x` du nœud 2. Le plan lui dit ce qu'est la base, quand il le
+//! prouve : voir [`dire_le_genre_de_la_base`].
 
 use std::collections::{HashMap, HashSet};
 
@@ -56,6 +61,9 @@ pub(super) struct NomsDuPlan {
     /// Aucune comparaison du plan, sous-plans compris, ne demande d'examen : c'est le cas de
     /// presque toutes les requêtes, et la question ne se repose plus opérateur par opérateur.
     rien_a_examiner: bool,
+    /// Le plan lit-il la propriété d'une expression sans dire ce qu'elle est
+    /// ([`est_un_acces_sans_genre`]) ?
+    acces_sans_genre: bool,
 }
 
 /// Ce qu'une expression est, à sa seule écriture et d'après les noms du plan.
@@ -85,6 +93,7 @@ impl NomsDuPlan {
             cartes_possibles,
             colonnes_sans_nom,
             comparaisons,
+            acces_sans_genre,
             ..
         } = releve;
         let entites = noeuds.iter().chain(&aretes);
@@ -102,6 +111,7 @@ impl NomsDuPlan {
                 calcules,
                 suspects,
                 cartes_possibles: cartes_possibles.iter().map(ToString::to_string).collect(),
+                acces_sans_genre,
                 ..Self::default()
             };
             noms.rien_a_examiner = !(comparaisons.iter()).any(|c| noms.est_a_examiner(c));
@@ -141,6 +151,7 @@ impl NomsDuPlan {
             cartes_possibles: cartes_possibles.iter().map(ToString::to_string).collect(),
             tout_examiner: colonnes_sans_nom,
             rien_a_examiner: false,
+            acces_sans_genre,
         };
         // Second tour : `WITH coalesce(p.rang, 0) AS rang`, `UNWIND $ids AS id`. La définition
         // est lue avec les noms du premier tour, qui ne dépendent d'aucune autre.
@@ -329,6 +340,8 @@ struct Releve<'a> {
     colonnes_sans_nom: bool,
     /// Les comparaisons du plan, où qu'elles soient.
     comparaisons: Vec<&'a Ex>,
+    /// Une expression du plan est un [`est_un_acces_sans_genre`].
+    acces_sans_genre: bool,
 }
 
 impl<'a> Releve<'a> {
@@ -471,6 +484,7 @@ impl<'a> Releve<'a> {
         if matches!(e, Ex::Binary { op, .. } if est_une_comparaison(*op)) {
             self.comparaisons.push(e);
         }
+        self.acces_sans_genre |= est_un_acces_sans_genre(e);
         match e {
             Ex::ListComprehension { variable, .. }
             | Ex::ListPredicate { variable, .. }
@@ -528,7 +542,7 @@ impl super::Planner {
             let noms = self.noms_du_plan.borrow();
             (op.expressions().into_iter()).any(|e| noms.peut_comparer_une_entite(e))
         };
-        if !(lit_un_nom_calcule || compare) {
+        if !(lit_un_nom_calcule || compare || self.lit_un_acces_sans_genre(op.expressions())) {
             return None;
         }
         let mut noms = Noms::new();
@@ -566,7 +580,10 @@ impl super::Planner {
             _ => None,
         };
         let cles = sort.keys.iter().map(|cle| &cle.expression);
-        if projection.is_none() && !self.lit_un_nom_calcule(cles) {
+        if projection.is_none()
+            && !self.lit_un_nom_calcule(cles.clone())
+            && !self.lit_un_acces_sans_genre(cles)
+        {
             return None;
         }
         let mut noms = Noms::new();
@@ -594,6 +611,48 @@ impl super::Planner {
         let calcules = &self.noms_du_plan.borrow().calcules;
         !calcules.is_empty() && (expressions.into_iter()).any(|e| lit_l_entite_d_un_de(e, calcules))
     }
+}
+
+impl super::Planner {
+    /// Une de ces expressions lit-elle la propriété d'une expression sans dire ce qu'elle est ?
+    /// Le relevé du plan entier répond d'abord : presque aucune requête n'en a.
+    fn lit_un_acces_sans_genre<'a>(&self, expressions: impl IntoIterator<Item = &'a Ex>) -> bool {
+        fn contient(e: &Ex) -> bool {
+            est_un_acces_sans_genre(e)
+                || (e.sur_la_ligne().into_iter())
+                    .chain(par_element(e))
+                    .any(contient)
+        }
+        self.noms_du_plan.borrow().acces_sans_genre && expressions.into_iter().any(contient)
+    }
+}
+
+/// `<expression>.<propriété>`, tel que les analyseurs l'écrivent : deux arguments, la base et
+/// la propriété. Un troisième dit le genre de la base.
+fn est_un_acces_sans_genre(e: &Ex) -> bool {
+    matches!(e, Ex::FunctionCall { name, args, .. } if name == "__component" && args.len() == 2)
+}
+
+/// Dit à l'accès `e` ce qu'est sa base, quand le plan le prouve. Vrai si `e` a changé.
+///
+/// Un nœud ou une relation sortis d'une liste ne sont qu'un identifiant, un entier : sans ce
+/// mot, l'évaluateur prend tout entier pour l'un d'eux, et lit la propriété d'une entité que la
+/// requête ne désigne pas. Avec lui, un nombre est refusé comme l'est déjà un texte.
+fn dire_le_genre_de_la_base(e: &mut Ex, noms: &Noms) -> bool {
+    if !est_un_acces_sans_genre(e) {
+        return false;
+    }
+    let Ex::FunctionCall { args, .. } = e else {
+        return false;
+    };
+    let genre = match genre_expression(&args[0], noms) {
+        Genre::Noeud => "node",
+        Genre::Arete => "edge",
+        Genre::Valeur => "value",
+        _ => return false,
+    };
+    args.push(Ex::Literal(Value::from(genre)));
+    true
 }
 
 fn lit_l_entite_d_un_de(e: &Ex, noms: &HashSet<String>) -> bool {
@@ -720,13 +779,13 @@ fn relire(e: &mut Ex, noms: &Noms) -> bool {
         return true;
     }
 
+    let mut change = dire_le_genre_de_la_base(e, noms);
     // Une fonction, ou `x['n']`, ne cherche une entité que derrière une variable nue.
     let nues: Vec<&mut Ex> = match e {
         Ex::FunctionCall { args, .. } => args.iter_mut().collect(),
         Ex::IndexAccess { base, .. } => vec![&mut **base],
         _ => Vec::new(),
     };
-    let mut change = false;
     for nue in nues {
         if let Ex::Variable(nom) = nue
             && est_une_valeur(nom)
