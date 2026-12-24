@@ -60,14 +60,11 @@ impl super::Planner {
         // 2. Input is an expand chain (multi-hop)
         // 3. No GROUP BY
         // 4. All aggregates are simple (COUNT, SUM, AVG, MIN, MAX)
-        if self.factorized_execution
-            // Aretes inter-bases (V2) : le chemin factorise ne connait pas
-            // le bras externe de l'expansion — avec un registre attache,
-            // on reste sur la voie generale pour ne perdre aucune arete.
-            && self.session_context.base_registry.is_none()
-            && agg.group_by.is_empty()
-            && Self::count_expand_chain(&agg.input).0 >= 2
+        // 5. Neither the chain nor the aggregate waits for the writes below them
+        if agg.group_by.is_empty()
+            && self.chaine_factorisee(&agg.input)
             && self.is_simple_aggregate(agg)
+            && !super::barriere::agregat_en_conflit(agg)
             && let Ok((op, cols)) = self.plan_factorized_aggregate(agg)
         {
             return Ok((op, cols));
@@ -287,7 +284,9 @@ impl super::Planner {
                 }
                 LogicalAggregateFunction::Collect => LogicalType::Any, // List type (using Any since List is a complex type)
                 LogicalAggregateFunction::GroupConcat => LogicalType::String,
-                LogicalAggregateFunction::Sample => LogicalType::Any,
+                LogicalAggregateFunction::Sample | LogicalAggregateFunction::Single => {
+                    LogicalType::Any
+                }
                 // Statistical functions return Float64
                 LogicalAggregateFunction::StdDev
                 | LogicalAggregateFunction::StdDevPop

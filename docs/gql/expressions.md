@@ -237,6 +237,11 @@ RETURN p.name,
     } AS friend_count
 ```
 
+The body is a query that returns one column. It runs for each row, and sees its variables. No
+row gives `NULL`; several rows are an error: keep one with `LIMIT 1`, or aggregate them.
+
+`VALUE { … }` works in `WHERE`, `WITH`, `RETURN` and `ORDER BY`.
+
 ## Index Access
 
 Access list elements by index (0-based):

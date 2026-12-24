@@ -161,7 +161,19 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_statement(&mut self) -> Result<Statement> {
-        // Parse reading/writing clauses into a query
+        let clauses = self.parse_clauses()?;
+        if clauses.is_empty() {
+            return Err(self.error("Expected a Cypher clause"));
+        }
+
+        Ok(Statement::Query(Query {
+            clauses,
+            span: None,
+        }))
+    }
+
+    /// Parses reading and writing clauses, up to the first token that starts none.
+    fn parse_clauses(&mut self) -> Result<Vec<Clause>> {
         let mut clauses = Vec::new();
 
         loop {
@@ -246,14 +258,7 @@ impl<'a> Parser<'a> {
             }
         }
 
-        if clauses.is_empty() {
-            return Err(self.error("Expected a Cypher clause"));
-        }
-
-        Ok(Statement::Query(Query {
-            clauses,
-            span: None,
-        }))
+        Ok(clauses)
     }
 
     /// Parses a CALL clause: `CALL name.space(args) [YIELD field [AS alias], ...]`.
@@ -430,50 +435,13 @@ impl<'a> Parser<'a> {
     ///
     /// Expects to be positioned after the opening `{`.
     fn parse_subquery_body(&mut self) -> Result<Query> {
-        let mut clauses = Vec::new();
-        while self.current.kind != TokenKind::RBrace && self.current.kind != TokenKind::Eof {
-            match self.current.kind {
-                TokenKind::Match => {
-                    clauses.push(Clause::Match(self.parse_match_clause()?));
-                }
-                TokenKind::Optional => {
-                    self.advance();
-                    self.expect(TokenKind::Match)?;
-                    let match_clause = self.parse_match_clause_body()?;
-                    clauses.push(Clause::OptionalMatch(match_clause));
-                }
-                TokenKind::Where => {
-                    clauses.push(Clause::Where(self.parse_where_clause()?));
-                }
-                TokenKind::With => {
-                    clauses.push(Clause::With(self.parse_with_clause()?));
-                }
-                TokenKind::Return => {
-                    clauses.push(Clause::Return(self.parse_return_clause()?));
-                }
-                TokenKind::Unwind => {
-                    clauses.push(Clause::Unwind(self.parse_unwind_clause()?));
-                }
-                TokenKind::Create => {
-                    clauses.push(Clause::Create(self.parse_create_clause()?));
-                }
-                TokenKind::Set => {
-                    clauses.push(Clause::Set(self.parse_set_clause()?));
-                }
-                TokenKind::Order => {
-                    clauses.push(Clause::OrderBy(self.parse_order_by_clause()?));
-                }
-                TokenKind::Skip => {
-                    self.advance();
-                    clauses.push(Clause::Skip(self.parse_expression()?));
-                }
-                TokenKind::Limit => {
-                    self.advance();
-                    clauses.push(Clause::Limit(self.parse_expression()?));
-                }
-                _ => break,
-            }
+        // A body may hold another one: the depth is bounded, as an expression's is.
+        self.profondeur += 1;
+        if self.profondeur > crate::query::imbrication::PROFONDEUR_EXPRESSION_MAX {
+            return Err(self.error("sous-requêtes trop imbriquées (profondeur maximale dépassée)"));
         }
+        let clauses = self.parse_clauses()?;
+        self.profondeur -= 1;
         if clauses.is_empty() {
             return Err(self.error("Expected at least one clause in subquery"));
         }
@@ -3667,6 +3635,27 @@ mod tests {
     }
 
     // ==================== EXISTS Subquery Tests ====================
+
+    /// A CALL body takes every clause of a query, another CALL included, down to a bounded
+    /// depth.
+    #[test]
+    fn test_parse_call_body() {
+        for body in [
+            "MATCH (n) DETACH DELETE n",
+            "MERGE (n:N) REMOVE n.x",
+            "FOREACH (x IN [1] | CREATE (:N))",
+            "CALL { CREATE (:N) }",
+            "LOAD CSV FROM 'f' AS l CREATE (:N)",
+            "CREATE (:N) UNION ALL CREATE (:M)",
+        ] {
+            let query = format!("MATCH (a) CALL {{ {body} }} RETURN a");
+            parse_ok(&query);
+        }
+        let nested = |n| format!("{}CREATE (:N){}", "CALL { ".repeat(n), " }".repeat(n));
+        assert!(Parser::new(&nested(60)).parse().is_ok());
+        let refused = Parser::new(&nested(2_000)).parse().unwrap_err();
+        assert!(refused.to_string().contains("trop imbriquées"), "{refused}");
+    }
 
     #[test]
     fn test_parse_exists_subquery() {

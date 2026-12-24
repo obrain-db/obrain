@@ -536,6 +536,9 @@ impl Binder {
                     ));
                 }
                 self.declarer_un_chemin(&sp.path_alias);
+                if let Some(relation) = &sp.edge_variable {
+                    self.declarer_une_relation(relation);
+                }
                 Ok(())
             }
             // SPARQL Update operators - these don't require variable binding
@@ -781,6 +784,18 @@ impl Binder {
         }
 
         Ok(())
+    }
+
+    fn declarer_une_relation(&mut self, nom: &str) {
+        self.context.add_variable(
+            nom.to_string(),
+            VariableInfo {
+                name: nom.to_string(),
+                data_type: LogicalType::Edge,
+                is_node: false,
+                is_edge: true,
+            },
+        );
     }
 
     /// Déclare un chemin nommé et les colonnes qui le portent : `length(p)`, `nodes(p)` et
@@ -1957,7 +1972,9 @@ mod tests {
             edge_types: vec![],
             direction: ExpandDirection::Both,
             path_alias: "p".to_string(),
+            edge_variable: None,
             all_paths: false,
+            selection: Default::default(),
             min_hops: 1,
             max_hops: None,
         }));
@@ -1996,7 +2013,9 @@ mod tests {
             edge_types: vec!["ROAD".to_string()],
             direction: ExpandDirection::Outgoing,
             path_alias: "p".to_string(),
+            edge_variable: None,
             all_paths: false,
+            selection: Default::default(),
             min_hops: 1,
             max_hops: None,
         }));

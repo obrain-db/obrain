@@ -16,22 +16,29 @@
 //! entité entière, sous-requête) est lue comme « toutes les propriétés, toutes les étiquettes,
 //! tous les types ».
 //!
+//! Une clause qui ne fait que lire ses lignes (projection, filtre, tri, agrégat) attend aussi,
+//! sauf quand chaque entité n'a qu'une ligne : la sienne suffit alors
+//! ([`lit_une_entite_que_d_autres_lignes_ecrivent`]).
+//!
 //! LIMITES. La décision porte sur le plan logique, pas sur le contenu du graphe.
 //! Un sous-plan corrélé (`Apply`) est comparé à son entrée. Il lit ses propres écritures à
 //! chaque ligne externe. `Join`, `LeftJoin` et `AntiJoin` mettent leur gauche avant leur
 //! droite quand leurs effets se croisent. Un `EdgeScan` qui porte une entrée n'est pas
-//! traité. Une chaîne d'expansions factorisée n'est pas isolée par cette barrière. Une
-//! entrée isolée est gardée en mémoire en entier, donc la mémoire croît avec le nombre de
-//! lignes.
+//! traité (aucun traducteur n'en fait). Une chaîne d'expansions n'est pas factorisée quand
+//! elle lit ce que sa base écrit ([`chaine_en_conflit`]) : elle n'aurait pas de place pour
+//! une barrière. Une entrée isolée est gardée en mémoire en entier, donc la mémoire croît
+//! avec le nombre de lignes.
 
 use std::collections::HashSet;
 
 use obrain_common::utils::error::Result;
 use obrain_core::execution::operators::{EagerOperator, Operator, PrealableOperator};
 
+use super::genres::{Genre, Noms, noms_visibles};
 use super::{Planner, Restituer};
 use crate::query::plan::{
-    LogicalExpression as Ex, LogicalOperator as Lo, MapProjectionEntry, NodeScanOp,
+    AggregateOp, ExpandDirection, LogicalExpression as Ex, LogicalOperator as Lo,
+    MapProjectionEntry, NodeScanOp, SortKey, SortOp,
 };
 
 /// Un ensemble de noms, ou « tout ».
@@ -330,6 +337,8 @@ impl Empreinte {
             // Sans expression propre : seuls leurs enfants comptent.
             Lo::Limit(_) | Lo::Skip(_) | Lo::Distinct(_) | Lo::Empty | Lo::Apply(_) => {}
             Lo::ParameterScan(_) => {}
+            // Un fichier, pas le graphe.
+            Lo::LoadData(_) => {}
             // Lectures pures, sans écriture : seules leurs expressions et leurs enfants comptent.
             Lo::Union(_)
             | Lo::Except(_)
@@ -452,11 +461,213 @@ fn entree_en_conflit(op: &Lo) -> Option<&Lo> {
                 .en_conflit_avec(&empreinte(&c.input))
                 .then_some(&*c.input);
         }
+        // Un tri isole lui-même ce qu'il lit ([`Planner::planifier_sous_un_tri`]).
+        Lo::Project(_)
+        | Lo::Return(_)
+        | Lo::Filter(_)
+        | Lo::Unwind(_)
+        | Lo::Aggregate(_)
+        | Lo::HorizontalAggregate(_) => {
+            let entree = op.children().into_iter().next()?;
+            return lit_une_entite_que_d_autres_lignes_ecrivent(op, entree).then_some(entree);
+        }
         _ => return None,
     };
     empreinte_propre(op)
         .en_conflit_avec(&empreinte(entree))
         .then_some(entree)
+}
+
+/// La clause `op`, qui lit ses lignes sans rien écrire, lit-elle ce que d'autres lignes
+/// d'`entree` peuvent encore écrire ?
+///
+/// Elle doit lire le graphe d'après TOUTES les écritures qui la précèdent. Quand chaque
+/// entité n'a qu'une ligne, celle-ci suffit : `MATCH (n:X) SET n.t = 1 RETURN n.t` garde son
+/// flux. Mais `MATCH (x)-[:S]->(b) SET b.t = x.k RETURN b.t` écrit `b` une fois par `x`, et
+/// chaque lot lisait la valeur laissée par sa dernière ligne.
+fn lit_une_entite_que_d_autres_lignes_ecrivent(op: &Lo, entree: &Lo) -> bool {
+    let mut ecritures = Vec::new();
+    ecritures_en_cours(entree, false, &mut ecritures);
+    if ecritures.is_empty() {
+        return false;
+    }
+    let mut lecture = empreinte_propre(op);
+    let mut lues = HashSet::new();
+    let connues = op
+        .expressions()
+        .into_iter()
+        .all(|e| entites_lues(e, &mut lues));
+    // Un `RETURN n` rend l'entité entière, telle qu'elle est quand sa ligne passe.
+    if let Lo::Return(retour) = op {
+        for item in &retour.items {
+            if let Ex::Variable(nom) = &item.expression {
+                lues.insert(nom);
+                lecture.lit_noeuds.tout = true;
+                lecture.lit_props.tout = true;
+            }
+        }
+    }
+    ecritures.retain(|ecriture| lecture.lit_ce_que_ecrit(&empreinte_propre(ecriture)));
+    if ecritures.is_empty() {
+        return false;
+    }
+    if !connues || lues.is_empty() || lues.contains("*") {
+        return true;
+    }
+    // Un nombre, un texte, une carte n'ont pas d'entité à lire.
+    let noms = noms_visibles(entree, &Noms::new());
+    lues.retain(|nom| {
+        !matches!(
+            noms.get(*nom),
+            Some(Genre::Valeur | Genre::Carte(..) | Genre::Liste(_) | Genre::Chemin | Genre::Nul)
+        )
+    });
+    lues.into_iter().any(|lue| {
+        ecritures.iter().any(|ecriture| match ecriture {
+            // Une entité neuve n'est à aucune autre ligne.
+            Lo::CreateNode(_) | Lo::CreateEdge(_) => false,
+            autre => cible(autre) != Some(lue),
+        }) || !a_une_ligne_par_entite(entree, lue)
+    })
+}
+
+/// Les écritures d'`op` qui peuvent n'être pas finies quand sa première ligne sort.
+/// `rejoue` : `op` est dans un sous-plan, joué une fois par ligne externe.
+fn ecritures_en_cours<'a>(op: &'a Lo, rejoue: bool, vers: &mut Vec<&'a Lo>) {
+    match op {
+        // Lisent toute leur entrée avant de rendre une ligne.
+        Lo::Aggregate(_) | Lo::Sort(_) if !rejoue => return,
+        // Rend ses lignes d'un bloc, une fois jouée.
+        Lo::CallProcedure(_) => return,
+        Lo::Apply(apply) => {
+            ecritures_en_cours(&apply.input, rejoue, vers);
+            ecritures_en_cours(&apply.subplan, true, vers);
+            return;
+        }
+        _ => {}
+    }
+    if ecrit(op) {
+        vers.push(op);
+    }
+    for enfant in op.children() {
+        ecritures_en_cours(enfant, rejoue, vers);
+    }
+}
+
+/// Ajoute à `lues` les variables dont `e` lit une propriété ou une étiquette. Faux si une
+/// sous-requête lit on ne sait quoi.
+fn entites_lues<'a>(e: &'a Ex, lues: &mut HashSet<&'a str>) -> bool {
+    match e {
+        Ex::Property { variable, .. } | Ex::Labels(variable) => {
+            lues.insert(variable);
+        }
+        Ex::MapProjection { base, .. } => {
+            lues.insert(base);
+        }
+        Ex::FunctionCall { args, .. } => {
+            lues.extend(args.iter().filter_map(nom_nu));
+        }
+        Ex::IndexAccess { base, .. } => lues.extend(nom_nu(base)),
+        Ex::ExistsSubquery(_)
+        | Ex::CountSubquery(_)
+        | Ex::ValueSubquery(_)
+        | Ex::PatternComprehension { .. } => return false,
+        _ => {}
+    }
+    let par_element = match e {
+        Ex::ListComprehension {
+            filter_expr,
+            map_expr,
+            ..
+        } => vec![filter_expr.as_deref(), Some(&**map_expr)],
+        Ex::ListPredicate { predicate, .. } => vec![Some(&**predicate)],
+        Ex::Reduce { expression, .. } => vec![Some(&**expression)],
+        _ => Vec::new(),
+    };
+    (e.sur_la_ligne().into_iter())
+        .chain(par_element.into_iter().flatten())
+        .all(|partie| entites_lues(partie, lues))
+}
+
+fn nom_nu(e: &Ex) -> Option<&str> {
+    match e {
+        Ex::Variable(nom) => Some(nom),
+        _ => None,
+    }
+}
+
+/// L'entité que vise une écriture.
+fn cible(ecriture: &Lo) -> Option<&str> {
+    match ecriture {
+        Lo::SetProperty(c) => Some(&c.variable),
+        Lo::AddLabel(c) => Some(&c.variable),
+        Lo::RemoveLabel(c) => Some(&c.variable),
+        Lo::Merge(c) => Some(&c.variable),
+        Lo::MergeRelationship(c) => Some(&c.variable),
+        Lo::DeleteNode(c) => Some(&c.variable),
+        Lo::DeleteEdge(c) => Some(&c.variable),
+        _ => None,
+    }
+}
+
+/// Chaque entité que nomme `nom` a-t-elle au plus une ligne à la sortie d'`op` ? Faux quand
+/// le plan ne le prouve pas.
+fn a_une_ligne_par_entite(op: &Lo, nom: &str) -> bool {
+    let dans = |entree: &Lo| a_une_ligne_par_entite(entree, nom);
+    let projetee = |expression: &Ex, alias: &Option<String>, entree: &Lo| match nom_nu(expression) {
+        Some(source) if alias.as_deref().unwrap_or(source) == nom => {
+            Some(a_une_ligne_par_entite(entree, source))
+        }
+        _ => None,
+    };
+    match op {
+        Lo::NodeScan(scan) => scan.input.is_none() && scan.variable == nom,
+        Lo::CreateNode(c) => c.variable == nom || c.input.as_deref().is_some_and(dans),
+        Lo::CreateEdge(c) => c.variable.as_deref() == Some(nom) || dans(&c.input),
+        // Une relation ne sort que d'un nœud, et n'entre que dans un.
+        Lo::Expand(saut) => {
+            saut.edge_variable.as_deref() == Some(nom)
+                && saut.direction != ExpandDirection::Both
+                && (saut.min_hops, saut.max_hops) == (1, Some(1))
+                && a_une_ligne_par_entite(&saut.input, &saut.from_variable)
+        }
+        Lo::Filter(_)
+        | Lo::Limit(_)
+        | Lo::Skip(_)
+        | Lo::Sort(_)
+        | Lo::Distinct(_)
+        | Lo::SetProperty(_)
+        | Lo::AddLabel(_)
+        | Lo::RemoveLabel(_)
+        | Lo::DeleteNode(_)
+        | Lo::DeleteEdge(_) => op.children().into_iter().all(dans),
+        Lo::Project(p) => (p.projections.iter())
+            .find_map(|x| projetee(&x.expression, &x.alias, &p.input))
+            .unwrap_or_else(|| p.pass_through_input && dans(&p.input)),
+        // Un sous-plan fermé par un agrégat sans clé rend une ligne par ligne externe.
+        Lo::Apply(apply) => {
+            matches!(&*apply.subplan, Lo::Aggregate(a) if a.group_by.is_empty())
+                && dans(&apply.input)
+        }
+        _ => false,
+    }
+}
+
+/// Une chaîne d'expansions se planifie d'un bloc, sans place pour une barrière. L'une d'elles
+/// lit-elle ce que la base de la chaîne écrit ?
+pub(super) fn chaine_en_conflit(chaine: &Lo) -> bool {
+    let mut lecture = Empreinte::default();
+    let mut op = chaine;
+    while let Lo::Expand(saut) = op {
+        lecture.propre(op);
+        op = &saut.input;
+    }
+    lecture.lit_ce_que_ecrit(&empreinte(op))
+}
+
+/// L'agrégat `agregat` doit-il attendre que son entrée soit allée au bout ?
+pub(super) fn agregat_en_conflit(agregat: &AggregateOp) -> bool {
+    entree_en_conflit(&Lo::Aggregate(agregat.clone())).is_some()
 }
 
 /// Le balayage `scan`, qui porte une entrée, lit-il ce que cette entrée écrit ? Il lit des
@@ -498,11 +709,15 @@ fn filtre_sans_croisement(filter: &crate::query::plan::FilterOp, ecritures: &Emp
     !lecture.lecture_de_noeuds_croisee_par(ecritures)
 }
 
+/// `op` lui-même écrit-il ?
+fn ecrit(op: &Lo) -> bool {
+    let e = empreinte_propre(op);
+    !(e.ecrit_noeuds.vide() && e.ecrit_aretes.vide() && e.ecrit_props.vide())
+}
+
 /// Combien d'écritures porte le plan (une variante non analysée compte pour une).
 fn compter_ecritures(op: &Lo) -> usize {
-    let e = empreinte_propre(op);
-    let ecrit = !(e.ecrit_noeuds.vide() && e.ecrit_aretes.vide() && e.ecrit_props.vide());
-    usize::from(ecrit)
+    usize::from(ecrit(op))
         + op.children()
             .into_iter()
             .map(compter_ecritures)
@@ -570,20 +785,39 @@ impl Planner {
         }))
     }
 
+    /// Planifie `entree`, que lisent un tri et, s'il est posé dessous, la projection qu'il
+    /// trie. Elle va au bout avant qu'ils ne commencent, si l'un d'eux lit ce que d'autres
+    /// lignes peuvent encore y écrire : ses clés se calculent au fil des lignes.
+    pub(super) fn planifier_sous_un_tri(
+        &self,
+        cles: &[SortKey],
+        projection: Option<&Lo>,
+        entree: &Lo,
+    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        let (physique, colonnes) = self.plan_ou_ligne_vide(entree)?;
+        let attend = self.barriere.ecritures_du_plan.get() > 0 && {
+            let tri = Lo::Sort(SortOp {
+                keys: cles.to_vec(),
+                input: Box::new(Lo::Empty),
+            });
+            (std::iter::once(&tri).chain(projection))
+                .any(|op| lit_une_entite_que_d_autres_lignes_ecrivent(op, entree))
+        };
+        if !attend {
+            return Ok((physique, colonnes));
+        }
+        let (eager, _prise) = EagerOperator::new(physique, None);
+        Ok((Box::new(eager), colonnes))
+    }
+
     /// Marque la nature de l'entrée de `op` si `op` croise ce qu'elle fait, et compte `op`
     /// parmi les écritures au-dessus de ce qu'il planifie. Restitué à la sortie, erreur
     /// comprise. Pas pour une chaîne d'expansions factorisée (elle planifie sa base elle-même).
     pub(super) fn marquer_entree(&self, op: &Lo) -> GardeBarriere<'_> {
         let b = &self.barriere;
-        let e = empreinte_propre(op);
-        let ecrit = !(e.ecrit_noeuds.vide() && e.ecrit_aretes.vide() && e.ecrit_props.vide());
-        let ecrivain = ecrit
+        let ecrivain = ecrit(op)
             .then(|| Restituer::poser(&b.ecrivains_au_dessus, b.ecrivains_au_dessus.get() + 1));
-        let chaine = matches!(op, Lo::Expand(_))
-            && self.factorized_execution
-            && self.session_context.base_registry.is_none()
-            && Self::count_expand_chain(op).0 >= 2;
-        let marque = if chaine {
+        let marque = if self.chaine_factorisee(op) {
             None
         } else {
             entree_en_conflit(op)
@@ -593,6 +827,16 @@ impl Planner {
             _marque: marque,
             _ecrivain: ecrivain,
         }
+    }
+
+    /// `op` termine-t-il une chaîne d'expansions planifiée d'un bloc ? Le chemin factorisé ne
+    /// connaît pas le bras externe d'une expansion : avec un registre de bases, il perdrait des
+    /// arêtes.
+    pub(super) fn chaine_factorisee(&self, op: &Lo) -> bool {
+        self.factorized_execution
+            && self.session_context.base_registry.is_none()
+            && Self::count_expand_chain(op).0 >= 2
+            && !chaine_en_conflit(op)
     }
 
     /// Une lecture faite À LA PLANIFICATION (index, compteur, extrémité ordonnée) voit le
@@ -1057,7 +1301,9 @@ mod tests_conflits {
                 edge_types: types.iter().map(|t| (*t).to_string()).collect(),
                 direction: ExpandDirection::Outgoing,
                 path_alias: "p".into(),
+                edge_variable: None,
                 all_paths: false,
+                selection: Default::default(),
                 min_hops: 1,
                 max_hops: None,
             })
@@ -1461,6 +1707,117 @@ mod tests_conflits {
         assert!(e.ecrit_props_existants.vide());
         let remplace = empreinte(&pose(noeuds("X"), "k"));
         assert!(remplace.ecrit_props_existants.noms.contains("k"));
+    }
+
+    /// Les clauses de `requete` qui attendent que leur entrée soit allée au bout.
+    #[cfg(feature = "cypher")]
+    fn attendent(requete: &str) -> Vec<&'static str> {
+        fn visiter(op: &Lo, vers: &mut Vec<&'static str>) {
+            let nom = match op {
+                Lo::Return(_) => "Return",
+                Lo::Project(_) => "Project",
+                Lo::Filter(_) => "Filter",
+                Lo::Unwind(_) => "Unwind",
+                Lo::Aggregate(_) => "Aggregate",
+                _ => "une écriture",
+            };
+            if en_conflit(op) {
+                vers.push(nom);
+            }
+            for enfant in op.children() {
+                visiter(enfant, vers);
+            }
+        }
+        let plan = crate::query::translators::cypher::translate(requete).unwrap();
+        let mut noms = Vec::new();
+        visiter(&plan.root, &mut noms);
+        noms
+    }
+
+    #[cfg(feature = "cypher")]
+    #[test]
+    fn une_lecture_attend_si_une_autre_ligne_peut_ecrire_son_entite() {
+        const PLUSIEURS: &str = "MATCH (x:X)-[:S]->(b) SET b.t = x.k";
+        const UNE: &str = "MATCH (b:X) SET b.t = b.k";
+        for (debut, suite, attendu) in [
+            (PLUSIEURS, "RETURN b.t", vec!["Return"]),
+            (PLUSIEURS, "RETURN b", vec!["Return"]),
+            (PLUSIEURS, "RETURN *", vec!["Return"]),
+            (PLUSIEURS, "RETURN sum(b.t)", vec!["Aggregate"]),
+            (PLUSIEURS, "WITH b.t AS t RETURN t", vec!["Project"]),
+            (PLUSIEURS, "WITH b WHERE b.t > 1 RETURN 1", vec!["Filter"]),
+            (PLUSIEURS, "UNWIND [b.t] AS t RETURN t", vec!["Unwind"]),
+            (PLUSIEURS, "RETURN [n IN [b] | n.t]", vec!["Return"]),
+            (
+                PLUSIEURS,
+                "RETURN any(n IN [b] WHERE n.t = 1)",
+                vec!["Return"],
+            ),
+            (
+                PLUSIEURS,
+                "RETURN reduce(s = 0, n IN [b] | s + n.t)",
+                vec!["Return"],
+            ),
+            // `x` et `b` peuvent être le même nœud.
+            (PLUSIEURS, "RETURN x.t", vec!["Return"]),
+            // Rien d'écrit n'est lu.
+            (PLUSIEURS, "RETURN b.autre, count(b), id(b)", vec![]),
+            (PLUSIEURS, "WITH x, b RETURN 1", vec![]),
+            // Un agrégat a déjà lu toutes les lignes.
+            (PLUSIEURS, "WITH b, count(*) AS n RETURN b.t", vec![]),
+            // Une ligne par nœud : la sienne suffit.
+            (UNE, "RETURN b.t, b", vec![]),
+            (
+                UNE,
+                "WITH b WHERE b.t > 1 WITH b LIMIT 3 RETURN b.t",
+                vec![],
+            ),
+            (UNE, "FOREACH (i IN [1] | SET b.t = i) RETURN b.t", vec![]),
+            (UNE, "WITH b UNWIND [1, 2] AS i RETURN b.t", vec!["Return"]),
+            // Un nom changé n'est pas suivi.
+            (UNE, "WITH b AS c RETURN c.t", vec!["Return"]),
+        ] {
+            let requete = format!("{debut} {suite}");
+            assert_eq!(attendent(&requete), attendu, "{requete}");
+        }
+        for (requete, attendu) in [
+            (
+                "UNWIND [1, 2] AS i CREATE (n:N {t: i}) RETURN n.t, i",
+                vec![],
+            ),
+            (
+                "UNWIND [1, 2] AS i CREATE (n:N) SET n.t = i RETURN n.t",
+                vec![],
+            ),
+            (
+                "UNWIND [1, 2] AS i MERGE (n:N {t: 1}) RETURN n.t",
+                vec!["Return"],
+            ),
+            ("MATCH (x)-[s:S]->() SET s.w = 1 RETURN s.w", vec![]),
+            ("MATCH (x)-[s:S]-() SET s.w = 1 RETURN s.w", vec!["Return"]),
+            (
+                "MATCH (x:X) CREATE (x)-[s:S {w: 1}]->(:N) RETURN s.w, x.w",
+                vec![],
+            ),
+            // Une carte n'est pas une entité.
+            (
+                "UNWIND [{t: 1}] AS l MATCH (n:N {k: l.k}) SET n.t = l.t RETURN l.t",
+                vec![],
+            ),
+            // Un fichier non plus.
+            ("LOAD CSV FROM 'f' AS l CREATE (:N {t: l[0]})", vec![]),
+        ] {
+            assert_eq!(attendent(requete), attendu, "{requete}");
+        }
+    }
+
+    #[test]
+    fn une_chaine_qui_lit_ce_que_sa_base_ecrit_n_est_pas_factorisee() {
+        let chaine = |ecrit| parcours(parcours(arete_creee(noeuds("P"), ecrit), &["R"]), &["T"]);
+        assert!(chaine_en_conflit(&chaine("R")));
+        assert!(chaine_en_conflit(&chaine("T")));
+        assert!(!chaine_en_conflit(&chaine("U")));
+        assert!(!chaine_en_conflit(&parcours(noeuds("P"), &["R"])));
     }
 
     #[test]

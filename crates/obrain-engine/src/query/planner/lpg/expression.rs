@@ -176,13 +176,11 @@ impl super::Planner {
             LogicalExpression::CountSubquery(subplan) => {
                 (self.saut_a_evaluer("COUNT", subplan)).map(FilterExpression::CountSubquery)
             }
-            LogicalExpression::ValueSubquery(_) => {
-                // VALUE subqueries should be lifted into Apply at the translator level
-                // before reaching the expression converter. If we get here, it was not lifted.
-                Err(Error::Internal(
-                    "VALUE subquery should have been lifted into Apply by the translator".into(),
-                ))
-            }
+            LogicalExpression::ValueSubquery(_) => Err(Error::Query(QueryError::new(
+                QueryErrorKind::Semantic,
+                "VALUE { … } n'est pris en charge que dans un WHERE, un WITH, un RETURN ou un \
+                 ORDER BY. La calculer avant, dans un WITH",
+            ))),
             LogicalExpression::MapProjection { base, entries } => {
                 let physical_entries: Vec<(String, FilterExpression)> = entries
                     .iter()

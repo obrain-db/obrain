@@ -62,6 +62,11 @@ RETURN labels(n), keys(n)
 LIMIT 10
 ```
 
+These functions, `x.name` and `x:Label` read an element. On a plain value (a number, a string)
+they give NULL: the integer 1 never stands for the element whose internal identity is 1. To go
+from an identity back to its node, match it: `MATCH (p) WHERE id(p) = 1`. On a map, `keys(m)`
+lists its keys and `properties(m)` is the map itself.
+
 ## Path Functions
 
 ### Path Decomposition

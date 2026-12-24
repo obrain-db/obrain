@@ -153,12 +153,12 @@ Per the standard, minimum conformance requires:
 | Feature | Status | Notes |
 |---------|--------|-------|
 | ALL | Supported | |
-| ANY | Supported | |
+| ANY | Supported | One relationship of any length, no inline properties. Same for the prefixes below |
 | ANY k | Supported | |
 | ALL SHORTEST | Supported | |
 | ANY SHORTEST | Supported | |
 | SHORTEST k | Supported | |
-| SHORTEST k GROUPS | Supported | |
+| SHORTEST k GROUPS | Supported | `GROUP` accepted |
 
 ### Match Modes (Section 16.4)
 

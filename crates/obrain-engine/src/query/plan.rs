@@ -805,6 +805,85 @@ impl LogicalOperator {
         }
     }
 
+    /// Les mêmes que [`Self::expressions`], dans le même ordre, à modifier.
+    pub(crate) fn expressions_mut(&mut self) -> Vec<&mut LogicalExpression> {
+        fn valeurs(
+            cles: &mut [(String, LogicalExpression)],
+        ) -> impl Iterator<Item = &mut LogicalExpression> {
+            cles.iter_mut().map(|(_, valeur)| valeur)
+        }
+        fn cotes(conditions: &mut [JoinCondition]) -> impl Iterator<Item = &mut LogicalExpression> {
+            (conditions.iter_mut()).flat_map(|c| [&mut c.left, &mut c.right])
+        }
+        match self {
+            Self::Filter(op) => vec![&mut op.predicate],
+            Self::Unwind(op) => vec![&mut op.expression],
+            Self::Bind(op) => vec![&mut op.expression],
+            Self::Project(op) => op.projections.iter_mut().map(|p| &mut p.expression).collect(),
+            Self::Return(op) => op.items.iter_mut().map(|item| &mut item.expression).collect(),
+            Self::Sort(op) => op.keys.iter_mut().map(|cle| &mut cle.expression).collect(),
+            Self::Aggregate(op) => (op.group_by.iter_mut())
+                .chain(
+                    (op.aggregates.iter_mut()).flat_map(|a| a.expression.iter_mut().chain(&mut a.expression2)),
+                )
+                .chain(&mut op.having)
+                .collect(),
+            Self::Join(op) => cotes(&mut op.conditions).collect(),
+            Self::MultiWayJoin(op) => cotes(&mut op.conditions).collect(),
+            Self::LeftJoin(op) => op.condition.iter_mut().collect(),
+            Self::CreateNode(op) => valeurs(&mut op.properties).collect(),
+            Self::CreateEdge(op) => valeurs(&mut op.properties).collect(),
+            Self::SetProperty(op) => valeurs(&mut op.properties).collect(),
+            Self::Merge(op) => valeurs(&mut op.match_properties)
+                .chain(valeurs(&mut op.on_create))
+                .chain(valeurs(&mut op.on_match))
+                .collect(),
+            Self::MergeRelationship(op) => valeurs(&mut op.match_properties)
+                .chain(valeurs(&mut op.on_create))
+                .chain(valeurs(&mut op.on_match))
+                .collect(),
+            Self::CallProcedure(op) => op.arguments.iter_mut().collect(),
+
+            Self::NodeScan(_)
+            | Self::EdgeScan(_)
+            | Self::Expand(_)
+            | Self::ShortestPath(_)
+            | Self::ParameterScan(_)
+            | Self::Limit(_)
+            | Self::Skip(_)
+            | Self::Distinct(_)
+            | Self::MapCollect(_)
+            | Self::HorizontalAggregate(_)
+            | Self::AntiJoin(_)
+            | Self::Union(_)
+            | Self::Except(_)
+            | Self::Intersect(_)
+            | Self::Otherwise(_)
+            | Self::Apply(_)
+            | Self::Empty
+            | Self::CreateExternalEdge(_)
+            | Self::DeleteNode(_)
+            | Self::DeleteEdge(_)
+            | Self::AddLabel(_)
+            | Self::RemoveLabel(_)
+            | Self::LoadData(_)
+            | Self::CreatePropertyGraph(_)
+            // RDF : des composants de triplet, pas des expressions.
+            | Self::TripleScan(_)
+            | Self::PathScan(_)
+            | Self::InsertTriple(_)
+            | Self::DeleteTriple(_)
+            | Self::Modify(_)
+            | Self::ClearGraph(_)
+            | Self::CreateGraph(_)
+            | Self::DropGraph(_)
+            | Self::LoadGraph(_)
+            | Self::CopyGraph(_)
+            | Self::MoveGraph(_)
+            | Self::AddGraph(_) => Vec::new(),
+        }
+    }
+
     /// Returns a compact display label for this operator, used in PROFILE output.
     #[must_use]
     pub fn display_label(&self) -> String {
@@ -1176,9 +1255,14 @@ impl LogicalOperator {
                 op.right.fmt_tree(out, depth + 1);
             }
             Self::ShortestPath(op) => {
+                let garde = match (op.selection.count, op.all_paths) {
+                    (1, _) => String::new(),
+                    (n, false) => format!(", {n} paths"),
+                    (n, true) => format!(", {n} lengths"),
+                };
                 let _ = writeln!(
                     out,
-                    "{indent}ShortestPath ({from} -> {to})",
+                    "{indent}ShortestPath ({from} -> {to}{garde})",
                     from = op.source_var,
                     to = op.target_var
                 );
@@ -1614,6 +1698,9 @@ pub enum AggregateFunction {
     GroupConcat,
     /// Return an arbitrary value from the group (SAMPLE).
     Sample,
+    /// The value of a group's only row, or NULL without a row. A second row is an error: the
+    /// planner lifts `VALUE { … }` into it, no query names it.
+    Single,
     /// Sample covariance (COVAR_SAMP(y, x)).
     CovarSamp,
     /// Population covariance (COVAR_POP(y, x)).
@@ -2192,12 +2279,49 @@ pub struct ShortestPathOp {
     pub direction: ExpandDirection,
     /// Variable name to bind the path result.
     pub path_alias: String,
-    /// Whether to find all shortest paths (vs. just one).
+    /// La variable de relation du motif : la liste des relations du chemin, ou la relation d'un
+    /// motif sans longueur variable.
+    pub edge_variable: Option<String>,
+    /// Whether to keep every path of a kept length (vs. just enough of them).
     pub all_paths: bool,
-    /// Longueur minimale du chemin : 0 ou 1.
+    /// Ce qu'on garde, au-delà d'un seul plus court chemin.
+    pub selection: PathSelection,
+    /// Longueur minimale du chemin.
     pub min_hops: u32,
     /// Longueur maximale (`None` : pas de borne).
     pub max_hops: Option<u32>,
+}
+
+impl ShortestPathOp {
+    /// Le motif n'a qu'une relation, sans longueur variable : sa variable est cette relation, et
+    /// non une liste.
+    pub(crate) fn une_seule_relation(&self) -> bool {
+        self.min_hops == 1 && self.max_hops == Some(1)
+    }
+}
+
+/// Ce que garde un plus court chemin entre deux nœuds. Par défaut, un seul chemin : c'est
+/// `shortestPath`. Les préfixes de GQL en gardent plus (`SHORTEST 3`, `ANY 2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathSelection {
+    /// Combien de chemins, du plus court au plus long. Avec `all_paths`, combien de longueurs
+    /// différentes.
+    pub count: usize,
+    /// Ce qu'un chemin peut reprendre.
+    pub path_mode: PathMode,
+    /// Un nœud est relié à lui-même par une boucle du graphe, comme dans tout motif, et non par
+    /// le seul chemin vide.
+    pub cycles: bool,
+}
+
+impl Default for PathSelection {
+    fn default() -> Self {
+        Self {
+            count: 1,
+            path_mode: PathMode::Trail,
+            cycles: false,
+        }
+    }
 }
 
 // ==================== SPARQL Update Operators ====================
@@ -3245,6 +3369,23 @@ mod verrou_structurel {
             ),
             compact(lecture)
         );
+    }
+
+    /// `expressions_mut` rend les mêmes expressions qu'`expressions`, dans le même ordre.
+    #[test]
+    fn expressions_mut_rend_les_memes() {
+        let compact = |corps: String| {
+            corps
+                .replace("&mut ", "&")
+                .replace("iter_mut()", "iter()")
+                .split_whitespace()
+                .collect::<String>()
+                .replace(['(', ')', ','], "")
+        };
+        let lecture = corps_de("pub(crate) fn expressions(&self) -> Vec<&LogicalExpression> {");
+        let ecriture =
+            corps_de("pub(crate) fn expressions_mut(&mut self) -> Vec<&mut LogicalExpression> {");
+        assert_eq!(compact(ecriture), compact(lecture));
     }
 
     #[test]
