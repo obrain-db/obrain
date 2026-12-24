@@ -396,6 +396,36 @@ fn oppose(nature: Nature<'_>) -> Option<Value> {
     })
 }
 
+/// Ce que vaut un côté d'une opération.
+enum Operande {
+    Valeur(Value),
+    /// Le résultat d'un calcul. En faire une valeur écrirait un décimal, que l'opération relirait
+    /// aussitôt : la moitié du temps d'un `FILTER(?v * 1.2 > 5000)`.
+    Nombre(Nombre),
+}
+
+impl Operande {
+    fn nature(&self) -> Nature<'_> {
+        match self {
+            Self::Valeur(valeur) => Nature::de(valeur),
+            Self::Nombre(Nombre::Entier(n)) => Nature::Entier(*n),
+            Self::Nombre(Nombre::Decimal(d)) => Nature::Decimal(*d),
+            Self::Nombre(Nombre::Reel(x)) => Nature::Reel(*x),
+        }
+    }
+}
+
+fn operande(e: &Expression, ligne: Ligne) -> Option<Operande> {
+    use BinaryOp as Op;
+    match e {
+        Expression::Binaire(gauche, op @ (Op::Add | Op::Sub | Op::Mul | Op::Div), droite) => {
+            let (a, b) = (operande(gauche, ligne)?, operande(droite, ligne)?);
+            calculer(*op, a.nature().en_nombre()?, b.nature().en_nombre()?).map(Operande::Nombre)
+        }
+        _ => e.valeur(ligne).map(Operande::Valeur),
+    }
+}
+
 fn binaire(gauche: &Expression, op: BinaryOp, droite: &Expression, ligne: Ligne) -> Option<Value> {
     use BinaryOp as Op;
     // Un côté peut suffire, même si l'autre est en erreur.
@@ -411,8 +441,8 @@ fn binaire(gauche: &Expression, op: BinaryOp, droite: &Expression, ligne: Ligne)
             _ => None,
         };
     }
-    let (a, b) = (gauche.valeur(ligne)?, droite.valeur(ligne)?);
-    let natures = (Nature::de(&a), Nature::de(&b));
+    let (a, b) = (operande(gauche, ligne)?, operande(droite, ligne)?);
+    let natures = (a.nature(), b.nature());
     let ordre = |garde: fn(Ordering) -> bool| {
         (natures.0.comparer(natures.1)).map(|ordre| Value::Bool(garde(ordre)))
     };
