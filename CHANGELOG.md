@@ -6,6 +6,41 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Un nœud n'est égal à aucune valeur (#584)
+
+- **Corrigé, moteur** : `MATCH (p:A) WHERE p = 1` rendait le nœud dont
+  l'identifiant interne est 1. `p IN [1, 2]`, `p = $x`, la comparaison d'un nœud
+  à une relation de même numéro, et les mêmes comparaisons quand le nœud sort
+  d'une expression (`startNode(r) = 1`, `coalesce(a, b) = 1`, `head(l) = 1`,
+  `carte.n = 1`, `1 IN [p]`) étaient touchées. Quand le plan prouve qu'un côté
+  est un nœud ou une relation et que l'autre n'en est pas un, la comparaison vaut
+  faux pour `=` et `IN`, vrai pour `<>`, NULL pour un ordre, et NULL dès qu'un
+  des deux est NULL.
+- **Changement visible** : comparer un nœud à son identifiant ne le retrouve
+  plus. Écrire `id(p) = 1`, `id(p) IN $ids`.
+- **Coût** : aucune recherche n'est lancée pour une comparaison que son écriture
+  suffit à classer (`p.id = $id`, deux nœuds d'un motif, `p.id = ligne.id` après
+  `UNWIND $lignes AS ligne`).
+
+### Un long `CREATE` se planifie plus vite (#586)
+
+- **Plus rapide, moteur** : la barrière qui sépare une écriture de la lecture
+  qu'elle pourrait modifier recalculait, pour chaque opérateur d'écriture,
+  l'empreinte de tout le plan sous lui. Elle est calculée une fois par plan. Un
+  `CREATE` de 2 000 nœuds et 2 000 relations écrit d'un bloc passe de 2,07 s à
+  0,83 s ; à 4 000, de 9,82 s à 3,39 s.
+- **Non corrigé** : une requête très longue (un `OR` de 600 termes, un `CREATE`
+  de 500 paires) épuise toujours la pile de 2 Mio. Voir #586.
+
+### Cypher : `CALL` et `LOAD CSV` gardent les variables d'avant (#587)
+
+- **Corrigé, moteur** : `MATCH (a:A) CALL db.labels() YIELD label RETURN a.id,
+  label` et `UNWIND [1, 2] AS i LOAD CSV FROM '…' AS row RETURN i, row` étaient
+  refusées par « Undefined variable ». La procédure est jouée pour chaque ligne
+  d'avant ; les lignes du fichier sont croisées avec elles.
+- **Corrigé** : `LOAD CSV FROM 'file:///tmp/f.csv'` lit `/tmp/f.csv`. L'adresse
+  était prise pour un nom de fichier.
+
 ### Cache de plans : une clé qui ne confond plus deux requêtes (#581)
 
 - **Corrigé, moteur** : deux requêtes dont le texte ne diffère que par des
