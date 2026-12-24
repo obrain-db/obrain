@@ -130,6 +130,7 @@ impl<'a> Parser<'a> {
         let dataset = self.parse_dataset_clause()?;
         let where_clause = self.parse_where_clause()?;
         let solution_modifiers = self.parse_solution_modifiers()?;
+        let values = self.parse_trailing_values()?;
 
         Ok(SelectQuery {
             modifier,
@@ -137,6 +138,27 @@ impl<'a> Parser<'a> {
             dataset,
             where_clause,
             solution_modifiers,
+            values,
+        })
+    }
+
+    /// `VALUES` après les modificateurs d'une requête.
+    fn parse_trailing_values(&mut self) -> Result<Option<InlineDataClause>> {
+        if self.current.kind != TokenKind::Values {
+            return Ok(None);
+        }
+        match self.parse_inline_data()? {
+            GraphPattern::InlineData(data) => Ok(Some(data)),
+            _ => Err(self.error("expected VALUES data")),
+        }
+    }
+
+    /// Le même, pour une requête qui ne regroupe pas : le joindre à ses solutions, ou au motif
+    /// qui les donne, revient au même.
+    fn with_trailing_values(&mut self, pattern: GraphPattern) -> Result<GraphPattern> {
+        Ok(match self.parse_trailing_values()? {
+            Some(data) => GraphPattern::Group(vec![pattern, GraphPattern::InlineData(data)]),
+            None => pattern,
         })
     }
 
@@ -159,6 +181,7 @@ impl<'a> Parser<'a> {
             }
         };
         let solution_modifiers = self.parse_solution_modifiers()?;
+        let where_clause = self.with_trailing_values(where_clause)?;
 
         Ok(ConstructQuery {
             template,
@@ -173,6 +196,7 @@ impl<'a> Parser<'a> {
 
         let dataset = self.parse_dataset_clause()?;
         let where_clause = self.parse_where_clause()?;
+        let where_clause = self.with_trailing_values(where_clause)?;
 
         Ok(AskQuery {
             dataset,
@@ -200,12 +224,14 @@ impl<'a> Parser<'a> {
                     dataset: None,
                     where_clause: motif,
                     solution_modifiers: self.parse_solution_modifiers()?,
+                    values: self.parse_trailing_values()?,
                 })))
             } else {
-                Some(motif)
+                Some(self.with_trailing_values(motif)?)
             }
         } else {
-            None
+            // `DESCRIBE ?x VALUES ?x { … }` : les données sont tout le motif.
+            (self.parse_trailing_values()?).map(GraphPattern::InlineData)
         };
 
         Ok(DescribeQuery {
