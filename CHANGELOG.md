@@ -271,8 +271,16 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   variable que la gauche ne rend pas ne se lit plus à droite ; `NEXT` devant
   `CALL procédure()` est refusé par une erreur, il rendait un produit.
 - Inchangé, refusé à la syntaxe : `NEXT` devant `SET`, `FILTER` ou `LET`, et après un
-  `UNION`. Un `DELETE` écrit seul, sans `MATCH` ni `NEXT`, balaie toujours tous les nœuds
-  (#602).
+  `UNION`.
+
+### GQL : un `DELETE` écrit seul est refusé (#602)
+
+- **Corrigé, perte de données** : `DETACH DELETE a`, écrit seul, supprimait tous les nœuds de
+  la base. Sa cible n'est liée à rien ; le traducteur posait sous son nom un balayage de
+  tous les nœuds.
+- **Changement visible** : un `DELETE` sans `MATCH` (ni `NEXT`) devant lui est une erreur,
+  « Standalone DELETE requires a preceding MATCH clause », comme en Cypher. Rien n'est
+  supprimé. Pour vider une base : `MATCH (n) DETACH DELETE n`.
 
 ### Écriture partagée : la MÊME entité depuis deux processus (MP-3b)
 

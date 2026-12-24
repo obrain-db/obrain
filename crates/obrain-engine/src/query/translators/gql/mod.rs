@@ -365,7 +365,7 @@ impl GqlTranslator {
             // `… RETURN a NEXT DETACH DELETE a` supprimait TOUS les nœuds de la base : sans
             // ligne d'entrée, un `DELETE a` balaie tous les nœuds sous le nom `a`.
             ast::Statement::DataModification(Ecriture::Delete(delete)) => {
-                self.translate_delete_depuis(delete, Some(gauche.root))
+                self.translate_delete_depuis(delete, gauche.root)
             }
             ast::Statement::DataModification(Ecriture::Insert(insert)) => {
                 self.translate_insert_depuis(insert, gauche.root)
@@ -1959,45 +1959,36 @@ impl GqlTranslator {
         }
     }
 
+    /// Un `DELETE` qui est l'instruction entière : refusé, comme en Cypher. Sa cible n'est liée
+    /// à rien. Il était traduit par un balayage de TOUS les nœuds, posé sous le nom de la
+    /// première cible : `DETACH DELETE a` vidait la base (obrain#602).
     fn translate_delete(&self, delete: &ast::DeleteStatement) -> Result<LogicalPlan> {
-        self.translate_delete_depuis(delete, None)
+        Self::une_cible_au_moins(delete)?;
+        Err(Error::Query(QueryError::new(
+            QueryErrorKind::Semantic,
+            "Standalone DELETE requires a preceding MATCH clause. Use: MATCH (n) WHERE ... DELETE n",
+        )))
     }
 
-    /// `DELETE` seul (`entree` absente), ou lisant les lignes de `entree` (après `NEXT`).
+    /// `DELETE` lisant les lignes de `entree` : celles de la gauche d'un `NEXT`.
     fn translate_delete_depuis(
         &self,
         delete: &ast::DeleteStatement,
-        entree: Option<LogicalOperator>,
+        entree: LogicalOperator,
     ) -> Result<LogicalPlan> {
-        // DELETE requires a preceding MATCH clause to identify what to delete.
-        // For standalone DELETE, we need to scan and delete the specified variables.
-        // This is typically used as: MATCH (n:Label) DELETE n
+        Self::une_cible_au_moins(delete)?;
+        let plan = self.translate_delete_targets(&delete.targets, delete.detach, entree)?;
+        Ok(LogicalPlan::new(plan))
+    }
 
+    fn une_cible_au_moins(delete: &ast::DeleteStatement) -> Result<()> {
         if delete.targets.is_empty() {
             return Err(Error::Query(QueryError::new(
                 QueryErrorKind::Semantic,
                 "DELETE requires at least one target",
             )));
         }
-
-        // Extract the first variable name for the scan
-        let first_var = match &delete.targets[0] {
-            ast::DeleteTarget::Variable(name) => name.clone(),
-            ast::DeleteTarget::Expression(_) => "__delete_expr_0".to_string(),
-        };
-
-        // Create a scan to find the entities to delete
-        let scan = entree.unwrap_or_else(|| {
-            LogicalOperator::NodeScan(NodeScanOp {
-                variable: first_var.clone(),
-                label: None,
-                input: None,
-                pushdown_hint: None,
-            })
-        });
-
-        let plan = self.translate_delete_targets(&delete.targets, delete.detach, scan)?;
-        Ok(LogicalPlan::new(plan))
+        Ok(())
     }
 
     /// Translates a list of delete targets into a chain of delete operators.
@@ -2043,47 +2034,20 @@ impl GqlTranslator {
         Ok(plan)
     }
 
+    /// Un `SET` qui est l'instruction entière : refusé, pour la même raison que le `DELETE`
+    /// seul. L'analyseur ne produit pas cette instruction ; le plan qu'elle recevait posait
+    /// la propriété sur TOUS les nœuds de la base.
     fn translate_set(&self, set: &ast::SetStatement) -> Result<LogicalPlan> {
-        // SET requires a preceding MATCH clause to identify what to update.
-        // For standalone SET, we error - it should be part of a query.
-
         if set.assignments.is_empty() {
             return Err(Error::Query(QueryError::new(
                 QueryErrorKind::Semantic,
                 "SET requires at least one assignment",
             )));
         }
-
-        // Group assignments by variable
-        let first_assignment = &set.assignments[0];
-        let var = &first_assignment.variable;
-
-        // Create a scan to find the entity to update
-        let scan = LogicalOperator::NodeScan(NodeScanOp {
-            variable: var.clone(),
-            label: None,
-            input: None,
-            pushdown_hint: None,
-        });
-
-        // Build property assignments for this variable
-        let properties: Vec<(String, LogicalExpression)> = set
-            .assignments
-            .iter()
-            .filter(|a| &a.variable == var)
-            .map(|a| Ok((a.property.clone(), self.translate_expression(&a.value)?)))
-            .collect::<Result<_>>()?;
-
-        let plan = LogicalOperator::SetProperty(SetPropertyOp {
-            variable: var.clone(),
-            properties,
-            replace: false,
-            is_edge: false,
-            remove: false,
-            input: Box::new(scan),
-        });
-
-        Ok(LogicalPlan::new(plan))
+        Err(Error::Query(QueryError::new(
+            QueryErrorKind::Semantic,
+            "Standalone SET requires a preceding MATCH clause. Use: MATCH (n) WHERE ... SET n.prop = value",
+        )))
     }
 
     fn translate_insert(&self, insert: &ast::InsertStatement) -> Result<LogicalPlan> {
@@ -2678,16 +2642,34 @@ mod tests {
 
     #[test]
     fn test_translate_delete() {
-        let query = "DELETE n";
-        let result = translate(query);
-        assert!(result.is_ok());
-
-        let plan = result.unwrap();
-        if let LogicalOperator::DeleteNode(del) = &plan.root {
-            assert_eq!(del.variable, "n");
-        } else {
-            panic!("Expected DeleteNode operator");
+        // Seul, il est refusé : `n` n'est lié à rien (obrain#602).
+        for query in [
+            "DELETE n",
+            "DETACH DELETE n",
+            "NODETACH DELETE n",
+            "DELETE n, m",
+        ] {
+            let erreur = translate(query).expect_err(query).to_string();
+            assert!(
+                erreur.contains("Standalone DELETE requires a preceding MATCH"),
+                "{query} : {erreur}"
+            );
         }
+        // Après un MATCH, il supprime ce que le MATCH a lié.
+        let plan = translate("MATCH (n:A) DELETE n").unwrap();
+        fn suppression(op: &LogicalOperator) -> Option<&DeleteNodeOp> {
+            match op {
+                LogicalOperator::DeleteNode(del) => Some(del),
+                LogicalOperator::Return(retour) => suppression(&retour.input),
+                _ => None,
+            }
+        }
+        let del = suppression(&plan.root).expect("un DeleteNode");
+        assert_eq!(del.variable, "n");
+        assert!(matches!(
+            &*del.input,
+            LogicalOperator::NodeScan(scan) if scan.label.as_deref() == Some("A")
+        ));
     }
 
     #[test]
@@ -2703,17 +2685,12 @@ mod tests {
             span: None,
         };
 
-        let result = translator.translate_set(&set_stmt);
-        assert!(result.is_ok());
-
-        let plan = result.unwrap();
-        if let LogicalOperator::SetProperty(set) = &plan.root {
-            assert_eq!(set.variable, "n");
-            assert_eq!(set.properties.len(), 1);
-            assert_eq!(set.properties[0].0, "name");
-        } else {
-            panic!("Expected SetProperty operator");
-        }
+        // Seul, il est refusé : le plan qu'il recevait écrivait sur tous les nœuds.
+        let erreur = translator.translate_set(&set_stmt).expect_err("SET seul");
+        assert!(
+            (erreur.to_string()).contains("Standalone SET requires a preceding MATCH"),
+            "{erreur}"
+        );
     }
 
     // === Expression Translation Tests ===

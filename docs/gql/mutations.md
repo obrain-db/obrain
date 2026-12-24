@@ -121,6 +121,8 @@ DETACH DELETE p
 !!! tip
     Use `DELETE` (without DETACH) when you want to ensure no edges are accidentally removed. The query will fail if the node still has connections, giving you a chance to handle them explicitly.
 
+A `DELETE` must follow a `MATCH` (or a `NEXT`) that binds what it deletes. Written alone, `DELETE p` is rejected with an error, because `p` is bound to nothing; nothing is deleted. To empty a graph, write `MATCH (n) DETACH DELETE n`.
+
 ## Deleting Edges
 
 ```sql
