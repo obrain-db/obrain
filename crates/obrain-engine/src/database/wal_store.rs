@@ -735,6 +735,23 @@ mod tests {
         );
     }
 
+    /// Les tests d'étiquette sont délégués au store interne, pour une étiquette comme pour
+    /// plusieurs : la version par défaut du trait relirait le nœud entier à chaque fois.
+    #[test]
+    fn les_tests_d_etiquette_sont_delegues() {
+        let (ws, _wal) = setup();
+        let ab = ws.create_node(&["A", "B"]);
+        let c = ws.create_node(&["C"]);
+        assert_eq!(ws.node_has_label(ab, "A"), Some(true));
+        assert_eq!(ws.node_has_label(ab, "C"), Some(false));
+        assert_eq!(ws.node_has_any_label(ab, &["C", "B"]), Some(true));
+        assert_eq!(ws.node_has_any_label(c, &["A", "B"]), Some(false));
+        assert_eq!(ws.node_has_any_label(c, &["Inconnue", "C"]), Some(true));
+        assert!(ws.delete_node(c));
+        assert_eq!(ws.node_has_label(c, "C"), None);
+        assert_eq!(ws.node_has_any_label(c, &["C"]), None);
+    }
+
     #[test]
     fn create_node_delegates_and_logs() {
         let (ws, wal) = setup();

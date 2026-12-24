@@ -184,9 +184,11 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   refusait à tort une requête qui rend une ligne (#482).
 - Mesuré, meilleur de deux passages de chaque version : 510 lectures de Project
   Orchestrator, sur un graphe synthétique de 72 288 nœuds et 548 575 relations, passent de
-  35,3 s à 6,0 s au total. 123 sont au moins deux fois plus rapides, 72 dix fois. 8 sont
-  plus lentes de 17 à 48 %, toutes sous 0,6 ms : choisir leur départ coûte jusqu'à 0,06 ms
-  de plus à la planification.
+  35,3 s à 6,0 s au total. 123 sont au moins deux fois plus rapides, 72 dix fois.
+- Ce qui est plus lent, meilleur de trois passages sur des graphes de 60 et de 1 000
+  fichiers : 17 et 16 lectures ponctuelles, d'au moins 15 % et 20 µs. Elles le sont de 15 à
+  39 %, restent sous 0,54 ms et perdent au plus 0,135 ms : choisir leur départ pèse à la
+  planification.
 - **Plus rapide, `MERGE`** (#585) : `MERGE` d'un nœud demande l'index de sa propriété,
   comme le fait `MATCH`. Une étiquette qu'il était seul à écrire n'en avait jamais : chaque
   ligne relisait tous ses nœuds. `UNWIND range(1, N) AS i MERGE (:K {id: i})`, base en
