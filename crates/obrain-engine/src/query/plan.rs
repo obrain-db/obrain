@@ -2849,6 +2849,31 @@ pub enum LogicalExpression {
 }
 
 impl LogicalExpression {
+    /// Recompose des prédicats dans leur ordre, sans en cloner aucun.
+    /// Sur un MATCH de n sauts, l'unicité des relations produit n(n−1)/2
+    /// comparaisons. Une chaîne de AND de cette profondeur suffit à faire
+    /// déborder la pile (#586), à la traduction comme après la poussée
+    /// des filtres. En coupant en deux, la profondeur reste logarithmique.
+    pub(crate) fn conjonction(predicats: Vec<Self>) -> Option<Self> {
+        fn assembler(
+            it: &mut impl Iterator<Item = LogicalExpression>,
+            n: usize,
+        ) -> LogicalExpression {
+            if n == 1 {
+                return it.next().expect("un prédicat par feuille");
+            }
+            let gauche = n.div_ceil(2);
+            LogicalExpression::Binary {
+                left: Box::new(assembler(it, gauche)),
+                op: BinaryOp::And,
+                right: Box::new(assembler(it, n - gauche)),
+            }
+        }
+
+        let n = predicats.len();
+        (n > 0).then(|| assembler(&mut predicats.into_iter(), n))
+    }
+
     /// Ses sous-expressions directes qui se calculent une fois, sur la ligne.
     ///
     /// Celles qui se calculent pour chaque élément d'une liste (le filtre et le résultat

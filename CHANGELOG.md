@@ -523,6 +523,14 @@ simple liste d'étiquettes.
 nœud retenu. `nodes(p)` contient ce seul nœud et `relationships(p)` est vide.
 Si le motif d'un `OPTIONAL MATCH` ne trouve rien, le chemin reste nul.
 
+### Unicité des arêtes dans les longs motifs MATCH (#586)
+
+En Cypher et en GQL, les comparaisons entre arêtes d'un même motif sont
+regroupées en arbre équilibré à la traduction et après la poussée des
+filtres. Pour 160 sauts simples, les 12 720 paires sont toujours vérifiées
+avec 14 niveaux de `AND` au lieu de 12 719. La profondeur du plan lui-même
+dépend toujours du nombre de sauts.
+
 ### Un motif sans direction compte une boucle une fois (obrain#537)
 
 - **Corrigé, Cypher, GQL et SQL/PGQ** : `(a)-[r]-(b)` rendait deux fois une relation d'un nœud

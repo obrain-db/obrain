@@ -930,9 +930,11 @@ impl Optimizer {
                         input: Box::new(LogicalOperator::Expand(expand)),
                     })
                 } else {
-                    let a_pousser = Self::conjonction(dessous).expect("non vide");
+                    // Ne pas garder tous les anciens arbres pendant la récursion.
+                    drop(predicate);
+                    let a_pousser = LogicalExpression::conjonction(dessous).expect("non vide");
                     expand.input = Box::new(self.try_push_filter_into(a_pousser, *expand.input));
-                    match Self::conjonction(dessus) {
+                    match LogicalExpression::conjonction(dessus) {
                         Some(reste) => LogicalOperator::Filter(FilterOp {
                             predicate: reste,
                             pushdown_hint: None,
@@ -954,11 +956,11 @@ impl Optimizer {
                                 || chemin.edge_variable.as_ref() == Some(nom)
                         })
                     });
-                if let Some(a_pousser) = Self::conjonction(dessous) {
+                if let Some(a_pousser) = LogicalExpression::conjonction(dessous) {
                     chemin.input = Box::new(self.try_push_filter_into(a_pousser, *chemin.input));
                 }
                 let chemin = LogicalOperator::ShortestPath(chemin);
-                match Self::conjonction(dessus) {
+                match LogicalExpression::conjonction(dessus) {
                     Some(reste) => LogicalOperator::Filter(FilterOp {
                         predicate: reste,
                         pushdown_hint: None,
@@ -1051,10 +1053,10 @@ impl Optimizer {
                         input: Box::new(LogicalOperator::NodeScan(scan)),
                     });
                 }
-                let a_pousser = Self::conjonction(dessous).expect("non vide");
+                let a_pousser = LogicalExpression::conjonction(dessous).expect("non vide");
                 let entree = scan.input.take().expect("garde `is_some`");
                 scan.input = Some(Box::new(self.try_push_filter_into(a_pousser, *entree)));
-                match Self::conjonction(dessus) {
+                match LogicalExpression::conjonction(dessus) {
                     Some(reste) => LogicalOperator::Filter(FilterOp {
                         predicate: reste,
                         pushdown_hint: None,
@@ -1078,12 +1080,12 @@ impl Optimizer {
                     unreachable!("garde du bras");
                 };
                 let (dessous, dessus) = self.separer_pour_scan_imbrique(&predicate, &scan.variable);
-                if let Some(a_pousser) = Self::conjonction(dessous) {
+                if let Some(a_pousser) = LogicalExpression::conjonction(dessous) {
                     let entree = scan.input.take().expect("garde du bras");
                     scan.input = Some(Box::new(self.try_push_filter_into(a_pousser, *entree)));
                 }
                 let filtre = LogicalOperator::Filter(inner);
-                match Self::conjonction(dessus) {
+                match LogicalExpression::conjonction(dessus) {
                     Some(reste) => LogicalOperator::Filter(FilterOp {
                         predicate: reste,
                         pushdown_hint: None,
@@ -1124,7 +1126,7 @@ impl Optimizer {
                         dessus.push(conjoint);
                     }
                 }
-                let Some(a_pousser) = Self::conjonction(dessous) else {
+                let Some(a_pousser) = LogicalExpression::conjonction(dessous) else {
                     return LogicalOperator::Filter(FilterOp {
                         predicate,
                         pushdown_hint: None,
@@ -1133,7 +1135,7 @@ impl Optimizer {
                 };
                 inner.input = Box::new(self.try_push_filter_into(a_pousser, *inner.input));
                 let filtre = LogicalOperator::Filter(inner);
-                match Self::conjonction(dessus) {
+                match LogicalExpression::conjonction(dessus) {
                     Some(reste) => LogicalOperator::Filter(FilterOp {
                         predicate: reste,
                         pushdown_hint: None,
@@ -1290,17 +1292,6 @@ impl Optimizer {
             }
             autre => out.push(autre.clone()),
         }
-    }
-
-    /// Recompose des conjoints en un `AND` — `None` si la liste est vide.
-    fn conjonction(v: Vec<LogicalExpression>) -> Option<LogicalExpression> {
-        let mut it = v.into_iter();
-        let premier = it.next()?;
-        Some(it.fold(premier, |g, d| LogicalExpression::Binary {
-            left: Box::new(g),
-            op: BinaryOp::And,
-            right: Box::new(d),
-        }))
     }
 
     fn extract_variables(&self, expr: &LogicalExpression) -> HashSet<String> {
