@@ -19,6 +19,7 @@ use crate::query::plan::{
     SortOrder,
 };
 use obrain_adapters::query::graphql::{self, ast};
+use obrain_common::types::Value;
 use obrain_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
 use std::collections::HashMap;
 
@@ -28,9 +29,190 @@ use std::collections::HashMap;
 ///
 /// Returns an error if the query cannot be parsed or translated.
 pub fn translate(query: &str) -> Result<LogicalPlan> {
-    let doc = graphql::parse(query)?;
-    let translator = GraphQLTranslator::new();
-    translator.translate_document(&doc)
+    translate_with_params(query, &HashMap::new())
+}
+
+pub(in crate::query) fn translate_with_params(
+    query: &str,
+    params: &HashMap<String, Value>,
+) -> Result<LogicalPlan> {
+    let mut doc = graphql::parse(query)?;
+    GraphQLTranslator::translate_document(&mut doc, params)
+}
+
+fn variable_error(name: &str, message: &str) -> Error {
+    Error::Query(QueryError::new(
+        QueryErrorKind::Semantic,
+        format!("GraphQL ${name}: {message}"),
+    ))
+}
+
+/// Un argument peut changer la forme du plan (filtre, tri, pagination).
+/// Le substituer dans le document avant de reconnaître les arguments spéciaux.
+fn input(name: &str, value: &Value, ty: Option<&ast::Type>) -> Result<ast::InputValue> {
+    use ast::{InputValue as Input, Type};
+    if let Some(Type::NonNull(inner)) = ty {
+        if value.is_null() {
+            return Err(variable_error(name, "non-null value required"));
+        }
+        return input(name, value, Some(inner));
+    }
+    if value.is_null() {
+        return Ok(Input::Null);
+    }
+    if let Some(Type::List(inner)) = ty {
+        // GraphQL accepte aussi une valeur isolée comme liste d'un élément.
+        let items = value
+            .as_list()
+            .unwrap_or_else(|| std::slice::from_ref(value));
+        return Ok(Input::List(
+            items
+                .iter()
+                .map(|v| input(name, v, Some(inner)))
+                .collect::<Result<_>>()?,
+        ));
+    }
+    let type_name = match ty {
+        Some(Type::Named(t)) => t.as_str(),
+        _ => "",
+    };
+    let mismatch = || variable_error(name, "value does not match the declared type");
+    Ok(match (type_name, value) {
+        ("Float", Value::Int64(n)) => Input::Float(*n as f64),
+        ("Int", Value::Int64(n)) if i32::try_from(*n).is_err() => return Err(mismatch()),
+        ("String" | "ID", Value::String(s)) => Input::String(s.to_string()),
+        ("Int" | "ID", Value::Int64(n)) => Input::Int(*n),
+        ("Boolean", Value::Bool(b)) => Input::Boolean(*b),
+        ("Float", Value::Float64(f)) if f.is_finite() => Input::Float(*f),
+        ("String" | "Int" | "Boolean" | "Float" | "ID", _) => return Err(mismatch()),
+        (_, Value::String(s)) => Input::String(s.to_string()),
+        (_, Value::Int64(n)) => Input::Int(*n),
+        (_, Value::Float64(f)) => Input::Float(*f),
+        (_, Value::Bool(b)) => Input::Boolean(*b),
+        (_, Value::List(items)) => Input::List(
+            items
+                .iter()
+                .map(|v| input(name, v, None))
+                .collect::<Result<_>>()?,
+        ),
+        (_, Value::Map(fields)) => Input::Object(
+            fields
+                .iter()
+                .map(|(key, v)| Ok((key.to_string(), input(name, v, None)?)))
+                .collect::<Result<_>>()?,
+        ),
+        _ => return Err(mismatch()),
+    })
+}
+
+fn bind_variables(
+    op: &mut ast::OperationDefinition,
+    params: &HashMap<String, Value>,
+) -> Result<()> {
+    let mut variables = HashMap::new();
+    for var in &op.variables {
+        let value = params.get(&var.name).or(var.default_value.as_ref());
+        if value.is_none() && matches!(var.variable_type, ast::Type::NonNull(_)) {
+            return Err(variable_error(&var.name, "required variable missing"));
+        }
+        let bound = value
+            .map(|v| input(&var.name, v, Some(&var.variable_type)))
+            .transpose()?;
+        if variables.insert(var.name.as_str(), bound).is_some() {
+            return Err(variable_error(&var.name, "duplicate declaration"));
+        }
+    }
+    bind_selection(&mut op.selection_set, &variables, Some(op.operation))
+}
+
+/// Les arguments de pagination ne sont spéciaux qu'à la racine d'une lecture.
+/// Dans une mutation, les mêmes noms désignent des propriétés ordinaires.
+fn check_argument(
+    arg: &str,
+    name: &str,
+    value: &ast::InputValue,
+    root: Option<ast::OperationType>,
+) -> Result<()> {
+    use ast::{InputValue as Input, OperationType};
+    let valid_count = matches!(value, Input::Int(n) if usize::try_from(*n).is_ok());
+    match (root, arg) {
+        (Some(OperationType::Query), "first" | "limit" | "skip" | "offset") if !valid_count => Err(
+            variable_error(name, "pagination requires a non-negative integer"),
+        ),
+        (Some(OperationType::Query) | None, "where" | "filter")
+            if !matches!(value, Input::Object(_)) =>
+        {
+            Err(variable_error(name, "filter requires an object"))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn bind_selection(
+    set: &mut ast::SelectionSet,
+    variables: &HashMap<&str, Option<ast::InputValue>>,
+    root: Option<ast::OperationType>,
+) -> Result<()> {
+    for selection in &mut set.selections {
+        match selection {
+            ast::Selection::Field(field) => {
+                let preserve_filter =
+                    root == Some(ast::OperationType::Mutation) && !field.name.starts_with("create");
+                for mut arg in std::mem::take(&mut field.arguments) {
+                    if let ast::InputValue::Variable(name) = &arg.value
+                        && let Some(Some(value)) = variables.get(name.as_str())
+                    {
+                        check_argument(&arg.name, name, value, root)?;
+                    }
+                    if bind_input(&mut arg.value, variables, preserve_filter)? {
+                        field.arguments.push(arg);
+                    }
+                }
+                if let Some(nested) = &mut field.selection_set {
+                    bind_selection(nested, variables, None)?;
+                }
+            }
+            ast::Selection::InlineFragment(fragment) => {
+                bind_selection(&mut fragment.selection_set, variables, root)?;
+            }
+            ast::Selection::FragmentSpread(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Une variable facultative absente omet l'argument. Un NULL explicite le garde.
+/// `update` et `delete` choisissent leur filtre d'après les arguments. Ne jamais le retirer.
+fn bind_input(
+    input: &mut ast::InputValue,
+    variables: &HashMap<&str, Option<ast::InputValue>>,
+    preserve_filter: bool,
+) -> Result<bool> {
+    use ast::InputValue as Input;
+    match input {
+        Input::Variable(name) => match variables.get(name.as_str()) {
+            Some(Some(value)) => *input = value.clone(),
+            Some(None) if !preserve_filter => return Ok(false),
+            Some(None) => return Err(variable_error(name, "missing mutation argument")),
+            None => return Err(variable_error(name, "undeclared variable")),
+        },
+        Input::Object(fields) => {
+            for (key, mut value) in std::mem::take(fields) {
+                if bind_input(&mut value, variables, preserve_filter)? {
+                    fields.push((key, value));
+                }
+            }
+        }
+        Input::List(items) => {
+            for item in items {
+                if !bind_input(item, variables, preserve_filter)? {
+                    *item = Input::Null;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(true)
 }
 
 /// Mutation type for GraphQL mutations.
@@ -62,14 +244,10 @@ struct GraphQLTranslator {
 }
 
 impl GraphQLTranslator {
-    fn new() -> Self {
-        Self {
-            var_gen: VarGen::new(),
-            fragments: HashMap::new(),
-        }
-    }
-
-    fn translate_document(&self, doc: &ast::Document) -> Result<LogicalPlan> {
+    fn translate_document(
+        doc: &mut ast::Document,
+        params: &HashMap<String, Value>,
+    ) -> Result<LogicalPlan> {
         // First, collect all fragment definitions
         let mut fragments = HashMap::new();
         for def in &doc.definitions {
@@ -81,7 +259,7 @@ impl GraphQLTranslator {
         // Find the first operation
         let operation = doc
             .definitions
-            .iter()
+            .iter_mut()
             .find_map(|def| match def {
                 ast::Definition::Operation(op) => Some(op),
                 _ => None,
@@ -92,6 +270,8 @@ impl GraphQLTranslator {
                     "No operation found in document",
                 ))
             })?;
+
+        bind_variables(operation, params)?;
 
         // Create translator with fragments
         let translator = GraphQLTranslator {
@@ -441,7 +621,9 @@ impl GraphQLTranslator {
                             .iter()
                             .map(|(field, dir)| {
                                 let order = match dir {
-                                    ast::InputValue::Enum(s) if s == "DESC" => {
+                                    ast::InputValue::Enum(s) | ast::InputValue::String(s)
+                                        if s == "DESC" =>
+                                    {
                                         SortOrder::Descending
                                     }
                                     _ => SortOrder::Ascending,
