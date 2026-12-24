@@ -4655,10 +4655,11 @@ impl Session {
         // universel, et c'est précisément pourquoi il ne peut pas être la
         // seule protection.
         //
-        // Ce sont ces trois-là qui valident l'inversion de polarité : elles
-        // écrivent, elles ne traversent aucune frontière, et elles restent
-        // pourtant HORS VIGUEUR — donc sûres — sans qu'une seule ligne ne
-        // les vise.
+        // Ce sont ces trois-là qui ont validé l'inversion de polarité : elles
+        // écrivaient, elles ne traversaient aucune frontière, et elles
+        // restaient pourtant HORS VIGUEUR — donc sûres — sans qu'une seule
+        // ligne ne les vise. Depuis obrain#574, elles posent leur propre
+        // frontière, sur leur plan : une lecture SPARQL s'annule aussi.
         //
         // La version précédente posait la même décision à la main devant
         // chaque `with_auto_commit`. Sept sites, quatre oublis — dont

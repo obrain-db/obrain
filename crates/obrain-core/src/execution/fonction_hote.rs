@@ -16,8 +16,8 @@
 //! noyau l'appelle avant de conclure à une faute de frappe.
 //!
 //! Le crochet est unique et se pose une fois par processus
-//! ([`installer`](crate::execution::fonction_hote::installer) rend `false` si
-//! un autre hôte l'a déjà pris) : deux
+//! (la fonction [d'installation](crate::execution::fonction_hote::installer) rend `false`
+//! si un autre hôte l'a déjà pris) : deux
 //! résolveurs concurrents rendraient la réponse dépendante de l'ordre
 //! d'initialisation, ce qui est exactement le genre de flottement qu'un
 //! vocabulaire ne doit pas avoir.

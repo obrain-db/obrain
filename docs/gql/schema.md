@@ -198,48 +198,41 @@ DROP SCHEMA IF EXISTS analytics
 
 ## Indexes
 
-Indexes improve query performance for property lookups, text search and vector similarity.
+Obrain's storage builds and maintains its own indexes: property lookups, text search and vector similarity need no declaration. `CREATE INDEX` is still read, so that existing scripts parse, but only a spatial index is created by a statement.
 
-### Property Indexes
+### Spatial Indexes
 
 ```sql
--- Create a property index
-CREATE INDEX FOR (p:Person) ON (p.email)
+-- Index of points, used by the spatial procedures
+CREATE INDEX places_location FOR (p:Place) ON (p.location) USING SPATIAL
 
--- B-tree index (explicit)
-CREATE INDEX FOR (p:Person) ON (p.age) USING BTREE
+CREATE INDEX IF NOT EXISTS places_location FOR (p:Place) ON (p.location) USING SPATIAL
 
 -- Drop an index
-DROP INDEX index_name
-DROP INDEX IF EXISTS index_name
+DROP INDEX places_location
+DROP INDEX IF EXISTS places_location
 ```
 
-### Text Indexes
+The index name is required.
 
-```sql
--- Full-text search index (BM25)
-CREATE INDEX FOR (p:Post) ON (p.content) USING TEXT
-```
+### Property, Text and Vector Indexes
 
-### Vector Indexes
+These statements parse and are refused when run, with an error that says why (`CREATE INDEX is no longer supported since the T17 substrate cutover …`):
 
-```sql
--- Vector similarity index (HNSW)
-CREATE VECTOR INDEX FOR (d:Document) ON (d.embedding)
-    DIMENSION 384
-    METRIC 'cosine'
-```
+- `CREATE INDEX person_email FOR (p:Person) ON (p.email)`, with or without `USING BTREE`
+- `CREATE INDEX post_content FOR (p:Post) ON (p.content) USING TEXT`
+- `CREATE VECTOR INDEX doc_embedding ON :Document(embedding) DIMENSION 384 METRIC 'cosine'`
 
 ## Constraints
 
-Constraints enforce data integrity rules on writes.
+Constraints enforce data integrity rules on writes. A constraint may be named, right after `CONSTRAINT`; a named constraint can be dropped.
 
 ### UNIQUE
 
 Ensure a property value is unique across all nodes with a given label:
 
 ```sql
-CREATE CONSTRAINT FOR (p:Person) REQUIRE p.email IS UNIQUE
+CREATE CONSTRAINT person_email FOR (p:Person) REQUIRE p.email IS UNIQUE
 ```
 
 ### NODE KEY
@@ -247,7 +240,7 @@ CREATE CONSTRAINT FOR (p:Person) REQUIRE p.email IS UNIQUE
 Composite uniqueness across multiple properties:
 
 ```sql
-CREATE CONSTRAINT FOR (p:Person) REQUIRE (p.firstName, p.lastName) IS NODE KEY
+CREATE CONSTRAINT person_key FOR (p:Person) REQUIRE (p.firstName, p.lastName) IS NODE KEY
 ```
 
 ### NOT NULL
@@ -255,7 +248,7 @@ CREATE CONSTRAINT FOR (p:Person) REQUIRE (p.firstName, p.lastName) IS NODE KEY
 Require a property to always have a value:
 
 ```sql
-CREATE CONSTRAINT FOR (p:Person) REQUIRE p.name IS NOT NULL
+CREATE CONSTRAINT person_name FOR (p:Person) REQUIRE p.name IS NOT NULL
 ```
 
 ### EXISTS
@@ -263,7 +256,17 @@ CREATE CONSTRAINT FOR (p:Person) REQUIRE p.name IS NOT NULL
 Require a property to exist on every node with the label:
 
 ```sql
-CREATE CONSTRAINT FOR (p:Person) REQUIRE p.email EXISTS
+CREATE CONSTRAINT person_has_email FOR (p:Person) REQUIRE p.email EXISTS
+```
+
+### Declaring Twice, Other Spelling
+
+```sql
+-- No error if an equivalent constraint is already declared
+CREATE CONSTRAINT IF NOT EXISTS person_email FOR (p:Person) REQUIRE p.email IS UNIQUE
+
+-- The same constraints, with the properties after ON
+CREATE CONSTRAINT person_email FOR (p:Person) ON (p.email) UNIQUE
 ```
 
 ### Dropping Constraints
