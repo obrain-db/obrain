@@ -627,6 +627,12 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - **Ajouté** : `ON CREATE SET` et `ON MATCH SET` acceptent les étiquettes et les cartes, comme
   `SET`.
 
+### Cypher valide les propriétés et le type des relations de `CREATE` (#588)
+
+La création d'une relation exige un type explicite. Une propriété qui lit le nœud ou
+la relation en cours de création est refusée avant toute écriture. Une entité déjà
+créée par un motif précédent reste lisible et un `MATCH` peut omettre le type.
+
 ### Un motif d'écriture s'écrit, ou il est refusé (obrain#557)
 
 - **Corrigé, Cypher et GQL** : `CREATE`, `INSERT` et `MERGE` refusent de décrire une variable
