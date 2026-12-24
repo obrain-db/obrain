@@ -53,6 +53,9 @@ pub(super) struct NomsDuPlan {
     /// Une procédure appelée sans `YIELD` donne des colonnes dont le plan n'écrit pas le nom :
     /// aucun nom n'est alors tenu pour sûr.
     tout_examiner: bool,
+    /// Aucune comparaison du plan, sous-plans compris, ne demande d'examen : c'est le cas de
+    /// presque toutes les requêtes, et la question ne se repose plus opérateur par opérateur.
+    rien_a_examiner: bool,
 }
 
 /// Ce qu'une expression est, à sa seule écriture et d'après les noms du plan.
@@ -81,6 +84,7 @@ impl NomsDuPlan {
             a_juger,
             cartes_possibles,
             colonnes_sans_nom,
+            comparaisons,
             ..
         } = releve;
         let entites = noeuds.iter().chain(&aretes);
@@ -88,6 +92,21 @@ impl NomsDuPlan {
             .chain(entites.filter(|nom| calcules.contains(**nom) || chemins.contains(*nom)))
             .map(ToString::to_string)
             .collect();
+        // Les trois ensembles ne servent qu'à classer une comparaison qui met en jeu une
+        // variable nue, ou la propriété d'un nom calculé. Presque aucun plan n'en a : ils ne
+        // sont alors pas bâtis, et `sorte` répond sans eux (au pire, elle répond « inconnue »).
+        let utile = colonnes_sans_nom
+            || (comparaisons.iter()).any(|c| demande_les_noms(c, &calcules, &cartes_possibles));
+        if !utile {
+            let mut noms = Self {
+                calcules,
+                suspects,
+                cartes_possibles: cartes_possibles.iter().map(ToString::to_string).collect(),
+                ..Self::default()
+            };
+            noms.rien_a_examiner = !(comparaisons.iter()).any(|c| noms.est_a_examiner(c));
+            return noms;
+        }
         // Un nom n'entre dans un de ces ensembles que si TOUTES ses définitions le permettent.
         let seuls = |les_uns: &HashSet<&str>, les_autres: &HashSet<&str>| -> HashSet<String> {
             (les_uns.iter())
@@ -121,6 +140,7 @@ impl NomsDuPlan {
             valeurs_sures,
             cartes_possibles: cartes_possibles.iter().map(ToString::to_string).collect(),
             tout_examiner: colonnes_sans_nom,
+            rien_a_examiner: false,
         };
         // Second tour : `WITH coalesce(p.rang, 0) AS rang`, `UNWIND $ids AS id`. La définition
         // est lue avec les noms du premier tour, qui ne dépendent d'aucune autre.
@@ -133,6 +153,7 @@ impl NomsDuPlan {
             .filter(|nom| !pas_sures.contains(*nom) && pas_une_entite(nom))
             .map(ToString::to_string);
         noms.valeurs_sures.extend(jugees);
+        noms.rien_a_examiner = !(comparaisons.iter()).any(|c| noms.est_a_examiner(c));
         noms
     }
 
@@ -143,7 +164,19 @@ impl NomsDuPlan {
     /// `pid` sort d'un `UNWIND $ids`, `coalesce(p.rang, 0) > 5` ne demandent aucune recherche.
     /// C'est ce qui rend la réécriture gratuite pour les requêtes qu'elle ne touche pas.
     fn peut_comparer_une_entite(&self, e: &Ex) -> bool {
-        let ici = match e {
+        if self.rien_a_examiner {
+            return false;
+        }
+        self.est_a_examiner(e)
+            || (e.sur_la_ligne().into_iter())
+                .chain(par_element(e))
+                .any(|partie| self.peut_comparer_une_entite(partie))
+    }
+
+    /// `e` est-elle une comparaison dont les deux côtés ne sont pas, à coup sûr, de la même
+    /// sorte ? Ce qu'elle contient n'est pas regardé.
+    fn est_a_examiner(&self, e: &Ex) -> bool {
+        match e {
             Ex::Binary { left, op, right } if est_une_comparaison(*op) => {
                 let gauche = self.sorte(left);
                 let droite = match (&**right, op) {
@@ -154,10 +187,7 @@ impl NomsDuPlan {
                 gauche == Sorte::Inconnue || gauche != droite
             }
             _ => false,
-        };
-        ici || (e.sur_la_ligne().into_iter())
-            .chain(par_element(e))
-            .any(|partie| self.peut_comparer_une_entite(partie))
+        }
     }
 
     /// Ce que `e` est, sans rien calculer : la même lecture que [`genre_expression`], réduite à
@@ -293,6 +323,8 @@ struct Releve<'a> {
     cartes_possibles: HashSet<&'a str>,
     /// Une procédure appelée sans `YIELD` donne des colonnes dont le plan n'écrit pas le nom.
     colonnes_sans_nom: bool,
+    /// Les comparaisons du plan, où qu'elles soient.
+    comparaisons: Vec<&'a Ex>,
 }
 
 impl<'a> Releve<'a> {
@@ -432,6 +464,9 @@ impl<'a> Releve<'a> {
 
     /// Les noms donnés dans une expression : l'élément d'une liste, et ceux d'un sous-plan.
     fn expression(&mut self, e: &'a Ex) {
+        if matches!(e, Ex::Binary { op, .. } if est_une_comparaison(*op)) {
+            self.comparaisons.push(e);
+        }
         match e {
             Ex::ListComprehension { variable, .. }
             | Ex::ListPredicate { variable, .. }
@@ -731,6 +766,21 @@ fn relire(e: &mut Ex, noms: &Noms) -> bool {
         _ => false,
     };
     relire_toutes(e.sur_la_ligne_mut(), noms) || change
+}
+
+/// `e` contient-elle ce que seuls les ensembles de noms savent classer : une variable nue, ou
+/// la propriété d'un nom calculé ?
+fn demande_les_noms(e: &Ex, calcules: &HashSet<String>, cartes: &HashSet<&str>) -> bool {
+    match e {
+        Ex::Variable(_) => true,
+        Ex::Property { variable, .. } => {
+            calcules.contains(variable) || cartes.contains(variable.as_str())
+        }
+        Ex::Literal(_) | Ex::Parameter(_) => false,
+        _ => (e.sur_la_ligne().into_iter())
+            .chain(par_element(e))
+            .any(|partie| demande_les_noms(partie, calcules, cartes)),
+    }
 }
 
 /// Un agrégat qui rend un nombre, quoi qu'il lise.
