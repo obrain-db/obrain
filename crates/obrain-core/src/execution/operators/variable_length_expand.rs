@@ -1032,13 +1032,16 @@ impl VariableLengthExpandOperator {
         let du_segment = segment.path_nodes.as_deref().unwrap_or(&[]);
         let parcourues = segment.path_edges.as_deref().unwrap_or(&[]);
         let rang = |k: usize, combien: usize| if self.backwards { combien - 1 - k } else { k };
+        let deja: usize = [avant, apres].iter().flatten().map(|(_, a)| a.len()).sum();
 
         let (debut_noeuds, debut_aretes) = avant.unwrap_or((&[], &[]));
-        let mut noeuds: Vec<T> = debut_noeuds.iter().map(&ecrit).collect();
+        let mut noeuds = Vec::with_capacity(deja + du_segment.len());
+        noeuds.extend(debut_noeuds.iter().map(&ecrit));
         for k in usize::from(avant.is_some())..du_segment.len() {
             noeuds.push(noeud(du_segment[rang(k, du_segment.len())])?);
         }
-        let mut aretes: Vec<T> = debut_aretes.iter().map(&ecrit).collect();
+        let mut aretes = Vec::with_capacity(deja + parcourues.len());
+        aretes.extend(debut_aretes.iter().map(&ecrit));
         for k in 0..parcourues.len() {
             let k = rang(k, parcourues.len());
             let bouts = (du_segment.get(k).copied(), du_segment.get(k + 1).copied());
