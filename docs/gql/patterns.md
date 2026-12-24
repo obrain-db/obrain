@@ -82,13 +82,15 @@ RETURN a.name, b.name
 
 ```sql
 -- Match any of multiple types
-MATCH (a)-[:KNOWS|:WORKS_WITH]->(b)
+MATCH (a)-[:KNOWS|WORKS_WITH]->(b)
 RETURN a.name, b.name
 
 -- Match with type variable
-MATCH (a)-[r:KNOWS|:WORKS_WITH]->(b)
+MATCH (a)-[r:KNOWS|WORKS_WITH]->(b)
 RETURN a.name, type(r), b.name
 ```
+
+The colon is written once, before the first type. The parser rejects `[:KNOWS|:WORKS_WITH]`.
 
 ## Optional Patterns
 
