@@ -25,10 +25,10 @@
 //! ## Ce que ça ne couvre pas
 //!
 //! Les PROPRIÉTÉS, les étiquettes et les suppressions qu'une transaction ouverte
-//! pose sur des entités déjà validées : elles se voient aussi entre deux sessions
-//! d'un même écrivain (obrain#532), et leur remède est commun. Un écrivain au
-//! « group commit » armé (`OBRAIN_GROUP_COMMIT=1`, levier de mesure) écrit la zone
-//! avant que sa déclaration ne quitte son tampon : elle n'est pas lisible ici.
+//! pose sur des entités déjà validées : c'est `suivi_pairs` (obrain#648). Un
+//! écrivain au « group commit » armé (`OBRAIN_GROUP_COMMIT=1`, levier de mesure)
+//! écrit la zone avant que sa déclaration ne quitte son tampon : elle n'est pas
+//! lisible ici.
 
 #![allow(unsafe_code)]
 
@@ -322,105 +322,50 @@ const GEL_PROVISOIRE: u8 = 1;
 /// transaction ouverte (obrain#164), que le fichier n'a pas.
 const GEL_DEFINITIF: u8 = 2;
 
-/// Suivi du WAL d'un écrivain partagé, par un lecteur.
-pub(crate) struct SuiviLecteur {
+/// Où l'on en est dans un WAL que d'autres écrivent, et ce qui dit s'il a avancé.
+pub(crate) struct CurseurWal {
     wal: PathBuf,
-    zone_noeuds: PathBuf,
-    zone_aretes: PathBuf,
     /// Le registre d'append, dès qu'un écrivain partagé l'a créé.
     registre: OnceLock<PagePartagee>,
     /// La borne d'allocation : tout écrivain y publie à son ouverture. C'est ce
     /// qui dit, sans appel système, qu'un registre a pu apparaître.
     borne: Option<PagePartagee>,
     publications_vues: AtomicU64,
-    /// La génération relevée avant de lire le WAL à l'ouverture.
-    generation_ouverture: AtomicU64,
     generation_vue: AtomicU64,
     fin_vue: AtomicU64,
-    etat: RwLock<Etat>,
-    /// `true` dès qu'il y a une entité cachée : évite le verrou de `etat`.
-    cachees: AtomicUsize,
-    parcours: Mutex<()>,
-    comptes_perimes: AtomicBool,
-    nouveautes: Mutex<Nouveautes>,
-    noms: OnceLock<RegistresPartages>,
-    noms_a_prendre: [AtomicBool; 3],
-    aretes_a_prendre: AtomicBool,
-    /// Bornes de balayage journalisées par les écrivains (exclusives).
-    borne_noeuds: AtomicU64,
-    borne_aretes: AtomicU64,
-    /// Un pair a écrit depuis l'ouverture, ou des arêtes sont en attente : les
-    /// colonnes de degrés, que l'écrivain tient à jour EN PLACE pour lui, ne
-    /// disent plus ce que ce lecteur sert.
-    degres_incertains: AtomicBool,
-    gel: AtomicU8,
-    restauration: AtomicBool,
-    /// Le WAL a avancé depuis l'ouverture.
-    a_bouge: AtomicBool,
 }
 
-impl std::fmt::Debug for SuiviLecteur {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SuiviLecteur")
-            .field("wal", &self.wal)
-            .field("fin_vue", &self.fin_vue)
-            .field("cachees", &self.cachees)
-            .finish_non_exhaustive()
-    }
+/// Ce qui s'est ajouté depuis la dernière lecture.
+pub(crate) struct Suite {
+    /// Le segment a changé (troncature) : `lecteur` part de son début.
+    pub(crate) neuf: bool,
+    pub(crate) lecteur: WalReader,
+    pub(crate) generation: u64,
+    pub(crate) fin: u64,
 }
 
-/// Combien de fois relire un WAL dont le fichier et le registre se contredisent
-/// (troncature en cours) avant de s'en tenir à ce qui est lisible. Un écrivain
-/// tué au milieu de sa troncature ne doit pas bloquer le lecteur.
-const ESSAIS_LECTURE: u32 = 200;
-
-impl SuiviLecteur {
-    /// À construire AVANT de lire le WAL : la génération relevée ici dit si une
-    /// troncature est passée pendant l'ouverture ([`Self::troncature_depuis_l_ouverture`]).
-    pub(crate) fn nouveau(
-        wal: PathBuf,
-        zone_noeuds: PathBuf,
-        zone_aretes: PathBuf,
-        borne: &Path,
-    ) -> Self {
+impl CurseurWal {
+    /// Au début du segment courant.
+    pub(crate) fn nouveau(wal: PathBuf, borne: &Path) -> Self {
         let borne = PagePartagee::ouvrir(borne, crate::borne_allocation::TAILLE as usize);
         // Les publications AVANT le registre : un écrivain qui s'ouvre entre les
         // deux lectures sera vu au premier contrôle.
         let publications = borne.as_ref().map_or(0, Self::publications);
-        let suivi = Self {
+        let curseur = Self {
             wal,
-            zone_noeuds,
-            zone_aretes,
             registre: OnceLock::new(),
             borne,
             publications_vues: AtomicU64::new(publications),
-            generation_ouverture: AtomicU64::new(0),
             generation_vue: AtomicU64::new(0),
             fin_vue: AtomicU64::new(0),
-            etat: RwLock::new(Etat::default()),
-            cachees: AtomicUsize::new(0),
-            parcours: Mutex::new(()),
-            comptes_perimes: AtomicBool::new(false),
-            nouveautes: Mutex::new(Nouveautes::default()),
-            noms: OnceLock::new(),
-            noms_a_prendre: Default::default(),
-            aretes_a_prendre: AtomicBool::new(false),
-            borne_noeuds: AtomicU64::new(0),
-            borne_aretes: AtomicU64::new(0),
-            degres_incertains: AtomicBool::new(false),
-            gel: AtomicU8::new(GEL_AUCUN),
-            restauration: AtomicBool::new(false),
-            a_bouge: AtomicBool::new(false),
         };
-        if let Some(r) = suivi.ouvrir_registre() {
-            let generation = Self::generation(&r);
-            suivi
-                .generation_ouverture
-                .store(generation, Ordering::Release);
-            suivi.generation_vue.store(generation, Ordering::Release);
-            let _ = suivi.registre.set(r);
+        if let Some(r) = curseur.ouvrir_registre() {
+            curseur
+                .generation_vue
+                .store(Self::generation(&r), Ordering::Release);
+            let _ = curseur.registre.set(r);
         }
-        suivi
+        curseur
     }
 
     fn publications(borne: &PagePartagee) -> u64 {
@@ -453,6 +398,149 @@ impl SuiviLecteur {
             .then_some(page)
     }
 
+    #[inline]
+    pub(crate) fn a_jour(&self) -> bool {
+        if let Some(r) = self.registre.get() {
+            Self::generation(r) == self.generation_vue.load(Ordering::Acquire)
+                && Self::fin(r) == self.fin_vue.load(Ordering::Acquire)
+        } else {
+            self.borne.as_ref().is_none_or(|b| {
+                Self::publications(b) == self.publications_vues.load(Ordering::Acquire)
+            })
+        }
+    }
+
+    /// Ce qui s'est ajouté, ou `None` si rien. Une seule lecture à la fois :
+    /// l'appelant tient son verrou, applique, puis appelle [`Self::avancer`].
+    pub(crate) fn lire(&self) -> Option<Suite> {
+        if self.a_jour() {
+            return None;
+        }
+        let registre = if let Some(r) = self.registre.get() {
+            r
+        } else {
+            let publications = self.borne.as_ref().map_or(0, Self::publications);
+            let Some(r) = self.ouvrir_registre() else {
+                self.publications_vues
+                    .store(publications, Ordering::Release);
+                return None;
+            };
+            self.registre.get_or_init(|| r)
+        };
+        let mut essais = 0;
+        loop {
+            let generation = Self::generation(registre);
+            let fin = Self::fin(registre);
+            let debut = self.fin_vue.load(Ordering::Acquire);
+            let neuf = generation != self.generation_vue.load(Ordering::Acquire) || fin < debut;
+            let debut = if neuf { 0 } else { debut };
+            let octets = lire_plage(&self.wal, debut, fin);
+            let complet = octets.len() as u64 == fin - debut;
+            if (complet && Self::generation(registre) == generation) || essais >= ESSAIS_LECTURE {
+                return Some(Suite {
+                    neuf,
+                    lecteur: WalReader::depuis_octets(octets),
+                    generation,
+                    fin,
+                });
+            }
+            essais += 1;
+            std::thread::sleep(Duration::from_micros(50));
+        }
+    }
+
+    /// Ce qu'une [`Suite`] portait est appliqué.
+    pub(crate) fn avancer(&self, generation: u64, fin: u64) {
+        self.generation_vue.store(generation, Ordering::Release);
+        self.fin_vue.store(fin, Ordering::Release);
+    }
+
+    /// Ce processus vient d'écrire `[debut, fin)` : rien à y apprendre. Sans effet si
+    /// un pair a écrit entre-temps, tout sera relu dans l'ordre.
+    pub(crate) fn passer_les_notres(&self, debut: u64, fin: u64) {
+        let _ = self
+            .fin_vue
+            .compare_exchange(debut, fin, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+/// Suivi du WAL d'un écrivain partagé, par un lecteur.
+pub(crate) struct SuiviLecteur {
+    curseur: CurseurWal,
+    zone_noeuds: PathBuf,
+    zone_aretes: PathBuf,
+    /// La génération relevée avant de lire le WAL à l'ouverture.
+    generation_ouverture: AtomicU64,
+    etat: RwLock<Etat>,
+    /// `true` dès qu'il y a une entité cachée : évite le verrou de `etat`.
+    cachees: AtomicUsize,
+    parcours: Mutex<()>,
+    comptes_perimes: AtomicBool,
+    nouveautes: Mutex<Nouveautes>,
+    noms: OnceLock<RegistresPartages>,
+    noms_a_prendre: [AtomicBool; 3],
+    aretes_a_prendre: AtomicBool,
+    /// Bornes de balayage journalisées par les écrivains (exclusives).
+    borne_noeuds: AtomicU64,
+    borne_aretes: AtomicU64,
+    /// Un pair a écrit depuis l'ouverture, ou des arêtes sont en attente : les
+    /// colonnes de degrés, que l'écrivain tient à jour EN PLACE pour lui, ne
+    /// disent plus ce que ce lecteur sert.
+    degres_incertains: AtomicBool,
+    gel: AtomicU8,
+    restauration: AtomicBool,
+    /// Le WAL a avancé depuis l'ouverture.
+    a_bouge: AtomicBool,
+}
+
+impl std::fmt::Debug for SuiviLecteur {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SuiviLecteur")
+            .field("wal", &self.curseur.wal)
+            .field("fin_vue", &self.curseur.fin_vue)
+            .field("cachees", &self.cachees)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Combien de fois relire un WAL dont le fichier et le registre se contredisent
+/// (troncature en cours) avant de s'en tenir à ce qui est lisible. Un écrivain
+/// tué au milieu de sa troncature ne doit pas bloquer le lecteur.
+const ESSAIS_LECTURE: u32 = 200;
+
+impl SuiviLecteur {
+    /// À construire AVANT de lire le WAL : la génération relevée ici dit si une
+    /// troncature est passée pendant l'ouverture ([`Self::troncature_depuis_l_ouverture`]).
+    pub(crate) fn nouveau(
+        wal: PathBuf,
+        zone_noeuds: PathBuf,
+        zone_aretes: PathBuf,
+        borne: &Path,
+    ) -> Self {
+        let curseur = CurseurWal::nouveau(wal, borne);
+        let generation = curseur.generation_vue.load(Ordering::Acquire);
+        Self {
+            curseur,
+            zone_noeuds,
+            zone_aretes,
+            generation_ouverture: AtomicU64::new(generation),
+            etat: RwLock::new(Etat::default()),
+            cachees: AtomicUsize::new(0),
+            parcours: Mutex::new(()),
+            comptes_perimes: AtomicBool::new(false),
+            nouveautes: Mutex::new(Nouveautes::default()),
+            noms: OnceLock::new(),
+            noms_a_prendre: Default::default(),
+            aretes_a_prendre: AtomicBool::new(false),
+            borne_noeuds: AtomicU64::new(0),
+            borne_aretes: AtomicU64::new(0),
+            degres_incertains: AtomicBool::new(false),
+            gel: AtomicU8::new(GEL_AUCUN),
+            restauration: AtomicBool::new(false),
+            a_bouge: AtomicBool::new(false),
+        }
+    }
+
     /// Reprend où le rejeu de l'ouverture s'est arrêté.
     ///
     /// L'ouverture lit déjà des zones, donc suit déjà le WAL : ce qu'elle en a retenu
@@ -469,38 +557,26 @@ impl SuiviLecteur {
         self.comptes_perimes.store(true, Ordering::Release);
         // L'amorce est du segment d'ouverture. S'il a été tronqué depuis, le prochain
         // parcours repart du début.
-        self.generation_vue.store(
+        self.curseur.generation_vue.store(
             self.generation_ouverture.load(Ordering::Acquire),
             Ordering::Release,
         );
-        self.fin_vue.store(amorce.fin, Ordering::Release);
+        self.curseur.fin_vue.store(amorce.fin, Ordering::Release);
     }
 
     /// Le WAL a-t-il été tronqué depuis la construction de ce suivi ? Un registre
     /// apparu depuis part de la génération 0, celle que l'on suppose sans lui.
     pub(crate) fn troncature_depuis_l_ouverture(&self) -> bool {
         self.synchroniser();
-        self.registre.get().is_some_and(|r| {
-            Self::generation(r) != self.generation_ouverture.load(Ordering::Acquire)
+        self.curseur.registre.get().is_some_and(|r| {
+            CurseurWal::generation(r) != self.generation_ouverture.load(Ordering::Acquire)
         })
-    }
-
-    #[inline]
-    fn a_jour(&self) -> bool {
-        if let Some(r) = self.registre.get() {
-            Self::generation(r) == self.generation_vue.load(Ordering::Acquire)
-                && Self::fin(r) == self.fin_vue.load(Ordering::Acquire)
-        } else {
-            self.borne.as_ref().is_none_or(|b| {
-                Self::publications(b) == self.publications_vues.load(Ordering::Acquire)
-            })
-        }
     }
 
     /// Prend connaissance de ce que les écrivains ont journalisé.
     #[inline]
     pub(crate) fn synchroniser(&self) {
-        if !self.a_jour() {
+        if !self.curseur.a_jour() {
             self.parcourir();
         }
     }
@@ -524,35 +600,10 @@ impl SuiviLecteur {
     #[cold]
     fn parcourir(&self) {
         let _seul = self.parcours.lock();
-        if self.a_jour() {
+        let Some(suite) = self.curseur.lire() else {
             return;
-        }
-        let registre = if let Some(r) = self.registre.get() {
-            r
-        } else {
-            let publications = self.borne.as_ref().map_or(0, Self::publications);
-            let Some(r) = self.ouvrir_registre() else {
-                self.publications_vues
-                    .store(publications, Ordering::Release);
-                return;
-            };
-            self.registre.get_or_init(|| r)
         };
-        let mut essais = 0;
-        let (generation, fin, neuf, octets) = loop {
-            let generation = Self::generation(registre);
-            let fin = Self::fin(registre);
-            let debut = self.fin_vue.load(Ordering::Acquire);
-            let neuf = generation != self.generation_vue.load(Ordering::Acquire) || fin < debut;
-            let debut = if neuf { 0 } else { debut };
-            let octets = lire_plage(&self.wal, debut, fin);
-            let complet = octets.len() as u64 == fin - debut;
-            if (complet && Self::generation(registre) == generation) || essais >= ESSAIS_LECTURE {
-                break (generation, fin, neuf, octets);
-            }
-            essais += 1;
-            std::thread::sleep(Duration::from_micros(50));
-        };
+        let neuf = suite.neuf;
         let mut etat = self.etat.write();
         let anciennes = neuf.then(|| std::mem::take(&mut *etat));
         let gel = self.gel.load(Ordering::Acquire);
@@ -561,7 +612,7 @@ impl SuiviLecteur {
         if neuf {
             self.segment_perdu(&mut nouveautes);
         }
-        for trame in WalReader::depuis_octets(octets).iter_from(0) {
+        for trame in suite.lecteur.iter_from(0) {
             let Ok((rec, _, _)) = trame else { break };
             change |= etat.appliquer(&rec.payload);
             if gel != GEL_AUCUN {
@@ -587,8 +638,7 @@ impl SuiviLecteur {
         drop(nouveautes);
         drop(etat);
         self.a_bouge.store(true, Ordering::Release);
-        self.generation_vue.store(generation, Ordering::Release);
-        self.fin_vue.store(fin, Ordering::Release);
+        self.curseur.avancer(suite.generation, suite.fin);
     }
 
     /// Un écrivain partagé tient-il cette base ouverte ? Chacun prend un
@@ -599,7 +649,7 @@ impl SuiviLecteur {
         use crate::wal_registre::{
             EMP_DEMARRAGE, EMP_PID, NB_EMPLACEMENTS, OFF_EMPLACEMENTS, TAILLE_EMPLACEMENT,
         };
-        let Some(r) = self.registre.get() else {
+        let Some(r) = self.curseur.registre.get() else {
             return false;
         };
         (0..NB_EMPLACEMENTS).any(|i| {
@@ -732,7 +782,7 @@ impl SuiviLecteur {
     /// relit ailleurs : les bornes dans la borne d'allocation, les noms dans la
     /// table partagée, les arêtes dans leur zone.
     fn segment_perdu(&self, nouveautes: &mut Nouveautes) {
-        if let Some(b) = &self.borne {
+        if let Some(b) = &self.curseur.borne {
             // La borne est RÉSERVÉE, en avance sur l'écrit : le fichier la plafonne.
             let releve = |decalage, zone: &Path, taille: usize| {
                 let couverts = std::fs::metadata(zone).map_or(0, |m| m.len() / taille as u64);
@@ -799,7 +849,7 @@ impl SuiviLecteur {
         if let Some(t) = self.noms.get() {
             return Some(t);
         }
-        let table = RegistresPartages::ouvrir_lecture(self.wal.parent()?)?;
+        let table = RegistresPartages::ouvrir_lecture(self.curseur.wal.parent()?)?;
         Some(self.noms.get_or_init(|| table))
     }
 
@@ -1003,7 +1053,7 @@ mod tests {
         let rien = td.path().join("absent");
         let suivi = SuiviLecteur::nouveau(rien.clone(), rien.clone(), rien.clone(), &rien);
         suivi.etat.write().appliquer(&noeud_en_attente(7, 1));
-        suivi.generation_vue.store(3, Ordering::Release);
+        suivi.curseur.generation_vue.store(3, Ordering::Release);
         let mut amorce = Amorce::default();
         for trame in [
             noeud_en_attente(7, 1),
@@ -1019,8 +1069,8 @@ mod tests {
         let etat = suivi.etat.read();
         assert!(!etat.cache_noeud(1) && etat.cache_noeud(2) && etat.cache_noeud(3));
         assert_eq!(suivi.cachees.load(Ordering::Acquire), 2);
-        assert_eq!(suivi.fin_vue.load(Ordering::Acquire), 645);
-        assert_eq!(suivi.generation_vue.load(Ordering::Acquire), 0);
+        assert_eq!(suivi.curseur.fin_vue.load(Ordering::Acquire), 645);
+        assert_eq!(suivi.curseur.generation_vue.load(Ordering::Acquire), 0);
         assert!(suivi.comptes_perimes.load(Ordering::Acquire));
     }
 

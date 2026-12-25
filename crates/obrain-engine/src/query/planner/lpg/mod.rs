@@ -298,10 +298,10 @@ impl Planner {
         // Create write tracker when there's an active transaction
         let write_tracker: Option<obrain_core::execution::operators::SharedWriteTracker> =
             if transaction_id.is_some() {
-                Some(Arc::new(TransactionWriteTracker::new(
-                    Arc::clone(&transaction_manager),
-                    scope,
-                )))
+                Some(Arc::new(
+                    TransactionWriteTracker::new(Arc::clone(&transaction_manager), scope)
+                        .sur(Arc::clone(&store)),
+                ))
             } else {
                 None
             };

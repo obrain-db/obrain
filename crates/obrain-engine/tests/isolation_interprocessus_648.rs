@@ -69,11 +69,9 @@ fn apres_commit_et_rollback() {
     }
 }
 
-/// Mesure séparée du contrat après clôture. Les deux modes passent sur
-/// des bases indépendantes afin que fermer un pair ne change pas le WAL
-/// que l'autre doit lire.
+/// Les deux modes passent sur des bases indépendantes afin que fermer un pair ne
+/// change pas le WAL que l'autre doit lire.
 #[test]
-#[ignore = "obrain#648, cinq lectures sales mesurées pendant la transaction sur 10130b05"]
 fn pendant_la_transaction() {
     let vues = [LECTEUR, PAIR].map(|mode| (mode, scenario(mode, false)));
     assert_eq!(

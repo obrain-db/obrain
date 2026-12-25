@@ -506,6 +506,14 @@ impl GraphStoreMut for WalGraphStore {
         self.inner.encore_relie(id)
     }
 
+    fn noeud_tenu_ailleurs(&self, id: NodeId) -> bool {
+        self.inner.noeud_tenu_ailleurs(id)
+    }
+
+    fn arete_tenue_ailleurs(&self, id: EdgeId) -> bool {
+        self.inner.arete_tenue_ailleurs(id)
+    }
+
     fn edge_created_by_other_transaction(&self, id: EdgeId, tx: TransactionId) -> bool {
         self.inner.edge_created_by_other_transaction(id, tx)
     }

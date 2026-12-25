@@ -6,6 +6,31 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Un processus ne lit que ce que les autres ont validé (#648)
+
+- **Corrigé** : une poignée en lecture seule, ou un second écrivain partagé, lisait
+  les propriétés, étiquettes et suppressions qu'une transaction ouverte dans un
+  autre processus n'avait pas validées.
+- **Change** : écrire une entité qu'une transaction d'un autre processus tient
+  rend un conflit d'écriture, comme entre deux sessions. Avant, une écriture sur un
+  nœud que l'autre supprimait était acquittée puis perdue.
+- **Corrigé** : la transaction d'un écrivain partagé tué est défaite entière
+  (propriétés, étiquettes, suppressions, créations) par le prochain écrivain. Elle
+  ne bloque plus le checkpoint.
+- **Corrigé, perte de données** : ouvrir un écrivain partagé pendant qu'un autre
+  avait une transaction ouverte écartait les nœuds et relations qu'elle créait,
+  même validés ensuite.
+- **Corrigé** : un index bâti par un lecteur ne trouvait plus un nœud validé, ou
+  rendu par un `ROLLBACK`, après sa construction.
+- **Format** : quatre trames de WAL (0x5B à 0x5E), écrites par un écrivain partagé
+  seulement. Checkpoint avant de revenir à un binaire antérieur, qui refuse
+  sinon d'ouvrir en nommant la trame.
+- **Reste** : un écrivain partagé ouvert ne voit pas les nœuds qu'un autre crée
+  ensuite (#657).
+- **Coût** : en écriture partagée, un `SET` de 20 000 nœuds passe de 95 à 124 ms.
+  Créations, écritures isolées et lectures : pas d'écart mesurable. Un écrivain
+  exclusif n'est pas concerné.
+
 ### Une relation se lit depuis son arrivée, base rouverte comprise (#655)
 
 - **Corrigé, substrat** : `(b)<-[r]-(a)` perdait des relations vivantes une fois
