@@ -1267,14 +1267,14 @@ fn verifier_appel(requete: &str, verifier: impl FnOnce(obrain_engine::database::
 #[test]
 fn test_call_list_procedures() {
     verifier_appel("CALL obrain.procedures()", |result| {
-        assert!(!result.rows.is_empty());
+        assert_ne!(result.rows.len(), 0);
     });
 }
 
 #[test]
 fn test_call_degree_centrality() {
     verifier_appel("CALL obrain.degree_centrality()", |result| {
-        assert!(!result.rows.is_empty());
+        assert_ne!(result.rows.len(), 0);
     });
 }
 
@@ -1283,7 +1283,7 @@ fn test_call_procedure_with_yield() {
     verifier_appel(
         "CALL obrain.pagerank() YIELD node_id, score RETURN node_id, score",
         |result| {
-            assert!(!result.rows.is_empty());
+            assert_ne!(result.rows.len(), 0);
             assert!(result.columns.len() >= 2);
         },
     );
