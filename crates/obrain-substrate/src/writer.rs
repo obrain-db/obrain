@@ -3813,6 +3813,11 @@ impl Writer {
     /// Groupe commit NON armé (le défaut) : le comportement est celui d'avant,
     /// bit pour bit.
     pub fn commit(&self) -> SubstrateResult<u64> {
+        self.commit_avec_longueur().map(|(off, _)| off)
+    }
+
+    /// Le flush doit distinguer son propre marqueur d'un append concurrent.
+    pub(crate) fn commit_avec_longueur(&self) -> SubstrateResult<(u64, usize)> {
         let rec = WalRecord {
             lsn: 0,
             timestamp: unix_micros(),
@@ -3821,8 +3826,7 @@ impl Writer {
         };
         // (pièce 2) `append_encoded(&rec)` au lieu de `append(rec)` : plus de
         // `Vec<WalRecord>` alloué par `append_batch` pour un lot d'UN record.
-        let (off, _) = self.wal.append_encoded(&rec)?;
-        Ok(off)
+        self.wal.append_encoded(&rec)
     }
 
     /// ── COMMIT DURABLE : la même chose, mais DURABLE AVANT DE RENDRE LA MAIN ─
@@ -3934,6 +3938,14 @@ impl Writer {
     /// flush — un double flush redondant, payé ~8 fois par flush périodique.
     /// On ne garde donc `fsync` que pour les zones réellement étendues.
     pub fn msync_zones(&self) -> SubstrateResult<()> {
+        self.msync_zones_etendues(None).map(|_| ())
+    }
+
+    /// Mesure facultative sous la même garde que la synchronisation.
+    pub(crate) fn msync_zones_etendues(
+        &self,
+        bornes: Option<(u64, u64)>,
+    ) -> SubstrateResult<Option<crate::dict::EtenduesEcrites>> {
         let zones = self.zones.read();
         // Helper local : `msync` inconditionnel, `fsync` seulement si la
         // taille a changé (le compteur `remap_count` de la zone a bougé depuis
@@ -3982,7 +3994,19 @@ impl Writer {
         {
             msync_zone_si_etendu(z, last_rc)?;
         }
-        Ok(())
+        bornes
+            .map(|b| {
+                crate::etendue::mesurer(
+                    &self.substrate.lock(),
+                    crate::etendue::ZonesSynchronisees::Flush {
+                        noeuds: zones.nodes.as_ref(),
+                        aretes: zones.edges.as_ref(),
+                    },
+                    b,
+                    &self.wal,
+                )
+            })
+            .transpose()
     }
 
     /// Issue `madvise(WILLNEED)` on a byte range of a zone (T11 Step 5

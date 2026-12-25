@@ -119,6 +119,8 @@ mod coordination_slots {
         barriere: parking_lot::RwLock<()>,
         admission: parking_lot::Mutex<()>,
         ecrivains: AtomicUsize,
+        // Une admission suivie d'un départ pendant un msync doit rester visible.
+        admissions: AtomicUsize,
         activites: AtomicUsize,
         /// Fils bloqués devant la barrière : rend l'attente OBSERVABLE, pour qu'un
         /// témoin sache déterministiquement qu'un fil est arrêté sur elle.
@@ -163,6 +165,7 @@ mod coordination_slots {
                 )));
             }
             this.ecrivains.fetch_add(1, Ordering::AcqRel);
+            this.admissions.fetch_add(1, Ordering::AcqRel);
             Ok(JetonEcrivain(Arc::clone(this)))
         }
 
@@ -180,6 +183,7 @@ mod coordination_slots {
                 )));
             }
             this.activites.fetch_add(1, Ordering::AcqRel);
+            this.admissions.fetch_add(1, Ordering::AcqRel);
             Ok(Activite(Arc::clone(this)))
         }
 
@@ -189,8 +193,15 @@ mod coordination_slots {
             self.en_attente.load(Ordering::Acquire)
         }
 
-        /// (test) Poignées écrivaines vivantes.
-        #[cfg(test)]
+        /// Un échantillon avant et après le msync évite de tenir un verrou
+        /// d'admission pendant une E/S ou de bloquer une ouverture.
+        pub(crate) fn generation_au_repos(&self) -> Option<usize> {
+            let _a = self.admission.lock();
+            (self.ecrivains() == 1 && self.activites() == 0)
+                .then(|| self.admissions.load(Ordering::Acquire))
+        }
+
+        /// Poignées écrivaines vivantes.
         pub(crate) fn ecrivains(&self) -> usize {
             self.ecrivains.load(Ordering::Acquire)
         }

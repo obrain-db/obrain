@@ -18,7 +18,7 @@
 //!
 //! ```text
 //! [u32 magic              ] = 0xD1C7_0DB1 ("dict" little-ish)
-//! [u32 format_version     ] = 1
+//! [u32 format_version     ] = 1..=8
 //! [u16 label_count        ]
 //!   per label:
 //!     [u8 len] [u8; len name]  — UTF-8, strict ascii encouraged
@@ -30,6 +30,9 @@
 //!     [u8 len] [u8; len name]
 //! [u64 next_node_id       ]  — slot allocator state (≥ 1; 0 = null sentinel)
 //! [u64 next_edge_id       ]  — slot allocator state (≥ 1; 0 = null sentinel)
+//! [v2..v6 registries and counters, see version history below]
+//! [u64 wal_offset_at_flush]  — v7+
+//! [u64 × 4 extents and WAL position] — v8 only
 //! [pad to 4 B boundary    ]
 //! [u32 crc32c             ]  — crc32c of all preceding bytes
 //! ```
@@ -86,7 +89,12 @@ const MAGIC: u32 = 0xD1C7_0DB1;
 // snapshot. Tout ce qui precede est deja durable (zones + dict) : le
 // rejeu a l'ouverture part de la, au lieu de relire jusqu'a 512 Mio
 // d'histoire deja duree (mesure : 73 s par ouverture de la base agent).
-const FORMAT_VERSION: u32 = 7;
+// v8 (#605) : étendues écrites des zones de nœuds et d'arêtes, suivies de
+// l'ancre du segment WAL et de sa fin au point de durabilité. Sans cette
+// information on écrit toujours une v7, lisible par les anciens binaires.
+const FORMAT_VERSION: u32 = 8;
+const VERSION_SANS_ETENDUES: u32 = 7;
+const ETENDUES_WIRE_SIZE: usize = 4 * 8;
 
 /// Wire size of one `VecColSpec` in the v3+ tail of the dict.
 const VEC_COL_SPEC_WIRE_SIZE: usize = 2 + 1 + 1 + 4;
@@ -151,6 +159,31 @@ const EDGE_TYPE_COUNT_ENTRY_SIZE: usize = 2 + 8;
 /// counters tail : u16 type_id + 64×u64 per-label counts.
 const EDGE_TYPE_LABEL_HIST_ENTRY_SIZE: usize = 2 + 64 * 8;
 
+/// Étendues écrites au point de durabilité (#605), distinctes des
+/// réservations de l'allocateur et des compteurs d'entités vivantes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EtenduesEcrites {
+    /// Nombre d'emplacements couverts dans la zone des nœuds.
+    pub noeuds: u64,
+    /// Nombre d'emplacements couverts dans la zone des arêtes.
+    pub aretes: u64,
+    /// Ancre du segment auquel appartient la position du WAL.
+    pub ancre_wal: u64,
+    /// Position de fin dans ce segment, en octets.
+    pub fin_wal: u64,
+}
+
+impl EtenduesEcrites {
+    fn verifier(self) -> SubstrateResult<()> {
+        if self.ancre_wal == 0 {
+            return Err(SubstrateError::Internal(
+                "dict v8 : ancre WAL nulle pour les étendues écrites".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// All three registries + allocator state captured at one point in time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DictSnapshot {
@@ -191,6 +224,8 @@ pub struct DictSnapshot {
     /// (idempotent), jamais trop peu. 0 sur les dicts v<=6 (rejeu
     /// complet une fois, puis le premier flush borne).
     pub wal_offset_at_flush: u64,
+    /// v8 : étendues écrites. Aucun reçu dans les dictionnaires v1 à v7.
+    pub etendues: Option<EtenduesEcrites>,
 }
 
 impl Default for DictSnapshot {
@@ -205,6 +240,7 @@ impl Default for DictSnapshot {
             vec_columns: Vec::new(),
             blob_columns: Vec::new(),
             wal_offset_at_flush: 0,
+            etendues: None,
             // T17h T1: a default (fresh) snapshot is already v5-compatible.
             // Producing `Some(Default)` here ensures roundtrip invariance
             // (write → read → equal) and makes in-memory snapshots consistent
@@ -242,7 +278,12 @@ impl DictSnapshot {
 
         let mut buf = Vec::with_capacity(4096);
         buf.extend_from_slice(&MAGIC.to_le_bytes());
-        buf.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        let version = if self.etendues.is_some() {
+            FORMAT_VERSION
+        } else {
+            VERSION_SANS_ETENDUES
+        };
+        buf.extend_from_slice(&version.to_le_bytes());
 
         write_name_list(&mut buf, &self.labels)?;
         write_name_list(&mut buf, &self.edge_types)?;
@@ -344,6 +385,13 @@ impl DictSnapshot {
         // v7 : l'offset WAL du flush — voir le doc du champ.
         buf.extend_from_slice(&self.wal_offset_at_flush.to_le_bytes());
 
+        if let Some(e) = self.etendues {
+            e.verifier()?;
+            for valeur in [e.noeuds, e.aretes, e.ancre_wal, e.fin_wal] {
+                buf.extend_from_slice(&valeur.to_le_bytes());
+            }
+        }
+
         // Pad to 4-byte boundary before crc to keep alignment clean.
         while buf.len() % 4 != 0 {
             buf.push(0);
@@ -355,7 +403,8 @@ impl DictSnapshot {
     }
 
     /// Sérialise le CONTENU STABLE du snapshot — tout SAUF
-    /// `wal_offset_at_flush` (v7).
+    /// `wal_offset_at_flush` (v7) et `fin_wal` (v8). Les étendues et
+    /// l'ancre du segment restent dans la signature.
     ///
     /// ## Pourquoi (optimisation DIRTY-FLAG du dict)
     ///
@@ -373,6 +422,9 @@ impl DictSnapshot {
     pub fn to_bytes_stable(&self) -> SubstrateResult<Vec<u8>> {
         let mut stable = self.clone();
         stable.wal_offset_at_flush = 0;
+        if let Some(e) = &mut stable.etendues {
+            e.fin_wal = 0;
+        }
         stable.to_bytes()
     }
 
@@ -397,7 +449,9 @@ impl DictSnapshot {
         // * v3 → `vec_columns` present, no `blob_columns`, no counters.
         // * v4 → all structural fields present, no counters.
         // * v5 → `PersistedCounters` block (T17h T1).
-        // * v6 → current: adds per-edge-type label histograms (T17i T2).
+        // * v6 → adds per-edge-type label histograms (T17i T2).
+        // * v7 → WAL replay offset.
+        // * v8 → written extents and WAL position.
         if !(1..=FORMAT_VERSION).contains(&version) {
             return Err(SubstrateError::Internal(format!(
                 "dict version {version} unsupported (expected 1..={FORMAT_VERSION})"
@@ -650,8 +704,6 @@ impl DictSnapshot {
                 wal_offset_at_flush = u64::from_le_bytes(cur[0..8].try_into().unwrap());
                 cur = &cur[8..];
             }
-            // Touch `cur` so future versions can continue parsing from here.
-            let _ = &cur;
             Some(PersistedCounters {
                 total_live_nodes,
                 total_live_edges,
@@ -660,6 +712,30 @@ impl DictSnapshot {
                 edge_type_target_label_counts,
                 edge_type_source_label_counts,
             })
+        } else {
+            None
+        };
+
+        let etendues = if version >= 8 {
+            // Une v8 annonce toujours un reçu complet sous le CRC. Seul
+            // le bourrage nul jusqu'au multiple de 4 suivant est permis.
+            let debut = body.len() - cur.len();
+            let bourrage = (4 - debut % 4) % 4;
+            if cur.len() != ETENDUES_WIRE_SIZE + bourrage
+                || cur[ETENDUES_WIRE_SIZE..].iter().any(|&octet| octet != 0)
+            {
+                return Err(SubstrateError::Internal(
+                    "dict v8 : taille ou alignement des étendues écrites invalide".into(),
+                ));
+            }
+            let e = EtenduesEcrites {
+                noeuds: u64::from_le_bytes(cur[0..8].try_into().unwrap()),
+                aretes: u64::from_le_bytes(cur[8..16].try_into().unwrap()),
+                ancre_wal: u64::from_le_bytes(cur[16..24].try_into().unwrap()),
+                fin_wal: u64::from_le_bytes(cur[24..32].try_into().unwrap()),
+            };
+            e.verifier()?;
+            Some(e)
         } else {
             None
         };
@@ -675,6 +751,7 @@ impl DictSnapshot {
             blob_columns,
             counters,
             wal_offset_at_flush,
+            etendues,
         })
     }
 
@@ -846,6 +923,7 @@ mod tests {
             next_engram_id: 7,
             vec_columns: Vec::new(),
             blob_columns: Vec::new(),
+            etendues: None,
             wal_offset_at_flush: 1_000,
             counters: Some(PersistedCounters::default()),
         };
@@ -878,6 +956,121 @@ mod tests {
         assert_eq!(s, back);
     }
 
+    const ETENDUES: EtenduesEcrites = EtenduesEcrites {
+        noeuds: 60_001,
+        aretes: 30_005,
+        ancre_wal: 8_000_001,
+        fin_wal: 2_700,
+    };
+
+    fn avec_crc(mut corps: Vec<u8>) -> Vec<u8> {
+        let crc = crc32c(&corps);
+        corps.extend_from_slice(&crc.to_le_bytes());
+        corps
+    }
+
+    #[test]
+    fn dictionnaire_v7_sans_recu_reste_identique() {
+        // Fixture v7 indépendante du sérialiseur. Registres vides, compteurs
+        // nuls, 578 octets utiles et deux octets d'alignement.
+        let mut corps = vec![0; 580];
+        corps[..4].copy_from_slice(&MAGIC.to_le_bytes());
+        corps[4..8].copy_from_slice(&7u32.to_le_bytes());
+        corps[14..22].copy_from_slice(&1u64.to_le_bytes());
+        corps[22..30].copy_from_slice(&1u64.to_le_bytes());
+        corps[30..32].copy_from_slice(&1u16.to_le_bytes());
+        corps[570..578].copy_from_slice(&123u64.to_le_bytes());
+        let octets = avec_crc(corps);
+        let lu = DictSnapshot::from_bytes(&octets).unwrap();
+        assert_eq!(lu.etendues, None);
+        assert_eq!(lu.wal_offset_at_flush, 123);
+        assert_eq!(lu.to_bytes().unwrap(), octets);
+    }
+
+    #[test]
+    fn dictionnaire_v8_etendues_sous_crc_pour_tous_les_alignements() {
+        for label in ["x", "xy", "xyz", "xyza"] {
+            let s = DictSnapshot {
+                labels: vec![label.into()],
+                wal_offset_at_flush: 400,
+                etendues: Some(ETENDUES),
+                ..Default::default()
+            };
+            let mut octets = s.to_bytes().unwrap();
+            assert_eq!(octets[4..8], 8u32.to_le_bytes());
+            assert_eq!(DictSnapshot::from_bytes(&octets).unwrap(), s);
+            // Un nom ajoute un octet de longueur, puis ses propres octets.
+            let debut = 578 + 1 + label.len();
+            for (i, valeur) in [60_001u64, 30_005, 8_000_001, 2_700].iter().enumerate() {
+                let off = debut + i * 8;
+                assert_eq!(octets[off..off + 8], valeur.to_le_bytes());
+            }
+            octets[debut + 31] ^= 1;
+            let erreur = DictSnapshot::from_bytes(&octets).unwrap_err();
+            assert!(erreur.to_string().contains("CRC"));
+        }
+    }
+
+    #[test]
+    fn dictionnaire_v8_refuse_un_recu_invalide_meme_avec_crc_correct() {
+        let mut s = DictSnapshot {
+            etendues: Some(ETENDUES),
+            ..Default::default()
+        };
+        let mut corps = s.to_bytes().unwrap();
+        corps.truncate(corps.len() - 4);
+        let refuser = |octets| {
+            let erreur = DictSnapshot::from_bytes(&avec_crc(octets)).unwrap_err();
+            assert!(erreur.to_string().contains("dict v8"), "{erreur}");
+        };
+        // Reçu absent, tronqué ou bourrage manquant.
+        for fin in [578, 580, 609, 610, 611] {
+            refuser(corps[..fin].to_vec());
+        }
+        let mut trop_long = corps.clone();
+        trop_long.extend_from_slice(&[0; 4]);
+        refuser(trop_long);
+        let mut mal_aligne = corps.clone();
+        mal_aligne[610] = 1;
+        refuser(mal_aligne);
+        corps[578 + 16..578 + 24].fill(0);
+        refuser(corps);
+        s.etendues.as_mut().unwrap().ancre_wal = 0;
+        assert!(s.to_bytes().is_err());
+    }
+
+    #[test]
+    fn signature_stable_v8_conserve_les_etendues_et_l_ancre() {
+        let s = DictSnapshot {
+            etendues: Some(ETENDUES),
+            ..Default::default()
+        };
+        let signature = s.to_bytes_stable().unwrap();
+        let mut autre = s.clone();
+        autre.wal_offset_at_flush = 500;
+        autre.etendues.as_mut().unwrap().fin_wal += 100;
+        assert_eq!(signature, autre.to_bytes_stable().unwrap());
+        assert_ne!(s.to_bytes().unwrap(), autre.to_bytes().unwrap());
+        for etendues in [
+            None,
+            Some(EtenduesEcrites {
+                noeuds: 0,
+                ..ETENDUES
+            }),
+            Some(EtenduesEcrites {
+                aretes: 0,
+                ..ETENDUES
+            }),
+            Some(EtenduesEcrites {
+                ancre_wal: 1,
+                ..ETENDUES
+            }),
+        ] {
+            autre.etendues = etendues;
+            assert_ne!(signature, autre.to_bytes_stable().unwrap());
+        }
+    }
+
     #[test]
     fn roundtrip_populated() {
         let s = DictSnapshot {
@@ -889,6 +1082,7 @@ mod tests {
             next_engram_id: 4321,
             vec_columns: Vec::new(),
             blob_columns: Vec::new(),
+            etendues: None,
             wal_offset_at_flush: 0,
             counters: Some(PersistedCounters::default()),
         };
@@ -910,6 +1104,7 @@ mod tests {
             next_engram_id: 7,
             vec_columns: Vec::new(),
             blob_columns: Vec::new(),
+            etendues: None,
             wal_offset_at_flush: 0,
             counters: Some(PersistedCounters::default()),
         };
@@ -942,6 +1137,7 @@ mod tests {
                 },
             ],
             blob_columns: Vec::new(),
+            etendues: None,
             wal_offset_at_flush: 0,
             counters: Some(PersistedCounters::default()),
         };
@@ -1005,6 +1201,7 @@ mod tests {
                 },
             ],
             counters: Some(PersistedCounters::default()),
+            etendues: None,
             wal_offset_at_flush: 0,
         };
         let bytes = s.to_bytes().unwrap();
@@ -1254,6 +1451,7 @@ mod tests {
             next_engram_id: 9999,
             vec_columns: Vec::new(),
             blob_columns: Vec::new(),
+            etendues: None,
             wal_offset_at_flush: 0,
             counters: Some(PersistedCounters::default()),
         };

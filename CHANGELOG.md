@@ -628,14 +628,27 @@ ou si la réparation échoue, l'ouverture renvoie `ReconstructionIncidence`.
   `substrate.edges` à ce que le dictionnaire annonce. Or le dictionnaire
   annonce la borne réservée, et un écrivain réserve par blocs de 256
   emplacements. La garde n'en tolérait que 64 d'avance.
-- **Correctif** : la tolérance est le bloc d'allocation
-  (`TAILLE_BLOC_ALLOCATION`). Une troncature de plus d'un bloc est toujours
-  refusée. Une troncature de moins d'un bloc n'est pas vue (elle ne l'était pas
-  en dessous de 64 emplacements).
-- **Limite connue** (#605) : une copie incomplète qui s'arrête à moins d'un bloc
-  sous la borne réservée s'ouvre, amputée d'au plus 255 entités, sans erreur. La
-  garde compare à la réservation : l'étendue écrite n'est persistée nulle part.
-  Un test en fixe la frontière, par identité et par contenu.
+- Sans reçu à jour, la lecture seule tolère un bloc d'allocation
+  (`TAILLE_BLOC_ALLOCATION`) sous la borne réservée. Cette approximation
+  peut laisser passer une perte dans le dernier bloc.
+
+### Détection des zones tronquées au dernier enregistrement écrit (#605)
+
+- Sur une base neuve, un écrivain exclusif peut enregistrer dans
+  `substrate.dict` la longueur écrite de chaque zone de nœuds et d'arêtes
+  après synchronisation. Une copie qui perd un seul octet de ce minimum
+  est refusée à l'ouverture, y compris en écriture. La réserve inutilisée
+  peut manquer.
+- En lecture seule, `etendues_verifiees_a_ouverture()` indique si la mesure
+  correspond au segment et à la position du journal. Les anciens formats
+  restent lisibles avec le statut non vérifié. Un écrivain partagé conserve
+  le dernier minimum connu sans publier de nouvelle mesure.
+- Une base restaurée depuis un instantané perd ce minimum, qui décrit un
+  journal que l'image ne porte pas : elle s'ouvre avec le statut non vérifié.
+- **Compatibilité** — Les lecteurs limités au dictionnaire v7 refusent la
+  v8. Mettre à jour ensemble les binaires qui partagent une base. Les
+  constructions directes de `DictSnapshot` en Rust doivent renseigner le
+  nouveau champ `etendues` (mettre `None` si la mesure est inconnue).
 
 ### Cypher accepte les expressions d'étiquettes de nœuds (#588)
 
