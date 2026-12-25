@@ -625,6 +625,8 @@ ou si la réparation échoue, l'ouverture renvoie `ReconstructionIncidence`.
   correspond au segment et à la position du journal. Les anciens formats
   restent lisibles avec le statut non vérifié. Un écrivain partagé conserve
   le dernier minimum connu sans publier de nouvelle mesure.
+- Une base restaurée depuis un instantané perd ce minimum, qui décrit un
+  journal que l'image ne porte pas : elle s'ouvre avec le statut non vérifié.
 - **Compatibilité** — Les lecteurs limités au dictionnaire v7 refusent la
   v8. Mettre à jour ensemble les binaires qui partagent une base. Les
   constructions directes de `DictSnapshot` en Rust doivent renseigner le
