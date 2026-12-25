@@ -167,6 +167,8 @@ const TAILLE_INDICES: usize = CAPACITE_INDICES * TAILLE_SLOT_INDICE;
 /// Multiple de 8 → chaque slot est aligné pour ses atomiques (le `AtomicU8` de
 /// longueur), et `indice × 64` est une adresse directe, sans indirection.
 const TAILLE_NOM_DENSE: usize = 64;
+/// Le premier octet contient la longueur du nom en UTF-8.
+pub(crate) const MAX_OCTETS_NOM: usize = TAILLE_NOM_DENSE - 1;
 /// ── LA RÉGION DENSE INDEX→NOM (volet 2 du correctif) ────────────────────────
 /// Un slot par INDICE : le nom de l'indice `i` est posé à `[i × 64]`. C'est elle
 /// qui rend `noms_indexes` O(filigrane) au lieu d'un balayage des 8 192 cases de
@@ -624,7 +626,7 @@ impl RegistresPartages {
     /// case ENTIÈRE. La borne suit les NOMS, jamais le compteur de réservations.
     fn remplir(&self, e: Espace, c: Case, hash: u64, indice: u32, nom: &[u8]) {
         let map = &self.map;
-        let len = nom.len().min(63) as u8;
+        let len = nom.len().min(MAX_OCTETS_NOM) as u8;
 
         // ── 1. La case : hash, indice, octets, longueur (publication par l'état). ─
         mot(map, c.base + 8).store(hash, Ordering::Relaxed);
@@ -735,7 +737,7 @@ impl RegistresPartages {
             return Ok(None);
         }
         let octets = nom.as_bytes();
-        if octets.len() > 63 {
+        if octets.len() > MAX_OCTETS_NOM {
             return Err(crate::error::SubstrateError::Internal(format!(
                 "registres partagés : nom de {} octets > 63 ({}…), impossible à \
                  internerner — la case ne le porterait pas",
@@ -913,7 +915,7 @@ impl RegistresPartages {
             )));
         }
         let octets = nom.as_bytes();
-        if octets.len() > 63 {
+        if octets.len() > MAX_OCTETS_NOM {
             return Err(crate::error::SubstrateError::Internal(format!(
                 "registres partagés : nom de {} octets > 63 pour l'indice {indice} \
                  de `{}` — publier un nom tronqué ferait diverger les registres",
@@ -1143,7 +1145,7 @@ impl RegistresPartages {
     /// sous un indice que je ne connais pas ? ».
     #[must_use]
     pub fn indice_de(&self, e: Espace, nom: &str) -> Option<u32> {
-        if nom.is_empty() || nom.len() > 63 {
+        if nom.is_empty() || nom.len() > MAX_OCTETS_NOM {
             return None;
         }
         let octets = nom.as_bytes();
