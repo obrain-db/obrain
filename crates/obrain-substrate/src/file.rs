@@ -1945,6 +1945,16 @@ impl ZoneFile {
         }
     }
 
+    /// Un mot de la zone que plusieurs processus se partagent, à `position` (multiple de 8).
+    /// Tous doivent n'y accéder que par cet atomique.
+    pub(crate) fn mot_atomique(&mut self, position: usize) -> &std::sync::atomic::AtomicU64 {
+        let mot = &mut self.as_slice_mut()[position..position + 8];
+        assert_eq!(mot.as_ptr().align_offset(8), 0, "mot partagé non aligné");
+        // SAFETY: huit octets de la projection, alignés ; le contrat ci-dessus exclut tout
+        // accès non atomique.
+        unsafe { std::sync::atomic::AtomicU64::from_ptr(mot.as_mut_ptr().cast()) }
+    }
+
     /// Lecture seule : rend la zone au fichier si ce lecteur l'a écrite en privé
     /// (voir [`ZonePrivee::degeler`]). `true` si elle suit le fichier au retour.
     pub(crate) fn degeler(&mut self) -> SubstrateResult<bool> {

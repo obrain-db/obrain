@@ -1,28 +1,12 @@
-//! ── LIMITE v0.0.1 : L'ARÈNE DES BLOBS EST ÉCRASÉE EN ÉCRITURE PARTAGÉE ──────
+//! ── DEUX ÉCRIVAINS PARTAGÉS NE S'ÉCRASENT PAS DANS L'ARÈNE DES BLOBS ────────
 //!
-//! Limite connue, verrouillée : voir `docs/LIMITES-v0.0.1.md`, ligne
-//! « Écriture partagée : arène des blobs ». Ce test ne vérifie PAS une
-//! garantie. Il fige le défaut actuel pour qu'un correctif le fasse rougir.
+//! Chacun mettait en cache la fin de l'arène à son ouverture et écrivait là : le second
+//! passait sur les octets du premier, dont l'entrée d'index désignait alors ceux d'un
+//! autre. La place se réserve maintenant sur un mot que tous partagent (obrain#665).
 //!
-//! Mécanisme (`obrain-substrate/src/blob_column.rs`) : `BlobColumnWriter::create`
-//! lit `arena_end` une seule fois, à l'ouverture (et `hydrate_from_dict` crée le
-//! writer dès l'ouverture quand la colonne existe). `write_slot` écrit ensuite
-//! à ce `arena_end` mis en cache. Deux processus ouverts en écriture partagée
-//! écrivent donc au MÊME offset de `dat`. Le second écrit par-dessus les octets
-//! du premier, et l'entrée d'idx du premier pointe alors vers des octets d'un
-//! autre.
-//!
-//! Scénario : A ouvre la base (writer hydraté, `arena_end` = E). Le pair B ouvre,
-//! écrit une valeur de 300 octets à E, puis ferme. A écrit une valeur de
-//! 400 octets à E, puis ferme. Un troisième processus relit la valeur longue de
-//! chacun des deux nœuds, identifiés par l'id que leur écrivain a rapporté.
-//!
-//! Résultat attendu aujourd'hui : la valeur de B est relue comme les 300 premiers
-//! octets de la valeur de A (corrompue). A est relue intacte.
-//!
-//! Hors périmètre de ce test : la propriété courte `auteur` n'est pas relue (les
-//! propriétés inline partagent leurs pages entre processus, défaut distinct et
-//! documenté « propriétés et tas »). On ne relit donc que la valeur longue.
+//! Scénario : A ouvre la base. Le pair B ouvre, écrit une valeur de 300 octets, puis ferme.
+//! A écrit une valeur de 400 octets, puis ferme. Un troisième processus relit les deux.
+//! D'autres cas : `valeurs_longues_pairs_665.rs`.
 //!
 //! Harnais : les écrivains et le lecteur sont des SOUS-PROCESSUS (même binaire
 //! de test, rôle par variable d'environnement), comme
@@ -40,7 +24,7 @@ use tempfile::tempdir;
 
 const ROLE: &str = "ARENE_MP_ROLE";
 const DOSSIER: &str = "ARENE_MP_DIR";
-const TEST: &str = "limite_v0_0_1_arene_blobs_ecrasee";
+const TEST: &str = "arene_blobs_non_ecrasee";
 
 /// Charges au-dessus du seuil blob : elles passent par l'arène `dat`.
 const LONG_B: usize = 300;
@@ -116,8 +100,7 @@ fn lire(dir: &Path) {
 }
 
 #[test]
-fn limite_v0_0_1_arene_blobs_ecrasee() {
-    // Défaut actuel : voir l'en-tête du fichier et docs/LIMITES-v0.0.1.md.
+fn arene_blobs_non_ecrasee() {
     if let Some(r) = role() {
         let dir = PathBuf::from(std::env::var(DOSSIER).expect("dossier"));
         match r.as_str() {
@@ -132,11 +115,9 @@ fn limite_v0_0_1_arene_blobs_ecrasee() {
     let dir = td.path().join("arene");
     base_de_depart(&dir);
 
-    // A ouvre la base AVANT le pair : son writer de blobs cache `arena_end`.
+    // A ouvre la base AVANT le pair.
     let a = ObrainDB::open_shared_write(&dir).expect("A open_shared_write");
-    // B écrit à ce même `arena_end` et ferme : l'en-tête sur disque avance.
     enfant("pair_b", &dir);
-    // A écrit à son `arena_end` périmé, par-dessus les octets de B, puis ferme.
     let id_a = ecrire_valeur(&a, LONG_A, 'a');
     a.close().expect("close A");
 
@@ -163,18 +144,6 @@ fn limite_v0_0_1_arene_blobs_ecrasee() {
         .get(&id_b.to_string())
         .unwrap_or_else(|| panic!("le nœud de B ({id_b}) doit être relu ; lecture :\n{lecture}"));
 
-    // A est relue intacte : c'est elle qui a gagné l'arène.
-    assert_eq!(*corps_a, "a".repeat(LONG_A), "A relue intacte");
-    // B est CORROMPUE : relue comme les LONG_B premiers octets de A, au lieu de
-    // ses propres 300 octets `b`. Limite v0.0.1, à corriger en v0.0.2.
-    assert_ne!(
-        *corps_b,
-        "b".repeat(LONG_B),
-        "LIMITE v0.0.1 : la valeur de B n'est plus relue telle qu'écrite"
-    );
-    assert_eq!(
-        *corps_b,
-        "a".repeat(LONG_B),
-        "LIMITE v0.0.1 : B est relue comme le préfixe des octets écrits par A à son arena_end périmé"
-    );
+    assert_eq!(*corps_a, "a".repeat(LONG_A), "la valeur de A");
+    assert_eq!(*corps_b, "b".repeat(LONG_B), "la valeur de B");
 }

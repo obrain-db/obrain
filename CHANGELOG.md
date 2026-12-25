@@ -6,6 +6,24 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Les valeurs de plus de 256 octets se partagent entre processus (#665)
+
+- **Corrigé, perte de données** : deux écrivains partagés qui posaient une valeur de
+  plus de 256 octets sous la même clé écrivaient au même endroit. Un nœud rendait
+  alors le texte d'un autre, sans erreur. La place se réserve maintenant sur un mot
+  commun de l'en-tête de la colonne.
+- **Corrigé, perte de données** : la valeur longue ou le vecteur qu'un autre écrivain
+  avait posé depuis le dernier checkpoint n'était pas synchronisé au disque avant que
+  son WAL soit tronqué.
+- **Corrigé** : un lecteur ou un écrivain partagé déjà ouvert rendait `null` pour une
+  valeur longue ou un vecteur posé par un autre sous une clé neuve ou un nœud plus
+  récent.
+- **Corrigé** : `ObrainDB::get_node` et les autres accès directs ne voyaient ce qu'un
+  autre processus avait écrit qu'après une requête.
+- **Format** : inchangé. Le mot commun occupe huit octets jusque-là nuls. N'ouvrez pas
+  en écriture partagée un binaire antérieur à côté de celui-ci : il l'ignore et
+  écrase encore.
+
 ### Un écrivain partagé voit ce que les autres créent (#657)
 
 - **Corrigé** : un écrivain partagé ouvert ne voyait pas les nœuds et relations
@@ -15,8 +33,6 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - **Coût** : dès qu'un autre processus a changé une relation, un écrivain partagé
   compte les relations d'un nœud en les parcourant, comme le fait déjà un lecteur,
   au lieu de lire sa colonne de degrés. Un écrivain seul n'est pas concerné.
-- **Reste** : une valeur de plus de 256 octets sous une clé qui n'en avait pas
-  encore ne se voit qu'après réouverture (#665).
 
 ### Ce qu'un autre processus vient de poser n'est plus tenu pour absent (#664)
 

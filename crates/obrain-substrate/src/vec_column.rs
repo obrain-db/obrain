@@ -493,6 +493,32 @@ impl VecColumnWriter {
         Ok(())
     }
 
+    /// Un autre processus a écrit `slot` (obrain#665). Voir
+    /// [`crate::blob_column::BlobColumnWriter::suivre`].
+    pub(crate) fn suivre(&mut self, slot: u32, rendre: bool) -> SubstrateResult<bool> {
+        let suit = !rendre || self.zf.degeler()?;
+        let fin = HEADER_SIZE + (slot as usize + 1) * self.spec.slot_stride();
+        if fin > self.zf.as_slice().len() {
+            self.zf.rafraichir()?;
+        }
+        if fin <= self.zf.as_slice().len() {
+            self.n_slots = self.n_slots.max(slot + 1);
+        }
+        Ok(suit)
+    }
+
+    /// Des trames ont été manquées : reprendre la colonne telle qu'elle est au fichier.
+    pub(crate) fn reprendre(&mut self) -> SubstrateResult<()> {
+        self.zf.degeler()?;
+        self.zf.rafraichir()?;
+        if let Some(h) = VecColumnHeader::try_read(self.zf.as_slice())
+            && h.validate_against(&self.spec).is_ok()
+        {
+            self.n_slots = self.n_slots.max(h.n_slots);
+        }
+        Ok(())
+    }
+
     /// Finalise the column: compute the CRC over the live payload
     /// region, write the header, `msync`, `fsync`. Consumes the
     /// writer — the file is durable on return.

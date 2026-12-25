@@ -79,6 +79,8 @@
 //! exercise the module end-to-end in isolation via a temporary
 //! substrate directory.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use bytemuck::{Pod, Zeroable};
 
 use crate::error::{SubstrateError, SubstrateResult};
@@ -251,11 +253,25 @@ pub struct BlobSlotEntry {
     pub _pad: u32,
 }
 
+impl BlobSlotEntry {
+    fn fin(&self) -> u64 {
+        self.arena_offset.saturating_add(u64::from(self.len))
+    }
+}
+
 const _: [(); 1] = [(); (core::mem::size_of::<BlobSlotEntry>() == BLOB_SLOT_STRIDE) as usize];
 
 // ---------------------------------------------------------------------------
 // Writer
 // ---------------------------------------------------------------------------
+
+/// (#205) Pas de préallocation de l'arène, et de réservation entre processus.
+const PALIER_ARENE: u64 = 1 << 20;
+
+fn usize_de(v: u64) -> SubstrateResult<usize> {
+    usize::try_from(v)
+        .map_err(|_| SubstrateError::WalBadFrame("blob_column: arena too large".into()))
+}
 
 /// Variable-length writer for one blob column.
 ///
@@ -332,7 +348,17 @@ pub struct BlobColumnWriter {
     /// `header._reserved[0]` par chaque écriture d'en-tête, hérité au
     /// `create` — 0 = « jamais remappée ». Voir `crate::slot_remap`.
     remap_epoch: u32,
+    /// (obrain#665) D'autres processus ajoutent à la même arène : la place s'y réserve
+    /// sur le mot commun de l'en-tête ([`OFF_ARENE_COMMUNE`]).
+    commune: bool,
+    /// Ce que ce processus a réservé et pas encore rempli.
+    reserve: std::ops::Range<u64>,
 }
+
+/// (obrain#665) Où finit l'arène, tous écrivains partagés compris : un `u64` de la réserve
+/// de l'en-tête, projeté par tous. Non nul, il dit aussi que l'arène a été écrite à
+/// plusieurs depuis le dernier `sync` d'un écrivain exclusif, et que son CRC est à refaire.
+const OFF_ARENE_COMMUNE: usize = 40;
 
 impl BlobColumnWriter {
     /// Create (or re-open) a blob-column pair for the given spec.
@@ -390,7 +416,80 @@ impl BlobColumnWriter {
             dirty: false,
             arene_reprise: false,
             remap_epoch,
+            commune: sub.est_ecriture_partagee() && !sub.est_lecture_seule(),
+            reserve: 0..0,
         })
+    }
+
+    fn mot_commun(&mut self) -> SubstrateResult<&AtomicU64> {
+        ensure_room(&mut self.idx, BLOB_HEADER_SIZE, 0)?;
+        Ok(self.idx.mot_atomique(OFF_ARENE_COMMUNE))
+    }
+
+    /// Où écrire `len` octets que personne d'autre n'écrira.
+    fn reserver(&mut self, len: u64) -> SubstrateResult<u64> {
+        if self.reserve.end - self.reserve.start < len {
+            let connue = self.arena_end;
+            let pas = len.div_ceil(PALIER_ARENE) * PALIER_ARENE;
+            let mot = self.mot_commun()?;
+            mot.fetch_max(connue, Ordering::AcqRel);
+            let debut = mot.fetch_add(pas, Ordering::AcqRel);
+            if debut != self.reserve.end {
+                self.reserve.start = debut;
+            }
+            self.reserve.end = debut + pas;
+            ensure_room(&mut self.dat, usize_de(self.reserve.end)?, 0)?;
+            self.arena_preallouee = debut;
+            self.preallouer_arene(self.reserve.end)?;
+        }
+        let debut = self.reserve.start;
+        self.reserve.start += len;
+        Ok(debut)
+    }
+
+    /// Un autre processus a écrit `slot` : le voir d'ici. `rendre` : un pair vivant a posé
+    /// dans le fichier tout ce qu'un lecteur avait pu rejouer en privé. `false` : ce lecteur
+    /// reste sur sa copie, à lui d'y écrire la valeur.
+    pub(crate) fn suivre(&mut self, slot: u32, rendre: bool) -> SubstrateResult<bool> {
+        let suit = !rendre || (self.idx.degeler()? & self.dat.degeler()?);
+        let place = BLOB_HEADER_SIZE + slot as usize * BLOB_SLOT_STRIDE;
+        if place + BLOB_SLOT_STRIDE > self.idx.as_slice().len() {
+            self.idx.rafraichir()?;
+        }
+        self.n_slots = self.n_slots.max(slot + 1);
+        if self.entree(slot).is_some_and(|e| e.fin() > self.dat.len()) {
+            self.dat.rafraichir()?;
+        }
+        // Le `sync` du checkpoint, qui tronque le WAL, vaut pour ce que les autres ont écrit.
+        self.dirty |= self.commune;
+        Ok(suit)
+    }
+
+    /// Des trames ont été manquées : reprendre la colonne telle qu'elle est au fichier.
+    pub(crate) fn reprendre(&mut self) -> SubstrateResult<()> {
+        self.idx.degeler()?;
+        self.dat.degeler()?;
+        self.idx.rafraichir()?;
+        self.dat.rafraichir()?;
+        self.n_slots = self.n_slots.max(self.slots_ecrits());
+        self.dirty |= self.commune;
+        Ok(())
+    }
+
+    fn entree(&self, slot: u32) -> Option<BlobSlotEntry> {
+        let place = BLOB_HEADER_SIZE + slot as usize * BLOB_SLOT_STRIDE;
+        let octets = self.idx.as_slice().get(place..place + BLOB_SLOT_STRIDE)?;
+        bytemuck::try_pod_read_unaligned(octets).ok()
+    }
+
+    /// Jusqu'où l'index porte une valeur.
+    fn slots_ecrits(&self) -> u32 {
+        let entrees = self.idx.as_slice().get(BLOB_HEADER_SIZE..).unwrap_or(&[]);
+        let vide = |e: &&[u8]| e.iter().all(|o| *o == 0);
+        let queue = (entrees.chunks_exact(BLOB_SLOT_STRIDE).rev())
+            .take_while(vide)
+            .count();
+        u32::try_from(entrees.len() / BLOB_SLOT_STRIDE - queue).unwrap_or(u32::MAX)
     }
 
     /// (obrain#264) Fin d'arène réelle, CRC et propreté, d'après un balayage
@@ -404,6 +503,9 @@ impl BlobColumnWriter {
     /// lectures (`read_slot`) n'ont besoin ni de `arena_end` ni du CRC.
     fn balayer_fin_arene(&self) -> (u64, u32, bool) {
         let idx_octets = self.idx.as_slice();
+        let a_plusieurs = !self.commune
+            && (idx_octets.get(OFF_ARENE_COMMUNE..OFF_ARENE_COMMUNE + 8))
+                .is_some_and(|mot| mot.iter().any(|o| *o != 0));
         let dat_len = self.dat.as_slice().len() as u64;
         let mut fin = self.arena_end;
         let mut k = BLOB_HEADER_SIZE;
@@ -419,12 +521,12 @@ impl BlobColumnWriter {
             }
             k += BLOB_SLOT_STRIDE;
         }
-        if fin > self.arena_end {
+        if a_plusieurs || (fin > self.arena_end && !self.commune) {
             let mut h = crc32fast::Hasher::new();
             h.update(&self.dat.as_slice()[..fin as usize]);
             (fin, h.finalize(), true)
         } else {
-            (self.arena_end, self.arena_crc, false)
+            (fin, self.arena_crc, false)
         }
     }
 
@@ -434,6 +536,11 @@ impl BlobColumnWriter {
     fn reprendre_arene(&mut self) {
         if self.arene_reprise {
             return;
+        }
+        if self.commune
+            && let Err(e) = self.idx.rafraichir().and(self.dat.rafraichir())
+        {
+            tracing::warn!(erreur = %e, "colonne de valeurs longues non reprojetée");
         }
         let (fin, crc, sale) = self.balayer_fin_arene();
         self.arena_end = fin;
@@ -483,8 +590,12 @@ impl BlobColumnWriter {
         }
 
         self.reprendre_arene();
-        let offset = self.arena_end;
         let len = bytes.len() as u32;
+        let offset = if self.commune {
+            self.reserver(u64::from(len))?
+        } else {
+            self.arena_end
+        };
 
         // (1) Append to arena.
         let arena_needed_end = (offset as usize) + (len as usize);
@@ -493,10 +604,11 @@ impl BlobColumnWriter {
         // page nouvellement touchée paie une allocation au fil de l'eau —
         // mesuré sur ce disque : 29 Mo/s dans un fichier creux contre
         // 2 100 Mo/s sur une plage déjà allouée (facteur 72, A/B alterné).
-        const PALIER_ARENE: u64 = 1 << 20;
-        let palier = ((arena_needed_end as u64).div_ceil(PALIER_ARENE)) * PALIER_ARENE;
-        ensure_room(&mut self.dat, palier as usize, 0)?;
-        self.preallouer_arene(palier)?;
+        if !self.commune {
+            let palier = ((arena_needed_end as u64).div_ceil(PALIER_ARENE)) * PALIER_ARENE;
+            ensure_room(&mut self.dat, palier as usize, 0)?;
+            self.preallouer_arene(palier)?;
+        }
         {
             let region = self.dat.as_slice_mut();
             region[offset as usize..arena_needed_end].copy_from_slice(bytes);
@@ -505,14 +617,17 @@ impl BlobColumnWriter {
         // Valide UNIQUEMENT parce que rien sous `arena_end` n'est jamais
         // réécrit : c'est la discipline append-only documentée ci-dessus, et
         // toute réutilisation d'extent en place la casserait silencieusement.
-        {
+        //
+        // À plusieurs, la suite de l'arène n'est pas à nous : le CRC attend un écrivain
+        // exclusif (`balayer_fin_arene`).
+        if !self.commune {
             let mut acc = crc32fast::Hasher::new_with_initial_len(self.arena_crc, self.arena_end);
             let mut tail = crc32fast::Hasher::new();
             tail.update(bytes);
             acc.combine(&tail);
             self.arena_crc = acc.finalize();
+            self.arena_end = offset + u64::from(len);
         }
-        self.arena_end = offset + (len as u64);
 
         // (2) Write slot entry into idx.
         let slot_offset = BLOB_HEADER_SIZE + (slot as usize) * BLOB_SLOT_STRIDE;
@@ -523,6 +638,8 @@ impl BlobColumnWriter {
             len,
             _pad: 0,
         };
+        // Un autre processus qui lit l'entrée doit trouver les octets.
+        std::sync::atomic::fence(Ordering::Release);
         {
             let region = self.idx.as_slice_mut();
             region[slot_offset..slot_end].copy_from_slice(bytemuck::bytes_of(&entry));
@@ -616,6 +733,34 @@ impl BlobColumnWriter {
         Some(&dat_slice[begin..end])
     }
 
+    /// Rend ce qui n'a pas servi, si personne n'a réservé après nous, et relève où finit
+    /// l'arène et l'index, tous écrivains compris.
+    fn rendre_la_reserve(&mut self) -> SubstrateResult<()> {
+        let (debut, fin) = (self.reserve.start, self.reserve.end);
+        let mot = self.mot_commun()?;
+        if debut < fin
+            && (mot.compare_exchange(fin, debut, Ordering::AcqRel, Ordering::Acquire)).is_ok()
+        {
+            self.reserve = 0..0;
+        }
+        let fin = self.mot_commun()?.load(Ordering::Acquire);
+        self.arena_end = self.arena_end.max(fin);
+        self.idx.rafraichir()?;
+        self.n_slots = self.n_slots.max(self.slots_ecrits());
+        Ok(())
+    }
+
+    fn ecrire_en_tete(&mut self, en_tete: &BlobColumnHeader) {
+        let octets = bytemuck::bytes_of(en_tete);
+        let (avant, apres) = (OFF_ARENE_COMMUNE, OFF_ARENE_COMMUNE + 8);
+        let tranche = self.idx.as_slice_mut();
+        tranche[..avant].copy_from_slice(&octets[..avant]);
+        tranche[apres..BLOB_HEADER_SIZE].copy_from_slice(&octets[apres..]);
+        if !self.commune {
+            tranche[avant..apres].fill(0);
+        }
+    }
+
     /// Force-finalise current state: compute both CRCs, write header
     /// into the idx file, `msync` + `fsync` both files. The writer
     /// stays alive so subsequent `write_slot`s can extend the column.
@@ -637,6 +782,10 @@ impl BlobColumnWriter {
         // chaque checkpoint (60 s en prod) — la plupart sont froides.
         if !self.dirty {
             return Ok(());
+        }
+
+        if self.commune {
+            self.rendre_la_reserve()?;
         }
 
         // Ensure idx file has room for the header + all slots.
@@ -670,10 +819,7 @@ impl BlobColumnWriter {
         // Préservation de l'epoch de remap : un flush ne doit jamais le
         // remettre à zéro (sinon un rejeu ré-appliquerait la permutation).
         header._reserved[0] = self.remap_epoch;
-        {
-            let slice = self.idx.as_slice_mut();
-            slice[..BLOB_HEADER_SIZE].copy_from_slice(bytemuck::bytes_of(&header));
-        }
+        self.ecrire_en_tete(&header);
 
         self.idx.msync()?;
         self.idx.fsync()?;
@@ -913,6 +1059,8 @@ pub fn remap_node_file_for_replay(
         // (comportement inchangé).
         arene_reprise: true,
         remap_epoch: header._reserved[0],
+        commune: false,
+        reserve: 0..0,
     };
     writer.remap_node_slots(sub, old_to_new, epoch)?;
     Ok(Outcome::Applied)

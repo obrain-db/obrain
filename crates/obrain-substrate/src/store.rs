@@ -8777,7 +8777,7 @@ impl SubstrateStore {
     /// Prend connaissance de ce que les pairs ont déclaré ou clos (obrain#648). Rien à
     /// faire dans le cas courant : deux lectures atomiques.
     #[inline]
-    pub(crate) fn suivre_les_pairs(&self) {
+    pub fn suivre_les_pairs(&self) {
         if let Some(pairs) = &self.pairs
             && !pairs.a_jour()
         {
@@ -10775,7 +10775,7 @@ impl SubstrateStore {
         let rejouer_blobs = {
             let sub = self.substrate.lock();
             !sub.est_ecriture_partagee() || sub.est_lecture_seule()
-        };
+        } || !self.writer.wal().un_autre_a_rejoue();
         let mut blobs_rejoues = 0u64;
         // (obrain#120) Trames `VecColumnSet` rejouées — même règle que les
         // blobs (`rejouer_blobs`).
@@ -10910,7 +10910,7 @@ impl SubstrateStore {
                         } else {
                             EntityKind::Edge
                         };
-                        self.ecrire_blob_sans_journal(ek, slot, key, tagged);
+                        self.rejouer_blob(ek, slot, key, tagged);
                         blobs_rejoues += 1;
                     }
                 }
@@ -22227,7 +22227,93 @@ impl SubstrateStore {
             return;
         };
         let pk = PropertyKey::new(key);
-        self.ecrire_vecteur_colonne(entity_kind, slot, key, &pk, prop_key_id, vector);
+        let deja = self.vec_columns.read_nonzero(&pk, entity_kind, slot);
+        if deja.is_none_or(|v| v[..] != *vector) {
+            self.ecrire_vecteur_colonne(entity_kind, slot, key, &pk, prop_key_id, vector);
+        }
+    }
+
+    /// Rejeu d'une trame `BlobColumnWrite`. Réécrire une valeur déjà là gonflerait l'arène,
+    /// et détacherait un lecteur du fichier.
+    fn rejouer_blob(&self, entity_kind: EntityKind, slot: u32, key: &str, tagged: &[u8]) {
+        let deja = (self.blob_columns).read(&PropertyKey::new(key), entity_kind, slot);
+        if deja.is_none_or(|v| v[..] != *tagged) {
+            self.ecrire_blob_sans_journal(entity_kind, slot, key, tagged);
+        }
+    }
+
+    /// Un autre processus a écrit ou effacé une valeur longue ou un vecteur (obrain#665).
+    /// `vivant` : il écrit en ce moment, sous nos yeux.
+    pub(crate) fn suivre_une_colonne(&self, trame: &WalPayload, vivant: bool) {
+        let (WalPayload::BlobColumnWrite {
+            entity_kind,
+            slot,
+            key,
+            ..
+        }
+        | WalPayload::BlobColumnClear {
+            entity_kind,
+            slot,
+            key,
+        }
+        | WalPayload::VecColumnSet {
+            entity_kind,
+            slot,
+            key,
+            ..
+        }) = trame
+        else {
+            return;
+        };
+        let (Some(entity_kind), Some(prop_key_id)) = (
+            EntityKind::from_u8(*entity_kind),
+            self.resoudre_cle_vecteur(key),
+        ) else {
+            return;
+        };
+        let cle = PropertyKey::new(key.as_str());
+        let suit = {
+            let sub = self.substrate.lock();
+            if let WalPayload::VecColumnSet { vector, .. } = trame {
+                let spec = crate::vec_column::VecColSpec {
+                    prop_key_id,
+                    entity_kind,
+                    dim: u32::try_from(vector.len()).unwrap_or(u32::MAX),
+                    dtype: crate::vec_column::VecDType::F32,
+                };
+                (self.vec_columns).suivre(&sub, &cle, spec, *slot, vivant)
+            } else {
+                let spec = crate::blob_column::BlobColSpec {
+                    prop_key_id,
+                    entity_kind,
+                };
+                (self.blob_columns).suivre(&sub, &cle, spec, *slot, vivant)
+            }
+        };
+        match (suit, trame) {
+            (Err(e), _) => tracing::warn!(key = %key, slot, erreur = %e,
+                "colonne d'un autre processus non suivie"),
+            (Ok(true), _) => {}
+            // Ce lecteur garde sa copie privée : il y rejoue la trame.
+            (Ok(false), WalPayload::BlobColumnWrite { tagged, .. }) => {
+                self.rejouer_blob(entity_kind, *slot, key, tagged);
+            }
+            (Ok(false), WalPayload::VecColumnSet { vector, .. }) => {
+                self.rejouer_vecteur(entity_kind, *slot, key, vector);
+            }
+            (Ok(false), _) => self.effacer_blob_sans_journal(entity_kind, *slot, &cle),
+        }
+    }
+
+    /// Un segment du WAL a été manqué : les colonnes, telles que le répertoire les porte.
+    pub(crate) fn reprendre_les_colonnes(&self) {
+        let noms = self.prop_keys.read().names();
+        let sub = self.substrate.lock();
+        if let Err(e) = (self.blob_columns.reprendre(&sub, &noms))
+            .and_then(|()| self.vec_columns.reprendre(&sub, &noms))
+        {
+            tracing::warn!(erreur = %e, "colonnes d'un autre processus non reprises");
+        }
     }
 
     /// Interior helper: route an oversized `Value::String` or
