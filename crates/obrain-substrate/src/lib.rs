@@ -28,6 +28,7 @@
 
 #![deny(unsafe_code)]
 
+mod attente;
 pub mod blob_column;
 pub mod blob_column_registry;
 pub mod borne_allocation;
@@ -94,6 +95,7 @@ pub mod vec_column;
 pub mod vec_column_registry;
 pub mod vec_projection;
 pub mod view;
+mod vue_validee;
 pub mod wal;
 pub mod wal_io;
 mod wal_presence;

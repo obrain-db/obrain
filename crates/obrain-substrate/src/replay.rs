@@ -177,15 +177,14 @@ pub(crate) fn amorcer_sans_rejouer(
     if let Some(e) = reader.premier_opcode_inconnu(from_offset) {
         return Err(e);
     }
-    let mut fin = from_offset;
+    let mut amorce = crate::suivi_lecteur::Amorce::default();
+    amorce.fin = from_offset;
     for item in reader.iter_from(from_offset) {
-        let Ok((_, offset, longueur)) = item else {
+        let Ok((trame, offset, longueur)) = item else {
             break;
         };
-        fin = offset + longueur as u64;
+        amorce.lire(&trame.payload, offset + longueur as u64);
     }
-    let mut amorce = crate::suivi_lecteur::Amorce::de(&transactions_en_vol(&reader, from_offset));
-    amorce.fin = fin;
     Ok(amorce)
 }
 

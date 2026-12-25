@@ -3472,6 +3472,8 @@ pub struct SubstrateStore {
     /// transaction. Vidée au commit (`finalize_version_epochs`) et à
     /// l'abandon (`discard_uncommitted_versions`).
     aretes_creees_par_tx: DashMap<EdgeId, u64>,
+    /// L'état d'avant de ce que les transactions ouvertes ont touché (obrain#532).
+    attentes: crate::attente::Attentes,
     /// Drapeau de CHEMIN RAPIDE : faux tant que les trois cartes MVCC des
     /// noeuds sont restees vides depuis l'ouverture.
     ///
@@ -8330,6 +8332,16 @@ impl SubstrateStore {
             self.node_properties.insert(id, props);
             self.noter_props_modifiees();
         }
+        // `props` n'est que la carte en memoire. Les proprietes rangees dans la
+        // zone n'y sont pas, et un index bati PENDANT la suppression (une autre
+        // session cherche cette cle) ne connait pas le noeud (obrain#532).
+        if !self.property_indexes.is_empty()
+            && let Some(noeud) = self.get_node(id)
+        {
+            for (k, v) in noeud.properties.iter() {
+                self.prop_index_insert(k, v, id);
+            }
+        }
         // Compteurs vivants, lus depuis le record — qui a survecu intact.
         let label_bitset = self
             .writer
@@ -8694,6 +8706,47 @@ impl SubstrateStore {
             .copied()
             .filter(|id| self.noeud_visible_pour(*id, epoque, tx))
             .collect()
+    }
+
+    pub(crate) fn attentes(&self) -> &crate::attente::Attentes {
+        &self.attentes
+    }
+
+    /// Le nœud était-il né à `epoque` ?
+    pub(crate) fn noeud_ne_a(&self, id: NodeId, epoque: EpochId) -> bool {
+        self.naissances_noeuds
+            .get(&id)
+            .is_none_or(|e| *e.value() <= epoque.0)
+    }
+
+    /// Une écriture hors transaction est validée à l'instant : si une transaction a
+    /// cette propriété en attente, c'est la nouvelle valeur que les autres lisent.
+    fn valider_hors_transaction(
+        &self,
+        entity_kind: EntityKind,
+        id: u64,
+        cle: &str,
+        valeur: Option<&Value>,
+    ) {
+        if self.attentes.vides() || ECRITURE_INTERNE.with(std::cell::Cell::get) {
+            return;
+        }
+        let cle = PropertyKey::new(cle);
+        match entity_kind {
+            EntityKind::Node => {
+                (self.attentes).ecrite_hors_transaction_noeud(NodeId(id), &cle, valeur);
+            }
+            EntityKind::Edge => {
+                (self.attentes).ecrite_hors_transaction_arete(EdgeId(id), &cle, valeur);
+            }
+        }
+    }
+
+    fn inscrire_etiquettes(&self, tx: TransactionId, id: NodeId) {
+        if tx != TransactionId::SYSTEM {
+            let avant = || self.get_node_labels(id).unwrap_or_default();
+            self.attentes.etiquettes(tx.0, id, avant);
+        }
     }
 
     /// La visibilite d'UN noeud pour UN lecteur : en attente d'une autre
@@ -9352,6 +9405,7 @@ impl SubstrateStore {
     /// restaurerait une valeur intermediaire. A l'envers, la derniere appliquee
     /// est la premiere enregistree — l'originale.
     fn rejoue_annulations(&self, tx: TransactionId, jusqua: usize) {
+        let _operation = self.attentes.operation();
         let _observations = ContexteObservation::entrer(self, AcheminementObservation::Annulation);
         // (obrain#164) Les réécritures d'un rollback ne sont pas des écritures
         // hors transaction.
@@ -11403,6 +11457,7 @@ impl SubstrateStore {
             attente_noeuds_active: std::sync::atomic::AtomicBool::new(false),
             naissances_aretes: DashMap::new(),
             aretes_creees_par_tx: DashMap::new(),
+            attentes: crate::attente::Attentes::default(),
             deces_aretes: DashMap::new(),
             dernier_offset_flush: AtomicU64::new(0),
             borne_fenetre_rejeu: AtomicU64::new(0),
@@ -11567,12 +11622,12 @@ impl SubstrateStore {
                 // Sous un écrivain vivant, les zones sont déjà la vérité.
                 Some(suivi) if suivi.ecrivain_vivant() => {
                     crate::replay::amorcer_sans_rejouer(&guard, debut).map(|a| {
-                        suivi.amorcer(&a);
+                        suivi.amorcer(a);
                         crate::replay::ReplayStats::default()
                     })
                 }
                 Some(suivi) => crate::replay::replay_from_amorce(&guard, debut).map(|(st, a)| {
-                    suivi.amorcer(&a);
+                    suivi.amorcer(a);
                     st
                 }),
                 None => crate::replay::replay_from(&guard, debut),
@@ -21263,7 +21318,7 @@ impl SubstrateStore {
                 || self.rafraichir_noeuds_si_pair_a_grandi(id.0))
     }
 
-    fn is_live_on_disk(&self, id: NodeId) -> bool {
+    pub(crate) fn is_live_on_disk(&self, id: NodeId) -> bool {
         if !self.est_reserve(id) {
             return false;
         }
@@ -22199,7 +22254,7 @@ impl SubstrateStore {
 
     /// Is the edge slot live (allocated, within high-water mark, not
     /// tombstoned on disk, and has the in-memory side-car)?
-    fn is_live_edge_on_disk(&self, id: EdgeId) -> bool {
+    pub(crate) fn is_live_edge_on_disk(&self, id: EdgeId) -> bool {
         if id.0 == 0 {
             return false;
         }
@@ -22681,7 +22736,11 @@ impl SubstrateStore {
 
     /// Walk the incoming edge chain of `dst`, skipping tombstoned records.
     /// Entry point: `incoming_heads[dst]`; link field: `next_to`.
-    fn walk_incoming_chain(&self, dst: NodeId, mut visit: impl FnMut(&EdgeRecord, EdgeId)) {
+    pub(crate) fn walk_incoming_chain(
+        &self,
+        dst: NodeId,
+        mut visit: impl FnMut(&EdgeRecord, EdgeId),
+    ) {
         // (2026-08-24) AUCUN POINT DE CONTROLE ICI, ET C'EST DELIBERE.
         //
         // Cette primitive est partagee entre des LECTURES (`edges_from`,
@@ -23247,7 +23306,7 @@ type IndexHasher = foldhash::fast::RandomState;
 /// Cette clé est aussi ce que hache la zone persistée (`props_eq_index`) :
 /// en changer le sens impose d'incrémenter `EQ_VERSION`.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-enum IndexValueKey {
+pub(crate) enum IndexValueKey {
     Bool(bool),
     /// Un entier — `Int64(i)`, ou le `Float64` qui lui est EXACTEMENT égal.
     Int(i64),
@@ -23263,6 +23322,22 @@ enum IndexValueKey {
     /// valeur : il fait de l'index d'une propriété la liste COMPLÈTE de ses
     /// porteurs, ce qu'exige `find_nodes_with_property`.
     Autre,
+}
+
+/// `v` est-elle entre ces bornes, au sens de `find_nodes_in_range` ? Une borne
+/// donnée qui ne s'ordonne pas n'admet rien.
+pub(crate) fn valeur_entre(
+    v: &Value,
+    min: Option<&Value>,
+    max: Option<&Value>,
+    min_inclusive: bool,
+    max_inclusive: bool,
+) -> bool {
+    let borne = |b: Option<&Value>| b.map(OrderableValue::try_from).transpose();
+    let (Ok(min), Ok(max)) = (borne(min), borne(max)) else {
+        return false;
+    };
+    valeur_dans_intervalle(v, min.as_ref(), max.as_ref(), min_inclusive, max_inclusive)
 }
 
 /// Le predicat d intervalle, UNIQUE, partage par les DEUX chemins de
@@ -23385,7 +23460,7 @@ fn est_nan_ordonnable(o: &OrderableValue) -> bool {
 /// Null n'atteint jamais le chemin GQL : `extract_property_equality` refuse
 /// de pousser `= NULL` (UNKNOWN en logique trivaluée) vers le store.
 /// L'ancien `PartialEq` strict était le quatrième dialecte de la campagne.
-fn valeurs_egales_gql(a: &Value, b: &Value) -> bool {
+pub(crate) fn valeurs_egales_gql(a: &Value, b: &Value) -> bool {
     // Court-circuit du cas dominant d'une revérification d'index : la valeur
     // lue est CELLE que l'on cherche. Deux entiers, deux booléens ou deux
     // chaînes identiques octet pour octet sont égaux pour le comparateur
@@ -23418,7 +23493,7 @@ fn valeurs_egales_gql(a: &Value, b: &Value) -> bool {
 ///   (`should_route_to_blob`) n'est jamais écrite dans les chaînes de pages
 ///   ni dans l'index : sa recherche n'est pas projetable non plus.
 /// * Tout le reste (temporels typés, Null, conteneurs…) : non projetable.
-fn index_value_key(v: &Value) -> Option<IndexValueKey> {
+pub(crate) fn index_value_key(v: &Value) -> Option<IndexValueKey> {
     use obrain_common::types::value_cmp;
     match v {
         Value::Bool(b) => Some(IndexValueKey::Bool(*b)),
@@ -23453,7 +23528,7 @@ fn cle_instant(v: &Value) -> Option<IndexValueKey> {
 /// une, le seau [`IndexValueKey::Autre`] sinon. TOUTE valeur qui passe par
 /// la maintenance d'index a donc une entrée — c'est ce qui fait de l'index
 /// d'une propriété la liste complète de ses porteurs.
-fn cle_de_rangement(v: &Value) -> IndexValueKey {
+pub(crate) fn cle_de_rangement(v: &Value) -> IndexValueKey {
     index_value_key(v).unwrap_or(IndexValueKey::Autre)
 }
 
@@ -24679,6 +24754,28 @@ impl SubstrateStore {
     }
 }
 
+impl crate::attente::Zones for SubstrateStore {
+    fn propriete_noeud(&self, id: NodeId, cle: &PropertyKey) -> Option<Value> {
+        self.get_node_property(id, cle)
+    }
+
+    fn propriete_arete(&self, id: EdgeId, cle: &PropertyKey) -> Option<Value> {
+        self.get_edge_property(id, cle)
+    }
+
+    fn etiquettes(&self, id: NodeId) -> Vec<ArcStr> {
+        self.get_node_labels(id).unwrap_or_default()
+    }
+
+    fn noeud(&self, id: NodeId) -> Option<Node> {
+        self.get_node(id)
+    }
+
+    fn arete(&self, id: EdgeId) -> Option<Edge> {
+        self.get_edge(id)
+    }
+}
+
 impl GraphStore for SubstrateStore {
     // --- Aretes inter-bases (V1) ---
 
@@ -24949,13 +25046,10 @@ impl GraphStore for SubstrateStore {
     // l'état permanent d'une base sans transactions explicites — le test se
     // réduit à `is_live_on_disk`, comme avant.
     //
-    // Les surcharges ARÊTE, elles, se réduisent toujours à la vivacité :
-    // le substrat n'a PAS de carte de VISIBILITÉ des arêtes en attente — une
-    // arête créée dans une transaction ouverte reste visible aux autres
-    // sessions. Trou connu, non mesuré par un test : le fermer commence par
-    // écrire le test (méthode campagne), pas par deviner ici.
-    // (2026-10-31) `aretes_creees_par_tx` existe, mais porte la PROPRIÉTÉ
-    // (qui peut rembobiner quoi au ROLLBACK), pas la visibilité.
+    // Les surcharges ARÊTE, elles, se réduisent toujours à la vivacité. Ce
+    // n'est pas ici qu'une session apprend ce qu'une autre n'a pas validé :
+    // c'est dans sa vue (`vue_validee.rs`, obrain#532), qui corrige aussi les
+    // propriétés, les étiquettes et les suppressions.
     // ---------------------------------------------------------------
 
     fn is_node_visible_at_epoch(&self, id: NodeId, epoch: EpochId) -> bool {
@@ -29640,6 +29734,7 @@ impl SubstrateStore {
             // LpgStore silently no-ops on missing nodes; match that contract.
             return Ok(());
         }
+        self.valider_hors_transaction(EntityKind::Node, id.0, key, Some(&value));
         // Intern the key in the property-key registry up-front so
         // `all_property_keys()` reports it regardless of which downstream
         // path takes the write (dense vec column, blob column, PropsZone
@@ -30108,6 +30203,12 @@ impl SubstrateStore {
 }
 
 impl GraphStoreMut for SubstrateStore {
+    fn vue_validee(self: Arc<Self>, lecteur: Arc<AtomicU64>) -> Option<Arc<dyn GraphStoreMut>> {
+        Some(Arc::new(crate::vue_validee::VueValidee::nouvelle(
+            self, lecteur,
+        )))
+    }
+
     fn edge_created_by_other_transaction(&self, id: EdgeId, tx: TransactionId) -> bool {
         self.aretes_creees_par_tx
             .get(&id)
@@ -30365,6 +30466,8 @@ impl GraphStoreMut for SubstrateStore {
                 self.note_mvcc_actif();
             }
         }
+        // Tout se montre d'un coup, une fois les naissances datées (obrain#532).
+        self.attentes.clore(transaction_id.0, true, self);
         // Commitées : les arêtes de la transaction ne sont plus à elle seule.
         self.aretes_creees_par_tx
             .retain(|_, proprietaire| *proprietaire != transaction_id.0);
@@ -30388,6 +30491,7 @@ impl GraphStoreMut for SubstrateStore {
     }
 
     fn discard_uncommitted_versions(&self, transaction_id: TransactionId) {
+        let _operation = self.attentes.operation();
         let _observations = ContexteObservation::entrer(self, AcheminementObservation::Annulation);
         self.rollback_transaction_properties(transaction_id);
         // ── LES CRÉATIONS DE CETTE TRANSACTION, ET SEULEMENT LES SIENNES ──
@@ -30428,6 +30532,7 @@ impl GraphStoreMut for SubstrateStore {
             self.en_attente_noeuds.remove(id);
             self.delete_node(*id);
         }
+        self.attentes.clore(transaction_id.0, false, self);
         self.reevalue_mvcc_actif();
     }
 
@@ -30440,7 +30545,13 @@ impl GraphStoreMut for SubstrateStore {
         value: Value,
         transaction_id: TransactionId,
     ) {
-        let avant = self.get_node_property(id, &PropertyKey::new(key));
+        let cle = PropertyKey::new(key);
+        let mut lu = None;
+        if transaction_id != TransactionId::SYSTEM {
+            let avant = || lu.insert(self.get_node_property(id, &cle)).clone();
+            (self.attentes).propriete_noeud(transaction_id.0, id, &cle, avant);
+        }
+        let avant = lu.unwrap_or_else(|| self.get_node_property(id, &cle));
         self.journaliser_valeur_avant(transaction_id, EntityKind::Node, id.0, key, avant.as_ref());
         self.journalise(
             transaction_id,
@@ -30463,7 +30574,13 @@ impl GraphStoreMut for SubstrateStore {
         value: Value,
         transaction_id: TransactionId,
     ) {
-        let avant = self.get_edge_property(id, &PropertyKey::new(key));
+        let cle = PropertyKey::new(key);
+        let mut lu = None;
+        if transaction_id != TransactionId::SYSTEM {
+            let avant = || lu.insert(self.get_edge_property(id, &cle)).clone();
+            (self.attentes).propriete_arete(transaction_id.0, id, &cle, avant);
+        }
+        let avant = lu.unwrap_or_else(|| self.get_edge_property(id, &cle));
         self.journaliser_valeur_avant(transaction_id, EntityKind::Edge, id.0, key, avant.as_ref());
         self.journalise(
             transaction_id,
@@ -30485,7 +30602,12 @@ impl GraphStoreMut for SubstrateStore {
     ) -> Option<Value> {
         // (obrain#164) La valeur d'avant part au WAL AVANT le retrait. Seule
         // une propriété présente en a une : retirer une absente ne change rien.
-        if let Some(present) = self.get_node_property(id, &PropertyKey::new(key)) {
+        let cle = PropertyKey::new(key);
+        if let Some(present) = self.get_node_property(id, &cle) {
+            if transaction_id != TransactionId::SYSTEM {
+                let avant = || Some(present.clone());
+                (self.attentes).propriete_noeud(transaction_id.0, id, &cle, avant);
+            }
             self.journaliser_valeur_avant(
                 transaction_id,
                 EntityKind::Node,
@@ -30515,7 +30637,12 @@ impl GraphStoreMut for SubstrateStore {
         transaction_id: TransactionId,
     ) -> Option<Value> {
         // (obrain#164) Comme `remove_node_property_versioned`.
-        if let Some(present) = self.get_edge_property(id, &PropertyKey::new(key)) {
+        let cle = PropertyKey::new(key);
+        if let Some(present) = self.get_edge_property(id, &cle) {
+            if transaction_id != TransactionId::SYSTEM {
+                let avant = || Some(present.clone());
+                (self.attentes).propriete_arete(transaction_id.0, id, &cle, avant);
+            }
             self.journaliser_valeur_avant(
                 transaction_id,
                 EntityKind::Edge,
@@ -30543,6 +30670,8 @@ impl GraphStoreMut for SubstrateStore {
         label: &str,
         transaction_id: TransactionId,
     ) -> bool {
+        let _operation = self.attentes.operation();
+        self.inscrire_etiquettes(transaction_id, node_id);
         let ajoute = self.add_label(node_id, label);
         // On ne journalise QUE si le label a reellement ete ajoute. Sinon
         // l'annulation retirerait un label que le noeud portait deja avant la
@@ -30565,6 +30694,8 @@ impl GraphStoreMut for SubstrateStore {
         label: &str,
         transaction_id: TransactionId,
     ) -> bool {
+        let _operation = self.attentes.operation();
+        self.inscrire_etiquettes(transaction_id, node_id);
         let retire = self.remove_label(node_id, label);
         if retire {
             self.journalise(
@@ -30621,6 +30752,7 @@ impl GraphStoreMut for SubstrateStore {
         node_ids: &[NodeId],
         edge_ids: &[EdgeId],
     ) {
+        let _operation = self.attentes.operation();
         // ── LA PLAGE EST UNE LISTE DE CANDIDATS, PAS UNE SENTENCE ──────────
         //
         // (2026-10-31) La session calcule `(empreinte..prochain_id)` : tout ce
@@ -30897,6 +31029,7 @@ impl GraphStoreMut for SubstrateStore {
         epoch: EpochId,
         transaction_id: TransactionId,
     ) -> NodeId {
+        let _operation = self.attentes.operation();
         let _observations = ContexteObservation::transaction(self, transaction_id);
         // L'epoque du createur prime sur l'epoque courante : une transaction
         // demarree avant un commit concurrent doit dater ses noeuds de SON
@@ -30959,6 +31092,7 @@ impl GraphStoreMut for SubstrateStore {
         epoch: EpochId,
         transaction_id: TransactionId,
     ) -> EdgeId {
+        let _operation = self.attentes.operation();
         let _observations = ContexteObservation::transaction(self, transaction_id);
         // Propriété, pas visibilité (voir le champ) : SYSTEM = auto-commit,
         // rien à rembobiner jamais. En transaction explicite, la déclaration
@@ -31048,8 +31182,12 @@ impl GraphStoreMut for SubstrateStore {
         _epoch: EpochId,
         transaction_id: TransactionId,
     ) -> bool {
+        let _operation = self.attentes.operation();
         // Les proprietes sont capturees AVANT : `delete_node` les retire de la
         // carte, et apres l'appel il n'y a plus rien a lire.
+        if transaction_id != TransactionId::SYSTEM && self.is_live_on_disk(id) {
+            (self.attentes).noeud_supprime(transaction_id.0, id, || self.get_node(id));
+        }
         let props = self.node_properties.get(&id).map(|r| r.value().clone());
         let _observations = ContexteObservation::transaction(self, transaction_id);
         let supprime = self.delete_node(id);
@@ -31173,6 +31311,10 @@ impl GraphStoreMut for SubstrateStore {
         _epoch: EpochId,
         transaction_id: TransactionId,
     ) -> bool {
+        let _operation = self.attentes.operation();
+        if transaction_id != TransactionId::SYSTEM && self.is_live_edge_on_disk(id) {
+            (self.attentes).arete_supprimee(transaction_id.0, id, || self.get_edge(id));
+        }
         let props = self.edge_properties.get(&id).map(|r| r.value().clone());
         let _observations = ContexteObservation::transaction(self, transaction_id);
         let supprimee = self.delete_edge(id);
@@ -31195,6 +31337,7 @@ impl GraphStoreMut for SubstrateStore {
             // LpgStore silently no-ops on missing edges; match that contract.
             return;
         }
+        self.valider_hors_transaction(EntityKind::Edge, id.0, key, Some(&value));
         // (MP-3b) Les arêtes n'avaient AUCUN verrou d'écriture, même local :
         // t9 perdait 47 propriétés sur 240, presque toutes des arêtes.
         let _verrou_entite = self.verrou_entite(id.0);
@@ -31316,6 +31459,7 @@ impl GraphStoreMut for SubstrateStore {
         if !self.is_live_on_disk(id) {
             return None;
         }
+        self.valider_hors_transaction(EntityKind::Node, id.0, key, None);
         // Même verrou que `set_node_property` : le retrait de la valeur et
         // celui de son entrée d'index ne se croisent pas avec une écriture.
         let _verrou_entite = self.verrou_entite(id.0);
@@ -31682,6 +31826,7 @@ impl GraphStoreMut for SubstrateStore {
         if !self.is_live_edge_on_disk(id) {
             return None;
         }
+        self.valider_hors_transaction(EntityKind::Edge, id.0, key, None);
         // (MP-3b) Même verrou d'entité que `set_edge_property`.
         let _verrou_entite = self.verrou_entite(id.0);
         // T5 : ancienne clé de groupe DISPATCH capturée avant le retrait.
@@ -49374,6 +49519,9 @@ impl SubstrateStore {
     fn creer_noeud(&self, labels: &[&str], en_vol: DeclarationEnVol) -> NodeId {
         self.refuser_mutation_en_lecture_seule("create_node");
         let id = self.allocate_node_id();
+        if let DeclarationEnVol::Transaction(tx) = en_vol {
+            self.attentes.noeud_cree(tx, id);
+        }
         let bitset = self
             .intern_labels_to_bitset(labels)
             .expect("label registry overflow (>64 labels); step 3 lifts this");
@@ -49450,6 +49598,9 @@ impl SubstrateStore {
         // single source of increment (no double-count).
         let _ = self.typed_degrees();
         let id = self.allocate_edge_id();
+        if let Some(tx) = tx_en_vol {
+            self.attentes.arete_creee(tx, id);
+        }
         let precede = tx_en_vol.map(|tx| WalPayload::TxAreteEnAttente { tx, edge_id: id.0 });
         let _rec = self.splice_edge_at_head(id, src, dst, edge_type_id, precede);
 
