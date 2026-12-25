@@ -1381,6 +1381,12 @@ impl GraphStoreMut for VueValidee {
         GraphStoreMut::merge_guard(&*self.base)
     }
 
+    fn attente_d_autrui(&self) -> Option<&dyn GraphStore> {
+        (self.base.attentes())
+            .etrangeres(self.lecteur.load(Ordering::Acquire))
+            .then_some(&*self.base as &dyn GraphStore)
+    }
+
     fn edge_created_by_other_transaction(&self, id: EdgeId, tx: TransactionId) -> bool {
         GraphStoreMut::edge_created_by_other_transaction(&*self.base, id, tx)
     }

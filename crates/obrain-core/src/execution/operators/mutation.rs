@@ -172,6 +172,49 @@ impl VerrouUnicite {
     }
 }
 
+/// (obrain#532) Refuse de relier un nœud qu'une autre transaction supprime sans
+/// avoir validé : la session le voit encore, et l'arête resterait accrochée à un
+/// mort si l'autre valide.
+pub(crate) fn refuser_un_bout_en_suppression(
+    store: &dyn GraphStoreMut,
+    bouts: &[NodeId],
+) -> Result<(), OperatorError> {
+    let Some(brut) = store.attente_d_autrui() else {
+        return Ok(());
+    };
+    for &id in bouts {
+        if brut.get_node(id).is_none() && store.get_node(id).is_some() {
+            return Err(OperatorError::WriteConflict(format!(
+                "edge endpoint {id:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// (obrain#532) Refuse de supprimer un nœud auquel une autre transaction vient de
+/// poser une arête sans l'avoir validée : la session ne voit pas cette arête.
+fn refuser_un_noeud_relie_par_autrui(
+    store: &dyn GraphStoreMut,
+    id: NodeId,
+    tx: TransactionId,
+) -> Result<(), OperatorError> {
+    use crate::graph::Direction;
+    let Some(brut) = store.attente_d_autrui() else {
+        return Ok(());
+    };
+    for sens in [Direction::Outgoing, Direction::Incoming] {
+        for (_, arete) in brut.edges_from(id, sens) {
+            if store.edge_created_by_other_transaction(arete, tx) {
+                return Err(OperatorError::WriteConflict(format!(
+                    "DELETE node {id:?}: edge {arete:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Ce qu'une mise à jour fait aux propriétés d'un nœud EXISTANT.
 pub(crate) struct MiseAJourNoeud<'a> {
     /// Le nœud mis à jour (exclu de la recherche de doublon : il n'est pas
@@ -848,6 +891,7 @@ impl Operator for CreateEdgeOperator {
                     validator.validate_edge_complete(&self.edge_type, &resolved_props)?;
                 }
 
+                refuser_un_bout_en_suppression(self.store.as_ref(), &[from_node_id, to_node_id])?;
                 // Create the edge with MVCC versioning
                 let edge_id = self.store.create_edge_versioned(
                     from_node_id,
@@ -997,6 +1041,13 @@ impl Operator for DeleteNodeOperator {
                     continue;
                 };
 
+                // Le conflit se déclare AVANT la première écriture : défaire une
+                // suppression refusée après coup toucherait à ce que l'autre écrit.
+                if let (Some(tracker), Some(tid)) = (&self.write_tracker, self.transaction_id) {
+                    tracker.record_node_write(tid, node_id)?;
+                }
+                refuser_un_noeud_relie_par_autrui(self.store.as_ref(), node_id, tx)?;
+
                 if self.detach {
                     // (V3) Refus enseignant : en transaction explicite, un
                     // noeud porteur d'aretes inter-bases ne se DETACH
@@ -1023,12 +1074,12 @@ impl Operator for DeleteNodeOperator {
                         .store
                         .edges_from(node_id, crate::graph::Direction::Incoming);
                     for (_, edge_id) in outgoing.into_iter().chain(incoming) {
-                        self.store.delete_edge_versioned(edge_id, epoch, tx);
                         if let (Some(tracker), Some(tid)) =
                             (&self.write_tracker, self.transaction_id)
                         {
                             tracker.record_edge_write(tid, edge_id)?;
                         }
+                        self.store.delete_edge_versioned(edge_id, epoch, tx);
                     }
                     // Aretes inter-bases (V1) : les SORTANTES vivent chez
                     // ce noeud — elles partent avec lui (spec paragraphe 4).
@@ -1052,11 +1103,6 @@ impl Operator for DeleteNodeOperator {
 
                 // Delete the node with MVCC versioning
                 self.store.delete_node_versioned(node_id, epoch, tx);
-
-                // Record write for conflict detection
-                if let (Some(tracker), Some(tid)) = (&self.write_tracker, self.transaction_id) {
-                    tracker.record_node_write(tid, node_id)?;
-                }
 
                 // Pass through all input columns so downstream RETURN can
                 // reference the variable (e.g., count(n) after DELETE n).
@@ -1150,13 +1196,12 @@ impl Operator for DeleteEdgeOperator {
                     continue;
                 };
 
-                // Delete the edge with MVCC versioning
-                self.store.delete_edge_versioned(edge_id, epoch, tx);
-
-                // Record write for conflict detection
+                // Le conflit se déclare avant l'écriture, comme pour un nœud.
                 if let (Some(tracker), Some(tid)) = (&self.write_tracker, self.transaction_id) {
                     tracker.record_edge_write(tid, edge_id)?;
                 }
+                // Delete the edge with MVCC versioning
+                self.store.delete_edge_versioned(edge_id, epoch, tx);
 
                 // Pass through all input columns
                 copier_la_ligne(&chunk, row, &mut builder);

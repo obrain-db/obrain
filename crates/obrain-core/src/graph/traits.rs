@@ -1205,6 +1205,20 @@ pub trait GraphStoreMut: GraphStore {
         None
     }
 
+    /// (obrain#532) Le magasin AVEC ce que d'autres transactions y ont écrit sans
+    /// l'avoir validé, ou `None` s'il n'y a rien de tel.
+    ///
+    /// Une session ne lit pas ces écritures, mais un « vérifier puis écrire » doit
+    /// en tenir compte : le nœud que `MERGE` ne trouve pas, le tuple qu'une
+    /// contrainte croit libre, une autre transaction est peut-être en train de le
+    /// poser. La réponse est un conflit d'écriture, pas un doublon.
+    ///
+    /// À demander AVANT la lecture ordinaire : ce qui est validé entre les deux
+    /// se voit alors dans la seconde.
+    fn attente_d_autrui(&self) -> Option<&dyn GraphStore> {
+        None
+    }
+
     /// Whether an edge is still pending creation by another transaction.
     fn edge_created_by_other_transaction(&self, id: EdgeId, tx: TransactionId) -> bool {
         let _ = (id, tx);

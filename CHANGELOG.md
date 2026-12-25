@@ -6,6 +6,29 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Une session ne lit que ce que les autres ont validé (#532)
+
+- **Corrigé** : `MATCH` rendait les propriétés, étiquettes, relations et
+  suppressions qu'une transaction ouverte ailleurs n'avait pas validées, même
+  si elle les annulait ensuite. Une session lit désormais ce que les autres ont
+  validé, et ses propres écritures.
+- **Change** : `MERGE`, une contrainte d'unicité, `DELETE` ou la création d'une
+  relation qui rencontre une écriture en attente reçoit un conflit d'écriture.
+  Hors transaction explicite, l'instruction est rejouée pendant une seconde au
+  plus ; dans une transaction explicite, l'erreur remonte aussitôt.
+- **Corrigé** : une valeur unique qu'une transaction ouverte libère reste prise
+  tant qu'elle n'a pas validé. La reprendre laissait un doublon si l'autre
+  annulait.
+- **Corrigé** : sur un graphe nommé d'une base sur disque, deux `MERGE` ou deux
+  créations soumises à une contrainte ne s'excluaient pas.
+- **Corrigé, substrat** : un index bâti pendant qu'une suppression était en
+  attente ne retrouvait plus le nœud après son annulation.
+- **Inchangé** : ce n'est pas un instantané. Une transaction ouverte lit ce qui
+  est validé après son début.
+- **Coût** : +1 % d'instructions sur 117 lectures du Project Orchestrator quand
+  rien n'est en attente. Une lecture qui croise une transaction ouverte ne peut
+  pas se servir des compteurs tenus, et coûte un parcours.
+
 ### Écriture partagée : une ouverture simultanée ne se bloque plus
 
 - **Corrigé, substrat** : de deux écrivains partagés qui ouvraient une base en
@@ -34,7 +57,7 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - **Coût** : une lecture unitaire d'une poignée en lecture seule coûte environ
   10 % de plus. Rien ne change pour un écrivain.
 - **Limite** : les propriétés, étiquettes et suppressions qu'une transaction
-  ouverte pose sur des entités déjà validées restent visibles (#532).
+  ouverte pose sur des entités déjà validées restent visibles (#648).
 
 ### Une requête très longue se prépare vite (#635)
 

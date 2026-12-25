@@ -8332,6 +8332,16 @@ impl SubstrateStore {
             self.node_properties.insert(id, props);
             self.noter_props_modifiees();
         }
+        // `props` n'est que la carte en memoire. Les proprietes rangees dans la
+        // zone n'y sont pas, et un index bati PENDANT la suppression (une autre
+        // session cherche cette cle) ne connait pas le noeud (obrain#532).
+        if !self.property_indexes.is_empty()
+            && let Some(noeud) = self.get_node(id)
+        {
+            for (k, v) in noeud.properties.iter() {
+                self.prop_index_insert(k, v, id);
+            }
+        }
         // Compteurs vivants, lus depuis le record — qui a survecu intact.
         let label_bitset = self
             .writer
@@ -25032,13 +25042,10 @@ impl GraphStore for SubstrateStore {
     // l'état permanent d'une base sans transactions explicites — le test se
     // réduit à `is_live_on_disk`, comme avant.
     //
-    // Les surcharges ARÊTE, elles, se réduisent toujours à la vivacité :
-    // le substrat n'a PAS de carte de VISIBILITÉ des arêtes en attente — une
-    // arête créée dans une transaction ouverte reste visible aux autres
-    // sessions. Trou connu, non mesuré par un test : le fermer commence par
-    // écrire le test (méthode campagne), pas par deviner ici.
-    // (2026-10-31) `aretes_creees_par_tx` existe, mais porte la PROPRIÉTÉ
-    // (qui peut rembobiner quoi au ROLLBACK), pas la visibilité.
+    // Les surcharges ARÊTE, elles, se réduisent toujours à la vivacité. Ce
+    // n'est pas ici qu'une session apprend ce qu'une autre n'a pas validé :
+    // c'est dans sa vue (`vue_validee.rs`, obrain#532), qui corrige aussi les
+    // propriétés, les étiquettes et les suppressions.
     // ---------------------------------------------------------------
 
     fn is_node_visible_at_epoch(&self, id: NodeId, epoch: EpochId) -> bool {

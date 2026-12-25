@@ -131,7 +131,11 @@ fn matrice(preparer: impl Fn(&ObrainDB)) {
             for q in *ecriture {
                 temoin.session().execute_cypher(q).unwrap();
             }
-            let (avant, apres) = (lire(&db.session()), lire(&temoin.session()));
+            // Lu sur une autre base : ici, la PREMIÈRE lecture — celle qui bâtit les index —
+            // se fait pendant que l'écriture est en attente.
+            let intacte = base();
+            preparer(&intacte);
+            let (avant, apres) = (lire(&intacte.session()), lire(&temoin.session()));
 
             let mut plus_ancienne = db.session();
             plus_ancienne.begin_transaction().unwrap();

@@ -2294,6 +2294,7 @@ impl ConstraintValidator for CatalogConstraintValidator {
                         // every language-equal carrier, and scans the label
                         // otherwise (a uniqueness check that misses a carrier
                         // accepts a duplicate).
+                        let autrui = store.attente_d_autrui();
                         let existing = store.find_nodes_by_properties_for_label(label, &conditions);
                         for node_id in existing {
                             // A node being updated is not its own duplicate.
@@ -2311,6 +2312,25 @@ impl ConstraintValidator for CatalogConstraintValidator {
                                     tuple.join(", "),
                                     node_id.0
                                 )));
+                            }
+                        }
+                        // Le tuple est libre pour cette session, mais une autre
+                        // transaction est en train de le poser (obrain#532) : elle
+                        // peut encore l'annuler, c'est donc un conflit, que la
+                        // validation automatique rejoue, et non une violation.
+                        if let Some(brut) = autrui {
+                            for node_id in
+                                brut.find_nodes_by_properties_for_label(label, &conditions)
+                            {
+                                if exclude != Some(node_id)
+                                    && brut.node_has_label(node_id, label) == Some(true)
+                                {
+                                    return Err(OperatorError::WriteConflict(format!(
+                                        "UNIQUE {} on :{label}: node {}",
+                                        props.join(", "),
+                                        node_id.0
+                                    )));
+                                }
                             }
                         }
                     }

@@ -168,7 +168,7 @@ impl MergeOperator {
         // base agent), deux MERGE successifs pouvaient cibler deux noeuds
         // DIFFERENTS. La regle min-NodeId est stable, converge, et c'est
         // la meme que la resolution de course post-creation ci-dessous.
-        self.porteurs_du_motif(resolved_match_props)
+        self.porteurs_du_motif(self.store.as_ref(), resolved_match_props)
             .into_iter()
             .min()
     }
@@ -191,24 +191,28 @@ impl MergeOperator {
     /// tous ses nœuds, et un import de 8 000 lignes prenait plus d'une minute (obrain#585).
     /// La recherche est celle d'une contrainte d'unicité : complète, bornée à l'étiquette, et
     /// par la propriété qui désigne le moins de nœuds.
-    fn porteurs_du_motif(&self, resolved_match_props: &[(String, Value)]) -> Vec<NodeId> {
+    fn porteurs_du_motif(
+        &self,
+        store: &dyn GraphStore,
+        resolved_match_props: &[(String, Value)],
+    ) -> Vec<NodeId> {
         let indexable = |(cle, _): &(String, Value)| {
-            self.store.has_property_index(cle) || self.store.peut_indexer_propriete(cle)
+            store.has_property_index(cle) || store.peut_indexer_propriete(cle)
         };
         let candidates: Vec<NodeId> = match self.config.labels.first() {
             Some(label) if resolved_match_props.iter().any(indexable) => {
                 let conditions: Vec<(&str, Value)> = (resolved_match_props.iter())
                     .map(|(cle, valeur)| (cle.as_str(), valeur.clone()))
                     .collect();
-                (self.store).find_nodes_by_properties_for_label(label, &conditions)
+                store.find_nodes_by_properties_for_label(label, &conditions)
             }
-            Some(label) => self.store.nodes_by_label(label),
+            Some(label) => store.nodes_by_label(label),
             // Sans étiquette, rien ne borne la recherche : un index déjà bâti, ou tout.
             None => {
-                let indexee = |(cle, _): &&(String, Value)| self.store.has_property_index(cle);
+                let indexee = |(cle, _): &&(String, Value)| store.has_property_index(cle);
                 match resolved_match_props.iter().find(indexee) {
-                    Some((cle, valeur)) => self.store.find_nodes_by_property(cle, valeur),
-                    None => self.store.node_ids(),
+                    Some((cle, valeur)) => store.find_nodes_by_property(cle, valeur),
+                    None => store.node_ids(),
                 }
             }
         };
@@ -216,7 +220,7 @@ impl MergeOperator {
         CANDIDATS.with(|c| c.set(c.get() + candidates.len() as u64));
         let mut porteurs = Vec::new();
         for node_id in candidates {
-            if let Some(node) = self.store.get_node(node_id) {
+            if let Some(node) = store.get_node(node_id) {
                 let has_all_labels = self.config.labels.iter().all(|label| node.has_label(label));
                 if !has_all_labels {
                     continue;
@@ -249,6 +253,26 @@ impl MergeOperator {
             }
         }
         porteurs
+    }
+
+    /// Une autre transaction, pas encore validée, porte-t-elle déjà ce motif ?
+    /// `MERGE` ne peut ni la rejoindre (elle peut être annulée) ni créer à côté (ce
+    /// serait un doublon) : c'est un conflit, que la validation automatique rejoue.
+    fn refuser_le_motif_d_autrui(
+        &self,
+        autrui: Option<&dyn GraphStore>,
+        resolved_match_props: &[(String, Value)],
+        connus: &[NodeId],
+    ) -> Result<(), super::OperatorError> {
+        let Some(brut) = autrui else { return Ok(()) };
+        for id in self.porteurs_du_motif(brut, resolved_match_props) {
+            if !connus.contains(&id) {
+                return Err(super::OperatorError::WriteConflict(format!(
+                    "MERGE node {id:?}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Creates a new node with the specified labels and resolved properties.
@@ -326,6 +350,7 @@ impl MergeOperator {
         let resolved_match =
             PropertySource::resolve_all(&self.config.match_properties, chunk, row, store_ref)?;
 
+        let autrui = self.store.attente_d_autrui();
         if let Some(existing_id) = self.find_matching_node(&resolved_match) {
             let resolved_on_match = PropertySource::resolve_action(
                 &self.config.on_match_properties,
@@ -336,6 +361,7 @@ impl MergeOperator {
             self.apply_on_match(existing_id, &resolved_on_match)?;
             Ok((existing_id, false))
         } else {
+            self.refuser_le_motif_d_autrui(autrui, &resolved_match, &[])?;
             let resolved_on_create = PropertySource::resolve_action(
                 &self.config.on_create_properties,
                 chunk,
@@ -363,11 +389,9 @@ impl MergeOperator {
             // NB : CREATE explicite reste PERMISSIF — deux CREATE du meme
             // id posent deux noeuds, c'est l'outil imperatif ; seule la
             // garantie MERGE est renforcee (nomme dans la doc du module).
-            let survivant = self
-                .porteurs_du_motif(&resolved_match)
-                .into_iter()
-                .min()
-                .unwrap_or(cree);
+            let autrui = self.store.attente_d_autrui();
+            let porteurs = self.porteurs_du_motif(store_ref, &resolved_match);
+            let survivant = porteurs.iter().copied().min().unwrap_or(cree);
             if survivant != cree {
                 if let Some(tid) = self.transaction_id {
                     self.store.delete_node_versioned(
@@ -388,6 +412,7 @@ impl MergeOperator {
                 self.apply_on_match(survivant, &resolved_on_match)?;
                 return Ok((survivant, false));
             }
+            self.refuser_le_motif_d_autrui(autrui, &resolved_match, &porteurs)?;
             Ok((cree, true))
         }
     }
@@ -676,6 +701,7 @@ impl MergeRelationshipOperator {
     /// Tries to find a matching relationship between source and target.
     fn find_matching_edge(
         &self,
+        store: &dyn GraphStore,
         src: NodeId,
         dst: NodeId,
         resolved_match_props: &[(String, Value)],
@@ -691,12 +717,12 @@ impl MergeRelationshipOperator {
             (true, true) => &[Direction::Incoming, Direction::Outgoing],
         };
         let entre_les_deux = sens.iter().flat_map(|&sens| {
-            (self.store.edges_from(depuis, sens).into_iter())
+            (store.edges_from(depuis, sens).into_iter())
                 .filter(|&(voisin, _)| voisin == vers)
                 .map(|(_, edge_id)| edge_id)
         });
         for edge_id in entre_les_deux {
-            if let Some(edge) = self.store.get_edge(edge_id) {
+            if let Some(edge) = store.get_edge(edge_id) {
                 if edge.edge_type.as_str() != self.config.edge_type {
                     continue;
                 }
@@ -745,6 +771,7 @@ impl MergeRelationshipOperator {
             let epoch = self
                 .viewing_epoch
                 .unwrap_or_else(|| self.store.current_epoch());
+            super::mutation::refuser_un_bout_en_suppression(self.store.as_ref(), &[src, dst])?;
             let id = self
                 .store
                 .create_edge_versioned(src, dst, &self.config.edge_type, epoch, tx);
@@ -847,8 +874,9 @@ impl Operator for MergeRelationshipOperator {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                 });
+                let autrui = self.store.attente_d_autrui();
                 let (edge_id, created) = if let Some(existing) =
-                    self.find_matching_edge(src_val, dst_val, &resolved_match)
+                    self.find_matching_edge(store_ref, src_val, dst_val, &resolved_match)
                 {
                     let resolved_on_match = PropertySource::resolve_action(
                         &self.config.on_match_properties,
@@ -859,6 +887,12 @@ impl Operator for MergeRelationshipOperator {
                     self.apply_on_match_edge(existing, &resolved_on_match)?;
                     (existing, false)
                 } else {
+                    // La même arête, posée par une transaction qui n'a pas validé.
+                    if let Some(id) = autrui.and_then(|brut| {
+                        self.find_matching_edge(brut, src_val, dst_val, &resolved_match)
+                    }) {
+                        return Err(OperatorError::WriteConflict(format!("MERGE edge {id:?}")));
+                    }
                     let resolved_on_create = PropertySource::resolve_action(
                         &self.config.on_create_properties,
                         &chunk,

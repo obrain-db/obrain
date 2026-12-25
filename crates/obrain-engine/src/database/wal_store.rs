@@ -61,12 +61,15 @@ impl WalGraphStore {
         graph_name: String,
         wal_graph_context: Arc<parking_lot::Mutex<Option<String>>>,
     ) -> Self {
+        // Cette enveloppe est refaite à chaque instruction : un verrou neuf
+        // n'exclurait personne. Celui du magasin survit à l'enveloppe.
+        let merge_lock = (inner.merge_guard()).unwrap_or_default();
         Self {
             inner,
             wal,
             graph_name: Some(graph_name),
             wal_graph_context,
-            merge_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            merge_lock,
         }
     }
 
@@ -489,6 +492,10 @@ impl GraphStoreMut for WalGraphStore {
 
     fn merge_guard(&self) -> Option<std::sync::Arc<std::sync::Mutex<()>>> {
         Some(self.merge_lock.clone())
+    }
+
+    fn attente_d_autrui(&self) -> Option<&dyn GraphStore> {
+        self.inner.attente_d_autrui()
     }
 
     fn edge_created_by_other_transaction(&self, id: EdgeId, tx: TransactionId) -> bool {
