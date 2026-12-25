@@ -17,17 +17,19 @@ use obrain_engine::{Config, GraphModel, ObrainDB};
 fn mille_triplets_sparql() {
     const N: usize = 1_000;
     let db = ObrainDB::with_config(Config::in_memory().with_graph_model(GraphModel::Rdf)).unwrap();
-    let triplets: String = (0..N)
+    let triplets = (0..N)
         .map(|i| format!("<http://e/a> <http://e/p{i}> \"{i}\" . "))
-        .collect();
+        .collect::<Vec<_>>()
+        .concat();
     let s = db.session();
     s.execute_sparql(&format!(
         "INSERT DATA {{ {triplets} <http://e/b> <http://e/p0> \"0\" . }}"
     ))
     .unwrap();
-    let motif: String = (0..N)
+    let motif = (0..N)
         .map(|i| format!("?x <http://e/p{i}> ?v{i} . "))
-        .collect();
+        .collect::<Vec<_>>()
+        .concat();
     let r = s
         .execute_sparql(&format!(
             "SELECT ?x ?v0 ?v{d} ?rien WHERE {{ {motif} OPTIONAL {{ ?x <http://e/rien> ?rien }} \
