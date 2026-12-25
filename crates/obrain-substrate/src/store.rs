@@ -39097,8 +39097,9 @@ mod tests {
             let a = s.create_node(&["A"]);
             let b = s.create_node(&["B"]);
             let c = s.create_node(&["C"]);
-            s.create_edge(a, b, "R");
-            s.create_edge(c, b, "R");
+            for src in [a, c, a] {
+                s.create_edge(src, b, "R");
+            }
             cible = b;
             s.flush().unwrap();
             // Base saine : la chaîne rend ce que le balayage compte.
@@ -39107,31 +39108,29 @@ mod tests {
                 "chaîne entrante saine ⇒ capacité constatée"
             );
         }
-        // ── ON CASSE LA CHAÎNE ENTRANTE DE `cible` ──────────────────────────
-        // Sa tête perd son maillon suivant : la marche s'arrête après une arête
-        // là où le balayage en compte deux.
-        {
+        // Rouvre, réécrit des `next_to`, rouvre : instance NEUVE, le verdict est
+        // mémorisé par instance.
+        let recoudre = |suivantes: &[(u64, u64)]| {
             let s = SubstrateStore::open(&root).unwrap();
-            let tete = s
-                .incoming_heads()
-                .principale(cible)
-                .expect("une tête entrante existe");
-            let mut rec = s.writer.read_edge(tete.0).unwrap().unwrap();
-            rec.next_to = U48::ZERO;
-            s.writer.update_edge(tete.0, rec).unwrap();
+            for (id, suivante) in suivantes {
+                let mut rec = s.writer.read_edge(*id).unwrap().unwrap();
+                rec.next_to = SubstrateStore::edge_slot_to_offset(EdgeId(*suivante));
+                s.writer.update_edge(*id, rec).unwrap();
+            }
             s.flush().unwrap();
-        }
-        // Instance NEUVE : le verdict est recalculé (il est mémorisé par instance).
-        let apres = SubstrateStore::open(&root).unwrap();
-        let mut par_chaine = 0usize;
-        apres.walk_incoming_chain(cible, |_, _| par_chaine += 1);
+            drop(s);
+            let s = SubstrateStore::open(&root).unwrap();
+            let mut par_chaine = 0usize;
+            s.walk_incoming_chain(cible, |_, _| par_chaine += 1);
+            (par_chaine, s.has_backward_adjacency())
+        };
+        // Un maillon coupé fait un départ de plus : rien n'est perdu (obrain#655).
+        assert_eq!(recoudre(&[(3, 0)]), (3, true), "chaîne coupée");
+        // Deux relations qui se désignent l'une l'autre n'ont pas de départ.
         assert_eq!(
-            par_chaine, 1,
-            "la chaîne cassée rend une seule arête sur les deux comptées"
-        );
-        assert!(
-            !apres.has_backward_adjacency(),
-            "chaîne cassée ⇒ capacité NON constatée : le planificateur doit se replier"
+            recoudre(&[(1, 2)]),
+            (1, false),
+            "boucle hors d'atteinte ⇒ capacité NON constatée : le planificateur doit se replier"
         );
     }
 
