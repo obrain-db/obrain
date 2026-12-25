@@ -2279,6 +2279,33 @@ impl WalWriter {
         self.registre.get().is_some_and(Option::is_some)
     }
 
+    /// Notre emplacement au registre partagé, pris au besoin.
+    fn emplacement(&self) -> Option<(&RegistreAppend, Option<usize>)> {
+        let reg = self.registre(&mut self.inner.lock())?;
+        let i = self.emplacement_registre.load(Ordering::Acquire);
+        Some((reg, (i != usize::MAX).then_some(i)))
+    }
+
+    /// Ce que tous les écrivains ont publié : (génération, fin).
+    pub(crate) fn publie(&self) -> Option<(u64, u64)> {
+        let (reg, _) = self.emplacement()?;
+        let generation = reg.generation().load(Ordering::Acquire);
+        Some((generation, reg.fin_publiee().load(Ordering::Acquire)))
+    }
+
+    /// Un autre écrivain vivant a-t-il fini son rejeu ? Voir
+    /// [`RegistreAppend::un_autre_a_rejoue`].
+    pub(crate) fn un_autre_a_rejoue(&self) -> bool {
+        self.emplacement()
+            .is_some_and(|(reg, moi)| reg.un_autre_a_rejoue(moi))
+    }
+
+    pub(crate) fn annoncer_rejoue(&self) {
+        if let Some((reg, Some(moi))) = self.emplacement() {
+            reg.annoncer_rejoue(moi);
+        }
+    }
+
     /// Reprises du CAS de réservation (contention entre écrivains). Coût : quelques
     /// nanosecondes, AUCUN appel système — l'ancien chemin payait deux `statx` par
     /// record partagé.

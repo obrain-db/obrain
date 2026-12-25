@@ -362,23 +362,23 @@ pub(crate) fn verrouiller_fichier(_fichier: &File, _exclusif: bool) -> std::io::
 ///
 /// Coût : nul quand le WAL n'a rien à rejouer (l'appelant ne le prend pas).
 /// Répertoires dont CE processus tient déjà le verrou de rejeu.
-fn rejeu_tenus() -> &'static std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>> {
-    static TENUS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
-    > = std::sync::OnceLock::new();
-    TENUS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+///
+/// Avec le fil qui le tient : lui seul y rentre à nouveau. Un autre fil qui ouvre la
+/// même base attend, comme le ferait un autre processus.
+type RejeuTenus = std::collections::HashMap<std::path::PathBuf, std::thread::ThreadId>;
+
+fn rejeu_tenus() -> &'static std::sync::Mutex<RejeuTenus> {
+    static TENUS: std::sync::OnceLock<std::sync::Mutex<RejeuTenus>> = std::sync::OnceLock::new();
+    TENUS.get_or_init(Default::default)
 }
 
 pub(crate) fn verrou_rejeu_bloquant(repertoire: &Path) -> std::io::Result<VerrouRejeu> {
     let tenus = rejeu_tenus();
 
     let cle = std::fs::canonicalize(repertoire).unwrap_or_else(|_| repertoire.to_path_buf());
-    // Le registre est tenu PENDANT la prise du verrou : `flock` n'est pas
-    // réentrant entre descripteurs d'un même processus, donc deux threads qui
-    // passeraient ensemble le test d'appartenance se bloqueraient l'un l'autre.
-    let mut pris = tenus.lock().unwrap_or_else(|e| e.into_inner());
-    if pris.contains(&cle) {
-        // Déjà tenu par CE processus : le rejeu est de toute façon le sien.
+    let moi = std::thread::current().id();
+    if tenus.lock().unwrap_or_else(|e| e.into_inner()).get(&cle) == Some(&moi) {
+        // `flock` n'est pas réentrant entre descripteurs d'un même processus.
         return Ok(VerrouRejeu { fichier: None, cle });
     }
     let chemin = repertoire.join(zone::REJEU_LOCK);
@@ -389,7 +389,7 @@ pub(crate) fn verrou_rejeu_bloquant(repertoire: &Path) -> std::io::Result<Verrou
         .truncate(false)
         .open(&chemin)?;
     verrouiller_bloquant_exclusif(&fichier)?;
-    pris.insert(cle.clone());
+    (tenus.lock().unwrap_or_else(|e| e.into_inner())).insert(cle.clone(), moi);
     Ok(VerrouRejeu {
         fichier: Some(fichier),
         cle,
@@ -406,10 +406,11 @@ pub(crate) struct VerrouRejeu {
 impl Drop for VerrouRejeu {
     fn drop(&mut self) {
         if let Some(fichier) = self.fichier.take() {
-            drop(fichier); // relâche le flock
+            // La clé d'abord : le suivant l'inscrit dès que le `flock` tombe.
             if let Ok(mut pris) = rejeu_tenus().lock() {
                 pris.remove(&self.cle);
             }
+            drop(fichier); // relâche le flock
         }
     }
 }

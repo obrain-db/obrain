@@ -26,6 +26,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use obrain_common::types::{EdgeId, NodeId, PropertyKey, TransactionId};
 use obrain_common::utils::hash::FxHashMap;
@@ -56,7 +57,14 @@ pub(crate) struct SuiviPairs {
     /// Un lecteur tait déjà les créations en attente (`suivi_lecteur`).
     creations: bool,
     ouvertes: Mutex<FxHashMap<u64, Ouverte>>,
+    /// Un pair a changé des nœuds ou des relations depuis que les compteurs de ce
+    /// processus ont été faits : l'instant où sa dernière trame a été lue.
+    derange: Mutex<Option<Instant>>,
 }
+
+/// Hors transaction, la trame précède l'écriture de la zone sans que rien n'annonce la
+/// fin : un décompte attend que la dernière lue soit posée.
+const POSE: Duration = Duration::from_millis(20);
 
 impl SuiviPairs {
     pub(crate) fn nouveau(wal: PathBuf, borne: &std::path::Path, creations: bool) -> Self {
@@ -65,11 +73,42 @@ impl SuiviPairs {
             seul: Mutex::new(()),
             creations,
             ouvertes: Mutex::default(),
+            // Des pairs ont pu écrire pendant l'ouverture.
+            derange: Mutex::new(Some(Instant::now())),
         }
     }
 
     pub(crate) fn curseur(&self) -> Arc<CurseurWal> {
         Arc::clone(&self.curseur)
+    }
+
+    pub(crate) fn comptes_a_jour(&self) -> bool {
+        self.derange.lock().is_none()
+    }
+
+    pub(crate) fn comptes_perimes(&self) {
+        *self.derange.lock() = Some(Instant::now());
+    }
+
+    /// Les compteurs viennent d'être faits et personne d'autre n'écrivait.
+    pub(crate) fn comptes_faits(&self) {
+        *self.derange.lock() = None;
+    }
+
+    /// À appeler avant de recompter : ce qui arrive pendant le décompte le périme.
+    /// `false` : trop tôt.
+    pub(crate) fn recompter_commence(&self) -> bool {
+        let mut derange = self.derange.lock();
+        let pret = derange.is_none_or(|quand| quand.elapsed() >= POSE);
+        if pret {
+            *derange = None;
+        }
+        pret
+    }
+
+    /// Voir [`CurseurWal::segment_neuf`].
+    pub(crate) fn segment_neuf(&self) {
+        self.curseur.segment_neuf();
     }
 
     /// Le processus qui tenait cette transaction est-il mort ?
@@ -94,6 +133,7 @@ impl SuiviPairs {
             self.ouvertes.lock().clear();
             // Ce que portait la fin de l'ancien segment n'a peut-être pas été lu.
             store.oublier_les_index_batis();
+            self.comptes_perimes();
         }
         for trame in suite.lecteur.iter_from(0) {
             let Ok((rec, _, _)) = trame else { break };
@@ -112,6 +152,14 @@ impl SuiviPairs {
             quoi(self.ouvertes.lock().entry(tx).or_default());
         };
         match &trame {
+            WalPayload::NodeInsert { .. }
+            | WalPayload::NodeInsertV3 { .. }
+            | WalPayload::NodeUpdate { .. }
+            | WalPayload::NodeUpdateV3 { .. }
+            | WalPayload::NodeDelete { .. }
+            | WalPayload::EdgeInsert { .. }
+            | WalPayload::EdgeUpdate { .. }
+            | WalPayload::EdgeDelete { .. } => self.comptes_perimes(),
             WalPayload::TxPairDebut { tx, auteur } => {
                 noter(*tx, &|o| o.auteur = Some(*auteur));
             }

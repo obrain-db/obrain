@@ -455,6 +455,13 @@ impl CurseurWal {
         self.fin_vue.store(fin, Ordering::Release);
     }
 
+    /// Le segment lu jusqu'au bout vient d'être tronqué.
+    pub(crate) fn segment_neuf(&self) {
+        if let Some(r) = self.registre.get() {
+            self.avancer(Self::generation(r), 0);
+        }
+    }
+
     /// Ce processus vient d'écrire `[debut, fin)` : rien à y apprendre. Sans effet si
     /// un pair a écrit entre-temps, tout sera relu dans l'ordre.
     pub(crate) fn passer_les_notres(&self, debut: u64, fin: u64) {

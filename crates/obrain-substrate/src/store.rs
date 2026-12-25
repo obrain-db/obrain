@@ -243,7 +243,17 @@ pub(crate) const RICCI_VERSION_FILENAME: &str = "substrate.ricci.version";
 /// pas prouver qu'il est vide, et le refus est le côté sûr.
 pub(crate) fn premier_sidecar_herite_non_vide(dir: &Path) -> Option<&'static str> {
     type EntreesExtedges = (u32, Vec<(u64, u64, String, Option<String>, String, String)>);
+    // Migration achevée et pas de sidecar d'arêtes : `load_properties` ignore
+    // `substrate.props`, périmé. Il n'y a rien à perdre à l'ignorer ici aussi : une
+    // base v2 en portait un, rempli par les écritures faites sous un index
+    // (obrain#660).
+    let achevee = std::fs::metadata(dir.join(PROPS_V2_MIGRATION_ACHEVEE_FILENAME))
+        .is_ok_and(|m| m.len() > 0)
+        && !dir.join(EDGE_PROPS_FILENAME).exists();
     for nom in [PROPS_FILENAME, EDGE_PROPS_FILENAME, EXTEDGES_FILENAME] {
+        if achevee && nom == PROPS_FILENAME {
+            continue;
+        }
         let octets = match std::fs::read(dir.join(nom)) {
             Ok(o) => o,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -8746,14 +8756,41 @@ impl SubstrateStore {
         !tenue.is_empty()
     }
 
-    /// Les compteurs tenus en mémoire ignorent ce que font les pairs.
-    pub(crate) fn compteurs_sans_les_pairs(&self) -> bool {
-        self.ecriture_partagee
+    /// Les compteurs tenus en mémoire disent-ils les zones ? Ceux d'un écrivain partagé
+    /// ne suivent que son processus : ils se refont une fois que les pairs se taisent.
+    /// L'appelant tient `Attentes::repos`.
+    pub(crate) fn comptes_utilisables(&self) -> bool {
+        let Some(pairs) = self.pairs.as_ref().filter(|_| self.ecriture_partagee) else {
+            return true;
+        };
+        self.suivre_les_pairs();
+        if pairs.comptes_a_jour() {
+            return true;
+        }
+        if self.attentes.a_des_pairs() || !pairs.recompter_commence() {
+            return false;
+        }
+        if let Err(e) = self.rebuild_counts_only() {
+            tracing::warn!(erreur = ?e, "compteurs non refaits");
+            pairs.comptes_perimes();
+        }
+        // Un pair a pu écrire pendant le décompte.
+        self.suivre_les_pairs();
+        pairs.comptes_a_jour()
     }
 
-    /// Lecture seule : les comptes sont-ils ceux des zones telles que lues ?
+    /// Depuis [`Self::comptes_utilisables`], rien n'a-t-il dérangé les compteurs ?
     pub(crate) fn comptes_stables(&self) -> bool {
+        if self.ecriture_partagee {
+            self.suivre_les_pairs();
+            return (self.pairs.as_ref())
+                .is_none_or(crate::suivi_pairs::SuiviPairs::comptes_a_jour);
+        }
         (self.writer.suivi()).is_none_or(|suivi| !suivi.comptes_perimes())
+    }
+
+    pub(crate) fn en_ecriture_partagee(&self) -> bool {
+        self.ecriture_partagee
     }
 
     /// Écriture partagée : cette transaction est à annoncer, puis à clore, aux pairs
@@ -11930,9 +11967,10 @@ impl SubstrateStore {
             // JAMAIS en lecture seule : une ouverture RO ne doit pas écrire un
             // octet dans la base — le verrou crée un fichier, ce que
             // `lecture_seule_kill9_blob_vecteur` vérifie à l'empreinte près.
-            if taille_wal > debut && !lecture_seule {
-                // Il y a quelque chose à rejouer : on sérialise avec les pairs
-                // qui rejouent la même base. Rien à rejouer => aucun verrou.
+            // Un écrivain partagé le prend même sans rien à rejouer : un pair qui
+            // rejoue, lui, ne doit pas le voir écrire (obrain#648).
+            if (taille_wal > debut || ecriture_partagee) && !lecture_seule {
+                // On sérialise avec les pairs qui rejouent la même base.
                 let racine = guard
                     .wal_path()
                     .parent()
@@ -11954,6 +11992,12 @@ impl SubstrateStore {
                     suivi.amorcer(a);
                     st
                 }),
+                // (obrain#648) Rejouer sous un écrivain vivant remet les zones qu'il
+                // projette dans un état PASSÉ, le temps de rattraper le présent : il
+                // chaîne alors ses relations sur ce passé, et en perd.
+                None if ecriture_partagee && store.writer.wal().un_autre_a_rejoue() => {
+                    Ok(crate::replay::ReplayStats::default())
+                }
                 None => crate::replay::replay_from(&guard, debut),
             };
             match rejeu {
@@ -12494,6 +12538,13 @@ impl SubstrateStore {
         }
         // Le verrou de rejeu couvre exactement « rejouer puis recompter » : il
         // tombe ici, une fois les compteurs confrontés aux zones.
+        // Seul à écrire ici : ce que le WAL portait alors.
+        let mut seul_jusqu_a = None;
+        if ecriture_partagee {
+            let wal = store.writer.wal();
+            wal.annoncer_rejoue();
+            seul_jusqu_a = (!wal.un_autre_a_rejoue()).then(|| wal.publie()).flatten();
+        }
         drop(verrou_rejeu);
 
         // ── (2026-09-12) LE STORE A-T-IL ENCORE DES ENREGISTREMENTS ? ──────
@@ -12842,13 +12893,11 @@ impl SubstrateStore {
         // Restaurer APRÈS le flush donnerait l'inverse : la restauration
         // resterait dans la fenêtre du prochain rejeu.
         store.annuler_proprietes_en_vol();
-        if store.ecriture_partagee {
+        if let Some(pairs) = &store.pairs {
             store.suivre_les_pairs();
-            (store.attentes).compter_a_l_ouverture(&store, || {
-                if let Err(e) = store.rebuild_counts_only() {
-                    tracing::warn!(erreur = ?e, "compteurs non refaits à l'ouverture");
-                }
-            });
+            if seul_jusqu_a.is_some() && seul_jusqu_a == store.writer.wal().publie() {
+                pairs.comptes_faits();
+            }
         }
 
         // T17j T3 (obrain#167) — the deferred v5→v6 auto-flush, now that the
@@ -14476,7 +14525,13 @@ impl SubstrateStore {
         let generation = self.generation_pour_etendues();
         let stats = match self.writer.sous_exclusion_ecritures(|| {
             let mut guard = substrate.lock();
+            // Tout le segment est lu : après la troncature, le suivi des pairs reprend
+            // au début du neuf, sans croire avoir manqué quelque chose.
+            let pairs_lus = self.pairs.as_ref().filter(|p| p.a_jour());
             let stats = crate::checkpoint::checkpoint_sous_election(&mut guard, &wal, &election)?;
+            if let Some(pairs) = pairs_lus {
+                pairs.segment_neuf();
+            }
             // Le segment a changé même si la publication du reçu échoue.
             self.borne_fenetre_rejeu.store(0, Ordering::Release);
             // La troncature vient de changer de segment. Le checkpoint a
@@ -24899,17 +24954,22 @@ impl SubstrateStore {
         {
             return Some(v);
         }
+        self.valeur_scalaire_de_noeud(id, &cle)
+    }
+
+    /// La valeur de la chaîne v2, à défaut de la carte. Sans les colonnes.
+    fn valeur_scalaire_de_noeud(&self, id: NodeId, cle: &PropertyKey) -> Option<Value> {
         // `lookup_node_property_v2` prend `props_zone` et le relâche avant de
         // rendre ; la DashMap n'est touchée qu'ensuite, jamais par-dessus.
         // C'est l'ordre inverse qui avait interbloqué index et PropsZone
         // (`2cbf1668`), et rien ici ne le rouvre.
-        match self.lookup_node_property_v2(id, key) {
-            // Some(None) = tombstone déjà posé : il n'y a plus rien à effacer.
+        match self.lookup_node_property_v2(id, cle.as_str()) {
+            // Some(None) = tombstone déjà posé.
             Some(v) => v,
             None => self
                 .node_properties
                 .get(&id)
-                .and_then(|e| e.get(&cle).cloned()),
+                .and_then(|e| e.get(cle).cloned()),
         }
     }
 
@@ -25236,32 +25296,6 @@ impl crate::attente::Zones for SubstrateStore {
 
     fn arete(&self, id: EdgeId) -> Option<Edge> {
         self.get_edge(id)
-    }
-
-    fn recompter_noeud(&self, id: NodeId, avant: Option<Node>) {
-        for (noeud, delta) in [(avant, -1i64), (self.get_node(id), 1)] {
-            let Some(noeud) = noeud else { continue };
-            let labels = self.labels.read();
-            let masque = (noeud.labels.iter())
-                .filter_map(|l| labels.bit_for(l))
-                .fold(0u64, |m, bit| m | 1 << bit);
-            drop(labels);
-            self.total_live_nodes
-                .fetch_add(delta as u64, Ordering::Relaxed);
-            self.incr_label_counts(masque, delta);
-            self.incr_first_label_count(masque, delta);
-        }
-    }
-
-    fn recompter_arete(&self, id: EdgeId, avant: Option<Edge>) {
-        for (arete, delta) in [(avant, -1i64), (self.get_edge(id), 1)] {
-            let type_id = arete.and_then(|a| self.edge_types.read().id_for(&a.edge_type));
-            if let Some(type_id) = type_id {
-                self.total_live_edges
-                    .fetch_add(delta as u64, Ordering::Relaxed);
-                self.incr_edge_type_count(type_id, delta);
-            }
-        }
     }
 }
 
@@ -30423,6 +30457,16 @@ impl SubstrateStore {
         if index_tenu_pour_cle {
             self.prop_index_insert(&pkey, &value, id);
         }
+        // La carte n'est qu'un repli dès que la zone v2 fait foi. L'ancienne valeur,
+        // que l'index doit perdre, se lit alors dans la chaîne, et seulement si un
+        // index de cette clé existe.
+        let carte_en_repli =
+            self.props_zone.is_some() && !self.dashmap_noeuds_hydratee.load(Ordering::Acquire);
+        let prev_v2 = if carte_en_repli && index_tenu_pour_cle {
+            self.valeur_scalaire_de_noeud(id, &pkey)
+        } else {
+            None
+        };
         #[cfg(test)]
         AVANT_ECRITURE_VALEUR.with(|h| {
             if let Some(f) = h.borrow().as_ref() {
@@ -30563,13 +30607,7 @@ impl SubstrateStore {
         //
         // CORRECTS SANS ECRITURE, et pourquoi :
         //   · `delete_node` / `delete_edge` purgent l index enregistre depuis
-        //     ce qu ils retirent de la carte. Or `set_node_property` ECRIT
-        //     dans la carte exactement quand un index existe (garde
-        //     `property_indexes.is_empty()` ci-dessous) : les deux conditions
-        //     coincident. Le seul residu — index declare APRES des ecritures,
-        //     donc bati depuis v2 sur des nœuds absents de la carte — laisse
-        //     une entree perimee que `indexed_candidates` ecarte par
-        //     `is_live_on_disk` PUIS par reverification de la valeur.
+        //     ce qu ils lisent dans la chaine v2, a defaut dans la carte.
         //   · `delete_{node,edge}_versioned` capturent les proprietes pour le
         //     journal d annulation. La capture rend `None` sous v2, mais la
         //     chaine v2 SURVIT au tombstone : la resurrection retrouve les
@@ -30599,7 +30637,7 @@ impl SubstrateStore {
         // DashMap : les ~1 528 bases non migrees n ont aucune zone v2 et
         // leurs proprietes n existent QUE la.
         //
-        // TROIS conditions, et il en fallait bien trois :
+        // DEUX conditions, il y en avait trois :
         //
         //  · `v2_a_pris` — si l ajout v2 a ete REFUSE (valeur exotique, page
         //    saturee : compte par `v2_appends_refuses`), la DashMap reste le
@@ -30608,12 +30646,12 @@ impl SubstrateStore {
         //    la propriete en silence. La preuve par mutation le rattrape
         //    (`un_refus_v2_retombe_sur_la_dashmap_sans_perdre_la_valeur`).
         //
-        //  · `property_indexes.is_empty()` — l index retire l ANCIENNE valeur
-        //    en la lisant ici (`prev`). Sans la DashMap on ne la connait plus,
-        //    et la relire depuis v2 couterait un parcours de chaine par
-        //    ecriture. Tant qu un index est enregistre on garde donc le
-        //    comportement d avant, a l identique. Les index sont declares par
-        //    cle et rares ; l import en masse, lui, n en declare aucun.
+        //  · (retirée, obrain#660) `property_indexes.is_empty()` : l index retire
+        //    l ANCIENNE valeur, et la lisait ici. Une seule recherche par clé
+        //    bâtit un index : toute écriture suivante remplissait donc la carte,
+        //    le flush réécrivait le sidecar hérité AVEC des données, et la base
+        //    ne s ouvrait plus jamais en écriture partagée. L ancienne valeur se
+        //    lit désormais dans la chaîne (`prev_v2`), si la clé est indexée.
         //
         //  · `!dashmap_noeuds_hydratee` — LA condition que la premiere
         //    version de ce changement avait manquee. Sur une base v2 dont la
@@ -30629,30 +30667,17 @@ impl SubstrateStore {
         // `v2_a_pris` est faux par construction : ce chemin reste inchange,
         // bit pour bit.
         //
-        // ORDRE DES TROIS CONDITIONS, et il n est pas cosmetique :
-        // `DashMap::is_empty` appelle `len()`, qui prend un verrou de lecture
-        // sur CHACUN de ses ~128 shards. Les deux premieres conditions sont
-        // un booleen de pile et un `AtomicBool` — gratuites — donc elles
-        // court-circuitent avant. Le compte total reste celui d avant ce
-        // commit : le code sortant appelait deja `property_indexes.is_empty()`
-        // une fois par ecriture, pour maintenir l index en queue de fonction ;
-        // sur le chemin d import (aucun index, carte non hydratee) on en
-        // appelle toujours UNE, et on retourne avant la queue.
-        if v2_a_pris
-            && !self.dashmap_noeuds_hydratee.load(Ordering::Acquire)
-            && self.property_indexes.is_empty()
-        {
-            if vivant_exige {
-                self.notify_node_property_set(id, key);
-            }
-            return Ok(());
-        }
-        let prev = self
-            .node_properties
-            .entry(id)
-            .or_default()
-            .insert(pkey.clone(), value.clone());
-        self.noter_props_modifiees();
+        let prev = if v2_a_pris && carte_en_repli {
+            prev_v2
+        } else {
+            let prev = self
+                .node_properties
+                .entry(id)
+                .or_default()
+                .insert(pkey.clone(), value.clone());
+            self.noter_props_modifiees();
+            prev
+        };
         #[cfg(test)]
         APRES_ECRITURE_VALEUR.with(|h| {
             if let Some(f) = h.borrow().as_ref() {
@@ -31654,6 +31679,9 @@ impl GraphStoreMut for SubstrateStore {
             Some(rec) => rec.label_bitset,
             None => 0,
         };
+        let props_indexees = (!self.property_indexes.is_empty())
+            .then(|| self.get_node(id).map(|n| n.properties))
+            .flatten();
         // T4 simplicial, invariant I5 : cascade AVANT le tombstone du nœud —
         // tous les simplexes incidents sont tombstonés via l'incidence
         // (O(degré simplicial) ; no-op immédiat quand la zone est vide).
@@ -31672,16 +31700,14 @@ impl GraphStoreMut for SubstrateStore {
         // when the node has properties; drop it here so
         // `persist_properties` doesn't re-serialise a dead entity on the
         // next flush.
-        if let Some((_, props)) = self.node_properties.remove(&id) {
+        if self.node_properties.remove(&id).is_some() {
             self.noter_props_modifiees();
-            // T17b : purge de l'index enregistré — la revérification de
-            // lecture rendrait l'entrée inoffensive, mais on borne la
-            // dérive plutôt que de la laisser s'accumuler.
-            if !self.property_indexes.is_empty() {
-                for (k, v) in props.iter() {
-                    self.prop_index_remove(k, v, id);
-                }
-            }
+        }
+        // T17b : purge de l'index enregistré — la revérification de
+        // lecture rendrait l'entrée inoffensive, mais on borne la
+        // dérive plutôt que de la laisser s'accumuler.
+        for (k, v) in props_indexees.iter().flat_map(|p| p.iter()) {
+            self.prop_index_remove(k, v, id);
         }
         // T17h T1: live counter decrements.
         self.total_live_nodes.fetch_sub(1, Ordering::Relaxed);
@@ -45285,26 +45311,12 @@ mod tests {
     /// plus rien.
     ///
     /// Le regime « la carte porte des ecritures de session » EXISTE toujours,
-    /// avec une autre porte d entree : `property_indexes` non vide. C est la
-    /// garde que `set_node_property` conserve — l index a besoin de l ANCIENNE
-    /// valeur, qu il lit dans la carte. Un index declare sur une cle
-    /// QUELCONQUE rouvre donc le chemin d origine, a l identique. On l ancre
-    /// ici sur une cle a part, pour ne pas toucher celle que le test
-    /// interroge (deux de ces tests exigent `!has_property_index(...)`).
-    ///
-    /// ORDRE IMPOSE : la propriete d ancrage s ecrit AVANT que l index soit
-    /// declare — `batir_index_depuis_v2` ecarte une cle inconnue du registre
-    /// et n enregistrerait rien — et l index se declare AVANT l ecriture de
-    /// session que le test veut voir atterrir dans la carte.
+    /// par une porte d entree : une base dont la migration n est pas achevee
+    /// hydrate la carte depuis le sidecar herite, et `set_node_property` la tient
+    /// alors a jour. On pose donc le drapeau que cette hydratation pose. Un index
+    /// enregistre suffisait avant obrain#660.
     fn ancrer_la_dashmap_des_noeuds(s: &SubstrateStore) {
-        let ancre = s.create_node(&["Ancre"]);
-        s.set_node_property(ancre, "__ancre_dashmap", Value::Int64(0));
-        s.create_property_index("__ancre_dashmap");
-        assert!(
-            !s.property_indexes.is_empty(),
-            "l ancre doit ENREGISTRER un index : c est lui qui rouvre le \
-             chemin de l ecriture double"
-        );
+        s.dashmap_noeuds_hydratee.store(true, Ordering::Release);
         assert!(
             s.node_properties.is_empty(),
             "l ancre elle-meme ne doit rien avoir mis dans la carte — sinon \
