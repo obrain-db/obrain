@@ -35,6 +35,15 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - **Coût** : en écriture partagée, un `SET` de 20 000 nœuds passe de 95 à 124 ms.
   Créations, écritures isolées et lectures : pas d'écart mesurable. Un écrivain
   exclusif n'est pas concerné.
+### Une recherche de texte voit ce qui vient d'être écrit (#662)
+
+- **Corrigé, substrat** : dans une base rouverte dont l'index de texte est
+  persisté, `CONTAINS`, `STARTS WITH` et `ENDS WITH` ne trouvaient pas les
+  nœuds écrits depuis l'ouverture, jusqu'à la fermeture du processus.
+- **Corrigé, substrat** : après un checkpoint, un index de texte périmé pouvait
+  passer pour presque à jour. Il est daté par un numéro qui ne recule plus. Un
+  index persisté par une version antérieure est refait au besoin.
+
 ### Une recherche par clé ne ferme plus la base à l'écriture partagée (#660)
 
 - **Corrigé, substrat** : une base v2 où l'on avait cherché un nœud par clé, puis
