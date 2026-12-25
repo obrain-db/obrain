@@ -6,6 +6,13 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Le cache d'adjacence suit les écritures des autres processus (#292)
+
+- **Corrigé** : après un checkpoint, le WAL pouvait revenir à une taille déjà vue, et
+  un lecteur ou un écrivain partagé servait aux calculs de graphe (HKS, courbure,
+  géodésiques) l'adjacence d'avant les écritures d'un autre. Le cache compte
+  maintenant ces écritures, au lieu de comparer des tailles de fichier.
+
 ### Les valeurs de plus de 256 octets se partagent entre processus (#665)
 
 - **Corrigé, perte de données** : deux écrivains partagés qui posaient une valeur de
