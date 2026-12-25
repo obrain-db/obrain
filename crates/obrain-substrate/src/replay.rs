@@ -277,6 +277,25 @@ fn transactions_en_vol(reader: &WalReader, from_offset: u64) -> EnVol {
     en_vol
 }
 
+/// Un écrivain partagé qui s'ouvre peut trouver la transaction d'un pair VIVANT : elle
+/// n'est pas abandonnée. Écarter ses créations les supprimait dans les zones partagées,
+/// et son `COMMIT` ne les ramenait pas : un nœud validé était perdu (obrain#648).
+/// Une transaction sans `TxPairDebut` est d'avant cette trame : écartée, comme avant.
+fn taire_les_vivantes(reader: &WalReader, from_offset: u64, en_vol: &mut EnVol) {
+    if en_vol.is_empty() {
+        return;
+    }
+    for item in reader.iter_from(from_offset) {
+        let Ok((rec, _, _)) = item else { break };
+        if let WalPayload::TxPairDebut { tx, auteur } = rec.payload
+            && en_vol.contains_key(&tx)
+            && !crate::borne_allocation::processus_mort(auteur)
+        {
+            en_vol.remove(&tx);
+        }
+    }
+}
+
 fn replay_from_avec(
     substrate: &SubstrateFile,
     from_offset: u64,
@@ -352,7 +371,11 @@ fn replay_from_amorcant(
     // CE rejeu. Un pair vivant qui énumérait pendant ce temps la servait (mesuré
     // : `enum_RoleD = 95` pour 90, ~0,5 % sous contention).
     let en_vol_final: EnVol = if ecarter_en_vol {
-        transactions_en_vol(&reader, from_offset)
+        let mut en_vol = transactions_en_vol(&reader, from_offset);
+        if substrate.est_ecriture_partagee() {
+            taire_les_vivantes(&reader, from_offset, &mut en_vol);
+        }
+        en_vol
     } else {
         EnVol::new()
     };
@@ -2128,7 +2151,12 @@ fn apply(
         // lues par `SubstrateStore::annuler_proprietes_en_vol`, qui tient le
         // routage des propriétés (chaîne v2, colonnes blob et vecteurs).
         // Rien à appliquer aux zones ici.
-        WalPayload::TxProprieteAvant { .. } | WalPayload::TxAnnulee { .. } => Ok(Applied::Yes),
+        WalPayload::TxProprieteAvant { .. }
+        | WalPayload::TxAnnulee { .. }
+        | WalPayload::TxPairPropriete { .. }
+        | WalPayload::TxPairEtiquettes { .. }
+        | WalPayload::TxPairSuppression { .. }
+        | WalPayload::TxPairDebut { .. } => Ok(Applied::Yes),
 
         // ── VARIANTES DELIBEREMENT NON REJOUEES ──────────────────────────
         //

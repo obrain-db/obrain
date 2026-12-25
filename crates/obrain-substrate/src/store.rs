@@ -184,6 +184,7 @@ const BORNE_TRAME_PLAUSIBLE: usize = 64 * 1024 * 1024;
 pub const BLOB_WAL_MAX_BYTES: usize = 32 * 1024 * 1024;
 const _: () = assert!(BLOB_WAL_MAX_BYTES < BORNE_TRAME_PLAUSIBLE);
 
+use crate::attente::Origine;
 use crate::error::{SubstrateError, SubstrateResult};
 use crate::file::SubstrateFile;
 use crate::meta::meta_flags;
@@ -207,7 +208,7 @@ use crate::record::{
     tenant,
 };
 use crate::tetes_entrantes::{Designes, TetesEntrantes, hors_chaine_possible};
-use crate::vec_column::EntityKind;
+pub(crate) use crate::vec_column::EntityKind;
 use crate::vec_column_registry::VecColumnRegistry;
 use crate::wal::{WalPayload, WalRecord};
 use crate::wal_io::SyncMode;
@@ -1997,17 +1998,26 @@ impl Drop for MarqueurHorsTransaction<'_> {
         if !self.actif || std::thread::panicking() {
             return;
         }
-        if let Err(e) = self
-            .store
-            .writer
-            .append_payload(WalPayload::TxProprieteAvant {
-                tx: TransactionId::SYSTEM.0,
-                entity_kind: self.entity_kind as u8,
-                id: self.id,
-                key: self.key.to_string(),
-                avant: None,
-            })
-        {
+        let (tx, entity_kind, id) = (TransactionId::SYSTEM.0, self.entity_kind as u8, self.id);
+        let (key, avant) = (self.key.to_string(), None);
+        let trame = if self.store.ecriture_partagee {
+            WalPayload::TxPairPropriete {
+                tx,
+                entity_kind,
+                id,
+                key,
+                avant,
+            }
+        } else {
+            WalPayload::TxProprieteAvant {
+                tx,
+                entity_kind,
+                id,
+                key,
+                avant,
+            }
+        };
+        if let Err(e) = self.store.writer.append_payload(trame) {
             tracing::error!(id = self.id, key = %self.key, error = %e,
                 "marqueur d'écriture hors transaction non journalisé — un kill -9 avant le \
                  commit de la transaction en vol laisserait la restauration défaire cette \
@@ -3484,6 +3494,9 @@ pub struct SubstrateStore {
     aretes_creees_par_tx: DashMap<EdgeId, u64>,
     /// L'état d'avant de ce que les transactions ouvertes ont touché (obrain#532).
     attentes: crate::attente::Attentes,
+    /// Ce que les autres processus ont en attente (obrain#648) : `None` pour un
+    /// écrivain exclusif ou une base en mémoire, qui n'ont pas de pair.
+    pairs: Option<crate::suivi_pairs::SuiviPairs>,
     /// Drapeau de CHEMIN RAPIDE : faux tant que les trois cartes MVCC des
     /// noeuds sont restees vides depuis l'ouverture.
     ///
@@ -6561,6 +6574,9 @@ impl SubstrateStore {
                 // cette tête : sa déclaration est sa seule trace (obrain#662).
                 WalPayload::TxProprieteAvant {
                     entity_kind, id, ..
+                }
+                | WalPayload::TxPairPropriete {
+                    entity_kind, id, ..
                 } if entity_kind == EntityKind::Node as u8 => {
                     let node_id = id as u32;
                     if vus.insert(node_id) {
@@ -8732,6 +8748,201 @@ impl SubstrateStore {
         &self.attentes
     }
 
+    /// Prend connaissance de ce que les pairs ont déclaré ou clos (obrain#648). Rien à
+    /// faire dans le cas courant : deux lectures atomiques.
+    #[inline]
+    pub(crate) fn suivre_les_pairs(&self) {
+        if let Some(pairs) = &self.pairs
+            && !pairs.a_jour()
+        {
+            pairs.lire(self);
+        }
+    }
+
+    /// Un autre processus a-t-il une transaction ouverte sur cette entité ? Celle d'un
+    /// processus mort est défaite ici : elle ne tient plus rien.
+    pub(crate) fn tenu_par_un_pair(&self, nature: EntityKind, id: u64) -> bool {
+        let Some(pairs) = self.pairs.as_ref().filter(|_| self.ecriture_partagee) else {
+            return false;
+        };
+        self.suivre_les_pairs();
+        let tenue = self.attentes.pairs_sur(nature, id);
+        if tenue.iter().any(|tx| pairs.orpheline(*tx)) {
+            self.annuler_proprietes_en_vol();
+            return !self.attentes.pairs_sur(nature, id).is_empty();
+        }
+        !tenue.is_empty()
+    }
+
+    /// Les compteurs tenus en mémoire disent-ils les zones ? Ceux d'un écrivain partagé
+    /// ne suivent que son processus : ils se refont une fois que les pairs se taisent.
+    /// L'appelant tient `Attentes::repos`.
+    pub(crate) fn comptes_utilisables(&self) -> bool {
+        let Some(pairs) = self.pairs.as_ref().filter(|_| self.ecriture_partagee) else {
+            return true;
+        };
+        self.suivre_les_pairs();
+        if pairs.comptes_a_jour() {
+            return true;
+        }
+        if self.attentes.a_des_pairs() || !pairs.recompter_commence() {
+            return false;
+        }
+        if let Err(e) = self.rebuild_counts_only() {
+            tracing::warn!(erreur = ?e, "compteurs non refaits");
+            pairs.comptes_perimes();
+        }
+        // Un pair a pu écrire pendant le décompte.
+        self.suivre_les_pairs();
+        pairs.comptes_a_jour()
+    }
+
+    /// Depuis [`Self::comptes_utilisables`], rien n'a-t-il dérangé les compteurs ?
+    pub(crate) fn comptes_stables(&self) -> bool {
+        if self.ecriture_partagee {
+            self.suivre_les_pairs();
+            return (self.pairs.as_ref())
+                .is_none_or(crate::suivi_pairs::SuiviPairs::comptes_a_jour);
+        }
+        (self.writer.suivi()).is_none_or(|suivi| !suivi.comptes_perimes())
+    }
+
+    pub(crate) fn en_ecriture_partagee(&self) -> bool {
+        self.ecriture_partagee
+    }
+
+    /// Écriture partagée : cette transaction est à annoncer, puis à clore, aux pairs
+    /// (obrain#648). À appeler avant sa première trame.
+    fn ouvrir_aux_pairs(&self, tx: u64) {
+        if !self.ecriture_partagee || !self.tx_avec_valeur_avant.lock().insert(tx) {
+            return;
+        }
+        let auteur = crate::borne_allocation::jeton_du_processus();
+        self.declarer_aux_pairs(&WalPayload::TxPairDebut { tx, auteur });
+    }
+
+    fn declarer_aux_pairs(&self, trame: &WalPayload) {
+        if let Err(e) = self.writer.append_payload(trame.clone()) {
+            tracing::error!(?trame, error = %e,
+                "non déclaré aux pairs : ils liront cette écriture avant sa validation");
+        }
+    }
+
+    fn declarer_propriete(
+        &self,
+        tx: TransactionId,
+        entity_kind: EntityKind,
+        id: u64,
+        key: &str,
+        avant: Option<&Value>,
+    ) {
+        if !self.ecriture_partagee {
+            return;
+        }
+        let avant = match avant.map(Self::wal_inline_encode_value).transpose() {
+            Ok(a) if a.as_ref().is_none_or(|a| a.len() <= BLOB_WAL_MAX_BYTES) => a,
+            autre => {
+                tracing::error!(tx = tx.0, id, key = %key, erreur = ?autre.err(),
+                    "valeur d'avant non déclarable aux pairs (illisible ou au-delà du plafond \
+                     WAL) : ils liront cette écriture avant sa validation");
+                return;
+            }
+        };
+        self.ouvrir_aux_pairs(tx.0);
+        self.declarer_aux_pairs(&WalPayload::TxPairPropriete {
+            tx: tx.0,
+            entity_kind: entity_kind as u8,
+            id,
+            key: key.to_string(),
+            avant,
+        });
+    }
+
+    /// La valeur d'avant d'une déclaration.
+    pub(crate) fn valeur_declaree(avant: Option<&[u8]>, tx: u64, key: &str) -> Option<Value> {
+        match Self::wal_inline_decode_value(avant?) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                tracing::error!(tx, key = %key, error = %e, "valeur d'avant indécodable");
+                None
+            }
+        }
+    }
+
+    /// Un pair a écrit ces nœuds, une clé ou toutes (`None`) : un index bâti ici ne
+    /// connaît que ce que ce processus a écrit depuis.
+    pub(crate) fn apprendre_les_valeurs(&self, ecrits: &[crate::suivi_pairs::Ecrit]) {
+        if self.property_indexes.is_empty() {
+            return;
+        }
+        for (id, cle) in ecrits {
+            if let Some(cle) = cle {
+                if self.property_indexes.contains_key(cle)
+                    && let Some(valeur) = self.get_node_property(*id, cle)
+                {
+                    self.prop_index_insert(cle, &valeur, *id);
+                }
+            } else if let Some(noeud) = self.get_node(*id) {
+                for (cle, valeur) in noeud.properties.iter() {
+                    self.prop_index_insert(cle, valeur, *id);
+                }
+            }
+        }
+    }
+
+    /// Les index d'égalité seront rebâtis à la prochaine recherche de leur clé.
+    pub(crate) fn oublier_les_index_batis(&self) {
+        self.index_batis_depuis_v2.clear();
+        self.index_ram_complets.clear();
+        self.egalite_couverte.clear();
+    }
+
+    /// Un pair vient d'écrire cette propriété hors transaction : la zone fait foi.
+    pub(crate) fn relire_hors_transaction(&self, entity_kind: u8, id: u64, cle: &PropertyKey) {
+        if entity_kind == EntityKind::Node as u8 {
+            let valeur = self.get_node_property(NodeId(id), cle);
+            (self.attentes).ecrite_hors_transaction_noeud(NodeId(id), cle, valeur.as_ref());
+        } else {
+            let valeur = self.get_edge_property(EdgeId(id), cle);
+            (self.attentes).ecrite_hors_transaction_arete(EdgeId(id), cle, valeur.as_ref());
+        }
+    }
+
+    pub(crate) fn etiquettes_du_masque(&self, masque: u64) -> Vec<ArcStr> {
+        self.resolve_node_labels_from_bitset(masque).into_vec()
+    }
+
+    /// Le nœud, sans regarder s'il est marqué supprimé : sa suppression n'efface ni
+    /// son enregistrement ni ses propriétés.
+    pub(crate) fn noeud_meme_supprime(&self, id: NodeId) -> Option<Node> {
+        let mut rec = self.writer.read_node(id.0 as u32).ok().flatten()?;
+        rec.flags &= !crate::record::node_flags::TOMBSTONED;
+        if !rec.est_visible_pour(self.portee_tenant()) {
+            return None;
+        }
+        let mut n = Node::new(id);
+        n.labels = self.resolve_node_labels_from_bitset(rec.label_bitset);
+        n.properties = self.read_all_properties_for_node(id, &rec);
+        Some(n)
+    }
+
+    /// Pendant de [`Self::noeud_meme_supprime`] pour une arête.
+    pub(crate) fn arete_meme_supprimee(&self, id: EdgeId) -> Option<Edge> {
+        let rec = self.writer.read_edge(id.0).ok().flatten()?;
+        if rec.src == 0 || (self.portee_tenant().is_some() && !self.extremites_dans_la_portee(&rec))
+        {
+            return None;
+        }
+        let mut e = Edge::new(
+            id,
+            NodeId(u64::from(rec.src)),
+            NodeId(u64::from(rec.dst)),
+            self.resolve_edge_type_by_id(rec.edge_type),
+        );
+        e.properties = self.read_all_properties_for_edge(id, &rec);
+        Some(e)
+    }
+
     /// Le nœud était-il né à `epoque` ?
     pub(crate) fn noeud_ne_a(&self, id: NodeId, epoque: EpochId) -> bool {
         self.naissances_noeuds
@@ -8763,9 +8974,21 @@ impl SubstrateStore {
     }
 
     fn inscrire_etiquettes(&self, tx: TransactionId, id: NodeId) {
-        if tx != TransactionId::SYSTEM {
-            let avant = || self.get_node_labels(id).unwrap_or_default();
-            self.attentes.etiquettes(tx.0, id, avant);
+        if tx == TransactionId::SYSTEM {
+            return;
+        }
+        self.suivre_les_pairs();
+        let avant = || self.get_node_labels(id).unwrap_or_default();
+        if (self.attentes).etiquettes(Origine::Ici, tx.0, id, avant)
+            && self.ecriture_partagee
+            && let Ok(Some(rec)) = self.writer.read_node(id.0 as u32)
+        {
+            self.ouvrir_aux_pairs(tx.0);
+            self.declarer_aux_pairs(&WalPayload::TxPairEtiquettes {
+                tx: tx.0,
+                node_id: id.0 as u32,
+                avant: rec.label_bitset,
+            });
         }
     }
 
@@ -8934,7 +9157,8 @@ impl SubstrateStore {
         key: &'a str,
     ) -> MarqueurHorsTransaction<'a> {
         let actif = !ECRITURE_INTERNE.with(std::cell::Cell::get)
-            && !self.tx_avec_valeur_avant.lock().is_empty();
+            // Un pair peut tenir un index de cette clé, et l'apprend par cette trame.
+            && (self.ecriture_partagee || !self.tx_avec_valeur_avant.lock().is_empty());
         MarqueurHorsTransaction {
             store: self,
             entity_kind,
@@ -9209,9 +9433,16 @@ impl SubstrateStore {
     /// suivant ne refait rien) et le LECTEUR (dans ses zones privées, journal
     /// muet : rien n'atteint le disque, il recommence à chaque ouverture tant
     /// qu'un écrivain ne l'a pas fait) ; et l'écrivain PARTAGÉ (obrain#171),
-    /// sous `VerrouRestauration`. Il ne s'abstient plus : une déclaration en vol
-    /// ne peut appartenir qu'à un exclusif MORT (voir le commentaire de la
-    /// fonction). Une transaction d'un pair VIVANT n'a jamais de déclaration.
+    /// sous `VerrouRestauration`. Il ne s'abstient plus : une déclaration
+    /// `TxProprieteAvant` en vol ne peut appartenir qu'à un exclusif MORT (voir
+    /// le commentaire de la fonction).
+    ///
+    /// (obrain#648) Un écrivain PARTAGÉ déclare aussi, par des trames `TxPair…` qui
+    /// portent son identité, et un pair vivant peut en avoir en vol. L'écrivain
+    /// exclusif défait toutes les siennes (il est seul), un partagé celles d'un
+    /// processus MORT, avec preuve, à son ouverture et avant son checkpoint. La
+    /// transaction est défaite entière : propriétés, étiquettes, suppressions, et
+    /// créations. Un lecteur n'y touche pas : sa vue les cache.
     fn annuler_proprietes_en_vol(&self) {
         let (lecture_seule, partage, wal_path, base) = {
             let sub = self.substrate.lock();
@@ -9227,11 +9458,11 @@ impl SubstrateStore {
         }
         // (obrain#171) Un écrivain PARTAGÉ restaure aussi, sous verrou de
         // restauration (`VerrouRestauration`), jusqu'à la clôture TxAnnulee. Pourquoi
-        // c'est sûr : une déclaration en vol ne peut venir que d'un ÉCRIVAIN
-        // EXCLUSIF (les partagés ne journalisent aucune valeur d'avant), et un
+        // c'est sûr : une `TxProprieteAvant` en vol ne peut venir que d'un ÉCRIVAIN
+        // EXCLUSIF (les partagés déclarent en `TxPair…`, voir plus haut), et un
         // exclusif ne vit jamais pendant qu'un partagé est ouvert (`flock` sur
         // `substrate.dirlock`, ou refus intra-processus d'`acquerir_verrou_repertoire`).
-        // Toute déclaration vue ici appartient donc à un processus MORT.
+        // Toute déclaration de cette sorte appartient donc à un processus MORT.
         let _verrou_restauration = if partage && !lecture_seule {
             match VerrouRestauration::prendre(&base) {
                 Ok(v) => Some(v),
@@ -9262,13 +9493,22 @@ impl SubstrateStore {
             Commitee,
             Annulee,
         }
-        struct ValeurAvant {
+        /// Ce que la transaction a changé, et comment c'était avant.
+        enum Avant {
+            Propriete(Option<Vec<u8>>),
+            Etiquettes(u64),
+            Suppression,
+        }
+        struct Declaration {
             offset: u64,
             tx: u64,
+            /// Déclarée par un écrivain partagé (obrain#648).
+            pair: bool,
             entity_kind: u8,
             id: u64,
+            /// Clé de la propriété ; vide pour le reste.
             key: String,
-            avant: Option<Vec<u8>>,
+            avant: Avant,
             etat: Etat,
         }
         // ── LA CLÔTURE EST POSITIONNELLE ─────────────────────────────────────
@@ -9277,66 +9517,125 @@ impl SubstrateStore {
         // comme l'auto-commit du processus qui a créé le nœud avant lui). Un
         // `TxCommit { tx }` ne clôt donc que les déclarations de `tx` qui le
         // PRÉCÈDENT — même règle que le registre `en_vol` de `replay_from`.
-        let mut declarations: Vec<ValeurAvant> = Vec::new();
+        let mut declarations: Vec<Declaration> = Vec::new();
         let mut ouvertes: std::collections::HashMap<u64, Vec<usize>> =
+            std::collections::HashMap::new();
+        // Processus des transactions partagées ouvertes.
+        let mut auteurs: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+        // Créations des transactions ouvertes : (nœuds, arêtes).
+        let mut creees: std::collections::HashMap<u64, (Vec<NodeId>, Vec<EdgeId>)> =
             std::collections::HashMap::new();
         for item in reader.iter_from(0) {
             let Ok((rec, offset, _)) = item else {
                 // Frontière de crash (ou trou) : même arrêt que `replay_from`.
                 break;
             };
-            match rec.payload {
+            let (tx, pair, entity_kind, id, key, avant) = match rec.payload {
                 WalPayload::TxProprieteAvant {
                     tx,
                     entity_kind,
                     id,
                     key,
                     avant,
-                } => {
-                    // `SYSTEM` : marqueur d'une écriture HORS transaction
-                    // (`marquer_ecriture_hors_transaction`), acquittée à cet
-                    // offset. Elle fait foi sur toute valeur d'avant plus
-                    // ancienne de la même (entité, clé), comme un commit.
-                    let hors_tx = tx == TransactionId::SYSTEM.0;
-                    if !hors_tx {
-                        ouvertes.entry(tx).or_default().push(declarations.len());
-                    }
-                    declarations.push(ValeurAvant {
-                        offset,
-                        tx,
-                        entity_kind,
-                        id,
-                        key,
-                        avant,
-                        etat: if hors_tx { Etat::Commitee } else { Etat::EnVol },
-                    });
+                } => (tx, false, entity_kind, id, key, Avant::Propriete(avant)),
+                WalPayload::TxPairPropriete {
+                    tx,
+                    entity_kind,
+                    id,
+                    key,
+                    avant,
+                } => (tx, true, entity_kind, id, key, Avant::Propriete(avant)),
+                WalPayload::TxPairEtiquettes { tx, node_id, avant } => (
+                    tx,
+                    true,
+                    EntityKind::Node as u8,
+                    u64::from(node_id),
+                    String::new(),
+                    Avant::Etiquettes(avant),
+                ),
+                WalPayload::TxPairSuppression {
+                    tx,
+                    entity_kind,
+                    id,
+                } => (tx, true, entity_kind, id, String::new(), Avant::Suppression),
+                WalPayload::TxNoeudEnAttente { tx, node_id } => {
+                    let noeud = NodeId(u64::from(node_id));
+                    creees.entry(tx).or_default().0.push(noeud);
+                    continue;
+                }
+                WalPayload::TxAreteEnAttente { tx, edge_id } => {
+                    creees.entry(tx).or_default().1.push(EdgeId(edge_id));
+                    continue;
+                }
+                WalPayload::TxPairDebut { tx, auteur } => {
+                    auteurs.insert(tx, auteur);
+                    continue;
                 }
                 WalPayload::TxCommit { tx } => {
+                    creees.remove(&tx);
+                    auteurs.remove(&tx);
                     for i in ouvertes.remove(&tx).unwrap_or_default() {
                         declarations[i].etat = Etat::Commitee;
                     }
+                    continue;
                 }
                 WalPayload::TxAnnulee { tx } => {
+                    creees.remove(&tx);
+                    auteurs.remove(&tx);
                     for i in ouvertes.remove(&tx).unwrap_or_default() {
                         declarations[i].etat = Etat::Annulee;
                     }
+                    continue;
                 }
-                _ => {}
+                _ => continue,
+            };
+            // `SYSTEM` : marqueur d'une écriture HORS transaction
+            // (`marquer_ecriture_hors_transaction`), acquittée à cet
+            // offset. Elle fait foi sur toute valeur d'avant plus
+            // ancienne de la même (entité, clé), comme un commit.
+            let hors_tx = tx == TransactionId::SYSTEM.0;
+            if !hors_tx {
+                ouvertes.entry(tx).or_default().push(declarations.len());
             }
+            declarations.push(Declaration {
+                offset,
+                tx,
+                pair,
+                entity_kind,
+                id,
+                key,
+                avant,
+                etat: if hors_tx { Etat::Commitee } else { Etat::EnVol },
+            });
         }
-        if ouvertes.is_empty() {
+        // Les transactions partagées à défaire ici (obrain#648).
+        let mut mortes: std::collections::BTreeSet<u64> = (auteurs.iter())
+            .filter(|(_, jeton)| {
+                !lecture_seule && (!partage || crate::borne_allocation::processus_mort(**jeton))
+            })
+            .map(|(tx, _)| *tx)
+            .collect();
+        let a_defaire: Vec<bool> = (declarations.iter())
+            .map(|d| d.etat == Etat::EnVol && (!d.pair || mortes.contains(&d.tx)))
+            .collect();
+        if mortes.is_empty() && !a_defaire.contains(&true) {
             return;
         }
-        // (entité, clé) → offset de la DERNIÈRE déclaration d'une transaction
-        // commitée.
-        let mut dernier_commit: std::collections::HashMap<(u8, u64, &str), u64> =
-            std::collections::HashMap::new();
-        for d in declarations.iter().filter(|d| d.etat == Etat::Commitee) {
+        // (entité, clé, nature) → offset de la DERNIÈRE déclaration d'une transaction
+        // commitée, ou d'un pair vivant : son écriture est postérieure et fait foi.
+        let nature = |d: &Declaration| std::mem::discriminant(&d.avant);
+        let mut dernier_commit = std::collections::HashMap::new();
+        for (d, _) in (declarations.iter().zip(&a_defaire))
+            .filter(|(d, defaire)| d.etat != Etat::Annulee && !**defaire)
+        {
             let o = dernier_commit
-                .entry((d.entity_kind, d.id, d.key.as_str()))
+                .entry((d.entity_kind, d.id, d.key.as_str(), nature(d)))
                 .or_insert(d.offset);
             *o = (*o).max(d.offset);
         }
+        // Nos propres trames de clôture ne se relisent pas : le registre doit déjà
+        // connaître ces transactions.
+        self.suivre_les_pairs();
         let _interne = EcritureInterne::entrer();
         if lecture_seule {
             self.writer.wal().rendre_muet_en_lecture_seule(true);
@@ -9345,18 +9644,49 @@ impl SubstrateStore {
                 suivi.noter_restauration();
             }
         }
-        let mut en_vol: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        let mut en_vol = std::mem::take(&mut mortes);
         let (mut restaurees, mut sautees) = (0u64, 0u64);
-        for d in declarations.iter().rev().filter(|d| d.etat == Etat::EnVol) {
+        let mut structure = false;
+        for d in (declarations.iter().zip(&a_defaire).rev())
+            .filter_map(|(d, defaire)| defaire.then_some(d))
+        {
             en_vol.insert(d.tx);
             if dernier_commit
-                .get(&(d.entity_kind, d.id, d.key.as_str()))
+                .get(&(d.entity_kind, d.id, d.key.as_str(), nature(d)))
                 .is_some_and(|o| *o > d.offset)
             {
                 sautees += 1;
                 continue;
             }
-            let avant = match d.avant.as_deref().map(Self::wal_inline_decode_value) {
+            let avant = match &d.avant {
+                Avant::Suppression => {
+                    if d.entity_kind == EntityKind::Node as u8 {
+                        self.ressuscite_noeud(NodeId(d.id), None);
+                    } else {
+                        self.ressuscite_arete(EdgeId(d.id), None);
+                    }
+                    structure = true;
+                    restaurees += 1;
+                    continue;
+                }
+                Avant::Etiquettes(masque) => {
+                    let id = NodeId(d.id);
+                    let avant = self.etiquettes_du_masque(*masque);
+                    for l in self.get_node_labels(id).unwrap_or_default() {
+                        if !avant.contains(&l) {
+                            self.remove_label(id, &l);
+                        }
+                    }
+                    for l in &avant {
+                        self.add_label(id, l);
+                    }
+                    structure = true;
+                    restaurees += 1;
+                    continue;
+                }
+                Avant::Propriete(avant) => avant,
+            };
+            let avant = match avant.as_deref().map(Self::wal_inline_decode_value) {
                 None => None,
                 Some(Ok(v)) => Some(v),
                 Some(Err(e)) => {
@@ -9385,6 +9715,23 @@ impl SubstrateStore {
             }
             restaurees += 1;
         }
+        // Un écrivain exclusif a déjà écarté ces créations au rejeu.
+        if partage && !lecture_seule {
+            for (noeuds, aretes) in en_vol.iter().filter_map(|tx| creees.get(tx)) {
+                structure |= !(noeuds.is_empty() && aretes.is_empty());
+                for id in aretes {
+                    self.delete_edge(*id);
+                }
+                for id in noeuds {
+                    self.delete_node(*id);
+                }
+            }
+        }
+        // Les compteurs de ce processus n'ont suivi ni les écritures du mort ni ce
+        // qu'on vient de défaire.
+        if structure && let Err(e) = self.rebuild_live_counters_from_zones() {
+            tracing::warn!(erreur = ?e, "compteurs non refaits après une restauration");
+        }
         if lecture_seule {
             self.restauration_privee.store(false, Ordering::Release);
             self.writer.wal().rendre_muet_en_lecture_seule(false);
@@ -9403,6 +9750,9 @@ impl SubstrateStore {
                     tracing::error!(tx, error = %e,
                         "TxAnnulee non journalisée après restauration — la prochaine \
                          ouverture restaurera de nouveau");
+                }
+                if self.attentes.d_un_pair(*tx) {
+                    self.attentes.clore(*tx, false, self);
                 }
             }
         }
@@ -11007,7 +11357,15 @@ impl SubstrateStore {
         //      brings the on-disk zone files into the VM.
         let t_writer = web_time::Instant::now();
         let writer_span = tracing::info_span!("writer_init").entered();
+        let pairs = (lecture_seule || ecriture_partagee) && !sub.is_memory();
+        let pairs = pairs.then(|| {
+            let borne = crate::borne_allocation::BorneAllocation::chemin_pour(sub.path());
+            crate::suivi_pairs::SuiviPairs::nouveau(sub.wal_path(), &borne, ecriture_partagee)
+        });
         let writer = Writer::new(sub, sync_mode)?;
+        if let Some(pairs) = &pairs {
+            writer.wal().brancher_curseur(pairs.curseur());
+        }
         let substrate = writer.substrate();
 
         // (1c) T17c Step 3a — plumb the v2 props zone.
@@ -11480,6 +11838,7 @@ impl SubstrateStore {
             naissances_aretes: DashMap::new(),
             aretes_creees_par_tx: DashMap::new(),
             attentes: crate::attente::Attentes::default(),
+            pairs,
             deces_aretes: DashMap::new(),
             dernier_offset_flush: AtomicU64::new(0),
             borne_fenetre_rejeu: AtomicU64::new(0),
@@ -11628,9 +11987,10 @@ impl SubstrateStore {
             // JAMAIS en lecture seule : une ouverture RO ne doit pas écrire un
             // octet dans la base — le verrou crée un fichier, ce que
             // `lecture_seule_kill9_blob_vecteur` vérifie à l'empreinte près.
-            if taille_wal > debut && !lecture_seule {
-                // Il y a quelque chose à rejouer : on sérialise avec les pairs
-                // qui rejouent la même base. Rien à rejouer => aucun verrou.
+            // Un écrivain partagé le prend même sans rien à rejouer : un pair qui
+            // rejoue, lui, ne doit pas le voir écrire (obrain#648).
+            if (taille_wal > debut || ecriture_partagee) && !lecture_seule {
+                // On sérialise avec les pairs qui rejouent la même base.
                 let racine = guard
                     .wal_path()
                     .parent()
@@ -11652,6 +12012,12 @@ impl SubstrateStore {
                     suivi.amorcer(a);
                     st
                 }),
+                // (obrain#648) Rejouer sous un écrivain vivant remet les zones qu'il
+                // projette dans un état PASSÉ, le temps de rattraper le présent : il
+                // chaîne alors ses relations sur ce passé, et en perd.
+                None if ecriture_partagee && store.writer.wal().un_autre_a_rejoue() => {
+                    Ok(crate::replay::ReplayStats::default())
+                }
                 None => crate::replay::replay_from(&guard, debut),
             };
             match rejeu {
@@ -12192,6 +12558,13 @@ impl SubstrateStore {
         }
         // Le verrou de rejeu couvre exactement « rejouer puis recompter » : il
         // tombe ici, une fois les compteurs confrontés aux zones.
+        // Seul à écrire ici : ce que le WAL portait alors.
+        let mut seul_jusqu_a = None;
+        if ecriture_partagee {
+            let wal = store.writer.wal();
+            wal.annoncer_rejoue();
+            seul_jusqu_a = (!wal.un_autre_a_rejoue()).then(|| wal.publie()).flatten();
+        }
         drop(verrou_rejeu);
 
         // ── (2026-09-12) LE STORE A-T-IL ENCORE DES ENREGISTREMENTS ? ──────
@@ -12540,6 +12913,12 @@ impl SubstrateStore {
         // Restaurer APRÈS le flush donnerait l'inverse : la restauration
         // resterait dans la fenêtre du prochain rejeu.
         store.annuler_proprietes_en_vol();
+        if let Some(pairs) = &store.pairs {
+            store.suivre_les_pairs();
+            if seul_jusqu_a.is_some() && seul_jusqu_a == store.writer.wal().publie() {
+                pairs.comptes_faits();
+            }
+        }
 
         // T17j T3 (obrain#167) — the deferred v5→v6 auto-flush, now that the
         // store is whole (column registries hydrated, WAL window merged).
@@ -13139,6 +13518,25 @@ impl SubstrateStore {
         };
         // Journalisée avant d'être écrite : pas encore posée, son chaînage couperait la
         // liste. Elle repasse à la lecture suivante.
+        suivi.rendre_aretes(self.prendre_les_tetes(tetes, liste));
+    }
+
+    /// Des pairs viennent de clore des transactions qui ont créé, ou voulu supprimer,
+    /// ces relations.
+    pub(crate) fn reprendre_les_tetes(&self, aretes: &[EdgeId]) {
+        let Some(tetes) = self.incoming_heads_cell.get() else {
+            return;
+        };
+        let vivantes = (aretes.iter()).filter_map(|id| {
+            let rec = self.writer.read_edge(id.0).ok().flatten()?;
+            (rec.flags & edge_flags::TOMBSTONED == 0).then_some((rec.dst, id.0))
+        });
+        self.prendre_les_tetes(tetes, vivantes.collect());
+    }
+
+    /// Prend dans `tetes` des relations `(arrivée, identifiant)` chaînées par d'autres
+    /// processus. Rend celles qui ne sont pas encore dans la zone.
+    fn prendre_les_tetes(&self, tetes: &TetesEntrantes, liste: Vec<(u32, u64)>) -> Vec<(u32, u64)> {
         let synapse = self.type_synapse();
         let mut attendues = Vec::new();
         let mut posees: FxHashMap<EdgeId, (NodeId, EdgeId)> = FxHashMap::default();
@@ -13155,7 +13553,6 @@ impl SubstrateStore {
             let suivante = Self::offset_to_edge_id(rec.next_to);
             posees.insert(id, (NodeId(u64::from(dst)), suivante));
         }
-        suivi.rendre_aretes(attendues);
         // Une suite de nouvelles relations compte par sa première, et mène où mène sa
         // dernière.
         let designees: FxHashSet<EdgeId> = posees.values().map(|(_, s)| *s).collect();
@@ -13172,6 +13569,7 @@ impl SubstrateStore {
             }
             tetes.prendre(*dst, *id, suivante);
         }
+        attendues
     }
 
     /// Le type des synapses, si la base en a un.
@@ -14105,6 +14503,14 @@ impl SubstrateStore {
                 fence: crate::wal_io::chemin_fence_checkpoint(wal.path()),
             });
         };
+        // (obrain#648) La transaction d'un pair mort retiendrait la troncature : elle
+        // est défaite d'abord.
+        if self.ecriture_partagee {
+            self.suivre_les_pairs();
+            if self.attentes.a_des_pairs() {
+                self.annuler_proprietes_en_vol();
+            }
+        }
         // Flush BEFORE truncating: the WAL is only redundant once the
         // zones, dict and sidecar are all current.
         self.flush()?;
@@ -14139,7 +14545,13 @@ impl SubstrateStore {
         let generation = self.generation_pour_etendues();
         let stats = match self.writer.sous_exclusion_ecritures(|| {
             let mut guard = substrate.lock();
+            // Tout le segment est lu : après la troncature, le suivi des pairs reprend
+            // au début du neuf, sans croire avoir manqué quelque chose.
+            let pairs_lus = self.pairs.as_ref().filter(|p| p.a_jour());
             let stats = crate::checkpoint::checkpoint_sous_election(&mut guard, &wal, &election)?;
+            if let Some(pairs) = pairs_lus {
+                pairs.segment_neuf();
+            }
             // Le segment a changé même si la publication du reçu échoue.
             self.borne_fenetre_rejeu.store(0, Ordering::Release);
             // La troncature vient de changer de segment. Le checkpoint a
@@ -30639,7 +31051,11 @@ impl GraphStoreMut for SubstrateStore {
         self.tx_undo.write().remove(&transaction_id);
         // (obrain#164) Les valeurs d'avant sont réécrites (trames ci-dessus) :
         // la transaction est close, le rejeu ne doit plus les restaurer.
-        self.clore_transaction_annulee(transaction_id);
+        // Écriture partagée (obrain#648) : pas encore. Ses créations sont toujours
+        // là, et ses pairs les verraient ; `discard_uncommitted_versions` clôt.
+        if !self.ecriture_partagee {
+            self.clore_transaction_annulee(transaction_id);
+        }
     }
 
     fn rollback_transaction_properties_to(&self, transaction_id: TransactionId, since: usize) {
@@ -30690,6 +31106,9 @@ impl GraphStoreMut for SubstrateStore {
             self.en_attente_noeuds.remove(id);
             self.delete_node(*id);
         }
+        if self.ecriture_partagee {
+            self.clore_transaction_annulee(transaction_id);
+        }
         self.attentes.clore(transaction_id.0, false, self);
         self.reevalue_mvcc_actif();
     }
@@ -30706,8 +31125,12 @@ impl GraphStoreMut for SubstrateStore {
         let cle = PropertyKey::new(key);
         let mut lu = None;
         if transaction_id != TransactionId::SYSTEM {
+            self.suivre_les_pairs();
             let avant = || lu.insert(self.get_node_property(id, &cle)).clone();
-            (self.attentes).propriete_noeud(transaction_id.0, id, &cle, avant);
+            if (self.attentes).propriete_noeud(Origine::Ici, transaction_id.0, id, &cle, avant) {
+                let avant = lu.as_ref().and_then(Option::as_ref);
+                self.declarer_propriete(transaction_id, EntityKind::Node, id.0, key, avant);
+            }
         }
         let avant = lu.unwrap_or_else(|| self.get_node_property(id, &cle));
         self.journaliser_valeur_avant(transaction_id, EntityKind::Node, id.0, key, avant.as_ref());
@@ -30735,8 +31158,12 @@ impl GraphStoreMut for SubstrateStore {
         let cle = PropertyKey::new(key);
         let mut lu = None;
         if transaction_id != TransactionId::SYSTEM {
+            self.suivre_les_pairs();
             let avant = || lu.insert(self.get_edge_property(id, &cle)).clone();
-            (self.attentes).propriete_arete(transaction_id.0, id, &cle, avant);
+            if (self.attentes).propriete_arete(Origine::Ici, transaction_id.0, id, &cle, avant) {
+                let avant = lu.as_ref().and_then(Option::as_ref);
+                self.declarer_propriete(transaction_id, EntityKind::Edge, id.0, key, avant);
+            }
         }
         let avant = lu.unwrap_or_else(|| self.get_edge_property(id, &cle));
         self.journaliser_valeur_avant(transaction_id, EntityKind::Edge, id.0, key, avant.as_ref());
@@ -30763,8 +31190,13 @@ impl GraphStoreMut for SubstrateStore {
         let cle = PropertyKey::new(key);
         if let Some(present) = self.get_node_property(id, &cle) {
             if transaction_id != TransactionId::SYSTEM {
+                self.suivre_les_pairs();
                 let avant = || Some(present.clone());
-                (self.attentes).propriete_noeud(transaction_id.0, id, &cle, avant);
+                if (self.attentes).propriete_noeud(Origine::Ici, transaction_id.0, id, &cle, avant)
+                {
+                    let avant = Some(&present);
+                    self.declarer_propriete(transaction_id, EntityKind::Node, id.0, key, avant);
+                }
             }
             self.journaliser_valeur_avant(
                 transaction_id,
@@ -30798,8 +31230,13 @@ impl GraphStoreMut for SubstrateStore {
         let cle = PropertyKey::new(key);
         if let Some(present) = self.get_edge_property(id, &cle) {
             if transaction_id != TransactionId::SYSTEM {
+                self.suivre_les_pairs();
                 let avant = || Some(present.clone());
-                (self.attentes).propriete_arete(transaction_id.0, id, &cle, avant);
+                if (self.attentes).propriete_arete(Origine::Ici, transaction_id.0, id, &cle, avant)
+                {
+                    let avant = Some(&present);
+                    self.declarer_propriete(transaction_id, EntityKind::Edge, id.0, key, avant);
+                }
             }
             self.journaliser_valeur_avant(
                 transaction_id,
@@ -31166,6 +31603,7 @@ impl GraphStoreMut for SubstrateStore {
             // ET ses propriétés. Rien à ajouter.
             let _observations = ContexteObservation::transaction(self, transaction_id);
             let id = self.create_node_versioned(labels, epoch, transaction_id);
+            let _interne = EcritureInterne::entrer();
             obrain_common::utils::panne::point_creation_noeud(0);
             for (rang, (k, v)) in properties.iter().enumerate() {
                 self.set_node_property(id, k.as_str(), v.clone());
@@ -31345,7 +31783,18 @@ impl GraphStoreMut for SubstrateStore {
         // Les proprietes sont capturees AVANT : `delete_node` les retire de la
         // carte, et apres l'appel il n'y a plus rien a lire.
         if transaction_id != TransactionId::SYSTEM && self.is_live_on_disk(id) {
-            (self.attentes).noeud_supprime(transaction_id.0, id, || self.get_node(id));
+            self.suivre_les_pairs();
+            let avant = || self.get_node(id);
+            if (self.attentes).noeud_supprime(Origine::Ici, transaction_id.0, id, avant)
+                && self.ecriture_partagee
+            {
+                self.ouvrir_aux_pairs(transaction_id.0);
+                self.declarer_aux_pairs(&WalPayload::TxPairSuppression {
+                    tx: transaction_id.0,
+                    entity_kind: EntityKind::Node as u8,
+                    id: id.0,
+                });
+            }
         }
         let props = self.node_properties.get(&id).map(|r| r.value().clone());
         let _observations = ContexteObservation::transaction(self, transaction_id);
@@ -31472,7 +31921,18 @@ impl GraphStoreMut for SubstrateStore {
     ) -> bool {
         let _operation = self.attentes.operation();
         if transaction_id != TransactionId::SYSTEM && self.is_live_edge_on_disk(id) {
-            (self.attentes).arete_supprimee(transaction_id.0, id, || self.get_edge(id));
+            self.suivre_les_pairs();
+            let avant = || self.get_edge(id);
+            if (self.attentes).arete_supprimee(Origine::Ici, transaction_id.0, id, avant)
+                && self.ecriture_partagee
+            {
+                self.ouvrir_aux_pairs(transaction_id.0);
+                self.declarer_aux_pairs(&WalPayload::TxPairSuppression {
+                    tx: transaction_id.0,
+                    entity_kind: EntityKind::Edge as u8,
+                    id: id.0,
+                });
+            }
         }
         let props = self.edge_properties.get(&id).map(|r| r.value().clone());
         let _observations = ContexteObservation::transaction(self, transaction_id);
@@ -49663,7 +50123,8 @@ impl SubstrateStore {
         self.refuser_mutation_en_lecture_seule("create_node");
         let id = self.allocate_node_id();
         if let DeclarationEnVol::Transaction(tx) = en_vol {
-            self.attentes.noeud_cree(tx, id);
+            self.attentes.noeud_cree(Origine::Ici, tx, id);
+            self.ouvrir_aux_pairs(tx);
         }
         let bitset = self
             .intern_labels_to_bitset(labels)
@@ -49742,7 +50203,8 @@ impl SubstrateStore {
         let _ = self.typed_degrees();
         let id = self.allocate_edge_id();
         if let Some(tx) = tx_en_vol {
-            self.attentes.arete_creee(tx, id);
+            self.attentes.arete_creee(Origine::Ici, tx, id);
+            self.ouvrir_aux_pairs(tx);
         }
         let precede = tx_en_vol.map(|tx| WalPayload::TxAreteEnAttente { tx, edge_id: id.0 });
         let _rec = self.splice_edge_at_head(id, src, dst, edge_type_id, precede);
