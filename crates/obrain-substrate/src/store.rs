@@ -2869,6 +2869,11 @@ pub struct SubstrateStore {
     /// Propriétés dont la FENÊTRE a déjà été relue dans ce processus (pour ne la
     /// relire qu'une fois chacune).
     trigrammes_fenetres: DashMap<String, ()>,
+    /// Propriétés dont le fichier persisté sert, ou va servir : chaque écriture
+    /// s'ajoute au tampon, que la fenêtre relue ne contient pas.
+    trigrammes_notes: DashMap<String, ()>,
+    /// Voir [`SubstrateStore::texte_est_persiste`].
+    textes_persistes: DashMap<String, bool>,
     /// À partir de combien de demandes, dans le même processus, l'index d'une
     /// propriété est construit. 2 par défaut : la première requête balaie
     /// (coût connu, aucune régression), la deuxième construit, les suivantes
@@ -6552,6 +6557,16 @@ impl SubstrateStore {
                     if vus.insert(node_id) => {
                         slots.push(node_id);
                     }
+                // Un `SET` qui tient dans la page de tête du nœud ne déplace pas
+                // cette tête : sa déclaration est sa seule trace (obrain#662).
+                WalPayload::TxProprieteAvant {
+                    entity_kind, id, ..
+                } if entity_kind == EntityKind::Node as u8 => {
+                    let node_id = id as u32;
+                    if vus.insert(node_id) {
+                        slots.push(node_id);
+                    }
+                }
                 _ => {}
             }
             off += consomme;
@@ -11295,6 +11310,8 @@ impl SubstrateStore {
             trigrammes_demandes: DashMap::new(),
             egalite_demandes: DashMap::new(),
             trigrammes_fenetres: DashMap::new(),
+            trigrammes_notes: DashMap::new(),
+            textes_persistes: DashMap::new(),
             egalite_des_la: std::env::var("OBRAIN_EGALITE_DES_LA")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -15984,6 +16001,30 @@ impl SubstrateStore {
         true
     }
 
+    /// Un index de texte de cette clé est-il sur le disque ? Il se complète par ce que le
+    /// WAL dit des nœuds écrits depuis lui : une écriture hors transaction qui tient dans
+    /// la page de son nœud n'y laisse rien, et doit s'y annoncer (obrain#662).
+    fn texte_est_persiste(&self, propriete: &str) -> bool {
+        if let Some(connu) = self.textes_persistes.get(propriete) {
+            return *connu;
+        }
+        let la = (self.chemin_trigrammes(propriete)).is_some_and(|chemin| chemin.exists());
+        self.textes_persistes.insert(propriete.to_string(), la);
+        la
+    }
+
+    /// La fin du WAL, dans une numérotation qui ne recule pas quand il est tronqué.
+    fn lsn_du_wal(&self) -> u64 {
+        let wal = self.writer.wal();
+        wal.ancre() + wal.offset()
+    }
+
+    /// La position, dans le segment présent, d'un LSN de [`Self::lsn_du_wal`]. `None` :
+    /// il est d'un segment tronqué depuis.
+    fn debut_dans_le_wal(&self, lsn: u64) -> Option<u64> {
+        lsn.checked_sub(self.writer.wal().ancre())
+    }
+
     /// Le chemin du fichier persisté d'une propriété, dans le répertoire du store.
     fn chemin_trigrammes(&self, propriete: &str) -> Option<std::path::PathBuf> {
         Some(
@@ -16009,7 +16050,8 @@ impl SubstrateStore {
         let Some(etat) = self.trigrammes.as_ref() else {
             return; // index éteint par l'échappatoire d'exploitation.
         };
-        if self.trigrammes_construits.is_empty() || !self.trigrammes_construits.contains_key(key) {
+        let suivie = |s: &DashMap<String, ()>| !s.is_empty() && s.contains_key(key);
+        if !suivie(&self.trigrammes_construits) && !suivie(&self.trigrammes_notes) {
             return; // aucune propriété indexée : on ne paie pas la découpe.
         }
         let Value::String(s) = value else {
@@ -25785,7 +25827,11 @@ impl GraphStore for SubstrateStore {
         // propre fenêtre : `writer.wal().offset()`, l'offset COURANT. Le fichier
         // décrit alors l'état à cet offset, et tout ce qui est écrit ensuite est
         // exactement le delta `[ancre, maintenant]`.
-        let ancre_wal = self.writer.wal().offset();
+        //
+        // En LSN et non en position : tronqué par un checkpoint puis réécrit, le WAL
+        // repasse par les mêmes positions, et un fichier d'avant y passait pour
+        // presque à jour.
+        let ancre_wal = self.lsn_du_wal();
         let ancre_slots = self.slot_high_water();
         let _t_fn = web_time::Instant::now();
         if let Some(chemin) = self.chemin_trigrammes(propriete) {
@@ -25837,6 +25883,11 @@ impl GraphStore for SubstrateStore {
                         return None;
                     }
                 };
+                // Déjà relue par ce processus, qui note depuis chaque écriture.
+                if self.trigrammes_fenetres.contains_key(propriete) {
+                    cand_fichier_du_fichier = Some(cands);
+                    return Some(f);
+                }
                 // ── LA FENÊTRE DOIT ÊTRE PROUVÉE, SINON ON REFUSE LE FICHIER ──
                 //
                 // Règle du module : un index dont on ne peut pas prouver qu'il
@@ -25864,14 +25915,10 @@ impl GraphStore for SubstrateStore {
                 // index ne peut plus nuire. Le seuil est calibré sur les deux
                 // coûts mesurés (rejeu ≈ 160 ns/octet de WAL, balayage ≈ 150 ms
                 // sur 418 000 nœuds), soit un point d'équilibre vers 0,9 Mo.
-                let taille_wal = self
-                    .substrate
-                    .lock()
-                    .wal_path()
-                    .metadata()
-                    .map(|m| m.len())
-                    .unwrap_or(0);
-                let delta = taille_wal.saturating_sub(f.ancre_wal());
+                let Some(debut) = self.debut_dans_le_wal(f.ancre_wal()) else {
+                    return None; // le segment qu'il décrit a été tronqué
+                };
+                let delta = self.taille_wal().saturating_sub(debut);
                 if delta > PLAFOND_DELTA_FENETRE {
                     tracing::debug!(
                         propriete,
@@ -25890,11 +25937,10 @@ impl GraphStore for SubstrateStore {
                 // désormais payer la fenêtre sans risquer de l'avoir payée
                 // pour rien (le `?` plus haut a déjà écarté le fichier muet).
                 cand_fichier_du_fichier = Some(cands);
-                if self.trigrammes_fenetres.contains_key(propriete) {
-                    return Some(f); // fenêtre déjà intégrée dans ce processus
-                }
                 let _t_fen = web_time::Instant::now();
-                let _ok_fen = self.completer_trigrammes_par_fenetre(propriete, f.ancre_wal());
+                // Notées dès avant la relecture : ce qui s'écrit pendant n'échappe pas.
+                self.trigrammes_notes.insert(propriete.to_string(), ());
+                let _ok_fen = self.completer_trigrammes_par_fenetre(propriete, debut);
                 if std::env::var_os("OBRAIN_DEBUG_TEXTE").is_some() {
                     eprintln!(
                         "[trace] REJEU FENETRE = {:.2}ms (ancre_fichier={}, ok={})",
@@ -25974,7 +26020,9 @@ impl GraphStore for SubstrateStore {
                     }
                     (Some(x), None) => {
                         // La fenêtre se tait : elle apporte ses SLOTS.
-                        match self.slots_noeuds_de_la_fenetre(fichier.ancre_wal()) {
+                        match (self.debut_dans_le_wal(fichier.ancre_wal()))
+                            .and_then(|debut| self.slots_noeuds_de_la_fenetre(debut))
+                        {
                             Some(plage) => {
                                 let mut liste = x;
                                 liste.extend(plage);
@@ -26219,6 +26267,7 @@ impl GraphStore for SubstrateStore {
             if let Some(chemin) = self.chemin_trigrammes(propriete) {
                 let garde = etat.read();
                 if let Some(index) = garde.indexe(propriete) {
+                    self.textes_persistes.insert(propriete.to_string(), true);
                     match index.ecrire_fichier(&chemin, ancre_wal, ancre_slots) {
                         Ok(()) => tracing::debug!(propriete, "index de trigrammes persisté"),
                         Err(e) => tracing::warn!(
@@ -29843,7 +29892,11 @@ impl SubstrateStore {
         vivant_exige: bool,
     ) -> SubstrateResult<()> {
         self.refuser_mutation_en_lecture_seule("set_node_property");
-        let _marqueur = self.marquer_ecriture_hors_transaction(EntityKind::Node, id.0, key);
+        let mut marqueur = self.marquer_ecriture_hors_transaction(EntityKind::Node, id.0, key);
+        if !marqueur.actif && matches!(value, Value::String(_)) {
+            marqueur.actif =
+                !ECRITURE_INTERNE.with(std::cell::Cell::get) && self.texte_est_persiste(key);
+        }
         if vivant_exige && !self.is_live_on_disk(id) {
             // LpgStore silently no-ops on missing nodes; match that contract.
             return Ok(());
