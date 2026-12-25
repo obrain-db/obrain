@@ -8,7 +8,8 @@
 //! OPTIONAL MATCH (left join), CALL PROCEDURE.
 //!
 //! ```bash
-//! cargo test -p obrain-engine --features full --test mutation_planning
+//! cargo test -p obrain-engine --features cypher --test mutation_planning
+//! cargo test -p obrain-engine --features cypher,algos --test mutation_planning
 //! ```
 
 use obrain_common::types::Value;
@@ -1250,40 +1251,42 @@ fn test_optional_match_boolean_null_comparison() {
 // CALL PROCEDURE: covers plan_call_procedure, plan_static_result
 // ============================================================================
 
+// The planner exposes these procedures only with the algos feature. Exercise
+// the same queries in both profiles, including the diagnostic when disabled.
+fn verifier_appel(requete: &str, verifier: impl FnOnce(obrain_engine::database::QueryResult)) {
+    let db = create_social_network();
+    let result = db.session().execute(requete);
+    if cfg!(feature = "algos") {
+        verifier(result.unwrap());
+    } else {
+        let erreur = result.expect_err("CALL doit signaler la fonctionnalité manquante");
+        assert!(erreur.to_string().contains("algos"), "{requete} : {erreur}");
+    }
+}
+
 #[test]
 fn test_call_list_procedures() {
-    let db = create_social_network();
-    let session = db.session();
-
-    let result = session.execute("CALL obrain.procedures()").unwrap();
-
-    // Should return a list of available procedures
-    assert_ne!(result.rows.len(), 0);
+    verifier_appel("CALL obrain.procedures()", |result| {
+        assert!(!result.rows.is_empty());
+    });
 }
 
 #[test]
 fn test_call_degree_centrality() {
-    let db = create_social_network();
-    let session = db.session();
-
-    let result = session.execute("CALL obrain.degree_centrality()").unwrap();
-
-    // Should return results for each node
-    assert_ne!(result.rows.len(), 0);
+    verifier_appel("CALL obrain.degree_centrality()", |result| {
+        assert!(!result.rows.is_empty());
+    });
 }
 
 #[test]
 fn test_call_procedure_with_yield() {
-    let db = create_social_network();
-    let session = db.session();
-
-    let result = session
-        .execute("CALL obrain.pagerank() YIELD node_id, score RETURN node_id, score")
-        .unwrap();
-
-    assert_ne!(result.rows.len(), 0);
-    // Each row should have node_id and score
-    assert!(result.columns.len() >= 2);
+    verifier_appel(
+        "CALL obrain.pagerank() YIELD node_id, score RETURN node_id, score",
+        |result| {
+            assert!(!result.rows.is_empty());
+            assert!(result.columns.len() >= 2);
+        },
+    );
 }
 
 // ============================================================================
