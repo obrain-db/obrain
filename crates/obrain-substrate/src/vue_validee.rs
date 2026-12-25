@@ -943,11 +943,11 @@ impl GraphStore for VueValidee {
     }
 
     fn node_ids(&self) -> Vec<NodeId> {
-        self.lire(|b| GraphStore::node_ids(b), |v| v.node_ids())
+        self.lire(GraphStore::node_ids, |v| v.node_ids())
     }
 
     fn all_node_ids(&self) -> Vec<NodeId> {
-        self.lire(|b| GraphStore::all_node_ids(b), |v| v.all_node_ids())
+        self.lire(GraphStore::all_node_ids, |v| v.all_node_ids())
     }
 
     fn node_ids_capped(&self, max: usize) -> Vec<NodeId> {
@@ -958,10 +958,9 @@ impl GraphStore for VueValidee {
     }
 
     fn scan_visibility_is_trivial(&self) -> bool {
-        self.lire(
-            |b| GraphStore::scan_visibility_is_trivial(b),
-            |v| v.scan_visibility_is_trivial(),
-        )
+        self.lire(GraphStore::scan_visibility_is_trivial, |v| {
+            v.scan_visibility_is_trivial()
+        })
     }
 
     fn nodes_by_label(&self, label: &str) -> Vec<NodeId> {
@@ -979,7 +978,7 @@ impl GraphStore for VueValidee {
     }
 
     fn node_count(&self) -> usize {
-        self.lire(|b| GraphStore::node_count(b), |v| v.node_count())
+        self.lire(GraphStore::node_count, |v| v.node_count())
     }
 
     fn node_count_by_label(&self, label: &str) -> usize {
@@ -990,7 +989,7 @@ impl GraphStore for VueValidee {
     }
 
     fn edge_count(&self) -> usize {
-        self.lire(|b| GraphStore::edge_count(b), |v| v.edge_count())
+        self.lire(GraphStore::edge_count, |v| v.edge_count())
     }
 
     fn edge_type(&self, id: EdgeId) -> Option<ArcStr> {
@@ -1257,10 +1256,7 @@ impl GraphStore for VueValidee {
     }
 
     fn edge_counts_by_type(&self) -> Option<std::collections::HashMap<String, usize>> {
-        self.lire(
-            |b| GraphStore::edge_counts_by_type(b),
-            |v| v.edge_counts_by_type(),
-        )
+        self.lire(GraphStore::edge_counts_by_type, |v| v.edge_counts_by_type())
     }
 
     fn edge_count_by_type(&self, edge_type: &str) -> Option<usize> {
@@ -1271,31 +1267,25 @@ impl GraphStore for VueValidee {
     }
 
     fn walked_edge_counts_by_type(&self) -> Option<std::collections::HashMap<String, usize>> {
-        self.lire(
-            |b| GraphStore::walked_edge_counts_by_type(b),
-            |v| v.walked_edge_counts_by_type(),
-        )
+        self.lire(GraphStore::walked_edge_counts_by_type, |v| {
+            v.walked_edge_counts_by_type()
+        })
     }
 
     fn node_counts_by_first_label(&self) -> Option<Vec<(Option<String>, usize)>> {
-        self.lire(
-            |b| GraphStore::node_counts_by_first_label(b),
-            |v| v.node_counts_by_first_label(),
-        )
+        self.lire(GraphStore::node_counts_by_first_label, |v| {
+            v.node_counts_by_first_label()
+        })
     }
 
     fn nb_types_distincts(&self) -> Option<usize> {
-        self.lire(
-            |b| GraphStore::nb_types_distincts(b),
-            |v| v.nb_types_distincts(),
-        )
+        self.lire(GraphStore::nb_types_distincts, |v| v.nb_types_distincts())
     }
 
     fn nb_premiers_labels_distincts(&self) -> Option<usize> {
-        self.lire(
-            |b| GraphStore::nb_premiers_labels_distincts(b),
-            |v| v.nb_premiers_labels_distincts(),
-        )
+        self.lire(GraphStore::nb_premiers_labels_distincts, |v| {
+            v.nb_premiers_labels_distincts()
+        })
     }
 
     fn has_pending_writes(&self) -> bool {
@@ -1303,10 +1293,9 @@ impl GraphStore for VueValidee {
     }
 
     fn index_ord_valeur_couvre_courant(&self) -> bool {
-        self.lire(
-            |b| GraphStore::index_ord_valeur_couvre_courant(b),
-            |v| v.index_ord_valeur_couvre_courant(),
-        )
+        self.lire(GraphStore::index_ord_valeur_couvre_courant, |v| {
+            v.index_ord_valeur_couvre_courant()
+        })
     }
 
     fn is_node_visible_at_epoch(&self, id: NodeId, epoch: EpochId) -> bool {
