@@ -558,8 +558,8 @@ fn import_bulk_400k_1600k_non_regresse() {
     let mut dst = Vec::with_capacity(m);
     let mut etypes = Vec::with_capacity(m);
     for i in 0..m {
-        src.push(((i * 7) % n) as u32);
-        dst.push(((i * 13 + 1) % n) as u32);
+        src.push(((i * 7) % n + 1) as u32);
+        dst.push(((i * 13 + 1) % n + 1) as u32);
         etypes.push("E".to_string());
     }
 
