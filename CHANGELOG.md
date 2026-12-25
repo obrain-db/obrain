@@ -6,6 +6,15 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Une recherche par clé ne ferme plus la base à l'écriture partagée (#660)
+
+- **Corrigé, substrat** : une base v2 où l'on avait cherché un nœud par clé, puis
+  écrit une propriété, refusait ensuite `open_shared_write` (« base héritée »). Les
+  écritures faites sous un index remplissaient `substrate.props`, le fichier du
+  régime d'avant v2, et gardaient chaque valeur une seconde fois en mémoire.
+- Une base déjà dans cet état se rouvre sans rien faire : sa migration est marquée
+  achevée, ce fichier est périmé et déjà ignoré par l'ouverture normale.
+
 ### Une relation se lit depuis son arrivée, base rouverte comprise (#655)
 
 - **Corrigé, substrat** : `(b)<-[r]-(a)` perdait des relations vivantes une fois
