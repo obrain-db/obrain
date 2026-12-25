@@ -79,6 +79,15 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - **Limite** : les propriétés, étiquettes et suppressions qu'une transaction
   ouverte pose sur des entités déjà validées restent visibles (#648).
 
+### L'import natif refuse les arêtes incomplètes
+
+- `bulk_import` et `bulk_import_refs` perdaient les dernières arêtes si les
+  colonnes source, destination et type étaient de longueurs différentes.
+  Le moteur refuse désormais le lot avant toute écriture.
+- Une arête qui désigne le nœud zéro ou un nœud absent du lot est rejetée
+  avant l'inscription des noms. On peut corriger le lot et le rejouer sur
+  la même base neuve.
+
 ### Une requête très longue se prépare vite (#635)
 
 - **Corrigé, moteur** : la préparation croissait comme le cube de la longueur.
