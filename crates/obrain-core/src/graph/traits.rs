@@ -1219,6 +1219,23 @@ pub trait GraphStoreMut: GraphStore {
         None
     }
 
+    /// (obrain#532) Une AUTRE transaction a-t-elle supprimé ce nœud, validée ou non ?
+    ///
+    /// À demander après avoir créé une relation sur lui, comme [`Self::encore_relie`]
+    /// après l'avoir supprimé : des deux transactions qui se croisent, la seconde à
+    /// écrire voit la première.
+    fn bout_perdu(&self, id: NodeId) -> bool {
+        let _ = id;
+        false
+    }
+
+    /// (obrain#532) Reste-t-il une relation, validée ou non, sur ce nœud que l'on
+    /// vient de supprimer ?
+    fn encore_relie(&self, id: NodeId) -> bool {
+        let _ = id;
+        false
+    }
+
     /// Whether an edge is still pending creation by another transaction.
     fn edge_created_by_other_transaction(&self, id: EdgeId, tx: TransactionId) -> bool {
         let _ = (id, tx);

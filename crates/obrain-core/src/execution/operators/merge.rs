@@ -771,13 +771,13 @@ impl MergeRelationshipOperator {
             let epoch = self
                 .viewing_epoch
                 .unwrap_or_else(|| self.store.current_epoch());
-            super::mutation::refuser_un_bout_en_suppression(self.store.as_ref(), &[src, dst])?;
             let id = self
                 .store
                 .create_edge_versioned(src, dst, &self.config.edge_type, epoch, tx);
             if let Some(ref tracker) = self.write_tracker {
                 tracker.record_edge_write(tx, id)?;
             }
+            super::mutation::refuser_un_bout_perdu(self.store.as_ref(), [src, dst])?;
             for (key, value) in all_props {
                 self.store
                     .set_edge_property_versioned(id, key.as_str(), value, tx);

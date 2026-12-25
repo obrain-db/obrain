@@ -101,6 +101,14 @@ const ECRITURES: &[&[&str]] = &[
     ],
 ];
 
+/// N'écrit sur rien de ce que les [`ECRITURES`] touchent : pas de conflit.
+const VOISINE: &[&str] = &[
+    "CREATE (:N:M {k: 90, v: 5, nom: 'voisin'})-[:R {p: 1}]->(:Seul {k: 91, v: 0})",
+    "MATCH (n:N {k: 90}) SET n.v = 6",
+    "CREATE (:Boucle {k: 92})",
+    "MATCH (n:Boucle {k: 92}) DELETE n",
+];
+
 fn lire(s: &Session) -> Vec<Vec<Vec<Value>>> {
     LECTURES
         .iter()
@@ -122,7 +130,7 @@ fn egales(contexte: &str, obtenu: &[Vec<Vec<Value>>], attendu: &[Vec<Vec<Value>>
 /// écrit lit la sienne ; puis `ROLLBACK` ou `COMMIT`.
 fn matrice(preparer: impl Fn(&ObrainDB)) {
     for ecriture in ECRITURES {
-        for valider in [false, true] {
+        for (valider, voisine) in [(false, false), (true, false), (false, true), (true, true)] {
             let db = base();
             preparer(&db);
             // Ce que la même écriture, validée d'emblée, donne à lire.
@@ -139,6 +147,14 @@ fn matrice(preparer: impl Fn(&ObrainDB)) {
 
             let mut plus_ancienne = db.session();
             plus_ancienne.begin_transaction().unwrap();
+            // Une troisième transaction, ouverte de bout en bout, écrit un peu de tout.
+            let mut autre = db.session();
+            if voisine {
+                autre.begin_transaction().unwrap();
+                for q in VOISINE {
+                    autre.execute_cypher(q).unwrap();
+                }
+            }
             let mut ecrivain = db.session();
             ecrivain.begin_transaction().unwrap();
             for q in *ecriture {
@@ -146,7 +162,7 @@ fn matrice(preparer: impl Fn(&ObrainDB)) {
             }
             let mut plus_recente = db.session();
             plus_recente.begin_transaction().unwrap();
-            let c = |qui: &str| format!("{ecriture:?} en attente, {qui}");
+            let c = |qui: &str| format!("{ecriture:?} en attente (voisine : {voisine}), {qui}");
             egales(&c("celle qui écrit"), &lire(&ecrivain), &apres);
             egales(&c("sans transaction"), &lire(&db.session()), &avant);
             egales(&c("ouverte avant"), &lire(&plus_ancienne), &avant);
@@ -158,6 +174,11 @@ fn matrice(preparer: impl Fn(&ObrainDB)) {
             } else {
                 ecrivain.rollback().unwrap();
                 egales(&c("puis annulée"), &lire(&db.session()), &avant);
+            }
+            if voisine {
+                autre.rollback().unwrap();
+                let attendu = if valider { &apres } else { &avant };
+                egales(&c("la voisine annulée"), &lire(&db.session()), attendu);
             }
         }
     }

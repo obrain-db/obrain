@@ -498,6 +498,14 @@ impl GraphStoreMut for WalGraphStore {
         self.inner.attente_d_autrui()
     }
 
+    fn bout_perdu(&self, id: NodeId) -> bool {
+        self.inner.bout_perdu(id)
+    }
+
+    fn encore_relie(&self, id: NodeId) -> bool {
+        self.inner.encore_relie(id)
+    }
+
     fn edge_created_by_other_transaction(&self, id: EdgeId, tx: TransactionId) -> bool {
         self.inner.edge_created_by_other_transaction(id, tx)
     }

@@ -21318,7 +21318,7 @@ impl SubstrateStore {
                 || self.rafraichir_noeuds_si_pair_a_grandi(id.0))
     }
 
-    fn is_live_on_disk(&self, id: NodeId) -> bool {
+    pub(crate) fn is_live_on_disk(&self, id: NodeId) -> bool {
         if !self.est_reserve(id) {
             return false;
         }
@@ -22254,7 +22254,7 @@ impl SubstrateStore {
 
     /// Is the edge slot live (allocated, within high-water mark, not
     /// tombstoned on disk, and has the in-memory side-car)?
-    fn is_live_edge_on_disk(&self, id: EdgeId) -> bool {
+    pub(crate) fn is_live_edge_on_disk(&self, id: EdgeId) -> bool {
         if id.0 == 0 {
             return false;
         }
@@ -22736,7 +22736,11 @@ impl SubstrateStore {
 
     /// Walk the incoming edge chain of `dst`, skipping tombstoned records.
     /// Entry point: `incoming_heads[dst]`; link field: `next_to`.
-    fn walk_incoming_chain(&self, dst: NodeId, mut visit: impl FnMut(&EdgeRecord, EdgeId)) {
+    pub(crate) fn walk_incoming_chain(
+        &self,
+        dst: NodeId,
+        mut visit: impl FnMut(&EdgeRecord, EdgeId),
+    ) {
         // (2026-08-24) AUCUN POINT DE CONTROLE ICI, ET C'EST DELIBERE.
         //
         // Cette primitive est partagee entre des LECTURES (`edges_from`,
@@ -23302,7 +23306,7 @@ type IndexHasher = foldhash::fast::RandomState;
 /// Cette clé est aussi ce que hache la zone persistée (`props_eq_index`) :
 /// en changer le sens impose d'incrémenter `EQ_VERSION`.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-enum IndexValueKey {
+pub(crate) enum IndexValueKey {
     Bool(bool),
     /// Un entier — `Int64(i)`, ou le `Float64` qui lui est EXACTEMENT égal.
     Int(i64),
@@ -23489,7 +23493,7 @@ pub(crate) fn valeurs_egales_gql(a: &Value, b: &Value) -> bool {
 ///   (`should_route_to_blob`) n'est jamais écrite dans les chaînes de pages
 ///   ni dans l'index : sa recherche n'est pas projetable non plus.
 /// * Tout le reste (temporels typés, Null, conteneurs…) : non projetable.
-fn index_value_key(v: &Value) -> Option<IndexValueKey> {
+pub(crate) fn index_value_key(v: &Value) -> Option<IndexValueKey> {
     use obrain_common::types::value_cmp;
     match v {
         Value::Bool(b) => Some(IndexValueKey::Bool(*b)),
@@ -23524,7 +23528,7 @@ fn cle_instant(v: &Value) -> Option<IndexValueKey> {
 /// une, le seau [`IndexValueKey::Autre`] sinon. TOUTE valeur qui passe par
 /// la maintenance d'index a donc une entrée — c'est ce qui fait de l'index
 /// d'une propriété la liste complète de ses porteurs.
-fn cle_de_rangement(v: &Value) -> IndexValueKey {
+pub(crate) fn cle_de_rangement(v: &Value) -> IndexValueKey {
     index_value_key(v).unwrap_or(IndexValueKey::Autre)
 }
 
@@ -30542,11 +30546,12 @@ impl GraphStoreMut for SubstrateStore {
         transaction_id: TransactionId,
     ) {
         let cle = PropertyKey::new(key);
+        let mut lu = None;
         if transaction_id != TransactionId::SYSTEM {
-            let avant = || self.get_node_property(id, &cle);
+            let avant = || lu.insert(self.get_node_property(id, &cle)).clone();
             (self.attentes).propriete_noeud(transaction_id.0, id, &cle, avant);
         }
-        let avant = self.get_node_property(id, &cle);
+        let avant = lu.unwrap_or_else(|| self.get_node_property(id, &cle));
         self.journaliser_valeur_avant(transaction_id, EntityKind::Node, id.0, key, avant.as_ref());
         self.journalise(
             transaction_id,
@@ -30570,11 +30575,12 @@ impl GraphStoreMut for SubstrateStore {
         transaction_id: TransactionId,
     ) {
         let cle = PropertyKey::new(key);
+        let mut lu = None;
         if transaction_id != TransactionId::SYSTEM {
-            let avant = || self.get_edge_property(id, &cle);
+            let avant = || lu.insert(self.get_edge_property(id, &cle)).clone();
             (self.attentes).propriete_arete(transaction_id.0, id, &cle, avant);
         }
-        let avant = self.get_edge_property(id, &cle);
+        let avant = lu.unwrap_or_else(|| self.get_edge_property(id, &cle));
         self.journaliser_valeur_avant(transaction_id, EntityKind::Edge, id.0, key, avant.as_ref());
         self.journalise(
             transaction_id,
