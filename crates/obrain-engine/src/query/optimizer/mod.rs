@@ -1162,8 +1162,26 @@ impl Optimizer {
                         input: Box::new(LogicalOperator::Filter(inner)),
                     });
                 };
-                inner.input = Box::new(self.try_push_filter_into(a_pousser, *inner.input));
-                let filtre = LogicalOperator::Filter(inner);
+                // Tout ce qui descend traverse chaque filtre de la pile : elle se franchit
+                // d'un trait. Séparer et recomposer le prédicat à chacun coûtait le carré
+                // de sa hauteur par filtre poussé (obrain#640).
+                let mut traverses = Vec::new();
+                let mut filtre = loop {
+                    let entree = std::mem::replace(&mut *inner.input, LogicalOperator::Empty);
+                    traverses.push(inner);
+                    match entree {
+                        LogicalOperator::Filter(suivant)
+                            if !matches!(suivant.input.as_ref(), LogicalOperator::NodeScan(_)) =>
+                        {
+                            inner = suivant;
+                        }
+                        entree => break self.try_push_filter_into(a_pousser, entree),
+                    }
+                };
+                while let Some(mut traverse) = traverses.pop() {
+                    *traverse.input = filtre;
+                    filtre = LogicalOperator::Filter(traverse);
+                }
                 match LogicalExpression::conjonction(dessus) {
                     Some(reste) => LogicalOperator::Filter(FilterOp {
                         predicate: reste,

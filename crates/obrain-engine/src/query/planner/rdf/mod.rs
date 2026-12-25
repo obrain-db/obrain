@@ -717,11 +717,10 @@ impl RdfPlanner {
         } = gauche;
         let (mut de_droite, colonnes_de_droite) = self.plan_operator(droite)?;
         // Ce que la condition ne lit que de la droite la filtre, avant de joindre.
-        let sures_a_droite = plan_rdf::certaines(droite);
         let mut sur_la_jointe = Vec::new();
         for conjoint in condition.into_iter().flat_map(plan_rdf::conjoints) {
             let lit_la_gauche = (plan_rdf::lues(conjoint).iter())
-                .any(|nom| colonnes.contains(nom) && !sures_a_droite.contains(nom));
+                .any(|nom| colonnes.contains(nom) && !plan_rdf::a_une_valeur(droite, nom));
             if lit_la_gauche {
                 sur_la_jointe.push(conjoint.clone());
             } else {
@@ -743,8 +742,8 @@ impl RdfPlanner {
             }
         }
 
-        let sures_a_gauche = plan_rdf::certaines(plan);
-        let sure = |nom| sures_a_gauche.contains(nom) && sures_a_droite.contains(nom);
+        let sure =
+            |nom: &String| plan_rdf::a_une_valeur(droite, nom) && plan_rdf::a_une_valeur(plan, nom);
         let par_hachage = sur_la_jointe.is_empty()
             && partagees.iter().all(|(rang, _)| sure(&colonnes[*rang]))
             && (garde != Garde::GaucheMoinsDroite || !partagees.is_empty());
