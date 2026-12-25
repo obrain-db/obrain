@@ -44,6 +44,17 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   même temps, le second pouvait attendre jusqu'à la fermeture du premier. Le
   créateur du registre d'append (`substrate.wal.reg`) gardait son verrou.
 
+### Vérification des étiquettes avant une écriture ou un import (#594)
+
+- À la limite des 64 étiquettes, `SET n:A:B` et la création par `MERGE`
+  pouvaient provoquer une panique. Ils renvoient une erreur si les noms
+  demandés ne tiennent pas. Un `SET` sans cible ne demande aucune place.
+- Un import natif contenant trop de noms échoue avant d'en inscrire un seul.
+  Le calcul des places tient compte des bits non réutilisables et des
+  réservations déjà faites par les autres écrivains.
+- L'exemple `verifier_etiquettes` compare en lecture seule les noms demandés
+  à ceux d'une base existante. Voir le [guide de migration](docs/MIGRATION.md).
+
 ### Longs motifs SPARQL, longues chaînes Gremlin (#640)
 
 - **Corrigé, moteur** : leur préparation croissait comme le carré de leur

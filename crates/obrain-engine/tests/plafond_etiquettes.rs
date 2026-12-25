@@ -75,3 +75,93 @@ fn le_65e_label_est_refuse_proprement_et_le_processus_survit() {
         "le nœud réutilisant L0 doit exister"
     );
 }
+
+fn base_avec_etiquettes(nombre: usize) -> ObrainDB {
+    let db = ObrainDB::new_in_memory();
+    let session = db.session();
+    for i in 0..nombre {
+        session.execute(&format!("INSERT (:L{i})")).unwrap();
+    }
+    db
+}
+
+fn refuser_nom_neuf(requete: &str) {
+    let db = base_avec_etiquettes(64);
+    let s = db.session();
+    let avant = db.label_counts();
+    let erreur = s.execute(requete).expect_err("plus de place");
+    let message = erreur.to_string();
+    assert!(
+        message.contains("64") && message.contains("Neuf"),
+        "{requete} : {message}"
+    );
+    assert_eq!(db.label_counts(), avant);
+    s.execute("MERGE (n:L0)").unwrap();
+    assert_eq!(db.label_counts(), avant);
+    s.execute("MATCH (n:L0) SET n:L1").unwrap();
+    assert_eq!(
+        s.execute("MATCH (n:L1) RETURN count(n)").unwrap().rows[0][0],
+        obrain_common::types::Value::Int64(2)
+    );
+}
+
+#[test]
+fn set_refuse_la_65e_etiquette() {
+    refuser_nom_neuf("MATCH (n:L0) SET n:Neuf");
+}
+
+#[test]
+fn merge_refuse_la_65e_etiquette() {
+    refuser_nom_neuf("MERGE (n:Neuf)");
+}
+
+#[test]
+fn set_verifie_toute_la_liste_avant_de_prendre_la_derniere_place() {
+    let db = base_avec_etiquettes(63);
+    let s = db.session();
+    let avant = db.label_counts();
+    let erreur = s
+        .execute("MATCH (n:L0) SET n:Premier:Second")
+        .expect_err("une seule place");
+    let message = erreur.to_string();
+    assert!(
+        message.contains("Premier") && message.contains("Second"),
+        "{message}"
+    );
+    assert_eq!(db.label_counts(), avant);
+    s.execute("MATCH (n:L0) SET n:L1:Dernier:Dernier").unwrap();
+    assert_eq!(
+        s.execute("MATCH (n:Dernier) RETURN count(n)").unwrap().rows[0][0],
+        obrain_common::types::Value::Int64(1)
+    );
+}
+
+#[test]
+fn set_sans_cible_ne_demande_aucune_place() {
+    let db = base_avec_etiquettes(64);
+    let s = db.session();
+    let avant = db.label_counts();
+    s.execute("MATCH (n:Absent) SET n:Neuf").unwrap();
+    s.execute("MATCH (a:L0) OPTIONAL MATCH (a)-->(b) SET b:Neuf")
+        .unwrap();
+    assert_eq!(db.label_counts(), avant);
+}
+
+#[cfg(feature = "cypher")]
+#[test]
+fn cypher_merge_controle_seulement_la_branche_executee() {
+    let db = base_avec_etiquettes(64);
+    let s = db.session();
+    let avant = db.label_counts();
+    s.execute_cypher("MERGE (n:L0) ON CREATE SET n:Neuf")
+        .unwrap();
+    let erreur = s
+        .execute_cypher("MERGE (n:L0) ON MATCH SET n:Neuf")
+        .expect_err("le SET de la branche ON MATCH dépasse le plafond");
+    let message = erreur.to_string();
+    assert!(
+        message.contains("64") && message.contains("Neuf"),
+        "{message}"
+    );
+    assert_eq!(db.label_counts(), avant);
+}

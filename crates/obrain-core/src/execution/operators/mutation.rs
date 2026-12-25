@@ -1274,12 +1274,24 @@ impl Operator for AddLabelOperator {
         if let Some(chunk) = self.input.next()? {
             let mut builder =
                 DataChunkBuilder::with_capacity(&self.output_schema, chunk.row_count());
+            let mut etiquettes_verifiees = false;
 
             for row in chunk.selected_indices() {
                 let Some(node_id) = cible(&chunk, self.node_column, row)?.map(NodeId) else {
                     copier_la_ligne(&chunk, row, &mut builder);
                     continue;
                 };
+
+                // Même liste pour toutes les lignes. Attendre la première
+                // cible réelle (OPTIONAL MATCH) et vérifier tout le SET n:A:B
+                // avant de consommer la dernière place avec A (#594).
+                if !etiquettes_verifiees {
+                    let noms: Vec<_> = self.labels.iter().map(String::as_str).collect();
+                    self.store
+                        .valider_etiquettes(&noms)
+                        .map_err(OperatorError::Execution)?;
+                    etiquettes_verifiees = true;
+                }
 
                 // Record write for conflict detection
                 if let (Some(tracker), Some(tid)) = (&self.write_tracker, self.transaction_id) {
