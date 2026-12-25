@@ -306,6 +306,9 @@ impl MergeOperator {
             .collect();
 
         let labels: Vec<&str> = self.config.labels.iter().map(String::as_str).collect();
+        self.store
+            .valider_etiquettes(&labels)
+            .map_err(OperatorError::Execution)?;
         if let Some(tx) = self.transaction_id {
             let epoch = self
                 .viewing_epoch
