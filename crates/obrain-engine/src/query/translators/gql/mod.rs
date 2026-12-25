@@ -10,14 +10,14 @@ use obrain_core::execution::operators::AggregateSemantics;
 use std::collections::{HashMap, HashSet};
 
 use super::common::{
-    AggregateItem, VariableKind, bornes_du_plus_court_chemin, bout_de_merge_sans_description,
-    check_bound_kind, combine_with_and, distinguer_relations, fermer_foreach,
-    finalize_aggregate_projection, is_aggregate_function, is_binary_set_function,
+    AggregateItem, RelationLongue, VariableKind, bornes_du_plus_court_chemin,
+    bout_de_merge_sans_description, check_bound_kind, combine_with_and, distinguer_relations,
+    fermer_foreach, finalize_aggregate_projection, is_aggregate_function, is_binary_set_function,
     jouer_pour_ses_ecritures, motif_d_un_selecteur, ouvrir_foreach, refuser_actions_sur_chemin,
     to_aggregate_function, unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter,
     wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
-use super::ecritures::{Actions, CARTE, Ecriture};
+use super::ecritures::{Actions, CARTE, Ecriture, poser_en_relevant};
 use super::motif_ecriture::{Liees, Relation};
 use super::sous_requetes::{
     Releveur, a_relever, oblige_a_relever, partir_de_la_ligne, variables_a_importer,
@@ -36,6 +36,7 @@ use crate::query::plan::{
 };
 #[cfg(test)]
 use crate::query::plan::{FilterOp, LimitOp, SkipOp};
+use crate::query::planner::common::{default_aggregate_column_name, group_key_column_names};
 use obrain_adapters::query::gql::{self, ast};
 use obrain_common::types::Value;
 use obrain_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
@@ -304,6 +305,9 @@ impl GqlTranslator {
         right: &ast::Statement,
     ) -> Result<LogicalPlan> {
         let left_plan = self.translate_statement(left)?;
+        if op == ast::CompositeOp::Next {
+            return self.translate_next(left_plan, right);
+        }
         let right_plan = self.translate_statement(right)?;
 
         match op {
@@ -341,17 +345,38 @@ impl GqlTranslator {
                 });
                 Ok(LogicalPlan::new(root))
             }
-            ast::CompositeOp::Next => {
-                // NEXT (linear composition): output of left feeds as input to right.
-                // Translate as Apply: for each row from left, execute right with bound variables.
-                let root = LogicalOperator::Apply(ApplyOp {
-                    input: Box::new(left_plan.root),
-                    subplan: Box::new(right_plan.root),
-                    shared_variables: Vec::new(),
-                    optional: false,
-                });
-                Ok(LogicalPlan::new(root))
+            // Traité plus haut, avant que la droite ne soit traduite seule.
+            ast::CompositeOp::Next => self.translate_next(left_plan, right),
+        }
+    }
+
+    /// `gauche NEXT droite` (composition linéaire) : les lignes que rend la gauche sont
+    /// celles d'où part la droite, ses colonnes y sont liées sous leur nom, et le résultat
+    /// est celui de la droite seule.
+    ///
+    /// La droite se traduit donc à partir du `RETURN` de la gauche, par le même chemin que
+    /// toute requête : ce `RETURN` y joue le rôle d'un `WITH`. Elle était traduite seule,
+    /// puis croisée avec la gauche : `MATCH (a) RETURN a NEXT MATCH (a)-->(b)` relisait
+    /// tous les `a`, et les colonnes de gauche restaient dans le résultat (obrain#601).
+    fn translate_next(&self, gauche: LogicalPlan, droite: &ast::Statement) -> Result<LogicalPlan> {
+        use ast::DataModificationStatement as Ecriture;
+        match droite {
+            ast::Statement::Query(suite) => self.translate_query_depuis(suite, gauche.root, false),
+            // Une écriture seule lit elle aussi les lignes de gauche. Traduite seule,
+            // `… RETURN a NEXT DETACH DELETE a` supprimait TOUS les nœuds de la base : sans
+            // ligne d'entrée, un `DELETE a` balaie tous les nœuds sous le nom `a`.
+            ast::Statement::DataModification(Ecriture::Delete(delete)) => {
+                self.translate_delete_depuis(delete, gauche.root)
             }
+            ast::Statement::DataModification(Ecriture::Insert(insert)) => {
+                self.translate_insert_depuis(insert, gauche.root)
+            }
+            _ => Err(Error::Query(QueryError::new(
+                QueryErrorKind::Semantic,
+                "NEXT n'est pris en charge que devant une requête (MATCH … RETURN, RETURN …), \
+                 un INSERT ou un DELETE : devant une autre instruction, les lignes de gauche ne \
+                 lui seraient pas passées",
+            ))),
         }
     }
 
@@ -560,9 +585,14 @@ impl GqlTranslator {
                         // variables as additional columns in the current pipeline.
                         let mut projections = Vec::new();
                         for (name, expr) in bindings {
-                            let logical_expr = self.translate_expression(expr)?;
+                            // Une sous-requête est relevée sous le `LET`, comme sous un `RETURN`.
+                            let mut expression = self.translate_sur(&plan, expr, true)?;
+                            if a_relever(&expression, &plan) {
+                                (plan, expression) =
+                                    self.releveur(|r| r.expression(plan, expression))?;
+                            }
                             projections.push(Projection {
-                                expression: logical_expr,
+                                expression,
                                 alias: Some(name.clone()),
                             });
                         }
@@ -706,13 +736,24 @@ impl GqlTranslator {
             return Ok(LogicalPlan::new(plan));
         }
 
-        // Check if RETURN contains aggregate functions
+        // Check if RETURN contains aggregate functions. Un `GROUP BY` ou un `HAVING` font aussi
+        // de la requête une requête à groupes : sans agrégat dans le RETURN, ils étaient
+        // ignorés sans un mot, et toutes les lignes sortaient (obrain#590).
+        let groupes_ecrits =
+            !query.return_clause.group_by.is_empty() || query.having_clause.is_some();
+        if groupes_ecrits && query.return_clause.is_wildcard {
+            return Err(Error::Query(QueryError::new(
+                QueryErrorKind::Semantic,
+                "GROUP BY and HAVING need named RETURN items, not RETURN *",
+            )));
+        }
         let has_aggregates = !query.return_clause.is_wildcard
-            && query
-                .return_clause
-                .items
-                .iter()
-                .any(|item| contains_aggregate(&item.expression));
+            && (groupes_ecrits
+                || query
+                    .return_clause
+                    .items
+                    .iter()
+                    .any(|item| contains_aggregate(&item.expression)));
 
         if has_aggregates {
             // Extract aggregate and group-by expressions.
@@ -727,6 +768,8 @@ impl GqlTranslator {
             // variable-length paths) from regular aggregates.
             let glv = self.group_list_variables.borrow();
             let mut regular_aggregates = Vec::new();
+            // Les agrégats pris sur la liste d'un chemin, avec le nom de leur colonne.
+            let mut horizontaux: Vec<(String, AggregateFunction)> = Vec::new();
             for agg_expr in aggregates {
                 if let Some(ref expr) = agg_expr.expression
                     && let LogicalExpression::Property { variable, property } = expr
@@ -735,6 +778,7 @@ impl GqlTranslator {
                     let alias = agg_expr.alias.clone().unwrap_or_else(|| {
                         format!("{:?}_{}", agg_expr.function, property).to_lowercase()
                     });
+                    horizontaux.push((alias.clone(), agg_expr.function));
                     plan = LogicalOperator::HorizontalAggregate(HorizontalAggregateOp {
                         semantics: AggregateSemantics::Gql,
                         list_column: format!("_path_edges_{}", path_alias),
@@ -750,23 +794,136 @@ impl GqlTranslator {
             }
             drop(glv);
 
-            // Use explicit GROUP BY if provided, otherwise use auto-detected
+            // Use explicit GROUP BY if provided, otherwise use auto-detected.
+            // `RETURN n.g AS g, count(*) GROUP BY g`, la forme de la norme : `g` est le nom que
+            // le RETURN donne, pas une variable de l'entrée. Il rendait « Undefined variable 'g' »
+            // (obrain#589). Une variable de l'entrée qui porte ce nom garde la priorité.
             let group_by = if query.return_clause.group_by.is_empty() {
                 auto_group_by
             } else {
+                let visibles = visible_variables(&plan);
                 query
                     .return_clause
                     .group_by
                     .iter()
-                    .map(|e| self.translate_expression(e))
+                    .map(|e| {
+                        let nommee = match e {
+                            ast::Expression::Variable(nom) if !visibles.contains_key(nom) => {
+                                (query.return_clause.items.iter()).find(|item| {
+                                    item.alias.as_ref() == Some(nom)
+                                        && !contains_aggregate(&item.expression)
+                                })
+                            }
+                            _ => None,
+                        };
+                        self.translate_expression(nommee.map_or(e, |item| &item.expression))
+                    })
                     .collect::<Result<Vec<_>>>()?
             };
 
-            // Translate HAVING clause if present
-            let having = if let Some(having_clause) = &query.having_clause {
-                Some(self.translate_expression(&having_clause.expression)?)
-            } else {
-                None
+            // Translate HAVING clause if present. La condition se joue sur les colonnes de
+            // l'agrégat, lues par leur nom. Un agrégat qu'elle écrit (`HAVING count(p) > 100`)
+            // est donc calculé avec ceux du RETURN, sous un nom à lui ; une clé du groupe se lit
+            // dans sa colonne, qu'elle soit écrite par son expression (`p.dept`) ou par le nom
+            // que le RETURN lui donne. Seul le nom d'un agrégat du RETURN passait : le reste
+            // rendait « fonction inconnue : count » ou, pour une clé, aucune ligne (obrain#590).
+            // Un agrégat pris sur la liste d'un chemin se lit ligne par ligne. À côté d'une clé
+            // de groupe ou d'un autre agrégat, sa colonne ne traversait pas l'opérateur
+            // d'agrégat : `RETURN sum(e.w), count(*)` ne rendait que le compte, sans erreur, et
+            // `RETURN c.id, sum(e.w)` une erreur interne. Ce que la requête doit alors valoir
+            // (une somme par chemin, ou par groupe) n'est pas décidé : elle est refusée en le
+            // disant (obrain#589).
+            let seuls = regular_aggregates.is_empty() && group_by.is_empty();
+            if !horizontaux.is_empty() && !seuls {
+                return Err(agregat_de_chemin_mal_place());
+            }
+            let visibles = regular_aggregates.len();
+            // Après l'agrégat, une clé du groupe se lit dans sa colonne. `cles` donne, pour
+            // chaque écriture d'une clé (son expression, ou le nom que le RETURN lui donne), le
+            // nom de cette colonne. Il sert à la condition d'un `HAVING` et aux items du RETURN
+            // qui enveloppent un agrégat (`CASE WHEN n.g = 'a' THEN 0 ELSE count(*) END`).
+            let enveloppe = |e: &ast::Expression| {
+                contains_aggregate(e)
+                    && !matches!(e, ast::Expression::FunctionCall { name, .. } if is_aggregate_function(name))
+            };
+            let mut cles: Vec<(LogicalExpression, String)> = Vec::new();
+            if query.having_clause.is_some()
+                || (query.return_clause.items.iter()).any(|item| enveloppe(&item.expression))
+            {
+                let noms = group_key_column_names(&group_by);
+                cles = group_by.iter().cloned().zip(noms.iter().cloned()).collect();
+                for item in &query.return_clause.items {
+                    let Some(alias) = &item.alias else { continue };
+                    if contains_aggregate(&item.expression) {
+                        continue;
+                    }
+                    let ecrite = self.translate_expression(&item.expression)?;
+                    if let Some(rang) = group_by.iter().position(|c| c.s_ecrit_comme(&ecrite)) {
+                        cles.push((
+                            LogicalExpression::Variable(alias.clone()),
+                            noms[rang].clone(),
+                        ));
+                    }
+                }
+            }
+            let having = match &query.having_clause {
+                Some(clause) => {
+                    let mut condition = if contains_aggregate(&clause.expression) {
+                        let mut du_having = Vec::new();
+                        let condition = self.extract_wrapped_aggregates_into(
+                            &clause.expression,
+                            "_having",
+                            &mut du_having,
+                        )?;
+                        regular_aggregates.append(&mut du_having);
+                        condition
+                    } else {
+                        self.translate_expression(&clause.expression)?
+                    };
+                    lire_les_cles_du_groupe(&mut condition, &cles);
+                    Some(condition)
+                }
+                None => None,
+            };
+            // Les agrégats du `HAVING` ne sont pas rendus. Sans projection d'après-agrégat
+            // (`RETURN count(p) HAVING count(p) > 5`), celle-ci rend les seuls agrégats écrits.
+            let post_return = match post_return {
+                // `RETURN sum(e.w)` sur une relation de longueur variable : l'agrégat se lit
+                // sur chaque ligne, dans la liste du chemin, et aucun opérateur d'agrégat ne
+                // referme les colonnes. Sans projection, la requête rendait aussi les colonnes
+                // de l'entrée et celles, internes, du chemin (obrain#589).
+                None if regular_aggregates.is_empty()
+                    && group_by.is_empty()
+                    && !horizontaux.is_empty() =>
+                {
+                    Some(
+                        (horizontaux.iter())
+                            .map(|(colonne, fonction)| ReturnItem {
+                                expression: LogicalExpression::Variable(colonne.clone()),
+                                alias: Some(default_aggregate_column_name(*fonction)),
+                            })
+                            .collect(),
+                    )
+                }
+                None if regular_aggregates.len() > visibles => Some(
+                    regular_aggregates[..visibles]
+                        .iter_mut()
+                        .enumerate()
+                        .map(|(rang, agregat)| {
+                            let visible = (agregat.alias.clone())
+                                .unwrap_or_else(|| default_aggregate_column_name(agregat.function));
+                            let colonne = agregat
+                                .alias
+                                .get_or_insert_with(|| format!("_agg_direct_{rang}"))
+                                .clone();
+                            ReturnItem {
+                                expression: LogicalExpression::Variable(colonne),
+                                alias: Some(visible),
+                            }
+                        })
+                        .collect(),
+                ),
+                autre => autre,
             };
 
             let agg_op = if regular_aggregates.is_empty() && group_by.is_empty() {
@@ -782,7 +939,10 @@ impl GqlTranslator {
                 })
             };
 
-            if let Some(return_items) = post_return {
+            if let Some(mut return_items) = post_return {
+                for item in &mut return_items {
+                    lire_les_cles_du_groupe(&mut item.expression, &cles);
+                }
                 plan = wrap_return(agg_op, return_items, query.return_clause.distinct);
             } else {
                 plan = agg_op;
@@ -949,15 +1109,12 @@ impl GqlTranslator {
                 }
                 for edge in &path.edges {
                     if let Some(v) = &edge.variable {
-                        let single_hop = edge.min_hops.is_none() && edge.max_hops.is_none();
-                        kinds.insert(
-                            v.clone(),
-                            if single_hop {
-                                VariableKind::Edge
-                            } else {
-                                VariableKind::Other
-                            },
-                        );
+                        let genre = if donne_une_liste(edge) {
+                            VariableKind::EdgeList
+                        } else {
+                            VariableKind::Edge
+                        };
+                        kinds.insert(v.clone(), genre);
                     }
                     if let Some(v) = &edge.target.variable {
                         kinds.insert(v.clone(), VariableKind::Node);
@@ -1235,6 +1392,17 @@ impl GqlTranslator {
         if has_aggregates {
             let (aggregates, group_by, post_return) =
                 self.extract_aggregates_and_groups(&with_clause.items, false)?;
+            // `WITH c, sum(e.w) AS poids` sur `-[e:T*1..2]->` : `e` est la liste des relations
+            // du chemin, et l'agrégat ordinaire d'un `WITH` rendait NULL, sans erreur
+            // (obrain#589).
+            let glv = self.group_list_variables.borrow();
+            if aggregates.iter().any(|agregat| {
+                matches!(&agregat.expression, Some(LogicalExpression::Property { variable, .. })
+                    if glv.contains_key(variable))
+            }) {
+                return Err(agregat_de_chemin_mal_place());
+            }
+            drop(glv);
             plan = LogicalOperator::Aggregate(AggregateOp {
                 semantics: AggregateSemantics::Gql,
                 group_by,
@@ -1513,8 +1681,17 @@ impl GqlTranslator {
         set_clause: &ast::SetClause,
         plan: LogicalOperator,
     ) -> Result<LogicalOperator> {
-        let ecritures = self.ecritures(Some(set_clause))?;
-        Ok((ecritures.into_iter()).fold(plan, |plan, ecriture| ecriture.poser(plan)))
+        // Comme [`Self::translate_sur`] : la portée ne se calcule que pour une sous-requête.
+        let avant = self.reperage.replace(Some(false));
+        let sans_portee = self.ecritures(Some(set_clause));
+        let ecritures = if self.reperage.replace(avant) == Some(false) {
+            sans_portee?
+        } else {
+            self.dans_la_portee(visible_variables(&plan), true, || {
+                self.ecritures(Some(set_clause))
+            })?
+        };
+        self.releveur(|r| poser_en_relevant(&r, plan, ecritures))
     }
 
     /// Les écritures d'une clause `SET`, dans l'ordre. Rien sans elle : `MERGE` n'a pas
@@ -1720,9 +1897,9 @@ impl GqlTranslator {
     fn unicite_des_relations_gql(
         &self,
         patterns: &[ast::AliasedPattern],
-    ) -> (Vec<ast::AliasedPattern>, Vec<String>, Vec<String>) {
+    ) -> (Vec<ast::AliasedPattern>, Vec<String>, Vec<RelationLongue>) {
         let mut reecrits = patterns.to_vec();
-        let (mut simples, mut longues): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+        let (mut simples, mut longues) = (Vec::new(), Vec::<RelationLongue>::new());
         for aliased in &mut reecrits {
             if aliased.path_function.is_some() {
                 continue;
@@ -1732,20 +1909,19 @@ impl GqlTranslator {
                     if edge.questioned {
                         continue;
                     }
-                    let single_hop = edge.min_hops.is_none() && edge.max_hops.is_none();
                     if edge.variable.is_none() {
                         edge.variable = Some(nom_de_relation());
                     }
                     let Some(v) = edge.variable.clone() else {
                         continue;
                     };
-                    let liste = if single_hop {
-                        &mut simples
-                    } else {
-                        &mut longues
-                    };
-                    if !liste.contains(&v) {
-                        liste.push(v);
+                    if !donne_une_liste(edge) {
+                        if !simples.contains(&v) {
+                            simples.push(v);
+                        }
+                    } else if longues.iter().all(|longue| longue.nom != v) {
+                        let types = edge.types.clone();
+                        longues.push(RelationLongue { nom: v, types });
                     }
                 }
             }
@@ -1939,34 +2115,36 @@ impl GqlTranslator {
         }
     }
 
+    /// Un `DELETE` qui est l'instruction entière : refusé, comme en Cypher. Sa cible n'est liée
+    /// à rien. Il était traduit par un balayage de TOUS les nœuds, posé sous le nom de la
+    /// première cible : `DETACH DELETE a` vidait la base (obrain#602).
     fn translate_delete(&self, delete: &ast::DeleteStatement) -> Result<LogicalPlan> {
-        // DELETE requires a preceding MATCH clause to identify what to delete.
-        // For standalone DELETE, we need to scan and delete the specified variables.
-        // This is typically used as: MATCH (n:Label) DELETE n
+        Self::une_cible_au_moins(delete)?;
+        Err(Error::Query(QueryError::new(
+            QueryErrorKind::Semantic,
+            "Standalone DELETE requires a preceding MATCH clause. Use: MATCH (n) WHERE ... DELETE n",
+        )))
+    }
 
+    /// `DELETE` lisant les lignes de `entree` : celles de la gauche d'un `NEXT`.
+    fn translate_delete_depuis(
+        &self,
+        delete: &ast::DeleteStatement,
+        entree: LogicalOperator,
+    ) -> Result<LogicalPlan> {
+        Self::une_cible_au_moins(delete)?;
+        let plan = self.translate_delete_targets(&delete.targets, delete.detach, entree)?;
+        Ok(LogicalPlan::new(plan))
+    }
+
+    fn une_cible_au_moins(delete: &ast::DeleteStatement) -> Result<()> {
         if delete.targets.is_empty() {
             return Err(Error::Query(QueryError::new(
                 QueryErrorKind::Semantic,
                 "DELETE requires at least one target",
             )));
         }
-
-        // Extract the first variable name for the scan
-        let first_var = match &delete.targets[0] {
-            ast::DeleteTarget::Variable(name) => name.clone(),
-            ast::DeleteTarget::Expression(_) => "__delete_expr_0".to_string(),
-        };
-
-        // Create a scan to find the entities to delete
-        let scan = LogicalOperator::NodeScan(NodeScanOp {
-            variable: first_var.clone(),
-            label: None,
-            input: None,
-            pushdown_hint: None,
-        });
-
-        let plan = self.translate_delete_targets(&delete.targets, delete.detach, scan)?;
-        Ok(LogicalPlan::new(plan))
+        Ok(())
     }
 
     /// Translates a list of delete targets into a chain of delete operators.
@@ -2012,50 +2190,32 @@ impl GqlTranslator {
         Ok(plan)
     }
 
+    /// Un `SET` qui est l'instruction entière : refusé, pour la même raison que le `DELETE`
+    /// seul. L'analyseur ne produit pas cette instruction ; le plan qu'elle recevait posait
+    /// la propriété sur TOUS les nœuds de la base.
     fn translate_set(&self, set: &ast::SetStatement) -> Result<LogicalPlan> {
-        // SET requires a preceding MATCH clause to identify what to update.
-        // For standalone SET, we error - it should be part of a query.
-
         if set.assignments.is_empty() {
             return Err(Error::Query(QueryError::new(
                 QueryErrorKind::Semantic,
                 "SET requires at least one assignment",
             )));
         }
-
-        // Group assignments by variable
-        let first_assignment = &set.assignments[0];
-        let var = &first_assignment.variable;
-
-        // Create a scan to find the entity to update
-        let scan = LogicalOperator::NodeScan(NodeScanOp {
-            variable: var.clone(),
-            label: None,
-            input: None,
-            pushdown_hint: None,
-        });
-
-        // Build property assignments for this variable
-        let properties: Vec<(String, LogicalExpression)> = set
-            .assignments
-            .iter()
-            .filter(|a| &a.variable == var)
-            .map(|a| Ok((a.property.clone(), self.translate_expression(&a.value)?)))
-            .collect::<Result<_>>()?;
-
-        let plan = LogicalOperator::SetProperty(SetPropertyOp {
-            variable: var.clone(),
-            properties,
-            replace: false,
-            is_edge: false,
-            remove: false,
-            input: Box::new(scan),
-        });
-
-        Ok(LogicalPlan::new(plan))
+        Err(Error::Query(QueryError::new(
+            QueryErrorKind::Semantic,
+            "Standalone SET requires a preceding MATCH clause. Use: MATCH (n) WHERE ... SET n.prop = value",
+        )))
     }
 
     fn translate_insert(&self, insert: &ast::InsertStatement) -> Result<LogicalPlan> {
+        self.translate_insert_depuis(insert, LogicalOperator::Empty)
+    }
+
+    /// `INSERT` seul (`entree` vide), ou une fois par ligne de `entree` (après `NEXT`).
+    fn translate_insert_depuis(
+        &self,
+        insert: &ast::InsertStatement,
+        entree: LogicalOperator,
+    ) -> Result<LogicalPlan> {
         if insert.patterns.is_empty() {
             return Err(Error::Query(QueryError::new(
                 QueryErrorKind::Semantic,
@@ -2063,8 +2223,7 @@ impl GqlTranslator {
             )));
         }
 
-        let (plan, last_variable) =
-            self.ecrire_les_motifs(&insert.patterns, LogicalOperator::Empty)?;
+        let (plan, last_variable) = self.ecrire_les_motifs(&insert.patterns, entree)?;
         let ret = wrap_return(
             plan,
             vec![ReturnItem {
@@ -2252,6 +2411,13 @@ fn mode_de_parcours(mode: ast::PathMode) -> PathMode {
     }
 }
 
+/// La variable de `edge` est-elle la liste des relations d'un chemin ? `-[e*1..1]->` n'en a qu'une,
+/// et `e` la désigne.
+fn donne_une_liste(edge: &ast::EdgePattern) -> bool {
+    let ecrite = edge.min_hops.is_some() || edge.max_hops.is_some();
+    ecrite && (edge.min_hops.unwrap_or(1), edge.max_hops) != (1, Some(1))
+}
+
 /// Nom interne d'une relation anonyme, ou d'une arête d'une relation de longueur variable.
 fn nom_de_relation() -> String {
     format!("_arete_{}", rand_id())
@@ -2265,6 +2431,30 @@ fn rand_id() -> u32 {
 }
 
 use aggregate::contains_aggregate;
+
+/// Un agrégat pris sur la liste d'un chemin se lit chemin par chemin, et seulement quand il
+/// est seul dans un RETURN. Ailleurs, il ne rendait pas ce qu'on attend, sans le dire.
+fn agregat_de_chemin_mal_place() -> Error {
+    Error::Query(QueryError::new(
+        QueryErrorKind::Semantic,
+        "An aggregate over a variable-length relationship is read path by path: it can only be \
+         written alone, in RETURN. Next to a group key or another aggregate, or in WITH, write \
+         reduce(total = 0, x IN e | total + x.w) instead",
+    ))
+}
+
+/// Dans la condition d'un `HAVING`, une clé du groupe se lit dans sa colonne : `cles` donne,
+/// pour chaque écriture de la clé (son expression, ou le nom que le RETURN lui donne), le nom
+/// de cette colonne.
+fn lire_les_cles_du_groupe(e: &mut LogicalExpression, cles: &[(LogicalExpression, String)]) {
+    if let Some((_, colonne)) = cles.iter().find(|(cle, _)| cle.s_ecrit_comme(e)) {
+        *e = LogicalExpression::Variable(colonne.clone());
+        return;
+    }
+    for partie in e.sur_la_ligne_mut() {
+        lire_les_cles_du_groupe(partie, cles);
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -2632,16 +2822,34 @@ mod tests {
 
     #[test]
     fn test_translate_delete() {
-        let query = "DELETE n";
-        let result = translate(query);
-        assert!(result.is_ok());
-
-        let plan = result.unwrap();
-        if let LogicalOperator::DeleteNode(del) = &plan.root {
-            assert_eq!(del.variable, "n");
-        } else {
-            panic!("Expected DeleteNode operator");
+        // Seul, il est refusé : `n` n'est lié à rien (obrain#602).
+        for query in [
+            "DELETE n",
+            "DETACH DELETE n",
+            "NODETACH DELETE n",
+            "DELETE n, m",
+        ] {
+            let erreur = translate(query).expect_err(query).to_string();
+            assert!(
+                erreur.contains("Standalone DELETE requires a preceding MATCH"),
+                "{query} : {erreur}"
+            );
         }
+        // Après un MATCH, il supprime ce que le MATCH a lié.
+        let plan = translate("MATCH (n:A) DELETE n").unwrap();
+        fn suppression(op: &LogicalOperator) -> Option<&DeleteNodeOp> {
+            match op {
+                LogicalOperator::DeleteNode(del) => Some(del),
+                LogicalOperator::Return(retour) => suppression(&retour.input),
+                _ => None,
+            }
+        }
+        let del = suppression(&plan.root).expect("un DeleteNode");
+        assert_eq!(del.variable, "n");
+        assert!(matches!(
+            &*del.input,
+            LogicalOperator::NodeScan(scan) if scan.label.as_deref() == Some("A")
+        ));
     }
 
     #[test]
@@ -2657,17 +2865,12 @@ mod tests {
             span: None,
         };
 
-        let result = translator.translate_set(&set_stmt);
-        assert!(result.is_ok());
-
-        let plan = result.unwrap();
-        if let LogicalOperator::SetProperty(set) = &plan.root {
-            assert_eq!(set.variable, "n");
-            assert_eq!(set.properties.len(), 1);
-            assert_eq!(set.properties[0].0, "name");
-        } else {
-            panic!("Expected SetProperty operator");
-        }
+        // Seul, il est refusé : le plan qu'il recevait écrivait sur tous les nœuds.
+        let erreur = translator.translate_set(&set_stmt).expect_err("SET seul");
+        assert!(
+            (erreur.to_string()).contains("Standalone SET requires a preceding MATCH"),
+            "{erreur}"
+        );
     }
 
     // === Expression Translation Tests ===

@@ -459,11 +459,15 @@ fn value_refuse_ce_qui_n_est_pas_une_valeur() {
         let requete = format!("MATCH (a:A) RETURN VALUE {{ {corps} }} AS v");
         refusee(&db, "gql", &requete, message);
     }
-    refusee(
+    assert_eq!(lignes(&db, "gql", "MATCH (n) RETURN count(n)"), ["5"]);
+    // Dans un `SET`, elle était refusée elle aussi, quelle qu'elle soit (#588).
+    lignes(
         &db,
         "gql",
         "MATCH (a:A) SET a.v = VALUE { MATCH (b:B) RETURN count(b) + 1 }",
-        "La calculer avant, dans un WITH",
     );
-    assert_eq!(lignes(&db, "gql", "MATCH (n) RETURN count(n)"), ["5"]);
+    assert_eq!(
+        lignes(&db, "gql", "MATCH (a:A) RETURN a.v"),
+        ["3", "3", "3"]
+    );
 }

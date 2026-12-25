@@ -151,24 +151,53 @@ impl VarGen {
     }
 }
 
+/// Une relation de longueur variable d'une clause MATCH.
+pub(crate) struct RelationLongue {
+    pub(crate) nom: String,
+    /// Aucun : tous les types.
+    pub(crate) types: Vec<String>,
+}
+
+impl RelationLongue {
+    /// Les deux peuvent-elles passer par la même arête ? Une arête n'a qu'un type.
+    fn peut_croiser(&self, autre: &Self) -> bool {
+        let tous = self.types.is_empty() || autre.types.is_empty();
+        tous || self.types.iter().any(|t| autre.types.contains(t))
+    }
+}
+
+/// Les paires de relations de longueur variable qui peuvent partager une arête.
+fn longues_qui_se_croisent(
+    longues: &[RelationLongue],
+) -> impl Iterator<Item = (&RelationLongue, &RelationLongue)> {
+    longues.iter().enumerate().flat_map(|(rang, longue)| {
+        let suivantes = longues[rang + 1..].iter();
+        suivantes
+            .filter(|autre| longue.peut_croiser(autre))
+            .map(move |autre| (longue, autre))
+    })
+}
+
 /// Une clause MATCH a-t-elle au moins une paire de relations à confronter
-/// pour l'unicité (#182) ? Les filtres posés sont : relation simple contre
-/// relation simple, et relation simple contre chaque arête d'une relation à
-/// longueur variable. Sans paire, nommer les relations anonymes ne poserait
+/// pour l'unicité (#182) ? Les filtres posés sont ceux de
+/// [`distinguer_relations`]. Sans paire, nommer les relations anonymes ne poserait
 /// aucun filtre et ferait seulement matérialiser la liste d'arêtes d'une
 /// relation variable (mesuré, banc `aretes_inter_bases_bench`,
 /// `-[:DOCUMENTS*1..2]->` seul : p50 intra 1,16 ms → 1,97 ms).
-pub(crate) fn unicite_a_confronter(simples: &[String], longues: &[String]) -> bool {
-    simples.len() >= 2 || (!simples.is_empty() && !longues.is_empty())
+pub(crate) fn unicite_a_confronter(simples: &[String], longues: &[RelationLongue]) -> bool {
+    simples.len() >= 2
+        || (!simples.is_empty() && !longues.is_empty())
+        || longues_qui_se_croisent(longues).next().is_some()
 }
 
 /// Garde les lignes où les relations d'une clause sont deux à deux distinctes (#182) :
 /// `simples`, à un saut, entre elles, puis contre chaque arête des `longues`, de longueur
-/// variable (`all(x IN L WHERE x <> r)`). `nom_neuf` donne la variable de ces listes.
+/// variable (`all(x IN L WHERE x <> r)`), et celles-ci entre elles (`none(x IN L WHERE x IN M)`).
+/// `nom_neuf` donne la variable de ces listes.
 pub(crate) fn distinguer_relations(
     plan: LogicalOperator,
     simples: &[String],
-    longues: &[String],
+    longues: &[RelationLongue],
     nom_neuf: &dyn Fn() -> String,
 ) -> LogicalOperator {
     let variable = |nom: &str| Box::new(LogicalExpression::Variable(nom.to_string()));
@@ -187,11 +216,25 @@ pub(crate) fn distinguer_relations(
             let element = nom_neuf();
             differences.push(LogicalExpression::ListPredicate {
                 kind: ListPredicateKind::All,
-                list_expr: variable(longue),
+                list_expr: variable(&longue.nom),
                 predicate: Box::new(differentes(&element, relation)),
                 variable: element,
             });
         }
+    }
+    for (longue, autre) in longues_qui_se_croisent(longues) {
+        let element = nom_neuf();
+        let commune = LogicalExpression::Binary {
+            left: variable(&element),
+            op: BinaryOp::In,
+            right: variable(&autre.nom),
+        };
+        differences.push(LogicalExpression::ListPredicate {
+            kind: ListPredicateKind::None,
+            list_expr: variable(&longue.nom),
+            predicate: Box::new(commune),
+            variable: element,
+        });
     }
     match combine_with_and(differences) {
         Ok(predicat) => wrap_filter(plan, predicat),
@@ -205,19 +248,12 @@ pub(crate) fn distinguer_relations(
 /// Returns an error if the input is empty. Used by `build_property_predicate`
 /// in multiple translators.
 pub(crate) fn combine_with_and(predicates: Vec<LogicalExpression>) -> Result<LogicalExpression> {
-    predicates
-        .into_iter()
-        .reduce(|acc, pred| LogicalExpression::Binary {
-            left: Box::new(acc),
-            op: BinaryOp::And,
-            right: Box::new(pred),
-        })
-        .ok_or_else(|| {
-            Error::Query(QueryError::new(
-                QueryErrorKind::Semantic,
-                "Empty property predicate",
-            ))
-        })
+    LogicalExpression::conjonction(predicates).ok_or_else(|| {
+        Error::Query(QueryError::new(
+            QueryErrorKind::Semantic,
+            "Empty property predicate",
+        ))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -743,8 +779,37 @@ pub(crate) fn expression_kind(
         LogicalExpression::Variable(name) => {
             entree.get(name).copied().unwrap_or(VariableKind::Other)
         }
+        // `liste + liste`, ou `liste + élément`, garde le genre que les deux côtés partagent.
+        LogicalExpression::Binary {
+            left,
+            op: BinaryOp::Add,
+            right,
+        } => {
+            let genres = [left, right].map(|cote| expression_kind(cote, entree));
+            let vide = |cote: &LogicalExpression| matches!(cote, LogicalExpression::List(elements) if elements.is_empty());
+            let partage = |liste: VariableKind, autre: VariableKind, cote: &LogicalExpression| {
+                matches!(liste, VariableKind::NodeList | VariableKind::EdgeList)
+                    && (autre == liste || autre == liste.element() || vide(cote))
+            };
+            match genres {
+                [liste, autre] if partage(liste, autre, right) => liste,
+                [autre, liste] if partage(liste, autre, left) => liste,
+                _ => VariableKind::Scalar,
+            }
+        }
         // NULL est lié sans être d'aucun genre.
         LogicalExpression::Literal(obrain_common::types::Value::Null) => VariableKind::Other,
+        // La propriété d'un nœud ou d'une relation est une valeur. Celle d'une carte est ce que
+        // la carte porte, un nœud peut-être (obrain#588) : le planificateur, qui suit ses
+        // clés, tranchera.
+        LogicalExpression::Property { variable, .. }
+            if !matches!(
+                entree.get(variable),
+                Some(VariableKind::Node | VariableKind::Edge)
+            ) =>
+        {
+            VariableKind::Other
+        }
         LogicalExpression::Literal(_)
         | LogicalExpression::Property { .. }
         | LogicalExpression::Binary { .. }
@@ -917,17 +982,12 @@ fn collect_visible_variables(op: &LogicalOperator, vars: &mut HashMap<String, Va
             vars.insert(expand.to_variable.clone(), VariableKind::Node);
             if let Some(edge) = &expand.edge_variable {
                 // Sur plusieurs sauts, la variable d'arête est une LISTE.
-                let single_hop = expand.min_hops == 1 && expand.max_hops == Some(1);
-                vars.insert(
-                    edge.clone(),
-                    if single_hop {
-                        VariableKind::Edge
-                    } else {
-                        // Une liste d'arêtes en Cypher, mais la colonne porte
-                        // aujourd'hui la DERNIÈRE arête : genre non prouvé.
-                        VariableKind::Other
-                    },
-                );
+                let genre = if expand.une_seule_relation() {
+                    VariableKind::Edge
+                } else {
+                    VariableKind::EdgeList
+                };
+                vars.insert(edge.clone(), genre);
             }
             if let Some(alias) = &expand.path_alias {
                 vars.insert(alias.clone(), VariableKind::Other);
@@ -1297,6 +1357,43 @@ mod tests {
         ));
     }
 
+    /// #586. Inspecter le filtre sans récursion, y compris si une régression
+    /// lui rend ses 12 719 niveaux de AND.
+    #[test]
+    fn unicite_du_motif_long_conserve_les_paires_dans_l_ordre_a_profondeur_bornee() {
+        let noms: Vec<_> = (0..160).map(|i| format!("r{i}")).collect();
+        let plan = distinguer_relations(LogicalOperator::Empty, &noms, &[], &|| unreachable!());
+        let LogicalOperator::Filter(filtre) = plan else {
+            panic!("filtre d'unicité attendu");
+        };
+        let mut paires = noms
+            .iter()
+            .enumerate()
+            .flat_map(|(i, a)| noms[i + 1..].iter().map(move |b| (a, b)));
+        let mut pile = vec![(filtre.predicate, 0)];
+        let mut hauteur = 0;
+        while let Some((expr, niveau)) = pile.pop() {
+            let LogicalExpression::Binary { left, op, right } = expr else {
+                panic!("expression binaire attendue");
+            };
+            if op == BinaryOp::And {
+                pile.push((*right, niveau + 1));
+                pile.push((*left, niveau + 1));
+            } else {
+                assert_eq!(op, BinaryOp::Ne);
+                let (LogicalExpression::Variable(a), LogicalExpression::Variable(b)) =
+                    (*left, *right)
+                else {
+                    panic!("deux arêtes attendues");
+                };
+                assert_eq!(paires.next(), Some((&a, &b)));
+                hauteur = hauteur.max(niveau);
+            }
+        }
+        assert_eq!(paires.next(), None);
+        assert_eq!(hauteur, 14); // ceil(log2(160 × 159 / 2))
+    }
+
     // --- collect_expression_variables ---
 
     #[test]
@@ -1408,13 +1505,39 @@ mod tests_couverture_helpers {
     fn unicite_sans_relation_ne_filtre_rien() {
         assert!(!unicite_a_confronter(&[], &[]));
         assert!(!unicite_a_confronter(&["a".into()], &[]));
-        assert!(!unicite_a_confronter(&[], &["r".into()]));
+        assert!(!unicite_a_confronter(&[], &[longue("r", &[])]));
+    }
+
+    fn longue(nom: &str, types: &[&str]) -> RelationLongue {
+        let types = types.iter().map(ToString::to_string).collect();
+        RelationLongue {
+            nom: nom.into(),
+            types,
+        }
     }
 
     #[test]
     fn unicite_deux_relations_simples_ou_simple_contre_longue() {
         assert!(unicite_a_confronter(&["a".into(), "b".into()], &[]));
-        assert!(unicite_a_confronter(&["a".into()], &["r".into()]));
+        assert!(unicite_a_confronter(&["a".into()], &[longue("r", &[])]));
+    }
+
+    /// Deux relations de longueur variable ne se croisent pas si leurs types s'excluent.
+    #[test]
+    fn unicite_deux_relations_longues_selon_leurs_types() {
+        let (toutes, de_r) = (longue("r", &[]), longue("s", &["R"]));
+        let (de_r_ou_s, de_s) = (longue("t", &["R", "S"]), longue("u", &["S"]));
+        assert!(unicite_a_confronter(&[], &[toutes, de_r_ou_s]));
+        assert!(!unicite_a_confronter(&[], &[de_r, de_s]));
+        let longues = [
+            longue("s", &["R"]),
+            longue("t", &["R", "S"]),
+            longue("u", &["S"]),
+        ];
+        let paires: Vec<_> = longues_qui_se_croisent(&longues)
+            .map(|(une, autre)| format!("{}{}", une.nom, autre.nom))
+            .collect();
+        assert_eq!(paires, ["st", "tu"]);
     }
 
     // --- VarGen ---
@@ -1496,23 +1619,21 @@ mod tests_couverture_helpers {
 
     #[test]
     fn expression_kind_litteraux_et_valeurs_calculees() {
-        let entree = HashMap::new();
+        let entree = genres(&[("n", VariableKind::Node), ("m", VariableKind::Scalar)]);
         assert_eq!(
             expression_kind(&LogicalExpression::Literal(Value::Null), &entree),
             VariableKind::Other,
             "NULL n'a pas de genre"
         );
         assert_eq!(expression_kind(&int(1), &entree), VariableKind::Scalar);
-        assert_eq!(
-            expression_kind(
-                &LogicalExpression::Property {
-                    variable: "n".into(),
-                    property: "age".into(),
-                },
-                &entree
-            ),
-            VariableKind::Scalar
-        );
+        // La propriété d'un nœud est une valeur ; ce que porte une carte peut être un nœud.
+        for (porteuse, genre) in [("n", VariableKind::Scalar), ("m", VariableKind::Other)] {
+            let propriete = LogicalExpression::Property {
+                variable: porteuse.into(),
+                property: "age".into(),
+            };
+            assert_eq!(expression_kind(&propriete, &entree), genre, "{porteuse}");
+        }
         assert_eq!(
             expression_kind(&LogicalExpression::List(vec![int(1)]), &entree),
             VariableKind::Scalar
@@ -1581,6 +1702,40 @@ mod tests_couverture_helpers {
             expression_kind(&tranche_sur_scalaire, &entree),
             VariableKind::Other
         );
+    }
+
+    /// Une réunion garde le genre que ses deux côtés partagent, et aucun s'ils en diffèrent.
+    #[test]
+    fn expression_kind_reunion_de_listes() {
+        use VariableKind::{Edge, EdgeList, Node, NodeList, Scalar};
+        let entree = genres(&[
+            ("ns", NodeList),
+            ("n", Node),
+            ("rs", EdgeList),
+            ("r", Edge),
+            ("v", Scalar),
+        ]);
+        let vide = || LogicalExpression::List(Vec::new());
+        for (gauche, droite, genre) in [
+            (var("ns"), var("ns"), NodeList),
+            (var("ns"), var("n"), NodeList),
+            (var("n"), var("ns"), NodeList),
+            (vide(), var("ns"), NodeList),
+            (var("rs"), var("r"), EdgeList),
+            (var("rs"), vide(), EdgeList),
+            (var("ns"), var("rs"), Scalar),
+            (var("ns"), var("r"), Scalar),
+            (var("ns"), var("inconnue"), Scalar),
+            (var("v"), var("n"), Scalar),
+            (vide(), vide(), Scalar),
+        ] {
+            let somme = LogicalExpression::Binary {
+                left: Box::new(gauche),
+                op: BinaryOp::Add,
+                right: Box::new(droite),
+            };
+            assert_eq!(expression_kind(&somme, &entree), genre, "{somme:?}");
+        }
     }
 
     // --- wrap_* : chaque enveloppe porte la bonne variante ---

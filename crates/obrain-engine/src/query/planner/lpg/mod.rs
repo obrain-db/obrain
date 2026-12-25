@@ -4,6 +4,7 @@
 //! physical operators that execute against an LPG store.
 
 mod aggregate;
+mod ancrage;
 mod barriere;
 mod expand;
 mod expression;
@@ -119,8 +120,8 @@ pub struct Planner {
     /// corrélé en cours importe (les colonnes de son `ParameterScan`). Posé par
     /// `plan_apply`, lu par [`Self::genres_visibles`].
     genres_importes: std::cell::RefCell<genres::Noms>,
-    /// Les noms du plan qui peuvent désigner une valeur, relevés à la racine (`valeurs.rs`).
-    noms_calcules: std::cell::RefCell<std::collections::HashSet<String>>,
+    /// Ce que le plan dit de ses noms, relevé à la racine (`valeurs.rs`).
+    noms_du_plan: std::cell::RefCell<valeurs::NomsDuPlan>,
     /// (NATIF-J6) Restriction du prochain NodeScan NU d'une variable a une
     /// liste EXACTE de NodeId — les k rendus par l'index ordonne par valeur pour
     /// `ORDER BY <prop> LIMIT k`. Pose par `try_plan_order_by_index` juste avant
@@ -139,6 +140,18 @@ pub struct Planner {
     pub(super) marqueur_segment: std::cell::RefCell<Option<String>>,
     /// Voir `LogicalPlan::loops_both_ways`.
     boucles_dans_les_deux_sens: std::cell::Cell<bool>,
+    /// Combien de nœuds porte chaque étiquette demandée par ce plan, et combien en tout.
+    noeuds_par_label: std::cell::RefCell<HashMap<Option<String>, u128>>,
+    /// D'où partent les motifs, d'après `OBRAIN_DEPART`.
+    depart: std::cell::OnceCell<ancrage::Reglage>,
+    /// Ce que désignent les égalités déjà rencontrées dans ce plan.
+    designations: std::cell::RefCell<Vec<ancrage::Designation>>,
+    /// Les sauts, par leur adresse, qu'un filtre en cours de planification ferme sur ce nœud.
+    fermetures: std::cell::RefCell<Vec<(usize, String)>>,
+    /// Les noms frais déjà donnés à un nœud repris de la ligne.
+    noms_frais: std::cell::RefCell<std::collections::HashSet<String>>,
+    /// Le plan est à montrer, pas à jouer.
+    pour_explain: std::cell::Cell<bool>,
     /// When true, each physical operator is wrapped in `ProfiledOperator`.
     profiling: std::cell::Cell<bool>,
     /// Profile entries collected during planning (post-order).
@@ -154,6 +167,10 @@ pub struct Planner {
     /// Nombre de lignes que la suite lira au plus (`LIMIT k` au-dessus, à
     /// lignes constantes jusqu'ici) : borne ce qu'une écriture garde.
     plafond_lignes: std::cell::Cell<Option<usize>>,
+    /// L'opérateur qu'on planifie est sous un `RETURN` ou sous une écriture : un `RETURN`
+    /// rencontré là n'est pas le dernier mot de la requête (#582), voir
+    /// [`Self::plan_retour_interieur`].
+    sous_une_clause: std::cell::Cell<bool>,
     /// Barrière entre clauses (#522) : voir `barriere.rs`.
     barriere: barriere::Etat,
     /// Écritures enveloppées dans un `EagerOperator`, dans l'ordre de
@@ -227,16 +244,23 @@ impl Planner {
             correlated_param_state: std::cell::RefCell::new(None),
             group_list_variables: std::cell::RefCell::new(std::collections::HashSet::new()),
             genres_importes: std::cell::RefCell::new(genres::Noms::new()),
-            noms_calcules: std::cell::RefCell::default(),
+            noms_du_plan: std::cell::RefCell::default(),
             restriction_scan: std::cell::RefCell::new(None),
             marqueur_segment: std::cell::RefCell::new(None),
             limit_scan_cap: std::cell::RefCell::new(None),
+            noeuds_par_label: std::cell::RefCell::default(),
+            depart: std::cell::OnceCell::new(),
+            designations: std::cell::RefCell::default(),
+            fermetures: std::cell::RefCell::default(),
+            noms_frais: std::cell::RefCell::default(),
+            pour_explain: std::cell::Cell::new(false),
             boucles_dans_les_deux_sens: std::cell::Cell::new(false),
             profiling: std::cell::Cell::new(false),
             profile_entries: std::cell::RefCell::new(Vec::new()),
             profondeur_profil: std::cell::Cell::new(0),
             arret_possible_au_dessus: std::cell::Cell::new(false),
             plafond_lignes: std::cell::Cell::new(None),
+            sous_une_clause: std::cell::Cell::new(false),
             barriere: barriere::Etat::default(),
             ecritures_en_attente: std::cell::RefCell::new(Vec::new()),
             write_tracker: None,
@@ -299,16 +323,23 @@ impl Planner {
             correlated_param_state: std::cell::RefCell::new(None),
             group_list_variables: std::cell::RefCell::new(std::collections::HashSet::new()),
             genres_importes: std::cell::RefCell::new(genres::Noms::new()),
-            noms_calcules: std::cell::RefCell::default(),
+            noms_du_plan: std::cell::RefCell::default(),
             restriction_scan: std::cell::RefCell::new(None),
             marqueur_segment: std::cell::RefCell::new(None),
             limit_scan_cap: std::cell::RefCell::new(None),
+            noeuds_par_label: std::cell::RefCell::default(),
+            depart: std::cell::OnceCell::new(),
+            designations: std::cell::RefCell::default(),
+            fermetures: std::cell::RefCell::default(),
+            noms_frais: std::cell::RefCell::default(),
+            pour_explain: std::cell::Cell::new(false),
             boucles_dans_les_deux_sens: std::cell::Cell::new(false),
             profiling: std::cell::Cell::new(false),
             profile_entries: std::cell::RefCell::new(Vec::new()),
             profondeur_profil: std::cell::Cell::new(0),
             arret_possible_au_dessus: std::cell::Cell::new(false),
             plafond_lignes: std::cell::Cell::new(None),
+            sous_une_clause: std::cell::Cell::new(false),
             barriere: barriere::Etat::default(),
             ecritures_en_attente: std::cell::RefCell::new(Vec::new()),
             write_tracker,
@@ -485,9 +516,7 @@ impl Planner {
                 // (obrain#189) Une expansion nommee (chemin de motif) n'entre
                 // jamais dans une chaine factorisee : elle porte son propre
                 // chemin, que la chaine ignore.
-                let is_single_hop = expand.min_hops == 1
-                    && expand.max_hops == Some(1)
-                    && expand.path_alias.is_none();
+                let is_single_hop = expand.une_seule_relation() && expand.path_alias.is_none();
 
                 if is_single_hop {
                     if let LogicalOperator::Expand(inner) = expand.input.as_ref()
@@ -516,8 +545,7 @@ impl Planner {
 
         while let LogicalOperator::Expand(expand) = current {
             // (obrain#189) Une expansion nommee n'appartient pas a la chaine.
-            let is_single_hop =
-                expand.min_hops == 1 && expand.max_hops == Some(1) && expand.path_alias.is_none();
+            let is_single_hop = expand.une_seule_relation() && expand.path_alias.is_none();
             if !is_single_hop {
                 break;
             }
@@ -570,16 +598,21 @@ impl Planner {
     /// jointure à droite vide ne tire pas sa gauche, donc personne d'autre ne
     /// le ferait (#516).
     fn planifier_racine(&self, plan: &LogicalPlan) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let racine = &plan.root;
+        // Avant tout le reste : ce qui suit lit le plan pour décider.
+        let reancre = self.partir_des_noeuds_fixes(&plan.root);
+        let racine = reancre.as_ref().unwrap_or(&plan.root);
         self.boucles_dans_les_deux_sens.set(plan.loops_both_ways);
         self.ecritures_en_attente.borrow_mut().clear();
         self.arret_possible_au_dessus.set(false);
         self.plafond_lignes.set(None);
+        self.sous_une_clause.set(false);
         self.barriere.initialiser(racine);
         let noms = valeurs::NomsDuPlan::lire(racine);
         motifs::verifier(racine, &noms.suspects)?;
-        self.noms_calcules.replace(noms.calcules);
+        self.noms_du_plan.replace(noms);
         let resultat = self.plan_operator(racine);
+        // `racine` peut être un plan réancré, qui meurt avec cet appel.
+        self.barriere.oublier_le_plan();
         let en_attente: Vec<_> = self.ecritures_en_attente.borrow_mut().drain(..).collect();
         let (operator, columns) = resultat?;
         if en_attente.is_empty() {
@@ -593,6 +626,17 @@ impl Planner {
             ),
             columns,
         ))
+    }
+
+    /// Le plan que [`plan`](Self::plan) jouera, pour `EXPLAIN` : ses motifs partent d'où ils
+    /// partiront.
+    #[must_use]
+    pub(crate) fn tel_que_joue(&self, mut plan: LogicalPlan) -> LogicalPlan {
+        self.pour_explain.set(true);
+        if let Some(racine) = self.partir_des_noeuds_fixes(&plan.root) {
+            plan.root = racine;
+        }
+        plan
     }
 
     /// Plans a logical plan into a physical operator.
@@ -912,6 +956,10 @@ impl Planner {
             &self.plafond_lignes,
             plafond_pour_les_enfants(op, plafond_au_dessus),
         );
+        // Ce `RETURN` est-il le dernier mot de la requête ? Décidé avant de planifier les
+        // enfants, qui en héritent, restitué en sortie.
+        let interieur = self.sous_une_clause.get();
+        let _clause = Restituer::poser(&self.sous_une_clause, interieur || lit_ses_lignes(op));
 
         let result = match op {
             LogicalOperator::NodeScan(scan) => self.plan_node_scan(scan),
@@ -921,6 +969,7 @@ impl Planner {
                 }
                 self.plan_expand(expand)
             }
+            LogicalOperator::Return(ret) if interieur => self.plan_retour_interieur(ret),
             LogicalOperator::Return(ret) => self.plan_return(ret),
             LogicalOperator::Filter(filter) => self.plan_filter(filter),
             LogicalOperator::Project(project) => self.plan_project(project),
@@ -1121,7 +1170,17 @@ impl Planner {
 
     /// Plans a `MapCollect` operator that collapses grouped rows into a single Map value.
     fn plan_map_collect(&self, mc: &MapCollectOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (child_op, child_columns) = self.plan_operator(&mc.input)?;
+        use obrain_core::execution::operators::AggregateSemantics;
+
+        // La carte enferme ce que rend son entrée : plus rien n'y suivra un identifiant. Un
+        // `RETURN` placé juste dessous est donc le dernier mot sur ses colonnes, même si un
+        // autre opérateur est au-dessus de la carte : il rend des nœuds, pas des entiers (#591).
+        let (child_op, child_columns) = {
+            let au_dessus = self.sous_une_clause.get();
+            let dernier_mot = matches!(mc.input.as_ref(), LogicalOperator::Return(_));
+            let _clause = Restituer::poser(&self.sous_une_clause, au_dessus && !dernier_mot);
+            self.plan_operator(&mc.input)?
+        };
         let key_idx = child_columns
             .iter()
             .position(|c| c == &mc.key_var)
@@ -1140,9 +1199,20 @@ impl Planner {
                     mc.value_var, child_columns
                 ))
             })?;
-        let operator = Box::new(MapCollectOperator::new(child_op, key_idx, value_idx));
+        // Les clés de group() et groupCount() sont déjà distinctes. Si deux
+        // d'entre elles s'écrivent pareil (1 et "1"), la carte perdrait un groupe.
+        let groups = match mc.input.as_ref() {
+            LogicalOperator::Return(ret) => ret.input.as_ref(),
+            other => other,
+        };
+        let mut operator = MapCollectOperator::new(child_op, key_idx, value_idx);
+        if let LogicalOperator::Aggregate(agg) = groups
+            && agg.semantics == AggregateSemantics::TinkerPop
+        {
+            operator = operator.with_unique_keys();
+        }
         self.scalar_columns.borrow_mut().insert(mc.alias.clone());
-        Ok((operator, vec![mc.alias.clone()]))
+        Ok((Box::new(operator), vec![mc.alias.clone()]))
     }
 }
 
@@ -1226,6 +1296,40 @@ fn est_une_ecriture(op: &LogicalOperator) -> bool {
             | LogicalOperator::Merge(_)
             | LogicalOperator::MergeRelationship(_)
     )
+}
+
+/// `op` lit-il les lignes de son entrée pour ce qu'elles désignent : un `RETURN`, qui les
+/// rend, un agrégat, qui les résume (`RETURN count(y)` n'est qu'un agrégat), ou une écriture,
+/// qui les change ? Un `RETURN` planifié sous lui n'est alors pas le résultat de la requête,
+/// mais l'entrée d'une clause : il garde ses nœuds et ses relations.
+///
+/// Toute autre racine laisse le `RETURN` qu'elle porte rendre ses entités, comme avant : les
+/// autres langages finissent leurs plans autrement.
+fn lit_ses_lignes(op: &LogicalOperator) -> bool {
+    matches!(
+        op,
+        LogicalOperator::Return(_)
+            | LogicalOperator::Aggregate(_)
+            | LogicalOperator::CreateNode(_)
+            | LogicalOperator::CreateEdge(_)
+            | LogicalOperator::DeleteNode(_)
+            | LogicalOperator::DeleteEdge(_)
+            | LogicalOperator::SetProperty(_)
+            | LogicalOperator::AddLabel(_)
+            | LogicalOperator::RemoveLabel(_)
+            | LogicalOperator::Merge(_)
+            | LogicalOperator::MergeRelationship(_)
+    )
+}
+
+impl Planner {
+    /// Le `RETURN` qu'on planifie ici est-il l'entrée d'une clause, et non le résultat de la
+    /// requête ? Tout ce qu'il porte le devient, jusqu'à ce que le garde soit lâché. Pour qui
+    /// planifie un `RETURN` sans passer par `plan_operator` : un tri planifie le sien.
+    pub(super) fn entrer_dans_un_retour(&self) -> (bool, impl Drop + '_) {
+        let interieur = self.sous_une_clause.get();
+        (interieur, Restituer::poser(&self.sous_une_clause, true))
+    }
 }
 
 /// Les enfants de `op` risquent-ils de ne pas être tirés jusqu'au bout ?
@@ -1710,6 +1814,7 @@ mod tests {
                 edge_types: vec!["KNOWS".to_string()],
                 min_hops: 1,
                 max_hops: Some(1),
+                repeated: false,
                 input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                     variable: "a".to_string(),
                     label: Some("Person".to_string()),
@@ -1718,6 +1823,7 @@ mod tests {
                 })),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             })),
         }));
 
@@ -1757,6 +1863,7 @@ mod tests {
                 edge_types: vec!["KNOWS".to_string()],
                 min_hops: 1,
                 max_hops: Some(1),
+                repeated: false,
                 input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                     variable: "a".to_string(),
                     label: None,
@@ -1765,6 +1872,7 @@ mod tests {
                 })),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             })),
         }));
 
@@ -2545,6 +2653,7 @@ mod tests {
                 edge_types: vec!["KNOWS".to_string()],
                 min_hops: 1,
                 max_hops: Some(1),
+                repeated: false,
                 input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                     variable: "a".to_string(),
                     label: None,
@@ -2553,6 +2662,7 @@ mod tests {
                 })),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             })),
         }));
 
@@ -2798,6 +2908,7 @@ mod tests {
                 edge_types: vec!["KNOWS".to_string()],
                 min_hops: 1,
                 max_hops: Some(3),
+                repeated: false,
                 input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                     variable: "a".to_string(),
                     label: None,
@@ -2806,6 +2917,7 @@ mod tests {
                 })),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             })),
         }));
 
@@ -2840,6 +2952,7 @@ mod tests {
                 edge_types: vec!["KNOWS".to_string()],
                 min_hops: 1,
                 max_hops: Some(3),
+                repeated: false,
                 input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                     variable: "a".to_string(),
                     label: None,
@@ -2848,6 +2961,7 @@ mod tests {
                 })),
                 path_alias: Some("p".to_string()),
                 path_mode: PathMode::Walk,
+                backwards: false,
             })),
         }));
 
@@ -2883,6 +2997,7 @@ mod tests {
                 edge_types: vec!["KNOWS".to_string()],
                 min_hops: 1,
                 max_hops: Some(1),
+                repeated: false,
                 input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                     variable: "a".to_string(),
                     label: None,
@@ -2891,6 +3006,7 @@ mod tests {
                 })),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             })),
         }));
 
@@ -2925,6 +3041,7 @@ mod tests {
                 edge_types: vec!["KNOWS".to_string()],
                 min_hops: 1,
                 max_hops: Some(1),
+                repeated: false,
                 input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                     variable: "a".to_string(),
                     label: None,
@@ -2933,6 +3050,7 @@ mod tests {
                 })),
                 path_alias: None,
                 path_mode: PathMode::Walk,
+                backwards: false,
             })),
         }));
 
@@ -2990,6 +3108,7 @@ mod tests {
                 edge_types: vec![],
                 min_hops: 1,
                 max_hops: Some(1),
+                repeated: false,
                 input: Box::new(LogicalOperator::Expand(ExpandOp {
                     from_variable: "a".to_string(),
                     to_variable: "b".to_string(),
@@ -2998,6 +3117,7 @@ mod tests {
                     edge_types: vec![],
                     min_hops: 1,
                     max_hops: Some(1),
+                    repeated: false,
                     input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
                         variable: "a".to_string(),
                         label: None,
@@ -3006,8 +3126,11 @@ mod tests {
                     })),
                     path_alias: None,
                     path_mode: PathMode::Walk,
+                    backwards: false,
                 })),
                 path_alias: None,
+
+                backwards: false,
                 path_mode: PathMode::Walk,
             })),
         }));

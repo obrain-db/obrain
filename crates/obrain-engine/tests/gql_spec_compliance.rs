@@ -610,6 +610,30 @@ fn test_is_not_normalized() {
 
 // --- Group 4: Parenthesized Path Enhancements (G049, G050) ---
 
+// ISO: G035, G036, G060, G061
+#[test]
+fn documented_brace_quantifiers_select_the_two_hop_path() {
+    let db = setup_db();
+    let session = db.session();
+    for pattern in [
+        "(a:Person)-[:KNOWS{2}]->(b:Person)",
+        "(a:Person)-[:KNOWS{2,4}]->(b:Person)",
+        "(a:Person)-[:KNOWS{2,}]->(b:Person)",
+        "((a:Person)-[:KNOWS]->(b:Person)){2,4}",
+    ] {
+        let query = format!("MATCH {pattern} RETURN a.name, b.name");
+        let result = session.execute(&query).unwrap();
+        assert_eq!(
+            result.rows,
+            [[
+                Value::String("Alix".into()),
+                Value::String("Vincent".into())
+            ]],
+            "{query}"
+        );
+    }
+}
+
 // ISO: G049
 #[test]
 fn test_parenthesized_path_mode_trail() {

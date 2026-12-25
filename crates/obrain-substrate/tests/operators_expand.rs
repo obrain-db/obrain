@@ -17,8 +17,11 @@
 //! cargo test -p obrain-substrate --test operators_expand
 //! ```
 
-use obrain_common::types::NodeId;
-use obrain_core::execution::operators::{ExpandOperator, Operator, ScanOperator};
+use obrain_common::types::{EdgeId, LogicalType, NodeId, Value};
+use obrain_core::execution::DataChunk;
+use obrain_core::execution::operators::{
+    ExpandOperator, Operator, OperatorResult, ScanOperator, relations_lues,
+};
 use obrain_core::graph::Direction;
 use obrain_core::graph::GraphStore;
 use obrain_core::graph::traits::GraphStoreMut;
@@ -297,4 +300,148 @@ fn test_expand_empty_input() {
 
     let result = expand.next().unwrap();
     assert!(result.is_none());
+}
+
+/// Des lignes `(source, cible)`, toutes deux déjà liées, ou NULL.
+struct Paires(Vec<[Option<NodeId>; 2]>);
+
+impl Operator for Paires {
+    fn next(&mut self) -> OperatorResult {
+        if self.0.is_empty() {
+            return Ok(None);
+        }
+        let mut lot = DataChunk::with_capacity(&[LogicalType::Node, LogicalType::Node], 2048);
+        for paire in &self.0 {
+            for (colonne, noeud) in paire.iter().enumerate() {
+                let colonne = lot.column_mut(colonne).unwrap();
+                match noeud {
+                    Some(noeud) => colonne.push_node_id(*noeud),
+                    None => colonne.push_value(Value::Null),
+                }
+            }
+        }
+        lot.set_count(self.0.len());
+        self.0.clear();
+        Ok(Some(lot))
+    }
+
+    fn reset(&mut self) {}
+
+    fn name(&self) -> &'static str {
+        "Paires"
+    }
+}
+
+/// Les relations que rend l'expansion de ces lignes, et combien elle en a lu.
+fn expansion(
+    store: &Arc<dyn GraphStore>,
+    paires: Vec<[Option<NodeId>; 2]>,
+    (direction, types): (Direction, &[&str]),
+    vers_la_cible: bool,
+) -> (Vec<[u64; 3]>, u64) {
+    let types = types.iter().map(ToString::to_string).collect();
+    let entree = Box::new(Paires(paires));
+    let mut expansion = ExpandOperator::new(Arc::clone(store), entree, 0, direction, types);
+    if vers_la_cible {
+        expansion = expansion.with_target_column(1);
+    }
+    let avant = relations_lues();
+    let mut rendues = Vec::new();
+    while let Some(lot) = expansion.next().unwrap() {
+        for ligne in 0..lot.row_count() {
+            let noeud = |colonne| lot.column(colonne).unwrap().get_node_id(ligne);
+            let relation: EdgeId = lot.column(2).unwrap().get_edge_id(ligne).unwrap();
+            let (source, arrivee) = (noeud(0).unwrap(), noeud(3).unwrap());
+            // Sans cible, l'expansion rend tous les voisins : on garde celui de la ligne.
+            if noeud(1) == Some(arrivee) {
+                rendues.push([source.0, relation.0, arrivee.0]);
+            }
+        }
+    }
+    rendues.sort_unstable();
+    (rendues, relations_lues() - avant)
+}
+
+/// Vers une cible déjà liée, l'expansion rend les relations que garderait le filtre, d'où qu'elle
+/// les lise : boucles et relations parallèles comprises.
+#[test]
+fn vers_une_cible_liee_les_memes_relations() {
+    let (store, dyn_store) = test_store();
+    let noeuds: Vec<NodeId> = (0..5).map(|_| store.create_node(&["N"])).collect();
+    for (de, vers, genre) in [
+        (0, 1, "R"),
+        (0, 1, "R"),
+        (1, 0, "S"),
+        (0, 0, "R"),
+        (0, 2, "S"),
+        (0, 3, "R"),
+        (3, 3, "S"),
+        (3, 0, "R"),
+        (2, 1, "R"),
+        (4, 0, "R"),
+        (4, 0, "S"),
+    ] {
+        store.create_edge(noeuds[de], noeuds[vers], genre);
+    }
+    let toutes: Vec<[Option<NodeId>; 2]> = (noeuds.iter())
+        .flat_map(|a| noeuds.iter().map(|b| [Some(*a), Some(*b)]))
+        .collect();
+    let mut avec_une_boucle = 0;
+    for direction in [
+        Direction::Outgoing,
+        Direction::Incoming,
+        Direction::Both,
+        Direction::Undirected,
+    ] {
+        for types in [&[][..], &["R"], &["r", "S"], &["ABSENT"]] {
+            let (attendues, _) = expansion(&dyn_store, toutes.clone(), (direction, types), false);
+            let (rendues, _) = expansion(&dyn_store, toutes.clone(), (direction, types), true);
+            assert_eq!(rendues, attendues, "{direction:?} {types:?}");
+            avec_une_boucle += rendues.iter().filter(|r| r[0] == r[2]).count();
+        }
+    }
+    assert!(avec_une_boucle > 0);
+    // Une cible NULL, ou une source NULL, ne se relie à rien.
+    let nulles = vec![[Some(noeuds[0]), None], [None, Some(noeuds[1])]];
+    let sortantes = (Direction::Outgoing, &[][..]);
+    assert_eq!(expansion(&dyn_store, nulles, sortantes, true), (vec![], 0));
+}
+
+/// Un nœud relié à tout ne se lit pas s'il en rejoint un qui l'est à peu.
+#[test]
+fn vers_une_cible_liee_on_lit_le_bout_qui_a_le_moins_de_relations() {
+    let (store, dyn_store) = test_store();
+    let moyeu = store.create_node(&["Project"]);
+    let fichiers: Vec<NodeId> = (0..500).map(|_| store.create_node(&["File"])).collect();
+    for fichier in &fichiers {
+        store.create_edge(moyeu, *fichier, "CONTAINS");
+    }
+    let paires = |retourner: bool| {
+        let paire = |fichier: &NodeId| {
+            let [de, vers] = if retourner {
+                [*fichier, moyeu]
+            } else {
+                [moyeu, *fichier]
+            };
+            [Some(de), Some(vers)]
+        };
+        fichiers[..10].iter().map(paire).collect::<Vec<_>>()
+    };
+    for (retourner, direction) in [
+        (false, Direction::Outgoing),
+        (true, Direction::Incoming),
+        (false, Direction::Undirected),
+        (true, Direction::Undirected),
+    ] {
+        let sens = (direction, &["CONTAINS"][..]);
+        let (rendues, lues) = expansion(&dyn_store, paires(retourner), sens, true);
+        assert_eq!((rendues.len(), lues), (10, 10), "{retourner} {direction:?}");
+    }
+    let (_, lues) = expansion(
+        &dyn_store,
+        paires(false),
+        (Direction::Outgoing, &["CONTAINS"]),
+        false,
+    );
+    assert_eq!(lues, 5_000, "sans cible, le moyeu se lit à chaque ligne");
 }

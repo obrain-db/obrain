@@ -41,6 +41,9 @@ pub struct Parser<'a> {
     source: &'a str,
     /// Profondeur de récursion courante des expressions (garde de pile).
     profondeur: usize,
+    /// À ce niveau, le prochain `|` ouvre la projection d'une compréhension
+    /// ou le corps d'un `reduce` ou d'un `FOREACH`.
+    pipe_separator: Option<usize>,
 }
 
 impl<'a> Parser<'a> {
@@ -55,6 +58,7 @@ impl<'a> Parser<'a> {
         };
         Self {
             profondeur: 0,
+            pipe_separator: None,
             lexer,
             current,
             previous,
@@ -239,6 +243,10 @@ impl<'a> Parser<'a> {
                             self.expect(TokenKind::RBrace)?;
                             clauses.push(Clause::CallSubquery(inner));
                         }
+                    } else if self.peek_kind() == TokenKind::LParen {
+                        // CALL (a, b) { subquery } : une procédure a toujours un nom.
+                        self.advance(); // consume CALL
+                        clauses.push(self.parse_scoped_call()?);
                     } else {
                         clauses.push(Clause::Call(self.parse_call_clause()?));
                     }
@@ -259,6 +267,38 @@ impl<'a> Parser<'a> {
         }
 
         Ok(clauses)
+    }
+
+    /// Parses the rest of `CALL (a, b) { subquery }`, from its `(`.
+    fn parse_scoped_call(&mut self) -> Result<Clause> {
+        self.expect(TokenKind::LParen)?;
+        let scope = if self.current.kind == TokenKind::Star {
+            self.advance();
+            CallScope::All
+        } else {
+            let mut variables: Vec<String> = Vec::new();
+            while self.current.kind != TokenKind::RParen {
+                if !variables.is_empty() {
+                    self.expect(TokenKind::Comma)?;
+                }
+                let variable = self.expect_identifier()?;
+                if variables.contains(&variable) {
+                    return Err(self.error("Variable listed twice in the scope of CALL"));
+                }
+                variables.push(variable);
+            }
+            CallScope::Variables(variables)
+        };
+        self.expect(TokenKind::RParen)?;
+        self.expect(TokenKind::LBrace)?;
+        let first = self.parse_subquery_body()?;
+        let (branches, all) = self.parse_subquery_union_branches(first)?;
+        self.expect(TokenKind::RBrace)?;
+        Ok(Clause::CallScopedSubquery {
+            scope,
+            branches,
+            all,
+        })
     }
 
     /// Parses a CALL clause: `CALL name.space(args) [YIELD field [AS alias], ...]`.
@@ -376,7 +416,7 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::LParen)?;
         let variable = self.expect_identifier()?;
         self.expect(TokenKind::In)?;
-        let list = self.parse_expression()?;
+        let list = self.parse_expression_before_pipe()?;
         self.expect(TokenKind::Pipe)?;
         let mut clauses = Vec::new();
         // Parse mutation clauses until closing paren
@@ -915,9 +955,14 @@ impl<'a> Parser<'a> {
         };
 
         let mut labels = Vec::new();
-        while self.current.kind == TokenKind::Colon {
+        let mut label_expression = None;
+        if self.current.kind == TokenKind::Colon {
             self.advance();
-            labels.push(self.expect_label_name()?);
+            let expression = self.parse_label_expression(self.profondeur, true)?;
+            if !expression.plain_labels(&mut labels) {
+                labels.clear();
+                label_expression = Some(expression);
+            }
         }
 
         let properties = if self.current.kind == TokenKind::LBrace {
@@ -931,9 +976,62 @@ impl<'a> Parser<'a> {
         Ok(NodePattern {
             variable,
             labels,
+            label_expression,
             properties,
             span: None,
         })
+    }
+
+    /// Après le `:` initial, `!` lie plus fort que `&`, qui lie plus fort que `|`.
+    fn parse_label_expression(
+        &mut self,
+        depth: usize,
+        allow_pipe: bool,
+    ) -> Result<LabelExpression> {
+        let first = self.parse_label_conjunction(depth)?;
+        if !allow_pipe || self.current.kind != TokenKind::Pipe {
+            return Ok(first);
+        }
+        let mut terms = vec![first];
+        while self.current.kind == TokenKind::Pipe {
+            self.advance();
+            terms.push(self.parse_label_conjunction(depth)?);
+        }
+        Ok(LabelExpression::Disjunction(terms))
+    }
+
+    fn parse_label_conjunction(&mut self, depth: usize) -> Result<LabelExpression> {
+        let first = self.parse_label_term(depth)?;
+        let separator = self.current.kind;
+        if !matches!(separator, TokenKind::Ampersand | TokenKind::Colon) {
+            return Ok(first);
+        }
+        let mut terms = vec![first];
+        while self.current.kind == separator {
+            self.advance();
+            terms.push(self.parse_label_term(depth)?);
+        }
+        Ok(LabelExpression::Conjunction(terms))
+    }
+
+    fn parse_label_term(&mut self, depth: usize) -> Result<LabelExpression> {
+        if depth > crate::query::imbrication::PROFONDEUR_EXPRESSION_MAX {
+            return Err(self.error("expression d'étiquettes trop imbriquée"));
+        }
+        match self.current.kind {
+            TokenKind::Exclamation => {
+                self.advance();
+                let inner = self.parse_label_term(depth + 1)?;
+                Ok(LabelExpression::Negation(Box::new(inner)))
+            }
+            TokenKind::LParen => {
+                self.advance();
+                let inner = self.parse_label_expression(depth + 1, true)?;
+                self.expect(TokenKind::RParen)?;
+                Ok(inner)
+            }
+            _ => self.expect_label_name().map(LabelExpression::Label),
+        }
     }
 
     fn parse_relationship_pattern(&mut self) -> Result<RelationshipPattern> {
@@ -1135,6 +1233,15 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::Colon)?;
         let value = self.parse_expression()?;
         Ok((key, value))
+    }
+
+    /// Dans `[n IN l WHERE n:A | n.v]`, le `|` sépare deux expressions.
+    /// Les parenthèses lèvent l'ambiguïté dans `[n IN l WHERE n:(A|B) | n.v]`.
+    fn parse_expression_before_pipe(&mut self) -> Result<Expression> {
+        let previous = self.pipe_separator.replace(self.profondeur);
+        let expression = self.parse_expression();
+        self.pipe_separator = previous;
+        expression
     }
 
     // Expression parsing with precedence climbing
@@ -1429,29 +1536,10 @@ impl<'a> Parser<'a> {
                     }
                 }
                 TokenKind::Colon => {
-                    // n:Label label-check syntax, emits hasLabel() function calls.
-                    // Multiple labels (n:Person:Actor) are ANDead together.
-                    let base = expr;
-                    let mut combined: Option<Expression> = None;
-                    while self.current.kind == TokenKind::Colon {
-                        self.advance();
-                        let label = self.expect_label_name()?;
-                        let check = Expression::FunctionCall {
-                            name: "hasLabel".to_string(),
-                            distinct: false,
-                            args: vec![base.clone(), Expression::Literal(Literal::String(label))],
-                        };
-                        combined = Some(match combined {
-                            None => check,
-                            Some(prev) => Expression::Binary {
-                                left: Box::new(prev),
-                                op: BinaryOp::And,
-                                right: Box::new(check),
-                            },
-                        });
-                    }
-                    expr = combined
-                        .ok_or_else(|| self.error("expected at least one label after ':'"))?;
+                    self.advance();
+                    let allow_pipe = self.pipe_separator != Some(self.profondeur);
+                    let labels = self.parse_label_expression(self.profondeur, allow_pipe)?;
+                    expr = labels.predicate(&expr);
                     break;
                 }
                 _ => break,
@@ -1607,6 +1695,14 @@ impl<'a> Parser<'a> {
                     return Ok(Expression::CountSubquery(Box::new(inner_query)));
                 }
 
+                // COLLECT { MATCH ... RETURN x } subquery form
+                if lower == "collect" && self.current.kind == TokenKind::LBrace {
+                    self.advance(); // consume {
+                    let inner_query = self.parse_subquery_body()?;
+                    self.expect(TokenKind::RBrace)?;
+                    return Ok(Expression::CollectSubquery(Box::new(inner_query)));
+                }
+
                 // reduce(acc = init, x IN list | expr)
                 if lower == "reduce" && self.current.kind == TokenKind::LParen {
                     let saved = (
@@ -1626,7 +1722,7 @@ impl<'a> Parser<'a> {
                                 let variable = self.get_identifier_text();
                                 self.advance();
                                 self.expect(TokenKind::In)?;
-                                let list = self.parse_expression()?;
+                                let list = self.parse_expression_before_pipe()?;
                                 self.expect(TokenKind::Pipe)?;
                                 let expression = self.parse_expression()?;
                                 self.expect(TokenKind::RParen)?;
@@ -1769,7 +1865,7 @@ impl<'a> Parser<'a> {
                     if let Ok(pattern) = self.parse_pattern() {
                         let where_clause = if self.current.kind == TokenKind::Where {
                             self.advance();
-                            Some(Box::new(self.parse_expression()?))
+                            Some(Box::new(self.parse_expression_before_pipe()?))
                         } else {
                             None
                         };
@@ -1793,11 +1889,11 @@ impl<'a> Parser<'a> {
                     let variable = self.get_identifier_text();
                     self.advance(); // consume variable
                     self.advance(); // consume IN
-                    let list = self.parse_expression()?;
+                    let list = self.parse_expression_before_pipe()?;
 
                     let filter = if self.current.kind == TokenKind::Where {
                         self.advance();
-                        Some(Box::new(self.parse_expression()?))
+                        Some(Box::new(self.parse_expression_before_pipe()?))
                     } else {
                         None
                     };
@@ -2715,6 +2811,73 @@ mod tests {
                 panic!("Expected Node pattern");
             }
         }
+    }
+
+    #[test]
+    fn les_etiquettes_respectent_les_priorites_et_les_noms_echappes() {
+        use LabelExpression::{Conjunction, Disjunction, Label, Negation};
+        let node = |text: &str| Parser::new(text).parse_node_pattern().unwrap();
+        for text in ["(n:A:B)", "(n:A&B)", "(n:(A&B))"] {
+            let n = node(text);
+            assert_eq!(n.labels, ["A", "B"]);
+            assert_eq!(n.label_expression, None);
+        }
+        let n = node("(n:`A|B`|Match&!C)");
+        assert_eq!(n.labels.len(), 0);
+        assert_eq!(
+            n.label_expression,
+            Some(Disjunction(vec![
+                Label("A|B".into()),
+                Conjunction(vec![
+                    Label("Match".into()),
+                    Negation(Box::new(Label("C".into())))
+                ])
+            ]))
+        );
+        let n = node("(n:A&!(B|C))");
+        assert_eq!(n.labels.len(), 0);
+        assert_eq!(
+            n.label_expression,
+            Some(Conjunction(vec![
+                Label("A".into()),
+                Negation(Box::new(Disjunction(vec![
+                    Label("B".into()),
+                    Label("C".into())
+                ])))
+            ]))
+        );
+    }
+
+    #[test]
+    fn les_etiquettes_laissent_le_separateur_de_projection() {
+        for text in [
+            "[n IN l WHERE n:A | n]",
+            "[n IN l WHERE n:(A|B) | n.v]",
+            "[n IN l WHERE (n:A|B) | n.v]",
+        ] {
+            let expr = Parser::new(text).parse_expression().unwrap();
+            assert!(
+                matches!(
+                    expr,
+                    Expression::ListComprehension {
+                        projection: Some(_),
+                        ..
+                    }
+                ),
+                "{text}"
+            );
+        }
+        parse_ok("MATCH (a) RETURN [(a)-[:R]->(b) WHERE b:B | b.id]");
+        parse_ok("MATCH (n) WHERE n:A|B RETURN n");
+    }
+
+    #[test]
+    fn une_expression_d_etiquettes_incomplete_ou_trop_profonde_est_refusee() {
+        for text in ["A|", "|A", "A&&B", "!()", "!(A|B", "A&B:C", "A:B&C"] {
+            parse_err(&format!("MATCH (n:{text}) RETURN n"));
+        }
+        let trop = "!".repeat(crate::query::imbrication::PROFONDEUR_EXPRESSION_MAX + 1);
+        parse_err(&format!("MATCH (n:{trop}A) RETURN n"));
     }
 
     #[test]

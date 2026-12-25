@@ -8459,10 +8459,12 @@ impl SubstrateStore {
     /// SUPPRIME est precisement le cas interessant, et `get_node` rend `None`
     /// des que le tombstone est pose. Le slot, lui, a tout garde.
     fn noeud_brut(&self, id: NodeId) -> Option<Node> {
-        if id.0 == 0 || id.0 as u32 >= self.next_node_id.load(Ordering::Acquire) {
+        if id.0 == 0 || id.0 >= u64::from(self.next_node_id.load(Ordering::Acquire)) {
             return None;
         }
-        let rec = self.writer.read_node(id.0 as u32).ok().flatten()?;
+        // Un trou n'est pas un noeud mort : personne n'y a jamais vecu.
+        let rec =
+            (self.writer.read_node(id.0 as u32).ok().flatten()).filter(NodeRecord::is_allocated)?;
         NOEUDS_HYDRATES.with(|c| c.set(c.get() + 1));
         let mut n = Node::new(id);
         n.labels = self.resolve_node_labels_from_bitset(rec.label_bitset);
@@ -8491,16 +8493,18 @@ impl SubstrateStore {
     /// suppriment en masse, c'etait la moitie du cout que je m'appretais a
     /// ajouter.
     fn deces_noeud(&self, id: NodeId) -> Option<u64> {
+        self.deces_si(id, || {
+            let rec = self.writer.read_node(id.0 as u32).ok().flatten();
+            rec.is_some_and(|r| r.is_tombstoned())
+        })
+    }
+
+    /// [`Self::deces_noeud`], pour qui sait deja si le slot porte le tombstone.
+    fn deces_si(&self, id: NodeId, mort: impl FnOnce() -> bool) -> Option<u64> {
         if let Some(e) = self.deces_noeuds.get(&id) {
             return Some(*e.value());
         }
-        let mort = self
-            .writer
-            .read_node(id.0 as u32)
-            .ok()
-            .flatten()
-            .is_some_and(|r| r.is_tombstoned());
-        mort.then_some(0)
+        mort().then_some(0)
     }
 
     fn deces_arete(&self, id: EdgeId) -> Option<u64> {
@@ -8569,12 +8573,23 @@ impl SubstrateStore {
         {
             return false;
         }
+        // Un trou, identifiant réservé qu'aucun nœud n'a pris, n'est mort à aucune date : il
+        // passait pour vivant.
+        if !self.est_reserve(id) {
+            return false;
+        }
+        let Ok(Some(rec)) = self.writer.read_node(id.0 as u32) else {
+            return false;
+        };
         // (jalon 3) Le tenant N'A PAS de chemin rapide : il se teste aussi
         // sur la voie MVCC complete, par LE meme predicat que les scans
         // (`tenant::visible`). Sans ce test, les trois sites de
         // `visibilite_triviale` auraient rendu des verdicts differents pour
         // le meme (noeud, portee) selon que des cartes MVCC sont peuplees.
-        self.noeud_vivant_a(id, epoque) && self.tenant_visible_disque(id)
+        let naissance = self.naissances_noeuds.get(&id).map_or(0, |e| *e.value());
+        rec.is_allocated()
+            && Self::vivante_a(naissance, self.deces_si(id, || rec.is_tombstoned()), epoque)
+            && tenant::visible(rec.tenant_id, self.portee_tenant())
     }
 
     // ── (jalon 3) LE PRINCIPAL COTE SUBSTRAT ──────────────────────────────
@@ -11426,6 +11441,9 @@ impl SubstrateStore {
                         "OUVERTURE EN LECTURE SEULE REFUSEE depuis le rejeu WAL");
                     return Err(e);
                 }
+                // Une reconstruction interrompue peut laisser des chaînes
+                // manquantes même pour les simplexes d'avant le checkpoint.
+                Err(e @ SubstrateError::ReconstructionIncidence(_)) => return Err(e),
                 Err(e) => tracing::warn!(error = %e,
                     "rejeu WAL impossible a l'ouverture — la base reste utilisable sur son dernier checkpoint"),
             }
@@ -18892,7 +18910,7 @@ impl SubstrateStore {
     /// Read a node's energy column (`NodeRecord.energy`) as `f32` in `[0.0, 2.0)`.
     /// Returns `None` if the slot is unallocated or beyond the zone.
     pub fn get_node_energy_f32(&self, id: NodeId) -> SubstrateResult<Option<f32>> {
-        if id.0 == 0 || id.0 as u32 >= self.slot_high_water() {
+        if id.0 == 0 || id.0 >= u64::from(self.slot_high_water()) {
             return Ok(None);
         }
         Ok(self
@@ -18979,7 +18997,7 @@ impl SubstrateStore {
         &self,
         id: NodeId,
     ) -> SubstrateResult<Option<PackedScarUtilAff>> {
-        if id.0 == 0 || id.0 as u32 >= self.slot_high_water() {
+        if id.0 == 0 || id.0 >= u64::from(self.slot_high_water()) {
             return Ok(None);
         }
         Ok(self
@@ -19540,7 +19558,7 @@ impl SubstrateStore {
     /// `0` for the null sentinel, for slots past the high-water mark, and
     /// for nodes that belong to no engram.
     pub fn engram_bitset(&self, node_id: NodeId) -> SubstrateResult<u64> {
-        if node_id.0 == 0 || node_id.0 as u32 >= self.next_node_id.load(Ordering::Acquire) {
+        if node_id.0 == 0 || node_id.0 >= u64::from(self.next_node_id.load(Ordering::Acquire)) {
             return Ok(0);
         }
         self.writer.engram_bitset(node_id.0 as u32)
@@ -19556,7 +19574,7 @@ impl SubstrateStore {
     /// is the authoritative member list. Callers that want both should
     /// pair this with [`Self::set_engram_members`] on the resolved set.
     pub fn add_engram_bit(&self, node_id: NodeId, engram_id: u16) -> SubstrateResult<()> {
-        if node_id.0 == 0 || node_id.0 as u32 >= self.next_node_id.load(Ordering::Acquire) {
+        if node_id.0 == 0 || node_id.0 >= u64::from(self.next_node_id.load(Ordering::Acquire)) {
             return Err(SubstrateError::Internal(format!(
                 "add_engram_bit: NodeId({}) out of range",
                 node_id.0
@@ -19596,7 +19614,7 @@ impl SubstrateStore {
         query_nid: NodeId,
         k: usize,
     ) -> SubstrateResult<Vec<(NodeId, u32)>> {
-        if query_nid.0 == 0 || query_nid.0 as u32 >= self.next_node_id.load(Ordering::Acquire) {
+        if query_nid.0 == 0 || query_nid.0 >= u64::from(self.next_node_id.load(Ordering::Acquire)) {
             return Ok(Vec::new());
         }
         Ok(self
@@ -20986,19 +21004,22 @@ impl SubstrateStore {
         self.writer.rafraichir_zone_noeuds().is_ok()
     }
 
-    fn is_live_on_disk(&self, id: NodeId) -> bool {
+    /// Cet identifiant est-il dans la plage que la base a réservée ? Un nœud ne l'a pas forcément
+    /// pris : elle réserve par blocs.
+    fn est_reserve(&self, id: NodeId) -> bool {
         // Slot 0 is reserved; ids above the high-water mark are unallocated.
-        if id.0 == 0 {
-            return false;
-        }
         // (MP-3c) `id` au-delà de NOTRE miroir : soit réellement inalloué, soit
         // réservé par un PAIR depuis notre ouverture (notre projection de zone
         // est alors en retard). On relit la borne partagée ; si elle a dépassé
         // `id`, on reprojette la zone des nœuds avant de conclure « absent ».
         // Jamais sur le chemin chaud : `id < miroir` lit la zone directement.
-        if id.0 >= u64::from(self.next_node_id.load(Ordering::Acquire))
-            && !self.rafraichir_noeuds_si_pair_a_grandi(id.0)
-        {
+        id.0 != 0
+            && (id.0 < u64::from(self.next_node_id.load(Ordering::Acquire))
+                || self.rafraichir_noeuds_si_pair_a_grandi(id.0))
+    }
+
+    fn is_live_on_disk(&self, id: NodeId) -> bool {
+        if !self.est_reserve(id) {
             return false;
         }
         // (jalon 3) « Vivant » au sens des chemins de LECTURE = vivant ET
@@ -23823,7 +23844,7 @@ impl SubstrateStore {
         let mut out: Vec<(NodeId, EdgeId)> = Vec::with_capacity(paires.len());
         let _ = self.writer.with_node_zone_records(|lire| {
             for (far, eid) in paires {
-                let garder = if far.0 == 0 || far.0 as u32 >= hw {
+                let garder = if far.0 == 0 || far.0 >= u64::from(hw) {
                     true
                 } else {
                     match lire(far.0 as u32) {
@@ -23922,7 +23943,7 @@ impl SubstrateStore {
         let mut out: Vec<NodeId> = Vec::with_capacity(ids.len());
         let _ = self.writer.with_node_zone_records(|lire| {
             for id in ids {
-                if id.0 == 0 || id.0 as u32 >= hw {
+                if id.0 == 0 || id.0 >= u64::from(hw) {
                     continue;
                 }
                 if let Some(rec) = lire(id.0 as u32)
@@ -24475,16 +24496,40 @@ impl GraphStore for SubstrateStore {
         // label-list allocation, no string compares. Measured impact: the
         // WHERE `s:Function OR s:Struct OR s:Trait OR s:Enum` filter over
         // 199k candidate rows evaluates up to 4 hasLabel per row.
-        if !self.is_live_on_disk(id) {
+        // Une seule lecture de l'enregistrement : `is_live_on_disk` le lisait pour sa
+        // visibilité, puis on le relisait pour ses étiquettes.
+        if !self.est_reserve(id) {
             return None;
         }
         let rec = self.writer.read_node(id.0 as u32).ok().flatten()?;
+        if !rec.est_visible_pour(self.portee_tenant()) {
+            return None;
+        }
         let Some(bit) = self.labels.read().bit_for(label) else {
             // Unknown label on this base: the node exists, the label
             // cannot be present.
             return Some(false);
         };
         Some(rec.label_bitset & (1u64 << bit) != 0)
+    }
+
+    fn node_has_any_label(&self, id: NodeId, labels: &[&str]) -> Option<bool> {
+        // Même lecture que `node_has_label`, une seule fois pour toutes les étiquettes :
+        // un enregistrement, un verrou du registre, un masque. Une étiquette inconnue de
+        // cette base n'ajoute aucun bit.
+        if !self.est_reserve(id) {
+            return None;
+        }
+        let rec = self.writer.read_node(id.0 as u32).ok().flatten()?;
+        if !rec.est_visible_pour(self.portee_tenant()) {
+            return None;
+        }
+        let registre = self.labels.read();
+        let masque = labels
+            .iter()
+            .filter_map(|label| registre.bit_for(label))
+            .fold(0u64, |masque, bit| masque | (1u64 << bit));
+        Some(rec.label_bitset & masque != 0)
     }
 
     fn get_node(&self, id: NodeId) -> Option<Node> {
@@ -24495,7 +24540,7 @@ impl GraphStore for SubstrateStore {
         // enregistrement juste après : deux acquisitions du verrou de zone
         // par nœud, sur le chemin le plus fréquenté du moteur. On lit une
         // fois et on teste le bit sur l'enregistrement déjà en main.
-        if id.0 == 0 || id.0 as u32 >= self.next_node_id.load(Ordering::Acquire) {
+        if id.0 == 0 || id.0 >= u64::from(self.next_node_id.load(Ordering::Acquire)) {
             return None;
         }
         let rec = self.writer.read_node(id.0 as u32).ok().flatten()?;
@@ -24857,7 +24902,7 @@ impl GraphStore for SubstrateStore {
         let portee = self.portee_tenant();
         let _ = self.writer.with_node_zone_records(|lire| {
             for (i, id) in ids.iter().enumerate() {
-                if id.0 == 0 || id.0 as u32 >= hw {
+                if id.0 == 0 || id.0 >= u64::from(hw) {
                     continue;
                 }
                 if let Some(rec) = lire(id.0 as u32) {
@@ -24891,7 +24936,7 @@ impl GraphStore for SubstrateStore {
         key: &PropertyKey,
         epoch: EpochId,
     ) -> Option<Value> {
-        if id.0 == 0 || id.0 as u32 >= self.next_node_id.load(Ordering::Acquire) {
+        if id.0 == 0 || id.0 >= u64::from(self.next_node_id.load(Ordering::Acquire)) {
             return None;
         }
         if !self.noeud_vivant_a(id, epoch.0) || !self.tenant_visible_disque(id) {
@@ -24953,7 +24998,7 @@ impl GraphStore for SubstrateStore {
         let mut tetes: Vec<U48> = vec![U48::ZERO; ids.len()];
         let _ = self.writer.with_node_zone_records(|lire| {
             for (i, id) in ids.iter().enumerate() {
-                if id.0 == 0 || id.0 as u32 >= hw {
+                if id.0 == 0 || id.0 >= u64::from(hw) {
                     continue;
                 }
                 if let Some(rec) = lire(id.0 as u32) {
@@ -25097,7 +25142,7 @@ impl GraphStore for SubstrateStore {
         let mut tetes: Vec<U48> = vec![U48::ZERO; ids.len()];
         let _ = self.writer.with_node_zone_records(|lire| {
             for (i, id) in ids.iter().enumerate() {
-                if id.0 == 0 || id.0 as u32 >= hw {
+                if id.0 == 0 || id.0 >= u64::from(hw) {
                     continue;
                 }
                 if let Some(rec) = lire(id.0 as u32) {
@@ -25770,7 +25815,7 @@ impl GraphStore for SubstrateStore {
         let mut records: Vec<Option<crate::record::NodeRecord>> = vec![None; ids.len()];
         let _ = self.writer.with_node_zone_records(|lire| {
             for (i, id) in ids.iter().enumerate() {
-                if id.0 == 0 || id.0 as u32 >= hw {
+                if id.0 == 0 || id.0 >= u64::from(hw) {
                     continue;
                 }
                 if let Some(rec) = lire(id.0 as u32)
@@ -26409,6 +26454,10 @@ impl GraphStore for SubstrateStore {
             *e
         };
         demandes >= self.egalite_des_la
+    }
+
+    fn combien_par_index(&self, property: &str, value: &Value) -> Option<u64> {
+        (self.taille_candidats_indexes(property, value, u64::MAX)).map(|(combien, _)| combien)
     }
 
     /// VRAI si un index d'égalité de `property` est TENU EN MÉMOIRE par ce
@@ -27214,6 +27263,15 @@ impl GraphStore for SubstrateStore {
             compte.insert(self.resolve_edge_type_by_id(*e.key()).to_string(), n);
         }
         Some(compte)
+    }
+
+    fn edge_count_by_type(&self, edge_type: &str) -> Option<usize> {
+        self.assurer_compteurs_verifies();
+        let Some(id) = self.edge_types.read().id_for(edge_type) else {
+            return Some(0);
+        };
+        let compte = self.edge_type_live_counts.get(&id);
+        Some(compte.map_or(0, |n| n.load(Ordering::Relaxed) as usize))
     }
 
     /// (2026-09-14) COMPTES PAR TYPE **TELS QUE LE PARCOURS LES VOIT**.
@@ -33965,6 +34023,10 @@ mod tests {
             !obtenu.contains_key("EPHEMERE"),
             "un type sans arête vivante est OMIS, comme le faisait le balayage"
         );
+        // Un type à la fois, le même compte ; un type inconnu n'en a aucune.
+        for (nom, attendu) in [("LIE", 3), ("AUTRE", 1), ("EPHEMERE", 0), ("INCONNU", 0)] {
+            assert_eq!(s.edge_count_by_type(nom), Some(attendu), "{nom}");
+        }
         // Et la somme doit s'accorder avec le compteur global.
         assert_eq!(obtenu.values().sum::<usize>(), s.edge_count());
     }
@@ -44348,6 +44410,118 @@ mod tests {
             );
             assert_eq!(m.len(), 1, "le lot sélectif rend plus que demandé : {m:?}");
         }
+    }
+
+    /// La base réserve les identifiants par blocs. Celui qu'aucun nœud n'a pris n'est ni vivant
+    /// ni mort : dès qu'une date de naissance était tenue, il passait pour un nœud sans propriété.
+    /// Et ses 32 bits de poids faible ne désignent pas un autre nœud.
+    #[test]
+    fn un_identifiant_qu_aucun_noeud_n_a_pris_n_existe_a_aucune_epoque() {
+        let (_td, s) = store();
+        let vivant = s.create_node(&["Doc"]);
+        let mort = s.create_node(&["Doc"]);
+        let trou = NodeId(mort.0 + 40);
+        let absents = [
+            trou,
+            NodeId(1 << 20),
+            NodeId((1 << 32) + vivant.0),
+            NodeId(0),
+        ];
+        assert!(s.est_reserve(trou), "sinon ce test ne dit rien du bloc");
+
+        let tx = TransactionId(41);
+        let verifier = |epoque: u64, attendus: &[NodeId]| {
+            let e = EpochId(epoque);
+            let tous = [&[vivant, mort][..], &absents].concat();
+            let gardes = |garde: &dyn Fn(NodeId) -> bool| -> Vec<NodeId> {
+                tous.iter().copied().filter(|id| garde(*id)).collect()
+            };
+            assert_eq!(gardes(&|id| s.is_node_visible_at_epoch(id, e)), attendus);
+            assert_eq!(
+                gardes(&|id| s.is_node_visible_versioned(id, e, tx)),
+                attendus
+            );
+            assert_eq!(gardes(&|id| s.get_node_at_epoch(id, e).is_some()), attendus);
+            assert_eq!(s.filter_visible_node_ids(&tous, e), attendus);
+        };
+        assert!(s.visibilite_triviale());
+        verifier(0, &[vivant, mort]);
+
+        s.sync_epoch(EpochId(5));
+        let en_attente = s.create_node_versioned(&["Doc"], EpochId(5), tx);
+        s.sync_epoch(EpochId(7));
+        assert!(s.delete_node(mort));
+        assert!(!s.visibilite_triviale());
+        verifier(6, &[vivant, mort]);
+        verifier(7, &[vivant]);
+        let vu_par = |tx| s.is_node_visible_versioned(en_attente, EpochId(7), tx);
+        assert!(vu_par(tx) && !vu_par(TransactionId(99)));
+        for absent in absents {
+            assert_eq!(s.get_node_history(absent).len(), 0, "{absent:?}");
+        }
+    }
+
+    /// `NodeId(2^32 + 1)` se lisait comme le nœud 1 : l'identifiant était tronqué avant d'être
+    /// comparé à la borne.
+    #[test]
+    fn un_identifiant_au_dela_de_32_bits_n_est_celui_d_aucun_noeud() {
+        let (_td, s) = store();
+        let noeud = s.create_node(&["Doc"]);
+        s.set_node_property(noeud, "k", Value::Int64(1));
+        s.add_engram_bit(noeud, 3).unwrap();
+        let loin = NodeId((1 << 32) + noeud.0);
+        let (cle, ids) = (PropertyKey::new("k"), [noeud, loin]);
+
+        let lu = |id| {
+            [
+                s.get_node(id).is_some(),
+                s.get_node_property(id, &cle).is_some(),
+                s.get_node_property_at_epoch(id, &cle, EpochId(0)).is_some(),
+                s.get_node_energy_f32(id).unwrap().is_some(),
+                s.get_node_scar_util_affinity(id).unwrap().is_some(),
+                s.engram_bitset(id).unwrap() != 0,
+                !s.hopfield_recall(id, 5).unwrap().is_empty(),
+                s.add_engram_bit(id, 4).is_ok(),
+            ]
+        };
+        assert_eq!(lu(noeud), [true; 8]);
+        assert_eq!(lu(loin), [false; 8]);
+        let un = Some(Value::Int64(1));
+        assert_eq!(s.get_node_property_batch(&ids, &cle), [un.clone(), None]);
+        assert_eq!(
+            s.get_node_property_batch_at_epoch(&ids, &cle, EpochId(0)),
+            [un, None]
+        );
+        let cartes = s.get_nodes_properties_batch(&ids);
+        assert_eq!(cartes.iter().map(|c| c.len()).collect::<Vec<_>>(), [1, 0]);
+    }
+
+    /// L'index compte les nœuds d'une valeur sans les lire, et n'en oublie aucun ; ce qu'il ne
+    /// sait pas chercher, il ne le compte pas. Les relations se comptent par type.
+    #[test]
+    fn un_index_compte_les_noeuds_d_une_valeur() {
+        let (_td, s) = store();
+        s.create_property_index("k");
+        let noeuds: Vec<NodeId> = (0..10).map(|_| s.create_node(&["Doc"])).collect();
+        for (rang, noeud) in noeuds.iter().enumerate() {
+            s.set_node_property(*noeud, "k", Value::Int64(rang as i64 % 2));
+            s.set_node_property(*noeud, "sans_index", Value::Int64(1));
+        }
+        assert_eq!(s.combien_par_index("sans_index", &Value::Int64(1)), None);
+        let combien = |valeur| s.combien_par_index("k", &valeur);
+        assert_eq!(combien(Value::Int64(0)), Some(5));
+        assert_eq!(combien(Value::Int64(7)), Some(0));
+        assert_eq!(combien(Value::Float64(0.5)), None);
+        s.set_node_property(noeuds[0], "k", Value::Int64(7));
+        s.delete_node(noeuds[2]);
+        assert!(combien(Value::Int64(0)).is_some_and(|n| n >= 3));
+        assert!(combien(Value::Int64(7)).is_some_and(|n| n >= 1));
+
+        for genre in ["R", "R", "S"] {
+            s.create_edge(noeuds[0], noeuds[1], genre);
+        }
+        let relations = ["R", "S", "T"].map(|genre| s.edge_count_by_type(genre));
+        assert_eq!(relations, [Some(2), Some(1), Some(0)]);
     }
 
     /// `noeud_brut` reconstruit un nœud SANS test de vivacité — c'est le

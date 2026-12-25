@@ -10,8 +10,9 @@
 //! - **label-first** : sans index, tant que le label tient sous le plafond de
 //!   matérialisation (`OBRAIN_PLAN_MATERIALISATION_MAX`, 1 024 par défaut), la
 //!   liste exacte vient du label filtré ;
-//! - **générique** : au-delà, aucune liste n'est matérialisée ; le scan du
-//!   label est rejoué pour chaque ligne de gauche.
+//! - **générique** : au-delà, le label est lu et filtré à l'exécution, une fois ;
+//!   chaque ligne de gauche se croise avec ce qui en reste. Le garde les compte
+//!   alors, avant la première ligne rendue.
 //!
 //! `garde_produit_predicat_482.rs` couvre les deux premiers, sur 60 nœuds.
 //! Ce fichier couvre le troisième (M1) et la frontière exacte (M2).
@@ -93,59 +94,70 @@ fn m2_un_produit_egal_au_plafond_passe_et_le_suivant_est_refuse() {
     );
 }
 
-/// M1 — le témoin du chemin générique.
-///
-/// 3 100 nœuds `:Gros`, sans index : le label dépasse le plafond de
-/// matérialisation, donc aucune liste de candidats n'est bâtie. Le garde ne
-/// connaît alors de la droite que le compte du label, et de la gauche — un
-/// filtre non matérialisé — rien : sa borne vaut 1.
-///
-/// Conséquence figée ici : la requête rendrait UNE ligne (les deux clés sont
-/// uniques), mais sa borne basse, 1 × 3 100, dépasse un plafond de 3 000. Elle
-/// est refusée sur le TRAVAIL du chemin générique (le label rejoué par ligne
-/// de gauche), pas sur sa sortie. Le prédicat sélectif ne borne pas le produit
-/// sur ce chemin.
-///
-/// Le même motif avec un index sur la clé est servi par le chemin indexé :
-/// 1 × 1, accepté, résultat exact. Au plafond par défaut (10⁹) ce refus
-/// demanderait un label de plus d'un milliard de nœuds.
+/// M1 — le chemin générique : 3 100 nœuds `:Gros`, sans index. Le label dépasse le plafond de
+/// matérialisation, donc aucune liste de candidats n'est bâtie à la planification.
+fn gros(index: Option<&str>) -> ObrainDB {
+    let db = ObrainDB::new_in_memory();
+    if let Some(propriete) = index {
+        db.create_property_index(propriete);
+    }
+    db.session()
+        .execute_cypher("UNWIND range(1, 3100) AS i CREATE (:Gros {cle: i, reste: i % 1550})")
+        .unwrap();
+    db
+}
+
+/// Un prédicat sélectif borne le produit, index ou non : les deux clés sont uniques, la requête
+/// rend une ligne. Sans index, elle était refusée sur le compte du label, `1 × 3100`.
 #[test]
-fn m1_sur_le_chemin_generique_le_garde_compte_le_label_pas_la_sortie() {
+fn m1_sur_le_chemin_generique_le_predicat_borne_le_produit() {
     let _verrou = PLAFOND.lock().unwrap_or_else(|e| e.into_inner());
     regler_le_plafond(3_000);
     let requete = "MATCH (a:Gros {cle: 7}), (b:Gros {cle: 9}) RETURN count(*)";
-    let peupler = |db: &ObrainDB| {
-        db.session()
-            .execute_cypher("UNWIND range(1, 3100) AS i CREATE (:Gros {cle: i})")
-            .unwrap();
-    };
+    for index in [None, Some("cle")] {
+        assert_eq!(compter(&gros(index), requete), Ok(Value::Int64(1)));
+    }
+}
 
-    let sans_index = ObrainDB::new_in_memory();
-    peupler(&sans_index);
-    let refus = compter(&sans_index, requete)
-        .expect_err("chemin générique : 1 × 3 100 dépasse le plafond de 3 000");
-    assert!(refus.contains("refus"), "{refus}");
+/// Le chemin générique refuse toujours un vrai produit : 3 100 nœuds à gauche, lus au compteur,
+/// et à droite les deux que le filtre garde, comptés à l'exécution. Une base par requête : la
+/// deuxième demande d'une propriété en bâtit l'index.
+#[test]
+fn m1_sur_le_chemin_generique_un_vrai_produit_reste_refuse() {
+    let _verrou = PLAFOND.lock().unwrap_or_else(|e| e.into_inner());
+    let requete = "MATCH (a:Gros), (b:Gros {reste: 0}) RETURN count(*)";
+
+    regler_le_plafond(6_200);
+    assert_eq!(compter(&gros(None), requete), Ok(Value::Int64(6_200)));
+
+    regler_le_plafond(6_199);
+    let refus = compter(&gros(None), requete).expect_err("6 200 paires pour un plafond de 6 199");
     assert!(
-        refus.contains("1 × 3100 = 3100"),
-        "la gauche non matérialisée vaut 1, la droite est le label entier : {refus}"
+        refus.contains("refusé : au moins 3100 × 2 = 6200 paires (plafond 6199)"),
+        "{refus}"
     );
+}
 
-    // Sous le plafond, le même chemin générique sert la requête, résultat exact.
-    regler_le_plafond(3_100);
-    assert_eq!(
-        compter(&sans_index, requete),
-        Ok(Value::Int64(1)),
-        "1 × 3 100 pour un plafond de 3 100 : accepté"
-    );
-
-    // Avec un index sur la clé, le chemin indexé compte 1 × 1.
-    regler_le_plafond(3_000);
-    let avec_index = ObrainDB::new_in_memory();
-    avec_index.create_property_index("cle");
-    peupler(&avec_index);
-    assert_eq!(
-        compter(&avec_index, requete),
-        Ok(Value::Int64(1)),
-        "chemin indexé : le prédicat borne le produit"
-    );
+/// Seul ce qui ne lit que le nœud le filtre avant le produit. Le reste compare deux nœuds, ou peut
+/// échouer : il attend les paires, et la condition qui le précède.
+#[test]
+fn m1_le_reste_du_filtre_attend_les_paires() {
+    let _verrou = PLAFOND.lock().unwrap_or_else(|e| e.into_inner());
+    regler_le_plafond(10_000);
+    let db = gros(None);
+    for (condition, attendu) in [
+        ("b.reste = 0 AND b.cle > a.cle", 1),
+        ("b.reste = 0 AND b.cle > a.cle AND a.reste = 450", 1),
+        ("b.reste = 7 AND b.cle > a.cle", 0),
+        // `b.cle - 5` s'annule, mais aucun `a` ne va jusque-là.
+        ("a.cle < 0 AND 10 / (b.cle - 5) > 1", 0),
+    ] {
+        let requete =
+            format!("MATCH (a:Gros {{cle: 2000}}), (b:Gros) WHERE {condition} RETURN count(*)");
+        assert_eq!(
+            compter(&db, &requete),
+            Ok(Value::Int64(attendu)),
+            "{condition}"
+        );
+    }
 }

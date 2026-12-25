@@ -27,7 +27,7 @@ pub(super) fn repris_par(op: &Lo) -> Vec<(&str, Genre)> {
                 (&saut.to_variable, Genre::Noeud),
             ];
             // Sur plusieurs sauts, c'est une liste, que le motif ne reprend pas.
-            if saut.min_hops == 1 && saut.max_hops == Some(1) {
+            if saut.une_seule_relation() {
                 noms.extend(saut.edge_variable.iter().map(|nom| (&**nom, Genre::Arete)));
             }
             noms

@@ -166,11 +166,16 @@ impl<K: Clone + Eq + Hash, V: Clone> LruCache<K, V> {
         Some(entry.access())
     }
 
-    fn put(&mut self, key: K, value: V) {
+    /// Range `value` sous `key`. Rend ce qui sort du cache : l'entrée la plus ancienne s'il
+    /// était plein, et la valeur que `key` avait déjà. À l'appelant de les libérer.
+    #[must_use]
+    fn put(&mut self, key: K, value: V) -> [Option<(K, V)>; 2] {
         // Evict if at capacity
-        if self.entries.len() >= self.capacity && !self.entries.contains_key(&key) {
-            self.evict_lru();
-        }
+        let evincee = if self.entries.len() >= self.capacity && !self.entries.contains_key(&key) {
+            self.evict_lru()
+        } else {
+            None
+        };
 
         // Remove from current position in access order
         if let Some(pos) = self.access_order.iter().position(|k| k == &key) {
@@ -179,19 +184,26 @@ impl<K: Clone + Eq + Hash, V: Clone> LruCache<K, V> {
 
         // Add to end (most recently used)
         self.access_order.push(key.clone());
-        self.entries.insert(key, CacheEntry::new(value));
+        let remplacee = (self.entries.insert(key, CacheEntry::new(value)))
+            .and_then(|entree| Some((self.access_order.last()?.clone(), entree.value)));
+        [evincee, remplacee]
     }
 
-    fn evict_lru(&mut self) {
-        if let Some(key) = self.access_order.first().cloned() {
-            self.access_order.remove(0);
-            self.entries.remove(&key);
-        }
+    #[must_use]
+    fn evict_lru(&mut self) -> Option<(K, V)> {
+        let key = self.access_order.first().cloned()?;
+        self.access_order.remove(0);
+        let entree = self.entries.remove(&key)?;
+        Some((key, entree.value))
     }
 
-    fn clear(&mut self) {
-        self.entries.clear();
+    /// Vide le cache, et rend ce qu'il tenait. À l'appelant de le libérer.
+    #[must_use]
+    fn clear(&mut self) -> Vec<(K, V)> {
         self.access_order.clear();
+        (self.entries.drain())
+            .map(|(cle, entree)| (cle, entree.value))
+            .collect()
     }
 
     fn len(&self) -> usize {
@@ -295,7 +307,8 @@ impl QueryCache {
         if !self.enabled {
             return;
         }
-        self.parsed_cache.lock().put(key, plan);
+        let sortis = self.parsed_cache.lock().put(key, plan);
+        liberer(sortis.into_iter().flatten());
     }
 
     /// Gets an optimized plan from the cache.
@@ -318,13 +331,15 @@ impl QueryCache {
         if !self.enabled {
             return;
         }
-        self.optimized_cache.lock().put(key, plan);
+        let sortis = self.optimized_cache.lock().put(key, plan);
+        liberer(sortis.into_iter().flatten());
     }
 
     /// Invalidates a specific query from both caches.
     pub fn invalidate(&self, key: &CacheKey) {
-        self.parsed_cache.lock().remove(key);
-        self.optimized_cache.lock().remove(key);
+        let analyse = self.parsed_cache.lock().remove(key);
+        let optimise = self.optimized_cache.lock().remove(key);
+        liberer((analyse.into_iter().chain(optimise)).map(|plan| (key.clone(), plan)));
     }
 
     /// Clears all cached entries and increments the invalidation counter
@@ -332,8 +347,9 @@ impl QueryCache {
     pub fn clear(&self) {
         let had_entries =
             self.parsed_cache.lock().len() > 0 || self.optimized_cache.lock().len() > 0;
-        self.parsed_cache.lock().clear();
-        self.optimized_cache.lock().clear();
+        let analyses = self.parsed_cache.lock().clear();
+        let optimises = self.optimized_cache.lock().clear();
+        liberer(analyses.into_iter().chain(optimises));
         if had_entries {
             self.invalidations.fetch_add(1, Ordering::Relaxed);
         }
@@ -371,6 +387,24 @@ impl QueryCache {
         self.optimized_hits.store(0, Ordering::Relaxed);
         self.optimized_misses.store(0, Ordering::Relaxed);
         self.invalidations.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Un plan profond se libère par récursion. Sur le fil qui ferme la base, il lui faut la même
+/// pile qu'à la requête qui l'a bâti (obrain#586).
+impl Drop for QueryCache {
+    fn drop(&mut self) {
+        let analyses = self.parsed_cache.get_mut().clear();
+        let optimises = self.optimized_cache.get_mut().clear();
+        liberer(analyses.into_iter().chain(optimises));
+    }
+}
+
+/// Libère des plans sortis du cache, chacun sur une pile à la mesure de sa requête
+/// (obrain#586) : celui qui l'évince n'a peut-être que la pile d'une requête courte.
+fn liberer(sortis: impl IntoIterator<Item = (CacheKey, LogicalPlan)>) {
+    for (cle, plan) in sortis {
+        crate::query::pile::a_la_mesure(&cle.query, cle.language.into(), || drop(plan));
     }
 }
 
@@ -638,7 +672,8 @@ mod tests {
     fn une_entree_relue_est_la_derniere_a_sortir() {
         let mut cache: LruCache<&str, u8> = LruCache::new(3);
         for (cle, valeur) in [("a", 1), ("b", 2), ("c", 3)] {
-            cache.put(cle, valeur);
+            // Rien ne sort tant que le cache n'est pas plein.
+            assert_eq!(cache.put(cle, valeur), [None, None]);
         }
         // `c` est déjà la plus récente : l'ordre ne change pas. Puis `a` le devient.
         assert_eq!(cache.get(&"c"), Some(3));
@@ -646,11 +681,17 @@ mod tests {
         assert_eq!(cache.get(&"a"), Some(1));
         assert_eq!(cache.access_order, ["b", "c", "a"]);
         assert_eq!(cache.get(&"absente"), None);
-        // La plus ancienne sort : `b`, que personne n'a relue.
-        cache.put("d", 4);
+        // La plus ancienne sort : `b`, que personne n'a relue. Elle est rendue à l'appelant.
+        assert_eq!(cache.put("d", 4), [Some(("b", 2)), None]);
         assert_eq!((cache.get(&"b"), cache.get(&"a")), (None, Some(1)));
         assert_eq!(cache.access_order, ["c", "d", "a"]);
         assert_eq!(cache.len(), 3);
+        // Une valeur remplacée est rendue aussi, puis tout ce que le cache tenait.
+        assert_eq!(cache.put("d", 5), [None, Some(("d", 4))]);
+        let mut reste = cache.clear();
+        reste.sort_unstable();
+        assert_eq!(reste, [("a", 1), ("c", 3), ("d", 5)]);
+        assert_eq!((cache.len(), cache.access_order.len()), (0, 0));
     }
 
     #[test]

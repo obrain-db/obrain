@@ -64,10 +64,13 @@ RETURN min(p.price), max(p.price)
 MATCH (p:Person)
 RETURN collect(p.name)
 
--- Collect with limit
+-- Collect at most five
 MATCH (p:Person)
-RETURN collect(p.name)[0..5]
+WITH p LIMIT 5
+RETURN collect(p.name)
 ```
+
+GQL has no list slice (`list[0..5]` is a syntax error): limit the rows before collecting them. A single element is read by its index, `collect(p.name)[0]`.
 
 ## Grouping
 
@@ -172,6 +175,44 @@ GROUP BY c.name
 MATCH (p:Person)-[:WORKS_AT]->(c:Company)
 RETURN c.name, p.department, count(p) AS headcount
 GROUP BY c.name, p.department
+
+-- Group by the name a RETURN item is given
+MATCH (p:Person)-[:LIVES_IN]->(c:City)
+RETURN c.name AS city, count(p) AS population
+GROUP BY city
+```
+
+When a name is both a variable of the query and a `RETURN` name, `GROUP BY` reads the variable.
+
+## Aggregates Inside Expressions
+
+An aggregate can be written inside a calculation or a `CASE`, next to a group key:
+
+```sql
+MATCH (p:Person)
+RETURN p.city,
+    CASE WHEN count(*) > 1000 THEN 'large' ELSE 'small' END AS size
+
+MATCH (p:Person)
+RETURN p.city, p.city || ': ' || count(*) AS label
+```
+
+## Aggregates Over a Variable-Length Relationship
+
+An aggregate over the relationships of a variable-length pattern is computed for each path:
+
+```sql
+-- One row per path: the total weight of its relationships
+MATCH (a:Person {name: 'Alix'})-[e:KNOWS*1..3]->(b)
+RETURN sum(e.weight)
+```
+
+It can only be written alone, in `RETURN`. Next to a group key or another aggregate, or in a `WITH`, it is refused: compute the value of each path with `reduce`, then aggregate it.
+
+```sql
+MATCH (a:Person {name: 'Alix'})-[e:KNOWS*1..3]->(b)
+WITH b, reduce(total = 0, x IN e | total + x.weight) AS path_weight
+RETURN b.name, sum(path_weight)
 ```
 
 ## HAVING

@@ -9,31 +9,36 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use obrain_common::types::{LogicalType, TransactionId, Value};
+use obrain_common::types::{LogicalType, Timestamp, TransactionId, Value};
 use obrain_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
 use obrain_core::execution::DataChunk;
 use obrain_core::execution::operators::{
-    BinaryFilterOp, FilterExpression, FilterOperator, HashAggregateOperator, Operator,
-    OperatorError, Predicate, ProjectExpr, ProjectOperator, SimpleAggregateOperator,
-    SingleRowOperator, SortOperator, UnaryFilterOp,
+    FilterOperator, Operator, OperatorError, Predicate, ProjectExpr, ProjectOperator,
+    SingleRowOperator,
 };
-use obrain_core::graph::rdf::{Literal, RdfStore, Term, Triple, TriplePattern};
+use obrain_core::graph::rdf::{RdfStore, Term, Triple, TriplePattern};
 
 use crate::query::plan::{
-    AddGraphOp, AggregateFunction as LogicalAggregateFunction, AggregateOp, AntiJoinOp, BindOp,
-    ClearGraphOp, CopyGraphOp, CreateGraphOp, DeleteTripleOp, DistinctOp, DropGraphOp, FilterOp,
-    InsertTripleOp, LeftJoinOp, LimitOp, LogicalExpression, LogicalOperator, LogicalPlan, ModifyOp,
-    MoveGraphOp, PathScanOp, SkipOp, SortOp, TripleComponent, TripleScanOp, TripleTemplate,
+    AddGraphOp, AggregateOp, AntiJoinOp, BinaryOp, BindOp, ClearGraphOp, CopyGraphOp,
+    CreateGraphOp, DeleteTripleOp, DistinctOp, DropGraphOp, FilterOp, InsertTripleOp, JoinOp,
+    JoinType, LeftJoinOp, LimitOp, LogicalExpression, LogicalOperator, LogicalPlan, ModifyOp,
+    MoveGraphOp, PathScanOp, SkipOp, SortOp, SortOrder, TripleComponent, TripleScanOp,
+    TripleTemplate, UnaryOp,
 };
-use crate::query::planner::{PhysicalPlan, convert_aggregate_function, convert_filter_expression};
-
-#[cfg(feature = "regex")]
-use regex::Regex;
-#[cfg(all(feature = "regex-lite", not(feature = "regex")))]
-use regex_lite::Regex;
+use crate::query::plan_rdf;
+use crate::query::planner::PhysicalPlan;
+use crate::query::planner::common::expression_to_string;
+use crate::query::rdf_valeur;
 
 mod chemins;
+mod decimal;
+mod expressions;
+mod operateurs;
+mod termes;
 use chemins::{Bout, Etat, Graphes, PathScanOperator};
+use expressions::Expression;
+use operateurs::{Agregat, Calcul, Colonne, Colonnes, Garde, Jointure, Lecteur, Rendre, Tri};
+use termes::{en_terme, en_valeur};
 
 /// Default chunk size for morsel-driven execution.
 const DEFAULT_CHUNK_SIZE: usize = 1024;
@@ -255,16 +260,6 @@ fn ecritures_de_graphe(
     ecritures
 }
 
-/// Hexadécimal minuscule d'un digest. `sha1`/`sha2` 0.11 ne sont plus `LowerHex`
-/// (leur sortie est un tableau d'octets) : on formate octet par octet.
-fn hex_minuscule(octets: impl AsRef<[u8]>) -> String {
-    use std::fmt::Write as _;
-    octets.as_ref().iter().fold(String::new(), |mut s, o| {
-        let _ = write!(s, "{o:02x}");
-        s
-    })
-}
-
 /// Converts a Term to its N-Triples string for WAL serialization.
 #[cfg(feature = "wal")]
 fn term_to_wal(term: &Term) -> String {
@@ -279,6 +274,13 @@ fn term_to_wal(term: &Term) -> String {
 #[cfg(feature = "wal")]
 type RdfWal = obrain_adapters::storage::wal::LpgWal;
 
+/// Un côté planifié d'une jointure, et le plan d'où il vient.
+struct Cote<'a> {
+    operateur: Box<dyn Operator>,
+    colonnes: Vec<String>,
+    plan: &'a LogicalOperator,
+}
+
 /// Converts logical plans with RDF operators to physical operators.
 ///
 /// This planner produces push-based operators that process data in chunks
@@ -290,6 +292,8 @@ pub struct RdfPlanner {
     chunk_size: usize,
     /// Optional transaction ID for transactional operations.
     transaction_id: Option<TransactionId>,
+    /// Ce que rend `NOW()`, le même partout dans la requête.
+    maintenant: Timestamp,
     /// When true, each physical operator is wrapped in `ProfiledOperator`.
     profiling: std::cell::Cell<bool>,
     /// Profile entries collected during planning (post-order).
@@ -310,6 +314,7 @@ impl RdfPlanner {
             store,
             chunk_size: DEFAULT_CHUNK_SIZE,
             transaction_id: None,
+            maintenant: Timestamp::now(),
             profiling: std::cell::Cell::new(false),
             profile_entries: std::cell::RefCell::new(Vec::new()),
             profondeur_profil: std::cell::Cell::new(0),
@@ -360,12 +365,29 @@ impl RdfPlanner {
     ///
     /// Returns an error if planning fails.
     pub fn plan(&self, logical_plan: &LogicalPlan) -> Result<PhysicalPlan> {
-        let (operator, columns) = self.plan_operator(&logical_plan.root)?;
-        Ok(PhysicalPlan {
-            operator,
+        Ok(Self::rendre(self.plan_operator(&logical_plan.root)?))
+    }
+
+    /// Le plan entier : ses colonnes portent des termes, l'appelant reçoit des valeurs.
+    fn rendre((operator, columns): (Box<dyn Operator>, Vec<String>)) -> PhysicalPlan {
+        PhysicalPlan {
+            operator: Box::new(Rendre(operator)),
             columns,
             adaptive_context: None,
-        })
+        }
+    }
+
+    /// Ce plan a-t-il au moins une solution ?
+    fn a_une_solution(&self, plan: &LogicalOperator) -> bool {
+        let Ok((mut operateur, _)) = self.plan_operator(plan) else {
+            return false;
+        };
+        while let Ok(Some(lot)) = operateur.next() {
+            if lot.selected_indices().next().is_some() {
+                return true;
+            }
+        }
+        false
     }
 
     /// Plans a logical plan with profiling: each physical operator is wrapped
@@ -382,17 +404,10 @@ impl RdfPlanner {
         let result = self.plan_operator(&logical_plan.root);
 
         self.profiling.set(false);
-        let (operator, columns) = result?;
+        let planned = result?;
         let entries = self.profile_entries.borrow_mut().drain(..).collect();
 
-        Ok((
-            PhysicalPlan {
-                operator,
-                columns,
-                adaptive_context: None,
-            },
-            entries,
-        ))
+        Ok((Self::rendre(planned), entries))
     }
 
     /// If profiling is enabled, wraps a planned result in `ProfiledOperator`
@@ -492,10 +507,10 @@ impl RdfPlanner {
 
         // Resolve graph context
         let (graph_iri, scan_all_graphs) = match &scan.graph {
-            Some(TripleComponent::Iri(iri)) => (Some(iri.clone()), false),
-            Some(TripleComponent::Literal(Value::String(iri))) => (Some(iri.to_string()), false),
             Some(TripleComponent::Variable(_)) => (None, true),
-            _ => (None, false),
+            // Un graphe se nomme par un IRI : rien d'autre n'en désigne un.
+            Some(nom) => (Some(nom_d_un_graphe(nom).unwrap_or_default()), false),
+            None => (None, false),
         };
 
         // Create the lazy scanning operator
@@ -539,8 +554,6 @@ impl RdfPlanner {
 
     /// Plans a property path of any length (`p+`, `p*`, `p?`).
     fn plan_path_scan(&self, scan: &PathScanOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        use crate::query::planner::common;
-
         let Some(input) = &scan.input else {
             return Ok(self.path_scan(scan, None, Vec::new()));
         };
@@ -558,15 +571,16 @@ impl RdfPlanner {
         if par_ligne {
             return Ok(self.path_scan(scan, Some(entree), columns));
         }
-        let (chemin, du_chemin) = self.path_scan(scan, None, Vec::new());
-        Ok(common::build_inner_join(
-            entree,
-            chemin,
-            &columns,
-            &du_chemin,
-            derive_rdf_schema,
-            None,
-        ))
+        let seul = LogicalOperator::PathScan(PathScanOp {
+            input: None,
+            ..scan.clone()
+        });
+        let gauche = Cote {
+            operateur: entree,
+            colonnes: columns,
+            plan: input,
+        };
+        self.joindre(gauche, &seul, None, Garde::Accords)
     }
 
     /// The operator that follows a path for each row of `entree`, whose columns are `columns`.
@@ -589,7 +603,9 @@ impl RdfPlanner {
         let (sujet, objet) = (bout(&scan.subject), bout(&scan.object));
         let graphes = match scan.graph.as_ref().map(bout) {
             None => Graphes::Defaut,
-            Some(Bout::Fixe(nom)) => Graphes::Nomme(term_to_string(&nom)),
+            Some(Bout::Fixe(Term::Iri(nom))) => Graphes::Nomme(nom.as_str().to_string()),
+            // Un graphe se nomme par un IRI : rien d'autre n'en désigne un.
+            Some(Bout::Fixe(_)) => Graphes::Nomme(String::new()),
             Some(Bout::Variable(colonne)) => Graphes::Tous(colonne),
         };
         let operateur = PathScanOperator {
@@ -639,80 +655,173 @@ impl RdfPlanner {
 
     /// Plans a filter operator.
     ///
-    /// Handles EXISTS/NOT EXISTS patterns by transforming them into semi-joins/anti-joins.
+    /// `EXISTS { … }` et `NOT EXISTS { … }` y deviennent des jointures, quand leur motif ne lit
+    /// de la ligne que ce qu'une jointure compare. Sinon il se joue pour chaque ligne.
     fn plan_filter(&self, filter: &FilterOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        // Check for EXISTS/NOT EXISTS patterns and transform to semi/anti joins
-        if let Some((subquery, is_negated)) = self.extract_exists_pattern(&filter.predicate) {
-            return self.plan_exists_as_join(&filter.input, subquery, is_negated);
+        let mut gauche = self.cote(&filter.input)?;
+        let (existes, autres): (Vec<_>, Vec<_>) = plan_rdf::conjoints(&filter.predicate)
+            .into_iter()
+            .partition(|conjoint| motif_d_un_exists(conjoint).is_some());
+        for conjoint in autres {
+            gauche = self.filtrer(gauche, conjoint)?;
         }
-
-        let (input_op, columns) = self.plan_operator(&filter.input)?;
-
-        // Build variable to column index mapping
-        let variable_columns: HashMap<String, usize> = columns
-            .iter()
-            .enumerate()
-            .map(|(i, name)| (name.clone(), i))
-            .collect();
-
-        // Convert logical expression to filter expression
-        let filter_expr = convert_filter_expression(&filter.predicate)?;
-
-        // Create RDF-specific predicate (doesn't need LpgStore)
-        let predicate = RdfExpressionPredicate::new(filter_expr, variable_columns);
-
-        let operator = Box::new(FilterOperator::new(input_op, Box::new(predicate)));
-        Ok((operator, columns))
-    }
-
-    /// Extracts an EXISTS or NOT EXISTS pattern from a filter predicate.
-    /// Returns the subquery operator and whether it's negated (NOT EXISTS).
-    fn extract_exists_pattern<'a>(
-        &self,
-        predicate: &'a LogicalExpression,
-    ) -> Option<(&'a LogicalOperator, bool)> {
-        use crate::query::plan::UnaryOp;
-
-        match predicate {
-            // EXISTS { pattern }
-            LogicalExpression::ExistsSubquery(subquery) => Some((subquery.as_ref(), false)),
-            // NOT EXISTS { pattern }
-            LogicalExpression::Unary {
-                op: UnaryOp::Not,
-                operand,
-            } => {
-                if let LogicalExpression::ExistsSubquery(subquery) = operand.as_ref() {
-                    Some((subquery.as_ref(), true))
-                } else {
-                    None
-                }
+        for conjoint in existes {
+            let (motif, si_accord) = motif_d_un_exists(conjoint).expect("un EXISTS a un motif");
+            // Le `FILTER` du motif lit la ligne jointe : ce que lie le motif, et le reste.
+            let (condition, motif) = match motif {
+                LogicalOperator::Filter(filtre) => (Some(&filtre.predicate), &*filtre.input),
+                _ => (None, motif),
+            };
+            if plan_rdf::lit_dehors(motif, &gauche.colonnes) {
+                gauche = self.filtrer(gauche, conjoint)?;
+                continue;
             }
-            _ => None,
+            let plan = gauche.plan;
+            let garde = Garde::Gauche { si_accord };
+            let (operateur, colonnes) = self.joindre(gauche, motif, condition, garde)?;
+            gauche = Cote {
+                operateur,
+                colonnes,
+                plan,
+            };
         }
+        Ok((gauche.operateur, gauche.colonnes))
     }
 
-    /// Plans an EXISTS/NOT EXISTS pattern as a semi-join or anti-join.
-    fn plan_exists_as_join(
+    /// `cote`, dont il ne reste que les lignes où `condition` est vraie.
+    fn filtrer<'a>(&self, cote: Cote<'a>, condition: &LogicalExpression) -> Result<Cote<'a>> {
+        let predicate = Expression::preparer(condition, &cote.colonnes, self)?;
+        Ok(Cote {
+            operateur: Box::new(FilterOperator::new(cote.operateur, Box::new(predicate))),
+            ..cote
+        })
+    }
+
+    /// Joint `gauche` à ce que rend `droite`, avec une condition que vérifie la ligne jointe.
+    ///
+    /// Un hachage suffit si chaque variable partagée a toujours une valeur, des deux côtés, et
+    /// si rien ne lit la ligne jointe. C'est le cas ordinaire.
+    fn joindre(
         &self,
-        input: &LogicalOperator,
-        subquery: &LogicalOperator,
-        is_negated: bool,
+        gauche: Cote,
+        droite: &LogicalOperator,
+        condition: Option<&LogicalExpression>,
+        garde: Garde,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         use crate::query::planner::common;
 
-        let (left_op, left_columns) = self.plan_operator(input)?;
-        let (right_op, right_columns) = self.plan_operator(subquery)?;
+        let Cote {
+            operateur: de_gauche,
+            colonnes,
+            plan,
+        } = gauche;
+        let (mut de_droite, colonnes_de_droite) = self.plan_operator(droite)?;
+        // Ce que la condition ne lit que de la droite la filtre, avant de joindre.
+        let sures_a_droite = plan_rdf::certaines(droite);
+        let mut sur_la_jointe = Vec::new();
+        for conjoint in condition.into_iter().flat_map(plan_rdf::conjoints) {
+            let lit_la_gauche = (plan_rdf::lues(conjoint).iter())
+                .any(|nom| colonnes.contains(nom) && !sures_a_droite.contains(nom));
+            if lit_la_gauche {
+                sur_la_jointe.push(conjoint.clone());
+            } else {
+                let predicate = Expression::preparer(conjoint, &colonnes_de_droite, self)?;
+                de_droite = Box::new(FilterOperator::new(de_droite, Box::new(predicate)));
+            }
+        }
 
-        let schema = derive_rdf_schema(&left_columns);
+        let mut partagees = Vec::new();
+        let mut ajoutees = Vec::new();
+        let mut jointes = colonnes.clone();
+        for (rang, nom) in colonnes_de_droite.iter().enumerate() {
+            match colonnes.iter().position(|colonne| colonne == nom) {
+                Some(a_gauche) => partagees.push((a_gauche, rang)),
+                None => {
+                    ajoutees.push(rang);
+                    jointes.push(nom.clone());
+                }
+            }
+        }
 
-        // Use Anti for NOT EXISTS, Semi for EXISTS
-        let result = if is_negated {
-            common::build_anti_join(left_op, right_op, left_columns, &right_columns, schema)
-        } else {
-            common::build_semi_join(left_op, right_op, left_columns, &right_columns, schema)
+        let sures_a_gauche = plan_rdf::certaines(plan);
+        let sure = |nom| sures_a_gauche.contains(nom) && sures_a_droite.contains(nom);
+        let par_hachage = sur_la_jointe.is_empty()
+            && partagees.iter().all(|(rang, _)| sure(&colonnes[*rang]))
+            && (garde != Garde::GaucheMoinsDroite || !partagees.is_empty());
+        if par_hachage {
+            let schema = derive_rdf_schema(&colonnes);
+            return Ok(match garde {
+                Garde::Accords => {
+                    // Estimate cardinalities for build-side selection
+                    let cardinalities = estimate_operator_cardinality(plan, &self.store)
+                        .zip(estimate_operator_cardinality(droite, &self.store));
+                    common::build_inner_join(
+                        de_gauche,
+                        de_droite,
+                        &colonnes,
+                        &colonnes_de_droite,
+                        derive_rdf_schema,
+                        cardinalities,
+                    )
+                }
+                Garde::AccordsOuGauche => common::build_left_join(
+                    de_gauche,
+                    de_droite,
+                    &colonnes,
+                    &colonnes_de_droite,
+                    derive_rdf_schema,
+                ),
+                Garde::Gauche { si_accord: true } => common::build_semi_join(
+                    de_gauche,
+                    de_droite,
+                    colonnes,
+                    &colonnes_de_droite,
+                    schema,
+                ),
+                Garde::Gauche { si_accord: false } | Garde::GaucheMoinsDroite => {
+                    common::build_anti_join(
+                        de_gauche,
+                        de_droite,
+                        colonnes,
+                        &colonnes_de_droite,
+                        schema,
+                    )
+                }
+            });
+        }
+
+        let condition = (sur_la_jointe.into_iter())
+            .reduce(|left, right| LogicalExpression::Binary {
+                left: Box::new(left),
+                op: BinaryOp::And,
+                right: Box::new(right),
+            })
+            .map(|condition| Expression::preparer(&condition, &jointes, self))
+            .transpose()?;
+        let jointure = Jointure {
+            gauche: Lecteur::new(de_gauche, colonnes.len()),
+            droite: Lecteur::new(de_droite, colonnes_de_droite.len()),
+            garde,
+            partagees,
+            ajoutees,
+            condition,
+            etat: operateurs::Etat::default(),
         };
+        let rendues = match garde {
+            Garde::Accords | Garde::AccordsOuGauche => jointes,
+            Garde::Gauche { .. } | Garde::GaucheMoinsDroite => colonnes,
+        };
+        Ok((Box::new(jointure), rendues))
+    }
 
-        Ok(result)
+    /// Planifie le côté gauche d'une jointure.
+    fn cote<'a>(&self, plan: &'a LogicalOperator) -> Result<Cote<'a>> {
+        let (operateur, colonnes) = self.plan_operator(plan)?;
+        Ok(Cote {
+            operateur,
+            colonnes,
+            plan,
+        })
     }
 
     /// Plans a DISTINCT operator.
@@ -770,380 +879,135 @@ impl RdfPlanner {
 
     /// Plans a SORT operator.
     fn plan_sort(&self, sort: &SortOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        use crate::query::plan::SortOrder;
-        use obrain_core::execution::operators::{NullOrder, SortDirection, SortKey};
-
-        let (input_op, columns) = self.plan_operator(&sort.input)?;
-
-        let variable_columns: HashMap<String, usize> = columns
-            .iter()
-            .enumerate()
-            .map(|(i, name)| (name.clone(), i))
-            .collect();
-
-        let physical_keys: Vec<SortKey> = sort
-            .keys
-            .iter()
+        let (entree, columns) = self.plan_operator(&sort.input)?;
+        let cles = (sort.keys.iter())
             .map(|key| {
-                let col_idx = resolve_expression(&key.expression, &variable_columns)?;
-                Ok(SortKey {
-                    column: col_idx,
-                    direction: match key.order {
-                        SortOrder::Ascending => SortDirection::Ascending,
-                        SortOrder::Descending => SortDirection::Descending,
-                    },
-                    // Ce traducteur IGNORE les clauses NULLS explicites (hors
-                    // périmètre du correctif de l'ordre des NULL) ; ce défaut
-                    // par direction préserve le comportement observé avant la
-                    // correction du comparateur : le `NullsLast` unique posé
-                    // ici était retourné en NullsFirst sous DESC par le
-                    // `.reverse()` fautif. ASC → queue, DESC → tête.
-                    null_order: match key.order {
-                        SortOrder::Ascending => NullOrder::NullsLast,
-                        SortOrder::Descending => NullOrder::NullsFirst,
-                    },
-                })
+                let cle = Expression::preparer(&key.expression, &columns, self)?;
+                Ok((cle, key.order == SortOrder::Descending))
             })
-            .collect::<Result<Vec<_>>>()?;
-
-        let output_schema = derive_rdf_schema(&columns);
-        let operator = Box::new(SortOperator::new(input_op, physical_keys, output_schema));
-        Ok((operator, columns))
+            .collect::<Result<_>>()?;
+        let tri = Tri {
+            entree: Lecteur::new(entree, columns.len()),
+            cles,
+            triees: None,
+        };
+        Ok((Box::new(tri), columns))
     }
 
     /// Plans a PROJECT operator.
-    ///
-    /// Projects only the requested columns from the input.
     fn plan_project(
         &self,
         project: &crate::query::plan::ProjectOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        use obrain_core::execution::operators::{ProjectExpr, ProjectOperator};
-
-        let (input_op, input_columns) = self.plan_operator(&project.input)?;
-
-        // Build mapping from variable name to column index
-        let variable_columns: HashMap<String, usize> = input_columns
-            .iter()
-            .enumerate()
-            .map(|(i, name)| (name.clone(), i))
-            .collect();
-
-        let mut projections = Vec::new();
-        let mut output_columns = Vec::new();
-        let mut output_types = Vec::new();
-
-        for proj in &project.projections {
-            match &proj.expression {
-                LogicalExpression::Variable(name) => {
-                    if let Some(&col_idx) = variable_columns.get(name) {
-                        projections.push(ProjectExpr::Column(col_idx));
-                        output_columns.push(proj.alias.clone().unwrap_or_else(|| name.clone()));
-                        output_types.push(LogicalType::Any); // preserve actual value types
-                    } else {
-                        return Err(Error::Internal(format!(
-                            "Variable '{}' not found in input columns",
-                            name
-                        )));
-                    }
-                }
-                LogicalExpression::Literal(value) => {
-                    projections.push(ProjectExpr::Constant(value.clone()));
-                    output_columns.push(proj.alias.clone().unwrap_or_else(|| format!("{value}")));
-                    output_types.push(LogicalType::Any);
-                }
-                _ => {
-                    // For non-variable expressions, we need to evaluate them
-                    // For now, skip complex expressions in projection
-                    continue;
-                }
-            }
+        let (entree, lues) = self.plan_operator(&project.input)?;
+        let mut columns = Vec::new();
+        let mut colonnes = Vec::new();
+        if project.pass_through_input {
+            columns.clone_from(&lues);
+            colonnes.extend((0..lues.len()).map(Colonne::Copie));
         }
-
-        // If no projections were extracted, just return the input as-is
-        if projections.is_empty() {
-            return Ok((input_op, input_columns));
+        for projection in &project.projections {
+            let nom = (projection.alias.clone())
+                .unwrap_or_else(|| expression_to_string(&projection.expression));
+            columns.push(nom);
+            colonnes.push(
+                match Expression::preparer(&projection.expression, &lues, self)? {
+                    Expression::Colonne(rang) => Colonne::Copie(rang),
+                    calcul => Colonne::Calcul(calcul),
+                },
+            );
         }
-
-        let operator = Box::new(ProjectOperator::new(input_op, projections, output_types));
-        Ok((operator, output_columns))
+        Ok((Box::new(Colonnes { entree, colonnes }), columns))
     }
 
-    /// Plans a BIND operator.
-    ///
-    /// BIND adds a computed column to each row by evaluating an expression.
-    /// For example: `BIND (CONCAT(?name, " (age ", STR(?age), ")") AS ?label)`
+    /// Plans a BIND operator: a column computed for each row.
     fn plan_bind(&self, bind: &BindOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (input_op, input_columns) = self.plan_operator(&bind.input)?;
-
-        // Build variable-to-column mapping for expression evaluation
-        let variable_columns: HashMap<String, usize> = input_columns
-            .iter()
-            .enumerate()
-            .map(|(i, name)| (name.clone(), i))
-            .collect();
-
-        // Convert the BIND expression to a FilterExpression
-        let filter_expr = convert_filter_expression(&bind.expression)?;
-
-        // Build output columns: all input columns + the new BIND variable
-        let mut output_columns = input_columns;
-        output_columns.push(bind.variable.clone());
-
-        let operator = Box::new(RdfBindOperator::new(
-            input_op,
-            filter_expr,
-            variable_columns,
-        ));
-        Ok((operator, output_columns))
+        let (entree, mut columns) = self.plan_operator(&bind.input)?;
+        let calcul = Expression::preparer(&bind.expression, &columns, self)?;
+        let mut colonnes: Vec<Colonne> = (0..columns.len()).map(Colonne::Copie).collect();
+        colonnes.push(Colonne::Calcul(calcul));
+        columns.push(bind.variable.clone());
+        Ok((Box::new(Colonnes { entree, colonnes }), columns))
     }
 
     /// Plans an AGGREGATE operator.
     fn plan_aggregate(&self, agg: &AggregateOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        use obrain_core::execution::operators::AggregateExpr as PhysicalAggregateExpr;
-
-        let (mut input_op, input_columns) = self.plan_operator(&agg.input)?;
-
-        let mut variable_columns: HashMap<String, usize> = input_columns
-            .iter()
-            .enumerate()
-            .map(|(i, name)| (name.clone(), i))
-            .collect();
-
-        // Pre-project complex expressions (CASE, Binary, etc.) inside aggregate arguments
-        let mut expression_projections: Vec<(FilterExpression, String)> = Vec::new();
-        let mut next_col_idx = input_columns.len();
-        for agg_expr in &agg.aggregates {
-            for expr_opt in [&agg_expr.expression, &agg_expr.expression2] {
-                let Some(expr) = expr_opt else { continue };
-                match expr {
-                    LogicalExpression::Variable(_) => {}
-                    _ => {
-                        let col_name = format!("__expr_{:?}", expr);
-                        if !variable_columns.contains_key(&col_name) {
-                            let filter_expr = convert_filter_expression(expr)?;
-                            expression_projections.push((filter_expr, col_name.clone()));
-                            variable_columns.insert(col_name, next_col_idx);
-                            next_col_idx += 1;
-                        }
-                    }
-                }
-            }
-        }
-
-        if !expression_projections.is_empty() {
-            let mut projections: Vec<ProjectExpr> =
-                (0..input_columns.len()).map(ProjectExpr::Column).collect();
-            let mut output_types: Vec<LogicalType> =
-                input_columns.iter().map(|_| LogicalType::String).collect();
-
-            for (filter_expr, _col_name) in &expression_projections {
-                projections.push(ProjectExpr::Expression {
-                    expr: filter_expr.clone(),
-                    variable_columns: variable_columns.clone(),
-                });
-                output_types.push(LogicalType::Any);
-            }
-
-            input_op = Box::new(ProjectOperator::new(input_op, projections, output_types));
-        }
-
-        let group_columns: Vec<usize> = agg
-            .group_by
-            .iter()
-            .map(|expr| resolve_expression(expr, &variable_columns))
-            .collect::<Result<Vec<_>>>()?;
-
-        let physical_aggregates: Vec<PhysicalAggregateExpr> = agg
-            .aggregates
-            .iter()
-            .map(|agg_expr| {
-                let column = agg_expr
-                    .expression
-                    .as_ref()
-                    .map(|e| resolve_expression(e, &variable_columns))
-                    .transpose()?;
-
-                let column2 = agg_expr
-                    .expression2
-                    .as_ref()
-                    .map(|e| resolve_expression(e, &variable_columns))
-                    .transpose()?;
-
-                Ok(PhysicalAggregateExpr {
-                    function: convert_aggregate_function(agg_expr.function),
-                    column,
-                    column2,
-                    distinct: agg_expr.distinct,
-                    alias: agg_expr.alias.clone(),
-                    percentile: agg_expr.percentile,
-                    separator: agg_expr.separator.clone(),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        let mut output_schema = Vec::new();
-        let mut output_columns = Vec::new();
-
-        for expr in &agg.group_by {
-            output_schema.push(LogicalType::String);
-            output_columns.push(expression_to_string(expr));
-        }
-
-        for agg_expr in &agg.aggregates {
-            // For RDF, numeric values are strings that get converted to floats
-            // So SUM should also output Float64 (since SumFloat returns Float64)
-            let result_type = match agg_expr.function {
-                LogicalAggregateFunction::Count | LogicalAggregateFunction::CountNonNull => {
-                    LogicalType::Int64
-                }
-                LogicalAggregateFunction::Sum => LogicalType::Float64,
-                LogicalAggregateFunction::Avg => LogicalType::Float64,
-                _ => LogicalType::String,
-            };
-            output_schema.push(result_type);
-            output_columns.push(
-                agg_expr
-                    .alias
-                    .clone()
-                    .unwrap_or_else(|| format!("{:?}(...)", agg_expr.function).to_lowercase()),
+        let (entree, lues) = self.plan_operator(&agg.input)?;
+        let mut columns: Vec<String> = agg.group_by.iter().map(expression_to_string).collect();
+        let cles = (agg.group_by.iter())
+            .map(|cle| Expression::preparer(cle, &lues, self))
+            .collect::<Result<_>>()?;
+        let mut calculs = Vec::with_capacity(agg.aggregates.len());
+        for calcul in &agg.aggregates {
+            columns.push(
+                (calcul.alias.clone())
+                    .unwrap_or_else(|| format!("{:?}(...)", calcul.function).to_lowercase()),
             );
+            let argument = (calcul.expression.as_ref())
+                .map(|argument| Expression::preparer(argument, &lues, self))
+                .transpose()?;
+            calculs.push(Calcul {
+                fonction: calcul.function,
+                argument,
+                distinct: calcul.distinct,
+                separateur: calcul.separator.clone().unwrap_or_else(|| " ".to_string()),
+            });
         }
-
-        let mut operator: Box<dyn Operator> = if group_columns.is_empty() {
-            Box::new(
-                SimpleAggregateOperator::new(input_op, physical_aggregates, output_schema)
-                    .with_semantics(agg.semantics),
-            )
-        } else {
-            Box::new(
-                HashAggregateOperator::new(
-                    input_op,
-                    group_columns,
-                    physical_aggregates,
-                    output_schema,
-                )
-                .with_semantics(agg.semantics),
-            )
+        // Un `COUNT(DISTINCT *)` ne compare pas ce que la requête n'écrit pas.
+        let visibles = (lues.iter().enumerate())
+            .filter(|(_, nom)| !nom.starts_with(plan_rdf::CACHEE))
+            .map(|(rang, _)| rang)
+            .collect();
+        let operator: Box<dyn Operator> = Box::new(Agregat {
+            entree: Lecteur::new(entree, lues.len()),
+            cles,
+            calculs,
+            visibles,
+            groupes: None,
+        });
+        let Some(having) = &agg.having else {
+            return Ok((operator, columns));
         };
-
-        // Apply HAVING clause filter if present
-        if let Some(having_expr) = &agg.having {
-            let having_var_columns: HashMap<String, usize> = output_columns
-                .iter()
-                .enumerate()
-                .map(|(i, name)| (name.clone(), i))
-                .collect();
-
-            let filter_expr = convert_filter_expression(having_expr)?;
-            let predicate = RdfExpressionPredicate::new(filter_expr, having_var_columns);
-            operator = Box::new(FilterOperator::new(operator, Box::new(predicate)));
-        }
-
-        Ok((operator, output_columns))
+        let predicate = Expression::preparer(having, &columns, self)?;
+        let filtre = FilterOperator::new(operator, Box::new(predicate));
+        Ok((Box::new(filtre), columns))
     }
 
-    /// Plans a JOIN operator using HashJoin.
-    ///
-    /// For SPARQL, we join on shared variables (equi-join). When no shared
-    /// variables exist, falls back to cross join.
-    fn plan_join(
-        &self,
-        join: &crate::query::plan::JoinOp,
-    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        use crate::query::planner::common;
-        let (left_op, left_columns) = self.plan_operator(&join.left)?;
-        let (right_op, right_columns) = self.plan_operator(&join.right)?;
-
-        // Estimate cardinalities for build-side selection
-        let cardinalities = estimate_operator_cardinality(&join.left, &self.store)
-            .zip(estimate_operator_cardinality(&join.right, &self.store));
-
-        Ok(common::build_inner_join(
-            left_op,
-            right_op,
-            &left_columns,
-            &right_columns,
-            derive_rdf_schema,
-            cardinalities,
-        ))
+    /// Plans a JOIN operator.
+    fn plan_join(&self, join: &JoinOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        self.joindre(self.cote(&join.left)?, &join.right, None, Garde::Accords)
     }
 
-    /// Plans a LEFT JOIN operator (for SPARQL OPTIONAL) using HashJoin.
+    /// Plans a LEFT JOIN operator (SPARQL `OPTIONAL`).
     fn plan_left_join(&self, join: &LeftJoinOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        use crate::query::planner::common;
-        let (left_op, left_columns) = self.plan_operator(&join.left)?;
-        let (right_op, right_columns) = self.plan_operator(&join.right)?;
-        Ok(common::build_left_join(
-            left_op,
-            right_op,
-            &left_columns,
-            &right_columns,
-            derive_rdf_schema,
-        ))
+        let condition = join.condition.as_ref();
+        let garde = Garde::AccordsOuGauche;
+        self.joindre(self.cote(&join.left)?, &join.right, condition, garde)
     }
 
-    /// Plans an ANTI JOIN operator (for SPARQL MINUS).
+    /// Plans an ANTI JOIN operator (SPARQL `MINUS`).
     fn plan_anti_join(&self, join: &AntiJoinOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        use crate::query::planner::common;
-        let (left_op, left_columns) = self.plan_operator(&join.left)?;
-        let (right_op, right_columns) = self.plan_operator(&join.right)?;
-        let schema = derive_rdf_schema(&left_columns);
-        Ok(common::build_anti_join(
-            left_op,
-            right_op,
-            left_columns,
-            &right_columns,
-            schema,
-        ))
+        let garde = Garde::GaucheMoinsDroite;
+        self.joindre(self.cote(&join.left)?, &join.right, None, garde)
     }
 
-    /// Plans a multi-way join as cascading pairwise hash joins.
-    ///
-    /// Sorts inputs by estimated cardinality (smallest first) to minimize
-    /// intermediate result sizes, then folds them left-to-right.
+    /// Plans a multi-way join as cascading joins, in the order they are given.
     fn plan_multi_way_join(
         &self,
         mwj: &crate::query::plan::MultiWayJoinOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        use crate::query::planner::common;
-
-        if mwj.inputs.is_empty() {
-            return Err(Error::Internal(
-                "MultiWayJoin requires at least one input".to_string(),
-            ));
-        }
-
-        // Plan all inputs and estimate cardinalities
-        let mut planned: Vec<(Box<dyn Operator>, Vec<String>, f64)> = Vec::new();
-        for input in &mwj.inputs {
-            let (op, cols) = self.plan_operator(input)?;
-            let card = estimate_operator_cardinality(input, &self.store).unwrap_or(1000.0);
-            planned.push((op, cols, card));
-        }
-
-        // Sort by cardinality (smallest first) so we build on smaller inputs
-        planned.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
-
-        // Fold left-to-right with pairwise hash joins
-        let (mut current_op, mut current_cols, mut current_card) = planned.remove(0);
-        for (right_op, right_cols, right_card) in planned {
-            let cardinalities = Some((current_card, right_card));
-            let (joined_op, joined_cols) = common::build_inner_join(
-                current_op,
-                right_op,
-                &current_cols,
-                &right_cols,
-                derive_rdf_schema,
-                cardinalities,
-            );
-            // Rough estimate for cascaded join output
-            current_card = (current_card * right_card * 0.1).max(1.0);
-            current_op = joined_op;
-            current_cols = joined_cols;
-        }
-
-        Ok((current_op, current_cols))
+        let cascade = (mwj.inputs.iter().cloned()).reduce(|left, right| {
+            LogicalOperator::Join(JoinOp {
+                left: Box::new(left),
+                right: Box::new(right),
+                join_type: JoinType::Inner,
+                conditions: Vec::new(),
+            })
+        });
+        let cascade = cascade.ok_or_else(|| {
+            Error::Internal("MultiWayJoin requires at least one input".to_string())
+        })?;
+        self.plan_operator(&cascade)
     }
 
     /// Plans a UNION operator.
@@ -1204,49 +1068,18 @@ impl RdfPlanner {
         &self,
         insert: &InsertTripleOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        // Check if this is a pattern-based insert (has variables in the template)
-        let has_variables = matches!(&insert.subject, TripleComponent::Variable(_))
-            || matches!(&insert.predicate, TripleComponent::Variable(_))
-            || matches!(&insert.object, TripleComponent::Variable(_));
-
-        if has_variables {
-            // Pattern-based insertion: need to query first, then insert each match
-            if let Some(ref input) = insert.input {
-                let (input_op, input_columns) = self.plan_operator(input)?;
-
-                // Build column index map for variable substitution
-                let column_map: HashMap<String, usize> = input_columns
-                    .iter()
-                    .enumerate()
-                    .map(|(i, name)| (name.clone(), i))
-                    .collect();
-
-                let operator = Box::new(RdfInsertPatternOperator::new(
-                    Arc::clone(&self.store),
-                    input_op,
-                    insert.subject.clone(),
-                    insert.predicate.clone(),
-                    insert.object.clone(),
-                    column_map,
-                    insert.graph.clone(),
-                    self.transaction_id,
-                    #[cfg(feature = "wal")]
-                    self.journal(),
-                ));
-
-                return Ok((operator, Vec::new()));
-            }
+        let gabarit = TripleTemplate {
+            subject: insert.subject.clone(),
+            predicate: insert.predicate.clone(),
+            object: insert.object.clone(),
+            graph: insert.graph.clone(),
+        };
+        if let Some(input) = &insert.input {
+            return self.ecrire_pour_chaque_ligne(input, Vec::new(), vec![gabarit]);
         }
-
-        // Direct insertion with concrete terms
-        let subject = self.component_to_term(&insert.subject)?;
-        let predicate = self.component_to_term(&insert.predicate)?;
-        let object = self.component_to_term(&insert.object)?;
-
-        let triple = Triple::new(subject, predicate, object);
         let operator = Box::new(RdfInsertTripleOperator::new(
             Arc::clone(&self.store),
-            triple,
+            triplet_ecrit(&gabarit)?,
             insert.graph.clone(),
             self.transaction_id,
             #[cfg(feature = "wal")]
@@ -1257,32 +1090,28 @@ impl RdfPlanner {
         Ok((operator, Vec::new()))
     }
 
-    /// Converts a TripleComponent to an RDF Term.
-    fn component_to_term(&self, component: &TripleComponent) -> Result<Term> {
-        match component {
-            TripleComponent::Iri(iri) => Ok(Term::Iri(iri.clone().into())),
-            TripleComponent::Literal(value) => {
-                let lit = match value {
-                    Value::String(s) => Literal::simple(s.to_string()),
-                    Value::Int64(n) => Literal::integer(*n),
-                    Value::Float64(f) => {
-                        Literal::typed(f.to_string(), "http://www.w3.org/2001/XMLSchema#double")
-                    }
-                    Value::Bool(b) => {
-                        Literal::typed(b.to_string(), "http://www.w3.org/2001/XMLSchema#boolean")
-                    }
-                    _ => Literal::simple(format!("{:?}", value)),
-                };
-                Ok(Term::Literal(lit))
-            }
-            TripleComponent::Variable(name) => {
-                // Variables in INSERT DATA should have been bound
-                Err(Error::Internal(format!(
-                    "Unbound variable '{}' in INSERT DATA",
-                    name
-                )))
-            }
-        }
+    /// Pose et retire les triplets de ces gabarits, pour chaque ligne de `source`.
+    fn ecrire_pour_chaque_ligne(
+        &self,
+        source: &LogicalOperator,
+        a_retirer: Vec<TripleTemplate>,
+        a_poser: Vec<TripleTemplate>,
+    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        let (entree, columns) = self.plan_operator(source)?;
+        let column_map = (columns.into_iter().enumerate())
+            .map(|(rang, nom)| (nom, rang))
+            .collect();
+        let operator = Box::new(RdfModifyOperator::new(
+            Arc::clone(&self.store),
+            entree,
+            a_retirer,
+            a_poser,
+            column_map,
+            self.transaction_id,
+            #[cfg(feature = "wal")]
+            self.journal(),
+        ));
+        Ok((operator, Vec::new()))
     }
 
     /// Plans a DELETE TRIPLE operator.
@@ -1290,49 +1119,18 @@ impl RdfPlanner {
         &self,
         delete: &DeleteTripleOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        // Check if this is a pattern-based delete (has variables in the template)
-        let has_variables = matches!(&delete.subject, TripleComponent::Variable(_))
-            || matches!(&delete.predicate, TripleComponent::Variable(_))
-            || matches!(&delete.object, TripleComponent::Variable(_));
-
-        if has_variables {
-            // Pattern-based deletion: need to query first, then delete each match
-            if let Some(ref input) = delete.input {
-                let (input_op, input_columns) = self.plan_operator(input)?;
-
-                // Build column index map for variable substitution
-                let column_map: HashMap<String, usize> = input_columns
-                    .iter()
-                    .enumerate()
-                    .map(|(i, name)| (name.clone(), i))
-                    .collect();
-
-                let operator = Box::new(RdfDeletePatternOperator::new(
-                    Arc::clone(&self.store),
-                    input_op,
-                    delete.subject.clone(),
-                    delete.predicate.clone(),
-                    delete.object.clone(),
-                    column_map,
-                    delete.graph.clone(),
-                    self.transaction_id,
-                    #[cfg(feature = "wal")]
-                    self.journal(),
-                ));
-
-                return Ok((operator, Vec::new()));
-            }
+        let gabarit = TripleTemplate {
+            subject: delete.subject.clone(),
+            predicate: delete.predicate.clone(),
+            object: delete.object.clone(),
+            graph: delete.graph.clone(),
+        };
+        if let Some(input) = &delete.input {
+            return self.ecrire_pour_chaque_ligne(input, vec![gabarit], Vec::new());
         }
-
-        // Direct deletion with concrete terms
-        let subject = self.component_to_term(&delete.subject)?;
-        let predicate = self.component_to_term(&delete.predicate)?;
-        let object = self.component_to_term(&delete.object)?;
-
-        let triple = Triple::new(subject, predicate, object);
         let operator = Box::new(RdfDeleteTripleOperator::new(
             Arc::clone(&self.store),
-            triple,
+            triplet_ecrit(&gabarit)?,
             delete.graph.clone(),
             self.transaction_id,
             #[cfg(feature = "wal")]
@@ -1473,28 +1271,11 @@ impl RdfPlanner {
                  charge dans DELETE/INSERT … WHERE (ils écriraient dans le mauvais graphe)",
             )));
         }
-        // Plan the WHERE clause
-        let (where_op, where_columns) = self.plan_operator(&modify.where_clause)?;
-
-        // Build column index map for variable substitution
-        let column_map: HashMap<String, usize> = where_columns
-            .iter()
-            .enumerate()
-            .map(|(i, name)| (name.clone(), i))
-            .collect();
-
-        let operator = Box::new(RdfModifyOperator::new(
-            Arc::clone(&self.store),
-            where_op,
+        self.ecrire_pour_chaque_ligne(
+            &modify.where_clause,
             modify.delete_templates.clone(),
             modify.insert_templates.clone(),
-            column_map,
-            self.transaction_id,
-            #[cfg(feature = "wal")]
-            self.journal(),
-        ));
-
-        Ok((operator, Vec::new()))
+        )
     }
 }
 
@@ -1570,177 +1351,6 @@ impl Operator for RdfInsertTripleOperator {
 }
 
 // ============================================================================
-// RDF Insert Pattern Operator
-// ============================================================================
-
-/// Operator that inserts triples based on a pattern from the RDF store.
-/// Used for INSERT { } WHERE { } operations where the triple template contains variables.
-struct RdfInsertPatternOperator {
-    store: Arc<RdfStore>,
-    input: Box<dyn Operator>,
-    subject: TripleComponent,
-    predicate: TripleComponent,
-    object: TripleComponent,
-    column_map: HashMap<String, usize>,
-    graph_name: Option<String>,
-    transaction_id: Option<TransactionId>,
-    done: bool,
-    #[cfg(feature = "wal")]
-    wal: Option<Arc<RdfWal>>,
-}
-
-impl RdfInsertPatternOperator {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        store: Arc<RdfStore>,
-        input: Box<dyn Operator>,
-        subject: TripleComponent,
-        predicate: TripleComponent,
-        object: TripleComponent,
-        column_map: HashMap<String, usize>,
-        graph_name: Option<String>,
-        transaction_id: Option<TransactionId>,
-        #[cfg(feature = "wal")] wal: Option<Arc<RdfWal>>,
-    ) -> Self {
-        Self {
-            store,
-            input,
-            subject,
-            predicate,
-            object,
-            column_map,
-            graph_name,
-            transaction_id,
-            done: false,
-            #[cfg(feature = "wal")]
-            wal,
-        }
-    }
-
-    fn resolve_component(
-        &self,
-        component: &TripleComponent,
-        chunk: &DataChunk,
-        row: usize,
-    ) -> Option<Term> {
-        match component {
-            TripleComponent::Iri(iri) => Some(Term::Iri(iri.clone().into())),
-            TripleComponent::Literal(value) => {
-                let lit = match value {
-                    Value::String(s) => Literal::simple(s.to_string()),
-                    Value::Int64(n) => Literal::integer(*n),
-                    Value::Float64(f) => {
-                        Literal::typed(f.to_string(), "http://www.w3.org/2001/XMLSchema#double")
-                    }
-                    Value::Bool(b) => {
-                        Literal::typed(b.to_string(), "http://www.w3.org/2001/XMLSchema#boolean")
-                    }
-                    _ => Literal::simple(format!("{:?}", value)),
-                };
-                Some(Term::Literal(lit))
-            }
-            TripleComponent::Variable(name) => {
-                // Remove the leading '?' if present
-                let var_name = name.strip_prefix('?').unwrap_or(name);
-                if let Some(&col_idx) = self.column_map.get(var_name)
-                    && let Some(col) = chunk.column(col_idx)
-                    && let Some(value) = col.get_value(row)
-                {
-                    return Self::value_to_term(&value);
-                }
-                None
-            }
-        }
-    }
-
-    fn value_to_term(value: &Value) -> Option<Term> {
-        match value {
-            Value::String(s) => {
-                // Check if it looks like an IRI
-                if s.starts_with("http://") || s.starts_with("https://") || s.starts_with("urn:") {
-                    Some(Term::Iri(s.to_string().into()))
-                } else if let Ok(n) = s.parse::<i64>() {
-                    // Try to parse as integer
-                    Some(Term::Literal(Literal::integer(n)))
-                } else if let Ok(f) = s.parse::<f64>() {
-                    // Try to parse as float
-                    Some(Term::Literal(Literal::typed(
-                        f.to_string(),
-                        "http://www.w3.org/2001/XMLSchema#double",
-                    )))
-                } else {
-                    Some(Term::Literal(Literal::simple(s.to_string())))
-                }
-            }
-            Value::Int64(n) => Some(Term::Literal(Literal::integer(*n))),
-            Value::Float64(f) => Some(Term::Literal(Literal::typed(
-                f.to_string(),
-                "http://www.w3.org/2001/XMLSchema#double",
-            ))),
-            Value::Bool(b) => Some(Term::Literal(Literal::typed(
-                b.to_string(),
-                "http://www.w3.org/2001/XMLSchema#boolean",
-            ))),
-            _ => None,
-        }
-    }
-}
-
-impl Operator for RdfInsertPatternOperator {
-    fn next(&mut self) -> std::result::Result<Option<DataChunk>, OperatorError> {
-        if self.done {
-            return Ok(None);
-        }
-
-        // Collect all triples to insert
-        let mut triples_to_insert = Vec::new();
-
-        while let Some(chunk) = self.input.next()? {
-            // Les lignes RETENUES : un FILTER attache une sélection au lot, sans le
-            // recopier (obrain#515).
-            for row in chunk.selected_indices() {
-                let subject = self.resolve_component(&self.subject, &chunk, row);
-                let predicate = self.resolve_component(&self.predicate, &chunk, row);
-                let object = self.resolve_component(&self.object, &chunk, row);
-
-                if let (Some(s), Some(p), Some(o)) = (subject, predicate, object) {
-                    triples_to_insert.push(Triple::new(s, p, o));
-                }
-            }
-        }
-
-        // Mêmes voies que `INSERT DATA` : tampon de transaction, ou journal puis mémoire.
-        let ecritures: Vec<Ecriture> = triples_to_insert
-            .into_iter()
-            .map(|triple| Ecriture {
-                graph: self.graph_name.clone(),
-                insert: true,
-                triple,
-            })
-            .collect();
-        appliquer_ecritures(
-            &self.store,
-            self.transaction_id,
-            &ecritures,
-            #[cfg(feature = "wal")]
-            &self.wal,
-        )?;
-
-        self.done = true;
-        Ok(None)
-    }
-
-    fn reset(&mut self) {
-        self.done = false;
-        self.input.reset();
-    }
-
-    fn name(&self) -> &'static str {
-        "RdfInsertPattern"
-    }
-}
-
-// ============================================================================
 // RDF Delete Triple Operator
 // ============================================================================
 
@@ -1806,177 +1416,6 @@ impl Operator for RdfDeleteTripleOperator {
 
     fn name(&self) -> &'static str {
         "RdfDeleteTriple"
-    }
-}
-
-// ============================================================================
-// RDF Delete Pattern Operator
-// ============================================================================
-
-/// Operator that deletes triples matching a pattern from the RDF store.
-/// Used for DELETE WHERE operations where the triple template contains variables.
-struct RdfDeletePatternOperator {
-    store: Arc<RdfStore>,
-    input: Box<dyn Operator>,
-    subject: TripleComponent,
-    predicate: TripleComponent,
-    object: TripleComponent,
-    column_map: HashMap<String, usize>,
-    graph_name: Option<String>,
-    transaction_id: Option<TransactionId>,
-    done: bool,
-    #[cfg(feature = "wal")]
-    wal: Option<Arc<RdfWal>>,
-}
-
-impl RdfDeletePatternOperator {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        store: Arc<RdfStore>,
-        input: Box<dyn Operator>,
-        subject: TripleComponent,
-        predicate: TripleComponent,
-        object: TripleComponent,
-        column_map: HashMap<String, usize>,
-        graph_name: Option<String>,
-        transaction_id: Option<TransactionId>,
-        #[cfg(feature = "wal")] wal: Option<Arc<RdfWal>>,
-    ) -> Self {
-        Self {
-            store,
-            input,
-            subject,
-            predicate,
-            object,
-            column_map,
-            graph_name,
-            transaction_id,
-            done: false,
-            #[cfg(feature = "wal")]
-            wal,
-        }
-    }
-
-    fn resolve_component(
-        &self,
-        component: &TripleComponent,
-        chunk: &DataChunk,
-        row: usize,
-    ) -> Option<Term> {
-        match component {
-            TripleComponent::Iri(iri) => Some(Term::Iri(iri.clone().into())),
-            TripleComponent::Literal(value) => {
-                let lit = match value {
-                    Value::String(s) => Literal::simple(s.to_string()),
-                    Value::Int64(n) => Literal::integer(*n),
-                    Value::Float64(f) => {
-                        Literal::typed(f.to_string(), "http://www.w3.org/2001/XMLSchema#double")
-                    }
-                    Value::Bool(b) => {
-                        Literal::typed(b.to_string(), "http://www.w3.org/2001/XMLSchema#boolean")
-                    }
-                    _ => Literal::simple(format!("{:?}", value)),
-                };
-                Some(Term::Literal(lit))
-            }
-            TripleComponent::Variable(name) => {
-                // Remove the leading '?' if present
-                let var_name = name.strip_prefix('?').unwrap_or(name);
-                if let Some(&col_idx) = self.column_map.get(var_name)
-                    && let Some(col) = chunk.column(col_idx)
-                    && let Some(value) = col.get_value(row)
-                {
-                    return Self::value_to_term(&value);
-                }
-                None
-            }
-        }
-    }
-
-    fn value_to_term(value: &Value) -> Option<Term> {
-        match value {
-            Value::String(s) => {
-                // Check if it looks like an IRI
-                if s.starts_with("http://") || s.starts_with("https://") || s.starts_with("urn:") {
-                    Some(Term::Iri(s.to_string().into()))
-                } else if let Ok(n) = s.parse::<i64>() {
-                    // Try to parse as integer
-                    Some(Term::Literal(Literal::integer(n)))
-                } else if let Ok(f) = s.parse::<f64>() {
-                    // Try to parse as float
-                    Some(Term::Literal(Literal::typed(
-                        f.to_string(),
-                        "http://www.w3.org/2001/XMLSchema#double",
-                    )))
-                } else {
-                    Some(Term::Literal(Literal::simple(s.to_string())))
-                }
-            }
-            Value::Int64(n) => Some(Term::Literal(Literal::integer(*n))),
-            Value::Float64(f) => Some(Term::Literal(Literal::typed(
-                f.to_string(),
-                "http://www.w3.org/2001/XMLSchema#double",
-            ))),
-            Value::Bool(b) => Some(Term::Literal(Literal::typed(
-                b.to_string(),
-                "http://www.w3.org/2001/XMLSchema#boolean",
-            ))),
-            _ => None,
-        }
-    }
-}
-
-impl Operator for RdfDeletePatternOperator {
-    fn next(&mut self) -> std::result::Result<Option<DataChunk>, OperatorError> {
-        if self.done {
-            return Ok(None);
-        }
-
-        // Collect all triples to delete
-        let mut triples_to_delete = Vec::new();
-
-        while let Some(chunk) = self.input.next()? {
-            // Les lignes RETENUES : un FILTER attache une sélection au lot, sans le
-            // recopier (obrain#515).
-            for row in chunk.selected_indices() {
-                let subject = self.resolve_component(&self.subject, &chunk, row);
-                let predicate = self.resolve_component(&self.predicate, &chunk, row);
-                let object = self.resolve_component(&self.object, &chunk, row);
-
-                if let (Some(s), Some(p), Some(o)) = (subject, predicate, object) {
-                    triples_to_delete.push(Triple::new(s, p, o));
-                }
-            }
-        }
-
-        // Mêmes voies que `DELETE DATA` : tampon de transaction, ou journal puis mémoire.
-        let ecritures: Vec<Ecriture> = triples_to_delete
-            .into_iter()
-            .map(|triple| Ecriture {
-                graph: self.graph_name.clone(),
-                insert: false,
-                triple,
-            })
-            .collect();
-        appliquer_ecritures(
-            &self.store,
-            self.transaction_id,
-            &ecritures,
-            #[cfg(feature = "wal")]
-            &self.wal,
-        )?;
-
-        self.done = true;
-        Ok(None)
-    }
-
-    fn reset(&mut self) {
-        self.done = false;
-        self.input.reset();
-    }
-
-    fn name(&self) -> &'static str {
-        "RdfDeletePattern"
     }
 }
 
@@ -2512,68 +1951,18 @@ impl RdfModifyOperator {
         }
     }
 
+    /// Le terme que donne un composant du gabarit, pour cette ligne.
     fn resolve_component(
         &self,
         component: &TripleComponent,
         chunk: &DataChunk,
         row: usize,
     ) -> Option<Term> {
-        match component {
-            TripleComponent::Iri(iri) => Some(Term::Iri(iri.clone().into())),
-            TripleComponent::Literal(value) => {
-                let lit = match value {
-                    Value::String(s) => Literal::simple(s.to_string()),
-                    Value::Int64(n) => Literal::integer(*n),
-                    Value::Float64(f) => {
-                        Literal::typed(f.to_string(), "http://www.w3.org/2001/XMLSchema#double")
-                    }
-                    Value::Bool(b) => {
-                        Literal::typed(b.to_string(), "http://www.w3.org/2001/XMLSchema#boolean")
-                    }
-                    _ => Literal::simple(format!("{:?}", value)),
-                };
-                Some(Term::Literal(lit))
-            }
-            TripleComponent::Variable(name) => {
-                let var_name = name.strip_prefix('?').unwrap_or(name);
-                if let Some(&col_idx) = self.column_map.get(var_name)
-                    && let Some(col) = chunk.column(col_idx)
-                    && let Some(value) = col.get_value(row)
-                {
-                    return Self::value_to_term(&value);
-                }
-                None
-            }
-        }
-    }
-
-    fn value_to_term(value: &Value) -> Option<Term> {
-        match value {
-            Value::String(s) => {
-                if s.starts_with("http://") || s.starts_with("https://") || s.starts_with("urn:") {
-                    Some(Term::Iri(s.to_string().into()))
-                } else if let Ok(n) = s.parse::<i64>() {
-                    Some(Term::Literal(Literal::integer(n)))
-                } else if let Ok(f) = s.parse::<f64>() {
-                    Some(Term::Literal(Literal::typed(
-                        f.to_string(),
-                        "http://www.w3.org/2001/XMLSchema#double",
-                    )))
-                } else {
-                    Some(Term::Literal(Literal::simple(s.to_string())))
-                }
-            }
-            Value::Int64(n) => Some(Term::Literal(Literal::integer(*n))),
-            Value::Float64(f) => Some(Term::Literal(Literal::typed(
-                f.to_string(),
-                "http://www.w3.org/2001/XMLSchema#double",
-            ))),
-            Value::Bool(b) => Some(Term::Literal(Literal::typed(
-                b.to_string(),
-                "http://www.w3.org/2001/XMLSchema#boolean",
-            ))),
-            _ => None,
-        }
+        let TripleComponent::Variable(name) = component else {
+            return component_to_term(component);
+        };
+        let column = chunk.column(*self.column_map.get(name)?)?;
+        en_terme(&column.get_value(row)?)
     }
 }
 
@@ -2688,100 +2077,6 @@ impl Operator for RdfUnionOperator {
 }
 
 // ============================================================================
-// RDF Bind Operator
-// ============================================================================
-
-/// Operator that appends a computed column to each row.
-///
-/// Used for SPARQL BIND expressions (e.g., `BIND (CONCAT(?x, ?y) AS ?z)`).
-/// Evaluates an expression using `RdfExpressionPredicate` and appends the
-/// result as a new column in the output chunk.
-struct RdfBindOperator {
-    /// Child operator providing input rows.
-    child: Box<dyn Operator>,
-    /// Expression to evaluate per row.
-    expression: FilterExpression,
-    /// Variable name to column index mapping for expression evaluation.
-    variable_columns: HashMap<String, usize>,
-}
-
-impl RdfBindOperator {
-    fn new(
-        child: Box<dyn Operator>,
-        expression: FilterExpression,
-        variable_columns: HashMap<String, usize>,
-    ) -> Self {
-        Self {
-            child,
-            expression,
-            variable_columns,
-        }
-    }
-}
-
-impl Operator for RdfBindOperator {
-    fn next(&mut self) -> std::result::Result<Option<DataChunk>, OperatorError> {
-        let Some(input) = self.child.next()? else {
-            return Ok(None);
-        };
-
-        let input_col_count = input.column_count();
-        let row_count = input.row_count();
-
-        // Build output schema: preserve input column types + one extra column for BIND result
-        let mut output_types: Vec<LogicalType> = Vec::with_capacity(input_col_count + 1);
-        for col_idx in 0..input_col_count {
-            if let Some(col) = input.column(col_idx) {
-                output_types.push(col.logical_type());
-            } else {
-                output_types.push(LogicalType::String);
-            }
-        }
-        output_types.push(LogicalType::Any);
-
-        let mut output = DataChunk::with_capacity(&output_types, row_count);
-
-        // Copy existing columns
-        for col_idx in 0..input_col_count {
-            let output_col = output
-                .column_mut(col_idx)
-                .expect("column exists: index within schema bounds");
-            if let Some(input_col) = input.column(col_idx) {
-                for row in input.selected_indices() {
-                    if let Some(value) = input_col.get_value(row) {
-                        output_col.push_value(value);
-                    } else {
-                        output_col.push_value(Value::Null);
-                    }
-                }
-            }
-        }
-
-        // Evaluate expression for each row and append as new column
-        let evaluator =
-            RdfExpressionPredicate::new(self.expression.clone(), self.variable_columns.clone());
-        let bind_col = output
-            .column_mut(input_col_count)
-            .expect("column exists: bind column is last in schema");
-        for row in input.selected_indices() {
-            let value = evaluator.eval(&input, row).unwrap_or(Value::Null);
-            bind_col.push_value(value);
-        }
-
-        output.set_count(row_count);
-        Ok(Some(output))
-    }
-
-    fn reset(&mut self) {
-        self.child.reset();
-    }
-
-    fn name(&self) -> &'static str {
-        "RdfBind"
-    }
-}
-
-// ============================================================================
 // RDF Triple Scan Operator
 // ============================================================================
 
@@ -2799,7 +2094,7 @@ struct RdfTripleScanOperator {
     /// Named graph to query. `None` = default graph, `Some(iri)` = named graph.
     /// When the graph component is a variable, this is `None` and we scan all graphs.
     graph: Option<String>,
-    /// Whether to scan ALL graphs (when GRAPH ?var is used).
+    /// Whether to scan every named graph (when GRAPH ?var is used).
     scan_all_graphs: bool,
     /// Chunk size for batching.
     chunk_size: usize,
@@ -2840,13 +2135,8 @@ impl RdfTripleScanOperator {
         if self.triples.is_none() {
             let tx = self.transaction_id;
             self.triples = Some(if self.scan_all_graphs {
-                // GRAPH ?var - scan all graphs (default + named)
-                let mut tous: Vec<(Option<String>, Arc<Triple>)> = self
-                    .store
-                    .find_with_pending(&self.pattern, tx)
-                    .into_iter()
-                    .map(|t| (None, t))
-                    .collect();
+                // `GRAPH ?g` : chaque graphe nommé. Celui par défaut n'a pas de nom à donner.
+                let mut tous: Vec<(Option<String>, Arc<Triple>)> = Vec::new();
                 for nom in self.store.graph_names() {
                     if let Some(g) = self.store.graph(&nom) {
                         tous.extend(
@@ -2902,8 +2192,7 @@ impl Operator for RdfTripleScanOperator {
         let batch_size = end - self.position;
         let col_count = self.output_column_count();
 
-        // Create output schema (all String for RDF)
-        let schema: Vec<LogicalType> = (0..col_count).map(|_| LogicalType::String).collect();
+        let schema = vec![LogicalType::Any; col_count];
         let mut chunk = DataChunk::with_capacity(&schema, batch_size);
 
         // Fill the chunk
@@ -2914,31 +2203,29 @@ impl Operator for RdfTripleScanOperator {
             if self.output_mask[0] {
                 // Subject
                 if let Some(col) = chunk.column_mut(col_idx) {
-                    col.push_string(term_to_string(triple.subject()));
+                    col.push_value(en_valeur(triple.subject()));
                 }
                 col_idx += 1;
             }
             if self.output_mask[1] {
                 // Predicate
                 if let Some(col) = chunk.column_mut(col_idx) {
-                    col.push_string(term_to_string(triple.predicate()));
+                    col.push_value(en_valeur(triple.predicate()));
                 }
                 col_idx += 1;
             }
             if self.output_mask[2] {
                 // Object
                 if let Some(col) = chunk.column_mut(col_idx) {
-                    push_term_value(col, triple.object());
+                    col.push_value(en_valeur(triple.object()));
                 }
                 col_idx += 1;
             }
             if self.output_mask[3] {
                 // Graph
                 if let Some(col) = chunk.column_mut(col_idx) {
-                    match graph_name {
-                        Some(name) => col.push_string(name.clone()),
-                        None => col.push_value(Value::Null),
-                    }
+                    let name = graph_name.as_deref().map(rdf_valeur::iri);
+                    col.push_value(name.unwrap_or(Value::Null));
                 }
             }
         }
@@ -2970,1110 +2257,62 @@ impl Predicate for SameValues {
 }
 
 // ============================================================================
-// RDF Expression Predicate
-// ============================================================================
-
-/// Expression predicate for RDF queries.
-///
-/// Unlike the LPG predicate, this doesn't need a store reference because
-/// RDF values are already materialized in the DataChunk columns.
-struct RdfExpressionPredicate {
-    expression: FilterExpression,
-    variable_columns: HashMap<String, usize>,
-}
-
-impl RdfExpressionPredicate {
-    fn new(expression: FilterExpression, variable_columns: HashMap<String, usize>) -> Self {
-        Self {
-            expression,
-            variable_columns,
-        }
-    }
-
-    fn eval(&self, chunk: &DataChunk, row: usize) -> Option<Value> {
-        self.eval_expr(&self.expression, chunk, row)
-    }
-
-    fn eval_expr(&self, expr: &FilterExpression, chunk: &DataChunk, row: usize) -> Option<Value> {
-        match expr {
-            FilterExpression::Literal(v) => Some(v.clone()),
-            FilterExpression::Variable(name) => {
-                let col_idx = *self.variable_columns.get(name)?;
-                chunk.column(col_idx)?.get_value(row)
-            }
-            FilterExpression::Property { variable, .. } => {
-                // For RDF, treat property access as variable access
-                let col_idx = *self.variable_columns.get(variable)?;
-                chunk.column(col_idx)?.get_value(row)
-            }
-            FilterExpression::Binary { left, op, right } => {
-                let left_val = self.eval_expr(left, chunk, row)?;
-                let right_val = self.eval_expr(right, chunk, row)?;
-                self.eval_binary_op(&left_val, *op, &right_val)
-            }
-            FilterExpression::Unary { op, operand } => {
-                let val = self.eval_expr(operand, chunk, row);
-                self.eval_unary_op(*op, val)
-            }
-            FilterExpression::Id(var)
-            | FilterExpression::Labels(var)
-            | FilterExpression::Type(var) => {
-                // Treat Id/Labels/Type access as variable lookup for RDF
-                let col_idx = *self.variable_columns.get(var)?;
-                chunk.column(col_idx)?.get_value(row)
-            }
-            FilterExpression::FunctionCall { name, args } => {
-                self.eval_function_call(name, args, chunk, row)
-            }
-            // These expression types are not commonly used in RDF FILTER clauses
-            FilterExpression::List(_)
-            | FilterExpression::Case { .. }
-            | FilterExpression::Map(_)
-            | FilterExpression::IndexAccess { .. }
-            | FilterExpression::SliceAccess { .. }
-            | FilterExpression::ListComprehension { .. }
-            | FilterExpression::ListPredicate { .. }
-            | FilterExpression::ExistsSubquery(_)
-            | FilterExpression::CountSubquery(_)
-            | FilterExpression::Reduce { .. } => None,
-        }
-    }
-
-    fn eval_binary_op(&self, left: &Value, op: BinaryFilterOp, right: &Value) -> Option<Value> {
-        match op {
-            BinaryFilterOp::And => Some(Value::Bool(left.as_bool()? && right.as_bool()?)),
-            BinaryFilterOp::Or => Some(Value::Bool(left.as_bool()? || right.as_bool()?)),
-            BinaryFilterOp::Xor => Some(Value::Bool(left.as_bool()? != right.as_bool()?)),
-            BinaryFilterOp::Eq => compare_values(left, right, |o| o.is_eq()),
-            BinaryFilterOp::Ne => compare_values(left, right, |o| o.is_ne()),
-            BinaryFilterOp::Lt => compare_values(left, right, |o| o.is_lt()),
-            BinaryFilterOp::Le => compare_values(left, right, |o| o.is_le()),
-            BinaryFilterOp::Gt => compare_values(left, right, |o| o.is_gt()),
-            BinaryFilterOp::Ge => compare_values(left, right, |o| o.is_ge()),
-            // REVUE vague 1 — arithmétique i64 GARDÉE (checked_*) : une
-            // faute (débordement ; div/mod par zéro déjà filtrés par les
-            // gardes `*r != 0`) rend None -> NULL, la convention existante
-            // de ce chemin RDF. DIVERGENCE ASSUMÉE vs le chemin GQL/LPG
-            // (filter.rs), où la même faute REFUSE la requête via le canal
-            // take_eval_error : aligner le RDF sur le refus demande un
-            // canal d'erreur ici — travail de vague ultérieure. Avant ce
-            // patch : i64::MIN / -1 et i64::MIN % -1 PANIQUAIENT (tous
-            // profils), et +, -, *, -v enroulaient en release.
-            BinaryFilterOp::Add => {
-                // Helper to convert to f64 for arithmetic
-                fn to_f64(v: &Value) -> Option<f64> {
-                    match v {
-                        Value::Int64(i) => Some(*i as f64),
-                        Value::Float64(f) => Some(*f),
-                        Value::String(s) => s.parse::<f64>().ok(),
-                        _ => None,
-                    }
-                }
-                match (left, right) {
-                    (Value::Int64(l), Value::Int64(r)) => l.checked_add(*r).map(Value::Int64),
-                    (Value::Float64(l), Value::Float64(r)) => Some(Value::Float64(l + r)),
-                    (Value::Int64(l), Value::Float64(r)) => Some(Value::Float64(*l as f64 + r)),
-                    (Value::Float64(l), Value::Int64(r)) => Some(Value::Float64(l + *r as f64)),
-                    // Handle string-to-numeric conversion for RDF
-                    _ => {
-                        let l = to_f64(left)?;
-                        let r = to_f64(right)?;
-                        Some(Value::Float64(l + r))
-                    }
-                }
-            }
-            BinaryFilterOp::Sub => {
-                fn to_f64(v: &Value) -> Option<f64> {
-                    match v {
-                        Value::Int64(i) => Some(*i as f64),
-                        Value::Float64(f) => Some(*f),
-                        Value::String(s) => s.parse::<f64>().ok(),
-                        _ => None,
-                    }
-                }
-                match (left, right) {
-                    (Value::Int64(l), Value::Int64(r)) => l.checked_sub(*r).map(Value::Int64),
-                    (Value::Float64(l), Value::Float64(r)) => Some(Value::Float64(l - r)),
-                    (Value::Int64(l), Value::Float64(r)) => Some(Value::Float64(*l as f64 - r)),
-                    (Value::Float64(l), Value::Int64(r)) => Some(Value::Float64(l - *r as f64)),
-                    _ => {
-                        let l = to_f64(left)?;
-                        let r = to_f64(right)?;
-                        Some(Value::Float64(l - r))
-                    }
-                }
-            }
-            BinaryFilterOp::Mul => {
-                fn to_f64(v: &Value) -> Option<f64> {
-                    match v {
-                        Value::Int64(i) => Some(*i as f64),
-                        Value::Float64(f) => Some(*f),
-                        Value::String(s) => s.parse::<f64>().ok(),
-                        _ => None,
-                    }
-                }
-                match (left, right) {
-                    (Value::Int64(l), Value::Int64(r)) => l.checked_mul(*r).map(Value::Int64),
-                    (Value::Float64(l), Value::Float64(r)) => Some(Value::Float64(l * r)),
-                    (Value::Int64(l), Value::Float64(r)) => Some(Value::Float64(*l as f64 * r)),
-                    (Value::Float64(l), Value::Int64(r)) => Some(Value::Float64(l * *r as f64)),
-                    _ => {
-                        let l = to_f64(left)?;
-                        let r = to_f64(right)?;
-                        Some(Value::Float64(l * r))
-                    }
-                }
-            }
-            BinaryFilterOp::Div => {
-                fn to_f64(v: &Value) -> Option<f64> {
-                    match v {
-                        Value::Int64(i) => Some(*i as f64),
-                        Value::Float64(f) => Some(*f),
-                        Value::String(s) => s.parse::<f64>().ok(),
-                        _ => None,
-                    }
-                }
-                match (left, right) {
-                    (Value::Int64(l), Value::Int64(r)) if *r != 0 => {
-                        l.checked_div(*r).map(Value::Int64)
-                    }
-                    (Value::Float64(l), Value::Float64(r)) if *r != 0.0 => {
-                        Some(Value::Float64(l / r))
-                    }
-                    (Value::Int64(l), Value::Float64(r)) if *r != 0.0 => {
-                        Some(Value::Float64(*l as f64 / r))
-                    }
-                    (Value::Float64(l), Value::Int64(r)) if *r != 0 => {
-                        Some(Value::Float64(l / *r as f64))
-                    }
-                    _ => {
-                        let l = to_f64(left)?;
-                        let r = to_f64(right)?;
-                        if r != 0.0 {
-                            Some(Value::Float64(l / r))
-                        } else {
-                            None
-                        }
-                    }
-                }
-            }
-            BinaryFilterOp::Mod => match (left, right) {
-                (Value::Int64(l), Value::Int64(r)) if *r != 0 => {
-                    l.checked_rem(*r).map(Value::Int64)
-                }
-                _ => None,
-            },
-            BinaryFilterOp::Contains => match (left, right) {
-                (Value::String(l), Value::String(r)) => Some(Value::Bool(l.contains(&**r))),
-                _ => None,
-            },
-            BinaryFilterOp::StartsWith => match (left, right) {
-                (Value::String(l), Value::String(r)) => Some(Value::Bool(l.starts_with(&**r))),
-                _ => None,
-            },
-            BinaryFilterOp::EndsWith => match (left, right) {
-                (Value::String(l), Value::String(r)) => Some(Value::Bool(l.ends_with(&**r))),
-                _ => None,
-            },
-            BinaryFilterOp::In => {
-                // Not implemented for RDF filter evaluation
-                None
-            }
-            BinaryFilterOp::Regex => {
-                // SPARQL REGEX(string, pattern) - returns true if string matches pattern
-                match (left, right) {
-                    (Value::String(text), Value::String(pattern)) => {
-                        // Compile the regex pattern
-                        match Regex::new(pattern) {
-                            Ok(re) => Some(Value::Bool(re.is_match(text))),
-                            Err(_) => None, // Invalid regex pattern
-                        }
-                    }
-                    _ => None,
-                }
-            }
-            BinaryFilterOp::Pow => {
-                // Power operation
-                match (left, right) {
-                    (Value::Int64(base), Value::Int64(exp)) => {
-                        Some(Value::Float64((*base as f64).powf(*exp as f64)))
-                    }
-                    (Value::Float64(base), Value::Float64(exp)) => {
-                        Some(Value::Float64(base.powf(*exp)))
-                    }
-                    (Value::Int64(base), Value::Float64(exp)) => {
-                        Some(Value::Float64((*base as f64).powf(*exp)))
-                    }
-                    (Value::Float64(base), Value::Int64(exp)) => {
-                        Some(Value::Float64(base.powf(*exp as f64)))
-                    }
-                    _ => None,
-                }
-            }
-            BinaryFilterOp::Like => {
-                match (left, right) {
-                    (Value::String(s), Value::String(pattern)) => {
-                        // Convert SQL LIKE pattern to regex
-                        let mut re_pat = String::with_capacity(pattern.len() + 4);
-                        re_pat.push('^');
-                        let mut chars = pattern.chars().peekable();
-                        while let Some(ch) = chars.next() {
-                            match ch {
-                                '%' => re_pat.push_str(".*"),
-                                '_' => re_pat.push('.'),
-                                '\\' => {
-                                    if let Some(next) = chars.next() {
-                                        if ".+*?^${}()|[]\\".contains(next) {
-                                            re_pat.push('\\');
-                                        }
-                                        re_pat.push(next);
-                                    }
-                                }
-                                _ => {
-                                    if ".+*?^${}()|[]\\".contains(ch) {
-                                        re_pat.push('\\');
-                                    }
-                                    re_pat.push(ch);
-                                }
-                            }
-                        }
-                        re_pat.push('$');
-                        match Regex::new(&re_pat) {
-                            Ok(re) => Some(Value::Bool(re.is_match(s))),
-                            Err(_) => None,
-                        }
-                    }
-                    _ => None,
-                }
-            }
-            BinaryFilterOp::Concat => match (left, right) {
-                (Value::String(a), Value::String(b)) => {
-                    let mut s = String::with_capacity(a.len() + b.len());
-                    s.push_str(a);
-                    s.push_str(b);
-                    Some(Value::String(s.into()))
-                }
-                (Value::String(a), other) => {
-                    let b = match other {
-                        Value::Int64(i) => i.to_string(),
-                        Value::Float64(f) => f.to_string(),
-                        Value::Bool(b) => b.to_string(),
-                        _ => return None,
-                    };
-                    let mut s = String::with_capacity(a.len() + b.len());
-                    s.push_str(a);
-                    s.push_str(&b);
-                    Some(Value::String(s.into()))
-                }
-                (other, Value::String(b)) => {
-                    let a = match other {
-                        Value::Int64(i) => i.to_string(),
-                        Value::Float64(f) => f.to_string(),
-                        Value::Bool(bo) => bo.to_string(),
-                        _ => return None,
-                    };
-                    let mut s = String::with_capacity(a.len() + b.len());
-                    s.push_str(&a);
-                    s.push_str(b);
-                    Some(Value::String(s.into()))
-                }
-                _ => None,
-            },
-        }
-    }
-
-    fn eval_unary_op(&self, op: UnaryFilterOp, val: Option<Value>) -> Option<Value> {
-        match op {
-            UnaryFilterOp::Not => Some(Value::Bool(!val?.as_bool()?)),
-            UnaryFilterOp::IsNull => Some(Value::Bool(val.is_none())),
-            UnaryFilterOp::IsNotNull => Some(Value::Bool(val.is_some())),
-            UnaryFilterOp::Neg => match val? {
-                Value::Int64(v) => v.checked_neg().map(Value::Int64),
-                Value::Float64(v) => Some(Value::Float64(-v)),
-                _ => None,
-            },
-        }
-    }
-
-    /// Evaluates SPARQL function calls.
-    fn eval_function_call(
-        &self,
-        name: &str,
-        args: &[FilterExpression],
-        chunk: &DataChunk,
-        row: usize,
-    ) -> Option<Value> {
-        // Normalize function name to uppercase for case-insensitive matching
-        let func_name = name.to_uppercase();
-
-        match func_name.as_str() {
-            // CONCAT - concatenate multiple strings
-            "CONCAT" => {
-                let mut result = String::new();
-                for arg in args {
-                    if let Some(Value::String(s)) = self.eval_expr(arg, chunk, row) {
-                        result.push_str(&s);
-                    } else if let Some(val) = self.eval_expr(arg, chunk, row) {
-                        // Convert non-string values to string
-                        result.push_str(&value_to_string(&val));
-                    }
-                }
-                Some(Value::String(result.into()))
-            }
-
-            // REPLACE - replace occurrences of pattern with replacement
-            "REPLACE" => {
-                if args.len() < 3 {
-                    return None;
-                }
-                let text = match self.eval_expr(&args[0], chunk, row)? {
-                    Value::String(s) => s.to_string(),
-                    v => value_to_string(&v),
-                };
-                let pattern = match self.eval_expr(&args[1], chunk, row)? {
-                    Value::String(s) => s.to_string(),
-                    v => value_to_string(&v),
-                };
-                let replacement = match self.eval_expr(&args[2], chunk, row)? {
-                    Value::String(s) => s.to_string(),
-                    v => value_to_string(&v),
-                };
-
-                // Check if the pattern should be treated as regex (4th argument with 'r' flag)
-                if args.len() >= 4
-                    && let Some(Value::String(flags)) = self.eval_expr(&args[3], chunk, row)
-                    && (flags.contains('r') || flags.contains('i'))
-                {
-                    // Regex-based replace
-                    let regex_pattern = if flags.contains('i') {
-                        format!("(?i){}", pattern)
-                    } else {
-                        pattern.clone()
-                    };
-                    if let Ok(re) = Regex::new(&regex_pattern) {
-                        return Some(Value::String(re.replace_all(&text, &replacement).into()));
-                    }
-                }
-
-                // Simple string replace
-                Some(Value::String(text.replace(&pattern, &replacement).into()))
-            }
-
-            // STRLEN - string length
-            "STRLEN" => {
-                if args.is_empty() {
-                    return None;
-                }
-                let text = match self.eval_expr(&args[0], chunk, row)? {
-                    Value::String(s) => s.to_string(),
-                    v => value_to_string(&v),
-                };
-                Some(Value::Int64(text.chars().count() as i64))
-            }
-
-            // UCASE - uppercase
-            "UCASE" | "UPPER" => {
-                if args.is_empty() {
-                    return None;
-                }
-                let text = match self.eval_expr(&args[0], chunk, row)? {
-                    Value::String(s) => s.to_string(),
-                    v => value_to_string(&v),
-                };
-                Some(Value::String(text.to_uppercase().into()))
-            }
-
-            // LCASE - lowercase
-            "LCASE" | "LOWER" => {
-                if args.is_empty() {
-                    return None;
-                }
-                let text = match self.eval_expr(&args[0], chunk, row)? {
-                    Value::String(s) => s.to_string(),
-                    v => value_to_string(&v),
-                };
-                Some(Value::String(text.to_lowercase().into()))
-            }
-
-            // SUBSTR - substring extraction
-            "SUBSTR" | "SUBSTRING" => {
-                if args.len() < 2 {
-                    return None;
-                }
-                let text = match self.eval_expr(&args[0], chunk, row)? {
-                    Value::String(s) => s.to_string(),
-                    v => value_to_string(&v),
-                };
-                let start = match self.eval_expr(&args[1], chunk, row)? {
-                    Value::Int64(i) => (i.max(1) - 1) as usize, // SPARQL uses 1-based indexing
-                    _ => return None,
-                };
-                let len = if args.len() >= 3 {
-                    match self.eval_expr(&args[2], chunk, row)? {
-                        Value::Int64(i) => Some(i.max(0) as usize),
-                        _ => return None,
-                    }
-                } else {
-                    None
-                };
-
-                let chars: Vec<char> = text.chars().collect();
-                let substr: String = if let Some(len) = len {
-                    chars.iter().skip(start).take(len).collect()
-                } else {
-                    chars.iter().skip(start).collect()
-                };
-                Some(Value::String(substr.into()))
-            }
-
-            // STRSTARTS - check if string starts with prefix
-            "STRSTARTS" => {
-                if args.len() < 2 {
-                    return None;
-                }
-                let text = match self.eval_expr(&args[0], chunk, row)? {
-                    Value::String(s) => s.to_string(),
-                    v => value_to_string(&v),
-                };
-                let prefix = match self.eval_expr(&args[1], chunk, row)? {
-                    Value::String(s) => s.to_string(),
-                    v => value_to_string(&v),
-                };
-                Some(Value::Bool(text.starts_with(&prefix)))
-            }
-
-            // STRENDS - check if string ends with suffix
-            "STRENDS" => {
-                if args.len() < 2 {
-                    return None;
-                }
-                let text = match self.eval_expr(&args[0], chunk, row)? {
-                    Value::String(s) => s.to_string(),
-                    v => value_to_string(&v),
-                };
-                let suffix = match self.eval_expr(&args[1], chunk, row)? {
-                    Value::String(s) => s.to_string(),
-                    v => value_to_string(&v),
-                };
-                Some(Value::Bool(text.ends_with(&suffix)))
-            }
-
-            // CONTAINS - check if string contains substring
-            "CONTAINS" => {
-                if args.len() < 2 {
-                    return None;
-                }
-                let text = match self.eval_expr(&args[0], chunk, row)? {
-                    Value::String(s) => s.to_string(),
-                    v => value_to_string(&v),
-                };
-                let pattern = match self.eval_expr(&args[1], chunk, row)? {
-                    Value::String(s) => s.to_string(),
-                    v => value_to_string(&v),
-                };
-                Some(Value::Bool(text.contains(&pattern)))
-            }
-
-            // STRBEFORE - substring before pattern
-            "STRBEFORE" => {
-                if args.len() < 2 {
-                    return None;
-                }
-                let text = match self.eval_expr(&args[0], chunk, row)? {
-                    Value::String(s) => s.to_string(),
-                    v => value_to_string(&v),
-                };
-                let pattern = match self.eval_expr(&args[1], chunk, row)? {
-                    Value::String(s) => s.to_string(),
-                    v => value_to_string(&v),
-                };
-                if let Some(pos) = text.find(&pattern) {
-                    Some(Value::String(text[..pos].to_string().into()))
-                } else {
-                    Some(Value::String("".into()))
-                }
-            }
-
-            // STRAFTER - substring after pattern
-            "STRAFTER" => {
-                if args.len() < 2 {
-                    return None;
-                }
-                let text = match self.eval_expr(&args[0], chunk, row)? {
-                    Value::String(s) => s.to_string(),
-                    v => value_to_string(&v),
-                };
-                let pattern = match self.eval_expr(&args[1], chunk, row)? {
-                    Value::String(s) => s.to_string(),
-                    v => value_to_string(&v),
-                };
-                if let Some(pos) = text.find(&pattern) {
-                    Some(Value::String(
-                        text[pos + pattern.len()..].to_string().into(),
-                    ))
-                } else {
-                    Some(Value::String("".into()))
-                }
-            }
-
-            // ENCODE_FOR_URI - URL encode
-            "ENCODE_FOR_URI" => {
-                if args.is_empty() {
-                    return None;
-                }
-                let text = match self.eval_expr(&args[0], chunk, row)? {
-                    Value::String(s) => s.to_string(),
-                    v => value_to_string(&v),
-                };
-                // Simple URL encoding for common characters
-                let encoded: String = text
-                    .chars()
-                    .map(|c| match c {
-                        'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' | '.' | '~' => c.to_string(),
-                        _ => format!("%{:02X}", c as u32),
-                    })
-                    .collect();
-                Some(Value::String(encoded.into()))
-            }
-
-            // COALESCE - return first non-null value
-            "COALESCE" => {
-                for arg in args {
-                    if let Some(val) = self.eval_expr(arg, chunk, row)
-                        && !matches!(val, Value::Null)
-                    {
-                        return Some(val);
-                    }
-                }
-                None
-            }
-
-            // IF - conditional expression
-            "IF" => {
-                if args.len() < 3 {
-                    return None;
-                }
-                let condition = self.eval_expr(&args[0], chunk, row)?;
-                if condition.as_bool()? {
-                    self.eval_expr(&args[1], chunk, row)
-                } else {
-                    self.eval_expr(&args[2], chunk, row)
-                }
-            }
-
-            // BOUND - check if variable is bound
-            "BOUND" => {
-                if args.is_empty() {
-                    return None;
-                }
-                let is_bound = self.eval_expr(&args[0], chunk, row).is_some();
-                Some(Value::Bool(is_bound))
-            }
-
-            // STR - convert to string
-            "STR" => {
-                if args.is_empty() {
-                    return None;
-                }
-                let val = self.eval_expr(&args[0], chunk, row)?;
-                Some(Value::String(value_to_string(&val).into()))
-            }
-
-            // ISIRI / ISURI - check if value is an IRI
-            "ISIRI" | "ISURI" => {
-                if args.is_empty() {
-                    return None;
-                }
-                let val = self.eval_expr(&args[0], chunk, row)?;
-                if let Value::String(s) = val {
-                    // Check if it looks like an IRI (starts with a scheme)
-                    let is_iri = s.contains("://") || s.starts_with("urn:");
-                    Some(Value::Bool(is_iri))
-                } else {
-                    Some(Value::Bool(false))
-                }
-            }
-
-            // ISBLANK - check if value is a blank node
-            "ISBLANK" => {
-                if args.is_empty() {
-                    return None;
-                }
-                let val = self.eval_expr(&args[0], chunk, row)?;
-                if let Value::String(s) = val {
-                    Some(Value::Bool(s.starts_with("_:")))
-                } else {
-                    Some(Value::Bool(false))
-                }
-            }
-
-            // ISLITERAL - check if value is a literal
-            "ISLITERAL" => {
-                if args.is_empty() {
-                    return None;
-                }
-                let val = self.eval_expr(&args[0], chunk, row)?;
-                // In our model, non-IRI strings and other values are literals
-                match &val {
-                    Value::String(s) => {
-                        Some(Value::Bool(!s.contains("://") && !s.starts_with("_:")))
-                    }
-                    _ => Some(Value::Bool(true)),
-                }
-            }
-
-            // ISNUMERIC - check if value is numeric
-            "ISNUMERIC" => {
-                if args.is_empty() {
-                    return None;
-                }
-                let val = self.eval_expr(&args[0], chunk, row)?;
-                let is_numeric = matches!(val, Value::Int64(_) | Value::Float64(_))
-                    || matches!(&val, Value::String(s) if s.parse::<f64>().is_ok());
-                Some(Value::Bool(is_numeric))
-            }
-
-            // ABS - absolute value
-            "ABS" => {
-                if args.is_empty() {
-                    return None;
-                }
-                match self.eval_expr(&args[0], chunk, row)? {
-                    Value::Int64(v) => Some(Value::Int64(v.abs())),
-                    Value::Float64(v) => Some(Value::Float64(v.abs())),
-                    _ => None,
-                }
-            }
-
-            // CEIL - ceiling
-            "CEIL" => {
-                if args.is_empty() {
-                    return None;
-                }
-                match self.eval_expr(&args[0], chunk, row)? {
-                    Value::Int64(v) => Some(Value::Int64(v)),
-                    Value::Float64(v) => Some(Value::Float64(v.ceil())),
-                    _ => None,
-                }
-            }
-
-            // FLOOR - floor
-            "FLOOR" => {
-                if args.is_empty() {
-                    return None;
-                }
-                match self.eval_expr(&args[0], chunk, row)? {
-                    Value::Int64(v) => Some(Value::Int64(v)),
-                    Value::Float64(v) => Some(Value::Float64(v.floor())),
-                    _ => None,
-                }
-            }
-
-            // ROUND - round to nearest integer
-            "ROUND" => {
-                if args.is_empty() {
-                    return None;
-                }
-                match self.eval_expr(&args[0], chunk, row)? {
-                    Value::Int64(v) => Some(Value::Int64(v)),
-                    Value::Float64(v) => Some(Value::Float64(v.round())),
-                    _ => None,
-                }
-            }
-
-            // REGEX - regular expression matching
-            "REGEX" => {
-                if args.len() < 2 {
-                    return None;
-                }
-                let text = match self.eval_expr(&args[0], chunk, row)? {
-                    Value::String(s) => s.to_string(),
-                    v => value_to_string(&v),
-                };
-                let pattern = match self.eval_expr(&args[1], chunk, row)? {
-                    Value::String(s) => s.to_string(),
-                    _ => return None,
-                };
-                // Optional flags argument (3rd arg): "i" for case-insensitive
-                let regex_pattern = if args.len() >= 3
-                    && let Some(Value::String(flags)) = self.eval_expr(&args[2], chunk, row)
-                    && flags.contains('i')
-                {
-                    format!("(?i){pattern}")
-                } else {
-                    pattern
-                };
-                match Regex::new(&regex_pattern) {
-                    Ok(re) => Some(Value::Bool(re.is_match(&text))),
-                    Err(_) => None,
-                }
-            }
-
-            // ================================================================
-            // Date/Time Functions (SPARQL 1.1 Section 17.4.5)
-            // ================================================================
-
-            // NOW - current datetime
-            "NOW" => {
-                let ts = obrain_common::types::Timestamp::now();
-                Some(Value::Timestamp(ts))
-            }
-
-            // YEAR - extract year from date/datetime
-            "YEAR" => {
-                let val = self.eval_expr(args.first()?, chunk, row)?;
-                match val {
-                    Value::Date(d) => Some(Value::Int64(i64::from(d.year()))),
-                    Value::Timestamp(ts) => Some(Value::Int64(i64::from(ts.to_date().year()))),
-                    Value::String(s) => obrain_common::types::Date::parse(&s)
-                        .map(|d| Value::Int64(i64::from(d.year()))),
-                    _ => None,
-                }
-            }
-
-            // MONTH - extract month from date/datetime
-            "MONTH" => {
-                let val = self.eval_expr(args.first()?, chunk, row)?;
-                match val {
-                    Value::Date(d) => Some(Value::Int64(i64::from(d.month()))),
-                    Value::Timestamp(ts) => Some(Value::Int64(i64::from(ts.to_date().month()))),
-                    Value::String(s) => obrain_common::types::Date::parse(&s)
-                        .map(|d| Value::Int64(i64::from(d.month()))),
-                    _ => None,
-                }
-            }
-
-            // DAY - extract day from date/datetime
-            "DAY" => {
-                let val = self.eval_expr(args.first()?, chunk, row)?;
-                match val {
-                    Value::Date(d) => Some(Value::Int64(i64::from(d.day()))),
-                    Value::Timestamp(ts) => Some(Value::Int64(i64::from(ts.to_date().day()))),
-                    Value::String(s) => obrain_common::types::Date::parse(&s)
-                        .map(|d| Value::Int64(i64::from(d.day()))),
-                    _ => None,
-                }
-            }
-
-            // HOURS - extract hours from time/datetime
-            "HOURS" => {
-                let val = self.eval_expr(args.first()?, chunk, row)?;
-                match val {
-                    Value::Time(t) => Some(Value::Int64(i64::from(t.hour()))),
-                    Value::Timestamp(ts) => Some(Value::Int64(i64::from(ts.to_time().hour()))),
-                    Value::String(s) => obrain_common::types::Time::parse(&s)
-                        .map(|t| Value::Int64(i64::from(t.hour()))),
-                    _ => None,
-                }
-            }
-
-            // MINUTES - extract minutes from time/datetime
-            "MINUTES" => {
-                let val = self.eval_expr(args.first()?, chunk, row)?;
-                match val {
-                    Value::Time(t) => Some(Value::Int64(i64::from(t.minute()))),
-                    Value::Timestamp(ts) => Some(Value::Int64(i64::from(ts.to_time().minute()))),
-                    Value::String(s) => obrain_common::types::Time::parse(&s)
-                        .map(|t| Value::Int64(i64::from(t.minute()))),
-                    _ => None,
-                }
-            }
-
-            // SECONDS - extract seconds (with fractional) from time/datetime
-            "SECONDS" => {
-                let val = self.eval_expr(args.first()?, chunk, row)?;
-                let to_secs = |t: &obrain_common::types::Time| {
-                    f64::from(t.second()) + f64::from(t.nanosecond()) / 1_000_000_000.0
-                };
-                match val {
-                    Value::Time(t) => Some(Value::Float64(to_secs(&t))),
-                    Value::Timestamp(ts) => Some(Value::Float64(to_secs(&ts.to_time()))),
-                    Value::String(s) => {
-                        obrain_common::types::Time::parse(&s).map(|t| Value::Float64(to_secs(&t)))
-                    }
-                    _ => None,
-                }
-            }
-
-            // TIMEZONE - extract timezone as xsd:dayTimeDuration
-            "TIMEZONE" => {
-                let val = self.eval_expr(args.first()?, chunk, row)?;
-                match val {
-                    Value::Time(t) => t.offset_seconds().map(|offset| {
-                        Value::Duration(obrain_common::types::Duration::from_seconds(i64::from(
-                            offset,
-                        )))
-                    }),
-                    Value::ZonedDatetime(zdt) => Some(Value::Duration(
-                        obrain_common::types::Duration::from_seconds(i64::from(
-                            zdt.offset_seconds(),
-                        )),
-                    )),
-                    _ => None,
-                }
-            }
-
-            // TZ - extract timezone as string ("+05:00", "Z", "")
-            "TZ" => {
-                let val = self.eval_expr(args.first()?, chunk, row)?;
-                match val {
-                    Value::Time(t) => {
-                        if let Some(offset) = t.offset_seconds() {
-                            Some(Value::String(format_tz_offset(offset).into()))
-                        } else {
-                            Some(Value::String(String::new().into()))
-                        }
-                    }
-                    Value::ZonedDatetime(zdt) => {
-                        Some(Value::String(format_tz_offset(zdt.offset_seconds()).into()))
-                    }
-                    _ => Some(Value::String(String::new().into())),
-                }
-            }
-
-            // ================================================================
-            // Hash Functions (SPARQL 1.1 Section 17.4.4)
-            // ================================================================
-            "MD5" => {
-                let val = self.eval_expr(args.first()?, chunk, row)?;
-                let s = value_to_string(&val);
-                let digest = md5::compute(s.as_bytes());
-                Some(Value::String(format!("{digest:x}").into()))
-            }
-
-            "SHA1" => {
-                let val = self.eval_expr(args.first()?, chunk, row)?;
-                let s = value_to_string(&val);
-                use sha1::Digest as _;
-                let hash = sha1::Sha1::digest(s.as_bytes());
-                Some(Value::String(hex_minuscule(hash).into()))
-            }
-
-            "SHA256" => {
-                let val = self.eval_expr(args.first()?, chunk, row)?;
-                let s = value_to_string(&val);
-                use sha2::Digest as _;
-                let hash = sha2::Sha256::digest(s.as_bytes());
-                Some(Value::String(hex_minuscule(hash).into()))
-            }
-
-            "SHA384" => {
-                let val = self.eval_expr(args.first()?, chunk, row)?;
-                let s = value_to_string(&val);
-                use sha2::Digest as _;
-                let hash = sha2::Sha384::digest(s.as_bytes());
-                Some(Value::String(hex_minuscule(hash).into()))
-            }
-
-            "SHA512" => {
-                let val = self.eval_expr(args.first()?, chunk, row)?;
-                let s = value_to_string(&val);
-                use sha2::Digest as _;
-                let hash = sha2::Sha512::digest(s.as_bytes());
-                Some(Value::String(hex_minuscule(hash).into()))
-            }
-
-            // ================================================================
-            // RDF Term Functions (SPARQL 1.1 Section 17.4.2)
-            // ================================================================
-
-            // LANG - language tag of a literal
-            "LANG" => {
-                let val = self.eval_expr(args.first()?, chunk, row)?;
-                // In RDF execution, language-tagged literals are stored as strings
-                // with the language tag in metadata. For now, return empty string.
-                match val {
-                    Value::String(_) => Some(Value::String(String::new().into())),
-                    _ => Some(Value::String(String::new().into())),
-                }
-            }
-
-            // DATATYPE - datatype IRI of a literal
-            "DATATYPE" => {
-                let val = self.eval_expr(args.first()?, chunk, row)?;
-                let dt = match &val {
-                    Value::String(_) => "http://www.w3.org/2001/XMLSchema#string",
-                    Value::Int64(_) => "http://www.w3.org/2001/XMLSchema#integer",
-                    Value::Float64(_) => "http://www.w3.org/2001/XMLSchema#double",
-                    Value::Bool(_) => "http://www.w3.org/2001/XMLSchema#boolean",
-                    Value::Date(_) => "http://www.w3.org/2001/XMLSchema#date",
-                    Value::Time(_) => "http://www.w3.org/2001/XMLSchema#time",
-                    Value::Timestamp(_) => "http://www.w3.org/2001/XMLSchema#dateTime",
-                    Value::Duration(_) => "http://www.w3.org/2001/XMLSchema#duration",
-                    _ => return None,
-                };
-                Some(Value::String(dt.to_string().into()))
-            }
-
-            // IRI / URI - construct an IRI
-            "IRI" | "URI" => {
-                let val = self.eval_expr(args.first()?, chunk, row)?;
-                match val {
-                    Value::String(s) => Some(Value::String(s)),
-                    v => Some(Value::String(value_to_string(&v).into())),
-                }
-            }
-
-            // BNODE - construct or retrieve a blank node
-            "BNODE" => {
-                if args.is_empty() {
-                    // Generate a unique blank node ID
-                    use std::sync::atomic::{AtomicU64, Ordering};
-                    static BNODE_COUNTER: AtomicU64 = AtomicU64::new(0);
-                    let id = BNODE_COUNTER.fetch_add(1, Ordering::Relaxed);
-                    Some(Value::String(format!("_:b{id}").into()))
-                } else {
-                    let val = self.eval_expr(&args[0], chunk, row)?;
-                    let label = value_to_string(&val);
-                    Some(Value::String(format!("_:b{label}").into()))
-                }
-            }
-
-            // STRDT - construct a typed literal
-            "STRDT" => {
-                if args.len() < 2 {
-                    return None;
-                }
-                // Return the string value (type information is metadata)
-                self.eval_expr(&args[0], chunk, row)
-            }
-
-            // STRLANG - construct a language-tagged literal
-            "STRLANG" => {
-                if args.len() < 2 {
-                    return None;
-                }
-                // Return the string value (language tag is metadata)
-                self.eval_expr(&args[0], chunk, row)
-            }
-
-            // UUID - generate a UUID IRI
-            "UUID" => {
-                use std::sync::atomic::{AtomicU64, Ordering};
-                static UUID_COUNTER: AtomicU64 = AtomicU64::new(0);
-                let id = UUID_COUNTER.fetch_add(1, Ordering::Relaxed);
-                let ts = web_time::SystemTime::now()
-                    .duration_since(web_time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos());
-                Some(Value::String(format!("urn:uuid:{ts:032x}-{id:04x}").into()))
-            }
-
-            // STRUUID - generate a UUID string (no urn: prefix)
-            "STRUUID" => {
-                use std::sync::atomic::{AtomicU64, Ordering};
-                static STRUUID_COUNTER: AtomicU64 = AtomicU64::new(0);
-                let id = STRUUID_COUNTER.fetch_add(1, Ordering::Relaxed);
-                let ts = web_time::SystemTime::now()
-                    .duration_since(web_time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos());
-                Some(Value::String(format!("{ts:032x}-{id:04x}").into()))
-            }
-
-            // sameTerm - strict RDF term equality
-            "SAMETERM" => {
-                if args.len() < 2 {
-                    return None;
-                }
-                let a = self.eval_expr(&args[0], chunk, row)?;
-                let b = self.eval_expr(&args[1], chunk, row)?;
-                Some(Value::Bool(a == b))
-            }
-
-            // ================================================================
-            // Numeric Functions (SPARQL 1.1 Section 17.4.4)
-            // ================================================================
-
-            // RAND - random double in [0, 1)
-            "RAND" => {
-                use std::collections::hash_map::DefaultHasher;
-                use std::hash::{Hash, Hasher};
-                use std::sync::atomic::{AtomicU64, Ordering};
-                static RAND_STATE: AtomicU64 = AtomicU64::new(0);
-                let state = RAND_STATE.fetch_add(1, Ordering::Relaxed);
-                let mut hasher = DefaultHasher::new();
-                state.hash(&mut hasher);
-                web_time::SystemTime::now()
-                    .duration_since(web_time::UNIX_EPOCH)
-                    .map_or(0u64, |d| d.as_nanos() as u64)
-                    .hash(&mut hasher);
-                let bits = hasher.finish();
-                let value = (bits >> 11) as f64 / (1u64 << 53) as f64;
-                Some(Value::Float64(value))
-            }
-
-            // Unknown function
-            _ => None,
-        }
-    }
-}
-
-/// Formats a timezone offset in seconds as "+HH:MM" or "Z".
-fn format_tz_offset(offset_secs: i32) -> String {
-    if offset_secs == 0 {
-        return "Z".to_string();
-    }
-    let sign = if offset_secs >= 0 { '+' } else { '-' };
-    let abs = offset_secs.unsigned_abs();
-    let hours = abs / 3600;
-    let minutes = (abs % 3600) / 60;
-    format!("{sign}{hours:02}:{minutes:02}")
-}
-
-impl Predicate for RdfExpressionPredicate {
-    fn evaluate(&self, chunk: &DataChunk, row: usize) -> bool {
-        matches!(self.eval(chunk, row), Some(Value::Bool(true)))
-    }
-}
-
-// ============================================================================
 // Helper Functions
 // ============================================================================
 
-/// Converts an RDF Term to a string for IRI/blank node representation.
-fn term_to_string(term: &Term) -> String {
-    match term {
-        Term::Iri(iri) => iri.as_str().to_string(),
-        Term::BlankNode(bnode) => format!("_:{}", bnode.id()),
-        Term::Literal(lit) => lit.value().to_string(),
-    }
-}
-
-/// Pushes an RDF term value to a column, preserving type where possible.
-/// Pushes an RDF term value to a column.
-///
-/// For RDF columns (which use String type), we always push as string to avoid
-/// type mismatches. The typed literal's value is preserved as a string, and
-/// numeric comparisons are handled at the filter level.
-fn push_term_value(col: &mut obrain_core::execution::ValueVector, term: &Term) {
-    match term {
-        Term::Iri(iri) => col.push_string(iri.as_str().to_string()),
-        Term::BlankNode(bnode) => col.push_string(format!("_:{}", bnode.id())),
-        Term::Literal(lit) => {
-            // Always push as string since RDF columns are String type
-            // Numeric operations are handled by the filter evaluation
-            col.push_string(lit.value().to_string());
-        }
-    }
-}
-
-/// Converts a TripleComponent to an Option<Term> for pattern matching.
+/// The term that a component names. `None` for a variable.
 fn component_to_term(component: &TripleComponent) -> Option<Term> {
     match component {
         TripleComponent::Variable(_) => None,
         TripleComponent::Iri(iri) => Some(Term::iri(iri.clone())),
-        TripleComponent::Literal(value) => match value {
-            Value::String(s) => Some(Term::literal(s.clone())),
-            Value::Int64(i) => Some(Term::typed_literal(i.to_string(), Literal::XSD_INTEGER)),
-            Value::Float64(f) => Some(Term::typed_literal(f.to_string(), Literal::XSD_DOUBLE)),
-            Value::Bool(b) => Some(Term::typed_literal(b.to_string(), Literal::XSD_BOOLEAN)),
-            _ => Some(Term::literal(value.to_string())),
-        },
+        // Ce qui n'est pas un terme n'en désigne aucun : son texte ne trouvera rien.
+        TripleComponent::Literal(valeur) => {
+            Some(en_terme(valeur).unwrap_or_else(|| Term::literal(valeur.to_string())))
+        }
     }
 }
 
-/// Derives RDF schema (all String type for simplicity).
+/// L'IRI d'un graphe que la requête nomme.
+fn nom_d_un_graphe(component: &TripleComponent) -> Option<String> {
+    match component_to_term(component)? {
+        Term::Iri(iri) => Some(iri.as_str().to_string()),
+        Term::BlankNode(_) | Term::Literal(_) => None,
+    }
+}
+
+/// Le triplet qu'écrit un `INSERT DATA`, ou que retire un `DELETE DATA`.
+fn triplet_ecrit(gabarit: &TripleTemplate) -> Result<Triple> {
+    let terme = |composant: &TripleComponent| match composant {
+        TripleComponent::Variable(nom) => {
+            Err(expressions::erreur(format!("?{nom} n'a pas de valeur ici")))
+        }
+        _ => Ok(component_to_term(composant).expect("seule une variable n'est pas un terme")),
+    };
+    Ok(Triple::new(
+        terme(&gabarit.subject)?,
+        terme(&gabarit.predicate)?,
+        terme(&gabarit.object)?,
+    ))
+}
+
+/// Le motif d'un `EXISTS { … }`, et s'il doit avoir une solution : non, pour un `NOT EXISTS`.
+fn motif_d_un_exists(predicate: &LogicalExpression) -> Option<(&LogicalOperator, bool)> {
+    match predicate {
+        LogicalExpression::ExistsSubquery(motif) => Some((&**motif, true)),
+        LogicalExpression::Unary {
+            op: UnaryOp::Not,
+            operand,
+        } => match &**operand {
+            LogicalExpression::ExistsSubquery(motif) => Some((&**motif, false)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A column holds terms of any type.
 fn derive_rdf_schema(columns: &[String]) -> Vec<LogicalType> {
-    columns.iter().map(|_| LogicalType::String).collect()
+    vec![LogicalType::Any; columns.len()]
 }
 
 /// Quick cardinality estimate for a logical operator subtree.
@@ -4140,104 +2379,6 @@ fn estimate_operator_cardinality(
         }
         _ => None,
     }
-}
-
-/// Resolves an expression to a column index.
-fn resolve_expression(
-    expr: &LogicalExpression,
-    variable_columns: &HashMap<String, usize>,
-) -> Result<usize> {
-    match expr {
-        LogicalExpression::Variable(name) => variable_columns
-            .get(name)
-            .copied()
-            .ok_or_else(|| Error::Internal(format!("Variable '{}' not found", name))),
-        _ => {
-            // Complex expression (CASE, Binary, etc.): look up synthetic column
-            let col_name = format!("__expr_{:?}", expr);
-            variable_columns.get(&col_name).copied().ok_or_else(|| {
-                Error::Internal(format!("Cannot resolve expression to column: {:?}", expr))
-            })
-        }
-    }
-}
-
-// expression_to_string is now in planner/common.rs
-use crate::query::planner::common::expression_to_string;
-
-/// Converts a value to its string representation.
-fn value_to_string(value: &Value) -> String {
-    match value {
-        Value::Null => String::new(),
-        Value::Bool(b) => b.to_string(),
-        Value::Int64(i) => i.to_string(),
-        Value::Float64(f) => f.to_string(),
-        Value::String(s) => s.to_string(),
-        Value::Bytes(b) => String::from_utf8_lossy(b).to_string(),
-        Value::Timestamp(t) => t.to_string(),
-        Value::Date(d) => d.to_string(),
-        Value::Time(t) => t.to_string(),
-        Value::Duration(d) => d.to_string(),
-        Value::List(items) => {
-            let parts: Vec<String> = items.iter().map(value_to_string).collect();
-            format!("[{}]", parts.join(", "))
-        }
-        Value::Map(entries) => {
-            let parts: Vec<String> = entries
-                .iter()
-                .map(|(k, v)| format!("{}: {}", k, value_to_string(v)))
-                .collect();
-            format!("{{{}}}", parts.join(", "))
-        }
-        Value::Vector(v) => {
-            let parts: Vec<String> = v.iter().map(|f| f.to_string()).collect();
-            format!("vector([{}])", parts.join(", "))
-        }
-        Value::ZonedDatetime(zdt) => zdt.to_string(),
-        Value::Path { nodes, edges } => {
-            format!("<path: {} nodes, {} edges>", nodes.len(), edges.len())
-        }
-    }
-}
-
-/// Compares two values and returns a boolean result.
-fn compare_values<F>(left: &Value, right: &Value, cmp: F) -> Option<Value>
-where
-    F: Fn(std::cmp::Ordering) -> bool,
-{
-    let ordering = match (left, right) {
-        (Value::Int64(l), Value::Int64(r)) => l.cmp(r),
-        (Value::Float64(l), Value::Float64(r)) => l.partial_cmp(r)?,
-        (Value::String(l), Value::String(r)) => {
-            // Try numeric comparison first if both look like numbers
-            if let (Ok(l_num), Ok(r_num)) = (l.parse::<f64>(), r.parse::<f64>()) {
-                l_num.partial_cmp(&r_num)?
-            } else {
-                l.cmp(r)
-            }
-        }
-        (Value::Int64(l), Value::Float64(r)) => (*l as f64).partial_cmp(r)?,
-        (Value::Float64(l), Value::Int64(r)) => l.partial_cmp(&(*r as f64))?,
-        // RDF values are often stored as strings - try numeric conversion
-        (Value::String(s), Value::Int64(r)) => {
-            let l_num = s.parse::<f64>().ok()?;
-            l_num.partial_cmp(&(*r as f64))?
-        }
-        (Value::String(s), Value::Float64(r)) => {
-            let l_num = s.parse::<f64>().ok()?;
-            l_num.partial_cmp(r)?
-        }
-        (Value::Int64(l), Value::String(s)) => {
-            let r_num = s.parse::<f64>().ok()?;
-            (*l as f64).partial_cmp(&r_num)?
-        }
-        (Value::Float64(l), Value::String(s)) => {
-            let r_num = s.parse::<f64>().ok()?;
-            l.partial_cmp(&r_num)?
-        }
-        _ => return None,
-    };
-    Some(Value::Bool(cmp(ordering)))
 }
 
 // ============================================================================
@@ -4308,6 +2449,115 @@ mod tests {
             assert_eq!(arbre.children.len(), 1, "la limite porte le scan");
             assert!(arbre.children[0].children.is_empty());
         }
+    }
+
+    /// Un opérateur remis à zéro rend les mêmes lignes, dans le même ordre.
+    #[cfg(feature = "sparql")]
+    #[test]
+    fn un_plan_rejoue_rend_les_memes_lignes() {
+        use std::collections::BTreeSet;
+
+        let store = Arc::new(RdfStore::new());
+        let iri = |nom: &str| Term::iri(format!("http://e/{nom}"));
+        let entier = |n: i64| {
+            let texte = n.to_string();
+            Term::typed_literal(texte, format!("{}integer", rdf_valeur::XSD))
+        };
+        for (sujet, predicat, objet) in [
+            ("a", "n", entier(5)),
+            ("b", "n", entier(7)),
+            ("c", "n", entier(10)),
+            ("a", "m", entier(5)),
+            ("b", "m", entier(8)),
+            ("a", "suit", iri("b")),
+            ("b", "suit", iri("c")),
+        ] {
+            store.insert(Triple::new(iri(sujet), iri(predicat), objet));
+        }
+        let planificateur = RdfPlanner::new(store);
+        let mut noms = BTreeSet::new();
+        for (requete, lignes) in [
+            (
+                "SELECT (?v + 1 AS ?w) WHERE { ?x :n ?v } ORDER BY DESC(?v)",
+                3,
+            ),
+            (
+                "SELECT ?x (SUM(?v) AS ?s) WHERE { ?x :n ?v } GROUP BY ?x HAVING(?s > 5)",
+                2,
+            ),
+            // Une jointure, un `OPTIONAL`, un `EXISTS` et un `MINUS`, par hachage puis non.
+            (
+                "SELECT * WHERE { ?x :n ?v . ?x :m ?w OPTIONAL { ?x :suit ?y } }",
+                2,
+            ),
+            ("SELECT * WHERE { ?x :n ?v FILTER EXISTS { ?x :m ?w } }", 2),
+            (
+                "SELECT * WHERE { ?x :n ?v FILTER NOT EXISTS { ?x :m ?w } }",
+                1,
+            ),
+            ("SELECT * WHERE { ?x :n ?v MINUS { ?x :m ?w } }", 1),
+            (
+                "SELECT * WHERE { { ?x :n ?v OPTIONAL { ?x :m ?w } } { ?y :n ?w } }",
+                4,
+            ),
+            (
+                "SELECT * WHERE { ?x :n ?v OPTIONAL { ?x :m ?w FILTER(?w > ?v) } }",
+                3,
+            ),
+            (
+                "SELECT * WHERE { ?x :n ?v FILTER EXISTS { ?x :m ?w FILTER(?w > ?v) } }",
+                1,
+            ),
+            (
+                "SELECT * WHERE { ?x :n ?v FILTER NOT EXISTS { ?x :m ?w FILTER(?w > ?v) } }",
+                2,
+            ),
+            (
+                "SELECT * WHERE { ?x :n ?v OPTIONAL { ?x :m ?w } MINUS { ?y :n ?w } }",
+                2,
+            ),
+            (
+                "SELECT DISTINCT ?x WHERE { { ?x :suit+ ?y } UNION { ?x :m ?v } }",
+                2,
+            ),
+            ("SELECT * WHERE { ?x ?p ?x }", 0),
+        ] {
+            let traduite = format!("PREFIX : <http://e/> {requete}");
+            let plan = crate::query::translators::sparql::translate(&traduite).unwrap();
+            let (mut physique, profil) = planificateur.plan_profiled(&plan).unwrap();
+            noms.extend(profil.into_iter().map(|entree| entree.name));
+            let mut jouer = || {
+                let mut rendues: Vec<Vec<Value>> = Vec::new();
+                while let Some(lot) = physique.operator.next().unwrap() {
+                    let ligne = |ligne| {
+                        let valeur = |rang| lot.column(rang).unwrap().get_value(ligne);
+                        (0..lot.column_count()).filter_map(valeur).collect()
+                    };
+                    rendues.extend(lot.selected_indices().map(ligne));
+                }
+                physique.operator.reset();
+                rendues
+            };
+            let premiere = jouer();
+            assert_eq!(premiere.len(), lignes, "{requete}");
+            assert_eq!(jouer(), premiere, "{requete}");
+        }
+        for attendu in [
+            "RdfColonnes",
+            "RdfSort",
+            "RdfAggregate",
+            "RdfJoin",
+            "RdfLeftJoin",
+            "RdfSemiJoin",
+            "RdfAntiJoin",
+            "RdfMinus",
+        ] {
+            assert!(noms.contains(attendu), "{attendu} n'a pas joué : {noms:?}");
+        }
+        assert_eq!(
+            Rendre(Box::new(SingleRowOperator::new())).name(),
+            "RdfRendre"
+        );
     }
 
     #[test]

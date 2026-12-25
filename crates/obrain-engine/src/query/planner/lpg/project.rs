@@ -57,21 +57,75 @@ impl super::Planner {
         }
     }
 
-    /// Les colonnes que rend un `RETURN` : `*` vaut pour toutes celles que la requête nomme.
+    /// Un `RETURN` que suit une clause : celui d'un `CALL { … }`, ou d'un énoncé GQL que
+    /// prolonge `NEXT`. Ses colonnes servent d'entrée, comme celles d'un `WITH` : un nœud y
+    /// reste un nœud.
+    ///
+    /// Rendu comme le résultat de la requête, il devenait la carte de ses propriétés. Le
+    /// `MATCH` qui en partait échouait (« Expected node ID in source column »), un `SET` aussi,
+    /// `OPTIONAL MATCH` ne trouvait rien et `type(r)` valait NULL, sans erreur (obrain#582).
+    pub(super) fn plan_retour_interieur(
+        &self,
+        ret: &ReturnOp,
+    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        let (input_op, input_columns) = self.plan_ou_ligne_vide(&ret.input)?;
+        let (operator, columns) =
+            self.projeter_un_retour(&ret.items, &ret.input, input_op, input_columns)?;
+        if !ret.distinct {
+            return Ok((operator, columns));
+        }
+        let schema = self.derive_schema_from_columns(&columns);
+        Ok(common::build_distinct(operator, columns, None, schema))
+    }
+
+    /// Les colonnes d'un `RETURN` intérieur, sur une entrée déjà planifiée : celles d'un `WITH`.
+    pub(super) fn projeter_un_retour(
+        &self,
+        items: &[ReturnItem],
+        entree: &LogicalOperator,
+        input_op: Box<dyn Operator>,
+        input_columns: Vec<String>,
+    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        let projetees: Vec<Projection> = (self.sans_etoile(items, entree, &input_columns))
+            .iter()
+            .map(|item| Projection {
+                expression: item.expression.clone(),
+                alias: item.alias.clone(),
+            })
+            .collect();
+        self.plan_project_with_input(&projetees, false, entree, input_op, input_columns)
+    }
+
+    /// Les colonnes que rend un `RETURN` : `*` vaut pour toutes celles que la requête nomme,
+    /// dans l'ordre où `entree` les écrit. Celui des colonnes suit le parcours du motif, qui part
+    /// d'où il lit le moins.
     pub(super) fn sans_etoile<'a>(
         &self,
         items: &'a [ReturnItem],
+        entree: &LogicalOperator,
         input_columns: &[String],
     ) -> Cow<'a, [ReturnItem]> {
         if !matches!(items, [ReturnItem { expression: LogicalExpression::Variable(n), .. }] if n == "*")
         {
             return Cow::Borrowed(items);
         }
-        input_columns
-            .iter()
-            // Skip internal columns, and the partial-path segment columns of a
-            // composed named path (obrain#189): marked by the query's marker.
-            .filter(|col| !col.starts_with('_') && !self.est_colonne_interne(col))
+        // Skip internal columns, and the partial-path segment columns of a
+        // composed named path (obrain#189): marked by the query's marker.
+        let visible = |col: &&String| !col.starts_with('_') && !self.est_colonne_interne(col);
+        let mut colonnes: Vec<&String> = Vec::with_capacity(input_columns.len());
+        for col in input_columns.iter().filter(visible) {
+            // Une jointure porte deux fois la variable qu'elle joint.
+            if !colonnes.contains(&col) {
+                colonnes.push(col);
+            }
+        }
+        if let Some(ecrites) = super::ancrage::colonnes_ecrites(entree) {
+            let rang = |col: &String| ecrites.iter().position(|ecrite| ecrite == col);
+            if colonnes.iter().all(|col| rang(col).is_some()) {
+                colonnes.sort_by_key(|col| rang(col));
+            }
+        }
+        (colonnes.into_iter())
             .map(|col| ReturnItem {
                 expression: LogicalExpression::Variable(col.clone()),
                 alias: None,
@@ -88,7 +142,7 @@ impl super::Planner {
         input_op: Box<dyn Operator>,
         input_columns: Vec<String>,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let items = &*self.sans_etoile(items, &input_columns);
+        let items = &*self.sans_etoile(items, entree, &input_columns);
 
         // Build variable to column index mapping
         let variable_columns: HashMap<String, usize> = input_columns
@@ -665,8 +719,7 @@ impl super::Planner {
             }
         }
         if let crate::query::plan::LogicalOperator::Expand(exp) = cur
-            && exp.min_hops == 1
-            && exp.max_hops == Some(1)
+            && exp.une_seule_relation()
             && let crate::query::plan::LogicalOperator::NodeScan(scan) = exp.input.as_ref()
             && scan.input.is_none()
         {

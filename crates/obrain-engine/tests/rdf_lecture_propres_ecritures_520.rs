@@ -43,9 +43,9 @@ fn paires(s: &Session, predicat: &str, graphe: Option<&str>) -> Vec<String> {
     )
 }
 
-/// `sujet|valeur` tel que rendu : `String("…/sN")|String("V")`.
+/// `sujet|valeur` tel que rendu : `String("…/sN")|Int64(V)`.
 fn sv(sujet: &str, valeur: i64) -> String {
-    format!("String(\"{P}{sujet}\")|String(\"{valeur}\")")
+    format!("String(\"{P}{sujet}\")|Int64({valeur})")
 }
 
 fn attendu(sujets: &[(&str, i64)]) -> Vec<String> {

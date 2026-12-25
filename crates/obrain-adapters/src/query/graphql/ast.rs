@@ -155,7 +155,12 @@ impl InputValue {
             InputValue::Null => Value::Null,
             InputValue::Enum(s) => Value::String(s.clone().into()),
             InputValue::List(items) => Value::List(items.iter().map(|i| i.to_value()).collect()),
-            InputValue::Object(_) => Value::Null, // Objects not directly supported
+            InputValue::Object(fields) => Value::Map(std::sync::Arc::new(
+                fields
+                    .iter()
+                    .map(|(k, v)| (k.as_str().into(), v.to_value()))
+                    .collect(),
+            )),
             InputValue::Variable(_) => Value::Null, // Variables need runtime resolution
         }
     }
