@@ -1192,6 +1192,19 @@ pub trait GraphStoreMut: GraphStore {
         None
     }
 
+    /// (obrain#532) Ce store, vu par une session : ce que les autres transactions
+    /// ont VALIDÉ, plus ce que la sienne a écrit. `lecteur` porte l'identifiant de
+    /// sa transaction (0 sans) ; il est relu à chaque lecture.
+    ///
+    /// `None` : ce store ne sait pas distinguer, la session le lit tel quel.
+    fn vue_validee(
+        self: Arc<Self>,
+        lecteur: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Option<Arc<dyn GraphStoreMut>> {
+        let _ = lecteur;
+        None
+    }
+
     /// Whether an edge is still pending creation by another transaction.
     fn edge_created_by_other_transaction(&self, id: EdgeId, tx: TransactionId) -> bool {
         let _ = (id, tx);
