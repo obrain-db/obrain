@@ -33,6 +33,12 @@ use crate::store::SubstrateStore;
 
 /// Au-delà, un balayage que des annulations bousculent se refait sous le verrou.
 const ESSAIS_BALAYAGE: usize = 3;
+/// Au-delà, des pairs qui déclarent sans arrêt ne font plus refaire une lecture
+/// longue. Ce qu'ils ont déclaré avant son dernier essai y est caché.
+const ESSAIS_PAIRS: usize = 32;
+/// Lecture seule : combien de fois redemander un compte que les zones ne portent pas
+/// encore.
+const ESSAIS_COMPTE: usize = 200;
 
 pub(crate) struct VueValidee {
     base: Arc<SubstrateStore>,
@@ -50,29 +56,68 @@ impl VueValidee {
     /// sinon.
     ///
     /// La question se pose APRÈS la lecture : ce qu'une transaction écrit, elle l'a
-    /// inscrit avant. Et une annulation survenue entre-temps a pu retirer ce qui
-    /// vient d'être lu.
+    /// inscrit avant, ou déclaré si elle est d'un autre processus (obrain#648). Et une
+    /// annulation survenue entre-temps a pu retirer ce qui vient d'être lu.
     #[inline]
     fn lire<R>(
         &self,
         domaines: u8,
         vite: impl FnOnce(&SubstrateStore) -> R,
-        lentement: impl FnOnce(&Lente<'_>) -> R,
+        lentement: impl Fn(&Lente<'_>) -> R,
     ) -> R {
         let attentes = self.base.attentes();
         let lecteur = self.lecteur.load(Ordering::Acquire);
+        self.base.suivre_les_pairs();
         if !attentes.etrangeres(lecteur, domaines) {
             let annulations = attentes.annulations();
             let lu = vite(&self.base);
             std::sync::atomic::fence(Ordering::Acquire);
+            self.base.suivre_les_pairs();
             if !attentes.etrangeres(lecteur, domaines) && attentes.annulations() == annulations {
                 return lu;
             }
         }
-        lentement(&Lente {
-            base: &self.base,
-            lecteur,
-        })
+        self.lire_lentement(domaines, lecteur, lentement)
+    }
+
+    /// Un compte tenu par le store. Celui d'un écrivain partagé ne vaut que si aucun pair
+    /// n'a rien changé depuis qu'il a été fait.
+    fn lire_compte<R>(
+        &self,
+        domaines: u8,
+        vite: impl FnOnce(&SubstrateStore) -> R,
+        lentement: impl Fn(&Lente<'_>) -> R,
+    ) -> R {
+        if self.base.en_ecriture_partagee() && !self.base.comptes_stables() {
+            let lecteur = self.lecteur.load(Ordering::Acquire);
+            return self.lire_lentement(domaines, lecteur, lentement);
+        }
+        self.lire(domaines, vite, lentement)
+    }
+
+    fn lire_lentement<R>(
+        &self,
+        domaines: u8,
+        lecteur: u64,
+        lentement: impl Fn(&Lente<'_>) -> R,
+    ) -> R {
+        let attentes = self.base.attentes();
+        // Le registre tenu en lecture retient les écrivains de ce processus, pas les
+        // pairs : une déclaration arrivée pendant la lecture la fait refaire.
+        let mut essais = 0;
+        loop {
+            let declarations = attentes.declarations(domaines);
+            let lu = lentement(&Lente {
+                base: &self.base,
+                lecteur,
+            });
+            std::sync::atomic::fence(Ordering::Acquire);
+            self.base.suivre_les_pairs();
+            if attentes.declarations(domaines) == declarations || essais == ESSAIS_PAIRS {
+                return lu;
+            }
+            essais += 1;
+        }
     }
 
     /// Une lecture qui ne dépend que d'UNE propriété des nœuds : un raccourci du store
@@ -81,7 +126,7 @@ impl VueValidee {
         &self,
         cle: &str,
         vite: impl Fn(&SubstrateStore) -> R,
-        lentement: impl FnOnce(&Lente<'_>) -> R,
+        lentement: impl Fn(&Lente<'_>) -> R,
     ) -> R {
         self.lire(NOEUDS | PROPS_NOEUDS, &vite, |v| {
             let attentes = self.base.attentes();
@@ -92,6 +137,7 @@ impl VueValidee {
                 let annulations = attentes.annulations();
                 let lu = vite(&self.base);
                 std::sync::atomic::fence(Ordering::Acquire);
+                self.base.suivre_les_pairs();
                 if intacte() && attentes.annulations() == annulations {
                     return lu;
                 }
@@ -267,6 +313,9 @@ impl Lente<'_> {
         for _ in 0..ESSAIS_BALAYAGE {
             let annulations = attentes.annulations();
             let ids = balayage(self.base);
+            // Ce que le balayage a vu d'un pair est déclaré : à lire avant de juger.
+            std::sync::atomic::fence(Ordering::Acquire);
+            self.base.suivre_les_pairs();
             let etat = attentes.lire();
             if attentes.annulations() == annulations {
                 return corriger(&etat, ids, &candidats, &garder);
@@ -276,10 +325,29 @@ impl Lente<'_> {
         corriger(&etat, balayage(self.base), &candidats, &garder)
     }
 
-    /// `brut` corrigé : moins ce que le store compte et que ce lecteur ne voit pas,
-    /// plus l'inverse.
-    fn compter(&self, brut: usize, dans_les_zones: usize, vus: usize) -> usize {
-        (brut + vus).saturating_sub(dans_les_zones)
+    /// Le compte `brut` du store, corrigé des entités `touchees` : moins celles qu'il
+    /// `compte`, plus celles que ce lecteur `voit`. `None` : en lecture seule, un pair
+    /// écrit plus vite que les zones ne se laissent compter.
+    fn compter<K: Copy>(
+        &self,
+        brut: impl Fn() -> usize,
+        touchees: &FxHashSet<K>,
+        compte: impl Fn(K) -> bool,
+        voit: impl Fn(K) -> bool,
+    ) -> Option<usize> {
+        for _ in 0..ESSAIS_COMPTE {
+            let brut = brut();
+            let comptees = touchees.iter().filter(|id| compte(**id)).count();
+            if self.base.comptes_stables() {
+                let vues = touchees.iter().filter(|id| voit(**id)).count();
+                return Some((brut + vues).saturating_sub(comptees));
+            }
+            if self.base.en_ecriture_partagee() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        None
     }
 }
 
@@ -590,40 +658,57 @@ impl GraphStore for Lente<'_> {
     }
 
     fn node_count_by_label(&self, label: &str) -> usize {
-        let _repos = self.base.attentes().repos();
-        let etat = self.base.attentes().lire();
-        let zones = (etat.index.noeuds.iter())
-            .filter(|id| self.base.node_has_label(**id, label) == Some(true))
-            .count();
-        let vus = (etat.index.noeuds.iter())
-            .filter(|id| self.porte(&etat, **id, label))
-            .count();
-        self.compter(self.base.node_count_by_label(label), zones, vus)
+        let repos = self.base.attentes().repos();
+        if self.base.comptes_utilisables() {
+            let etat = self.base.attentes().lire();
+            let compte = self.compter(
+                || self.base.node_count_by_label(label),
+                &etat.index.noeuds,
+                |id| self.base.node_has_label(id, label) == Some(true),
+                |id| self.porte(&etat, id, label),
+            );
+            if let Some(compte) = compte {
+                return compte;
+            }
+        }
+        drop(repos);
+        self.nodes_by_label(label).len()
     }
 
     fn edge_count_by_type(&self, edge_type: &str) -> Option<usize> {
         let _repos = self.base.attentes().repos();
+        if !self.base.comptes_utilisables() {
+            return None;
+        }
         let etat = self.base.attentes().lire();
-        let brut = self.base.edge_count_by_type(edge_type)?;
-        let zones = (etat.index.aretes.iter())
-            .filter(|id| self.base.edge_type(**id).is_some_and(|t| t == edge_type))
-            .count();
-        let vus = (etat.index.aretes.iter())
-            .filter(|id| (self.type_d_arete(&etat, **id)).is_some_and(|t| t == edge_type))
-            .count();
-        Some(self.compter(brut, zones, vus))
+        self.base.edge_count_by_type(edge_type)?;
+        self.compter(
+            || self.base.edge_count_by_type(edge_type).unwrap_or_default(),
+            &etat.index.aretes,
+            |id| (self.base.edge_type(id)).is_some_and(|t| t == edge_type),
+            |id| (self.type_d_arete(&etat, id)).is_some_and(|t| t == edge_type),
+        )
     }
 
     fn edge_counts_by_type(&self) -> Option<HashMap<String, usize>> {
         let _repos = self.base.attentes().repos();
+        if !self.base.comptes_utilisables() {
+            return None;
+        }
         let etat = self.base.attentes().lire();
         let mut comptes = self.base.edge_counts_by_type()?;
+        let comptees: Vec<_> = (etat.index.aretes.iter())
+            .filter_map(|id| self.base.edge_type(*id))
+            .collect();
+        if !self.base.comptes_stables() {
+            return None;
+        }
         for id in &etat.index.aretes {
             if let Some(vu) = self.type_d_arete(&etat, *id) {
                 *comptes.entry(vu.to_string()).or_default() += 1;
             }
         }
-        for t in (etat.index.aretes.iter()).filter_map(|id| self.base.edge_type(*id)) {
+        for t in comptees {
             if let Some(c) = comptes.get_mut(t.as_str()) {
                 *c = c.saturating_sub(1);
             }
@@ -633,27 +718,41 @@ impl GraphStore for Lente<'_> {
     }
 
     fn node_count(&self) -> usize {
-        let _repos = self.base.attentes().repos();
-        let etat = self.base.attentes().lire();
-        let zones = (etat.index.noeuds.iter())
-            .filter(|id| self.base.is_live_on_disk(**id))
-            .count();
-        let vus = (etat.index.noeuds.iter())
-            .filter(|id| self.vivant(&etat, **id))
-            .count();
-        self.compter(self.base.node_count(), zones, vus)
+        let repos = self.base.attentes().repos();
+        if self.base.comptes_utilisables() {
+            let etat = self.base.attentes().lire();
+            let compte = self.compter(
+                || self.base.node_count(),
+                &etat.index.noeuds,
+                |id| self.base.is_live_on_disk(id),
+                |id| self.vivant(&etat, id),
+            );
+            if let Some(compte) = compte {
+                return compte;
+            }
+        }
+        drop(repos);
+        self.node_ids().len()
     }
 
     fn edge_count(&self) -> usize {
-        let _repos = self.base.attentes().repos();
-        let etat = self.base.attentes().lire();
-        let zones = (etat.index.aretes.iter())
-            .filter(|id| self.base.is_live_edge_on_disk(**id))
-            .count();
-        let vus = (etat.index.aretes.iter())
-            .filter(|id| self.type_d_arete(&etat, **id).is_some())
-            .count();
-        self.compter(self.base.edge_count(), zones, vus)
+        let repos = self.base.attentes().repos();
+        if self.base.comptes_utilisables() {
+            let etat = self.base.attentes().lire();
+            let compte = self.compter(
+                || self.base.edge_count(),
+                &etat.index.aretes,
+                |id| self.base.edge_type(id).is_some(),
+                |id| self.type_d_arete(&etat, id).is_some(),
+            );
+            if let Some(compte) = compte {
+                return compte;
+            }
+        }
+        drop(repos);
+        (self.node_ids().into_iter())
+            .map(|id| self.out_degree(id))
+            .sum()
     }
 
     fn edge_type(&self, id: EdgeId) -> Option<ArcStr> {
@@ -1172,11 +1271,11 @@ impl GraphStore for VueValidee {
     }
 
     fn node_count(&self) -> usize {
-        self.lire(NOEUDS, GraphStore::node_count, |v| v.node_count())
+        self.lire_compte(NOEUDS, GraphStore::node_count, |v| v.node_count())
     }
 
     fn node_count_by_label(&self, label: &str) -> usize {
-        self.lire(
+        self.lire_compte(
             NOEUDS,
             |b| GraphStore::node_count_by_label(b, label),
             |v| v.node_count_by_label(label),
@@ -1184,7 +1283,7 @@ impl GraphStore for VueValidee {
     }
 
     fn edge_count(&self) -> usize {
-        self.lire(ARETES, GraphStore::edge_count, |v| v.edge_count())
+        self.lire_compte(ARETES, GraphStore::edge_count, |v| v.edge_count())
     }
 
     fn edge_type(&self, id: EdgeId) -> Option<ArcStr> {
@@ -1476,13 +1575,13 @@ impl GraphStore for VueValidee {
     }
 
     fn edge_counts_by_type(&self) -> Option<std::collections::HashMap<String, usize>> {
-        self.lire(ARETES, GraphStore::edge_counts_by_type, |v| {
+        self.lire_compte(ARETES, GraphStore::edge_counts_by_type, |v| {
             v.edge_counts_by_type()
         })
     }
 
     fn edge_count_by_type(&self, edge_type: &str) -> Option<usize> {
-        self.lire(
+        self.lire_compte(
             ARETES,
             |b| GraphStore::edge_count_by_type(b, edge_type),
             |v| v.edge_count_by_type(edge_type),
@@ -1490,13 +1589,13 @@ impl GraphStore for VueValidee {
     }
 
     fn walked_edge_counts_by_type(&self) -> Option<std::collections::HashMap<String, usize>> {
-        self.lire(ARETES, GraphStore::walked_edge_counts_by_type, |v| {
+        self.lire_compte(ARETES, GraphStore::walked_edge_counts_by_type, |v| {
             v.walked_edge_counts_by_type()
         })
     }
 
     fn node_counts_by_first_label(&self) -> Option<Vec<(Option<String>, usize)>> {
-        self.lire(NOEUDS, GraphStore::node_counts_by_first_label, |v| {
+        self.lire_compte(NOEUDS, GraphStore::node_counts_by_first_label, |v| {
             v.node_counts_by_first_label()
         })
     }
@@ -1602,6 +1701,7 @@ impl GraphStoreMut for VueValidee {
     }
 
     fn attente_d_autrui(&self) -> Option<&dyn GraphStore> {
+        self.base.suivre_les_pairs();
         (self.base.attentes())
             .etrangeres(self.lecteur.load(Ordering::Acquire), TOUT)
             .then_some(&*self.base as &dyn GraphStore)
@@ -1612,6 +1712,7 @@ impl GraphStoreMut for VueValidee {
             return false;
         }
         let lecteur = self.lecteur.load(Ordering::Acquire);
+        self.base.suivre_les_pairs();
         let etat = self.base.attentes().lire();
         // Supprimé par la transaction de cette session : c'est son affaire.
         !(etat.noeuds.get(&id))
@@ -1624,6 +1725,16 @@ impl GraphStoreMut for VueValidee {
         self.base.walk_outgoing_chain(id, |_, arete| voir(arete));
         self.base.walk_incoming_chain(id, |_, arete| voir(arete));
         relie
+    }
+
+    fn noeud_tenu_ailleurs(&self, id: NodeId) -> bool {
+        self.base
+            .tenu_par_un_pair(crate::store::EntityKind::Node, id.0)
+    }
+
+    fn arete_tenue_ailleurs(&self, id: EdgeId) -> bool {
+        self.base
+            .tenu_par_un_pair(crate::store::EntityKind::Edge, id.0)
     }
 
     fn edge_created_by_other_transaction(&self, id: EdgeId, tx: TransactionId) -> bool {

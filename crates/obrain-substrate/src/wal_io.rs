@@ -1574,6 +1574,9 @@ pub struct WalWriter {
     /// [`WalWriter::oublier_la_tete`]) : elle ne peut égaler aucune taille de
     /// fichier, donc elle force le chemin prudent.
     reg_fin_connue: AtomicU64,
+    /// Où en est le suivi des pairs (obrain#648) : il n'a pas à relire ce que ce
+    /// processus vient d'écrire.
+    curseur: std::sync::OnceLock<std::sync::Arc<crate::suivi_lecteur::CurseurWal>>,
     /// Génération du registre que cet écrivain a réconciliée. Un changement
     /// signifie « un checkpoint a tronqué et publié une ancre neuve » : c'est
     /// l'ANNONCE qui dispense d'attendre pour se ré-ancrer (un pair qui a tronqué
@@ -2102,6 +2105,7 @@ impl WalWriter {
             // de chaîne peut donc lui être comparée sans rien devoir au noyau. Elle
             // sera re-synchronisée à la création du registre, qui relit la taille.
             reg_fin_connue: AtomicU64::new(taille),
+            curseur: std::sync::OnceLock::new(),
             reg_generation_vue: AtomicU64::new(0),
             reprises_de_reservation: AtomicU64::new(0),
             attentes_de_publication: AtomicU64::new(0),
@@ -2168,6 +2172,7 @@ impl WalWriter {
             // réservation ne concerne qu'un média fichier partagé (aucun autre
             // processus ne peut l'écrire, et `registre` refusera de se créer).
             reg_fin_connue: AtomicU64::new(0),
+            curseur: std::sync::OnceLock::new(),
             reg_generation_vue: AtomicU64::new(0),
             reprises_de_reservation: AtomicU64::new(0),
             attentes_de_publication: AtomicU64::new(0),
@@ -2272,6 +2277,33 @@ impl WalWriter {
     /// n'est créé qu'au premier append PARTAGÉ).
     pub fn registre_en_service(&self) -> bool {
         self.registre.get().is_some_and(Option::is_some)
+    }
+
+    /// Notre emplacement au registre partagé, pris au besoin.
+    fn emplacement(&self) -> Option<(&RegistreAppend, Option<usize>)> {
+        let reg = self.registre(&mut self.inner.lock())?;
+        let i = self.emplacement_registre.load(Ordering::Acquire);
+        Some((reg, (i != usize::MAX).then_some(i)))
+    }
+
+    /// Ce que tous les écrivains ont publié : (génération, fin).
+    pub(crate) fn publie(&self) -> Option<(u64, u64)> {
+        let (reg, _) = self.emplacement()?;
+        let generation = reg.generation().load(Ordering::Acquire);
+        Some((generation, reg.fin_publiee().load(Ordering::Acquire)))
+    }
+
+    /// Un autre écrivain vivant a-t-il fini son rejeu ? Voir
+    /// [`RegistreAppend::un_autre_a_rejoue`].
+    pub(crate) fn un_autre_a_rejoue(&self) -> bool {
+        self.emplacement()
+            .is_some_and(|(reg, moi)| reg.un_autre_a_rejoue(moi))
+    }
+
+    pub(crate) fn annoncer_rejoue(&self) {
+        if let Some((reg, Some(moi))) = self.emplacement() {
+            reg.annoncer_rejoue(moi);
+        }
     }
 
     /// Reprises du CAS de réservation (contention entre écrivains). Coût : quelques
@@ -3593,6 +3625,9 @@ impl WalWriter {
                 let publiee = reg.fin_publiee().load(Ordering::Acquire);
                 if publiee == position {
                     reg.publier_la_fin(fin);
+                    if let Some(curseur) = self.curseur.get() {
+                        curseur.passer_les_notres(position, fin);
+                    }
                 } else {
                     chaine_intacte = false;
                     // ── DEVANCÉ OU DOUBLÉ ? (MP-1, 2026-11-07) ────────────────
@@ -4857,6 +4892,14 @@ impl WalWriter {
         }))
     }
 
+    /// Branche le suivi des pairs, une fois, à l'ouverture.
+    pub(crate) fn brancher_curseur(
+        &self,
+        curseur: std::sync::Arc<crate::suivi_lecteur::CurseurWal>,
+    ) {
+        let _ = self.curseur.set(curseur);
+    }
+
     /// Path of the WAL file.
     pub fn path(&self) -> &Path {
         &self.path
@@ -5113,6 +5156,10 @@ pub fn plus_ancienne_declaration_en_vol(
             // Un marqueur d'écriture HORS transaction (`tx == SYSTEM`) n'est pas
             // une transaction en vol.
             WalPayload::TxProprieteAvant { tx, .. }
+            | WalPayload::TxPairPropriete { tx, .. }
+            | WalPayload::TxPairEtiquettes { tx, .. }
+            | WalPayload::TxPairSuppression { tx, .. }
+            | WalPayload::TxPairDebut { tx, .. }
                 if tx != obrain_common::types::TransactionId::SYSTEM.0 =>
             {
                 en_vol

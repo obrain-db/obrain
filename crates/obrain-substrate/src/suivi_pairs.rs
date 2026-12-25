@@ -1,0 +1,277 @@
+//! ── CE QUE LES AUTRES PROCESSUS N'ONT PAS VALIDÉ (obrain#648) ───────────────
+//!
+//! Un écrivain partagé écrit en place, dans des zones que ses pairs et les lecteurs
+//! projettent aussi. Avant de changer une entité qu'il n'a pas créée, il déclare au
+//! WAL ce qu'elle était (`TxPairPropriete`, `TxPairEtiquettes`, `TxPairSuppression`).
+//! Ce module lit ces déclarations et les inscrit au registre des attentes
+//! ([`crate::attente`]) : la vue d'une session cache alors les écritures des pairs
+//! comme celles des autres sessions ([`crate::vue_validee`]).
+//!
+//! ## Pourquoi c'est exact
+//!
+//! C'est l'ordre de `suivi_lecteur` : l'écrivain publie sa déclaration PUIS écrit la
+//! zone, le lecteur lit la zone PUIS le WAL. S'il a pu voir l'écriture, il lit la
+//! déclaration avant de rendre quoi que ce soit.
+//!
+//! ## Une transaction dont le processus est mort
+//!
+//! `TxPairDebut` dit quel processus tient la transaction. S'il meurt, elle reste
+//! inscrite, donc cachée, jusqu'à ce qu'un écrivain la défasse : à son
+//! ouverture ou à son checkpoint (`SubstrateStore::annuler_proprietes_en_vol`).
+//!
+//! ## Ce que ça ne couvre pas
+//!
+//! Deux processus qui écrivent la MÊME propriété en même temps : rien n'arbitre entre
+//! eux, l'annulation de l'un peut effacer ce que l'autre a validé.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use obrain_common::types::{EdgeId, NodeId, PropertyKey, TransactionId};
+use obrain_common::utils::hash::FxHashMap;
+use parking_lot::Mutex;
+
+use crate::attente::Origine;
+use crate::store::{EntityKind, SubstrateStore};
+use crate::suivi_lecteur::CurseurWal;
+use crate::wal::WalPayload;
+
+/// Un nœud écrit : une clé, ou tout (`None`).
+pub(crate) type Ecrit = (NodeId, Option<PropertyKey>);
+
+/// Ce qu'il faut savoir d'une transaction d'un pair jusqu'à sa clôture.
+#[derive(Default)]
+struct Ouverte {
+    /// Le processus qui la tient.
+    auteur: Option<u64>,
+    /// Les index d'égalité bâtis ici sont à compléter.
+    ecrits: Vec<Ecrit>,
+    /// Relations qu'elle crée ou supprime, à reprendre dans les chaînes entrantes d'ici.
+    aretes: Vec<EdgeId>,
+}
+
+pub(crate) struct SuiviPairs {
+    curseur: Arc<CurseurWal>,
+    seul: Mutex<()>,
+    /// Un lecteur tait déjà les créations en attente (`suivi_lecteur`).
+    creations: bool,
+    ouvertes: Mutex<FxHashMap<u64, Ouverte>>,
+    /// Un pair a changé des nœuds ou des relations depuis que les compteurs de ce
+    /// processus ont été faits : l'instant où sa dernière trame a été lue.
+    derange: Mutex<Option<Instant>>,
+}
+
+/// Hors transaction, la trame précède l'écriture de la zone sans que rien n'annonce la
+/// fin : un décompte attend que la dernière lue soit posée.
+const POSE: Duration = Duration::from_millis(20);
+
+impl SuiviPairs {
+    pub(crate) fn nouveau(wal: PathBuf, borne: &std::path::Path, creations: bool) -> Self {
+        Self {
+            curseur: Arc::new(CurseurWal::nouveau(wal, borne)),
+            seul: Mutex::new(()),
+            creations,
+            ouvertes: Mutex::default(),
+            // Des pairs ont pu écrire pendant l'ouverture.
+            derange: Mutex::new(Some(Instant::now())),
+        }
+    }
+
+    pub(crate) fn curseur(&self) -> Arc<CurseurWal> {
+        Arc::clone(&self.curseur)
+    }
+
+    pub(crate) fn comptes_a_jour(&self) -> bool {
+        self.derange.lock().is_none()
+    }
+
+    pub(crate) fn comptes_perimes(&self) {
+        *self.derange.lock() = Some(Instant::now());
+    }
+
+    /// Les compteurs viennent d'être faits et personne d'autre n'écrivait.
+    pub(crate) fn comptes_faits(&self) {
+        *self.derange.lock() = None;
+    }
+
+    /// À appeler avant de recompter : ce qui arrive pendant le décompte le périme.
+    /// `false` : trop tôt.
+    pub(crate) fn recompter_commence(&self) -> bool {
+        let mut derange = self.derange.lock();
+        let pret = derange.is_none_or(|quand| quand.elapsed() >= POSE);
+        if pret {
+            *derange = None;
+        }
+        pret
+    }
+
+    /// Voir [`CurseurWal::segment_neuf`].
+    pub(crate) fn segment_neuf(&self) {
+        self.curseur.segment_neuf();
+    }
+
+    /// Le processus qui tenait cette transaction est-il mort ?
+    pub(crate) fn orpheline(&self, tx: u64) -> bool {
+        let auteur = self.ouvertes.lock().get(&tx).and_then(|o| o.auteur);
+        auteur.is_some_and(crate::borne_allocation::processus_mort)
+    }
+
+    #[inline]
+    pub(crate) fn a_jour(&self) -> bool {
+        self.curseur.a_jour()
+    }
+
+    #[cold]
+    pub(crate) fn lire(&self, store: &SubstrateStore) {
+        let _seul = self.seul.lock();
+        let Some(suite) = self.curseur.lire() else {
+            return;
+        };
+        if suite.neuf {
+            store.attentes().clore_les_pairs(store);
+            self.ouvertes.lock().clear();
+            // Ce que portait la fin de l'ancien segment n'a peut-être pas été lu.
+            store.oublier_les_index_batis();
+            self.comptes_perimes();
+        }
+        for trame in suite.lecteur.iter_from(0) {
+            let Ok((rec, _, _)) = trame else { break };
+            self.appliquer(store, rec.payload);
+        }
+        self.curseur.avancer(suite.generation, suite.fin);
+    }
+
+    fn appliquer(&self, store: &SubstrateStore, trame: WalPayload) {
+        use Origine::Pair;
+        let attentes = store.attentes();
+        // Nos propres trames, tant que notre transaction est ouverte. Close, elle a
+        // toutes les siennes dans la même lecture : elle entre et sort aussitôt.
+        let a_nous = |tx: u64| attentes.lire().d_ici(tx);
+        let noter = |tx: u64, quoi: &dyn Fn(&mut Ouverte)| {
+            quoi(self.ouvertes.lock().entry(tx).or_default());
+        };
+        match &trame {
+            WalPayload::NodeInsert { .. }
+            | WalPayload::NodeInsertV3 { .. }
+            | WalPayload::NodeUpdate { .. }
+            | WalPayload::NodeUpdateV3 { .. }
+            | WalPayload::NodeDelete { .. }
+            | WalPayload::EdgeInsert { .. }
+            | WalPayload::EdgeUpdate { .. }
+            | WalPayload::EdgeDelete { .. } => self.comptes_perimes(),
+            WalPayload::TxPairDebut { tx, auteur } => {
+                noter(*tx, &|o| o.auteur = Some(*auteur));
+            }
+            WalPayload::TxCommit { tx } | WalPayload::TxAnnulee { tx } => {
+                let close = self.ouvertes.lock().remove(tx).unwrap_or_default();
+                // Une entrée en trop est sans effet : les candidats sont revérifiés.
+                store.apprendre_les_valeurs(&close.ecrits);
+                store.reprendre_les_tetes(&close.aretes);
+            }
+            // Un lecteur les suit déjà.
+            WalPayload::TxAreteEnAttente { tx, edge_id: id } if self.creations && !a_nous(*tx) => {
+                noter(*tx, &|o| o.aretes.push(EdgeId(*id)));
+            }
+            WalPayload::TxPairSuppression {
+                tx,
+                entity_kind,
+                id,
+            } if !a_nous(*tx) => {
+                // Annulée, l'entité revient, sans avoir été vue des index d'ici.
+                if *entity_kind == EntityKind::Edge as u8 {
+                    noter(*tx, &|o| o.aretes.push(EdgeId(*id)));
+                } else {
+                    noter(*tx, &|o| o.ecrits.push((NodeId(*id), None)));
+                }
+            }
+            WalPayload::TxNoeudEnAttente { tx, node_id } if !a_nous(*tx) => {
+                let id = NodeId(u64::from(*node_id));
+                noter(*tx, &|o| o.ecrits.push((id, None)));
+            }
+            WalPayload::TxPairPropriete {
+                tx,
+                entity_kind,
+                id,
+                key,
+                ..
+            }
+            | WalPayload::TxProprieteAvant {
+                tx,
+                entity_kind,
+                id,
+                key,
+                ..
+            } if *entity_kind == EntityKind::Node as u8 && !a_nous(*tx) => {
+                let ecrit = (NodeId(*id), Some(PropertyKey::new(key.as_str())));
+                if *tx == TransactionId::SYSTEM.0 {
+                    store.apprendre_les_valeurs(&[ecrit]);
+                } else {
+                    noter(*tx, &|o| o.ecrits.push(ecrit.clone()));
+                }
+            }
+            _ => {}
+        }
+        match trame {
+            WalPayload::TxNoeudEnAttente { tx, node_id } if self.creations && !a_nous(tx) => {
+                attentes.noeud_cree(Pair, tx, NodeId(u64::from(node_id)));
+            }
+            WalPayload::TxAreteEnAttente { tx, edge_id } if self.creations && !a_nous(tx) => {
+                attentes.arete_creee(Pair, tx, EdgeId(edge_id));
+            }
+            WalPayload::TxPairPropriete {
+                tx,
+                entity_kind,
+                id,
+                key,
+                ..
+            } if tx == TransactionId::SYSTEM.0 => {
+                store.relire_hors_transaction(entity_kind, id, &PropertyKey::new(key.as_str()));
+            }
+            WalPayload::TxPairPropriete {
+                tx,
+                entity_kind,
+                id,
+                key,
+                avant,
+                ..
+            } if !a_nous(tx) => {
+                let cle = PropertyKey::new(key.as_str());
+                let avant = || SubstrateStore::valeur_declaree(avant.as_deref(), tx, &key);
+                if entity_kind == EntityKind::Node as u8 {
+                    attentes.propriete_noeud(Pair, tx, NodeId(id), &cle, avant);
+                } else {
+                    attentes.propriete_arete(Pair, tx, EdgeId(id), &cle, avant);
+                }
+            }
+            WalPayload::TxPairEtiquettes {
+                tx, node_id, avant, ..
+            } if !a_nous(tx) => {
+                attentes.etiquettes(Pair, tx, NodeId(u64::from(node_id)), || {
+                    store.etiquettes_du_masque(avant)
+                });
+            }
+            WalPayload::TxPairSuppression {
+                tx,
+                entity_kind,
+                id,
+                ..
+            } if !a_nous(tx) => {
+                if entity_kind == EntityKind::Node as u8 {
+                    let id = NodeId(id);
+                    attentes.noeud_supprime(Pair, tx, id, || store.noeud_meme_supprime(id));
+                } else {
+                    let id = EdgeId(id);
+                    attentes.arete_supprimee(Pair, tx, id, || store.arete_meme_supprimee(id));
+                }
+            }
+            WalPayload::TxCommit { tx } if attentes.d_un_pair(tx) => {
+                attentes.clore(tx, true, store);
+            }
+            WalPayload::TxAnnulee { tx } if attentes.d_un_pair(tx) => {
+                attentes.clore(tx, false, store);
+            }
+            _ => {}
+        }
+    }
+}

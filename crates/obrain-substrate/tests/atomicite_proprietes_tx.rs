@@ -22,7 +22,7 @@
 
 use std::path::{Path, PathBuf};
 
-use obrain_common::types::{NodeId, PropertyKey, TransactionId, Value};
+use obrain_common::types::{EpochId, NodeId, PropertyKey, TransactionId, Value};
 use obrain_core::graph::{GraphStore as _, GraphStoreMut as _};
 use obrain_substrate::SubstrateStore;
 use obrain_substrate::checkpoint::CheckpointOutcome;
@@ -142,26 +142,42 @@ fn un_scellement_echoue_ne_laisse_pas_la_restauration_ecraser_une_ecriture_poste
     );
 }
 
-/// Point 3. Un écrivain PARTAGÉ qui fait un `SET` transactionnel ne déclare pas
-/// de valeur d'avant : le checkpoint (élu, d'un pair ou de lui-même) n'est pas
-/// différé par une transaction que personne ne restaurera (seule une ouverture
-/// exclusive restaure et clôt).
+/// Point 3. Un écrivain PARTAGÉ qui fait un `SET` transactionnel le déclare à ses
+/// pairs (obrain#648), sans la trame que tout écrivain qui s'ouvre restaure. Le
+/// checkpoint attend la clôture de sa transaction, comme pour une création : la
+/// tronquer ferait lire sa valeur avant validation. Si son processus meurt, un pair
+/// la défait et passe (`obrain-engine/tests/isolation_pairs_648.rs`).
 #[test]
-fn une_tx_d_ecriture_partagee_ne_bloque_pas_le_checkpoint() {
-    let td = tempfile::tempdir().unwrap();
-    let (dir, n) = amorce(&td);
-    let s = SubstrateStore::open_shared_write(&dir).expect("open_shared_write");
-    s.set_node_property_versioned(n, "k", Value::from("tx"), TransactionId::new(TX));
-    assert_eq!(
-        declarations(&dir),
-        vec![],
-        "un écrivain partagé a déclaré une valeur d'avant"
-    );
-    let issue = s.checkpoint_elu().expect("checkpoint élu");
-    assert!(
-        issue.fait(),
-        "le checkpoint est bloqué par une transaction d'écriture partagée : {issue:?}"
-    );
+fn une_tx_d_ecriture_partagee_ne_retient_le_checkpoint_que_le_temps_de_sa_vie() {
+    for valider in [true, false] {
+        let td = tempfile::tempdir().unwrap();
+        let (dir, n) = amorce(&td);
+        let s = SubstrateStore::open_shared_write(&dir).expect("open_shared_write");
+        let tx = TransactionId::new(TX);
+        s.set_node_property_versioned(n, "k", Value::from("tx"), tx);
+        assert_eq!(
+            declarations(&dir),
+            vec![],
+            "un écrivain partagé a déclaré une valeur d'avant à restaurer"
+        );
+        let issue = s.checkpoint_elu().expect("checkpoint élu");
+        assert!(
+            matches!(issue, CheckpointOutcome::Differe { tx: TX, .. }),
+            "{issue:?}"
+        );
+        if valider {
+            s.seal_commit(tx).expect("sceller");
+            s.finalize_version_epochs(tx, EpochId::new(1));
+        } else {
+            s.discard_uncommitted_versions(tx);
+            assert_eq!(lire(&s, n).as_deref(), Some("v0"));
+        }
+        let issue = s.checkpoint_elu().expect("checkpoint élu");
+        assert!(
+            issue.fait(),
+            "transaction close, validée {valider} : {issue:?}"
+        );
+    }
 }
 
 /// Point 5. Borne MP-8 exacte, scellée par commit.
