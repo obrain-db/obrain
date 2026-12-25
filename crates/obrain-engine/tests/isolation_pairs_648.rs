@@ -61,16 +61,18 @@ fn matrice() {
                 &lire(&a.session()),
                 &apres,
             );
-            egales(
-                &c("puis validée, lecteur"),
-                &lire(&lecteur.session()),
-                &apres,
-            );
-            egales(
-                &c("puis validée, lecteur tardif"),
-                &lire(&tard.session()),
-                &apres,
-            );
+            for (qui, db) in [
+                ("lecteur", &lecteur),
+                ("lecteur tardif", &tard),
+                ("pair", &pair),
+                ("pair tardif", &pair_tard),
+            ] {
+                egales(
+                    &c(&format!("puis validée, {qui}")),
+                    &lire(&db.session()),
+                    &apres,
+                );
+            }
         } else {
             s.rollback().unwrap();
             for (qui, db) in [
@@ -329,5 +331,47 @@ fn un_processus_tue_ne_laisse_rien() {
             c("dernier SET perdu")
         );
         assert_eq!(lu.first(), avant.first(), "{}", c("rouverte"));
+    }
+}
+
+/// Un pair agrandit la zone de propriétés : ce qu'il a posé au-delà de ce qu'un lecteur en
+/// avait projeté se lit, sur une relation comme sur un nœud (obrain#664).
+#[test]
+fn une_zone_agrandie_par_un_pair_se_lit() {
+    for (ecrit, lit) in [
+        (
+            "MATCH (:N)-[r:R]->(:N) SET r.q = $q",
+            "MATCH (:N)-[r:R]->(:N) RETURN count(r.q)",
+        ),
+        (
+            "MATCH (:N)-[r:R]->(:N) SET r.q = $q",
+            "MATCH (:N)-[r:R]->(:N) WHERE properties(r).q IS NOT NULL RETURN count(r)",
+        ),
+        ("MATCH (n:N) SET n.q = $q", "MATCH (n:N) RETURN count(n.q)"),
+    ] {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("b");
+        let db = ObrainDB::open_substrate(&chemin).unwrap();
+        db.session()
+            .execute_cypher(
+                "MERGE (c:N {k: 0}) WITH c UNWIND range(1, 6000) AS i CREATE (:N {k: i})-[:R {q: 0, p: i}]->(c)",
+            )
+            .unwrap();
+        db.close().unwrap();
+        drop(db);
+        let a = ObrainDB::open_shared_write(&chemin).unwrap();
+        let lecteur = ObrainDB::open_read_only(&chemin).unwrap();
+        let pair = ObrainDB::open_shared_write(&chemin).unwrap();
+        for tour in 0..4 {
+            let q = "x".repeat(240 + tour);
+            a.session()
+                .execute_cypher(&ecrit.replace("$q", &format!("'{q}'")))
+                .unwrap();
+            for (qui, db) in [("lecteur", &lecteur), ("pair", &pair)] {
+                let lu = db.session().execute_cypher(lit).unwrap().rows;
+                let attendu = if ecrit.contains("[r:R]") { 6000 } else { 6001 };
+                assert_eq!(lu, [[Value::Int64(attendu)]], "{qui}, tour {tour} : {lit}");
+            }
+        }
     }
 }

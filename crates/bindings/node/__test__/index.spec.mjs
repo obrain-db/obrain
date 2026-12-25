@@ -1204,6 +1204,72 @@ describe('admin operations', () => {
     }
   })
 
+  it('bulkImport keeps parallel edge identities after reopening for ordinary writes', () => {
+    const { path, cleanup } = tempStore()
+    const original = [
+      [1, 1, 2, 'LINK'],
+      [2, 1, 2, 'LINK'],
+      [3, 2, 1, 'LINK'],
+      [4, 1, 2, 'OTHER'],
+    ]
+    function assertGraph(db, nodes, expected) {
+      expect(db.nodeCount()).toBe(nodes.length)
+      expect(db.edgeCount()).toBe(expected.length)
+      for (const [id, label] of nodes) {
+        const node = db.getNode(id)
+        expect(node).not.toBeNull()
+        expect([node.id, ...node.labels]).toEqual([id, label])
+      }
+      for (const [id, source, target, type] of expected) {
+        const edge = db.getEdge(id)
+        expect(edge).not.toBeNull()
+        expect([edge.id, edge.sourceId, edge.targetId, edge.edgeType])
+          .toEqual([id, source, target, type])
+      }
+    }
+    const nodes = [[1, 'First'], [2, 'Second']]
+    let addedNode, addedEdge
+    try {
+      const writer = ObrainDB.create(path)
+      try {
+        expect(writer.bulkImport(['First', 'Second'], [1, 1, 2, 1],
+          [2, 2, 1, 2], ['LINK', 'LINK', 'LINK', 'OTHER'])).toEqual([2, 4])
+        assertGraph(writer, nodes, original)
+        writer.checkpoint()
+      } finally {
+        writer.close()
+      }
+      const reader = ObrainDB.open(path)
+      try {
+        assertGraph(reader, nodes, original)
+      } finally {
+        reader.close()
+      }
+      const reopened = ObrainDB.openWrite(path)
+      try {
+        assertGraph(reopened, nodes, original)
+        addedNode = reopened.createNode(['Third']).id
+        expect(addedNode).toBeGreaterThan(2)
+        addedEdge = reopened.createEdge(2, addedNode, 'NEXT').id
+        expect(addedEdge).toBeGreaterThan(4)
+        assertGraph(reopened, [...nodes, [addedNode, 'Third']],
+          [...original, [addedEdge, 2, addedNode, 'NEXT']])
+        reopened.checkpoint()
+      } finally {
+        reopened.close()
+      }
+      const finalReader = ObrainDB.open(path)
+      try {
+        assertGraph(finalReader, [...nodes, [addedNode, 'Third']],
+          [...original, [addedEdge, 2, addedNode, 'NEXT']])
+      } finally {
+        finalReader.close()
+      }
+    } finally {
+      cleanup()
+    }
+  })
+
   it('should return node and edge counts', () => {
     const { db } = seedDb()
     expect(db.nodeCount()).toBeGreaterThan(0)

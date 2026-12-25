@@ -4157,6 +4157,30 @@ impl Writer {
             .rafraichir()
     }
 
+    /// Combien de nœuds sous `borne` la zone projetée couvre, reprojetée au besoin.
+    pub(crate) fn noeuds_projetes(&self, borne: u64) -> u64 {
+        let couverts = || {
+            self.with_node_zone_read(|zf| Ok((zf.as_slice().len() / NodeRecord::SIZE) as u64))
+                .unwrap_or(0)
+        };
+        if couverts() < borne {
+            let _ = self.rafraichir_zone_noeuds();
+        }
+        borne.min(couverts())
+    }
+
+    /// Pendant de [`Self::noeuds_projetes`] pour les arêtes.
+    pub(crate) fn aretes_projetees(&self, borne: u64) -> u64 {
+        let couvertes = || {
+            self.with_edge_zone_read(|zf| Ok((zf.as_slice().len() / EdgeRecord::SIZE) as u64))
+                .unwrap_or(0)
+        };
+        if couvertes() < borne {
+            let _ = self.rafraichir_zone_aretes();
+        }
+        borne.min(couvertes())
+    }
+
     /// Pendant de [`Self::rafraichir_zone_noeuds`] pour la zone d'ARÊTES.
     pub(crate) fn rafraichir_zone_aretes(&self) -> SubstrateResult<bool> {
         // La zone arêtes est ouverte à la construction du Writer : pas de repli

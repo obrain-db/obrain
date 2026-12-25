@@ -26,6 +26,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use obrain_common::types::{EdgeId, NodeId, PropertyKey, TransactionId};
@@ -33,6 +34,7 @@ use obrain_common::utils::hash::FxHashMap;
 use parking_lot::Mutex;
 
 use crate::attente::Origine;
+use crate::registres_partages::Espace;
 use crate::store::{EntityKind, SubstrateStore};
 use crate::suivi_lecteur::CurseurWal;
 use crate::wal::WalPayload;
@@ -60,6 +62,11 @@ pub(crate) struct SuiviPairs {
     /// Un pair a changé des nœuds ou des relations depuis que les compteurs de ce
     /// processus ont été faits : l'instant où sa dernière trame a été lue.
     derange: Mutex<Option<Instant>>,
+    /// Un pair a changé des relations depuis notre ouverture : les colonnes de degrés
+    /// d'ici ne connaissent ni ses écritures ni les types qu'il a créés (obrain#657).
+    degres_incertains: AtomicBool,
+    /// Où finissait le WAL à notre ouverture. Ce qui précède est dans les colonnes.
+    fin_a_l_ouverture: u64,
 }
 
 /// Hors transaction, la trame précède l'écriture de la zone sans que rien n'annonce la
@@ -68,8 +75,11 @@ const POSE: Duration = Duration::from_millis(20);
 
 impl SuiviPairs {
     pub(crate) fn nouveau(wal: PathBuf, borne: &std::path::Path, creations: bool) -> Self {
+        let curseur = CurseurWal::nouveau(wal, borne);
         Self {
-            curseur: Arc::new(CurseurWal::nouveau(wal, borne)),
+            degres_incertains: AtomicBool::new(false),
+            fin_a_l_ouverture: curseur.fin_publiee().unwrap_or(0),
+            curseur: Arc::new(curseur),
             seul: Mutex::new(()),
             creations,
             ouvertes: Mutex::default(),
@@ -84,6 +94,11 @@ impl SuiviPairs {
 
     pub(crate) fn comptes_a_jour(&self) -> bool {
         self.derange.lock().is_none()
+    }
+
+    #[inline]
+    pub(crate) fn degres_incertains(&self) -> bool {
+        self.degres_incertains.load(Ordering::Acquire)
     }
 
     pub(crate) fn comptes_perimes(&self) {
@@ -104,6 +119,11 @@ impl SuiviPairs {
             *derange = None;
         }
         pret
+    }
+
+    /// La fin du WAL, tous écrivains compris.
+    pub(crate) fn fin_publiee(&self) -> Option<u64> {
+        self.curseur.fin_publiee()
     }
 
     /// Voir [`CurseurWal::segment_neuf`].
@@ -133,10 +153,28 @@ impl SuiviPairs {
             self.ouvertes.lock().clear();
             // Ce que portait la fin de l'ancien segment n'a peut-être pas été lu.
             store.oublier_les_index_batis();
+            self.degres_incertains.store(true, Ordering::Release);
+            if self.creations {
+                store.apprendre_tous_les_noms();
+            }
             self.comptes_perimes();
         }
+        // Avant les trames : leur application lit des nœuds et des relations. Et un index
+        // se bâtit en parcourant la zone de propriétés telle que projetée.
+        store.reprojeter_si_zone_agrandie();
+        if self.creations {
+            store.suivre_les_bornes();
+        }
+        let nouvelle = suite.neuf || suite.fin > self.fin_a_l_ouverture;
         for trame in suite.lecteur.iter_from(0) {
             let Ok((rec, _, _)) = trame else { break };
+            if nouvelle
+                && let WalPayload::EdgeInsert { .. }
+                | WalPayload::EdgeUpdate { .. }
+                | WalPayload::EdgeDelete { .. } = &rec.payload
+            {
+                self.degres_incertains.store(true, Ordering::Release);
+            }
             self.appliquer(store, rec.payload);
         }
         self.curseur.avancer(suite.generation, suite.fin);
@@ -160,6 +198,15 @@ impl SuiviPairs {
             | WalPayload::EdgeInsert { .. }
             | WalPayload::EdgeUpdate { .. }
             | WalPayload::EdgeDelete { .. } => self.comptes_perimes(),
+            WalPayload::LabelIntern { label_id, name } if self.creations => {
+                store.apprendre_un_nom(Espace::Labels, *label_id, name.clone());
+            }
+            WalPayload::EdgeTypeIntern { type_id, name } if self.creations => {
+                store.apprendre_un_nom(Espace::Types, *type_id, name.clone());
+            }
+            WalPayload::KeyIntern { key_id, name } if self.creations => {
+                store.apprendre_un_nom(Espace::Cles, *key_id, name.clone());
+            }
             WalPayload::TxPairDebut { tx, auteur } => {
                 noter(*tx, &|o| o.auteur = Some(*auteur));
             }

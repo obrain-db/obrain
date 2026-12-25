@@ -1339,6 +1339,10 @@ pub(crate) fn point_de_reprise(_nom: &str) {}
 /// plus rien (612 nœuds écrits, 256 rendus).
 struct Filigrane<A> {
     valeur: A,
+    /// Chez un écrivain partagé, jusqu'où ses pairs ont écrit (obrain#657). À part de
+    /// `valeur`, qui est aussi le compteur d'allocation de ce processus : l'avancer
+    /// jusque-là le ferait servir dans le bloc d'un autre.
+    pairs: AtomicU64,
     /// Présent chez un lecteur seulement.
     lecteur: Option<Arc<Writer>>,
 }
@@ -1347,6 +1351,7 @@ impl<A> Filigrane<A> {
     fn neuf(valeur: A, writer: &Arc<Writer>) -> Self {
         Self {
             valeur,
+            pairs: AtomicU64::new(0),
             lecteur: writer.suivi().is_some().then(|| Arc::clone(writer)),
         }
     }
@@ -1361,6 +1366,13 @@ impl Filigrane<AtomicU32> {
             self.valeur
                 .fetch_max(u32::try_from(b).unwrap_or(u32::MAX), Ordering::AcqRel);
         }
+        let pairs = u32::try_from(self.pairs.load(ordre)).unwrap_or(u32::MAX);
+        self.a_servir(ordre).max(pairs)
+    }
+
+    /// Le prochain emplacement que CE processus servira.
+    #[inline]
+    fn a_servir(&self, ordre: Ordering) -> u32 {
         self.valeur.load(ordre)
     }
 }
@@ -1373,6 +1385,12 @@ impl Filigrane<AtomicU64> {
         {
             self.valeur.fetch_max(b, Ordering::AcqRel);
         }
+        self.a_servir(ordre).max(self.pairs.load(ordre))
+    }
+
+    /// Le prochain emplacement que CE processus servira.
+    #[inline]
+    fn a_servir(&self, ordre: Ordering) -> u64 {
         self.valeur.load(ordre)
     }
 }
@@ -1440,6 +1458,14 @@ impl<T: ApprendNom> RegistreNoms<T> {
 
     fn write(&self) -> parking_lot::RwLockWriteGuard<'_, T> {
         self.registre.write()
+    }
+
+    /// Des noms qu'un pair a internés, pour un écrivain partagé (obrain#657).
+    fn apprendre_de(&self, noms: impl IntoIterator<Item = (u16, String)>) {
+        let mut registre = self.registre.write();
+        for (indice, nom) in noms {
+            registre.apprendre(indice, &nom);
+        }
     }
 
     fn partager(&self) -> Arc<RwLock<T>> {
@@ -8872,26 +8898,83 @@ impl SubstrateStore {
     /// Un pair a écrit ces nœuds, une clé ou toutes (`None`) : un index bâti ici ne
     /// connaît que ce que ce processus a écrit depuis.
     pub(crate) fn apprendre_les_valeurs(&self, ecrits: &[crate::suivi_pairs::Ecrit]) {
-        if self.property_indexes.is_empty() {
+        if self.property_indexes.is_empty()
+            && self.trigrammes_construits.is_empty()
+            && self.trigrammes_notes.is_empty()
+        {
             return;
         }
+        let apprendre = |id: NodeId, cle: &PropertyKey, valeur: &Value| {
+            if self.property_indexes.contains_key(cle) {
+                self.prop_index_insert(cle, valeur, id);
+            }
+            self.noter_trigrammes(cle.as_str(), id.0 as u32, valeur);
+        };
         for (id, cle) in ecrits {
             if let Some(cle) = cle {
-                if self.property_indexes.contains_key(cle)
-                    && let Some(valeur) = self.get_node_property(*id, cle)
-                {
-                    self.prop_index_insert(cle, &valeur, *id);
+                if let Some(valeur) = self.get_node_property(*id, cle) {
+                    apprendre(*id, cle, &valeur);
                 }
             } else if let Some(noeud) = self.get_node(*id) {
                 for (cle, valeur) in noeud.properties.iter() {
-                    self.prop_index_insert(cle, valeur, *id);
+                    apprendre(*id, cle, valeur);
                 }
             }
         }
     }
 
-    /// Les index d'égalité seront rebâtis à la prochaine recherche de leur clé.
+    /// Les balayages vont jusqu'où les pairs ont écrit (obrain#657).
+    pub(crate) fn suivre_les_bornes(&self) {
+        let Some(b) = &self.borne_allocation else {
+            return;
+        };
+        // Un bloc réservé peut courir en avant du fichier.
+        let noeuds = self.writer.noeuds_projetes(b.noeud());
+        let aretes = self.writer.aretes_projetees(b.arete());
+        self.next_node_id.pairs.fetch_max(noeuds, Ordering::AcqRel);
+        self.next_edge_id.pairs.fetch_max(aretes, Ordering::AcqRel);
+    }
+
+    /// Un pair a interné ce nom.
+    pub(crate) fn apprendre_un_nom(
+        &self,
+        espace: crate::registres_partages::Espace,
+        indice: u16,
+        nom: String,
+    ) {
+        use crate::registres_partages::Espace;
+        match espace {
+            Espace::Labels => self.labels.apprendre_de([(indice, nom)]),
+            Espace::Types => self.edge_types.apprendre_de([(indice, nom)]),
+            Espace::Cles => self.prop_keys.apprendre_de([(indice, nom)]),
+        }
+    }
+
+    /// Tous les noms que les écrivains partagent : un segment du WAL a été manqué.
+    pub(crate) fn apprendre_tous_les_noms(&self) {
+        use crate::registres_partages::Espace;
+        let Some(table) = &self.registres_partages else {
+            return;
+        };
+        let noms = |espace| {
+            (table.noms_indexes(espace).into_iter().enumerate())
+                .filter_map(|(i, nom)| Some((u16::try_from(i).ok()?, nom?.to_string())))
+        };
+        self.labels.apprendre_de(noms(Espace::Labels));
+        self.edge_types.apprendre_de(noms(Espace::Types));
+        self.prop_keys.apprendre_de(noms(Espace::Cles));
+    }
+
+    /// Les index d'égalité et de texte seront rebâtis à la prochaine recherche de leur
+    /// clé.
     pub(crate) fn oublier_les_index_batis(&self) {
+        if let Some(etat) = &self.trigrammes {
+            let mut etat = etat.write();
+            self.trigrammes_construits.clear();
+            self.trigrammes_fenetres.clear();
+            self.trigrammes_notes.clear();
+            *etat = crate::props_trigram_index::TrigrammesDeStore::new(etat.seuil());
+        }
         self.index_batis_depuis_v2.clear();
         self.index_ram_complets.clear();
         self.egalite_couverte.clear();
@@ -16428,7 +16511,9 @@ impl SubstrateStore {
     /// La fin du WAL, dans une numérotation qui ne recule pas quand il est tronqué.
     fn lsn_du_wal(&self) -> u64 {
         let wal = self.writer.wal();
-        wal.ancre() + wal.offset()
+        // Ce que les pairs ont publié : notre position n'avance que par nos écritures.
+        let publiee = (self.pairs.as_ref()).and_then(crate::suivi_pairs::SuiviPairs::fin_publiee);
+        wal.ancre() + wal.offset().max(publiee.unwrap_or(0))
     }
 
     /// La position, dans le segment présent, d'un LSN de [`Self::lsn_du_wal`]. `None` :
@@ -17081,11 +17166,20 @@ impl SubstrateStore {
         })
     }
 
+    /// Une lecture vient-elle de manquer une page qu'un autre processus a écrite ? La zone
+    /// est alors reprojetée, et la lecture à refaire. Les lectures par lot sautent une page
+    /// illisible : sans cela, la propriété passait pour absente (obrain#664).
+    pub(crate) fn lecture_a_refaire(&self) -> bool {
+        self.pairs.is_some()
+            && (self.props_zone.as_ref()).is_some_and(|z| z.read().a_manque_une_page())
+            && self.reprojeter_si_zone_agrandie()
+    }
+
     /// (2026-09-16) Un lecteur au long cours voit une référence « hors
     /// limites » quand un autre processus a agrandi la zone depuis sa
     /// projection : on reprojette (sous verrou d'écriture, seulement si la
     /// zone a vraiment grandi) et l'appelant réessaie UNE fois.
-    fn reprojeter_si_zone_agrandie(&self) -> bool {
+    pub(crate) fn reprojeter_si_zone_agrandie(&self) -> bool {
         let Some(l) = self.props_zone.as_ref() else {
             return false;
         };
@@ -17330,8 +17424,18 @@ impl SubstrateStore {
             Some(edge_rec.first_prop_off.to_u64())
         };
         let prop_key_id = self.prop_keys.read().lookup(key)?;
-        let pz = pz_lock.read();
-        let entry = match pz.get_latest_for_key_unite(tete_brute, prop_key_id) {
+        let mut pz = pz_lock.read();
+        let mut lue = pz.get_latest_for_key_unite(tete_brute, prop_key_id);
+        if lue.is_err() {
+            // Un autre processus a pu agrandir la zone depuis notre projection.
+            drop(pz);
+            let agrandie = self.reprojeter_si_zone_agrandie();
+            pz = pz_lock.read();
+            if agrandie {
+                lue = pz.get_latest_for_key_unite(tete_brute, prop_key_id);
+            }
+        }
+        let entry = match lue {
             Ok(Some(e)) => e,
             Ok(None) => return None,
             Err(err) => {
@@ -22358,7 +22462,7 @@ impl SubstrateStore {
                 // garantit que si un rechargement a sauté le miroir par-dessus un
                 // « trou » (un pair a avancé la borne), le CAS échoue et on relit
                 // — on ne sert jamais un slot hors du bloc courant.
-                let p = self.next_node_id.load(Ordering::Acquire) as u64;
+                let p = self.next_node_id.a_servir(Ordering::Acquire) as u64;
                 if p < self.fin_noeud.load(Ordering::Acquire) {
                     if self
                         .next_node_id
@@ -22390,7 +22494,7 @@ impl SubstrateStore {
     fn recharger_bloc_noeuds(&self, b: &crate::borne_allocation::BorneAllocation) {
         let _garde = self.verrou_rechargement_noeud.lock();
         // Un autre thread a pu recharger pendant qu'on attendait le verrou.
-        if u64::from(self.next_node_id.load(Ordering::Relaxed))
+        if u64::from(self.next_node_id.a_servir(Ordering::Relaxed))
             < self.fin_noeud.load(Ordering::Relaxed)
         {
             return;
@@ -22401,7 +22505,7 @@ impl SubstrateStore {
         // re-synchronise la borne sur le miroir (`fetch_max`, jamais en
         // arrière) : sans quoi elle rendrait un bloc qui chevauche des slots
         // déjà pris.
-        let miroir = u64::from(self.next_node_id.load(Ordering::Acquire));
+        let miroir = u64::from(self.next_node_id.a_servir(Ordering::Acquire));
         if miroir > b.noeud() {
             b.publier_filigrane_noeuds(miroir);
         }
@@ -22666,7 +22770,7 @@ impl SubstrateStore {
         let mut entry = ranges.placements.entry(community_id).or_insert(u32::MAX);
 
         loop {
-            let hw = self.next_node_id.load(Ordering::Acquire);
+            let hw = self.next_node_id.a_servir(Ordering::Acquire);
             let last_slot = *entry;
 
             // Fast path: extend in place.
@@ -22765,7 +22869,7 @@ impl SubstrateStore {
         // de compteur du chemin chaud (un CAS local), `fin_arete` borne le bloc.
         if let Some(b) = &self.borne_allocation {
             loop {
-                let p = self.next_edge_id.load(Ordering::Acquire);
+                let p = self.next_edge_id.a_servir(Ordering::Acquire);
                 if p < self.fin_arete.load(Ordering::Acquire) {
                     if self
                         .next_edge_id
@@ -22788,10 +22892,10 @@ impl SubstrateStore {
     /// plafond de saturation comme pour les nœuds (u32).
     fn recharger_bloc_aretes(&self, b: &crate::borne_allocation::BorneAllocation) {
         let _garde = self.verrou_rechargement_arete.lock();
-        if self.next_edge_id.load(Ordering::Relaxed) < self.fin_arete.load(Ordering::Relaxed) {
+        if self.next_edge_id.a_servir(Ordering::Relaxed) < self.fin_arete.load(Ordering::Relaxed) {
             return;
         }
-        let miroir = self.next_edge_id.load(Ordering::Acquire);
+        let miroir = self.next_edge_id.a_servir(Ordering::Acquire);
         if miroir > b.arete() {
             b.publier_filigrane_aretes(miroir);
         }
@@ -24777,6 +24881,8 @@ impl SubstrateStore {
     /// en parcourant l'adjacence (obrain#599).
     fn degres_incertains(&self) -> bool {
         self.writer.suivi().is_some_and(|s| s.degres_incertains())
+            || (self.pairs.as_ref())
+                .is_some_and(|p| self.ecriture_partagee && p.degres_incertains())
     }
 
     /// (jalon 3) Degre par marche de chaine, filtre par la portee tenant —
@@ -26540,6 +26646,8 @@ impl GraphStore for SubstrateStore {
             if self.trigrammes_refuses.contains_key(propriete) {
                 return None; // déjà refusé : la base était écrite pendant la lecture
             }
+            // Notées dès avant la lecture des valeurs, par ce processus et ses pairs.
+            self.trigrammes_notes.insert(propriete.to_string(), ());
             let ancre_avant = self.taille_wal();
             let Some(valeurs) = self.valeurs_texte_pour_index(propriete) else {
                 // La passe d'énumération a échoué : l'index serait bâti sur un
@@ -31334,11 +31442,11 @@ impl GraphStoreMut for SubstrateStore {
     // transaction annulée.
 
     fn peek_next_node_id(&self) -> u64 {
-        u64::from(self.next_node_id.load(Ordering::Relaxed))
+        u64::from(self.next_node_id.a_servir(Ordering::Relaxed))
     }
 
     fn peek_next_edge_id(&self) -> u64 {
-        self.next_edge_id.load(Ordering::Relaxed)
+        self.next_edge_id.a_servir(Ordering::Relaxed)
     }
 
     fn discard_entities_by_id(
