@@ -147,7 +147,9 @@ const OFF_ANCRE: usize = 256;
 //   · pid du détenteur (0 = libre) ;
 //   · heure de démarrage du détenteur (voir `wal_presence`) ;
 //   · début de la plage réservée EN COURS, plus un (0 = aucune) : la plage
-//     annoncée AVANT le CAS, effacée à la publication ou à toute sortie.
+//     annoncée AVANT le CAS, effacée à la publication ou à toute sortie ;
+//   · 1 quand le détenteur a fini de rejouer le WAL (0 : pas encore, ou binaire
+//     antérieur). Voir `un_autre_a_rejoue`.
 pub(crate) const OFF_EMPLACEMENTS: usize = 512;
 /// Nombre d'écrivains (`WalWriter`) identifiables à la fois dans un même registre.
 /// Un écrivain sans emplacement reste correct : il n'est simplement pas une preuve.
@@ -156,6 +158,7 @@ pub(crate) const TAILLE_EMPLACEMENT: usize = 32;
 pub(crate) const EMP_PID: usize = 0;
 pub(crate) const EMP_DEMARRAGE: usize = 8;
 const EMP_DEBUT_PLUS_UN: usize = 16;
+const EMP_REJOUE: usize = 24;
 
 /// Chemin du registre d'append d'un WAL.
 #[must_use]
@@ -402,6 +405,8 @@ impl RegistreAppend {
                 .compare_exchange(actuel, pid, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                self.mot_emplacement(i, EMP_REJOUE)
+                    .store(0, Ordering::Release);
                 self.mot_emplacement(i, EMP_DEBUT_PLUS_UN)
                     .store(0, Ordering::Release);
                 self.mot_emplacement(i, EMP_DEMARRAGE)
@@ -415,9 +420,30 @@ impl RegistreAppend {
     /// Libère l'emplacement `i` : l'annonce d'abord, le pid ensuite, pour qu'un
     /// lecteur ne voie jamais un détenteur sans plage (et inversement).
     pub(crate) fn liberer_emplacement(&self, i: usize) {
+        self.mot_emplacement(i, EMP_REJOUE)
+            .store(0, Ordering::Release);
         self.mot_emplacement(i, EMP_DEBUT_PLUS_UN)
             .store(0, Ordering::Release);
         self.mot_emplacement(i, EMP_PID).store(0, Ordering::Release);
+    }
+
+    /// L'écrivain `i` a rejoué le WAL, ou n'avait pas à le faire : à partir d'ici il
+    /// écrit dans les zones.
+    pub(crate) fn annoncer_rejoue(&self, i: usize) {
+        self.mot_emplacement(i, EMP_REJOUE)
+            .store(1, Ordering::Release);
+    }
+
+    /// Un écrivain VIVANT autre que `moi` a-t-il fini son rejeu ? Les zones, que tous
+    /// projettent, portent alors tout ce que le WAL décrit, et il y écrit.
+    pub(crate) fn un_autre_a_rejoue(&self, moi: Option<usize>) -> bool {
+        (0..NB_EMPLACEMENTS).filter(|i| Some(*i) != moi).any(|i| {
+            let lire = |champ| self.mot_emplacement(i, champ).load(Ordering::Acquire);
+            let pid = lire(EMP_PID);
+            pid != 0
+                && lire(EMP_REJOUE) == 1
+                && etat_processus(pid, lire(EMP_DEMARRAGE)) == EtatProcessus::Vivant
+        })
     }
 
     /// Annonce, avant le CAS, la plage que l'écrivain `i` s'apprête à réserver à

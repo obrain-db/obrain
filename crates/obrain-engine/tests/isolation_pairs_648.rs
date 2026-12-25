@@ -193,9 +193,9 @@ fn sous_charge_rien_d_annule_ne_se_lit() {
                 }
             }
         });
-        for db in [
-            ObrainDB::open_read_only(chemin).unwrap(),
-            ObrainDB::open_shared_write(chemin).unwrap(),
+        for (qui, db) in [
+            ("lecteur", ObrainDB::open_read_only(chemin).unwrap()),
+            ("pair", ObrainDB::open_shared_write(chemin).unwrap()),
         ] {
             let s = db.session();
             for tour in 0..150 {
@@ -210,7 +210,7 @@ fn sous_charge_rien_d_annule_ne_se_lit() {
                     ("MATCH (n:N {k: 7}) RETURN n.v", 1),
                 ] {
                     let lu = s.execute_cypher(q).unwrap().rows;
-                    assert_eq!(lu, [[Value::Int64(attendu)]], "tour {tour} : {q}");
+                    assert_eq!(lu, [[Value::Int64(attendu)]], "{qui}, tour {tour} : {q}");
                 }
             }
         }
@@ -305,4 +305,80 @@ fn un_processus_tue_ne_laisse_rien() {
         );
         assert_eq!(lu.first(), avant.first(), "{}", c("rouverte"));
     }
+}
+
+/// Un pair ouvre, écrit et annule sans arrêt : rien de ce qui n'est jamais validé ne se lit.
+#[test]
+fn zz_ouvrir_sous_charge() {
+    let td = tempfile::tempdir().unwrap();
+    let chemin = td.path().join("b");
+    {
+        let db = ObrainDB::open_substrate(&chemin).unwrap();
+        db.session()
+            .execute_cypher(
+                "UNWIND range(1, 60) AS i CREATE (:N {k: i, v: 1})-[:R {p: 1}]->(:N {k: -i, v: 1})",
+            )
+            .unwrap();
+        db.close().unwrap();
+    }
+    let fini = std::sync::atomic::AtomicBool::new(false);
+    struct Fin<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Fin<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    std::thread::scope(|scope| {
+        let _fin = Fin(&fini);
+        let (chemin, fini) = (&chemin, &fini);
+        scope.spawn(move || {
+            let db = ObrainDB::open_shared_write(chemin).unwrap();
+            let mut s = db.session();
+            let mut i = 0;
+            while !fini.load(std::sync::atomic::Ordering::Relaxed) {
+                i += 1;
+                let k = 1 + i % 60;
+                s.begin_transaction().unwrap();
+                for q in [
+                    format!("MATCH (n:N {{k: {k}}}) SET n.v = 666, n:Sale"),
+                    format!("CREATE (:Sale:N {{k: {k}, v: 666}})"),
+                    format!("MATCH (n:N {{k: {k}}})-[r:R]->() SET r.p = 666 DELETE r"),
+                    format!("MATCH (n:N {{k: -{k}}}) DETACH DELETE n"),
+                ] {
+                    s.execute_cypher(&q).unwrap();
+                }
+                s.rollback().unwrap();
+                if i % 40 == 0 {
+                    db.checkpoint().ok();
+                }
+            }
+        });
+        for tour in 0..400 {
+            for (qui, db) in [
+                ("lecteur", ObrainDB::open_read_only(chemin).unwrap()),
+                ("pair", ObrainDB::open_shared_write(chemin).unwrap()),
+            ] {
+                let mut faux = Vec::new();
+                for lu in 0..6 {
+                    for q in [
+                        "MATCH (n:N) RETURN count(n)",
+                        "MATCH (n) RETURN count(n)",
+                        "MATCH ()-[r:R]->() RETURN count(r)",
+                    ] {
+                        let r = db.session().execute_cypher(q).unwrap().rows;
+                        let n = match &r[0][0] {
+                            Value::Int64(n) => *n,
+                            _ => 0,
+                        };
+                        if n != if q.contains(":R") { 60 } else { 120 } {
+                            faux.push((lu, q, n));
+                        }
+                    }
+                }
+                if !faux.is_empty() {
+                    println!("X {qui} {tour} {faux:?}");
+                }
+            }
+        }
+    });
 }

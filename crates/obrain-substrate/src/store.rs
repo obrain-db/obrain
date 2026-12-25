@@ -11930,9 +11930,10 @@ impl SubstrateStore {
             // JAMAIS en lecture seule : une ouverture RO ne doit pas écrire un
             // octet dans la base — le verrou crée un fichier, ce que
             // `lecture_seule_kill9_blob_vecteur` vérifie à l'empreinte près.
-            if taille_wal > debut && !lecture_seule {
-                // Il y a quelque chose à rejouer : on sérialise avec les pairs
-                // qui rejouent la même base. Rien à rejouer => aucun verrou.
+            // Un écrivain partagé le prend même sans rien à rejouer : un pair qui
+            // rejoue, lui, ne doit pas le voir écrire (obrain#648).
+            if (taille_wal > debut || ecriture_partagee) && !lecture_seule {
+                // On sérialise avec les pairs qui rejouent la même base.
                 let racine = guard
                     .wal_path()
                     .parent()
@@ -11954,6 +11955,12 @@ impl SubstrateStore {
                     suivi.amorcer(a);
                     st
                 }),
+                // (obrain#648) Rejouer sous un écrivain vivant remet les zones qu'il
+                // projette dans un état PASSÉ, le temps de rattraper le présent : il
+                // chaîne alors ses relations sur ce passé, et en perd.
+                None if ecriture_partagee && store.writer.wal().un_autre_a_rejoue() => {
+                    Ok(crate::replay::ReplayStats::default())
+                }
                 None => crate::replay::replay_from(&guard, debut),
             };
             match rejeu {
@@ -12494,6 +12501,9 @@ impl SubstrateStore {
         }
         // Le verrou de rejeu couvre exactement « rejouer puis recompter » : il
         // tombe ici, une fois les compteurs confrontés aux zones.
+        if ecriture_partagee {
+            store.writer.wal().annoncer_rejoue();
+        }
         drop(verrou_rejeu);
 
         // ── (2026-09-12) LE STORE A-T-IL ENCORE DES ENREGISTREMENTS ? ──────
