@@ -3863,6 +3863,13 @@ impl WalWriter {
     // Registre d'append mmapé partagé (pièce 7) — la chaîne de réservation
     // -----------------------------------------------------------------------
 
+    /// Crée le registre d'append sans attendre le premier append : un lecteur
+    /// ouvert entre-temps le suit dès sa première lecture (obrain#599).
+    pub(crate) fn preparer_registre(&self) {
+        let mut guard = self.inner.lock();
+        let _ = self.registre(&mut guard);
+    }
+
     /// Le registre d'append de ce WAL, CRÉÉ à la première demande.
     ///
     /// ── POURQUOI PARESSEUSEMENT (et pourquoi ce n'est pas un `open` raté) ───
@@ -3870,7 +3877,8 @@ impl WalWriter {
     /// le créer à l'ouverture ferait apparaître `substrate.wal.reg` dans toute
     /// base — y compris celles qui n'auront jamais deux écrivains — et ferait
     /// payer une E/S à une ouverture que ce chantier laisse bit-identique. Le
-    /// registre n'apparaît donc qu'au PREMIER append partagé.
+    /// registre n'apparaît donc que chez un écrivain PARTAGÉ : à son ouverture
+    /// ([`Self::preparer_registre`]), ou à son premier append si elle a échoué.
     ///
     /// Il peut légitimement être IMPOSSIBLE à créer : `open_avec_ancre` accepte un
     /// WAL sur `/dev/full` (tests d'écriture courte), un quota disque peut faire
@@ -4932,6 +4940,12 @@ pub struct WalReader {
 }
 
 impl WalReader {
+    /// Lecteur sur des octets déjà lus : une plage qui commence à une frontière de
+    /// trame (suivi d'un lecteur, obrain#599).
+    pub(crate) fn depuis_octets(bytes: Vec<u8>) -> Self {
+        Self { bytes }
+    }
+
     /// Open and read the WAL file at `path`. Returns an empty reader if the
     /// file does not exist.
     pub fn open(path: impl AsRef<Path>) -> SubstrateResult<Self> {

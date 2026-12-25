@@ -115,7 +115,14 @@ pub struct Writer {
     /// processus : les écritures d'un pair restent captées par la taille du
     /// WAL. Voir `SubstrateStore::csr_cached`.
     structure_rev: std::sync::atomic::AtomicU64,
+    /// Lecture seule : suivi du WAL des écrivains partagés, qui dit quelles entités
+    /// visibles dans les zones ne sont pas validées (obrain#599). `None` pour un
+    /// écrivain : il ne paie rien.
+    suivi: Option<Arc<crate::suivi_lecteur::SuiviLecteur>>,
 }
+
+/// Enregistrements qu'un lecteur copie avant de demander s'ils sont validés.
+const BLOC_LECTEUR: usize = 64;
 
 /// Garde qui fait avancer `Writer::structure_rev` à la SORTIE de la fonction
 /// d'écriture (succès, retour anticipé ou erreur), donc après la mutation.
@@ -282,6 +289,21 @@ impl Writer {
             Arc::new(WalWriter::open(&wal_path, sync_mode, ancre_de_repli)?)
         };
         wal.coordination(coordination);
+        // Le registre d'append existe dès l'ouverture d'un écrivain partagé, pas à
+        // son premier append : un lecteur ouvert avant ce premier append doit
+        // pouvoir suivre ce qui se déclare (obrain#599). Avant la borne
+        // d'allocation, dont la publication annonce l'écrivain au lecteur.
+        if coordination == crate::wal_io::CoordinationAppend::OAppend {
+            wal.preparer_registre();
+        }
+        let suivi = (substrate.est_lecture_seule() && !substrate.is_memory()).then(|| {
+            Arc::new(crate::suivi_lecteur::SuiviLecteur::nouveau(
+                substrate.wal_path(),
+                substrate.zone_path(Zone::Nodes),
+                substrate.zone_path(Zone::Edges),
+                &crate::borne_allocation::BorneAllocation::chemin_pour(substrate.path()),
+            ))
+        });
         // Seul écrivain de la zone : verrou exclusif (ou mémoire). Voir
         // `crate::index_labels`, « Où il est INACTIF ».
         let index_labels_actif =
@@ -298,6 +320,7 @@ impl Writer {
             simplex_passes_cache: Mutex::new(None),
             index_labels: crate::index_labels::IndexLabels::new(index_labels_actif),
             structure_rev: std::sync::atomic::AtomicU64::new(0),
+            suivi,
         })
     }
 
@@ -965,6 +988,233 @@ impl Writer {
         })
     }
 
+    /// Lecture seule, fin d'ouverture : le rejeu a-t-il figé des nœuds ou des
+    /// arêtes en privé ? Le suivi en dépend (voir `SuiviLecteur::noter_gel`).
+    pub(crate) fn noter_gel(&self) {
+        if let Some(suivi) = &self.suivi {
+            let figee = |z: &ZoneFile| Ok(z.est_figee());
+            // Une zone illisible ici échouera de même à sa première lecture.
+            suivi.noter_gel(
+                self.with_node_zone_read(figee).unwrap_or(false)
+                    | self.with_edge_zone_read(figee).unwrap_or(false),
+            );
+        }
+    }
+
+    /// Un écrivain est arrivé après une ouverture qui avait rejoué le WAL en privé :
+    /// il a posé lui-même dans les zones ce que le rejeu y mettait. Elles lui sont
+    /// rendues, ensemble, avant toute lecture.
+    #[inline]
+    fn degeler_si_un_pair_ecrit(&self) {
+        if let Some(suivi) = &self.suivi
+            && suivi.a_degeler()
+        {
+            self.degeler(suivi);
+        }
+    }
+
+    #[cold]
+    fn degeler(&self, suivi: &crate::suivi_lecteur::SuiviLecteur) {
+        // `try_write` : occupée, la zone sera rendue à la lecture suivante ; ce qui
+        // s'est ajouté depuis reste tu jusque-là.
+        let Some(mut zones) = self.zones.try_write() else {
+            return;
+        };
+        let ZoneCache { nodes, edges, .. } = &mut *zones;
+        let rendues = [nodes, edges]
+            .into_iter()
+            .flatten()
+            .map(ZoneFile::degeler)
+            .all(|r| matches!(r, Ok(true)));
+        suivi.degel(rendues);
+    }
+
+    /// Lecture seule : les créations, suppressions et étiquettes que les pairs ont
+    /// journalisées sont-elles dans les zones ? Une trame précède son écriture ; un
+    /// décompte fait entre les deux serait faux sans que rien ne le périme.
+    pub(crate) fn ecritures_des_pairs_posees(&self) -> bool {
+        let Some(suivi) = &self.suivi else {
+            return true;
+        };
+        suivi.verifier_poses(
+            |slot| {
+                self.with_node_zone_read(|zf| {
+                    let o = slot as usize * NodeRecord::SIZE;
+                    Ok(zf
+                        .as_slice()
+                        .get(o..o + NodeRecord::SIZE)
+                        .map(|b| *bytemuck::from_bytes::<NodeRecord>(b)))
+                })
+                .ok()
+                .flatten()
+            },
+            |slot| self.lire_arete_brute(slot).ok().flatten(),
+        )
+    }
+
+    /// Jusqu'où les pairs ont journalisé des nœuds, si la zone projetée ici le
+    /// couvre ; la reprojette sinon. `None` : rien de plus à balayer que `connue`.
+    ///
+    /// `try_write`, jamais `write` : l'appelant peut tenir la zone en lecture (une
+    /// borne se relit au milieu d'un parcours). Occupée, elle sera reprojetée à la
+    /// lecture suivante.
+    pub(crate) fn borne_noeuds_des_pairs(&self, connue: u64) -> Option<u64> {
+        let suivi = self.suivi.as_ref()?;
+        suivi.synchroniser();
+        let borne = suivi.borne_noeuds();
+        if borne <= connue {
+            return None;
+        }
+        let mut zones = self.zones.try_write()?;
+        let zone = zones.nodes.as_mut()?;
+        Self::borne_couverte(zone, borne, NodeRecord::SIZE, connue)
+    }
+
+    /// Pendant de [`Self::borne_noeuds_des_pairs`] pour les arêtes.
+    pub(crate) fn borne_aretes_des_pairs(&self, connue: u64) -> Option<u64> {
+        let suivi = self.suivi.as_ref()?;
+        suivi.synchroniser();
+        let borne = suivi.borne_aretes();
+        if borne <= connue {
+            return None;
+        }
+        let mut zones = self.zones.try_write()?;
+        if zones.edges.is_none() {
+            let sub = self.substrate.try_lock()?;
+            zones.edges = Some(sub.open_zone(Zone::Edges).ok()?);
+        }
+        let zone = zones.edges.as_mut()?;
+        Self::borne_couverte(zone, borne, EdgeRecord::SIZE, connue)
+    }
+
+    fn borne_couverte(zone: &mut ZoneFile, borne: u64, taille: usize, connue: u64) -> Option<u64> {
+        let taille = taille as u64;
+        if zone.len() / taille < borne {
+            zone.rafraichir().ok()?;
+        }
+        let couverte = borne.min(zone.len() / taille);
+        (couverte > connue).then_some(couverte)
+    }
+
+    /// L'enregistrement d'arête tel que la zone le porte, en attente ou non : le
+    /// chaînage d'une adjacence passe par des arêtes que ce lecteur ne sert pas.
+    pub(crate) fn lire_arete_brute(&self, idx: u64) -> SubstrateResult<Option<EdgeRecord>> {
+        self.with_edge_zone_read(|zf| {
+            Ok(
+                offset_arete_dans_zone(idx, EdgeRecord::SIZE, zf.as_slice().len()).map(|o| {
+                    *bytemuck::from_bytes::<EdgeRecord>(&zf.as_slice()[o..o + EdgeRecord::SIZE])
+                }),
+            )
+        })
+    }
+
+    /// Le suivi d'un lecteur (obrain#599), `None` pour un écrivain.
+    pub(crate) fn suivi(&self) -> Option<&Arc<crate::suivi_lecteur::SuiviLecteur>> {
+        self.suivi.as_ref()
+    }
+
+    /// L'enregistrement tel que CETTE ouverture le sert : un nœud qu'aucune
+    /// validation ne couvre est rendu supprimé (obrain#599). La copie précède la
+    /// question : c'est l'ordre qu'exige `SuiviLecteur::tait_noeud`.
+    #[inline]
+    fn noeud_valide(&self, slot: u32, rec: &NodeRecord) -> NodeRecord {
+        let mut copie = *rec;
+        if let Some(s) = &self.suivi
+            && s.tait_noeud(slot)
+        {
+            copie.set_tombstoned();
+        }
+        copie
+    }
+
+    /// Pendant de [`Self::noeud_valide`] pour une arête. Ses chaînages restent
+    /// lisibles : le parcours d'une liste d'adjacence la traverse.
+    #[inline]
+    fn arete_validee(&self, slot: u64, rec: &EdgeRecord) -> EdgeRecord {
+        let mut copie = *rec;
+        if let Some(s) = &self.suivi
+            && s.tait_arete(slot)
+        {
+            copie.set_tombstoned();
+        }
+        copie
+    }
+
+    /// Montre à `f` les nœuds des emplacements `[debut, fin)` que couvre `bytes`,
+    /// jusqu'à ce qu'elle rende `false`.
+    fn balayer_noeuds(
+        &self,
+        bytes: &[u8],
+        debut: u32,
+        fin: u32,
+        mut f: impl FnMut(u32, &NodeRecord) -> bool,
+    ) {
+        let fin = fin.min(u32::try_from(bytes.len() / NodeRecord::SIZE).unwrap_or(u32::MAX));
+        let Some(suivi) = &self.suivi else {
+            for slot in debut..fin {
+                let o = slot as usize * NodeRecord::SIZE;
+                if !f(slot, bytemuck::from_bytes(&bytes[o..o + NodeRecord::SIZE])) {
+                    return;
+                }
+            }
+            return;
+        };
+        // Lecteur : la copie d'un BLOC précède la question, posée une fois pour lui
+        // (voir `SuiviLecteur::rien_a_taire`).
+        let mut bloc = [NodeRecord::default(); BLOC_LECTEUR];
+        for premier in (debut..fin).step_by(BLOC_LECTEUR) {
+            let n = BLOC_LECTEUR.min((fin - premier) as usize);
+            let o = premier as usize * NodeRecord::SIZE;
+            bytemuck::cast_slice_mut::<_, u8>(&mut bloc[..n])
+                .copy_from_slice(&bytes[o..o + n * NodeRecord::SIZE]);
+            let rien_a_taire = suivi.rien_a_taire();
+            for (slot, rec) in (premier..).zip(&mut bloc[..n]) {
+                if !rien_a_taire && suivi.tait_noeud(slot) {
+                    rec.set_tombstoned();
+                }
+                if !f(slot, rec) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Pendant de [`Self::balayer_noeuds`] pour les arêtes.
+    fn balayer_aretes(
+        &self,
+        bytes: &[u8],
+        debut: u64,
+        fin: u64,
+        mut f: impl FnMut(u64, &EdgeRecord) -> bool,
+    ) {
+        let fin = fin.min((bytes.len() / EdgeRecord::SIZE) as u64);
+        let Some(suivi) = &self.suivi else {
+            for slot in debut..fin {
+                let o = slot as usize * EdgeRecord::SIZE;
+                if !f(slot, bytemuck::from_bytes(&bytes[o..o + EdgeRecord::SIZE])) {
+                    return;
+                }
+            }
+            return;
+        };
+        let mut bloc = [EdgeRecord::default(); BLOC_LECTEUR];
+        for premier in (debut..fin).step_by(BLOC_LECTEUR) {
+            let n = BLOC_LECTEUR.min((fin - premier) as usize);
+            let o = premier as usize * EdgeRecord::SIZE;
+            bytemuck::cast_slice_mut::<_, u8>(&mut bloc[..n])
+                .copy_from_slice(&bytes[o..o + n * EdgeRecord::SIZE]);
+            let rien_a_taire = suivi.rien_a_taire();
+            for (slot, rec) in (premier..).zip(&mut bloc[..n]) {
+                if !rien_a_taire && suivi.tait_arete(slot) {
+                    rec.set_tombstoned();
+                }
+                if !f(slot, rec) {
+                    return;
+                }
+            }
+        }
+    }
+
     /// Read the [`NodeRecord`] at slot `idx`. Returns `None` if the slot is
     /// beyond the current zone length (never allocated).
     pub fn read_node(&self, idx: u32) -> SubstrateResult<Option<NodeRecord>> {
@@ -977,7 +1227,10 @@ impl Writer {
                 return Ok(None);
             }
             let bytes = &zf.as_slice()[offset..offset + NodeRecord::SIZE];
-            Ok(Some(*bytemuck::from_bytes::<NodeRecord>(bytes)))
+            Ok(Some(self.noeud_valide(
+                idx,
+                bytemuck::from_bytes::<NodeRecord>(bytes),
+            )))
         })
     }
 
@@ -1026,17 +1279,7 @@ impl Writer {
     {
         self.with_node_zone_read(|zf| {
             let bytes = zf.as_slice();
-            for slot in debut.max(1)..fin {
-                let offset = slot as usize * NodeRecord::SIZE;
-                if offset + NodeRecord::SIZE > bytes.len() {
-                    break;
-                }
-                let rec =
-                    bytemuck::from_bytes::<NodeRecord>(&bytes[offset..offset + NodeRecord::SIZE]);
-                if !f(slot, rec) {
-                    break;
-                }
-            }
+            self.balayer_noeuds(bytes, debut.max(1), fin, &mut f);
             Ok(())
         })
     }
@@ -1047,17 +1290,7 @@ impl Writer {
     {
         self.with_node_zone_read(|zf| {
             let bytes = zf.as_slice();
-            for slot in 1..hw {
-                let offset = slot as usize * NodeRecord::SIZE;
-                if offset + NodeRecord::SIZE > bytes.len() {
-                    break;
-                }
-                let rec =
-                    bytemuck::from_bytes::<NodeRecord>(&bytes[offset..offset + NodeRecord::SIZE]);
-                if !f(slot, rec) {
-                    break;
-                }
-            }
+            self.balayer_noeuds(bytes, 1, hw, &mut f);
             Ok(())
         })
     }
@@ -1109,20 +1342,17 @@ impl Writer {
         let mut lus: u64 = 0;
         let issue = self.with_node_zone_read(|zf| {
             let bytes = zf.as_slice();
-            for slot in 1..hw {
+            let mut annule = false;
+            self.balayer_noeuds(bytes, 1, hw, |slot, rec| {
                 if vigie.tick_bool() {
-                    return Err(crate::error::SubstrateError::Cancelled);
+                    annule = true;
+                    return false;
                 }
-                let offset = slot as usize * NodeRecord::SIZE;
-                if offset + NodeRecord::SIZE > bytes.len() {
-                    break;
-                }
-                let rec =
-                    bytemuck::from_bytes::<NodeRecord>(&bytes[offset..offset + NodeRecord::SIZE]);
                 lus += 1;
-                if !f(slot, rec) {
-                    break;
-                }
+                f(slot, rec)
+            });
+            if annule {
+                return Err(crate::error::SubstrateError::Cancelled);
             }
             Ok(())
         });
@@ -1143,19 +1373,16 @@ impl Writer {
         let mut vigie = obrain_common::utils::cancel::Vigie::new();
         self.with_node_zone_read(|zf| {
             let bytes = zf.as_slice();
-            for slot in debut.max(1)..fin {
+            let mut annule = false;
+            self.balayer_noeuds(bytes, debut.max(1), fin, |slot, rec| {
                 if vigie.tick_bool() {
-                    return Err(crate::error::SubstrateError::Cancelled);
+                    annule = true;
+                    return false;
                 }
-                let offset = slot as usize * NodeRecord::SIZE;
-                if offset + NodeRecord::SIZE > bytes.len() {
-                    break;
-                }
-                let rec =
-                    bytemuck::from_bytes::<NodeRecord>(&bytes[offset..offset + NodeRecord::SIZE]);
-                if !f(slot, rec) {
-                    break;
-                }
+                f(slot, rec)
+            });
+            if annule {
+                return Err(crate::error::SubstrateError::Cancelled);
             }
             Ok(())
         })
@@ -1169,19 +1396,16 @@ impl Writer {
         let mut vigie = obrain_common::utils::cancel::Vigie::new();
         self.with_edge_zone_read(|zf| {
             let bytes = zf.as_slice();
-            for slot in 1..hw {
+            let mut annule = false;
+            self.balayer_aretes(bytes, 1, hw, |slot, rec| {
                 if vigie.tick_bool() {
-                    return Err(crate::error::SubstrateError::Cancelled);
+                    annule = true;
+                    return false;
                 }
-                let offset = slot as usize * EdgeRecord::SIZE;
-                if offset + EdgeRecord::SIZE > bytes.len() {
-                    break;
-                }
-                let rec =
-                    bytemuck::from_bytes::<EdgeRecord>(&bytes[offset..offset + EdgeRecord::SIZE]);
-                if !f(slot, rec) {
-                    break;
-                }
+                f(slot, rec)
+            });
+            if annule {
+                return Err(crate::error::SubstrateError::Cancelled);
             }
             Ok(())
         })
@@ -1196,17 +1420,7 @@ impl Writer {
     {
         self.with_edge_zone_read(|zf| {
             let bytes = zf.as_slice();
-            for slot in 1..hw {
-                let offset = slot as usize * EdgeRecord::SIZE;
-                if offset + EdgeRecord::SIZE > bytes.len() {
-                    break;
-                }
-                let rec =
-                    bytemuck::from_bytes::<EdgeRecord>(&bytes[offset..offset + EdgeRecord::SIZE]);
-                if !f(slot, rec) {
-                    break;
-                }
-            }
+            self.balayer_aretes(bytes, 1, hw, &mut f);
             Ok(())
         })
     }
@@ -1232,8 +1446,9 @@ impl Writer {
                 if offset + NodeRecord::SIZE > bytes.len() {
                     return None;
                 }
-                Some(*bytemuck::from_bytes::<NodeRecord>(
-                    &bytes[offset..offset + NodeRecord::SIZE],
+                Some(self.noeud_valide(
+                    idx,
+                    bytemuck::from_bytes::<NodeRecord>(&bytes[offset..offset + NodeRecord::SIZE]),
                 ))
             };
             Ok(f(&mut lire))
@@ -1267,8 +1482,9 @@ impl Writer {
                 if offset + EdgeRecord::SIZE > bytes.len() {
                     return None;
                 }
-                Some(*bytemuck::from_bytes::<EdgeRecord>(
-                    &bytes[offset..offset + EdgeRecord::SIZE],
+                Some(self.arete_validee(
+                    idx,
+                    bytemuck::from_bytes::<EdgeRecord>(&bytes[offset..offset + EdgeRecord::SIZE]),
                 ))
             };
             Ok(f(&mut lire))
@@ -1429,7 +1645,10 @@ impl Writer {
                 return Ok(None);
             };
             let bytes = &zf.as_slice()[offset..offset + EdgeRecord::SIZE];
-            Ok(Some(*bytemuck::from_bytes::<EdgeRecord>(bytes)))
+            Ok(Some(self.arete_validee(
+                idx,
+                bytemuck::from_bytes::<EdgeRecord>(bytes),
+            )))
         })
     }
 
@@ -3851,6 +4070,7 @@ impl Writer {
         &self,
         f: impl FnOnce(&ZoneFile) -> SubstrateResult<R>,
     ) -> SubstrateResult<R> {
+        self.degeler_si_un_pair_ecrit();
         {
             let zones = self.zones.read();
             if let Some(z) = zones.nodes.as_ref() {
@@ -3883,6 +4103,7 @@ impl Writer {
         &self,
         f: impl FnOnce(&ZoneFile) -> SubstrateResult<R>,
     ) -> SubstrateResult<R> {
+        self.degeler_si_un_pair_ecrit();
         {
             let zones = self.zones.read();
             if let Some(z) = zones.edges.as_ref() {

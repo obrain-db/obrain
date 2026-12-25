@@ -6,6 +6,24 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Lecture seule : une poignée ne sert que le validé (#599)
+
+- **Corrigé, substrat** : ouverte pendant qu'un écrivain partagé vit, une
+  poignée en lecture seule rendait les nœuds et les relations d'une transaction
+  ouverte, y compris ceux qu'elle annulait ensuite.
+- **Corrigé, substrat** : `node_count()`, `count(n)` et `MATCH` d'une même
+  poignée donnent le même nombre. Le compte restait celui de l'ouverture.
+- **Corrigé, substrat** : la poignée suit l'écrivain au-delà du bloc de 256
+  emplacements réservé avant son ouverture, et apprend les étiquettes, types et
+  clés créés depuis.
+- **Inchangé** : une poignée ouverte sur une base dont l'écrivain est mort au
+  milieu d'un `SET` garde les valeurs d'avant, et ne suit pas l'écrivain
+  suivant. Pour lire l'état courant à coup sûr, rouvrir.
+- **Coût** : une lecture unitaire d'une poignée en lecture seule coûte environ
+  10 % de plus. Rien ne change pour un écrivain.
+- **Limite** : les propriétés, étiquettes et suppressions qu'une transaction
+  ouverte pose sur des entités déjà validées restent visibles (#532).
+
 ### Une requête très longue se prépare vite (#635)
 
 - **Corrigé, moteur** : la préparation croissait comme le cube de la longueur.
