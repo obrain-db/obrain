@@ -1277,25 +1277,16 @@ fn t8b_les_pages_d_un_ecrivain_tue_restent_reservees_et_un_troisieme_alloue_au_d
     td.disable_cleanup(false);
 }
 
-/// #439 : le rejeu d'une insertion ne doit pas effacer une tête de propriétés
-/// qu'un pair publie PENDANT la fenêtre lecture→écriture du rejeu.
+/// #439, puis #648 : un écrivain qui s'ouvre ne rejoue RIEN sous un écrivain vivant.
 ///
-/// Séquence forcée, sans dépendre de l'ordonnancement : le rejeu s'arrête au
-/// seam `rejeu:insertion:noeud:avant_ecriture` — le DERNIER point avant qu'il
-/// n'écrive le record de nœud —, le pair publie `alpha`, puis le rejeu reprend
-/// et écrit le record. Le seam n'existe qu'à cet endroit du code : il ne peut
-/// pas se déclencher après l'écriture, et le pair n'écrit qu'une fois le
-/// marqueur de pause vu.
-///
-/// Les deux logiques s'opposent sur la MÊME fenêtre :
-/// - `main` relit le record entier puis réécrit ses 40 octets ; le seam y est
-///   posé juste avant le `copy_from_slice`, donc APRÈS la lecture : la tête
-///   publiée pendant la pause est écrasée → `alpha` perdu (`None`) ;
-/// - corrigé : seuls `label_bitset`/`tenant_id`/`flags` sont écrits, la tête
-///   survit → `alpha` présent.
+/// Le rejeu réécrivait un record lu avant qu'un pair n'y publie une tête de propriétés
+/// (#439), et remettait d'autres zones dans un état passé pendant que le pair y écrivait
+/// (#648). Sous un pair qui a fini son propre rejeu, les zones sont à jour : on constate
+/// que le seam `rejeu:insertion:noeud:avant_ecriture`, qui arrêterait l'enfant, n'est
+/// jamais atteint, et que ce que le pair publie avant et après survit.
 #[cfg(feature = "points-de-crash")]
 #[test]
-fn t8d_le_rejeu_d_une_insertion_nefface_pas_une_tete_de_proprietes_publiee() {
+fn t8d_un_ecrivain_ne_rejoue_rien_sous_un_ecrivain_vivant() {
     if role().is_some() {
         SubstrateStore::open_shared_write(env_obligatoire("MWB_DIR"))
             .expect("ouverture partagée du pair");
@@ -1306,10 +1297,14 @@ fn t8d_le_rejeu_d_une_insertion_nefface_pas_une_tete_de_proprietes_publiee() {
     creer_store(&dir);
     let a = SubstrateStore::open_shared_write(&dir).expect("premier écrivain");
     let n = a.create_node(&["MW"]);
+    let cles = ["alpha", "beta", "gamma"];
+    let ecrire = |cle: &str| {
+        a.set_node_property(n, cle, Value::String(valeur_t8("A", 0, cle).into()));
+    };
+    ecrire(cles[0]);
     let pause = td.path().join("pause");
-    let reprise = td.path().join("reprise");
     let b = Enfant::lancer(
-        "t8d_le_rejeu_d_une_insertion_nefface_pas_une_tete_de_proprietes_publiee",
+        "t8d_un_ecrivain_ne_rejoue_rien_sous_un_ecrivain_vivant",
         &[
             ("MWB_ROLE", "rejoue".into()),
             ("MWB_DIR", dir.display().to_string()),
@@ -1318,22 +1313,19 @@ fn t8d_le_rejeu_d_une_insertion_nefface_pas_une_tete_de_proprietes_publiee() {
                 format!(
                     "rejeu:insertion:noeud:avant_ecriture:{}:{}",
                     pause.display(),
-                    reprise.display()
+                    // Atteint, le seam ne retient pas l'enfant : la reprise existe déjà.
+                    dir.display()
                 ),
             ),
         ],
     );
-    attendre_fichier(&pause, "la fenêtre lecture→écriture du rejeu");
-    let cles = ["alpha", "beta", "gamma"];
-    // `alpha` est publié DANS la fenêtre : c'est la valeur que la réécriture
-    // du record entier effaçait. `beta`/`gamma` sont posées après la reprise
-    // et servent de témoins que la propriété reste utilisable ensuite.
-    a.set_node_property(n, cles[0], Value::String(valeur_t8("A", 0, cles[0]).into()));
-    std::fs::write(&reprise, b"ok").expect("reprendre le rejeu");
+    ecrire(cles[1]);
     b.terminer();
-    for cle in &cles[1..] {
-        a.set_node_property(n, cle, Value::String(valeur_t8("A", 0, cle).into()));
-    }
+    ecrire(cles[2]);
+    assert!(
+        !pause.exists(),
+        "le WAL a été rejoué sous un écrivain vivant"
+    );
     drop(a);
 
     let s = SubstrateStore::open(&dir).expect("réouverture exclusive");
