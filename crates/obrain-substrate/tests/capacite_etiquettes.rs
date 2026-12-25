@@ -4,6 +4,21 @@ use obrain_core::graph::{GraphStore as _, GraphStoreMut as _};
 use obrain_substrate::{DictSnapshot, SubstrateStore};
 
 #[test]
+fn le_lecteur_compte_aussi_les_bits_reserves_sans_nom() {
+    use obrain_substrate::registres_partages::{Espace, RegistresPartages};
+    let td = tempfile::tempdir().unwrap();
+    SubstrateStore::create(td.path()).unwrap().close().unwrap();
+    let table = RegistresPartages::ouvrir(td.path()).unwrap();
+    table.relever_base(Espace::Labels, 64);
+    drop(table);
+
+    let s = SubstrateStore::open_read_only(td.path()).unwrap();
+    assert!(s.all_labels().is_empty());
+    assert_eq!(s.etiquettes_restantes(), 0);
+    assert!(s.valider_etiquettes(&["Neuf"]).is_err());
+}
+
+#[test]
 fn un_lot_trop_grand_ne_consomme_pas_les_64_noms_avant_dechouer() {
     let td = tempfile::tempdir().unwrap();
     let s = SubstrateStore::create(td.path()).unwrap();

@@ -21151,10 +21151,17 @@ impl SubstrateStore {
         self.places_etiquettes(&self.labels.read())
     }
 
+    // Un lecteur suit la table sur disque sans jamais l'ouvrir en écriture.
+    fn table_etiquettes(&self) -> Option<&crate::registres_partages::RegistresPartages> {
+        self.registres_partages
+            .as_ref()
+            .or_else(|| self.writer.suivi().and_then(|suivi| suivi.table_des_noms()))
+    }
+
     fn places_etiquettes(&self, reg: &LabelRegistry) -> usize {
         // Un trou sous le dernier bit n'est pas réutilisable. Un pair peut
         // aussi avoir réservé un bit que notre registre local n'a pas vu.
-        let reservees = self.registres_partages.as_ref().map_or(0, |r| {
+        let reservees = self.table_etiquettes().map_or(0, |r| {
             r.reservations(crate::registres_partages::Espace::Labels)
                 .min(64) as usize
         });
@@ -21165,7 +21172,7 @@ impl SubstrateStore {
     fn etiquettes_possibles(&self, labels: &[&str]) -> Result<(), String> {
         use crate::registres_partages::{Espace, MAX_OCTETS_NOM};
         let reg = self.labels.read();
-        let partage = self.registres_partages.as_ref();
+        let partage = self.table_etiquettes();
         let mut nouvelles: Vec<&str> = Vec::new();
         for &nom in labels {
             if nom.is_empty() {

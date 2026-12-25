@@ -6,6 +6,12 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Écriture partagée : une ouverture simultanée ne se bloque plus
+
+- **Corrigé, substrat** : de deux écrivains partagés qui ouvraient une base en
+  même temps, le second pouvait attendre jusqu'à la fermeture du premier. Le
+  créateur du registre d'append (`substrate.wal.reg`) gardait son verrou.
+
 ### Vérification des étiquettes avant une écriture ou un import (#594)
 
 - À la limite des 64 étiquettes, `SET n:A:B` et la création par `MERGE`
@@ -16,12 +22,6 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   réservations déjà faites par les autres écrivains.
 - L'exemple `verifier_etiquettes` compare en lecture seule les noms demandés
   à ceux d'une base existante. Voir le [guide de migration](docs/MIGRATION.md).
-
-### Écriture partagée : une ouverture simultanée ne se bloque plus
-
-- **Corrigé, substrat** : de deux écrivains partagés qui ouvraient une base en
-  même temps, le second pouvait attendre jusqu'à la fermeture du premier. Le
-  créateur du registre d'append (`substrate.wal.reg`) gardait son verrou.
 
 ### Longs motifs SPARQL, longues chaînes Gremlin (#640)
 
