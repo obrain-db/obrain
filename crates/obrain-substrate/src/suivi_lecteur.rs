@@ -436,7 +436,18 @@ impl CurseurWal {
             let debut = if neuf { 0 } else { debut };
             let octets = lire_plage(&self.wal, debut, fin);
             let complet = octets.len() as u64 == fin - debut;
-            if (complet && Self::generation(registre) == generation) || essais >= ESSAIS_LECTURE {
+            if essais >= ESSAIS_LECTURE {
+                // Le fichier est plus court que ce qui est publié : une troncature est en
+                // cours, et ce qui manque est perdu. Le dire, au lieu de passer outre : une
+                // lecture qui a pu en dépendre est à refaire.
+                return Some(Suite {
+                    neuf: true,
+                    lecteur: WalReader::depuis_octets(Vec::new()),
+                    generation,
+                    fin: 0,
+                });
+            }
+            if complet && Self::generation(registre) == generation {
                 return Some(Suite {
                     neuf,
                     lecteur: WalReader::depuis_octets(octets),
@@ -1016,6 +1027,32 @@ fn lire_enregistrement<T: bytemuck::Pod>(zone: &Path, slot: u64) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Un WAL plus court que ce que le registre publie : la troncature est en cours. Ce
+    /// qui manque est perdu, et le curseur ne doit pas faire comme s'il l'avait lu.
+    #[test]
+    fn un_segment_ampute_est_dit_perdu() {
+        use crate::wal_registre::RegistreAppend;
+        let td = tempfile::tempdir().unwrap();
+        let wal = td.path().join("substrate.wal");
+        std::fs::write(&wal, vec![0u8; 100]).unwrap();
+        let registre = RegistreAppend::ouvrir(&wal, 100, 0).unwrap();
+        let borne = crate::borne_allocation::BorneAllocation::chemin_pour(td.path());
+        let curseur = CurseurWal::nouveau(wal.clone(), &borne);
+        let suite = curseur.lire().expect("cent octets à lire");
+        assert!(suite.neuf || suite.fin == 100);
+        curseur.avancer(suite.generation, suite.fin);
+        assert!(curseur.a_jour());
+        registre.publier_la_fin(200);
+        let suite = curseur.lire().expect("cent de plus, absents du fichier");
+        assert!(suite.neuf, "ce qui manque est perdu");
+        curseur.avancer(suite.generation, suite.fin);
+        assert!(!curseur.a_jour(), "tout reste à relire");
+        std::fs::write(&wal, vec![0u8; 200]).unwrap();
+        let suite = curseur.lire().expect("le fichier est là");
+        curseur.avancer(suite.generation, suite.fin);
+        assert!(curseur.a_jour());
+    }
 
     fn noeud_en_attente(tx: u64, node_id: u32) -> WalPayload {
         WalPayload::TxNoeudEnAttente { tx, node_id }
