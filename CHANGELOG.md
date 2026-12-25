@@ -6,6 +6,30 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Longs motifs SPARQL, longues chaînes Gremlin (#640)
+
+- **Corrigé, moteur** : leur préparation croissait comme le carré de leur
+  longueur, ou pire. Un motif SPARQL de 400 triplets passe de 1,1 s à 0,14 s,
+  2 000 `has()` Gremlin de 1,2 s à 0,3 s (base vide, machine à 2 cœurs).
+
+### Lecture seule : une poignée ne sert que le validé (#599)
+
+- **Corrigé, substrat** : ouverte pendant qu'un écrivain partagé vit, une
+  poignée en lecture seule rendait les nœuds et les relations d'une transaction
+  ouverte, y compris ceux qu'elle annulait ensuite.
+- **Corrigé, substrat** : `node_count()`, `count(n)` et `MATCH` d'une même
+  poignée donnent le même nombre. Le compte restait celui de l'ouverture.
+- **Corrigé, substrat** : la poignée suit l'écrivain au-delà du bloc de 256
+  emplacements réservé avant son ouverture, et apprend les étiquettes, types et
+  clés créés depuis.
+- **Inchangé** : une poignée ouverte sur une base dont l'écrivain est mort au
+  milieu d'un `SET` garde les valeurs d'avant, et ne suit pas l'écrivain
+  suivant. Pour lire l'état courant à coup sûr, rouvrir.
+- **Coût** : une lecture unitaire d'une poignée en lecture seule coûte environ
+  10 % de plus. Rien ne change pour un écrivain.
+- **Limite** : les propriétés, étiquettes et suppressions qu'une transaction
+  ouverte pose sur des entités déjà validées restent visibles (#532).
+
 ### Une requête très longue se prépare vite (#635)
 
 - **Corrigé, moteur** : la préparation croissait comme le cube de la longueur.
@@ -610,14 +634,27 @@ ou si la réparation échoue, l'ouverture renvoie `ReconstructionIncidence`.
   `substrate.edges` à ce que le dictionnaire annonce. Or le dictionnaire
   annonce la borne réservée, et un écrivain réserve par blocs de 256
   emplacements. La garde n'en tolérait que 64 d'avance.
-- **Correctif** : la tolérance est le bloc d'allocation
-  (`TAILLE_BLOC_ALLOCATION`). Une troncature de plus d'un bloc est toujours
-  refusée. Une troncature de moins d'un bloc n'est pas vue (elle ne l'était pas
-  en dessous de 64 emplacements).
-- **Limite connue** (#605) : une copie incomplète qui s'arrête à moins d'un bloc
-  sous la borne réservée s'ouvre, amputée d'au plus 255 entités, sans erreur. La
-  garde compare à la réservation : l'étendue écrite n'est persistée nulle part.
-  Un test en fixe la frontière, par identité et par contenu.
+- Sans reçu à jour, la lecture seule tolère un bloc d'allocation
+  (`TAILLE_BLOC_ALLOCATION`) sous la borne réservée. Cette approximation
+  peut laisser passer une perte dans le dernier bloc.
+
+### Détection des zones tronquées au dernier enregistrement écrit (#605)
+
+- Sur une base neuve, un écrivain exclusif peut enregistrer dans
+  `substrate.dict` la longueur écrite de chaque zone de nœuds et d'arêtes
+  après synchronisation. Une copie qui perd un seul octet de ce minimum
+  est refusée à l'ouverture, y compris en écriture. La réserve inutilisée
+  peut manquer.
+- En lecture seule, `etendues_verifiees_a_ouverture()` indique si la mesure
+  correspond au segment et à la position du journal. Les anciens formats
+  restent lisibles avec le statut non vérifié. Un écrivain partagé conserve
+  le dernier minimum connu sans publier de nouvelle mesure.
+- Une base restaurée depuis un instantané perd ce minimum, qui décrit un
+  journal que l'image ne porte pas : elle s'ouvre avec le statut non vérifié.
+- **Compatibilité** — Les lecteurs limités au dictionnaire v7 refusent la
+  v8. Mettre à jour ensemble les binaires qui partagent une base. Les
+  constructions directes de `DictSnapshot` en Rust doivent renseigner le
+  nouveau champ `etendues` (mettre `None` si la mesure est inconnue).
 
 ### Cypher accepte les expressions d'étiquettes de nœuds (#588)
 

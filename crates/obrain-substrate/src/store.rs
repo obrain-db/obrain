@@ -1324,56 +1324,195 @@ pub(crate) fn point_de_reprise(nom: &str) {
 #[inline(always)]
 pub(crate) fn point_de_reprise(_nom: &str) {}
 
-/// Nombre d'emplacements dont une zone peut manquer sans que l'ouverture en
-/// lecture seule la dise tronquée : UN BLOC D'ALLOCATION.
+/// La borne EXCLUSIVE des emplacements qu'un balayage visite.
 ///
-/// Le dictionnaire n'enregistre pas le dernier emplacement écrit mais la borne
-/// RÉSERVÉE (`build_dict_snapshot` prend le maximum du miroir local et de la
-/// borne partagée), et un écrivain réserve par blocs de
-/// [`TAILLE_BLOC_ALLOCATION`]. La borne est donc en avance d'un bloc au plus sur
-/// le dernier emplacement écrit : le dernier bloc réservé l'a été pour une
-/// création, qui écrit aussitôt son premier emplacement. Le fichier, lui, ne
-/// couvre que ce qui est écrit, à sa croissance près.
-///
-/// Avec une tolérance de 64, plus petite que le bloc, une base SAINE dont la
-/// zone était sur le point de grandir était refusée et dite tronquée, sans
-/// écrivain vivant et après une fermeture propre (mesuré : de 52 481 à 52 632
-/// nœuds, de 78 849 à 78 949 nœuds, de 29 185 à 29 239 arêtes ; la fenêtre
-/// précède chaque croissance du fichier).
-const TOLERANCE_ZONE_TRONQUEE: u64 = TAILLE_BLOC_ALLOCATION;
+/// Un écrivain y lit et y écrit un simple atomique. Un LECTEUR suit les écrivains
+/// partagés vivants (obrain#599) : à chaque lecture, la borne avance jusqu'à ce
+/// qu'ils ont journalisé et que la zone projetée couvre. Sans cela, il servait les
+/// validations d'un pair jusqu'à la fin du bloc réservé avant son ouverture, puis
+/// plus rien (612 nœuds écrits, 256 rendus).
+struct Filigrane<A> {
+    valeur: A,
+    /// Présent chez un lecteur seulement.
+    lecteur: Option<Arc<Writer>>,
+}
 
-/// Refuse l'ouverture en lecture seule si `substrate.nodes` ou `substrate.edges`
-/// est plus court que ce que le dictionnaire annonce. O(1) : deux `metadata`.
-fn refuser_zone_tronquee(dir: &Path, snapshot: &crate::dict::DictSnapshot) -> SubstrateResult<()> {
-    for (zone, taille_record, annonces, quoi) in [
+impl<A> Filigrane<A> {
+    fn neuf(valeur: A, writer: &Arc<Writer>) -> Self {
+        Self {
+            valeur,
+            lecteur: writer.suivi().is_some().then(|| Arc::clone(writer)),
+        }
+    }
+}
+
+impl Filigrane<AtomicU32> {
+    #[inline]
+    fn load(&self, ordre: Ordering) -> u32 {
+        if let Some(w) = &self.lecteur
+            && let Some(b) = w.borne_noeuds_des_pairs(u64::from(self.valeur.load(ordre)))
+        {
+            self.valeur
+                .fetch_max(u32::try_from(b).unwrap_or(u32::MAX), Ordering::AcqRel);
+        }
+        self.valeur.load(ordre)
+    }
+}
+
+impl Filigrane<AtomicU64> {
+    #[inline]
+    fn load(&self, ordre: Ordering) -> u64 {
+        if let Some(w) = &self.lecteur
+            && let Some(b) = w.borne_aretes_des_pairs(self.valeur.load(ordre))
+        {
+            self.valeur.fetch_max(b, Ordering::AcqRel);
+        }
+        self.valeur.load(ordre)
+    }
+}
+
+/// Les écritures (`store`, `fetch_add`, `fetch_max`) sont celles de l'atomique.
+impl<A> std::ops::Deref for Filigrane<A> {
+    type Target = A;
+
+    fn deref(&self) -> &A {
+        &self.valeur
+    }
+}
+
+/// Un registre de noms qui apprend, chez un LECTEUR, ceux que les écrivains
+/// partagés vivants internent (obrain#599).
+struct RegistreNoms<T> {
+    registre: Arc<RwLock<T>>,
+    lecteur: Option<Arc<Writer>>,
+}
+
+/// Ce qu'un registre de noms offre au suivi d'un lecteur.
+trait ApprendNom {
+    const ESPACE: crate::registres_partages::Espace;
+    fn apprendre(&mut self, indice: u16, nom: &str);
+}
+
+impl ApprendNom for LabelRegistry {
+    const ESPACE: crate::registres_partages::Espace = crate::registres_partages::Espace::Labels;
+    fn apprendre(&mut self, indice: u16, nom: &str) {
+        self.rejouer_intern(indice, nom);
+    }
+}
+
+impl ApprendNom for EdgeTypeRegistry {
+    const ESPACE: crate::registres_partages::Espace = crate::registres_partages::Espace::Types;
+    fn apprendre(&mut self, indice: u16, nom: &str) {
+        self.rejouer_intern(indice, nom);
+    }
+}
+
+impl ApprendNom for PropertyKeyRegistry {
+    const ESPACE: crate::registres_partages::Espace = crate::registres_partages::Espace::Cles;
+    fn apprendre(&mut self, indice: u16, nom: &str) {
+        self.rejouer_intern(indice, nom);
+    }
+}
+
+impl<T: ApprendNom> RegistreNoms<T> {
+    fn neuf(registre: T, writer: &Arc<Writer>) -> Self {
+        Self {
+            registre: Arc::new(RwLock::new(registre)),
+            lecteur: writer.suivi().is_some().then(|| Arc::clone(writer)),
+        }
+    }
+
+    #[inline]
+    fn read(&self) -> parking_lot::RwLockReadGuard<'_, T> {
+        if let Some(suivi) = self.lecteur.as_ref().and_then(|w| w.suivi())
+            && suivi.noms_a_prendre(T::ESPACE)
+        {
+            self.apprendre();
+        }
+        self.registre.read()
+    }
+
+    fn write(&self) -> parking_lot::RwLockWriteGuard<'_, T> {
+        self.registre.write()
+    }
+
+    fn partager(&self) -> Arc<RwLock<T>> {
+        Arc::clone(&self.registre)
+    }
+
+    /// `try_write`, jamais `write` : l'appelant peut déjà tenir ce registre en
+    /// lecture. Occupé, il apprendra à la lecture suivante.
+    #[cold]
+    fn apprendre(&self) {
+        let Some(writer) = &self.lecteur else { return };
+        let Some(suivi) = writer.suivi() else { return };
+        let Some(mut registre) = self.registre.try_write() else {
+            return;
+        };
+        for (indice, nom) in suivi.prendre_noms(T::ESPACE) {
+            registre.apprendre(indice, &nom);
+        }
+        let Some(table) = suivi.table_des_noms() else {
+            return;
+        };
+        for (indice, nom) in table.noms_indexes(T::ESPACE).into_iter().enumerate() {
+            if let (Ok(indice), Some(nom)) = (u16::try_from(indice), nom) {
+                registre.apprendre(indice, &nom);
+            }
+        }
+    }
+}
+
+/// Combien de fois une ouverture en lecture seule reprend quand le WAL est tronqué
+/// pendant qu'elle lit.
+const REPRISES_OUVERTURE_LECTEUR: u32 = 8;
+
+/// Sans reçu courant, la réservation peut être en avance d'un bloc (#597).
+/// Les zones ne rétrécissent pas au checkpoint. Un reçu antérieur reste
+/// un plancher physique, même si sa génération ne peut plus être vérifiée.
+fn refuser_zone_tronquee(
+    dir: &Path,
+    snapshot: &crate::dict::DictSnapshot,
+    lecture_seule: bool,
+    recu_courant: bool,
+) -> SubstrateResult<()> {
+    let recu = snapshot.etendues;
+    for (zone, taille_record, annonces, ecrits) in [
         (
             crate::file::Zone::Nodes,
             crate::record::NodeRecord::SIZE as u64,
             snapshot.next_node_id,
-            "nœuds",
+            recu.map_or(0, |e| e.noeuds),
         ),
         (
             crate::file::Zone::Edges,
             crate::record::EdgeRecord::SIZE as u64,
             snapshot.next_edge_id,
-            "arêtes",
+            recu.map_or(0, |e| e.aretes),
         ),
     ] {
         let nom = zone.filename();
-        let octets = std::fs::metadata(dir.join(nom))
-            .map(|m| m.len())
-            .unwrap_or(0);
-        let attendus = annonces.saturating_sub(TOLERANCE_ZONE_TRONQUEE) * taille_record;
-        if octets < attendus {
-            return Err(SubstrateError::LectureSeuleRefusee {
-                raison: format!(
-                    "la zone `{nom}` ne contient que {octets} octets ({} emplacements) alors \
-                     que le dictionnaire annonce {annonces} emplacements de {quoi} alloués : \
-                     fichier tronqué ou restauré partiellement. La servir rendrait une base \
-                     amputée sans erreur. Restaurez la zone depuis une sauvegarde \
-                     avant de rouvrir la base",
-                    octets / taille_record
-                ),
+        let octets = match std::fs::metadata(dir.join(nom)) {
+            Ok(m) => m.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e.into()),
+        };
+        let minimum = if recu_courant || !lecture_seule {
+            ecrits
+        } else {
+            ecrits.max(annonces.saturating_sub(TAILLE_BLOC_ALLOCATION))
+        };
+        if octets / taille_record < minimum {
+            let raison = format!(
+                "la zone `{nom}` ne contient que {octets} octets ({} emplacements) pour \
+                 un minimum de {minimum} emplacements : fichier tronqué ou restauré \
+                 partiellement. Restaurez la zone depuis une sauvegarde avant de rouvrir la base",
+                octets / taille_record
+            );
+            return Err(if lecture_seule {
+                SubstrateError::LectureSeuleRefusee { raison }
+            } else {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, raison).into()
             });
         }
     }
@@ -2339,11 +2478,11 @@ pub struct SubstrateStore {
     /// Next node slot to allocate. Slot 0 is the "null sentinel" — we start
     /// at 1 so `NodeId::default()` (which is 0) can never collide with a
     /// real node.
-    next_node_id: AtomicU32,
+    next_node_id: Filigrane<AtomicU32>,
     /// Next edge slot to allocate. Slot 0 is the null-edge sentinel per the
     /// format spec (EdgeRecord at index 0 is never a real edge); allocation
     /// starts at 1.
-    next_edge_id: AtomicU64,
+    next_edge_id: Filigrane<AtomicU64>,
     /// ── BORNE D'ALLOCATION PARTAGÉE ENTRE PROCESSUS (Phase B, pièce 2) ─────
     ///
     /// `None` en mode mémoire (aucun second processus possible). Quand elle est
@@ -2876,17 +3015,17 @@ pub struct SubstrateStore {
     adjacence_entrante_verifiee: OnceLock<bool>,
     /// Label name ↔ bit index, keyed by `ArcStr`. Persisted via
     /// `substrate.dict` (step 3).
-    labels: RwLock<LabelRegistry>,
+    labels: RegistreNoms<LabelRegistry>,
     /// Edge-type name ↔ u16 id registry. Persisted via `substrate.dict`
     /// (step 3).
     /// T17h T8 refactor : wrapped in `Arc` so `TypedDegreeRegistry` can
     /// share the same registry (name → id lookups for filename / Cypher
     /// type resolution).
-    edge_types: Arc<RwLock<EdgeTypeRegistry>>,
+    edge_types: RegistreNoms<EdgeTypeRegistry>,
     /// Property-key name ↔ u16 id registry. Persisted via
     /// `substrate.dict` (step 3); actual property-page writes land in
     /// step 4+.
-    prop_keys: RwLock<PropertyKeyRegistry>,
+    prop_keys: RegistreNoms<PropertyKeyRegistry>,
     /// (2026-08-19) Nombre d écritures v2 REFUSÉES depuis l ouverture.
     ///
     /// `set_node_property` traite un échec d append v2 comme « best-effort » :
@@ -3247,6 +3386,9 @@ pub struct SubstrateStore {
     /// (obrain#164) Store ouvert en écriture PARTAGÉE (`open_shared_write`) :
     /// il ne déclare pas de valeur d'avant (voir `journaliser_valeur_avant`).
     ecriture_partagee: bool,
+    /// Une ouverture ordinaire ne transforme pas un historique inconnu en preuve.
+    publier_etendues: bool,
+    etendues_verifiees: Option<crate::dict::EtenduesEcrites>,
     /// Epoque courante, publiee par le moteur a chaque commit.
     ///
     /// (2026-08-14) `current_epoch()` rendait `EpochId(0)` en dur, avec le
@@ -9126,6 +9268,9 @@ impl SubstrateStore {
         if lecture_seule {
             self.writer.wal().rendre_muet_en_lecture_seule(true);
             self.restauration_privee.store(true, Ordering::Release);
+            if let Some(suivi) = self.writer.suivi() {
+                suivi.noter_restauration();
+            }
         }
         let mut en_vol: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
         let (mut restaurees, mut sautees) = (0u64, 0u64);
@@ -9458,7 +9603,34 @@ impl SubstrateStore {
     /// `GraphStoreMut` (le moteur, lui, refuse avant d'y arriver).
     /// Voir [`SubstrateFile::open_read_only`] pour le mécanisme et le verrou.
     pub fn open_read_only(path: impl AsRef<Path>) -> SubstrateResult<Self> {
-        let sub = SubstrateFile::open_read_only(path.as_ref())?;
+        // ── UNE TRONCATURE PENDANT L'OUVERTURE LA FAIT REPRENDRE (obrain#599) ──
+        // Le rejeu fige des pages ; ce qui s'est déclaré puis annulé entre la
+        // lecture du WAL et cette copie n'est lisible que dans le segment qu'une
+        // troncature vient de jeter. Borné : sous un écrivain qui tronque sans
+        // cesse, la dernière ouverture est rendue, et le dit.
+        let mut reprises = 0;
+        loop {
+            let s = Self::ouvrir_lecteur_une_fois(path.as_ref())?;
+            let tronque = s
+                .writer
+                .suivi()
+                .is_some_and(|v| v.troncature_depuis_l_ouverture());
+            if !tronque {
+                return Ok(s);
+            }
+            if reprises == REPRISES_OUVERTURE_LECTEUR {
+                tracing::warn!(
+                    reprises,
+                    "lecture seule : le WAL a été tronqué pendant chacune des ouvertures"
+                );
+                return Ok(s);
+            }
+            reprises += 1;
+        }
+    }
+
+    fn ouvrir_lecteur_une_fois(path: &Path) -> SubstrateResult<Self> {
+        let sub = SubstrateFile::open_read_only(path)?;
         // `false` : un lecteur n'interne RIEN, donc il n'a pas besoin de la table
         // partagée — et s'il l'ouvrait, il la créerait VIDE, ce qu'un pair en
         // écriture prendrait pour la vérité (voir `from_substrate_partage`).
@@ -9473,6 +9645,7 @@ impl SubstrateStore {
         // construction du store (il est lu de `SubstrateFile::est_lecture_seule`) :
         // toute l'ouverture s'exécute donc déjà en lecture seule.
         debug_assert!(s.est_lecture_seule());
+        s.writer.noter_gel();
         Ok(s)
     }
 
@@ -10730,6 +10903,11 @@ impl SubstrateStore {
             crate::dict::DictSnapshot::load(&dict_path)?
         };
 
+        // Avant le rejeu ou la croissance d'une zone, ne pas laisser un
+        // écrivain entériner une copie plus courte que le reçu persistant.
+        if !lecture_seule && !sub.is_memory() && snapshot.etendues.is_some() {
+            refuser_zone_tronquee(sub.path(), &snapshot, false, false)?;
+        }
         let mut labels = LabelRegistry::default();
         labels.load_from(&snapshot.labels)?;
         let mut edge_types = EdgeTypeRegistry::default();
@@ -10953,21 +11131,24 @@ impl SubstrateStore {
         } else {
             None
         };
-        // ── LECTURE SEULE : UNE ZONE TRONQUÉE SE REFUSE, ELLE NE SE SERT PAS ─────
-        // Un fichier de zone plus court que ce que le dictionnaire annonce a été
-        // tronqué ou restauré partiellement : la lire rendrait une base amputée
-        // SANS ERREUR (mesuré à la relecture de #118 : `substrate.nodes` réduit à
-        // 60 000 octets, 1 499 nœuds rendus sur 2 000). Deux appels `metadata`,
-        // O(1). Tolérance de `TOLERANCE_ZONE_TRONQUEE` emplacements, un bloc
-        // d'allocation : le dictionnaire annonce la borne réservée, en avance
-        // d'un bloc au plus sur ce qui est écrit. Ce qui n'est PAS vu, assumé :
-        // une troncature de moins de cette tolérance.
-        if lecture_seule {
+        // #605. Aucun balayage des zones en lecture seule. La qualification
+        // reste celle de l'ouverture, même si un écrivain modifie ensuite la base.
+        let publier_etendues = !lecture_seule
+            && !ecriture_partagee
+            && (domaine == DomaineOuverture::Creation || snapshot.etendues.is_some())
+            && !substrate.lock().is_memory();
+        let etendues_verifiees = if lecture_seule {
             let g = substrate.lock();
-            if !g.is_memory() {
-                refuser_zone_tronquee(g.path(), &snapshot)?;
+            if g.is_memory() {
+                None
+            } else {
+                let actuel = snapshot.etendues.filter(|e| e.a_jour(&writer.wal()));
+                refuser_zone_tronquee(g.path(), &snapshot, true, actuel.is_some())?;
+                actuel
             }
-        }
+        } else {
+            None
+        };
         // La borne ne recule JAMAIS : elle est publiée du dict (`fetch_max`),
         // puis des ZONES (voir `relever_filigranes_des_zones`, appelé juste après
         // la construction). Le dict est un PLANCHER utile — il peut être en avance
@@ -11005,12 +11186,13 @@ impl SubstrateStore {
             }
         };
 
+        let writer = Arc::new(writer);
         let store = Self {
             substrate,
             scope,
-            writer: Arc::new(writer),
-            next_node_id: AtomicU32::new(snapshot.next_node_id as u32),
-            next_edge_id: AtomicU64::new(snapshot.next_edge_id),
+            writer: Arc::clone(&writer),
+            next_node_id: Filigrane::neuf(AtomicU32::new(snapshot.next_node_id as u32), &writer),
+            next_edge_id: Filigrane::neuf(AtomicU64::new(snapshot.next_edge_id), &writer),
             next_engram_id: AtomicU16::new(snapshot.next_engram_id),
             borne_allocation,
             // Cache de blocs vide au démarrage : la première allocation
@@ -11147,9 +11329,9 @@ impl SubstrateStore {
             ferme: std::sync::atomic::AtomicBool::new(false),
             offset_wal_au_dernier_flush: AtomicU64::new(0),
             derniere_signature_dict: parking_lot::Mutex::new(None),
-            labels: RwLock::new(labels),
-            edge_types: Arc::new(RwLock::new(edge_types)),
-            prop_keys: RwLock::new(prop_keys),
+            labels: RegistreNoms::neuf(labels, &writer),
+            edge_types: RegistreNoms::neuf(edge_types, &writer),
+            prop_keys: RegistreNoms::neuf(prop_keys, &writer),
             stats: Arc::new(Statistics::new()),
             community_ranges_cell: OnceLock::new(),
             total_live_nodes: AtomicU64::new(0),
@@ -11195,6 +11377,8 @@ impl SubstrateStore {
             tx_avec_valeur_avant: Mutex::new(std::collections::HashSet::new()),
             restauration_privee: std::sync::atomic::AtomicBool::new(false),
             ecriture_partagee,
+            publier_etendues,
+            etendues_verifiees,
             epoque_courante: AtomicU64::new(0),
             seuil_checkpoint: AtomicU64::new(
                 std::env::var("OBRAIN_WAL_CHECKPOINT_BYTES")
@@ -11378,7 +11562,21 @@ impl SubstrateStore {
                 verrou_rejeu =
                     Some(crate::file::verrou_rejeu_bloquant(&racine).map_err(SubstrateError::Io)?);
             }
-            let rejeu = crate::replay::replay_from(&guard, debut);
+            let rejeu = match store.writer.suivi() {
+                // Lecteur : le rejeu dit aussi où le suivi du WAL reprend.
+                // Sous un écrivain vivant, les zones sont déjà la vérité.
+                Some(suivi) if suivi.ecrivain_vivant() => {
+                    crate::replay::amorcer_sans_rejouer(&guard, debut).map(|a| {
+                        suivi.amorcer(&a);
+                        crate::replay::ReplayStats::default()
+                    })
+                }
+                Some(suivi) => crate::replay::replay_from_amorce(&guard, debut).map(|(st, a)| {
+                    suivi.amorcer(&a);
+                    st
+                }),
+                None => crate::replay::replay_from(&guard, debut),
+            };
             match rejeu {
                 Ok(st) => {
                     remaps_au_rejeu = st.remaps_appliques;
@@ -11719,7 +11917,7 @@ impl SubstrateStore {
                 .get_or_init(|| {
                     Arc::new(crate::typed_degree::TypedDegreeRegistry::new(
                         Arc::clone(&store.substrate),
-                        Arc::clone(&store.edge_types),
+                        store.edge_types.partager(),
                     ))
                 })
                 .clone();
@@ -12824,6 +13022,62 @@ impl SubstrateStore {
     }
 
     pub(crate) fn incoming_heads(&self) -> &DashMap<NodeId, EdgeId> {
+        let tetes = self.construire_incoming_heads();
+        if let Some(suivi) = self.writer.suivi()
+            && suivi.aretes_a_prendre()
+        {
+            self.suivre_les_tetes(suivi, tetes);
+        }
+        tetes
+    }
+
+    /// Un lecteur prend dans ses têtes entrantes les arêtes que les écrivains ont
+    /// ajoutées (obrain#599). Une arête en attente y entre aussi : le parcours la
+    /// traverse sans la rendre, et la rendra une fois validée.
+    #[cold]
+    fn suivre_les_tetes(
+        &self,
+        suivi: &crate::suivi_lecteur::SuiviLecteur,
+        tetes: &DashMap<NodeId, EdgeId>,
+    ) {
+        use crate::suivi_lecteur::AretesNouvelles;
+        let prendre = |dst: u32, id: u64| {
+            tetes
+                .entry(NodeId(u64::from(dst)))
+                .and_modify(|t| t.0 = t.0.max(id))
+                .or_insert(EdgeId(id));
+        };
+        let posee = |id: u64| {
+            self.writer
+                .lire_arete_brute(id)
+                .ok()
+                .flatten()
+                .filter(|r| r.src != 0)
+        };
+        match suivi.prendre_aretes() {
+            AretesNouvelles::Liste(liste) => {
+                // Journalisée avant d'être écrite : pas encore posée, son chaînage
+                // couperait la liste. Elle repasse à la lecture suivante.
+                let (prises, attendues): (Vec<_>, Vec<_>) =
+                    liste.into_iter().partition(|(_, id)| posee(*id).is_some());
+                for (dst, id) in prises {
+                    prendre(dst, id);
+                }
+                suivi.rendre_aretes(attendues);
+            }
+            AretesNouvelles::Toutes => {
+                for id in 1..self.next_edge_id.load(Ordering::Acquire) {
+                    if let Some(rec) = posee(id)
+                        && rec.flags & edge_flags::TOMBSTONED == 0
+                    {
+                        prendre(rec.dst, id);
+                    }
+                }
+            }
+        }
+    }
+
+    fn construire_incoming_heads(&self) -> &DashMap<NodeId, EdgeId> {
         self.incoming_heads_cell.get_or_init(|| {
             use rayon::prelude::*;
 
@@ -12970,6 +13224,32 @@ impl SubstrateStore {
         })
     }
 
+    /// Reçu des longueurs physiques contrôlées à l'ouverture en lecture seule.
+    /// `None` signifie « non vérifié » (ancien dictionnaire, journal modifié
+    /// ou autre mode d'ouverture). Ne certifie ni le contenu ni l'identité.
+    #[must_use]
+    pub fn etendues_verifiees_a_ouverture(&self) -> Option<crate::dict::EtenduesEcrites> {
+        self.etendues_verifiees
+    }
+
+    fn generation_pour_etendues(&self) -> Option<usize> {
+        if self.publier_etendues {
+            self.coordination.generation_au_repos()
+        } else {
+            None
+        }
+    }
+
+    fn bornes_pour_etendues(&self) -> (u64, u64) {
+        let noeuds = u64::from(self.next_node_id.load(Ordering::Acquire));
+        let aretes = self.next_edge_id.load(Ordering::Acquire);
+        self.borne_allocation
+            .as_ref()
+            .map_or((noeuds, aretes), |b| {
+                (noeuds.max(b.noeud()), aretes.max(b.arete()))
+            })
+    }
+
     /// Build a [`DictSnapshot`] capturing all three registries + slot
     /// allocator state. Called by [`Self::flush`] and tests.
     ///
@@ -13018,6 +13298,7 @@ impl SubstrateStore {
             counters: Some(self.snapshot_counters()),
             // MP-8 : la BORNE (pas l'offset brut) — voir `borne_de_fenetre`.
             wal_offset_at_flush: self.borne_fenetre_rejeu.load(Ordering::Acquire),
+            etendues: None,
         }
     }
 
@@ -13144,21 +13425,22 @@ impl SubstrateStore {
     /// à jour même si rien d'autre n'a bougé — `finalize_props_v2` /
     /// `finalize_edge_props_v2` (migration), qui enchaînent sur une relecture.
     fn persist_dict(&self) -> SubstrateResult<()> {
-        self.persist_dict_interne(true)
+        self.persist_dict_interne(true, None)
     }
 
-    /// Persist le dict SEULEMENT s'il est SALE. C'est le chemin du `flush()`
-    /// périodique : sur un store propre, on saute l'écriture tmp+fsync+rename.
-    fn persist_dict_si_sale(&self) -> SubstrateResult<()> {
-        self.persist_dict_interne(false)
-    }
-
-    fn persist_dict_interne(&self, force: bool) -> SubstrateResult<()> {
+    /// Le flush seul fournit une mesure synchronisée. Les autres publications
+    /// (migration, import) conservent le reçu du disque avec son ancienne borne.
+    fn persist_dict_interne(
+        &self,
+        force: bool,
+        etendues: Option<crate::dict::EtenduesEcrites>,
+    ) -> SubstrateResult<()> {
         self.exiger_ecriture("la persistance du dictionnaire")?;
         let mut snapshot = self.build_dict_snapshot();
+        snapshot.etendues = etendues;
         // ── DIRTY-FLAG DU DICT ────────────────────────────────────────────────
         //
-        // Signature STABLE = tout SAUF `wal_offset_at_flush`, qui avance d'un
+        // Signature STABLE = tout sauf les deux offsets, qui avancent d'un
         // marqueur de commit NoOp à CHAQUE flush (cf. `DictSnapshot::to_bytes_stable`).
         // On ne réécrit le dict que si l'UNE de ces conditions tient :
         //   (a) le contenu stable (registres + compteurs + specs vec/blob) a
@@ -13297,7 +13579,26 @@ impl SubstrateStore {
             // FUSIONNENT PAR INDICE (pièce 3) — voir `fusionner_noms` : le préfixe ne
             // suffisait plus dès que deux processus internaient, chacun ignorant le nom
             // que l'autre venait de prendre, et s'écrivant l'un l'autre.
-            if let Ok(disque) = crate::dict::DictSnapshot::load(&path) {
+            {
+                let disque = crate::dict::DictSnapshot::load(&path)?;
+                // Un flush retardé ne doit pas reculer une frontière déjà publiée.
+                // L'absence de mesure (écrivain partagé, transaction en vol)
+                // ne doit pas non plus effacer le format v8 ni son plancher.
+                if let Some(precedent) = disque.etendues
+                    && snapshot.etendues.is_none_or(|e| {
+                        (e.ancre_wal, e.fin_wal) < (precedent.ancre_wal, precedent.fin_wal)
+                            || e.noeuds < precedent.noeuds
+                            || e.aretes < precedent.aretes
+                    })
+                {
+                    if snapshot
+                        .etendues
+                        .is_some_and(|e| e.ancre_wal < precedent.ancre_wal)
+                    {
+                        snapshot.wal_offset_at_flush = 0;
+                    }
+                    snapshot.etendues = Some(precedent);
+                }
                 snapshot.next_node_id = snapshot.next_node_id.max(disque.next_node_id);
                 snapshot.next_edge_id = snapshot.next_edge_id.max(disque.next_edge_id);
                 snapshot.next_engram_id = snapshot.next_engram_id.max(disque.next_engram_id);
@@ -13397,7 +13698,11 @@ impl SubstrateStore {
         // arrivee pendant le flush est > offset et sera rejouee a la
         // prochaine ouverture. Trop rejouer est idempotent ; trop peu
         // serait une perte.
-        let offset_du_flush = self.writer.wal().offset();
+        let generation = self.generation_pour_etendues();
+        let wal = self.writer.wal();
+        let ancre = wal.ancre();
+        let offset_du_flush = wal.offset();
+        let fin_attendue = offset_du_flush + wal.octets_en_tampon();
         self.dernier_offset_flush
             .store(offset_du_flush, Ordering::Release);
         // Le checkpoint automatique se declenche ICI, en FIN de flush (voir la
@@ -13406,13 +13711,17 @@ impl SubstrateStore {
         // accrocher la surveillance evite de dependre d'un ordonnanceur que
         // chaque appelant devrait penser a cabler — c'est precisement cet
         // oubli qui a laisse le WAL atteindre 12,8 Go.
-        self.writer.commit()?;
+        let (debut_commit, longueur) = self.writer.commit_avec_longueur()?;
+        let fin_commit = debut_commit + longueur as u64;
         // ── MP-8 : LA FENÊTRE DE REJEU NE SE REFERME PAS SUR UNE TRANSACTION EN VOL ──
         // Le `wal_offset_at_flush` persisté ne peut pas être la fin du WAL partagé :
         // une déclaration `TxNoeudEnAttente` d'un pair encore non scellée (ou d'un
         // processus mort) sortirait de la fenêtre, et ses entités, déjà dans les
         // zones msyncées ci-dessous, seraient publiées à la réouverture.
-        let borne = self.borne_de_fenetre(offset_du_flush)?;
+        // Inspecter aussi les trames du groupe qui précèdent le marqueur,
+        // sans déplacer la borne de rejeu au-delà de l'offset initial.
+        let bord = self.borne_de_fenetre(debut_commit)?;
+        let borne = offset_du_flush.min(bord);
         self.borne_fenetre_rejeu.store(borne, Ordering::Release);
         // (MP-3, revue du 24/11 — S2) La borne partagée porte désormais les
         // curseurs de PAGES de propriétés et de tas. En écriture partagée, une
@@ -13424,7 +13733,20 @@ impl SubstrateStore {
         if let Some(b) = &self.borne_allocation {
             b.synchroniser_durable()?;
         }
-        self.writer.msync_zones()?;
+        // Entre la borne de rejeu et la mesure, seul le marqueur de ce
+        // flush est admis. Une écriture concurrente invalide la mesure.
+        let mesurer = generation.is_some()
+            && bord == debut_commit
+            && debut_commit == fin_attendue
+            && wal.octets_en_tampon() == 0;
+        let etendues = self
+            .writer
+            .msync_zones_etendues(mesurer.then(|| self.bornes_pour_etendues()))?
+            .filter(|e| {
+                e.ancre_wal == ancre
+                    && e.fin_wal == fin_commit
+                    && generation == self.generation_pour_etendues()
+            });
         self.vec_columns.sync_all()?;
         self.blob_columns.sync_all()?;
         // T17c Step 3a — flush the v2 props zone when enabled. Pure
@@ -13465,7 +13787,7 @@ impl SubstrateStore {
         // (ré-ancrage) dépend d'un identifiant de processus. Le jour où on le
         // voudra : rendre les trois `fusionner_index_*` sans `process::id` (un
         // compteur atomique suffit), PUIS sauter ces persistances.
-        self.persist_dict_si_sale()?;
+        self.persist_dict_interne(false, etendues)?;
         self.persist_properties()?;
         self.persist_external_edges()?;
         // ── ISSUE #161 : LA RÉPARATION ─────────────────────────────────────
@@ -13683,9 +14005,36 @@ impl SubstrateStore {
         // donnée de cet écrivain n'est pas perdue non plus : elle est dans les
         // zones, que CE checkpoint msync avant de tronquer.
         let substrate = self.writer.substrate();
+        let generation = self.generation_pour_etendues();
         let stats = match self.writer.sous_exclusion_ecritures(|| {
             let mut guard = substrate.lock();
-            crate::checkpoint::checkpoint_sous_election(&mut guard, &wal, &election)
+            let stats = crate::checkpoint::checkpoint_sous_election(&mut guard, &wal, &election)?;
+            // Le segment a changé même si la publication du reçu échoue.
+            self.borne_fenetre_rejeu.store(0, Ordering::Release);
+            // La troncature vient de changer de segment. Le checkpoint a
+            // synchronisé les zones fraîches et exclu les transactions en vol.
+            if generation.is_some() {
+                let recu = crate::etendue::mesurer(
+                    &guard,
+                    crate::etendue::ZonesSynchronisees::Checkpoint,
+                    self.bornes_pour_etendues(),
+                    &wal,
+                )?;
+                let chemin = guard.path().join(DICT_FILENAME);
+                drop(guard);
+                if generation == self.generation_pour_etendues()
+                    && wal.octets_en_tampon() == 0
+                    && crate::wal_io::lire_ancre_durable(wal.path())
+                        .is_some_and(|a| a.ancre == recu.ancre_wal && a.plancher == recu.fin_wal)
+                {
+                    let _verrou = VerrouDictionnaire::prendre(&chemin);
+                    let mut dict = crate::dict::DictSnapshot::load(&chemin)?;
+                    dict.etendues = Some(recu);
+                    dict.wal_offset_at_flush = 0;
+                    dict.persist(&chemin)?;
+                }
+            }
+            Ok(stats)
         }) {
             Ok(s) => s,
             // MP-8 : une transaction en vol non scellée borne la troncature. Rien
@@ -13695,8 +14044,6 @@ impl SubstrateStore {
             }
             Err(e) => return Err(e),
         };
-        // Le WAL est neuf : la fenêtre repart de son début.
-        self.borne_fenetre_rejeu.store(0, Ordering::Release);
         // La troncature vient d'invalider l'ancre WAL posée par le `flush()`
         // ci-dessus. On la repose sur le WAL NEUF, sans quoi l'index serait
         // declare non fiable a chaque reouverture suivant un checkpoint.
@@ -23787,6 +24134,13 @@ impl SubstrateStore {
         n
     }
 
+    /// Les colonnes de degrés, qu'un écrivain partagé vivant met à jour en place,
+    /// comptent ses arêtes non validées. Un lecteur qui en a vu passer compte donc
+    /// en parcourant l'adjacence (obrain#599).
+    fn degres_incertains(&self) -> bool {
+        self.writer.suivi().is_some_and(|s| s.degres_incertains())
+    }
+
     /// (jalon 3) Degre par marche de chaine, filtre par la portee tenant —
     /// le chemin des degres sous principal (et des degres tout court pour
     /// la coherence sentinelle). `type_id = None` = tous types.
@@ -25938,7 +26292,7 @@ impl GraphStore for SubstrateStore {
         // sentinelle y compterait encore (les sidecars sont entretenus a
         // l'ecriture, une sentinelle n'est jamais ecrite par un writer) ;
         // divergence theorique documentee, aucun store reel ne la porte.
-        if self.portee_tenant().is_some() {
+        if self.portee_tenant().is_some() || self.degres_incertains() {
             let type_id = match edge_type {
                 Some(name) => match self.edge_types.read().id_for(name) {
                     Some(t) => Some(t),
@@ -25959,7 +26313,7 @@ impl GraphStore for SubstrateStore {
             return 0;
         }
         // (jalon 3) Meme arbitrage que `out_degree_by_type`.
-        if self.portee_tenant().is_some() {
+        if self.portee_tenant().is_some() || self.degres_incertains() {
             let type_id = match edge_type {
                 Some(name) => match self.edge_types.read().id_for(name) {
                     Some(t) => Some(t),
@@ -25988,7 +26342,9 @@ impl GraphStore for SubstrateStore {
         // (jalon 3) Sous principal, les sidecars comptent TOUS les tenants :
         // ils ne sont pas fiables pour ce lecteur. Le planificateur retombe
         // sur le scan generique — filtre par les primitives, correct.
-        self.portee_tenant().is_none() && self.typed_degree_trusted(edge_type)
+        self.portee_tenant().is_none()
+            && !self.degres_incertains()
+            && self.typed_degree_trusted(edge_type)
     }
 
     // T17i T2 — label-histogram trait overrides. Route to the inherent
@@ -26178,7 +26534,7 @@ impl GraphStore for SubstrateStore {
     }
 
     fn node_count(&self) -> usize {
-        self.assurer_compteurs_verifies();
+        self.assurer_comptes_a_jour();
         // (jalon 3) AVEC principal : comptage FILTRE a la demande, O(hw) —
         // choix assume de ce jalon. Les compteurs par tenant entretenus a
         // l'ecriture (matrice tenant × labels d'atomiques, O(1) en lecture)
@@ -26197,13 +26553,13 @@ impl GraphStore for SubstrateStore {
     }
 
     fn edge_count(&self) -> usize {
-        self.assurer_compteurs_verifies();
+        self.assurer_comptes_a_jour();
         // T17h T1: O(1) atomic load (was O(N) scan over live slots).
         self.total_live_edges.load(Ordering::Relaxed) as usize
     }
 
     fn node_count_by_label(&self, label: &str) -> usize {
-        self.assurer_compteurs_verifies();
+        self.assurer_comptes_a_jour();
         // T17h T1: O(1) override of the trait's default O(N) impl.
         // Unknown label (not interned) → 0, which matches a scan result.
         let labels = self.labels.read();
@@ -26249,7 +26605,7 @@ impl GraphStore for SubstrateStore {
     /// local (un pair a interné après notre ouverture) — renoncer au raccourci
     /// plutôt que d'inventer un nom. En processus unique il n'arrive jamais.
     fn node_counts_by_first_label(&self) -> Option<Vec<(Option<String>, usize)>> {
-        self.assurer_compteurs_verifies();
+        self.assurer_comptes_a_jour();
         let reg = self.labels.read();
         let mut par_nom: FxHashMap<Option<String>, usize> = FxHashMap::default();
         for (bit, compteur) in self.first_label_live_counts.iter().enumerate() {
@@ -26273,7 +26629,7 @@ impl GraphStore for SubstrateStore {
     /// `nb_types_distincts`). Même verdict que
     /// `edge_counts_by_type().map(|m| m.len())`.
     fn nb_types_distincts(&self) -> Option<usize> {
-        self.assurer_compteurs_verifies();
+        self.assurer_comptes_a_jour();
         if self.portee_tenant().is_some() {
             return None; // compteurs globaux : ils ne savent pas filtrer par tenant
         }
@@ -26283,7 +26639,7 @@ impl GraphStore for SubstrateStore {
     /// (#254) Cardinal des premiers labels NOMMÉS de `node_counts_by_first_label()`
     /// (le groupe `null` exclu), en O(1).
     fn nb_premiers_labels_distincts(&self) -> Option<usize> {
-        self.assurer_compteurs_verifies();
+        self.assurer_comptes_a_jour();
         if self.portee_tenant().is_some() {
             return None;
         }
@@ -27151,7 +27507,7 @@ impl GraphStore for SubstrateStore {
     /// fois les compteurs vérifiés) ; le contrat du trait reste honoré par les
     /// implémentations qui ne savent pas compter.
     fn edge_counts_by_type(&self) -> Option<std::collections::HashMap<String, usize>> {
-        self.assurer_compteurs_verifies();
+        self.assurer_comptes_a_jour();
         let mut compte: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         for e in self.edge_type_live_counts.iter() {
             let n = e.value().load(Ordering::Relaxed) as usize;
@@ -27164,7 +27520,7 @@ impl GraphStore for SubstrateStore {
     }
 
     fn edge_count_by_type(&self, edge_type: &str) -> Option<usize> {
-        self.assurer_compteurs_verifies();
+        self.assurer_comptes_a_jour();
         let Some(id) = self.edge_types.read().id_for(edge_type) else {
             return Some(0);
         };
@@ -27426,7 +27782,7 @@ impl SubstrateStore {
     /// T17h T1 accessor — per-edge-type live count, O(1). Returns 0 for
     /// unknown edge-type strings (not yet interned).
     pub fn live_count_by_edge_type(&self, edge_type: &str) -> u64 {
-        self.assurer_compteurs_verifies();
+        self.assurer_comptes_a_jour();
         let registry = self.edge_types.read();
         let Some(id) = registry.id_for(edge_type) else {
             return 0;
@@ -28017,6 +28373,42 @@ impl SubstrateStore {
         }
         self.verifier_compteurs_depuis_les_zones();
         self.compteurs_a_verifier.store(false, Ordering::Release);
+    }
+
+    /// Les comptes que ce store SERT (`count(n)`, `count(r)`, par étiquette, par
+    /// type) disent la même chose qu'un parcours. Un lecteur suit les écrivains
+    /// partagés vivants (obrain#599) : dès que l'un d'eux a journalisé une
+    /// création, une suppression ou une validation, ses comptes sont à refaire.
+    /// Coût : deux lectures atomiques tant que rien n'a bougé, un balayage des
+    /// enregistrements sinon, et seulement quand un compte est demandé.
+    fn assurer_comptes_a_jour(&self) {
+        self.assurer_compteurs_verifies();
+        let Some(suivi) = self.writer.suivi() else {
+            return;
+        };
+        if !suivi.comptes_perimes() {
+            return;
+        }
+        let _seul = self.verrou_verification_compteurs.lock();
+        if !suivi.comptes_perimes() {
+            return;
+        }
+        suivi.recomptage_commence();
+        // AVANT de compter : ce qui n'est pas encore dans les zones manquera au
+        // décompte, sans qu'aucune trame de plus ne l'annonce.
+        let posees = self.writer.ecritures_des_pairs_posees();
+        let recompte = self.rebuild_counts_only();
+        if !posees {
+            suivi.recomptage_echoue();
+        }
+        if let Err(e) = recompte {
+            suivi.recomptage_echoue();
+            tracing::warn!(
+                target: "substrate::counters",
+                erreur = ?e,
+                "lecture seule : comptes non rafraîchis après une écriture d'un pair"
+            );
+        }
     }
 
     /// Reconstruit, une seule fois, les histogrammes de labels pairs dont une
@@ -28741,7 +29133,7 @@ impl SubstrateStore {
         let registry = self.typed_degrees_cell.get_or_init(|| {
             Arc::new(crate::typed_degree::TypedDegreeRegistry::new(
                 Arc::clone(&self.substrate),
-                Arc::clone(&self.edge_types),
+                self.edge_types.partager(),
             ))
         });
         // Race-safe first-init : the closure runs under the registry's

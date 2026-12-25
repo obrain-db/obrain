@@ -42,6 +42,7 @@ pub mod engram_bitset;
 pub mod engram_recall;
 pub mod error;
 pub mod es;
+mod etendue;
 pub mod file;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod flux_commits;
@@ -82,6 +83,7 @@ pub mod simplex_passes;
 pub mod simplex_zone;
 pub mod slot_remap;
 pub mod store;
+mod suivi_lecteur;
 pub mod synapse_incidence;
 pub mod tier_persist;
 pub mod tiered_scan;

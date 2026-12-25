@@ -289,7 +289,16 @@ pub fn restaurer(sub: &mut SubstrateFile, octets: &[u8]) -> SubstrateResult<Stat
     //    ne pouvait pas atterrir.
     if !dict.is_empty() {
         let mut zf = sub.open_named_zone(crate::store::DICT_FILENAME_PUB)?;
-        zf.grow_to(dict.len() as u64)?;
+        // La place est déjà prise, parfois par plus long : `zone_names` rend aussi ce
+        // fichier, donc l'image le porte deux fois, et la zone garde le reçu des
+        // étendues écrites (v8, 32 octets) que cette section n'a pas. Ce reçu décrit un
+        // journal qui n'est pas dans l'image : il ne survit pas à la restauration (#605).
+        let voulu = dict.len() as u64;
+        if zf.len() > voulu {
+            zf.shrink_to(voulu)?;
+        } else {
+            zf.grow_to(voulu)?;
+        }
         zf.as_slice_mut().copy_from_slice(&dict);
     }
 
@@ -545,6 +554,37 @@ mod tests {
         store.set_node_property(a, "age", obrain_common::types::Value::Int64(30));
         store.create_edge(a, b, "CONNAIT");
         store
+    }
+
+    /// L'image porte le dictionnaire deux fois : la zone, avec le reçu des étendues écrites (v8),
+    /// et la section, sans lui, plus courte. La section a le dernier mot (#605).
+    #[test]
+    fn un_dictionnaire_plus_long_que_celui_de_l_image_est_raccourci() {
+        use crate::dict::DictSnapshot;
+        let td = tempfile::tempdir().unwrap();
+        let source = td.path().join("source");
+        let store = crate::store::SubstrateStore::create(&source).unwrap();
+        let n = store.create_node(&["Personne"]);
+        store.flush().unwrap();
+        let sur_disque = DictSnapshot::load(&source.join(crate::store::DICT_FILENAME_PUB)).unwrap();
+        assert!(sur_disque.etendues.is_some(), "une base neuve a son reçu");
+        let section = store.octets_dictionnaire().unwrap();
+        assert!(section.len() < sur_disque.to_bytes().unwrap().len());
+        let image = store
+            .avec_substrate(|sub| exporter_avec_dict(sub, Some(&section)))
+            .unwrap();
+        store.close().unwrap();
+
+        let cible = td.path().join("cible");
+        {
+            let mut sub = SubstrateFile::create(&cible).unwrap();
+            restaurer(&mut sub, &image).unwrap();
+        }
+        let dict = std::fs::read(cible.join(crate::store::DICT_FILENAME_PUB)).unwrap();
+        assert_eq!(dict, section);
+        let rouvert = crate::store::SubstrateStore::open_read_only(&cible).unwrap();
+        assert_eq!(obrain_core::graph::GraphStore::node_ids(&rouvert), [n]);
+        assert_eq!(rouvert.etendues_verifiees_a_ouverture(), None);
     }
 
     /// LE test qui définit « instantané exact » : après export puis restauration,

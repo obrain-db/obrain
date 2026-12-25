@@ -370,6 +370,11 @@ fn threads_independants_substrate_zero_perte() {
 /// le thread écrivain n'était qu'une conséquence : le `TempDir` disparaissait
 /// avec le panic de l'assertion pendant que le thread tournait encore.
 ///
+/// (2026-12-25, obrain#599) Le contrat a été précisé : la poignée SUIT l'écrivain
+/// partagé vivant, validé seulement (`lecteur_suit_le_valide_599.rs`). Ce test,
+/// lui, exerce la réouverture. Sa monotonie était violée (13 puis 12) par un nœud
+/// lu avant sa validation.
+///
 /// Lire « pendant » l'écriture, c'est donc rouvrir à chaque lecture. Ce que ce
 /// test protège : la réouverture RO ne bloque pas pendant qu'un writer partagé
 /// écrit et checkpointe, et les comptes successifs ne décroissent jamais.

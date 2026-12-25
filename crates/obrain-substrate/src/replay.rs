@@ -148,6 +148,47 @@ pub fn replay_from(substrate: &SubstrateFile, from_offset: u64) -> SubstrateResu
     replay_from_avec(substrate, from_offset, true, None)
 }
 
+/// [`replay_from`] d'une ouverture en LECTURE SEULE : rend en plus de quoi
+/// continuer à suivre le WAL (obrain#599), l'état des transactions en vol et le
+/// décalage qui suit la dernière trame lue.
+pub(crate) fn replay_from_amorce(
+    substrate: &SubstrateFile,
+    from_offset: u64,
+) -> SubstrateResult<(ReplayStats, crate::suivi_lecteur::Amorce)> {
+    let mut amorce = crate::suivi_lecteur::Amorce::default();
+    let stats = replay_from_amorcant(substrate, from_offset, true, None, Some(&mut amorce))?;
+    amorce.fin = stats.stopped_at;
+    Ok((stats, amorce))
+}
+
+/// Le suivi du WAL d'une ouverture en lecture seule sous un écrivain VIVANT, sans
+/// rien rejouer (obrain#599).
+///
+/// Les zones partagées portent déjà ce que son WAL porte : l'écrivain y écrit en
+/// place, ou l'a rejoué à sa propre ouverture. Le rejouer ici figerait des pages en
+/// privé, et un enregistrement à cheval sur une page figée et une page qui suit
+/// l'écrivain serait lu moitié ancien, moitié neuf : un nœud validé sans ses
+/// étiquettes (mesuré : 154 nœuds comptés, 153 rendus).
+pub(crate) fn amorcer_sans_rejouer(
+    substrate: &SubstrateFile,
+    from_offset: u64,
+) -> SubstrateResult<crate::suivi_lecteur::Amorce> {
+    let reader = WalReader::open(substrate.wal_path())?;
+    if let Some(e) = reader.premier_opcode_inconnu(from_offset) {
+        return Err(e);
+    }
+    let mut fin = from_offset;
+    for item in reader.iter_from(from_offset) {
+        let Ok((_, offset, longueur)) = item else {
+            break;
+        };
+        fin = offset + longueur as u64;
+    }
+    let mut amorce = crate::suivi_lecteur::Amorce::de(&transactions_en_vol(&reader, from_offset));
+    amorce.fin = fin;
+    Ok(amorce)
+}
+
 /// [`replay_from`] avec un OBSERVATEUR appelé après CHAQUE record appliqué.
 ///
 /// Sert aux tests à prouver un invariant qui porte sur les états INTERMÉDIAIRES
@@ -195,7 +236,7 @@ struct EcartesEnVol {
     aretes: std::collections::HashSet<u64>,
 }
 
-type EnVol = std::collections::HashMap<u64, (Vec<u32>, Vec<u64>)>;
+pub(crate) type EnVol = std::collections::HashMap<u64, (Vec<u32>, Vec<u64>)>;
 
 /// Automate des transactions en vol sur la fenêtre `[from_offset, fin)` : une
 /// déclaration entre dans l'état de sa transaction, `TxCommit` le retire, une
@@ -241,7 +282,17 @@ fn replay_from_avec(
     substrate: &SubstrateFile,
     from_offset: u64,
     ecarter_en_vol: bool,
+    observateur: Option<&mut dyn FnMut()>,
+) -> SubstrateResult<ReplayStats> {
+    replay_from_amorcant(substrate, from_offset, ecarter_en_vol, observateur, None)
+}
+
+fn replay_from_amorcant(
+    substrate: &SubstrateFile,
+    from_offset: u64,
+    ecarter_en_vol: bool,
     mut observateur: Option<&mut dyn FnMut()>,
+    amorce: Option<&mut crate::suivi_lecteur::Amorce>,
 ) -> SubstrateResult<ReplayStats> {
     let wal_path = substrate.wal_path();
     let reader = WalReader::open(&wal_path)?;
@@ -306,6 +357,9 @@ fn replay_from_avec(
     } else {
         EnVol::new()
     };
+    if let Some(a) = amorce {
+        *a = crate::suivi_lecteur::Amorce::de(&en_vol_final);
+    }
     let mut ecartes = EcartesEnVol::default();
     for (n, e) in en_vol_final.values() {
         ecartes.noeuds.extend(n.iter().copied());

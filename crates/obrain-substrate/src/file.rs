@@ -119,6 +119,8 @@ mod coordination_slots {
         barriere: parking_lot::RwLock<()>,
         admission: parking_lot::Mutex<()>,
         ecrivains: AtomicUsize,
+        // Une admission suivie d'un départ pendant un msync doit rester visible.
+        admissions: AtomicUsize,
         activites: AtomicUsize,
         /// Fils bloqués devant la barrière : rend l'attente OBSERVABLE, pour qu'un
         /// témoin sache déterministiquement qu'un fil est arrêté sur elle.
@@ -163,6 +165,7 @@ mod coordination_slots {
                 )));
             }
             this.ecrivains.fetch_add(1, Ordering::AcqRel);
+            this.admissions.fetch_add(1, Ordering::AcqRel);
             Ok(JetonEcrivain(Arc::clone(this)))
         }
 
@@ -180,6 +183,7 @@ mod coordination_slots {
                 )));
             }
             this.activites.fetch_add(1, Ordering::AcqRel);
+            this.admissions.fetch_add(1, Ordering::AcqRel);
             Ok(Activite(Arc::clone(this)))
         }
 
@@ -189,8 +193,15 @@ mod coordination_slots {
             self.en_attente.load(Ordering::Acquire)
         }
 
-        /// (test) Poignées écrivaines vivantes.
-        #[cfg(test)]
+        /// Un échantillon avant et après le msync évite de tenir un verrou
+        /// d'admission pendant une E/S ou de bloquer une ouverture.
+        pub(crate) fn generation_au_repos(&self) -> Option<usize> {
+            let _a = self.admission.lock();
+            (self.ecrivains() == 1 && self.activites() == 0)
+                .then(|| self.admissions.load(Ordering::Acquire))
+        }
+
+        /// Poignées écrivaines vivantes.
         pub(crate) fn ecrivains(&self) -> usize {
             self.ecrivains.load(Ordering::Acquire)
         }
@@ -1402,6 +1413,9 @@ struct EtatPrive {
 /// instant : sous Linux, seules les pages écrites sont alors figées ; sous
 /// macOS, une projection privée est un instantané entier (voir
 /// [`OctetsPrives::FichierPartage`]).
+/// Les octets, eux, ne disent pas si l'écrivain les a VALIDÉS : c'est
+/// `suivi_lecteur` qui l'apprend du WAL, et le `Writer` du lecteur rend supprimé
+/// un nœud ou une arête en attente (obrain#599).
 ///
 /// PARTAGE ENTRE POIGNÉES. Le code s'appuie sur le fait que deux poignées de
 /// la même zone voient les mêmes octets (le rejeu écrit par les siennes, le
@@ -1651,6 +1665,48 @@ impl ZonePrivee {
         e.len = disque;
         Ok(true)
     }
+
+    /// Rend au FICHIER une zone que ce lecteur a écrite en privé : elle suit de
+    /// nouveau l'écrivain. Rend `true` si elle suit le fichier au retour.
+    ///
+    /// Même justification que [`Self::rafraichir`] : un WAL qui avance a un
+    /// écrivain vivant, qui a posé lui-même dans les zones tout ce que son WAL
+    /// porte. Une zone que le rejeu a étendue au-delà de son fichier y reste.
+    ///
+    /// # Safety
+    /// Même contrat que [`Self::grandir`].
+    unsafe fn degeler(&self) -> SubstrateResult<bool> {
+        // SAFETY: délégué à l'appelant.
+        let e = unsafe { &mut *self.etat.get() };
+        if matches!(e.octets, OctetsPrives::FichierPartage(_)) {
+            return Ok(true);
+        }
+        let Some(f) = &self.fichier else {
+            return Ok(false);
+        };
+        let disque = f.metadata()?.len() as usize;
+        if disque < e.len || disque == 0 {
+            return Ok(false);
+        }
+        // SAFETY: voir `ouvrir`.
+        let m = unsafe { projeter_partage_lecture_seule(f, disque)? };
+        match std::mem::replace(&mut e.octets, OctetsPrives::FichierPartage(m)) {
+            OctetsPrives::Fichier(ancien) | OctetsPrives::Memoire(ancien) => {
+                e.retraites.push(ancien);
+            }
+            OctetsPrives::Vide | OctetsPrives::FichierPartage(_) => {}
+        }
+        e.len = disque;
+        Ok(true)
+    }
+
+    fn est_figee(&self) -> bool {
+        // SAFETY: lecture d'un discriminant ; aucune mutation concurrente (contrat).
+        matches!(
+            unsafe { &(*self.etat.get()).octets },
+            OctetsPrives::Fichier(_) | OctetsPrives::Memoire(_)
+        )
+    }
 }
 
 /// Projette `len` octets de `f` en PARTAGÉ et en LECTURE SEULE (voir
@@ -1886,6 +1942,25 @@ impl ZoneFile {
                 Ok(grandi)
             }
         }
+    }
+
+    /// Lecture seule : rend la zone au fichier si ce lecteur l'a écrite en privé
+    /// (voir [`ZonePrivee::degeler`]). `true` si elle suit le fichier au retour.
+    pub(crate) fn degeler(&mut self) -> SubstrateResult<bool> {
+        let ZoneBacking::Privee(z) = &self.backing else {
+            return Ok(true);
+        };
+        // SAFETY: `&mut self`, comme pour `rafraichir` ; l'ancienne projection est
+        // retirée, pas détruite.
+        let suit = unsafe { z.degeler()? };
+        self.len = z.len() as u64;
+        self.remap_count += 1;
+        Ok(suit)
+    }
+
+    /// Ce lecteur a-t-il écrit cette zone en privé ?
+    pub(crate) fn est_figee(&self) -> bool {
+        matches!(&self.backing, ZoneBacking::Privee(z) if z.est_figee())
     }
 
     pub fn path(&self) -> &Path {
