@@ -6,6 +6,7 @@ use std::cmp::Ordering;
 use obrain_common::types::{Date, Duration, Time, Timestamp, Value, ZonedDatetime};
 use obrain_core::graph::rdf::{Literal, Term};
 
+use super::decimal::Decimal;
 use crate::query::rdf_valeur::{self, Ecrit, XSD};
 
 pub(super) fn en_valeur(terme: &Term) -> Value {
@@ -73,6 +74,13 @@ pub(super) fn rendue(valeur: Value) -> Value {
         Ecrit::Type { texte, datatype } => match Nature::de(&valeur) {
             Nature::Entier(n) => Value::Int64(n),
             // Un double n'a pas toujours assez de chiffres pour un décimal.
+            Nature::Decimal(d) => {
+                let x = d.en_double();
+                if chiffres(texte) > 15 && Decimal::proche(x) != Some(d) {
+                    return Value::from(texte);
+                }
+                Value::Float64(x)
+            }
             Nature::Reel(_) if !est_un_double(datatype) && chiffres(texte) > 15 => {
                 Value::from(texte)
             }
@@ -111,6 +119,8 @@ pub(super) enum Nature<'a> {
     Entier(i64),
     /// Hors de l'intervalle de `i64`. Le texte garde tous les chiffres pour la comparaison.
     GrandEntier(&'a str),
+    Decimal(Decimal),
+    /// Un double, ou un décimal qui a trop de chiffres pour [`Decimal`].
     Reel(f64),
     Booleen(bool),
     /// Un jour, et le décalage qu'il écrit : `2026-12-23+01:00` n'est pas `2026-12-23+02:00`.
@@ -150,7 +160,11 @@ impl<'a> Nature<'a> {
 
     fn d_un_type(texte: &'a str, datatype: &str) -> Option<Self> {
         Some(match datatype.strip_prefix(XSD)? {
-            "decimal" | "double" | "float" => Self::Reel(reel(texte)?),
+            "decimal" => match Decimal::lire(texte) {
+                Some(d) => Self::Decimal(d),
+                None => Self::Reel(reel(texte)?),
+            },
+            "double" | "float" => Self::Reel(reel(texte)?),
             "boolean" => Self::Booleen(booleen(texte)?),
             "date" => {
                 let (jour, decalage) = jour_et_decalage(texte)?;
@@ -180,7 +194,10 @@ impl<'a> Nature<'a> {
 
     /// Ce terme est-il un nombre ?
     pub(super) fn est_un_nombre(self) -> bool {
-        matches!(self, Self::Entier(_) | Self::GrandEntier(_) | Self::Reel(_))
+        matches!(
+            self,
+            Self::Entier(_) | Self::GrandEntier(_) | Self::Decimal(_) | Self::Reel(_)
+        )
     }
 
     /// Le nombre que vaut ce terme. Un texte simple qui en a la forme en vaut un : des données
@@ -190,6 +207,7 @@ impl<'a> Nature<'a> {
             Self::Entier(n) => Some(Nombre::Entier(n)),
             // Seul le calcul passe encore en double au-delà de 64 bits.
             Self::GrandEntier(texte) => reel(texte).map(Nombre::Reel),
+            Self::Decimal(d) => Some(Nombre::Decimal(d)),
             Self::Reel(x) => Some(Nombre::Reel(x)),
             Self::Texte(texte) => {
                 let texte = texte.trim();
@@ -205,6 +223,7 @@ impl<'a> Nature<'a> {
             Self::Booleen(b) => Some(b),
             Self::Entier(n) => Some(n != 0),
             Self::GrandEntier(_) => Some(true),
+            Self::Decimal(d) => Some(!d.est_nul()),
             Self::Reel(x) => Some(x != 0.0 && !x.is_nan()),
             Self::Texte(texte) | Self::Langue(texte, _) => Some(!texte.is_empty()),
             _ => None,
@@ -254,7 +273,7 @@ impl<'a> Nature<'a> {
             Self::Rien => 0,
             Self::Anonyme(_) => 1,
             Self::Iri(_) => 2,
-            Self::Entier(_) | Self::GrandEntier(_) | Self::Reel(_) => 3,
+            Self::Entier(_) | Self::GrandEntier(_) | Self::Decimal(_) | Self::Reel(_) => 3,
             Self::Booleen(_) => 4,
             Self::Date(..) => 5,
             Self::Heure(_) => 6,
@@ -279,6 +298,14 @@ impl<'a> Nature<'a> {
                 a.cmp(b).then_with(|| langue(self).cmp(langue(autre)))
             }
             (Self::Autre(a, t), Self::Autre(b, u)) => (t, a).cmp(&(u, b)),
+            // Exacte, à la différence de `=` : arrondis, deux décimaux différents égaleraient le
+            // même double, et l'ordre ne serait plus total.
+            (Self::Decimal(a), Self::Reel(b)) if !b.is_nan() => {
+                a.comparer_au_double(b).unwrap_or(Ordering::Equal)
+            }
+            (Self::Reel(a), Self::Decimal(b)) if !a.is_nan() => {
+                (b.comparer_au_double(a)).map_or(Ordering::Equal, Ordering::reverse)
+            }
             // Restent deux nombres dont l'un n'en est pas un : NaN vient après les autres.
             (a, b) => a.comparer(b).unwrap_or_else(|| {
                 let nan = |nature| matches!(nature, Self::Reel(x) if x.is_nan());
@@ -288,10 +315,11 @@ impl<'a> Nature<'a> {
     }
 }
 
-/// Un nombre, exact s'il est entier.
+/// Un nombre, exact s'il est entier ou décimal.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Nombre {
     Entier(i64),
+    Decimal(Decimal),
     Reel(f64),
 }
 
@@ -299,13 +327,26 @@ impl Nombre {
     pub(super) fn en_double(self) -> f64 {
         match self {
             Self::Entier(n) => n as f64,
+            Self::Decimal(d) => d.en_double(),
             Self::Reel(x) => x,
+        }
+    }
+
+    /// Le même nombre, s'il n'est pas un double.
+    pub(super) fn exact(self) -> Option<Decimal> {
+        match self {
+            Self::Entier(n) => Some(Decimal::entier(n)),
+            Self::Decimal(d) => Some(d),
+            Self::Reel(_) => None,
         }
     }
 
     pub(super) fn en_valeur(self) -> Value {
         match self {
             Self::Entier(n) => Value::Int64(n),
+            Self::Decimal(d) => {
+                rdf_valeur::litteral(&d.to_string(), Some(&format!("{XSD}decimal")), None)
+            }
             Self::Reel(x) => Value::Float64(x),
         }
     }
@@ -316,6 +357,10 @@ impl Nombre {
             (Self::Reel(a), Self::Reel(b)) => a.partial_cmp(&b),
             (Self::Entier(a), Self::Reel(b)) => entier_contre_reel(a, b),
             (Self::Reel(a), Self::Entier(b)) => entier_contre_reel(b, a).map(Ordering::reverse),
+            // SPARQL les compare en doubles : `0.1` égale `1e-1`.
+            (Self::Decimal(a), Self::Reel(b)) => a.en_double().partial_cmp(&b),
+            (Self::Reel(a), Self::Decimal(b)) => a.partial_cmp(&b.en_double()),
+            (a, b) => Some(a.exact()?.cmp(&b.exact()?)),
         }
     }
 }
@@ -350,6 +395,11 @@ fn comparer_grand_entier(n: &str, autre: Nature<'_>) -> Option<Ordering> {
         Nature::Texte(m) if ecriture_entiere(m.trim()) => Some(comparer(m.trim())),
         _ => match autre.en_nombre()? {
             Nombre::Entier(_) => Some(signe),
+            // Au-delà de 128 bits, il dépasse tout décimal.
+            Nombre::Decimal(d) => match Decimal::lire(n) {
+                Some(n) => Some(n.cmp(&d)),
+                None => Some(signe),
+            },
             Nombre::Reel(x) if !x.is_finite() => 0.0_f64.partial_cmp(&x),
             Nombre::Reel(x) if x.abs() < BORNE => Some(signe),
             // À partir de 2^63, chaque double fini est entier. La précision explicite
