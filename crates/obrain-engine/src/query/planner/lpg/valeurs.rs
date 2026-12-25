@@ -18,6 +18,11 @@
 //! l'évaluateur y lisait de même l'entité qui porte l'entier obtenu : `a.ref.x`, pour `ref`
 //! valant 2, rendait la propriété `x` du nœud 2. Le plan lui dit ce qu'est la base, quand il le
 //! prouve : voir [`dire_le_genre_de_la_base`].
+//!
+//! `labels`, `type`, `id`, `keys`, `properties` et `x:A` ne lisent une entité que dans une
+//! colonne. `labels(startNode(r))`, `type(relationships(p)[0])` et `id(m.n)` valaient NULL, et
+//! `WHERE startNode(r):A` ne gardait aucune ligne (obrain#631). L'entité calculée y est mise
+//! dans une colonne, comme l'aurait fait un `WITH` : voir [`nommer_les_entites`].
 
 use std::collections::{HashMap, HashSet};
 
@@ -61,9 +66,17 @@ pub(super) struct NomsDuPlan {
     /// Aucune comparaison du plan, sous-plans compris, ne demande d'examen : c'est le cas de
     /// presque toutes les requêtes, et la question ne se repose plus opérateur par opérateur.
     rien_a_examiner: bool,
-    /// Le plan lit-il la propriété d'une expression sans dire ce qu'elle est
-    /// ([`est_un_acces_sans_genre`]) ?
+    appels: Appels,
+}
+
+/// Les appels d'un plan que l'évaluateur ne sait pas jouer seul. Presque aucun plan n'en a.
+#[derive(Clone, Copy, Default)]
+struct Appels {
+    /// L'un lit la propriété d'une expression sans dire ce qu'elle est
+    /// ([`est_un_acces_sans_genre`]).
     acces_sans_genre: bool,
+    /// L'un demande ses étiquettes, son type… à une expression ([`demande_une_entite`]).
+    demande_une_entite: bool,
 }
 
 /// Ce qu'une expression est, à sa seule écriture et d'après les noms du plan.
@@ -93,7 +106,7 @@ impl NomsDuPlan {
             cartes_possibles,
             colonnes_sans_nom,
             comparaisons,
-            acces_sans_genre,
+            appels,
             ..
         } = releve;
         let entites = noeuds.iter().chain(&aretes);
@@ -111,7 +124,7 @@ impl NomsDuPlan {
                 calcules,
                 suspects,
                 cartes_possibles: cartes_possibles.iter().map(ToString::to_string).collect(),
-                acces_sans_genre,
+                appels,
                 ..Self::default()
             };
             noms.rien_a_examiner = !(comparaisons.iter()).any(|c| noms.est_a_examiner(c));
@@ -151,7 +164,7 @@ impl NomsDuPlan {
             cartes_possibles: cartes_possibles.iter().map(ToString::to_string).collect(),
             tout_examiner: colonnes_sans_nom,
             rien_a_examiner: false,
-            acces_sans_genre,
+            appels,
         };
         // Second tour : `WITH coalesce(p.rang, 0) AS rang`, `UNWIND $ids AS id`. La définition
         // est lue avec les noms du premier tour, qui ne dépendent d'aucune autre.
@@ -340,8 +353,7 @@ struct Releve<'a> {
     colonnes_sans_nom: bool,
     /// Les comparaisons du plan, où qu'elles soient.
     comparaisons: Vec<&'a Ex>,
-    /// Une expression du plan est un [`est_un_acces_sans_genre`].
-    acces_sans_genre: bool,
+    appels: Appels,
 }
 
 impl<'a> Releve<'a> {
@@ -484,7 +496,8 @@ impl<'a> Releve<'a> {
         if matches!(e, Ex::Binary { op, .. } if est_une_comparaison(*op)) {
             self.comparaisons.push(e);
         }
-        self.acces_sans_genre |= est_un_acces_sans_genre(e);
+        self.appels.acces_sans_genre |= est_un_acces_sans_genre(e);
+        self.appels.demande_une_entite |= demande_une_entite(e);
         match e {
             Ex::ListComprehension { variable, .. }
             | Ex::ListPredicate { variable, .. }
@@ -542,12 +555,20 @@ impl super::Planner {
             let noms = self.noms_du_plan.borrow();
             (op.expressions().into_iter()).any(|e| noms.peut_comparer_une_entite(e))
         };
-        if !(lit_un_nom_calcule || compare || self.lit_un_acces_sans_genre(op.expressions())) {
+        let a_nommer = self.demande_une_entite_calculee(op.expressions());
+        if !(lit_un_nom_calcule
+            || compare
+            || a_nommer
+            || self.lit_un_acces_sans_genre(op.expressions()))
+        {
             return None;
         }
         let mut noms = Noms::new();
         for entree in op.children() {
             noms.extend(self.genres_visibles(entree));
+        }
+        if a_nommer && let Some(nomme) = nommer_les_entites(op, &noms) {
+            return Some(nomme);
         }
         // `WHERE a <> b`, deux nœuds : rien ne change, et il n'y a pas à copier le sous-plan
         // pour l'apprendre.
@@ -623,8 +644,141 @@ impl super::Planner {
                     .chain(par_element(e))
                     .any(contient)
         }
-        self.noms_du_plan.borrow().acces_sans_genre && expressions.into_iter().any(contient)
+        self.noms_du_plan.borrow().appels.acces_sans_genre && expressions.into_iter().any(contient)
     }
+}
+
+impl super::Planner {
+    /// Une de ces expressions demande-t-elle quelque chose à une entité calculée ? Le relevé du
+    /// plan entier répond d'abord : `labels(n)` n'en est pas une.
+    fn demande_une_entite_calculee<'a>(
+        &self,
+        expressions: impl IntoIterator<Item = &'a Ex>,
+    ) -> bool {
+        fn contient(e: &Ex) -> bool {
+            demande_une_entite(e) || e.sur_la_ligne().into_iter().any(contient)
+        }
+        self.noms_du_plan.borrow().appels.demande_une_entite
+            && expressions.into_iter().any(contient)
+    }
+}
+
+/// `labels(<expression>)`, `type(…)`, `<expression>:A` : une fonction qui ne lit une entité que
+/// dans une colonne, appelée sur autre chose qu'une variable.
+fn demande_une_entite(e: &Ex) -> bool {
+    const SUR_UNE_COLONNE: [&str; 8] = [
+        "id",
+        "elementid",
+        "element_id",
+        "labels",
+        "type",
+        "keys",
+        "properties",
+        "haslabel",
+    ];
+    matches!(e, Ex::FunctionCall { name, args, .. }
+        if args.first().is_some_and(|a| !matches!(a, Ex::Variable(_) | Ex::Literal(_) | Ex::Map(_)))
+            && SUR_UNE_COLONNE.iter().any(|n| name.eq_ignore_ascii_case(n)))
+}
+
+/// `op`, où chaque entité calculée à laquelle une fonction demande ses étiquettes, son type… est
+/// une colonne de plus, que `op` lit. `None` : le plan ne prouve d'aucune que c'en est une, ou
+/// `op` n'a pas une entrée et une seule.
+fn nommer_les_entites(op: &Lo, noms: &Noms) -> Option<Lo> {
+    fn nommer(e: &mut Ex, noms: &Noms, colonnes: &mut Vec<Projection>) {
+        if demande_une_entite(e)
+            && let Ex::FunctionCall { args, .. } = e
+            && let Genre::Noeud | Genre::Arete = genre_expression(&args[0], noms)
+        {
+            let ecrite = format!("{:?}", args[0]);
+            let deja = (colonnes.iter())
+                .find(|c| format!("{:?}", c.expression) == ecrite)
+                .and_then(|c| c.alias.clone());
+            let nom = deja.unwrap_or_else(|| {
+                // Un de plus que de noms pris : l'un d'eux est libre.
+                let nom = (0..=noms.len() + colonnes.len())
+                    .map(|n| format!("_entite_{n}"))
+                    .find(|nom| {
+                        !noms.contains_key(nom)
+                            && !colonnes.iter().any(|c| c.alias.as_ref() == Some(nom))
+                    })
+                    .expect("un nom libre");
+                colonnes.push(Projection {
+                    expression: args[0].clone(),
+                    alias: Some(nom.clone()),
+                });
+                nom
+            });
+            args[0] = Ex::Variable(nom);
+        }
+        for partie in e.sur_la_ligne_mut() {
+            nommer(partie, noms, colonnes);
+        }
+    }
+    if op.children().len() != 1 {
+        return None;
+    }
+    let mut nomme = op.clone();
+    let mut colonnes = Vec::new();
+    match &mut nomme {
+        // Une colonne garde le nom que son expression lui donnait.
+        Lo::Return(retour) => {
+            for colonne in &mut retour.items {
+                let nom = expression_to_string(&colonne.expression);
+                let ecrite = format!("{:?}", colonne.expression);
+                nommer(&mut colonne.expression, noms, &mut colonnes);
+                if format!("{:?}", colonne.expression) != ecrite {
+                    colonne.alias.get_or_insert(nom);
+                }
+            }
+        }
+        Lo::Project(projet) => {
+            for colonne in &mut projet.projections {
+                let nom = expression_to_string(&colonne.expression);
+                let ecrite = format!("{:?}", colonne.expression);
+                nommer(&mut colonne.expression, noms, &mut colonnes);
+                if format!("{:?}", colonne.expression) != ecrite {
+                    colonne.alias.get_or_insert(nom);
+                }
+            }
+        }
+        // La suite de la requête lit une clé sous le nom que son expression lui donne : la clé
+        // entière est calculée dessous, et c'est là que son entité sera nommée.
+        Lo::Aggregate(agregat) => {
+            let noms_des_cles = group_key_column_names(&agregat.group_by);
+            for (cle, nom) in agregat.group_by.iter_mut().zip(noms_des_cles) {
+                let mut essai = Vec::new();
+                nommer(&mut cle.clone(), noms, &mut essai);
+                if !essai.is_empty() {
+                    colonnes.push(Projection {
+                        expression: std::mem::replace(cle, Ex::Variable(nom.clone())),
+                        alias: Some(nom),
+                    });
+                }
+            }
+            let arguments = (agregat.aggregates.iter_mut())
+                .flat_map(|a| a.expression.iter_mut().chain(&mut a.expression2));
+            for argument in arguments {
+                nommer(argument, noms, &mut colonnes);
+            }
+        }
+        autre => {
+            for e in autre.expressions_mut() {
+                nommer(e, noms, &mut colonnes);
+            }
+        }
+    }
+    if colonnes.is_empty() {
+        return None;
+    }
+    let entree = nomme.children_mut().into_iter().next()?;
+    let input = Box::new(std::mem::replace(entree, Lo::Empty));
+    *entree = Lo::Project(ProjectOp {
+        projections: colonnes,
+        input,
+        pass_through_input: true,
+    });
+    Some(nomme)
 }
 
 /// `<expression>.<propriété>`, tel que les analyseurs l'écrivent : deux arguments, la base et

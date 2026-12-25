@@ -6,6 +6,15 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### `labels`, `type`, `id` d'une entité calculée (#631)
+
+- **Corrigé, Cypher et GQL** : `labels(startNode(r))`, `id(head(l))`,
+  `type(relationships(p)[0])`, `properties(m.n)` valaient NULL, et
+  `WHERE startNode(r):A` ne gardait aucune ligne, sans erreur. `id`,
+  `elementId`, `labels`, `type`, `keys`, `properties` et `:Etiquette` lisent
+  l'entité que leur argument calcule, quand le plan prouve que c'en est une.
+- **Inchangé** : `startNode(r)` et `endNode(r)` rendent un identifiant (#180).
+
 ### Cypher : `CALL (x) { }`, `COLLECT { }`, sous-requêtes dans `SET` et `CREATE` (#588)
 
 - **Ajouté, Cypher** : `CALL (x, y) { … }`, `CALL (*) { … }` et `CALL () { … }`.
