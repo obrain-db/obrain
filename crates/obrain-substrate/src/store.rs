@@ -8756,14 +8756,41 @@ impl SubstrateStore {
         !tenue.is_empty()
     }
 
-    /// Les compteurs tenus en mémoire ignorent ce que font les pairs.
-    pub(crate) fn compteurs_sans_les_pairs(&self) -> bool {
-        self.ecriture_partagee
+    /// Les compteurs tenus en mémoire disent-ils les zones ? Ceux d'un écrivain partagé
+    /// ne suivent que son processus : ils se refont une fois que les pairs se taisent.
+    /// L'appelant tient `Attentes::repos`.
+    pub(crate) fn comptes_utilisables(&self) -> bool {
+        let Some(pairs) = self.pairs.as_ref().filter(|_| self.ecriture_partagee) else {
+            return true;
+        };
+        self.suivre_les_pairs();
+        if pairs.comptes_a_jour() {
+            return true;
+        }
+        if self.attentes.a_des_pairs() || !pairs.recompter_commence() {
+            return false;
+        }
+        if let Err(e) = self.rebuild_counts_only() {
+            tracing::warn!(erreur = ?e, "compteurs non refaits");
+            pairs.comptes_perimes();
+        }
+        // Un pair a pu écrire pendant le décompte.
+        self.suivre_les_pairs();
+        pairs.comptes_a_jour()
     }
 
-    /// Lecture seule : les comptes sont-ils ceux des zones telles que lues ?
+    /// Depuis [`Self::comptes_utilisables`], rien n'a-t-il dérangé les compteurs ?
     pub(crate) fn comptes_stables(&self) -> bool {
+        if self.ecriture_partagee {
+            self.suivre_les_pairs();
+            return (self.pairs.as_ref())
+                .is_none_or(crate::suivi_pairs::SuiviPairs::comptes_a_jour);
+        }
         (self.writer.suivi()).is_none_or(|suivi| !suivi.comptes_perimes())
+    }
+
+    pub(crate) fn en_ecriture_partagee(&self) -> bool {
+        self.ecriture_partagee
     }
 
     /// Écriture partagée : cette transaction est à annoncer, puis à clore, aux pairs
@@ -12511,8 +12538,12 @@ impl SubstrateStore {
         }
         // Le verrou de rejeu couvre exactement « rejouer puis recompter » : il
         // tombe ici, une fois les compteurs confrontés aux zones.
+        // Seul à écrire ici, `Some(ce que le WAL portait)`.
+        let mut seul_jusqu_a = None;
         if ecriture_partagee {
-            store.writer.wal().annoncer_rejoue();
+            let wal = store.writer.wal();
+            wal.annoncer_rejoue();
+            seul_jusqu_a = (!wal.un_autre_a_rejoue()).then(|| (wal.ancre(), wal.offset()));
         }
         drop(verrou_rejeu);
 
@@ -12862,13 +12893,12 @@ impl SubstrateStore {
         // Restaurer APRÈS le flush donnerait l'inverse : la restauration
         // resterait dans la fenêtre du prochain rejeu.
         store.annuler_proprietes_en_vol();
-        if store.ecriture_partagee {
+        if let Some(pairs) = &store.pairs {
             store.suivre_les_pairs();
-            (store.attentes).compter_a_l_ouverture(&store, || {
-                if let Err(e) = store.rebuild_counts_only() {
-                    tracing::warn!(erreur = ?e, "compteurs non refaits à l'ouverture");
-                }
-            });
+            let wal = store.writer.wal();
+            if seul_jusqu_a == Some((wal.ancre(), wal.offset())) {
+                pairs.comptes_faits();
+            }
         }
 
         // T17j T3 (obrain#167) — the deferred v5→v6 auto-flush, now that the
@@ -14496,7 +14526,13 @@ impl SubstrateStore {
         let generation = self.generation_pour_etendues();
         let stats = match self.writer.sous_exclusion_ecritures(|| {
             let mut guard = substrate.lock();
+            // Tout le segment est lu : après la troncature, le suivi des pairs reprend
+            // au début du neuf, sans croire avoir manqué quelque chose.
+            let pairs_lus = self.pairs.as_ref().filter(|p| p.a_jour());
             let stats = crate::checkpoint::checkpoint_sous_election(&mut guard, &wal, &election)?;
+            if let Some(pairs) = pairs_lus {
+                pairs.segment_neuf();
+            }
             // Le segment a changé même si la publication du reçu échoue.
             self.borne_fenetre_rejeu.store(0, Ordering::Release);
             // La troncature vient de changer de segment. Le checkpoint a
@@ -25261,32 +25297,6 @@ impl crate::attente::Zones for SubstrateStore {
 
     fn arete(&self, id: EdgeId) -> Option<Edge> {
         self.get_edge(id)
-    }
-
-    fn recompter_noeud(&self, id: NodeId, avant: Option<Node>) {
-        for (noeud, delta) in [(avant, -1i64), (self.get_node(id), 1)] {
-            let Some(noeud) = noeud else { continue };
-            let labels = self.labels.read();
-            let masque = (noeud.labels.iter())
-                .filter_map(|l| labels.bit_for(l))
-                .fold(0u64, |m, bit| m | 1 << bit);
-            drop(labels);
-            self.total_live_nodes
-                .fetch_add(delta as u64, Ordering::Relaxed);
-            self.incr_label_counts(masque, delta);
-            self.incr_first_label_count(masque, delta);
-        }
-    }
-
-    fn recompter_arete(&self, id: EdgeId, avant: Option<Edge>) {
-        for (arete, delta) in [(avant, -1i64), (self.get_edge(id), 1)] {
-            let type_id = arete.and_then(|a| self.edge_types.read().id_for(&a.edge_type));
-            if let Some(type_id) = type_id {
-                self.total_live_edges
-                    .fetch_add(delta as u64, Ordering::Relaxed);
-                self.incr_edge_type_count(type_id, delta);
-            }
-        }
     }
 }
 

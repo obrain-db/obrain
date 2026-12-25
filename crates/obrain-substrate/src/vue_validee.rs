@@ -314,58 +314,12 @@ impl Lente<'_> {
                 let vues = touchees.iter().filter(|id| voit(**id)).count();
                 return Some((brut + vues).saturating_sub(comptees));
             }
+            if self.base.en_ecriture_partagee() {
+                break;
+            }
             std::thread::yield_now();
         }
         None
-    }
-
-    /// Les compteurs du store comptent-ils ce nœud, `etiquette` comprise si elle est
-    /// donnée ? Ceux d'un écrivain partagé ne suivent que son processus.
-    fn noeud_compte(&self, etat: &Etat, id: NodeId, etiquette: Option<&str>) -> bool {
-        let des_zones = || match etiquette {
-            Some(l) => self.base.node_has_label(id, l) == Some(true),
-            None => self.base.is_live_on_disk(id),
-        };
-        let Some(t) = etat.noeuds.get(&id) else {
-            return des_zones();
-        };
-        if !self.base.compteurs_sans_les_pairs() || t.touchee_ici(etat) {
-            return des_zones();
-        }
-        if let Some(comptee) = &t.comptee {
-            return (comptee.as_ref())
-                .is_some_and(|n| etiquette.is_none_or(|l| n.labels.iter().any(|x| x == l)));
-        }
-        // Seuls des pairs l'ont touché : le compteur en est resté à avant eux.
-        t.creee_par.is_none()
-            && match (etiquette, t.etiquettes.vue(0), t.suppression.vue(0)) {
-                (None, ..) => true,
-                (Some(l), Some(avant), _) => avant.iter().any(|x| x == l),
-                (Some(l), None, Some(avant)) => {
-                    (avant.as_ref()).is_some_and(|n| n.labels.iter().any(|x| x == l))
-                }
-                (Some(_), None, None) => des_zones(),
-            }
-    }
-
-    /// Le type sous lequel les compteurs du store comptent cette arête.
-    fn arete_comptee(&self, etat: &Etat, id: EdgeId) -> Option<ArcStr> {
-        let Some(t) = etat.aretes.get(&id) else {
-            return self.base.edge_type(id);
-        };
-        if !self.base.compteurs_sans_les_pairs() || t.touchee_ici(etat) {
-            return self.base.edge_type(id);
-        }
-        if let Some(comptee) = &t.comptee {
-            return comptee.as_ref().map(|a| a.edge_type.clone());
-        }
-        if t.creee_par.is_some() {
-            return None;
-        }
-        match t.suppression.vue(0) {
-            Some(avant) => avant.as_ref().map(|a| a.edge_type.clone()),
-            None => self.base.edge_type(id),
-        }
     }
 }
 
@@ -676,40 +630,47 @@ impl GraphStore for Lente<'_> {
     }
 
     fn node_count_by_label(&self, label: &str) -> usize {
-        {
-            let _repos = self.base.attentes().repos();
+        let repos = self.base.attentes().repos();
+        if self.base.comptes_utilisables() {
             let etat = self.base.attentes().lire();
             let compte = self.compter(
                 || self.base.node_count_by_label(label),
                 &etat.index.noeuds,
-                |id| self.noeud_compte(&etat, id, Some(label)),
+                |id| self.base.node_has_label(id, label) == Some(true),
                 |id| self.porte(&etat, id, label),
             );
             if let Some(compte) = compte {
                 return compte;
             }
         }
+        drop(repos);
         self.nodes_by_label(label).len()
     }
 
     fn edge_count_by_type(&self, edge_type: &str) -> Option<usize> {
         let _repos = self.base.attentes().repos();
+        if !self.base.comptes_utilisables() {
+            return None;
+        }
         let etat = self.base.attentes().lire();
         self.base.edge_count_by_type(edge_type)?;
         self.compter(
             || self.base.edge_count_by_type(edge_type).unwrap_or_default(),
             &etat.index.aretes,
-            |id| (self.arete_comptee(&etat, id)).is_some_and(|t| t == edge_type),
+            |id| (self.base.edge_type(id)).is_some_and(|t| t == edge_type),
             |id| (self.type_d_arete(&etat, id)).is_some_and(|t| t == edge_type),
         )
     }
 
     fn edge_counts_by_type(&self) -> Option<HashMap<String, usize>> {
         let _repos = self.base.attentes().repos();
+        if !self.base.comptes_utilisables() {
+            return None;
+        }
         let etat = self.base.attentes().lire();
         let mut comptes = self.base.edge_counts_by_type()?;
         let comptees: Vec<_> = (etat.index.aretes.iter())
-            .filter_map(|id| self.arete_comptee(&etat, *id))
+            .filter_map(|id| self.base.edge_type(*id))
             .collect();
         if !self.base.comptes_stables() {
             return None;
@@ -729,36 +690,38 @@ impl GraphStore for Lente<'_> {
     }
 
     fn node_count(&self) -> usize {
-        {
-            let _repos = self.base.attentes().repos();
+        let repos = self.base.attentes().repos();
+        if self.base.comptes_utilisables() {
             let etat = self.base.attentes().lire();
             let compte = self.compter(
                 || self.base.node_count(),
                 &etat.index.noeuds,
-                |id| self.noeud_compte(&etat, id, None),
+                |id| self.base.is_live_on_disk(id),
                 |id| self.vivant(&etat, id),
             );
             if let Some(compte) = compte {
                 return compte;
             }
         }
+        drop(repos);
         self.node_ids().len()
     }
 
     fn edge_count(&self) -> usize {
-        {
-            let _repos = self.base.attentes().repos();
+        let repos = self.base.attentes().repos();
+        if self.base.comptes_utilisables() {
             let etat = self.base.attentes().lire();
             let compte = self.compter(
                 || self.base.edge_count(),
                 &etat.index.aretes,
-                |id| self.arete_comptee(&etat, id).is_some(),
+                |id| self.base.edge_type(id).is_some(),
                 |id| self.type_d_arete(&etat, id).is_some(),
             );
             if let Some(compte) = compte {
                 return compte;
             }
         }
+        drop(repos);
         (self.node_ids().into_iter())
             .map(|id| self.out_degree(id))
             .sum()

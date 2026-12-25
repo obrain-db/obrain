@@ -121,9 +121,6 @@ pub(crate) struct Touchee<E> {
     pub(crate) proprietes: Vec<(PropertyKey, Pile<Option<Value>>)>,
     pub(crate) etiquettes: Pile<Vec<arcstr::ArcStr>>,
     pub(crate) suppression: Pile<Option<E>>,
-    /// Écrivain partagé : un pair l'avait déjà touchée quand cette base s'est ouverte,
-    /// et ses compteurs, faits sur les zones, l'ont prise dans CET état.
-    pub(crate) comptee: Option<Option<E>>,
 }
 
 impl<E> Default for Touchee<E> {
@@ -133,7 +130,6 @@ impl<E> Default for Touchee<E> {
             proprietes: Vec::new(),
             etiquettes: Pile::default(),
             suppression: Pile::default(),
-            comptee: None,
         }
     }
 }
@@ -157,14 +153,6 @@ impl<E: Clone> Touchee<E> {
     /// Créée, supprimée ou réétiquetée ?
     fn structure(&self) -> bool {
         self.creee_par.is_some() || !self.etiquettes.0.is_empty() || !self.suppression.0.is_empty()
-    }
-
-    /// Une transaction de ce processus l'a-t-elle créée, supprimée ou réétiquetée ?
-    pub(crate) fn touchee_ici(&self, etat: &Etat) -> bool {
-        (self.creee_par.into_iter())
-            .chain(self.etiquettes.0.iter().map(|(tx, _)| *tx))
-            .chain(self.suppression.0.iter().map(|(tx, _)| *tx))
-            .any(|tx| etat.d_ici(tx))
     }
 
     /// Les transactions qui l'ont touchée.
@@ -375,10 +363,6 @@ pub(crate) trait Zones {
     fn etiquettes(&self, id: NodeId) -> Vec<arcstr::ArcStr>;
     fn noeud(&self, id: NodeId) -> Option<Node>;
     fn arete(&self, id: EdgeId) -> Option<Edge>;
-    /// Les compteurs avaient pris ce nœud, ou cette arête, dans l'état `avant` : ils
-    /// prennent celui des zones.
-    fn recompter_noeud(&self, id: NodeId, avant: Option<Node>);
-    fn recompter_arete(&self, id: EdgeId, avant: Option<Edge>);
 }
 
 /// Qui a quelque chose en attente dans un domaine.
@@ -691,50 +675,6 @@ impl Attentes {
         }
     }
 
-    /// À l'ouverture d'un écrivain partagé : `compter` refait les compteurs sur les
-    /// zones, et l'on retient dans quel état ils ont pris ce que des pairs ont en
-    /// attente.
-    pub(crate) fn compter_a_l_ouverture(&self, zones: &impl Zones, compter: impl Fn()) {
-        let mut etat = self.etat.write();
-        let noeuds: Vec<NodeId> = etat.index.noeuds.iter().copied().collect();
-        let aretes: Vec<EdgeId> = etat.index.aretes.iter().copied().collect();
-        if noeuds.is_empty() && aretes.is_empty() {
-            return;
-        }
-        let photo = || {
-            let n: Vec<_> = noeuds.iter().map(|id| zones.noeud(*id)).collect();
-            let a: Vec<_> = aretes.iter().map(|id| zones.arete(*id)).collect();
-            (n, a)
-        };
-        let existe = |(n, a): &(Vec<Option<Node>>, Vec<Option<Edge>>)| {
-            let n: Vec<_> = n
-                .iter()
-                .map(|n| n.as_ref().map(|n| n.labels.clone()))
-                .collect();
-            (n, a.iter().map(Option::is_some).collect::<Vec<_>>())
-        };
-        // Un pair peut écrire pendant le décompte : on le refait.
-        let mut prise = photo();
-        for _ in 0..8 {
-            compter();
-            let ensuite = photo();
-            if existe(&prise) == existe(&ensuite) {
-                break;
-            }
-            prise = ensuite;
-        }
-        for (id, avant) in noeuds.into_iter().zip(prise.0) {
-            if let Some(t) = etat.noeuds.get_mut(&id) {
-                t.comptee = Some(avant);
-            }
-        }
-        for (id, avant) in aretes.into_iter().zip(prise.1) {
-            if let Some(t) = etat.aretes.get_mut(&id) {
-                t.comptee = Some(avant);
-            }
-        }
-    }
-
     pub(crate) fn a_des_pairs(&self) -> bool {
         (self.lire().par_tx.values()).any(|e| e.origine == Origine::Pair)
     }
@@ -765,16 +705,6 @@ impl Attentes {
         let Some(entites) = etat.par_tx.remove(&tx) else {
             return;
         };
-        for id in &entites.noeuds {
-            if let Some(avant) = (etat.noeuds.get_mut(id)).and_then(|t| t.comptee.take()) {
-                zones.recompter_noeud(*id, avant);
-            }
-        }
-        for id in &entites.aretes {
-            if let Some(avant) = (etat.aretes.get_mut(id)).and_then(|t| t.comptee.take()) {
-                zones.recompter_arete(*id, avant);
-            }
-        }
         if etat.par_tx.is_empty() {
             // Elle était seule : rien de ce registre ne lui survit.
             let ancien = std::mem::take(&mut *etat);
@@ -945,8 +875,6 @@ mod tests {
         fn arete(&self, _: EdgeId) -> Option<Edge> {
             None
         }
-        fn recompter_noeud(&self, _: NodeId, _: Option<Node>) {}
-        fn recompter_arete(&self, _: EdgeId, _: Option<Edge>) {}
     }
 
     /// Un `SET` en attente ne concerne que qui lit des propriétés, et seulement les autres.
