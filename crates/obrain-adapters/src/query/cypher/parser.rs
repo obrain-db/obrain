@@ -243,6 +243,10 @@ impl<'a> Parser<'a> {
                             self.expect(TokenKind::RBrace)?;
                             clauses.push(Clause::CallSubquery(inner));
                         }
+                    } else if self.peek_kind() == TokenKind::LParen {
+                        // CALL (a, b) { subquery } : une procédure a toujours un nom.
+                        self.advance(); // consume CALL
+                        clauses.push(self.parse_scoped_call()?);
                     } else {
                         clauses.push(Clause::Call(self.parse_call_clause()?));
                     }
@@ -263,6 +267,38 @@ impl<'a> Parser<'a> {
         }
 
         Ok(clauses)
+    }
+
+    /// Parses the rest of `CALL (a, b) { subquery }`, from its `(`.
+    fn parse_scoped_call(&mut self) -> Result<Clause> {
+        self.expect(TokenKind::LParen)?;
+        let scope = if self.current.kind == TokenKind::Star {
+            self.advance();
+            CallScope::All
+        } else {
+            let mut variables: Vec<String> = Vec::new();
+            while self.current.kind != TokenKind::RParen {
+                if !variables.is_empty() {
+                    self.expect(TokenKind::Comma)?;
+                }
+                let variable = self.expect_identifier()?;
+                if variables.contains(&variable) {
+                    return Err(self.error("Variable listed twice in the scope of CALL"));
+                }
+                variables.push(variable);
+            }
+            CallScope::Variables(variables)
+        };
+        self.expect(TokenKind::RParen)?;
+        self.expect(TokenKind::LBrace)?;
+        let first = self.parse_subquery_body()?;
+        let (branches, all) = self.parse_subquery_union_branches(first)?;
+        self.expect(TokenKind::RBrace)?;
+        Ok(Clause::CallScopedSubquery {
+            scope,
+            branches,
+            all,
+        })
     }
 
     /// Parses a CALL clause: `CALL name.space(args) [YIELD field [AS alias], ...]`.
@@ -1657,6 +1693,14 @@ impl<'a> Parser<'a> {
                     let inner_query = self.parse_exists_inner_query()?;
                     self.expect(TokenKind::RBrace)?;
                     return Ok(Expression::CountSubquery(Box::new(inner_query)));
+                }
+
+                // COLLECT { MATCH ... RETURN x } subquery form
+                if lower == "collect" && self.current.kind == TokenKind::LBrace {
+                    self.advance(); // consume {
+                    let inner_query = self.parse_subquery_body()?;
+                    self.expect(TokenKind::RBrace)?;
+                    return Ok(Expression::CollectSubquery(Box::new(inner_query)));
                 }
 
                 // reduce(acc = init, x IN list | expr)
