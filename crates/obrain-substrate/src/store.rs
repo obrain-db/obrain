@@ -17081,6 +17081,15 @@ impl SubstrateStore {
         })
     }
 
+    /// Une lecture vient-elle de manquer une page qu'un autre processus a écrite ? La zone
+    /// est alors reprojetée, et la lecture à refaire. Les lectures par lot sautent une page
+    /// illisible : sans cela, la propriété passait pour absente (obrain#664).
+    pub(crate) fn lecture_a_refaire(&self) -> bool {
+        self.pairs.is_some()
+            && (self.props_zone.as_ref()).is_some_and(|z| z.read().a_manque_une_page())
+            && self.reprojeter_si_zone_agrandie()
+    }
+
     /// (2026-09-16) Un lecteur au long cours voit une référence « hors
     /// limites » quand un autre processus a agrandi la zone depuis sa
     /// projection : on reprojette (sous verrou d'écriture, seulement si la
@@ -17330,8 +17339,18 @@ impl SubstrateStore {
             Some(edge_rec.first_prop_off.to_u64())
         };
         let prop_key_id = self.prop_keys.read().lookup(key)?;
-        let pz = pz_lock.read();
-        let entry = match pz.get_latest_for_key_unite(tete_brute, prop_key_id) {
+        let mut pz = pz_lock.read();
+        let mut lue = pz.get_latest_for_key_unite(tete_brute, prop_key_id);
+        if lue.is_err() {
+            // Un autre processus a pu agrandir la zone depuis notre projection.
+            drop(pz);
+            let agrandie = self.reprojeter_si_zone_agrandie();
+            pz = pz_lock.read();
+            if agrandie {
+                lue = pz.get_latest_for_key_unite(tete_brute, prop_key_id);
+            }
+        }
+        let entry = match lue {
             Ok(Some(e)) => e,
             Ok(None) => return None,
             Err(err) => {

@@ -6,6 +6,15 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Ce qu'un autre processus vient de poser n'est plus tenu pour absent (#664)
+
+- **Corrigé, résultats faux** : quand un écrivain partagé agrandissait la zone de
+  propriétés, un lecteur ou un pair déjà ouvert rendait `null` pour les propriétés
+  de relations posées au-delà de ce qu'il en avait projeté. Sur 6 000 relations
+  modifiées, `count(r.q)` rendait 16.
+- **Corrigé, perte de données** : un checkpoint pouvait jeter le début d'une
+  transaction qu'un autre écrivain ouvrait pendant lui. Il est maintenant différé.
+
 ### Un processus ne lit que ce que les autres ont validé (#648)
 
 - **Corrigé** : une poignée en lecture seule, ou un second écrivain partagé, lisait

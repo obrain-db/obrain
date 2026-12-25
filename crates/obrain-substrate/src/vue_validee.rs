@@ -73,7 +73,10 @@ impl VueValidee {
             let lu = vite(&self.base);
             std::sync::atomic::fence(Ordering::Acquire);
             self.base.suivre_les_pairs();
-            if !attentes.etrangeres(lecteur, domaines) && attentes.annulations() == annulations {
+            if !attentes.etrangeres(lecteur, domaines)
+                && attentes.annulations() == annulations
+                && !self.base.lecture_a_refaire()
+            {
                 return lu;
             }
         }
@@ -113,7 +116,8 @@ impl VueValidee {
             });
             std::sync::atomic::fence(Ordering::Acquire);
             self.base.suivre_les_pairs();
-            if attentes.declarations(domaines) == declarations || essais == ESSAIS_PAIRS {
+            let stable = attentes.declarations(domaines) == declarations;
+            if (stable && !self.base.lecture_a_refaire()) || essais == ESSAIS_PAIRS {
                 return lu;
             }
             essais += 1;

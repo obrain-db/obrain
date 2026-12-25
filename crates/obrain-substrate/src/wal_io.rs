@@ -4568,6 +4568,16 @@ impl WalWriter {
     /// règle que `fetch_max` sur les filigranes d'allocation : une borne ne recule
     /// pas.
     pub fn truncate(&self) -> SubstrateResult<u64> {
+        self.tronquer_depuis(0)
+    }
+
+    /// [`Self::truncate`], quand on sait qu'aucune transaction déclarée avant `depuis`
+    /// (une frontière de frame) n'est ouverte.
+    ///
+    /// Une transaction qu'un pair a commencée depuis, elle, serait jetée avec le segment :
+    /// ses écritures sont dans les zones, et plus rien ne dirait qu'elles attendent. La
+    /// chaîne fermée, on regarde donc une dernière fois (obrain#648).
+    pub(crate) fn tronquer_depuis(&self, depuis: u64) -> SubstrateResult<u64> {
         self.refuser_si_lecture_seule("la troncature du WAL")?;
         let mut guard = self.inner.lock();
         // ── L'ANCRE COMPTE LA TAILLE RÉELLE : LE TAMPON DOIT Y ÊTRE ──────────
@@ -4597,6 +4607,15 @@ impl WalWriter {
         let cloture = self.fermer_la_chaine_avant_troncature(&mut guard, taille)?;
         #[cfg(feature = "points-de-crash")]
         crate::store::point_de_reprise("wal:truncate:after_closure");
+        if let Some((reg, i)) = cloture {
+            let ouverte = plus_ancienne_declaration_en_vol(&self.path, depuis);
+            if !matches!(ouverte, Ok(None)) {
+                self.rouvrir_la_chaine(reg, i, taille);
+            }
+            if let Some(DeclarationEnVol { offset, tx }) = ouverte? {
+                return Err(crate::SubstrateError::CheckpointDiffere { offset, tx });
+            }
+        }
         let jeter = (|| -> SubstrateResult<()> {
             if matches!(guard.medium, WalMedium::File(_)) {
                 // EXACTE : un `rename` refusé n'est pas une publication (E5).

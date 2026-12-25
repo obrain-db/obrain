@@ -203,6 +203,9 @@ pub struct PropsZone {
     carrier_pack_ouvert: Option<(u32, u8)>,
     /// (#510) Ce que disent les longues chaînes, pour ne pas les relire.
     resumes: Resumes,
+    /// Une lecture a visé une page au-delà de la projection : un autre processus l'a
+    /// peut-être écrite depuis. Voir [`Self::a_manque_une_page`].
+    page_manquee: std::sync::atomic::AtomicBool,
 }
 
 /// L'entrée courante de chaque clé, et le rang de l'unité d'où elle vient (0 : la tête).
@@ -245,6 +248,7 @@ impl PropsZone {
             derniere_page_tas_locale: None,
             carrier_pack_ouvert: None,
             resumes: Resumes::default(),
+            page_manquee: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -558,7 +562,23 @@ impl PropsZone {
     fn page_slice(&self, page_idx: u32) -> Option<&[u8]> {
         let start = page_idx as usize * PAGE_SIZE;
         let end = start + PAGE_SIZE;
-        self.props.as_slice().get(start..end)
+        let page = self.props.as_slice().get(start..end);
+        self.noter_si_manquee(page.is_none());
+        page
+    }
+
+    #[inline]
+    fn noter_si_manquee(&self, manquee: bool) {
+        if manquee {
+            (self.page_manquee).store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Depuis le dernier appel, une lecture a-t-elle buté sur la fin de la projection ?
+    #[inline]
+    pub(crate) fn a_manque_une_page(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.page_manquee.load(Relaxed) && self.page_manquee.swap(false, Relaxed)
     }
 
     fn page_slice_mut(&mut self, page_idx: u32) -> Option<&mut [u8]> {
@@ -570,7 +590,9 @@ impl PropsZone {
     fn heap_page_slice(&self, page_idx: u32) -> Option<&[u8]> {
         let start = page_idx as usize * HEAP_PAGE_SIZE;
         let end = start + HEAP_PAGE_SIZE;
-        self.heap.as_slice().get(start..end)
+        let page = self.heap.as_slice().get(start..end);
+        self.noter_si_manquee(page.is_none());
+        page
     }
 
     fn heap_page_slice_mut(&mut self, page_idx: u32) -> Option<&mut [u8]> {
