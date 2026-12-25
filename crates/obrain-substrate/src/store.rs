@@ -206,6 +206,7 @@ use crate::record::{
     SIMPLEX_HYPEREDGE_MIN_MEMBERS, U48, edge_flags, f32_to_q1_15, simplex_flags, simplex_kind,
     tenant,
 };
+use crate::tetes_entrantes::{Designes, TetesEntrantes, hors_chaine_possible};
 use crate::vec_column::EntityKind;
 use crate::vec_column_registry::VecColumnRegistry;
 use crate::wal::{WalPayload, WalRecord};
@@ -3003,7 +3004,7 @@ pub struct SubstrateStore {
     /// then inserts its own edge head into the now-populated map. Edges
     /// written AFTER the scan's `next_edge_id` snapshot are handled by
     /// the writer's own `insert` call post-init.
-    incoming_heads_cell: OnceLock<DashMap<NodeId, EdgeId>>,
+    incoming_heads_cell: OnceLock<TetesEntrantes>,
     /// Verdict VÉRIFIÉ sur la chaîne entrante, mémorisé par instance (même
     /// patron que `incoming_heads_cell`). Voir `has_backward_adjacency`.
     adjacence_entrante_verifiee: OnceLock<bool>,
@@ -13045,12 +13046,25 @@ impl SubstrateStore {
         // 2) La vérité du store, pour ces seules destinations.
         let mut par_balayage: std::collections::HashMap<u64, usize> =
             std::collections::HashMap::new();
-        let _ = self.for_each_live_edge(|_slot, rec| {
+        let synapse = self.type_synapse();
+        let mut a_verifier = Vec::new();
+        let _ = self.for_each_live_edge(|slot, rec| {
             let dst = rec.dst as u64;
-            if cibles.contains(&dst) {
+            if !cibles.contains(&dst) {
+                return;
+            }
+            if hors_chaine_possible(rec, synapse) {
+                a_verifier.push((EdgeId(slot), *rec));
+            } else {
                 *par_balayage.entry(dst).or_insert(0) += 1;
             }
         });
+        // Hors du balayage, qui tient le verrou de la zone.
+        for (id, rec) in &a_verifier {
+            if self.est_chainee_depuis_sa_source(*id, rec) {
+                *par_balayage.entry(rec.dst as u64).or_insert(0) += 1;
+            }
+        }
         // 3) Ce que la chaîne en rend.
         for dst in &cibles {
             let attendu = par_balayage.get(dst).copied().unwrap_or(0);
@@ -13070,7 +13084,7 @@ impl SubstrateStore {
         true
     }
 
-    pub(crate) fn incoming_heads(&self) -> &DashMap<NodeId, EdgeId> {
+    pub(crate) fn incoming_heads(&self) -> &TetesEntrantes {
         let tetes = self.construire_incoming_heads();
         if let Some(suivi) = self.writer.suivi()
             && suivi.aretes_a_prendre()
@@ -13084,102 +13098,143 @@ impl SubstrateStore {
     /// ajoutées (obrain#599). Une arête en attente y entre aussi : le parcours la
     /// traverse sans la rendre, et la rendra une fois validée.
     #[cold]
-    fn suivre_les_tetes(
-        &self,
-        suivi: &crate::suivi_lecteur::SuiviLecteur,
-        tetes: &DashMap<NodeId, EdgeId>,
-    ) {
+    fn suivre_les_tetes(&self, suivi: &crate::suivi_lecteur::SuiviLecteur, tetes: &TetesEntrantes) {
         use crate::suivi_lecteur::AretesNouvelles;
-        let prendre = |dst: u32, id: u64| {
-            tetes
-                .entry(NodeId(u64::from(dst)))
-                .and_modify(|t| t.0 = t.0.max(id))
-                .or_insert(EdgeId(id));
-        };
-        let posee = |id: u64| {
-            self.writer
-                .lire_arete_brute(id)
-                .ok()
-                .flatten()
-                .filter(|r| r.src != 0)
-        };
-        match suivi.prendre_aretes() {
-            AretesNouvelles::Liste(liste) => {
-                // Journalisée avant d'être écrite : pas encore posée, son chaînage
-                // couperait la liste. Elle repasse à la lecture suivante.
-                let (prises, attendues): (Vec<_>, Vec<_>) =
-                    liste.into_iter().partition(|(_, id)| posee(*id).is_some());
-                for (dst, id) in prises {
-                    prendre(dst, id);
-                }
-                suivi.rendre_aretes(attendues);
+        // Projette la zone jusqu'à la dernière relation journalisée.
+        let connues = self.next_edge_id.load(Ordering::Acquire);
+        let edge_hw = (self.writer.borne_aretes_des_pairs(connues)).unwrap_or(connues);
+        let AretesNouvelles::Liste(liste) = suivi.prendre_aretes() else {
+            let trouvees = self.chercher_les_tetes(edge_hw);
+            for (dst, tete) in trouvees.liste() {
+                tetes.ajouter(dst, tete);
             }
-            AretesNouvelles::Toutes => {
-                for id in 1..self.next_edge_id.load(Ordering::Acquire) {
-                    if let Some(rec) = posee(id)
-                        && rec.flags & edge_flags::TOMBSTONED == 0
-                    {
-                        prendre(rec.dst, id);
-                    }
-                }
+            return;
+        };
+        // Journalisée avant d'être écrite : pas encore posée, son chaînage couperait la
+        // liste. Elle repasse à la lecture suivante.
+        let synapse = self.type_synapse();
+        let mut attendues = Vec::new();
+        let mut posees: FxHashMap<EdgeId, (NodeId, EdgeId)> = FxHashMap::default();
+        for (dst, id) in liste {
+            let rec = (self.writer.lire_arete_brute(id).ok().flatten()).filter(|r| r.src != 0);
+            let Some(rec) = rec else {
+                attendues.push((dst, id));
+                continue;
+            };
+            let id = EdgeId(id);
+            if hors_chaine_possible(&rec, synapse) && !self.est_chainee_depuis_sa_source(id, &rec) {
+                continue;
             }
+            let suivante = Self::offset_to_edge_id(rec.next_to);
+            posees.insert(id, (NodeId(u64::from(dst)), suivante));
+        }
+        suivi.rendre_aretes(attendues);
+        // Une suite de nouvelles relations compte par sa première, et mène où mène sa
+        // dernière.
+        let designees: FxHashSet<EdgeId> = posees.values().map(|(_, s)| *s).collect();
+        for (id, (dst, suivante)) in &posees {
+            if designees.contains(id) {
+                continue;
+            }
+            let mut suivante = *suivante;
+            for _ in 0..posees.len() {
+                let Some((_, encore)) = posees.get(&suivante) else {
+                    break;
+                };
+                suivante = *encore;
+            }
+            tetes.prendre(*dst, *id, suivante);
         }
     }
 
-    fn construire_incoming_heads(&self) -> &DashMap<NodeId, EdgeId> {
-        self.incoming_heads_cell.get_or_init(|| {
-            use rayon::prelude::*;
+    /// Le type des synapses, si la base en a un.
+    fn type_synapse(&self) -> Option<u16> {
+        (self.edge_types.read()).id_for(crate::record::SYNAPSE_EDGE_TYPE_NAME)
+    }
 
+    /// La chaîne sortante de son origine mène-t-elle à cette relation ?
+    fn est_chainee_depuis_sa_source(&self, id: EdgeId, rec: &EdgeRecord) -> bool {
+        let mut trouvee = false;
+        self.walk_outgoing_chain(NodeId(u64::from(rec.src)), |_, e| trouvee |= e == id);
+        trouvee
+    }
+
+    fn construire_incoming_heads(&self) -> &TetesEntrantes {
+        self.incoming_heads_cell.get_or_init(|| {
             let t0 = web_time::Instant::now();
             let edge_hw = self.next_edge_id.load(Ordering::Acquire);
-            let map: DashMap<NodeId, EdgeId> = DashMap::new();
-
-            // Parallel scan: each worker folds a local FxHashMap<dst, max
-            // EdgeId>, then we merge into the final DashMap. Reading the
-            // Edges zone under rayon is safe because `writer.read_edge`
-            // only touches the mmap — no shared mutable state.
-            let partials: Vec<FxHashMap<NodeId, EdgeId>> = (1..edge_hw)
-                .into_par_iter()
-                .fold(FxHashMap::<NodeId, EdgeId>::default, |mut acc, slot| {
-                    if let Ok(Some(rec)) = self.writer.read_edge(slot)
-                        && rec.flags & edge_flags::TOMBSTONED == 0
-                    {
-                        let edge_id = EdgeId(slot);
-                        let dst = NodeId(rec.dst as u64);
-                        acc.entry(dst)
-                            .and_modify(|cur: &mut EdgeId| {
-                                if cur.0 < edge_id.0 {
-                                    *cur = edge_id;
-                                }
-                            })
-                            .or_insert(edge_id);
-                    }
-                    acc
-                })
-                .collect();
-
-            for partial in partials {
-                for (dst, head) in partial {
-                    map.entry(dst)
-                        .and_modify(|cur| {
-                            if cur.0 < head.0 {
-                                *cur = head;
-                            }
-                        })
-                        .or_insert(head);
-                }
-            }
-
+            let tetes = self.chercher_les_tetes(edge_hw);
             tracing::info!(
                 phase = "incoming_heads_lazy_build",
                 elapsed_ms = t0.elapsed().as_millis() as u64,
                 edges_scanned = edge_hw.saturating_sub(1),
-                heads = map.len(),
+                heads = tetes.len(),
                 "lazy build of incoming_heads completed"
             );
-
-            map
+            tetes
         })
+    }
+
+    /// Les départs des chaînes entrantes, en deux balayages parallèles de la zone : la
+    /// relation la plus haute de chaque nœud, puis celles que nulle autre ne désigne.
+    fn chercher_les_tetes(&self, edge_hw: u64) -> TetesEntrantes {
+        use rayon::prelude::*;
+
+        let synapse = self.type_synapse();
+        let designes = Designes::nouveau(edge_hw);
+        let vivante = |slot: u64| {
+            (self.writer.read_edge(slot).ok().flatten())
+                .filter(|rec| rec.flags & edge_flags::TOMBSTONED == 0 && rec.src != 0)
+        };
+        type Partiel = (FxHashMap<NodeId, EdgeId>, Vec<EdgeId>);
+        let partiels: Vec<Partiel> = (1..edge_hw)
+            .into_par_iter()
+            .fold(Partiel::default, |(mut hautes, mut synapses), slot| {
+                if let Some(rec) = vivante(slot) {
+                    let id = EdgeId(slot);
+                    if hors_chaine_possible(&rec, synapse) {
+                        synapses.push(id);
+                    } else {
+                        // Balayage croissant : la dernière vue est la plus haute.
+                        hautes.insert(NodeId(u64::from(rec.dst)), id);
+                        let suivante = Self::offset_to_edge_id(rec.next_to);
+                        if suivante.0 != 0 {
+                            designes.noter(suivante);
+                        }
+                    }
+                }
+                (hautes, synapses)
+            })
+            .collect();
+        let tetes = TetesEntrantes::default();
+        let mut hors_chaine = FxHashSet::default();
+        for (hautes, synapses) in partiels {
+            for (dst, id) in hautes {
+                tetes.retenir_la_plus_haute(dst, id);
+            }
+            for id in synapses {
+                let Some(rec) = vivante(id.0) else { continue };
+                if self.est_chainee_depuis_sa_source(id, &rec) {
+                    tetes.retenir_la_plus_haute(NodeId(u64::from(rec.dst)), id);
+                } else {
+                    hors_chaine.insert(id);
+                }
+            }
+        }
+        let autres: Vec<(NodeId, EdgeId)> = (1..edge_hw)
+            .into_par_iter()
+            .filter(|slot| !designes.contient(EdgeId(*slot)))
+            .filter_map(|slot| {
+                let (rec, id) = (vivante(slot)?, EdgeId(slot));
+                let dst = NodeId(u64::from(rec.dst));
+                (tetes.principale(dst) != Some(id) && !hors_chaine.contains(&id))
+                    .then_some((dst, id))
+            })
+            .collect();
+        for (dst, id) in autres {
+            tetes.ajouter(dst, id);
+        }
+        tetes
     }
 
     /// Return the per-community slot range maps, building them on first
@@ -22530,11 +22585,9 @@ impl SubstrateStore {
         // des futurs appelants. Le Vec intermédiaire est un prix dérisoire
         // face aux N acquisitions qu'il remplace.
         let mut chaine: Vec<(EdgeRecord, EdgeId)> = Vec::new();
-        let garde_max = self.next_edge_id.load(Ordering::Acquire) + 1;
         let depart = Self::offset_to_edge_id(src_rec.first_edge_off);
         let _ = self.writer.with_edge_zone_records(|lire| {
             let mut cur = depart;
-            let mut guard = 0u64;
             // ── LE CYCLE SE DÉTECTE, IL NE S'ATTEND PAS ─────────────────────
             //
             // Défaut mesuré le 2026-09-12. Le garde ci-dessous vaut « nombre
@@ -22561,14 +22614,11 @@ impl SubstrateStore {
             // pierres tombales, et doit voir « complet ou vide, jamais à
             // moitié » — il le voit, au lieu de le voir 1,25 M de fois.
             //
-            // Le garde reste en second filet, pour les chaînes anormalement
-            // longues mais ACYCLIQUES.
-            let mut vus: std::collections::HashSet<u64> = std::collections::HashSet::new();
+            // Il n'y a plus d'autre garde : le nombre de relations connues ici
+            // n'en est pas une, un lecteur en suit de plus récentes que lui.
+            let mut vus: FxHashSet<u64> = FxHashSet::default();
             while cur.0 != 0 {
-                // Cycle guard: no real graph should ever chain beyond the
-                // slot-high-water mark.
-                guard += 1;
-                if !vus.insert(cur.0) || guard > garde_max {
+                if !vus.insert(cur.0) {
                     tracing::error!(
                         target: "substrate",
                         "walk_outgoing_chain cycle detected at src={}, cur={}",
@@ -22685,11 +22735,19 @@ impl SubstrateStore {
         let mut by_src: HashMap<u32, Vec<u64>> = HashMap::new();
         let mut by_dst: HashMap<u32, Vec<u64>> = HashMap::new();
         let mut live: u64 = 0;
+        // Les synapses ne sont dans aucune chaîne, et n'ont pas à y entrer.
+        let synapse = self.type_synapse();
         for slot in 1..edge_hw {
             let Some(rec) = self.writer.read_edge(slot)? else {
                 continue;
             };
-            if rec.flags & crate::record::edge_flags::TOMBSTONED != 0 {
+            // (À zéro : un emplacement réservé, jamais écrit.)
+            if rec.src == 0 || rec.flags & crate::record::edge_flags::TOMBSTONED != 0 {
+                continue;
+            }
+            if hors_chaine_possible(&rec, synapse)
+                && !self.est_chainee_depuis_sa_source(EdgeId(slot), &rec)
+            {
                 continue;
             }
             live += 1;
@@ -22724,7 +22782,8 @@ impl SubstrateStore {
             let Some(mut rec) = self.writer.read_edge(slot)? else {
                 continue;
             };
-            if rec.flags & crate::record::edge_flags::TOMBSTONED != 0 {
+            // (À zéro : un emplacement réservé, jamais écrit.)
+            if rec.src == 0 || rec.flags & crate::record::edge_flags::TOMBSTONED != 0 {
                 continue;
             }
             let want_nf =
@@ -22811,42 +22870,43 @@ impl SubstrateStore {
         // classification, et ce sont justement des erreurs de
         // classification qui ont produit les deux ecritures fausses du
         // 2026-08-24. La sureté ici ne doit rien devoir a la frontiere.
-        let Some(head_ref) = self.incoming_heads().get(&dst) else {
+        let departs = self.incoming_heads().toutes(dst);
+        if departs.is_empty() {
             return;
-        };
-        let depart = *head_ref;
-        drop(head_ref);
+        }
         // (2026-08-07) UN SEUL verrou de zone — voir `walk_outgoing_chain`.
         let mut chaine: Vec<(EdgeRecord, EdgeId)> = Vec::new();
-        let garde_max = self.next_edge_id.load(Ordering::Acquire) + 1;
         let _ = self.writer.with_edge_zone_records(|lire| {
-            let mut cur = depart;
-            let mut guard = 0u64;
             // Même correctif que `walk_outgoing_chain` : le cycle se CONSTATE au
             // premier maillon revu, au lieu d'attendre un garde de ~1,25 M de pas
             // (145 ms par nœud fautif). Le préfixe rendu reste l'ensemble complet
             // et distinct des arêtes entrantes du nœud — voir la démonstration
             // là-bas — donc l'écriture (`delete_node_edges`) continue de voir
             // « complet ou vide, jamais à moitié ».
-            let mut vus: std::collections::HashSet<u64> = std::collections::HashSet::new();
-            while cur.0 != 0 {
-                guard += 1;
-                if !vus.insert(cur.0) || guard > garde_max {
-                    tracing::error!(
-                        target: "substrate",
-                        "walk_incoming_chain cycle detected at dst={}, cur={}",
-                        dst.0, cur.0
-                    );
-                    return;
+            let mut vus: FxHashSet<u64> = FxHashSet::default();
+            for (rang, depart) in departs.iter().enumerate() {
+                let mut cur = *depart;
+                while cur.0 != 0 {
+                    if !vus.insert(cur.0) {
+                        // Une chaîne suivante peut rejoindre une déjà lue.
+                        if rang == 0 {
+                            tracing::error!(
+                                target: "substrate",
+                                "walk_incoming_chain cycle detected at dst={}, cur={}",
+                                dst.0, cur.0
+                            );
+                        }
+                        break;
+                    }
+                    let Some(rec) = lire(cur.0) else {
+                        break;
+                    };
+                    let next = Self::offset_to_edge_id(rec.next_to);
+                    if rec.flags & edge_flags::TOMBSTONED == 0 {
+                        chaine.push((rec, cur));
+                    }
+                    cur = next;
                 }
-                let Some(rec) = lire(cur.0) else {
-                    return;
-                };
-                let next = Self::offset_to_edge_id(rec.next_to);
-                if rec.flags & edge_flags::TOMBSTONED == 0 {
-                    chaine.push((rec, cur));
-                }
-                cur = next;
             }
         });
         for (rec, id) in &chaine {
@@ -22928,11 +22988,7 @@ impl SubstrateStore {
         let prev_out_head = src_rec.first_edge_off;
 
         // (2) fetch current incoming head of dst
-        let prev_in_head = self
-            .incoming_heads()
-            .get(&dst)
-            .map(|e| *e)
-            .unwrap_or(EdgeId(0));
+        let prev_in_head = (self.incoming_heads().principale(dst)).unwrap_or(EdgeId(0));
 
         // Build the EdgeRecord with both chain pointers set.
         // `first_prop_off` starts at ZERO — property head gets patched
@@ -22970,7 +23026,7 @@ impl SubstrateStore {
 
         // (5) update incoming_heads (in-memory) — publication côté entrant,
         //     après l'écriture du slot pour la même raison.
-        self.incoming_heads().insert(dst, edge_id);
+        self.incoming_heads().poser(dst, edge_id);
 
         edge
     }
@@ -23035,20 +23091,15 @@ impl SubstrateStore {
         }
 
         // --- Incoming chain ---
+        // Plusieurs chaînes peuvent mener à elle : chacune la saute.
         let heads = self.incoming_heads();
-        let head = heads.get(&dst_id).map(|e| *e).unwrap_or(EdgeId(0));
-        if head == edge_id {
-            let next_id = Self::offset_to_edge_id(rec.next_to);
-            if next_id.0 == 0 {
-                heads.remove(&dst_id);
-            } else {
-                heads.insert(dst_id, next_id);
-            }
-        } else if head.0 != 0 {
-            let target_off = Self::edge_slot_to_offset(edge_id);
-            let mut cur = head;
+        let suivante = Self::offset_to_edge_id(rec.next_to);
+        let target_off = Self::edge_slot_to_offset(edge_id);
+        let departs = heads.toutes(dst_id);
+        for depart in &departs {
+            let mut cur = *depart;
             let mut guard = 0u64;
-            while cur.0 != 0 {
+            while cur.0 != 0 && cur != edge_id {
                 guard += 1;
                 if guard > self.next_edge_id.load(Ordering::Acquire) + 1 {
                     tracing::error!(
@@ -23071,6 +23122,7 @@ impl SubstrateStore {
                 cur = Self::offset_to_edge_id(prev_rec.next_to);
             }
         }
+        heads.retirer(dst_id, edge_id, suivante);
     }
 }
 
@@ -39062,8 +39114,7 @@ mod tests {
             let s = SubstrateStore::open(&root).unwrap();
             let tete = s
                 .incoming_heads()
-                .get(&cible)
-                .map(|r| *r.value())
+                .principale(cible)
                 .expect("une tête entrante existe");
             let mut rec = s.writer.read_edge(tete.0).unwrap().unwrap();
             rec.next_to = U48::ZERO;

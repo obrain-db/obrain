@@ -6,6 +6,20 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Une relation se lit depuis son arrivée, base rouverte comprise (#655)
+
+- **Corrigé, substrat** : `(b)<-[r]-(a)` perdait des relations vivantes une fois
+  la base rouverte, après un `ROLLBACK` d'une suppression de relation, quand deux
+  écrivains partagés avaient relié le même nœud, ou quand une synapse avait été
+  créée après elles. Les données étaient intactes : une base dans cet état se
+  relit entière, sans réparation.
+- **Corrigé, substrat** : une synapse pouvait se lire comme une relation, dans ce
+  sens seulement.
+- **Corrigé, substrat** : un lecteur qui suit un écrivain tronquait les relations
+  d'un nœud qui en a plus que la base n'en comptait à son ouverture.
+- **Corrigé, substrat** : `rebuild_edge_chains` chaînait les emplacements réservés
+  jamais écrits, et les synapses.
+
 ### Une session ne lit que ce que les autres ont validé (#532)
 
 - **Corrigé** : `MATCH` rendait les propriétés, étiquettes, relations et
