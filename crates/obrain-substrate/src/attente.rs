@@ -33,6 +33,7 @@ use obrain_common::types::{EdgeId, NodeId, PropertyKey, Value};
 use obrain_common::utils::hash::{FxHashMap, FxHashSet};
 use obrain_core::graph::lpg::{Edge, Node};
 use parking_lot::{RwLock, RwLockReadGuard};
+use smallvec::SmallVec;
 
 use crate::store::{IndexValueKey, cle_de_rangement, index_value_key};
 
@@ -50,11 +51,11 @@ pub(crate) const TOUT: u8 = NOEUDS | ARETES | PROPS_NOEUDS | PROPS_ARETES;
 /// La valeur écrite par la transaction de rang `i` est l'état d'avant de rang
 /// `i + 1`, ou ce que portent les zones si elle est la dernière.
 #[derive(Debug)]
-pub(crate) struct Pile<T>(Vec<(u64, T)>);
+pub(crate) struct Pile<T>(SmallVec<[(u64, T); 1]>);
 
 impl<T> Default for Pile<T> {
     fn default() -> Self {
-        Self(Vec::new())
+        Self(SmallVec::new())
     }
 }
 
@@ -109,7 +110,8 @@ impl<T: Clone> Pile<T> {
 pub(crate) struct Touchee<E> {
     /// Transaction qui l'a créée.
     pub(crate) creee_par: Option<u64>,
-    pub(crate) proprietes: FxHashMap<PropertyKey, Pile<Option<Value>>>,
+    /// Peu de clés par entité : une liste, sans table à allouer.
+    pub(crate) proprietes: Vec<(PropertyKey, Pile<Option<Value>>)>,
     pub(crate) etiquettes: Pile<Vec<arcstr::ArcStr>>,
     pub(crate) suppression: Pile<Option<E>>,
 }
@@ -118,7 +120,7 @@ impl<E> Default for Touchee<E> {
     fn default() -> Self {
         Self {
             creee_par: None,
-            proprietes: FxHashMap::default(),
+            proprietes: Vec::new(),
             etiquettes: Pile::default(),
             suppression: Pile::default(),
         }
@@ -131,6 +133,14 @@ impl<E: Clone> Touchee<E> {
             && self.proprietes.is_empty()
             && self.etiquettes.0.is_empty()
             && self.suppression.0.is_empty()
+    }
+
+    pub(crate) fn propriete(&self, cle: &PropertyKey) -> Option<&Pile<Option<Value>>> {
+        (self.proprietes.iter()).find_map(|(c, pile)| (c == cle).then_some(pile))
+    }
+
+    fn propriete_mut(&mut self, cle: &PropertyKey) -> Option<&mut Pile<Option<Value>>> {
+        (self.proprietes.iter_mut()).find_map(|(c, pile)| (c == cle).then_some(pile))
     }
 
     /// Créée, supprimée ou réétiquetée ?
@@ -306,8 +316,9 @@ pub(crate) struct Etat {
 
 #[derive(Debug, Default)]
 struct Entites {
-    noeuds: FxHashSet<NodeId>,
-    aretes: FxHashSet<EdgeId>,
+    /// Avec des répétitions : clore deux fois la même ne fait rien.
+    noeuds: Vec<NodeId>,
+    aretes: Vec<EdgeId>,
     /// Les domaines où elle a écrit.
     domaines: u8,
 }
@@ -403,11 +414,21 @@ impl Attentes {
             .store(etat.par_tx.len(), Ordering::Release);
     }
 
-    /// `f` inscrit dans l'état ; `domaine` se publie avant que le verrou se rende.
-    fn inscrire(&self, tx: u64, domaine: u8, f: impl FnOnce(&mut Etat)) {
+    /// `f` inscrit dans l'état et dit s'il y avait de quoi ; `domaine` se publie avant
+    /// que le verrou se rende.
+    fn inscrire(
+        &self,
+        tx: u64,
+        domaine: u8,
+        f: impl FnOnce(&mut Etat) -> bool,
+        note: impl FnOnce(&mut Entites),
+    ) {
         let mut etat = self.etat.write();
-        f(&mut etat);
+        if !f(&mut etat) {
+            return;
+        }
         let entites = etat.par_tx.entry(tx).or_default();
+        note(entites);
         if entites.domaines & domaine == 0 {
             entites.domaines |= domaine;
             self.publier(&etat);
@@ -415,19 +436,21 @@ impl Attentes {
     }
 
     pub(crate) fn noeud_cree(&self, tx: u64, id: NodeId) {
-        self.inscrire(tx, NOEUDS, |e| {
-            e.par_tx.entry(tx).or_default().noeuds.insert(id);
+        let f = |e: &mut Etat| {
             e.noeuds.entry(id).or_default().creee_par = Some(tx);
             e.index.noeuds.insert(id);
-        });
+            true
+        };
+        self.inscrire(tx, NOEUDS, f, |e| e.noeuds.push(id));
     }
 
     pub(crate) fn arete_creee(&self, tx: u64, id: EdgeId) {
-        self.inscrire(tx, ARETES, |e| {
-            e.par_tx.entry(tx).or_default().aretes.insert(id);
+        let f = |e: &mut Etat| {
             e.aretes.entry(id).or_default().creee_par = Some(tx);
             e.index.aretes.insert(id);
-        });
+            true
+        };
+        self.inscrire(tx, ARETES, f, |e| e.aretes.push(id));
     }
 
     pub(crate) fn propriete_noeud(
@@ -437,16 +460,15 @@ impl Attentes {
         cle: &PropertyKey,
         avant: impl FnOnce() -> Option<Value>,
     ) {
-        if self.creee_ici(|e| e.noeuds.get(&id).and_then(|t| t.creee_par), tx) {
-            return;
-        }
-        self.inscrire(tx, PROPS_NOEUDS, |e| {
+        let f = |e: &mut Etat| {
             let t = e.noeuds.entry(id).or_default();
-            if let Some(avant) = inscrire_propriete(t, tx, cle, avant) {
-                e.index.ajouter_valeur(cle, avant.as_ref(), id);
-                e.par_tx.entry(tx).or_default().noeuds.insert(id);
-            }
-        });
+            let Some(avant) = inscrire_propriete(t, tx, cle, avant) else {
+                return false;
+            };
+            e.index.ajouter_valeur(cle, avant, id);
+            true
+        };
+        self.inscrire(tx, PROPS_NOEUDS, f, |e| e.noeuds.push(id));
     }
 
     pub(crate) fn propriete_arete(
@@ -456,21 +478,11 @@ impl Attentes {
         cle: &PropertyKey,
         avant: impl FnOnce() -> Option<Value>,
     ) {
-        if self.creee_ici(|e| e.aretes.get(&id).and_then(|t| t.creee_par), tx) {
-            return;
-        }
-        self.inscrire(tx, PROPS_ARETES, |e| {
+        let f = |e: &mut Etat| {
             let t = e.aretes.entry(id).or_default();
-            if inscrire_propriete(t, tx, cle, avant).is_some() {
-                e.par_tx.entry(tx).or_default().aretes.insert(id);
-            }
-        });
-    }
-
-    /// Une entité que `tx` a créée n'existe pour personne d'autre : ce qu'elle y écrit
-    /// n'est pas à inscrire.
-    fn creee_ici(&self, creee_par: impl FnOnce(&Etat) -> Option<u64>, tx: u64) -> bool {
-        creee_par(&self.etat.read_recursive()) == Some(tx)
+            inscrire_propriete(t, tx, cle, avant).is_some()
+        };
+        self.inscrire(tx, PROPS_ARETES, f, |e| e.aretes.push(id));
     }
 
     pub(crate) fn etiquettes(
@@ -479,31 +491,35 @@ impl Attentes {
         id: NodeId,
         avant: impl FnOnce() -> Vec<arcstr::ArcStr>,
     ) {
-        self.inscrire(tx, NOEUDS, |e| {
+        let f = |e: &mut Etat| {
             let t = e.noeuds.entry(id).or_default();
-            if t.creee_par != Some(tx) && !t.etiquettes.porte(tx) {
-                let avant = avant();
-                e.index.ajouter_etiquettes(&avant, id);
-                e.index.noeuds.insert(id);
-                t.etiquettes.0.push((tx, avant));
-                e.par_tx.entry(tx).or_default().noeuds.insert(id);
+            if t.creee_par == Some(tx) || t.etiquettes.porte(tx) {
+                return false;
             }
-        });
+            let avant = avant();
+            e.index.ajouter_etiquettes(&avant, id);
+            e.index.noeuds.insert(id);
+            t.etiquettes.0.push((tx, avant));
+            true
+        };
+        self.inscrire(tx, NOEUDS, f, |e| e.noeuds.push(id));
     }
 
     pub(crate) fn noeud_supprime(&self, tx: u64, id: NodeId, avant: impl FnOnce() -> Option<Node>) {
-        self.inscrire(tx, NOEUDS, |e| {
+        let f = |e: &mut Etat| {
             let t = e.noeuds.entry(id).or_default();
-            if t.creee_par != Some(tx) && !t.suppression.porte(tx) {
-                let avant = avant();
-                if let Some(n) = &avant {
-                    e.index.ajouter_supprime(n);
-                }
-                e.index.noeuds.insert(id);
-                t.suppression.0.push((tx, avant));
-                e.par_tx.entry(tx).or_default().noeuds.insert(id);
+            if t.creee_par == Some(tx) || t.suppression.porte(tx) {
+                return false;
             }
-        });
+            let avant = avant();
+            if let Some(n) = &avant {
+                e.index.ajouter_supprime(n);
+            }
+            e.index.noeuds.insert(id);
+            t.suppression.0.push((tx, avant));
+            true
+        };
+        self.inscrire(tx, NOEUDS, f, |e| e.noeuds.push(id));
     }
 
     pub(crate) fn arete_supprimee(
@@ -512,10 +528,10 @@ impl Attentes {
         id: EdgeId,
         avant: impl FnOnce() -> Option<Edge>,
     ) {
-        self.inscrire(tx, ARETES, |e| {
+        let f = |e: &mut Etat| {
             let t = e.aretes.entry(id).or_default();
             if t.creee_par == Some(tx) || t.suppression.porte(tx) {
-                return;
+                return false;
             }
             let arete = avant();
             if let Some(a) = &arete {
@@ -525,8 +541,9 @@ impl Attentes {
             }
             t.suppression.0.push((tx, arete));
             e.index.aretes.insert(id);
-            e.par_tx.entry(tx).or_default().aretes.insert(id);
-        });
+            true
+        };
+        self.inscrire(tx, ARETES, f, |e| e.aretes.push(id));
     }
 
     /// Une écriture HORS transaction sur une propriété en attente est validée à
@@ -542,7 +559,7 @@ impl Attentes {
         }
         let mut etat = self.etat.write();
         let Etat { noeuds, index, .. } = &mut *etat;
-        if let Some(p) = (noeuds.get_mut(&id)).and_then(|t| t.proprietes.get_mut(cle)) {
+        if let Some(p) = (noeuds.get_mut(&id)).and_then(|t| t.propriete_mut(cle)) {
             for (_, avant) in &mut p.0 {
                 index.retirer_valeur(cle, avant.as_ref(), id);
                 *avant = valeur.cloned();
@@ -562,7 +579,7 @@ impl Attentes {
             return;
         }
         let mut etat = self.etat.write();
-        if let Some(p) = (etat.aretes.get_mut(&id)).and_then(|t| t.proprietes.get_mut(cle)) {
+        if let Some(p) = (etat.aretes.get_mut(&id)).and_then(|t| t.propriete_mut(cle)) {
             for (_, avant) in &mut p.0 {
                 *avant = valeur.cloned();
             }
@@ -649,19 +666,29 @@ impl Attentes {
 }
 
 /// Rend la valeur d'avant si elle vient d'être inscrite.
-fn inscrire_propriete<E>(
-    t: &mut Touchee<E>,
+fn inscrire_propriete<'t, E: Clone>(
+    t: &'t mut Touchee<E>,
     tx: u64,
     cle: &PropertyKey,
     avant: impl FnOnce() -> Option<Value>,
-) -> Option<Option<Value>> {
-    let pile = t.proprietes.entry(cle.clone()).or_default();
+) -> Option<Option<&'t Value>> {
+    // Une entité que la transaction a créée n'existe pour personne d'autre.
+    if t.creee_par == Some(tx) {
+        return None;
+    }
+    let rang = match t.proprietes.iter().position(|(c, _)| c == cle) {
+        Some(rang) => rang,
+        None => {
+            t.proprietes.push((cle.clone(), Pile::default()));
+            t.proprietes.len() - 1
+        }
+    };
+    let pile = &mut t.proprietes[rang].1;
     if pile.porte(tx) {
         return None;
     }
-    let avant = avant();
-    pile.0.push((tx, avant.clone()));
-    Some(avant)
+    pile.0.push((tx, avant()));
+    pile.0.last().map(|(_, avant)| avant.as_ref())
 }
 
 fn clore_proprietes<E>(
@@ -673,7 +700,7 @@ fn clore_proprietes<E>(
     if t.creee_par == Some(tx) {
         t.creee_par = None;
     }
-    t.proprietes.retain(|cle, pile| {
+    t.proprietes.retain_mut(|(cle, pile)| {
         if validee {
             pile.valider(tx, || ecrit(cle));
         } else {
@@ -688,7 +715,7 @@ mod tests {
     use super::*;
 
     fn pile(entrees: &[(u64, i32)]) -> Pile<i32> {
-        Pile(entrees.to_vec())
+        Pile(entrees.iter().copied().collect())
     }
 
     /// Deux transactions écrivent la même donnée : 0 validé, 7 écrit 1, 8 écrit 2.

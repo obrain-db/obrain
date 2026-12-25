@@ -214,7 +214,7 @@ impl Lente<'_> {
         if t.existe(self.lecteur) == Some(false) {
             return None;
         }
-        if let Some(avant) = t.proprietes.get(cle).and_then(|p| p.vue(self.lecteur)) {
+        if let Some(avant) = t.propriete(cle).and_then(|p| p.vue(self.lecteur)) {
             return avant.clone();
         }
         match t.suppression.vue(self.lecteur) {
@@ -230,7 +230,7 @@ impl Lente<'_> {
         if t.existe(self.lecteur) == Some(false) {
             return None;
         }
-        if let Some(avant) = t.proprietes.get(cle).and_then(|p| p.vue(self.lecteur)) {
+        if let Some(avant) = t.propriete(cle).and_then(|p| p.vue(self.lecteur)) {
             return avant.clone();
         }
         match t.suppression.vue(self.lecteur) {

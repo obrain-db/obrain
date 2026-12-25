@@ -25,9 +25,10 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   attente ne retrouvait plus le nœud après son annulation.
 - **Inchangé** : ce n'est pas un instantané. Une transaction ouverte lit ce qui
   est validé après son début.
-- **Coût** : +1 % d'instructions sur 117 lectures du Project Orchestrator quand
-  rien n'est en attente. Une lecture qui croise une transaction ouverte ne peut
-  pas se servir des compteurs tenus, et coûte un parcours.
+- **Coût** : +0,5 % d'instructions sur 117 lectures du Project Orchestrator. Une
+  écriture en attente ne ralentit que les lectures de ce qu'elle touche. Une
+  écriture en masse est plus lente : +40 % environ sur un `SET` de 20 000 nœuds
+  en mémoire (62 → 90 ms), environ 1 µs de plus par instruction isolée.
 
 ### Écriture partagée : une ouverture simultanée ne se bloque plus
 
