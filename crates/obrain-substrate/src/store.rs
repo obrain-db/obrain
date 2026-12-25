@@ -652,12 +652,6 @@ impl LabelRegistry {
             .max(self.bit_to_name.len())
     }
 
-    /// Nombre d'étiquettes internées (compté, pas déduit d'un rang : les indices
-    /// peuvent être espacés).
-    fn len(&self) -> usize {
-        self.par_bit.len()
-    }
-
     /// Inscrit un nom à un bit IMPOSÉ — ou au premier bit libre si `bit` est
     /// `None` (mode mémoire : aucun pair, donc le rang dense reste le contrat).
     ///
@@ -17369,7 +17363,23 @@ impl SubstrateStore {
         node_labels: &[&str], // UN label par nœud (corpus d'import mono-label)
         edges: &[(u32, u32, &str)],
     ) -> SubstrateResult<(u32, u64)> {
-        let n = node_labels.len() as u32;
+        // Le prochain slot n + 1 doit lui aussi tenir dans un u32.
+        let n = u32::try_from(node_labels.len())
+            .ok()
+            .filter(|&n| n < u32::MAX)
+            .ok_or_else(|| {
+                SubstrateError::Internal("bulk_import_labels_edges: trop de nœuds".into())
+            })?;
+        // Avant même l'internement des noms. Lorsque bulk_write construit
+        // les chaînes d'arêtes, la zone des nœuds est déjà écrite.
+        for (i, &(src, dst, _)) in edges.iter().enumerate() {
+            if !(1..=n).contains(&src) || !(1..=n).contains(&dst) {
+                return Err(SubstrateError::Internal(format!(
+                    "bulk_import_labels_edges: arête {} ({src} → {dst}) hors du lot de {n} nœuds numérotés à partir de 1",
+                    i + 1
+                )));
+            }
+        }
         if n == 0 {
             return Ok((0, 0));
         }
@@ -17379,20 +17389,33 @@ impl SubstrateStore {
                 "bulk_import_labels_edges: store non neuf (slots déjà alloués)".into(),
             ));
         }
-        // (T27) Un internement par libellé DISTINCT, pas par nœud (1,55 M
-        // appels sous verrou sur le noyau Linux, pour une poignée de libellés).
-        let mut bitset_de: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
-        let mut bitsets: Vec<u64> = Vec::with_capacity(node_labels.len());
-        for &label in node_labels {
-            let b = match bitset_de.get(label) {
-                Some(&b) => b,
-                None => {
-                    let b = self.intern_labels_to_bitset(std::slice::from_ref(&label))?;
-                    bitset_de.insert(label, b);
-                    b
-                }
-            };
-            bitsets.push(b);
+        // #594. Conserver l'ordre de première apparition, sans consommer
+        // un seul bit ni écrire de LabelIntern avant de connaître le lot.
+        // Un seul hachage par nœud. Les rangs temporaires occupent le futur
+        // tableau des masques, sans autre allocation à la taille du graphe.
+        let mut rangs = FxHashMap::default();
+        let mut noms = Vec::new();
+        let mut bitsets = Vec::with_capacity(node_labels.len());
+        for &nom in node_labels {
+            let rang = *rangs.entry(nom).or_insert_with(|| {
+                noms.push(nom);
+                noms.len() - 1
+            });
+            if rang >= 64 {
+                return Err(SubstrateError::Internal(format!(
+                    "bulk_import_labels_edges : plus de 64 étiquettes distinctes dans le lot ({nom})"
+                )));
+            }
+            bitsets.push(rang as u64);
+        }
+        self.etiquettes_possibles(&noms)
+            .map_err(SubstrateError::Internal)?;
+        let mut masques = Vec::with_capacity(noms.len());
+        for nom in noms {
+            masques.push(self.intern_labels_to_bitset(&[nom])?);
+        }
+        for rang in &mut bitsets {
+            *rang = masques[*rang as usize];
         }
         // Intern unique des types d'arêtes (WAL EdgeTypeIntern par nouveau
         // nom — le registre des noms doit survivre au reopen).
@@ -21192,41 +21215,65 @@ impl SubstrateStore {
 
     // ---- internal helpers ----
 
-    /// Combien d'étiquettes DISTINCTES le substrat peut-il encore porter ?
-    ///
-    /// Le plafond est structurel (`label_bitset: u64`), pas un réglage : 64
-    /// étiquettes par base, spill-page promise mais non écrite (voir
-    /// `LabelRegistry`). La question posée ici est donc « reste-t-il de la
-    /// place ? », et non « est-ce souhaitable ? ».
+    /// Nombre de nouveaux noms d'étiquettes encore attribuables (#594).
+    /// Les noms retirés des nœuds restent inscrits. Cette observation ne
+    /// réserve aucune place face à un autre écrivain.
     pub fn etiquettes_restantes(&self) -> usize {
-        let reg = self.labels.read();
-        64usize.saturating_sub(reg.len())
+        self.places_etiquettes(&self.labels.read())
     }
 
-    /// Peut-on porter ces étiquettes sur un nœud NEUF ?
-    ///
-    /// Répond SANS muter : c'est la question qu'un exécuteur de requête pose
-    /// AVANT de créer, pour rendre une erreur au lieu de faire tomber le démon
-    /// (`create_node` est infaillible par contrat et paniquait sur le 65ᵉ label).
+    // Un lecteur suit la table sur disque sans jamais l'ouvrir en écriture.
+    fn table_etiquettes(&self) -> Option<&crate::registres_partages::RegistresPartages> {
+        self.registres_partages
+            .as_ref()
+            .or_else(|| self.writer.suivi().and_then(|suivi| suivi.table_des_noms()))
+    }
+
+    fn places_etiquettes(&self, reg: &LabelRegistry) -> usize {
+        // Un trou sous le dernier bit n'est pas réutilisable. Un pair peut
+        // aussi avoir réservé un bit que notre registre local n'a pas vu.
+        let reservees = self.table_etiquettes().map_or(0, |r| {
+            r.reservations(crate::registres_partages::Espace::Labels)
+                .min(64) as usize
+        });
+        64usize.saturating_sub(reg.prochain_bit_libre().max(reservees))
+    }
+
+    /// Contrôle non mutateur commun aux requêtes et à l'import en lot.
     fn etiquettes_possibles(&self, labels: &[&str]) -> Result<(), String> {
+        use crate::registres_partages::{Espace, MAX_OCTETS_NOM};
         let reg = self.labels.read();
-        // Compter les étiquettes NOUVELLES, sans doubler celles déjà connues ni
-        // celles répétées dans la demande.
+        let partage = self.table_etiquettes();
         let mut nouvelles: Vec<&str> = Vec::new();
-        for l in labels {
-            if reg.bit_for(l).is_some() || nouvelles.contains(l) {
+        for &nom in labels {
+            if nom.is_empty() {
+                return Err("un nom d'étiquette vide est réservé aux trous du dictionnaire".into());
+            }
+            if reg.bit_for(nom).is_some() || nouvelles.contains(&nom) {
                 continue;
             }
-            nouvelles.push(l);
+            if (partage.is_some() || self.est_lecture_seule()) && nom.len() > MAX_OCTETS_NOM {
+                return Err(format!(
+                    "étiquette de {} octets, le registre partagé en accepte au plus {MAX_OCTETS_NOM}",
+                    nom.len()
+                ));
+            }
+            if partage.is_some_and(|r| r.indice_de(Espace::Labels, nom).is_some()) {
+                continue;
+            }
+            nouvelles.push(nom);
         }
-        if nouvelles.len() > 64usize.saturating_sub(reg.len()) {
+        if nouvelles.is_empty() {
+            return Ok(());
+        }
+        let places = self.places_etiquettes(&reg);
+        if nouvelles.len() > places {
             return Err(format!(
                 "le substrat porte au plus 64 étiquettes distinctes par base ; demande \
-                 impossible : {} nouvelle(s) ({}) pour {} place(s) restante(s). \
+                 impossible : {} nouvelle(s) ({}) pour {places} place(s) restante(s). \
                  Utilisez une étiquette existante, ou une base séparée.",
                 nouvelles.len(),
                 nouvelles.join(", "),
-                64usize.saturating_sub(reg.len())
             ));
         }
         Ok(())

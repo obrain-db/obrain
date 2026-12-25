@@ -9,6 +9,45 @@ tags:
 
 # Migration Guide — LpgStore → SubstrateStore
 
+## Before importing node labels (v0.0.1)
+
+A database can represent **64 distinct node labels**. Each name occupies one
+bit of `NodeRecord.label_bitset`. A label still occupies its bit after its
+last node loses the label or is deleted. Gaps below the last assigned bit
+cannot be reused. Edge types and property keys have separate registries.
+
+For a new database, check the distinct label names in the entire input
+and in the writes the application will perform later. For an existing
+database, use a current copy with writers stopped. From the repository root,
+pass its directory and the exact names the application needs, one argument
+per label. For example, to check `File`, `Function` and `Class`, run
+
+```sh
+cargo run --locked -p obrain-substrate --example verifier_etiquettes -- \
+  "$OBRAIN_COPY" File Function Class
+```
+
+Set `OBRAIN_COPY` to the directory containing `substrate.meta`. The example
+opens the copy read-only. With no names it lists the registered names and
+remaining capacity. With names it also lists missing ones and exits with an
+error if the request exceeds capacity. Duplicates count once. For the shared
+on-disk registry use nonempty names of at most 63 UTF-8 bytes.
+
+The check cannot reserve bits or predict another writer's allocations. If
+capacity is insufficient, decide which labels can be reused or which graphs
+belong in separate databases before importing. A full registry can still
+accept writes using known names. Changing a label to a property changes
+queries and constraints and requires an explicit migration decision.
+
+See [the example](../crates/obrain-substrate/examples/verifier_etiquettes.rs)
+and [the capacity tests](../crates/obrain-substrate/tests/capacite_etiquettes.rs).
+
+## Historical LpgStore conversion notes
+
+The following instructions refer to a separate hub and migration tool.
+This workspace ships neither command. Check the version and tools of the
+source deployment before using these notes.
+
 **Applies to:** Obrain ≥ 0.2.0 (T17 Substrate cutover).
 
 As of this release, Obrain's primary storage backend is
