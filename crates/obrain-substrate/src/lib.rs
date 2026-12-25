@@ -83,6 +83,7 @@ pub mod simplex_passes;
 pub mod simplex_zone;
 pub mod slot_remap;
 pub mod store;
+mod suivi_lecteur;
 pub mod synapse_incidence;
 pub mod tier_persist;
 pub mod tiered_scan;

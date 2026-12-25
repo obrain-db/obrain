@@ -108,7 +108,7 @@ pub const SUFFIXE_REGISTRE_APPEND: &str = ".reg";
 /// Magie du registre — « OBRA WAL REGistre ». Un fichier dont la magie diffère
 /// n'est pas un registre d'append : on le réinitialise (il n'est pas la source de
 /// vérité, le WAL et son ancre le sont).
-const MAGIE: u64 = u64::from_le_bytes(*b"OBRAWREG");
+pub(crate) const MAGIE: u64 = u64::from_le_bytes(*b"OBRAWREG");
 
 /// Version du LAYOUT. Un incrément = les décalages changent : on réinitialise
 /// plutôt que de lire des octets qui ne veulent plus rien dire.
@@ -119,18 +119,18 @@ const VERSION_LAYOUT: u64 = 1;
 /// ne charge que les lignes de `tete_reservee` et de `fin_publiee` (deux lectures
 /// par record), il ne dispute donc pas la ligne de `generation` (changée une fois
 /// par checkpoint) ni celle de `ancre_partagee` (changée encore plus rarement).
-const TAILLE: usize = 4096;
+pub(crate) const TAILLE: usize = 4096;
 
-const OFF_MAGIE: usize = 0;
+pub(crate) const OFF_MAGIE: usize = 0;
 const OFF_VERSION: usize = 8;
 /// Fin de la chaîne des RÉSERVATIONS (le CAS des appends). Ligne de cache 1.
 const OFF_TETE_RESERVEE: usize = 64;
 /// Fin de ce qui EXISTE dans le fichier (publié après un `write` complet).
 /// Ligne de cache 2.
-const OFF_FIN_PUBLIEE: usize = 128;
+pub(crate) const OFF_FIN_PUBLIEE: usize = 128;
 /// Génération : incrémentée par le checkpoint ÉLU quand il publie l'ancre et
 /// tronque. Ligne de cache 3.
-const OFF_GENERATION: usize = 192;
+pub(crate) const OFF_GENERATION: usize = 192;
 /// Base des LSN du segment courant. Ligne de cache 4.
 const OFF_ANCRE: usize = 256;
 
@@ -148,13 +148,13 @@ const OFF_ANCRE: usize = 256;
 //   · heure de démarrage du détenteur (voir `wal_presence`) ;
 //   · début de la plage réservée EN COURS, plus un (0 = aucune) : la plage
 //     annoncée AVANT le CAS, effacée à la publication ou à toute sortie.
-const OFF_EMPLACEMENTS: usize = 512;
+pub(crate) const OFF_EMPLACEMENTS: usize = 512;
 /// Nombre d'écrivains (`WalWriter`) identifiables à la fois dans un même registre.
 /// Un écrivain sans emplacement reste correct : il n'est simplement pas une preuve.
 pub const NB_EMPLACEMENTS: usize = 64;
-const TAILLE_EMPLACEMENT: usize = 32;
-const EMP_PID: usize = 0;
-const EMP_DEMARRAGE: usize = 8;
+pub(crate) const TAILLE_EMPLACEMENT: usize = 32;
+pub(crate) const EMP_PID: usize = 0;
+pub(crate) const EMP_DEMARRAGE: usize = 8;
 const EMP_DEBUT_PLUS_UN: usize = 16;
 
 /// Chemin du registre d'append d'un WAL.
