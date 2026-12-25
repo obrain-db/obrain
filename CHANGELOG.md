@@ -30,6 +30,14 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - **Coût** : en écriture partagée, un `SET` de 20 000 nœuds passe de 95 à 124 ms.
   Créations, écritures isolées et lectures : pas d'écart mesurable. Un écrivain
   exclusif n'est pas concerné.
+### Une recherche par clé ne ferme plus la base à l'écriture partagée (#660)
+
+- **Corrigé, substrat** : une base v2 où l'on avait cherché un nœud par clé, puis
+  écrit une propriété, refusait ensuite `open_shared_write` (« base héritée »). Les
+  écritures faites sous un index remplissaient `substrate.props`, le fichier du
+  régime d'avant v2, et gardaient chaque valeur une seconde fois en mémoire.
+- Une base déjà dans cet état se rouvre sans rien faire : sa migration est marquée
+  achevée, ce fichier est périmé et déjà ignoré par l'ouverture normale.
 
 ### Une relation se lit depuis son arrivée, base rouverte comprise (#655)
 
