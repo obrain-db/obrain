@@ -107,7 +107,7 @@ graph TB
 
     ---
 
-    MVCC, snapshot isolation, conflict detection.
+    MVCC, read-committed isolation, conflict detection.
 
 </div>
 
