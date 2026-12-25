@@ -438,13 +438,15 @@ impl CurseurWal {
             let complet = octets.len() as u64 == fin - debut;
             if essais >= ESSAIS_LECTURE {
                 // Le fichier est plus court que ce qui est publié : une troncature est en
-                // cours, et ce qui manque est perdu. Le dire, au lieu de passer outre : une
-                // lecture qui a pu en dépendre est à refaire.
+                // cours, ou un écrivain exclusif a tronqué depuis, sans tenir le registre.
+                // Ce qui manque est perdu, et c'est dit. Mais c'est lu : une troncature qui
+                // s'achève change la génération, et tout sera relu ; l'écrivain exclusif,
+                // lui, ne changera plus rien, et chaque lecture attendrait ici.
                 return Some(Suite {
                     neuf: true,
                     lecteur: WalReader::depuis_octets(Vec::new()),
                     generation,
-                    fin: 0,
+                    fin,
                 });
             }
             if complet && Self::generation(registre) == generation {
@@ -1051,11 +1053,10 @@ mod tests {
         let suite = curseur.lire().expect("cent de plus, absents du fichier");
         assert!(suite.neuf, "ce qui manque est perdu");
         curseur.avancer(suite.generation, suite.fin);
-        assert!(!curseur.a_jour(), "tout reste à relire");
-        std::fs::write(&wal, vec![0u8; 200]).unwrap();
-        let suite = curseur.lire().expect("le fichier est là");
-        curseur.avancer(suite.generation, suite.fin);
-        assert!(curseur.a_jour());
+        assert!(curseur.a_jour(), "rien de plus à attendre de cet état");
+        registre.fin_publiee().store(50, Ordering::Release);
+        let suite = curseur.lire().expect("le segment suivant");
+        assert!(suite.neuf && suite.fin == 50);
     }
 
     fn noeud_en_attente(tx: u64, node_id: u32) -> WalPayload {

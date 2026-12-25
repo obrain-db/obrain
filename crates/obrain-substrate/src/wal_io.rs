@@ -2286,9 +2286,11 @@ impl WalWriter {
         Some((reg, (i != usize::MAX).then_some(i)))
     }
 
-    /// Ce que tous les écrivains ont publié : (génération, fin).
+    /// Ce que tous les écrivains ont publié : (génération, fin). `None` sans registre en
+    /// service : le demander ne doit pas en créer un dans la base d'un écrivain exclusif,
+    /// qui ne le tiendrait pas à jour.
     pub(crate) fn publie(&self) -> Option<(u64, u64)> {
-        let (reg, _) = self.emplacement()?;
+        let reg = self.registre_existant()?;
         let generation = reg.generation().load(Ordering::Acquire);
         Some((generation, reg.fin_publiee().load(Ordering::Acquire)))
     }

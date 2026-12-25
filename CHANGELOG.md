@@ -42,6 +42,9 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   modifiées, `count(r.q)` rendait 16.
 - **Corrigé, perte de données** : un checkpoint pouvait jeter le début d'une
   transaction qu'un autre écrivain ouvrait pendant lui. Il est maintenant différé.
+- **Corrigé, performance** : sur une base écrite en partage, puis tronquée par un
+  écrivain exclusif, chaque lecture d'un lecteur seul attendait 90 ms un registre que
+  plus personne ne tenait. Venait de #648.
 
 ### Un processus ne lit que ce que les autres ont validé (#648)
 
