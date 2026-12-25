@@ -61,12 +61,15 @@ impl WalGraphStore {
         graph_name: String,
         wal_graph_context: Arc<parking_lot::Mutex<Option<String>>>,
     ) -> Self {
+        // Cette enveloppe est refaite à chaque instruction : un verrou neuf
+        // n'exclurait personne. Celui du magasin survit à l'enveloppe.
+        let merge_lock = (inner.merge_guard()).unwrap_or_default();
         Self {
             inner,
             wal,
             graph_name: Some(graph_name),
             wal_graph_context,
-            merge_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            merge_lock,
         }
     }
 
@@ -474,8 +477,25 @@ impl GraphStore for WalGraphStore {
 // ---------------------------------------------------------------------------
 
 impl GraphStoreMut for WalGraphStore {
+    fn vue_validee(
+        self: Arc<Self>,
+        lecteur: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Option<Arc<dyn GraphStoreMut>> {
+        Some(Arc::new(Self {
+            inner: Arc::clone(&self.inner).vue_validee(lecteur)?,
+            wal: Arc::clone(&self.wal),
+            graph_name: self.graph_name.clone(),
+            wal_graph_context: Arc::clone(&self.wal_graph_context),
+            merge_lock: Arc::clone(&self.merge_lock),
+        }))
+    }
+
     fn merge_guard(&self) -> Option<std::sync::Arc<std::sync::Mutex<()>>> {
         Some(self.merge_lock.clone())
+    }
+
+    fn attente_d_autrui(&self) -> Option<&dyn GraphStore> {
+        self.inner.attente_d_autrui()
     }
 
     fn edge_created_by_other_transaction(&self, id: EdgeId, tx: TransactionId) -> bool {

@@ -8,7 +8,7 @@
 mod rdf;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use web_time::Instant;
 
@@ -104,6 +104,9 @@ pub struct Session {
     /// (`START TRANSACTION`, `COMMIT`, `ROLLBACK`) can manage transactions
     /// from within `execute(&self)`.
     current_transaction: parking_lot::Mutex<Option<TransactionId>>,
+    /// (obrain#532) La même, lue par la vue du store à chaque lecture : posée au
+    /// début d'une transaction et laissée là, un identifiant ne ressert jamais.
+    lecteur: Arc<AtomicU64>,
     /// Sérialise un commit observé et le dernier vidage de la base.
     #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
     ouverture_observee: Option<Arc<parking_lot::RwLock<bool>>>,
@@ -345,6 +348,7 @@ impl Session {
             transaction_manager: cfg.transaction_manager,
             query_cache: cfg.query_cache,
             current_transaction: parking_lot::Mutex::new(None),
+            lecteur: Arc::default(),
             #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
             ouverture_observee: cfg.ouverture_observee,
             read_only_tx: parking_lot::Mutex::new(cfg.read_only),
@@ -754,6 +758,7 @@ impl Session {
             transaction_manager: cfg.transaction_manager,
             query_cache: cfg.query_cache,
             current_transaction: parking_lot::Mutex::new(None),
+            lecteur: Arc::default(),
             #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
             ouverture_observee: cfg.ouverture_observee,
             read_only_tx: parking_lot::Mutex::new(cfg.read_only),
@@ -871,7 +876,15 @@ impl Session {
     /// Otherwise looks up the named graph in the root store and wraps it
     /// in a [`WalGraphStore`] so mutations are WAL-logged with the correct
     /// graph context.
+    ///
+    /// Vu de cette session : les écritures que d'autres transactions n'ont pas
+    /// validées n'y sont pas (obrain#532).
     fn active_store(&self) -> Arc<dyn GraphStoreMut> {
+        let store = self.store_du_graphe_actif();
+        (Arc::clone(&store).vue_validee(Arc::clone(&self.lecteur))).unwrap_or(store)
+    }
+
+    fn store_du_graphe_actif(&self) -> Arc<dyn GraphStoreMut> {
         let key = self.active_graph_storage_key();
         match key {
             None => Arc::clone(&self.graph_store),
@@ -4119,6 +4132,7 @@ impl Session {
             self.transaction_manager.begin()
         };
         *current = Some(transaction_id);
+        self.lecteur.store(transaction_id.0, Ordering::Release);
         *self.read_only_tx.lock() = read_only || self.db_read_only;
 
         // Record the initial graph as "touched" for cross-graph atomicity.

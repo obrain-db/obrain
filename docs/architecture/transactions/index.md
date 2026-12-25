@@ -10,9 +10,9 @@ tags:
 
 Obrain provides ACID transactions with MVCC (Multi-Version Concurrency Control).
 
-## Why MVCC with Snapshot Isolation?
+## Why MVCC?
 
-Graph traversals can touch many nodes and edges in a single query. Locking all of them would cause severe contention. Snapshot isolation lets readers proceed without blocking writers, and vice versa. Write-write conflicts are detected at commit time. This is the right fit for workloads where reads vastly outnumber writes.
+Graph traversals can touch many nodes and edges in a single query. Locking all of them would cause severe contention. Versioning lets readers proceed without blocking writers, and vice versa. Write-write conflicts are detected at commit time. This is the right fit for workloads where reads vastly outnumber writes.
 
 ## How MVCC Works
 
@@ -50,21 +50,23 @@ Oldest active: 100
 Safe to remove: versions with deleted_txn < 100
 ```
 
-## Snapshot Isolation
+## Isolation Level: Read Committed
 
-- Each transaction sees a consistent snapshot
+- A session reads what other sessions have committed, plus its own writes
+- It does **not** read a consistent snapshot: changes committed after a transaction began are visible in it
 - Reads never block writes
 - Writes never block reads
-- Write conflicts detected at commit
+- Write conflicts detected when writing, and at commit
+- `MERGE`, unique constraints, `DELETE` and edge creation that meet another session's uncommitted write raise a write conflict. An auto-committed statement is retried for up to one second
 
 ### Phenomena Prevented
 
 | Phenomenon | Prevented? |
 | ---------- | ---------- |
 | Dirty Read | Yes |
-| Non-Repeatable Read | Yes |
-| Phantom Read | Yes |
-| Write Skew | Partially |
+| Non-Repeatable Read | No |
+| Phantom Read | No |
+| Write Skew | No |
 
 ## Conflict Detection
 

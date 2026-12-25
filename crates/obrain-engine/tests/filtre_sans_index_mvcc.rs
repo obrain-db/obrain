@@ -15,7 +15,8 @@
 //! Ce fichier mesure ce contrat de deux manières, pour chaque scénario :
 //!
 //! 1. l'ORACLE D'HYDRATATION : la formule exacte de l'ancien chemin, calculée
-//!    sur le store brut — `get_node_at_epoch(n, e).get_property(p) == v`
+//!    sur le store tel qu'une session le lit — sans ce que les autres n'ont pas
+//!    validé (obrain#532) — `get_node_at_epoch(n, e).get_property(p) == v`
 //!    recoupé par `is_node_visible_at_epoch(n, e)` (le second passage que le
 //!    planificateur applique toujours) ;
 //! 2. le TÉMOIN GÉNÉRIQUE : la même requête SANS label (`MATCH (n) WHERE
@@ -26,8 +27,8 @@
 //!
 //! Les trois scénarios : (a) propriété modifiée par une transaction non
 //! commitée, lue à l'époque courante et à une époque antérieure ; (b) nœud
-//! supprimé par une transaction non commitée, cherché à l'ancienne et à la
-//! nouvelle époque ; (c) trois écritures LWW de la même clef.
+//! supprimé par une transaction, cherché avant et après sa validation, à
+//! l'ancienne et à la nouvelle époque ; (c) trois écritures LWW de la même clef.
 //!
 //! Ce que ces tests ne PROMETTENT PAS : que l'époque antérieure rende
 //! l'ANCIENNE VALEUR d'une propriété modifiée. Le substrat ne garde qu'UNE
@@ -82,7 +83,8 @@ fn oracle_hydratation(
     val: &Value,
     e: EpochId,
 ) -> Vec<i64> {
-    let store = db.store();
+    let store = (std::sync::Arc::clone(db.store()).vue_validee(Default::default()))
+        .expect("le substrat sait ne montrer que le validé");
     let mut v: Vec<i64> = candidats
         .iter()
         .filter_map(|&n| {
@@ -212,14 +214,10 @@ fn a_propriete_modifiee_non_commitee_meme_visibilite_que_l_hydratation() {
         None,
         "(a) lecteur tiers, époque courante, v = 'z'",
     );
-    // Les deux ensembles se complètent : le nœud 1 est d'un côté ou de
-    // l'autre, jamais des deux, jamais d'aucun.
-    let mut union: Vec<i64> = a_courant.iter().chain(z_courant.iter()).copied().collect();
-    union.sort_unstable();
     assert_eq!(
-        union,
-        vec![1, 3],
-        "(a) le nœud 1 porte 'a' OU 'z', le 3 porte 'a'"
+        (a_courant, z_courant),
+        (vec![1, 3], vec![]),
+        "(a) le tiers lit la valeur validée, pas celle en attente"
     );
 
     // À l'époque ANTÉRIEURE (avant le tic d'horloge) : même exigence. La
@@ -290,11 +288,10 @@ fn a_propriete_modifiee_non_commitee_meme_visibilite_que_l_hydratation() {
     assert!(z_final.is_empty(), "(a) la valeur annulée a disparu");
 }
 
-/// (b) Nœud SUPPRIMÉ par une transaction non commitée : trouvé à l'ancienne
-/// époque, pas à la nouvelle — et, à chaque époque, exactement ce que
-/// l'hydratation rend.
+/// (b) Nœud SUPPRIMÉ par une transaction non commitée : encore là pour les
+/// autres, à toute époque ; une fois la suppression validée, plus trouvé.
 #[test]
-fn b_noeud_supprime_non_commite_ancienne_epoque_oui_nouvelle_non() {
+fn b_noeud_supprime_encore_la_tant_que_ce_n_est_pas_valide() {
     let (db, ids) = banc();
     let e_ancienne = db.current_epoch();
     let e_nouvelle = avance_epoque(&db);
@@ -305,54 +302,18 @@ fn b_noeud_supprime_non_commite_ancienne_epoque_oui_nouvelle_non() {
         .execute("MATCH (n:T {id: 2}) DELETE n")
         .expect("DELETE en transaction");
 
-    // Les candidats de l'oracle sont ceux du planificateur : `nodes_by_label`
-    // — qui, comme le balayage complet, NE REND PAS les nœuds tombstonés
-    // (« mêmes filtres vivacité (ALLOCATED + tombstone) »). C'est un fait
-    // ANTÉRIEUR à C1, mesuré avant/après : par un balayage, le nœud supprimé
-    // n'est retrouvé à AUCUNE époque, alors que l'accès direct
-    // `get_node_at_epoch(id, ancienne)` le rend. Le contrat de ce test est
-    // que C1 ne change rien à ce que le planificateur rend ; l'écart du
-    // balayage est consigné ci-dessous, pas corrigé ici.
-    let candidats = db.store().nodes_by_label("T");
-    let nouvelle = meme_resultat_sans_tx(
-        &db,
-        &candidats,
-        "id",
-        "2",
-        &Value::Int64(2),
-        Some(e_nouvelle),
-        "(b) nouvelle époque, id = 2",
-    );
-    let ancienne = meme_resultat_sans_tx(
-        &db,
-        &candidats,
-        "id",
-        "2",
-        &Value::Int64(2),
-        Some(e_ancienne),
-        "(b) ancienne époque, id = 2",
-    );
-    assert!(
-        nouvelle.is_empty(),
-        "(b) le nœud supprimé (même non commité) n'est pas visible à l'époque \
-         de sa suppression, obtenu {nouvelle:?}"
-    );
-    // L'accès DIRECT par époque voit le nœud supprimé à l'ancienne époque ;
-    // les balayages (label ou complet) ne le proposent pas comme candidat.
-    assert_eq!(
-        oracle_hydratation(&db, &ids, "id", &Value::Int64(2), e_ancienne),
-        vec![2],
-        "(b) `get_node_at_epoch` rend le nœud supprimé à l'époque antérieure à sa mort"
-    );
-    assert!(
-        !candidats.contains(&ids[1]),
-        "(b) `nodes_by_label` ne propose pas le nœud tombstoné (fait antérieur à C1)"
-    );
-    assert!(
-        ancienne.is_empty(),
-        "(b) par balayage, le nœud supprimé n'est pas retrouvé non plus à \
-         l'ancienne époque (écart consigné, identique avant/après C1), obtenu {ancienne:?}"
-    );
+    for e in [e_ancienne, e_nouvelle] {
+        let deux = meme_resultat_sans_tx(
+            &db,
+            &ids,
+            "id",
+            "2",
+            &Value::Int64(2),
+            Some(e),
+            "(b) suppression en attente, id = 2",
+        );
+        assert_eq!(deux, vec![2], "(b) rien n'est supprimé avant validation");
+    }
 
     // Les autres nœuds ne bougent pas, aux deux époques.
     for e in [e_ancienne, e_nouvelle] {
@@ -376,7 +337,29 @@ fn b_noeud_supprime_non_commite_ancienne_epoque_oui_nouvelle_non() {
         "(b) écrivain en transaction : filtre et témoin générique d'accord"
     );
 
-    ecrivain.rollback().unwrap();
+    ecrivain.commit().unwrap();
+    // Une fois validée : l'accès DIRECT par époque voit encore le nœud à
+    // l'époque antérieure à sa mort ; les balayages (label ou complet) ne le
+    // proposent plus, à aucune époque (écart consigné avant C1, pas corrigé ici).
+    let candidats = db.store().nodes_by_label("T");
+    assert!(!candidats.contains(&ids[1]));
+    for e in [e_ancienne, db.current_epoch()] {
+        let deux = meme_resultat_sans_tx(
+            &db,
+            &candidats,
+            "id",
+            "2",
+            &Value::Int64(2),
+            Some(e),
+            "(b) suppression validée, id = 2",
+        );
+        assert!(deux.is_empty(), "(b) obtenu {deux:?} à {e:?}");
+    }
+    assert_eq!(
+        oracle_hydratation(&db, &ids, "id", &Value::Int64(2), e_ancienne),
+        vec![2],
+        "(b) `get_node_at_epoch` rend le nœud à l'époque antérieure à sa mort"
+    );
 }
 
 /// (b') Nœud CRÉÉ par une transaction non commitée : le second passage de
