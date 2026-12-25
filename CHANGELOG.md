@@ -6,6 +6,12 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Longs motifs SPARQL, longues chaînes Gremlin (#640)
+
+- **Corrigé, moteur** : leur préparation croissait comme le carré de leur
+  longueur, ou pire. Un motif SPARQL de 400 triplets passe de 1,1 s à 0,14 s,
+  2 000 `has()` Gremlin de 1,2 s à 0,3 s (base vide, machine à 2 cœurs).
+
 ### Une requête très longue se prépare vite (#635)
 
 - **Corrigé, moteur** : la préparation croissait comme le cube de la longueur.

@@ -70,64 +70,53 @@ fn lier(op: &Lo, noms: &mut Vec<String>) {
     }
 }
 
-/// Les variables qui ont une valeur dans toute solution d'`op`.
-pub(crate) fn certaines(op: &Lo) -> HashSet<String> {
-    let des_entrees = || op.children().into_iter().flat_map(certaines).collect();
+/// `nom` a-t-il une valeur dans toute solution d'`op` ?
+///
+/// La question porte sur UN nom : dresser l'ensemble des noms sûrs à chaque jointure relisait
+/// tout ce qui la précède, et un motif de `n` triplets en faisait `n²` copies (obrain#640). La
+/// droite d'une jointure est lue d'abord : dans une chaîne, c'est elle qui est courte.
+pub(crate) fn a_une_valeur(op: &Lo, nom: &str) -> bool {
+    let une_entree = || (op.children().into_iter().rev()).any(|e| a_une_valeur(e, nom));
     match op {
         Lo::TripleScan(_) | Lo::PathScan(_) => {
-            let mut noms: HashSet<String> = des_entrees();
-            noms.extend(composants(op).into_iter().filter_map(variable).cloned());
-            noms
+            (composants(op).into_iter().filter_map(variable)).any(|lie| lie == nom) || une_entree()
         }
-        Lo::Join(_) | Lo::MultiWayJoin(_) => des_entrees(),
-        Lo::LeftJoin(jointure) => certaines(&jointure.left),
-        Lo::AntiJoin(jointure) => certaines(&jointure.left),
+        Lo::Join(_)
+        | Lo::MultiWayJoin(_)
+        | Lo::Filter(_)
+        | Lo::Sort(_)
+        | Lo::Limit(_)
+        | Lo::Skip(_)
+        | Lo::Distinct(_) => une_entree(),
+        Lo::LeftJoin(jointure) => a_une_valeur(&jointure.left, nom),
+        Lo::AntiJoin(jointure) => a_une_valeur(&jointure.left, nom),
         Lo::Union(union) => {
-            let mut branches = union.inputs.iter().map(certaines);
-            let mut noms = branches.next().unwrap_or_default();
-            for branche in branches {
-                noms.retain(|nom| branche.contains(nom));
-            }
-            noms
+            !union.inputs.is_empty() && union.inputs.iter().all(|e| a_une_valeur(e, nom))
         }
         Lo::Bind(bind) => {
-            let mut noms = certaines(&bind.input);
-            if est_certaine(&bind.expression, &noms) {
-                noms.insert(bind.variable.clone());
-            }
-            noms
+            (bind.variable == nom && est_certaine(&bind.expression, &bind.input))
+                || a_une_valeur(&bind.input, nom)
         }
         Lo::Project(projet) => {
-            let connues = certaines(&projet.input);
-            let mut noms: HashSet<String> = (projet.projections.iter())
-                .filter(|colonne| est_certaine(&colonne.expression, &connues))
-                .map(|colonne| {
-                    (colonne.alias.clone())
-                        .unwrap_or_else(|| expression_to_string(&colonne.expression))
-                })
-                .collect();
-            if projet.pass_through_input {
-                noms.extend(connues);
-            }
-            noms
+            (projet.projections.iter()).any(|colonne| {
+                let porte_ce_nom = match &colonne.alias {
+                    Some(alias) => alias == nom,
+                    None => expression_to_string(&colonne.expression) == nom,
+                };
+                porte_ce_nom && est_certaine(&colonne.expression, &projet.input)
+            }) || (projet.pass_through_input && a_une_valeur(&projet.input, nom))
         }
-        Lo::Aggregate(agregat) => {
-            let connues = certaines(&agregat.input);
-            (agregat.group_by.iter())
-                .filter(|cle| est_certaine(cle, &connues))
-                .map(expression_to_string)
-                .collect()
-        }
-        Lo::Filter(_) | Lo::Sort(_) | Lo::Limit(_) | Lo::Skip(_) | Lo::Distinct(_) => des_entrees(),
-        _ => HashSet::new(),
+        Lo::Aggregate(agregat) => (agregat.group_by.iter())
+            .any(|cle| expression_to_string(cle) == nom && est_certaine(cle, &agregat.input)),
+        _ => false,
     }
 }
 
-/// Le calcul de `e` donne-t-il toujours une valeur ?
-fn est_certaine(e: &Ex, connues: &HashSet<String>) -> bool {
+/// Le calcul de `e` sur une solution d'`entree` donne-t-il toujours une valeur ?
+fn est_certaine(e: &Ex, entree: &Lo) -> bool {
     match e {
         Ex::Literal(valeur) => *valeur != Value::Null,
-        Ex::Variable(nom) => connues.contains(nom),
+        Ex::Variable(nom) => a_une_valeur(entree, nom),
         _ => false,
     }
 }
@@ -185,28 +174,23 @@ fn sous_requetes(e: &Ex) -> Vec<&Lo> {
 /// Le motif d'un `EXISTS { … }` lit-il une variable de `dehors` là où il ne la lie pas ? Une
 /// jointure ne suffit alors pas : le motif se joue pour chaque ligne, où elle prend sa valeur.
 pub(crate) fn lit_dehors(motif: &Lo, dehors: &[String]) -> bool {
-    let vient_du_dehors = |noms: HashSet<String>, connues: &HashSet<String>| {
-        (noms.iter()).any(|nom| dehors.contains(nom) && !connues.contains(nom))
+    let vient_du_dehors = |nom: &String, sources: &[&Lo]| {
+        dehors.contains(nom) && !sources.iter().any(|source| a_une_valeur(source, nom))
     };
     let ici = match motif {
         Lo::LeftJoin(jointure) => {
-            let gauche = certaines(&jointure.left);
-            let droite = certaines(&jointure.right);
-            let condition = jointure.condition.as_ref().map(lues).unwrap_or_default();
-            let connues = gauche.union(&droite).cloned().collect();
-            vient_du_dehors(liees(&jointure.right).into_iter().collect(), &gauche)
-                || vient_du_dehors(condition, &connues)
+            let (gauche, droite): (&Lo, &Lo) = (&jointure.left, &jointure.right);
+            (liees(droite).iter()).any(|nom| vient_du_dehors(nom, &[gauche]))
+                || (jointure.condition.iter().flat_map(lues))
+                    .any(|nom| vient_du_dehors(&nom, &[gauche, droite]))
         }
-        Lo::AntiJoin(jointure) => vient_du_dehors(
-            liees(&jointure.right).into_iter().collect(),
-            &certaines(&jointure.left),
-        ),
+        Lo::AntiJoin(jointure) => {
+            (liees(&jointure.right).iter()).any(|nom| vient_du_dehors(nom, &[&jointure.left]))
+        }
         _ => {
-            let lues = motif.expressions().into_iter().flat_map(lues).collect();
-            let connues = (motif.children().into_iter())
-                .flat_map(certaines)
-                .collect::<HashSet<_>>();
-            vient_du_dehors(lues, &connues)
+            let entrees = motif.children();
+            (motif.expressions().into_iter().flat_map(lues))
+                .any(|nom| vient_du_dehors(&nom, &entrees))
         }
     };
     ici || (motif.children().into_iter()).any(|enfant| lit_dehors(enfant, dehors))
@@ -403,7 +387,8 @@ mod tests {
         ] {
             let plan = motif(texte);
             assert_eq!(noms(liees(&plan)), attendues, "{texte}");
-            let mut certaines: Vec<String> = certaines(&plan).into_iter().collect();
+            let mut certaines = liees(&plan);
+            certaines.retain(|nom| a_une_valeur(&plan, nom));
             certaines.sort();
             assert_eq!(noms(certaines), sures, "{texte}");
         }
