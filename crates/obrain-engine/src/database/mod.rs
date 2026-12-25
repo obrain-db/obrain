@@ -2507,6 +2507,9 @@ impl ObrainDB {
     #[must_use]
     pub(super) fn data_store(&self) -> Arc<dyn GraphStoreMut> {
         if let Some(ref sub) = self.substrate_store {
+            // Ces accès directs ne passent pas par la vue d'une session : ils prennent ici
+            // ce que les autres processus ont écrit depuis.
+            sub.suivre_les_pairs();
             return Arc::clone(sub) as Arc<dyn GraphStoreMut>;
         }
         if let Some(ref ext_store) = self.external_store {
