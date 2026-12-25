@@ -61,16 +61,18 @@ fn matrice() {
                 &lire(&a.session()),
                 &apres,
             );
-            egales(
-                &c("puis validée, lecteur"),
-                &lire(&lecteur.session()),
-                &apres,
-            );
-            egales(
-                &c("puis validée, lecteur tardif"),
-                &lire(&tard.session()),
-                &apres,
-            );
+            for (qui, db) in [
+                ("lecteur", &lecteur),
+                ("lecteur tardif", &tard),
+                ("pair", &pair),
+                ("pair tardif", &pair_tard),
+            ] {
+                egales(
+                    &c(&format!("puis validée, {qui}")),
+                    &lire(&db.session()),
+                    &apres,
+                );
+            }
         } else {
             s.rollback().unwrap();
             for (qui, db) in [

@@ -6,6 +6,18 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Un écrivain partagé voit ce que les autres créent (#657)
+
+- **Corrigé** : un écrivain partagé ouvert ne voyait pas les nœuds et relations
+  qu'un autre créait et validait ensuite, ni leurs étiquettes, types et clés neufs.
+  Un `MERGE` pouvait donc créer un doublon. Balayages, index d'égalité et de texte,
+  relations entrantes et comptes les prennent maintenant, sans rouvrir.
+- **Coût** : dès qu'un autre processus a changé une relation, un écrivain partagé
+  compte les relations d'un nœud en les parcourant, comme le fait déjà un lecteur,
+  au lieu de lire sa colonne de degrés. Un écrivain seul n'est pas concerné.
+- **Reste** : une valeur de plus de 256 octets sous une clé qui n'en avait pas
+  encore ne se voit qu'après réouverture (#665).
+
 ### Ce qu'un autre processus vient de poser n'est plus tenu pour absent (#664)
 
 - **Corrigé, résultats faux** : quand un écrivain partagé agrandissait la zone de
@@ -39,8 +51,6 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - **Format** : quatre trames de WAL (0x5B à 0x5E), écrites par un écrivain partagé
   seulement. Checkpoint avant de revenir à un binaire antérieur, qui refuse
   sinon d'ouvrir en nommant la trame.
-- **Reste** : un écrivain partagé ouvert ne voit pas les nœuds qu'un autre crée
-  ensuite (#657).
 - **Coût** : en écriture partagée, un `SET` de 20 000 nœuds passe de 95 à 124 ms.
   Créations, écritures isolées et lectures : pas d'écart mesurable. Un écrivain
   exclusif n'est pas concerné.

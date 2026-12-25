@@ -466,6 +466,10 @@ impl CurseurWal {
         self.fin_vue.store(fin, Ordering::Release);
     }
 
+    pub(crate) fn fin_publiee(&self) -> Option<u64> {
+        self.registre.get().map(Self::fin)
+    }
+
     /// Le segment lu jusqu'au bout vient d'être tronqué.
     pub(crate) fn segment_neuf(&self) {
         if let Some(r) = self.registre.get() {
