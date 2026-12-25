@@ -6,6 +6,12 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Écriture partagée : une ouverture simultanée ne se bloque plus
+
+- **Corrigé, substrat** : de deux écrivains partagés qui ouvraient une base en
+  même temps, le second pouvait attendre jusqu'à la fermeture du premier. Le
+  créateur du registre d'append (`substrate.wal.reg`) gardait son verrou.
+
 ### Longs motifs SPARQL, longues chaînes Gremlin (#640)
 
 - **Corrigé, moteur** : leur préparation croissait comme le carré de leur
