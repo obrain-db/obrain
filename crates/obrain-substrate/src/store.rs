@@ -12538,12 +12538,12 @@ impl SubstrateStore {
         }
         // Le verrou de rejeu couvre exactement « rejouer puis recompter » : il
         // tombe ici, une fois les compteurs confrontés aux zones.
-        // Seul à écrire ici, `Some(ce que le WAL portait)`.
+        // Seul à écrire ici : ce que le WAL portait alors.
         let mut seul_jusqu_a = None;
         if ecriture_partagee {
             let wal = store.writer.wal();
             wal.annoncer_rejoue();
-            seul_jusqu_a = (!wal.un_autre_a_rejoue()).then(|| (wal.ancre(), wal.offset()));
+            seul_jusqu_a = (!wal.un_autre_a_rejoue()).then(|| wal.publie()).flatten();
         }
         drop(verrou_rejeu);
 
@@ -12895,8 +12895,7 @@ impl SubstrateStore {
         store.annuler_proprietes_en_vol();
         if let Some(pairs) = &store.pairs {
             store.suivre_les_pairs();
-            let wal = store.writer.wal();
-            if seul_jusqu_a == Some((wal.ancre(), wal.offset())) {
+            if seul_jusqu_a.is_some() && seul_jusqu_a == store.writer.wal().publie() {
                 pairs.comptes_faits();
             }
         }

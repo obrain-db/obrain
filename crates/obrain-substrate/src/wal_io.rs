@@ -2286,6 +2286,13 @@ impl WalWriter {
         Some((reg, (i != usize::MAX).then_some(i)))
     }
 
+    /// Ce que tous les écrivains ont publié : (génération, fin).
+    pub(crate) fn publie(&self) -> Option<(u64, u64)> {
+        let (reg, _) = self.emplacement()?;
+        let generation = reg.generation().load(Ordering::Acquire);
+        Some((generation, reg.fin_publiee().load(Ordering::Acquire)))
+    }
+
     /// Un autre écrivain vivant a-t-il fini son rejeu ? Voir
     /// [`RegistreAppend::un_autre_a_rejoue`].
     pub(crate) fn un_autre_a_rejoue(&self) -> bool {

@@ -77,6 +77,31 @@ impl VueValidee {
                 return lu;
             }
         }
+        self.lire_lentement(domaines, lecteur, lentement)
+    }
+
+    /// Un compte tenu par le store. Celui d'un écrivain partagé ne vaut que si aucun pair
+    /// n'a rien changé depuis qu'il a été fait.
+    fn lire_compte<R>(
+        &self,
+        domaines: u8,
+        vite: impl FnOnce(&SubstrateStore) -> R,
+        lentement: impl Fn(&Lente<'_>) -> R,
+    ) -> R {
+        if self.base.en_ecriture_partagee() && !self.base.comptes_stables() {
+            let lecteur = self.lecteur.load(Ordering::Acquire);
+            return self.lire_lentement(domaines, lecteur, lentement);
+        }
+        self.lire(domaines, vite, lentement)
+    }
+
+    fn lire_lentement<R>(
+        &self,
+        domaines: u8,
+        lecteur: u64,
+        lentement: impl Fn(&Lente<'_>) -> R,
+    ) -> R {
+        let attentes = self.base.attentes();
         // Le registre tenu en lecture retient les écrivains de ce processus, pas les
         // pairs : une déclaration arrivée pendant la lecture la fait refaire.
         let mut essais = 0;
@@ -288,6 +313,9 @@ impl Lente<'_> {
         for _ in 0..ESSAIS_BALAYAGE {
             let annulations = attentes.annulations();
             let ids = balayage(self.base);
+            // Ce que le balayage a vu d'un pair est déclaré : à lire avant de juger.
+            std::sync::atomic::fence(Ordering::Acquire);
+            self.base.suivre_les_pairs();
             let etat = attentes.lire();
             if attentes.annulations() == annulations {
                 return corriger(&etat, ids, &candidats, &garder);
@@ -1243,11 +1271,11 @@ impl GraphStore for VueValidee {
     }
 
     fn node_count(&self) -> usize {
-        self.lire(NOEUDS, GraphStore::node_count, |v| v.node_count())
+        self.lire_compte(NOEUDS, GraphStore::node_count, |v| v.node_count())
     }
 
     fn node_count_by_label(&self, label: &str) -> usize {
-        self.lire(
+        self.lire_compte(
             NOEUDS,
             |b| GraphStore::node_count_by_label(b, label),
             |v| v.node_count_by_label(label),
@@ -1255,7 +1283,7 @@ impl GraphStore for VueValidee {
     }
 
     fn edge_count(&self) -> usize {
-        self.lire(ARETES, GraphStore::edge_count, |v| v.edge_count())
+        self.lire_compte(ARETES, GraphStore::edge_count, |v| v.edge_count())
     }
 
     fn edge_type(&self, id: EdgeId) -> Option<ArcStr> {
@@ -1547,13 +1575,13 @@ impl GraphStore for VueValidee {
     }
 
     fn edge_counts_by_type(&self) -> Option<std::collections::HashMap<String, usize>> {
-        self.lire(ARETES, GraphStore::edge_counts_by_type, |v| {
+        self.lire_compte(ARETES, GraphStore::edge_counts_by_type, |v| {
             v.edge_counts_by_type()
         })
     }
 
     fn edge_count_by_type(&self, edge_type: &str) -> Option<usize> {
-        self.lire(
+        self.lire_compte(
             ARETES,
             |b| GraphStore::edge_count_by_type(b, edge_type),
             |v| v.edge_count_by_type(edge_type),
@@ -1561,13 +1589,13 @@ impl GraphStore for VueValidee {
     }
 
     fn walked_edge_counts_by_type(&self) -> Option<std::collections::HashMap<String, usize>> {
-        self.lire(ARETES, GraphStore::walked_edge_counts_by_type, |v| {
+        self.lire_compte(ARETES, GraphStore::walked_edge_counts_by_type, |v| {
             v.walked_edge_counts_by_type()
         })
     }
 
     fn node_counts_by_first_label(&self) -> Option<Vec<(Option<String>, usize)>> {
-        self.lire(NOEUDS, GraphStore::node_counts_by_first_label, |v| {
+        self.lire_compte(NOEUDS, GraphStore::node_counts_by_first_label, |v| {
             v.node_counts_by_first_label()
         })
     }

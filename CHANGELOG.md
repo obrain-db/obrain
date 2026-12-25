@@ -20,6 +20,11 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - **Corrigé, perte de données** : ouvrir un écrivain partagé pendant qu'un autre
   avait une transaction ouverte écartait les nœuds et relations qu'elle créait,
   même validés ensuite.
+- **Corrigé, perte de données** : ouvrir un écrivain partagé pendant qu'un autre
+  écrivait rejouait le WAL sous lui. Des relations validées disparaissaient. Sous
+  un écrivain vivant, les zones sont à jour et rien n'est plus rejoué.
+- **Corrigé** : les comptes d'un écrivain partagé (`count(n)`) restaient faux après
+  les écritures d'un autre sur des entités connues des deux.
 - **Corrigé** : un index bâti par un lecteur ne trouvait plus un nœud validé, ou
   rendu par un `ROLLBACK`, après sa construction.
 - **Format** : quatre trames de WAL (0x5B à 0x5E), écrites par un écrivain partagé

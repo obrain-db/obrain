@@ -686,10 +686,11 @@ impl Attentes {
             .filter(|(_, e)| e.origine == Origine::Pair)
             .map(|(tx, _)| *tx)
             .collect();
-        if !pairs.is_empty() {
-            // Peut-être annulées : une lecture en cours a pu voir ce qu'elles
-            // retiraient.
-            self.annulations.fetch_add(1, Ordering::AcqRel);
+        // D'autres ont pu commencer et finir sans être lues : une lecture en cours, qui a
+        // pu voir ce qu'elles retiraient, est à refaire.
+        self.annulations.fetch_add(1, Ordering::AcqRel);
+        for n in &self.declarations {
+            n.fetch_add(1, Ordering::AcqRel);
         }
         for tx in pairs {
             self.clore(tx, true, zones);
