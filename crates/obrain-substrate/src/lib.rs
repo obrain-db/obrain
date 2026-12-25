@@ -86,6 +86,7 @@ pub mod slot_remap;
 pub mod store;
 mod suivi_lecteur;
 pub mod synapse_incidence;
+mod tetes_entrantes;
 pub mod tier_persist;
 pub mod tiered_scan;
 pub mod tiers;
