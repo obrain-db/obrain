@@ -111,7 +111,14 @@ export declare class ObrainDB {
    * appeler `checkpoint()` ensuite pour la durabilité.
    */
   createEdgesBatchFast(srcIds: Array<number>, dstIds: Array<number>, edgeTypes: Array<string>): Array<number>
-  /** INGESTION NATIVE zone-direct (RFC §16.1) — store neuf requis. */
+  /**
+   * INGESTION NATIVE zone-direct (RFC §16.1) — store neuf requis.
+   * Un label par nœud, dans l'ordre des identifiants 1..=labels.length.
+   * `srcIds`, `dstIds` et `edgeTypes` sont de même longueur ; les
+   * extrémités sont ces identifiants (et non des indices JS à partir de 0).
+   * Retourne [nombre de nœuds, nombre d'arêtes]. Appeler checkpoint()
+   * pour la durabilité.
+   */
   bulkImport(labels: Array<string>, srcIds: Array<number>, dstIds: Array<number>, edgeTypes: Array<string>): [number, number]
   /** Comptage O(1) par label (compteurs vivants substrate). */
   nodeCountByLabel(label: string): number

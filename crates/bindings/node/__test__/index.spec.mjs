@@ -1165,6 +1165,45 @@ describe('SQL/PGQ queries', () => {
 // ── Admin operations ─────────────────────────────────────────────────
 
 describe('admin operations', () => {
+  it('bulkImport preserves one-based endpoints across checkpoint and reopen', () => {
+    const { path, cleanup } = tempStore()
+    const labels = ['First', 'Middle', 'Last']
+    function assertImported(db) {
+      expect(db.nodeCount()).toBe(3)
+      expect(db.edgeCount()).toBe(1)
+      for (let i = 0; i < labels.length; i++) {
+        const node = db.getNode(i + 1)
+        expect(node).not.toBeNull()
+        expect(node.id).toBe(i + 1)
+        expect(node.labels).toEqual([labels[i]])
+      }
+      const edge = db.getEdge(1)
+      expect(edge).not.toBeNull()
+      expect(edge.id).toBe(1)
+      expect(edge.sourceId).toBe(1)
+      expect(edge.targetId).toBe(3)
+      expect(edge.edgeType).toBe('LINK')
+    }
+    try {
+      const writer = ObrainDB.create(path)
+      try {
+        expect(writer.bulkImport(labels, [1], [3], ['LINK'])).toEqual([3, 1])
+        assertImported(writer)
+        writer.checkpoint()
+      } finally {
+        writer.close()
+      }
+      const reader = ObrainDB.open(path)
+      try {
+        assertImported(reader)
+      } finally {
+        reader.close()
+      }
+    } finally {
+      cleanup()
+    }
+  })
+
   it('should return node and edge counts', () => {
     const { db } = seedDb()
     expect(db.nodeCount()).toBeGreaterThan(0)

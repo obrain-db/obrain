@@ -460,6 +460,11 @@ impl JsObrainDB {
     }
 
     /// INGESTION NATIVE zone-direct (RFC §16.1) — store neuf requis.
+    /// Un label par nœud, dans l'ordre des identifiants 1..=labels.length.
+    /// `srcIds`, `dstIds` et `edgeTypes` sont de même longueur ; les
+    /// extrémités sont ces identifiants (et non des indices JS à partir de 0).
+    /// Retourne [nombre de nœuds, nombre d'arêtes]. Appeler checkpoint()
+    /// pour la durabilité.
     #[napi(js_name = "bulkImport")]
     pub fn bulk_import(
         &self,
