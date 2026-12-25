@@ -477,10 +477,19 @@ impl RegistreAppend {
     /// noyau arbitre, et rend le verrou à la mort du processus (même `kill -9`) :
     /// aucun état résiduel à nettoyer.
     fn creer(&self, fin_initiale: u64, ancre: u64) {
-        // (le garde vit jusqu'à la fin de la fonction : le verrou est rendu par
-        // son Drop, après la publication de la magie)
+        // `lock_exclusive` ne rend pas de garde : sans le `unlock` explicite, le verrou
+        // vivait autant que ce registre, donc que l'écrivain, et un pair arrivé
+        // pendant la création l'attendait jusqu'à notre fermeture.
         #[cfg(not(target_arch = "wasm32"))]
-        let _garde = fs2::FileExt::lock_exclusive(&self._fichier);
+        let verrouille = fs2::FileExt::lock_exclusive(&self._fichier).is_ok();
+        self.initialiser_sous_verrou(fin_initiale, ancre);
+        #[cfg(not(target_arch = "wasm32"))]
+        if verrouille {
+            let _ = fs2::FileExt::unlock(&self._fichier);
+        }
+    }
+
+    fn initialiser_sous_verrou(&self, fin_initiale: u64, ancre: u64) {
         // Relecture SOUS le verrou : si un pair a initialisé entre notre test et
         // notre prise de verrou, il n'y a plus rien à faire — et c'est le cas
         // NOMINAL quand six processus ouvrent un WAL vide en même temps.
@@ -517,6 +526,15 @@ mod tests_presence {
         std::fs::write(&wal, b"").unwrap();
         let reg = RegistreAppend::ouvrir(&wal, 0, 0).unwrap();
         (td, reg)
+    }
+
+    /// Un pair qui a ouvert le fichier avant que la magie y soit passe par `creer` : il
+    /// ne doit pas attendre que le créateur ferme sa base.
+    #[test]
+    fn le_createur_rend_le_verrou_du_registre() {
+        let (_td, reg) = registre_neuf();
+        let pair = File::open(reg.chemin()).unwrap();
+        fs2::FileExt::try_lock_exclusive(&pair).expect("verrou gardé par le créateur");
     }
 
     #[test]
