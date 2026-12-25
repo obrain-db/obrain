@@ -438,6 +438,13 @@ impl FluxCommits {
                             id,
                             key,
                             ..
+                        }
+                        | WalPayload::TxPairPropriete {
+                            tx,
+                            entity_kind,
+                            id,
+                            key,
+                            ..
                         } if tx != obrain_common::types::TransactionId::SYSTEM.0 => {
                             en_attente.entry(tx).or_default().proprietes.push((
                                 entity_kind,

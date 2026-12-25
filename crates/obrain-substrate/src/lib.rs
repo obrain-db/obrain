@@ -85,6 +85,7 @@ pub mod simplex_zone;
 pub mod slot_remap;
 pub mod store;
 mod suivi_lecteur;
+mod suivi_pairs;
 pub mod synapse_incidence;
 mod tetes_entrantes;
 pub mod tier_persist;
