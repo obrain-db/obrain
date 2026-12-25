@@ -11622,12 +11622,12 @@ impl SubstrateStore {
                 // Sous un écrivain vivant, les zones sont déjà la vérité.
                 Some(suivi) if suivi.ecrivain_vivant() => {
                     crate::replay::amorcer_sans_rejouer(&guard, debut).map(|a| {
-                        suivi.amorcer(&a);
+                        suivi.amorcer(a);
                         crate::replay::ReplayStats::default()
                     })
                 }
                 Some(suivi) => crate::replay::replay_from_amorce(&guard, debut).map(|(st, a)| {
-                    suivi.amorcer(&a);
+                    suivi.amorcer(a);
                     st
                 }),
                 None => crate::replay::replay_from(&guard, debut),
@@ -30670,6 +30670,7 @@ impl GraphStoreMut for SubstrateStore {
         label: &str,
         transaction_id: TransactionId,
     ) -> bool {
+        let _operation = self.attentes.operation();
         self.inscrire_etiquettes(transaction_id, node_id);
         let ajoute = self.add_label(node_id, label);
         // On ne journalise QUE si le label a reellement ete ajoute. Sinon
@@ -30693,6 +30694,7 @@ impl GraphStoreMut for SubstrateStore {
         label: &str,
         transaction_id: TransactionId,
     ) -> bool {
+        let _operation = self.attentes.operation();
         self.inscrire_etiquettes(transaction_id, node_id);
         let retire = self.remove_label(node_id, label);
         if retire {

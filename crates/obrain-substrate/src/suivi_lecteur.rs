@@ -272,22 +272,32 @@ impl Etat {
 }
 
 /// Ce que l'ouverture a lu du WAL : le point d'où le suivi continue.
-#[derive(Debug, Default, Clone)]
+#[derive(Default)]
 pub(crate) struct Amorce {
     /// Décalage qui suit la dernière trame entière lue.
     pub fin: u64,
-    pub noeuds: Vec<(u64, u32)>,
-    pub aretes: Vec<(u64, u64)>,
+    etat: Etat,
 }
 
 impl Amorce {
     pub(crate) fn de(en_vol: &crate::replay::EnVol) -> Self {
         let mut amorce = Self::default();
         for (tx, (noeuds, aretes)) in en_vol {
-            amorce.noeuds.extend(noeuds.iter().map(|id| (*tx, *id)));
-            amorce.aretes.extend(aretes.iter().map(|id| (*tx, *id)));
+            for id in noeuds {
+                amorce.etat.noeuds.declarer(*id, *tx);
+            }
+            for id in aretes {
+                amorce.etat.aretes.declarer(*id, *tx);
+            }
         }
         amorce
+    }
+
+    /// Une trame de plus, au même automate que le suivi : une création annulée reste
+    /// cachée, sa suppression est journalisée AVANT d'atteindre la zone.
+    pub(crate) fn lire(&mut self, trame: &WalPayload, fin: u64) {
+        self.etat.appliquer(trame);
+        self.fin = fin;
     }
 }
 
@@ -444,17 +454,25 @@ impl SuiviLecteur {
     }
 
     /// Reprend où le rejeu de l'ouverture s'est arrêté.
-    pub(crate) fn amorcer(&self, amorce: &Amorce) {
+    ///
+    /// L'ouverture lit déjà des zones, donc suit déjà le WAL : ce qu'elle en a retenu
+    /// est REMPLACÉ. L'amorce peut s'arrêter plus loin, après la validation d'un nœud
+    /// dont seule la déclaration avait été lue ; gardée, celle-ci le cacherait pour
+    /// toujours.
+    pub(crate) fn amorcer(&self, amorce: Amorce) {
+        let _seul = self.parcours.lock();
         let mut etat = self.etat.write();
-        for (tx, id) in &amorce.noeuds {
-            etat.noeuds.declarer(*id, *tx);
-        }
-        for (tx, id) in &amorce.aretes {
-            etat.aretes.declarer(*id, *tx);
-        }
+        *etat = amorce.etat;
         self.cachees.store(etat.nombre(), Ordering::Release);
         self.degres_incertains
-            .store(!amorce.aretes.is_empty(), Ordering::Release);
+            .fetch_or(!etat.aretes.par_id.is_empty(), Ordering::AcqRel);
+        self.comptes_perimes.store(true, Ordering::Release);
+        // L'amorce est du segment d'ouverture. S'il a été tronqué depuis, le prochain
+        // parcours repart du début.
+        self.generation_vue.store(
+            self.generation_ouverture.load(Ordering::Acquire),
+            Ordering::Release,
+        );
         self.fin_vue.store(amorce.fin, Ordering::Release);
     }
 
@@ -975,6 +993,35 @@ mod tests {
             caches.sort_unstable();
             assert_eq!(caches, *attendus, "après la trame {rang} : {trame:?}");
         }
+    }
+
+    /// L'ouverture a lu la déclaration du nœud 1, puis le rejeu a vu sa validation : le
+    /// parcours suivant part après elle, plus rien ne le découvrirait.
+    #[test]
+    fn l_amorce_remplace_ce_que_l_ouverture_avait_retenu() {
+        let td = tempfile::tempdir().unwrap();
+        let rien = td.path().join("absent");
+        let suivi = SuiviLecteur::nouveau(rien.clone(), rien.clone(), rien.clone(), &rien);
+        suivi.etat.write().appliquer(&noeud_en_attente(7, 1));
+        suivi.generation_vue.store(3, Ordering::Release);
+        let mut amorce = Amorce::default();
+        for trame in [
+            noeud_en_attente(7, 1),
+            WalPayload::TxCommit { tx: 7 },
+            noeud_en_attente(8, 2),
+            // Annulée : la zone porte peut-être encore le nœud 3.
+            noeud_en_attente(9, 3),
+            WalPayload::NodeDelete { node_id: 3 },
+        ] {
+            amorce.lire(&trame, 645);
+        }
+        suivi.amorcer(amorce);
+        let etat = suivi.etat.read();
+        assert!(!etat.cache_noeud(1) && etat.cache_noeud(2) && etat.cache_noeud(3));
+        assert_eq!(suivi.cachees.load(Ordering::Acquire), 2);
+        assert_eq!(suivi.fin_vue.load(Ordering::Acquire), 645);
+        assert_eq!(suivi.generation_vue.load(Ordering::Acquire), 0);
+        assert!(suivi.comptes_perimes.load(Ordering::Acquire));
     }
 
     #[test]
