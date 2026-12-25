@@ -4,6 +4,28 @@ use std::path::Path;
 
 use obrain_common::utils::error::Result;
 
+// `zip` seul tronquerait silencieusement le lot à la colonne la plus courte.
+fn assembler_aretes<'a>(
+    sources: &[u32],
+    cibles: &[u32],
+    types: &'a [impl AsRef<str>],
+) -> Result<Vec<(u32, u32, &'a str)>> {
+    if sources.len() != cibles.len() || sources.len() != types.len() {
+        return Err(obrain_common::utils::error::Error::InvalidValue(format!(
+            "bulk_import attend autant de sources ({}), de destinations ({}) et de types ({})",
+            sources.len(),
+            cibles.len(),
+            types.len()
+        )));
+    }
+    Ok(sources
+        .iter()
+        .zip(cibles)
+        .zip(types)
+        .map(|((&s, &d), t)| (s, d, t.as_ref()))
+        .collect())
+}
+
 impl super::ObrainDB {
     // =========================================================================
     // ADMIN API: Counts
@@ -31,6 +53,8 @@ impl super::ObrainDB {
     /// INGESTION NATIVE zone-direct (RFC §16.1) : délègue au bulk substrate
     /// (zones par blocs, chaînage une passe, compteurs O(1)) — PAS de WAL par
     /// op. Store substrate supposé NEUF. Retourne (n,m).
+    /// Les trois colonnes d'arêtes doivent être de même longueur. Chaque
+    /// extrémité désigne un nœud du lot (numérotation à partir de 1).
     pub fn bulk_import(
         &self,
         labels: &[String],
@@ -43,14 +67,8 @@ impl super::ObrainDB {
                 "bulk_import requires a substrate-backed database".into(),
             ));
         };
+        let edges = assembler_aretes(edge_src, edge_dst, edge_types)?;
         let label_refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
-        let type_refs: Vec<&str> = edge_types.iter().map(|s| s.as_str()).collect();
-        let edges: Vec<(u32, u32, &str)> = edge_src
-            .iter()
-            .zip(edge_dst.iter())
-            .zip(type_refs.iter())
-            .map(|((&s, &d), &t)| (s, d, t))
-            .collect();
         store
             .bulk_import_labels_edges(&label_refs, &edges)
             .map_err(|e| obrain_common::utils::error::Error::Internal(format!("bulk_import: {e}")))
@@ -71,12 +89,7 @@ impl super::ObrainDB {
                 "bulk_import requires a substrate-backed database".into(),
             ));
         };
-        let edges: Vec<(u32, u32, &str)> = edge_src
-            .iter()
-            .zip(edge_dst.iter())
-            .zip(edge_types.iter())
-            .map(|((&s, &d), &t)| (s, d, t))
-            .collect();
+        let edges = assembler_aretes(edge_src, edge_dst, edge_types)?;
         store
             .bulk_import_labels_edges(labels, &edges)
             .map_err(|e| obrain_common::utils::error::Error::Internal(format!("bulk_import: {e}")))

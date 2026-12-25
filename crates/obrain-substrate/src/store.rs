@@ -17363,7 +17363,23 @@ impl SubstrateStore {
         node_labels: &[&str], // UN label par nœud (corpus d'import mono-label)
         edges: &[(u32, u32, &str)],
     ) -> SubstrateResult<(u32, u64)> {
-        let n = node_labels.len() as u32;
+        // Le prochain slot n + 1 doit lui aussi tenir dans un u32.
+        let n = u32::try_from(node_labels.len())
+            .ok()
+            .filter(|&n| n < u32::MAX)
+            .ok_or_else(|| {
+                SubstrateError::Internal("bulk_import_labels_edges: trop de nœuds".into())
+            })?;
+        // Avant même l'internement des noms. Lorsque bulk_write construit
+        // les chaînes d'arêtes, la zone des nœuds est déjà écrite.
+        for (i, &(src, dst, _)) in edges.iter().enumerate() {
+            if !(1..=n).contains(&src) || !(1..=n).contains(&dst) {
+                return Err(SubstrateError::Internal(format!(
+                    "bulk_import_labels_edges: arête {} ({src} → {dst}) hors du lot de {n} nœuds numérotés à partir de 1",
+                    i + 1
+                )));
+            }
+        }
         if n == 0 {
             return Ok((0, 0));
         }
