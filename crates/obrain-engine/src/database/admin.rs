@@ -1208,7 +1208,7 @@ mod tests_couverture_admin {
     fn imports_en_masse_sur_le_substrat() {
         let db = ObrainDB::new_in_memory();
         let (noeuds, aretes) = db
-            .bulk_import_refs(&["A", "B"], &[0], &[1], &["T"])
+            .bulk_import_refs(&["A", "B"], &[1], &[2], &["T"])
             .expect("import de deux nœuds et une arête");
         assert_eq!(db.node_count(), 2, "retour ({noeuds}, {aretes})");
         assert_eq!(db.edge_count(), 1);
