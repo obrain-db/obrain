@@ -30,6 +30,14 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   écriture en masse est plus lente : +40 % environ sur un `SET` de 20 000 nœuds
   en mémoire (62 → 90 ms), environ 1 µs de plus par instruction isolée.
 
+### Lecture seule : un nœud validé pendant l'ouverture n'est plus perdu
+
+- **Corrigé, substrat** : une poignée en lecture seule ouverte pendant qu'un
+  écrivain partagé validait une transaction pouvait ne jamais servir les
+  entités de cette transaction (1 à 2 % des ouvertures sous charge). Une
+  réouverture les montrait. Plus rarement, elle servait un instant une entité
+  que l'écrivain venait d'annuler. Défauts arrivés avec #599.
+
 ### Écriture partagée : une ouverture simultanée ne se bloque plus
 
 - **Corrigé, substrat** : de deux écrivains partagés qui ouvraient une base en

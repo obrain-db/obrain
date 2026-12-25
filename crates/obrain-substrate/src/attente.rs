@@ -350,7 +350,7 @@ pub(crate) struct Attentes {
     /// s'annule a pu voir ce qu'elle retire, alors que plus rien n'est en attente
     /// quand elle le vérifie.
     annulations: AtomicU64,
-    /// Tenu en lecture par chaque création, suppression ou annulation d'une
+    /// Tenu en lecture par chaque création, suppression, étiquetage ou annulation d'une
     /// transaction. Un nœud supprimé est marqué avant que le compteur baisse : qui
     /// corrige un compteur doit attendre qu'aucune ne soit à mi-chemin.
     operations: RwLock<()>,
@@ -386,7 +386,8 @@ impl Attentes {
         self.etat.read_recursive()
     }
 
-    /// À tenir le temps d'une création, d'une suppression ou d'une annulation.
+    /// À tenir le temps d'une création, d'une suppression, d'un étiquetage ou d'une
+    /// annulation.
     pub(crate) fn operation(&self) -> RwLockReadGuard<'_, ()> {
         self.operations.read_recursive()
     }
