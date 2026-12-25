@@ -585,9 +585,14 @@ impl GqlTranslator {
                         // variables as additional columns in the current pipeline.
                         let mut projections = Vec::new();
                         for (name, expr) in bindings {
-                            let logical_expr = self.translate_expression(expr)?;
+                            // Une sous-requête est relevée sous le `LET`, comme sous un `RETURN`.
+                            let mut expression = self.translate_sur(&plan, expr, true)?;
+                            if a_relever(&expression, &plan) {
+                                (plan, expression) =
+                                    self.releveur(|r| r.expression(plan, expression))?;
+                            }
                             projections.push(Projection {
-                                expression: logical_expr,
+                                expression,
                                 alias: Some(name.clone()),
                             });
                         }

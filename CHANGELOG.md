@@ -6,6 +6,13 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### GQL : `LET` en tête, et sous-requête dans un `LET` (#636)
+
+- **Corrigé, GQL** : `LET x = 1 RETURN x` était une erreur de syntaxe. `LET`
+  peut ouvrir une requête, comme `FOR`.
+- **Corrigé, GQL** : la valeur d'un `LET` peut être n'importe quel
+  `EXISTS { … }`, `COUNT { … }` ou `VALUE { … }`.
+
 ### `labels`, `type`, `id` d'une entité calculée (#631)
 
 - **Corrigé, Cypher et GQL** : `labels(startNode(r))`, `id(head(l))`,
