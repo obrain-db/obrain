@@ -491,15 +491,15 @@ impl<'a> Parser<'a> {
                     }
                     "ALTER" => self.parse_alter(),
                     "SHOW" => self.parse_show().map(Statement::Schema),
-                    "LOAD" => self.parse_query().map(Statement::Query),
+                    "LOAD" | "LET" => self.parse_query().map(Statement::Query),
                     _ => Err(self.error(
-                        "Expected MATCH, INSERT, DELETE, MERGE, UNWIND, FOR, CREATE, CALL, \
+                        "Expected MATCH, INSERT, DELETE, MERGE, UNWIND, FOR, LET, CREATE, CALL, \
                          DROP, ALTER, SHOW, LOAD, USE, SESSION, START, COMMIT, ROLLBACK, or SAVEPOINT",
                     )),
                 }
             }
             _ => Err(self.error(
-                "Expected MATCH, INSERT, DELETE, MERGE, UNWIND, FOR, CREATE, CALL, \
+                "Expected MATCH, INSERT, DELETE, MERGE, UNWIND, FOR, LET, CREATE, CALL, \
                  DROP, SHOW, LOAD, USE, SESSION, START, COMMIT, or ROLLBACK",
             )),
         }

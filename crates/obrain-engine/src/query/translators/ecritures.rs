@@ -5,11 +5,13 @@
 use std::collections::HashSet;
 
 use super::common::{collect_expression_variables, fermer_foreach, ouvrir_foreach, wrap_filter};
+use super::sous_requetes::{Releveur, a_relever_pour_ecrire};
 use crate::query::plan::{
     AddLabelOp, LogicalExpression, LogicalOperator, MapProjectionEntry, SetPropertyOp, UnaryOp,
     UnionOp,
 };
 use obrain_common::types::Value;
+use obrain_common::utils::error::Result;
 
 /// La clé sous laquelle s'écrit une carte entière : `n += carte`, `n = carte`.
 pub(super) const CARTE: &str = "*";
@@ -33,6 +35,25 @@ pub(super) enum Ecriture {
         variable: String,
         etiquettes: Vec<String>,
     },
+}
+
+/// Pose ces écritures sur `entree`, dans l'ordre. La sous-requête que lit une valeur est
+/// relevée juste dessous l'écriture : elle voit donc celles qui la précèdent (obrain#588).
+pub(super) fn poser_en_relevant(
+    releveur: &Releveur<'_>,
+    entree: LogicalOperator,
+    ecritures: Vec<Ecriture>,
+) -> Result<LogicalOperator> {
+    (ecritures.into_iter()).try_fold(entree, |entree, mut ecriture| {
+        let mut plan = entree;
+        if let Ecriture::Propriete { valeur, .. } = &mut ecriture
+            && a_relever_pour_ecrire(valeur, &plan)
+        {
+            let a_lire = std::mem::replace(valeur, LogicalExpression::Literal(Value::Null));
+            (plan, *valeur) = releveur.expression(plan, a_lire)?;
+        }
+        Ok(ecriture.poser(plan))
+    })
 }
 
 impl Ecriture {

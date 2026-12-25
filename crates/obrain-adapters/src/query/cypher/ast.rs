@@ -92,10 +92,29 @@ pub enum Clause {
         /// True for `UNION ALL`; all branches share the same setting.
         all: bool,
     },
+    /// CALL (a, b) { subquery }: the variables it reads from the outer row are listed. They
+    /// stay visible in the whole body, past its own `WITH`.
+    CallScopedSubquery {
+        /// What the body imports.
+        scope: CallScope,
+        /// The body: one branch, or those of a `UNION`, in source order.
+        branches: Vec<Query>,
+        /// True for `UNION ALL`; all branches share the same setting.
+        all: bool,
+    },
     /// FOREACH (variable IN list | update_clauses).
     ForEach(ForEachClause),
     /// LOAD CSV clause.
     LoadCsv(LoadCsvClause),
+}
+
+/// The scope clause of `CALL (…) { … }`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallScope {
+    /// `CALL (*)`: every outer variable.
+    All,
+    /// `CALL (a, b)`, or `CALL ()`: these ones only.
+    Variables(Vec<String>),
 }
 
 /// A FOREACH clause for iterating and applying updates.
@@ -634,6 +653,9 @@ pub enum Expression {
     Exists(Box<Query>),
     /// COUNT subquery.
     CountSubquery(Box<Query>),
+    /// COLLECT subquery: `COLLECT { MATCH … RETURN x }`, the list of its only column, NULLs
+    /// included.
+    CollectSubquery(Box<Query>),
     /// Map projection: `node { .prop1, .prop2, key: expr, .* }`.
     MapProjection {
         /// The base variable (node/relationship).

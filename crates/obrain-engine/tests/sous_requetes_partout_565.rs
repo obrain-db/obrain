@@ -378,17 +378,13 @@ fn une_sous_requete_lit_l_element_d_une_liste() {
 // Ce qui est refusé
 // ---------------------------------------------------------------------------
 
-/// Hors d'un `WHERE` et d'une projection, seul un saut nu s'évalue ; le reste est une erreur,
-/// plus une réponse fausse.
+/// Dans le calcul d'un élément de liste, seul un saut nu s'évalue ; le reste est une erreur,
+/// plus une réponse fausse. Dans un `SET`, tout se joue : voir `cypher_sous_requetes_588.rs`.
 #[test]
 fn ce_qui_ne_s_evalue_pas_est_refuse() {
     let db = base(TROIS);
     let saut_nu = "que pour un saut nu";
     for (suite, message) in [
-        ("SET a.e = EXISTS { MATCH (a)-[:R*2]->() }", saut_nu),
-        ("SET a.e = EXISTS { MATCH (a:Z)-[:R]->() }", saut_nu),
-        ("SET a.e = COUNT { (:B)-[:R]->() }", saut_nu),
-        ("SET a.e = COUNT { (a)-[:R]->(:B) }", saut_nu),
         ("RETURN [x IN nodes(p) | COUNT { (x:Z)-[:R]->() }]", saut_nu),
         // L'élément n'est pas du bon genre, ou rien ne le dit.
         (
