@@ -21,13 +21,6 @@
 //! recherche ne rejuge que les nœuds dont l'état d'avant peut répondre ([`Index`]) :
 //! une clé reste une lecture ponctuelle à côté d'un import de 100 000 nœuds.
 //!
-//! ## Les transactions des autres processus
-//!
-//! Elles arrivent par le WAL ([`crate::suivi_pairs`], obrain#648) et s'inscrivent ici
-//! comme les nôtres. Une différence : rien ne retient un pair pendant qu'on lit. Une
-//! lecture corrigée se refait si l'un d'eux a déclaré quelque chose entre-temps
-//! ([`Attentes::declarations`]).
-//!
 //! ## Verrous
 //!
 //! Les inscriptions se font au tout début des mutateurs versionnés, sans aucun autre
@@ -42,7 +35,7 @@ use obrain_core::graph::lpg::{Edge, Node};
 use parking_lot::{RwLock, RwLockReadGuard};
 use smallvec::SmallVec;
 
-use crate::store::{EntityKind, IndexValueKey, cle_de_rangement, index_value_key};
+use crate::store::{IndexValueKey, cle_de_rangement, index_value_key};
 
 /// Nœuds créés, supprimés ou réétiquetés.
 pub(crate) const NOEUDS: u8 = 1;
@@ -121,9 +114,6 @@ pub(crate) struct Touchee<E> {
     pub(crate) proprietes: Vec<(PropertyKey, Pile<Option<Value>>)>,
     pub(crate) etiquettes: Pile<Vec<arcstr::ArcStr>>,
     pub(crate) suppression: Pile<Option<E>>,
-    /// Écrivain partagé : un pair l'avait déjà touchée quand cette base s'est ouverte,
-    /// et ses compteurs, faits sur les zones, l'ont prise dans CET état.
-    pub(crate) comptee: Option<Option<E>>,
 }
 
 impl<E> Default for Touchee<E> {
@@ -133,7 +123,6 @@ impl<E> Default for Touchee<E> {
             proprietes: Vec::new(),
             etiquettes: Pile::default(),
             suppression: Pile::default(),
-            comptee: None,
         }
     }
 }
@@ -157,22 +146,6 @@ impl<E: Clone> Touchee<E> {
     /// Créée, supprimée ou réétiquetée ?
     fn structure(&self) -> bool {
         self.creee_par.is_some() || !self.etiquettes.0.is_empty() || !self.suppression.0.is_empty()
-    }
-
-    /// Une transaction de ce processus l'a-t-elle créée, supprimée ou réétiquetée ?
-    pub(crate) fn touchee_ici(&self, etat: &Etat) -> bool {
-        (self.creee_par.into_iter())
-            .chain(self.etiquettes.0.iter().map(|(tx, _)| *tx))
-            .chain(self.suppression.0.iter().map(|(tx, _)| *tx))
-            .any(|tx| etat.d_ici(tx))
-    }
-
-    /// Les transactions qui l'ont touchée.
-    fn ecrivains(&self) -> impl Iterator<Item = u64> + '_ {
-        (self.creee_par.into_iter())
-            .chain((self.proprietes.iter()).flat_map(|(_, p)| p.0.iter().map(|(tx, _)| *tx)))
-            .chain(self.etiquettes.0.iter().map(|(tx, _)| *tx))
-            .chain(self.suppression.0.iter().map(|(tx, _)| *tx))
     }
 
     /// Existe-t-elle pour `lecteur` ? `None` : comme dans les zones.
@@ -341,31 +314,13 @@ pub(crate) struct Etat {
     par_tx: FxHashMap<u64, Entites>,
 }
 
-/// D'où vient une transaction.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Origine {
-    /// De ce processus.
-    #[default]
-    Ici,
-    /// D'un autre écrivain, lue dans le WAL.
-    Pair,
-}
-
 #[derive(Debug, Default)]
 struct Entites {
-    origine: Origine,
     /// Avec des répétitions : clore deux fois la même ne fait rien.
     noeuds: Vec<NodeId>,
     aretes: Vec<EdgeId>,
     /// Les domaines où elle a écrit.
     domaines: u8,
-}
-
-impl Etat {
-    /// Cette transaction est-elle de ce processus ?
-    pub(crate) fn d_ici(&self, tx: u64) -> bool {
-        (self.par_tx.get(&tx)).is_some_and(|e| e.origine == Origine::Ici)
-    }
 }
 
 /// Ce que l'écrivain a écrit, relu dans les zones à la validation.
@@ -375,10 +330,6 @@ pub(crate) trait Zones {
     fn etiquettes(&self, id: NodeId) -> Vec<arcstr::ArcStr>;
     fn noeud(&self, id: NodeId) -> Option<Node>;
     fn arete(&self, id: EdgeId) -> Option<Edge>;
-    /// Les compteurs avaient pris ce nœud, ou cette arête, dans l'état `avant` : ils
-    /// prennent celui des zones.
-    fn recompter_noeud(&self, id: NodeId, avant: Option<Node>);
-    fn recompter_arete(&self, id: EdgeId, avant: Option<Edge>);
 }
 
 /// Qui a quelque chose en attente dans un domaine.
@@ -395,8 +346,6 @@ pub(crate) struct Attentes {
     transactions: AtomicUsize,
     /// Les mêmes, par domaine, dans l'ordre des bits.
     domaines: [Ecrivains; 4],
-    /// Déclarations de pairs, par domaine.
-    declarations: [AtomicU64; 4],
     /// Annulations closes. Une lecture des zones faite pendant qu'une transaction
     /// s'annule a pu voir ce qu'elle retire, alors que plus rien n'est en attente
     /// quand elle le vérifie.
@@ -419,14 +368,6 @@ impl Attentes {
                     && d.combien.load(Ordering::Acquire) != 0
                     && (lecteur == 0 || d.seul.load(Ordering::Acquire) != lecteur)
             })
-    }
-
-    /// Avance quand un pair déclare dans l'un de ces domaines.
-    pub(crate) fn declarations(&self, domaines: u8) -> u64 {
-        (self.declarations.iter().enumerate())
-            .filter(|(rang, _)| domaines & (1 << rang) != 0)
-            .map(|(_, n)| n.load(Ordering::Acquire))
-            .sum()
     }
 
     #[inline]
@@ -475,63 +416,51 @@ impl Attentes {
     }
 
     /// `f` inscrit dans l'état et dit s'il y avait de quoi ; `domaine` se publie avant
-    /// que le verrou se rende. Rend ce que `f` a dit.
+    /// que le verrou se rende.
     fn inscrire(
         &self,
-        origine: Origine,
         tx: u64,
         domaine: u8,
         f: impl FnOnce(&mut Etat) -> bool,
         note: impl FnOnce(&mut Entites),
-    ) -> bool {
+    ) {
         let mut etat = self.etat.write();
         if !f(&mut etat) {
-            return false;
+            return;
         }
         let entites = etat.par_tx.entry(tx).or_default();
-        entites.origine = origine;
         note(entites);
         if entites.domaines & domaine == 0 {
             entites.domaines |= domaine;
             self.publier(&etat);
         }
-        if origine == Origine::Pair {
-            for (rang, n) in self.declarations.iter().enumerate() {
-                n.fetch_add(u64::from(domaine >> rang & 1), Ordering::AcqRel);
-            }
-        }
-        true
     }
 
-    // Les inscriptions rendent `true` la première fois : c'est là que l'écrivain
-    // partagé prévient ses pairs (obrain#648).
-
-    pub(crate) fn noeud_cree(&self, origine: Origine, tx: u64, id: NodeId) -> bool {
+    pub(crate) fn noeud_cree(&self, tx: u64, id: NodeId) {
         let f = |e: &mut Etat| {
             e.noeuds.entry(id).or_default().creee_par = Some(tx);
             e.index.noeuds.insert(id);
             true
         };
-        self.inscrire(origine, tx, NOEUDS, f, |e| e.noeuds.push(id))
+        self.inscrire(tx, NOEUDS, f, |e| e.noeuds.push(id));
     }
 
-    pub(crate) fn arete_creee(&self, origine: Origine, tx: u64, id: EdgeId) -> bool {
+    pub(crate) fn arete_creee(&self, tx: u64, id: EdgeId) {
         let f = |e: &mut Etat| {
             e.aretes.entry(id).or_default().creee_par = Some(tx);
             e.index.aretes.insert(id);
             true
         };
-        self.inscrire(origine, tx, ARETES, f, |e| e.aretes.push(id))
+        self.inscrire(tx, ARETES, f, |e| e.aretes.push(id));
     }
 
     pub(crate) fn propriete_noeud(
         &self,
-        origine: Origine,
         tx: u64,
         id: NodeId,
         cle: &PropertyKey,
         avant: impl FnOnce() -> Option<Value>,
-    ) -> bool {
+    ) {
         let f = |e: &mut Etat| {
             let t = e.noeuds.entry(id).or_default();
             let Some(avant) = inscrire_propriete(t, tx, cle, avant) else {
@@ -540,31 +469,29 @@ impl Attentes {
             e.index.ajouter_valeur(cle, avant, id);
             true
         };
-        self.inscrire(origine, tx, PROPS_NOEUDS, f, |e| e.noeuds.push(id))
+        self.inscrire(tx, PROPS_NOEUDS, f, |e| e.noeuds.push(id));
     }
 
     pub(crate) fn propriete_arete(
         &self,
-        origine: Origine,
         tx: u64,
         id: EdgeId,
         cle: &PropertyKey,
         avant: impl FnOnce() -> Option<Value>,
-    ) -> bool {
+    ) {
         let f = |e: &mut Etat| {
             let t = e.aretes.entry(id).or_default();
             inscrire_propriete(t, tx, cle, avant).is_some()
         };
-        self.inscrire(origine, tx, PROPS_ARETES, f, |e| e.aretes.push(id))
+        self.inscrire(tx, PROPS_ARETES, f, |e| e.aretes.push(id));
     }
 
     pub(crate) fn etiquettes(
         &self,
-        origine: Origine,
         tx: u64,
         id: NodeId,
         avant: impl FnOnce() -> Vec<arcstr::ArcStr>,
-    ) -> bool {
+    ) {
         let f = |e: &mut Etat| {
             let t = e.noeuds.entry(id).or_default();
             if t.creee_par == Some(tx) || t.etiquettes.porte(tx) {
@@ -576,16 +503,10 @@ impl Attentes {
             t.etiquettes.0.push((tx, avant));
             true
         };
-        self.inscrire(origine, tx, NOEUDS, f, |e| e.noeuds.push(id))
+        self.inscrire(tx, NOEUDS, f, |e| e.noeuds.push(id));
     }
 
-    pub(crate) fn noeud_supprime(
-        &self,
-        origine: Origine,
-        tx: u64,
-        id: NodeId,
-        avant: impl FnOnce() -> Option<Node>,
-    ) -> bool {
+    pub(crate) fn noeud_supprime(&self, tx: u64, id: NodeId, avant: impl FnOnce() -> Option<Node>) {
         let f = |e: &mut Etat| {
             let t = e.noeuds.entry(id).or_default();
             if t.creee_par == Some(tx) || t.suppression.porte(tx) {
@@ -599,16 +520,15 @@ impl Attentes {
             t.suppression.0.push((tx, avant));
             true
         };
-        self.inscrire(origine, tx, NOEUDS, f, |e| e.noeuds.push(id))
+        self.inscrire(tx, NOEUDS, f, |e| e.noeuds.push(id));
     }
 
     pub(crate) fn arete_supprimee(
         &self,
-        origine: Origine,
         tx: u64,
         id: EdgeId,
         avant: impl FnOnce() -> Option<Edge>,
-    ) -> bool {
+    ) {
         let f = |e: &mut Etat| {
             let t = e.aretes.entry(id).or_default();
             if t.creee_par == Some(tx) || t.suppression.porte(tx) {
@@ -624,7 +544,7 @@ impl Attentes {
             e.index.aretes.insert(id);
             true
         };
-        self.inscrire(origine, tx, ARETES, f, |e| e.aretes.push(id))
+        self.inscrire(tx, ARETES, f, |e| e.aretes.push(id));
     }
 
     /// Une écriture HORS transaction sur une propriété en attente est validée à
@@ -667,95 +587,6 @@ impl Attentes {
         }
     }
 
-    pub(crate) fn d_un_pair(&self, tx: u64) -> bool {
-        (self.lire().par_tx.get(&tx)).is_some_and(|e| e.origine == Origine::Pair)
-    }
-
-    /// Les transactions de pairs en attente sur cette entité.
-    pub(crate) fn pairs_sur(&self, nature: EntityKind, id: u64) -> Vec<u64> {
-        if self.vides() {
-            return Vec::new();
-        }
-        let etat = self.lire();
-        let d_un_pair =
-            |tx: &u64| (etat.par_tx.get(tx)).is_some_and(|e| e.origine == Origine::Pair);
-        match nature {
-            EntityKind::Node => (etat.noeuds.get(&NodeId(id)).into_iter())
-                .flat_map(Touchee::ecrivains)
-                .filter(d_un_pair)
-                .collect(),
-            EntityKind::Edge => (etat.aretes.get(&EdgeId(id)).into_iter())
-                .flat_map(Touchee::ecrivains)
-                .filter(d_un_pair)
-                .collect(),
-        }
-    }
-
-    /// À l'ouverture d'un écrivain partagé : `compter` refait les compteurs sur les
-    /// zones, et l'on retient dans quel état ils ont pris ce que des pairs ont en
-    /// attente.
-    pub(crate) fn compter_a_l_ouverture(&self, zones: &impl Zones, compter: impl Fn()) {
-        let mut etat = self.etat.write();
-        let noeuds: Vec<NodeId> = etat.index.noeuds.iter().copied().collect();
-        let aretes: Vec<EdgeId> = etat.index.aretes.iter().copied().collect();
-        if noeuds.is_empty() && aretes.is_empty() {
-            return;
-        }
-        let photo = || {
-            let n: Vec<_> = noeuds.iter().map(|id| zones.noeud(*id)).collect();
-            let a: Vec<_> = aretes.iter().map(|id| zones.arete(*id)).collect();
-            (n, a)
-        };
-        let existe = |(n, a): &(Vec<Option<Node>>, Vec<Option<Edge>>)| {
-            let n: Vec<_> = n
-                .iter()
-                .map(|n| n.as_ref().map(|n| n.labels.clone()))
-                .collect();
-            (n, a.iter().map(Option::is_some).collect::<Vec<_>>())
-        };
-        // Un pair peut écrire pendant le décompte : on le refait.
-        let mut prise = photo();
-        for _ in 0..8 {
-            compter();
-            let ensuite = photo();
-            if existe(&prise) == existe(&ensuite) {
-                break;
-            }
-            prise = ensuite;
-        }
-        for (id, avant) in noeuds.into_iter().zip(prise.0) {
-            if let Some(t) = etat.noeuds.get_mut(&id) {
-                t.comptee = Some(avant);
-            }
-        }
-        for (id, avant) in aretes.into_iter().zip(prise.1) {
-            if let Some(t) = etat.aretes.get_mut(&id) {
-                t.comptee = Some(avant);
-            }
-        }
-    }
-
-    pub(crate) fn a_des_pairs(&self) -> bool {
-        (self.lire().par_tx.values()).any(|e| e.origine == Origine::Pair)
-    }
-
-    /// Le segment du WAL a changé : aucune transaction n'était ouverte à cet instant.
-    /// Celles des pairs sont closes, et les zones disent comment.
-    pub(crate) fn clore_les_pairs(&self, zones: &impl Zones) {
-        let pairs: Vec<u64> = (self.lire().par_tx.iter())
-            .filter(|(_, e)| e.origine == Origine::Pair)
-            .map(|(tx, _)| *tx)
-            .collect();
-        if !pairs.is_empty() {
-            // Peut-être annulées : une lecture en cours a pu voir ce qu'elles
-            // retiraient.
-            self.annulations.fetch_add(1, Ordering::AcqRel);
-        }
-        for tx in pairs {
-            self.clore(tx, true, zones);
-        }
-    }
-
     /// Fin de `tx`, d'un seul tenant : aucun lecteur ne la voit à moitié validée.
     pub(crate) fn clore(&self, tx: u64, validee: bool, zones: &impl Zones) {
         if self.vides() {
@@ -765,16 +596,6 @@ impl Attentes {
         let Some(entites) = etat.par_tx.remove(&tx) else {
             return;
         };
-        for id in &entites.noeuds {
-            if let Some(avant) = (etat.noeuds.get_mut(id)).and_then(|t| t.comptee.take()) {
-                zones.recompter_noeud(*id, avant);
-            }
-        }
-        for id in &entites.aretes {
-            if let Some(avant) = (etat.aretes.get_mut(id)).and_then(|t| t.comptee.take()) {
-                zones.recompter_arete(*id, avant);
-            }
-        }
         if etat.par_tx.is_empty() {
             // Elle était seule : rien de ce registre ne lui survit.
             let ancien = std::mem::take(&mut *etat);
@@ -945,8 +766,6 @@ mod tests {
         fn arete(&self, _: EdgeId) -> Option<Edge> {
             None
         }
-        fn recompter_noeud(&self, _: NodeId, _: Option<Node>) {}
-        fn recompter_arete(&self, _: EdgeId, _: Option<Edge>) {}
     }
 
     /// Un `SET` en attente ne concerne que qui lit des propriétés, et seulement les autres.
@@ -954,11 +773,11 @@ mod tests {
     fn chaque_domaine_a_ses_ecrivains() {
         let a = Attentes::default();
         let cle = PropertyKey::new("v");
-        a.propriete_noeud(Origine::Ici, 7, NodeId(1), &cle, || Some(Value::Int64(1)));
+        a.propriete_noeud(7, NodeId(1), &cle, || Some(Value::Int64(1)));
         assert!(a.etrangeres(0, PROPS_NOEUDS) && a.etrangeres(8, TOUT));
         assert!(!a.etrangeres(0, NOEUDS | ARETES | PROPS_ARETES));
         assert!(!a.etrangeres(7, TOUT));
-        a.noeud_cree(Origine::Ici, 8, NodeId(2));
+        a.noeud_cree(8, NodeId(2));
         assert!(a.etrangeres(7, NOEUDS) && !a.etrangeres(7, PROPS_NOEUDS));
         a.clore(7, true, &Vide);
         assert!(!a.etrangeres(8, TOUT) && a.etrangeres(0, NOEUDS));
@@ -972,9 +791,9 @@ mod tests {
         let a = Attentes::default();
         let (v, id) = (PropertyKey::new("v"), NodeId(1));
         let ou = |n: i64| a.lire().index.par_valeur(&v, &Value::Int64(n));
-        a.noeud_cree(Origine::Ici, 9, NodeId(5));
-        a.propriete_noeud(Origine::Ici, 7, id, &v, || Some(Value::Int64(1)));
-        a.propriete_noeud(Origine::Ici, 8, id, &v, || Some(Value::Int64(2)));
+        a.noeud_cree(9, NodeId(5));
+        a.propriete_noeud(7, id, &v, || Some(Value::Int64(1)));
+        a.propriete_noeud(8, id, &v, || Some(Value::Int64(2)));
         assert_eq!((ou(1), ou(2)), (vec![id], vec![id]));
         // 7 est validée : l'état d'avant de 8 devient ce que 7 a écrit.
         a.clore(7, true, &Vide);
@@ -985,8 +804,8 @@ mod tests {
         let mut n = Node::new(NodeId(3));
         n.labels.push("L".into());
         n.properties.insert(v.clone(), Value::Int64(1));
-        a.noeud_supprime(Origine::Ici, 8, n.id, || Some(n));
-        a.etiquettes(Origine::Ici, 8, id, || vec!["M".into()]);
+        a.noeud_supprime(8, n.id, || Some(n));
+        a.etiquettes(8, id, || vec!["M".into()]);
         assert_eq!(ou(1), [NodeId(3)]);
         assert_eq!(
             a.lire().index.supprimes("L").collect::<Vec<_>>(),

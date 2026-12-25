@@ -1236,22 +1236,6 @@ pub trait GraphStoreMut: GraphStore {
         false
     }
 
-    /// (obrain#648) Un AUTRE processus a-t-il une transaction ouverte sur ce nœud ?
-    ///
-    /// À demander avant de l'écrire : le premier écrivain gagne, comme entre deux
-    /// transactions d'un même processus. Une transaction dont le processus est mort ne
-    /// tient rien.
-    fn noeud_tenu_ailleurs(&self, id: NodeId) -> bool {
-        let _ = id;
-        false
-    }
-
-    /// Voir [`Self::noeud_tenu_ailleurs`].
-    fn arete_tenue_ailleurs(&self, id: EdgeId) -> bool {
-        let _ = id;
-        false
-    }
-
     /// Whether an edge is still pending creation by another transaction.
     fn edge_created_by_other_transaction(&self, id: EdgeId, tx: TransactionId) -> bool {
         let _ = (id, tx);

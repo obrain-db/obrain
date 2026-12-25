@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use obrain_common::types::{EdgeId, NodeId, TransactionId};
 use obrain_core::execution::operators::{OperatorError, WriteTracker};
-use obrain_core::graph::GraphStoreMut;
 
 use super::TransactionManager;
 
@@ -20,38 +19,13 @@ use super::TransactionManager;
 pub struct TransactionWriteTracker {
     manager: Arc<TransactionManager>,
     scope: u64,
-    store: Option<Arc<dyn GraphStoreMut>>,
 }
 
 impl TransactionWriteTracker {
     /// Creates a new write tracker backed by the given transaction manager,
     /// scoped to `scope` (identité du graphe/store écrit).
     pub fn new(manager: Arc<TransactionManager>, scope: u64) -> Self {
-        Self {
-            manager,
-            scope,
-            store: None,
-        }
-    }
-
-    /// Demande aussi à `store` ce que tiennent les autres processus (obrain#648).
-    #[must_use]
-    pub fn sur(mut self, store: Arc<dyn GraphStoreMut>) -> Self {
-        self.store = Some(store);
-        self
-    }
-
-    fn refuser_si(
-        &self,
-        entite: impl std::fmt::Debug,
-        tenue: impl Fn(&dyn GraphStoreMut) -> bool,
-    ) -> Result<(), OperatorError> {
-        if self.store.as_deref().is_some_and(tenue) {
-            return Err(OperatorError::WriteConflict(format!(
-                "{entite:?} is being written by another process"
-            )));
-        }
-        Ok(())
+        Self { manager, scope }
     }
 }
 
@@ -61,7 +35,6 @@ impl WriteTracker for TransactionWriteTracker {
         transaction_id: TransactionId,
         node_id: NodeId,
     ) -> Result<(), OperatorError> {
-        self.refuser_si(node_id, |s| s.noeud_tenu_ailleurs(node_id))?;
         self.manager
             .record_write_scoped(self.scope, transaction_id, node_id)
             .map_err(|e| OperatorError::WriteConflict(e.to_string()))
@@ -72,7 +45,6 @@ impl WriteTracker for TransactionWriteTracker {
         transaction_id: TransactionId,
         edge_id: EdgeId,
     ) -> Result<(), OperatorError> {
-        self.refuser_si(edge_id, |s| s.arete_tenue_ailleurs(edge_id))?;
         self.manager
             .record_write_scoped(self.scope, transaction_id, edge_id)
             .map_err(|e| OperatorError::WriteConflict(e.to_string()))

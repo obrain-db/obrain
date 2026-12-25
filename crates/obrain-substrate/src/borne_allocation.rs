@@ -360,7 +360,12 @@ impl BorneAllocation {
     /// et le démarrage d'un processus ne changent pas de sa vie : un `OnceLock`
     /// suffit, et il n'y a plus qu'un CAS et un `store` par écriture.
     fn mon_jeton() -> u64 {
-        jeton_du_processus()
+        static JETON: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *JETON.get_or_init(|| {
+            let (pid, demarrage) = crate::wal_presence::identite_du_processus_courant();
+            (pid & 0xFFFF_FFFF)
+                | (u64::from(crate::wal_presence::empreinte_demarrage(demarrage)) << 32)
+        })
     }
 
     /// Un SEUL essai, sans attente : `None` si la tranche est tenue par un autre.
@@ -503,22 +508,6 @@ impl Drop for VerrouEntite<'_> {
 /// Filet de développement : deux prises de la MÊME tranche par le même thread
 /// seraient un interblocage (le verrou n'est pas réentrant). En debug on le dit
 /// au lieu de figer le test.
-/// `pid | empreinte du démarrage << 32` : de quoi dire plus tard si ce processus vit
-/// encore ([`processus_mort`]).
-pub(crate) fn jeton_du_processus() -> u64 {
-    static JETON: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *JETON.get_or_init(|| {
-        let (pid, demarrage) = crate::wal_presence::identite_du_processus_courant();
-        (pid & 0xFFFF_FFFF) | (u64::from(crate::wal_presence::empreinte_demarrage(demarrage)) << 32)
-    })
-}
-
-/// Le processus de ce jeton est-il mort, avec preuve ?
-pub(crate) fn processus_mort(jeton: u64) -> bool {
-    use crate::wal_presence::{EtatProcessus, etat_processus_empreinte};
-    etat_processus_empreinte(jeton & 0xFFFF_FFFF, (jeton >> 32) as u32) == EtatProcessus::Mort
-}
-
 #[cfg(test)]
 mod tranches {
     use std::cell::RefCell;

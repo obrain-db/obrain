@@ -221,24 +221,6 @@ pub enum WalKind {
     /// précèdent. Le rejeu ne les restaure plus — sans quoi il écraserait les
     /// écritures commitées APRÈS la clôture.
     TxAnnulee = 0x5A,
-    /// (2026-12-25, obrain#648) ÉTAT D'AVANT déclaré par un écrivain PARTAGÉ :
-    /// une propriété, les étiquettes d'un nœud, ou l'existence d'une entité, que sa
-    /// transaction va changer en place. Écrit AVANT la zone. Il sert à ses pairs et
-    /// aux lecteurs, qui ne servent que le validé, et à défaire la transaction d'un
-    /// processus mort. `TxCommit` ou `TxAnnulee` le ferme.
-    ///
-    /// Distinct de [`Self::TxProprieteAvant`], que tout écrivain qui s'ouvre
-    /// restaure : celle-ci appartient peut-être à un processus VIVANT, que
-    /// `TxPairDebut` nomme. Un binaire antérieur refuse d'ouvrir ce WAL, comme pour
-    /// tout opcode nouveau.
-    TxPairPropriete = 0x5B,
-    /// Voir [`Self::TxPairPropriete`].
-    TxPairEtiquettes = 0x5C,
-    /// Voir [`Self::TxPairPropriete`].
-    TxPairSuppression = 0x5D,
-    /// (obrain#648) Première trame de la transaction d'un écrivain partagé : quel
-    /// processus la tient. Voir [`Self::TxPairPropriete`].
-    TxPairDebut = 0x5E,
     Checkpoint = 0xF0,
     NoOp = 0xFE,
     EndOfLog = 0xFF,
@@ -303,10 +285,6 @@ impl WalKind {
             0x58 => TxCommit,
             0x59 => TxProprieteAvant,
             0x5A => TxAnnulee,
-            0x5B => TxPairPropriete,
-            0x5C => TxPairEtiquettes,
-            0x5D => TxPairSuppression,
-            0x5E => TxPairDebut,
             0xF0 => Checkpoint,
             0xFE => NoOp,
             0xFF => EndOfLog,
@@ -842,36 +820,6 @@ pub enum WalPayload {
         members: Vec<u32>,
         weights: Vec<u32>,
     },
-    /// (obrain#648) Propriété `key` avant que la transaction `tx` d'un écrivain
-    /// partagé la change ; mêmes champs que `TxProprieteAvant`. `tx == SYSTEM` : la propriété vient d'être écrite HORS transaction, ce que
-    /// porte la zone est validé. EN FIN D'ENUM.
-    TxPairPropriete {
-        tx: u64,
-        entity_kind: u8,
-        id: u64,
-        key: String,
-        avant: Option<Vec<u8>>,
-    },
-    /// (obrain#648) Étiquettes d'un nœud (masque de bits) avant leur changement.
-    /// EN FIN D'ENUM.
-    TxPairEtiquettes {
-        tx: u64,
-        node_id: u32,
-        avant: u64,
-    },
-    /// (obrain#648) La transaction va supprimer cette entité. Son enregistrement et
-    /// ses propriétés restent lisibles sous la marque de suppression. EN FIN D'ENUM.
-    TxPairSuppression {
-        tx: u64,
-        entity_kind: u8,
-        id: u64,
-    },
-    /// (obrain#648) Le processus `auteur` (`borne_allocation::jeton_du_processus`)
-    /// ouvre la transaction `tx` en écriture partagée. EN FIN D'ENUM.
-    TxPairDebut {
-        tx: u64,
-        auteur: u64,
-    },
 }
 
 impl WalPayload {
@@ -929,10 +877,6 @@ impl WalPayload {
             TxCommit { .. } => K::TxCommit,
             TxProprieteAvant { .. } => K::TxProprieteAvant,
             TxAnnulee { .. } => K::TxAnnulee,
-            TxPairPropriete { .. } => K::TxPairPropriete,
-            TxPairEtiquettes { .. } => K::TxPairEtiquettes,
-            TxPairSuppression { .. } => K::TxPairSuppression,
-            TxPairDebut { .. } => K::TxPairDebut,
             PropSetVersioned { .. } => K::PropSetVersioned,
             VecColumnWrite { .. } => K::VecColumnWrite,
             BlobColumnWrite { .. } => K::BlobColumnWrite,
@@ -1403,14 +1347,6 @@ mod tests {
         assert_eq!(WalKind::from_u8(0x59), Some(WalKind::TxProprieteAvant));
         assert_eq!(WalKind::TxAnnulee as u8, 0x5A);
         assert_eq!(WalKind::from_u8(0x5A), Some(WalKind::TxAnnulee));
-        assert_eq!(WalKind::TxPairPropriete as u8, 0x5B);
-        assert_eq!(WalKind::from_u8(0x5B), Some(WalKind::TxPairPropriete));
-        assert_eq!(WalKind::TxPairEtiquettes as u8, 0x5C);
-        assert_eq!(WalKind::from_u8(0x5C), Some(WalKind::TxPairEtiquettes));
-        assert_eq!(WalKind::TxPairSuppression as u8, 0x5D);
-        assert_eq!(WalKind::from_u8(0x5D), Some(WalKind::TxPairSuppression));
-        assert_eq!(WalKind::TxPairDebut as u8, 0x5E);
-        assert_eq!(WalKind::from_u8(0x5E), Some(WalKind::TxPairDebut));
     }
 
     /// Chantier SlotRemappable — les variantes V2 font l'aller-retour, et
@@ -1778,24 +1714,6 @@ mod tests {
                 avant: None,
             },
             WalPayload::TxAnnulee { tx: 7 },
-            WalPayload::TxPairPropriete {
-                tx: 7,
-                entity_kind: 1,
-                id: 3,
-                key: "k".into(),
-                avant: Some(vec![1, 2]),
-            },
-            WalPayload::TxPairEtiquettes {
-                tx: 7,
-                node_id: 3,
-                avant: 5,
-            },
-            WalPayload::TxPairSuppression {
-                tx: 7,
-                entity_kind: 0,
-                id: 3,
-            },
-            WalPayload::TxPairDebut { tx: 7, auteur: 11 },
             WalPayload::PropSetVersioned {
                 node_id: 1,
                 key: "nom".into(),
