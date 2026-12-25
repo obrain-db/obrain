@@ -425,6 +425,34 @@ impl RegistresPartages {
         Ok(registres)
     }
 
+    /// Les registres d'un répertoire, pour un LECTEUR : aucun fichier créé, aucun
+    /// octet écrit. `None` si la table est absente ou d'un autre layout.
+    ///
+    /// Seules les méthodes de LECTURE ont un sens sur la valeur rendue : la
+    /// projection est en lecture seule, un internement y serait une faute de page.
+    /// D'où la portée `pub(crate)` et l'unique appelant (`RegistreNoms::apprendre`).
+    pub(crate) fn ouvrir_lecture(dir: &Path) -> Option<Self> {
+        let chemin = Self::chemin_pour(dir);
+        let fichier = File::open(&chemin).ok()?;
+        if fichier.metadata().ok()?.len() != TAILLE as u64 {
+            return None;
+        }
+        // SAFETY: la taille du fichier est constante (voir `ouvrir`). Même
+        // transmutation que `file::projeter_partage_lecture_seule` : projection
+        // immuable, jamais écrite.
+        let map = unsafe {
+            let m: memmap2::Mmap = MmapOptions::new().len(TAILLE).map(&fichier).ok()?;
+            std::mem::transmute::<memmap2::Mmap, MmapMut>(m)
+        };
+        (mot(&map, OFF_MAGIE).load(Ordering::Acquire) == MAGIE
+            && mot(&map, OFF_VERSION).load(Ordering::Acquire) == VERSION_LAYOUT)
+            .then_some(Self {
+                chemin,
+                map,
+                _fichier: fichier,
+            })
+    }
+
     /// (Ré)initialise le fichier : magie, version, compteurs à leur premier
     /// indice, borne du filigrane à zéro, et les TROIS tables (cases, revendications
     /// d'indices, région dense) remises à zéro. `fetch_max` sur une base DÉJÀ

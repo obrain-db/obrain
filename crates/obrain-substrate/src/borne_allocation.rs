@@ -72,15 +72,15 @@ const MAGIE: u64 = u64::from_le_bytes(*b"OBRAALC1");
 /// Taille du fichier : une page, pour que le mapping soit aligné et que le
 /// fichier ne soit jamais remappé (un remap changerait l'adresse de l'atome sous
 /// les pieds d'un autre processus — le mmap partagé exige une adresse stable).
-const TAILLE: u64 = 4096;
+pub(crate) const TAILLE: u64 = 4096;
 
 /// Décalages (en octets, multiples de 8 — l'alignement des `AtomicU64`).
 const OFF_MAGIE: usize = 0;
-const OFF_NOEUD: usize = 8;
-const OFF_ARETE: usize = 16;
+pub(crate) const OFF_NOEUD: usize = 8;
+pub(crate) const OFF_ARETE: usize = 16;
 const OFF_ENGRAM: usize = 24;
 /// Compteur d'écritures de la borne — diagnostic : « la borne a-t-elle servi ? »
-const OFF_PUBLICATIONS: usize = 32;
+pub(crate) const OFF_PUBLICATIONS: usize = 32;
 /// (MP-3) Curseurs d'allocation de `PropsZone`, PARTAGÉS entre processus : la
 /// prochaine page de propriétés v2 (`substrate.props.v2`) et la prochaine page
 /// de tas (`substrate.props.heap.v2`). Même défaut, même remède que les slots :
