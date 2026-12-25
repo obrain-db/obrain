@@ -425,6 +425,29 @@ static VIDE: Vec<u32> = Vec::new();
 /// ordonné, et même conséquence : lent mais juste.
 pub const SEUIL_TAMPON: usize = 4_000_000;
 
+/// Les écritures notées d'une propriété.
+#[derive(Debug, Default)]
+struct Tampon {
+    /// Listes triées, sans doublon : l'intersection y cherche par dichotomie.
+    grammes: FxHashMap<[u8; LARGEUR_GRAMME], Vec<u32>>,
+    /// Leur longueur totale.
+    postings: usize,
+}
+
+impl Tampon {
+    fn noter(&mut self, gramme: [u8; LARGEUR_GRAMME], slot: u32) {
+        let liste = self.grammes.entry(gramme).or_default();
+        let rang = match liste.last() {
+            Some(dernier) if *dernier >= slot => liste.binary_search(&slot),
+            _ => Err(liste.len()),
+        };
+        if let Err(rang) = rang {
+            liste.insert(rang, slot);
+            self.postings += 1;
+        }
+    }
+}
+
 /// L'état des index de trigrammes d'un store : les index CONSTRUITS, et le
 /// TAMPON des écritures survenues depuis leur construction.
 ///
@@ -452,7 +475,7 @@ pub struct TrigrammesDeStore {
     indexes: FxHashMap<String, PropsTrigramIndex>,
     /// Écritures survenues depuis la construction, par propriété puis par
     /// gramme : le seul endroit où un nœud neuf se fait connaître.
-    tampon: FxHashMap<String, FxHashMap<[u8; LARGEUR_GRAMME], Vec<u32>>>,
+    tampon: FxHashMap<String, Tampon>,
     /// Propriétés dont le tampon a débordé : l'index se TAIT pour elles.
     debordes: FxHashMap<String, ()>,
 }
@@ -521,8 +544,13 @@ impl TrigrammesDeStore {
             return;
         }
         let seuil = SEUIL_TAMPON;
-        let tampon = self.tampon.entry(propriete.to_string()).or_default();
-        let avant: usize = tampon.values().map(Vec::len).sum();
+        if !self.tampon.contains_key(propriete) {
+            self.tampon.insert(propriete.to_string(), Tampon::default());
+        }
+        let Some(tampon) = self.tampon.get_mut(propriete) else {
+            return;
+        };
+        let avant = tampon.postings;
         if avant >= seuil {
             // DÉBORDEMENT : on ne tronque pas — ce serait un faux négatif — on
             // se TAIT désormais pour cette propriété.
@@ -537,7 +565,7 @@ impl TrigrammesDeStore {
             return;
         }
         for g in grammes_distincts(valeur.as_bytes()) {
-            tampon.entry(g).or_default().push(slot);
+            tampon.noter(g, slot);
         }
     }
 
@@ -561,7 +589,12 @@ impl TrigrammesDeStore {
         let mut sources: Vec<(&Vec<u32>, Option<&Vec<u32>>)> = Vec::new();
         for g in grammes_distincts(octets) {
             let de_index = index.and_then(|i| i.liste(&g));
-            let du_tampon = tampon.and_then(|t| t.get(&g));
+            let du_tampon = tampon.and_then(|t| t.grammes.get(&g));
+            // Trop commun pour l'index : ses porteurs d'avant n'y sont pas. Le tampon
+            // n'en connaît que les récents, et ne peut donc pas restreindre.
+            if de_index.is_none() && index.is_some_and(|i| i.gramme_connu(&g)) {
+                continue;
+            }
             if de_index.is_none() && du_tampon.is_none() {
                 // ABSENCE PROUVÉE : l'index est construit pour cette propriété,
                 // le gramme n'y a JAMAIS été rencontré, et le tampon ne le
@@ -605,9 +638,7 @@ impl TrigrammesDeStore {
     /// Nombre de postings en tampon pour une propriété — observabilité et tests.
     #[must_use]
     pub fn tampon_postings(&self, propriete: &str) -> usize {
-        self.tampon
-            .get(propriete)
-            .map_or(0, |t| t.values().map(Vec::len).sum())
+        self.tampon.get(propriete).map_or(0, |t| t.postings)
     }
 }
 
@@ -1180,6 +1211,44 @@ mod tests {
         etat.noter_ecriture("nom", 3, "contient-zzz-maintenant");
         assert_eq!(etat.candidats("nom", "zzz"), Some(vec![3]));
         assert_eq!(etat.candidats("nom", "maintenant"), Some(vec![3]));
+    }
+
+    /// Des écritures dans le désordre des emplacements, et un gramme que l'index juge
+    /// trop commun : chaque valeur vivante reste trouvée (obrain#662).
+    #[test]
+    fn aucune_ecriture_n_echappe_dans_le_desordre() {
+        let mut valeurs: Vec<(u32, String)> =
+            (0..40).map(|i| (i, format!("commun {i:02}"))).collect();
+        valeurs.push((100, "commun rare".into()));
+        let mut etat = TrigrammesDeStore::new(8);
+        etat.construire("nom", &valeurs);
+        let ecritures = [
+            (70, "rare b"),
+            (12, "commun rare"),
+            (45, "x rare"),
+            (3, "rare"),
+        ];
+        for (slot, nom) in ecritures {
+            etat.noter_ecriture("nom", slot, nom);
+            valeurs.retain(|(s, _)| *s != slot);
+            valeurs.push((slot, nom.into()));
+        }
+        etat.noter_ecriture("nom", 3, "rare");
+        for terme in ["rare", "commun", "commun rare", "mun 07", "x rare", "are b"] {
+            let Some(candidats) = etat.candidats("nom", terme) else {
+                continue; // il se tait : l'appelant balaie
+            };
+            for (slot, nom) in valeurs.iter().filter(|(_, v)| v.contains(terme)) {
+                assert!(
+                    candidats.contains(slot),
+                    "« {terme} » dans « {nom} » ({slot})"
+                );
+            }
+        }
+        assert_eq!(
+            etat.candidats("nom", "rare"),
+            Some(vec![3, 12, 45, 70, 100])
+        );
     }
 
     /// Le tampon ne remplace pas l'index : les deux se RÉUNISSENT, sinon
