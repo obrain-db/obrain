@@ -5202,8 +5202,8 @@ impl ExpressionPredicate {
             // cette fonction ; la propriété est un littéral texte.
             "__component" => {
                 // Troisième argument facultatif : le genre prouvé de la base
-                // (`"node"` / `"edge"`), posé par le traducteur quand il le
-                // connaît (#229).
+                // (`"node"` / `"edge"`, ou `"value"` : ni l'un ni l'autre), posé
+                // par le traducteur ou le planificateur quand il le connaît (#229).
                 if args.len() != 2 && args.len() != 3 {
                     return None;
                 }
@@ -5225,15 +5225,18 @@ impl ExpressionPredicate {
                     // entre les deux séries ; sans lui, la règle stricte de
                     // `propriete_d_un_identifiant` (nœud d'abord, erreur si les
                     // deux existent) s'applique.
-                    Value::Int64(id) => self.propriete_d_un_element(
-                        id,
-                        &propriete,
-                        match genre.as_deref() {
-                            Some("node") => GenreElement::Noeud,
-                            Some("edge") => GenreElement::Arete,
-                            _ => GenreElement::Inconnu,
-                        },
-                    ),
+                    // Un entier prouvé n'être qu'une valeur ne désigne rien : il
+                    // rejoint les autres types, en erreur plus bas.
+                    Value::Int64(id) if genre.as_deref() != Some("value") => self
+                        .propriete_d_un_element(
+                            id,
+                            &propriete,
+                            match genre.as_deref() {
+                                Some("node") => GenreElement::Noeud,
+                                Some("edge") => GenreElement::Arete,
+                                _ => GenreElement::Inconnu,
+                            },
+                        ),
                     Value::Date(d) => composant_de_date(&propriete, Some(d), None)
                         .map(Value::Int64)
                         .or_else(|| {

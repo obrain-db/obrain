@@ -6,6 +6,18 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### La propriété d'un nombre n'est plus celle d'un nœud (#568, suite)
+
+- **Corrigé, moteur** : `a.ref.x`, où `a.ref` vaut 2, rendait la propriété `x`
+  du nœud 2, sans erreur. De même `(1 + 1).x`, `a.l[0].x`, `head(a.l).x` et
+  `m.k.x` pour une carte `m`. Un `SET` ou un `CREATE` écrivait cette valeur, un
+  `WHERE` filtrait dessus. #568 l'avait corrigé pour une variable (`v.x`).
+- **Changement visible** : lire la propriété d'un entier est une erreur, comme
+  c'en était déjà une pour un texte (« accès à la propriété 'x' d'une valeur de
+  type INT64 »).
+- **Corrigé, GQL** : `startNode(r).id` et `endNode(r).id` rendaient une erreur
+  interne quand un nœud et une relation portaient le même identifiant.
+
 ### GQL : agrégats dans un `CASE`, `GROUP BY` sur un nom, listes de nœuds (#589)
 
 - **Corrigé, moteur** : un agrégat écrit dans un `CASE` (`CASE WHEN count(*) > 1
