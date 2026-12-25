@@ -4,13 +4,13 @@
 //! propre transaction a écrit. Elle enveloppe le store ; les opérateurs ne savent
 //! pas qu'elle est là.
 //!
-//! - Rien en attente chez les autres (le cas courant) : chaque lecture va au store,
-//!   raccourcis compris, puis vérifie que c'est toujours vrai. Deux lectures
-//!   atomiques.
+//! - Rien en attente chez les autres dans le domaine lu (le cas courant) : la
+//!   lecture va au store, raccourcis compris, puis vérifie que c'est toujours vrai.
+//!   Quelques lectures atomiques.
 //! - Sinon [`Lente`] répond : la lecture du store, corrigée des seules entités
-//!   touchées ([`crate::attente`]). Les raccourcis (compteurs tenus, histogrammes,
-//!   index ordonnés) s'y refusent : ils comptent ce qui n'est pas validé, et leurs
-//!   appelants savent s'en passer.
+//!   touchées ([`crate::attente`]). Les comptes sont corrigés de même. Les autres
+//!   raccourcis (histogrammes, index ordonnés d'une propriété en attente) se
+//!   taisent : leurs appelants savent s'en passer.
 //!
 //! Ce n'est PAS un instantané : deux lectures de la même transaction peuvent
 //! encadrer la validation d'une autre.
@@ -22,13 +22,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arcstr::ArcStr;
 use obrain_common::memory::arena::AllocError;
 use obrain_common::types::{EdgeId, EpochId, NodeId, PropertyKey, TransactionId, Value};
-use obrain_common::utils::hash::FxHashMap;
+use obrain_common::utils::hash::{FxHashMap, FxHashSet};
 use obrain_core::graph::lpg::{CompareOp, Edge, Node};
 use obrain_core::graph::traits::PredicatTexte;
 use obrain_core::graph::{Direction, ExternalEdge, GraphStore, GraphStoreMut};
 use obrain_core::statistics::Statistics;
 
-use crate::attente::Etat;
+use crate::attente::{ARETES, Etat, NOEUDS, PROPS_ARETES, PROPS_NOEUDS, TOUT};
 use crate::store::SubstrateStore;
 
 /// Au-delà, un balayage que des annulations bousculent se refait sous le verrou.
@@ -46,7 +46,8 @@ impl VueValidee {
         Self { base, lecteur }
     }
 
-    /// `vite` sur le store s'il n'y a rien à cacher, `lentement` sinon.
+    /// `vite` sur le store s'il n'y a rien à cacher dans ces `domaines`, `lentement`
+    /// sinon.
     ///
     /// La question se pose APRÈS la lecture : ce qu'une transaction écrit, elle l'a
     /// inscrit avant. Et une annulation survenue entre-temps a pu retirer ce qui
@@ -54,22 +55,48 @@ impl VueValidee {
     #[inline]
     fn lire<R>(
         &self,
+        domaines: u8,
         vite: impl FnOnce(&SubstrateStore) -> R,
         lentement: impl FnOnce(&Lente<'_>) -> R,
     ) -> R {
         let attentes = self.base.attentes();
         let lecteur = self.lecteur.load(Ordering::Acquire);
-        if !attentes.etrangeres(lecteur) {
+        if !attentes.etrangeres(lecteur, domaines) {
             let annulations = attentes.annulations();
             let lu = vite(&self.base);
             std::sync::atomic::fence(Ordering::Acquire);
-            if !attentes.etrangeres(lecteur) && attentes.annulations() == annulations {
+            if !attentes.etrangeres(lecteur, domaines) && attentes.annulations() == annulations {
                 return lu;
             }
         }
         lentement(&Lente {
             base: &self.base,
             lecteur,
+        })
+    }
+
+    /// Une lecture qui ne dépend que d'UNE propriété des nœuds : un raccourci du store
+    /// y répond encore si c'est une autre propriété qui est en attente.
+    fn lire_cle<R>(
+        &self,
+        cle: &str,
+        vite: impl Fn(&SubstrateStore) -> R,
+        lentement: impl FnOnce(&Lente<'_>) -> R,
+    ) -> R {
+        self.lire(NOEUDS | PROPS_NOEUDS, &vite, |v| {
+            let attentes = self.base.attentes();
+            let cle = PropertyKey::new(cle);
+            let intacte =
+                || !attentes.etrangeres(v.lecteur, NOEUDS) && !attentes.lire().index.touche(&cle);
+            if intacte() {
+                let annulations = attentes.annulations();
+                let lu = vite(&self.base);
+                std::sync::atomic::fence(Ordering::Acquire);
+                if intacte() && attentes.annulations() == annulations {
+                    return lu;
+                }
+            }
+            lentement(v)
         })
     }
 }
@@ -134,6 +161,52 @@ impl Lente<'_> {
         Some(arete)
     }
 
+    fn vivant(&self, etat: &Etat, id: NodeId) -> bool {
+        (etat.noeuds.get(&id).and_then(|t| t.existe(self.lecteur)))
+            .unwrap_or_else(|| self.base.is_live_on_disk(id))
+    }
+
+    /// Le nœud existe-t-il, avec cette étiquette ?
+    fn porte(&self, etat: &Etat, id: NodeId, etiquette: &str) -> bool {
+        let Some(t) = etat.noeuds.get(&id) else {
+            return self.base.node_has_label(id, etiquette) == Some(true);
+        };
+        if t.existe(self.lecteur) == Some(false) {
+            return false;
+        }
+        if let Some(avant) = t.etiquettes.vue(self.lecteur) {
+            return avant.iter().any(|l| l == etiquette);
+        }
+        match t.suppression.vue(self.lecteur) {
+            Some(avant) => {
+                (avant.as_ref()).is_some_and(|n| n.labels.iter().any(|l| l == etiquette))
+            }
+            None => self.base.node_has_label(id, etiquette) == Some(true),
+        }
+    }
+
+    fn satisfait(&self, etat: &Etat, id: NodeId, conditions: &[(PropertyKey, &Value)]) -> bool {
+        self.vivant(etat, id)
+            && conditions.iter().all(|(cle, attendue)| {
+                (self.propriete_noeud(etat, id, cle))
+                    .is_some_and(|v| crate::store::valeurs_egales_gql(&v, attendue))
+            })
+    }
+
+    /// Le type de l'arête, si elle existe.
+    fn type_d_arete(&self, etat: &Etat, id: EdgeId) -> Option<ArcStr> {
+        let Some(t) = etat.aretes.get(&id) else {
+            return self.base.edge_type(id);
+        };
+        if t.existe(self.lecteur) == Some(false) {
+            return None;
+        }
+        match t.suppression.vue(self.lecteur) {
+            Some(avant) => avant.as_ref().map(|a| a.edge_type.clone()),
+            None => self.base.edge_type(id),
+        }
+    }
+
     fn propriete_noeud(&self, etat: &Etat, id: NodeId, cle: &PropertyKey) -> Option<Value> {
         let Some(t) = etat.noeuds.get(&id) else {
             return self.base.get_node_property(id, cle);
@@ -169,7 +242,7 @@ impl Lente<'_> {
     /// Le nœud est-il vivant ET né à `epoque` ? `None` : rien en attente sur lui.
     fn noeud_touche_visible(&self, etat: &Etat, id: NodeId, epoque: EpochId) -> Option<bool> {
         let t = etat.noeuds.get(&id)?;
-        let existe = (t.existe(self.lecteur)).unwrap_or_else(|| self.base.get_node(id).is_some());
+        let existe = (t.existe(self.lecteur)).unwrap_or_else(|| self.base.is_live_on_disk(id));
         Some(existe && self.base.noeud_ne_a(id, epoque))
     }
 
@@ -178,7 +251,8 @@ impl Lente<'_> {
             .unwrap_or_else(|| self.base.is_edge_visible_at_epoch(id, EpochId(u64::MAX)))
     }
 
-    /// Un balayage du store, dont les nœuds touchés sont rejugés un à un par `garder`.
+    /// Un balayage du store, dont les nœuds touchés sont rejugés un à un par `garder` ;
+    /// `candidats` : ceux que le store ne rend plus et que ce lecteur voit peut-être.
     ///
     /// Le balayage se fait HORS du verrou : il peut être long, et les écrivains
     /// attendraient. Une transaction validée entre-temps est validée ; une annulée
@@ -186,7 +260,8 @@ impl Lente<'_> {
     fn balayer(
         &self,
         balayage: impl Fn(&SubstrateStore) -> Vec<NodeId>,
-        garder: impl Fn(&Node) -> bool,
+        candidats: impl Fn(&Etat) -> Vec<NodeId>,
+        garder: impl Fn(&Etat, NodeId) -> bool,
     ) -> Vec<NodeId> {
         let attentes = self.base.attentes();
         for _ in 0..ESSAIS_BALAYAGE {
@@ -194,28 +269,11 @@ impl Lente<'_> {
             let ids = balayage(self.base);
             let etat = attentes.lire();
             if attentes.annulations() == annulations {
-                return self.corriger(&etat, ids, &garder);
+                return corriger(&etat, ids, &candidats, &garder);
             }
         }
         let etat = attentes.lire();
-        self.corriger(&etat, balayage(self.base), &garder)
-    }
-
-    fn corriger(
-        &self,
-        etat: &Etat,
-        mut ids: Vec<NodeId>,
-        garder: &impl Fn(&Node) -> bool,
-    ) -> Vec<NodeId> {
-        ids.retain(|id| !etat.noeuds.contains_key(id));
-        let gardes: Vec<NodeId> = (etat.noeuds.keys().copied())
-            .filter(|id| self.noeud(etat, *id).is_some_and(|n| garder(&n)))
-            .collect();
-        if !gardes.is_empty() {
-            ids.extend(gardes);
-            ids.sort_unstable_by_key(|id| id.0);
-        }
-        ids
+        corriger(&etat, balayage(self.base), &candidats, &garder)
     }
 
     /// `brut` corrigé : moins ce que le store compte et que ce lecteur ne voit pas,
@@ -225,8 +283,47 @@ impl Lente<'_> {
     }
 }
 
+/// Relit une à une, dans un lot lu au store, les entités touchées.
+fn retoucher<K: std::hash::Hash + Eq + Copy, T, V>(
+    touches: &FxHashMap<K, T>,
+    ids: &[K],
+    lus: &mut [V],
+    relire: impl Fn(K) -> V,
+) {
+    for (id, lu) in ids.iter().zip(lus) {
+        if touches.contains_key(id) {
+            *lu = relire(*id);
+        }
+    }
+}
+
+fn corriger(
+    etat: &Etat,
+    mut ids: Vec<NodeId>,
+    candidats: &impl Fn(&Etat) -> Vec<NodeId>,
+    garder: &impl Fn(&Etat, NodeId) -> bool,
+) -> Vec<NodeId> {
+    let mut juges: FxHashSet<NodeId> = FxHashSet::default();
+    ids.retain(|id| {
+        !etat.noeuds.contains_key(id) || {
+            juges.insert(*id);
+            garder(etat, *id)
+        }
+    });
+    let rendus = ids.len();
+    for id in candidats(etat) {
+        if juges.insert(id) && garder(etat, id) {
+            ids.push(id);
+        }
+    }
+    if ids.len() > rendus {
+        ids.sort_unstable_by_key(|id| id.0);
+    }
+    ids
+}
+
 fn aucun_touche<'i, K: std::hash::Hash + Eq + 'i, T>(
-    touches: &HashMap<K, T>,
+    touches: &FxHashMap<K, T>,
     ids: impl IntoIterator<Item = &'i K>,
 ) -> bool {
     !ids.into_iter().any(|id| touches.contains_key(id))
@@ -295,12 +392,11 @@ impl GraphStore for Lente<'_> {
 
     fn get_node_property_batch(&self, ids: &[NodeId], key: &PropertyKey) -> Vec<Option<Value>> {
         let etat = self.base.attentes().lire();
-        if aucun_touche(&etat.noeuds, ids) {
-            return self.base.get_node_property_batch(ids, key);
-        }
-        (ids.iter())
-            .map(|id| self.propriete_noeud(&etat, *id, key))
-            .collect()
+        let mut lus = self.base.get_node_property_batch(ids, key);
+        retoucher(&etat.noeuds, ids, &mut lus, |id| {
+            self.propriete_noeud(&etat, id, key)
+        });
+        lus
     }
 
     fn get_node_property_at_epoch(
@@ -341,12 +437,11 @@ impl GraphStore for Lente<'_> {
         epoch: EpochId,
     ) -> Vec<Option<Value>> {
         let etat = self.base.attentes().lire();
-        if aucun_touche(&etat.noeuds, ids) {
-            return self.base.get_node_property_batch_at_epoch(ids, key, epoch);
-        }
-        (ids.iter())
-            .map(|id| self.get_node_property_at_epoch(*id, key, epoch))
-            .collect()
+        let mut lus = self.base.get_node_property_batch_at_epoch(ids, key, epoch);
+        retoucher(&etat.noeuds, ids, &mut lus, |id| {
+            self.get_node_property_at_epoch(id, key, epoch)
+        });
+        lus
     }
 
     fn get_node_property_batch_versioned(
@@ -357,26 +452,23 @@ impl GraphStore for Lente<'_> {
         transaction_id: TransactionId,
     ) -> Vec<Option<Value>> {
         let etat = self.base.attentes().lire();
-        if aucun_touche(&etat.noeuds, ids) {
-            return (self.base).get_node_property_batch_versioned(ids, key, epoch, transaction_id);
-        }
-        (ids.iter())
-            .map(|id| self.get_node_property_versioned(*id, key, epoch, transaction_id))
-            .collect()
+        let mut lus =
+            (self.base).get_node_property_batch_versioned(ids, key, epoch, transaction_id);
+        retoucher(&etat.noeuds, ids, &mut lus, |id| {
+            self.get_node_property_versioned(id, key, epoch, transaction_id)
+        });
+        lus
     }
 
     fn get_nodes_properties_batch(&self, ids: &[NodeId]) -> Vec<FxHashMap<PropertyKey, Value>> {
         let etat = self.base.attentes().lire();
-        if aucun_touche(&etat.noeuds, ids) {
-            return self.base.get_nodes_properties_batch(ids);
-        }
-        (ids.iter())
-            .map(|id| {
-                self.noeud(&etat, *id)
-                    .map(|n| n.properties.into_iter().collect())
-                    .unwrap_or_default()
-            })
-            .collect()
+        let mut lus = self.base.get_nodes_properties_batch(ids);
+        retoucher(&etat.noeuds, ids, &mut lus, |id| {
+            self.noeud(&etat, id)
+                .map(|n| n.properties.into_iter().collect())
+                .unwrap_or_default()
+        });
+        lus
     }
 
     fn get_nodes_properties_selective_batch(
@@ -385,16 +477,13 @@ impl GraphStore for Lente<'_> {
         keys: &[PropertyKey],
     ) -> Vec<FxHashMap<PropertyKey, Value>> {
         let etat = self.base.attentes().lire();
-        if aucun_touche(&etat.noeuds, ids) {
-            return self.base.get_nodes_properties_selective_batch(ids, keys);
-        }
-        (ids.iter())
-            .map(|id| {
-                (keys.iter())
-                    .filter_map(|k| Some((k.clone(), self.propriete_noeud(&etat, *id, k)?)))
-                    .collect()
-            })
-            .collect()
+        let mut lus = self.base.get_nodes_properties_selective_batch(ids, keys);
+        retoucher(&etat.noeuds, ids, &mut lus, |id| {
+            (keys.iter())
+                .filter_map(|k| Some((k.clone(), self.propriete_noeud(&etat, id, k)?)))
+                .collect()
+        });
+        lus
     }
 
     fn get_edges_properties_selective_batch(
@@ -403,16 +492,13 @@ impl GraphStore for Lente<'_> {
         keys: &[PropertyKey],
     ) -> Vec<FxHashMap<PropertyKey, Value>> {
         let etat = self.base.attentes().lire();
-        if aucun_touche(&etat.aretes, ids) {
-            return self.base.get_edges_properties_selective_batch(ids, keys);
-        }
-        (ids.iter())
-            .map(|id| {
-                (keys.iter())
-                    .filter_map(|k| Some((k.clone(), self.propriete_arete(&etat, *id, k)?)))
-                    .collect()
-            })
-            .collect()
+        let mut lus = self.base.get_edges_properties_selective_batch(ids, keys);
+        retoucher(&etat.aretes, ids, &mut lus, |id| {
+            (keys.iter())
+                .filter_map(|k| Some((k.clone(), self.propriete_arete(&etat, id, k)?)))
+                .collect()
+        });
+        lus
     }
 
     fn neighbors(&self, node: NodeId, direction: Direction) -> Vec<NodeId> {
@@ -476,11 +562,13 @@ impl GraphStore for Lente<'_> {
     }
 
     fn node_ids(&self) -> Vec<NodeId> {
-        self.balayer(GraphStore::node_ids, |_| true)
+        self.balayer(GraphStore::node_ids, structure, |e, id| self.vivant(e, id))
     }
 
     fn all_node_ids(&self) -> Vec<NodeId> {
-        self.balayer(GraphStore::all_node_ids, |_| true)
+        self.balayer(GraphStore::all_node_ids, structure, |e, id| {
+            self.vivant(e, id)
+        })
     }
 
     fn node_ids_capped(&self, max: usize) -> Vec<NodeId> {
@@ -496,18 +584,62 @@ impl GraphStore for Lente<'_> {
     fn nodes_by_label(&self, label: &str) -> Vec<NodeId> {
         self.balayer(
             |b| b.nodes_by_label(label),
-            |n| n.labels.iter().any(|l| l.as_str() == label),
+            |e| (e.index.reetiquetes(label).chain(e.index.supprimes(label))).collect(),
+            |e, id| self.porte(e, id, label),
         )
+    }
+
+    fn node_count_by_label(&self, label: &str) -> usize {
+        let _repos = self.base.attentes().repos();
+        let etat = self.base.attentes().lire();
+        let zones = (etat.index.noeuds.iter())
+            .filter(|id| self.base.node_has_label(**id, label) == Some(true))
+            .count();
+        let vus = (etat.index.noeuds.iter())
+            .filter(|id| self.porte(&etat, **id, label))
+            .count();
+        self.compter(self.base.node_count_by_label(label), zones, vus)
+    }
+
+    fn edge_count_by_type(&self, edge_type: &str) -> Option<usize> {
+        let _repos = self.base.attentes().repos();
+        let etat = self.base.attentes().lire();
+        let brut = self.base.edge_count_by_type(edge_type)?;
+        let zones = (etat.index.aretes.iter())
+            .filter(|id| self.base.edge_type(**id).is_some_and(|t| t == edge_type))
+            .count();
+        let vus = (etat.index.aretes.iter())
+            .filter(|id| (self.type_d_arete(&etat, **id)).is_some_and(|t| t == edge_type))
+            .count();
+        Some(self.compter(brut, zones, vus))
+    }
+
+    fn edge_counts_by_type(&self) -> Option<HashMap<String, usize>> {
+        let _repos = self.base.attentes().repos();
+        let etat = self.base.attentes().lire();
+        let mut comptes = self.base.edge_counts_by_type()?;
+        for id in &etat.index.aretes {
+            if let Some(vu) = self.type_d_arete(&etat, *id) {
+                *comptes.entry(vu.to_string()).or_default() += 1;
+            }
+        }
+        for t in (etat.index.aretes.iter()).filter_map(|id| self.base.edge_type(*id)) {
+            if let Some(c) = comptes.get_mut(t.as_str()) {
+                *c = c.saturating_sub(1);
+            }
+        }
+        comptes.retain(|_, c| *c > 0);
+        Some(comptes)
     }
 
     fn node_count(&self) -> usize {
         let _repos = self.base.attentes().repos();
         let etat = self.base.attentes().lire();
-        let zones = (etat.noeuds.keys())
-            .filter(|id| self.base.get_node(**id).is_some())
+        let zones = (etat.index.noeuds.iter())
+            .filter(|id| self.base.is_live_on_disk(**id))
             .count();
-        let vus = (etat.noeuds.keys())
-            .filter(|id| self.noeud(&etat, **id).is_some())
+        let vus = (etat.index.noeuds.iter())
+            .filter(|id| self.vivant(&etat, **id))
             .count();
         self.compter(self.base.node_count(), zones, vus)
     }
@@ -515,22 +647,17 @@ impl GraphStore for Lente<'_> {
     fn edge_count(&self) -> usize {
         let _repos = self.base.attentes().repos();
         let etat = self.base.attentes().lire();
-        let zones = (etat.aretes.keys())
-            .filter(|id| self.base.get_edge(**id).is_some())
+        let zones = (etat.index.aretes.iter())
+            .filter(|id| self.base.is_live_edge_on_disk(**id))
             .count();
-        let vus = (etat.aretes.keys())
-            .filter(|id| self.arete(&etat, **id).is_some())
+        let vus = (etat.index.aretes.iter())
+            .filter(|id| self.type_d_arete(&etat, **id).is_some())
             .count();
         self.compter(self.base.edge_count(), zones, vus)
     }
 
     fn edge_type(&self, id: EdgeId) -> Option<ArcStr> {
-        let etat = self.base.attentes().lire();
-        if etat.aretes.contains_key(&id) {
-            self.arete(&etat, id).map(|a| a.edge_type)
-        } else {
-            self.base.edge_type(id)
-        }
+        self.type_d_arete(&self.base.attentes().lire(), id)
     }
 
     fn get_node_labels(&self, id: NodeId) -> Option<Vec<ArcStr>> {
@@ -546,7 +673,7 @@ impl GraphStore for Lente<'_> {
     fn node_has_label(&self, id: NodeId, label: &str) -> Option<bool> {
         let etat = self.base.attentes().lire();
         if etat.noeuds.contains_key(&id) {
-            Some(self.noeud(&etat, id)?.labels.iter().any(|l| l == label))
+            self.vivant(&etat, id).then(|| self.porte(&etat, id, label))
         } else {
             self.base.node_has_label(id, label)
         }
@@ -561,12 +688,14 @@ impl GraphStore for Lente<'_> {
     }
 
     fn find_nodes_by_properties(&self, conditions: &[(&str, Value)]) -> Vec<NodeId> {
+        let cles = avec_cles(conditions);
         self.balayer(
             |b| match conditions {
                 [(cle, valeur)] => b.find_nodes_by_property(cle, valeur),
                 _ => b.find_nodes_by_properties(conditions),
             },
-            |n| satisfait(n, conditions),
+            |e| par_valeurs(e, &cles),
+            |e, id| self.satisfait(e, id, &cles),
         )
     }
 
@@ -575,9 +704,18 @@ impl GraphStore for Lente<'_> {
         label: &str,
         conditions: &[(&str, Value)],
     ) -> Vec<NodeId> {
+        let cles = avec_cles(conditions);
         self.balayer(
             |b| b.find_nodes_by_properties_for_label(label, conditions),
-            |n| n.labels.iter().any(|l| l.as_str() == label) && satisfait(n, conditions),
+            |e| {
+                let mut ids = par_valeurs(e, &cles);
+                ids.extend(e.index.reetiquetes(label));
+                if cles.is_empty() {
+                    ids.extend(e.index.supprimes(label));
+                }
+                ids
+            },
+            |e, id| self.porte(e, id, label) && self.satisfait(e, id, &cles),
         )
     }
 
@@ -589,11 +727,13 @@ impl GraphStore for Lente<'_> {
         min_inclusive: bool,
         max_inclusive: bool,
     ) -> Vec<NodeId> {
+        let cle = PropertyKey::new(property);
         self.balayer(
             |b| b.find_nodes_in_range(property, min, max, min_inclusive, max_inclusive),
-            |n| {
-                (n.properties.get(&PropertyKey::new(property))).is_some_and(|v| {
-                    crate::store::valeur_entre(v, min, max, min_inclusive, max_inclusive)
+            |e| e.index.par_cle(&cle),
+            |e, id| {
+                (self.propriete_noeud(e, id, &cle)).is_some_and(|v| {
+                    crate::store::valeur_entre(&v, min, max, min_inclusive, max_inclusive)
                 })
             },
         )
@@ -719,20 +859,42 @@ impl Lente<'_> {
     }
 }
 
-fn satisfait(noeud: &Node, conditions: &[(&str, Value)]) -> bool {
-    conditions.iter().all(|(cle, attendue)| {
-        (noeud.properties.get(&PropertyKey::new(*cle)))
-            .is_some_and(|v| crate::store::valeurs_egales_gql(v, attendue))
-    })
+fn avec_cles<'c>(conditions: &'c [(&str, Value)]) -> Vec<(PropertyKey, &'c Value)> {
+    (conditions.iter())
+        .map(|(cle, valeur)| (PropertyKey::new(*cle), valeur))
+        .collect()
+}
+
+/// Un nœud qui satisfait toutes les conditions et que le store ne rend pas en a au
+/// moins une dont la valeur est en attente : il est rangé sous sa valeur d'avant.
+fn par_valeurs(etat: &Etat, conditions: &[(PropertyKey, &Value)]) -> Vec<NodeId> {
+    if conditions.is_empty() {
+        return structure(etat);
+    }
+    (conditions.iter())
+        .flat_map(|(cle, valeur)| etat.index.par_valeur(cle, valeur))
+        .collect()
+}
+
+fn structure(etat: &Etat) -> Vec<NodeId> {
+    etat.index.noeuds.iter().copied().collect()
 }
 
 impl GraphStore for VueValidee {
     fn get_node(&self, id: NodeId) -> Option<Node> {
-        self.lire(|b| GraphStore::get_node(b, id), |v| v.get_node(id))
+        self.lire(
+            NOEUDS | PROPS_NOEUDS,
+            |b| GraphStore::get_node(b, id),
+            |v| v.get_node(id),
+        )
     }
 
     fn get_edge(&self, id: EdgeId) -> Option<Edge> {
-        self.lire(|b| GraphStore::get_edge(b, id), |v| v.get_edge(id))
+        self.lire(
+            ARETES | PROPS_ARETES,
+            |b| GraphStore::get_edge(b, id),
+            |v| v.get_edge(id),
+        )
     }
 
     fn get_node_versioned(
@@ -742,6 +904,7 @@ impl GraphStore for VueValidee {
         transaction_id: TransactionId,
     ) -> Option<Node> {
         self.lire(
+            NOEUDS | PROPS_NOEUDS,
             |b| GraphStore::get_node_versioned(b, id, epoch, transaction_id),
             |v| v.get_node_versioned(id, epoch, transaction_id),
         )
@@ -754,6 +917,7 @@ impl GraphStore for VueValidee {
         transaction_id: TransactionId,
     ) -> Option<Edge> {
         self.lire(
+            ARETES | PROPS_ARETES,
             |b| GraphStore::get_edge_versioned(b, id, epoch, transaction_id),
             |v| v.get_edge_versioned(id, epoch, transaction_id),
         )
@@ -761,6 +925,7 @@ impl GraphStore for VueValidee {
 
     fn get_node_at_epoch(&self, id: NodeId, epoch: EpochId) -> Option<Node> {
         self.lire(
+            NOEUDS | PROPS_NOEUDS,
             |b| GraphStore::get_node_at_epoch(b, id, epoch),
             |v| v.get_node_at_epoch(id, epoch),
         )
@@ -768,6 +933,7 @@ impl GraphStore for VueValidee {
 
     fn get_edge_at_epoch(&self, id: EdgeId, epoch: EpochId) -> Option<Edge> {
         self.lire(
+            ARETES | PROPS_ARETES,
             |b| GraphStore::get_edge_at_epoch(b, id, epoch),
             |v| v.get_edge_at_epoch(id, epoch),
         )
@@ -775,6 +941,7 @@ impl GraphStore for VueValidee {
 
     fn get_node_property(&self, id: NodeId, key: &PropertyKey) -> Option<Value> {
         self.lire(
+            NOEUDS | PROPS_NOEUDS,
             |b| GraphStore::get_node_property(b, id, key),
             |v| v.get_node_property(id, key),
         )
@@ -782,6 +949,7 @@ impl GraphStore for VueValidee {
 
     fn get_edge_property(&self, id: EdgeId, key: &PropertyKey) -> Option<Value> {
         self.lire(
+            ARETES | PROPS_ARETES,
             |b| GraphStore::get_edge_property(b, id, key),
             |v| v.get_edge_property(id, key),
         )
@@ -789,6 +957,7 @@ impl GraphStore for VueValidee {
 
     fn get_node_property_batch(&self, ids: &[NodeId], key: &PropertyKey) -> Vec<Option<Value>> {
         self.lire(
+            NOEUDS | PROPS_NOEUDS,
             |b| GraphStore::get_node_property_batch(b, ids, key),
             |v| v.get_node_property_batch(ids, key),
         )
@@ -801,6 +970,7 @@ impl GraphStore for VueValidee {
         epoch: EpochId,
     ) -> Option<Value> {
         self.lire(
+            NOEUDS | PROPS_NOEUDS,
             |b| GraphStore::get_node_property_at_epoch(b, id, key, epoch),
             |v| v.get_node_property_at_epoch(id, key, epoch),
         )
@@ -814,6 +984,7 @@ impl GraphStore for VueValidee {
         transaction_id: TransactionId,
     ) -> Option<Value> {
         self.lire(
+            NOEUDS | PROPS_NOEUDS,
             |b| GraphStore::get_node_property_versioned(b, id, key, epoch, transaction_id),
             |v| v.get_node_property_versioned(id, key, epoch, transaction_id),
         )
@@ -826,6 +997,7 @@ impl GraphStore for VueValidee {
         epoch: EpochId,
     ) -> Vec<Option<Value>> {
         self.lire(
+            NOEUDS | PROPS_NOEUDS,
             |b| GraphStore::get_node_property_batch_at_epoch(b, ids, key, epoch),
             |v| v.get_node_property_batch_at_epoch(ids, key, epoch),
         )
@@ -839,6 +1011,7 @@ impl GraphStore for VueValidee {
         transaction_id: TransactionId,
     ) -> Vec<Option<Value>> {
         self.lire(
+            NOEUDS | PROPS_NOEUDS,
             |b| GraphStore::get_node_property_batch_versioned(b, ids, key, epoch, transaction_id),
             |v| v.get_node_property_batch_versioned(ids, key, epoch, transaction_id),
         )
@@ -846,6 +1019,7 @@ impl GraphStore for VueValidee {
 
     fn get_nodes_properties_batch(&self, ids: &[NodeId]) -> Vec<FxHashMap<PropertyKey, Value>> {
         self.lire(
+            NOEUDS | PROPS_NOEUDS,
             |b| GraphStore::get_nodes_properties_batch(b, ids),
             |v| v.get_nodes_properties_batch(ids),
         )
@@ -857,6 +1031,7 @@ impl GraphStore for VueValidee {
         keys: &[PropertyKey],
     ) -> Vec<FxHashMap<PropertyKey, Value>> {
         self.lire(
+            NOEUDS | PROPS_NOEUDS,
             |b| GraphStore::get_nodes_properties_selective_batch(b, ids, keys),
             |v| v.get_nodes_properties_selective_batch(ids, keys),
         )
@@ -868,6 +1043,7 @@ impl GraphStore for VueValidee {
         keys: &[PropertyKey],
     ) -> Vec<FxHashMap<PropertyKey, Value>> {
         self.lire(
+            ARETES | PROPS_ARETES,
             |b| GraphStore::get_edges_properties_selective_batch(b, ids, keys),
             |v| v.get_edges_properties_selective_batch(ids, keys),
         )
@@ -875,6 +1051,7 @@ impl GraphStore for VueValidee {
 
     fn neighbors(&self, node: NodeId, direction: Direction) -> Vec<NodeId> {
         self.lire(
+            NOEUDS | ARETES,
             |b| GraphStore::neighbors(b, node, direction),
             |v| v.neighbors(node, direction),
         )
@@ -882,21 +1059,31 @@ impl GraphStore for VueValidee {
 
     fn edges_from(&self, node: NodeId, direction: Direction) -> Vec<(NodeId, EdgeId)> {
         self.lire(
+            NOEUDS | ARETES,
             |b| GraphStore::edges_from(b, node, direction),
             |v| v.edges_from(node, direction),
         )
     }
 
     fn out_degree(&self, node: NodeId) -> usize {
-        self.lire(|b| GraphStore::out_degree(b, node), |v| v.out_degree(node))
+        self.lire(
+            NOEUDS | ARETES,
+            |b| GraphStore::out_degree(b, node),
+            |v| v.out_degree(node),
+        )
     }
 
     fn in_degree(&self, node: NodeId) -> usize {
-        self.lire(|b| GraphStore::in_degree(b, node), |v| v.in_degree(node))
+        self.lire(
+            NOEUDS | ARETES,
+            |b| GraphStore::in_degree(b, node),
+            |v| v.in_degree(node),
+        )
     }
 
     fn out_degree_by_type(&self, node: NodeId, edge_type: Option<&str>) -> usize {
         self.lire(
+            NOEUDS | ARETES,
             |b| GraphStore::out_degree_by_type(b, node, edge_type),
             |v| v.out_degree_by_type(node, edge_type),
         )
@@ -904,6 +1091,7 @@ impl GraphStore for VueValidee {
 
     fn in_degree_by_type(&self, node: NodeId, edge_type: Option<&str>) -> usize {
         self.lire(
+            NOEUDS | ARETES,
             |b| GraphStore::in_degree_by_type(b, node, edge_type),
             |v| v.in_degree_by_type(node, edge_type),
         )
@@ -915,6 +1103,7 @@ impl GraphStore for VueValidee {
 
     fn typed_degree_reliable(&self, edge_type: &str) -> bool {
         self.lire(
+            ARETES,
             |b| GraphStore::typed_degree_reliable(b, edge_type),
             |v| v.typed_degree_reliable(edge_type),
         )
@@ -922,6 +1111,7 @@ impl GraphStore for VueValidee {
 
     fn edge_target_labels(&self, edge_type: &str) -> std::collections::HashSet<String> {
         self.lire(
+            NOEUDS | ARETES,
             |b| GraphStore::edge_target_labels(b, edge_type),
             |v| v.edge_target_labels(edge_type),
         )
@@ -929,6 +1119,7 @@ impl GraphStore for VueValidee {
 
     fn edge_source_labels(&self, edge_type: &str) -> std::collections::HashSet<String> {
         self.lire(
+            NOEUDS | ARETES,
             |b| GraphStore::edge_source_labels(b, edge_type),
             |v| v.edge_source_labels(edge_type),
         )
@@ -943,28 +1134,30 @@ impl GraphStore for VueValidee {
     }
 
     fn node_ids(&self) -> Vec<NodeId> {
-        self.lire(GraphStore::node_ids, |v| v.node_ids())
+        self.lire(NOEUDS, GraphStore::node_ids, |v| v.node_ids())
     }
 
     fn all_node_ids(&self) -> Vec<NodeId> {
-        self.lire(GraphStore::all_node_ids, |v| v.all_node_ids())
+        self.lire(NOEUDS, GraphStore::all_node_ids, |v| v.all_node_ids())
     }
 
     fn node_ids_capped(&self, max: usize) -> Vec<NodeId> {
         self.lire(
+            NOEUDS,
             |b| GraphStore::node_ids_capped(b, max),
             |v| v.node_ids_capped(max),
         )
     }
 
     fn scan_visibility_is_trivial(&self) -> bool {
-        self.lire(GraphStore::scan_visibility_is_trivial, |v| {
+        self.lire(NOEUDS, GraphStore::scan_visibility_is_trivial, |v| {
             v.scan_visibility_is_trivial()
         })
     }
 
     fn nodes_by_label(&self, label: &str) -> Vec<NodeId> {
         self.lire(
+            NOEUDS,
             |b| GraphStore::nodes_by_label(b, label),
             |v| v.nodes_by_label(label),
         )
@@ -972,28 +1165,34 @@ impl GraphStore for VueValidee {
 
     fn nodes_by_label_capped(&self, label: &str, max: usize) -> Vec<NodeId> {
         self.lire(
+            NOEUDS,
             |b| GraphStore::nodes_by_label_capped(b, label, max),
             |v| v.nodes_by_label_capped(label, max),
         )
     }
 
     fn node_count(&self) -> usize {
-        self.lire(GraphStore::node_count, |v| v.node_count())
+        self.lire(NOEUDS, GraphStore::node_count, |v| v.node_count())
     }
 
     fn node_count_by_label(&self, label: &str) -> usize {
         self.lire(
+            NOEUDS,
             |b| GraphStore::node_count_by_label(b, label),
             |v| v.node_count_by_label(label),
         )
     }
 
     fn edge_count(&self) -> usize {
-        self.lire(GraphStore::edge_count, |v| v.edge_count())
+        self.lire(ARETES, GraphStore::edge_count, |v| v.edge_count())
     }
 
     fn edge_type(&self, id: EdgeId) -> Option<ArcStr> {
-        self.lire(|b| GraphStore::edge_type(b, id), |v| v.edge_type(id))
+        self.lire(
+            ARETES,
+            |b| GraphStore::edge_type(b, id),
+            |v| v.edge_type(id),
+        )
     }
 
     fn edge_type_versioned(
@@ -1003,6 +1202,7 @@ impl GraphStore for VueValidee {
         transaction_id: TransactionId,
     ) -> Option<ArcStr> {
         self.lire(
+            ARETES,
             |b| GraphStore::edge_type_versioned(b, id, epoch, transaction_id),
             |v| v.edge_type_versioned(id, epoch, transaction_id),
         )
@@ -1030,6 +1230,7 @@ impl GraphStore for VueValidee {
 
     fn get_node_labels(&self, id: NodeId) -> Option<Vec<ArcStr>> {
         self.lire(
+            NOEUDS,
             |b| GraphStore::get_node_labels(b, id),
             |v| v.get_node_labels(id),
         )
@@ -1037,6 +1238,7 @@ impl GraphStore for VueValidee {
 
     fn node_has_label(&self, id: NodeId, label: &str) -> Option<bool> {
         self.lire(
+            NOEUDS,
             |b| GraphStore::node_has_label(b, id, label),
             |v| v.node_has_label(id, label),
         )
@@ -1044,6 +1246,7 @@ impl GraphStore for VueValidee {
 
     fn node_has_any_label(&self, id: NodeId, labels: &[&str]) -> Option<bool> {
         self.lire(
+            NOEUDS,
             |b| GraphStore::node_has_any_label(b, id, labels),
             |v| v.node_has_any_label(id, labels),
         )
@@ -1051,6 +1254,7 @@ impl GraphStore for VueValidee {
 
     fn find_nodes_by_property(&self, property: &str, value: &Value) -> Vec<NodeId> {
         self.lire(
+            NOEUDS | PROPS_NOEUDS,
             |b| GraphStore::find_nodes_by_property(b, property, value),
             |v| v.find_nodes_by_property(property, value),
         )
@@ -1058,6 +1262,7 @@ impl GraphStore for VueValidee {
 
     fn find_nodes_by_properties(&self, conditions: &[(&str, Value)]) -> Vec<NodeId> {
         self.lire(
+            NOEUDS | PROPS_NOEUDS,
             |b| GraphStore::find_nodes_by_properties(b, conditions),
             |v| v.find_nodes_by_properties(conditions),
         )
@@ -1069,13 +1274,15 @@ impl GraphStore for VueValidee {
         conditions: &[(&str, Value)],
     ) -> Vec<NodeId> {
         self.lire(
+            NOEUDS | PROPS_NOEUDS,
             |b| GraphStore::find_nodes_by_properties_for_label(b, label, conditions),
             |v| v.find_nodes_by_properties_for_label(label, conditions),
         )
     }
 
     fn find_nodes_with_property(&self, property: &str) -> Option<Vec<NodeId>> {
-        self.lire(
+        self.lire_cle(
+            property,
             |b| GraphStore::find_nodes_with_property(b, property),
             |v| v.find_nodes_with_property(property),
         )
@@ -1087,7 +1294,8 @@ impl GraphStore for VueValidee {
         key: &PropertyKey,
         predicats: &[PredicatTexte<'_>],
     ) -> Option<Vec<Vec<Option<bool>>>> {
-        self.lire(
+        self.lire_cle(
+            key.as_str(),
             |b| GraphStore::verdicts_texte_batch(b, ids, key, predicats),
             |v| v.verdicts_texte_batch(ids, key, predicats),
         )
@@ -1098,7 +1306,8 @@ impl GraphStore for VueValidee {
     }
 
     fn combien_par_index(&self, property: &str, value: &Value) -> Option<u64> {
-        self.lire(
+        self.lire_cle(
+            property,
             |b| GraphStore::combien_par_index(b, property, value),
             |v| v.combien_par_index(property, value),
         )
@@ -1109,7 +1318,8 @@ impl GraphStore for VueValidee {
         key: &PropertyKey,
         predicat: &PredicatTexte<'_>,
     ) -> Option<Vec<NodeId>> {
-        self.lire(
+        self.lire_cle(
+            key.as_str(),
             |b| GraphStore::noeuds_par_predicat_texte(b, key, predicat),
             |v| v.noeuds_par_predicat_texte(key, predicat),
         )
@@ -1131,7 +1341,8 @@ impl GraphStore for VueValidee {
         min_inclusive: bool,
         max_inclusive: bool,
     ) -> Vec<NodeId> {
-        self.lire(
+        self.lire_cle(
+            property,
             |b| {
                 GraphStore::find_nodes_in_range(b, property, min, max, min_inclusive, max_inclusive)
             },
@@ -1140,42 +1351,48 @@ impl GraphStore for VueValidee {
     }
 
     fn find_nodes_by_property_contains(&self, property: &str, needle: &str) -> Option<Vec<NodeId>> {
-        self.lire(
+        self.lire_cle(
+            property,
             |b| GraphStore::find_nodes_by_property_contains(b, property, needle),
             |v| v.find_nodes_by_property_contains(property, needle),
         )
     }
 
     fn min_par_index(&self, property: &str) -> Option<Value> {
-        self.lire(
+        self.lire_cle(
+            property,
             |b| GraphStore::min_par_index(b, property),
             |v| v.min_par_index(property),
         )
     }
 
     fn max_par_index(&self, property: &str) -> Option<Value> {
-        self.lire(
+        self.lire_cle(
+            property,
             |b| GraphStore::max_par_index(b, property),
             |v| v.max_par_index(property),
         )
     }
 
     fn premiers_k_ordonnes(&self, property: &str, k: usize) -> Option<Vec<NodeId>> {
-        self.lire(
+        self.lire_cle(
+            property,
             |b| GraphStore::premiers_k_ordonnes(b, property, k),
             |v| v.premiers_k_ordonnes(property, k),
         )
     }
 
     fn derniers_k_ordonnes(&self, property: &str, k: usize) -> Option<Vec<NodeId>> {
-        self.lire(
+        self.lire_cle(
+            property,
             |b| GraphStore::derniers_k_ordonnes(b, property, k),
             |v| v.derniers_k_ordonnes(property, k),
         )
     }
 
     fn nb_valeurs_ordonnees(&self, property: &str) -> Option<usize> {
-        self.lire(
+        self.lire_cle(
+            property,
             |b| GraphStore::nb_valeurs_ordonnees(b, property),
             |v| v.nb_valeurs_ordonnees(property),
         )
@@ -1189,7 +1406,8 @@ impl GraphStore for VueValidee {
         limit: usize,
         max_scan: usize,
     ) -> Vec<NodeId> {
-        self.lire(
+        self.lire_cle(
+            property,
             |b| {
                 GraphStore::find_nodes_by_label_property_contains_bounded(
                     b, label, property, substring, limit, max_scan,
@@ -1209,7 +1427,8 @@ impl GraphStore for VueValidee {
         op: CompareOp,
         value: &Value,
     ) -> bool {
-        self.lire(
+        self.lire_cle(
+            property.as_str(),
             |b| GraphStore::node_property_might_match(b, property, op, value),
             |v| v.node_property_might_match(property, op, value),
         )
@@ -1222,6 +1441,7 @@ impl GraphStore for VueValidee {
         value: &Value,
     ) -> bool {
         self.lire(
+            ARETES | PROPS_ARETES,
             |b| GraphStore::edge_property_might_match(b, property, op, value),
             |v| v.edge_property_might_match(property, op, value),
         )
@@ -1256,34 +1476,39 @@ impl GraphStore for VueValidee {
     }
 
     fn edge_counts_by_type(&self) -> Option<std::collections::HashMap<String, usize>> {
-        self.lire(GraphStore::edge_counts_by_type, |v| v.edge_counts_by_type())
+        self.lire(ARETES, GraphStore::edge_counts_by_type, |v| {
+            v.edge_counts_by_type()
+        })
     }
 
     fn edge_count_by_type(&self, edge_type: &str) -> Option<usize> {
         self.lire(
+            ARETES,
             |b| GraphStore::edge_count_by_type(b, edge_type),
             |v| v.edge_count_by_type(edge_type),
         )
     }
 
     fn walked_edge_counts_by_type(&self) -> Option<std::collections::HashMap<String, usize>> {
-        self.lire(GraphStore::walked_edge_counts_by_type, |v| {
+        self.lire(ARETES, GraphStore::walked_edge_counts_by_type, |v| {
             v.walked_edge_counts_by_type()
         })
     }
 
     fn node_counts_by_first_label(&self) -> Option<Vec<(Option<String>, usize)>> {
-        self.lire(GraphStore::node_counts_by_first_label, |v| {
+        self.lire(NOEUDS, GraphStore::node_counts_by_first_label, |v| {
             v.node_counts_by_first_label()
         })
     }
 
     fn nb_types_distincts(&self) -> Option<usize> {
-        self.lire(GraphStore::nb_types_distincts, |v| v.nb_types_distincts())
+        self.lire(ARETES, GraphStore::nb_types_distincts, |v| {
+            v.nb_types_distincts()
+        })
     }
 
     fn nb_premiers_labels_distincts(&self) -> Option<usize> {
-        self.lire(GraphStore::nb_premiers_labels_distincts, |v| {
+        self.lire(NOEUDS, GraphStore::nb_premiers_labels_distincts, |v| {
             v.nb_premiers_labels_distincts()
         })
     }
@@ -1293,13 +1518,14 @@ impl GraphStore for VueValidee {
     }
 
     fn index_ord_valeur_couvre_courant(&self) -> bool {
-        self.lire(GraphStore::index_ord_valeur_couvre_courant, |v| {
+        self.lire(TOUT, GraphStore::index_ord_valeur_couvre_courant, |v| {
             v.index_ord_valeur_couvre_courant()
         })
     }
 
     fn is_node_visible_at_epoch(&self, id: NodeId, epoch: EpochId) -> bool {
         self.lire(
+            NOEUDS,
             |b| GraphStore::is_node_visible_at_epoch(b, id, epoch),
             |v| v.is_node_visible_at_epoch(id, epoch),
         )
@@ -1312,6 +1538,7 @@ impl GraphStore for VueValidee {
         transaction_id: TransactionId,
     ) -> bool {
         self.lire(
+            NOEUDS,
             |b| GraphStore::is_node_visible_versioned(b, id, epoch, transaction_id),
             |v| v.is_node_visible_versioned(id, epoch, transaction_id),
         )
@@ -1319,6 +1546,7 @@ impl GraphStore for VueValidee {
 
     fn is_edge_visible_at_epoch(&self, id: EdgeId, epoch: EpochId) -> bool {
         self.lire(
+            ARETES,
             |b| GraphStore::is_edge_visible_at_epoch(b, id, epoch),
             |v| v.is_edge_visible_at_epoch(id, epoch),
         )
@@ -1331,6 +1559,7 @@ impl GraphStore for VueValidee {
         transaction_id: TransactionId,
     ) -> bool {
         self.lire(
+            ARETES,
             |b| GraphStore::is_edge_visible_versioned(b, id, epoch, transaction_id),
             |v| v.is_edge_visible_versioned(id, epoch, transaction_id),
         )
@@ -1338,6 +1567,7 @@ impl GraphStore for VueValidee {
 
     fn filter_visible_node_ids(&self, ids: &[NodeId], epoch: EpochId) -> Vec<NodeId> {
         self.lire(
+            NOEUDS,
             |b| GraphStore::filter_visible_node_ids(b, ids, epoch),
             |v| v.filter_visible_node_ids(ids, epoch),
         )
@@ -1350,6 +1580,7 @@ impl GraphStore for VueValidee {
         transaction_id: TransactionId,
     ) -> Vec<NodeId> {
         self.lire(
+            NOEUDS,
             |b| GraphStore::filter_visible_node_ids_versioned(b, ids, epoch, transaction_id),
             |v| v.filter_visible_node_ids_versioned(ids, epoch, transaction_id),
         )
@@ -1372,8 +1603,27 @@ impl GraphStoreMut for VueValidee {
 
     fn attente_d_autrui(&self) -> Option<&dyn GraphStore> {
         (self.base.attentes())
-            .etrangeres(self.lecteur.load(Ordering::Acquire))
+            .etrangeres(self.lecteur.load(Ordering::Acquire), TOUT)
             .then_some(&*self.base as &dyn GraphStore)
+    }
+
+    fn bout_perdu(&self, id: NodeId) -> bool {
+        if self.base.is_live_on_disk(id) {
+            return false;
+        }
+        let lecteur = self.lecteur.load(Ordering::Acquire);
+        let etat = self.base.attentes().lire();
+        // Supprimé par la transaction de cette session : c'est son affaire.
+        !(etat.noeuds.get(&id))
+            .is_some_and(|t| t.creee_par == Some(lecteur) || t.suppression.porte(lecteur))
+    }
+
+    fn encore_relie(&self, id: NodeId) -> bool {
+        let mut relie = false;
+        let mut voir = |arete| relie |= self.base.is_live_edge_on_disk(arete);
+        self.base.walk_outgoing_chain(id, |_, arete| voir(arete));
+        self.base.walk_incoming_chain(id, |_, arete| voir(arete));
+        relie
     }
 
     fn edge_created_by_other_transaction(&self, id: EdgeId, tx: TransactionId) -> bool {

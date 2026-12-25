@@ -14,18 +14,37 @@
 //! les zones. Un lecteur lit les zones PUIS regarde si une autre transaction a
 //! inscrit quelque chose : s'il a pu voir une écriture, il voit son inscription.
 //!
+//! ## Ne payer que ce qui est touché
+//!
+//! Une lecture ne se corrige que si une autre transaction a touché au DOMAINE
+//! qu'elle lit : un `SET` en attente ne change ni un compte ni un parcours. Et une
+//! recherche ne rejuge que les nœuds dont l'état d'avant peut répondre ([`Index`]) :
+//! une clé reste une lecture ponctuelle à côté d'un import de 100 000 nœuds.
+//!
 //! ## Verrous
 //!
 //! Les inscriptions se font au tout début des mutateurs versionnés, sans aucun autre
 //! verrou du store tenu. Un lecteur peut donc tenir ce registre en lecture pendant
 //! qu'il lit le store.
 
-use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use obrain_common::types::{EdgeId, NodeId, PropertyKey, Value};
+use obrain_common::utils::hash::{FxHashMap, FxHashSet};
 use obrain_core::graph::lpg::{Edge, Node};
 use parking_lot::{RwLock, RwLockReadGuard};
+
+use crate::store::{IndexValueKey, cle_de_rangement, index_value_key};
+
+/// Nœuds créés, supprimés ou réétiquetés.
+pub(crate) const NOEUDS: u8 = 1;
+/// Arêtes créées ou supprimées.
+pub(crate) const ARETES: u8 = 1 << 1;
+/// Propriétés de nœuds.
+pub(crate) const PROPS_NOEUDS: u8 = 1 << 2;
+/// Propriétés d'arêtes.
+pub(crate) const PROPS_ARETES: u8 = 1 << 3;
+pub(crate) const TOUT: u8 = NOEUDS | ARETES | PROPS_NOEUDS | PROPS_ARETES;
 
 /// Les états d'avant d'UNE donnée, dans l'ordre où des transactions l'ont écrite.
 /// La valeur écrite par la transaction de rang `i` est l'état d'avant de rang
@@ -40,7 +59,7 @@ impl<T> Default for Pile<T> {
 }
 
 impl<T: Clone> Pile<T> {
-    fn porte(&self, tx: u64) -> bool {
+    pub(crate) fn porte(&self, tx: u64) -> bool {
         self.0.iter().any(|(t, _)| *t == tx)
     }
 
@@ -90,7 +109,7 @@ impl<T: Clone> Pile<T> {
 pub(crate) struct Touchee<E> {
     /// Transaction qui l'a créée.
     pub(crate) creee_par: Option<u64>,
-    pub(crate) proprietes: HashMap<PropertyKey, Pile<Option<Value>>>,
+    pub(crate) proprietes: FxHashMap<PropertyKey, Pile<Option<Value>>>,
     pub(crate) etiquettes: Pile<Vec<arcstr::ArcStr>>,
     pub(crate) suppression: Pile<Option<E>>,
 }
@@ -99,7 +118,7 @@ impl<E> Default for Touchee<E> {
     fn default() -> Self {
         Self {
             creee_par: None,
-            proprietes: HashMap::new(),
+            proprietes: FxHashMap::default(),
             etiquettes: Pile::default(),
             suppression: Pile::default(),
         }
@@ -114,6 +133,11 @@ impl<E: Clone> Touchee<E> {
             && self.suppression.0.is_empty()
     }
 
+    /// Créée, supprimée ou réétiquetée ?
+    fn structure(&self) -> bool {
+        self.creee_par.is_some() || !self.etiquettes.0.is_empty() || !self.suppression.0.is_empty()
+    }
+
     /// Existe-t-elle pour `lecteur` ? `None` : comme dans les zones.
     pub(crate) fn existe(&self, lecteur: u64) -> Option<bool> {
         if self.creee_par.is_some_and(|tx| tx != lecteur) {
@@ -123,20 +147,169 @@ impl<E: Clone> Touchee<E> {
     }
 }
 
+/// Où chercher un nœud que les zones ne rendent plus pour ce qu'il était. Un
+/// sur-ensemble : chaque candidat est rejugé.
+#[derive(Debug, Default)]
+pub(crate) struct Index {
+    /// Par propriété, puis par valeur d'avant (`None` : elle était absente). Les
+    /// propriétés des nœuds supprimés y sont toutes.
+    cles: FxHashMap<PropertyKey, FxHashMap<Option<IndexValueKey>, FxHashSet<NodeId>>>,
+    /// Par étiquette d'avant, les nœuds réétiquetés.
+    reetiquetes: FxHashMap<arcstr::ArcStr, FxHashSet<NodeId>>,
+    /// Par étiquette d'avant, les nœuds supprimés.
+    supprimes: FxHashMap<arcstr::ArcStr, FxHashSet<NodeId>>,
+    /// Nœuds créés, supprimés ou réétiquetés.
+    pub(crate) noeuds: FxHashSet<NodeId>,
+    /// Arêtes créées ou supprimées.
+    pub(crate) aretes: FxHashSet<EdgeId>,
+}
+
+fn retirer_de<K: std::hash::Hash + Eq, T: std::hash::Hash + Eq>(
+    carte: &mut FxHashMap<K, FxHashSet<T>>,
+    cle: &K,
+    id: &T,
+) {
+    if let Some(ids) = carte.get_mut(cle) {
+        ids.remove(id);
+        if ids.is_empty() {
+            carte.remove(cle);
+        }
+    }
+}
+
+impl Index {
+    fn ajouter_valeur(&mut self, cle: &PropertyKey, avant: Option<&Value>, id: NodeId) {
+        let rang = avant.map(cle_de_rangement);
+        if let Some(valeurs) = self.cles.get_mut(cle) {
+            valeurs.entry(rang).or_default().insert(id);
+        } else {
+            let valeurs = self.cles.entry(cle.clone()).or_default();
+            valeurs.entry(rang).or_default().insert(id);
+        }
+    }
+
+    fn retirer_valeur(&mut self, cle: &PropertyKey, avant: Option<&Value>, id: NodeId) {
+        if let Some(valeurs) = self.cles.get_mut(cle) {
+            retirer_de(valeurs, &avant.map(cle_de_rangement), &id);
+            if valeurs.is_empty() {
+                self.cles.remove(cle);
+            }
+        }
+    }
+
+    fn ajouter_etiquettes(&mut self, avant: &[arcstr::ArcStr], id: NodeId) {
+        for l in avant {
+            self.reetiquetes.entry(l.clone()).or_default().insert(id);
+        }
+    }
+
+    fn ajouter_supprime(&mut self, avant: &Node) {
+        for (cle, v) in avant.properties.iter() {
+            self.ajouter_valeur(cle, Some(v), avant.id);
+        }
+        for l in &avant.labels {
+            (self.supprimes.entry(l.clone()).or_default()).insert(avant.id);
+        }
+    }
+
+    /// Tout ce que `t` dit de `id`.
+    fn ajouter(&mut self, id: NodeId, t: &Touchee<Node>) {
+        for (cle, pile) in &t.proprietes {
+            for (_, avant) in &pile.0 {
+                self.ajouter_valeur(cle, avant.as_ref(), id);
+            }
+        }
+        for (_, avant) in &t.etiquettes.0 {
+            self.ajouter_etiquettes(avant, id);
+        }
+        for avant in t.suppression.0.iter().filter_map(|(_, a)| a.as_ref()) {
+            self.ajouter_supprime(avant);
+        }
+        if t.structure() {
+            self.noeuds.insert(id);
+        }
+    }
+
+    fn retirer(&mut self, id: NodeId, t: &Touchee<Node>) {
+        for (cle, pile) in &t.proprietes {
+            for (_, avant) in &pile.0 {
+                self.retirer_valeur(cle, avant.as_ref(), id);
+            }
+        }
+        for l in t.etiquettes.0.iter().flat_map(|(_, avant)| avant) {
+            retirer_de(&mut self.reetiquetes, l, &id);
+        }
+        for avant in t.suppression.0.iter().filter_map(|(_, a)| a.as_ref()) {
+            for (cle, v) in avant.properties.iter() {
+                self.retirer_valeur(cle, Some(v), id);
+            }
+            for l in &avant.labels {
+                retirer_de(&mut self.supprimes, l, &id);
+            }
+        }
+        self.noeuds.remove(&id);
+    }
+
+    /// La propriété `cle` d'un nœud est-elle en attente quelque part ?
+    pub(crate) fn touche(&self, cle: &PropertyKey) -> bool {
+        self.cles.contains_key(cle)
+    }
+
+    /// Les nœuds qui ont pu porter `cle` = `valeur`.
+    pub(crate) fn par_valeur(&self, cle: &PropertyKey, valeur: &Value) -> Vec<NodeId> {
+        let Some(valeurs) = self.cles.get(cle) else {
+            return Vec::new();
+        };
+        match index_value_key(valeur) {
+            Some(rang) => [Some(rang), Some(IndexValueKey::Autre)]
+                .iter()
+                .filter_map(|r| valeurs.get(r))
+                .flatten()
+                .copied()
+                .collect(),
+            None => self.par_cle(cle),
+        }
+    }
+
+    /// Les nœuds dont `cle` est en attente, supprimés compris.
+    pub(crate) fn par_cle(&self, cle: &PropertyKey) -> Vec<NodeId> {
+        (self.cles.get(cle).into_iter())
+            .flat_map(FxHashMap::values)
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    pub(crate) fn reetiquetes(&self, etiquette: &str) -> impl Iterator<Item = NodeId> + '_ {
+        self.reetiquetes
+            .get(etiquette)
+            .into_iter()
+            .flatten()
+            .copied()
+    }
+
+    pub(crate) fn supprimes(&self, etiquette: &str) -> impl Iterator<Item = NodeId> + '_ {
+        self.supprimes.get(etiquette).into_iter().flatten().copied()
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Etat {
-    pub(crate) noeuds: HashMap<NodeId, Touchee<Node>>,
-    pub(crate) aretes: HashMap<EdgeId, Touchee<Edge>>,
+    pub(crate) noeuds: FxHashMap<NodeId, Touchee<Node>>,
+    pub(crate) aretes: FxHashMap<EdgeId, Touchee<Edge>>,
     /// Arêtes supprimées en attente, par extrémité : elles ne sont plus dans les
     /// listes d'adjacence.
-    pub(crate) coupees: HashMap<NodeId, Vec<EdgeId>>,
-    par_tx: HashMap<u64, Entites>,
+    pub(crate) coupees: FxHashMap<NodeId, FxHashSet<EdgeId>>,
+    pub(crate) index: Index,
+    par_tx: FxHashMap<u64, Entites>,
 }
 
 #[derive(Debug, Default)]
 struct Entites {
-    noeuds: HashSet<NodeId>,
-    aretes: HashSet<EdgeId>,
+    noeuds: FxHashSet<NodeId>,
+    aretes: FxHashSet<EdgeId>,
+    /// Les domaines où elle a écrit.
+    domaines: u8,
 }
 
 /// Ce que l'écrivain a écrit, relu dans les zones à la validation.
@@ -148,12 +321,20 @@ pub(crate) trait Zones {
     fn arete(&self, id: EdgeId) -> Option<Edge>;
 }
 
+/// Qui a quelque chose en attente dans un domaine.
+#[derive(Debug, Default)]
+struct Ecrivains {
+    combien: AtomicUsize,
+    /// Le seul, s'il n'y en a qu'un ; 0 sinon.
+    seul: AtomicU64,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Attentes {
     /// Transactions qui ont inscrit quelque chose.
     transactions: AtomicUsize,
-    /// La seule d'entre elles, s'il n'y en a qu'une ; 0 sinon.
-    seule: AtomicU64,
+    /// Les mêmes, par domaine, dans l'ordre des bits.
+    domaines: [Ecrivains; 4],
     /// Annulations closes. Une lecture des zones faite pendant qu'une transaction
     /// s'annule a pu voir ce qu'elle retire, alors que plus rien n'est en attente
     /// quand elle le vérifie.
@@ -166,11 +347,16 @@ pub(crate) struct Attentes {
 }
 
 impl Attentes {
-    /// Une transaction AUTRE que `lecteur` a-t-elle quelque chose en attente ?
+    /// Une transaction AUTRE que `lecteur` a-t-elle quelque chose en attente dans l'un
+    /// de ces domaines ?
     #[inline]
-    pub(crate) fn etrangeres(&self, lecteur: u64) -> bool {
+    pub(crate) fn etrangeres(&self, lecteur: u64, domaines: u8) -> bool {
         self.transactions.load(Ordering::Acquire) != 0
-            && (lecteur == 0 || self.seule.load(Ordering::Acquire) != lecteur)
+            && (self.domaines.iter().enumerate()).any(|(rang, d)| {
+                domaines & (1 << rang) != 0
+                    && d.combien.load(Ordering::Acquire) != 0
+                    && (lecteur == 0 || d.seul.load(Ordering::Acquire) != lecteur)
+            })
     }
 
     #[inline]
@@ -201,37 +387,46 @@ impl Attentes {
     }
 
     fn publier(&self, etat: &Etat) {
-        let seule = match etat.par_tx.len() {
-            1 => etat.par_tx.keys().next().copied().unwrap_or(0),
-            _ => 0,
-        };
-        // Vers « plusieurs » : `seule` d'abord, qu'aucun lecteur ne se croie seul.
-        self.seule.store(seule, Ordering::Release);
+        for (rang, d) in self.domaines.iter().enumerate() {
+            let mut ecrivains = (etat.par_tx.iter())
+                .filter(|(_, e)| e.domaines & (1 << rang) != 0)
+                .map(|(tx, _)| *tx);
+            let premier = ecrivains.next();
+            let autres = ecrivains.count();
+            // Vers « plusieurs » : `seul` d'abord, qu'aucun lecteur ne se croie seul.
+            let seul = premier.filter(|_| autres == 0).unwrap_or(0);
+            d.seul.store(seul, Ordering::Release);
+            let combien = autres + usize::from(premier.is_some());
+            d.combien.store(combien, Ordering::Release);
+        }
         self.transactions
             .store(etat.par_tx.len(), Ordering::Release);
     }
 
-    fn inscrire<R>(&self, tx: u64, f: impl FnOnce(&mut Etat) -> R) -> R {
+    /// `f` inscrit dans l'état ; `domaine` se publie avant que le verrou se rende.
+    fn inscrire(&self, tx: u64, domaine: u8, f: impl FnOnce(&mut Etat)) {
         let mut etat = self.etat.write();
-        let nouvelle = !etat.par_tx.contains_key(&tx);
-        let r = f(&mut etat);
-        if nouvelle {
+        f(&mut etat);
+        let entites = etat.par_tx.entry(tx).or_default();
+        if entites.domaines & domaine == 0 {
+            entites.domaines |= domaine;
             self.publier(&etat);
         }
-        r
     }
 
     pub(crate) fn noeud_cree(&self, tx: u64, id: NodeId) {
-        self.inscrire(tx, |e| {
+        self.inscrire(tx, NOEUDS, |e| {
             e.par_tx.entry(tx).or_default().noeuds.insert(id);
             e.noeuds.entry(id).or_default().creee_par = Some(tx);
+            e.index.noeuds.insert(id);
         });
     }
 
     pub(crate) fn arete_creee(&self, tx: u64, id: EdgeId) {
-        self.inscrire(tx, |e| {
+        self.inscrire(tx, ARETES, |e| {
             e.par_tx.entry(tx).or_default().aretes.insert(id);
             e.aretes.entry(id).or_default().creee_par = Some(tx);
+            e.index.aretes.insert(id);
         });
     }
 
@@ -242,10 +437,15 @@ impl Attentes {
         cle: &PropertyKey,
         avant: impl FnOnce() -> Option<Value>,
     ) {
-        self.inscrire(tx, |e| {
-            e.par_tx.entry(tx).or_default().noeuds.insert(id);
+        if self.creee_ici(|e| e.noeuds.get(&id).and_then(|t| t.creee_par), tx) {
+            return;
+        }
+        self.inscrire(tx, PROPS_NOEUDS, |e| {
             let t = e.noeuds.entry(id).or_default();
-            inscrire_propriete(t, tx, cle, avant);
+            if let Some(avant) = inscrire_propriete(t, tx, cle, avant) {
+                e.index.ajouter_valeur(cle, avant.as_ref(), id);
+                e.par_tx.entry(tx).or_default().noeuds.insert(id);
+            }
         });
     }
 
@@ -256,11 +456,21 @@ impl Attentes {
         cle: &PropertyKey,
         avant: impl FnOnce() -> Option<Value>,
     ) {
-        self.inscrire(tx, |e| {
-            e.par_tx.entry(tx).or_default().aretes.insert(id);
+        if self.creee_ici(|e| e.aretes.get(&id).and_then(|t| t.creee_par), tx) {
+            return;
+        }
+        self.inscrire(tx, PROPS_ARETES, |e| {
             let t = e.aretes.entry(id).or_default();
-            inscrire_propriete(t, tx, cle, avant);
+            if inscrire_propriete(t, tx, cle, avant).is_some() {
+                e.par_tx.entry(tx).or_default().aretes.insert(id);
+            }
         });
+    }
+
+    /// Une entité que `tx` a créée n'existe pour personne d'autre : ce qu'elle y écrit
+    /// n'est pas à inscrire.
+    fn creee_ici(&self, creee_par: impl FnOnce(&Etat) -> Option<u64>, tx: u64) -> bool {
+        creee_par(&self.etat.read_recursive()) == Some(tx)
     }
 
     pub(crate) fn etiquettes(
@@ -269,21 +479,29 @@ impl Attentes {
         id: NodeId,
         avant: impl FnOnce() -> Vec<arcstr::ArcStr>,
     ) {
-        self.inscrire(tx, |e| {
-            e.par_tx.entry(tx).or_default().noeuds.insert(id);
+        self.inscrire(tx, NOEUDS, |e| {
             let t = e.noeuds.entry(id).or_default();
             if t.creee_par != Some(tx) && !t.etiquettes.porte(tx) {
-                t.etiquettes.0.push((tx, avant()));
+                let avant = avant();
+                e.index.ajouter_etiquettes(&avant, id);
+                e.index.noeuds.insert(id);
+                t.etiquettes.0.push((tx, avant));
+                e.par_tx.entry(tx).or_default().noeuds.insert(id);
             }
         });
     }
 
     pub(crate) fn noeud_supprime(&self, tx: u64, id: NodeId, avant: impl FnOnce() -> Option<Node>) {
-        self.inscrire(tx, |e| {
-            e.par_tx.entry(tx).or_default().noeuds.insert(id);
+        self.inscrire(tx, NOEUDS, |e| {
             let t = e.noeuds.entry(id).or_default();
             if t.creee_par != Some(tx) && !t.suppression.porte(tx) {
-                t.suppression.0.push((tx, avant()));
+                let avant = avant();
+                if let Some(n) = &avant {
+                    e.index.ajouter_supprime(n);
+                }
+                e.index.noeuds.insert(id);
+                t.suppression.0.push((tx, avant));
+                e.par_tx.entry(tx).or_default().noeuds.insert(id);
             }
         });
     }
@@ -294,8 +512,7 @@ impl Attentes {
         id: EdgeId,
         avant: impl FnOnce() -> Option<Edge>,
     ) {
-        self.inscrire(tx, |e| {
-            e.par_tx.entry(tx).or_default().aretes.insert(id);
+        self.inscrire(tx, ARETES, |e| {
             let t = e.aretes.entry(id).or_default();
             if t.creee_par == Some(tx) || t.suppression.porte(tx) {
                 return;
@@ -303,13 +520,12 @@ impl Attentes {
             let arete = avant();
             if let Some(a) = &arete {
                 for bout in [a.src, a.dst] {
-                    let coupees = e.coupees.entry(bout).or_default();
-                    if !coupees.contains(&id) {
-                        coupees.push(id);
-                    }
+                    e.coupees.entry(bout).or_default().insert(id);
                 }
             }
             t.suppression.0.push((tx, arete));
+            e.index.aretes.insert(id);
+            e.par_tx.entry(tx).or_default().aretes.insert(id);
         });
     }
 
@@ -325,10 +541,13 @@ impl Attentes {
             return;
         }
         let mut etat = self.etat.write();
-        if let Some(p) = (etat.noeuds.get_mut(&id)).and_then(|t| t.proprietes.get_mut(cle)) {
+        let Etat { noeuds, index, .. } = &mut *etat;
+        if let Some(p) = (noeuds.get_mut(&id)).and_then(|t| t.proprietes.get_mut(cle)) {
             for (_, avant) in &mut p.0 {
+                index.retirer_valeur(cle, avant.as_ref(), id);
                 *avant = valeur.cloned();
             }
+            index.ajouter_valeur(cle, valeur, id);
         }
     }
 
@@ -359,10 +578,29 @@ impl Attentes {
         let Some(entites) = etat.par_tx.remove(&tx) else {
             return;
         };
+        if etat.par_tx.is_empty() {
+            // Elle était seule : rien de ce registre ne lui survit.
+            let ancien = std::mem::take(&mut *etat);
+            if !validee {
+                self.annulations.fetch_add(1, Ordering::AcqRel);
+            }
+            self.publier(&etat);
+            drop(etat);
+            drop(ancien);
+            return;
+        }
+        let Etat {
+            noeuds,
+            aretes,
+            coupees,
+            index,
+            ..
+        } = &mut *etat;
         for id in entites.noeuds {
-            let Some(t) = etat.noeuds.get_mut(&id) else {
+            let Some(t) = noeuds.get_mut(&id) else {
                 continue;
             };
+            index.retirer(id, t);
             clore_proprietes(t, tx, validee, |cle| zones.propriete_noeud(id, cle));
             if validee {
                 t.etiquettes.valider(tx, || zones.etiquettes(id));
@@ -372,28 +610,35 @@ impl Attentes {
                 t.suppression.annuler(tx);
             }
             if t.inutile() {
-                etat.noeuds.remove(&id);
+                noeuds.remove(&id);
+            } else {
+                index.ajouter(id, t);
             }
         }
         for id in entites.aretes {
-            let Some(t) = etat.aretes.get_mut(&id) else {
+            let Some(t) = aretes.get_mut(&id) else {
                 continue;
             };
+            let bouts: Vec<NodeId> = (t.suppression.0.iter())
+                .filter_map(|(_, avant)| avant.as_ref())
+                .flat_map(|a| [a.src, a.dst])
+                .collect();
             clore_proprietes(t, tx, validee, |cle| zones.propriete_arete(id, cle));
             if validee {
                 t.suppression.valider(tx, || zones.arete(id));
             } else {
                 t.suppression.annuler(tx);
             }
-            let (suppressions, inutile) = (!t.suppression.0.is_empty(), t.inutile());
-            if inutile {
-                etat.aretes.remove(&id);
+            if t.suppression.0.is_empty() {
+                for bout in &bouts {
+                    retirer_de(coupees, bout, &id);
+                }
             }
-            if !suppressions {
-                etat.coupees.retain(|_, ids| {
-                    ids.retain(|autre| *autre != id);
-                    !ids.is_empty()
-                });
+            if !t.structure() {
+                index.aretes.remove(&id);
+            }
+            if t.inutile() {
+                aretes.remove(&id);
             }
         }
         if !validee {
@@ -403,20 +648,20 @@ impl Attentes {
     }
 }
 
+/// Rend la valeur d'avant si elle vient d'être inscrite.
 fn inscrire_propriete<E>(
     t: &mut Touchee<E>,
     tx: u64,
     cle: &PropertyKey,
     avant: impl FnOnce() -> Option<Value>,
-) {
-    // Une entité que la transaction a créée n'existe pour personne d'autre.
-    if t.creee_par == Some(tx) {
-        return;
-    }
+) -> Option<Option<Value>> {
     let pile = t.proprietes.entry(cle.clone()).or_default();
-    if !pile.porte(tx) {
-        pile.0.push((tx, avant()));
+    if pile.porte(tx) {
+        return None;
     }
+    let avant = avant();
+    pile.0.push((tx, avant.clone()));
+    Some(avant)
 }
 
 fn clore_proprietes<E>(
@@ -474,5 +719,80 @@ mod tests {
         p.annuler(8);
         assert_eq!(p.vue(0), Some(&0));
         assert_eq!(p.vue(7), None);
+    }
+
+    struct Vide;
+    impl Zones for Vide {
+        fn propriete_noeud(&self, _: NodeId, _: &PropertyKey) -> Option<Value> {
+            Some(Value::Int64(3))
+        }
+        fn propriete_arete(&self, _: EdgeId, _: &PropertyKey) -> Option<Value> {
+            None
+        }
+        fn etiquettes(&self, _: NodeId) -> Vec<arcstr::ArcStr> {
+            Vec::new()
+        }
+        fn noeud(&self, _: NodeId) -> Option<Node> {
+            None
+        }
+        fn arete(&self, _: EdgeId) -> Option<Edge> {
+            None
+        }
+    }
+
+    /// Un `SET` en attente ne concerne que qui lit des propriétés, et seulement les autres.
+    #[test]
+    fn chaque_domaine_a_ses_ecrivains() {
+        let a = Attentes::default();
+        let cle = PropertyKey::new("v");
+        a.propriete_noeud(7, NodeId(1), &cle, || Some(Value::Int64(1)));
+        assert!(a.etrangeres(0, PROPS_NOEUDS) && a.etrangeres(8, TOUT));
+        assert!(!a.etrangeres(0, NOEUDS | ARETES | PROPS_ARETES));
+        assert!(!a.etrangeres(7, TOUT));
+        a.noeud_cree(8, NodeId(2));
+        assert!(a.etrangeres(7, NOEUDS) && !a.etrangeres(7, PROPS_NOEUDS));
+        a.clore(7, true, &Vide);
+        assert!(!a.etrangeres(8, TOUT) && a.etrangeres(0, NOEUDS));
+        a.clore(8, false, &Vide);
+        assert!(a.vides() && !a.etrangeres(0, TOUT));
+    }
+
+    /// L'index suit les états d'avant : ni oubli, ni reste.
+    #[test]
+    fn l_index_suit_les_etats_d_avant() {
+        let a = Attentes::default();
+        let (v, id) = (PropertyKey::new("v"), NodeId(1));
+        let ou = |n: i64| a.lire().index.par_valeur(&v, &Value::Int64(n));
+        a.noeud_cree(9, NodeId(5));
+        a.propriete_noeud(7, id, &v, || Some(Value::Int64(1)));
+        a.propriete_noeud(8, id, &v, || Some(Value::Int64(2)));
+        assert_eq!((ou(1), ou(2)), (vec![id], vec![id]));
+        // 7 est validée : l'état d'avant de 8 devient ce que 7 a écrit.
+        a.clore(7, true, &Vide);
+        assert_eq!((ou(1), ou(2)), (vec![], vec![id]));
+        // Une écriture hors transaction remplace l'état d'avant.
+        a.ecrite_hors_transaction_noeud(id, &v, Some(&Value::Int64(4)));
+        assert_eq!((ou(2), ou(4)), (vec![], vec![id]));
+        let mut n = Node::new(NodeId(3));
+        n.labels.push("L".into());
+        n.properties.insert(v.clone(), Value::Int64(1));
+        a.noeud_supprime(8, n.id, || Some(n));
+        a.etiquettes(8, id, || vec!["M".into()]);
+        assert_eq!(ou(1), [NodeId(3)]);
+        assert_eq!(
+            a.lire().index.supprimes("L").collect::<Vec<_>>(),
+            [NodeId(3)]
+        );
+        assert_eq!(a.lire().index.reetiquetes("M").collect::<Vec<_>>(), [id]);
+        a.clore(8, false, &Vide);
+        {
+            let etat = a.lire();
+            assert!(etat.index.cles.is_empty() && etat.index.reetiquetes.is_empty());
+            assert!(etat.index.supprimes.is_empty());
+            assert_eq!(etat.index.noeuds.len(), 1, "le nœud créé par 9");
+            assert_eq!(etat.noeuds.len(), 1);
+        }
+        a.clore(9, true, &Vide);
+        assert!(a.lire().noeuds.is_empty());
     }
 }

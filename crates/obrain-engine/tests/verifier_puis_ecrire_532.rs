@@ -270,3 +270,40 @@ fn merge_simultanes_un_seul_porteur() {
         }
     }
 }
+
+/// Une transaction supprime le nœud auquel une autre se relie, au même instant : quel que soit
+/// l'ordre, aucune relation ne reste accrochée à un mort.
+#[test]
+fn aucune_relation_vers_un_noeud_supprime_au_meme_instant() {
+    let db = ObrainDB::new_in_memory();
+    db.create_property_index("a");
+    db.session().execute_cypher("CREATE (:H {a: 0})").unwrap();
+    for (tour, supprimer) in (1..=400).zip(["DELETE", "DETACH DELETE"].into_iter().cycle()) {
+        db.session()
+            .execute_cypher(&format!("CREATE (:T {{a: {tour}}})"))
+            .unwrap();
+        let depart = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let s = db.session();
+                depart.wait();
+                s.execute_cypher(&format!("MATCH (n:T {{a: {tour}}}) {supprimer} n"))
+                    .ok();
+            });
+            scope.spawn(|| {
+                let s = db.session();
+                depart.wait();
+                s.execute_cypher(&format!(
+                    "MATCH (h:H {{a: 0}}), (n:T {{a: {tour}}}) CREATE (h)-[:R]->(n)"
+                ))
+                .unwrap();
+            });
+        });
+        let relies = entier(
+            &db,
+            "MATCH (n:T) WHERE count { (n)<-[:R]-() } > 0 RETURN count(n)",
+        );
+        let relations = entier(&db, "MATCH ()-[r:R]->() RETURN count(r)");
+        assert_eq!(relations, relies, "tour {tour}, {supprimer}");
+    }
+}
