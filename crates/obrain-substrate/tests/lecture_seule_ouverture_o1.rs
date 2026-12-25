@@ -485,13 +485,10 @@ fn copie_tronquee(base: &Path, emplacements: u64) -> tempfile::TempDir {
     td
 }
 
-/// LIMITE CONNUE, dite ici par identité et par contenu : la garde compare le fichier à la
-/// borne RÉSERVÉE, pas à ce qui était écrit, qu'aucun fichier ne garde. Une copie
-/// incomplète qui s'arrête à moins d'un bloc sous la borne s'ouvre donc, amputée, sans
-/// erreur. Ce test fixe la frontière exacte de ce que la garde voit ; le jour où l'étendue
-/// écrite sera persistée (obrain#605), il devra changer.
+/// #605. La copie a le droit de perdre la réserve, pas un seul octet
+/// du dernier enregistrement écrit.
 #[test]
-fn limite_connue_une_copie_incomplete_a_moins_d_un_bloc_de_la_borne_s_ouvre_amputee() {
+fn une_copie_incomplete_a_moins_d_un_bloc_de_la_borne_est_refusee() {
     let td = tempfile::tempdir().unwrap();
     let chemin = td.path().join("complete");
     base_de(&chemin, 60_000);
@@ -514,24 +511,247 @@ fn limite_connue_une_copie_incomplete_a_moins_d_un_bloc_de_la_borne_s_ouvre_ampu
     let copie = copie_tronquee(&chemin, ecrits);
     let lecteur = SubstrateStore::open_read_only(copie.path()).expect("copie complète");
     assert_eq!(lecteur.node_count(), 60_000);
-    drop(lecteur);
-
-    // Coupée à un bloc sous la borne, dans les nœuds écrits : ouverte, et amputée.
-    let garde = annonces - 256;
-    assert!(garde < ecrits, "la coupe doit tomber dans les nœuds écrits");
-    let copie = copie_tronquee(&chemin, garde);
-    let lecteur = SubstrateStore::open_read_only(copie.path()).expect("la garde ne la voit pas");
     let presents = lecteur.node_ids();
-    // Par identité : les nœuds des emplacements coupés manquent, et eux seuls.
-    let attendus: Vec<NodeId> = (1..garde).map(NodeId).collect();
-    assert_eq!(presents, attendus);
-    assert_eq!(lecteur.node_count() as u64, garde - 1);
-    assert!(
-        (lecteur.node_count() as u64) < 60_000,
-        "des nœuds écrits sont perdus"
-    );
-    // Par contenu : ceux qui restent gardent leur étiquette et leur arête vers le précédent.
-    let dernier = NodeId(garde - 1);
+    assert_eq!(presents, (1..ecrits).map(NodeId).collect::<Vec<_>>());
+    let dernier = NodeId(ecrits - 1);
     assert_eq!(lecteur.node_has_label(dernier, "Personne"), Some(true));
     assert_eq!(lecteur.out_degree(dernier), 1);
+    drop(lecteur);
+
+    for garde in [annonces - 256, ecrits - 40, ecrits - 1] {
+        assert!(garde < ecrits);
+        let copie = copie_tronquee(&chemin, garde);
+        let avant = lister(copie.path());
+        let erreur = match SubstrateStore::open_read_only(copie.path()) {
+            Ok(s) => panic!(
+                "copie amputée acceptée avec {} nœuds sur 60 000",
+                s.node_count()
+            ),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            erreur.contains("substrate.nodes") && erreur.contains("tronqué"),
+            "{erreur}"
+        );
+        assert_eq!(lister(copie.path()), avant);
+    }
+}
+
+#[test]
+fn le_dernier_slot_supprime_garde_son_etendue_meme_a_un_octet_pres() {
+    use obrain_substrate::record::{EdgeRecord, NodeRecord};
+
+    for (nom, taille, slots) in [
+        ("substrate.nodes", NodeRecord::SIZE, 4),
+        ("substrate.edges", EdgeRecord::SIZE, 3),
+    ] {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        {
+            let s = SubstrateStore::create(&chemin).unwrap();
+            let a = s.create_node(&["A"]);
+            let b = s.create_node(&["B"]);
+            let c = s.create_node(&["C"]);
+            s.create_edge(a, b, "R");
+            let derniere = s.create_edge(b, c, "R");
+            assert!(s.delete_edge(derniere));
+            assert!(s.delete_node(c));
+            s.close().unwrap();
+        }
+        let zone = std::fs::OpenOptions::new()
+            .write(true)
+            .open(chemin.join(nom))
+            .unwrap();
+        let octets = (slots * taille) as u64;
+        zone.set_len(octets).unwrap();
+        {
+            let s = SubstrateStore::open_read_only(&chemin).unwrap();
+            let e = s.etendues_verifiees_a_ouverture().unwrap();
+            assert_eq!((e.noeuds, e.aretes), (4, 3));
+            assert_eq!((s.node_count(), s.edge_count()), (2, 1));
+        }
+        zone.set_len(octets - 1).unwrap();
+        let Err(erreur) = SubstrateStore::open_read_only(&chemin) else {
+            panic!("dernier enregistrement incomplet accepté : {nom}");
+        };
+        assert!(erreur.to_string().contains(nom));
+    }
+}
+
+#[test]
+fn le_recu_suit_le_checkpoint_et_la_reouverture_exclusive() {
+    let td = tempfile::tempdir().unwrap();
+    let chemin = td.path().join("kb");
+    base(&chemin);
+    let lire = || {
+        SubstrateStore::open_read_only(&chemin)
+            .unwrap()
+            .etendues_verifiees_a_ouverture()
+            .expect("reçu de la génération courante")
+    };
+    let initial = lire();
+    assert_eq!((initial.noeuds, initial.aretes), (N as u64 + 1, N as u64));
+    let dernier = {
+        let s = SubstrateStore::open(&chemin).unwrap();
+        let id = s.create_node(&["Nouveau"]);
+        s.checkpoint().unwrap();
+        id
+    };
+    let apres = lire();
+    assert!(apres.ancre_wal > initial.ancre_wal);
+    assert_eq!(
+        (apres.noeuds, apres.aretes),
+        (dernier.0 + 1, initial.aretes)
+    );
+    let copie = copie_tronquee(&chemin, dernier.0);
+    assert!(SubstrateStore::open_read_only(copie.path()).is_err());
+    // Un écrivain ne doit pas entériner la troncature par un checkpoint.
+    let Err(erreur) = SubstrateStore::open(copie.path()) else {
+        panic!("copie amputée acceptée en écriture");
+    };
+    assert!(erreur.to_string().contains("substrate.nodes"));
+    assert!(SubstrateStore::open_read_only(copie.path()).is_err());
+}
+
+#[test]
+fn ni_une_ancienne_base_ni_une_ancre_discordante_ne_sont_dites_verifiees() {
+    let td = tempfile::tempdir().unwrap();
+    let chemin = td.path().join("kb");
+    base(&chemin);
+    let non_verifie = || {
+        let lecteur = SubstrateStore::open_read_only(&chemin).unwrap();
+        assert_eq!(lecteur.etendues_verifiees_a_ouverture(), None);
+        assert_eq!(lecteur.node_count(), N);
+    };
+    let recu = DictSnapshot::load(&chemin.join("substrate.dict"))
+        .unwrap()
+        .etendues
+        .unwrap();
+    reecrire_dict(&chemin, |d| d.etendues.as_mut().unwrap().fin_wal += 8192);
+    non_verifie();
+    reecrire_dict(&chemin, |d| {
+        d.etendues = Some(recu);
+        d.etendues.as_mut().unwrap().ancre_wal += 1;
+    });
+    non_verifie();
+    reecrire_dict(&chemin, |d| d.etendues = None);
+    non_verifie();
+    SubstrateStore::open(&chemin).unwrap().close().unwrap();
+    non_verifie();
+    let d = DictSnapshot::load(&chemin.join("substrate.dict")).unwrap();
+    assert!(d.etendues.is_none());
+}
+
+#[test]
+fn un_ecrivain_partage_ne_certifie_pas_les_ecritures_des_pairs() {
+    let td = tempfile::tempdir().unwrap();
+    let chemin = td.path().join("kb");
+    base(&chemin);
+    let dict = || DictSnapshot::load(&chemin.join("substrate.dict")).unwrap();
+    let avant = dict().etendues.unwrap();
+    {
+        let s = SubstrateStore::open_shared_write(&chemin).unwrap();
+        s.create_node(&["Personne"]);
+        s.close().unwrap();
+    }
+    assert_eq!(dict().etendues, Some(avant));
+    let lecteur = SubstrateStore::open_read_only(&chemin).unwrap();
+    assert_eq!(lecteur.etendues_verifiees_a_ouverture(), None);
+    assert_eq!(lecteur.node_count(), N + 1);
+}
+
+#[test]
+fn un_echec_de_publication_ne_valide_pas_le_recu_precedent() {
+    let td = tempfile::tempdir().unwrap();
+    let chemin = td.path().join("kb");
+    let s = SubstrateStore::create(&chemin).unwrap();
+    s.create_node(&["N"]);
+    s.flush().unwrap();
+    let dict = chemin.join("substrate.dict");
+    let ancien = td.path().join("ancien");
+    let avant = DictSnapshot::load(&dict).unwrap().etendues.unwrap();
+    s.create_node(&["N"]);
+    // Bloquer la publication après le msync puis restaurer le dernier
+    // dictionnaire publié, comme après une panne avant le rename.
+    std::fs::rename(&dict, &ancien).unwrap();
+    std::fs::create_dir(&dict).unwrap();
+    assert!(s.flush().is_err());
+    drop(s);
+    std::fs::remove_dir(&dict).unwrap();
+    std::fs::rename(&ancien, &dict).unwrap();
+    assert_eq!(DictSnapshot::load(&dict).unwrap().etendues, Some(avant));
+    let lecteur = SubstrateStore::open_read_only(&chemin).unwrap();
+    assert_eq!(lecteur.etendues_verifiees_a_ouverture(), None);
+}
+
+#[test]
+fn le_flush_ne_certifie_pas_une_transaction_en_vol() {
+    use obrain_common::types::{EpochId, TransactionId};
+    let td = tempfile::tempdir().unwrap();
+    let chemin = td.path().join("kb");
+    let s = SubstrateStore::create(&chemin).unwrap();
+    let lire = || {
+        DictSnapshot::load(&chemin.join("substrate.dict"))
+            .unwrap()
+            .etendues
+            .unwrap()
+    };
+    s.create_node(&["N"]);
+    s.flush().unwrap();
+    let avant = lire();
+    s.create_node_versioned(&["N"], EpochId::new(1), TransactionId::new(123));
+    s.flush().unwrap();
+    assert_eq!(lire(), avant);
+}
+
+#[test]
+fn les_ecritures_en_groupe_sont_mesurees_apres_vidage_du_tampon() {
+    let td = tempfile::tempdir().unwrap();
+    let chemin = td.path().join("kb");
+    {
+        let s = SubstrateStore::create(&chemin).unwrap();
+        s.writer().activer_group_commit_wal();
+        s.create_node(&["N"]);
+        s.close().unwrap();
+    }
+    let s = SubstrateStore::open_read_only(&chemin).unwrap();
+    let recu = s.etendues_verifiees_a_ouverture().unwrap();
+    assert_eq!((recu.noeuds, recu.aretes), (2, 0));
+}
+
+#[test]
+fn une_base_v7_conserve_la_tolerance_du_bloc_sans_promettre_la_longueur() {
+    let td = tempfile::tempdir().unwrap();
+    let chemin = td.path().join("kb");
+    base(&chemin);
+    reecrire_dict(&chemin, |d| d.etendues = None);
+    let copie = copie_tronquee(&chemin, N as u64 + 1);
+    let s = SubstrateStore::open_read_only(copie.path()).unwrap();
+    assert_eq!(s.etendues_verifiees_a_ouverture(), None);
+    assert_eq!(s.node_count(), N);
+    let trop_courte = copie_tronquee(&chemin, 100);
+    assert!(SubstrateStore::open_read_only(trop_courte.path()).is_err());
+}
+
+#[test]
+fn trop_de_marqueurs_ne_declenchent_pas_un_controle_illimite_du_journal() {
+    let td = tempfile::tempdir().unwrap();
+    let chemin = td.path().join("kb");
+    {
+        let s = SubstrateStore::create(&chemin).unwrap();
+        s.create_node(&["N"]);
+        s.flush().unwrap();
+        let fin = s.writer().wal().offset();
+        for _ in 0..150 {
+            s.writer().commit().unwrap();
+        }
+        assert!(s.writer().wal().offset() > fin + 4096);
+    }
+    let s = SubstrateStore::open_read_only(&chemin).unwrap();
+    assert_eq!(s.etendues_verifiees_a_ouverture(), None);
+    assert_eq!(s.node_count(), 1);
+    drop(s);
+    // Le statut non vérifié n'efface pas le minimum déjà écrit.
+    let copie = copie_tronquee(&chemin, 1);
+    assert!(SubstrateStore::open_read_only(copie.path()).is_err());
 }

@@ -42,6 +42,7 @@ pub mod engram_bitset;
 pub mod engram_recall;
 pub mod error;
 pub mod es;
+mod etendue;
 pub mod file;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod flux_commits;
