@@ -5,7 +5,7 @@
 //! macOS, où un processus n'a droit qu'à 256 fichiers, ni une de 1 000 sous Linux.
 //!
 //! Un seul test : les descripteurs se comptent pour tout le processus.
-#![cfg(unix)]
+#![cfg(all(unix, feature = "cypher"))]
 
 use obrain_common::types::{NodeId, Value};
 use obrain_engine::ObrainDB;
