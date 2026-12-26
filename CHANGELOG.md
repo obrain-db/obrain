@@ -6,6 +6,22 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Un index persisté d'un autre état n'est plus servi (#684)
+
+- **Corrigé, résultats faux** : après un checkpoint automatique puis un arrêt brutal, la
+  base rouverte pouvait reprendre l'index texte ou vectoriel de la fermeture précédente :
+  50 documents trouvés sur un mot disparu, aucun sur le nouveau.
+- **Corrigé, résultats faux** : `search_by_role` pouvait rendre les rôles d'une autre base
+  ouverte plus tôt dans le même processus, ne voyait pas les relations supprimées, et
+  classait des nœuds supprimés ou jamais créés. Il n'écrit plus rien en lecture seule.
+- **Corrigé** : une étiquette qui porte un `:` (`schema:Personne`) avait des index spatiaux
+  que les écritures n'atteignaient pas, et partageait parfois un index avec un autre couple.
+- **Performance** : les rôles ne se recalculent plus quand un nœud sans relation s'ajoute.
+  Leurs valeurs ne dépendent plus des places réservées, donc elles changent une fois.
+- **Format** : les index texte et vectoriels dont l'étiquette n'est pas en minuscules
+  changent de nom de fichier (`Doc` et `doc` partageaient le leur sur macOS). Chacun est
+  refait une fois, à sa première recherche, et l'ancien fichier retiré.
+
 ### Deux noms différents n'ont plus le même fichier (#681)
 
 - **Corrigé, résultats faux puis arrêt du processus** : les types de relation `É` et `È`,

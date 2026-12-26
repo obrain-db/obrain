@@ -94,10 +94,21 @@ impl Drop for SousVerrou<'_> {
     }
 }
 
-/// `label:propriété` → `(label, propriété)`.
-fn couple(cle: &str) -> Option<(String, String)> {
-    cle.split_once(':')
+/// Le couple DÉCLARÉ que désigne un identifiant `label:propriété` écrit par l'utilisateur, où
+/// le label peut lui-même porter un `:`.
+pub(super) fn couple_declare(
+    store: Option<&obrain_substrate::SubstrateStore>,
+    identifiant: &str,
+) -> Option<(String, String)> {
+    (identifiant.match_indices(':'))
+        .map(|(i, _)| (&identifiant[..i], &identifiant[i + 1..]))
+        .find(|(l, p)| declaration_spatiale(store, l, p))
         .map(|(l, p)| (l.to_string(), p.to_string()))
+}
+
+/// La clé d'un index → `(label, propriété)`.
+fn couple(cle: &str) -> Option<(String, String)> {
+    super::cle_index::lire_cle(cle).map(|(l, p)| (l.into_owned(), p.to_string()))
 }
 
 impl RegistreSpatial {
@@ -226,7 +237,7 @@ impl RegistreSpatial {
             }
         }
         for (l, p) in suivis.iter() {
-            if !index.contains_key(&format!("{l}:{p}")) {
+            if !index.contains_key(&crate::database::cle_index::cle_index(l, p)) {
                 ecarts.push(format!("couple suivi sans index : {l}:{p}"));
             }
         }
@@ -533,7 +544,7 @@ pub(crate) fn supprimer_index(
     label: &str,
     propriete: &str,
 ) -> Result<bool> {
-    let cle = format!("{label}:{propriete}");
+    let cle = crate::database::cle_index::cle_index(label, propriete);
     let declare = declaration_spatiale(sub, label, propriete);
     let charge = registre.get(&cle).is_some();
     if !declare && !charge {
@@ -584,7 +595,7 @@ impl PoigneeIndexSpatiaux {
     /// L'index d'un nom, chargé ou reconstruit À LA DEMANDE.
     fn index(&self, nom_ou_ident: &str) -> Result<Arc<RwLock<SpatialIndex>>> {
         let (label, propriete) = self.resoudre(nom_ou_ident)?;
-        let cle = format!("{label}:{propriete}");
+        let cle = crate::database::cle_index::cle_index(&label, &propriete);
         if let Some(idx) = self.spatiaux.get(&cle) {
             return Ok(idx);
         }
@@ -616,11 +627,10 @@ impl IndexSpatiaux for PoigneeIndexSpatiaux {
                     .to_string(),
             ));
         };
-        let idx = self
-            .spatiaux
-            .rebatir_sous_verrou(&format!("{label}:{propriete}"), || {
-                construire_index(&*self.store, label, propriete)
-            });
+        let idx = self.spatiaux.rebatir_sous_verrou(
+            &crate::database::cle_index::cle_index(label, propriete),
+            || construire_index(&*self.store, label, propriete),
+        );
         let n = idx.read().len();
         // Déclaration DURABLE, puis NOM : l'ordre compte — `nommer_index` refuse
         // un nom sur une déclaration absente, et c'est ce qu'on veut (un nom ne
@@ -706,10 +716,8 @@ impl IndexSpatiaux for PoigneeIndexSpatiaux {
         // existe parce qu'un DDL l'a déclaré, jamais parce qu'une lecture
         // l'a frôlé. La construction paresseuse reste légitime pour UN cas :
         // un index déclaré mais pas encore chargé (réouverture).
-        if let Some((l, p)) = nom_ou_ident.split_once(':')
-            && declaration_spatiale(self.substrate_store.as_deref(), l, p)
-        {
-            return Ok((l.to_string(), p.to_string()));
+        if let Some(paire) = couple_declare(self.substrate_store.as_deref(), nom_ou_ident) {
+            return Ok(paire);
         }
         Err(Error::Internal(format!(
             "index spatial inconnu : '{nom_ou_ident}' — index déclarés : [{}]",
@@ -760,14 +768,10 @@ impl ObservateurIndexSpatial {
         if !self.registre.suit_propriete(key) {
             return Vec::new();
         }
-        let suffixe = format!(":{key}");
-        self.registre
-            .tous_avec_cle()
-            .into_iter()
-            .filter(|(cle, _)| cle.ends_with(&suffixe))
+        (self.registre.tous_avec_cle().into_iter())
             .filter_map(|(cle, idx)| {
-                let label = cle.split_once(':').map(|(l, _)| l.to_string())?;
-                Some((label, idx))
+                let (label, propriete) = couple(&cle)?;
+                (propriete == key).then_some((label, idx))
             })
             .collect()
     }
@@ -796,8 +800,8 @@ impl ObservateurIndexSpatial {
             return;
         };
         for (cle, idx) in self.registre.tous_avec_cle() {
-            if let Some((label, propriete)) = cle.split_once(':') {
-                resynchroniser(&store, &idx, id, label, propriete);
+            if let Some((label, propriete)) = couple(&cle) {
+                resynchroniser(&store, &idx, id, &label, &propriete);
             }
         }
     }
@@ -810,9 +814,12 @@ impl ObservateurIndexSpatial {
         let Some(store) = self.store.upgrade() else {
             return;
         };
-        for (cle, idx) in self.registre.pour_label(&format!("{label}:")) {
-            if let Some((_, propriete)) = cle.split_once(':') {
-                resynchroniser(&store, &idx, id, label, propriete);
+        for (cle, idx) in self
+            .registre
+            .pour_label(&crate::database::cle_index::cle_index(label, ""))
+        {
+            if let Some((_, propriete)) = couple(&cle) {
+                resynchroniser(&store, &idx, id, label, &propriete);
             }
         }
     }

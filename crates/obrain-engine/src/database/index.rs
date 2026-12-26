@@ -272,7 +272,7 @@ impl super::ObrainDB {
                 None => index,
             };
             let index = std::sync::Arc::new(index);
-            let key = format!("{label}:{property}");
+            let key = crate::database::cle_index::cle_index(label, property);
             self.substrate_vector_indexes
                 .write()
                 .insert(key, (dim, std::sync::Arc::clone(&index)));
@@ -321,7 +321,7 @@ impl super::ObrainDB {
             let retire = self
                 .substrate_vector_indexes
                 .write()
-                .remove(&format!("{label}:{property}"))
+                .remove(&crate::database::cle_index::cle_index(label, property))
                 .is_some();
             self.supprimer_zones_index_vectoriel(label, property);
             // La declaration part MEME si l'index n'etait pas en memoire : sur
@@ -362,7 +362,7 @@ impl super::ObrainDB {
         if self.substrate_store.is_some() {
             self.substrate_vector_indexes
                 .write()
-                .remove(&format!("{label}:{property}"));
+                .remove(&crate::database::cle_index::cle_index(label, property));
             return self.create_vector_index(label, property, None, None, None, None);
         }
         // Hors substrat : pas de registre à reconstruire ; la création refusera
@@ -410,7 +410,7 @@ impl super::ObrainDB {
                     index.insert(node_id, text.as_str());
                 }
             }
-            let key = format!("{label}:{property}");
+            let key = crate::database::cle_index::cle_index(label, property);
             // ── PERSISTER AVANT D'INSTALLER (l'index est déplacé au partage) ──
             // L'export a lieu ici, une fois, pendant qu'on tient encore l'index
             // par valeur : après le `Arc::new`, il appartient au registre et on
@@ -463,7 +463,7 @@ impl super::ObrainDB {
             let retire = self
                 .substrate_text_indexes
                 .write()
-                .remove(&format!("{label}:{property}"))
+                .remove(&crate::database::cle_index::cle_index(label, property))
                 .is_some();
             // Comme pour le vectoriel : la declaration part meme si l'index
             // n'etait pas encore en memoire.
@@ -490,7 +490,7 @@ impl super::ObrainDB {
         if self.substrate_store.is_some() {
             self.substrate_text_indexes
                 .write()
-                .remove(&format!("{label}:{property}"));
+                .remove(&crate::database::cle_index::cle_index(label, property));
             return self.create_text_index(label, property);
         }
         self.store.remove_text_index(label, property);
@@ -511,7 +511,7 @@ impl super::ObrainDB {
     /// l'index incrementalement).
     #[cfg(feature = "text-index")]
     pub fn has_text_index(&self, label: &str, property: &str) -> bool {
-        let cle = format!("{label}:{property}");
+        let cle = crate::database::cle_index::cle_index(label, property);
         if self.substrate_store.is_some() {
             self.substrate_text_indexes.read().contains_key(&cle)
         } else {
@@ -616,11 +616,10 @@ impl super::ObrainDB {
             )));
         }
         let store = self.data_store();
-        let index = self
-            .substrate_spatial_indexes
-            .rebatir_sous_verrou(&format!("{label}:{property}"), || {
-                super::spatial_procedure::construire_index(&*store, label, property)
-            });
+        let index = self.substrate_spatial_indexes.rebatir_sous_verrou(
+            &crate::database::cle_index::cle_index(label, property),
+            || super::spatial_procedure::construire_index(&*store, label, property),
+        );
         let n = index.read().len();
         // DÉCLARATION DURABLE : l'arbre se rebâtit depuis les propriétés, mais
         // le FAIT qu'il doive exister ne se rebâtit pas. Sans cette ligne,
@@ -747,10 +746,10 @@ impl super::ObrainDB {
         // (même règle que `PoigneeIndexSpatiaux::resoudre`, revue de #282) :
         // sinon l'API Rust bâtissait un index implicite, non durable,
         // invisible de SHOW INDEXES.
-        if let Some((l, p)) = nom_ou_ident.split_once(':')
-            && super::spatial_procedure::declaration_spatiale(self.substrate_store.as_deref(), l, p)
+        if let Some(paire) =
+            super::spatial_procedure::couple_declare(self.substrate_store.as_deref(), nom_ou_ident)
         {
-            return Ok((l.to_string(), p.to_string()));
+            return Ok(paire);
         }
         Err(obrain_common::utils::error::Error::Internal(format!(
             "index spatial inconnu : '{nom_ou_ident}' — index déclarés : [{}]",
@@ -776,7 +775,7 @@ impl super::ObrainDB {
         nom_ou_ident: &str,
     ) -> Result<Arc<RwLock<obrain_core::index::spatial::SpatialIndex>>> {
         let (label, property) = self.resoudre_index_spatial(nom_ou_ident)?;
-        let cle = format!("{label}:{property}");
+        let cle = crate::database::cle_index::cle_index(&label, &property);
         if let Some(idx) = self.substrate_spatial_indexes.get(&cle) {
             return Ok(idx);
         }
@@ -876,9 +875,10 @@ impl super::ObrainDB {
                 if let Some(dim) = decl.dimension
                     && let Some(index) = self.charger_index_vectoriel(label, property, dim)
                 {
-                    self.substrate_vector_indexes
-                        .write()
-                        .insert(format!("{label}:{property}"), (dim, index));
+                    self.substrate_vector_indexes.write().insert(
+                        crate::database::cle_index::cle_index(label, property),
+                        (dim, index),
+                    );
                     true
                 } else {
                     let ok = self
@@ -1014,7 +1014,7 @@ impl super::ObrainDB {
         if !self
             .substrate_vector_indexes
             .read()
-            .contains_key(&format!("{label}:{property}"))
+            .contains_key(&crate::database::cle_index::cle_index(label, property))
         {
             self.rebatir_index_declare("vector", label, property);
         }
@@ -1077,7 +1077,7 @@ impl super::ObrainDB {
             if !self
                 .substrate_vector_indexes
                 .read()
-                .contains_key(&format!("{label}:{property}"))
+                .contains_key(&crate::database::cle_index::cle_index(label, property))
             {
                 // Echec = journalise par `rebatir_index_declare` ; la procedure
                 // nommera l'index « declare mais pas charge » au lieu de
