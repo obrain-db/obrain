@@ -135,10 +135,12 @@ fn lire_descripteurs(chemin: &std::path::Path, empreinte: u64) -> Option<Vec<[f3
     if corps.len() != (u32::from_le_bytes(*nombre) as usize).checked_mul(12)? {
         return None;
     }
-    let lire = |o: &[u8]| f32::from_le_bytes([o[0], o[1], o[2], o[3]]);
+    let (descripteurs, _) = corps.as_chunks::<12>();
     Some(
-        (corps.chunks_exact(12))
-            .map(|d| [lire(&d[..4]), lire(&d[4..8]), lire(&d[8..])])
+        (descripteurs.iter())
+            .map(|d| {
+                std::array::from_fn(|k| f32::from_le_bytes(std::array::from_fn(|o| d[4 * k + o])))
+            })
             .collect(),
     )
 }
