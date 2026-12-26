@@ -7,9 +7,10 @@ use obrain_engine::{ObrainDB, Session};
 
 /// Prend les 64 étiquettes qui ont un bit : les suivantes passent par un ensemble (obrain#594).
 pub fn prendre_les_bits(db: &ObrainDB) {
-    let bits: String = (0..64).map(|i| format!(":Bit{i}")).collect();
+    let bits: Vec<String> = (0..64).map(|i| format!("Bit{i}")).collect();
     let s = db.session();
-    s.execute_cypher(&format!("CREATE (n{bits})")).unwrap();
+    s.execute_cypher(&format!("CREATE (n:{})", bits.join(":")))
+        .unwrap();
     s.execute_cypher("MATCH (n:Bit0) DELETE n").unwrap();
 }
 

@@ -97,8 +97,8 @@ fn scene_dont(sans_bit: bool) -> Scene {
             .unwrap_or_else(|e| panic!("{requete} : {e}"));
     };
     if sans_bit {
-        let bits: String = (0..64).map(|i| format!(":Bit{i}")).collect();
-        jouer(format!("INSERT ({bits})"));
+        let bits: Vec<String> = (0..64).map(|i| format!("Bit{i}")).collect();
+        jouer(format!("INSERT (:{})", bits.join(":")));
     }
     for i in 0..40 {
         jouer(format!(

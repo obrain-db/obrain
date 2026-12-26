@@ -186,7 +186,8 @@ fn base_pleine() -> ObrainDB {
 
 /// Une étiquette sans bit de plus qu'un nœud n'en porte.
 fn une_de_trop() -> String {
-    (0..1_366).map(|i| format!(":Neuf{i}")).collect()
+    let noms: Vec<String> = (0..1_366).map(|i| format!(":Neuf{i}")).collect();
+    noms.concat()
 }
 
 /// La requête est refusée, le processus reste, et la base n'a pas bougé.
@@ -221,8 +222,11 @@ fn un_noeud_n_a_pas_plus_de_1_365_etiquettes_sans_bit() {
 fn le_plafond_compte_les_etiquettes_deja_portees() {
     let db = base_pleine();
     let s = db.session();
-    let portees: String = (0..700).map(|i| format!(":Portee{i}")).collect();
-    let voulues: String = (0..666).map(|i| format!(":Voulue{i}")).collect();
+    let suite = |nom: &str, n: usize| {
+        let noms: Vec<String> = (0..n).map(|i| format!(":{nom}{i}")).collect();
+        noms.concat()
+    };
+    let (portees, voulues) = (suite("Portee", 700), suite("Voulue", 666));
     jouer(&s, &format!("MATCH (n:L0) SET n{portees}"));
     let erreur = s.execute(&format!("MATCH (n:L0) SET n{voulues}"));
     let message = erreur.expect_err("700 + 666").to_string();
