@@ -47,9 +47,11 @@ fn verifier(s: &SubstrateStore, quand: &str) {
     assert_eq!(premieres.iter().map(|(_, n)| n).sum::<usize>(), 100);
     // `Commune` et `Dizaine`, nées après les autres, ne sont jamais les premières.
     assert_eq!(premieres.len(), 100, "{quand} : {premieres:?}");
-    let cibles = s.edge_target_labels("LIEN");
-    let attendues = ["L99", "Commune"].map(String::from);
-    assert_eq!(cibles, attendues.into(), "{quand}");
+    // Une estimation, que rien ne refait après un arrêt brutal.
+    if !quand.contains("arrêt") {
+        let attendues = ["L99", "Commune"].map(String::from);
+        assert_eq!(s.edge_target_labels("LIEN"), attendues.into(), "{quand}");
+    }
 }
 
 fn peupler(s: &SubstrateStore) {

@@ -82,6 +82,12 @@ struct Scene {
 /// Une base checkpointée, puis des écritures validées une à une : courtes et longues, neuves et
 /// réécrites, retirées, sur des nœuds et des relations d'avant et d'après.
 fn scene() -> Scene {
+    scene_dont(false)
+}
+
+/// `sans_bit` : les 64 étiquettes qui ont un bit sont prises, celles de la scène n'en ont pas
+/// (obrain#594).
+fn scene_dont(sans_bit: bool) -> Scene {
     let dossier = tempfile::tempdir().unwrap();
     let vivante = dossier.path().join("vivante");
     let db = ObrainDB::open(&vivante).unwrap();
@@ -90,6 +96,10 @@ fn scene() -> Scene {
         s.execute(&requete)
             .unwrap_or_else(|e| panic!("{requete} : {e}"));
     };
+    if sans_bit {
+        let bits: String = (0..64).map(|i| format!(":Bit{i}")).collect();
+        jouer(format!("INSERT ({bits})"));
+    }
     for i in 0..40 {
         jouer(format!(
             "INSERT (:A {{i: {i}, t: 'avant {i}', liste: [{i}, 2], v: 1}})-[:R {{w: {i}}}]->(:B {{i: {}}})",
@@ -192,7 +202,15 @@ fn aucune_page_ou_toutes() {
 
 #[test]
 fn un_melange_de_pages() {
-    let scene = scene();
+    melanger(&scene());
+}
+
+#[test]
+fn un_melange_de_pages_d_etiquettes_sans_bit() {
+    melanger(&scene_dont(true));
+}
+
+fn melanger(scene: &Scene) {
     for tour in 1..=60_u64 {
         let mut tirer = hasard(tour * 0x9E37_79B9);
         let nom = format!("melange {tour}");

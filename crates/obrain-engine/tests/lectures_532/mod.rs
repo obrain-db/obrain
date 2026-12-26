@@ -5,6 +5,14 @@
 use obrain_common::types::Value;
 use obrain_engine::{ObrainDB, Session};
 
+/// Prend les 64 étiquettes qui ont un bit : les suivantes passent par un ensemble (obrain#594).
+pub fn prendre_les_bits(db: &ObrainDB) {
+    let bits: String = (0..64).map(|i| format!(":Bit{i}")).collect();
+    let s = db.session();
+    s.execute_cypher(&format!("CREATE (n{bits})")).unwrap();
+    s.execute_cypher("MATCH (n:Bit0) DELETE n").unwrap();
+}
+
 /// Un petit graphe où chaque écriture ci-dessous change au moins une lecture.
 pub fn remplir(db: &ObrainDB) {
     let s = db.session();
