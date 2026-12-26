@@ -2607,6 +2607,9 @@ pub struct SubstrateStore {
     ///
     /// `CsrAdjacency::build` coûte **238 ms** mesurés sur 5,11 M d'arêtes
     /// (`examples/mesure_csr.rs`), et `geometric.rs` l'appelle 7 fois.
+    /// Quand les compteurs ont été mis à jour pour un plan, et en combien de temps. Voir
+    /// `rafraichir_les_ordres_de_grandeur`.
+    dernier_ordre_de_grandeur: Mutex<Option<(web_time::Instant, std::time::Duration)>>,
     /// Clé : voir `csr_cached`.
     csr_cache: parking_lot::RwLock<Option<EntreeCsr>>,
     /// Dedicated property map for nodes (T17e Phase 2). Entries are only
@@ -8773,6 +8776,27 @@ impl SubstrateStore {
         }
     }
 
+    /// Quand un autre processus écrit, remettre les compteurs à jour relit toute la base. Un
+    /// plan n'a besoin que d'un ordre de grandeur : on n'y passe pas plus d'un vingtième
+    /// du temps, ni plus d'une fois par seconde.
+    fn rafraichir_les_ordres_de_grandeur(&self) {
+        self.assurer_compteurs_verifies();
+        if self.comptes_stables() {
+            return;
+        }
+        let mut dernier = self.dernier_ordre_de_grandeur.lock();
+        let trop_tot = |(quand, duree): &(web_time::Instant, std::time::Duration)| {
+            quand.elapsed() < (*duree * 20).max(std::time::Duration::from_secs(1))
+        };
+        if dernier.as_ref().is_some_and(trop_tot) {
+            return;
+        }
+        let debut = web_time::Instant::now();
+        self.comptes_utilisables();
+        self.assurer_comptes_a_jour();
+        *dernier = Some((web_time::Instant::now(), debut.elapsed()));
+    }
+
     /// Avance quand un autre processus a écrit. Ne recule jamais.
     pub fn ajouts_des_pairs(&self) -> u64 {
         self.suivre_les_pairs();
@@ -11711,6 +11735,7 @@ impl SubstrateStore {
             fin_arete: AtomicU64::new(0),
             verrou_rechargement_noeud: Mutex::new(()),
             verrou_rechargement_arete: Mutex::new(()),
+            dernier_ordre_de_grandeur: Mutex::new(None),
             csr_cache: parking_lot::RwLock::new(None),
             registres_partages,
             reverse_part_of: parking_lot::RwLock::new(None),
@@ -27409,6 +27434,36 @@ impl GraphStore for SubstrateStore {
         }
     }
 
+    fn node_count_hint(&self, label: Option<&str>) -> usize {
+        if self.portee_tenant().is_some() {
+            return match label {
+                Some(label) => self.node_count_by_label(label),
+                None => self.node_count(),
+            };
+        }
+        self.rafraichir_les_ordres_de_grandeur();
+        let compteur = match label {
+            None => &self.total_live_nodes,
+            Some(label) => {
+                let Some(bit) = self.labels.read().bit_for(label) else {
+                    return 0;
+                };
+                &self.label_live_counts[bit as usize]
+            }
+        };
+        compteur.load(Ordering::Relaxed) as usize
+    }
+
+    fn edge_count_hint(&self, edge_type: Option<&str>) -> Option<usize> {
+        self.rafraichir_les_ordres_de_grandeur();
+        Some(match edge_type {
+            None => self.total_live_edges.load(Ordering::Relaxed) as usize,
+            Some(nom) => (self.edge_types.read().id_for(nom))
+                .and_then(|id| Some(self.edge_type_live_counts.get(&id)?.load(Ordering::Relaxed)))
+                .unwrap_or(0) as usize,
+        })
+    }
+
     fn edge_count(&self) -> usize {
         self.assurer_comptes_a_jour();
         // T17h T1: O(1) atomic load (was O(N) scan over live slots).
@@ -30382,7 +30437,7 @@ impl SubstrateStore {
     /// `tombstone_node`, `revive_*`, `update_edge` ni les écritures de poids.
     /// Ces écritures-là font avancer `Writer::structure_rev`, la troisième
     /// composante. Les deux sont propres à ce processus : les écritures d'un PAIR
-    /// se comptent en suivant son WAL ([`crate::suivi_pairs`]).
+    /// se comptent en suivant son WAL (`crate::suivi_pairs`).
     ///
     /// Une trame d'un pair peut précéder son écriture : un CSR bâti dans ce court
     /// instant est rendu, pas gardé.

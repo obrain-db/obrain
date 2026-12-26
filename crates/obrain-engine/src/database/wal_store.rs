@@ -314,6 +314,14 @@ impl GraphStore for WalGraphStore {
         self.inner.node_count_by_label(label)
     }
 
+    fn node_count_hint(&self, label: Option<&str>) -> usize {
+        self.inner.node_count_hint(label)
+    }
+
+    fn edge_count_hint(&self, edge_type: Option<&str>) -> Option<usize> {
+        self.inner.edge_count_hint(edge_type)
+    }
+
     fn edge_count(&self) -> usize {
         self.inner.edge_count()
     }

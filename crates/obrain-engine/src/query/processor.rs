@@ -948,7 +948,7 @@ fn infer_pushdown(
         });
         let designes = valeur.and_then(|valeur| store.combien_par_index(prop, valeur));
         (scan.label.as_ref().zip(designes))
-            .is_some_and(|(label, n)| n > store.node_count_by_label(label) as u64)
+            .is_some_and(|(label, n)| n > store.node_count_hint(Some(label)) as u64)
     };
 
     match predicate {

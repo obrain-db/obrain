@@ -427,6 +427,23 @@ pub trait GraphStore: Send + Sync {
     /// Returns the total number of non-deleted edges.
     fn edge_count(&self) -> usize;
 
+    /// About how many nodes there are, with this label if any: enough to choose a plan, never
+    /// to answer a query. Must stay cheap when exact counts have to be made again.
+    fn node_count_hint(&self, label: Option<&str>) -> usize {
+        match label {
+            Some(label) => self.node_count_by_label(label),
+            None => self.node_count(),
+        }
+    }
+
+    /// Same as [`Self::node_count_hint`], for edges of this type if any. `None`: unknown.
+    fn edge_count_hint(&self, edge_type: Option<&str>) -> Option<usize> {
+        match edge_type {
+            Some(edge_type) => self.edge_count_by_type(edge_type),
+            None => Some(self.edge_count()),
+        }
+    }
+
     // --- Entity metadata ---
 
     /// Returns the type string of an edge.
