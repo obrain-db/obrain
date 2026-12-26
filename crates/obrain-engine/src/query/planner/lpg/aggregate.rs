@@ -1061,9 +1061,9 @@ impl super::Planner {
     ///     écrivain obtiendrait sur le même état ;
     ///   · stores existants : aucune colonne, aucun sidecar, aucune version de
     ///     format n'est requise — donc aucune migration, et rien à réparer ;
-    ///   · mémoire : bornée par le nombre de groupes (≤ 64 labels, quelques
-    ///     dizaines de types d'arêtes), pas par le nombre d'entités. Le
-    ///     groupement intermédiaire se fait sur le BITSET de labels, dont le
+    ///   · mémoire : bornée par le nombre de groupes (étiquettes et
+    ///     types d'arêtes), pas par le nombre d'entités. Le
+    ///     groupement intermédiaire se fait sur les étiquettes du record, dont le
     ///     nombre de valeurs distinctes est celui des combinaisons de labels.
     ///
     /// LA LIMITE, ET ELLE EST EXACTE : le parcours lit les zones, pas les

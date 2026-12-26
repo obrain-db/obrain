@@ -121,8 +121,7 @@ fn main() {
                 Some(Value::Int64(i as i64))
             );
         }
-        // Une base réelle peut déjà porter 64 labels (limite de `label_bitset`) :
-        // on réutilise alors un label EXISTANT plutôt qu'en créer de nouveaux.
+        // On réutilise une étiquette existante : la base est réelle, on n'y inscrit pas de nom.
         let etiquette: String = nodes
             .first()
             .and_then(|&id| s.get_node(id))

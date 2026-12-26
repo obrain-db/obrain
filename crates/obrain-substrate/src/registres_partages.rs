@@ -33,7 +33,7 @@
 //!   d'indices réservé par `fetch_add` sur le même mapping — la famille d'atomes
 //!   de `borne_allocation.rs` (pièce 2), pas un verrou chaud.
 //! * **(c) réutiliser `substrate.alloc`.** Refusé : les indices de registres sont
-//!   un espace d'identifiants DISTINCT (bits ≤ 63, u16 de types/clés) de celui des
+//!   un espace d'identifiants DISTINCT (étiquettes, types, clés) de celui des
 //!   slots ; les mêler ferait dépendre l'un des épuisements de l'autre.
 //!
 //! (b) est le plus simple QUI PRÉSERVE les données : les noms déjà internés
@@ -64,7 +64,7 @@
 //!   perdue, pas le registre. Une case par `SIGKILL` au pire.
 //! * le compteur peut être consommé sans que l'indice serve (échec après
 //!   réservation) : un indice est un NUMÉRO, le manquer ne coûte rien.
-//! * si un espace est plein (64 labels, 65 534 types ou clés) ou si un nom dépasse
+//! * si un espace est plein (65 535 étiquettes, 65 534 types ou clés) ou si un nom dépasse
 //!   [`MAX_OCTETS_NOM`], l'internement échoue BRUYAMMENT au lieu de rendre un indice
 //!   faux. Le moteur le demande avant d'écrire (`GraphStoreMut::valider_noms`).
 //!
@@ -239,10 +239,9 @@ impl Espace {
     /// borne de table : c'est l'indice qui casse les données, pas la table.
     #[must_use]
     pub fn dernier_indice(self) -> u64 {
-        match self {
-            // Le dictionnaire compte ses noms sur un `u16`, place 0 comprise.
-            Espace::Labels | Espace::Types | Espace::Cles => u64::from(u16::MAX) - 1,
-        }
+        // Le même pour les trois : le dictionnaire compte ses noms sur un `u16`, place 0
+        // comprise.
+        u64::from(u16::MAX) - 1
     }
 
     /// Nom lisible de l'espace (messages d'erreur et diagnostics).

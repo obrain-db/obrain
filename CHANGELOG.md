@@ -6,6 +6,18 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Plus de 64 étiquettes de nœud (#594)
+
+- **Nouveau** : une base porte jusqu'à 65 535 étiquettes et combinaisons d'étiquettes, au
+  lieu de 64 étiquettes. Rien à déclarer : les 64 premières gardent leur bit, les suivantes
+  se lisent, se filtrent, s'indexent et se contraignent de la même façon. Un nœud porte au
+  plus 1 365 étiquettes au-delà des 64 premières de la base.
+- **Format** : une base de 64 étiquettes ou moins s'écrit à l'octet près comme avant. À la
+  65ᵉ, son dictionnaire passe en version 10 et son WAL peut porter les trames 0x66 et 0x67 :
+  un binaire antérieur refuse alors de l'ouvrir.
+- **Limite** : une passe simpliciale persistée ne se configure que sur les 64 premières
+  étiquettes. Les autres sont refusées avec un message.
+
 ### Un nom long ou de trop ne se perd plus (#680)
 
 - **Corrigé, perte de données** : une propriété dont la clé fait 64 octets ou plus, ou qui

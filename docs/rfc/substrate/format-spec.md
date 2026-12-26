@@ -19,7 +19,7 @@ Ce que la v0.0.1 GÈLE, et où chaque fait se vérifie :
 | `EdgeRecord` | **36 octets** | `record.rs` : `EdgeRecord::SIZE` |
 | Zones mmap (`Zone`) | nodes, edges, props, strings, tier0, tier1, tier2, hilbert, community, zorder, engram_members, engram_bitset, simplex_dir, simplex_incidence — fichiers `substrate.<zone>` ; plus `substrate.zgrid` | `file.rs` : `enum Zone`, module `zone` |
 | Journal | `substrate.wal` (frames : en-tête 28 octets + payload bincode + CRC32 ; opcodes dans `wal.rs::WalKind`, **ajouts en fin de table uniquement**), `substrate.checkpoint`, `substrate.dirlock` (verrou de processus, fcntl) | `wal.rs`, `wal_io.rs`, `file.rs` |
-| Sidecars versionnés chacun | `substrate.dict` (`DictSnapshot`, accepte 1..=9, écrit v7 sans reçu, v8 avec, v9 si un nom dépasse 255 octets), `substrate.props` / `substrate.edge_props` (`PropertiesSnapshotV1`, version 1 — **une autre version ou un CRC faux est une ERREUR d'ouverture**, plus un snapshot vide, depuis le 2026-11-01), `substrate.props.v2` + `substrate.props.heap.v2` (zone de propriétés v2), `substrate.props.idx.v2`, `substrate.props.ord.idx.v2`, `substrate.props.eq.idx.v2`, `substrate.degrees.node.u32`, `substrate.alloc`, `substrate.synapse_incidence` / `substrate.synapse_postings` | constantes `*_FILENAME` des modules respectifs |
+| Sidecars versionnés chacun | `substrate.dict` (`DictSnapshot`, accepte 1..=10, écrit v7 sans reçu, v8 avec, v9 si un nom dépasse 255 octets, v10 au-delà de 64 étiquettes), `substrate.props` / `substrate.edge_props` (`PropertiesSnapshotV1`, version 1 — **une autre version ou un CRC faux est une ERREUR d'ouverture**, plus un snapshot vide, depuis le 2026-11-01), `substrate.props.v2` + `substrate.props.heap.v2` (zone de propriétés v2), `substrate.props.idx.v2`, `substrate.props.ord.idx.v2`, `substrate.props.eq.idx.v2`, `substrate.degrees.node.u32`, `substrate.alloc`, `substrate.synapse_incidence` / `substrate.synapse_postings` | constantes `*_FILENAME` des modules respectifs |
 | Migration | table de production **1 → 2 → 3 → 4** (`migration.rs::table()`), exécutée en place à l'ouverture sous verrou exclusif, idempotente, étape par étape (kill -9 au milieu : la version meta ne bouge pas, reprise à l'ouverture suivante — tests `migration_versionnee.rs`). L'étape 3 → 4 (format 4, #431) ajoute une empreinte d'association aux poids d'engrammes : chaque entrée existante est reclassée à la lecture — ambiguë (positionnelle, préservée sans certification), vérifiable (liée, empreinte cohérente) ou corrompue (cardinalité incohérente ou empreinte divergente). Voir `migration_3_vers_4` | `migration.rs` |
 | Version plus récente que le binaire | **refus** net à l'ouverture (`UnsupportedVersion`) ; rien n'est touché | `migration.rs` |
 | Rétrograder un binaire | **checkpoint forcé AVANT tout downgrade** : un binaire antérieur s'arrête sur un opcode WAL inconnu (0x54/0x55 repermutations V2 ; 0x56–0x5A frontières de transaction ; 0x5B–0x5E transactions des écrivains partagés, #648) | `slot_remap.rs` §« Retrograder un binaire », `wal.rs` |
@@ -75,6 +75,11 @@ en version 4. Voir `dict.rs`, `etendue.rs` et `store.rs`.
 La v9 n'est écrite que si un nom d'étiquette, de type ou de clé dépasse 255 octets. La
 longueur de chaque nom y tient sur un `u16` little-endian au lieu d'un octet, et un `u32`
 placé après `wal_offset_at_flush` dit si les quatre `u64` de la v8 suivent (1) ou non (0).
+
+La v10 (#594) n'est écrite qu'à partir de la 65ᵉ étiquette. C'est une v9 où, entre
+`wal_offset_at_flush` et ce `u32`, viennent les comptes des étiquettes sans bit : une liste
+`(étiquette u16, nœuds u64)`, puis deux listes `(type u16, étiquette u16, relations u64)`,
+pour les cibles et pour les sources. Chacune est précédée de son nombre d'entrées, en `u32`.
 
 ---
 
@@ -281,7 +286,7 @@ The meta file is rewritten atomically at every checkpoint (`tmpfile + rename + f
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct NodeRecord {
-    pub label_bitset:         u64,  // bit i set ⇒ node has label i (up to 64 labels — see §9)
+    pub label_bitset:         u64,  // bit i set ⇒ node has label i, for the first 64 labels (see §9)
     pub first_edge_off:       [u8; 6],  // u48 LE — offset into EdgeRecord array of first outgoing edge
     pub first_prop_off:       [u8; 6],  // u48 LE — offset into PropertyPage array of first property page
     pub community_id:         u32,  // LDleiden community id (u32::MAX ⇒ unassigned)
@@ -446,6 +451,19 @@ section "dict" (grows, ends at next 4 KiB boundary):
 - Dictionary is append-only during a database's lifetime (labels/keys never removed, only deprecated)
 - `schema_crc32` in meta header covers the dictionary section
 - Loading verifies `schema_crc32`; mismatch ⇒ rebuild from WAL or abort with diagnostic
+
+### 9.1 Labels without a bit (#594)
+
+The first 64 labels own bit *i* of `NodeRecord.label_bitset`. A node that carries others
+stores, in `NodeRecord.ensemble` (`u32`, formerly reserved and zero), the id of the *set* of
+those others; 0 means none. A set is itself a name of the label registry: `U+0001`, then
+three characters per member id, ascending, six bits each from `'0'`. No label can start with
+`U+0001`. The set therefore reaches the dictionary, the WAL (`LabelIntern`) and the shared
+name table with no code of its own.
+
+A database with 64 labels or fewer has no set, and its records, dictionary and WAL are byte
+for byte those of earlier releases. Beyond, node creation and label changes also log
+`EnsembleNoeud` (0x66) and, for a shared writer's open transaction, `TxPairEnsemble` (0x67).
 
 ## 10. Size envelope (design targets)
 
