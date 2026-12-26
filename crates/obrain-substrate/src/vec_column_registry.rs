@@ -160,6 +160,64 @@ impl VecColumnRegistry {
         Ok(())
     }
 
+    /// (obrain#665) La colonne de `key`, qu'un autre processus a pu créer. `None` : la clé
+    /// a ici une colonne d'une autre forme.
+    fn colonne(
+        &self,
+        sub: &SubstrateFile,
+        key: &PropertyKey,
+        spec: VecColSpec,
+    ) -> SubstrateResult<Option<Arc<RwLock<VecColumnWriter>>>> {
+        if self
+            .spec_for(key, spec.entity_kind)
+            .is_some_and(|s| s != spec)
+        {
+            return Ok(None);
+        }
+        let connue = self.writers.get(&spec).map(|w| w.clone());
+        let colonne = if let Some(c) = connue {
+            c
+        } else {
+            let neuve = Arc::new(RwLock::new(VecColumnWriter::create(sub, spec)?));
+            (self.writers.entry(spec).or_insert(neuve)).clone()
+        };
+        self.note_key(key, spec.entity_kind);
+        (self.by_key.entry((key.clone(), spec.entity_kind))).or_insert(spec);
+        Ok(Some(colonne))
+    }
+
+    /// Un autre processus a écrit ce slot. `false` : à écrire ici aussi.
+    pub(crate) fn suivre(
+        &self,
+        sub: &SubstrateFile,
+        key: &PropertyKey,
+        spec: VecColSpec,
+        slot: u32,
+        rendre: bool,
+    ) -> SubstrateResult<bool> {
+        match self.colonne(sub, key, spec)? {
+            Some(c) => c.write().suivre(slot, rendre),
+            None => Ok(true),
+        }
+    }
+
+    /// Toutes les colonnes que le répertoire porte, telles qu'elles y sont.
+    pub(crate) fn reprendre(&self, sub: &SubstrateFile, noms: &[String]) -> SubstrateResult<()> {
+        for fichier in std::fs::read_dir(sub.path())? {
+            let nom = fichier?.file_name();
+            let spec = nom.to_str().and_then(VecColSpec::parse_filename);
+            if let Some(spec) = spec
+                && let Some(cle) = noms
+                    .get(usize::from(spec.prop_key_id))
+                    .filter(|n| !n.is_empty())
+                && let Some(c) = self.colonne(sub, &PropertyKey::new(cle.as_str()), spec)?
+            {
+                c.write().reprendre()?;
+            }
+        }
+        Ok(())
+    }
+
     /// Look up the spec for a (key, entity_kind) pair, if any. This
     /// is the cheap fast-path used by the read-side router — on a
     /// miss the caller falls through to the in-memory property map.

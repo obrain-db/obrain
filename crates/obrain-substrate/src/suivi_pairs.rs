@@ -157,6 +157,7 @@ impl SuiviPairs {
             if self.creations {
                 store.apprendre_tous_les_noms();
             }
+            store.reprendre_les_colonnes();
             self.comptes_perimes();
         }
         // Avant les trames : leur application lit des nœuds et des relations. Et un index
@@ -175,6 +176,7 @@ impl SuiviPairs {
             {
                 self.degres_incertains.store(true, Ordering::Release);
             }
+            store.suivre_une_colonne(&rec.payload, nouvelle);
             self.appliquer(store, rec.payload);
         }
         self.curseur.avancer(suite.generation, suite.fin);
