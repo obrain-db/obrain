@@ -32,7 +32,7 @@ browser = []
 complet = [
     "browser", "cypher", "sparql", "gremlin", "graphql", "sql-pgq",
     "vector-index", "text-index", "hybrid-search", "cdc", "algos",
-    "cognitive", "metrics", "temporal",
+    "cognitive", "metrics",
 ]
 cypher = ["obrain/cypher"]
 sparql = ["obrain/sparql"]

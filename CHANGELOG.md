@@ -6,6 +6,17 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### La documentation dit ce que fait le moteur
+
+- **Documentation** : la recherche hybride en GQL, l'écriture partagée, la lecture seule
+  et les bindings étaient décrits comme avant leurs dernières versions. Un test vérifie
+  maintenant que les fichiers, les procédures et les crates cités existent, et que les
+  deux README s'appuient sur les mêmes verrous.
+- **Documentation** : le README dit ce qu'une coupure de courant peut encore perdre
+  (#674), et `LIMITES` que `schema_crc32` n'est pas calculé.
+- **Paquet navigateur** : la variante `complet` d'`obrain-web` n'active plus `temporal`,
+  qui ne fonctionne pas sur le substrat.
+
 ### La première lecture entrante d'une base rouverte, treize fois plus vite
 
 - **Performance, substrat** : retrouver par où commencer pour lire les relations

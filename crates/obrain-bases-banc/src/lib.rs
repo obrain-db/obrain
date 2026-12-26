@@ -28,18 +28,9 @@
 //!
 //! # Pourquoi même les lecteurs copient
 //!
-//! « Lecture seule » ne veut pas dire, aujourd'hui, « n'écrit pas sur le
-//! disque ». `SubstrateFile::open_read_only` passe par le même `open_inner`
-//! que l'écriture partagée, et le drapeau `read_only` du store n'est posé
-//! qu'APRÈS sa construction. Une ouverture en lecture seule peut donc rejouer
-//! le WAL dans les zones, reconstruire des colonnes, vider des temporaires,
-//! créer les fichiers absents et republier `substrate.alloc` ; sur un dossier
-//! sans `substrate.meta`, `ObrainDB::open_read_only` CRÉE une base. Ce que le
-//! mode garantit réellement : la session refuse les mutations demandées par
-//! l'appelant. C'est un défaut du moteur, reproduit par
-//! `crates/obrain-engine/tests/bases_reelles_non_ouvertes.rs`
-//! (`defaut_moteur_…`, sous `--cfg defauts_connus`). Tant qu'il n'est pas
-//! corrigé, la seule protection réelle d'une base est de ne pas l'ouvrir.
+//! Une ouverture en lecture seule n'écrit rien dans la base, mais elle prend
+//! le verrou partagé : un écrivain exclusif ne peut plus l'ouvrir pendant le
+//! banc, et un écrivain vivant ferait bouger les chiffres.
 //!
 //! # Les issues
 //!
