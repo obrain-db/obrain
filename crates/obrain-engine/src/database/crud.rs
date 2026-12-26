@@ -36,7 +36,7 @@ impl super::ObrainDB {
         let Some(node) = self.data_store().get_node(id) else {
             return;
         };
-        let prefixe = format!("{label}:");
+        let prefixe = crate::database::cle_index::cle_index(label, "");
 
         #[cfg(feature = "vector-index")]
         {
@@ -134,7 +134,7 @@ impl super::ObrainDB {
         if self.substrate_store.is_none() {
             return;
         }
-        let prefixe = format!("{label}:");
+        let prefixe = crate::database::cle_index::cle_index(label, "");
 
         #[cfg(feature = "vector-index")]
         for (cle, (_dim, idx)) in self.substrate_vector_indexes.read().iter() {
@@ -298,7 +298,10 @@ impl super::ObrainDB {
                         index.write().insert(id, text);
                     }
                     if let obrain_common::types::Value::String(text) = prop_val {
-                        let cle = format!("{}:{}", label.as_str(), prop_key.as_ref());
+                        let cle = crate::database::cle_index::cle_index(
+                            label.as_str(),
+                            prop_key.as_ref(),
+                        );
                         let idx = self.substrate_text_indexes.read().get(&cle).cloned();
                         if let Some(idx) = idx {
                             idx.write().insert(id, text);
@@ -538,7 +541,7 @@ impl super::ObrainDB {
             // un vecteur d'une autre largeur doit etre IGNORE, pas paniquer.
             {
                 for label in &node.labels {
-                    let cle = format!("{}:{}", label.as_str(), key);
+                    let cle = crate::database::cle_index::cle_index(label.as_str(), key);
                     let entree = self.substrate_vector_indexes.read().get(&cle).cloned();
                     // Comparaison sur la dimension NATIVE de l'index (c'est lui
                     // qui projette, O-VEC C4). Un embedding d'une autre largeur
@@ -578,7 +581,7 @@ impl super::ObrainDB {
             // en pointant des noeuds dont le texte a change.
             {
                 for label in &node.labels {
-                    let cle = format!("{}:{}", label.as_str(), key);
+                    let cle = crate::database::cle_index::cle_index(label.as_str(), key);
                     let idx = self.substrate_text_indexes.read().get(&cle).cloned();
                     if let Some(idx) = idx {
                         match text_val.as_deref() {
@@ -670,7 +673,7 @@ impl super::ObrainDB {
         let text_indexes_to_clean: Vec<
             std::sync::Arc<parking_lot::RwLock<obrain_core::index::text::InvertedIndex>>,
         > = {
-            let prefix = format!("{label}:");
+            let prefix = crate::database::cle_index::cle_index(label, "");
             self.store
                 .text_index_entries()
                 .into_iter()
@@ -1036,7 +1039,7 @@ impl super::ObrainDB {
             // symetrique du chemin d'ecriture, lui, reindexe.
             {
                 for label in &node.labels {
-                    let cle = format!("{}:{}", label.as_str(), key);
+                    let cle = crate::database::cle_index::cle_index(label.as_str(), key);
                     let idx = self.substrate_text_indexes.read().get(&cle).cloned();
                     if let Some(idx) = idx {
                         idx.write().remove(id);

@@ -50,16 +50,26 @@ use obrain_substrate::retrieval::EmpreinteStore;
 use obrain_substrate::{SubstrateTieredIndex, VectorIndex as _};
 
 impl super::ObrainDB {
-    /// L'empreinte de l'état du store : `(offset du WAL, nœuds vivants)` —
-    /// la même que celle des index texte.
+    /// Porte le WAL au disque avant d'y écrire un index daté de sa fin. Une coupure de courant
+    /// en jetterait sinon la queue, et d'autres écritures reprendraient sa numérotation sous un
+    /// index qui, lui, est resté.
+    #[cfg(any(feature = "vector-index", feature = "text-index"))]
+    pub(super) fn journal_sur_le_disque(&self) {
+        if let Some(ref store) = self.substrate_store
+            && let Err(e) = store.writer().fsync_wal()
+        {
+            tracing::warn!(erreur = %e, "WAL non synchronisé avant d'écrire un index");
+        }
+    }
+
+    /// L'empreinte de l'état du store, la même que celle des index texte : la fin du journal
+    /// et le nombre de nœuds vivants. La fin du journal, et non la position dans le fichier du
+    /// WAL : un checkpoint le tronque, et la position repasse par celle d'une fermeture
+    /// d'avant. L'index de ce temps-là passait alors pour à jour (obrain#684).
     #[cfg(feature = "vector-index")]
     fn empreinte_store_vectorielle(&self) -> EmpreinteStore {
-        let wal_offset = self
-            .substrate_store
-            .as_ref()
-            .map_or(0, |s| s.writer().wal().offset());
         EmpreinteStore {
-            wal_offset,
+            fin_du_journal: (self.substrate_store.as_ref()).map_or(0, |s| s.fin_du_journal()),
             noeuds_vivants: self.data_store().node_ids().len() as u64,
         }
     }
@@ -69,10 +79,7 @@ impl super::ObrainDB {
     #[cfg(feature = "vector-index")]
     fn temoin_du_wal(&self) -> u64 {
         (self.substrate_store.as_ref()).map_or(0, |s| {
-            s.writer()
-                .wal()
-                .offset()
-                .wrapping_add(s.ajouts_des_pairs() << 40)
+            (s.fin_du_journal()).wrapping_add(s.ajouts_des_pairs() << 40)
         })
     }
 
@@ -93,8 +100,9 @@ impl super::ObrainDB {
         if self.config.path.is_none() {
             return; // base en mémoire : rien à persister, et c'est honnête
         }
+        self.journal_sur_le_disque();
         let empreinte = self.empreinte_store_vectorielle();
-        let cle = format!("{label}:{property}");
+        let cle = crate::database::cle_index::cle_index(label, property);
         match sub.avec_substrate(|s| index.persister_nomme(s, label, property, empreinte)) {
             Ok(()) => {
                 self.index_vectoriel_empreintes
@@ -140,9 +148,10 @@ impl super::ObrainDB {
         };
         // Le rerank exact relit les vecteurs natifs dans la colonne (C4).
         charge.definir_source_native(self.source_native_vectorielle(property));
-        self.index_vectoriel_empreintes
-            .write()
-            .insert(format!("{label}:{property}"), self.temoin_du_wal());
+        self.index_vectoriel_empreintes.write().insert(
+            crate::database::cle_index::cle_index(label, property),
+            self.temoin_du_wal(),
+        );
         self.index_vectoriel_charges
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tracing::info!(
@@ -168,7 +177,7 @@ impl super::ObrainDB {
         }
         self.index_vectoriel_empreintes
             .write()
-            .remove(&format!("{label}:{property}"));
+            .remove(&crate::database::cle_index::cle_index(label, property));
     }
 
     /// À la fermeture, après le flush : réécrit les index qui ont vu chaque
@@ -196,9 +205,10 @@ impl super::ObrainDB {
             .ecritures_vectorielles_vues
             .load(std::sync::atomic::Ordering::Acquire);
         for (cle, idx) in entrees {
-            let Some((label, property)) = cle.split_once(':') else {
+            let Some((label, property)) = super::cle_index::lire_cle(&cle) else {
                 continue;
             };
+            let label = label.as_ref();
             let a_tout_vu = if self.ecriture_partagee {
                 // Un pair a pu écrire : seul un WAL immobile depuis la dernière
                 // synchronisation prouve que l'index n'a rien manqué.
@@ -300,14 +310,13 @@ impl obrain_substrate::StoreMutationObserver for ObservateurIndexVectoriel {
         let Some(store) = self.store.upgrade() else {
             return;
         };
-        let suffixe = format!(":{key}");
         // Copie des entrées concernées : l'insertion se fait HORS du verrou du
         // registre.
         let concernes: Vec<(String, usize, Arc<SubstrateTieredIndex>)> = self
             .registre
             .read()
             .iter()
-            .filter(|(cle, _)| cle.ends_with(&suffixe))
+            .filter(|(cle, _)| super::cle_index::porte_sur(cle, key))
             .map(|(cle, (dim, idx))| (cle.clone(), *dim, Arc::clone(idx)))
             .collect();
         if concernes.is_empty() {
@@ -318,12 +327,14 @@ impl obrain_substrate::StoreMutationObserver for ObservateurIndexVectoriel {
             return;
         };
         for (cle, dim_native, idx) in concernes {
-            let Some(label) = cle.strip_suffix(&suffixe) else {
+            let Some((label, _)) = super::cle_index::lire_cle(&cle) else {
                 continue;
             };
             // Un embedding d'une autre largeur est ignoré — jamais fatal : une
             // base peut porter plusieurs modèles sur la même propriété.
-            if dim_native == vector.len() && noeud.labels.iter().any(|l| l.as_str() == label) {
+            if dim_native == vector.len()
+                && noeud.labels.iter().any(|l| l.as_str() == label.as_ref())
+            {
                 idx.insert(id.0 as u32, vector);
             }
         }
@@ -344,12 +355,11 @@ impl obrain_substrate::StoreMutationObserver for ObservateurIndexVectoriel {
     }
 
     fn node_property_removed(&self, id: obrain_common::types::NodeId, key: &str) {
-        let suffixe = format!(":{key}");
         let indexes: Vec<Arc<SubstrateTieredIndex>> = self
             .registre
             .read()
             .iter()
-            .filter(|(cle, _)| cle.ends_with(&suffixe))
+            .filter(|(cle, _)| super::cle_index::porte_sur(cle, key))
             .map(|(_, (_, idx))| Arc::clone(idx))
             .collect();
         for idx in indexes {

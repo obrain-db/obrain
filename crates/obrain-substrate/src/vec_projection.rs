@@ -59,7 +59,7 @@ pub const ITERATIONS: usize = 10;
 pub const ECHANTILLON_MAX: usize = 20_000;
 
 const FLAG_IDENTITE: u16 = 1 << 0;
-const PREFIXE_FICHIER: &str = "substrate.vecproj.";
+pub(crate) const PREFIXE_FICHIER: &str = "substrate.vecproj.";
 /// Taille de l'en-tête sérialisé : `magic[8] version:u16 flags:u16 dim_entree:u32
 /// dim_sortie:u32 n_echantillon:u32 graine:u64 trace:f32 crc32:u32`.
 const ENTETE: usize = 8 + 2 + 2 + 4 + 4 + 4 + 8 + 4 + 4;
@@ -135,11 +135,7 @@ impl Projection {
 
     /// Nom de fichier de la zone pour un index `(label, propriété)`.
     pub fn nom_fichier(label: &str, propriete: &str) -> String {
-        format!(
-            "{PREFIXE_FICHIER}{}.{}",
-            echapper(label),
-            echapper(propriete)
-        )
+        crate::file::zone::nom_d_index(PREFIXE_FICHIER, label, propriete)
     }
 
     /// Écrit la projection dans `dir` sous [`Self::nom_fichier`], atomiquement
@@ -610,13 +606,6 @@ impl SplitMix {
     }
 }
 
-/// Nom sûr pour un fichier : alphanumériques, `_` et `-` tels quels, tout le
-/// reste en `%xx` (octets UTF-8). Injectif, donc deux index distincts ne se
-/// marchent pas dessus.
-fn echapper(s: &str) -> String {
-    crate::file::zone::nom_sur(s)
-}
-
 /// Chemin du fichier de projection d'un index dans `dir`.
 pub fn chemin(dir: &Path, label: &str, propriete: &str) -> PathBuf {
     dir.join(Projection::nom_fichier(label, propriete))
@@ -811,14 +800,16 @@ mod tests {
         let ech = structures(300, 10, 4);
         let p = Projection::Apprise(ProjectionApprise::ajuster(&ech, D, 5).unwrap());
         p.ecrire(&dir, "Doc", "emb").unwrap();
-        assert!(dir.join("substrate.vecproj.Doc.emb").is_file());
+        assert!(super::chemin(&dir, "Doc", "emb").is_file());
         assert!(
-            !dir.join("substrate.vecproj.Doc.vecproj.tmp").exists(),
+            !super::chemin(&dir, "Doc", "emb")
+                .with_extension("vecproj.tmp")
+                .exists(),
             "le temporaire est renommé"
         );
         assert_eq!(Projection::lire(&dir, "Doc", "emb").unwrap(), Some(p));
         // Un fichier corrompu sur disque est une erreur, pas un None.
-        let chemin = dir.join("substrate.vecproj.Doc.emb");
+        let chemin = super::chemin(&dir, "Doc", "emb");
         let mut o = std::fs::read(&chemin).unwrap();
         let dernier = o.len() - 1;
         o[dernier] ^= 0x01;
@@ -830,8 +821,14 @@ mod tests {
     #[test]
     fn noms_de_fichiers_echappes_et_injectifs() {
         assert_eq!(
-            Projection::nom_fichier("Doc", "emb"),
-            "substrate.vecproj.Doc.emb"
+            Projection::nom_fichier("doc", "emb"),
+            "substrate.vecproj.doc.emb"
+        );
+        let [haut, bas] = ["Doc", "doc"].map(|l| Projection::nom_fichier(l, "emb"));
+        assert_ne!(
+            haut.to_lowercase(),
+            bas.to_lowercase(),
+            "distincts sans la casse"
         );
         let a = Projection::nom_fichier("a.b", "c");
         let b = Projection::nom_fichier("a", "b.c");
