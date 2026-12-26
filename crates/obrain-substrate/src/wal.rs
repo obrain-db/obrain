@@ -249,6 +249,12 @@ pub enum WalKind {
 
     /// (obrain#674) La première relation sortante d'un nœud.
     TeteSortante = 0x65,
+
+    /// (obrain#594) L'ensemble des étiquettes sans bit d'un nœud.
+    EnsembleNoeud = 0x66,
+
+    /// (obrain#594) `TxPairEtiquettes`, pour un nœud qui en a.
+    TxPairEnsemble = 0x67,
     Checkpoint = 0xF0,
     NoOp = 0xFE,
     EndOfLog = 0xFF,
@@ -320,6 +326,8 @@ impl WalKind {
             0x5F => PropsEcrites,
             0x64 => LiensArete,
             0x65 => TeteSortante,
+            0x66 => EnsembleNoeud,
+            0x67 => TxPairEnsemble,
             0xF0 => Checkpoint,
             0xFE => NoOp,
             0xFF => EndOfLog,
@@ -901,6 +909,18 @@ pub enum WalPayload {
         node_id: u32,
         first_edge_off: u64,
     },
+    /// (obrain#594) `NodeInsertV3` et `NodeUpdateV3` ne portent que les bits. EN FIN D'ENUM.
+    EnsembleNoeud {
+        node_id: u32,
+        ensemble: u32,
+    },
+    /// (obrain#594) Les étiquettes d'avant d'un nœud, quand il en a sans bit. EN FIN D'ENUM.
+    TxPairEnsemble {
+        tx: u64,
+        node_id: u32,
+        avant: u64,
+        ensemble: u32,
+    },
 }
 
 impl WalPayload {
@@ -965,6 +985,8 @@ impl WalPayload {
             PropsEcrites { .. } => K::PropsEcrites,
             LiensArete { .. } => K::LiensArete,
             TeteSortante { .. } => K::TeteSortante,
+            EnsembleNoeud { .. } => K::EnsembleNoeud,
+            TxPairEnsemble { .. } => K::TxPairEnsemble,
             PropSetVersioned { .. } => K::PropSetVersioned,
             VecColumnWrite { .. } => K::VecColumnWrite,
             BlobColumnWrite { .. } => K::BlobColumnWrite,
@@ -1447,6 +1469,8 @@ mod tests {
         assert_eq!(WalKind::from_u8(0x5F), Some(WalKind::PropsEcrites));
         assert_eq!(WalKind::from_u8(0x64), Some(WalKind::LiensArete));
         assert_eq!(WalKind::from_u8(0x65), Some(WalKind::TeteSortante));
+        assert_eq!(WalKind::from_u8(0x66), Some(WalKind::EnsembleNoeud));
+        assert_eq!(WalKind::from_u8(0x67), Some(WalKind::TxPairEnsemble));
     }
 
     /// Chantier SlotRemappable — les variantes V2 font l'aller-retour, et
@@ -1843,6 +1867,16 @@ mod tests {
             WalPayload::TeteSortante {
                 node_id: 4,
                 first_edge_off: 96,
+            },
+            WalPayload::EnsembleNoeud {
+                node_id: 4,
+                ensemble: 70,
+            },
+            WalPayload::TxPairEnsemble {
+                tx: 7,
+                node_id: 4,
+                avant: 0b11,
+                ensemble: 70,
             },
             WalPayload::PropSetVersioned {
                 node_id: 1,

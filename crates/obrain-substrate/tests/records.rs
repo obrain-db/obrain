@@ -16,7 +16,7 @@ fn node_record_layout_roundtrip_via_bytemuck() {
             flags: node_flags::ENGRAM_SEED | node_flags::IDENTITY,
             // (jalon 2) appartenance : fixture publique.
             tenant_id: 0,
-            _reserve: 0,
+            ensemble: 0,
         };
         1000
     ];

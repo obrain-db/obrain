@@ -79,7 +79,8 @@ pub mod node_flags {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct NodeRecord {
-    /// bit i set ⇒ node carries label interned as id `i` (up to 64 labels).
+    /// bit i set ⇒ node carries label interned as id `i`, for the first 64 labels of the
+    /// database. The others are in `ensemble`.
     pub label_bitset: u64,
     /// Offset into the `EdgeRecord` array of the first outgoing edge (linked list).
     pub first_edge_off: U48,
@@ -106,9 +107,9 @@ pub struct NodeRecord {
     /// (`substrate.tenantcat`, jalons suivants). Le substrat SAIT a qui
     /// appartient chaque noeud ; il ne FILTRE rien avant le jalon 3.
     pub tenant_id: u32,
-    /// Reserve : maintient 40 = multiple de l'alignement 8 et paie d'avance
-    /// la prochaine extension. Toujours 0 en v3.
-    pub _reserve: u32,
+    /// (obrain#594) L'ensemble des étiquettes au-delà des 64 premières ; 0 : aucune. Voir
+    /// `etiquettes.rs`. Toujours nul avant qu'une base ait une 65ᵉ étiquette.
+    pub ensemble: u32,
 }
 
 const _: [(); 1] = [(); (core::mem::size_of::<NodeRecord>() == 40) as usize];
@@ -834,7 +835,7 @@ mod tests {
             centrality_cached: 0xABCD,
             flags: node_flags::ENGRAM_SEED,
             tenant_id: 7,
-            _reserve: 0,
+            ensemble: 0,
         };
         let bytes: &[u8] = bytemuck::bytes_of(&n);
         assert_eq!(bytes.len(), 40);

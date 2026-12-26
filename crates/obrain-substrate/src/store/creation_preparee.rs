@@ -153,6 +153,7 @@
 //!   [`TransformationPrete`]).
 
 use super::*;
+use crate::etiquettes::Etiquettes;
 use std::sync::Arc;
 
 /// Permutation de slots mémorisée par le writer, capturée avant l'allocation.
@@ -224,7 +225,7 @@ fn meme_remap(a: &Remap, b: &Remap) -> bool {
 fn verifier_slot_propre(
     store: &SubstrateStore,
     slot: u32,
-    bitset: u64,
+    etiquettes: Etiquettes,
     remap: &Remap,
     tetes_admises: &[u64],
 ) -> SubstrateResult<()> {
@@ -241,7 +242,7 @@ fn verifier_slot_propre(
     })?;
     if rec.flags & crate::record::node_flags::ALLOCATED != 0
         || rec.is_tombstoned()
-        || rec.label_bitset != bitset
+        || rec.etiquettes() != etiquettes
         || !tetes_admises.contains(&rec.first_prop_off.to_u64())
     {
         return Err(SubstrateError::Internal(format!(
@@ -256,11 +257,11 @@ fn verifier_slot_propre(
 fn nettoyer_sous_verrou(
     store: &SubstrateStore,
     slot: u32,
-    bitset: u64,
+    etiquettes: Etiquettes,
     remap: &Remap,
     tetes_admises: &[u64],
 ) -> SubstrateResult<()> {
-    verifier_slot_propre(store, slot, bitset, remap, tetes_admises)?;
+    verifier_slot_propre(store, slot, etiquettes, remap, tetes_admises)?;
     store.writer.tombstone_node(slot)
 }
 
@@ -270,12 +271,12 @@ fn nettoyer_sous_verrou(
 fn nettoyer_sous_barriere(
     store: &SubstrateStore,
     slot: u32,
-    bitset: u64,
+    etiquettes: Etiquettes,
     remap: &Remap,
     tetes_admises: &[u64],
 ) -> SubstrateResult<()> {
     let _garde = store.verrou_ecriture_noeud(NodeId(u64::from(slot))).lock();
-    nettoyer_sous_verrou(store, slot, bitset, remap, tetes_admises)
+    nettoyer_sous_verrou(store, slot, etiquettes, remap, tetes_admises)
 }
 
 /// Comme [`nettoyer_sous_barriere`], en prenant d'abord la barrière (lecture) :
@@ -283,12 +284,12 @@ fn nettoyer_sous_barriere(
 fn nettoyer(
     store: &SubstrateStore,
     slot: u32,
-    bitset: u64,
+    etiquettes: Etiquettes,
     remap: &Remap,
     tetes_admises: &[u64],
 ) -> SubstrateResult<()> {
     let _barriere = store.coordination.lire();
-    nettoyer_sous_barriere(store, slot, bitset, remap, tetes_admises)
+    nettoyer_sous_barriere(store, slot, etiquettes, remap, tetes_admises)
 }
 
 /// Joint l'erreur d'origine et celle d'un nettoyage raté : le diagnostic n'est
@@ -311,7 +312,7 @@ pub struct CreationPreparee<'s> {
     store: &'s SubstrateStore,
     incarnation: u64,
     slot: u32,
-    bitset: u64,
+    etiquettes: Etiquettes,
     domaine: u128,
     auteur: u64,
     horloge: u64,
@@ -388,7 +389,7 @@ impl CreationPreparee<'_> {
                 "abandonner : préparation déjà engagée ou close".to_string(),
             ));
         }
-        let r = nettoyer(self.store, self.slot, self.bitset, &self.remap, &[0]);
+        let r = nettoyer(self.store, self.slot, self.etiquettes, &self.remap, &[0]);
         self.etat = if r.is_ok() {
             Etat::Close
         } else {
@@ -455,7 +456,7 @@ impl CreationPreparee<'_> {
             }));
         }
         // Le slot est-il encore LE nôtre ? Sinon on ne le touche plus du tout.
-        if let Err(e) = verifier_slot_propre(s, self.slot, self.bitset, &self.remap, &[0]) {
+        if let Err(e) = verifier_slot_propre(s, self.slot, self.etiquettes, &self.remap, &[0]) {
             self.etat = Etat::Desarmee;
             return Err(EchecCreation::Certain(e));
         }
@@ -487,7 +488,7 @@ impl CreationPreparee<'_> {
             Ok(rec) => rec,
             Err(e) => {
                 let nettoyage =
-                    nettoyer_sous_verrou(s, self.slot, self.bitset, &self.remap, &tete_admise);
+                    nettoyer_sous_verrou(s, self.slot, self.etiquettes, &self.remap, &tete_admise);
                 if nettoyage.is_ok() {
                     self.etat = Etat::Close;
                 }
@@ -530,8 +531,8 @@ impl CreationPreparee<'_> {
         // PropsZone, sans `prop_index_insert`). Le corps de
         // `finaliser_noeud_compteurs`, moins `notify_node_created`.
         s.total_live_nodes.fetch_add(1, Ordering::Relaxed);
-        s.incr_label_counts(self.bitset, 1);
-        s.incr_first_label_count(self.bitset, 1);
+        s.incr_label_counts(self.etiquettes, 1);
+        s.incr_first_label_count(self.etiquettes, 1);
         s.note_naissance_noeud(id);
         s.index_batis_depuis_v2.clear();
         s.egalite_couverte.clear();
@@ -556,10 +557,10 @@ impl Drop for CreationPreparee<'_> {
         }
         // Best effort, jamais de panique, diagnostic conservé. Le slot doit être
         // reconnu comme propre : sinon rien n'est touché.
-        let (store, slot, bitset) = (self.store, self.slot, self.bitset);
+        let (store, slot, etiquettes) = (self.store, self.slot, self.etiquettes);
         let remap = &self.remap;
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            nettoyer(store, slot, bitset, remap, &[0, self.tete_privee])
+            nettoyer(store, slot, etiquettes, remap, &[0, self.tete_privee])
         }));
         match r {
             Ok(Ok(())) => {}
@@ -643,18 +644,18 @@ impl SubstrateStore {
 
         // Dénominations : internement existant, puis append FALLIBLE de chaque
         // nom. Un doublon est idempotent au rejeu (même id, même nom).
-        let bitset = self.intern_labels_to_bitset(labels)?;
+        let etiquettes = self.interner_etiquettes(labels)?;
         let mut ids_cles: Vec<u16> = Vec::with_capacity(ecritures.len());
         for (cle, _) in ecritures {
             ids_cles.push(self.interner_cle_journalisee(cle)?);
         }
         for l in labels {
-            let bit =
-                self.labels.read().bit_for(l).ok_or_else(|| {
+            let label_id =
+                self.labels.read().id_de(l).ok_or_else(|| {
                     SubstrateError::Internal(format!("{OP} : label {l} non interné"))
                 })?;
             self.writer.append_payload(WalPayload::LabelIntern {
-                label_id: u16::from(bit),
+                label_id,
                 name: (*l).to_string(),
             })?;
         }
@@ -674,8 +675,7 @@ impl SubstrateStore {
         let id = self.allocate_node_id();
         let slot = id.0 as u32;
         let rec = NodeRecord {
-            label_bitset: bitset,
-            ..Default::default()
+            ..NodeRecord::default().avec_etiquettes(etiquettes)
         };
         if let Err(e) = self.writer.write_node_precede_pending(
             slot,
@@ -726,7 +726,7 @@ impl SubstrateStore {
         let tete_privee = match chaine {
             Ok(t) => t,
             Err(e) => {
-                let nettoyage = nettoyer_sous_barriere(self, slot, bitset, &remap, &[0]);
+                let nettoyage = nettoyer_sous_barriere(self, slot, etiquettes, &remap, &[0]);
                 return Err(combiner(e, &nettoyage));
             }
         };
@@ -735,7 +735,7 @@ impl SubstrateStore {
             store: self,
             incarnation: self.incarnation,
             slot,
-            bitset,
+            etiquettes,
             domaine,
             auteur,
             horloge,
@@ -1438,7 +1438,7 @@ mod gardes_internes {
             .unwrap();
         // Le writer n'a publié aucune permutation : `None`. Un remap différent est refusé.
         let autre: Remap = Some(Arc::new(vec![0_u32]));
-        let erreur = verifier_slot_propre(&store, prep.slot, prep.bitset, &autre, &[0])
+        let erreur = verifier_slot_propre(&store, prep.slot, prep.etiquettes, &autre, &[0])
             .expect_err("un remap différent de celui de la préparation est refusé");
         assert!(erreur.to_string().contains("invariant violé"), "{erreur}");
     }
@@ -1450,8 +1450,9 @@ mod gardes_internes {
         let prep = store
             .preparer_creation_anonyme(&["G"], &[("i", Value::Int64(1))], ModePublication::Strict)
             .unwrap();
-        let erreur = verifier_slot_propre(&store, prep.slot, prep.bitset ^ 1, &prep.remap, &[0])
-            .expect_err("un slot dont les étiquettes ne sont pas les nôtres est refusé");
+        let erreur =
+            verifier_slot_propre(&store, prep.slot, prep.etiquettes ^ 1, &prep.remap, &[0])
+                .expect_err("un slot dont les étiquettes ne sont pas les nôtres est refusé");
         assert!(
             erreur.to_string().contains("n'est plus la naissance"),
             "{erreur}"
@@ -1466,7 +1467,7 @@ mod gardes_internes {
             .preparer_creation_anonyme(&["G"], &[("i", Value::Int64(1))], ModePublication::Strict)
             .unwrap();
         // Un slot bien au-delà de la fin : aucun record, rien n'est touché.
-        let erreur = verifier_slot_propre(&store, 9_000_000, prep.bitset, &prep.remap, &[0])
+        let erreur = verifier_slot_propre(&store, 9_000_000, prep.etiquettes, &prep.remap, &[0])
             .expect_err("un slot sans record est refusé");
         assert!(erreur.to_string().contains("record absent"), "{erreur}");
     }

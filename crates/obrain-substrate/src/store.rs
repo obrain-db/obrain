@@ -171,6 +171,7 @@ const _: () = assert!(BLOB_WAL_MAX_BYTES < BORNE_TRAME_PLAUSIBLE);
 
 use crate::attente::Origine;
 use crate::error::{SubstrateError, SubstrateResult};
+use crate::etiquettes::{self, BITS, Etiquettes, Filtre, LabelRegistry, ParEtiquette};
 use crate::file::SubstrateFile;
 use crate::meta::meta_flags;
 use crate::page::PropertyEntry;
@@ -601,216 +602,6 @@ pub(crate) fn dissocier_enveloppe(image: &[u8]) -> SubstrateResult<(&[u8], &[u8]
         .filter(|&f| f <= image.len())
         .ok_or_else(|| SubstrateError::Internal("instantané : enveloppe tronquée".into()))?;
     Ok((&image[entete..fin], &image[fin..]))
-}
-
-// ---------------------------------------------------------------------------
-// Label registry (step 1 in-memory version)
-//
-// 64-bit `label_bitset` on NodeRecord = at most 64 distinct labels at a time.
-// In step 3 this grows to a spill-page structure; for step 1 we error out on
-// overflow so tests that exercise > 64 labels fail loudly instead of silently
-// collapsing different labels onto the same bit.
-// ---------------------------------------------------------------------------
-
-#[derive(Default)]
-struct LabelRegistry {
-    /// `name → bit_index` (0..64).
-    name_to_bit: FxHashMap<ArcStr, u8>,
-    /// `bit_index → name`, dense.
-    bit_to_name: Vec<ArcStr>,
-    /// `bit_index → name` pour les indices ESPACÉS.
-    ///
-    /// ── POURQUOI DEUX CARTES ET PAS UNE (Phase B, pièce 3) ────────────────
-    /// Depuis que l'indice vient d'un COMPTEUR PARTAGÉ (`registres_partages`), deux
-    /// processus peuvent consommer les indices dans un ordre qui laisse des TROUS
-    /// dans `bit_to_name` : A prend 0, B prend 1, A prend 2 — mais si B internait
-    /// avant A sur un autre label, un processus peut voir 1 sans avoir vu 0 (le 0
-    /// est dans le dictionnaire ou dans le WAL, pas encore rejoué ici).
-    ///
-    /// `bit_to_name` reste le vecteur DENSE, dans l'ordre de première publication
-    /// (c'est lui que `names()` persiste), et cette carte porte la correspondance
-    /// inverse VRAIE, sans exiger que l'indice soit un rang. Un label posé au bit 5
-    /// alors que le vecteur n'en porte que 2 doit rester nommable AU BIT 5 : c'est
-    /// ce que les bitsets du disque désignent.
-    par_bit: FxHashMap<u8, ArcStr>,
-}
-
-impl LabelRegistry {
-    /// Le prochain bit LIBRE : au-delà du plus grand bit PORTÉ.
-    ///
-    /// `bit_to_name.len()` compte les noms et ignore les TROUS (indices consommés
-    /// ailleurs, ou absents du dictionnaire). Avec un trou, il désigne un bit déjà
-    /// pris : mesuré sur le noyau, le même défaut existait pour les types d'arêtes
-    /// (« l'id 8 porte déjà AT_COMMIT »).
-    fn prochain_bit_libre(&self) -> usize {
-        self.par_bit
-            .keys()
-            .map(|&b| usize::from(b) + 1)
-            .max()
-            .unwrap_or(0)
-            .max(self.bit_to_name.len())
-    }
-
-    /// Inscrit un nom à un bit IMPOSÉ — ou au premier bit libre si `bit` est
-    /// `None` (mode mémoire : aucun pair, donc le rang dense reste le contrat).
-    ///
-    /// POURQUOI `bit` EST UN PARAMÈTRE. L'indice est une DÉCISION : celui qui
-    /// alloue (la table partagée en multi-écrivains, le rang du vecteur sinon) le
-    /// connaît AVANT d'inscrire, et doit l'inscrire TEL QUEL. Une fonction qui
-    /// choisirait elle-même le bit réintroduirait le compteur d'arrivée PAR
-    /// PROCESSUS qui est exactement le défaut mesuré de cette phase.
-    fn interner_a(&mut self, name: &str, bit: Option<u8>) -> SubstrateResult<u8> {
-        if let Some(&b) = self.name_to_bit.get(name) {
-            return Ok(b);
-        }
-        let bit = match bit {
-            Some(b) => b,
-            None => self.prochain_bit_libre().try_into().map_err(|_| {
-                SubstrateError::Internal(format!(
-                    "LabelRegistry overflow: more than 64 distinct labels (requested {name:?})"
-                ))
-            })?,
-        };
-        if bit >= 64 {
-            return Err(SubstrateError::Internal(format!(
-                "LabelRegistry overflow : le bit {bit} dépasse le bitset de 64 bits \
-                 (demandé {name:?}) — un `NodeRecord.label_bitset` ne porte que 64 \
-                 étiquettes distinctes par base"
-            )));
-        }
-        let name: ArcStr = name.into();
-        if self.par_bit.contains_key(&bit) {
-            // Le bit est PRIS par un autre nom. On ne l'écrase pas : on le DIT et
-            // on rend le nom du bit pris (l'appelant vient d'ailleurs de lire la
-            // table partagée, donc ce cas ne peut venir que d'une table perdue).
-            return Err(SubstrateError::Internal(format!(
-                "LabelRegistry : le bit {bit} porte déjà {:?}, on refuse d'y \
-                 inscrire {name:?} — deux libellés pour un bit rendraient les \
-                 `label_bitset` ambigus",
-                self.par_bit
-                    .get(&bit)
-                    .map(ArcStr::to_string)
-                    .unwrap_or_default()
-            )));
-        }
-        self.name_to_bit.insert(name.clone(), bit);
-        self.par_bit.insert(bit, name.clone());
-        self.bit_to_name.push(name);
-        Ok(bit)
-    }
-
-    fn bit_for(&self, name: &str) -> Option<u8> {
-        self.name_to_bit.get(name).copied()
-    }
-
-    /// Le nom porté par un bit, s'il est connu ICI (sans passer par le rang du
-    /// vecteur dense : l'indice peut être espacé).
-    fn name_for(&self, bit: u8) -> Option<ArcStr> {
-        self.par_bit.get(&bit).cloned()
-    }
-
-    /// Inscrit un nom à un bit DÉJÀ décidé, sans passer par la table partagée.
-    /// Utilisé par le rejeu du WAL et par la résolution d'un bit qu'un pair vient
-    /// de nommer : dans les deux cas, l'indice est une DONNÉE, pas une décision.
-    fn poser_nom(&mut self, bit: u8, name: ArcStr) {
-        if self.par_bit.contains_key(&bit) || self.name_to_bit.contains_key(name.as_str()) {
-            return;
-        }
-        self.name_to_bit.insert(name.clone(), bit);
-        self.par_bit.insert(bit, name.clone());
-        self.bit_to_name.push(name);
-    }
-
-    /// (2026-08-15, garantie zero perte) Rejoue un LabelIntern du WAL.
-    ///
-    /// ── CE QUI A CHANGÉ AVEC LES REGISTRES PARTAGÉS (Phase B, pièce 3) ────
-    /// Le rejeu exigeait `bit == bit_to_name.len()` : l'indice devait être le RANG
-    /// suivant, sans trou. Cette exigence était vraie tant que l'indice venait du
-    /// rang de CE processus ; elle ne l'est plus quand l'indice vient d'un compteur
-    /// partagé, où un journal peut porter le bit 3 alors que ce processus n'a pas
-    /// encore vu le 2 (le 2 est dans le dictionnaire d'un pair, ou plus loin dans
-    /// le même WAL). L'ancienne règle JETAIT alors un nom parfaitement valide —
-    /// « LabelIntern rejoué hors séquence — ignoré » — et le bit restait anonyme.
-    /// On inscrit donc l'indice TEL QUE LE JOURNAL LE PORTE, et un indice déjà
-    /// nommé par un AUTRE nom reste un vrai conflit, signalé.
-    fn rejouer_intern(&mut self, bit: u16, name: &str) {
-        if let Some(&connu) = self.name_to_bit.get(name) {
-            if u16::from(connu) != bit {
-                tracing::warn!(bit, connu, recu = %name,
-                    "LabelIntern rejoue : le nom est connu a un AUTRE bit — ignore");
-            }
-            return;
-        }
-        if bit >= 64 {
-            tracing::warn!(bit, recu = %name,
-                "LabelIntern rejoue au-dela du bitset de 64 bits — ignore");
-            return;
-        }
-        let bit = bit as u8;
-        if let Some(autre) = self.par_bit.get(&bit) {
-            if autre.as_str() != name {
-                tracing::warn!(bit, recu = %name, present = %autre,
-                    "LabelIntern rejoue en conflit — ignore");
-            }
-            return;
-        }
-        let arc: ArcStr = name.into();
-        self.name_to_bit.insert(arc.clone(), bit);
-        self.par_bit.insert(bit, arc.clone());
-        self.bit_to_name.push(arc);
-    }
-
-    /// Dump the label names in dense order for persistence via
-    /// [`crate::dict::DictSnapshot`].
-    ///
-    /// L'ORDRE EST L'INDICE : `names()[i]` est le nom du bit `i`, et un trou
-    /// (indice consommé dont ce processus n'a jamais vu le nom) est écrit comme
-    /// chaîne VIDE — `load_from` la relit comme « pas de nom à ce bit ». C'est ce
-    /// qui permet de persister un registre ESPACÉ sans réindexer les bits déjà
-    /// écrits dans les données.
-    fn names(&self) -> Vec<String> {
-        let mut par_bit = self.par_bit.clone();
-        let haut = par_bit
-            .keys()
-            .copied()
-            .max()
-            .map_or(0, |b| usize::from(b) + 1);
-        (0..haut)
-            .map(|i| {
-                par_bit
-                    .remove(&(i as u8))
-                    .map_or_else(String::new, |n| n.to_string())
-            })
-            .collect()
-    }
-
-    /// Rehydrate the registry from a dict snapshot. Replaces any
-    /// existing content.
-    ///
-    /// Un nom VIDE est un TROU : il ne nomme aucun bit et n'entre pas dans
-    /// `name_to_bit`. Les indices qui le suivent gardent leur rang — c'est le
-    /// contrat du dictionnaire (« le bit i s'appelle `names[i]` »).
-    fn load_from(&mut self, names: &[String]) -> SubstrateResult<()> {
-        self.name_to_bit.clear();
-        self.bit_to_name.clear();
-        self.par_bit.clear();
-        if names.len() > 64 {
-            return Err(SubstrateError::Internal(format!(
-                "LabelRegistry::load_from: {} labels exceeds 64-bit bitset",
-                names.len()
-            )));
-        }
-        for (bit, name) in names.iter().enumerate() {
-            if name.is_empty() {
-                continue;
-            }
-            let arc: ArcStr = name.as_str().into();
-            self.name_to_bit.insert(arc.clone(), bit as u8);
-            self.par_bit.insert(bit as u8, arc.clone());
-            self.bit_to_name.push(arc);
-        }
-        Ok(())
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3113,7 +2904,7 @@ pub struct SubstrateStore {
     /// T17h T1 — per-label live counts, indexed by bit index 0..=63 of
     /// `NodeRecord.label_bitset`. Fixed-size array (64 entries) because
     /// the bitset width is hard-capped at u64 — cache-friendly, no hash.
-    label_live_counts: [AtomicU64; 64],
+    label_live_counts: ParEtiquette,
     /// T254 — per-first-label live counts. Index `i` counts live nodes whose
     /// LOWEST set label bit is `i` — i.e. the node's `labels(n)[0]` resolves
     /// to bit `i`. Fixed-size array (64 entries), same width as the bitset.
@@ -3121,7 +2912,7 @@ pub struct SubstrateStore {
     /// delete / add_label / remove_label / ressuscite / bulk import), and
     /// rebuilt — NOT persisted — by the open-time full scan, exactly like
     /// every counter predating the v5 dict block.
-    first_label_live_counts: [AtomicU64; 64],
+    first_label_live_counts: ParEtiquette,
     /// T254 — live nodes with no label at all (`label_bitset == 0`). Their
     /// `labels(n)[0]` is `null`, a REAL row of the aggregate — distinct from
     /// "no node", and from "this store cannot count" (`None`).
@@ -3163,10 +2954,10 @@ pub struct SubstrateStore {
     /// edges of `edge_type_id` whose `dst.label_bitset` has `label_bit`
     /// set. Used by `GraphStore::edge_target_labels(type)` to gate the
     /// T17i T3 Cypher-planner rewrite on peer-label constraints.
-    edge_type_target_label_counts: DashMap<(u16, u8), AtomicU64>,
+    edge_type_target_label_counts: DashMap<(u16, u16), AtomicU64>,
     /// T17i T2 — symmetric histogram for **source-node** label bits,
     /// used by `GraphStore::edge_source_labels(type)`.
-    edge_type_source_label_counts: DashMap<(u16, u8), AtomicU64>,
+    edge_type_source_label_counts: DashMap<(u16, u16), AtomicU64>,
     /// T17h T5 — per-node in/out degree column, lazy-built on first
     /// access. Atomic u32 counters maintained by `create_edge` /
     /// `delete_edge`. Enables O(1) degree queries for `most_connected`
@@ -8385,15 +8176,15 @@ impl SubstrateStore {
             }
         }
         // Compteurs vivants, lus depuis le record — qui a survecu intact.
-        let label_bitset = self
+        let etiquettes = self
             .writer
             .read_node(id.0 as u32)
             .ok()
             .flatten()
-            .map_or(0, |r| r.label_bitset);
+            .map_or_else(Etiquettes::default, |r| r.etiquettes());
         self.total_live_nodes.fetch_add(1, Ordering::Relaxed);
-        self.incr_label_counts(label_bitset, 1);
-        self.incr_first_label_count(label_bitset, 1);
+        self.incr_label_counts(etiquettes, 1);
+        self.incr_first_label_count(etiquettes, 1);
         // Après l'écriture complète (labels, propriétés, compteurs), sans
         // verrou tenu : les index par label le réapprennent.
         self.notify_node_revived(id);
@@ -8471,18 +8262,18 @@ impl SubstrateStore {
             self.noter_props_modifiees();
         }
 
-        let src_bitset = self
+        let de_source = self
             .writer
             .read_node(src_slot)
             .ok()
             .flatten()
-            .map_or(0, |r| r.label_bitset);
-        let dst_bitset = self
+            .map_or_else(Etiquettes::default, |r| r.etiquettes());
+        let de_cible = self
             .writer
             .read_node(dst_slot)
             .ok()
             .flatten()
-            .map_or(0, |r| r.label_bitset);
+            .map_or_else(Etiquettes::default, |r| r.etiquettes());
 
         self.total_live_edges.fetch_add(1, Ordering::Relaxed);
         self.incr_edge_type_count(edge_type_id, 1);
@@ -8490,8 +8281,8 @@ impl SubstrateStore {
         self.incr_in_degree(dst_slot, 1);
         self.incr_typed_out_degree(edge_type_id, src_slot, 1);
         self.incr_typed_in_degree(edge_type_id, dst_slot, 1);
-        self.incr_edge_type_source_label(edge_type_id, src_bitset, 1);
-        self.incr_edge_type_target_label(edge_type_id, dst_bitset, 1);
+        self.incr_edge_type_source_label(edge_type_id, de_source, 1);
+        self.incr_edge_type_target_label(edge_type_id, de_cible, 1);
     }
 
     /// Empreinte memoire du substrat, par categorie.
@@ -8598,7 +8389,7 @@ impl SubstrateStore {
         // precedent.
         let mvcc = MvccMemory::default();
 
-        let nb_labels = self.labels.read().bit_to_name.len();
+        let nb_labels = self.labels.read().etiquettes().count();
         let nb_types = self.edge_types.read().id_to_name.len();
         let nb_cles = self.prop_keys.read().names().len();
         // Les cles de proprietes n'ont pas de champ dedie dans
@@ -8664,7 +8455,7 @@ impl SubstrateStore {
             (self.writer.read_node(id.0 as u32).ok().flatten()).filter(NodeRecord::is_allocated)?;
         NOEUDS_HYDRATES.with(|c| c.set(c.get() + 1));
         let mut n = Node::new(id);
-        n.labels = self.resolve_node_labels_from_bitset(rec.label_bitset);
+        n.labels = self.resolve_node_labels(rec.etiquettes());
         // (2026-08-19) La lecture BRUTE ne lisait que la DashMap, alors que
         // `get_node` était passé aux quatre zones dès T17k. Sur une base
         // migrée vers PropsZone v2 la carte est VIDE : le voyage dans le
@@ -8998,8 +8789,8 @@ impl SubstrateStore {
         }
     }
 
-    pub(crate) fn etiquettes_du_masque(&self, masque: u64) -> Vec<ArcStr> {
-        self.resolve_node_labels_from_bitset(masque).into_vec()
+    pub(crate) fn noms_des_etiquettes(&self, etiquettes: Etiquettes) -> Vec<ArcStr> {
+        self.resolve_node_labels(etiquettes).into_vec()
     }
 
     /// Le nœud, sans regarder s'il est marqué supprimé : sa suppression n'efface ni
@@ -9011,7 +8802,7 @@ impl SubstrateStore {
             return None;
         }
         let mut n = Node::new(id);
-        n.labels = self.resolve_node_labels_from_bitset(rec.label_bitset);
+        n.labels = self.resolve_node_labels(rec.etiquettes());
         n.properties = self.read_all_properties_for_node(id, &rec);
         Some(n)
     }
@@ -9074,10 +8865,15 @@ impl SubstrateStore {
             && let Ok(Some(rec)) = self.writer.read_node(id.0 as u32)
         {
             self.ouvrir_aux_pairs(tx.0);
-            self.declarer_aux_pairs(&WalPayload::TxPairEtiquettes {
-                tx: tx.0,
-                node_id: id.0 as u32,
-                avant: rec.label_bitset,
+            let (tx, node_id, avant) = (tx.0, id.0 as u32, rec.label_bitset);
+            self.declarer_aux_pairs(&match rec.ensemble {
+                0 => WalPayload::TxPairEtiquettes { tx, node_id, avant },
+                ensemble => WalPayload::TxPairEnsemble {
+                    tx,
+                    node_id,
+                    avant,
+                    ensemble,
+                },
             });
         }
     }
@@ -9586,7 +9382,7 @@ impl SubstrateStore {
         /// Ce que la transaction a changé, et comment c'était avant.
         enum Avant {
             Propriete(Option<Vec<u8>>),
-            Etiquettes(u64),
+            Etiquettes(Etiquettes),
             Suppression,
         }
         struct Declaration {
@@ -9641,7 +9437,26 @@ impl SubstrateStore {
                     EntityKind::Node as u8,
                     u64::from(node_id),
                     String::new(),
-                    Avant::Etiquettes(avant),
+                    Avant::Etiquettes(Etiquettes {
+                        bits: avant,
+                        ensemble: 0,
+                    }),
+                ),
+                WalPayload::TxPairEnsemble {
+                    tx,
+                    node_id,
+                    avant,
+                    ensemble,
+                } => (
+                    tx,
+                    true,
+                    EntityKind::Node as u8,
+                    u64::from(node_id),
+                    String::new(),
+                    Avant::Etiquettes(Etiquettes {
+                        bits: avant,
+                        ensemble,
+                    }),
                 ),
                 WalPayload::TxPairSuppression {
                     tx,
@@ -9759,9 +9574,9 @@ impl SubstrateStore {
                     restaurees += 1;
                     continue;
                 }
-                Avant::Etiquettes(masque) => {
+                Avant::Etiquettes(avant) => {
                     let id = NodeId(d.id);
-                    let avant = self.etiquettes_du_masque(*masque);
+                    let avant = self.noms_des_etiquettes(*avant);
                     for l in self.get_node_labels(id).unwrap_or_default() {
                         if !avant.contains(&l) {
                             self.remove_label(id, &l);
@@ -11878,8 +11693,8 @@ impl SubstrateStore {
             community_ranges_cell: OnceLock::new(),
             total_live_nodes: AtomicU64::new(0),
             total_live_edges: AtomicU64::new(0),
-            label_live_counts: std::array::from_fn(|_| AtomicU64::new(0)),
-            first_label_live_counts: std::array::from_fn(|_| AtomicU64::new(0)),
+            label_live_counts: ParEtiquette::default(),
+            first_label_live_counts: ParEtiquette::default(),
             unlabeled_live_nodes: AtomicU64::new(0),
             nb_premiers_labels_distincts: AtomicI64::new(0),
             nb_types_distincts: AtomicI64::new(0),
@@ -17170,10 +16985,10 @@ impl SubstrateStore {
     {
         // Masque de labels résolu UNE fois — un label jamais interné ne
         // peut être porté par aucun nœud (règle de `nodes_by_label_capped`).
-        let mask = match label {
-            None => 0u64,
-            Some(l) => match self.labels.read().bit_for(l) {
-                Some(bit) => 1u64 << bit,
+        let filtre = match label {
+            None => None,
+            Some(l) => match self.filtre_d_etiquette(l) {
+                Some((_, filtre)) => Some(filtre),
                 None => return Ok(0),
             },
         };
@@ -17183,7 +16998,7 @@ impl SubstrateStore {
         let hw = self.next_node_id.load(Ordering::Acquire);
         let mut cibles: Vec<(u32, u64)> = Vec::new();
         self.writer.for_each_node_record(hw, |slot, rec| {
-            if !rec.is_tombstoned() && (mask == 0 || rec.label_bitset & mask != 0) {
+            if !rec.is_tombstoned() && filtre.as_ref().is_none_or(|f| f.accepte(rec)) {
                 cibles.push((slot, rec.first_prop_off.to_u64()));
             }
             true
@@ -18156,30 +17971,20 @@ impl SubstrateStore {
         // tableau des masques, sans autre allocation à la taille du graphe.
         let mut rangs = FxHashMap::default();
         let mut noms = Vec::new();
-        let mut bitsets = Vec::with_capacity(node_labels.len());
+        let mut par_noeud = Vec::with_capacity(node_labels.len());
         for &nom in node_labels {
             let rang = *rangs.entry(nom).or_insert_with(|| {
                 noms.push(nom);
                 noms.len() - 1
             });
-            if rang >= 64 {
-                return Err(SubstrateError::Internal(format!(
-                    "bulk_import_labels_edges : plus de 64 étiquettes distinctes dans le lot ({nom})"
-                )));
-            }
-            bitsets.push(rang as u64);
+            par_noeud.push(rang);
         }
         self.etiquettes_possibles(&noms)
             .map_err(SubstrateError::Internal)?;
-        let mut masques = Vec::with_capacity(noms.len());
+        let mut etiquettes = Vec::with_capacity(noms.len());
         for nom in noms {
-            masques.push(self.intern_labels_to_bitset(&[nom])?);
+            etiquettes.push(self.interner_etiquettes(&[nom])?);
         }
-        for rang in &mut bitsets {
-            *rang = masques[*rang as usize];
-        }
-        // Intern unique des types d'arêtes (WAL EdgeTypeIntern par nouveau
-        // nom — le registre des noms doit survivre au reopen).
         let mut type_id: std::collections::HashMap<&str, u16> = std::collections::HashMap::new();
         let mut edges_typed: Vec<(u32, u32, u16)> = Vec::with_capacity(edges.len());
         for &(src, dst, ty) in edges {
@@ -18198,7 +18003,13 @@ impl SubstrateStore {
         // d'arêtes sur disque. Sans cela, une interruption entre l'écriture des
         // arêtes et le checkpoint laissait des types sans nom à la réouverture.
         self.persist_dict()?;
-        let (_nw, mw) = self.writer.bulk_write(&bitsets, &edges_typed)?;
+        let mut effectifs = vec![0u64; etiquettes.len()];
+        for &rang in &par_noeud {
+            effectifs[rang] += 1;
+        }
+        let noeuds: Vec<Etiquettes> = par_noeud.iter().map(|&rang| etiquettes[rang]).collect();
+        drop(par_noeud);
+        let (_nw, mw) = self.writer.bulk_write(&noeuds, &edges_typed)?;
         // Compteurs.
         self.next_node_id.store(n + 1, Ordering::Release);
         self.next_edge_id.store(mw + 1, Ordering::Release);
@@ -18234,19 +18045,9 @@ impl SubstrateStore {
         // (T27) Compteurs agrégés localement, puis versés une fois par
         // libellé / par type — au lieu d'une opération atomique par nœud et
         // d'une entrée de table concurrente par arête (4,78 M).
-        let mut par_bitset: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
-        for &bits in &bitsets {
-            *par_bitset.entry(bits).or_default() += 1;
-        }
-        for (bits, n) in par_bitset {
-            for bit in 0..64u32 {
-                if bits & (1u64 << bit) != 0 {
-                    self.label_live_counts[bit as usize].fetch_add(n, Ordering::Relaxed);
-                }
-            }
-            // T254 — l'import est mono-label : le premier label d'un nœud est
-            // son unique bit (ou `None` pour un nœud sans label).
-            self.incr_first_label_count(bits, n as i64);
+        for (&etiquettes, n) in etiquettes.iter().zip(effectifs) {
+            self.incr_label_counts(etiquettes, n as i64);
+            self.incr_first_label_count(etiquettes, n as i64);
         }
         let mut par_type: std::collections::HashMap<u16, u64> = std::collections::HashMap::new();
         for &(_, _, ty) in &edges_typed {
@@ -19464,13 +19265,12 @@ impl SubstrateStore {
     pub fn create_node_in_community(&self, labels: &[&str], community_id: u32) -> NodeId {
         self.refuser_mutation_en_lecture_seule("create_node_in_community");
         let id = self.allocate_node_id_in_community(community_id);
-        let bitset = self
-            .intern_labels_to_bitset(labels)
-            .expect("label registry overflow (>64 labels); step 3 lifts this");
+        let etiquettes = self
+            .interner_etiquettes(labels)
+            .expect("internement des étiquettes");
         let rec = NodeRecord {
-            label_bitset: bitset,
             community_id,
-            ..Default::default()
+            ..NodeRecord::default().avec_etiquettes(etiquettes)
         };
         self.writer
             .write_node(id.0 as u32, rec)
@@ -19490,8 +19290,8 @@ impl SubstrateStore {
         // sans cet increment, supprimer un noeud cree ici faisait passer le
         // compteur SOUS zero (`fetch_sub` sur un AtomicU64 : repli a u64::MAX).
         self.total_live_nodes.fetch_add(1, Ordering::Relaxed);
-        self.incr_label_counts(bitset, 1);
-        self.incr_first_label_count(bitset, 1);
+        self.incr_label_counts(etiquettes, 1);
+        self.incr_first_label_count(etiquettes, 1);
         id
     }
 
@@ -21384,7 +21184,7 @@ impl SubstrateStore {
         let clique_label_mask = if labels.is_empty() {
             0
         } else {
-            self.intern_labels_to_bitset(&labels)?
+            self.masque_des_etiquettes(&labels)?
         };
         let cfg = sp::SimplexPassesConfig {
             flags: if spec.maintenance {
@@ -22007,13 +21807,12 @@ impl SubstrateStore {
     }
 
     fn places_etiquettes(&self, reg: &LabelRegistry) -> usize {
-        // Un trou sous le dernier bit n'est pas réutilisable. Un pair peut
-        // aussi avoir réservé un bit que notre registre local n'a pas vu.
+        const PLACES: usize = u16::MAX as usize;
         let reservees = self.table_etiquettes().map_or(0, |r| {
-            r.reservations(crate::registres_partages::Espace::Labels)
-                .min(64) as usize
+            usize::try_from(r.reservations(crate::registres_partages::Espace::Labels))
+                .unwrap_or(PLACES)
         });
-        64usize.saturating_sub(reg.prochain_bit_libre().max(reservees))
+        PLACES.saturating_sub(reg.prochain_id_libre().max(reservees))
     }
 
     /// Contrôle non mutateur commun aux requêtes et à l'import en lot.
@@ -22026,7 +21825,10 @@ impl SubstrateStore {
             if nom.is_empty() {
                 return Err("un nom d'étiquette vide est réservé aux trous du dictionnaire".into());
             }
-            if reg.bit_for(nom).is_some() || nouvelles.contains(&nom) {
+            if etiquettes::est_un_ensemble(nom) {
+                return Err(format!("{nom:?} : ce préfixe est réservé au moteur"));
+            }
+            if reg.id_de(nom).is_some() || nouvelles.contains(&nom) {
                 continue;
             }
             if (partage.is_some() || self.est_lecture_seule()) && nom.len() > MAX_OCTETS_NOM {
@@ -22046,8 +21848,8 @@ impl SubstrateStore {
         let places = self.places_etiquettes(&reg);
         if nouvelles.len() > places {
             return Err(format!(
-                "le substrat porte au plus 64 étiquettes distinctes par base ; demande \
-                 impossible : {} nouvelle(s) ({}) pour {places} place(s) restante(s). \
+                "une base porte au plus 65 535 étiquettes et combinaisons d'étiquettes ; \
+                 demande impossible : {} nouvelle(s) ({}) pour {places} place(s) restante(s). \
                  Utilisez une étiquette existante, ou une base séparée.",
                 nouvelles.len(),
                 nouvelles.join(", "),
@@ -22056,7 +21858,103 @@ impl SubstrateStore {
         Ok(())
     }
 
-    fn intern_labels_to_bitset(&self, labels: &[&str]) -> SubstrateResult<u64> {
+    fn interner_etiquettes(&self, labels: &[&str]) -> SubstrateResult<Etiquettes> {
+        let mut bits = 0;
+        let mut hors = Vec::new();
+        for id in self.interner_noms(labels)? {
+            if id < BITS {
+                bits |= 1 << id;
+            } else {
+                hors.push(id);
+            }
+        }
+        Ok(Etiquettes {
+            bits,
+            ensemble: self.interner_ensemble(hors)?,
+        })
+    }
+
+    /// Donne à un nœud ses étiquettes `neuves` ; `id` est celle qui arrive ou qui part.
+    fn poser_etiquettes(
+        &self,
+        node_id: NodeId,
+        ancien: NodeRecord,
+        neuves: Etiquettes,
+        id: u16,
+        delta: i64,
+    ) {
+        self.writer
+            .update_node(node_id.0 as u32, ancien.avec_etiquettes(neuves))
+            .expect("update_node failed");
+        (self.label_live_counts).avec(id, |compte| Self::apply_counter_delta(compte, delta));
+        // La première étiquette d'un nœud décide de son groupe dans
+        // `node_counts_by_first_label`.
+        let ancienne = self.premiere_etiquette(ancien.etiquettes());
+        let nouvelle = self.premiere_etiquette(neuves);
+        if ancienne != nouvelle {
+            self.appliquer_delta_premier_label(ancienne, -1);
+            self.appliquer_delta_premier_label(nouvelle, 1);
+        }
+    }
+
+    /// Ces étiquettes peuvent-elles s'ajouter à celles d'un nœud ?
+    fn valider_etiquettes_de(&self, labels: &[&str], portees: Etiquettes) -> Result<(), String> {
+        self.etiquettes_possibles(labels)?;
+        // Ce que l'internement ferait, sans rien inscrire.
+        let reg = self.labels.read();
+        let table = self.table_etiquettes();
+        let places = self.places_etiquettes(&reg);
+        let mut suivante = u16::MAX - u16::try_from(places).unwrap_or(u16::MAX);
+        let mut hors = reg.hors_bits(portees).unwrap_or_default().to_vec();
+        for (i, nom) in labels.iter().enumerate() {
+            if labels[..i].contains(nom) {
+                continue;
+            }
+            let connue = reg.id_de(nom).or_else(|| {
+                table
+                    .and_then(|t| t.indice_de(crate::registres_partages::Espace::Labels, nom))
+                    .and_then(|id| u16::try_from(id).ok())
+            });
+            let id = connue.unwrap_or_else(|| {
+                suivante = suivante.saturating_add(1);
+                suivante - 1
+            });
+            if id >= BITS {
+                hors.push(id);
+            }
+        }
+        match etiquettes::ensemble_de(hors).map_err(|e| e.to_string())? {
+            Some(nom) if reg.id_de(&nom).is_none() && suivante == u16::MAX => Err(format!(
+                "une base porte au plus {} étiquettes et combinaisons d'étiquettes : plus de \
+                 place pour une combinaison nouvelle",
+                u16::MAX
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// (obrain#594) L'ensemble de ces étiquettes sans bit ; 0 s'il n'y en a pas.
+    fn interner_ensemble(&self, hors: Vec<u16>) -> SubstrateResult<u32> {
+        match etiquettes::ensemble_de(hors)? {
+            None => Ok(0),
+            Some(nom) => Ok(u32::from(self.interner_noms(&[&nom])?[0])),
+        }
+    }
+
+    /// Le masque de ces étiquettes, pour ce qui ne sait lire que les bits.
+    fn masque_des_etiquettes(&self, labels: &[&str]) -> SubstrateResult<u64> {
+        let etiquettes = self.interner_etiquettes(labels)?;
+        if etiquettes.ensemble != 0 {
+            return Err(SubstrateError::Internal(format!(
+                "seules les {BITS} premières étiquettes de la base peuvent servir ici, pas toutes \
+                 celles de {labels:?}"
+            )));
+        }
+        Ok(etiquettes.bits)
+    }
+
+    /// Les identifiants de ces noms du registre des étiquettes, dans le même ordre.
+    fn interner_noms(&self, labels: &[&str]) -> SubstrateResult<SmallVec<[u16; 4]>> {
         // (2026-08-15, garantie zero perte) Un label interne entre deux
         // checkpoints ne vivait QUE dans le snapshot dict — ecrit au
         // flush. SIGKILL avant flush : les bitsets rejoues referencaient
@@ -22071,29 +21969,29 @@ impl SubstrateStore {
         // processus a réellement introduit (sinon deux écrivains journaliseraient
         // deux fois le même couple, ce qui est idempotent mais bavard).
         use crate::registres_partages::Espace;
-        let mut bitset = 0u64;
+        let mut ids = SmallVec::new();
         let mut nouveaux: Vec<(u16, String)> = Vec::new();
         {
             let mut reg = self.labels.write();
             for l in labels {
-                let neuf = reg.bit_for(l).is_none();
+                let neuf = reg.id_de(l).is_none();
                 let global = self.interne_global(Espace::Labels, l)?;
-                let bit = self.inscrire_avec_global(
+                let id = self.inscrire_avec_global(
                     global,
                     |i| reg.interner_a(l, i),
-                    |g| u8::try_from(g).ok().filter(|b| *b < 64),
+                    |g| u16::try_from(g).ok(),
                 )?;
-                bitset |= 1u64 << bit;
+                ids.push(id);
                 if neuf {
-                    nouveaux.push((bit as u16, (*l).to_string()));
+                    nouveaux.push((id, (*l).to_string()));
                 }
             }
         }
-        for (bit, name) in nouveaux {
+        for (label_id, name) in nouveaux {
             if let Err(e) = self
                 .writer
                 .append_payload(crate::wal::WalPayload::LabelIntern {
-                    label_id: bit,
+                    label_id,
                     name: name.clone(),
                 })
             {
@@ -22101,7 +21999,14 @@ impl SubstrateStore {
                     "LabelIntern non journalise — un crash avant flush perdrait ce nom");
             }
         }
-        Ok(bitset)
+        Ok(ids)
+    }
+
+    /// L'identifiant d'une étiquette connue, et le filtre des nœuds qui la portent.
+    fn filtre_d_etiquette(&self, label: &str) -> Option<(u16, Filtre)> {
+        let reg = self.labels.read();
+        let id = reg.id_de(label)?;
+        Some((id, reg.filtre([id])))
     }
 
     /// (MP-3c) Un PAIR a-t-il réservé le slot `id`, au-delà de notre miroir ?
@@ -23231,45 +23136,31 @@ impl SubstrateStore {
     /// in-memory [`LabelRegistry`]. Equivalent to `NodeInMem.labels` after
     /// a rebuild, but reads directly from the registry — no DashMap lookup.
     #[inline]
-    fn resolve_node_labels_from_bitset(&self, bitset: u64) -> SmallVec<[ArcStr; 2]> {
+    fn resolve_node_labels(&self, etiquettes: Etiquettes) -> SmallVec<[ArcStr; 2]> {
         // ── LA RÉSOLUTION NE S'ARRÊTE PAS AU REGISTRE LOCAL (pièce 3) ────────
         //
-        // Un pair peut avoir NOMMÉ un bit APRÈS notre ouverture : le dictionnaire,
-        // lui, n'est relu qu'à l'ouverture, donc notre registre local ne connaît pas
-        // ce nom. Un nœud VIVANT écrit par ce pair et portant ce bit rendrait alors
-        // une liste VIDE — un nœud sans étiquette, alors que son nom est écrit dans
-        // la table partagée. On complète donc les bits NON NOMMÉS localement depuis
-        // la table : c'est une lecture mmap de plus, et elle n'a lieu qu'UNE fois par
-        // (bit, nom) — ensuite le nom est dans le registre local, et le prochain
-        // dictionnaire persisté le nommera au lieu d'y laisser un trou.
+        // Un pair peut avoir nommé une étiquette APRÈS notre ouverture : le registre
+        // local ne la connaît pas, et le nœud rendrait une liste vide. On complète
+        // depuis la table partagée, une fois par nom : il est ensuite dans le registre.
+        if etiquettes.ensemble != 0 && self.labels.read().hors_bits(etiquettes).is_none() {
+            let _ = u16::try_from(etiquettes.ensemble).map(|id| self.apprendre_l_etiquette(id));
+        }
         let mut out = SmallVec::new();
-        // Le verrou est pris UNE fois, pas par bit : c'est le chemin de lecture de
-        // TOUS les consommateurs de labels (`labels(n)`, `hasLabel`, histogrammes).
-        // Soixante-quatre acquisitions pour lire un bitset seraient un coût ajouté à
-        // un chemin qui n'en faisait qu'une.
-        let mut inconnus: SmallVec<[u8; 2]> = SmallVec::new();
+        let mut inconnues: SmallVec<[u16; 2]> = SmallVec::new();
+        // Le verrou est pris UNE fois, pas par étiquette : c'est le chemin de lecture
+        // de tous les consommateurs (`labels(n)`, `hasLabel`, histogrammes).
         {
             let reg = self.labels.read();
-            for bit in 0..64u8 {
-                if bitset & (1u64 << bit) == 0 {
-                    continue;
-                }
-                match reg.name_for(bit) {
+            for id in reg.ids(etiquettes) {
+                match reg.nom_de(id) {
                     Some(nom) => out.push(nom),
-                    None => inconnus.push(bit),
+                    None => inconnues.push(id),
                 }
             }
         }
-        // Les bits que le registre local ne nomme pas : la table partagée les porte
-        // peut-être (un pair les a internés après notre ouverture). On les apprend,
-        // on les inscrit une fois pour toutes, et on les ajoute dans l'ordre des
-        // bits — le seul ordre que cette fonction ait jamais rendu.
-        let mut appris: SmallVec<[ArcStr; 2]> = SmallVec::new();
-        for bit in inconnus {
-            if let Some(nom) = self.nom_partage_du_bit(bit) {
-                appris.push(nom);
-            }
-        }
+        let mut appris: SmallVec<[ArcStr; 2]> = (inconnues.into_iter())
+            .filter_map(|id| self.apprendre_l_etiquette(id))
+            .collect();
         appris.sort_unstable();
         out.extend(appris);
         out
@@ -23279,13 +23170,11 @@ impl SubstrateStore {
     ///
     /// N'a lieu que pour un bit que le registre LOCAL ne nomme pas — c'est-à-dire
     /// exactement le cas « un pair l'a interné après notre ouverture ».
-    fn nom_partage_du_bit(&self, bit: u8) -> Option<ArcStr> {
+    fn apprendre_l_etiquette(&self, id: u16) -> Option<ArcStr> {
         let r = self.registres_partages.as_ref()?;
-        let nom = r.nom_de_l_indice(crate::registres_partages::Espace::Labels, u32::from(bit))?;
+        let nom = r.nom_de_l_indice(crate::registres_partages::Espace::Labels, u32::from(id))?;
         let arc: ArcStr = nom.as_str().into();
-        // On l'inscrit dans le registre local — même contrat que le rejeu du WAL :
-        // ce que la table porte est ce que les données désignent.
-        self.labels.write().poser_nom(bit, arc.clone());
+        self.labels.write().poser_nom(id, arc.clone());
         Some(arc)
     }
 
@@ -25160,14 +25049,14 @@ impl SubstrateStore {
     /// boucle mmap que `node_ids`, restreinte au masque de labels si donne.
     /// O(high_water), un seul verrou de zone. N'est appele que sous
     /// principal (sans principal, les atomiques globaux repondent en O(1)).
-    pub(crate) fn compter_noeuds_visibles(&self, mask: Option<u64>) -> usize {
+    pub(crate) fn compter_noeuds_visibles(&self, filtre: Option<&Filtre>) -> usize {
         let hw = self.next_node_id.load(Ordering::Acquire);
         let portee = self.portee_tenant();
         let mut n = 0usize;
         let _ = self
             .writer
             .for_each_node_record_annulable(hw, |_slot, rec| {
-                if rec.est_visible_pour(portee) && mask.is_none_or(|m| rec.label_bitset & m != 0) {
+                if rec.est_visible_pour(portee) && filtre.is_none_or(|f| f.accepte(rec)) {
                     n += 1;
                 }
                 true
@@ -25616,11 +25505,11 @@ impl SubstrateStore {
     /// code que le chemin de repli.
     #[doc(hidden)]
     pub fn nodes_by_label_balayage(&self, label: &str) -> Vec<NodeId> {
-        let Some(bit) = self.labels.read().bit_for(label) else {
+        let Some((_, filtre)) = self.filtre_d_etiquette(label) else {
             return Vec::new();
         };
         let hw = self.next_node_id.load(Ordering::Acquire);
-        self.balayer_label(bit, hw, self.portee_tenant(), usize::MAX)
+        self.balayer_label(&filtre, hw, self.portee_tenant(), usize::MAX)
     }
 
     /// Diagnostic de l'index de labels (actif, construit, constructions…).
@@ -25629,8 +25518,13 @@ impl SubstrateStore {
         self.writer.diagnostic_index_labels()
     }
 
-    fn balayer_label(&self, bit: u8, hw: u32, portee: Option<u32>, max: usize) -> Vec<NodeId> {
-        let mask = 1u64 << bit;
+    fn balayer_label(
+        &self,
+        filtre: &Filtre,
+        hw: u32,
+        portee: Option<u32>,
+        max: usize,
+    ) -> Vec<NodeId> {
         let mut out: Vec<NodeId> = Vec::new();
         // Cap the Vec allocation when max is small (avoids over-reserve for
         // small LIMITs while letting the default uncapped path grow as needed).
@@ -25659,7 +25553,7 @@ impl SubstrateStore {
             if !rec.est_visible_pour(portee) {
                 return true;
             }
-            if rec.label_bitset & mask != 0 {
+            if filtre.accepte(rec) {
                 out.push(NodeId(slot as u64));
                 if out.len() >= max {
                     return false;
@@ -25752,7 +25646,7 @@ impl GraphStore for SubstrateStore {
         }
         let rec = self.writer.read_node(id.0 as u32).ok().flatten()?;
         Some(
-            self.resolve_node_labels_from_bitset(rec.label_bitset)
+            self.resolve_node_labels(rec.etiquettes())
                 .into_iter()
                 .collect(),
         )
@@ -25772,12 +25666,14 @@ impl GraphStore for SubstrateStore {
         if !rec.est_visible_pour(self.portee_tenant()) {
             return None;
         }
-        let Some(bit) = self.labels.read().bit_for(label) else {
-            // Unknown label on this base: the node exists, the label
-            // cannot be present.
+        let reg = self.labels.read();
+        let Some(id) = reg.id_de(label) else {
             return Some(false);
         };
-        Some(rec.label_bitset & (1u64 << bit) != 0)
+        if id < BITS {
+            return Some(rec.label_bitset & (1u64 << id) != 0);
+        }
+        Some(rec.ensemble != 0 && reg.filtre([id]).accepte(&rec))
     }
 
     fn node_has_any_label(&self, id: NodeId, labels: &[&str]) -> Option<bool> {
@@ -25792,11 +25688,8 @@ impl GraphStore for SubstrateStore {
             return None;
         }
         let registre = self.labels.read();
-        let masque = labels
-            .iter()
-            .filter_map(|label| registre.bit_for(label))
-            .fold(0u64, |masque, bit| masque | (1u64 << bit));
-        Some(rec.label_bitset & masque != 0)
+        let ids = labels.iter().filter_map(|label| registre.id_de(label));
+        Some(registre.filtre(ids).accepte(&rec))
     }
 
     fn get_node(&self, id: NodeId) -> Option<Node> {
@@ -25817,7 +25710,7 @@ impl GraphStore for SubstrateStore {
             return None;
         }
         let mut n = Node::new(id);
-        n.labels = self.resolve_node_labels_from_bitset(rec.label_bitset);
+        n.labels = self.resolve_node_labels(rec.etiquettes());
         // T17k — bulk-hydrate from all four zones in LWW order matching
         // `get_node_property`. Before T17k, only `node_properties`
         // DashMap was consulted, which is EMPTY on substrate bases that
@@ -27535,11 +27428,9 @@ impl GraphStore for SubstrateStore {
         if max == 0 {
             return Vec::new();
         }
-        let reg = self.labels.read();
-        let Some(bit) = reg.bit_for(label) else {
+        let Some((id, filtre)) = self.filtre_d_etiquette(label) else {
             return Vec::new();
         };
-        drop(reg);
 
         // (obrain#120 pt 5) INDEX DE LABELS : O(porteurs) au lieu de O(slots).
         // Même prédicat, même borne, même ordre, même plafond que le balayage
@@ -27548,10 +27439,10 @@ impl GraphStore for SubstrateStore {
         // écriture partagée) ou indisponible, et l'on balaie.
         let hw = self.next_node_id.load(Ordering::Acquire);
         let portee = self.portee_tenant();
-        if let Some(slots) = self.writer.noeuds_par_label_indexes(bit, hw, portee, max) {
+        if let Some(slots) = (self.writer).noeuds_par_label_indexes(id, &filtre, hw, portee, max) {
             return slots.into_iter().map(|s| NodeId(u64::from(s))).collect();
         }
-        self.balayer_label(bit, hw, portee, max)
+        self.balayer_label(&filtre, hw, portee, max)
     }
 
     fn node_count(&self) -> usize {
@@ -27582,15 +27473,15 @@ impl GraphStore for SubstrateStore {
         }
         self.rafraichir_les_ordres_de_grandeur();
         let compteur = match label {
-            None => &self.total_live_nodes,
+            None => self.total_live_nodes.load(Ordering::Relaxed),
             Some(label) => {
-                let Some(bit) = self.labels.read().bit_for(label) else {
+                let Some(id) = self.labels.read().id_de(label) else {
                     return 0;
                 };
-                &self.label_live_counts[bit as usize]
+                self.label_live_counts.lire(id)
             }
         };
-        compteur.load(Ordering::Relaxed) as usize
+        compteur as usize
     }
 
     fn edge_count_hint(&self, edge_type: Option<&str>) -> Option<usize> {
@@ -27613,16 +27504,12 @@ impl GraphStore for SubstrateStore {
         self.assurer_comptes_a_jour();
         // T17h T1: O(1) override of the trait's default O(N) impl.
         // Unknown label (not interned) → 0, which matches a scan result.
-        let labels = self.labels.read();
-        let Some(bit) = labels.bit_for(label) else {
+        let Some((id, filtre)) = self.filtre_d_etiquette(label) else {
             return 0;
         };
-        drop(labels);
-        // (jalon 3) Meme arbitrage que `node_count` : filtre a la demande
-        // sous principal (tenant + public), atomique global sinon.
         match self.portee_tenant() {
-            None => self.label_live_counts[bit as usize].load(Ordering::Relaxed) as usize,
-            Some(_) => self.compter_noeuds_visibles(Some(1u64 << bit)),
+            None => self.label_live_counts.lire(id) as usize,
+            Some(_) => self.compter_noeuds_visibles(Some(&filtre)),
         }
     }
 
@@ -27659,13 +27546,9 @@ impl GraphStore for SubstrateStore {
         self.assurer_comptes_a_jour();
         let reg = self.labels.read();
         let mut par_nom: FxHashMap<Option<String>, usize> = FxHashMap::default();
-        for (bit, compteur) in self.first_label_live_counts.iter().enumerate() {
-            let n = compteur.load(Ordering::Relaxed) as usize;
-            if n == 0 {
-                continue;
-            }
-            let nom = reg.bit_to_name.get(bit)?;
-            *par_nom.entry(Some(nom.to_string())).or_insert(0) += n;
+        for (id, n) in self.first_label_live_counts.non_nuls() {
+            let nom = reg.nom_de(id)?;
+            *par_nom.entry(Some(nom.to_string())).or_insert(0) += n as usize;
         }
         let sans = self.unlabeled_live_nodes.load(Ordering::Relaxed) as usize;
         if sans > 0 {
@@ -28508,12 +28391,12 @@ impl GraphStore for SubstrateStore {
     // neuve avec une seule arête `WORKS_AT` rendait `["", "WORKS_AT"]`, et
     // `detailed_stats().edge_type_count` comptait 2 (`database_api`, rouge).
     fn all_labels(&self) -> Vec<String> {
-        self.labels
-            .read()
-            .names()
-            .into_iter()
-            .filter(|n| !n.is_empty())
-            .collect()
+        // Un ensemble d'étiquettes est un nom du registre, pas une étiquette.
+        let reg = self.labels.read();
+        let mut noms: Vec<(u16, String)> =
+            (reg.etiquettes().map(|(id, nom)| (id, nom.to_string()))).collect();
+        noms.sort_unstable();
+        noms.into_iter().map(|(_, nom)| nom).collect()
     }
 
     fn all_edge_types(&self) -> Vec<String> {
@@ -28749,11 +28632,7 @@ impl SubstrateStore {
     /// depuis l'instantané) : O(types + 64), une fois à l'ouverture, jamais à
     /// la requête. Les chemins incrémentaux passent par la transition.
     fn recalculer_cardinaux_distincts(&self) {
-        let premiers = self
-            .first_label_live_counts
-            .iter()
-            .filter(|c| c.load(Ordering::Relaxed) != 0)
-            .count() as i64;
+        let premiers = self.first_label_live_counts.non_nuls().len() as i64;
         self.nb_premiers_labels_distincts
             .store(premiers, Ordering::Relaxed);
         let types = self
@@ -28767,12 +28646,17 @@ impl SubstrateStore {
     /// Increment/decrement label counters for every bit set in `bitset`.
     /// Walks each set bit via `trailing_zeros` + clear-lowest-bit trick
     /// (compiles to TZCNT/BLSR on x86_64 with BMI1, or CTZ/AND on ARM64).
-    pub(crate) fn incr_label_counts(&self, bitset: u64, delta: i64) {
-        let mut bits = bitset;
-        while bits != 0 {
-            let bit = bits.trailing_zeros() as usize;
-            Self::apply_counter_delta(&self.label_live_counts[bit], delta);
-            bits &= bits - 1;
+    pub(crate) fn incr_label_counts(&self, etiquettes: Etiquettes, delta: i64) {
+        for id in self.ids_des_etiquettes(etiquettes) {
+            (self.label_live_counts).avec(id, |compte| Self::apply_counter_delta(compte, delta));
+        }
+    }
+
+    /// Les identifiants d'étiquettes d'un nœud. Sans ensemble, le registre n'est pas lu.
+    fn ids_des_etiquettes(&self, etiquettes: Etiquettes) -> SmallVec<[u16; 4]> {
+        match etiquettes.ensemble {
+            0 => etiquettes::ids_des_bits(etiquettes.bits).collect(),
+            _ => self.labels.read().ids(etiquettes),
         }
     }
 
@@ -28791,28 +28675,33 @@ impl SubstrateStore {
     /// après notre ouverture — est traité au moment de la LECTURE, qui
     /// renonce au raccourci plutôt que d'inventer.)
     #[inline]
-    fn premier_bit_allume(bitset: u64) -> Option<usize> {
-        (bitset != 0).then(|| bitset.trailing_zeros() as usize)
+    fn premiere_etiquette(&self, etiquettes: Etiquettes) -> Option<u16> {
+        match etiquettes.bits {
+            0 => self.ids_des_etiquettes(etiquettes).first().copied(),
+            bits => Some(bits.trailing_zeros() as u16),
+        }
     }
 
     /// T254 — apply a ±1 delta to the first-label bucket `premier`
     /// (`None` = the unlabeled bucket).
     #[inline]
-    fn appliquer_delta_premier_label(&self, premier: Option<usize>, delta: i64) {
+    fn appliquer_delta_premier_label(&self, premier: Option<u16>, delta: i64) {
         match premier {
-            Some(bit) => Self::appliquer_delta_avec_cardinal(
-                &self.first_label_live_counts[bit],
-                delta,
-                &self.nb_premiers_labels_distincts,
-            ),
+            Some(id) => self.first_label_live_counts.avec(id, |compte| {
+                Self::appliquer_delta_avec_cardinal(
+                    compte,
+                    delta,
+                    &self.nb_premiers_labels_distincts,
+                );
+            }),
             None => Self::apply_counter_delta(&self.unlabeled_live_nodes, delta),
         }
     }
 
     /// T254 — increment/decrement the first-label counter for a node whose
     /// label bitset is `bitset`. Create/delete/resurrect/import paths.
-    pub(crate) fn incr_first_label_count(&self, bitset: u64, delta: i64) {
-        self.appliquer_delta_premier_label(Self::premier_bit_allume(bitset), delta);
+    pub(crate) fn incr_first_label_count(&self, etiquettes: Etiquettes, delta: i64) {
+        self.appliquer_delta_premier_label(self.premiere_etiquette(etiquettes), delta);
     }
 
     /// Increment/decrement per-edge-type counter via DashMap. Fast path
@@ -28853,13 +28742,11 @@ impl SubstrateStore {
     pub(crate) fn incr_edge_type_target_label(
         &self,
         edge_type_id: u16,
-        label_bitset: u64,
+        etiquettes: Etiquettes,
         delta: i64,
     ) {
-        let mut bits = label_bitset;
-        while bits != 0 {
-            let bit = bits.trailing_zeros() as u8;
-            let key = (edge_type_id, bit);
+        for id in self.ids_des_etiquettes(etiquettes) {
+            let key = (edge_type_id, id);
             if let Some(atomic) = self.edge_type_target_label_counts.get(&key) {
                 Self::apply_counter_delta(&atomic, delta);
             } else {
@@ -28869,7 +28756,6 @@ impl SubstrateStore {
                     .or_insert_with(|| AtomicU64::new(0));
                 Self::apply_counter_delta(&entry, delta);
             }
-            bits &= bits - 1;
         }
     }
 
@@ -28878,13 +28764,11 @@ impl SubstrateStore {
     pub(crate) fn incr_edge_type_source_label(
         &self,
         edge_type_id: u16,
-        label_bitset: u64,
+        etiquettes: Etiquettes,
         delta: i64,
     ) {
-        let mut bits = label_bitset;
-        while bits != 0 {
-            let bit = bits.trailing_zeros() as u8;
-            let key = (edge_type_id, bit);
+        for id in self.ids_des_etiquettes(etiquettes) {
+            let key = (edge_type_id, id);
             if let Some(atomic) = self.edge_type_source_label_counts.get(&key) {
                 Self::apply_counter_delta(&atomic, delta);
             } else {
@@ -28894,7 +28778,6 @@ impl SubstrateStore {
                     .or_insert_with(|| AtomicU64::new(0));
                 Self::apply_counter_delta(&entry, delta);
             }
-            bits &= bits - 1;
         }
     }
 
@@ -28908,24 +28791,17 @@ impl SubstrateStore {
         edge_type: &str,
     ) -> std::collections::HashSet<String> {
         self.assurer_histogrammes_pairs();
-        let registry = self.edge_types.read();
-        let Some(type_id) = registry.id_for(edge_type) else {
+        let Some(type_id) = self.edge_types.read().id_for(edge_type) else {
             return std::collections::HashSet::new();
         };
-        drop(registry);
-        let mut out = std::collections::HashSet::new();
-        for bit in 0..64u8 {
-            let key = (type_id, bit);
-            if let Some(atomic) = self.edge_type_target_label_counts.get(&key)
-                && atomic.load(Ordering::Relaxed) > 0
-            {
-                let labels = self.labels.read();
-                if let Some(name) = labels.bit_to_name.get(bit as usize) {
-                    out.insert(name.to_string());
-                }
-            }
-        }
-        out
+        let labels = self.labels.read();
+        (labels.etiquettes())
+            .filter(|&(id, _)| {
+                (self.edge_type_target_label_counts.get(&(type_id, id)))
+                    .is_some_and(|n| n.load(Ordering::Relaxed) > 0)
+            })
+            .map(|(_, nom)| nom.to_string())
+            .collect()
     }
 
     /// T17i T2 — symmetric accessor for source labels.
@@ -28934,24 +28810,17 @@ impl SubstrateStore {
         edge_type: &str,
     ) -> std::collections::HashSet<String> {
         self.assurer_histogrammes_pairs();
-        let registry = self.edge_types.read();
-        let Some(type_id) = registry.id_for(edge_type) else {
+        let Some(type_id) = self.edge_types.read().id_for(edge_type) else {
             return std::collections::HashSet::new();
         };
-        drop(registry);
-        let mut out = std::collections::HashSet::new();
-        for bit in 0..64u8 {
-            let key = (type_id, bit);
-            if let Some(atomic) = self.edge_type_source_label_counts.get(&key)
-                && atomic.load(Ordering::Relaxed) > 0
-            {
-                let labels = self.labels.read();
-                if let Some(name) = labels.bit_to_name.get(bit as usize) {
-                    out.insert(name.to_string());
-                }
-            }
-        }
-        out
+        let labels = self.labels.read();
+        (labels.etiquettes())
+            .filter(|&(id, _)| {
+                (self.edge_type_source_label_counts.get(&(type_id, id)))
+                    .is_some_and(|n| n.load(Ordering::Relaxed) > 0)
+            })
+            .map(|(_, nom)| nom.to_string())
+            .collect()
     }
 
     /// T17j T5 — rebuild every outgoing chain from `EdgeRecord.src`.
@@ -29091,7 +28960,7 @@ impl SubstrateStore {
     ) -> SubstrateResult<(usize, u64)> {
         let bit = {
             let reg = self.labels.read();
-            match reg.bit_for(label) {
+            match reg.id_de(label) {
                 Some(b) => b,
                 None => return Ok((0, 0)),
             }
@@ -29252,11 +29121,7 @@ impl SubstrateStore {
     /// constater qu'elle était nécessaire, ni de vérifier qu'elle a cessé de
     /// l'être. Une liste vide signifie « les compteurs étaient justes ».
     pub fn recount_live_counters(&self) -> SubstrateResult<Vec<(String, u64, u64)>> {
-        let avant: Vec<u64> = self
-            .label_live_counts
-            .iter()
-            .map(|a| a.load(Ordering::Relaxed))
-            .collect();
+        let avant = self.label_live_counts.non_nuls();
         // (2026-08-21) LES COMPTEURS D'ARÊTES SONT RELEVÉS AUSSI.
         //
         // `rebuild_live_counters_from_zones` réparait déjà `total_live_edges`
@@ -29281,15 +29146,18 @@ impl SubstrateStore {
 
         let reg = self.labels.read();
         let mut ecarts = Vec::new();
-        for (bit, &av) in avant.iter().enumerate() {
-            let apres = self.label_live_counts[bit].load(Ordering::Relaxed);
-            if apres != av {
-                let nom = reg
-                    .bit_to_name
-                    .get(bit)
-                    .map(|n| n.to_string())
-                    .unwrap_or_else(|| format!("<bit {bit}>"));
-                ecarts.push((nom, av, apres));
+        let apres = self.label_live_counts.non_nuls();
+        let ids: std::collections::BTreeSet<u16> =
+            avant.iter().chain(&apres).map(|&(id, _)| id).collect();
+        let compte = |comptes: &[(u16, u64)], id| {
+            (comptes.iter().find(|(i, _)| *i == id)).map_or(0, |&(_, n)| n)
+        };
+        for id in ids {
+            let (av, ap) = (compte(&avant, id), compte(&apres, id));
+            if av != ap {
+                let nom =
+                    (reg.nom_de(id)).map_or_else(|| format!("<étiquette {id}>"), |n| n.to_string());
+                ecarts.push((nom, av, ap));
             }
         }
         drop(reg);
@@ -29554,9 +29422,12 @@ impl SubstrateStore {
         // le chemin d'ouverture.
         let node_hw = self.next_node_id.load(Ordering::Acquire);
         let mut total_nodes: u64 = 0;
-        let mut label_totals: [u64; 64] = [0; 64];
-        let mut first_label_totals: [u64; 64] = [0; 64];
+        // Un compte par jeu d'étiquettes, détaillé après le balayage : une base en a
+        // quelques dizaines, et le balayage ne lit pas le registre.
+        let mut par_jeu: FxHashMap<Etiquettes, u64> = FxHashMap::default();
         let mut unlabeled_total: u64 = 0;
+        // Les nœuds voisins ont souvent les mêmes : la table n'est touchée qu'au changement.
+        let mut dernier: Option<(Etiquettes, u64)> = None;
         self.writer.for_each_node_record(node_hw, |_slot, rec| {
             if !rec.is_live() {
                 return true;
@@ -29571,25 +29442,34 @@ impl SubstrateStore {
                 return true;
             }
             total_nodes += 1;
-            match Self::premier_bit_allume(rec.label_bitset) {
-                Some(bit) => first_label_totals[bit] += 1,
-                None => unlabeled_total += 1,
-            }
-            let mut bits = rec.label_bitset;
-            while bits != 0 {
-                let bit = bits.trailing_zeros() as usize;
-                label_totals[bit] += 1;
-                bits &= bits - 1;
+            match dernier.filter(|(jeu, _)| *jeu == rec.etiquettes()) {
+                Some((jeu, n)) => dernier = Some((jeu, n + 1)),
+                None => {
+                    if let Some((jeu, n)) = dernier.replace((rec.etiquettes(), 1)) {
+                        *par_jeu.entry(jeu).or_default() += n;
+                    }
+                }
             }
             true
         })?;
         self.total_live_nodes.store(total_nodes, Ordering::Relaxed);
-        for (bit, &count) in label_totals.iter().enumerate() {
-            self.label_live_counts[bit].store(count, Ordering::Relaxed);
+        if let Some((jeu, n)) = dernier {
+            *par_jeu.entry(jeu).or_default() += n;
         }
-        for (bit, &count) in first_label_totals.iter().enumerate() {
-            self.first_label_live_counts[bit].store(count, Ordering::Relaxed);
+        let mut totaux: FxHashMap<u16, u64> = FxHashMap::default();
+        let mut premieres: FxHashMap<u16, u64> = FxHashMap::default();
+        for (jeu, n) in par_jeu {
+            let ids = self.ids_des_etiquettes(jeu);
+            match ids.first() {
+                Some(id) => *premieres.entry(*id).or_default() += n,
+                None => unlabeled_total += n,
+            }
+            for id in ids {
+                *totaux.entry(id).or_default() += n;
+            }
         }
+        self.label_live_counts.remplacer(totaux);
+        self.first_label_live_counts.remplacer(premieres);
         self.unlabeled_live_nodes
             .store(unlabeled_total, Ordering::Relaxed);
 
@@ -29598,8 +29478,8 @@ impl SubstrateStore {
         let mut edge_type_totals: FxHashMap<u16, u64> = FxHashMap::default();
         // T17i T2 — per-edge-type × label-bit histograms populated
         // alongside the edge-type totals in a single sequential scan.
-        let mut target_hist: FxHashMap<(u16, u8), u64> = FxHashMap::default();
-        let mut source_hist: FxHashMap<(u16, u8), u64> = FxHashMap::default();
+        let mut target_hist: FxHashMap<(u16, u16), u64> = FxHashMap::default();
+        let mut source_hist: FxHashMap<(u16, u16), u64> = FxHashMap::default();
         // (2026-08-21) LES ARÊTES PENDANTES NE SONT PAS COMPTÉES.
         //
         // Le créneau 0 est la sentinelle nulle : les identifiants de nœuds
@@ -29659,31 +29539,25 @@ impl SubstrateStore {
                 *edge_type_totals.entry(rec.edge_type).or_insert(0) += 1;
                 // LES DEUX LECTURES ALÉATOIRES — 94 % du coût de cette boucle.
                 // Fetch endpoint bitsets ; dangling endpoints contribute 0.
-                let src_bitset = self
+                let de_source = self
                     .writer
                     .read_node(rec.src)
                     .ok()
                     .flatten()
-                    .map(|r| r.label_bitset)
-                    .unwrap_or(0);
-                let dst_bitset = self
+                    .map(|r| r.etiquettes())
+                    .unwrap_or_default();
+                let de_cible = self
                     .writer
                     .read_node(rec.dst)
                     .ok()
                     .flatten()
-                    .map(|r| r.label_bitset)
-                    .unwrap_or(0);
-                let mut bits = src_bitset;
-                while bits != 0 {
-                    let bit = bits.trailing_zeros() as u8;
-                    *source_hist.entry((rec.edge_type, bit)).or_insert(0) += 1;
-                    bits &= bits - 1;
+                    .map(|r| r.etiquettes())
+                    .unwrap_or_default();
+                for id in self.ids_des_etiquettes(de_source) {
+                    *source_hist.entry((rec.edge_type, id)).or_insert(0) += 1;
                 }
-                let mut bits = dst_bitset;
-                while bits != 0 {
-                    let bit = bits.trailing_zeros() as u8;
-                    *target_hist.entry((rec.edge_type, bit)).or_insert(0) += 1;
-                    bits &= bits - 1;
+                for id in self.ids_des_etiquettes(de_cible) {
+                    *target_hist.entry((rec.edge_type, id)).or_insert(0) += 1;
                 }
             }
         }
@@ -29736,9 +29610,11 @@ impl SubstrateStore {
             .store(counters.total_live_nodes, Ordering::Relaxed);
         self.total_live_edges
             .store(counters.total_live_edges, Ordering::Relaxed);
-        for (bit, &count) in counters.label_counts.iter().enumerate() {
-            self.label_live_counts[bit].store(count, Ordering::Relaxed);
-        }
+        self.label_live_counts.remplacer(
+            (counters.label_counts.iter().zip(0u16..))
+                .map(|(&n, id)| (id, n))
+                .chain(counters.hors_bits.etiquettes.iter().copied()),
+        );
         self.edge_type_live_counts.clear();
         for &(type_id, count) in &counters.edge_type_counts {
             self.edge_type_live_counts
@@ -29748,20 +29624,28 @@ impl SubstrateStore {
         // Empty (legacy v5 load) → caller is expected to trigger
         // `rebuild_live_counters_from_zones` to repopulate.
         self.edge_type_target_label_counts.clear();
+        for &(type_id, id, n) in &counters.hors_bits.cibles {
+            self.edge_type_target_label_counts
+                .insert((type_id, id), AtomicU64::new(n));
+        }
         for &(type_id, ref arr) in &counters.edge_type_target_label_counts {
             for (bit, &count) in arr.iter().enumerate() {
                 if count > 0 {
                     self.edge_type_target_label_counts
-                        .insert((type_id, bit as u8), AtomicU64::new(count));
+                        .insert((type_id, bit as u16), AtomicU64::new(count));
                 }
             }
         }
         self.edge_type_source_label_counts.clear();
+        for &(type_id, id, n) in &counters.hors_bits.sources {
+            self.edge_type_source_label_counts
+                .insert((type_id, id), AtomicU64::new(n));
+        }
         for &(type_id, ref arr) in &counters.edge_type_source_label_counts {
             for (bit, &count) in arr.iter().enumerate() {
                 if count > 0 {
                     self.edge_type_source_label_counts
-                        .insert((type_id, bit as u8), AtomicU64::new(count));
+                        .insert((type_id, bit as u16), AtomicU64::new(count));
                 }
             }
         }
@@ -30615,8 +30499,12 @@ impl SubstrateStore {
     /// Called by `build_dict_snapshot` at flush time.
     pub(crate) fn snapshot_counters(&self) -> crate::dict::PersistedCounters {
         let mut label_counts = [0u64; 64];
-        for (bit, atomic) in self.label_live_counts.iter().enumerate() {
-            label_counts[bit] = atomic.load(Ordering::Relaxed);
+        let mut hors_bits = crate::dict::ComptesHorsBits::default();
+        for (id, n) in self.label_live_counts.non_nuls() {
+            match label_counts.get_mut(usize::from(id)) {
+                Some(compte) => *compte = n,
+                None => hors_bits.etiquettes.push((id, n)),
+            }
         }
         let mut edge_type_counts: Vec<(u16, u64)> = self
             .edge_type_live_counts
@@ -30634,7 +30522,11 @@ impl SubstrateStore {
             if v == 0 {
                 continue;
             }
-            target_grouped.entry(type_id).or_insert([0u64; 64])[bit as usize] = v;
+            if bit < BITS {
+                target_grouped.entry(type_id).or_insert([0u64; 64])[bit as usize] = v;
+            } else {
+                hors_bits.cibles.push((type_id, bit, v));
+            }
         }
         let mut source_grouped: FxHashMap<u16, [u64; 64]> = FxHashMap::default();
         for e in self.edge_type_source_label_counts.iter() {
@@ -30643,7 +30535,11 @@ impl SubstrateStore {
             if v == 0 {
                 continue;
             }
-            source_grouped.entry(type_id).or_insert([0u64; 64])[bit as usize] = v;
+            if bit < BITS {
+                source_grouped.entry(type_id).or_insert([0u64; 64])[bit as usize] = v;
+            } else {
+                hors_bits.sources.push((type_id, bit, v));
+            }
         }
         let mut edge_type_target_label_counts: Vec<(u16, [u64; 64])> =
             target_grouped.into_iter().collect();
@@ -30652,6 +30548,8 @@ impl SubstrateStore {
             source_grouped.into_iter().collect();
         edge_type_source_label_counts.sort_by_key(|&(id, _)| id);
 
+        hors_bits.cibles.sort_unstable();
+        hors_bits.sources.sort_unstable();
         crate::dict::PersistedCounters {
             total_live_nodes: self.total_live_nodes.load(Ordering::Relaxed),
             total_live_edges: self.total_live_edges.load(Ordering::Relaxed),
@@ -30659,6 +30557,7 @@ impl SubstrateStore {
             edge_type_counts,
             edge_type_target_label_counts,
             edge_type_source_label_counts,
+            hors_bits,
         }
     }
 
@@ -31159,10 +31058,16 @@ impl GraphStoreMut for SubstrateStore {
     /// question réelle du registre d'étiquettes (`etiquettes_possibles`).
     ///
     /// Sans ce pont, l'exécuteur croirait toujours qu'il reste de la place : la
-    /// validation par défaut rend `Ok`, et le 65ᵉ label ferait tomber le
+    /// validation par défaut rend `Ok`, et l'étiquette de trop ferait tomber le
     /// processus comme avant.
     fn valider_etiquettes(&self, labels: &[&str]) -> Result<(), String> {
-        self.etiquettes_possibles(labels)
+        self.valider_etiquettes_de(labels, Etiquettes::default())
+    }
+
+    fn valider_etiquettes_du_noeud(&self, noeud: NodeId, labels: &[&str]) -> Result<(), String> {
+        let portees = (self.writer.read_node(noeud.0 as u32).ok().flatten())
+            .map_or_else(Etiquettes::default, |rec| rec.etiquettes());
+        self.valider_etiquettes_de(labels, portees)
     }
 
     /// (2026-09-05) Verrou du composé MERGE find→create→re-query. Le store
@@ -32101,9 +32006,9 @@ impl GraphStoreMut for SubstrateStore {
         // T17h T1: snapshot label_bitset BEFORE tombstone for counter
         // decrement. Record is still readable post-tombstone but cleaner
         // to read it now, semantically.
-        let label_bitset = match self.writer.read_node(id.0 as u32).ok().flatten() {
-            Some(rec) => rec.label_bitset,
-            None => 0,
+        let etiquettes = match self.writer.read_node(id.0 as u32).ok().flatten() {
+            Some(rec) => rec.etiquettes(),
+            None => Etiquettes::default(),
         };
         let props_indexees = (!self.property_indexes.is_empty())
             .then(|| self.get_node(id).map(|n| n.properties))
@@ -32137,8 +32042,8 @@ impl GraphStoreMut for SubstrateStore {
         }
         // T17h T1: live counter decrements.
         self.total_live_nodes.fetch_sub(1, Ordering::Relaxed);
-        self.incr_label_counts(label_bitset, -1);
-        self.incr_first_label_count(label_bitset, -1);
+        self.incr_label_counts(etiquettes, -1);
+        self.incr_first_label_count(etiquettes, -1);
         self.notify_node_deleted(id);
         true
     }
@@ -32254,22 +32159,22 @@ impl GraphStoreMut for SubstrateStore {
         // them ; if a caller deletes the edge AFTER deleting its nodes,
         // the label bitsets are already on tombstoned records (still
         // readable — tombstone only sets the flag, never wipes fields).
-        let src_bitset = self
+        let de_source = self
             .writer
             .read_node(src_slot)
             .ok()
             .flatten()
-            .map(|r| r.label_bitset)
-            .unwrap_or(0);
-        let dst_bitset = self
+            .map(|r| r.etiquettes())
+            .unwrap_or_default();
+        let de_cible = self
             .writer
             .read_node(dst_slot)
             .ok()
             .flatten()
-            .map(|r| r.label_bitset)
-            .unwrap_or(0);
-        self.incr_edge_type_source_label(edge_type_id, src_bitset, -1);
-        self.incr_edge_type_target_label(edge_type_id, dst_bitset, -1);
+            .map(|r| r.etiquettes())
+            .unwrap_or_default();
+        self.incr_edge_type_source_label(edge_type_id, de_source, -1);
+        self.incr_edge_type_target_label(edge_type_id, de_cible, -1);
         // T5 : maintenance simpliciale incrémentale (spec §4) — cliques
         // mortes via l'incidence, bit CYCLIC, groupe DISPATCH recalculé.
         self.maintenance_arete_supprimee(src_slot, dst_slot, edge_type_id, ligne_dispatch);
@@ -32928,45 +32833,26 @@ impl GraphStoreMut for SubstrateStore {
         // ligne pour un `SET` acquitté. Même registre partagé, même indice,
         // seul le `LabelIntern` (déjà rejoué par `merge_wal_inline_props`)
         // s'ajoute, et seulement pour un nom neuf dans ce processus.
-        let mask = self
-            .intern_labels_to_bitset(&[label])
-            .expect("label registry overflow");
-        if old.label_bitset & mask != 0 {
-            // Label already set: idempotent no-op, matches LpgStore.
+        let id = self
+            .interner_noms(&[label])
+            .expect("internement des étiquettes")[0];
+        let anciennes = old.etiquettes();
+        let mut neuves = anciennes;
+        if id < BITS {
+            neuves.bits |= 1 << id;
+        } else {
+            let mut hors = (self.labels.read().hors_bits(anciennes))
+                .unwrap_or_default()
+                .to_vec();
+            hors.push(id);
+            neuves.ensemble = self
+                .interner_ensemble(hors)
+                .expect("internement des étiquettes");
+        }
+        if neuves == anciennes {
             return false;
         }
-        let updated = NodeRecord {
-            label_bitset: old.label_bitset | mask,
-            ..old
-        };
-        self.writer
-            .update_node(node_id.0 as u32, updated)
-            .expect("update_node failed");
-        // (2026-08-21) LE COMPTEUR SUIT LE BITSET, ET NE LE SUIVAIT PAS.
-        //
-        // Cette fonction écrivait `label_bitset` sur disque sans jamais
-        // toucher `label_live_counts`. Conséquence MESURÉE : après `SET n:B`
-        // sur 40 nœuds, `MATCH (n:B) RETURN count(n)` rendait **0** — il
-        // prend le raccourci O(1) de `try_plan_count_shortcut` — pendant que
-        // `MATCH (n:B) RETURN n.v` rendait bien **40 lignes**.
-        //
-        // Deux réponses à la même question selon le plan choisi. C'est le mode
-        // de panne que raconte le commentaire d'`edge_counts_by_type` : un
-        // nombre inventé, sans erreur, sans journal.
-        //
-        // `incr_label_counts` parcourt les bits posés du masque ; `mask` n'en
-        // porte qu'un, celui du label ajouté.
-        self.incr_label_counts(mask, 1);
-        // T254 — le PREMIER label peut changer : poser un bit PLUS BAS que
-        // l'actuel premier (ajouter un label déjà interné à bit inférieur).
-        // Décrémenter l'ancien bucket, incrémenter le nouveau — no-op net
-        // quand le premier bit ne change pas.
-        let ancien_premier = Self::premier_bit_allume(old.label_bitset);
-        let nouveau_premier = Self::premier_bit_allume(updated.label_bitset);
-        if ancien_premier != nouveau_premier {
-            self.appliquer_delta_premier_label(ancien_premier, -1);
-            self.appliquer_delta_premier_label(nouveau_premier, 1);
-        }
+        self.poser_etiquettes(node_id, old, neuves, id, 1);
         // Après l'écriture, hors verrou, seulement si le label est NEUF sur
         // ce nœud (les no-op ci-dessus sont sortis plus tôt) : les index par
         // label (spatial) apprennent qu'un nœud vient d'entrer dans le label.
@@ -32983,33 +32869,27 @@ impl GraphStoreMut for SubstrateStore {
             Ok(Some(rec)) => rec,
             _ => return false,
         };
-        let Some(bit) = self.labels.read().bit_for(label) else {
-            // Label was never interned → can't be on this node.
-            return false;
+        let anciennes = old.etiquettes();
+        let mut neuves = anciennes;
+        let (id, mut hors) = {
+            let reg = self.labels.read();
+            let Some(id) = reg.id_de(label) else {
+                return false;
+            };
+            (id, reg.hors_bits(anciennes).unwrap_or_default().to_vec())
         };
-        let mask = 1u64 << bit;
-        if old.label_bitset & mask == 0 {
-            // Label not present: no-op, matches LpgStore.
+        if id < BITS {
+            neuves.bits &= !(1 << id);
+        } else {
+            hors.retain(|&membre| membre != id);
+            neuves.ensemble = self
+                .interner_ensemble(hors)
+                .expect("internement des étiquettes");
+        }
+        if neuves == anciennes {
             return false;
         }
-        let updated = NodeRecord {
-            label_bitset: old.label_bitset & !mask,
-            ..old
-        };
-        self.writer
-            .update_node(node_id.0 as u32, updated)
-            .expect("update_node failed");
-        // Symétrique d'`add_label` : sans ce décrément, un label retiré
-        // resterait compté indéfiniment, et le compteur ne saurait que croître.
-        self.incr_label_counts(mask, -1);
-        // T254 — retirer l'actuel premier label fait monter le premier bit au
-        // suivant allumé. Même discipline qu'`add_label`, dans l'autre sens.
-        let ancien_premier = Self::premier_bit_allume(old.label_bitset);
-        let nouveau_premier = Self::premier_bit_allume(updated.label_bitset);
-        if ancien_premier != nouveau_premier {
-            self.appliquer_delta_premier_label(ancien_premier, -1);
-            self.appliquer_delta_premier_label(nouveau_premier, 1);
-        }
+        self.poser_etiquettes(node_id, old, neuves, id, -1);
         // Miroir d'`add_label` : le nœud sort des index de ce label.
         self.notify_node_label_removed(node_id, label);
         true
@@ -50496,13 +50376,10 @@ impl SubstrateStore {
             self.attentes.noeud_cree(Origine::Ici, tx, id);
             self.ouvrir_aux_pairs(tx);
         }
-        let bitset = self
-            .intern_labels_to_bitset(labels)
-            .expect("label registry overflow (>64 labels); step 3 lifts this");
-        let rec = NodeRecord {
-            label_bitset: bitset,
-            ..Default::default()
-        };
+        let etiquettes = self
+            .interner_etiquettes(labels)
+            .expect("internement des étiquettes");
+        let rec = NodeRecord::default().avec_etiquettes(etiquettes);
         // Déclaré en vol AVANT le `NodeInsert`, dans le même `write` : un arrêt
         // ne laisse jamais un nœud non déclaré, et le coût est un appel système
         // de moins qu'une déclaration séparée.
@@ -50527,8 +50404,8 @@ impl SubstrateStore {
         // registry on demand; no DashMap to populate.
         // T17h T1: live counter increments (total + per-label).
         self.total_live_nodes.fetch_add(1, Ordering::Relaxed);
-        self.incr_label_counts(bitset, 1);
-        self.incr_first_label_count(bitset, 1);
+        self.incr_label_counts(etiquettes, 1);
+        self.incr_first_label_count(etiquettes, 1);
         // Naissance notee ICI, sur le chemin NON transactionnel : la moitie
         // des appelants — dont `ObrainDB::create_node()` — n'ouvrent aucune
         // transaction. Ne la noter que dans la variante versionnee laisserait
@@ -50595,22 +50472,22 @@ impl SubstrateStore {
         // histograms for each set bit. Dangling endpoints (no NodeRecord)
         // yield bitset=0 → no increment, consistent with the LpgStore
         // permissive-endpoint contract.
-        let src_bitset = self
+        let de_source = self
             .writer
             .read_node(src.0 as u32)
             .ok()
             .flatten()
-            .map(|r| r.label_bitset)
-            .unwrap_or(0);
-        let dst_bitset = self
+            .map(|r| r.etiquettes())
+            .unwrap_or_default();
+        let de_cible = self
             .writer
             .read_node(dst.0 as u32)
             .ok()
             .flatten()
-            .map(|r| r.label_bitset)
-            .unwrap_or(0);
-        self.incr_edge_type_source_label(edge_type_id, src_bitset, 1);
-        self.incr_edge_type_target_label(edge_type_id, dst_bitset, 1);
+            .map(|r| r.etiquettes())
+            .unwrap_or_default();
+        self.incr_edge_type_source_label(edge_type_id, de_source, 1);
+        self.incr_edge_type_target_label(edge_type_id, de_cible, 1);
         self.note_naissance_arete(id);
         // T5 : maintenance simpliciale incrémentale — même transaction WAL
         // que l'arête (spec §4). Une arête neuve n'a pas encore de
@@ -50630,16 +50507,13 @@ impl SubstrateStore {
     /// Écrit un nœud « en vol » (naissance différée) pour la construction
     /// atomique : `TxNoeudEnAttente` + `NodeInsert` SANS `ALLOCATED` — invisible
     /// aux chemins de lecture jusqu'au scellement (`Writer::sceller_noeud`).
-    fn creer_noeud_en_vol(&self, labels: &[&str]) -> SubstrateResult<(NodeId, u64)> {
+    fn creer_noeud_en_vol(&self, labels: &[&str]) -> SubstrateResult<(NodeId, Etiquettes)> {
         self.refuser_mutation_en_lecture_seule("create_node");
         let id = self.allocate_node_id();
-        let bitset = self
-            .intern_labels_to_bitset(labels)
-            .expect("label registry overflow (>64 labels); step 3 lifts this");
-        let rec = NodeRecord {
-            label_bitset: bitset,
-            ..Default::default()
-        };
+        let etiquettes = self
+            .interner_etiquettes(labels)
+            .expect("internement des étiquettes");
+        let rec = NodeRecord::default().avec_etiquettes(etiquettes);
         let tx = Self::tx_creation_auto(id);
         self.writer.write_node_precede_pending(
             id.0 as u32,
@@ -50649,16 +50523,16 @@ impl SubstrateStore {
                 node_id: id.0 as u32,
             },
         )?;
-        Ok((id, bitset))
+        Ok((id, etiquettes))
     }
 
     /// Compteurs + observateurs EN MÉMOIRE, appelés APRÈS `sceller_noeud` (qui a
     /// déjà rendu la naissance durable — `NodeUpdateV3` — et l'a posée en mmap).
     /// Aucun de ces pas ne peut échouer.
-    fn finaliser_noeud_compteurs(&self, id: NodeId, bitset: u64) {
+    fn finaliser_noeud_compteurs(&self, id: NodeId, etiquettes: Etiquettes) {
         self.total_live_nodes.fetch_add(1, Ordering::Relaxed);
-        self.incr_label_counts(bitset, 1);
-        self.incr_first_label_count(bitset, 1);
+        self.incr_label_counts(etiquettes, 1);
+        self.incr_first_label_count(etiquettes, 1);
         self.note_naissance_noeud(id);
         self.notify_node_created(id);
     }
@@ -50684,7 +50558,7 @@ impl SubstrateStore {
         if properties.is_empty() {
             return Ok(self.creer_noeud(labels, DeclarationEnVol::Aucune));
         }
-        let (id, bitset) = self.creer_noeud_en_vol(labels)?;
+        let (id, etiquettes) = self.creer_noeud_en_vol(labels)?;
         obrain_common::utils::panne::point_creation_noeud(0);
         // Sonde de test : suspendre la construction après la création du nœud,
         // AVANT toute propriété — le nœud est encore « en vol » (invisible) et
@@ -50721,7 +50595,7 @@ impl SubstrateStore {
             .sceller_noeud(id.0 as u32, Self::tx_creation_auto(id), rec_noeud)?;
         // Compteurs + observateurs en mémoire (aucun ne peut échouer) ; la
         // naissance est déjà durable (NodeUpdateV3) et posée en mmap.
-        self.finaliser_noeud_compteurs(id, bitset);
+        self.finaliser_noeud_compteurs(id, etiquettes);
         // Les propriétés ont été écrites « en vol » avec `vivant_exige=false`
         // (pas d'exigence de visibilité, donc pas de notification pendant la
         // construction) : on notifie les observateurs APRÈS la naissance, quand

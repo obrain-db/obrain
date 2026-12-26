@@ -93,6 +93,10 @@ const MAGIC: u32 = 0xD1C7_0DB1;
 // l'ancre du segment WAL et de sa fin au point de durabilité. Sans cette
 // information on écrit toujours une v7, lisible par les anciens binaires.
 const FORMAT_VERSION: u32 = 8;
+/// * v9 (obrain#594) : plus de 64 étiquettes. Ce que v8 ajoute devient facultatif, et les
+///   comptes des étiquettes sans bit suivent. Une base de 64 étiquettes ou moins reste en v7 ou
+///   v8, à l'octet près ; un binaire antérieur refuse v9.
+const VERSION_HORS_BITS: u32 = 9;
 const VERSION_SANS_ETENDUES: u32 = 7;
 const ETENDUES_WIRE_SIZE: usize = 4 * 8;
 
@@ -132,6 +136,62 @@ pub struct PersistedCounters {
     /// hooks as `target` counts, just reading `rec.src` instead of
     /// `rec.dst`.
     pub edge_type_source_label_counts: Vec<(u16, [u64; 64])>,
+    /// v9 : les étiquettes qui n'ont pas de bit.
+    pub hors_bits: ComptesHorsBits,
+}
+
+/// (obrain#594) Les comptes des étiquettes au-delà des 64 premières, identifiant en clair.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ComptesHorsBits {
+    /// `(étiquette, nœuds vivants)`.
+    pub etiquettes: Vec<(u16, u64)>,
+    /// `(type de relation, étiquette de la cible, relations vivantes)`.
+    pub cibles: Vec<(u16, u16, u64)>,
+    /// Le même, pour la source.
+    pub sources: Vec<(u16, u16, u64)>,
+}
+
+impl ComptesHorsBits {
+    fn ecrire(&self, buf: &mut Vec<u8>) {
+        buf.extend_from_slice(&(self.etiquettes.len() as u32).to_le_bytes());
+        for (id, n) in &self.etiquettes {
+            buf.extend_from_slice(&id.to_le_bytes());
+            buf.extend_from_slice(&n.to_le_bytes());
+        }
+        for liste in [&self.cibles, &self.sources] {
+            buf.extend_from_slice(&(liste.len() as u32).to_le_bytes());
+            for (type_id, id, n) in liste {
+                buf.extend_from_slice(&type_id.to_le_bytes());
+                buf.extend_from_slice(&id.to_le_bytes());
+                buf.extend_from_slice(&n.to_le_bytes());
+            }
+        }
+    }
+
+    fn lire(cur: &mut &[u8]) -> SubstrateResult<Self> {
+        let nombre = |cur: &mut &[u8]| prendre(cur).map(u32::from_le_bytes);
+        let id = |cur: &mut &[u8]| prendre(cur).map(u16::from_le_bytes);
+        let compte = |cur: &mut &[u8]| prendre(cur).map(u64::from_le_bytes);
+        let mut lus = Self::default();
+        for _ in 0..nombre(cur)? {
+            lus.etiquettes.push((id(cur)?, compte(cur)?));
+        }
+        for liste in [&mut lus.cibles, &mut lus.sources] {
+            for _ in 0..nombre(cur)? {
+                liste.push((id(cur)?, id(cur)?, compte(cur)?));
+            }
+        }
+        Ok(lus)
+    }
+}
+
+/// Les `N` octets suivants du dictionnaire.
+fn prendre<const N: usize>(cur: &mut &[u8]) -> SubstrateResult<[u8; N]> {
+    let (octets, suite) = cur
+        .split_first_chunk::<N>()
+        .ok_or_else(|| SubstrateError::Internal("dict v9 tronqué".into()))?;
+    *cur = suite;
+    Ok(*octets)
 }
 
 impl Default for PersistedCounters {
@@ -143,6 +203,7 @@ impl Default for PersistedCounters {
             edge_type_counts: Vec::new(),
             edge_type_target_label_counts: Vec::new(),
             edge_type_source_label_counts: Vec::new(),
+            hors_bits: ComptesHorsBits::default(),
         }
     }
 }
@@ -255,10 +316,12 @@ impl Default for DictSnapshot {
 impl DictSnapshot {
     /// Serialize the snapshot to bytes. Caller writes atomically.
     pub fn to_bytes(&self) -> SubstrateResult<Vec<u8>> {
-        if self.labels.len() > 64 {
+        let hors_bits = self.labels.len() > usize::from(crate::etiquettes::BITS);
+        if self.labels.len() > u16::MAX as usize {
             return Err(SubstrateError::Internal(format!(
-                "dict overflow: {} labels (max 64 — label_bitset is u64)",
-                self.labels.len()
+                "dict overflow: {} labels (max {})",
+                self.labels.len(),
+                u16::MAX
             )));
         }
         if self.edge_types.len() > u16::MAX as usize {
@@ -278,7 +341,9 @@ impl DictSnapshot {
 
         let mut buf = Vec::with_capacity(4096);
         buf.extend_from_slice(&MAGIC.to_le_bytes());
-        let version = if self.etendues.is_some() {
+        let version = if hors_bits {
+            VERSION_HORS_BITS
+        } else if self.etendues.is_some() {
             FORMAT_VERSION
         } else {
             VERSION_SANS_ETENDUES
@@ -385,6 +450,10 @@ impl DictSnapshot {
         // v7 : l'offset WAL du flush — voir le doc du champ.
         buf.extend_from_slice(&self.wal_offset_at_flush.to_le_bytes());
 
+        if hors_bits {
+            counters.hors_bits.ecrire(&mut buf);
+            buf.extend_from_slice(&u32::from(self.etendues.is_some()).to_le_bytes());
+        }
         if let Some(e) = self.etendues {
             e.verifier()?;
             for valeur in [e.noeuds, e.aretes, e.ancre_wal, e.fin_wal] {
@@ -452,9 +521,9 @@ impl DictSnapshot {
         // * v6 → adds per-edge-type label histograms (T17i T2).
         // * v7 → WAL replay offset.
         // * v8 → written extents and WAL position.
-        if !(1..=FORMAT_VERSION).contains(&version) {
+        if !(1..=VERSION_HORS_BITS).contains(&version) {
             return Err(SubstrateError::Internal(format!(
-                "dict version {version} unsupported (expected 1..={FORMAT_VERSION})"
+                "dict version {version} unsupported (expected 1..={VERSION_HORS_BITS})"
             )));
         }
 
@@ -472,7 +541,7 @@ impl DictSnapshot {
         let labels = read_name_list(&mut cur)?;
         let edge_types = read_name_list(&mut cur)?;
         let prop_keys = read_name_list(&mut cur)?;
-        if labels.len() > 64 {
+        if version < VERSION_HORS_BITS && labels.len() > 64 {
             return Err(SubstrateError::Internal(format!(
                 "dict invariant violation: {} labels (>64)",
                 labels.len()
@@ -704,6 +773,11 @@ impl DictSnapshot {
                 wal_offset_at_flush = u64::from_le_bytes(cur[0..8].try_into().unwrap());
                 cur = &cur[8..];
             }
+            let hors_bits = if version >= VERSION_HORS_BITS {
+                ComptesHorsBits::lire(&mut cur)?
+            } else {
+                ComptesHorsBits::default()
+            };
             Some(PersistedCounters {
                 total_live_nodes,
                 total_live_edges,
@@ -711,12 +785,17 @@ impl DictSnapshot {
                 edge_type_counts,
                 edge_type_target_label_counts,
                 edge_type_source_label_counts,
+                hors_bits,
             })
         } else {
             None
         };
 
-        let etendues = if version >= 8 {
+        let etendues_ecrites = match version {
+            VERSION_HORS_BITS => u32::from_le_bytes(prendre(&mut cur)?) != 0,
+            _ => version >= 8,
+        };
+        let etendues = if etendues_ecrites {
             // Une v8 annonce toujours un reçu complet sous le CRC. Seul
             // le bourrage nul jusqu'au multiple de 4 suivant est permis.
             let debut = body.len() - cur.len();

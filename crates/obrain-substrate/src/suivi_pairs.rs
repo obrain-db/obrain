@@ -34,6 +34,7 @@ use obrain_common::utils::hash::FxHashMap;
 use parking_lot::Mutex;
 
 use crate::attente::Origine;
+use crate::etiquettes::Etiquettes;
 use crate::registres_partages::Espace;
 use crate::store::{EntityKind, SubstrateStore};
 use crate::suivi_lecteur::CurseurWal;
@@ -316,7 +317,23 @@ impl SuiviPairs {
                 tx, node_id, avant, ..
             } if !a_nous(tx) => {
                 attentes.etiquettes(Pair, tx, NodeId(u64::from(node_id)), || {
-                    store.etiquettes_du_masque(avant)
+                    store.noms_des_etiquettes(Etiquettes {
+                        bits: avant,
+                        ensemble: 0,
+                    })
+                });
+            }
+            WalPayload::TxPairEnsemble {
+                tx,
+                node_id,
+                avant,
+                ensemble,
+            } if !a_nous(tx) => {
+                attentes.etiquettes(Pair, tx, NodeId(u64::from(node_id)), || {
+                    store.noms_des_etiquettes(Etiquettes {
+                        bits: avant,
+                        ensemble,
+                    })
                 });
             }
             WalPayload::TxPairSuppression {

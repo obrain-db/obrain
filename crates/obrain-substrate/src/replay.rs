@@ -2235,6 +2235,20 @@ fn apply(
             Ok(Applied::Yes)
         }
 
+        WalPayload::EnsembleNoeud { node_id, ensemble } => {
+            touches.noter(*node_id);
+            if nodes.is_none() {
+                *nodes = Some(substrate.open_zone(Zone::Nodes)?);
+            }
+            let zf = nodes.as_mut().unwrap();
+            let offset = (*node_id as usize) * NodeRecord::SIZE;
+            ensure_room(zf, offset + NodeRecord::SIZE, 1 << 20)?;
+            let place = &mut zf.as_slice_mut()[offset..offset + NodeRecord::SIZE];
+            let node: &mut NodeRecord = bytemuck::from_bytes_mut(place);
+            node.ensemble = *ensemble;
+            Ok(Applied::Yes)
+        }
+
         WalPayload::EdgePropHeadUpdate {
             edge_idx,
             first_prop_off,
@@ -2275,6 +2289,7 @@ fn apply(
         | WalPayload::TxPairEtiquettes { .. }
         | WalPayload::TxPairSuppression { .. }
         | WalPayload::TxPairDebut { .. }
+        | WalPayload::TxPairEnsemble { .. }
         // (obrain#674) Reposées par la boucle, qui tient les deux fichiers ouverts.
         | WalPayload::PropsEcrites { .. } => Ok(Applied::Yes),
 
@@ -2560,7 +2575,7 @@ mod tests {
             flags: 0,
             // (jalon 2) appartenance : fixture publique.
             tenant_id: 0,
-            _reserve: 0,
+            ensemble: 0,
         }
     }
 

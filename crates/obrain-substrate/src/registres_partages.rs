@@ -7,7 +7,7 @@
 //!
 //! | registre    | indice         | où il part                              |
 //! |-------------|----------------|-----------------------------------------|
-//! | labels      | bit 0..=63     | `NodeRecord.label_bitset` (u64)         |
+//! | étiquettes  | identifiant u16| `NodeRecord`, un bit ou un ensemble     |
 //! | types d'ar. | `edge_type` u16| `EdgeRecord.edge_type`                  |
 //! | clés de pr. | `prop_key_id`  | pages de propriétés, colonnes Vec/Blob  |
 //!
@@ -199,7 +199,8 @@ const TAILLE: usize = OFF_ESPACE_CLES + TAILLE_ESPACE;
 /// la même raison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Espace {
-    /// Labels : bits 0..=63 de `NodeRecord.label_bitset`. Aucune sentinelle.
+    /// Étiquettes, et leurs ensembles (`etiquettes.rs`) : les 64 premières ont un bit de
+    /// `NodeRecord.label_bitset`. Aucune sentinelle.
     Labels,
     /// Types d'arêtes : `EdgeRecord.edge_type` (u16), 0 = pas d'arête.
     Types,
@@ -228,7 +229,7 @@ impl Espace {
     #[must_use]
     pub fn dernier_indice(self) -> u64 {
         match self {
-            Espace::Labels => 63,
+            Espace::Labels => u64::from(u16::MAX) - 1,
             Espace::Types | Espace::Cles => u64::from(u16::MAX),
         }
     }
@@ -572,33 +573,21 @@ impl RegistresPartages {
     /// collision avec un nom DÉJÀ en place). Le compteur peut être consommé sans que
     /// l'indice serve — un indice est un NUMÉRO, le manquer ne coûte rien.
     ///
-    /// `Err` si l'espace est épuisé (u16 plein, ou 64 bits pour les labels) : on
+    /// `Err` si l'espace est épuisé (u16 plein) : on
     /// refuse BRUYAMMENT plutôt que de rendre un indice qui ne tiendrait pas dans le
     /// type des données.
     fn reserver_indice(&self, e: Espace, nom: &str) -> SubstrateResult<u32> {
-        let (off_mot, off_cap) = e.offsets_compteur();
-        let capacite = mot(&self.map, off_cap).load(Ordering::Relaxed);
+        let (off_mot, _) = e.offsets_compteur();
+        // Pas le mot du fichier : une table née avant obrain#594 y dit 63 étiquettes.
+        let capacite = e.dernier_indice();
         let v = mot(&self.map, off_mot).fetch_add(1, Ordering::AcqRel);
         if v > capacite {
-            // Deux formulations, une seule vérité : l'espace de CE type est plein.
-            // Les clés et les types d'arêtes s'arrêtent au `u16` (`prop_key_id`,
-            // `edge_type`) ; les labels s'arrêtent au 64ᵉ BIT, et l'appelant de
-            // `add_label` documente cette limite sous le nom « label registry
-            // overflow » — on la NOMME donc comme lui.
-            return Err(crate::error::SubstrateError::Internal(match e {
-                Espace::Labels => format!(
-                    "label registry overflow: more than 64 distinct labels — le bit {v} \
-                     ne tient pas dans `NodeRecord.label_bitset` (64 bits). La table \
-                     PARTAGÉE refuse le même 65ᵉ nom que le registre local : une base ne \
-                     porte pas plus d'étiquettes, quel que soit le nombre d'écrivains."
-                ),
-                Espace::Types | Espace::Cles => format!(
-                    "registres partagés : espace d'indices `{}` ÉPUISÉ ({v} > {capacite}). \
-                     L'indice ne tiendrait pas dans le type des données — on refuse plutôt \
-                     que d'écrire un identifiant faux.",
-                    e.nom()
-                ),
-            }));
+            return Err(crate::error::SubstrateError::Internal(format!(
+                "registres partagés : espace d'indices `{}` ÉPUISÉ ({v} > {capacite}). L'indice \
+                 ne tiendrait pas dans le type des données — on refuse plutôt que d'écrire un \
+                 identifiant faux.",
+                e.nom()
+            )));
         }
         let indice = v as u32;
         self.revendiquer_indice(e, indice, nom)?;
