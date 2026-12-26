@@ -996,7 +996,7 @@ impl super::Planner {
         }
         let moyenne = self.degre_moyen(noeud.label.as_deref(), sens, types);
         let porteurs = (noeud.label.as_ref()).map_or(1, |l| self.lignes_du_scan(Some(l)));
-        let relations = self.store.edge_count() as u128;
+        let relations = self.store.edge_count_hint(None).unwrap_or(0) as u128;
         Lecture {
             attendue: moyenne,
             au_plus: relations.div_ceil(porteurs).max(moyenne).max(DEGRE_ATTENDU),
@@ -1012,10 +1012,10 @@ impl super::Planner {
         types: &[String],
     ) -> u128 {
         let relations = if types.is_empty() {
-            Some(self.store.edge_count())
+            self.store.edge_count_hint(None)
         } else {
             (types.iter())
-                .map(|t| self.store.edge_count_by_type(t))
+                .map(|t| self.store.edge_count_hint(Some(t)))
                 .sum()
         };
         let bouts = if sens == ExpandDirection::Both { 2 } else { 1 };

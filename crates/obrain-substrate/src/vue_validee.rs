@@ -1470,6 +1470,14 @@ impl GraphStore for VueValidee {
         )
     }
 
+    fn node_count_hint(&self, label: Option<&str>) -> usize {
+        self.base.node_count_hint(label)
+    }
+
+    fn edge_count_hint(&self, edge_type: Option<&str>) -> Option<usize> {
+        self.base.edge_count_hint(edge_type)
+    }
+
     fn edge_count(&self) -> usize {
         self.compter_ou(
             ARETES,
