@@ -66,6 +66,8 @@ fn un_wal_tronque_puis_revenu_a_la_meme_taille() {
     let lecteur = SubstrateStore::open_read_only(&chemin).unwrap();
     let b = SubstrateStore::open_shared_write(&chemin).unwrap();
     let (n1, n2) = (b.create_node(&["N"]), b.create_node(&["N"]));
+    // La première relation d'un nœud n'a pas de maillon à journaliser, les suivantes si.
+    b.create_edge(n1, n2, "LIEN");
     b.checkpoint().unwrap();
     let wal = chemin.join("substrate.wal");
     let mut tailles = std::collections::BTreeSet::new();
@@ -78,7 +80,7 @@ fn un_wal_tronque_puis_revenu_a_la_meme_taille() {
             s.csr_cached();
             std::thread::sleep(std::time::Duration::from_millis(30));
             let garde = s.csr_cached();
-            assert_eq!(garde.edges.len(), tour + 2, "{qui}, tour {tour}");
+            assert_eq!(garde.edges.len(), tour + 3, "{qui}, tour {tour}");
             assert!(Arc::ptr_eq(&garde, &s.csr_cached()), "{qui} : pas gardé");
         }
         b.checkpoint().unwrap();
