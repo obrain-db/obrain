@@ -83,12 +83,12 @@ fn la_derniere_place_prise_par_un_pair_peut_etre_reutilisee_avec_le_meme_nom() {
 fn un_nom_impossible_ne_reserve_pas_les_precedents() {
     let td = tempfile::tempdir().unwrap();
     let s = SubstrateStore::create(td.path()).unwrap();
-    let trop_long = "é".repeat(32);
+    let trop_long = "é".repeat(2_049);
     for nom in ["", &trop_long] {
         assert!(s.bulk_import_labels_edges(&["Valide", nom], &[]).is_err());
         assert_eq!(s.etiquettes_restantes(), 64);
     }
-    let limite = format!("{}a", "é".repeat(31));
+    let limite = format!("{}ab", "é".repeat(2_047));
     s.bulk_import_labels_edges(&[&limite], &[]).unwrap();
     assert_eq!(s.node_count_by_label(&limite), 1);
 }
