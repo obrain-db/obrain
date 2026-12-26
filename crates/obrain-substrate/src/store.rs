@@ -2292,6 +2292,36 @@ type CleCsr = (u64, u64, u64);
 /// Une entrée du cache CSR : sa clé et l'adjacence construite.
 pub type EntreeCsr = (CleCsr, std::sync::Arc<crate::geometric::CsrAdjacency>);
 
+/// Les compteurs se refont en place : qui les lit pendant ce temps en voit la moitié.
+#[derive(Default)]
+struct Recomptages {
+    en_cours: AtomicU64,
+    finis: AtomicU64,
+}
+
+/// Un recomptage en cours.
+struct Recomptage<'a>(&'a Recomptages);
+
+impl Recomptages {
+    fn commencer(&self) -> Recomptage<'_> {
+        self.en_cours.fetch_add(1, Ordering::AcqRel);
+        Recomptage(self)
+    }
+
+    /// `None` pendant un recomptage. Change à la fin de chacun.
+    fn version(&self) -> Option<u64> {
+        let finis = self.finis.load(Ordering::Acquire);
+        (self.en_cours.load(Ordering::Acquire) == 0).then_some(finis)
+    }
+}
+
+impl Drop for Recomptage<'_> {
+    fn drop(&mut self) {
+        self.0.finis.fetch_add(1, Ordering::AcqRel);
+        self.0.en_cours.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub struct SubstrateStore {
     /// The underlying substrate file. Held through `Writer::substrate()`
     /// as well; this handle lets read-only methods skip the writer entirely.
@@ -3048,6 +3078,7 @@ pub struct SubstrateStore {
     /// Sérialise la vérification différée (un seul balayage, même sous
     /// lecteurs concurrents).
     verrou_verification_compteurs: parking_lot::Mutex<()>,
+    recomptages: Recomptages,
     mutation_observer: parking_lot::RwLock<Vec<Arc<dyn StoreMutationObserver>>>,
     committed_mutation_observer: RwLock<Vec<Arc<dyn StoreMutationObserver>>>,
     /// D3b (RFC zorder-superposition) — cache zruns par communauté :
@@ -8596,8 +8627,20 @@ impl SubstrateStore {
         }
         let debut = web_time::Instant::now();
         self.comptes_utilisables();
-        self.assurer_comptes_a_jour();
         *dernier = Some((web_time::Instant::now(), debut.elapsed()));
+    }
+
+    /// `f` pendant qu'un recomptage a déjà remis les compteurs à zéro.
+    #[cfg(test)]
+    pub(crate) fn recompter_a_moitie(&self, f: impl FnOnce()) {
+        {
+            let _refait = self.recomptages.commencer();
+            self.total_live_nodes.store(0, Ordering::Relaxed);
+            self.total_live_edges.store(0, Ordering::Relaxed);
+            self.label_live_counts.remplacer([]);
+            f();
+        }
+        self.rebuild_counts_only().unwrap();
     }
 
     /// Avance quand un autre processus a écrit. Ne recule jamais.
@@ -8626,6 +8669,8 @@ impl SubstrateStore {
     /// L'appelant tient `Attentes::repos`.
     pub(crate) fn comptes_utilisables(&self) -> bool {
         let Some(pairs) = self.pairs.as_ref().filter(|_| self.ecriture_partagee) else {
+            self.suivre_les_pairs();
+            self.assurer_comptes_a_jour();
             return true;
         };
         self.suivre_les_pairs();
@@ -8645,17 +8690,24 @@ impl SubstrateStore {
     }
 
     /// Depuis [`Self::comptes_utilisables`], rien n'a-t-il dérangé les compteurs ?
-    pub(crate) fn comptes_stables(&self) -> bool {
+    fn comptes_stables(&self) -> bool {
+        self.suivre_les_pairs();
         if self.ecriture_partagee {
-            self.suivre_les_pairs();
             return (self.pairs.as_ref())
                 .is_none_or(crate::suivi_pairs::SuiviPairs::comptes_a_jour);
         }
         (self.writer.suivi()).is_none_or(|suivi| !suivi.comptes_perimes())
     }
 
-    pub(crate) fn en_ecriture_partagee(&self) -> bool {
-        self.ecriture_partagee
+    /// Quels compteurs sont posés ; `None` s'ils sont à refaire, ou en train de l'être. La
+    /// même réponse avant et après une lecture : elle les a lus entiers.
+    ///
+    /// Suit les pairs : jamais en tenant `Attentes::lire`.
+    pub(crate) fn comptes_poses(&self) -> Option<u64> {
+        if !self.comptes_stables() {
+            return None;
+        }
+        self.recomptages.version()
     }
 
     /// Écriture partagée : cette transaction est à annoncer, puis à clore, aux pairs
@@ -11756,6 +11808,7 @@ impl SubstrateStore {
             histogrammes_pairs_differes: parking_lot::Mutex::new(false),
             compteurs_a_verifier: std::sync::atomic::AtomicBool::new(false),
             verrou_verification_compteurs: parking_lot::Mutex::new(()),
+            recomptages: Recomptages::default(),
             mutation_observer: parking_lot::RwLock::new(Vec::new()),
             committed_mutation_observer: RwLock::new(Vec::new()),
             zrows_cache: RwLock::new(std::collections::HashMap::new()),
@@ -29418,12 +29471,13 @@ impl SubstrateStore {
     /// création, une suppression ou une validation, ses comptes sont à refaire.
     /// Coût : deux lectures atomiques tant que rien n'a bougé, un balayage des
     /// enregistrements sinon, et seulement quand un compte est demandé.
-    fn assurer_comptes_a_jour(&self) {
+    pub(crate) fn assurer_comptes_a_jour(&self) {
         self.assurer_compteurs_verifies();
         let Some(suivi) = self.writer.suivi() else {
             return;
         };
-        if !suivi.comptes_perimes() {
+        // Le drapeau tombe AVANT le recomptage : tant qu'un autre fil y est, l'attendre.
+        if !suivi.comptes_perimes() && self.recomptages.version().is_some() {
             return;
         }
         let _seul = self.verrou_verification_compteurs.lock();
@@ -29516,6 +29570,7 @@ impl SubstrateStore {
     }
 
     fn rebuild_live_counters_interne(&self, avec_histogrammes: bool) -> SubstrateResult<()> {
+        let _refait = self.recomptages.commencer();
         // ── (2026-09-09, P1 ouverture rapide) UN SEUL VERROU PAR BALAYAGE ──
         //
         // Cette fonction appelait `writer.read_node(slot)` / `read_edge(slot)`
