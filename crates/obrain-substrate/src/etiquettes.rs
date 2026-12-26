@@ -100,7 +100,7 @@ fn nom_d_ensemble(membres: &[u16]) -> String {
 fn membres_du_nom(nom: &str) -> Option<Arc<[u16]>> {
     let chiffres = nom.strip_prefix(PREFIXE)?.as_bytes();
     Some(
-        (chiffres.chunks_exact(LETTRES))
+        (chiffres.as_chunks::<LETTRES>().0.iter())
             .map(|c| {
                 (c.iter()).fold(0u16, |id, l| {
                     (id << 6) | u16::from(l.wrapping_sub(b'0') & 63)
