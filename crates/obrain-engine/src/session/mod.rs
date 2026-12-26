@@ -92,6 +92,8 @@ pub struct Session {
     /// overrides delegate to its inherent impls).
     graph_store: Arc<dyn GraphStoreMut>,
     /// Schema and metadata catalog shared across sessions.
+    /// Ce que l'instruction en cours a mis en défaut, jugé quand elle finit.
+    suspectes: Arc<crate::catalog::Suspectes>,
     catalog: Arc<Catalog>,
     /// RDF triple store (if RDF feature is enabled).
     #[cfg(feature = "rdf")]
@@ -343,6 +345,7 @@ impl Session {
         Self {
             graph_store: store,
             catalog: cfg.catalog,
+            suspectes: Arc::default(),
             #[cfg(feature = "rdf")]
             rdf_store: Arc::new(RdfStore::new()),
             transaction_manager: cfg.transaction_manager,
@@ -753,6 +756,7 @@ impl Session {
         Ok(Self {
             graph_store: store,
             catalog: cfg.catalog,
+            suspectes: Arc::default(),
             #[cfg(feature = "rdf")]
             rdf_store: Arc::new(RdfStore::new()),
             transaction_manager: cfg.transaction_manager,
@@ -4807,6 +4811,19 @@ impl Session {
         let _frontiere =
             obrain_common::utils::cancel::frontiere(nature.frontiere(), self.query_deadline());
 
+        // ── LES CONTRAINTES SE JUGENT À LA FIN DE L'INSTRUCTION (obrain#673) ──
+        // Avant la validation, et dans ce qu'un échec défait : un état refusé ne reste nulle
+        // part, transaction explicite comprise.
+        let mut body = || {
+            let rendu = body();
+            if rendu.is_err() {
+                self.suspectes.oublier();
+                return rendu;
+            }
+            (self.suspectes.juger()).map_err(crate::query::executor::convert_operator_error)?;
+            rendu
+        };
+
         if self.needs_auto_commit(has_mutations) {
             // (2026-08-17, mission perf) RE-TENTATIVE BORNEE SUR CONFLIT.
             // Mesure sur la fixture agent : 32 ecrivains x 10 MERGE sur le
@@ -5207,7 +5224,7 @@ impl Session {
             viewing_epoch,
         )
         .with_factorized_execution(self.factorized_execution)
-        .avec_catalogue(Arc::clone(&self.catalog))
+        .avec_catalogue(Arc::clone(&self.catalog), Arc::clone(&self.suspectes))
         .with_session_context(session_context)
         .with_read_only(read_only);
 

@@ -6,6 +6,17 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Les contraintes tiennent aussi quand on modifie (#673)
+
+- **Corrigé, contraintes ignorées** : sur un nœud ou une relation qui existait déjà,
+  `SET` et `REMOVE` ne vérifiaient que l'unicité. `SET n.nom = null` passait sur un
+  `NOT NULL` ou un `NODE KEY`, et `SET n.age = 'texte'` sur un `INT64`. L'instruction est
+  maintenant refusée et ne laisse rien, `SET n:T` et `MERGE … ON MATCH SET` compris.
+- L'état jugé est celui de la fin de l'instruction : `SET n:P, n.nom = 'b'` passe dans les
+  deux ordres. Une entité déjà en défaut se modifie encore, tant que l'instruction ne
+  touche pas la propriété en cause.
+- **Corrigé** : une propriété déclarée `MAP` refusait toute map.
+
 ### La première lecture entrante d'une base rouverte, treize fois plus vite
 
 - **Performance, substrat** : retrouver par où commencer pour lire les relations
