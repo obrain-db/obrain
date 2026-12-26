@@ -485,8 +485,8 @@ impl BlobColumnWriter {
     /// Jusqu'où l'index porte une valeur.
     fn slots_ecrits(&self) -> u32 {
         let entrees = self.idx.as_slice().get(BLOB_HEADER_SIZE..).unwrap_or(&[]);
-        let vide = |e: &&[u8]| e.iter().all(|o| *o == 0);
-        let queue = (entrees.chunks_exact(BLOB_SLOT_STRIDE).rev())
+        let vide = |e: &&[u8; BLOB_SLOT_STRIDE]| e.iter().all(|o| *o == 0);
+        let queue = (entrees.as_chunks::<BLOB_SLOT_STRIDE>().0.iter().rev())
             .take_while(vide)
             .count();
         u32::try_from(entrees.len() / BLOB_SLOT_STRIDE - queue).unwrap_or(u32::MAX)
