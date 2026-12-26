@@ -1,25 +1,5 @@
-//! T17h T9b — row correctness and bench gate tests for the Cypher
-//! planner rewrite.
-//!
-//! Compares the output of the canonical `most_connected_files` query
-//! with and without the T9 rewrite active. Correctness is asserted
-//! row-by-row : the 50 rows produced by the rewrite MUST match the
-//! slow-path output exactly (order + values).
-//!
-//! The kill switch `OBRAIN_DISABLE_TYPED_DEGREE_TOPK=1` is set inside
-//! the test to force the slow path on the reference run. T9c reads
-//! that env var as the first thing in `try_plan_typed_degree_topk`.
-//!
-//! Tri-state expectation :
-//!
-//! - Before T9c : both runs are identical (the env var has no effect
-//!   because no rewrite exists), so the `assert_eq` trivially passes.
-//!   The bench test also passes trivially because the slow-path
-//!   latency is measured without comparison to a rewrite.
-//! - After T9c : the rewrite run returns in ≤ 30 ms (bench gate), the
-//!   slow run takes ~245 ms on PO, and the 50 rows match exactly.
-//!
-//! Run with :
+//! Banc : les 50 fichiers les plus reliés de la base PO, en moins de 30 ms. La justesse du
+//! raccourci est tenue sur une fixture par `top_degre_exact`.
 //!
 //! ```bash
 //! cargo test -p obrain-engine --release --features cypher \
@@ -29,20 +9,8 @@
 #![cfg(feature = "cypher")]
 
 use obrain_bases_banc::{Base, base_lecture};
-use obrain_common::types::Value;
 use obrain_engine::ObrainDB;
 use web_time::Instant;
-
-/// Single-direction query without peer label — simplest shape that
-/// the rewrite handles. The correctness test walks this query
-/// first ; a dual-direction test follows once the single case is
-/// verified.
-const SINGLE_QUERY: &str = "MATCH (f:File) \
-    OPTIONAL MATCH (f)-[:IMPORTS]->(imported) \
-    WITH f, count(DISTINCT imported) AS imports \
-    RETURN f.path, imports \
-    ORDER BY imports DESC \
-    LIMIT 50";
 
 /// Practical dual-direction shape : NO peer label constraints.
 const DUAL_QUERY: &str = "MATCH (f:File) \
@@ -56,144 +24,6 @@ const DUAL_QUERY: &str = "MATCH (f:File) \
 fn open_po_or_skip() -> Option<ObrainDB> {
     let po_path = base_lecture(Base::Po)?;
     Some(po_path.ouvrir())
-}
-
-/// Fingerprint a row as a tuple of `(path, imports, dependents,
-/// connections)` so `assert_eq!` prints legible diffs.
-fn fingerprint(row: &[Value]) -> (String, i64, i64, i64) {
-    let path = match row.first() {
-        Some(Value::String(s)) => s.to_string(),
-        other => format!("{other:?}"),
-    };
-    let imports = match row.get(1) {
-        Some(Value::Int64(v)) => *v,
-        _ => -1,
-    };
-    let dependents = match row.get(2) {
-        Some(Value::Int64(v)) => *v,
-        _ => -1,
-    };
-    let connections = match row.get(3) {
-        Some(Value::Int64(v)) => *v,
-        _ => -1,
-    };
-    (path, imports, dependents, connections)
-}
-
-/// Sérialise les appels qui posent `OBRAIN_DISABLE_TYPED_DEGREE_TOPK` : la
-/// variable est GLOBALE au processus, et plusieurs tests de ce binaire passent
-/// par ce helper — sans verrou, un test peut mesurer le réglage posé par un autre.
-fn verrou_env() -> std::sync::MutexGuard<'static, ()> {
-    static VERROU: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-    VERROU
-        .get_or_init(|| std::sync::Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-}
-
-/// Returns `(slow_rows, fast_rows)` for the same query — first run
-/// forces the slow path via the `OBRAIN_DISABLE_TYPED_DEGREE_TOPK`
-/// env var, second run lets the rewrite fire.
-#[allow(unsafe_code)] // set_var/remove_var sont unsafe en édition 2024 ; `verrou_env` sérialise l'accès
-fn run_twice(
-    session: &obrain_engine::Session,
-    query: &str,
-) -> (
-    Vec<Vec<obrain_common::types::Value>>,
-    Vec<Vec<obrain_common::types::Value>>,
-) {
-    // ── LA JUSTIFICATION QUI FIGURAIT ICI ÉTAIT FAUSSE ─────────────────────
-    // Elle affirmait : « cargo runs integration tests single-binary — no
-    // concurrent env access in this test scope ». Faux : cargo exécute les tests
-    // d'un MÊME binaire en THREADS PARALLÈLES (c'est le défaut). Sans verrou, le
-    // `remove_var` ci-dessous peut tomber dans la fenêtre d'un autre test qui a
-    // posé « 1 », et les deux mesures ne comparent plus ce qu'elles croient :
-    // un `run_twice` peut mesurer deux fois la MÊME route, et le test passerait
-    // en ne prouvant rien (au mieux), ou échouerait selon l'ordonnancement.
-    let _verrou = verrou_env();
-    // SAFETY : le verrou d'environnement est tenu (voir `verrou_env`).
-    unsafe {
-        std::env::set_var("OBRAIN_DISABLE_TYPED_DEGREE_TOPK", "1");
-    }
-    let slow = session.execute_cypher(query).expect("slow-path runs");
-    unsafe {
-        std::env::remove_var("OBRAIN_DISABLE_TYPED_DEGREE_TOPK");
-    }
-    let fast = session.execute_cypher(query).expect("rewrite-path runs");
-    (slow.rows, fast.rows)
-}
-
-/// Single-direction correctness : the rewrite output MUST match the
-/// slow-path output byte-for-byte (order-normalised).
-///
-/// **NB (T9c discovery)** : on PO, the slow path uses
-/// `walk_outgoing_chain` / `edges_from` which rely on the per-node
-/// next-out-edge chain pointers. Some File nodes on PO have broken
-/// chain pointers (likely a legacy migration artefact) — the chain
-/// walk undercounts, while the T8 rebuild-from-scan reads the raw
-/// edges zone and reports the full count. The rewrite is therefore
-/// _more accurate_ than the slow path, and their outputs diverge
-/// systematically on this corpus. This test is `#[ignore]` until a
-/// known-clean corpus is available or the PO chain corruption is
-/// reconstructed. Investigation tracked as a separate gotcha.
-#[test]
-#[ignore = "PO chain corruption makes the slow-path reference unreliable — see test docstring"]
-fn row_correctness_single_direction_no_peer_label() {
-    let Some(db) = open_po_or_skip() else { return };
-    let session = db.session();
-    let (slow, fast) = run_twice(&session, SINGLE_QUERY);
-    assert_eq!(slow.len(), fast.len(), "row count must match");
-
-    // Single-direction output has 2 columns : (path, count). We reuse
-    // `fingerprint` by zero-filling the missing dependents column.
-    let normalize = |rows: &[Vec<obrain_common::types::Value>]| -> Vec<(String, i64)> {
-        let mut v: Vec<_> = rows
-            .iter()
-            .map(|r| {
-                let path = match r.first() {
-                    Some(obrain_common::types::Value::String(s)) => s.to_string(),
-                    other => format!("{other:?}"),
-                };
-                let cnt = match r.get(1) {
-                    Some(obrain_common::types::Value::Int64(v)) => *v,
-                    _ => -1,
-                };
-                (path, cnt)
-            })
-            .collect();
-        // Sort by count DESC, path ASC for stable comparison.
-        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        v
-    };
-
-    let s = normalize(&slow);
-    let f = normalize(&fast);
-    assert_eq!(s, f, "single-direction rows must match (order-normalised)");
-}
-
-/// Dual-direction correctness : known divergence on PO (see below).
-/// This test is informational — it dumps the first few rows of both
-/// paths if they diverge, so a human can assess whether the
-/// divergence is real or a tie-break reshuffle.
-#[test]
-#[ignore = "T9c dual-direction correctness pending audit — see printed output when enabled"]
-fn row_correctness_dual_direction_no_peer_label() {
-    let Some(db) = open_po_or_skip() else { return };
-    let session = db.session();
-    let (slow, fast) = run_twice(&session, DUAL_QUERY);
-    assert_eq!(slow.len(), fast.len(), "row count must match");
-
-    let mut slow_fp: Vec<_> = slow.iter().map(|r| fingerprint(r)).collect();
-    let mut fast_fp: Vec<_> = fast.iter().map(|r| fingerprint(r)).collect();
-    slow_fp.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
-    fast_fp.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
-
-    for (i, (s, f)) in slow_fp.iter().zip(fast_fp.iter()).enumerate() {
-        if s != f {
-            eprintln!("row {i} : slow={s:?}  fast={f:?}");
-        }
-    }
-    assert_eq!(slow_fp, fast_fp, "dual-direction rows must match");
 }
 
 #[test]

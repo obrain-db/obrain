@@ -181,7 +181,12 @@ impl super::Planner {
     pub(super) fn lignes_attendues(&self, op: &LogicalOperator) -> Option<u128> {
         match op {
             LogicalOperator::NodeScan(scan) => match scan.input.as_deref() {
-                None => Some(self.lignes_du_scan(scan.label.as_deref())),
+                None => Some(match self.restriction_scan.borrow().as_ref() {
+                    Some((variable, noeuds)) if *variable == scan.variable => {
+                        (noeuds.len() as u128).max(1)
+                    }
+                    _ => self.lignes_du_scan(scan.label.as_deref()),
+                }),
                 Some(entree) if super::optionnel_correle::donne(entree, &scan.variable) => {
                     self.lignes_attendues(entree)
                 }
@@ -200,6 +205,39 @@ impl super::Planner {
             LogicalOperator::Skip(saut) => self.lignes_attendues(&saut.input),
             LogicalOperator::Aggregate(agregat) if agregat.group_by.is_empty() => Some(1),
             LogicalOperator::Aggregate(agregat) => self.lignes_attendues(&agregat.input),
+            // Une ligne de gauche sans correspondance sort une fois.
+            LogicalOperator::LeftJoin(jointure) => {
+                let parmi = self.optionnelles_attendues(&jointure.left, &jointure.right)?;
+                Some((self.lignes_attendues(&jointure.left)?).saturating_mul(parmi.max(1)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Combien de correspondances attendre de `droite`, une relation qui part d'un nœud de
+    /// `gauche` ou qui y arrive, pour une ligne.
+    fn optionnelles_attendues(
+        &self,
+        gauche: &LogicalOperator,
+        droite: &LogicalOperator,
+    ) -> Option<u128> {
+        match droite {
+            LogicalOperator::Filter(filtre) => self.optionnelles_attendues(gauche, &filtre.input),
+            LogicalOperator::Expand(saut)
+                if saut.une_seule_relation()
+                    && matches!(&*saut.input, LogicalOperator::NodeScan(s) if s.input.is_none()) =>
+            {
+                let (bout, sens) = if super::optionnel_correle::donne(gauche, &saut.from_variable) {
+                    (&saut.from_variable, saut.direction)
+                } else if super::optionnel_correle::donne(gauche, &saut.to_variable) {
+                    let inverse = super::optionnel_correle::sens_inverse(saut.direction);
+                    (&saut.to_variable, inverse)
+                } else {
+                    return None;
+                };
+                let etiquette = super::ancrage::etiquette_sure(gauche, bout);
+                Some(self.degre_moyen(etiquette.as_deref(), sens, &saut.edge_types))
+            }
             _ => None,
         }
     }
