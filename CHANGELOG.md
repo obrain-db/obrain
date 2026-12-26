@@ -6,6 +6,17 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Une longue lecture sous un écrivain rapide reste juste (#664)
+
+- **Corrigé, résultats faux** : une lecture plus longue que le temps entre deux
+  écritures d'un autre processus se refaisait 32 fois en entier, puis rendait ce
+  qu'elle avait vu, écritures non validées comprises. Elle ne relit maintenant que
+  les entités touchées pendant qu'elle se faisait.
+- **Corrigé, performance** : sous un écrivain d'un autre processus, un lecteur
+  pouvait recompter toute la base 200 fois pour un seul `count(n)`.
+- **Corrigé** : un index de texte ou de vecteurs ouvert pendant qu'un autre processus
+  écrivait pouvait être gardé à la fermeture sans ces écritures.
+
 ### Le cache d'adjacence suit les écritures des autres processus (#292)
 
 - **Corrigé** : après un checkpoint, le WAL pouvait revenir à une taille déjà vue, et

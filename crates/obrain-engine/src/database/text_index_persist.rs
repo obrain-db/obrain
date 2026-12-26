@@ -78,6 +78,15 @@ impl super::ObrainDB {
         (offset, self.data_store().node_ids().len() as u64)
     }
 
+    /// Change dès que cette base ou un autre processus écrit, et jamais à la fermeture.
+    /// L'époque seule ignore les autres processus. Deux compteurs qui ne reculent pas :
+    /// leur somme ne revient pas.
+    #[cfg(feature = "text-index")]
+    fn temoin_des_ecritures(&self) -> u64 {
+        let pairs = (self.substrate_store.as_ref()).map_or(0, |s| s.ajouts_des_pairs());
+        self.data_store().current_epoch().as_u64() + pairs
+    }
+
     /// Persiste l'index d'un couple (label, propriété). Best-effort : un échec
     /// est journalisé, jamais fatal — l'index en RAM sert la session courante,
     /// la reconstruction reste le filet des suivantes.
@@ -130,10 +139,9 @@ impl super::ObrainDB {
         self.index_texte_empreintes
             .write()
             .insert(format!("{label}:{property}"), offset);
-        self.index_texte_epochs.write().insert(
-            format!("{label}:{property}"),
-            self.data_store().current_epoch().as_u64(),
-        );
+        self.index_texte_epochs
+            .write()
+            .insert(format!("{label}:{property}"), self.temoin_des_ecritures());
         self.index_texte_persistes
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -228,10 +236,9 @@ impl super::ObrainDB {
         self.index_texte_empreintes
             .write()
             .insert(format!("{label}:{property}"), offset);
-        self.index_texte_epochs.write().insert(
-            format!("{label}:{property}"),
-            self.data_store().current_epoch().as_u64(),
-        );
+        self.index_texte_epochs
+            .write()
+            .insert(format!("{label}:{property}"), self.temoin_des_ecritures());
         self.index_texte_charges
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(Arc::new(parking_lot::RwLock::new(index)))
@@ -276,7 +283,7 @@ impl super::ObrainDB {
                 .read()
                 .get(&cle)
                 .copied()
-                .is_some_and(|e| e == self.data_store().current_epoch().as_u64());
+                .is_some_and(|e| e == self.temoin_des_ecritures());
             if a_jour {
                 let garde = self.substrate_text_indexes.read();
                 if let Some(index) = garde.get(&cle) {

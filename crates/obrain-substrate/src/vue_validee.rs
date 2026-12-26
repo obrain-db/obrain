@@ -28,17 +28,21 @@ use obrain_core::graph::traits::PredicatTexte;
 use obrain_core::graph::{Direction, ExternalEdge, GraphStore, GraphStoreMut};
 use obrain_core::statistics::Statistics;
 
-use crate::attente::{ARETES, Etat, NOEUDS, PROPS_ARETES, PROPS_NOEUDS, TOUT};
+use crate::attente::{ARETES, Entite, Etat, NOEUDS, PROPS_ARETES, PROPS_NOEUDS, TOUT};
 use crate::store::SubstrateStore;
 
 /// Au-delà, un balayage que des annulations bousculent se refait sous le verrou.
 const ESSAIS_BALAYAGE: usize = 3;
-/// Au-delà, des pairs qui déclarent sans arrêt ne font plus refaire une lecture
-/// longue. Ce qu'ils ont déclaré avant son dernier essai y est caché.
+/// Au-delà, des pairs qui déclarent sans arrêt ne font plus refaire une lecture qui ne se
+/// découpe pas. Ce qu'ils ont déclaré avant son dernier essai y est caché.
 const ESSAIS_PAIRS: usize = 32;
+/// Le même seuil, quand l'appelant sait s'en passer.
+const ESSAIS_AVANT_REPLI: usize = 0;
+/// Chaque tour ne relit que ce que des pairs ont touché pendant le précédent.
+const TOURS_DE_REPRISE: usize = 100_000;
 /// Lecture seule : combien de fois redemander un compte que les zones ne portent pas
-/// encore.
-const ESSAIS_COMPTE: usize = 200;
+/// encore. Chaque demande peut recompter toute la base : au-delà, mieux vaut la balayer.
+const ESSAIS_COMPTE: usize = 2;
 
 pub(crate) struct VueValidee {
     base: Arc<SubstrateStore>,
@@ -65,8 +69,22 @@ impl VueValidee {
         vite: impl FnOnce(&SubstrateStore) -> R,
         lentement: impl Fn(&Lente<'_>) -> R,
     ) -> R {
-        let attentes = self.base.attentes();
         let lecteur = self.lecteur.load(Ordering::Acquire);
+        self.lire_vite(domaines, lecteur, vite).unwrap_or_else(|| {
+            self.lire_lentement(domaines, lecteur, ESSAIS_PAIRS, lentement)
+                .unwrap_or_else(|perimee| perimee)
+        })
+    }
+
+    /// `None` : une autre transaction avait à cacher dans ces domaines.
+    #[inline]
+    fn lire_vite<R>(
+        &self,
+        domaines: u8,
+        lecteur: u64,
+        vite: impl FnOnce(&SubstrateStore) -> R,
+    ) -> Option<R> {
+        let attentes = self.base.attentes();
         self.base.suivre_les_pairs();
         if !attentes.etrangeres(lecteur, domaines) {
             let annulations = attentes.annulations();
@@ -77,10 +95,122 @@ impl VueValidee {
                 && attentes.annulations() == annulations
                 && !self.base.lecture_a_refaire()
             {
-                return lu;
+                return Some(lu);
             }
         }
-        self.lire_lentement(domaines, lecteur, lentement)
+        None
+    }
+
+    /// Une lecture par entité, dans l'ordre d'`ids` : seules se relisent celles que des
+    /// pairs touchent pendant qu'elle se fait.
+    fn lire_lot<K: Copy, T>(
+        &self,
+        domaines: u8,
+        ids: &[K],
+        entite: impl Fn(K) -> Entite,
+        vite: impl FnOnce(&SubstrateStore) -> Vec<T>,
+        lentement: impl Fn(&Lente<'_>, &[K]) -> Vec<T>,
+    ) -> Vec<T> {
+        let lecteur = self.lecteur.load(Ordering::Acquire);
+        if let Some(lus) = self.lire_vite(domaines, lecteur, vite) {
+            return lus;
+        }
+        self.reprendre(
+            lecteur,
+            |v| lentement(v, ids),
+            |v, lus, touchees| {
+                let rangs: Vec<usize> = (0..ids.len())
+                    .filter(|r| touchees.contains(&entite(ids[*r])))
+                    .collect();
+                let a_relire: Vec<K> = rangs.iter().map(|r| ids[*r]).collect();
+                if !a_relire.is_empty() {
+                    for (rang, relu) in rangs.into_iter().zip(lentement(v, &a_relire)) {
+                        lus[rang] = relu;
+                    }
+                }
+            },
+        )
+    }
+
+    /// Les nœuds que `garder` retient : ceux que des pairs touchent pendant le balayage
+    /// sont rejugés un à un.
+    fn lire_ids(
+        &self,
+        domaines: u8,
+        vite: impl FnOnce(&SubstrateStore) -> Vec<NodeId>,
+        lentement: impl Fn(&Lente<'_>) -> Vec<NodeId>,
+        garder: impl Fn(&Lente<'_>, &Etat, NodeId) -> bool,
+    ) -> Vec<NodeId> {
+        let lecteur = self.lecteur.load(Ordering::Acquire);
+        if let Some(ids) = self.lire_vite(domaines, lecteur, vite) {
+            return ids;
+        }
+        let (mut ids, verdicts) = self.reprendre(
+            lecteur,
+            |v| (lentement(v), FxHashMap::<NodeId, bool>::default()),
+            |v, (_, verdicts), touchees| {
+                let etat = self.base.attentes().lire();
+                for touchee in touchees {
+                    if let Entite::Noeud(id) = touchee {
+                        verdicts.insert(*id, garder(v, &etat, *id));
+                    }
+                }
+            },
+        );
+        if verdicts.is_empty() {
+            return ids;
+        }
+        let mut ajoutes: FxHashSet<NodeId> = (verdicts.iter().filter(|(_, garde)| **garde))
+            .map(|(id, _)| *id)
+            .collect();
+        ids.retain(|id| {
+            ajoutes.remove(id);
+            verdicts.get(id) != Some(&false)
+        });
+        if !ajoutes.is_empty() {
+            ids.extend(ajoutes);
+            ids.sort_unstable_by_key(|id| id.0);
+        }
+        ids
+    }
+
+    /// `lire`, puis `corriger` ce que des pairs ont touché depuis, jusqu'à ce qu'ils n'aient
+    /// rien touché pendant la dernière correction.
+    fn reprendre<R>(
+        &self,
+        lecteur: u64,
+        lire: impl Fn(&Lente<'_>) -> R,
+        corriger: impl Fn(&Lente<'_>, &mut R, &FxHashSet<Entite>),
+    ) -> R {
+        let attentes = self.base.attentes();
+        let lente = Lente {
+            base: &self.base,
+            lecteur,
+        };
+        let mut essais = 0;
+        loop {
+            let mut depuis = attentes.position();
+            let mut lu = lire(&lente);
+            for _ in 0..TOURS_DE_REPRISE {
+                std::sync::atomic::fence(Ordering::Acquire);
+                self.base.suivre_les_pairs();
+                if self.base.lecture_a_refaire() {
+                    break;
+                }
+                let Some((touchees, maintenant)) = attentes.touchees_depuis(depuis) else {
+                    break;
+                };
+                if touchees.is_empty() {
+                    return lu;
+                }
+                depuis = maintenant;
+                corriger(&lente, &mut lu, &touchees.into_iter().collect());
+            }
+            if essais == ESSAIS_PAIRS {
+                return lu;
+            }
+            essais += 1;
+        }
     }
 
     /// Un compte tenu par le store. Celui d'un écrivain partagé ne vaut que si aucun pair
@@ -91,19 +221,35 @@ impl VueValidee {
         vite: impl FnOnce(&SubstrateStore) -> R,
         lentement: impl Fn(&Lente<'_>) -> R,
     ) -> R {
-        if self.base.en_ecriture_partagee() && !self.base.comptes_stables() {
-            let lecteur = self.lecteur.load(Ordering::Acquire);
-            return self.lire_lentement(domaines, lecteur, lentement);
-        }
-        self.lire(domaines, vite, lentement)
+        self.compter_ou(domaines, vite, lentement, |perimee| perimee)
     }
 
+    /// Pareil. `repli` : quand des pairs écrivent trop pour que le compte se fasse d'un
+    /// seul tenant.
+    fn compter_ou<R>(
+        &self,
+        domaines: u8,
+        vite: impl FnOnce(&SubstrateStore) -> R,
+        lentement: impl Fn(&Lente<'_>) -> R,
+        repli: impl FnOnce(R) -> R,
+    ) -> R {
+        let lecteur = self.lecteur.load(Ordering::Acquire);
+        let stables = !self.base.en_ecriture_partagee() || self.base.comptes_stables();
+        if stables && let Some(lu) = self.lire_vite(domaines, lecteur, vite) {
+            return lu;
+        }
+        self.lire_lentement(domaines, lecteur, ESSAIS_AVANT_REPLI, lentement)
+            .unwrap_or_else(repli)
+    }
+
+    /// `Err` : des pairs ont déclaré pendant chaque essai, elle a pu voir ce qu'ils écrivent.
     fn lire_lentement<R>(
         &self,
         domaines: u8,
         lecteur: u64,
+        essais_max: usize,
         lentement: impl Fn(&Lente<'_>) -> R,
-    ) -> R {
+    ) -> Result<R, R> {
         let attentes = self.base.attentes();
         // Le registre tenu en lecture retient les écrivains de ce processus, pas les
         // pairs : une déclaration arrivée pendant la lecture la fait refaire.
@@ -117,8 +263,11 @@ impl VueValidee {
             std::sync::atomic::fence(Ordering::Acquire);
             self.base.suivre_les_pairs();
             let stable = attentes.declarations(domaines) == declarations;
-            if (stable && !self.base.lecture_a_refaire()) || essais == ESSAIS_PAIRS {
-                return lu;
+            if stable && !self.base.lecture_a_refaire() {
+                return Ok(lu);
+            }
+            if essais == essais_max {
+                return Err(lu);
             }
             essais += 1;
         }
@@ -1059,10 +1208,12 @@ impl GraphStore for VueValidee {
     }
 
     fn get_node_property_batch(&self, ids: &[NodeId], key: &PropertyKey) -> Vec<Option<Value>> {
-        self.lire(
+        self.lire_lot(
             NOEUDS | PROPS_NOEUDS,
+            ids,
+            Entite::Noeud,
             |b| GraphStore::get_node_property_batch(b, ids, key),
-            |v| v.get_node_property_batch(ids, key),
+            |v, ids| v.get_node_property_batch(ids, key),
         )
     }
 
@@ -1099,10 +1250,12 @@ impl GraphStore for VueValidee {
         key: &PropertyKey,
         epoch: EpochId,
     ) -> Vec<Option<Value>> {
-        self.lire(
+        self.lire_lot(
             NOEUDS | PROPS_NOEUDS,
+            ids,
+            Entite::Noeud,
             |b| GraphStore::get_node_property_batch_at_epoch(b, ids, key, epoch),
-            |v| v.get_node_property_batch_at_epoch(ids, key, epoch),
+            |v, ids| v.get_node_property_batch_at_epoch(ids, key, epoch),
         )
     }
 
@@ -1113,18 +1266,22 @@ impl GraphStore for VueValidee {
         epoch: EpochId,
         transaction_id: TransactionId,
     ) -> Vec<Option<Value>> {
-        self.lire(
+        self.lire_lot(
             NOEUDS | PROPS_NOEUDS,
+            ids,
+            Entite::Noeud,
             |b| GraphStore::get_node_property_batch_versioned(b, ids, key, epoch, transaction_id),
-            |v| v.get_node_property_batch_versioned(ids, key, epoch, transaction_id),
+            |v, ids| v.get_node_property_batch_versioned(ids, key, epoch, transaction_id),
         )
     }
 
     fn get_nodes_properties_batch(&self, ids: &[NodeId]) -> Vec<FxHashMap<PropertyKey, Value>> {
-        self.lire(
+        self.lire_lot(
             NOEUDS | PROPS_NOEUDS,
+            ids,
+            Entite::Noeud,
             |b| GraphStore::get_nodes_properties_batch(b, ids),
-            |v| v.get_nodes_properties_batch(ids),
+            |v, ids| v.get_nodes_properties_batch(ids),
         )
     }
 
@@ -1133,10 +1290,12 @@ impl GraphStore for VueValidee {
         ids: &[NodeId],
         keys: &[PropertyKey],
     ) -> Vec<FxHashMap<PropertyKey, Value>> {
-        self.lire(
+        self.lire_lot(
             NOEUDS | PROPS_NOEUDS,
+            ids,
+            Entite::Noeud,
             |b| GraphStore::get_nodes_properties_selective_batch(b, ids, keys),
-            |v| v.get_nodes_properties_selective_batch(ids, keys),
+            |v, ids| v.get_nodes_properties_selective_batch(ids, keys),
         )
     }
 
@@ -1145,10 +1304,12 @@ impl GraphStore for VueValidee {
         ids: &[EdgeId],
         keys: &[PropertyKey],
     ) -> Vec<FxHashMap<PropertyKey, Value>> {
-        self.lire(
+        self.lire_lot(
             ARETES | PROPS_ARETES,
+            ids,
+            Entite::Arete,
             |b| GraphStore::get_edges_properties_selective_batch(b, ids, keys),
-            |v| v.get_edges_properties_selective_batch(ids, keys),
+            |v, ids| v.get_edges_properties_selective_batch(ids, keys),
         )
     }
 
@@ -1237,19 +1398,31 @@ impl GraphStore for VueValidee {
     }
 
     fn node_ids(&self) -> Vec<NodeId> {
-        self.lire(NOEUDS, GraphStore::node_ids, |v| v.node_ids())
+        self.lire_ids(
+            NOEUDS,
+            GraphStore::node_ids,
+            |v| v.node_ids(),
+            |v, e, id| v.vivant(e, id),
+        )
     }
 
     fn all_node_ids(&self) -> Vec<NodeId> {
-        self.lire(NOEUDS, GraphStore::all_node_ids, |v| v.all_node_ids())
+        self.lire_ids(
+            NOEUDS,
+            GraphStore::all_node_ids,
+            |v| v.all_node_ids(),
+            |v, e, id| v.vivant(e, id),
+        )
     }
 
     fn node_ids_capped(&self, max: usize) -> Vec<NodeId> {
-        self.lire(
-            NOEUDS,
-            |b| GraphStore::node_ids_capped(b, max),
-            |v| v.node_ids_capped(max),
-        )
+        let lecteur = self.lecteur.load(Ordering::Acquire);
+        self.lire_vite(NOEUDS, lecteur, |b| GraphStore::node_ids_capped(b, max))
+            .unwrap_or_else(|| {
+                let mut ids = GraphStore::node_ids(self);
+                ids.truncate(max);
+                ids
+            })
     }
 
     fn scan_visibility_is_trivial(&self) -> bool {
@@ -1259,35 +1432,55 @@ impl GraphStore for VueValidee {
     }
 
     fn nodes_by_label(&self, label: &str) -> Vec<NodeId> {
-        self.lire(
+        self.lire_ids(
             NOEUDS,
             |b| GraphStore::nodes_by_label(b, label),
             |v| v.nodes_by_label(label),
+            |v, e, id| v.porte(e, id, label),
         )
     }
 
     fn nodes_by_label_capped(&self, label: &str, max: usize) -> Vec<NodeId> {
-        self.lire(
-            NOEUDS,
-            |b| GraphStore::nodes_by_label_capped(b, label, max),
-            |v| v.nodes_by_label_capped(label, max),
-        )
+        let lecteur = self.lecteur.load(Ordering::Acquire);
+        self.lire_vite(NOEUDS, lecteur, |b| {
+            GraphStore::nodes_by_label_capped(b, label, max)
+        })
+        .unwrap_or_else(|| {
+            let mut ids = GraphStore::nodes_by_label(self, label);
+            ids.truncate(max);
+            ids
+        })
     }
 
     fn node_count(&self) -> usize {
-        self.lire_compte(NOEUDS, GraphStore::node_count, |v| v.node_count())
+        self.compter_ou(
+            NOEUDS,
+            GraphStore::node_count,
+            |v| v.node_count(),
+            |_| GraphStore::node_ids(self).len(),
+        )
     }
 
     fn node_count_by_label(&self, label: &str) -> usize {
-        self.lire_compte(
+        self.compter_ou(
             NOEUDS,
             |b| GraphStore::node_count_by_label(b, label),
             |v| v.node_count_by_label(label),
+            |_| GraphStore::nodes_by_label(self, label).len(),
         )
     }
 
     fn edge_count(&self) -> usize {
-        self.lire_compte(ARETES, GraphStore::edge_count, |v| v.edge_count())
+        self.compter_ou(
+            ARETES,
+            GraphStore::edge_count,
+            |v| v.edge_count(),
+            |_| {
+                (GraphStore::node_ids(self).into_iter())
+                    .map(|id| GraphStore::out_degree(self, id))
+                    .sum()
+            },
+        )
     }
 
     fn edge_type(&self, id: EdgeId) -> Option<ArcStr> {
@@ -1356,18 +1549,22 @@ impl GraphStore for VueValidee {
     }
 
     fn find_nodes_by_property(&self, property: &str, value: &Value) -> Vec<NodeId> {
-        self.lire(
+        let cles = [(PropertyKey::new(property), value)];
+        self.lire_ids(
             NOEUDS | PROPS_NOEUDS,
             |b| GraphStore::find_nodes_by_property(b, property, value),
             |v| v.find_nodes_by_property(property, value),
+            |v, e, id| v.satisfait(e, id, &cles),
         )
     }
 
     fn find_nodes_by_properties(&self, conditions: &[(&str, Value)]) -> Vec<NodeId> {
-        self.lire(
+        let cles = avec_cles(conditions);
+        self.lire_ids(
             NOEUDS | PROPS_NOEUDS,
             |b| GraphStore::find_nodes_by_properties(b, conditions),
             |v| v.find_nodes_by_properties(conditions),
+            |v, e, id| v.satisfait(e, id, &cles),
         )
     }
 
@@ -1376,10 +1573,12 @@ impl GraphStore for VueValidee {
         label: &str,
         conditions: &[(&str, Value)],
     ) -> Vec<NodeId> {
-        self.lire(
+        let cles = avec_cles(conditions);
+        self.lire_ids(
             NOEUDS | PROPS_NOEUDS,
             |b| GraphStore::find_nodes_by_properties_for_label(b, label, conditions),
             |v| v.find_nodes_by_properties_for_label(label, conditions),
+            |v, e, id| v.porte(e, id, label) && v.satisfait(e, id, &cles),
         )
     }
 
@@ -1669,11 +1868,18 @@ impl GraphStore for VueValidee {
     }
 
     fn filter_visible_node_ids(&self, ids: &[NodeId], epoch: EpochId) -> Vec<NodeId> {
-        self.lire(
-            NOEUDS,
-            |b| GraphStore::filter_visible_node_ids(b, ids, epoch),
-            |v| v.filter_visible_node_ids(ids, epoch),
-        )
+        let lecteur = self.lecteur.load(Ordering::Acquire);
+        let vite = |b: &SubstrateStore| GraphStore::filter_visible_node_ids(b, ids, epoch);
+        self.lire_vite(NOEUDS, lecteur, vite).unwrap_or_else(|| {
+            self.lire_lentement(NOEUDS, lecteur, ESSAIS_AVANT_REPLI, |v| {
+                v.filter_visible_node_ids(ids, epoch)
+            })
+            .unwrap_or_else(|_| {
+                (ids.iter().copied())
+                    .filter(|id| GraphStore::is_node_visible_at_epoch(self, *id, epoch))
+                    .collect()
+            })
+        })
     }
 
     fn filter_visible_node_ids_versioned(
@@ -1682,11 +1888,22 @@ impl GraphStore for VueValidee {
         epoch: EpochId,
         transaction_id: TransactionId,
     ) -> Vec<NodeId> {
-        self.lire(
-            NOEUDS,
-            |b| GraphStore::filter_visible_node_ids_versioned(b, ids, epoch, transaction_id),
-            |v| v.filter_visible_node_ids_versioned(ids, epoch, transaction_id),
-        )
+        let lecteur = self.lecteur.load(Ordering::Acquire);
+        let vite = |b: &SubstrateStore| {
+            GraphStore::filter_visible_node_ids_versioned(b, ids, epoch, transaction_id)
+        };
+        self.lire_vite(NOEUDS, lecteur, vite).unwrap_or_else(|| {
+            self.lire_lentement(NOEUDS, lecteur, ESSAIS_AVANT_REPLI, |v| {
+                v.filter_visible_node_ids_versioned(ids, epoch, transaction_id)
+            })
+            .unwrap_or_else(|_| {
+                (ids.iter().copied())
+                    .filter(|id| {
+                        GraphStore::is_node_visible_versioned(self, *id, epoch, transaction_id)
+                    })
+                    .collect()
+            })
+        })
     }
 
     fn get_node_history(&self, id: NodeId) -> Vec<(EpochId, Option<EpochId>, Node)> {

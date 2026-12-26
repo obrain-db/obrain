@@ -64,6 +64,18 @@ impl super::ObrainDB {
         }
     }
 
+    /// Notre position dans le WAL, et combien de fois les autres processus y ont ajouté :
+    /// ce qu'ils écrivent ne bouge pas la première.
+    #[cfg(feature = "vector-index")]
+    fn temoin_du_wal(&self) -> u64 {
+        (self.substrate_store.as_ref()).map_or(0, |s| {
+            s.writer()
+                .wal()
+                .offset()
+                .wrapping_add(s.ajouts_des_pairs() << 40)
+        })
+    }
+
     /// Persiste un index dans ses zones nommées, estampillé de l'empreinte
     /// courante. Sans effet sur une base en mémoire (rien de durable à
     /// écrire). Un échec est journalisé : l'index sera reconstruit à la
@@ -87,7 +99,7 @@ impl super::ObrainDB {
             Ok(()) => {
                 self.index_vectoriel_empreintes
                     .write()
-                    .insert(cle, empreinte.wal_offset);
+                    .insert(cle, self.temoin_du_wal());
                 self.index_vectoriel_persistes
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -130,7 +142,7 @@ impl super::ObrainDB {
         charge.definir_source_native(self.source_native_vectorielle(property));
         self.index_vectoriel_empreintes
             .write()
-            .insert(format!("{label}:{property}"), empreinte.wal_offset);
+            .insert(format!("{label}:{property}"), self.temoin_du_wal());
         self.index_vectoriel_charges
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tracing::info!(
@@ -178,7 +190,7 @@ impl super::ObrainDB {
         if entrees.is_empty() {
             return;
         }
-        let offset_courant = sub.writer().wal().offset();
+        let offset_courant = self.temoin_du_wal();
         let ecritures_store = sub.nb_ecritures_vectorielles_noeuds();
         let ecritures_vues = self
             .ecritures_vectorielles_vues

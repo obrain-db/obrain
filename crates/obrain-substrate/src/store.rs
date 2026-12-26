@@ -8773,6 +8773,12 @@ impl SubstrateStore {
         }
     }
 
+    /// Avance quand un autre processus a écrit. Ne recule jamais.
+    pub fn ajouts_des_pairs(&self) -> u64 {
+        self.suivre_les_pairs();
+        (self.pairs.as_ref()).map_or(0, crate::suivi_pairs::SuiviPairs::ajouts)
+    }
+
     /// Un autre processus a-t-il une transaction ouverte sur cette entité ? Celle d'un
     /// processus mort est défaite ici : elle ne tient plus rien.
     pub(crate) fn tenu_par_un_pair(&self, nature: EntityKind, id: u64) -> bool {
