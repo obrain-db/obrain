@@ -16,7 +16,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arcstr::ArcStr;
 use dashmap::DashMap;
 use obrain_common::utils::hash::FxHashMap;
-use smallvec::SmallVec;
 
 use crate::error::{SubstrateError, SubstrateResult};
 use crate::record::NodeRecord;
@@ -122,13 +121,12 @@ pub(crate) fn est_un_ensemble(nom: &str) -> bool {
 #[derive(Default)]
 pub(crate) struct LabelRegistry {
     ids: FxHashMap<ArcStr, u16>,
-    noms: FxHashMap<u16, ArcStr>,
+    /// À leur identifiant ; `None` : un trou.
+    noms: Vec<Option<ArcStr>>,
     /// Les membres de chaque ensemble, triés.
     membres: FxHashMap<u32, Arc<[u16]>>,
     /// Les ensembles qui contiennent une étiquette, triés.
     ensembles_de: FxHashMap<u16, Vec<u32>>,
-    /// Au-delà du plus haut identifiant porté, trous compris.
-    prochain: usize,
 }
 
 impl LabelRegistry {
@@ -144,12 +142,20 @@ impl LabelRegistry {
             self.membres.insert(ensemble, membres);
         }
         self.ids.insert(nom.clone(), id);
-        self.noms.insert(id, nom);
-        self.prochain = self.prochain.max(usize::from(id) + 1);
+        let place = usize::from(id);
+        if self.noms.len() <= place {
+            self.noms.resize(place + 1, None);
+        }
+        self.noms[place] = Some(nom);
     }
 
+    /// Au-delà du plus haut identifiant porté, trous compris.
     pub(crate) fn prochain_id_libre(&self) -> usize {
-        self.prochain
+        self.noms.len()
+    }
+
+    fn porteur(&self, id: u16) -> Option<&ArcStr> {
+        self.noms.get(usize::from(id))?.as_ref()
     }
 
     /// Inscrit `nom` à l'identifiant donné par l'appelant, ou au suivant. Le même nom rend
@@ -167,7 +173,7 @@ impl LabelRegistry {
                     SubstrateError::Internal(format!("plus de place pour l'étiquette {nom:?}"))
                 })?,
         };
-        if let Some(present) = self.noms.get(&id) {
+        if let Some(present) = self.porteur(id) {
             // L'appelant vient de lire la table partagée : elle a été perdue.
             return Err(SubstrateError::Internal(format!(
                 "LabelRegistry : l'identifiant {id} porte déjà {present:?}, on refuse d'y \
@@ -183,13 +189,13 @@ impl LabelRegistry {
     }
 
     pub(crate) fn nom_de(&self, id: u16) -> Option<ArcStr> {
-        self.noms.get(&id).cloned()
+        self.porteur(id).cloned()
     }
 
     /// Inscrit un nom lu dans la table partagée. Le registre d'ici l'emporte : il désigne déjà
     /// des données.
     pub(crate) fn poser_nom(&mut self, id: u16, nom: ArcStr) {
-        if !self.noms.contains_key(&id) && !self.ids.contains_key(nom.as_str()) {
+        if self.porteur(id).is_none() && !self.ids.contains_key(nom.as_str()) {
             self.inserer(id, nom);
         }
     }
@@ -203,7 +209,7 @@ impl LabelRegistry {
             }
             return;
         }
-        if let Some(present) = self.noms.get(&id) {
+        if let Some(present) = self.porteur(id) {
             tracing::warn!(id, recu = %nom, present = %present,
                 "LabelIntern rejoué en conflit — ignoré");
             return;
@@ -214,19 +220,16 @@ impl LabelRegistry {
     /// Les noms à leur rang, ensembles compris, un nom vide pour un trou : ce que le
     /// dictionnaire garde.
     pub(crate) fn names(&self) -> Vec<String> {
-        (0..self.prochain_id_libre())
-            .map(|id| {
-                let id = u16::try_from(id).expect("un identifiant tient sur 16 bits");
-                (self.noms.get(&id)).map_or_else(String::new, ArcStr::to_string)
-            })
+        (self.noms.iter())
+            .map(|nom| nom.as_ref().map_or_else(String::new, ArcStr::to_string))
             .collect()
     }
 
     /// Les étiquettes que l'utilisateur connaît, avec leur identifiant.
     pub(crate) fn etiquettes(&self) -> impl Iterator<Item = (u16, &ArcStr)> {
-        (self.noms.iter())
+        (self.noms.iter().zip(0u16..))
+            .filter_map(|(nom, id)| Some((id, nom.as_ref()?)))
             .filter(|(_, nom)| !est_un_ensemble(nom))
-            .map(|(id, nom)| (*id, nom))
     }
 
     pub(crate) fn load_from(&mut self, noms: &[String]) -> SubstrateResult<()> {
@@ -251,11 +254,20 @@ impl LabelRegistry {
     }
 
     /// Les identifiants d'un nœud, dans l'ordre où `labels(n)` les rend.
-    pub(crate) fn ids(&self, etiquettes: Etiquettes) -> SmallVec<[u16; 4]> {
+    pub(crate) fn ids(&self, etiquettes: Etiquettes) -> impl Iterator<Item = u16> {
         let hors = self.hors_bits(etiquettes).unwrap_or_default();
-        ids_des_bits(etiquettes.bits)
-            .chain(hors.iter().copied())
-            .collect()
+        ids_des_bits(etiquettes.bits).chain(hors.iter().copied())
+    }
+
+    /// Ce nœud porte-t-il cette étiquette ? Sans allouer : posé à chaque ligne d'un parcours.
+    #[inline]
+    pub(crate) fn porte(&self, rec: &NodeRecord, id: u16) -> bool {
+        if id < BITS {
+            return rec.label_bitset & (1 << id) != 0;
+        }
+        rec.ensemble != 0
+            && (self.ensembles_de.get(&id))
+                .is_some_and(|de| de.binary_search(&rec.ensemble).is_ok())
     }
 
     /// Le nœud porte-t-il une de ces étiquettes ?
@@ -393,8 +405,13 @@ mod tests {
         assert!(f.accepte(&noeud(1 << 3, 0)) && f.accepte(&noeud(0, a)));
         assert!(!f.accepte(&noeud(1 << 4, b)) && !f.accepte(&noeud(0, 0)));
         assert!(!r.filtre([69]).accepte(&noeud(u64::MAX, a)));
+        for id in 0..70 {
+            for n in [noeud(0b101, a), noeud(1 << 63, b), noeud(u64::MAX, 0)] {
+                assert_eq!(r.porte(&n, id), r.filtre([id]).accepte(&n), "{id}");
+            }
+        }
         assert_eq!(
-            r.ids(noeud(0b101, a).etiquettes()).as_slice(),
+            r.ids(noeud(0b101, a).etiquettes()).collect::<Vec<_>>(),
             [0, 2, 64, 66]
         );
         assert_eq!(r.etiquettes().count(), 70);

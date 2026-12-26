@@ -25786,16 +25786,12 @@ impl GraphStore for SubstrateStore {
         let Some(id) = reg.id_de(label) else {
             return Some(false);
         };
-        if id < BITS {
-            return Some(rec.label_bitset & (1u64 << id) != 0);
-        }
-        Some(rec.ensemble != 0 && reg.filtre([id]).accepte(&rec))
+        Some(reg.porte(&rec, id))
     }
 
     fn node_has_any_label(&self, id: NodeId, labels: &[&str]) -> Option<bool> {
         // Même lecture que `node_has_label`, une seule fois pour toutes les étiquettes :
-        // un enregistrement, un verrou du registre, un masque. Une étiquette inconnue de
-        // cette base n'ajoute aucun bit.
+        // un enregistrement et un verrou du registre.
         if !self.est_reserve(id) {
             return None;
         }
@@ -25804,8 +25800,10 @@ impl GraphStore for SubstrateStore {
             return None;
         }
         let registre = self.labels.read();
-        let ids = labels.iter().filter_map(|label| registre.id_de(label));
-        Some(registre.filtre(ids).accepte(&rec))
+        Some(
+            (labels.iter())
+                .any(|nom| (registre.id_de(nom)).is_some_and(|e| registre.porte(&rec, e))),
+        )
     }
 
     fn get_node(&self, id: NodeId) -> Option<Node> {
@@ -28776,7 +28774,7 @@ impl SubstrateStore {
     fn ids_des_etiquettes(&self, etiquettes: Etiquettes) -> SmallVec<[u16; 4]> {
         match etiquettes.ensemble {
             0 => etiquettes::ids_des_bits(etiquettes.bits).collect(),
-            _ => self.labels.read().ids(etiquettes),
+            _ => self.labels.read().ids(etiquettes).collect(),
         }
     }
 
@@ -29180,7 +29178,7 @@ impl SubstrateStore {
                 Some(nr) if nr.flags & crate::record::node_flags::TOMBSTONED != 0 => {
                     src_missing += 1
                 }
-                Some(nr) if nr.label_bitset == 0 => src_valid_no += 1,
+                Some(nr) if nr.etiquettes() == Etiquettes::default() => src_valid_no += 1,
                 Some(_) => src_valid_with += 1,
             }
             match self.writer.read_node(rec.dst)? {
@@ -29188,7 +29186,7 @@ impl SubstrateStore {
                 Some(nr) if nr.flags & crate::record::node_flags::TOMBSTONED != 0 => {
                     dst_missing += 1
                 }
-                Some(nr) if nr.label_bitset == 0 => dst_valid_no += 1,
+                Some(nr) if nr.etiquettes() == Etiquettes::default() => dst_valid_no += 1,
                 Some(_) => dst_valid_with += 1,
             }
         }
@@ -35858,11 +35856,8 @@ mod tests {
                     continue;
                 }
                 noeuds += 1;
-                let mut bits = rec.label_bitset;
-                while bits != 0 {
-                    let bit = bits.trailing_zeros() as usize;
-                    par_bit[bit] += 1;
-                    bits &= bits - 1;
+                for id in s.labels.read().ids(rec.etiquettes()) {
+                    par_bit[usize::from(id)] += 1;
                 }
             }
 
@@ -36143,16 +36138,9 @@ mod tests {
             if !rec.is_live() {
                 continue;
             }
-            let mut bits = rec.label_bitset;
-            let mut premier = None;
-            while bits != 0 {
-                let bit = bits.trailing_zeros() as u16;
-                if let Some(nom) = reg.nom_de(bit) {
-                    premier = Some(nom.to_string());
-                    break;
-                }
-                bits &= bits - 1;
-            }
+            let premier = (reg.ids(rec.etiquettes()))
+                .find_map(|id| reg.nom_de(id))
+                .map(|nom| nom.to_string());
             *par_nom.entry(premier).or_insert(0) += 1;
         }
         drop(reg);
