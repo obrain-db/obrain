@@ -19,7 +19,7 @@ Ce que la v0.0.1 GÈLE, et où chaque fait se vérifie :
 | `EdgeRecord` | **36 octets** | `record.rs` : `EdgeRecord::SIZE` |
 | Zones mmap (`Zone`) | nodes, edges, props, strings, tier0, tier1, tier2, hilbert, community, zorder, engram_members, engram_bitset, simplex_dir, simplex_incidence — fichiers `substrate.<zone>` ; plus `substrate.zgrid` | `file.rs` : `enum Zone`, module `zone` |
 | Journal | `substrate.wal` (frames : en-tête 28 octets + payload bincode + CRC32 ; opcodes dans `wal.rs::WalKind`, **ajouts en fin de table uniquement**), `substrate.checkpoint`, `substrate.dirlock` (verrou de processus, fcntl) | `wal.rs`, `wal_io.rs`, `file.rs` |
-| Sidecars versionnés chacun | `substrate.dict` (`DictSnapshot`, `FORMAT_VERSION = 8`, accepte 1..=8, écrit v7 sans reçu), `substrate.props` / `substrate.edge_props` (`PropertiesSnapshotV1`, version 1 — **une autre version ou un CRC faux est une ERREUR d'ouverture**, plus un snapshot vide, depuis le 2026-11-01), `substrate.props.v2` + `substrate.props.heap.v2` (zone de propriétés v2), `substrate.props.idx.v2`, `substrate.props.ord.idx.v2`, `substrate.props.eq.idx.v2`, `substrate.degrees.node.u32`, `substrate.alloc`, `substrate.synapse_incidence` / `substrate.synapse_postings` | constantes `*_FILENAME` des modules respectifs |
+| Sidecars versionnés chacun | `substrate.dict` (`DictSnapshot`, accepte 1..=9, écrit v7 sans reçu, v8 avec, v9 si un nom dépasse 255 octets), `substrate.props` / `substrate.edge_props` (`PropertiesSnapshotV1`, version 1 — **une autre version ou un CRC faux est une ERREUR d'ouverture**, plus un snapshot vide, depuis le 2026-11-01), `substrate.props.v2` + `substrate.props.heap.v2` (zone de propriétés v2), `substrate.props.idx.v2`, `substrate.props.ord.idx.v2`, `substrate.props.eq.idx.v2`, `substrate.degrees.node.u32`, `substrate.alloc`, `substrate.synapse_incidence` / `substrate.synapse_postings` | constantes `*_FILENAME` des modules respectifs |
 | Migration | table de production **1 → 2 → 3 → 4** (`migration.rs::table()`), exécutée en place à l'ouverture sous verrou exclusif, idempotente, étape par étape (kill -9 au milieu : la version meta ne bouge pas, reprise à l'ouverture suivante — tests `migration_versionnee.rs`). L'étape 3 → 4 (format 4, #431) ajoute une empreinte d'association aux poids d'engrammes : chaque entrée existante est reclassée à la lecture — ambiguë (positionnelle, préservée sans certification), vérifiable (liée, empreinte cohérente) ou corrompue (cardinalité incohérente ou empreinte divergente). Voir `migration_3_vers_4` | `migration.rs` |
 | Version plus récente que le binaire | **refus** net à l'ouverture (`UnsupportedVersion`) ; rien n'est touché | `migration.rs` |
 | Rétrograder un binaire | **checkpoint forcé AVANT tout downgrade** : un binaire antérieur s'arrête sur un opcode WAL inconnu (0x54/0x55 repermutations V2 ; 0x56–0x5A frontières de transaction ; 0x5B–0x5E transactions des écrivains partagés, #648) | `slot_remap.rs` §« Retrograder un binaire », `wal.rs` |
@@ -71,6 +71,10 @@ un flush ou un checkpoint ne les promeut pas en v8. Mettre à jour tous les
 lecteurs et écrivains avant d'utiliser la v8. Un lecteur limité à la v7
 refuse la v8, même après un checkpoint. Le format de `substrate.meta` reste
 en version 4. Voir `dict.rs`, `etendue.rs` et `store.rs`.
+
+La v9 n'est écrite que si un nom d'étiquette, de type ou de clé dépasse 255 octets. La
+longueur de chaque nom y tient sur un `u16` little-endian au lieu d'un octet, et un `u32`
+placé après `wal_offset_at_flush` dit si les quatre `u64` de la v8 suivent (1) ou non (0).
 
 ---
 
