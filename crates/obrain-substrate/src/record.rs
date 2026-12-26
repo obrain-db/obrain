@@ -113,6 +113,8 @@ pub struct NodeRecord {
 
 const _: [(); 1] = [(); (core::mem::size_of::<NodeRecord>() == 40) as usize];
 const _: [(); 1] = [(); (core::mem::align_of::<NodeRecord>() == 8) as usize];
+const _: () =
+    assert!(core::mem::offset_of!(NodeRecord, first_edge_off) == NodeRecord::FIRST_EDGE_OFF_BYTES);
 
 /// Number of `NodeRecord` slots per ALLOCATION page.
 ///
@@ -187,6 +189,9 @@ pub const NODES_ZONE_V3_MAGIC: u64 = u64::from_le_bytes(*b"NODESv3\0");
 
 impl NodeRecord {
     pub const SIZE: usize = 40;
+
+    /// Où commence `first_edge_off`.
+    pub const FIRST_EDGE_OFF_BYTES: usize = 8;
 
     /// Le record sentinelle du slot 0 d'une zone v3 (voir
     /// [`NODES_ZONE_V3_MAGIC`]). Flags a 0 : jamais vivant.

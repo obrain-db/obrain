@@ -37,8 +37,10 @@
 //!
 //! ## Crash safety
 //!
-//! The zone is WAL-shadowed — every append is journalled before the
-//! mmap'd page is mutated. Recovery rolls the WAL forward.
+//! Every changed byte goes to the WAL (`PropsEcrites`, obrain#674), under the
+//! lock that wrote it. Recovery lays them back over whatever mix of old and new
+//! pages the disk kept. Bulk pages are the exception: their import is durable at
+//! its checkpoint.
 //!
 //! ### CRC32 : ECRIT A CHAQUE APPEND, VERIFIE NULLE PART SUR LE CHEMIN CHAUD
 //!
@@ -80,6 +82,7 @@
 use std::sync::Arc;
 
 use crate::chaines_longues::{Resume, Resumes, UNITES_SANS_RESUME};
+use crate::ecrits::Ecrits;
 use crate::error::{SubstrateError, SubstrateResult};
 use crate::file::{SubstrateFile, ZoneFile};
 use crate::heap::{HEAP_PAGE_SIZE, HeapPage};
@@ -206,6 +209,9 @@ pub struct PropsZone {
     /// Une lecture a visé une page au-delà de la projection : un autre processus l'a
     /// peut-être écrite depuis. Voir [`Self::a_manque_une_page`].
     page_manquee: std::sync::atomic::AtomicBool,
+    /// (obrain#674) Ce que les écritures ont changé depuis le dernier
+    /// [`Self::prendre_ecrits`]. `None` : personne ne les journalise (mémoire, lecture seule).
+    ecrits: Option<Ecrits>,
 }
 
 /// L'entrée courante de chaque clé, et le rang de l'unité d'où elle vient (0 : la tête).
@@ -249,6 +255,7 @@ impl PropsZone {
             carrier_pack_ouvert: None,
             resumes: Resumes::default(),
             page_manquee: std::sync::atomic::AtomicBool::new(false),
+            ecrits: None,
         })
     }
 
@@ -581,10 +588,32 @@ impl PropsZone {
         self.page_manquee.load(Relaxed) && self.page_manquee.swap(false, Relaxed)
     }
 
-    fn page_slice_mut(&mut self, page_idx: u32) -> Option<&mut [u8]> {
-        let start = page_idx as usize * PAGE_SIZE;
-        let end = start + PAGE_SIZE;
-        self.props.as_slice_mut().get_mut(start..end)
+    /// LE point d'écriture dans une page projetée, adressable : `octets` à `debut` de la page.
+    fn poser(&mut self, du_tas: bool, page_idx: u32, debut: usize, octets: &[u8]) {
+        let position = page_idx as usize * PAGE_SIZE + debut;
+        let zone = if du_tas {
+            &mut self.heap
+        } else {
+            &mut self.props
+        };
+        let place = &mut zone.as_slice_mut()[position..position + octets.len()];
+        if let Some(ecrits) = &mut self.ecrits {
+            ecrits.noter(du_tas, position as u64, place, octets);
+        }
+        place.copy_from_slice(octets);
+    }
+
+    /// Retient désormais ce que les écritures changent, pour le WAL (obrain#674).
+    pub(crate) fn suivre_les_ecrits(&mut self) {
+        self.ecrits.get_or_insert_default();
+    }
+
+    /// Ce que les écritures ont changé depuis le dernier appel, au format de `ecrits.rs`. À
+    /// porter au WAL AVANT de rendre le verrou de la zone : deux fils qui internent dans la
+    /// même page de tas doivent s'y suivre dans l'ordre de leurs écritures.
+    pub(crate) fn prendre_ecrits(&mut self) -> Option<Vec<u8>> {
+        let ecrits = self.ecrits.as_mut().filter(|e| !e.is_empty())?;
+        Some(std::mem::take(ecrits).into_octets())
     }
 
     fn heap_page_slice(&self, page_idx: u32) -> Option<&[u8]> {
@@ -593,12 +622,6 @@ impl PropsZone {
         let page = self.heap.as_slice().get(start..end);
         self.noter_si_manquee(page.is_none());
         page
-    }
-
-    fn heap_page_slice_mut(&mut self, page_idx: u32) -> Option<&mut [u8]> {
-        let start = page_idx as usize * HEAP_PAGE_SIZE;
-        let end = start + HEAP_PAGE_SIZE;
-        self.heap.as_slice_mut().get_mut(start..end)
     }
 
     /// Read-only accessor returning the [`OwnerKind`] recorded on the
@@ -651,10 +674,7 @@ impl PropsZone {
 
     fn write_page(&mut self, page_idx: u32, page: &PropertyPage) -> SubstrateResult<()> {
         self.ensure_page_addressable(page_idx)?;
-        let slot = self
-            .page_slice_mut(page_idx)
-            .expect("just ensured addressable");
-        slot.copy_from_slice(bytemuck::bytes_of(page));
+        self.poser(false, page_idx, 0, bytemuck::bytes_of(page));
         Ok(())
     }
 
@@ -980,23 +1000,15 @@ impl PropsZone {
         ctrl.reserver_unite()
             .expect("unité 1 réservable sur carrier neuf");
         ctrl.seal_crc32();
-        {
-            let page = self.page_slice_mut(carrier_idx).expect("adressable");
-            page[..core::mem::size_of::<crate::unite::CarrierControl>()]
-                .copy_from_slice(bytemuck::bytes_of(&ctrl));
-        }
+        self.poser(false, carrier_idx, 0, bytemuck::bytes_of(&ctrl));
         // Unité 1 — slot de l'owner avec sa première entrée.
         let mut slot = crate::unite::SlotPage::with_owner(owner_id, kind);
         slot.append_entry(entry).map_err(|e| {
             SubstrateError::WalBadFrame(format!("append début de chaîne packé refusé : {e:?}"))
         })?;
         slot.seal_crc32();
-        {
-            let page = self.page_slice_mut(carrier_idx).expect("adressable");
-            let debut = crate::unite::UNITE_SIZE;
-            page[debut..debut + crate::unite::UNITE_SIZE]
-                .copy_from_slice(bytemuck::bytes_of(&slot));
-        }
+        let debut = crate::unite::UNITE_SIZE;
+        self.poser(false, carrier_idx, debut, bytemuck::bytes_of(&slot));
         crate::unite::encode_slot(carrier_idx, 1)
             .ok_or_else(|| SubstrateError::WalBadFrame("encodage slot impossible".to_string()))
     }
@@ -1162,8 +1174,7 @@ impl PropsZone {
                     }
                     slot.header.node_id = proprietaire;
                     slot.seal_crc32();
-                    let base = self.page_slice_mut(carrier).expect("adressable");
-                    base[debut..debut + UNITE_SIZE].copy_from_slice(bytemuck::bytes_of(&slot));
+                    self.poser(false, carrier, debut, bytemuck::bytes_of(&slot));
                     patched += 1;
                     cur = if suivante == 0 { None } else { Some(suivante) };
                 }
@@ -1222,11 +1233,7 @@ impl PropsZone {
                     if slot.header.node_id != proprietaire {
                         slot.header.node_id = proprietaire;
                         slot.seal_crc32();
-                        let base = match self.page_slice_mut(carrier) {
-                            Some(b) => b,
-                            None => break,
-                        };
-                        base[debut..debut + UNITE_SIZE].copy_from_slice(bytemuck::bytes_of(&slot));
+                        self.poser(false, carrier, debut, bytemuck::bytes_of(&slot));
                         patched += 1;
                     }
                     cur = if suivante == 0 { None } else { Some(suivante) };
@@ -1248,10 +1255,7 @@ impl PropsZone {
 
     fn write_heap_page(&mut self, page_idx: u32, page: &HeapPage) -> SubstrateResult<()> {
         self.ensure_heap_page_addressable(page_idx)?;
-        let slot = self
-            .heap_page_slice_mut(page_idx)
-            .expect("just ensured addressable");
-        slot.copy_from_slice(bytemuck::bytes_of(page));
+        self.poser(true, page_idx, 0, bytemuck::bytes_of(page));
         Ok(())
     }
 
@@ -1591,8 +1595,7 @@ impl PropsZone {
                 match slot.append_entry(entry) {
                     Ok(_) => {
                         slot.seal_crc32();
-                        let base = self.page_slice_mut(carrier).expect("adressable");
-                        base[debut..debut + UNITE_SIZE].copy_from_slice(bytemuck::bytes_of(&slot));
+                        self.poser(false, carrier, debut, bytemuck::bytes_of(&slot));
                         Ok(addr)
                     }
                     Err(crate::page::PropertyCodecError::PageFull { .. }) => {
@@ -1643,9 +1646,7 @@ impl PropsZone {
             {
                 let mut ctrl = crate::unite::CarrierControl::new();
                 ctrl.seal_crc32();
-                let base = self.page_slice_mut(carrier).expect("adressable");
-                base[..core::mem::size_of::<crate::unite::CarrierControl>()]
-                    .copy_from_slice(bytemuck::bytes_of(&ctrl));
+                self.poser(false, carrier, 0, bytemuck::bytes_of(&ctrl));
             }
             self.ecrire_slot_unite(carrier, 1, owner_id, kind, entry)?;
             self.maj_controle_carrier(carrier, 2)?;
@@ -1676,10 +1677,12 @@ impl PropsZone {
             SubstrateError::WalBadFrame(format!("append slot packé refusé : {e:?}"))
         })?;
         slot.seal_crc32();
-        let base = self
-            .page_slice_mut(carrier)
-            .ok_or_else(|| SubstrateError::WalBadFrame(format!("carrier {carrier} hors zone")))?;
-        base[debut..debut + UNITE_SIZE].copy_from_slice(bytemuck::bytes_of(&slot));
+        if self.page_slice(carrier).is_none() {
+            return Err(SubstrateError::WalBadFrame(format!(
+                "carrier {carrier} hors zone"
+            )));
+        }
+        self.poser(false, carrier, debut, bytemuck::bytes_of(&slot));
         Ok(())
     }
 
@@ -1693,9 +1696,7 @@ impl PropsZone {
         };
         ctrl.nb_unites_utilisees = nb;
         ctrl.seal_crc32();
-        let base = self.page_slice_mut(carrier).expect("adressable");
-        base[..core::mem::size_of::<crate::unite::CarrierControl>()]
-            .copy_from_slice(bytemuck::bytes_of(&ctrl));
+        self.poser(false, carrier, 0, bytemuck::bytes_of(&ctrl));
         Ok(())
     }
 

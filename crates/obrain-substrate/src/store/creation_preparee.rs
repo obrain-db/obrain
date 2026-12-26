@@ -720,6 +720,7 @@ impl SubstrateStore {
                     )?
                 };
             }
+            self.journaliser_pages(&mut pz)?;
             Ok(tete)
         })();
         let tete_privee = match chaine {

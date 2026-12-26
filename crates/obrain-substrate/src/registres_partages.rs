@@ -468,7 +468,7 @@ impl RegistresPartages {
     /// fausses collisions (ou des noms fantômes dans la région dense) si elles
     /// n'étaient pas effacées. C'est le chemin « réinitialisation republiée depuis
     /// le dict » qu'un incrément de [`VERSION_LAYOUT`] déclenche.
-    fn initialiser(&self) {
+    pub(crate) fn initialiser(&self) {
         for e in [Espace::Labels, Espace::Types, Espace::Cles] {
             let (off_mot, off_cap) = e.offsets_compteur();
             mot(&self.map, off_cap).store(e.dernier_indice(), Ordering::Relaxed);
@@ -492,18 +492,27 @@ impl RegistresPartages {
         let _ = self.map.flush();
     }
 
-    /// Remet à zéro une plage d'octets du mapping (`memset` 0).
+    /// Remet à zéro une plage d'octets du mapping. Une page déjà nulle n'est pas touchée : le
+    /// fichier est creux, et refaire la table à chaque reprise (obrain#674) en remplirait les
+    /// seize mégaoctets.
     ///
     /// Appelée UNIQUEMENT depuis `initialiser`, où aucun pair ne peut lire un état
     /// valide (la magie n'est pas encore écrite) : aucune écriture atomique ne
     /// concurrence ce `memset`, donc aucun risque de course.
     fn zero(&self, base: usize, len: usize) {
         debug_assert!(base + len <= self.map.len());
-        // SAFETY: la plage est bornée par la taille du mapping (`base + len ≤ TAILLE`),
-        // alignée sur une page, et le mapping est `MAP_SHARED` exclusif pendant
-        // l'initialisation. Même contrat que les écritures de `remplir`.
-        unsafe {
-            std::ptr::write_bytes(self.map.as_ptr().add(base).cast_mut(), 0u8, len);
+        const PAGE: usize = 4096;
+        for debut in (base..base + len).step_by(PAGE) {
+            let n = PAGE.min(base + len - debut);
+            if self.map[debut..debut + n].iter().all(|o| *o == 0) {
+                continue;
+            }
+            // SAFETY: la plage est bornée par la taille du mapping (`base + len ≤ TAILLE`),
+            // et le mapping est `MAP_SHARED` exclusif pendant l'initialisation. Même contrat
+            // que les écritures de `remplir`.
+            unsafe {
+                std::ptr::write_bytes(self.map.as_ptr().add(debut).cast_mut(), 0u8, n);
+            }
         }
     }
 

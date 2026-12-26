@@ -243,6 +243,30 @@ fn interpret_engram_weights(
     })
 }
 
+fn trame(payload: WalPayload) -> WalRecord {
+    WalRecord {
+        lsn: 0,
+        timestamp: unix_micros(),
+        flags: 0,
+        payload,
+    }
+}
+
+fn trame_tete_sortante(node_id: u32, tete: U48) -> WalRecord {
+    trame(WalPayload::TeteSortante {
+        node_id,
+        first_edge_off: tete.to_u64(),
+    })
+}
+
+fn trame_liens(edge_id: u64, edge: &EdgeRecord) -> WalRecord {
+    trame(WalPayload::LiensArete {
+        edge_id,
+        next_from: edge.next_from.to_u64(),
+        next_to: edge.next_to.to_u64(),
+    })
+}
+
 impl Writer {
     /// Construct a writer. The WAL is opened at `substrate.wal_path()`.
     pub fn new(substrate: SubstrateFile, sync_mode: SyncMode) -> SubstrateResult<Self> {
@@ -706,7 +730,14 @@ impl Writer {
                 tenant_id: node.tenant_id,
             },
         };
-        self.wal.append(rec)?;
+        // (obrain#674) La tête des relations sortantes n'est pas dans la trame : quand elle
+        // change, elle a la sienne.
+        let avant = (self.read_node(idx)?).map_or(U48::ZERO, |n| n.first_edge_off);
+        if avant == node.first_edge_off {
+            self.wal.append(rec)?;
+        } else {
+            (self.wal).append_batch([rec, trame_tete_sortante(idx, node.first_edge_off)])?;
+        }
 
         let bits = self.with_node_zone(|zf| {
             let offset = idx as usize * NodeRecord::SIZE;
@@ -718,6 +749,23 @@ impl Writer {
         })?;
         self.index_labels.noter(idx, bits);
         Ok(())
+    }
+
+    /// Pose la première relation sortante du nœud `idx`, et rien d'autre. `false` si le nœud
+    /// n'a jamais été écrit : à [`Self::update_node`] de le faire naître.
+    pub(crate) fn poser_tete_sortante(&self, idx: u32, tete: U48) -> SubstrateResult<bool> {
+        let ne = (self.read_node(idx)?)
+            .is_some_and(|n| n.flags & crate::record::node_flags::ALLOCATED != 0);
+        if !ne {
+            return Ok(false);
+        }
+        self.wal.append(trame_tete_sortante(idx, tete))?;
+        self.with_node_zone(|zf| {
+            let champ = idx as usize * NodeRecord::SIZE + NodeRecord::FIRST_EDGE_OFF_BYTES;
+            zf.as_slice_mut()[champ..champ + 6].copy_from_slice(&tete.0);
+            Ok(())
+        })?;
+        Ok(true)
     }
 
     /// Update only the `first_prop_off` head pointer of the node at `idx`
@@ -1530,19 +1578,22 @@ impl Writer {
                 weight_u16: edge.weight_u16,
             },
         };
-        match precede {
-            None => {
-                self.wal.append(rec)?;
-            }
-            Some(payload) => {
-                let decl = WalRecord {
-                    lsn: 0,
-                    timestamp: unix_micros(),
-                    flags: 0,
-                    payload,
-                };
-                self.wal.append_batch([decl, rec])?;
-            }
+        let decl = precede.map(|payload| WalRecord {
+            lsn: 0,
+            timestamp: unix_micros(),
+            flags: 0,
+            payload,
+        });
+        // (obrain#674) Les maillons ont leur trame, sauf quand l'emplacement n'en porte pas et
+        // n'en a jamais porté.
+        let vierge = |e: &EdgeRecord| e.next_from == U48::ZERO && e.next_to == U48::ZERO;
+        let liens = (!vierge(&edge) || !self.read_edge(idx)?.is_none_or(|e| vierge(&e)))
+            .then(|| trame_liens(idx, &edge));
+        if decl.is_none() && liens.is_none() {
+            self.wal.append(rec)?;
+        } else {
+            self.wal
+                .append_batch(decl.into_iter().chain([rec]).chain(liens))?;
         }
 
         // Test de l'ordre de publication : la sonde est liée à l'écriture
@@ -1588,7 +1639,13 @@ impl Writer {
                 engram_tag: edge.engram_tag,
             },
         };
-        self.wal.append(rec)?;
+        let memes = (self.read_edge(idx)?)
+            .is_some_and(|e| (e.next_from, e.next_to) == (edge.next_from, edge.next_to));
+        if memes {
+            self.wal.append(rec)?;
+        } else {
+            self.wal.append_batch([rec, trame_liens(idx, &edge)])?;
+        }
 
         self.with_edge_zone(|zf| {
             let offset = idx as usize * EdgeRecord::SIZE;
