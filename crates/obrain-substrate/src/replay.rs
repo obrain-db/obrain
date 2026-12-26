@@ -42,6 +42,8 @@ pub struct ReplayStats {
     pub decode_errors: u64,
     /// Byte offset at which replay stopped. Points to the crash boundary.
     pub stopped_at: u64,
+    /// Il s'est arrêté sur des octets faux, non sur une queue déchirée.
+    pub abime: bool,
     /// Highest LSN seen during replay (or 0 if no records).
     pub last_lsn: u64,
     /// (2026-11-01, D-DUR) Transactions dont le rejeu a vu des entités en
@@ -518,6 +520,7 @@ fn replay_from_amorcant(
                         "wal replay halted at crash boundary"
                     );
                 }
+                stats.abime = true;
                 stats.decode_errors += 1;
                 break;
             }
