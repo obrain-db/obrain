@@ -6,6 +6,18 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Deux noms différents n'ont plus le même fichier (#681)
+
+- **Corrigé, résultats faux puis arrêt du processus** : les types de relation `É` et `È`,
+  ou `A B` et `A_B`, se partageaient un fichier de degrés. Un parcours rendait des lignes
+  en moins, et rouvrir la base pouvait tuer le processus. Même cause pour les propriétés
+  `x-y` et `x_y` sous `CONTAINS`.
+- **Corrigé** : repermuter les nœuds d'une base juste ouverte doublait ses degrés par type.
+- **Format** : un nom usuel (`HAS_FILE`, `qualified_name`) garde le nom de son fichier de
+  degrés ; tout autre reçoit un haché du nom entier. Rien à faire : la base refait ces
+  fichiers une fois, avec tous les index de sous-chaînes. Un binaire antérieur refait les
+  siens.
+
 ### « Les k nœuds les plus reliés » rend le bon compte (#679)
 
 - **Corrigé, résultats faux** : `OPTIONAL MATCH … WITH f, count(DISTINCT x) AS n RETURN …

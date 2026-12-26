@@ -30,7 +30,7 @@ fn un_index_d_avant_la_troncature_ne_sert_plus() {
             trouves(&s);
         }
         assert_eq!(trouves(&s), Some(5));
-        assert!(chemin.join("substrate.trigrammes.nom.v1").exists());
+        assert!(chemin.join("substrate.trigrammes.nom.v2").exists());
         s.flush().unwrap();
     }
     {

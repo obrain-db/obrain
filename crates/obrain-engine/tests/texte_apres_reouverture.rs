@@ -54,7 +54,7 @@ fn ce_qui_est_ecrit_ensuite_se_trouve() {
         db.close().unwrap();
     }
     assert!(
-        chemin.join("substrate.trigrammes.nom.v1").exists(),
+        chemin.join("substrate.trigrammes.nom.v2").exists(),
         "sans index persisté, ce test ne prouve rien"
     );
     for reouverture in 1..=2i64 {
