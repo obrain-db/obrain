@@ -78,7 +78,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use memmap2::{MmapMut, MmapOptions};
 
@@ -103,18 +103,24 @@ const MAGIE: u64 = u64::from_le_bytes(*b"OBRANOM1");
 /// réinitialisation qui s'ensuit est republiée depuis le dictionnaire.
 ///
 /// v3 (#680) : 131 072 cases au lieu de 8 192, qui ne portent plus le nom mais son indice ; et
-/// une région pour les noms de plus de 63 octets. La table s'arrêtait à 8 191 clés, et à 63
-/// octets : au-delà, la valeur écrite ne revenait pas à la réouverture.
+/// une région pour les noms de plus de 56 octets. La table s'arrêtait à 8 191 clés, et à 63
+/// octets : au-delà, la valeur écrite ne revenait pas à la réouverture. Et une GÉNÉRATION :
+/// refaire la table, ce que fait toute reprise, relisait ses seize mégaoctets pour les effacer.
 const VERSION_LAYOUT: u64 = 3;
 
-/// Une case : l'état (un octet, à 0), l'indice (`u32`, à 4), le hash du nom (`u64`, à 8). Le
-/// nom est dans la région dense, à la place de l'indice.
+/// Une case : l'état estampillé (`u32`, à 0), l'indice (`u32`, à 4), le hash du nom (`u64`, à
+/// 8). Le nom est dans la région dense, à la place de l'indice.
 const TAILLE_CASE: usize = 16;
 
-/// État d'une case.
-const VIDE: u8 = 0;
-const RESERVEE: u8 = 1;
-const REMPLIE: u8 = 2;
+/// ── LA GÉNÉRATION ───────────────────────────────────────────────────────────
+///
+/// Un état est écrit avec la génération de la table (`génération << 2 | état`). D'une autre
+/// génération, il se lit VIDE. Refaire la table n'est donc qu'en changer la génération, sans
+/// toucher au reste. Elle est tirée au hasard sur trente bits : une coupure de courant laisse
+/// des pages de plusieurs générations, qu'un compteur pourrait redonner.
+const VIDE: u32 = 0;
+const RESERVEE: u32 = 1;
+const REMPLIE: u32 = 2;
 
 /// Nombre de cases par espace : deux fois le nombre d'indices, donc une charge d'une moitié
 /// au plus, et deux sondes en moyenne pour un nom absent.
@@ -163,14 +169,14 @@ const TAILLE_INDICES: usize = CAPACITE_INDICES * TAILLE_SLOT_INDICE;
 
 /// Un nom dans la région dense, à `indice × 64` : une adresse directe, sans indirection.
 ///
-/// L'octet 0 dit ce que porte la place : [`TROU`], la longueur d'un nom de 63 octets au plus,
-/// qui suit, ou [`NOM_LONG`]. Un nom long est dans la région des noms longs : sa longueur
-/// (`u32`) est à 4, son décalage (`u64`) à 8. C'est elle qui rend `noms_indexes` O(filigrane)
-/// au lieu d'un balayage de la table hachée, qui sert l'autre sens, du nom à l'indice.
+/// Le premier mot (`u64`) dit ce que porte la place, avec la génération dans sa moitié haute :
+/// la longueur d'un nom de 56 octets au plus, qui suit, ou [`NOM_LONG`]. Un nom long est dans la
+/// région des noms longs : son décalage (`u64`) est à 8, sa longueur (`u32`) à 16. C'est cette
+/// région qui rend `noms_indexes` O(filigrane) au lieu d'un balayage de la table hachée, qui
+/// sert l'autre sens, du nom à l'indice.
 const TAILLE_NOM_DENSE: usize = 64;
-const MAX_NOM_SUR_PLACE: usize = TAILLE_NOM_DENSE - 1;
-const TROU: u8 = 0;
-const NOM_LONG: u8 = u8::MAX;
+const MAX_NOM_SUR_PLACE: usize = TAILLE_NOM_DENSE - 8;
+const NOM_LONG: u32 = u32::MAX;
 /// Le plus long nom d'une étiquette, d'un type ou d'une clé, en octets UTF-8.
 pub const MAX_OCTETS_NOM: usize = 4096;
 const TAILLE_NOMS_DENSES: usize = CAPACITE_INDICES * TAILLE_NOM_DENSE;
@@ -307,6 +313,7 @@ const OFF_FILIGRANE_TYPES: usize = 96;
 const OFF_FILIGRANE_CLES: usize = 104;
 /// Ce que la région des noms longs a déjà donné, en octets.
 const OFF_FIN_NOMS_LONGS: usize = 112;
+const OFF_GENERATION: usize = 120;
 
 /// ── UNE VUE ATOMIQUE SUR UN MOT DU MAPPING ──────────────────────────────────
 ///
@@ -327,44 +334,16 @@ fn mot(map: &MmapMut, offset: usize) -> &AtomicU64 {
 /// Une case de la table, vue par un processus.
 #[derive(Debug, Clone, Copy)]
 struct Case {
-    /// Adresse de la case DANS le mapping (base incluse).
+    /// Adresse de la case DANS le mapping (base incluse), multiple de 16.
     base: usize,
 }
 
-impl Case {
-    fn etat(self, map: &MmapMut) -> u8 {
-        // SAFETY: `base` est aligné sur 8 (TAILLE_CASE est un multiple de 8 et
-        // l'espace aussi) et la case tient entièrement dans le mapping — garanti
-        // par `case()` qui borne l'indice.
-        unsafe { (*(map.as_ptr().add(self.base) as *const AtomicU8)).load(Ordering::Acquire) }
-    }
-
-    fn hash(self, map: &MmapMut) -> u64 {
-        mot(map, self.base + 8).load(Ordering::Relaxed)
-    }
-
-    fn indice(self, map: &MmapMut) -> u32 {
-        // SAFETY: même raison que `etat` — offset aligné sur 4 dans un mapping
-        // page-aligné.
-        unsafe { (*(map.as_ptr().add(self.base + 4) as *const AtomicU32)).load(Ordering::Relaxed) }
-    }
-
-    /// Rend une case réservée dont l'internement n'aboutit pas : gelée, elle ferait attendre
-    /// deux secondes tout nom qui la sonde.
-    fn rendre(self, map: &MmapMut) {
-        // SAFETY: même raison que `etat`.
-        unsafe {
-            (*(map.as_ptr().add(self.base) as *const AtomicU8)).store(VIDE, Ordering::Release)
-        }
-    }
-
-    /// Tente de RÉSERVER la case (EMPTY → CLAIMED). `false` = un pair l'a eue.
-    fn reserver(self, map: &MmapMut) -> bool {
-        // SAFETY: même raison que `etat`.
-        let a = unsafe { &*(map.as_ptr().add(self.base) as *const AtomicU8) };
-        a.compare_exchange(VIDE, RESERVEE, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    }
+/// Un `u32` du mapping. SAFETY : comme [`mot`], pour un décalage multiple de 4.
+fn mot32(map: &MmapMut, offset: usize) -> &AtomicU32 {
+    debug_assert_eq!(offset % 4, 0, "un AtomicU32 exige un offset aligné");
+    debug_assert!(offset + 4 <= map.len(), "offset hors du mapping");
+    // SAFETY: voir la doc ci-dessus.
+    unsafe { &*(map.as_ptr().add(offset) as *const AtomicU32) }
 }
 
 /// ── LES REGISTRES PARTAGÉS D'UN SUBSTRAT ────────────────────────────────────
@@ -423,6 +402,46 @@ impl RegistresPartages {
         Ok(registres)
     }
 
+    /// L'état, estampillé de la génération présente.
+    fn estampiller(&self, etat: u32) -> u32 {
+        let generation = mot(&self.map, OFF_GENERATION).load(Ordering::Relaxed) as u32;
+        generation << 2 | etat
+    }
+
+    fn etat(&self, c: Case) -> u32 {
+        let lu = mot32(&self.map, c.base).load(Ordering::Acquire);
+        if lu >> 2 == self.estampiller(0) >> 2 {
+            lu & 3
+        } else {
+            VIDE
+        }
+    }
+
+    fn indice(&self, c: Case) -> u32 {
+        mot32(&self.map, c.base + 4).load(Ordering::Relaxed)
+    }
+
+    /// Tente de RÉSERVER la case, vide. `false` : un pair l'a eue.
+    fn reserver(&self, c: Case) -> bool {
+        let etat = mot32(&self.map, c.base);
+        let lu = etat.load(Ordering::Acquire);
+        self.etat(c) == VIDE
+            && etat
+                .compare_exchange(
+                    lu,
+                    self.estampiller(RESERVEE),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+    }
+
+    /// Rend une case réservée dont l'internement n'aboutit pas : gelée, elle ferait attendre
+    /// deux secondes tout nom qui la sonde.
+    fn rendre(&self, c: Case) {
+        mot32(&self.map, c.base).store(self.estampiller(VIDE), Ordering::Release);
+    }
+
     /// La table est-elle au format de ce binaire ? Sinon, une version antérieure l'a écrite, et
     /// l'a peut-être encore sous les yeux : c'est au store, qui sait s'il est seul, de la refaire.
     pub(crate) fn a_ce_format(&self) -> bool {
@@ -458,52 +477,51 @@ impl RegistresPartages {
             })
     }
 
-    /// (Ré)initialise le fichier : magie, version, compteurs à leur premier
-    /// indice, borne du filigrane à zéro, et les TROIS tables (cases, revendications
-    /// d'indices, région dense) remises à zéro. `fetch_max` sur une base DÉJÀ
-    /// publiée ne recule pas — mais une réinitialisation ne peut pas être partielle :
-    /// on écrit la magie EN DERNIER (`Release`), pour qu'un pair ne voie jamais un
-    /// fichier à moitié initialisé comme valide.
+    /// (Ré)initialise la table : compteurs à leur premier indice, bornes à zéro, et une
+    /// génération neuve, qui fait lire vide tout ce qui précède. Un fichier neuf ou d'un autre
+    /// format est d'abord effacé : ses octets ne sont d'aucune génération.
     ///
-    /// Le nettoyage des tables est ce qui rend le CHANGEMENT DE LAYOUT inoffensif :
-    /// un fichier d'une version antérieure porte des cases/revendications/noms d'une
-    /// AUTRE époque, et la republication depuis le dictionnaire buterait sur de
-    /// fausses collisions (ou des noms fantômes dans la région dense) si elles
-    /// n'étaient pas effacées. C'est le chemin « réinitialisation republiée depuis
-    /// le dict » qu'un incrément de [`VERSION_LAYOUT`] déclenche.
+    /// Rien n'est synchronisé : la table se refait du dictionnaire et du WAL, et une coupure
+    /// n'en laisse que des pages d'une autre génération, ou qui se contredisent, ce que
+    /// l'amorçage voit.
     pub(crate) fn initialiser(&self) {
+        use std::hash::{BuildHasher as _, Hasher as _};
+        let effacer = !self.a_ce_format();
         for e in [Espace::Labels, Espace::Types, Espace::Cles] {
             let (off_mot, off_cap) = e.offsets_compteur();
             mot(&self.map, off_cap).store(e.dernier_indice(), Ordering::Relaxed);
             mot(&self.map, off_mot).store(e.premier_indice(), Ordering::Relaxed);
             // La borne du filigrane repart de zéro : rien n'est encore NOMMÉ.
             mot(&self.map, e.offset_filigrane()).store(0, Ordering::Relaxed);
-            // Cases + revendications d'indices + région dense → zéro. Zéro est
-            // l'état VIDE d'une case, l'état « libre » d'une revendication, et le
-            // TROU (longueur 0) d'un slot dense : un seul memset remet les trois
-            // tables dans l'état d'un fichier neuf.
-            self.zero(
-                e.offset_espace(),
-                TAILLE_CASES + TAILLE_INDICES + TAILLE_NOMS_DENSES,
-            );
+            if effacer {
+                self.zero(
+                    e.offset_espace(),
+                    TAILLE_CASES + TAILLE_INDICES + TAILLE_NOMS_DENSES,
+                );
+            }
         }
         mot(&self.map, OFF_BASE_LABELS).store(0, Ordering::Relaxed);
         mot(&self.map, OFF_BASE_TYPES).store(0, Ordering::Relaxed);
         mot(&self.map, OFF_BASE_CLES).store(0, Ordering::Relaxed);
-        // Les octets des noms longs ne se lisent que par une place dense, toutes effacées.
+        // Les octets des noms longs ne se lisent que par une place dense de cette génération.
         mot(&self.map, OFF_FIN_NOMS_LONGS).store(0, Ordering::Relaxed);
+        let avant = mot(&self.map, OFF_GENERATION).load(Ordering::Relaxed);
+        let hasard = std::hash::RandomState::new().build_hasher().finish() >> 34;
+        // Jamais zéro, la génération des octets jamais écrits, ni celle d'avant.
+        let generation = [hasard, hasard ^ 1, hasard ^ 2]
+            .into_iter()
+            .find(|g| *g != 0 && *g != avant)
+            .unwrap_or(1);
+        mot(&self.map, OFF_GENERATION).store(generation, Ordering::Release);
         mot(&self.map, OFF_VERSION).store(VERSION_LAYOUT, Ordering::Release);
         mot(&self.map, OFF_MAGIE).store(MAGIE, Ordering::Release);
-        let _ = self.map.flush();
     }
 
     /// Remet à zéro une plage d'octets du mapping. Une page déjà nulle n'est pas touchée : le
-    /// fichier est creux, et refaire la table à chaque reprise (obrain#674) en remplirait les
-    /// vingt mégaoctets.
+    /// fichier est creux.
     ///
-    /// Appelée UNIQUEMENT depuis `initialiser`, où aucun pair ne peut lire un état
-    /// valide (la magie n'est pas encore écrite) : aucune écriture atomique ne
-    /// concurrence ce `memset`, donc aucun risque de course.
+    /// Appelée UNIQUEMENT depuis `initialiser`, sur un fichier qui n'est pas à ce format : aucun
+    /// pair ne le lit, donc aucune écriture atomique ne concurrence ce `memset`.
     fn zero(&self, base: usize, len: usize) {
         debug_assert!(base + len <= self.map.len());
         const PAGE: usize = 4096;
@@ -539,8 +557,11 @@ impl RegistresPartages {
     /// un balayage des 8 192 cases (160 ms par nom neuf, mesuré au banc).
     fn revendiquer_indice(&self, e: Espace, indice: u32, nom: &str) -> SubstrateResult<()> {
         let a = self.mot_indice(e, indice);
-        if a.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+        let pris = self.estampiller(1);
+        let lu = a.load(Ordering::Acquire);
+        if lu != pris
+            && a.compare_exchange(lu, pris, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
         {
             return Ok(());
         }
@@ -564,13 +585,10 @@ impl RegistresPartages {
         )))
     }
 
-    /// Le mot de REVENDICATION de l'indice `indice` (0 = libre, 1 = pris).
+    /// Le mot de REVENDICATION de l'indice `indice` : `génération << 2 | 1` s'il est pris.
     fn mot_indice(&self, e: Espace, indice: u32) -> &AtomicU32 {
-        let off = e.offset_indices() + (indice as usize % CAPACITE_INDICES) * TAILLE_SLOT_INDICE;
-        debug_assert!(off + 4 <= self.map.len());
-        // SAFETY: offset aligné sur 4 dans un mapping aligné sur une page, et borné
-        // par la taille de la table d'indices — la vue vit aussi longtemps que `map`.
-        unsafe { &*(self.map.as_ptr().add(off) as *const AtomicU32) }
+        let place = (indice as usize % CAPACITE_INDICES) * TAILLE_SLOT_INDICE;
+        mot32(&self.map, e.offset_indices() + place)
     }
 
     /// Réserve un indice neuf ET le revendique (la revendication refuse la
@@ -629,37 +647,36 @@ impl RegistresPartages {
     /// (dictionnaire) passent par ici. L'ordre des écritures rend la table lisible sans
     /// verrou :
     ///
-    /// 1. le NOM, à la place de l'indice dans la région dense, publié par son octet 0
-    ///    (`Release`) ;
+    /// 1. le NOM, à la place de l'indice dans la région dense, publié par le premier mot de
+    ///    cette place (`Release`) ;
     /// 2. la BORNE du filigrane (`fetch_max(indice + 1)`) : qui la voit lit un nom entier.
     ///    Elle suit les NOMS, jamais le compteur de réservations ;
     /// 3. la CASE (hash, indice), publiée par l'état `REMPLIE` : qui la voit peut lire le nom.
     fn remplir(&self, e: Espace, c: Case, hash: u64, indice: u32, nom: &[u8], long: Option<u64>) {
         let map = &self.map;
         let place = self.base_dense(e, indice);
-        // SAFETY: `place` est un multiple de 64 et la place tient dans le mapping ; un nom sur
-        // place fait 63 octets au plus. L'octet 0 est écrit en dernier (`Release`) : qui le voit
-        // (`Acquire`) lit un nom entier.
-        unsafe {
-            let base = map.as_ptr().add(place).cast_mut();
-            let marque = if let Some(decalage) = long {
-                (*(base.add(4) as *const AtomicU32)).store(nom.len() as u32, Ordering::Relaxed);
-                (*(base.add(8) as *const AtomicU64)).store(decalage, Ordering::Relaxed);
-                NOM_LONG
-            } else {
-                std::ptr::copy_nonoverlapping(nom.as_ptr(), base.add(1), nom.len());
-                nom.len() as u8
-            };
-            (*(base as *const AtomicU8)).store(marque, Ordering::Release);
-        }
+        let marque = if let Some(decalage) = long {
+            mot(map, place + 8).store(decalage, Ordering::Relaxed);
+            mot32(map, place + 16).store(nom.len() as u32, Ordering::Relaxed);
+            NOM_LONG
+        } else {
+            debug_assert!(nom.len() <= MAX_NOM_SUR_PLACE);
+            // SAFETY: la place de 64 octets tient dans le mapping, et un nom sur place en fait
+            // 56 au plus. Le premier mot, écrit ensuite (`Release`), publie ces octets : qui le
+            // voit (`Acquire`) lit un nom entier.
+            unsafe {
+                let octets = map.as_ptr().add(place + 8).cast_mut();
+                std::ptr::copy_nonoverlapping(nom.as_ptr(), octets, nom.len());
+            }
+            nom.len() as u32
+        };
+        let publie = u64::from(self.estampiller(REMPLIE)) << 32 | u64::from(marque);
+        mot(map, place).store(publie, Ordering::Release);
         self.borne_filigrane(e)
             .fetch_max(u64::from(indice) + 1, Ordering::AcqRel);
         mot(map, c.base + 8).store(hash, Ordering::Relaxed);
-        // SAFETY: décalages alignés dans la case, mapping aligné sur une page.
-        unsafe {
-            (*(map.as_ptr().add(c.base + 4) as *const AtomicU32)).store(indice, Ordering::Relaxed);
-            (*(map.as_ptr().add(c.base) as *const AtomicU8)).store(REMPLIE, Ordering::Release);
-        }
+        mot32(map, c.base + 4).store(indice, Ordering::Relaxed);
+        mot32(map, c.base).store(self.estampiller(REMPLIE), Ordering::Release);
     }
 
     /// Pose un nom trop long pour sa place dense dans la région des noms longs, et rend son
@@ -693,33 +710,32 @@ impl RegistresPartages {
             return None;
         }
         let place = self.base_dense(e, indice);
-        // SAFETY: `place` est alignée et la place tient dans la région dense ; la longueur et le
-        // décalage d'un nom long sont bornés avant d'être suivis. Un nom publié ne change plus.
-        unsafe {
-            let base = self.map.as_ptr().add(place);
-            match (*(base as *const AtomicU8)).load(Ordering::Acquire) {
-                TROU => None,
-                NOM_LONG => {
-                    let taille =
-                        (*(base.add(4) as *const AtomicU32)).load(Ordering::Relaxed) as usize;
-                    let decalage = (*(base.add(8) as *const AtomicU64)).load(Ordering::Relaxed);
-                    let fin = usize::try_from(decalage).ok()?.checked_add(taille)?;
-                    (taille <= MAX_OCTETS_NOM && fin <= TAILLE_NOMS_LONGS).then(|| {
-                        let debut = OFF_NOMS_LONGS + decalage as usize;
-                        std::slice::from_raw_parts(self.map.as_ptr().add(debut), taille)
-                    })
-                }
-                n if usize::from(n) <= MAX_NOM_SUR_PLACE => {
-                    Some(std::slice::from_raw_parts(base.add(1), usize::from(n)))
-                }
-                _ => None,
-            }
+        let publie = mot(&self.map, place).load(Ordering::Acquire);
+        if (publie >> 32) as u32 != self.estampiller(REMPLIE) {
+            return None;
         }
+        let (debut, taille) = match publie as u32 {
+            NOM_LONG => {
+                let taille = mot32(&self.map, place + 16).load(Ordering::Relaxed) as usize;
+                let decalage = mot(&self.map, place + 8).load(Ordering::Relaxed);
+                let fin = usize::try_from(decalage).ok()?.checked_add(taille)?;
+                if taille > MAX_OCTETS_NOM || fin > TAILLE_NOMS_LONGS {
+                    return None;
+                }
+                (OFF_NOMS_LONGS + decalage as usize, taille)
+            }
+            taille if taille as usize <= MAX_NOM_SUR_PLACE => (place + 8, taille as usize),
+            _ => return None,
+        };
+        // SAFETY: `[debut, debut + taille)` vient d'être borné à sa région. Un nom publié ne
+        // change plus tant que la table garde sa génération.
+        Some(unsafe { std::slice::from_raw_parts(self.map.as_ptr().add(debut), taille) })
     }
 
     /// Cette case REMPLIE porte-t-elle ce nom ?
     fn porte(&self, e: Espace, c: Case, hash: u64, nom: &[u8]) -> bool {
-        c.hash(&self.map) == hash && self.octets_de(e, c.indice(&self.map)) == Some(nom)
+        mot(&self.map, c.base + 8).load(Ordering::Relaxed) == hash
+            && self.octets_de(e, self.indice(c)) == Some(nom)
     }
 
     /// Relève la borne d'indices depuis une base (`fetch_max`) — utilisé quand un
@@ -799,10 +815,10 @@ impl RegistresPartages {
         let mut libre: Option<u32> = None;
         for tour in 0..SONDES_MAX {
             let c = self.case(e, Self::sonde(cle, tour));
-            match c.etat(&self.map) {
+            match self.etat(c) {
                 REMPLIE => {
                     if self.porte(e, c, cle, octets) {
-                        return Ok(Some(c.indice(&self.map)));
+                        return Ok(Some(self.indice(c)));
                     }
                 }
                 RESERVEE => {
@@ -846,7 +862,7 @@ impl RegistresPartages {
         tour: usize,
     ) -> SubstrateResult<Option<u32>> {
         let c = self.case(e, tour);
-        if !c.reserver(&self.map) {
+        if !self.reserver(c) {
             // Course perdue : un pair a réservé CETTE case. On relit la table —
             // c'est ce mécanisme, et lui seul, qui fait converger deux processus
             // sur le même indice sans qu'ils se parlent.
@@ -862,7 +878,7 @@ impl RegistresPartages {
                 Ok(Some(indice))
             }
             Err(refus) => {
-                c.rendre(&self.map);
+                self.rendre(c);
                 Err(refus)
             }
         }
@@ -894,10 +910,10 @@ impl RegistresPartages {
         loop {
             for tour in 0..SONDES_MAX {
                 let c = self.case(e, Self::sonde(cle, tour));
-                match c.etat(&self.map) {
+                match self.etat(c) {
                     REMPLIE => {
                         if self.porte(e, c, cle, octets) {
-                            return Ok(Some(c.indice(&self.map)));
+                            return Ok(Some(self.indice(c)));
                         }
                         // Même hash, nom différent : un AUTRE nom a été publié sur
                         // notre sonde. Collision de placement ordinaire, on continue.
@@ -973,12 +989,12 @@ impl RegistresPartages {
         loop {
             for tour in 0..SONDES_MAX {
                 let c = self.case(e, Self::sonde(cle, tour));
-                match c.etat(&self.map) {
+                match self.etat(c) {
                     REMPLIE => {
                         if !self.porte(e, c, cle, octets) {
                             continue;
                         }
-                        let connu = c.indice(&self.map);
+                        let connu = self.indice(c);
                         if connu != indice {
                             return Err(crate::error::SubstrateError::Internal(format!(
                                 "registres partagés : le nom {nom:?} est DÉJÀ interné à \
@@ -1017,12 +1033,12 @@ impl RegistresPartages {
                         // réservation de compteur ici — cet indice a déjà été consommé
                         // par celui qui l'a écrit ; le compteur est seulement RELEVÉ
                         // (jamais reculé).
-                        if !c.reserver(&self.map) {
+                        if !self.reserver(c) {
                             break;
                         }
                         let long = self
                             .poser_nom_long(octets)
-                            .inspect_err(|_| c.rendre(&self.map))?;
+                            .inspect_err(|_| self.rendre(c))?;
                         self.remplir(e, c, cle, indice, octets, long);
                         self.relever_base(e, u64::from(indice) + 1);
                         return Ok(false);
@@ -1126,10 +1142,10 @@ impl RegistresPartages {
         let cle = hachage(octets);
         for tour in 0..SONDES_MAX {
             let c = self.case(e, Self::sonde(cle, tour));
-            match c.etat(&self.map) {
+            match self.etat(c) {
                 REMPLIE => {
                     if self.porte(e, c, cle, octets) {
-                        return Some(c.indice(&self.map));
+                        return Some(self.indice(c));
                     }
                 }
                 RESERVEE | VIDE => return None,
@@ -1143,7 +1159,7 @@ impl RegistresPartages {
     #[must_use]
     pub fn cases_occupees(&self, e: Espace) -> usize {
         (0..CASES)
-            .filter(|i| self.case(e, *i).etat(&self.map) != VIDE)
+            .filter(|i| self.etat(self.case(e, *i)) != VIDE)
             .count()
     }
 
@@ -1390,11 +1406,11 @@ mod tests {
         );
     }
 
-    /// De part et d'autre des 63 octets d'une place dense, et jusqu'au plus long permis.
+    /// De part et d'autre des 56 octets d'une place dense, et jusqu'au plus long permis.
     #[test]
     fn un_nom_long_s_interne_et_se_relit() {
         let td = tempfile::tempdir().unwrap();
-        let noms: Vec<String> = [1, 62, 63, 64, 65, 255, 256, 257, MAX_OCTETS_NOM]
+        let noms: Vec<String> = [1, 55, 56, 57, 64, 255, 256, 257, MAX_OCTETS_NOM]
             .iter()
             .map(|n| "x".repeat(*n))
             .collect();
@@ -1443,6 +1459,30 @@ mod tests {
         assert_eq!(r.interner(Espace::Types, "libre").unwrap(), Some(2));
     }
 
+    /// Refaire la table la rend vide, d'un coup, et rien d'avant n'y reparaît.
+    #[test]
+    fn refaire_la_table_change_de_generation() {
+        let td = tempfile::tempdir().unwrap();
+        let r = RegistresPartages::ouvrir(td.path()).unwrap();
+        let long = "l".repeat(300);
+        for tour in 0..50 {
+            for nom in ["a", "b", &long, "d"] {
+                assert_eq!(r.indice_de(Espace::Cles, nom), None, "tour {tour}");
+            }
+            for (i, nom) in ["d", &long, "a"].iter().enumerate() {
+                assert_eq!(r.interner(Espace::Cles, nom).unwrap(), Some(i as u32 + 1));
+            }
+            assert_eq!(r.nom_de_l_indice(Espace::Cles, 2).as_ref(), Some(&long));
+            assert_eq!(r.cases_occupees(Espace::Cles), 3);
+            // Un indice pris et pas encore nommé n'a pas le nom d'une autre génération.
+            r.revendiquer_indice(Espace::Cles, 4, "x").unwrap();
+            assert_eq!(r.nom_de_l_indice(Espace::Cles, 4), None);
+            r.initialiser();
+            assert_eq!(r.noms_indexes(Espace::Cles), Vec::<Option<String>>::new());
+            assert_eq!(r.nom_de_l_indice(Espace::Cles, 1), None);
+        }
+    }
+
     /// Une coupure laisse n'importe quoi dans la table : on n'y lit jamais hors de sa région.
     #[test]
     fn une_place_incoherente_n_a_pas_de_nom() {
@@ -1450,11 +1490,12 @@ mod tests {
         let mut r = RegistresPartages::ouvrir(td.path()).unwrap();
         r.interner(Espace::Cles, &"y".repeat(100)).unwrap();
         let place = r.base_dense(Espace::Cles, 1);
-        for (decalage, valeur) in [(4, u32::MAX), (8, u32::MAX), (12, u32::MAX), (0, 0x80)] {
-            let avant: [u8; 16] = r.map[place..place + 16].try_into().unwrap();
+        // Une autre longueur, un décalage puis une taille hors de la région, une autre génération.
+        for (decalage, valeur) in [(0, 57), (8, u32::MAX), (12, 1), (16, 4097), (4, 2)] {
+            let avant: [u8; 24] = r.map[place..place + 24].try_into().unwrap();
             r.map[place + decalage..place + decalage + 4].copy_from_slice(&valeur.to_le_bytes());
             assert_eq!(r.nom_de_l_indice(Espace::Cles, 1), None, "à {decalage}");
-            r.map[place..place + 16].copy_from_slice(&avant);
+            r.map[place..place + 24].copy_from_slice(&avant);
         }
         assert_eq!(r.nom_de_l_indice(Espace::Cles, 1).unwrap().len(), 100);
     }

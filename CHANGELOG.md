@@ -6,6 +6,20 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Un nom long ou de trop ne se perd plus (#680)
+
+- **Corrigé, perte de données** : une propriété dont la clé fait 64 octets ou plus, ou qui
+  était la 8 192e de la base, se lisait pendant la session et valait `null` à la
+  réouverture. Un type de relation dans le même cas arrêtait le processus. Une base porte
+  maintenant 65 534 clés et 65 533 types, de 4 096 octets au plus.
+- Au-delà, la requête est refusée avec un message, et n'écrit rien.
+- **Performance** : ouvrir une petite base passe de 6,7 à 1,5 ms, et de 8,6 à 2,5 ms après
+  un arrêt brutal. La table partagée des noms ne s'efface plus octet par octet.
+- **Format** : `substrate.noms` change de forme et se refait seul à la première ouverture.
+  Un processus d'une version antérieure qui tient la base ouverte en écriture partagée fait
+  refuser cette ouverture. Un nom de plus de 255 octets fait passer `substrate.dict` en
+  version 9, qu'un binaire antérieur refuse ; les autres bases gardent leur version.
+
 ### Un index persisté d'un autre état n'est plus servi (#684)
 
 - **Corrigé, résultats faux** : après un checkpoint automatique puis un arrêt brutal, la
