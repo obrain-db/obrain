@@ -375,3 +375,68 @@ fn une_zone_agrandie_par_un_pair_se_lit() {
         }
     }
 }
+
+/// Une lecture plus longue que le temps entre deux écritures d'un pair ne rend pas pour
+/// autant ce qu'il n'a pas validé, et finit (obrain#664).
+#[test]
+fn une_longue_lecture_sous_un_ecrivain_rapide() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const N: i64 = 20_000;
+    let td = tempfile::tempdir().unwrap();
+    let chemin = &td.path().join("b");
+    let db = ObrainDB::open_substrate(chemin).unwrap();
+    db.session()
+        .execute_cypher(&format!(
+            "UNWIND range(1, {N}) AS i CREATE (:N {{k: i, v: 1}})"
+        ))
+        .unwrap();
+    db.close().unwrap();
+    drop(db);
+    let fini = &AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let ecrivain = scope.spawn(move || {
+            let db = ObrainDB::open_shared_write(chemin).unwrap();
+            let mut s = db.session();
+            let mut k = 0;
+            while !fini.load(Ordering::Relaxed) {
+                k = (k + 7919) % N;
+                s.begin_transaction().unwrap();
+                for q in [
+                    format!(
+                        "MATCH (n:N {{k: {}}}) SET n.v = 666, n:Sale REMOVE n:N",
+                        k + 1
+                    ),
+                    format!("CREATE (:N:Sale {{k: {}, v: 666}})", -k - 1),
+                ] {
+                    s.execute_cypher(&q).unwrap();
+                }
+                s.rollback().unwrap();
+            }
+        });
+        let lire = || {
+            let lecteur = ObrainDB::open_read_only(chemin).unwrap();
+            let pair = ObrainDB::open_shared_write(chemin).unwrap();
+            for tour in 0..6 {
+                for (qui, db) in [("lecteur", &lecteur), ("pair", &pair)] {
+                    for (q, attendu) in [
+                        ("MATCH (n:N) RETURN count(n)", N),
+                        ("MATCH (n) RETURN count(n)", N),
+                        ("MATCH (n:N) RETURN sum(n.v)", N),
+                        ("MATCH (n:N) WHERE n.v = 666 RETURN count(n)", 0),
+                        ("MATCH (n:N) WHERE n.v = 1 RETURN count(n)", N),
+                        ("MATCH (n:Sale) RETURN count(n)", 0),
+                    ] {
+                        let lu = db.session().execute_cypher(q).unwrap().rows;
+                        assert_eq!(lu, [[Value::Int64(attendu)]], "{qui}, tour {tour} : {q}");
+                    }
+                }
+            }
+        };
+        let issue = std::panic::catch_unwind(std::panic::AssertUnwindSafe(lire));
+        fini.store(true, Ordering::Relaxed);
+        ecrivain.join().unwrap();
+        if let Err(e) = issue {
+            std::panic::resume_unwind(e);
+        }
+    });
+}

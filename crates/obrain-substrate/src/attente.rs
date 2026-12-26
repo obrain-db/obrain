@@ -34,12 +34,13 @@
 //! verrou du store tenu. Un lecteur peut donc tenir ce registre en lecture pendant
 //! qu'il lit le store.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use obrain_common::types::{EdgeId, NodeId, PropertyKey, Value};
 use obrain_common::utils::hash::{FxHashMap, FxHashSet};
 use obrain_core::graph::lpg::{Edge, Node};
-use parking_lot::{RwLock, RwLockReadGuard};
+use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use smallvec::SmallVec;
 
 use crate::store::{EntityKind, IndexValueKey, cle_de_rangement, index_value_key};
@@ -373,6 +374,38 @@ struct Ecrivains {
     seul: AtomicU64,
 }
 
+/// Une entité qu'un pair déclare ou rend. Qui lit longtemps y trouve ce qu'il doit relire,
+/// au lieu de tout recommencer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Entite {
+    Noeud(NodeId),
+    Arete(EdgeId),
+}
+
+#[derive(Debug, Default)]
+struct Journal {
+    /// Combien d'entrées ont été oubliées.
+    oubliees: u64,
+    entrees: VecDeque<Entite>,
+}
+
+/// Au-delà, les plus anciennes s'oublient : une lecture qui les attendait se refait.
+const JOURNAL_MAX: usize = 1 << 16;
+
+impl Journal {
+    fn position(&self) -> u64 {
+        self.oubliees + self.entrees.len() as u64
+    }
+
+    fn noter(&mut self, entite: Entite) {
+        if self.entrees.len() == JOURNAL_MAX {
+            self.entrees.pop_front();
+            self.oubliees += 1;
+        }
+        self.entrees.push_back(entite);
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Attentes {
     /// Transactions qui ont inscrit quelque chose.
@@ -385,6 +418,8 @@ pub(crate) struct Attentes {
     /// s'annule a pu voir ce qu'elle retire, alors que plus rien n'est en attente
     /// quand elle le vérifie.
     annulations: AtomicU64,
+    /// Les entités que des pairs viennent de toucher.
+    journal: Mutex<Journal>,
     /// Tenu en lecture par chaque création, suppression, étiquetage ou annulation d'une
     /// transaction. Un nœud supprimé est marqué avant que le compteur baisse : qui
     /// corrige un compteur doit attendre qu'aucune ne soit à mi-chemin.
@@ -421,6 +456,21 @@ impl Attentes {
     #[inline]
     pub(crate) fn vides(&self) -> bool {
         self.transactions.load(Ordering::Acquire) == 0
+    }
+
+    /// Où en est le journal des entités touchées par des pairs.
+    pub(crate) fn position(&self) -> u64 {
+        self.journal.lock().position()
+    }
+
+    /// Celles touchées depuis `position`, et la position présente. `None` : oubliées.
+    pub(crate) fn touchees_depuis(&self, position: u64) -> Option<(Vec<Entite>, u64)> {
+        let journal = self.journal.lock();
+        let rang = usize::try_from(position.checked_sub(journal.oubliees)?).ok()?;
+        Some((
+            journal.entrees.range(rang..).copied().collect(),
+            journal.position(),
+        ))
     }
 
     /// `read_recursive` : une lecture de la vue peut en appeler une autre pendant
@@ -466,7 +516,7 @@ impl Attentes {
         tx: u64,
         domaine: u8,
         f: impl FnOnce(&mut Etat) -> bool,
-        note: impl FnOnce(&mut Entites),
+        entite: Entite,
     ) -> bool {
         let mut etat = self.etat.write();
         if !f(&mut etat) {
@@ -474,12 +524,16 @@ impl Attentes {
         }
         let entites = etat.par_tx.entry(tx).or_default();
         entites.origine = origine;
-        note(entites);
+        match entite {
+            Entite::Noeud(id) => entites.noeuds.push(id),
+            Entite::Arete(id) => entites.aretes.push(id),
+        }
         if entites.domaines & domaine == 0 {
             entites.domaines |= domaine;
             self.publier(&etat);
         }
         if origine == Origine::Pair {
+            self.journal.lock().noter(entite);
             for (rang, n) in self.declarations.iter().enumerate() {
                 n.fetch_add(u64::from(domaine >> rang & 1), Ordering::AcqRel);
             }
@@ -496,7 +550,7 @@ impl Attentes {
             e.index.noeuds.insert(id);
             true
         };
-        self.inscrire(origine, tx, NOEUDS, f, |e| e.noeuds.push(id))
+        self.inscrire(origine, tx, NOEUDS, f, Entite::Noeud(id))
     }
 
     pub(crate) fn arete_creee(&self, origine: Origine, tx: u64, id: EdgeId) -> bool {
@@ -505,7 +559,7 @@ impl Attentes {
             e.index.aretes.insert(id);
             true
         };
-        self.inscrire(origine, tx, ARETES, f, |e| e.aretes.push(id))
+        self.inscrire(origine, tx, ARETES, f, Entite::Arete(id))
     }
 
     pub(crate) fn propriete_noeud(
@@ -524,7 +578,7 @@ impl Attentes {
             e.index.ajouter_valeur(cle, avant, id);
             true
         };
-        self.inscrire(origine, tx, PROPS_NOEUDS, f, |e| e.noeuds.push(id))
+        self.inscrire(origine, tx, PROPS_NOEUDS, f, Entite::Noeud(id))
     }
 
     pub(crate) fn propriete_arete(
@@ -539,7 +593,7 @@ impl Attentes {
             let t = e.aretes.entry(id).or_default();
             inscrire_propriete(t, tx, cle, avant).is_some()
         };
-        self.inscrire(origine, tx, PROPS_ARETES, f, |e| e.aretes.push(id))
+        self.inscrire(origine, tx, PROPS_ARETES, f, Entite::Arete(id))
     }
 
     pub(crate) fn etiquettes(
@@ -560,7 +614,7 @@ impl Attentes {
             t.etiquettes.0.push((tx, avant));
             true
         };
-        self.inscrire(origine, tx, NOEUDS, f, |e| e.noeuds.push(id))
+        self.inscrire(origine, tx, NOEUDS, f, Entite::Noeud(id))
     }
 
     pub(crate) fn noeud_supprime(
@@ -583,7 +637,7 @@ impl Attentes {
             t.suppression.0.push((tx, avant));
             true
         };
-        self.inscrire(origine, tx, NOEUDS, f, |e| e.noeuds.push(id))
+        self.inscrire(origine, tx, NOEUDS, f, Entite::Noeud(id))
     }
 
     pub(crate) fn arete_supprimee(
@@ -608,7 +662,7 @@ impl Attentes {
             e.index.aretes.insert(id);
             true
         };
-        self.inscrire(origine, tx, ARETES, f, |e| e.aretes.push(id))
+        self.inscrire(origine, tx, ARETES, f, Entite::Arete(id))
     }
 
     /// Une écriture HORS transaction sur une propriété en attente est validée à
@@ -692,6 +746,11 @@ impl Attentes {
         for n in &self.declarations {
             n.fetch_add(1, Ordering::AcqRel);
         }
+        {
+            let mut journal = self.journal.lock();
+            journal.oubliees = journal.position() + 1;
+            journal.entrees.clear();
+        }
         for tx in pairs {
             self.clore(tx, true, zones);
         }
@@ -706,6 +765,11 @@ impl Attentes {
         let Some(entites) = etat.par_tx.remove(&tx) else {
             return;
         };
+        if entites.origine == Origine::Pair {
+            let mut journal = self.journal.lock();
+            (entites.noeuds.iter()).for_each(|id| journal.noter(Entite::Noeud(*id)));
+            (entites.aretes.iter()).for_each(|id| journal.noter(Entite::Arete(*id)));
+        }
         if etat.par_tx.is_empty() {
             // Elle était seule : rien de ce registre ne lui survit.
             let ancien = std::mem::take(&mut *etat);
