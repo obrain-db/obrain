@@ -6,6 +6,15 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Compter pendant qu'un autre processus écrit (#689)
+
+- **Corrigé, blocage** : en écriture partagée, `count(…)` pouvait ne jamais revenir si un
+  autre processus écrivait au même instant, et retenir toutes les écritures du sien.
+- **Corrigé, résultats faux** : `MATCH ()-[r:T]->() RETURN count(r)` pouvait compter les
+  écritures d'une transaction qu'un autre processus n'avait pas validée.
+- **Corrigé, résultats faux** : un compte demandé pendant qu'un autre fil recomptait après
+  l'écriture d'un pair pouvait lire des compteurs à moitié refaits, zéro compris.
+
 ### Plus de 64 étiquettes de nœud (#594)
 
 - **Nouveau** : une base porte jusqu'à 65 535 étiquettes et combinaisons d'étiquettes, au
