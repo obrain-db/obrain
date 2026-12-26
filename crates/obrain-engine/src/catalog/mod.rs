@@ -12,6 +12,7 @@
 //! | Indexes | Which properties are indexed for fast lookups |
 
 mod check_eval;
+mod suspectes;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -1085,6 +1086,7 @@ impl PropertyDataType {
             (Self::ListTyped(elem_type), Value::List(items)) => {
                 items.iter().all(|item| elem_type.matches(item))
             }
+            (Self::Map, Value::Map(_)) => true,
             (Self::Bytes, Value::Bytes(_)) => true,
             // Node/Edge reference types match Map values (graph elements are
             // represented as maps with _id, _labels/_type, and properties)
@@ -1442,6 +1444,30 @@ impl SchemaCatalog {
             return Err(CatalogError::TypeNotFound(name.to_string()));
         }
         Ok(())
+    }
+
+    /// Runs `juger` on what `name` declares, inherited properties and constraints included.
+    /// One call per updated row: a type without parents is not copied.
+    fn selon_le_type<E>(
+        &self,
+        name: &str,
+        juger: impl FnOnce(&[TypedProperty], &[TypeConstraint]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let types = self.node_types.read();
+        match types.get(name) {
+            None => Ok(()),
+            Some(def) if def.parent_types.is_empty() => juger(&def.properties, &def.constraints),
+            Some(_) => {
+                drop(types);
+                (self.resolved_node_type(name))
+                    .map_or(Ok(()), |def| juger(&def.properties, &def.constraints))
+            }
+        }
+    }
+
+    /// Whether any node or edge type is declared, explicitly or by a constraint.
+    fn a_des_types(&self) -> bool {
+        !self.node_types.read().is_empty() || !self.edge_types.read().is_empty()
     }
 
     /// Gets a node type definition by name.
@@ -2117,8 +2143,22 @@ impl std::error::Error for CatalogError {}
 
 // === Constraint Validator ===
 
-use obrain_core::execution::operators::ConstraintValidator;
+use suspectes::Entite;
+pub(crate) use suspectes::Suspectes;
+
+use obrain_common::types::EdgeId;
 use obrain_core::execution::operators::OperatorError;
+use obrain_core::execution::operators::{ConstraintValidator, Ecrites};
+
+impl Catalog {
+    fn selon_le_type<E>(
+        &self,
+        name: &str,
+        juger: impl FnOnce(&[TypedProperty], &[TypeConstraint]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        (self.schema.as_ref()).map_or(Ok(()), |schema| schema.selon_le_type(name, juger))
+    }
+}
 
 /// Validates schema constraints during mutation operations using the Catalog.
 ///
@@ -2130,6 +2170,8 @@ pub struct CatalogConstraintValidator {
     graph_name: Option<String>,
     /// Optional graph store for UNIQUE constraint enforcement via index lookup.
     store: Option<Arc<dyn obrain_core::graph::GraphStoreMut>>,
+    /// Où noter ce qu'une mise à jour a mis en défaut, jugé à la fin de l'instruction.
+    suspectes: Option<Arc<Suspectes>>,
 }
 
 impl CatalogConstraintValidator {
@@ -2139,12 +2181,20 @@ impl CatalogConstraintValidator {
             catalog,
             graph_name: None,
             store: None,
+            suspectes: None,
         }
     }
 
     /// Sets the graph name for graph-type-bound validation.
     pub fn with_graph_name(mut self, name: String) -> Self {
         self.graph_name = Some(name);
+        self
+    }
+
+    /// Checks updates of existing entities when the statement ends, through `suspectes`.
+    #[must_use]
+    pub(crate) fn avec_suspectes(mut self, suspectes: Arc<Suspectes>) -> Self {
+        self.suspectes = Some(suspectes);
         self
     }
 
@@ -2156,6 +2206,27 @@ impl CatalogConstraintValidator {
 }
 
 impl ConstraintValidator for CatalogConstraintValidator {
+    fn surveille_les_mises_a_jour(&self) -> bool {
+        self.suspectes.is_some()
+            && self
+                .catalog
+                .schema
+                .as_ref()
+                .is_some_and(|s| s.a_des_types())
+    }
+
+    fn noeud_ecrit(&self, noeud: NodeId, ecrites: Ecrites<'_>) {
+        if let (Some(suspectes), Some(store)) = (&self.suspectes, &self.store) {
+            suspectes.examiner(&self.catalog, store, Entite::Noeud(noeud), ecrites);
+        }
+    }
+
+    fn relation_ecrite(&self, relation: EdgeId, ecrites: Ecrites<'_>) {
+        if let (Some(suspectes), Some(store)) = (&self.suspectes, &self.store) {
+            suspectes.examiner(&self.catalog, store, Entite::Relation(relation), ecrites);
+        }
+    }
+
     fn validate_node_property(
         &self,
         labels: &[String],
