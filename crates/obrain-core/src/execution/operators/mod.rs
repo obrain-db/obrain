@@ -91,7 +91,7 @@ pub use merge::{
 };
 pub use mutation::{
     AddLabelOperator, ConstraintValidator, CreateEdgeOperator, CreateExternalEdgeOperator,
-    CreateNodeOperator, DeleteEdgeOperator, DeleteNodeOperator, PropertySource,
+    CreateNodeOperator, DeleteEdgeOperator, DeleteNodeOperator, Ecrites, PropertySource,
     RemoveLabelOperator, SetPropertyOperator,
 };
 pub use parameter_scan::{ParameterScanOperator, ParameterState};

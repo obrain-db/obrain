@@ -467,11 +467,17 @@ impl Planner {
 
     /// Attache le catalogue de la base : ses procédures, et ses contraintes, que les écritures
     /// de ce planificateur respecteront. Les deux vont ensemble : un planificateur qui n'avait
-    /// que le premier écrivait sans aucun contrôle (obrain#559).
+    /// que le premier écrivait sans aucun contrôle (obrain#559). Ce qu'il met en défaut va dans
+    /// `suspectes`, que l'appelant juge quand l'instruction finit.
     #[must_use]
-    pub(crate) fn avec_catalogue(self, catalog: Arc<crate::catalog::Catalog>) -> Self {
+    pub(crate) fn avec_catalogue(
+        self,
+        catalog: Arc<crate::catalog::Catalog>,
+        suspectes: Arc<crate::catalog::Suspectes>,
+    ) -> Self {
         let controleur = crate::catalog::CatalogConstraintValidator::new(Arc::clone(&catalog))
-            .with_store(Arc::clone(&self.store));
+            .with_store(Arc::clone(&self.store))
+            .avec_suspectes(suspectes);
         self.with_catalog(catalog)
             .with_validator(Arc::new(controleur))
     }

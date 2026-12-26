@@ -34,6 +34,7 @@ impl Session {
         Self {
             graph_store,
             catalog: cfg.catalog,
+            suspectes: Arc::default(),
             rdf_store,
             #[cfg(all(feature = "rdf", feature = "wal"))]
             rdf_wal: None,
