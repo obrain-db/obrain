@@ -6,6 +6,24 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Une colonne de degrés fausse n'est plus lue (#691)
+
+- **Corrigé, résultats faux** : quand la colonne des degrés tous types confondus ne disait pas
+  le graphe, elle était reconnue fausse, puis lue quand même. Dans une base réelle elle
+  n'avait qu'un emplacement : `out_degree` y rendait 0 partout. Les colonnes par type, qui
+  sont vérifiées, répondent maintenant à sa place.
+- **Performance** : le planificateur s'y fiait pour choisir d'où part un motif. Sur cette base
+  il croisait 9 353 fichiers avec eux-mêmes.
+- **Performance** : un nœud relié à tout ne se relit plus à chaque ligne qui y passe. Chercher
+  le fichier d'une fonction appelée 41 218 fois lisait 41 218 relations à chacun des appels.
+  Avec la correction du plan, les appels internes d'un projet de 132 554 fonctions sortent en
+  2,9 s ; ils n'avaient pas fini après 170 s.
+- **Performance** : le planificateur sait combien de relations d'un type arrivent à une
+  étiquette. Il croyait qu'un trait est contenu par 157 fichiers, et partait du mauvais bout.
+- **Corrigé** : une expansion qui lit beaucoup sans rien rendre s'arrête au délai demandé.
+- **Corrigé** : `repair-degrees` comptait pour des relations du nœud 0 les emplacements
+  réservés et jamais écrits.
+
 ### Compter pendant qu'un autre processus écrit (#689)
 
 - **Corrigé, blocage** : en écriture partagée, `count(…)` pouvait ne jamais revenir si un

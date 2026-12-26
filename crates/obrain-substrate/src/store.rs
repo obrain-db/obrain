@@ -2292,6 +2292,32 @@ type CleCsr = (u64, u64, u64);
 /// Une entrée du cache CSR : sa clé et l'adjacence construite.
 pub type EntreeCsr = (CleCsr, std::sync::Arc<crate::geometric::CsrAdjacency>);
 
+/// Ce que l'on sait de la colonne des degrés tous types confondus : à juger, juste ou fausse.
+#[derive(Default)]
+struct SanteDesDegres(std::sync::atomic::AtomicU8);
+
+impl SanteDesDegres {
+    const JUSTE: u8 = 1;
+    const FAUSSE: u8 = 2;
+
+    fn est_juste(&self) -> Option<bool> {
+        match self.0.load(Ordering::Acquire) {
+            Self::JUSTE => Some(true),
+            Self::FAUSSE => Some(false),
+            _ => None,
+        }
+    }
+
+    fn noter(&self, juste: bool) {
+        let etat = if juste { Self::JUSTE } else { Self::FAUSSE };
+        self.0.store(etat, Ordering::Release);
+    }
+
+    fn oublier(&self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
 /// Les compteurs se refont en place : qui les lit pendant ce temps en voit la moitié.
 #[derive(Default)]
 struct Recomptages {
@@ -3051,7 +3077,7 @@ pub struct SubstrateStore {
     /// se verrouillait, et la colonne corrompue était servie pour toute la
     /// session. Le contrôle doit donc tourner quand les compteurs SONT prêts :
     /// au premier accès réel, pas à l'initialisation.
-    degrees_health_checked: std::sync::atomic::AtomicBool,
+    sante_des_degres: SanteDesDegres,
     /// Nombre de propriétés dont le décodage a échoué sur cette base, depuis
     /// l'ouverture. Sert à AGRÉGER le journal : le message partait une fois par
     /// nœud et par propriété — mesuré 6 039 lignes au démarrage du serveur, qui
@@ -11801,7 +11827,7 @@ impl SubstrateStore {
             typed_degrees_cell: OnceLock::new(),
             typed_degree_suspects: Mutex::new(None),
             typed_degree_health_checked: std::sync::atomic::AtomicBool::new(false),
-            degrees_health_checked: std::sync::atomic::AtomicBool::new(false),
+            sante_des_degres: SanteDesDegres::default(),
             props_decode_echecs: std::sync::atomic::AtomicU64::new(0),
             read_only: std::sync::atomic::AtomicBool::new(lecture_seule),
             formule_ricci_a_jour: std::sync::atomic::AtomicBool::new(false),
@@ -27665,6 +27691,33 @@ impl GraphStore for SubstrateStore {
         })
     }
 
+    fn labelled_edge_count_hint(
+        &self,
+        edge_type: &str,
+        label: &str,
+        direction: Direction,
+    ) -> Option<usize> {
+        // Un lecteur d'une base ancienne n'a pas encore l'histogramme : le bâtir pour choisir un
+        // plan coûterait deux lectures au hasard par relation.
+        if self.portee_tenant().is_some() || *self.histogrammes_pairs_differes.lock() {
+            return None;
+        }
+        let paire = (self.edge_types.read().id_for(edge_type)).zip(self.labels.read().id_de(label));
+        let Some(paire) = paire else {
+            return Some(0);
+        };
+        let lire = |comptes: &DashMap<(u16, u16), AtomicU64>| {
+            (comptes.get(&paire)).map_or(0, |n| n.load(Ordering::Relaxed) as usize)
+        };
+        let parties = || lire(&self.edge_type_source_label_counts);
+        let arrivees = || lire(&self.edge_type_target_label_counts);
+        Some(match direction {
+            Direction::Outgoing => parties(),
+            Direction::Incoming => arrivees(),
+            Direction::Both | Direction::Undirected => parties() + arrivees(),
+        })
+    }
+
     fn edge_count(&self) -> usize {
         self.assurer_comptes_a_jour();
         // T17h T1: O(1) atomic load (was O(N) scan over live slots).
@@ -29968,7 +30021,7 @@ impl SubstrateStore {
             drop(sub);
             // Le contrôle de cohérence NE vit pas ici : à l'initialisation, les
             // compteurs d'arêtes ne sont pas encore établis (voir
-            // `degrees_health_checked`). Il tourne au premier accès réel.
+            // `sante_des_degres`). Il tourne au premier accès réel.
             let col = match opened {
                 Ok(Some(col)) => col,
                 _ => self
@@ -30088,74 +30141,45 @@ impl SubstrateStore {
         self.props_decode_echecs.load(Ordering::Relaxed)
     }
 
-    /// VÉRIFIE LA COHÉRENCE DE LA COLONNE — **une fois**, au premier accès réel.
+    /// La colonne des degrés tous types confondus dit-elle vrai ? Jugée une fois, au premier
+    /// accès réel ([`Self::incoherence_colonne_degres`], ~1 ms pour 400 k nœuds).
     ///
-    /// Une colonne de degrés peut être INTACTE (magic, version, CRC valides) et
-    /// parfaitement fausse : `DegreeColumn::open` ne juge que l'intégrité du
-    /// fichier. Mesuré sur `runtime-dev` : `out_degree` annonçait 48 253 968
-    /// arêtes sortantes pour un nœud qui en compte 28 368, dans un graphe de
-    /// 1 243 111 arêtes — servi sans un mot, et à l'origine d'un classement de
-    /// hubs inutilisable.
-    ///
-    /// Coût : une passe sur les emplacements (~1 ms pour 400 k nœuds), UNE fois.
-    /// Un simple `swap` atomique sur le chemin chaud ensuite.
-    fn verifier_coherence_degres_une_fois(&self) {
+    /// Fausse, elle n'est ni lue (obrain#691) ni réparée d'office : remettre à zéro et rescanner
+    /// n'est pas atomique face à un écrivain, et cela a porté la somme des degrés de
+    /// `runtime-dev` à 45 fois ses arêtes. `obrain repair-degrees` le fait, service arrêté.
+    fn colonne_des_degres_juste(&self) -> bool {
+        if let Some(juste) = self.sante_des_degres.est_juste() {
+            return juste;
+        }
         self.assurer_compteurs_verifies();
-        // ── ON NE CONSOMME LE « UNE FOIS » QUE SI ON PEUT JUGER ────────────
-        // Défaut mesuré : à la réouverture, un accès précoce (compteurs pas
-        // encore établis, `total_live_edges == 0`) consommait le drapeau, la
-        // colonne corrompue était servie pour toute la session, et la
-        // vérification ne repassait jamais. Sans arêtes connues, il n'y a rien à
-        // juger : on repassera au prochain accès.
+        // Sans arêtes connues il n'y a rien à juger, et rien à retenir : un accès précoce, à la
+        // réouverture, passait pour le seul contrôle.
         if self.total_live_edges.load(Ordering::Relaxed) == 0 {
-            return;
+            return true;
         }
-        if self.degrees_health_checked.swap(true, Ordering::Relaxed) {
-            return;
-        }
-        let cellule = self.degrees();
-        let verdict = {
-            let col = cellule.read();
-            self.incoherence_colonne_degres(&col)
-        };
-        let Some(raison) = verdict else { return };
-        tracing::warn!(
-            target: "substrate::degrees",
-            raison = %raison,
-            "colonne de degres GENERIQUE incoherente avec le graphe —              reconstruction depuis le scan des aretes"
-        );
-        // ── EN LECTURE SEULE, ON NE RÉPARE PAS ─────────────────────────────
-        // La réparation écrit dans la colonne (remise à zéro + incréments), donc
-        // dans le fichier. Une base ouverte en lecture ne doit pas être modifiée
-        // — même discipline que l'auto-guérison des colonnes typées, qui se
-        // contente de DÉSACTIVER son pré-filtre dans ce mode. On le dit, et les
-        // lecteurs se protègent de leur côté (le chat refuse un classement
-        // incohérent plutôt que de le publier).
-        if self.read_only.load(Ordering::Relaxed) {
+        let verdict = self.incoherence_colonne_degres(&self.degrees().read());
+        if let Some(raison) = &verdict {
             tracing::warn!(
                 target: "substrate::degrees",
                 raison = %raison,
-                "colonne de degres incoherente, base ouverte en LECTURE SEULE — non \
-                 reparee (utilisez `obrain repair-degrees <store>`, service arrete)"
+                "colonne de degrés tous types confondus incohérente : elle n'est plus lue, les \
+                 colonnes par type répondent (`obrain repair-degrees <store>` la refait, service \
+                 arrêté)"
             );
-            return;
         }
-        // ── LA RÉPARATION AUTOMATIQUE EST DÉSACTIVÉE (2026-09-12) ───────────
-        // Elle a fait PIRE que le mal. Constaté après son introduction :
-        // `runtime-dev` est passé d'une somme de degrés de 1 243 981 (juste, à
-        // 0,07 % près) à **56 087 046** — 45 fois le nombre réel d'arêtes. Un
-        // contrôle de cohérence qui CORROMPT la colonne qu'il prétend réparer est
-        // disqualifié, même s'il a fonctionné sur une copie de 252 Ko.
-        //
-        // La DÉTECTION, elle, est juste et précieuse : elle est conservée. Ce qui
-        // reste, c'est le refus — le chat ne publie pas un classement tiré d'une
-        // colonne incohérente, et il dit pourquoi. C'est le filet de sécurité qui
-        // existait déjà, et il n'écrit rien.
-        //
-        // La réparation redevient une décision d'OPÉRATEUR : `obrain
-        // repair-degrees <store>`, service arrêté, sur une base dont on peut
-        // vérifier le résultat.
-        let _ = raison;
+        self.sante_des_degres.noter(verdict.is_none());
+        verdict.is_none()
+    }
+
+    /// Les degrés `(sortant, entrant)` d'un nœud sans la colonne tous types confondus.
+    fn degres_sans_la_colonne(&self, node: NodeId) -> (u32, u32) {
+        let par_type = self.typed_degrees();
+        let toutes_justes = matches!(&*self.typed_degree_suspects.lock(), Some(s) if s.is_empty());
+        if toutes_justes {
+            return par_type.total(node.0 as u32);
+        }
+        let marche = |sens| self.degre_filtre_par_portee(node, sens, None) as u32;
+        (marche(Direction::Outgoing), marche(Direction::Incoming))
     }
 
     /// RÉPARE LA COLONNE EN PLACE — remise à zéro puis UN rescan des arêtes.
@@ -30189,21 +30213,26 @@ impl SubstrateStore {
             }
         }
         let edge_hw = self.next_edge_id.load(Ordering::Acquire);
-        let incoherent = false;
+        let mut echec = None;
         self.writer.for_each_edge_record(edge_hw, |_slot, rec| {
-            if rec.flags & crate::record::edge_flags::TOMBSTONED != 0 {
+            // Un emplacement réservé et jamais écrit n'est pas une relation du nœud 0.
+            if rec.flags & crate::record::edge_flags::TOMBSTONED != 0
+                || rec.src == 0
+                || rec.dst == 0
+            {
                 return true;
             }
             let mut w = cellule.write();
-            let _ = w.ensure_slot(rec.src.max(rec.dst));
+            if let Err(e) = w.ensure_slot(rec.src.max(rec.dst)) {
+                echec = Some(e);
+                return false;
+            }
             w.incr_out(rec.src, 1);
             w.incr_in(rec.dst, 1);
             true
         })?;
-        if incoherent {
-            return Err(crate::error::SubstrateError::Io(std::io::Error::other(
-                "repair degree column: slot hors bornes",
-            )));
+        if let Some(e) = echec {
+            return Err(e);
         }
         let mut w = cellule.write();
         w.persist_header_crc();
@@ -30213,14 +30242,18 @@ impl SubstrateStore {
     /// T17h T5 — query out-degree for a node. O(1) atomic load (après la
     /// vérification unique de cohérence).
     pub fn out_degree(&self, node: NodeId) -> u32 {
-        self.verifier_coherence_degres_une_fois();
+        if !self.colonne_des_degres_juste() {
+            return self.degres_sans_la_colonne(node).0;
+        }
         self.degrees().read().out_degree(node.0 as u32)
     }
 
     /// T17h T5 — query in-degree for a node. O(1) atomic load (après la
     /// vérification unique de cohérence).
     pub fn in_degree(&self, node: NodeId) -> u32 {
-        self.verifier_coherence_degres_une_fois();
+        if !self.colonne_des_degres_juste() {
+            return self.degres_sans_la_colonne(node).1;
+        }
         self.degrees().read().in_degree(node.0 as u32)
     }
 
@@ -30463,6 +30496,7 @@ impl SubstrateStore {
         // REMETTRE À ZÉRO et de rescanner, sur la colonne existante. C'est ce que
         // fait `reparer_colonne_degres_en_place`, et c'est ce qu'on appelle ici.
         self.reparer_colonne_degres_en_place()?;
+        self.sante_des_degres.oublier();
         // Les colonnes TYPÉES ont leur propre auto-guérison (détection + heal,
         // 2026-09-05) : on les matérialise, on ne les efface pas.
         let _ = self.typed_degrees();
@@ -50189,17 +50223,8 @@ mod tests {
         );
     }
 
-    /// LA DÉTECTION À LA RÉOUVERTURE — sans réparation automatique.
-    ///
-    /// La colonne du disque est relue et jugée incohérente. La détection, elle,
-    /// est indispensable : c'est elle qui permet aux lecteurs de REFUSER un
-    /// classement plutôt que de le publier faux.
-    ///
-    /// La réparation automatique, en revanche, a été RETIRÉE (2026-09-12) : sur
-    /// une base ÉCRITE EN CONTINU, elle a porté la somme des degrés de
-    /// `runtime-dev` à **45 fois** le nombre réel d'arêtes — le zeroing et le
-    /// rescan ne sont pas atomiques face à un écrivain concurrent. Ce test ancre
-    /// donc les deux faces : **détecté**, et **laissé tel quel**.
+    /// À la réouverture, une colonne impossible est vue, laissée telle quelle sur le disque, et
+    /// n'est plus lue (obrain#691).
     #[test]
     fn colonne_degres_impossible_est_detectee_a_la_reouverture() {
         let td = tempfile::tempdir().unwrap();
@@ -50231,11 +50256,65 @@ mod tests {
                 .is_some(),
             "une colonne impossible doit être DÉTECTÉE à la réouverture"
         );
+        assert_eq!(lu, 2, "le degré vient des colonnes par type");
         assert!(
-            lu > 1_000_000,
-            "et elle est laissée TELLE QUELLE : la réparation automatique a été retirée \
-             (elle corrompait les bases écrites en continu). Lu = {lu}"
+            s2.degrees().read().out_degree(a.0 as u32) > 1_000_000,
+            "la colonne n'est pas réparée d'office"
         );
+    }
+
+    /// (obrain#691) Une colonne d'un seul emplacement, intacte, dans une base qui a des
+    /// relations : tout degré s'y lisait 0. En écriture, en lecture seule, puis quand des
+    /// relations nouvelles l'agrandissent.
+    #[test]
+    fn une_colonne_de_degres_trop_petite_n_est_pas_lue() {
+        let td = tempfile::tempdir().unwrap();
+        let path = td.path().join("kb");
+        let (a, b) = {
+            let s = SubstrateStore::create(&path).unwrap();
+            let (a, b) = (s.create_node(&["A"]), s.create_node(&["B"]));
+            for t in ["R", "S", "R"] {
+                s.create_edge(a, b, t);
+            }
+            s.flush().unwrap();
+            (a, b)
+        };
+        let fichier = path.join(crate::degree_column::DEGREE_COLUMN_FILENAME);
+        {
+            use std::os::unix::fs::FileExt;
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&fichier)
+                .unwrap();
+            f.write_all_at(&1u32.to_le_bytes(), 8).unwrap();
+            f.write_all_at(&crc32fast::hash(&[0; 8]).to_le_bytes(), 16)
+                .unwrap();
+            f.write_all_at(&[0; 8 * 8], 64).unwrap();
+        }
+        let degres = |s: &SubstrateStore, n: NodeId| {
+            use obrain_core::graph::GraphStore as G;
+            let par_vue = (
+                G::out_degree_by_type(s, n, None),
+                G::in_degree_by_type(s, n, None),
+            );
+            assert_eq!(par_vue, (s.out_degree(n) as usize, s.in_degree(n) as usize));
+            par_vue
+        };
+        let lecteur = SubstrateStore::open_read_only(&path).unwrap();
+        assert_eq!((degres(&lecteur, a), degres(&lecteur, b)), ((3, 0), (0, 3)));
+        drop(lecteur);
+        let s = SubstrateStore::open(&path).unwrap();
+        assert_eq!(
+            s.degrees().read().n_slots(),
+            1,
+            "la colonne est bien celle du disque"
+        );
+        assert_eq!((degres(&s, a), degres(&s, b)), ((3, 0), (0, 3)));
+        s.create_edge(b, a, "S");
+        assert_eq!((degres(&s, a), degres(&s, b)), ((3, 1), (1, 3)));
+        s.rebuild_degree_columns().unwrap();
+        assert_eq!((degres(&s, a), degres(&s, b)), ((3, 1), (1, 3)));
+        assert!(s.colonne_des_degres_juste(), "réparée, elle se relit");
     }
 
     /// Une colonne JUSTE ne doit pas être reconstruite : sinon on remplacerait
