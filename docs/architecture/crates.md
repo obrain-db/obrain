@@ -139,8 +139,8 @@ Database facade and coordination.
 
 | Module | Purpose |
 |--------|---------|
-| `database.rs` | ObrainDB struct, lifecycle |
-| `session.rs` | Session management |
+| `database/` | ObrainDB struct, lifecycle |
+| `session/` | Session management |
 | `query/` | Query processor, planner, optimizer |
 | `transaction/` | Transaction manager, MVCC |
 
@@ -148,12 +148,16 @@ Database facade and coordination.
 use obrain_engine::{ObrainDB, Session, Config};
 ```
 
-## Ce qui n'est pas dans ce dépôt
+## Non publiés
 
-Les bindings (Python, Node.js, C, C#, Dart, WebAssembly) et le CLI ne font pas
-partie de ce dépôt en v0.0.1 : le CLI vit dans `obrain-db/obrain-cli`, et aucun
-binding n'est publié. La couche cognitive est aussi extraite, à l'identique,
-dans `obrain-db/obrain-cognitive`.
+| Où | Quoi |
+|----|------|
+| `crates/bindings/` | Bindings C, C#, Dart, Go, Node.js et Python. Construits et testés en CI, sur aucun registre. |
+| `obrain-web` | WebAssembly pour le navigateur, paquet d'essai. |
+| `obrain-indexer` | Indexeur de code vers un graphe. |
+| `obrain-bases-banc` | Désigne les bases réelles aux bancs, qui n'en ouvrent que des copies. |
+
+Le CLI vit dans `obrain-db/obrain-cli`.
 
 ## Crate Guidelines
 
