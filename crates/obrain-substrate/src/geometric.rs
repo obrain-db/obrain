@@ -1219,7 +1219,7 @@ pub fn bottleneck_nodes(store: &SubstrateStore, threshold: f32) -> Vec<(NodeId, 
 // {0, 1 (×(k−1)), 2}) ; mesuré identique à 1e-7 pour 8 et 200 feuilles. Le
 // descripteur de rôle ne distingue donc PAS un hub de 8 feuilles d'un hub de
 // 200 : le degré brut doit venir d'un autre signal. Les valeurs ne sont pas
-// comparables à celles de l'opérateur `D − A` (d'où le sidecar `HKS2`).
+// comparables à celles de l'opérateur `D − A` (d'où le sidecar `HKS2`, puis `HKS3`).
 //
 // # Bench budget
 //
