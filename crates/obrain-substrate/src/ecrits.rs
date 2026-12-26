@@ -112,10 +112,26 @@ impl Ecrits {
             return;
         }
         self.pousser(du_tas, position, &apres[..forme.entete]);
-        // Une entrée d'avant, corrigée sur place.
+        if avant[forme.entete..connu] != apres[forme.entete..connu] {
+            self.corriger(du_tas, position, avant, apres, forme.entete..connu);
+        }
+        if fin > connu {
+            self.pousser(du_tas, position + connu as u64, &apres[connu..fin]);
+        }
+    }
+
+    /// Des entrées d'avant, corrigées sur place.
+    fn corriger(
+        &mut self,
+        du_tas: bool,
+        position: u64,
+        avant: &[u8],
+        apres: &[u8],
+        connues: std::ops::Range<usize>,
+    ) {
         let mut debut = None;
-        for i in forme.entete..=connu {
-            let differe = i < connu && avant[i] != apres[i];
+        for i in connues.start..=connues.end {
+            let differe = i < connues.end && avant[i] != apres[i];
             match debut {
                 None if differe => debut = Some(i),
                 Some(d) if !differe => {
@@ -124,9 +140,6 @@ impl Ecrits {
                 }
                 _ => {}
             }
-        }
-        if fin > connu {
-            self.pousser(du_tas, position + connu as u64, &apres[connu..fin]);
         }
     }
 

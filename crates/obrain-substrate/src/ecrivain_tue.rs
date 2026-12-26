@@ -35,7 +35,7 @@ fn enfant() {
     };
     let s = SubstrateStore::open_shared_write(Path::new(&base)).unwrap();
     TRAMES_AVANT_DE_MOURIR.store(trames.parse().unwrap(), Ordering::Relaxed);
-    for i in 0.. {
+    for i in 0..i64::MAX {
         // De longueurs diverses : un trou de vingt-huit zéros se lirait comme sept `NULL`.
         let valeur = if i % 2 == 0 {
             Value::Int64(i)
