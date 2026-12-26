@@ -703,9 +703,9 @@ impl Planner {
         match op {
             LogicalOperator::NodeScan(scan) => {
                 let estimate = if let Some(label) = &scan.label {
-                    self.store.node_count_by_label(label) as f64
+                    self.store.node_count_hint(Some(label)) as f64
                 } else {
-                    self.store.node_count() as f64
+                    self.store.node_count_hint(None) as f64
                 };
                 let id = format!("scan_{}", scan.variable);
                 ctx.set_estimate(&id, estimate);
@@ -808,9 +808,9 @@ impl Planner {
         match op {
             LogicalOperator::NodeScan(scan) => {
                 if let Some(label) = &scan.label {
-                    self.store.node_count_by_label(label) as f64
+                    self.store.node_count_hint(Some(label)) as f64
                 } else {
-                    self.store.node_count() as f64
+                    self.store.node_count_hint(None) as f64
                 }
             }
             LogicalOperator::Filter(filter) => self.estimate_cardinality(&filter.input) * 0.3,

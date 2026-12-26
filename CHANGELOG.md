@@ -6,6 +6,14 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Choisir un plan ne recompte plus la base (#664)
+
+- **Corrigé, performance** : pendant qu'un autre processus écrivait, préparer une
+  requête chez un écrivain partagé pouvait relire toute la base pour connaître le
+  nombre de nœuds. Sur 300 000 nœuds, une recherche par clé passait par moments de
+  0,02 à 4 ms, et davantage sur une base plus grande. Un plan se contente maintenant
+  d'un ordre de grandeur, remis à jour au plus une fois par seconde.
+
 ### Une longue lecture sous un écrivain rapide reste juste (#664)
 
 - **Corrigé, résultats faux** : une lecture plus longue que le temps entre deux

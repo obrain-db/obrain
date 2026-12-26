@@ -1726,7 +1726,7 @@ impl super::Planner {
         // la moitié des nœuds, qu'un balayage lit plus vite.
         if trop_de_candidats(
             matching_nodes.len() / combien_de_valeurs,
-            self.store.node_count(),
+            self.store.node_count_hint(None),
             "OBRAIN_EGALITE_CANDIDATS_MAX",
         ) {
             return Ok(None);
@@ -1931,7 +1931,7 @@ impl super::Planner {
             // compris, revérifié — reprend INCHANGÉ.
             if trop_de_candidats(
                 nodes.len(),
-                self.store.node_count(),
+                self.store.node_count_hint(None),
                 "OBRAIN_EGALITE_CANDIDATS_MAX",
             ) {
                 tracing::debug!(
@@ -1964,7 +1964,7 @@ impl super::Planner {
             // (`nodes_by_label(...).len()`), il coûte le balayage que ce bloc
             // allait faire de toute façon — jamais davantage.
             if elagage_actif()
-                && self.store.node_count_by_label(label) as u64 > plafond_materialisation()
+                && self.store.node_count_hint(Some(label)) as u64 > plafond_materialisation()
             {
                 return Ok(None);
             }
@@ -2186,13 +2186,13 @@ impl super::Planner {
         // ── LA GARDE ── (voir le pavé de la fonction)
         if trop_de_candidats(
             candidats.len(),
-            self.store.node_count(),
+            self.store.node_count_hint(None),
             "OBRAIN_EXISTENCE_CANDIDATS_MAX",
         ) {
             tracing::debug!(
                 propriete = %servie,
                 candidats = candidats.len(),
-                total = self.store.node_count(),
+                total = self.store.node_count_hint(None),
                 "existence : trop de candidats — la main au balayage (mesuré moins cher)"
             );
             return Ok(None);
@@ -3037,7 +3037,7 @@ impl super::Planner {
         // Le seuil est RELATIF au store (1 %, plancher 256) : la même requête
         // doit se comporter pareil à mille et à dix millions de nœuds.
         // `OBRAIN_TEXTE_CANDIDATS_MAX` (pour cent) le règle pour la mesure.
-        let total = self.store.node_count();
+        let total = self.store.node_count_hint(None);
         let plafond = std::env::var("OBRAIN_TEXTE_CANDIDATS_MAX")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -3179,7 +3179,7 @@ impl super::Planner {
         // coûte ~22 µs contre ~0,19 µs par ligne balayée) ; `OBRAIN_TEXTE_CANDIDATS_MAX`
         // (en pour cent) le règle pour la mesure, et un plancher de 256 évite
         // d'abandonner l'index sur les petits stores.
-        let total = self.store.node_count();
+        let total = self.store.node_count_hint(None);
         let plafond = std::env::var("OBRAIN_TEXTE_CANDIDATS_MAX")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())

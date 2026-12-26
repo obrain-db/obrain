@@ -109,10 +109,7 @@ impl super::Planner {
     pub(super) fn lignes_du_scan(&self, label: Option<&str>) -> u128 {
         let cle = label.map(str::to_string);
         *(self.noeuds_par_label.borrow_mut().entry(cle)).or_insert_with(|| {
-            let n = match label {
-                Some(label) => self.store.node_count_by_label(label),
-                None => self.store.node_count(),
-            };
+            let n = self.store.node_count_hint(label);
             (n as u128).max(1)
         })
     }
@@ -167,7 +164,7 @@ impl super::Planner {
             // être vide et la borne ne tient plus : on n'affirme rien.
             LogicalOperator::Expand(expand) => match expand.input.as_ref() {
                 LogicalOperator::NodeScan(scan) if scan.label.is_none() && scan.input.is_none() => {
-                    (self.store.edge_count() as u128).max(1)
+                    (self.store.edge_count_hint(None).unwrap_or(0) as u128).max(1)
                 }
                 _ => 1,
             },
