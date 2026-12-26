@@ -522,13 +522,14 @@ impl super::Planner {
                 msg,
             ))
         })?;
-        // T17h T9c fast-path : try the typed-degree top-K rewrite. On
-        // a match, the entire `Limit → Sort → Return → Aggregate →
-        // LeftJoin(s) → Expand` subtree is substituted with a single
-        // TypedDegreeTopKOperator wrapped in a Project. Silent
-        // fallback : return None → fall through to the generic plan.
-        if let Some(result) = super::typed_degree_rewrite::try_plan_typed_degree_topk(self, limit) {
-            return Ok(result);
+        // Les K nœuds les plus reliés : le même plan, sur ces nœuds seuls.
+        if self.restriction_scan.borrow().is_none()
+            && let Some(restriction) = super::typed_degree_rewrite::les_plus_relies(self, limit)
+        {
+            *self.restriction_scan.borrow_mut() = Some(restriction);
+            let planifie = self.plan_limit(limit);
+            *self.restriction_scan.borrow_mut() = None;
+            return planifie;
         }
 
         // T17h+ fast-path : `Limit(N) → NodeScan(label)` (no Sort, no Filter

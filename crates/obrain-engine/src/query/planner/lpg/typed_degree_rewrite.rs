@@ -1,629 +1,320 @@
-//! T17h T9c — Cypher planner rewrite : `try_plan_typed_degree_topk`.
+//! Les K nœuds les plus reliés (`ORDER BY count(DISTINCT x) DESC LIMIT k`), sans compter les
+//! voisins de tous.
 //!
-//! Recognises the canonical `most_connected_files` pattern (and its
-//! single-direction variant) and substitutes the slow
-//! `LabelScan → LeftJoin(Expand[:TYPE]) → Aggregate(count DISTINCT) →
-//! Sort → Limit` pipeline with a direct [`TypedDegreeTopKOperator`]
-//! that pulls per-node counts from the T17h T8 per-edge-type degree
-//! column (O(1) atomic load).
+//! ```cypher
+//! MATCH (f:File)
+//! OPTIONAL MATCH (f)-[:IMPORTS]->(x:File)
+//! OPTIONAL MATCH (y)-[:IMPORTS]->(f)
+//! WITH f, count(DISTINCT x) AS a, count(DISTINCT y) AS b
+//! RETURN f.path, a + b AS n ORDER BY n DESC LIMIT 50
+//! ```
 //!
-//! ### Invariants
-//!
-//! - `supports_typed_degree()` is true on the store (checked first)
-//! - `OBRAIN_DISABLE_TYPED_DEGREE_TOPK` env var unset (kill switch)
-//! - Sort key is DESC and references the sum-alias (single-direction
-//!   case : the count alias itself ; dual-direction : the alias of
-//!   the `Binary(Add, alias1, alias2)` projection)
-//! - Every Aggregate function is `CountNonNull` with `distinct: true`
-//! - Aggregate `group_by` is `[Variable(group_var)]`
-//! - NodeScan anchor variable matches `group_var` and carries a label
-//! - Both Expands (dual case) share the same edge-type and are
-//!   anchored on `group_var` in opposite directions
-//!
-//! ### Counter
-//!
-//! [`TYPED_DEGREE_REWRITE_COUNTER`](obrain_core::execution::operators::TYPED_DEGREE_REWRITE_COUNTER)
-//! is incremented on every successful match — T9b snapshot tests
-//! read it to verify the rewrite fired.
+//! Le degré par type, une lecture, MAJORE le nombre de voisins distincts : deux relations
+//! parallèles comptent deux fois, un voisin d'une autre étiquette compte aussi. Les candidats
+//! sont donc comptés exactement par degré décroissant, jusqu'à ce qu'aucun des suivants ne
+//! puisse plus entrer dans les K premiers. Le plan ordinaire se joue ensuite sur ces K nœuds
+//! seuls (`Planner::restriction_scan`, comme `ORDER BY` par un index) : les colonnes, leurs
+//! noms, leurs valeurs et leur ordre sont les siens.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::sync::atomic::Ordering;
 
-use obrain_common::types::LogicalType;
-use obrain_core::execution::operators::{
-    BinaryFilterOp, FilterExpression, Operator, ProjectExpr, ProjectOperator,
-    TYPED_DEGREE_REWRITE_COUNTER, TypedDegreeDirection, TypedDegreeTopKOperator,
-};
+use obrain_common::types::{EpochId, NodeId};
+use obrain_core::execution::operators::TYPED_DEGREE_REWRITE_COUNTER;
+use obrain_core::graph::{Direction, GraphStore};
 
 use super::{
-    AggregateOp, BinaryOp, ExpandDirection, ExpandOp, LimitOp, LogicalAggregateFunction,
-    LogicalExpression, LogicalOperator, ReturnOp, SortOrder,
+    AggregateOp, BinaryOp, ExpandDirection, LimitOp, LogicalAggregateFunction, LogicalExpression,
+    LogicalOperator, ReturnOp, SortOrder,
 };
-use crate::query::plan::AggregateExpr;
 
-/// Extracted shape of the matched pattern.
-enum PatternShape {
-    /// `OPTIONAL MATCH (f)-[:T]->(x)` or `()-[:T]->(f)` — one branch.
-    Single {
-        /// `Outgoing` or `Incoming` — **never** `Both` / `Separate`
-        /// for single-branch patterns.
-        direction: TypedDegreeDirection,
-        /// Alias produced by the Aggregate (e.g. `"imports"`).
-        count_alias: String,
-    },
-    /// Dual-direction : two OPTIONAL MATCH branches sharing the same
-    /// edge type, one outgoing from `f`, one incoming to `f`.
-    Dual {
-        out_alias: String,
-        in_alias: String,
-        /// Alias of the `Binary(Add, out_alias, in_alias)` projection
-        /// in the `Return` items (e.g. `"connections"`).
-        connections_alias: String,
-    },
+/// Un `OPTIONAL MATCH` d'une relation, vu du nœud groupé.
+struct Branche<'a> {
+    voisin: &'a str,
+    relation: Option<&'a str>,
+    sens: Direction,
+    types: Vec<String>,
+    etiquette: Option<&'a str>,
 }
 
-/// Fully-extracted pattern, enough to build the replacement operator.
-struct TypedDegreePattern {
-    shape: PatternShape,
-    label: String,
-    edge_type: String,
-    /// Variable bound by the NodeScan anchor (e.g. `"f"`).
-    // Captured for completeness of the extracted pattern; not read yet.
-    #[allow(dead_code)]
-    group_var: String,
-    /// Variable referenced in the Return for property access (usually
-    /// the same as `group_var`).
-    prop_var: String,
-    /// Property name accessed in the Return (e.g. `"path"`).
-    prop_name: String,
-    /// Top-K size.
-    k: usize,
-}
-
-/// `true` iff `expr` is `Binary(Add, Variable(left), Variable(right))`
-/// (commutative) and the alias pair matches.
-fn is_binary_add_of(expr: &LogicalExpression, a: &str, b: &str) -> bool {
-    let LogicalExpression::Binary { left, op, right } = expr else {
-        return false;
-    };
-    if !matches!(op, BinaryOp::Add) {
-        return false;
-    }
-    let lv = match left.as_ref() {
-        LogicalExpression::Variable(v) => v.as_str(),
-        _ => return false,
-    };
-    let rv = match right.as_ref() {
-        LogicalExpression::Variable(v) => v.as_str(),
-        _ => return false,
-    };
-    (lv == a && rv == b) || (lv == b && rv == a)
-}
-
-fn is_count_distinct(a: &AggregateExpr) -> bool {
-    matches!(a.function, LogicalAggregateFunction::CountNonNull) && a.distinct
-}
-
-/// T17i T3 — gate a peer-label constraint against the store's
-/// T17i T2 histogram. Returns `true` iff the rewrite can safely
-/// substitute an expand+count pipeline that filters the peer on
-/// `peer_label` with a typed-degree lookup that is label-agnostic.
-///
-/// The invariant checked : every live edge of `edge_type` in the
-/// given direction lands on a node whose label set is exactly
-/// `{peer_label}`. When the histogram shows a singleton matching,
-/// the count is identical across the two paths.
-///
-/// `direction` here is interpreted **from the anchor's POV** :
-/// Outgoing means the anchor is the source (`edge_target_labels`
-/// applies to the peer) ; Incoming means the anchor is the target
-/// (`edge_source_labels` applies to the peer). `Both` / `Separate`
-/// require BOTH histograms to be singleton matches.
-fn validate_peer_label(
-    store: &dyn obrain_core::graph::GraphStore,
-    edge_type: &str,
-    direction: TypedDegreeDirection,
-    peer_label: &str,
-) -> bool {
-    if !store.supports_edge_label_histogram() {
-        return false;
-    }
-    let singleton_match = |set: std::collections::HashSet<String>| -> bool {
-        set.len() == 1 && set.contains(peer_label)
-    };
-    match direction {
-        TypedDegreeDirection::Outgoing => singleton_match(store.edge_target_labels(edge_type)),
-        TypedDegreeDirection::Incoming => singleton_match(store.edge_source_labels(edge_type)),
-        TypedDegreeDirection::Both | TypedDegreeDirection::Separate => {
-            singleton_match(store.edge_target_labels(edge_type))
-                && singleton_match(store.edge_source_labels(edge_type))
-        }
-    }
-}
-
-/// Extracts `hasLabel(<peer_var>, "<label>")` from a FunctionCall
-/// expression. Returns the peer variable name and the label string
-/// if the expression has exactly that shape.
-fn extract_has_label(expr: &LogicalExpression) -> Option<(String, String)> {
-    let LogicalExpression::FunctionCall { name, args, .. } = expr else {
-        return None;
-    };
-    if !name.eq_ignore_ascii_case("hasLabel") || args.len() != 2 {
-        return None;
-    }
-    let var = match &args[0] {
-        LogicalExpression::Variable(v) => v.clone(),
-        _ => return None,
-    };
-    let label = match &args[1] {
-        LogicalExpression::Literal(obrain_common::types::Value::String(s)) => s.to_string(),
-        _ => return None,
-    };
-    Some((var, label))
-}
-
-/// Captured `(expand, peer_label_constraint)` pair. The peer label
-/// constraint is `Some((var, L))` when the source expresses `(x:L)`
-/// via a `Filter(hasLabel(x, L))` wrapper or a `NodeScan(x:L)`
-/// input. The matcher must then check the corpus invariant via
-/// `validate_peer_label` before accepting the rewrite.
-type ExpandWithPeerLabel<'a> = (&'a ExpandOp, Option<(String, String)>);
-
-/// Returns the `Expand` at the root of the branch plus — when
-/// present — the peer-label constraint observed either in a
-/// `Filter(hasLabel(peer, L))` wrapper above the Expand or in a
-/// labelled `NodeScan(peer:L)` that the Expand reads from.
-///
-/// The T17i T3 rewrite passes the constraint (if any) to
-/// `validate_peer_label` which gates the routing decision on the
-/// store's `edge_target_labels` / `edge_source_labels` histograms.
-/// In T17h T9c this function rejected any label constraint outright
-/// for safety ; T17i T3 lifts the restriction, but only when the
-/// T17i T2 histogram proves the constraint matches the corpus.
-fn extract_expand_underneath(op: &LogicalOperator) -> Option<ExpandWithPeerLabel<'_>> {
-    // Case 1 : `Filter(hasLabel(peer, L)) → Expand(NodeScan)`. The scan is
-    // bare : a predicate below the Expand (`WHERE a.x = 1`, which belongs to
-    // the optional side) or an outer row restrict what is counted.
-    if let LogicalOperator::Filter(filter) = op
-        && let Some((var, label)) = extract_has_label(&filter.predicate)
-        && let LogicalOperator::Expand(expand) = filter.input.as_ref()
-        && let LogicalOperator::NodeScan(scan) = expand.input.as_ref()
-        && scan.label.is_none()
-        && scan.input.is_none()
-    {
-        return Some((expand, Some((var, label))));
-    }
-    // Case 2 : bare `Expand(...)` with a labelled NodeScan as input
-    // (happens for the inverse direction in dual patterns :
-    // `NodeScan(dependent:File) → Expand(dependent → f)`). The label
-    // on the source node is the peer-label constraint from that
-    // branch's perspective.
-    if let LogicalOperator::Expand(expand) = op
-        && let LogicalOperator::NodeScan(scan) = expand.input.as_ref()
-        && scan.input.is_none()
-    {
-        let label = scan.label.clone();
-        return Some((expand, label.map(|l| (scan.variable.clone(), l))));
-    }
-    None
-}
-
-/// Given an Expand anchored on `group_var`, returns the
-/// direction this should be counted as from `group_var`'s perspective :
-/// - `(group)-[:T]->(x)` with direction Outgoing → `Outgoing`
-/// - `(x)-[:T]->(group)` with direction Outgoing (source ≠ group) →
-///   `Incoming` (it's an incoming edge from `group`'s POV)
-/// - Any other arrangement : `None`
-fn classify_direction(expand: &ExpandOp, group_var: &str) -> Option<TypedDegreeDirection> {
-    match (
-        expand.from_variable == group_var,
-        expand.to_variable == group_var,
-    ) {
-        (true, false) => match expand.direction {
-            ExpandDirection::Outgoing => Some(TypedDegreeDirection::Outgoing),
-            ExpandDirection::Incoming => Some(TypedDegreeDirection::Incoming),
-            ExpandDirection::Both => None,
-        },
-        (false, true) => match expand.direction {
-            ExpandDirection::Outgoing => Some(TypedDegreeDirection::Incoming),
-            ExpandDirection::Incoming => Some(TypedDegreeDirection::Outgoing),
-            ExpandDirection::Both => None,
-        },
-        _ => None, // expand doesn't anchor on group_var
-    }
-}
-
-/// Extracts the top-K pattern rooted at a `LimitOp`, returning the
-/// fully-populated [`TypedDegreePattern`] or `None` if any constraint
-/// is violated. Silent fallback — never panics.
-fn extract_typed_degree_pattern(
-    store: &dyn obrain_core::graph::GraphStore,
-    limit: &LimitOp,
-) -> Option<TypedDegreePattern> {
-    // Limit → Sort
-    let LogicalOperator::Sort(sort) = limit.input.as_ref() else {
-        return None;
-    };
-    if sort.keys.len() != 1 {
-        return None;
-    }
-    if sort.keys[0].order != SortOrder::Descending {
-        return None;
-    }
-    // Sort → Return
-    let ret: &ReturnOp = match sort.input.as_ref() {
-        LogicalOperator::Return(r) => r,
-        _ => return None,
-    };
-    if ret.distinct {
-        return None;
-    }
-    // Return → Aggregate
-    let agg: &AggregateOp = match ret.input.as_ref() {
-        LogicalOperator::Aggregate(a) => a,
-        _ => return None,
-    };
-    if agg.having.is_some() {
-        return None;
-    }
-    if agg.group_by.len() != 1 {
-        return None;
-    }
-    let group_var = match &agg.group_by[0] {
-        LogicalExpression::Variable(v) => v.clone(),
-        _ => return None,
-    };
-    // All aggregates must be count(DISTINCT Variable(...)) with an alias.
-    if agg.aggregates.is_empty() || agg.aggregates.len() > 2 {
-        return None;
-    }
-    // Ordered (alias, variable) pairs as they appear in the aggregate.
-    let mut alias_vars: Vec<(String, String)> = Vec::new();
-    for a in &agg.aggregates {
-        if !is_count_distinct(a) {
-            return None;
-        }
-        let v = match &a.expression {
-            Some(LogicalExpression::Variable(v)) => v.clone(),
-            _ => return None,
-        };
-        let alias = a.alias.clone()?;
-        alias_vars.push((alias, v));
-    }
-
-    // Pattern classification + LeftJoin traversal.
-    let pattern = if agg.aggregates.len() == 1 {
-        // Single : Aggregate → LeftJoin { left: NodeScan, right: Expand }
-        let LogicalOperator::LeftJoin(join) = agg.input.as_ref() else {
-            return None;
-        };
-        let LogicalOperator::NodeScan(scan) = join.left.as_ref() else {
-            return None;
-        };
-        if scan.variable != group_var {
-            return None;
-        }
-        let label = scan.label.as_ref()?.clone();
-        let (expand, peer_label) = extract_expand_underneath(join.right.as_ref())?;
-        if expand.edge_types.len() != 1 {
-            return None;
-        }
-        let edge_type = expand.edge_types[0].clone();
-        let direction = classify_direction(expand, &group_var)?;
-        // T17i T3 : if the source carries a peer-label constraint,
-        // gate the rewrite on the store's histogram. Only accept when
-        // the histogram proves every edge of this type lands on the
-        // requested label.
-        if let Some((_, pl)) = peer_label {
-            if pl != label {
-                return None; // anchor label and peer label must agree
-            }
-            if !validate_peer_label(store, &edge_type, direction, &pl) {
-                return None;
-            }
-        }
-        // Sort key must reference the single count alias.
-        let sort_var = match &sort.keys[0].expression {
-            LogicalExpression::Variable(v) => v.clone(),
-            _ => return None,
-        };
-        if sort_var != alias_vars[0].0 {
-            return None;
-        }
-        // Return items : expect at least [<f.prop>, Variable(alias)].
-        // For the single variant we accept any Return shape that at
-        // minimum surfaces the alias ; the downstream Project will
-        // rebuild the exact columns.
-        let (prop_var, prop_name) = extract_single_property_from_return(ret, &group_var)?;
-        TypedDegreePattern {
-            shape: PatternShape::Single {
-                direction,
-                count_alias: alias_vars[0].0.clone(),
-            },
-            label,
-            edge_type,
-            group_var,
-            prop_var,
-            prop_name,
-            k: limit.count.try_value().ok()?,
-        }
-    } else {
-        // Dual : Aggregate → LeftJoin { left: LeftJoin { left: NodeScan, right: Expand1 }, right: Expand2 }
-        let LogicalOperator::LeftJoin(outer) = agg.input.as_ref() else {
-            return None;
-        };
-        let LogicalOperator::LeftJoin(inner) = outer.left.as_ref() else {
-            return None;
-        };
-        let LogicalOperator::NodeScan(scan) = inner.left.as_ref() else {
-            return None;
-        };
-        if scan.variable != group_var {
-            return None;
-        }
-        let label = scan.label.as_ref()?.clone();
-        let (expand1, peer_label1) = extract_expand_underneath(inner.right.as_ref())?;
-        let (expand2, peer_label2) = extract_expand_underneath(outer.right.as_ref())?;
-        // Both expands must share exactly one edge type.
-        if expand1.edge_types.len() != 1 || expand2.edge_types.len() != 1 {
-            return None;
-        }
-        if expand1.edge_types[0] != expand2.edge_types[0] {
-            return None;
-        }
-        let edge_type = expand1.edge_types[0].clone();
-        // One should classify as Outgoing from group_var, the other Incoming.
-        let dir1 = classify_direction(expand1, &group_var)?;
-        let dir2 = classify_direction(expand2, &group_var)?;
-        if dir1 == dir2 {
-            return None;
-        }
-        // T17i T3 : validate each peer-label constraint against the
-        // histogram for its own branch direction. Both branches must
-        // pass (or have no constraint).
-        for (pl_opt, dir) in [(&peer_label1, dir1), (&peer_label2, dir2)] {
-            if let Some((_, pl)) = pl_opt {
-                if *pl != label {
-                    return None;
-                }
-                if !validate_peer_label(store, &edge_type, dir, pl) {
-                    return None;
-                }
-            }
-        }
-        // Map the two aggregate aliases to out / in depending on which
-        // expand contributed to each. The aliases are ordered in
-        // `alias_vars` by position in the Aggregate — we need to
-        // identify which alias came from expand1 vs expand2.
-        //
-        // Convention : the inner LeftJoin's expand feeds the first
-        // aggregate (see the canonical query's translation). We rely
-        // on `alias_vars[0]` <> expand1 and `alias_vars[1]` <> expand2.
-        // The variable referenced by each aggregate's CountNonNull
-        // should match the `to_variable` or `from_variable` of its
-        // Expand (whichever is not group_var).
-        let expand1_target = if expand1.from_variable == group_var {
-            &expand1.to_variable
-        } else {
-            &expand1.from_variable
-        };
-        let expand2_target = if expand2.from_variable == group_var {
-            &expand2.to_variable
-        } else {
-            &expand2.from_variable
-        };
-        let (alias1_matches_expand1, alias2_matches_expand2) = (
-            &alias_vars[0].1 == expand1_target,
-            &alias_vars[1].1 == expand2_target,
-        );
-        let (alias1_matches_expand2, alias2_matches_expand1) = (
-            &alias_vars[0].1 == expand2_target,
-            &alias_vars[1].1 == expand1_target,
-        );
-        let (alias_for_dir1, alias_for_dir2) = if alias1_matches_expand1 && alias2_matches_expand2 {
-            (alias_vars[0].0.clone(), alias_vars[1].0.clone())
-        } else if alias1_matches_expand2 && alias2_matches_expand1 {
-            (alias_vars[1].0.clone(), alias_vars[0].0.clone())
-        } else {
-            return None;
-        };
-        let (out_alias, in_alias) = match (dir1, dir2) {
-            (TypedDegreeDirection::Outgoing, TypedDegreeDirection::Incoming) => {
-                (alias_for_dir1, alias_for_dir2)
-            }
-            (TypedDegreeDirection::Incoming, TypedDegreeDirection::Outgoing) => {
-                (alias_for_dir2, alias_for_dir1)
-            }
-            _ => return None,
-        };
-        // Return items must include a Binary(Add, out_alias, in_alias) AS X
-        // and the sort key must reference X.
-        let connections_alias = find_add_alias(ret, &out_alias, &in_alias)?;
-        let sort_var = match &sort.keys[0].expression {
-            LogicalExpression::Variable(v) => v.clone(),
-            _ => return None,
-        };
-        if sort_var != connections_alias {
-            return None;
-        }
-        let (prop_var, prop_name) = extract_single_property_from_return(ret, &group_var)?;
-        TypedDegreePattern {
-            shape: PatternShape::Dual {
-                out_alias,
-                in_alias,
-                connections_alias,
-            },
-            label,
-            edge_type,
-            group_var,
-            prop_var,
-            prop_name,
-            k: limit.count.try_value().ok()?,
-        }
-    };
-
-    Some(pattern)
-}
-
-/// Scans `ret.items` for a single `LogicalExpression::Property
-/// { variable = group_var, property: X }` item and returns `(var,
-/// property)`. Returns `None` if more than one property on group_var
-/// is projected or if none is found.
-fn extract_single_property_from_return(
-    ret: &ReturnOp,
-    group_var: &str,
-) -> Option<(String, String)> {
-    let mut found: Option<(String, String)> = None;
-    for item in &ret.items {
-        if let LogicalExpression::Property { variable, property } = &item.expression
-            && variable == group_var
-        {
-            if found.is_some() {
-                return None; // multiple properties — out of narrow scope
-            }
-            found = Some((variable.clone(), property.clone()));
-        }
-    }
-    found
-}
-
-/// Scans `ret.items` for a `Binary(Add, Variable(a), Variable(b))` item
-/// (commutative) where {a, b} = {`out_alias`, `in_alias`}. Returns the
-/// item's alias on success.
-fn find_add_alias(ret: &ReturnOp, out_alias: &str, in_alias: &str) -> Option<String> {
-    for item in &ret.items {
-        if is_binary_add_of(&item.expression, out_alias, in_alias) {
-            return item.alias.clone();
-        }
-    }
-    None
-}
-
-/// Entry point — called from `plan_limit`. Returns `Some((operator,
-/// output_columns))` when the rewrite fires, `None` otherwise.
-pub(super) fn try_plan_typed_degree_topk(
+/// La variable à restreindre, et les seuls nœuds que la requête rendra. `None` : le plan
+/// ordinaire, sur tous.
+pub(super) fn les_plus_relies(
     planner: &super::Planner,
     limit: &LimitOp,
-) -> Option<(Box<dyn Operator>, Vec<String>)> {
-    // Kill switch — tests can force the slow path via env var.
-    if std::env::var("OBRAIN_DISABLE_TYPED_DEGREE_TOPK").is_ok() {
+) -> Option<(String, Vec<NodeId>)> {
+    // Les tests comparent au plan ordinaire.
+    if std::env::var_os("OBRAIN_DISABLE_TYPED_DEGREE_TOPK").is_some() {
         return None;
     }
-    // Backend must support T8 per-edge-type degree lookups.
-    if !planner.store.supports_typed_degree() {
+    let store: &dyn GraphStore = planner.store.as_ref();
+    // Lu à la planification : seulement si l'exécution lira le même graphe.
+    if !store.supports_typed_degree()
+        || !planner.lecture_precoce_permise()
+        || planner.session_context.base_registry.is_some()
+        || store.has_pending_writes()
+        || planner.viewing_epoch != store.current_epoch()
+    {
         return None;
     }
-
-    // T17i T3 : pass the store to the extractor so peer-label
-    // constraints can be gated on the `edge_target_labels` /
-    // `edge_source_labels` histograms.
-    let store_ref: &dyn obrain_core::graph::GraphStore =
-        planner.store.as_ref() as &dyn obrain_core::graph::GraphStore;
-    let pattern = extract_typed_degree_pattern(store_ref, limit)?;
-
-    // (2026-09-05) FIABILITÉ DES SIDECARS — une colonne de degrés typés
-    // périmée (CRC valide, compteurs faux) ferait rendre au top-K des
-    // résultats vides/faux en silence. On refuse le rewrite tant que le
-    // backend ne garantit pas la colonne du type demandé ; le chemin
-    // expand+count générique reste correct.
-    if !store_ref.typed_degree_reliable(&pattern.edge_type) {
+    let k = limit.count.try_value().ok()?;
+    let (groupe, etiquette, mut branches) = forme(limit)?;
+    // Un type s'écrit sans égard à la casse ; la colonne des degrés, elle, l'exige.
+    let connus = store.all_edge_types();
+    for branche in &mut branches {
+        let demandes = std::mem::take(&mut branche.types);
+        branche.types = (connus.iter())
+            .filter(|connu| demandes.iter().any(|t| t.eq_ignore_ascii_case(connu)))
+            .cloned()
+            .collect();
+        if !(branche.types.iter()).all(|t| store.typed_degree_reliable(t))
+            || branche.sens != Direction::Outgoing && !store.has_backward_adjacency()
+        {
+            return None;
+        }
+    }
+    let candidats = store.nodes_by_label(etiquette);
+    if k == 0 || candidats.len() <= k {
         return None;
     }
-
-    // Build the physical pipeline.
-    let store = planner.store.clone() as std::sync::Arc<dyn obrain_core::graph::GraphStore>;
-    let (operator, output_columns) = build_replacement(&pattern, store);
-
+    let retenus = compter(store, planner.viewing_epoch, &candidats, &branches, k)?;
     TYPED_DEGREE_REWRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    Some((operator, output_columns))
+    Some((groupe.to_string(), retenus))
 }
 
-/// Constructs the replacement operator tree :
-/// - For `Single` : `TypedDegreeTopK(direction)` → `Project(<prop>,
-///   <count_alias>)`.
-/// - For `Dual` : `TypedDegreeTopK(Separate)` → `Project(<prop>,
-///   <out_alias>, <in_alias>, <connections_alias>)`.
-fn build_replacement(
-    pattern: &TypedDegreePattern,
-    store: std::sync::Arc<dyn obrain_core::graph::GraphStore>,
-) -> (Box<dyn Operator>, Vec<String>) {
-    match &pattern.shape {
-        PatternShape::Single {
-            direction,
-            count_alias,
-        } => {
-            let scan = TypedDegreeTopKOperator::new(
-                store.clone(),
-                Some(pattern.label.clone()),
-                Some(pattern.edge_type.clone()),
-                *direction,
-                pattern.k,
-            );
-            // Projections : [<prop>, <count_alias>]
-            let projections = vec![
-                ProjectExpr::PropertyAccess {
-                    column: 0,
-                    property: pattern.prop_name.clone(),
-                },
-                ProjectExpr::Column(1),
-            ];
-            let output_types = vec![LogicalType::Any, LogicalType::Int64];
-            let project =
-                ProjectOperator::with_store(Box::new(scan), projections, output_types, store);
-            let cols = vec![
-                format!("{}_{}", pattern.prop_var, pattern.prop_name),
-                count_alias.clone(),
-            ];
-            (Box::new(project), cols)
+/// Les `k` premiers candidats par nombre de voisins, à égalité dans l'ordre du balayage.
+fn compter(
+    store: &dyn GraphStore,
+    epoque: EpochId,
+    candidats: &[NodeId],
+    branches: &[Branche<'_>],
+    k: usize,
+) -> Option<Vec<NodeId>> {
+    let majorant = |noeud: NodeId| -> usize {
+        let degre = |b: &Branche<'_>, t: &String| match b.sens {
+            Direction::Outgoing => store.out_degree_by_type(noeud, Some(t)),
+            _ => store.in_degree_by_type(noeud, Some(t)),
+        };
+        (branches.iter())
+            .flat_map(|b| b.types.iter().map(move |t| degre(b, t)))
+            .sum()
+    };
+    // Le rang d'un nœud : son compte, puis sa place dans le balayage.
+    let majorants: Vec<(usize, Reverse<NodeId>)> = (candidats.iter())
+        .map(|n| (majorant(*n), Reverse(*n)))
+        .collect();
+    // Au-delà, autant tout compter : c'est ce que fait le plan ordinaire.
+    let mut budget = majorants.iter().map(|(m, _)| m).sum::<usize>() / 2;
+    let mut restants = BinaryHeap::from(majorants);
+    let mut retenus = BinaryHeap::with_capacity(k + 1);
+    while let Some((majorant, noeud)) = restants.pop() {
+        let dernier: Option<&Reverse<(usize, Reverse<NodeId>)>> = retenus.peek();
+        if retenus.len() == k && dernier.is_some_and(|d| (majorant, noeud) < d.0) {
+            break;
         }
-        PatternShape::Dual {
-            out_alias,
-            in_alias,
-            connections_alias,
-        } => {
-            let scan = TypedDegreeTopKOperator::new(
-                store.clone(),
-                Some(pattern.label.clone()),
-                Some(pattern.edge_type.clone()),
-                TypedDegreeDirection::Separate,
-                pattern.k,
-            );
-            // Separate outputs [Node, Int64 out, Int64 in].
-            // Projections : [<prop>, <out>, <in>, <out+in> AS connections]
-            let mut var_cols = std::collections::HashMap::new();
-            var_cols.insert(out_alias.clone(), 1usize);
-            var_cols.insert(in_alias.clone(), 2usize);
-            let add_expr = FilterExpression::Binary {
-                left: Box::new(FilterExpression::Variable(out_alias.clone())),
-                op: BinaryFilterOp::Add,
-                right: Box::new(FilterExpression::Variable(in_alias.clone())),
-            };
-            let projections = vec![
-                ProjectExpr::PropertyAccess {
-                    column: 0,
-                    property: pattern.prop_name.clone(),
-                },
-                ProjectExpr::Column(1),
-                ProjectExpr::Column(2),
-                ProjectExpr::Expression {
-                    expr: add_expr,
-                    variable_columns: var_cols,
-                },
-            ];
-            let output_types = vec![
-                LogicalType::Any,
-                LogicalType::Int64,
-                LogicalType::Int64,
-                LogicalType::Int64,
-            ];
-            let project =
-                ProjectOperator::with_store(Box::new(scan), projections, output_types, store);
-            let cols = vec![
-                format!("{}_{}", pattern.prop_var, pattern.prop_name),
-                out_alias.clone(),
-                in_alias.clone(),
-                connections_alias.clone(),
-            ];
-            (Box::new(project), cols)
+        budget = budget.checked_sub(majorant)?;
+        let compte = match majorant {
+            0 => 0,
+            _ => (branches.iter())
+                .map(|b| voisins_distincts(store, epoque, noeud.0, b))
+                .sum(),
+        };
+        retenus.push(Reverse((compte, noeud)));
+        if retenus.len() > k {
+            retenus.pop();
         }
+    }
+    // Rendus comme un balayage les donne : le tri qui suit départage les ex æquo par l'arrivée.
+    let mut ids: Vec<NodeId> = (retenus.into_iter()).map(|Reverse((_, n))| n.0).collect();
+    ids.sort_unstable();
+    Some(ids)
+}
+
+/// Ce que `count(DISTINCT voisin)` vaut pour ce nœud.
+fn voisins_distincts(
+    store: &dyn GraphStore,
+    epoque: EpochId,
+    noeud: NodeId,
+    branche: &Branche<'_>,
+) -> usize {
+    let mut voisins: Vec<NodeId> = (store.edges_from(noeud, branche.sens).into_iter())
+        .filter(|(voisin, relation)| {
+            (store.edge_type(*relation)).is_some_and(|t| branche.types.iter().any(|b| *b == *t))
+                && store.is_edge_visible_at_epoch(*relation, epoque)
+                && store.is_node_visible_at_epoch(*voisin, epoque)
+        })
+        .map(|(voisin, _)| voisin)
+        .collect();
+    voisins.sort_unstable();
+    voisins.dedup();
+    if let Some(etiquette) = branche.etiquette {
+        voisins.retain(|v| store.node_has_label(*v, etiquette) == Some(true));
+    }
+    voisins.len()
+}
+
+/// `Limit → Sort → Return → Aggregate → LeftJoin… → NodeScan` : la variable groupée, son
+/// étiquette, et les branches que la clé de tri additionne.
+fn forme(limit: &LimitOp) -> Option<(&str, &str, Vec<Branche<'_>>)> {
+    let LogicalOperator::Sort(tri) = limit.input.as_ref() else {
+        return None;
+    };
+    let ([cle], LogicalOperator::Return(ret)) = (tri.keys.as_slice(), tri.input.as_ref()) else {
+        return None;
+    };
+    let LogicalOperator::Aggregate(agregat) = ret.input.as_ref() else {
+        return None;
+    };
+    let [LogicalExpression::Variable(groupe)] = agregat.group_by.as_slice() else {
+        return None;
+    };
+    if cle.order != SortOrder::Descending || ret.distinct || agregat.having.is_some() {
+        return None;
+    }
+    let mut branches: Vec<Branche<'_>> = Vec::new();
+    let mut entree = agregat.input.as_ref();
+    while let LogicalOperator::LeftJoin(jointure) = entree {
+        let branche = branche(&jointure.right, groupe)?;
+        // Un nom repris d'une branche à l'autre les lierait.
+        let noms = |b: &Branche<'_>| [Some(b.voisin.to_string()), b.relation.map(String::from)];
+        let siens = noms(&branche);
+        if jointure.condition.is_some()
+            || (branches.iter().flat_map(noms).flatten()).any(|n| siens.contains(&Some(n)))
+        {
+            return None;
+        }
+        branches.push(branche);
+        entree = &jointure.left;
+    }
+    let LogicalOperator::NodeScan(scan) = entree else {
+        return None;
+    };
+    if scan.variable != *groupe || scan.input.is_some() {
+        return None;
+    }
+    let additionnes = voisins_de_la_cle(&cle.expression, ret, agregat)?;
+    let nombre = branches.len();
+    branches.retain(|b| additionnes.contains(&b.voisin));
+    (nombre > 0 && branches.len() == additionnes.len()).then_some((
+        groupe.as_str(),
+        scan.label.as_deref()?,
+        branches,
+    ))
+}
+
+/// La colonne triée est-elle `count(DISTINCT x)`, ou la somme de deux ? Les variables comptées.
+fn voisins_de_la_cle<'a>(
+    cle: &LogicalExpression,
+    ret: &'a ReturnOp,
+    agregat: &'a AggregateOp,
+) -> Option<Vec<&'a str>> {
+    let LogicalExpression::Variable(triee) = cle else {
+        return None;
+    };
+    // `RETURN f.i AS n, n AS m ORDER BY n` trie par `f.i`.
+    let mut rendues = ret.items.iter().filter(|item| {
+        let nom = item.alias.as_ref().or(match &item.expression {
+            LogicalExpression::Variable(v) => Some(v),
+            _ => None,
+        });
+        nom == Some(triee)
+    });
+    let (rendue, None) = (rendues.next()?, rendues.next()) else {
+        return None;
+    };
+    let comptee = |expression: &LogicalExpression| {
+        let LogicalExpression::Variable(alias) = expression else {
+            return None;
+        };
+        let mut du_nom = (agregat.aggregates.iter()).filter(|a| a.alias.as_ref() == Some(alias));
+        let (compte, None) = (du_nom.next()?, du_nom.next()) else {
+            return None;
+        };
+        match &compte.expression {
+            Some(LogicalExpression::Variable(v))
+                if compte.distinct && compte.function == LogicalAggregateFunction::CountNonNull =>
+            {
+                Some(v.as_str())
+            }
+            _ => None,
+        }
+    };
+    match &rendue.expression {
+        LogicalExpression::Binary {
+            left,
+            op: BinaryOp::Add,
+            right,
+        } => {
+            let (a, b) = (comptee(left)?, comptee(right)?);
+            (a != b).then(|| vec![a, b])
+        }
+        seule => Some(vec![comptee(seule)?]),
+    }
+}
+
+/// `(groupe)-[:T]->(voisin)` ou l'inverse, une seule relation, le voisin sous une étiquette ou
+/// aucune : rien d'autre ne restreint ce qui est compté.
+fn branche<'a>(optionnel: &'a LogicalOperator, groupe: &str) -> Option<Branche<'a>> {
+    let (filtree, motif) = match optionnel {
+        LogicalOperator::Filter(filtre) => {
+            (Some(a_l_etiquette(&filtre.predicate)?), &*filtre.input)
+        }
+        motif => (None, motif),
+    };
+    let LogicalOperator::Expand(expand) = motif else {
+        return None;
+    };
+    let LogicalOperator::NodeScan(scan) = expand.input.as_ref() else {
+        return None;
+    };
+    let sortante = expand.from_variable == groupe;
+    let voisin = if sortante {
+        &expand.to_variable
+    } else {
+        &expand.from_variable
+    };
+    let sens = match (expand.direction, sortante) {
+        (ExpandDirection::Outgoing, true) | (ExpandDirection::Incoming, false) => {
+            Direction::Outgoing
+        }
+        (ExpandDirection::Incoming, true) | (ExpandDirection::Outgoing, false) => {
+            Direction::Incoming
+        }
+        (ExpandDirection::Both, _) => return None,
+    };
+    let depart = scan.label.as_deref();
+    if !(sortante || expand.to_variable == groupe)
+        || voisin == groupe
+        || scan.variable != expand.from_variable
+        || scan.input.is_some()
+        || !expand.une_seule_relation()
+        || expand.path_alias.is_some()
+        || expand.edge_types.is_empty()
+        || depart.is_some() && (sortante || filtree.is_some())
+        || filtree.is_some_and(|(variable, _)| variable != voisin)
+    {
+        return None;
+    }
+    Some(Branche {
+        voisin,
+        relation: expand.edge_variable.as_deref(),
+        sens,
+        types: expand.edge_types.clone(),
+        etiquette: depart.or(filtree.map(|(_, etiquette)| etiquette)),
+    })
+}
+
+/// `hasLabel(variable, 'Etiquette')`, et rien d'autre.
+fn a_l_etiquette(predicat: &LogicalExpression) -> Option<(&str, &str)> {
+    let LogicalExpression::FunctionCall { name, args, .. } = predicat else {
+        return None;
+    };
+    match args.as_slice() {
+        [
+            LogicalExpression::Variable(variable),
+            LogicalExpression::Literal(obrain_common::types::Value::String(etiquette)),
+        ] if name.eq_ignore_ascii_case("hasLabel") => Some((variable, etiquette)),
+        _ => None,
     }
 }

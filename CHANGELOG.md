@@ -6,6 +6,21 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### « Les k nœuds les plus reliés » rend le bon compte (#679)
+
+- **Corrigé, résultats faux** : `OPTIONAL MATCH … WITH f, count(DISTINCT x) AS n RETURN …
+  ORDER BY n DESC LIMIT k` comptait les relations, non les voisins distincts ; se trompait
+  d'étiquette après un arrêt brutal ou un changement d'étiquette ; ignorait la longueur
+  d'un chemin ; et rendait ses propres colonnes, sans l'ordre, les alias ni les expressions
+  de `RETURN`.
+- **Performance** : le raccourci sert désormais quelle que soit l'étiquette du voisin. Sur
+  50 000 fichiers et 300 000 relations dont quelques-unes partent d'ailleurs, une branche
+  étiquetée passe de 518 à 12 ms, deux branches de 2 515 à 23 ms.
+- **Performance** : un second `OPTIONAL MATCH` part lui aussi des lignes, quand elles sont
+  peu nombreuses. Dix nœuds, deux branches, sur le même graphe : de 406 à 0,5 ms.
+- **API** : `TypedDegreeTopKOperator` et `TypedDegreeDirection` sont retirés
+  d'`obrain-core`.
+
 ### Une coupure de courant ne perd plus ce qui a été validé (#674)
 
 - **Corrigé, perte de données** : une propriété de 256 octets ou moins n'était pas dans le
