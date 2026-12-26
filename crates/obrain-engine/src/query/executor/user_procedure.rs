@@ -118,6 +118,9 @@ impl UserProcedureOperator {
             OperatorError::Execution(format!("Failed to translate procedure body: {e}"))
         })?;
 
+        // Le corps est une instruction : ses contraintes se jugent quand il finit.
+        let suspectes = Arc::new(crate::catalog::Suspectes::default());
+
         // Plan physical operators
         let planner = if let Some(ref tx_mgr) = self.transaction_manager {
             let mut p = Planner::with_context(
@@ -127,13 +130,13 @@ impl UserProcedureOperator {
                 self.viewing_epoch,
             );
             if let Some(ref cat) = self.catalog {
-                p = p.avec_catalogue(Arc::clone(cat));
+                p = p.avec_catalogue(Arc::clone(cat), Arc::clone(&suspectes));
             }
             p
         } else {
             let mut p = Planner::new(Arc::clone(&self.store));
             if let Some(ref cat) = self.catalog {
-                p = p.avec_catalogue(Arc::clone(cat));
+                p = p.avec_catalogue(Arc::clone(cat), Arc::clone(&suspectes));
             }
             p
         }
@@ -151,6 +154,7 @@ impl UserProcedureOperator {
         let result: QueryResult = executor
             .execute(root_op.as_mut())
             .map_err(|e| erreur_de_corps(&e, format!("Procedure execution failed: {e}")))?;
+        suspectes.juger()?;
 
         // Map result columns to expected return columns, handling YIELD filtering
         let column_indices = if let Some(ref yields) = self.yield_columns {
