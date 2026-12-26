@@ -139,32 +139,17 @@ use crate::blob_column_registry::{
 /// Les ENGRAMS n'utilisent PAS ce mécanisme : leur espace est u16 (65 535 ids),
 /// un batching de K=256 l'épuiserait en ~256 batches — ils restent à K=1.
 const TAILLE_BLOC_ALLOCATION: u64 = 256;
-/// ── LES KINDS QU'UN RESYNCHRONISEUR A LE DROIT DE RECONNAITRE ──────────────
+/// Une nature de trame qu'un balayage resynchronisant reconnaît.
 ///
-/// Le balayage octet-par-octet des deux fusions WAL (`merge_wal_inline_props`,
-/// `merge_wal_external_edges`) avance d'une TRAME ENTIERE sur un kind connu, et
-/// d'UN OCTET sur du bruit. Une liste INCOMPLETE ne fait donc pas « ignorer »
-/// les frames manquantes : elle les prend pour du bruit, resynchronise au petit
-/// bonheur DANS leur corps, et saute un nombre de frames arbitraire — donc des
-/// donnees, en silence.
-///
-/// Defaut MESURE (2026-10-06, axe APPEND) : `merge_wal_external_edges` avait sa
-/// PROPRE liste, privee de 0x04/0x05 (NodeInsertV3/NodeUpdateV3, les trames
-/// ecrites des qu'un tenant est porte) et de 0x54/0x55 (repermutations V2). Le
-/// test `extedges_recovery::les_aretes_externes_survivent_au_kill_sans_flush`
-/// ne retrouvait que 2 aretes sur 3, et `le_filigrane_d_ids_est_restaure_au_rejeu`
-/// reallouait un id d'arete externe — un ecrasement silencieux. La liste est
-/// desormais UNIQUE et partagee : il n'y a plus deux verites.
-const VALID_KINDS: &[u8] = &[
-    // (jalon 2) 0x04/0x05 = NodeInsertV3/NodeUpdateV3 (trames tenant).
-    0x01, 0x02, 0x03, 0x04, 0x05, 0x10, 0x11, 0x12, 0x13, 0x14, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25,
-    0x26, 0x27, 0x29, 0x2A, 0x2B, 0x30, 0x31, 0x32, 0x33, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46,
-    0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x60, 0x61, 0x62, 0x70, 0x71,
-    // (obrain#164) 0x59 TxProprieteAvant porte une valeur d'avant, longue
-    // parfois : reconnue, la trame est sautée ENTIÈRE au lieu d'être
-    // résynchronisée dans son corps. 0x5A TxAnnulee, son pendant.
-    0x59, 0x5A, 0xF0, 0xFE, 0xFF,
-];
+/// Le balayage des deux fusions WAL (`merge_wal_inline_props`,
+/// `merge_wal_external_edges`) avance d'une trame entière sur une nature connue,
+/// et d'un octet sur du bruit. Une trame valide prise pour du bruit se fait lire
+/// dans son corps : le balayage y perd les suivantes (mesuré le 2026-10-06 : une
+/// arête externe sur trois), ou des dizaines de secondes. C'est arrivé à deux
+/// listes tenues à la main : il n'y en a plus, la table des opcodes répond.
+fn nature_connue(kind: u8) -> bool {
+    crate::wal::WalKind::from_u8(kind).is_some()
+}
 
 /// Borne de plausibilité d'une trame pour les scans RÉSYNCHRONISANTS du WAL
 /// (`merge_wal_inline_props`, `merge_wal_external_edges`) : au-delà, la
@@ -542,13 +527,15 @@ fn noms_partages_indexes(
 /// `persist_dict`, quand les données étaient écrites.
 fn amorcer_registres_partages(
     r: &crate::registres_partages::RegistresPartages,
-    snapshot: &crate::dict::DictSnapshot,
+    etiquettes: &[String],
+    types: &[String],
+    cles: &[String],
 ) -> SubstrateResult<()> {
     use crate::registres_partages::Espace;
     for (espace, noms) in [
-        (Espace::Labels, &snapshot.labels),
-        (Espace::Types, &snapshot.edge_types),
-        (Espace::Cles, &snapshot.prop_keys),
+        (Espace::Labels, etiquettes),
+        (Espace::Types, types),
+        (Espace::Cles, cles),
     ] {
         for (indice, nom) in noms.iter().enumerate() {
             r.publier(espace, indice as u32, nom)?;
@@ -4894,6 +4881,8 @@ impl SubstrateStore {
                 )?;
             }
         }
+        self.journaliser_pages(&mut pz)?;
+        drop(pz);
         Ok(TransformationPrete {
             incarnation: self.incarnation,
             cible,
@@ -4923,11 +4912,10 @@ impl SubstrateStore {
     /// GARANTIE WAL / DURABILITÉ (identifiée, pas une preuve de fsync) : la
     /// bascule de tête passe par `update_node_first_prop_off`, qui journalise
     /// `NodePropHeadUpdate` (WAL d'abord, mmap ensuite) — le POINTEUR de tête
-    /// survit au rejeu. Le CONTENU des pages privées, lui, est en mmap
-    /// (PropsZone) et n'est durable qu'au flush/checkpoint/close : une perte
-    /// électrique entre la publication et le flush peut laisser la tête pointer
-    /// vers un contenu non encore persisté. Même contrat que `set_node_property`
-    /// v2 — la publication n'est pas un acquittement de durabilité.
+    /// survit au rejeu. Le CONTENU des pages privées y est depuis leur
+    /// préparation (`PropsEcrites`, obrain#674). Même contrat que
+    /// `set_node_property` v2 : rien n'est durable avant le `fsync` d'un commit,
+    /// la publication n'est pas un acquittement de durabilité.
     pub fn publier_si_precondition_intacte(
         &self,
         prep: TransformationPrete,
@@ -5031,6 +5019,7 @@ impl SubstrateStore {
         if tete_courante != prep.tete_origine {
             let mut pz = pz_lock.write();
             pz.rattacher_page_privee(prep.point_attache, tete_courante)?;
+            self.journaliser_pages(&mut pz)?;
         }
         // Publication : bascule de tête (WAL NodePropHeadUpdate puis mmap).
         self.writer
@@ -10659,6 +10648,17 @@ impl SubstrateStore {
         .map_err(|e| e.to_string())
     }
 
+    /// (obrain#674) Un nom relu du WAL entre aussitôt dans la table partagée : le rejeu d'une
+    /// valeur longue y cherche sa clé. Un refus se dit à la fin de l'ouverture, qui republie
+    /// tous les noms.
+    fn republier_un_nom(&self, espace: crate::registres_partages::Espace, indice: u16, nom: &str) {
+        if let Some(r) = &self.registres_partages
+            && let Err(e) = r.publier(espace, u32::from(indice), nom)
+        {
+            tracing::warn!(nom, error = %e, "nom relu du WAL refusé par la table partagée");
+        }
+    }
+
     /// Rejoue les proprietes scalaires inline du WAL dans les sidecars
     /// DashMap, APRES l hydratation depuis le snapshot substrate.props.
     ///
@@ -10690,6 +10690,7 @@ impl SubstrateStore {
     /// flush, même repli que `replay_from` — car les records antérieurs sont
     /// déjà comptés par l'instantané.
     fn merge_wal_inline_props(&self, debut_fenetre: u64) -> bool {
+        use crate::registres_partages::Espace;
         // REGLE D AUTORITE (meme condition que l hydratation du snapshot,
         // cf. v2_has_pages plus bas dans load_properties) : quand la zone
         // props v2 a des pages, ELLE fait autorite et les sidecars DashMap
@@ -10775,15 +10776,9 @@ impl SubstrateStore {
         } else {
             0
         };
-        // (la liste des kinds vraisemblables est UNIQUE : `VALID_KINDS`, module)
         let (mut set, mut removed, mut edge_set, mut skipped_bytes) = (0u64, 0u64, 0u64, 0u64);
         // (2026-09-09, P1 ouverture rapide) Vrai dès qu'un record STRUCTUREL
         // est vu — voir la doc de la fonction pour la liste et la raison.
-        // NB : les kinds 0x54/0x55 (HilbertRepermuteV2 / CompactCommunityV2)
-        // ont été ajoutés à VALID_KINDS pour que ces trames soient DÉCODÉES
-        // ici (elles l'étaient ignorées octet par octet) — sans quoi une
-        // fenêtre contenant uniquement une compaction V2 échapperait à la
-        // détection et la vérification des compteurs serait sautée à tort.
         let mut structurel = false;
         // (obrain#120) Rejeu des colonnes blob : écrivain exclusif, ou LECTEUR
         // (voir les bras `BlobColumnWrite` / `BlobColumnClear`). Un lecteur
@@ -10816,7 +10811,7 @@ impl SubstrateStore {
             let kind = data[off + 4];
             let ln = u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
                 as usize;
-            let plausible = VALID_KINDS.contains(&kind)
+            let plausible = nature_connue(kind)
                 && data[off + 6] == 0
                 && data[off + 7] == 0
                 && off + 28 + ln <= data.len()
@@ -11019,12 +11014,15 @@ impl SubstrateStore {
                 // eux, les bitsets rejoues referencent des bits sans nom.
                 WalPayload::LabelIntern { label_id, ref name } => {
                     self.labels.write().rejouer_intern(label_id, name);
+                    self.republier_un_nom(Espace::Labels, label_id, name);
                 }
                 WalPayload::KeyIntern { key_id, ref name } => {
                     self.prop_keys.write().rejouer_intern(key_id, name);
+                    self.republier_un_nom(Espace::Cles, key_id, name);
                 }
                 WalPayload::EdgeTypeIntern { type_id, ref name } => {
                     self.edge_types.write().rejouer_intern(type_id, name);
+                    self.republier_un_nom(Espace::Types, type_id, name);
                 }
                 _ => {}
             }
@@ -11208,7 +11206,7 @@ impl SubstrateStore {
             // pour du BRUIT, la resynchronisation repartait dans leur corps, et
             // des aretes externes n'etaient jamais rejouees (mesure : 2 sur 3,
             // `extedges_recovery`). Une seule verite, donc.
-            let known = VALID_KINDS.contains(&kind);
+            let known = nature_connue(kind);
             let plausible = known
                 && data[off + 6] == 0
                 && data[off + 7] == 0
@@ -11711,6 +11709,7 @@ impl SubstrateStore {
         // l'ouverture en LECTURE SEULE — un lecteur qui créerait la table la
         // créerait VIDE, et un pair en écriture prendrait ce fichier vide pour la
         // vérité, donc réinternerait des noms déjà internés à d'autres indices.
+        let mut noms_a_refaire = false;
         let registres_partages = {
             let g = substrate.lock();
             if g.is_memory() || !partage {
@@ -11719,7 +11718,21 @@ impl SubstrateStore {
                 let r = crate::registres_partages::RegistresPartages::ouvrir(g.path())?;
                 // Amorçage AVANT publication du store : le dictionnaire de CE
                 // processus (donc ce que le disque porte déjà) entre dans la table.
-                amorcer_registres_partages(&r, &snapshot)?;
+                let amorcee = amorcer_registres_partages(
+                    &r,
+                    &snapshot.labels,
+                    &snapshot.edge_types,
+                    &snapshot.prop_keys,
+                );
+                match amorcee {
+                    // (obrain#674) Seul sur la base, une table qui contredit le dictionnaire
+                    // vient d'une coupure de courant : elle se refait après le rejeu.
+                    Err(e) if !writer.wal().un_autre_a_rejoue() => {
+                        tracing::warn!(error = %e, "table des noms à refaire");
+                        noms_a_refaire = true;
+                    }
+                    autre => autre?,
+                }
                 Some(r)
             }
         };
@@ -12106,6 +12119,22 @@ impl SubstrateStore {
                 verrou_rejeu =
                     Some(crate::file::verrou_rejeu_bloquant(&racine).map_err(SubstrateError::Io)?);
             }
+            // (obrain#674) La table partagée des noms n'est pas synchronisée : une coupure de
+            // courant en laisse n'importe quel mélange. Le premier à rejouer la refait depuis le
+            // dictionnaire, puis le rejeu y ajoute les noms du WAL. Sous le verrou : qui n'a pas
+            // rejoué attend, ce nettoyage ne prend rien à personne.
+            if let Some(r) = &store.registres_partages
+                && (taille_wal > debut || noms_a_refaire)
+                && !store.writer.wal().un_autre_a_rejoue()
+            {
+                r.initialiser();
+                amorcer_registres_partages(
+                    r,
+                    &snapshot.labels,
+                    &snapshot.edge_types,
+                    &snapshot.prop_keys,
+                )?;
+            }
             let rejeu = match store.writer.suivi() {
                 // Lecteur : le rejeu dit aussi où le suivi du WAL reprend.
                 // Sous un écrivain vivant, les zones sont déjà la vérité.
@@ -12130,6 +12159,20 @@ impl SubstrateStore {
             match rejeu {
                 Ok(st) => {
                     remaps_au_rejeu = st.remaps_appliques;
+                    // (obrain#674) Le rejeu a pu allonger la zone au-delà de ce que son
+                    // ouverture a vu, et la borne d'allocation partagée ne la connaît pas :
+                    // sans ces deux relèves, la page suivante écraserait une page reposée.
+                    if let Some(pz) = &store.props_zone
+                        && st.pages_de_proprietes + st.pages_de_tas > 0
+                    {
+                        let mut relue = PropsZone::open(&guard)?;
+                        if let Some(borne) = &store.borne_allocation {
+                            borne.publier_filigrane_pages_props(st.pages_de_proprietes);
+                            borne.publier_filigrane_pages_tas(st.pages_de_tas);
+                            relue.brancher_borne(Arc::clone(borne), ecriture_partagee);
+                        }
+                        *pz.write() = relue;
+                    }
                     if st.applied > 0 || st.decode_errors > 0 {
                         tracing::info!(
                             appliques = st.applied,
@@ -12186,6 +12229,13 @@ impl SubstrateStore {
                 Err(e) => tracing::warn!(error = %e,
                     "rejeu WAL impossible a l'ouverture — la base reste utilisable sur son dernier checkpoint"),
             }
+        }
+
+        if !lecture_seule
+            && !store.substrate.lock().is_memory()
+            && let Some(pz) = &store.props_zone
+        {
+            pz.write().suivre_les_ecrits();
         }
 
         // Rechargement des graphes nommes depuis `graphs/`. Le repertoire
@@ -12555,6 +12605,14 @@ impl SubstrateStore {
         // Le booléen n'est plus lu : la vérification pleine est systématique
         // (voir plus bas). L'appel reste indispensable pour ses effets.
         let _fenetre_structurelle = store.merge_wal_inline_props(snapshot.wal_offset_at_flush);
+        if let Some(r) = &store.registres_partages {
+            amorcer_registres_partages(
+                r,
+                &store.labels.read().names(),
+                &store.edge_types.read().names(),
+                &store.prop_keys.read().names(),
+            )?;
+        }
 
         // Aretes inter-bases (V1) : snapshot sidecar puis fenetre WAL,
         // meme sequence que les proprietes inline. Jamais fatal.
@@ -16352,7 +16410,14 @@ impl SubstrateStore {
             let pv = encode_value(&mut pz, value)?;
             let entry =
                 PropertyEntry::new_stamped(prop_key_id, pv, self.writer_id, estampille.pack());
-            pz.append_entree_sur_chainee(slot, crate::page::OwnerKind::Node, tete_brute, &entry)?
+            let tete = pz.append_entree_sur_chainee(
+                slot,
+                crate::page::OwnerKind::Node,
+                tete_brute,
+                &entry,
+            )?;
+            self.journaliser_pages(&mut pz)?;
+            tete
         };
         let nouvelle_tete_u48 = crate::record::U48::from_u64(nouvelle_tete);
         if nouvelle_tete_u48 != node_rec.first_prop_off {
@@ -16865,7 +16930,14 @@ impl SubstrateStore {
             let mut pz = pz_lock.write();
             let entry =
                 PropertyEntry::tombstone_stamped(prop_key_id, self.writer_id, estampille.pack());
-            pz.append_entree_sur_chainee(slot, crate::page::OwnerKind::Node, tete_brute, &entry)?
+            let tete = pz.append_entree_sur_chainee(
+                slot,
+                crate::page::OwnerKind::Node,
+                tete_brute,
+                &entry,
+            )?;
+            self.journaliser_pages(&mut pz)?;
+            tete
         };
         let nouvelle_tete_u48 = crate::record::U48::from_u64(nouvelle_tete);
         if nouvelle_tete_u48 != node_rec.first_prop_off {
@@ -17393,7 +17465,14 @@ impl SubstrateStore {
             let pv = encode_value(&mut pz, value)?;
             let entry =
                 PropertyEntry::new_stamped(prop_key_id, pv, self.writer_id, estampille.pack());
-            pz.append_entree_sur_chainee(slot, crate::page::OwnerKind::Edge, tete_brute, &entry)?
+            let tete = pz.append_entree_sur_chainee(
+                slot,
+                crate::page::OwnerKind::Edge,
+                tete_brute,
+                &entry,
+            )?;
+            self.journaliser_pages(&mut pz)?;
+            tete
         };
         let nouvelle_tete_u48 = crate::record::U48::from_u64(nouvelle_tete);
         if nouvelle_tete_u48 != edge_rec.first_prop_off {
@@ -17442,7 +17521,14 @@ impl SubstrateStore {
             let mut pz = pz_lock.write();
             let entry =
                 PropertyEntry::tombstone_stamped(prop_key_id, self.writer_id, estampille.pack());
-            pz.append_entree_sur_chainee(slot, crate::page::OwnerKind::Edge, tete_brute, &entry)?
+            let tete = pz.append_entree_sur_chainee(
+                slot,
+                crate::page::OwnerKind::Edge,
+                tete_brute,
+                &entry,
+            )?;
+            self.journaliser_pages(&mut pz)?;
+            tete
         };
         let nouvelle_tete_u48 = crate::record::U48::from_u64(nouvelle_tete);
         if nouvelle_tete_u48 != edge_rec.first_prop_off {
@@ -17953,6 +18039,9 @@ impl SubstrateStore {
         for (slot, head) in tetes {
             total += pz.rafraichir_owners_de_chainee_brute(head, slot, old_to_new)? as u64;
         }
+        // Hors du WAL : `repermuter_par_hilbert` vide la fenêtre de rejeu avant, synchronise
+        // après, et le rejeu d'une repermutation refait ce rafraîchissement.
+        let _ = pz.prendre_ecrits();
         Ok(total)
     }
 
@@ -18209,6 +18298,18 @@ impl SubstrateStore {
         })
     }
 
+    /// (obrain#674) Porte au WAL ce que l'écriture vient de changer dans les pages de
+    /// propriétés. À appeler sous le verrou qui les a écrites : voir
+    /// [`PropsZone::prendre_ecrits`].
+    fn journaliser_pages(&self, pz: &mut PropsZone) -> SubstrateResult<()> {
+        match pz.prendre_ecrits() {
+            Some(octets) => self
+                .writer
+                .append_payload(crate::wal::WalPayload::PropsEcrites { octets }),
+            None => Ok(()),
+        }
+    }
+
     /// (obrain#181) Construit EN LOT les carriers packés des entités que
     /// [`Self::taille_en_slot_lot`] fait tenir dans un slot : unité 0 =
     /// `CarrierControl`, unités 1..=7 = un `SlotPage` par entité. Rend
@@ -18273,6 +18374,9 @@ impl SubstrateStore {
             slots.push((slot, unite));
         }
         pz.clore_tas_en_lot(&mut tas)?;
+        // La queue du tas est la seule page que le lot réécrit en place : sans sa trame, le
+        // rejeu d'une écriture antérieure la remettrait dans son état d'avant le lot.
+        self.journaliser_pages(&mut pz)?;
         // 2. Réserver EXACTEMENT les carriers qui seront écrits.
         let n = u32::try_from(slots.len().div_ceil(SLOTS_UTILISABLES_PAR_CARRIER))
             .map_err(|_| SubstrateError::Internal("carriers en lot : trop de carriers".into()))?;
@@ -18862,6 +18966,7 @@ impl SubstrateStore {
                     }
                 }
                 pz.clore_tas_en_lot(&mut tas)?;
+                self.journaliser_pages(&mut pz)?;
                 pz.vider_pages(&mut tampon)?;
             }
             (tetes, differees, ecrites)
@@ -23720,10 +23825,14 @@ impl SubstrateStore {
 
         // (4) update src's first_edge_off — c'est la PUBLICATION : à partir
         //     d'ici un lecteur peut atteindre le slot, et il est complet.
-        src_rec.first_edge_off = Self::edge_slot_to_offset(edge_id);
-        self.writer
-            .update_node(src.0 as u32, src_rec)
-            .expect("update_node (splice src head) failed");
+        let tete = Self::edge_slot_to_offset(edge_id);
+        let pose = self.writer.poser_tete_sortante(src.0 as u32, tete);
+        if !pose.expect("poser_tete_sortante (splice src head) failed") {
+            src_rec.first_edge_off = tete;
+            self.writer
+                .update_node(src.0 as u32, src_rec)
+                .expect("update_node (splice src head) failed");
+        }
 
         // (5) update incoming_heads (in-memory) — publication côté entrant,
         //     après l'écriture du slot pour la même raison.
