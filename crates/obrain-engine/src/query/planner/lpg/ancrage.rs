@@ -1003,14 +1003,21 @@ impl super::Planner {
         }
     }
 
-    /// Les relations de ces types que porte en moyenne un nœud de cette étiquette, si tous leurs
-    /// départs l'ont. Un projet qui contient tout en a beaucoup ; un fichier, peu.
+    /// Les relations de ces types que porte en moyenne un nœud de cette étiquette. S'ils sont
+    /// peu, elles se comptent ; sinon, comme si tous leurs départs l'avaient. Un projet qui
+    /// contient tout en a beaucoup ; un fichier, peu.
     pub(super) fn degre_moyen(
         &self,
         label: Option<&str>,
         sens: ExpandDirection,
         types: &[String],
     ) -> u128 {
+        if let Some(label) = label
+            && self.lignes_du_scan(Some(label)) <= PEU
+            && let Some(compte) = self.degre_compte(label, sens, types)
+        {
+            return compte;
+        }
         let relations = if types.is_empty() {
             self.store.edge_count_hint(None)
         } else {
@@ -1022,6 +1029,37 @@ impl super::Planner {
         relations.map_or(DEGRE_ATTENDU, |relations: usize| {
             (relations as u128 * bouts).div_ceil(self.lignes_du_scan(label))
         })
+    }
+
+    /// Le degré moyen des quelques nœuds de cette étiquette, lu dans la colonne des degrés.
+    fn degre_compte(&self, label: &str, sens: ExpandDirection, types: &[String]) -> Option<u128> {
+        let store = &self.store;
+        let connus = store.all_edge_types();
+        let types: Vec<&String> = (connus.iter())
+            .filter(|connu| types.iter().any(|t| t.eq_ignore_ascii_case(connu)))
+            .collect();
+        if types.is_empty()
+            || !store.supports_typed_degree()
+            || !types.iter().all(|t| store.typed_degree_reliable(t))
+        {
+            return None;
+        }
+        let noeuds = store.nodes_by_label(label);
+        let degre = |noeud: &NodeId| -> usize {
+            let sortant = |t: &&String| store.out_degree_by_type(*noeud, Some(t));
+            let entrant = |t: &&String| store.in_degree_by_type(*noeud, Some(t));
+            let (sortants, entrants) = match sens {
+                ExpandDirection::Outgoing => (true, false),
+                ExpandDirection::Incoming => (false, true),
+                ExpandDirection::Both => (true, true),
+            };
+            let lus = |oui: bool, un: &dyn Fn(&&String) -> usize| -> usize {
+                if oui { types.iter().map(un).sum() } else { 0 }
+            };
+            lus(sortants, &sortant) + lus(entrants, &entrant)
+        };
+        let total: usize = noeuds.iter().map(degre).sum();
+        Some((total as u128).div_ceil((noeuds.len() as u128).max(1)))
     }
 
     /// `motif`, parcouru depuis `depart`. `lies` : ceux de ses nœuds que la ligne porte déjà.
