@@ -228,6 +228,7 @@ fn checkpoint_sous_fence(
     if wal.octets_en_tampon() > 0 {
         wal.fsync()?;
     }
+    let balaye = wal.publie().map_or(0, |(_, fin)| fin);
     if let Some(decl) = crate::wal_io::plus_ancienne_declaration_en_vol(wal.path(), 0)? {
         tracing::warn!(
             tx = decl.tx,
@@ -242,6 +243,8 @@ fn checkpoint_sous_fence(
             tx: decl.tx,
         });
     }
+
+    crate::store::point_de_reprise("checkpoint:apres_balayage");
 
     // ---- (2) Build the new meta header and atomically write it. ------------
     let mut header = substrate.meta_header();
@@ -268,7 +271,7 @@ fn checkpoint_sous_fence(
     // de réservation qui n'a pas pu être fermée). Le méta écrit en (2) annonce
     // `last_wal_offset = 0` sur un WAL intact : c'est l'état d'un arrêt entre (2)
     // et (3), que le rejeu idempotent couvre déjà.
-    match wal.truncate() {
+    match wal.tronquer_depuis(balaye) {
         Ok(_) => {}
         Err(SubstrateError::TroncatureDifferee {
             taille,

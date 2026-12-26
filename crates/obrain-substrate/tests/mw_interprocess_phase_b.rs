@@ -1333,6 +1333,60 @@ fn t8d_un_ecrivain_ne_rejoue_rien_sous_un_ecrivain_vivant() {
     assert!(ecarts.is_empty(), "{ecarts:?}");
 }
 
+/// #648 : un checkpoint ne jette pas la transaction qu'un pair ouvre entre son balayage
+/// et sa troncature. Ses déclarations perdues, ses écritures passaient pour validées, et
+/// un `kill -9` les laissait dans la base.
+#[cfg(feature = "points-de-crash")]
+#[test]
+fn t8e_un_checkpoint_ne_jette_pas_une_transaction_qui_commence() {
+    use obrain_common::types::TransactionId;
+    if role().is_some() {
+        let s = SubstrateStore::open_shared_write(env_obligatoire("MWB_DIR"))
+            .expect("ouverture partagée du pair");
+        let refuse = matches!(
+            s.checkpoint(),
+            Err(obrain_substrate::SubstrateError::CheckpointDiffere { tx: 4242, .. })
+        );
+        annoncer(&format!("REFUSE {refuse}"));
+        return;
+    }
+    let td = tempfile::tempdir().expect("tempdir");
+    let dir = td.path().join("store");
+    creer_store(&dir);
+    let a = SubstrateStore::open_shared_write(&dir).expect("premier écrivain");
+    let n = a.create_node(&["MW"]);
+    a.set_node_property(n, "v", Value::Int64(1));
+    let (pause, reprise) = (td.path().join("pause"), td.path().join("reprise"));
+    let mut b = Enfant::lancer(
+        "t8e_un_checkpoint_ne_jette_pas_une_transaction_qui_commence",
+        &[
+            ("MWB_ROLE", "checkpointe".into()),
+            ("MWB_DIR", dir.display().to_string()),
+            (
+                "OBRAIN_SUBSTRATE_POINT_REPRISE",
+                format!(
+                    "checkpoint:apres_balayage:{}:{}",
+                    pause.display(),
+                    reprise.display()
+                ),
+            ),
+        ],
+    );
+    attendre_fichier(&pause, "la fin du balayage");
+    a.set_node_property_versioned(n, "v", Value::Int64(666), TransactionId::new(4242));
+    std::fs::write(&reprise, b"ok").expect("reprendre le checkpoint");
+    assert_eq!(b.attendre_ligne("REFUSE ").trim(), "true");
+    b.terminer();
+    let wal =
+        obrain_substrate::wal_io::plus_ancienne_declaration_en_vol(&dir.join("substrate.wal"), 0)
+            .expect("WAL lisible");
+    assert_eq!(wal.expect("la déclaration est là").tx, 4242);
+    drop(a);
+    // La transaction n'a jamais été validée.
+    let s = SubstrateStore::open(&dir).expect("réouverture exclusive");
+    assert_eq!(s.get_node_property(n, &"v".into()), Some(Value::Int64(1)));
+}
+
 // ===========================================================================
 // T8c — UN IMPORT EN LOT ET UN ÉCRIVAIN UNITAIRE EN MÊME TEMPS (MP-3, revue)
 // ===========================================================================
