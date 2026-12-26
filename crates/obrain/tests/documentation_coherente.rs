@@ -51,6 +51,10 @@ fn entre_accents(ligne: &str) -> impl Iterator<Item = &str> {
     ligne.split('`').skip(1).step_by(2)
 }
 
+fn est_du_rust(mot: &str) -> bool {
+    Path::new(mot).extension().is_some_and(|e| e == "rs")
+}
+
 /// `obrain-engine/tests/x.rs`, avec ou sans `crates/` devant, est un fichier du dépôt.
 #[test]
 fn les_fichiers_cites_existent() {
@@ -61,7 +65,7 @@ fn les_fichiers_cites_existent() {
         for mot in texte.lines().flat_map(entre_accents) {
             let mot = mot.strip_prefix("crates/").unwrap_or(mot);
             let est_un_fichier = mot.starts_with("obrain")
-                && mot.ends_with(".rs")
+                && est_du_rust(mot)
                 && ["/src/", "/tests/", "/benches/", "/examples/"]
                     .iter()
                     .any(|d| mot.contains(d))
@@ -125,7 +129,7 @@ fn les_deux_readme_citent_les_memes_verrous() {
     let verrous = |nom: &str| -> BTreeSet<String> {
         let texte = std::fs::read_to_string(depot().join(nom)).expect("README");
         (texte.lines().flat_map(entre_accents))
-            .filter(|mot| mot.ends_with(".rs") || mot.starts_with("https://github.com/obrain-db"))
+            .filter(|mot| est_du_rust(mot) || mot.starts_with("https://github.com/obrain-db"))
             .map(str::to_string)
             .collect()
     };
