@@ -544,6 +544,22 @@ fn amorcer_registres_partages(
     Ok(())
 }
 
+/// De quoi voir qu'un fichier remplacé par `rename` n'est plus celui qu'on a lu.
+fn etat_du_fichier(chemin: &Path) -> Option<(u64, Option<std::time::SystemTime>, u64)> {
+    let m = std::fs::metadata(chemin).ok()?;
+    #[cfg(unix)]
+    let place = std::os::unix::fs::MetadataExt::ino(&m);
+    #[cfg(not(unix))]
+    let place = 0;
+    Some((m.len(), m.modified().ok(), place))
+}
+
+/// Une écriture directe (`set_node_property`) ne rend pas d'erreur : le refus se journalise.
+fn dire_cle_refusee(cle: &str, refus: &SubstrateError) {
+    let debut: String = cle.chars().take(64).collect();
+    tracing::error!(cle = %debut, %refus, "propriété NON écrite : sa clé n'a pas de place");
+}
+
 /// Property keys that are NOT rehydrated into the in-memory `DashMap`
 /// during `SubstrateStore::load_properties`.
 ///
@@ -11317,6 +11333,7 @@ impl SubstrateStore {
         // Pas de repli : une identité non résoluble FAIT ÉCHOUER l'ouverture
         // (`?`). `unwrap_or(0)` transformait un store muet en store qui signe
         // « aucun écrivain » — la panne la plus difficile à voir.
+        let ecrivain_declare = ecrivain.clone();
         let writer_id = ecrivain.resoudre()?;
         // Identité de DOMAINE (#334, protocole TROIS FICHIERS) : `domaine.id`
         // (l'identité) + `domaine.init` (le marqueur d'initialisation), SÉPARÉS
@@ -11423,6 +11440,15 @@ impl SubstrateStore {
         let t_dict = web_time::Instant::now();
         let dict_span = tracing::info_span!("dict_load").entered();
         let dict_path = sub.path().join(DICT_FILENAME);
+        // (obrain#680) Un écrivain partagé s'ouvre sous le verrou de rejeu, dictionnaire
+        // compris. Pris après cette lecture, un pair avait le temps de rejouer, d'écrire un
+        // dictionnaire neuf, de tronquer le WAL et de se fermer : ses noms n'étaient plus nulle
+        // part pour nous, et nous redonnions leurs identifiants à d'autres.
+        let verrou_ouverture = ecriture_partagee
+            .then(|| crate::file::verrou_rejeu_bloquant(sub.path()))
+            .transpose()
+            .map_err(SubstrateError::Io)?;
+        let dict_lu = ecriture_partagee.then(|| etat_du_fichier(&dict_path));
         // (2026-09-17) MODE MÉMOIRE : il n'y a pas de répertoire, donc pas de
         // fichier à lire — mais le dictionnaire est une ZONE (`substrate.dict`),
         // celle que `crate::instantane::restaurer` écrit et que `persist_dict` ne
@@ -11716,17 +11742,27 @@ impl SubstrateStore {
         // l'ouverture en LECTURE SEULE — un lecteur qui créerait la table la
         // créerait VIDE, et un pair en écriture prendrait ce fichier vide pour la
         // vérité, donc réinternerait des noms déjà internés à d'autres indices.
+        //
+        // Refaire la table suppose d'être seul, et de connaître tous les noms. Un pair ouvert
+        // avant nous a pu réécrire le dictionnaire puis se fermer depuis notre lecture : on
+        // recommence alors, verrou en main, avec ce qu'il a laissé.
+        let seul = !(ecriture_partagee && writer.wal().un_autre_a_rejoue());
+        if seul && dict_lu.is_some_and(|lu| lu != etat_du_fichier(&dict_path)) {
+            let racine = substrate.lock().path().to_path_buf();
+            drop((borne_allocation, props_zone, pairs, substrate, writer));
+            let sub = SubstrateFile::open_shared_write(&racine)?;
+            let ouverte =
+                Self::from_substrate_partage(sub, sync_mode, partage, domaine, ecrivain_declare);
+            drop(verrou_ouverture);
+            return ouverte;
+        }
         let registres_partages = {
             let g = substrate.lock();
             if g.is_memory() || !partage {
                 None
             } else {
-                // Sous le verrou de rejeu : `ouvrir` efface une table absente ou d'un autre
-                // format, qu'un pair pourrait être en train de remplir.
-                let _seul = ecriture_partagee
-                    .then(|| crate::file::verrou_rejeu_bloquant(g.path()))
-                    .transpose()
-                    .map_err(SubstrateError::Io)?;
+                // Sous le verrou de rejeu, tenu depuis la lecture du dictionnaire : `ouvrir`
+                // efface une table absente, qu'un pair pourrait être en train de remplir.
                 let r = crate::registres_partages::RegistresPartages::ouvrir(g.path())?;
                 Some(r)
             }
@@ -12106,7 +12142,9 @@ impl SubstrateStore {
             // `lecture_seule_kill9_blob_vecteur` vérifie à l'empreinte près.
             // Un écrivain partagé le prend même sans rien à rejouer : un pair qui
             // rejoue, lui, ne doit pas le voir écrire (obrain#648).
-            if (wal_a_rejouer || ecriture_partagee) && !lecture_seule {
+            if ecriture_partagee {
+                verrou_rejeu = verrou_ouverture;
+            } else if wal_a_rejouer && !lecture_seule {
                 // On sérialise avec les pairs qui rejouent la même base.
                 let racine = guard
                     .wal_path()
@@ -12131,11 +12169,17 @@ impl SubstrateStore {
                         &snapshot.prop_keys,
                     )
                 };
-                // Un écrivain exclusif est seul : le demander lui ferait créer un registre
-                // d'append.
-                let seul = !(ecriture_partagee && store.writer.wal().un_autre_a_rejoue());
+                if !seul && !r.a_ce_format() {
+                    return Err(SubstrateError::Internal(
+                        "un processus d'une version antérieure tient cette base ouverte : sa \
+                         table des noms (`substrate.noms`) n'a pas ce format. Fermez-le, puis \
+                         rouvrez."
+                            .into(),
+                    ));
+                }
                 let a_refaire = seul
                     && (wal_a_rejouer
+                        || !r.a_ce_format()
                         || amorcer()
                             .inspect_err(|e| tracing::warn!(error = %e, "table des noms refaite"))
                             .is_err());
@@ -12144,6 +12188,11 @@ impl SubstrateStore {
                 }
                 amorcer()?;
             }
+            // Demandé UNE fois. Un pair vivant dispense de rejouer ; s'il se ferme aussitôt
+            // après, une seconde question répondrait « personne », et on prendrait ce rejeu
+            // qui n'a pas eu lieu pour un WAL illisible dès son premier octet : tout le WAL
+            // serait retiré.
+            let un_pair_ecrit = ecriture_partagee && store.writer.wal().un_autre_a_rejoue();
             let rejeu = match store.writer.suivi() {
                 // Lecteur : le rejeu dit aussi où le suivi du WAL reprend.
                 // Sous un écrivain vivant, les zones sont déjà la vérité.
@@ -12160,9 +12209,7 @@ impl SubstrateStore {
                 // (obrain#648) Rejouer sous un écrivain vivant remet les zones qu'il
                 // projette dans un état PASSÉ, le temps de rattraper le présent : il
                 // chaîne alors ses relations sur ce passé, et en perd.
-                None if ecriture_partagee && store.writer.wal().un_autre_a_rejoue() => {
-                    Ok(crate::replay::ReplayStats::default())
-                }
+                None if un_pair_ecrit => Ok(crate::replay::ReplayStats::default()),
                 None => crate::replay::replay_from(&guard, debut),
             };
             match rejeu {
@@ -12186,7 +12233,7 @@ impl SubstrateStore {
                     // d'écrire : la reprise suivante ne lirait pas ce qu'on poserait derrière.
                     if !lecture_seule
                         && st.stopped_at < taille_wal
-                        && !(ecriture_partagee && store.writer.wal().un_autre_a_rejoue())
+                        && !un_pair_ecrit
                         && let Err(e) =
                             (store.writer.wal()).repartir_du_bord(st.stopped_at, st.abime)
                     {
@@ -12632,6 +12679,11 @@ impl SubstrateStore {
                 &store.edge_types.read().names(),
                 &store.prop_keys.read().names(),
             )?;
+        }
+        // Un pair a pu rejouer puis tronquer le WAL entre notre lecture du dictionnaire et la
+        // sienne : ses noms neufs ne sont ni dans l'un ni dans l'autre, mais dans la table.
+        if ecriture_partagee {
+            store.apprendre_tous_les_noms();
         }
 
         // Aretes inter-bases (V1) : snapshot sidecar puis fenetre WAL,
@@ -16197,6 +16249,9 @@ impl SubstrateStore {
         // qui ne stockent que l'identifiant, désignaient alors deux propriétés).
         use crate::registres_partages::Espace;
         let neuf = self.prop_keys.read().lookup(key).is_none();
+        if neuf {
+            crate::registres_partages::verifier_longueur(key)?;
+        }
         let global = self.interne_global(Espace::Cles, key)?;
         let id = {
             let mut reg = self.prop_keys.write();
@@ -22076,6 +22131,49 @@ impl SubstrateStore {
         Ok(())
     }
 
+    /// Le même contrôle pour des types ou des clés, dans la requête qui va les écrire.
+    fn noms_possibles(
+        &self,
+        espace: crate::registres_partages::Espace,
+        noms: &[&str],
+        connu: impl Fn(&str) -> bool,
+        prochain: impl Fn() -> usize,
+    ) -> Result<(), String> {
+        let mut neufs: Vec<&str> = Vec::new();
+        for &nom in noms {
+            if !connu(nom) && !neufs.contains(&nom) {
+                crate::registres_partages::verifier_longueur(nom).map_err(|e| e.to_string())?;
+                neufs.push(nom);
+            }
+        }
+        if neufs.is_empty() {
+            return Ok(());
+        }
+        // Avec une table, c'est elle qui sait : un pair a pu prendre des places, ou ce nom même.
+        let prises = if let Some(table) = &self.registres_partages {
+            neufs.retain(|nom| table.indice_de(espace, nom).is_none());
+            table.reservations(espace) as usize
+        } else {
+            prochain()
+        };
+        let places = (espace.dernier_indice() as usize + 1).saturating_sub(prises);
+        if neufs.len() <= places {
+            return Ok(());
+        }
+        let (quoi, lequel) = match espace {
+            crate::registres_partages::Espace::Cles => ("clés de propriété", "clé"),
+            _ => ("types de relation", "type"),
+        };
+        Err(format!(
+            "une base porte au plus {} {quoi} distincts ; {} de trop, dont {:?}. Un nom reste \
+             compté même quand plus rien ne le porte. Utilisez un {lequel} existant, ou une \
+             base séparée.",
+            espace.dernier_indice(),
+            neufs.len() - places,
+            neufs[places].chars().take(64).collect::<String>(),
+        ))
+    }
+
     fn intern_labels_to_bitset(&self, labels: &[&str]) -> SubstrateResult<u64> {
         // (2026-08-15, garantie zero perte) Un label interne entre deux
         // checkpoints ne vivait QUE dans le snapshot dict — ecrit au
@@ -23351,6 +23449,9 @@ impl SubstrateStore {
         // obtiennent le même id.
         use crate::registres_partages::Espace;
         let neuf = self.edge_types.read().id_for(name).is_none();
+        if neuf {
+            crate::registres_partages::verifier_longueur(name)?;
+        }
         // ── ID BIEN CONNU RÉSERVÉ À SYNAPSE (2026-11-24) ─────────────────
         // « SYNAPSE » ne passe PAS par la table partagée : son id est réservé
         // (`record::SYNAPSE_EDGE_TYPE_ID`, et `Espace::Types::premier_indice`
@@ -30712,13 +30813,14 @@ impl SubstrateStore {
         // `all_property_keys()` reports it regardless of which downstream
         // path takes the write (dense vec column, blob column, PropsZone
         // v2, or the DashMap fallback — the last of which would otherwise
-        // bypass the registry entirely). Idempotent; overflow at >u16 keys
-        // is swallowed here to match the best-effort semantics of the
-        // DashMap-fallback path below.
+        // bypass the registry entirely). Idempotent.
+        // (obrain#680) Une clé qui n'a plus de place n'est pas écrite. L'écarter en
+        // silence laissait la valeur en mémoire : lue pendant la session, perdue après.
         // Point unique : interne ET journalise. L internement MUET qui vivait
         // ici rendait `neuf` faux pour les sites v2 en aval, donc aucun
         // `KeyIntern` n arrivait au WAL — voir `interner_cle_journalisee`.
-        let _ = self.interner_cle_journalisee(key);
+        self.interner_cle_journalisee(key)
+            .inspect_err(|e| dire_cle_refusee(key, e))?;
         // T16.7: `Value::Vector` writes bypass the DashMap + props
         // sidecar and go straight to a dense mmap'd column. This keeps
         // embeddings off the anon heap. Scalar values still take the
@@ -31187,6 +31289,18 @@ impl GraphStoreMut for SubstrateStore {
     /// processus comme avant.
     fn valider_etiquettes(&self, labels: &[&str]) -> Result<(), String> {
         self.etiquettes_possibles(labels)
+    }
+
+    fn valider_noms(&self, types: &[&str], cles: &[&str]) -> Result<(), String> {
+        use crate::registres_partages::Espace;
+        {
+            let reg = self.edge_types.read();
+            let connu = |nom: &str| reg.id_for(nom).is_some();
+            self.noms_possibles(Espace::Types, types, connu, || reg.prochain_id_libre())?;
+        }
+        let reg = self.prop_keys.read();
+        let connu = |nom: &str| reg.lookup(nom).is_some();
+        self.noms_possibles(Espace::Cles, cles, connu, || reg.prochain_id_libre())
     }
 
     /// (2026-09-05) Verrou du composé MERGE find→create→re-query. Le store
@@ -32359,12 +32473,14 @@ impl GraphStoreMut for SubstrateStore {
         // coût : un mutex feuille).
         let ctx_dispatch = self.dispatch_contexte_avant(id, key);
         // Intern the key up-front (mirrors `set_node_property`; see comment
-        // there). Overflow is swallowed to match best-effort DashMap-fallback
-        // semantics.
+        // there, about overflow too).
         // Point unique : interne ET journalise. L internement MUET qui vivait
         // ici rendait `neuf` faux pour les sites v2 en aval, donc aucun
         // `KeyIntern` n arrivait au WAL — voir `interner_cle_journalisee`.
-        let _ = self.interner_cle_journalisee(key);
+        if let Err(e) = self.interner_cle_journalisee(key) {
+            dire_cle_refusee(key, &e);
+            return;
+        }
         if let Value::Vector(ref v) = value {
             // EdgeId is u64 in the trait, but `VecColumnWriter::write_slot`
             // takes u32. In practice no substrate deployment has come close
@@ -50586,7 +50702,7 @@ impl SubstrateStore {
         // the caller is responsible for endpoint liveness.
         let edge_type_id = self
             .intern_edge_type(edge_type)
-            .expect("edge-type registry overflow (>65535 types); lifted in step 3");
+            .unwrap_or_else(|e| panic!("create_edge : {e} (`valider_noms` le dit sans arrêter)"));
         // T17i T1 : pre-hydrate the typed-degree registry **before**
         // `splice_edge_at_head` writes the new edge to the zone. If
         // this is the first call on a fresh store (or first post-

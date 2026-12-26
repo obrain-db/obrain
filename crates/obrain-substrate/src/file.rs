@@ -1391,12 +1391,115 @@ impl RamDir {
     }
 }
 
+/// Le fichier d'une zone projetée. Une projection vit sans lui : il ne sert qu'à grandir, à
+/// rétrécir et à synchroniser.
+#[derive(Debug)]
+enum Descripteur {
+    Tenu(File),
+    /// Rendu au système, rouvert par son chemin le temps d'un appel. Pour les zones qui se
+    /// comptent par centaines (une par type de relation, une ou deux par clé) : un processus
+    /// n'a droit qu'à 256 fichiers ouverts sur macOS, 1 024 sur Linux, et les épuiser fait
+    /// échouer tout le reste. Porte l'identité du fichier projeté : un `rename` a pu mettre
+    /// un autre fichier à sa place.
+    Rendu {
+        projete: Identite,
+        ecriture: bool,
+    },
+}
+
+/// Une zone par type de relation ou par clé : voir [`Descripteur::Rendu`].
+fn est_zone_par_nom(chemin: &Path) -> bool {
+    let nom = chemin.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    [
+        crate::typed_degree::TYPED_DEGREE_FILENAME_PREFIX,
+        "substrate.veccol.",
+        "substrate.blobcol.",
+    ]
+    .iter()
+    .any(|p| nom.starts_with(p))
+}
+
+/// Volume et numéro du fichier. Rien hors d'Unix, où un fichier projeté ne se remplace pas.
+type Identite = Option<(u64, u64)>;
+
+fn identite(m: &std::fs::Metadata) -> Identite {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        None
+    }
+}
+
+/// Le fichier, tenu ou rouvert.
+enum FichierDeZone<'a> {
+    Tenu(&'a File),
+    Rouvert(File),
+}
+
+impl std::ops::Deref for FichierDeZone<'_> {
+    type Target = File;
+    fn deref(&self) -> &File {
+        match self {
+            Self::Tenu(f) => f,
+            Self::Rouvert(f) => f,
+        }
+    }
+}
+
+impl Descripteur {
+    fn pour(chemin: &Path, fichier: File, ecriture: bool) -> std::io::Result<Self> {
+        Ok(if est_zone_par_nom(chemin) {
+            Self::Rendu {
+                projete: identite(&fichier.metadata()?),
+                ecriture,
+            }
+        } else {
+            Self::Tenu(fichier)
+        })
+    }
+
+    fn fichier(&self, chemin: &Path) -> std::io::Result<FichierDeZone<'_>> {
+        match self {
+            Self::Tenu(f) => Ok(FichierDeZone::Tenu(f)),
+            Self::Rendu { projete, ecriture } => {
+                let f = (OpenOptions::new().read(true).write(*ecriture)).open(chemin)?;
+                if identite(&f.metadata()?) != *projete {
+                    return Err(std::io::Error::other(format!(
+                        "{} a été remplacé depuis sa projection",
+                        chemin.display()
+                    )));
+                }
+                Ok(FichierDeZone::Rouvert(f))
+            }
+        }
+    }
+
+    /// Taille du fichier projeté ; `None` s'il n'est plus à ce chemin.
+    fn longueur(&self, chemin: &Path) -> std::io::Result<Option<u64>> {
+        match self {
+            Self::Tenu(f) => Ok(Some(f.metadata()?.len())),
+            Self::Rendu { projete, .. } => {
+                let m = std::fs::metadata(chemin)?;
+                Ok((identite(&m) == *projete).then_some(m.len()))
+            }
+        }
+    }
+}
+
 /// De quoi une `ZoneFile` est faite : un fichier mmapé (mode natif), ou des
 /// octets en mémoire (mode sans système de fichiers).
 #[derive(Debug)]
 enum ZoneBacking {
     /// Fichier mmapé — comportement natif, strictement inchangé.
-    Mmap { file: File, map: Option<MmapMut> },
+    Mmap {
+        file: Descripteur,
+        map: Option<MmapMut>,
+    },
     /// Zone en mémoire, partagée par le registre de [`RamDir`].
     Ram(std::sync::Arc<RamZone>),
     /// Zone d'une ouverture en LECTURE SEULE : fichier ouvert sans droit
@@ -1490,7 +1593,7 @@ pub(crate) struct ZonePrivee {
     chemin: PathBuf,
     /// Descripteur en LECTURE SEULE ; `None` si le fichier n'existait pas à
     /// l'ouverture (il n'est pas créé : la zone vit alors en mémoire).
-    fichier: Option<File>,
+    fichier: Option<Descripteur>,
     etat: std::cell::UnsafeCell<EtatPrive>,
 }
 
@@ -1532,7 +1635,9 @@ impl ZonePrivee {
         };
         Ok(Self {
             chemin: chemin.to_path_buf(),
-            fichier,
+            fichier: fichier
+                .map(|f| Descripteur::pour(chemin, f, false))
+                .transpose()?,
             etat: std::cell::UnsafeCell::new(EtatPrive {
                 octets,
                 len,
@@ -1546,12 +1651,20 @@ impl ZonePrivee {
         unsafe { (*self.etat.get()).len }
     }
 
+    fn projeter_en_prive(&self, len: usize) -> std::io::Result<MmapMut> {
+        let f = self
+            .fichier
+            .as_ref()
+            .expect("une projection de fichier a un descripteur")
+            .fichier(&self.chemin)?;
+        // SAFETY: voir `ouvrir` ; le fichier ne raccourcit jamais sous un
+        // verrou partagé, `len` y tient donc toujours.
+        unsafe { MmapOptions::new().len(len).map_copy(&*f) }
+    }
+
     fn longueur_disque(&self) -> u64 {
         match &self.fichier {
-            Some(f) => f
-                .metadata()
-                .map(|m| m.len())
-                .unwrap_or_else(|_| self.len() as u64),
+            Some(f) => (f.longueur(&self.chemin).ok().flatten()).unwrap_or(self.len() as u64),
             None => self.len() as u64,
         }
     }
@@ -1582,21 +1695,25 @@ impl ZonePrivee {
             // une projection PRIVÉE prise maintenant — elle porte donc tout ce
             // que l'écrivain a posé jusqu'ici. L'ancienne est RETIRÉE, pas
             // détruite : une vue tenue par une autre poignée reste valide.
-            let f = self
-                .fichier
-                .as_ref()
-                .expect("une projection de fichier a un descripteur");
-            // SAFETY: voir `ouvrir` ; le fichier ne raccourcit jamais sous un
-            // verrou partagé, `len` y tient donc toujours.
-            let prive = unsafe { MmapOptions::new().len(len).map_copy(f) }.unwrap_or_else(|err| {
-                panic!(
-                    "zone {} : projection privée de {len} octets impossible avant écriture : {err}",
-                    self.chemin.display()
-                )
-            });
-            if let OctetsPrives::FichierPartage(ancien) =
-                std::mem::replace(&mut e.octets, OctetsPrives::Fichier(prive))
-            {
+            let prive = self
+                .projeter_en_prive(len)
+                .map(OctetsPrives::Fichier)
+                .or_else(|_| {
+                    // Le fichier ne se rouvre pas : une copie en mémoire vaut la projection.
+                    let OctetsPrives::FichierPartage(ancien) = &e.octets else {
+                        unreachable!("vérifié ci-dessus")
+                    };
+                    let mut copie = MmapOptions::new().len(len).map_anon()?;
+                    copie.copy_from_slice(&ancien[..len]);
+                    Ok::<_, std::io::Error>(OctetsPrives::Memoire(copie))
+                })
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "zone {} : {len} octets impossibles à copier avant écriture : {err}",
+                        self.chemin.display()
+                    )
+                });
+            if let OctetsPrives::FichierPartage(ancien) = std::mem::replace(&mut e.octets, prive) {
                 e.retraites.push(ancien);
             }
         }
@@ -1713,13 +1830,14 @@ impl ZonePrivee {
         if matches!(e.octets, OctetsPrives::Memoire(_)) {
             return Ok(false);
         }
-        let disque = f.metadata()?.len() as usize;
+        let disque = (f.longueur(&self.chemin)?).map_or(e.len, |l| l as usize);
         if disque <= e.len {
             return Ok(false);
         }
+        let f = f.fichier(&self.chemin)?;
         // SAFETY: voir `ouvrir`. Projection neuve, donc PARTAGÉE : elle suit à
         // nouveau l'écrivain (voir `OctetsPrives::FichierPartage`).
-        let m = unsafe { projeter_partage_lecture_seule(f, disque)? };
+        let m = unsafe { projeter_partage_lecture_seule(&f, disque)? };
         match std::mem::replace(&mut e.octets, OctetsPrives::FichierPartage(m)) {
             OctetsPrives::FichierPartage(ancien) | OctetsPrives::Fichier(ancien) => {
                 e.retraites.push(ancien);
@@ -1748,12 +1866,13 @@ impl ZonePrivee {
         let Some(f) = &self.fichier else {
             return Ok(false);
         };
-        let disque = f.metadata()?.len() as usize;
+        let disque = (f.longueur(&self.chemin)?).map_or(0, |l| l as usize);
         if disque < e.len || disque == 0 {
             return Ok(false);
         }
+        let f = f.fichier(&self.chemin)?;
         // SAFETY: voir `ouvrir`.
-        let m = unsafe { projeter_partage_lecture_seule(f, disque)? };
+        let m = unsafe { projeter_partage_lecture_seule(&f, disque)? };
         match std::mem::replace(&mut e.octets, OctetsPrives::FichierPartage(m)) {
             OctetsPrives::Fichier(ancien) | OctetsPrives::Memoire(ancien) => {
                 e.retraites.push(ancien);
@@ -1850,7 +1969,10 @@ impl ZoneFile {
         Ok(ZoneFile {
             path: path.to_path_buf(),
             len,
-            backing: ZoneBacking::Mmap { file, map },
+            backing: ZoneBacking::Mmap {
+                file: Descripteur::Tenu(file),
+                map,
+            },
             remap_count: 0,
             lecture_seule: true,
         })
@@ -1901,7 +2023,10 @@ impl ZoneFile {
         Ok(Self {
             path: path.to_path_buf(),
             len,
-            backing: ZoneBacking::Mmap { file, map },
+            backing: ZoneBacking::Mmap {
+                file: Descripteur::pour(path, file, true)?,
+                map,
+            },
             remap_count: 0,
             lecture_seule: false,
         })
@@ -1947,7 +2072,10 @@ impl ZoneFile {
     /// agrandi depuis notre projection).
     pub fn longueur_disque(&self) -> u64 {
         match &self.backing {
-            ZoneBacking::Mmap { file, .. } => file.metadata().map(|m| m.len()).unwrap_or(self.len),
+            ZoneBacking::Mmap { file, .. } => {
+                let vue = file.longueur(&self.path).ok().flatten();
+                vue.unwrap_or(self.len)
+            }
             // En mémoire il n'y a pas de « disque plus récent que nous » : la
             // `RamZone` EST l'état, et elle est partagée par le registre de
             // `RamDir` — `self.len` en est donc déjà la taille vraie.
@@ -1971,10 +2099,11 @@ impl ZoneFile {
     pub fn rafraichir(&mut self) -> SubstrateResult<bool> {
         match &mut self.backing {
             ZoneBacking::Mmap { file, map } => {
-                let disque = file.metadata()?.len();
+                let disque = file.longueur(&self.path)?.unwrap_or(self.len);
                 if disque <= self.len {
                     return Ok(false);
                 }
+                let file = file.fichier(&self.path)?;
                 let m = if self.lecture_seule {
                     // SAFETY: même contrat que `open_read_only_zone` — projection
                     // immuable, jamais écrite.
@@ -2119,6 +2248,7 @@ impl ZoneFile {
         // while a mapping is live).
         match &mut self.backing {
             ZoneBacking::Mmap { file, map } => {
+                let file = &*file.fichier(&self.path)?;
                 map.take();
                 // ── NE JAMAIS RÉTRÉCIR UN FICHIER QUE D'AUTRES ONT FAIT GRANDIR ───
                 //
@@ -2161,7 +2291,7 @@ impl ZoneFile {
                     file.set_len(cible)?;
                 }
                 // SAFETY: same invariants as `open_or_create`.
-                let m = unsafe { MmapOptions::new().len(cible as usize).map_mut(&*file)? };
+                let m = unsafe { MmapOptions::new().len(cible as usize).map_mut(file)? };
                 // `madvise(MADV_HUGEPAGE)` must be re-applied after every remap — the
                 // hint lives on the VMA, not on the file. A zone that crossed the
                 // HUGE_PAGE_MIN_BYTES threshold during this grow will now be eligible
@@ -2231,6 +2361,7 @@ impl ZoneFile {
         }
         match &mut self.backing {
             ZoneBacking::Mmap { file, map } => {
+                let file = file.fichier(&self.path)?;
                 map.take();
                 file.set_len(new_len)?;
                 // SAFETY: same invariants as `open_or_create`.
@@ -2272,7 +2403,7 @@ impl ZoneFile {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     use std::os::unix::fs::FileExt;
-                    file.write_all_at(octets, offset)?;
+                    file.fichier(&self.path)?.write_all_at(octets, offset)?;
                 }
                 // ── wasm32 : LA BRANCHE DOIT COMPILER, PAS FORCÉMENT SERVIR ──
                 // `std::os::unix` n'existe pas sur wasm32 ; la lignée servie
@@ -2350,7 +2481,7 @@ impl ZoneFile {
     /// Fsync the underlying file descriptor.
     pub fn fsync(&self) -> SubstrateResult<()> {
         if let ZoneBacking::Mmap { file, .. } = &self.backing {
-            file.sync_all()?;
+            file.fichier(&self.path)?.sync_all()?;
         }
         Ok(())
     }

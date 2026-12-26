@@ -543,6 +543,14 @@ impl GraphStoreMut for WalGraphStore {
         self.inner.delete_external_edge(id)
     }
 
+    fn valider_etiquettes(&self, labels: &[&str]) -> Result<(), String> {
+        self.inner.valider_etiquettes(labels)
+    }
+
+    fn valider_noms(&self, types: &[&str], cles: &[&str]) -> Result<(), String> {
+        self.inner.valider_noms(types, cles)
+    }
+
     fn create_node(&self, labels: &[&str]) -> NodeId {
         let id = self.inner.create_node(labels);
         self.log_with_context(&WalRecord::CreateNode {

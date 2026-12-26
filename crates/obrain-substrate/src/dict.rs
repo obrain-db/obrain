@@ -93,6 +93,10 @@ const MAGIC: u32 = 0xD1C7_0DB1;
 // l'ancre du segment WAL et de sa fin au point de durabilité. Sans cette
 // information on écrit toujours une v7, lisible par les anciens binaires.
 const FORMAT_VERSION: u32 = 8;
+/// * v9 (obrain#680) : la longueur d'un nom sur deux octets, et non un. Ce que v8 ajoute devient
+///   facultatif. Écrite seulement quand un nom dépasse 255 octets : les autres bases restent en
+///   v7 ou v8, à l'octet près. Un binaire antérieur refuse v9.
+const VERSION_NOMS_LONGS: u32 = 9;
 const VERSION_SANS_ETENDUES: u32 = 7;
 const ETENDUES_WIRE_SIZE: usize = 4 * 8;
 
@@ -278,16 +282,21 @@ impl DictSnapshot {
 
         let mut buf = Vec::with_capacity(4096);
         buf.extend_from_slice(&MAGIC.to_le_bytes());
-        let version = if self.etendues.is_some() {
+        let listes = [&self.labels, &self.edge_types, &self.prop_keys];
+        let noms_longs =
+            (listes.iter().flat_map(|l| l.iter())).any(|nom| nom.len() > usize::from(u8::MAX));
+        let version = if noms_longs {
+            VERSION_NOMS_LONGS
+        } else if self.etendues.is_some() {
             FORMAT_VERSION
         } else {
             VERSION_SANS_ETENDUES
         };
         buf.extend_from_slice(&version.to_le_bytes());
 
-        write_name_list(&mut buf, &self.labels)?;
-        write_name_list(&mut buf, &self.edge_types)?;
-        write_name_list(&mut buf, &self.prop_keys)?;
+        for noms in listes {
+            write_name_list(&mut buf, noms, noms_longs)?;
+        }
 
         buf.extend_from_slice(&self.next_node_id.to_le_bytes());
         buf.extend_from_slice(&self.next_edge_id.to_le_bytes());
@@ -385,6 +394,9 @@ impl DictSnapshot {
         // v7 : l'offset WAL du flush — voir le doc du champ.
         buf.extend_from_slice(&self.wal_offset_at_flush.to_le_bytes());
 
+        if noms_longs {
+            buf.extend_from_slice(&u32::from(self.etendues.is_some()).to_le_bytes());
+        }
         if let Some(e) = self.etendues {
             e.verifier()?;
             for valeur in [e.noeuds, e.aretes, e.ancre_wal, e.fin_wal] {
@@ -452,9 +464,10 @@ impl DictSnapshot {
         // * v6 → adds per-edge-type label histograms (T17i T2).
         // * v7 → WAL replay offset.
         // * v8 → written extents and WAL position.
-        if !(1..=FORMAT_VERSION).contains(&version) {
+        // * v9 → names over 255 bytes; what v8 added is optional.
+        if !(1..=VERSION_NOMS_LONGS).contains(&version) {
             return Err(SubstrateError::Internal(format!(
-                "dict version {version} unsupported (expected 1..={FORMAT_VERSION})"
+                "dict version {version} unsupported (expected 1..={VERSION_NOMS_LONGS})"
             )));
         }
 
@@ -469,9 +482,10 @@ impl DictSnapshot {
         }
 
         let mut cur = &body[8..];
-        let labels = read_name_list(&mut cur)?;
-        let edge_types = read_name_list(&mut cur)?;
-        let prop_keys = read_name_list(&mut cur)?;
+        let noms_longs = version >= VERSION_NOMS_LONGS;
+        let labels = read_name_list(&mut cur, noms_longs)?;
+        let edge_types = read_name_list(&mut cur, noms_longs)?;
+        let prop_keys = read_name_list(&mut cur, noms_longs)?;
         if labels.len() > 64 {
             return Err(SubstrateError::Internal(format!(
                 "dict invariant violation: {} labels (>64)",
@@ -716,7 +730,16 @@ impl DictSnapshot {
             None
         };
 
-        let etendues = if version >= 8 {
+        let annoncees = if version >= VERSION_NOMS_LONGS {
+            let (marque, suite) = cur
+                .split_first_chunk::<4>()
+                .ok_or_else(|| SubstrateError::Internal("dict v9 tronqué".into()))?;
+            cur = suite;
+            u32::from_le_bytes(*marque) != 0
+        } else {
+            version >= 8
+        };
+        let etendues = if annoncees {
             // Une v8 annonce toujours un reçu complet sous le CRC. Seul
             // le bourrage nul jusqu'au multiple de 4 suivant est permis.
             let debut = body.len() - cur.len();
@@ -832,23 +855,24 @@ impl DictSnapshot {
     }
 }
 
-fn write_name_list(buf: &mut Vec<u8>, names: &[String]) -> SubstrateResult<()> {
+fn write_name_list(buf: &mut Vec<u8>, names: &[String], longs: bool) -> SubstrateResult<()> {
     buf.extend_from_slice(&(names.len() as u16).to_le_bytes());
     for name in names {
-        let bytes = name.as_bytes();
-        if bytes.len() > u8::MAX as usize {
-            return Err(SubstrateError::Internal(format!(
-                "dict name too long ({} bytes > 255): {name:?}",
-                bytes.len()
-            )));
+        let taille = u16::try_from(name.len()).map_err(|_| {
+            SubstrateError::Internal(format!("dict name too long ({} bytes)", name.len()))
+        })?;
+        if longs {
+            buf.extend_from_slice(&taille.to_le_bytes());
+        } else {
+            // Au plus 255 : `longs` dit le contraire.
+            buf.push(taille as u8);
         }
-        buf.push(bytes.len() as u8);
-        buf.extend_from_slice(bytes);
+        buf.extend_from_slice(name.as_bytes());
     }
     Ok(())
 }
 
-fn read_name_list(cur: &mut &[u8]) -> SubstrateResult<Vec<String>> {
+fn read_name_list(cur: &mut &[u8], longs: bool) -> SubstrateResult<Vec<String>> {
     if cur.len() < 2 {
         return Err(SubstrateError::Internal(
             "dict truncated (name list count)".into(),
@@ -858,13 +882,18 @@ fn read_name_list(cur: &mut &[u8]) -> SubstrateResult<Vec<String>> {
     *cur = &cur[2..];
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
-        if cur.is_empty() {
+        let largeur = if longs { 2 } else { 1 };
+        if cur.len() < largeur {
             return Err(SubstrateError::Internal(format!(
                 "dict truncated at entry {i}/{count} (len byte)"
             )));
         }
-        let len = cur[0] as usize;
-        *cur = &cur[1..];
+        let len = if longs {
+            usize::from(u16::from_le_bytes([cur[0], cur[1]]))
+        } else {
+            usize::from(cur[0])
+        };
+        *cur = &cur[largeur..];
         if cur.len() < len {
             return Err(SubstrateError::Internal(format!(
                 "dict truncated at entry {i}/{count} (payload needs {len}, have {})",
@@ -1008,6 +1037,32 @@ mod tests {
             octets[debut + 31] ^= 1;
             let erreur = DictSnapshot::from_bytes(&octets).unwrap_err();
             assert!(erreur.to_string().contains("CRC"));
+        }
+    }
+
+    /// Un nom de 256 octets ne tenait pas : le dictionnaire entier refusait de s'écrire.
+    #[test]
+    fn dictionnaire_v9_pour_un_nom_de_plus_de_255_octets() {
+        for taille in [255, 256, 4096] {
+            for etendues in [None, Some(ETENDUES)] {
+                let s = DictSnapshot {
+                    labels: vec!["L".into()],
+                    edge_types: vec![String::new(), "SYNAPSE".into(), "t".repeat(taille)],
+                    prop_keys: vec![String::new(), "é".repeat(taille / 2), "court".into()],
+                    wal_offset_at_flush: 400,
+                    etendues,
+                    ..Default::default()
+                };
+                let octets = s.to_bytes().unwrap();
+                let version = u32::from_le_bytes(octets[4..8].try_into().unwrap());
+                let attendue = match (taille, etendues) {
+                    (256.., _) => 9,
+                    (_, Some(_)) => 8,
+                    (_, None) => 7,
+                };
+                assert_eq!(version, attendue, "{taille} octets");
+                assert_eq!(DictSnapshot::from_bytes(&octets).unwrap(), s);
+            }
         }
     }
 
