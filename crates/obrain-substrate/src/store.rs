@@ -943,6 +943,13 @@ impl EdgeTypeRegistry {
         None
     }
 
+    /// Tous les types connus, avec leur identifiant.
+    pub(crate) fn tous(&self) -> Vec<(u16, ArcStr)> {
+        (self.par_id.iter())
+            .map(|(id, nom)| (*id, nom.clone()))
+            .collect()
+    }
+
     pub(crate) fn id_for(&self, name: &str) -> Option<u16> {
         if let Some(&id) = self.name_to_id.get(name) {
             return Some(id);
@@ -27044,7 +27051,11 @@ impl GraphStore for SubstrateStore {
                 if let Some(index) = garde.indexe(propriete) {
                     self.textes_persistes.insert(propriete.to_string(), true);
                     match index.ecrire_fichier(&chemin, ancre_wal, ancre_slots) {
-                        Ok(()) => tracing::debug!(propriete, "index de trigrammes persisté"),
+                        Ok(()) => {
+                            let ancien = crate::props_trigram_index::ancien_fichier(propriete);
+                            let _ = std::fs::remove_file(chemin.with_file_name(ancien));
+                            tracing::debug!(propriete, "index de trigrammes persisté");
+                        }
                         Err(e) => tracing::warn!(
                             propriete,
                             erreur = %e,

@@ -1045,7 +1045,9 @@ pub mod zone {
     /// Nom sûr pour un fichier de zone dérivé d'un identifiant libre (label,
     /// propriété) : alphanumériques ASCII, `_` et `-` tels quels, tout le
     /// reste en `%xx` (octets UTF-8). Injectif : deux identifiants distincts
-    /// donnent deux noms distincts, donc deux index ne se marchent pas dessus.
+    /// donnent deux noms distincts, donc deux index ne se marchent pas dessus. Au-delà de
+    /// 100 octets écrits, c'est [`nom_distinct`] (`~` n'apparaît pas autrement) : un nom de
+    /// fichier s'arrête à 255.
     pub fn nom_sur(s: &str) -> String {
         let mut out = String::with_capacity(s.len());
         for b in s.bytes() {
@@ -1055,7 +1057,52 @@ pub mod zone {
                 out.push_str(&format!("%{b:02x}"));
             }
         }
+        if out.len() > 100 {
+            return nom_distinct(s, Casse::Basse);
+        }
         out
+    }
+
+    /// La casse où s'écrit d'habitude une famille de noms.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Casse {
+        /// Types de relation : `HAS_FILE`.
+        Haute,
+        /// Propriétés : `qualified_name`.
+        Basse,
+    }
+
+    /// Le nom de fichier d'un nom libre. Un nom usuel (au plus 64 octets : lettres sans
+    /// accent dans sa casse, chiffres, `_`, `-`) reste tel quel. Tout autre devient un début
+    /// lisible, `~`, puis 32 chiffres de son SHA-256.
+    ///
+    /// Deux noms différents ont donc deux fichiers, y compris là où le système de fichiers
+    /// ignore la casse (macOS, Windows), et aucun nom n'est trop long pour lui.
+    pub fn nom_distinct(nom: &str, casse: Casse) -> String {
+        use sha2::Digest as _;
+        use std::fmt::Write as _;
+        let usuel = |o: u8| match casse {
+            Casse::Haute => o.is_ascii_uppercase(),
+            Casse::Basse => o.is_ascii_lowercase(),
+        };
+        let neutre = |o: u8| o.is_ascii_digit() || o == b'_' || o == b'-';
+        if (1..=64).contains(&nom.len()) && nom.bytes().all(|o| usuel(o) || neutre(o)) {
+            return nom.to_string();
+        }
+        let mut sortie: String = (nom.chars().take(32))
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        sortie.push('~');
+        for octet in &sha2::Sha256::digest(nom.as_bytes())[..16] {
+            let _ = write!(sortie, "{octet:02x}");
+        }
+        sortie
     }
 
     /// Zone de palier NOMMÉE d'un index vectoriel `(label, propriété)` :
