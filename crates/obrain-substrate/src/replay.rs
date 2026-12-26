@@ -42,6 +42,8 @@ pub struct ReplayStats {
     pub decode_errors: u64,
     /// Byte offset at which replay stopped. Points to the crash boundary.
     pub stopped_at: u64,
+    /// Il s'est arrêté sur des octets faux, non sur une queue déchirée.
+    pub abime: bool,
     /// Highest LSN seen during replay (or 0 if no records).
     pub last_lsn: u64,
     /// (2026-11-01, D-DUR) Transactions dont le rejeu a vu des entités en
@@ -50,6 +52,10 @@ pub struct ReplayStats {
     pub transactions_en_vol: u64,
     /// Nœuds + arêtes de ces transactions, écartés (tombstone) en fin de rejeu.
     pub entites_en_vol_ecartees: u64,
+    /// (obrain#674) L'index qui suit la dernière page de propriétés reposée ; 0 : aucune.
+    pub pages_de_proprietes: u64,
+    /// Le même, pour les pages du tas.
+    pub pages_de_tas: u64,
     /// AUDIT 2026-07-25 (« maladie des coquilles », mesuree en production :
     /// 13/15 GoalNode, 25/25 AgentDirective echantillonnes sans AUCUNE
     /// propriete). Le WAL ne porte pour NodeInsert que le label_bitset —
@@ -354,6 +360,7 @@ fn replay_from_amorcant(
     let mut community: Option<ZoneFile> = None;
     let mut zorder: Option<ZoneFile> = None;
     let mut simplex = SimplexReplayZones::default();
+    let mut pages = PagesDeProprietes::default();
     // ── PERF #3 ── empreinte des slots de nœuds touchés par le rejeu, pour
     // borner l'audit post-rejeu des ancres à la fenêtre rejouée au lieu de la
     // zone entière.
@@ -409,6 +416,9 @@ fn replay_from_amorcant(
                         | WalPayload::CompactCommunityV2 { .. }
                 ) {
                     stats.remaps_appliques += 1;
+                }
+                if let WalPayload::PropsEcrites { octets } = &rec.payload {
+                    pages.reposer(substrate, octets)?;
                 }
                 match apply(
                     substrate,
@@ -510,11 +520,15 @@ fn replay_from_amorcant(
                         "wal replay halted at crash boundary"
                     );
                 }
+                stats.abime = true;
                 stats.decode_errors += 1;
                 break;
             }
         }
     }
+    pages.finir();
+    stats.pages_de_proprietes = pages.fin_props;
+    stats.pages_de_tas = pages.fin_tas;
     // ── LES TRANSACTIONS EN VOL SONT ÉCARTÉES, PAS PUBLIÉES (2026-11-01) ────
     // Une transaction qui a déclaré des entités en attente sans jamais être
     // scellée par un `TxCommit` était ouverte quand le processus a disparu
@@ -645,7 +659,7 @@ fn replay_from_amorcant(
             None => substrate.open_zone(Zone::Nodes).ok(),
         };
         if let Some(zf) = nodes_zf {
-            let regime = RegimeAncres::detecter(substrate);
+            let regime = RegimeAncres::detecter(substrate, stats.pages_de_proprietes);
             let buf = zf.as_slice();
             let n = buf.len() / NodeRecord::SIZE;
             // ── PERF #3 : bornage de l'audit aux slots touchés ──
@@ -779,15 +793,86 @@ enum RegimeAncres {
     OctetsHerites { longueur: u64 },
 }
 
+/// (obrain#674) Repose dans les pages de propriétés les octets que le WAL porte.
+#[derive(Default)]
+struct PagesDeProprietes {
+    props: Option<ZoneFile>,
+    tas: Option<ZoneFile>,
+    fin_props: u64,
+    fin_tas: u64,
+    touchees: std::collections::BTreeSet<(bool, u64)>,
+}
+
+impl PagesDeProprietes {
+    /// Le rejeu est fini : rien ne suit plus, dans ces pages, ce que leur en-tête dit écrit.
+    fn finir(&mut self) {
+        use crate::unite::{CARRIER_PACKED_MAGIC, UNITE_SIZE};
+        for (du_tas, page) in std::mem::take(&mut self.touchees) {
+            let zone = if du_tas {
+                &mut self.tas
+            } else {
+                &mut self.props
+            };
+            let debut = page as usize * crate::page::PAGE_SIZE;
+            let page = zone.as_mut().and_then(|z| {
+                z.as_slice_mut()
+                    .get_mut(debut..debut + crate::page::PAGE_SIZE)
+            });
+            let Some(page) = page else { continue };
+            if !du_tas && page[..4] == CARRIER_PACKED_MAGIC.to_le_bytes() {
+                for emplacement in page.chunks_mut(UNITE_SIZE).skip(1) {
+                    crate::ecrits::effacer_la_suite(false, emplacement);
+                }
+            } else {
+                crate::ecrits::effacer_la_suite(du_tas, page);
+            }
+        }
+    }
+
+    fn reposer(&mut self, substrate: &SubstrateFile, octets: &[u8]) -> SubstrateResult<()> {
+        for morceau in crate::ecrits::morceaux(octets) {
+            let (du_tas, position, octets) = morceau?;
+            let (zone, fin_vue, nom) = if du_tas {
+                let nom = crate::props_zone::PROPS_HEAP_V2_FILENAME;
+                (&mut self.tas, &mut self.fin_tas, nom)
+            } else {
+                let nom = crate::props_zone::PROPS_V2_FILENAME;
+                (&mut self.props, &mut self.fin_props, nom)
+            };
+            let zone = match zone {
+                Some(zone) => zone,
+                None => zone.insert(substrate.open_named_zone(nom)?),
+            };
+            let fin = position + octets.len() as u64;
+            *fin_vue = (*fin_vue).max(fin.div_ceil(crate::page::PAGE_SIZE as u64));
+            (self.touchees).insert((du_tas, position / crate::page::PAGE_SIZE as u64));
+            if fin > zone.as_slice().len() as u64 {
+                zone.grow_to(fin.next_multiple_of(crate::page::PAGE_SIZE as u64))?;
+            }
+            let (debut, fin) = (position as usize, fin as usize);
+            // Après un `kill -9`, la page est déjà là : ne pas la salir, ni la copier chez un
+            // lecteur.
+            if zone.as_slice()[debut..fin] != *octets {
+                zone.as_slice_mut()[debut..fin].copy_from_slice(octets);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl RegimeAncres {
-    fn detecter(substrate: &SubstrateFile) -> Self {
+    /// `reposees` : l'index qui suit la dernière page que ce rejeu a reposée. La frontière se
+    /// cherche par dichotomie et s'arrêterait à un trou, une page qu'un lot n'a pas eu le temps
+    /// de synchroniser.
+    fn detecter(substrate: &SubstrateFile, reposees: u64) -> Self {
         let chemin_v2 = substrate.path().join(crate::props_zone::PROPS_V2_FILENAME);
         if chemin_v2.exists()
             && let Ok(zf) = substrate.open_named_zone(crate::props_zone::PROPS_V2_FILENAME)
             && !zf.is_empty()
         {
             return Self::PagesV2 {
-                frontiere: crate::props_zone::PropsZone::compute_next_page_idx(&zf) as u64,
+                frontiere: u64::from(crate::props_zone::PropsZone::compute_next_page_idx(&zf))
+                    .max(reposees),
             };
         }
         // `substrate.props` n est ouvert QUE dans le régime hérité : `open_zone`
@@ -2117,6 +2202,42 @@ fn apply(
             Ok(Applied::Yes)
         }
 
+        // (obrain#674) Ce que ces deux trames visent est né avant elles dans le WAL.
+        WalPayload::LiensArete {
+            edge_id,
+            next_from,
+            next_to,
+        } => {
+            if edges.is_none() {
+                *edges = Some(substrate.open_zone(Zone::Edges)?);
+            }
+            let zf = edges.as_mut().unwrap();
+            let offset = (*edge_id as usize) * EdgeRecord::SIZE;
+            ensure_room(zf, offset + EdgeRecord::SIZE, 1 << 20)?;
+            let place = &mut zf.as_slice_mut()[offset..offset + EdgeRecord::SIZE];
+            let edge: &mut EdgeRecord = bytemuck::from_bytes_mut(place);
+            edge.next_from = U48::from_u64(*next_from);
+            edge.next_to = U48::from_u64(*next_to);
+            Ok(Applied::Yes)
+        }
+
+        WalPayload::TeteSortante {
+            node_id,
+            first_edge_off,
+        } => {
+            touches.noter(*node_id);
+            if nodes.is_none() {
+                *nodes = Some(substrate.open_zone(Zone::Nodes)?);
+            }
+            let zf = nodes.as_mut().unwrap();
+            let offset = (*node_id as usize) * NodeRecord::SIZE;
+            ensure_room(zf, offset + NodeRecord::SIZE, 1 << 20)?;
+            let place = &mut zf.as_slice_mut()[offset..offset + NodeRecord::SIZE];
+            let node: &mut NodeRecord = bytemuck::from_bytes_mut(place);
+            node.first_edge_off = U48::from_u64(*first_edge_off);
+            Ok(Applied::Yes)
+        }
+
         WalPayload::EdgePropHeadUpdate {
             edge_idx,
             first_prop_off,
@@ -2156,7 +2277,9 @@ fn apply(
         | WalPayload::TxPairPropriete { .. }
         | WalPayload::TxPairEtiquettes { .. }
         | WalPayload::TxPairSuppression { .. }
-        | WalPayload::TxPairDebut { .. } => Ok(Applied::Yes),
+        | WalPayload::TxPairDebut { .. }
+        // (obrain#674) Reposées par la boucle, qui tient les deux fichiers ouverts.
+        | WalPayload::PropsEcrites { .. } => Ok(Applied::Yes),
 
         // ── VARIANTES DELIBEREMENT NON REJOUEES ──────────────────────────
         //

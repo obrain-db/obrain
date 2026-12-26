@@ -92,6 +92,9 @@ pub(crate) const OFF_PUBLICATIONS: usize = 32;
 /// curseur local par `fetch_max` et repart de là, sans migration.
 const OFF_PAGES_PROPS: usize = 40;
 const OFF_PAGES_TAS: usize = 48;
+/// (obrain#674) Verrous repris à un mort, par qui que ce soit : ce qu'il écrivait peut manquer
+/// au WAL. Mot jusque-là nul.
+const OFF_REPRIS: usize = 56;
 
 /// ── VERROUS D'ENTITÉ INTER-PROCESSUS (MP-3b) ─────────────────────────────────
 ///
@@ -422,6 +425,7 @@ impl BorneAllocation {
                                 )
                                 .is_ok()
                             {
+                                self.compteur_des_reprises().fetch_add(1, Ordering::AcqRel);
                                 return VerrouEntite::neuf(mot, rang);
                             }
                         }
@@ -436,6 +440,15 @@ impl BorneAllocation {
                 }
             }
         }
+    }
+
+    /// Combien de verrous ont été repris à un écrivain mort.
+    pub(crate) fn verrous_repris(&self) -> u64 {
+        self.compteur_des_reprises().load(Ordering::Acquire)
+    }
+
+    fn compteur_des_reprises(&self) -> &AtomicU64 {
+        mot(&self.map, OFF_REPRIS)
     }
 
     /// (MP-3) Comme [`Self::synchroniser`], mais l'erreur REMONTE : depuis que la

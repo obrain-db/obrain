@@ -239,6 +239,16 @@ pub enum WalKind {
     /// (obrain#648) Première trame de la transaction d'un écrivain partagé : quel
     /// processus la tient. Voir [`Self::TxPairPropriete`].
     TxPairDebut = 0x5E,
+
+    /// (obrain#674) Les octets qu'une écriture a changés dans les pages de propriétés. Un
+    /// binaire antérieur refuse d'ouvrir ce WAL en nommant l'opcode.
+    PropsEcrites = 0x5F,
+
+    /// (obrain#674) Les maillons d'une relation : ses suivantes chez sa source et chez sa cible.
+    LiensArete = 0x64,
+
+    /// (obrain#674) La première relation sortante d'un nœud.
+    TeteSortante = 0x65,
     Checkpoint = 0xF0,
     NoOp = 0xFE,
     EndOfLog = 0xFF,
@@ -307,6 +317,9 @@ impl WalKind {
             0x5C => TxPairEtiquettes,
             0x5D => TxPairSuppression,
             0x5E => TxPairDebut,
+            0x5F => PropsEcrites,
+            0x64 => LiensArete,
+            0x65 => TeteSortante,
             0xF0 => Checkpoint,
             0xFE => NoOp,
             0xFF => EndOfLog,
@@ -872,6 +885,22 @@ pub enum WalPayload {
         tx: u64,
         auteur: u64,
     },
+    /// (obrain#674) Les octets changés dans `substrate.props.v2` et son tas, au format de
+    /// `ecrits.rs`. EN FIN D'ENUM.
+    PropsEcrites {
+        octets: Vec<u8>,
+    },
+    /// (obrain#674) `EdgeInsert` et `EdgeUpdate` ne portent pas les maillons. EN FIN D'ENUM.
+    LiensArete {
+        edge_id: u64,
+        next_from: u64,
+        next_to: u64,
+    },
+    /// (obrain#674) `NodeUpdateV3` ne porte pas cette tête. EN FIN D'ENUM.
+    TeteSortante {
+        node_id: u32,
+        first_edge_off: u64,
+    },
 }
 
 impl WalPayload {
@@ -933,6 +962,9 @@ impl WalPayload {
             TxPairEtiquettes { .. } => K::TxPairEtiquettes,
             TxPairSuppression { .. } => K::TxPairSuppression,
             TxPairDebut { .. } => K::TxPairDebut,
+            PropsEcrites { .. } => K::PropsEcrites,
+            LiensArete { .. } => K::LiensArete,
+            TeteSortante { .. } => K::TeteSortante,
             PropSetVersioned { .. } => K::PropSetVersioned,
             VecColumnWrite { .. } => K::VecColumnWrite,
             BlobColumnWrite { .. } => K::BlobColumnWrite,
@@ -1411,6 +1443,10 @@ mod tests {
         assert_eq!(WalKind::from_u8(0x5D), Some(WalKind::TxPairSuppression));
         assert_eq!(WalKind::TxPairDebut as u8, 0x5E);
         assert_eq!(WalKind::from_u8(0x5E), Some(WalKind::TxPairDebut));
+        assert_eq!(WalKind::PropsEcrites as u8, 0x5F);
+        assert_eq!(WalKind::from_u8(0x5F), Some(WalKind::PropsEcrites));
+        assert_eq!(WalKind::from_u8(0x64), Some(WalKind::LiensArete));
+        assert_eq!(WalKind::from_u8(0x65), Some(WalKind::TeteSortante));
     }
 
     /// Chantier SlotRemappable — les variantes V2 font l'aller-retour, et
@@ -1796,6 +1832,18 @@ mod tests {
                 id: 3,
             },
             WalPayload::TxPairDebut { tx: 7, auteur: 11 },
+            WalPayload::PropsEcrites {
+                octets: vec![1, 2, 3],
+            },
+            WalPayload::LiensArete {
+                edge_id: 3,
+                next_from: 64,
+                next_to: 32,
+            },
+            WalPayload::TeteSortante {
+                node_id: 4,
+                first_edge_off: 96,
+            },
             WalPayload::PropSetVersioned {
                 node_id: 1,
                 key: "nom".into(),

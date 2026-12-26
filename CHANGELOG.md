@@ -6,6 +6,24 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Une coupure de courant ne perd plus ce qui a été validé (#674)
+
+- **Corrigé, perte de données** : une propriété de 256 octets ou moins n'était pas dans le
+  WAL. Après une coupure de courant, elle revenait à `null` ou à son ancienne valeur, sans
+  erreur, si elle datait d'après le dernier checkpoint. Un `kill -9` n'était pas concerné.
+- **Corrigé, perte de données** : une relation créée depuis le dernier checkpoint n'était
+  plus atteinte depuis ses extrémités après une coupure.
+- **Corrigé, perte de données** : après un arrêt brutal qui coupe la dernière trame du
+  WAL, ce qui était écrit ensuite se posait derrière elle, et une seconde reprise s'y
+  arrêtait. L'ouverture repart maintenant de la dernière trame entière. Des octets faux
+  sont gardés à côté, dans `substrate.wal.abime`.
+- **Corrigé** : en écriture partagée, une trame coupée par la mort de son écrivain cachait
+  à la reprise tout ce que les autres avaient écrit après. Elle est sautée.
+- **Corrigé** : la table partagée des noms, abîmée par une coupure, donnait deux noms au
+  même identifiant ou faisait refuser l'ouverture. La reprise la refait.
+- **Format** : trois trames neuves dans le WAL. Faites un checkpoint avec cette version
+  avant de revenir à un binaire antérieur, qui refuse sinon d'ouvrir la base en le disant.
+
 ### Les contraintes tiennent aussi quand on modifie (#673)
 
 - **Corrigé, contraintes ignorées** : sur un nœud ou une relation qui existait déjà,
