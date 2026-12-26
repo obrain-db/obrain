@@ -1042,11 +1042,10 @@ pub mod zone {
     pub const TIER1: &str = "substrate.tier1";
     pub const TIER2: &str = "substrate.tier2";
 
-    /// Nom sûr pour un fichier de zone dérivé d'un identifiant libre (label,
-    /// propriété) : alphanumériques ASCII, `_` et `-` tels quels, tout le
-    /// reste en `%xx` (octets UTF-8). Injectif : deux identifiants distincts
-    /// donnent deux noms distincts, donc deux index ne se marchent pas dessus.
-    pub fn nom_sur(s: &str) -> String {
+    /// Le nom de fichier que donnaient les versions antérieures à un nom libre : caractères
+    /// ordinaires tels quels, le reste en `%xx`. `Doc` et `doc` s'y confondent là où le
+    /// système de fichiers ignore la casse. Sert à retirer ces fichiers.
+    pub fn ancien_nom(s: &str) -> String {
         let mut out = String::with_capacity(s.len());
         for b in s.bytes() {
             if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
@@ -1058,17 +1057,81 @@ pub mod zone {
         out
     }
 
-    /// Zone de palier NOMMÉE d'un index vectoriel `(label, propriété)` :
-    /// `substrate.tier<niveau>.<label>.<propriété>`, `niveau` ∈ {0, 1, 2}.
-    /// Les zones non nommées [`TIER0`]..[`TIER2`] restent celles de l'index
+    /// Le fichier d'un index `(label, propriété)` : `<préfixe><label>.<propriété>`, un seul
+    /// par couple.
+    pub fn nom_d_index(prefixe: &str, label: &str, propriete: &str) -> String {
+        let [l, p] = [label, propriete].map(|n| nom_distinct(n, Casse::Basse));
+        format!("{prefixe}{l}.{p}")
+    }
+
+    /// Retire de `dossier` le fichier d'un index à son ancien nom, s'il en a changé. Son nom
+    /// est comparé à la lettre : sans casse, ce serait le fichier d'un autre index.
+    pub fn retirer_ancien_index(
+        dossier: &std::path::Path,
+        prefixe: &str,
+        label: &str,
+        propriete: &str,
+    ) {
+        let ancien = format!("{prefixe}{}.{}", ancien_nom(label), ancien_nom(propriete));
+        if ancien == nom_d_index(prefixe, label, propriete) || !dossier.join(&ancien).is_file() {
+            return;
+        }
+        let Ok(entrees) = std::fs::read_dir(dossier) else {
+            return;
+        };
+        if entrees.flatten().any(|e| e.file_name() == ancien.as_str()) {
+            let _ = std::fs::remove_file(dossier.join(ancien));
+        }
+    }
+
+    /// La casse où s'écrit d'habitude une famille de noms.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Casse {
+        /// Types de relation : `HAS_FILE`.
+        Haute,
+        /// Propriétés : `qualified_name`.
+        Basse,
+    }
+
+    /// Le nom de fichier d'un nom libre. Un nom usuel (au plus 64 octets : lettres sans
+    /// accent dans sa casse, chiffres, `_`, `-`) reste tel quel. Tout autre devient un début
+    /// lisible, `~`, puis 32 chiffres de son SHA-256.
+    ///
+    /// Deux noms différents ont donc deux fichiers, y compris là où le système de fichiers
+    /// ignore la casse (macOS, Windows), et aucun nom n'est trop long pour lui.
+    pub fn nom_distinct(nom: &str, casse: Casse) -> String {
+        use sha2::Digest as _;
+        use std::fmt::Write as _;
+        let usuel = |o: u8| match casse {
+            Casse::Haute => o.is_ascii_uppercase(),
+            Casse::Basse => o.is_ascii_lowercase(),
+        };
+        let neutre = |o: u8| o.is_ascii_digit() || o == b'_' || o == b'-';
+        if (1..=64).contains(&nom.len()) && nom.bytes().all(|o| usuel(o) || neutre(o)) {
+            return nom.to_string();
+        }
+        let mut sortie: String = (nom.chars().take(32))
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        sortie.push('~');
+        for octet in &sha2::Sha256::digest(nom.as_bytes())[..16] {
+            let _ = write!(sortie, "{octet:02x}");
+        }
+        sortie
+    }
+
+    /// Ce qui précède le couple dans la zone d'un palier d'index vectoriel, `niveau` ∈
+    /// {0, 1, 2}. Les zones non nommées [`TIER0`]..[`TIER2`] restent celles de l'index
     /// unique historique de la base (`SubstrateStore::load_tier_index`,
     /// `examples/rebuild_tiers.rs`).
-    pub fn tier_nomme(niveau: u8, label: &str, propriete: &str) -> String {
-        format!(
-            "substrate.tier{niveau}.{}.{}",
-            nom_sur(label),
-            nom_sur(propriete)
-        )
+    pub fn prefixe_de_palier(niveau: u8) -> String {
+        format!("substrate.tier{niveau}.")
     }
 
     pub const HILBERT: &str = "substrate.hilbert";

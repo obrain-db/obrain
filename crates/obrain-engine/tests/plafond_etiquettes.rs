@@ -1,5 +1,5 @@
 //! Une base porte plus de 64 étiquettes de nœud (#594). Les 64 premières ont un bit de
-//! l'enregistrement ; les autres, au plus vingt par nœud, sont désignées par un ensemble. Ce qui
+//! l'enregistrement ; les autres, au plus 1 365 par nœud, sont désignées par un ensemble. Ce qui
 //! dépasse est refusé avant d'écrire : une requête ne tue plus le processus.
 
 use obrain_common::types::Value;
@@ -184,16 +184,17 @@ fn base_pleine() -> ObrainDB {
     db
 }
 
-fn vingt_et_une() -> String {
-    (0..21).map(|i| format!(":Neuf{i}")).collect()
+/// Une étiquette sans bit de plus qu'un nœud n'en porte.
+fn une_de_trop() -> String {
+    (0..1_366).map(|i| format!(":Neuf{i}")).collect()
 }
 
 /// La requête est refusée, le processus reste, et la base n'a pas bougé.
 #[track_caller]
 fn refuser<T>(db: &ObrainDB, jouee: Result<T, impl ToString>) {
-    let message = jouee.err().expect("21 étiquettes sans bit").to_string();
+    let message = jouee.err().expect("1 366 étiquettes sans bit").to_string();
     assert!(
-        message.contains("20") && message.contains("64"),
+        message.contains("1365") && message.contains("64"),
         "{message}"
     );
     assert_eq!(db.label_counts().len(), 64);
@@ -203,8 +204,8 @@ fn refuser<T>(db: &ObrainDB, jouee: Result<T, impl ToString>) {
 }
 
 #[test]
-fn un_noeud_n_a_pas_plus_de_vingt_etiquettes_sans_bit() {
-    let neuves = vingt_et_une();
+fn un_noeud_n_a_pas_plus_de_1_365_etiquettes_sans_bit() {
+    let neuves = une_de_trop();
     for requete in [
         format!("INSERT ({neuves})"),
         format!("INSERT (:L3{neuves})"),
@@ -220,17 +221,17 @@ fn un_noeud_n_a_pas_plus_de_vingt_etiquettes_sans_bit() {
 fn le_plafond_compte_les_etiquettes_deja_portees() {
     let db = base_pleine();
     let s = db.session();
-    let dix: String = (0..10).map(|i| format!(":Dix{i}")).collect();
-    let onze: String = (0..11).map(|i| format!(":Onze{i}")).collect();
-    jouer(&s, &format!("MATCH (n:L0) SET n{dix}"));
-    let erreur = s.execute(&format!("MATCH (n:L0) SET n{onze}"));
-    let message = erreur.expect_err("10 + 11").to_string();
-    assert!(message.contains("20"), "{message}");
-    assert_eq!(entier(&s, "MATCH (n:Onze0) RETURN count(n)"), 0);
+    let portees: String = (0..700).map(|i| format!(":Portee{i}")).collect();
+    let voulues: String = (0..666).map(|i| format!(":Voulue{i}")).collect();
+    jouer(&s, &format!("MATCH (n:L0) SET n{portees}"));
+    let erreur = s.execute(&format!("MATCH (n:L0) SET n{voulues}"));
+    let message = erreur.expect_err("700 + 666").to_string();
+    assert!(message.contains("1365"), "{message}");
+    assert_eq!(entier(&s, "MATCH (n:Voulue0) RETURN count(n)"), 0);
     // Une étiquette déjà portée, ou qui a un bit, ne compte pas.
-    let neuf = onze.rsplit_once(':').unwrap().0;
-    jouer(&s, &format!("MATCH (n:L0) SET n:L1:Dix3{neuf}"));
-    assert_eq!(entier(&s, "MATCH (n:Onze0) RETURN count(n)"), 1);
+    let une_de_moins = voulues.rsplit_once(':').unwrap().0;
+    jouer(&s, &format!("MATCH (n:L0) SET n:L1:Portee3{une_de_moins}"));
+    assert_eq!(entier(&s, "MATCH (n:Voulue0) RETURN count(n)"), 1);
     assert_eq!(entier(&s, "MATCH (n:L1) RETURN count(n)"), 2);
 }
 
@@ -238,7 +239,7 @@ fn le_plafond_compte_les_etiquettes_deja_portees() {
 fn set_sans_cible_ne_demande_rien() {
     let db = base_pleine();
     let s = db.session();
-    let neuves = vingt_et_une();
+    let neuves = une_de_trop();
     let avant = db.label_counts();
     jouer(&s, &format!("MATCH (n:Absent) SET n{neuves}"));
     jouer(
@@ -253,7 +254,7 @@ fn set_sans_cible_ne_demande_rien() {
 fn cypher_merge_controle_seulement_la_branche_executee() {
     let db = base_pleine();
     let s = db.session();
-    let neuves = vingt_et_une();
+    let neuves = une_de_trop();
     s.execute_cypher(&format!("MERGE (n:L0) ON CREATE SET n{neuves}"))
         .unwrap();
     refuser(

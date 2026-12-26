@@ -1450,9 +1450,12 @@ mod gardes_internes {
         let prep = store
             .preparer_creation_anonyme(&["G"], &[("i", Value::Int64(1))], ModePublication::Strict)
             .unwrap();
-        let erreur =
-            verifier_slot_propre(&store, prep.slot, prep.etiquettes ^ 1, &prep.remap, &[0])
-                .expect_err("un slot dont les étiquettes ne sont pas les nôtres est refusé");
+        let autres = Etiquettes {
+            bits: prep.etiquettes.bits ^ 1,
+            ..prep.etiquettes
+        };
+        let erreur = verifier_slot_propre(&store, prep.slot, autres, &prep.remap, &[0])
+            .expect_err("un slot dont les étiquettes ne sont pas les nôtres est refusé");
         assert!(
             erreur.to_string().contains("n'est plus la naissance"),
             "{erreur}"

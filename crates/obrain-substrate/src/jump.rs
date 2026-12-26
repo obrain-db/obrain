@@ -58,18 +58,17 @@ const VERSION: u32 = 1;
 /// Taille de l'en-tête (16 o).
 const HEADER_LEN: usize = 16;
 
-/// Construit le nom de zone pour la paire de types `(a, b)`.
-/// Les noms de types d'arêtes sont des identifiants ASCII (CALLS, IMPORTS…)
-/// — sûrs pour un nom de fichier. Les caractères spéciaux sont encodés.
+/// Le nom de zone d'une paire de types, un seul par paire. `HAS_FILE` puis `A` et `HAS` puis
+/// `FILE_A` avaient le même : le `_` ne sépare plus que deux noms qui n'en ont pas.
 pub fn zone_name(a: &str, b: &str) -> String {
-    format!("{JUMP_ZONE_PREFIX}{a}_{b}")
-}
-
-/// Vérifie qu'un nom de zone est bien une zone jump (et retourne la paire).
-pub fn parse_zone_name(name: &str) -> Option<(String, String)> {
-    let rest = name.strip_prefix(JUMP_ZONE_PREFIX)?;
-    let (a, b) = rest.split_once('_')?;
-    Some((a.to_string(), b.to_string()))
+    use crate::file::zone::{Casse, nom_distinct};
+    let separateur = if a.contains('_') || b.contains('_') {
+        '.'
+    } else {
+        '_'
+    };
+    let (a, b) = (nom_distinct(a, Casse::Haute), nom_distinct(b, Casse::Haute));
+    format!("{JUMP_ZONE_PREFIX}{a}{separateur}{b}")
 }
 
 /// Statistiques de matérialisation d'une jump.
@@ -255,11 +254,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zone_name_roundtrip() {
+    fn une_zone_par_paire_de_types() {
         assert_eq!(zone_name("CALLS", "CALLS"), "substrate.jump.CALLS_CALLS");
-        let (a, b) = parse_zone_name("substrate.jump.IMPORTS_IMPORTS").unwrap();
-        assert_eq!((a.as_str(), b.as_str()), ("IMPORTS", "IMPORTS"));
-        assert!(parse_zone_name("substrate.degrees.node.CALLS.u32").is_none());
+        assert_ne!(zone_name("HAS_FILE", "A"), zone_name("HAS", "FILE_A"));
+        assert_ne!(zone_name("É", "A"), zone_name("È", "A"));
+        assert_ne!(zone_name("É", "A"), zone_name("_", "A"));
+        assert!(!zone_name("a/b", "..").contains('/'));
     }
 
     #[test]

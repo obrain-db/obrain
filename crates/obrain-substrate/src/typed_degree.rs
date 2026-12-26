@@ -24,12 +24,13 @@
 //! ## Design (T17h T8)
 //!
 //! - **One file per edge type** : `substrate.degrees.node.<type_name>.u32`
-//!   where `<type_name>` is the ASCII edge-type name from the registry
-//!   (with a small filename-safe encoding for the few special chars).
+//!   where `<type_name>` is the edge-type name from the registry when it is
+//!   plain upper-case ASCII, and a readable prefix plus a hash otherwise
+//!   ([`filename_for_type`]) : two names never share a file.
 //! - **Columns stored in a `DashMap<u16, Arc<TypedColumn>>`** (le wrapper
 //!   `TypedColumn` ajoute un drapeau dirty par colonne, cf. sa doc) :
 //!   lazy creation on first `incr_*` for a type; existing types picked
-//!   up via directory scan at `open_all`.
+//!   up from the names of the registry at first use.
 //! - **Reuses [`DegreeColumn`]** verbatim — same header, same CRC, same
 //!   atomic accessors. Each column is independent (no cross-type lock).
 //! - **Total degree T5 is preserved** : writer hooks call BOTH total
@@ -74,14 +75,19 @@ use crate::file::SubstrateFile;
 pub const TYPED_DEGREE_FILENAME_PREFIX: &str = "substrate.degrees.node.";
 pub const TYPED_DEGREE_FILENAME_SUFFIX: &str = ".u32";
 
-/// Filename-safe encoding for a type name. Rejects characters that
-/// would confuse the filesystem (path separators, `..`). In practice
-/// edge type names in Obrain are ASCII identifiers
-/// (`IMPORTS`, `HAS_FILE`, etc.) — this function mainly guards against
-/// future additions.
+/// Le fichier d'un type : un seul par nom ([`crate::file::zone::nom_distinct`]).
+///
+/// Tout caractère hors de `[A-Za-z0-9_-]` devenait `_` : `É` et `È` se partageaient une colonne,
+/// donc un parcours rendait des lignes en moins, et deux projections du même fichier, dont l'une
+/// le raccourcissait, tuaient le processus.
 pub fn filename_for_type(type_name: &str) -> String {
-    let safe: String = type_name
-        .chars()
+    let nom = crate::file::zone::nom_distinct(type_name, crate::file::zone::Casse::Haute);
+    format!("{TYPED_DEGREE_FILENAME_PREFIX}{nom}{TYPED_DEGREE_FILENAME_SUFFIX}")
+}
+
+/// Le nom qu'une version antérieure donnait au même fichier.
+fn ancien_fichier(type_name: &str) -> String {
+    let nom: String = (type_name.chars())
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
                 c
@@ -90,7 +96,7 @@ pub fn filename_for_type(type_name: &str) -> String {
             }
         })
         .collect();
-    format!("{TYPED_DEGREE_FILENAME_PREFIX}{safe}{TYPED_DEGREE_FILENAME_SUFFIX}")
+    format!("{TYPED_DEGREE_FILENAME_PREFIX}{nom}{TYPED_DEGREE_FILENAME_SUFFIX}")
 }
 
 /// First-init state for [`TypedDegreeRegistry`] — controls the
@@ -223,8 +229,8 @@ impl TypedDegreeRegistry {
     ///
     /// ### Body semantics
     ///
-    /// The `rebuild_scan` closure is invoked **only** when
-    /// [`Self::open_existing_columns`] returns 0 (no sidecars
+    /// The `rebuild_scan` closure is invoked **only** when no column is
+    /// there after [`Self::open_existing_columns`] (no sidecars
     /// persisted on disk yet — a fresh store or a pre-T8 upgrade).
     /// When sidecars exist, `open_existing_columns` mmaps them in
     /// place and the rebuild is skipped.
@@ -265,8 +271,11 @@ impl TypedDegreeRegistry {
         }
         // First init — do the work under the lock so concurrent
         // callers wait for us.
-        let opened = self.open_existing_columns()?;
-        if opened == 0 {
+        self.open_existing_columns()?;
+        // Colonnes déjà là — ouvertes à l'instant, ou par une repermutation d'avant : les
+        // recompter par-dessus doublerait chaque degré. Celle qui manque est refaite par la
+        // vérification de santé du store.
+        if self.columns.is_empty() {
             rebuild_scan(self)?;
         }
         *state = InitState::Initialized;
@@ -449,7 +458,7 @@ impl TypedDegreeRegistry {
         old_to_new: &[u32],
         epoch: u32,
     ) -> SubstrateResult<()> {
-        let _ = self.open_existing_columns()?;
+        self.open_existing_columns()?;
         for entry in self.columns.iter() {
             // `remap_node_slots` persiste DÉJÀ l'en-tête (CRC+epoch) et fait
             // son propre msync+fsync en interne : la colonne est durable à la
@@ -533,82 +542,57 @@ impl TypedDegreeRegistry {
         ids
     }
 
-    /// Scan the substrate directory for existing
-    /// `substrate.degrees.node.<type>.u32` files and open each one into
-    /// the registry. Idempotent — a type whose column is already
-    /// materialised is left untouched.
-    ///
-    /// Returns the number of columns opened (freshly picked up from
-    /// disk this call — already-materialised ones aren't counted).
-    ///
-    /// Used at open time after restore_counters + init_degrees (T5) to
-    /// hydrate typed columns for bases that persisted them in a prior
-    /// session. Bases with no prior typed-column sidecars return 0,
-    /// and the caller is expected to invoke the rebuild path.
-    pub(crate) fn open_existing_columns(&self) -> SubstrateResult<usize> {
-        // NOTE(SlotRemappable) : appelé aussi par `remap_node_slots_all` —
-        // toute évolution doit rester idempotente vis-à-vis des colonnes
-        // déjà matérialisées (ne jamais écraser un handle vivant).
-        let dir_path = {
+    /// Ouvre la colonne persistée de chaque type connu. Sans effet sur une colonne déjà en
+    /// mémoire (ne jamais écraser un handle vivant : `remap_node_slots_all` appelle ceci aussi).
+    /// Une colonne absente ou au CRC faux n'est pas ouverte : `get_or_create` la créerait vide
+    /// en silence, alors que la vérification de santé du store la refait depuis les relations.
+    pub(crate) fn open_existing_columns(&self) -> SubstrateResult<()> {
+        let types = self.edge_type_names.read().tous();
+        let (dossier, lecture_seule) = {
             let sub = self.substrate.lock();
-            sub.path().to_path_buf()
+            (sub.path().to_path_buf(), sub.est_lecture_seule())
         };
-        let rd = match std::fs::read_dir(&dir_path) {
-            Ok(rd) => rd,
-            Err(_) => return Ok(0),
+        let existe = |fichier: &str| dossier.join(fichier).is_file();
+        // Une base d'avant : la colonne d'un nom inhabituel est sous son ancien nom, qui peut
+        // être celui d'un AUTRE type, et mêle alors les deux. La casse ne sépare pas deux
+        // fichiers partout : on la néglige.
+        let a_refaire: Vec<(u16, String)> = (types.iter())
+            .filter(|(_, nom)| filename_for_type(nom) != ancien_fichier(nom))
+            .filter(|(_, nom)| existe(&ancien_fichier(nom)) && !existe(&filename_for_type(nom)))
+            .map(|(id, nom)| (*id, ancien_fichier(nom)))
+            .collect();
+        let melee = |fichier: &str| {
+            (a_refaire.iter()).any(|(_, ancien)| ancien.eq_ignore_ascii_case(fichier))
         };
-        let mut opened = 0usize;
-        for entry in rd.flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            // Match `substrate.degrees.node.<type>.u32`, but reject the
-            // plain-total T5 sidecar `substrate.degrees.node.u32` —
-            // that one has no embedded type name.
-            let Some(rest) = name_str.strip_prefix(TYPED_DEGREE_FILENAME_PREFIX) else {
-                continue;
-            };
-            let Some(type_name) = rest.strip_suffix(TYPED_DEGREE_FILENAME_SUFFIX) else {
-                continue;
-            };
-            if type_name.is_empty() {
+        for (id, nom) in &types {
+            let fichier = filename_for_type(nom);
+            if self.columns.contains_key(id) || !existe(&fichier) {
                 continue;
             }
-            let reg = self.edge_type_names.read();
-            let type_id = match reg.id_for(type_name) {
-                Some(id) => id,
-                None => {
-                    // Orphan column — type name not in registry. Skip
-                    // silently (could be from a pre-pruning compaction).
-                    drop(reg);
-                    continue;
-                }
+            let ouverte = {
+                let sub = self.substrate.lock();
+                DegreeColumn::open_by_filename(&sub, &fichier)?
             };
-            drop(reg);
-            // Fast path — column already materialised (e.g. after a
-            // prior incr). Skip re-open.
-            if self.columns.contains_key(&type_id) {
-                continue;
-            }
-            // Direct open path : bypasses get_or_create so a CRC-bad
-            // file returns None cleanly (get_or_create would fall
-            // through to create_by_filename with n_slots_hint=0, which
-            // silently replaces the bad column with an empty one —
-            // silent data loss). Here we skip bad columns ; the caller
-            // is expected to trigger a rebuild for orphaned types.
-            let sub = self.substrate.lock();
-            let col_opt = DegreeColumn::open_by_filename(&sub, &filename_for_type(type_name))?;
-            drop(sub);
-            let Some(col) = col_opt else {
-                // Corrupt CRC or unexpected shape — leave to rebuild.
-                continue;
+            let Some(mut col) = ouverte else { continue };
+            let colonne = if melee(&fichier) {
+                col.zero_out_in();
+                TypedColumn::created(col)
+            } else {
+                TypedColumn::opened(col)
             };
-            self.columns
-                .insert(type_id, Arc::new(TypedColumn::opened(col)));
-            opened += 1;
+            self.columns.insert(*id, Arc::new(colonne));
         }
-        Ok(opened)
+        for (id, ancien) in &a_refaire {
+            // Vide : la vérification de santé y compte les relations du type. Son fichier neuf
+            // dit aussi, à l'ouverture suivante, que ce type a déménagé.
+            self.get_or_create(*id, 0)?;
+            let encore_lu =
+                (types.iter()).any(|(_, nom)| filename_for_type(nom).eq_ignore_ascii_case(ancien));
+            if !lecture_seule && !encore_lu {
+                let _ = std::fs::remove_file(dossier.join(ancien));
+            }
+        }
+        Ok(())
     }
 }
 

@@ -19,6 +19,7 @@ pub(crate) mod annotator;
 mod creation;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use creation::ErreurCreationBase;
+pub(crate) mod cle_index;
 mod crud;
 #[cfg(feature = "embed")]
 mod embed;
@@ -1124,18 +1125,12 @@ impl ObrainDB {
     ///
     /// Unlike [`Self::flush_wal`] (WAL-only) and `commit_wal`
     /// (`#[cfg(feature = "wal")]`, engine-level mutation replay log),
-    /// this method is **not** gated behind the `wal` feature: it exists
-    /// purely to let a long-lived caller (e.g. a REPL session kept open
-    /// for hours, or a connection-pool wrapper recycling sessions on a
-    /// timer) bound how much unflushed mutation state a mid-session
-    /// process kill can lose. Without a periodic call to this, the v2
-    /// props zone's page-content writes (which are NOT WAL-protected --
-    /// see the `obrain-substrate` gotcha on `append_scalar_to_props_zone_v2`)
-    /// only ever get durably flushed on a graceful `close()`; a session
-    /// killed (SIGKILL) before ever calling `close()` can lose or orphan
-    /// property pages written since the last flush. Calling this on a
-    /// cadence (e.g. every 30-60s of a session's lifetime) shrinks that
-    /// exposure from "whole session lifetime" down to "one interval".
+    /// this method is **not** gated behind the `wal` feature.
+    ///
+    /// A committed write does not need it: it is in the WAL, and comes back
+    /// after a kill or a power cut. What this buys is a shorter reopening
+    /// (fewer frames to replay). It also makes durable what is *not* in the
+    /// WAL: a bulk import, until its own checkpoint.
     ///
     /// No-op (returns `Ok(())`) when the database is not substrate-backed.
     ///

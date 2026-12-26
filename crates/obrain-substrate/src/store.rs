@@ -545,6 +545,12 @@ fn amorcer_registres_partages(
     Ok(())
 }
 
+/// Une écriture directe (`set_node_property`) ne rend pas d'erreur : le refus se journalise.
+fn dire_cle_refusee(cle: &str, refus: &SubstrateError) {
+    let debut: String = cle.chars().take(64).collect();
+    tracing::error!(cle = %debut, %refus, "propriété NON écrite : sa clé n'a pas de place");
+}
+
 /// Property keys that are NOT rehydrated into the in-memory `DashMap`
 /// during `SubstrateStore::load_properties`.
 ///
@@ -732,6 +738,13 @@ impl EdgeTypeRegistry {
             return Some(ArcStr::from(crate::record::SYNAPSE_EDGE_TYPE_NAME));
         }
         None
+    }
+
+    /// Tous les types connus, avec leur identifiant.
+    pub(crate) fn tous(&self) -> Vec<(u16, ArcStr)> {
+        (self.par_id.iter())
+            .map(|(id, nom)| (*id, nom.clone()))
+            .collect()
     }
 
     pub(crate) fn id_for(&self, name: &str) -> Option<u16> {
@@ -11942,8 +11955,17 @@ impl SubstrateStore {
                 // Un écrivain exclusif est seul : le demander lui ferait créer un registre
                 // d'append.
                 let seul = !(ecriture_partagee && store.writer.wal().un_autre_a_rejoue());
+                if !seul && !r.a_ce_format() {
+                    return Err(SubstrateError::Internal(
+                        "un processus d'une version antérieure tient cette base ouverte : sa \
+                         table des noms (`substrate.noms`) n'a pas ce format. Fermez-le, puis \
+                         rouvrez."
+                            .into(),
+                    ));
+                }
                 let a_refaire = seul
                     && (wal_a_rejouer
+                        || !r.a_ce_format()
                         || amorcer()
                             .inspect_err(|e| tracing::warn!(error = %e, "table des noms refaite"))
                             .is_err());
@@ -11989,6 +12011,17 @@ impl SubstrateStore {
                             relue.brancher_borne(Arc::clone(borne), ecriture_partagee);
                         }
                         *pz.write() = relue;
+                    }
+                    // (obrain#674) Ce qui suit la dernière trame lue est à retirer avant
+                    // d'écrire : la reprise suivante ne lirait pas ce qu'on poserait derrière.
+                    if !lecture_seule
+                        && st.stopped_at < taille_wal
+                        && !(ecriture_partagee && store.writer.wal().un_autre_a_rejoue())
+                        && let Err(e) =
+                            (store.writer.wal()).repartir_du_bord(st.stopped_at, st.abime)
+                    {
+                        tracing::error!(error = %e, bord = st.stopped_at,
+                            "queue du WAL non réparée : une reprise ne lira pas ce qui la suit");
                     }
                     if st.applied > 0 || st.decode_errors > 0 {
                         tracing::info!(
@@ -15994,6 +16027,9 @@ impl SubstrateStore {
         // qui ne stockent que l'identifiant, désignaient alors deux propriétés).
         use crate::registres_partages::Espace;
         let neuf = self.prop_keys.read().lookup(key).is_none();
+        if neuf {
+            crate::registres_partages::verifier_longueur(key)?;
+        }
         let global = self.interne_global(Espace::Cles, key)?;
         let id = {
             let mut reg = self.prop_keys.write();
@@ -16437,15 +16473,17 @@ impl SubstrateStore {
         la
     }
 
-    /// La fin du WAL, dans une numérotation qui ne recule pas quand il est tronqué.
-    fn lsn_du_wal(&self) -> u64 {
+    /// La fin du WAL, dans une numérotation qui ne recule pas quand il est tronqué. C'est
+    /// elle, et non la position dans le fichier, qui dit si un index persisté date de
+    /// l'état présent.
+    pub fn fin_du_journal(&self) -> u64 {
         let wal = self.writer.wal();
         // Ce que les pairs ont publié : notre position n'avance que par nos écritures.
         let publiee = (self.pairs.as_ref()).and_then(crate::suivi_pairs::SuiviPairs::fin_publiee);
         wal.ancre() + wal.offset().max(publiee.unwrap_or(0))
     }
 
-    /// La position, dans le segment présent, d'un LSN de [`Self::lsn_du_wal`]. `None` :
+    /// La position, dans le segment présent, d'un LSN de [`Self::fin_du_journal`]. `None` :
     /// il est d'un segment tronqué depuis.
     fn debut_dans_le_wal(&self, lsn: u64) -> Option<u64> {
         lsn.checked_sub(self.writer.wal().ancre())
@@ -21817,7 +21855,7 @@ impl SubstrateStore {
 
     /// Contrôle non mutateur commun aux requêtes et à l'import en lot.
     fn etiquettes_possibles(&self, labels: &[&str]) -> Result<(), String> {
-        use crate::registres_partages::{Espace, MAX_OCTETS_NOM};
+        use crate::registres_partages::Espace;
         let reg = self.labels.read();
         let partage = self.table_etiquettes();
         let mut nouvelles: Vec<&str> = Vec::new();
@@ -21831,12 +21869,7 @@ impl SubstrateStore {
             if reg.id_de(nom).is_some() || nouvelles.contains(&nom) {
                 continue;
             }
-            if (partage.is_some() || self.est_lecture_seule()) && nom.len() > MAX_OCTETS_NOM {
-                return Err(format!(
-                    "étiquette de {} octets, le registre partagé en accepte au plus {MAX_OCTETS_NOM}",
-                    nom.len()
-                ));
-            }
+            crate::registres_partages::verifier_longueur(nom).map_err(|e| e.to_string())?;
             if partage.is_some_and(|r| r.indice_de(Espace::Labels, nom).is_some()) {
                 continue;
             }
@@ -21951,6 +21984,49 @@ impl SubstrateStore {
             )));
         }
         Ok(etiquettes.bits)
+    }
+
+    /// Le même contrôle pour des types ou des clés, dans la requête qui va les écrire.
+    fn noms_possibles(
+        &self,
+        espace: crate::registres_partages::Espace,
+        noms: &[&str],
+        connu: impl Fn(&str) -> bool,
+        prochain: impl Fn() -> usize,
+    ) -> Result<(), String> {
+        let mut neufs: Vec<&str> = Vec::new();
+        for &nom in noms {
+            if !connu(nom) && !neufs.contains(&nom) {
+                crate::registres_partages::verifier_longueur(nom).map_err(|e| e.to_string())?;
+                neufs.push(nom);
+            }
+        }
+        if neufs.is_empty() {
+            return Ok(());
+        }
+        // Avec une table, c'est elle qui sait : un pair a pu prendre des places, ou ce nom même.
+        let prises = if let Some(table) = &self.registres_partages {
+            neufs.retain(|nom| table.indice_de(espace, nom).is_none());
+            table.reservations(espace) as usize
+        } else {
+            prochain()
+        };
+        let places = (espace.dernier_indice() as usize + 1).saturating_sub(prises);
+        if neufs.len() <= places {
+            return Ok(());
+        }
+        let (quoi, lequel) = match espace {
+            crate::registres_partages::Espace::Cles => ("clés de propriété", "clé"),
+            _ => ("types de relation", "type"),
+        };
+        Err(format!(
+            "une base porte au plus {} {quoi} distincts ; {} de trop, dont {:?}. Un nom reste \
+             compté même quand plus rien ne le porte. Utilisez un {lequel} existant, ou une \
+             base séparée.",
+            espace.dernier_indice(),
+            neufs.len() - places,
+            neufs[places].chars().take(64).collect::<String>(),
+        ))
     }
 
     /// Les identifiants de ces noms du registre des étiquettes, dans le même ordre.
@@ -23220,6 +23296,9 @@ impl SubstrateStore {
         // obtiennent le même id.
         use crate::registres_partages::Espace;
         let neuf = self.edge_types.read().id_for(name).is_none();
+        if neuf {
+            crate::registres_partages::verifier_longueur(name)?;
+        }
         // ── ID BIEN CONNU RÉSERVÉ À SYNAPSE (2026-11-24) ─────────────────
         // « SYNAPSE » ne passe PAS par la table partagée : son id est réservé
         // (`record::SYNAPSE_EDGE_TYPE_ID`, et `Espace::Types::premier_indice`
@@ -26486,7 +26565,7 @@ impl GraphStore for SubstrateStore {
         // En LSN et non en position : tronqué par un checkpoint puis réécrit, le WAL
         // repasse par les mêmes positions, et un fichier d'avant y passait pour
         // presque à jour.
-        let ancre_wal = self.lsn_du_wal();
+        let ancre_wal = self.fin_du_journal();
         let ancre_slots = self.slot_high_water();
         let _t_fn = web_time::Instant::now();
         if let Some(chemin) = self.chemin_trigrammes(propriete) {
@@ -26926,7 +27005,11 @@ impl GraphStore for SubstrateStore {
                 if let Some(index) = garde.indexe(propriete) {
                     self.textes_persistes.insert(propriete.to_string(), true);
                     match index.ecrire_fichier(&chemin, ancre_wal, ancre_slots) {
-                        Ok(()) => tracing::debug!(propriete, "index de trigrammes persisté"),
+                        Ok(()) => {
+                            let ancien = crate::props_trigram_index::ancien_fichier(propriete);
+                            let _ = std::fs::remove_file(chemin.with_file_name(ancien));
+                            tracing::debug!(propriete, "index de trigrammes persisté");
+                        }
                         Err(e) => tracing::warn!(
                             propriete,
                             erreur = %e,
@@ -30587,13 +30670,14 @@ impl SubstrateStore {
         // `all_property_keys()` reports it regardless of which downstream
         // path takes the write (dense vec column, blob column, PropsZone
         // v2, or the DashMap fallback — the last of which would otherwise
-        // bypass the registry entirely). Idempotent; overflow at >u16 keys
-        // is swallowed here to match the best-effort semantics of the
-        // DashMap-fallback path below.
+        // bypass the registry entirely). Idempotent.
+        // (obrain#680) Une clé qui n'a plus de place n'est pas écrite. L'écarter en
+        // silence laissait la valeur en mémoire : lue pendant la session, perdue après.
         // Point unique : interne ET journalise. L internement MUET qui vivait
         // ici rendait `neuf` faux pour les sites v2 en aval, donc aucun
         // `KeyIntern` n arrivait au WAL — voir `interner_cle_journalisee`.
-        let _ = self.interner_cle_journalisee(key);
+        self.interner_cle_journalisee(key)
+            .inspect_err(|e| dire_cle_refusee(key, e))?;
         // T16.7: `Value::Vector` writes bypass the DashMap + props
         // sidecar and go straight to a dense mmap'd column. This keeps
         // embeddings off the anon heap. Scalar values still take the
@@ -31068,6 +31152,18 @@ impl GraphStoreMut for SubstrateStore {
         let portees = (self.writer.read_node(noeud.0 as u32).ok().flatten())
             .map_or_else(Etiquettes::default, |rec| rec.etiquettes());
         self.valider_etiquettes_de(labels, portees)
+    }
+
+    fn valider_noms(&self, types: &[&str], cles: &[&str]) -> Result<(), String> {
+        use crate::registres_partages::Espace;
+        {
+            let reg = self.edge_types.read();
+            let connu = |nom: &str| reg.id_for(nom).is_some();
+            self.noms_possibles(Espace::Types, types, connu, || reg.prochain_id_libre())?;
+        }
+        let reg = self.prop_keys.read();
+        let connu = |nom: &str| reg.lookup(nom).is_some();
+        self.noms_possibles(Espace::Cles, cles, connu, || reg.prochain_id_libre())
     }
 
     /// (2026-09-05) Verrou du composé MERGE find→create→re-query. Le store
@@ -32240,12 +32336,14 @@ impl GraphStoreMut for SubstrateStore {
         // coût : un mutex feuille).
         let ctx_dispatch = self.dispatch_contexte_avant(id, key);
         // Intern the key up-front (mirrors `set_node_property`; see comment
-        // there). Overflow is swallowed to match best-effort DashMap-fallback
-        // semantics.
+        // there, about overflow too).
         // Point unique : interne ET journalise. L internement MUET qui vivait
         // ici rendait `neuf` faux pour les sites v2 en aval, donc aucun
         // `KeyIntern` n arrivait au WAL — voir `interner_cle_journalisee`.
-        let _ = self.interner_cle_journalisee(key);
+        if let Err(e) = self.interner_cle_journalisee(key) {
+            dire_cle_refusee(key, &e);
+            return;
+        }
         if let Value::Vector(ref v) = value {
             // EdgeId is u64 in the trait, but `VecColumnWriter::write_slot`
             // takes u32. In practice no substrate deployment has come close
@@ -35166,8 +35264,8 @@ mod tests {
         s.create_node(&["Person"]);
         assert_eq!(s.node_count_by_label("Person"), 3, "point de départ sain");
 
-        let bit = s.labels.read().bit_for("Person").expect("label interné") as usize;
-        s.label_live_counts[bit].store(1, Ordering::Relaxed);
+        let id = s.labels.read().id_de("Person").expect("label interné");
+        (s.label_live_counts).avec(id, |n| n.store(1, Ordering::Relaxed));
         assert_eq!(s.node_count_by_label("Person"), 1, "dérive installée");
         assert_eq!(
             s.nodes_by_label("Person").len(),
@@ -35537,7 +35635,7 @@ mod tests {
         let td = tempfile::tempdir().unwrap();
         let chemin = td.path().join("kb");
 
-        let (attendus_noeuds, attendus_aretes, bit_a, id_lie) = {
+        let (attendus_noeuds, attendus_aretes, id_a, id_lie) = {
             let s = SubstrateStore::create(&chemin).unwrap();
             let a = s.create_node(&["A"]);
             let b = s.create_node(&["A", "B"]);
@@ -35546,7 +35644,7 @@ mod tests {
             s.create_edge(b, c, "LIE");
             s.create_edge(c, a, "AUTRE");
 
-            let bit_a = s.labels.read().bit_for("A").expect("A interne") as usize;
+            let id_a = s.labels.read().id_de("A").expect("A interne");
             let id_lie = s.edge_types.read().id_for("LIE").expect("LIE interne");
 
             // Les valeurs JUSTES, relevees avant le mensonge.
@@ -35557,19 +35655,20 @@ mod tests {
                 (3, 3),
                 "temoin : la base est bien celle qu'on croit"
             );
-            assert_eq!(s.label_live_counts[bit_a].load(Ordering::Relaxed), 2);
+            assert_eq!(s.label_live_counts.lire(id_a), 2);
 
             // ── LE MENSONGE, avant le flush qui le persiste. ──
             s.total_live_nodes.store(999, Ordering::Relaxed); // trop haut
             s.total_live_edges.store(1, Ordering::Relaxed); // trop bas
-            s.label_live_counts[bit_a].store(1220, Ordering::Relaxed); // le cas mesure
+            // Le cas mesure.
+            (s.label_live_counts).avec(id_a, |n| n.store(1220, Ordering::Relaxed));
             s.edge_type_live_counts
                 .entry(id_lie)
                 .or_default()
                 .store(4660, Ordering::Relaxed); // le cas `IN_MISSION`
 
             s.flush().expect("flush — c'est lui qui grave le mensonge");
-            (n, e, bit_a, id_lie)
+            (n, e, id_a, id_lie)
         };
 
         // La base rouvre. `open()` doit confronter les compteurs au disque.
@@ -35586,7 +35685,7 @@ mod tests {
             "total_live_edges doit etre reconcilie a l'ouverture"
         );
         assert_eq!(
-            s.label_live_counts[bit_a].load(Ordering::Relaxed),
+            s.label_live_counts.lire(id_a),
             2,
             "le compteur de label doit etre reconcilie (le cas 1220 vs 1840)"
         );
@@ -35640,37 +35739,7 @@ mod tests {
                 "chaque etiquette porte exactement son noeud"
             );
         }
-        // Les 64 bits sont consommes : la base est PLEINE, sans l'avoir dit.
-        assert_eq!(s.labels.read().bit_to_name.len(), 64);
-    }
-
-    /// La 65e etiquette distincte ne rend pas une erreur : elle PANIQUE.
-    ///
-    /// Documente le comportement reel de `create_node` (`.expect` sur
-    /// `intern_labels_to_bitset`). Un import qui depasse 64 etiquettes abat le
-    /// processus au lieu de rendre une erreur que l'appelant pourrait traiter.
-    #[test]
-    #[should_panic(expected = "label registry overflow")]
-    fn la_soixante_cinquieme_etiquette_fait_paniquer_create_node() {
-        let (_td, s) = store();
-        for i in 0..65u32 {
-            s.create_node(&[format!("L{i}").as_str()]);
-        }
-    }
-
-    /// Meme borne, atteinte par `add_label` — le chemin le plus expose, parce
-    /// qu'un `SET n:X` peut introduire une etiquette neuve longtemps apres
-    /// l'import, sur une base dont personne ne surveille le compte.
-    #[test]
-    #[should_panic(expected = "label registry overflow")]
-    fn la_soixante_cinquieme_etiquette_fait_paniquer_add_label() {
-        let (_td, s) = store();
-        let n = s.create_node(&["L0"]);
-        for i in 1..64u32 {
-            s.create_node(&[format!("L{i}").as_str()]);
-        }
-        assert_eq!(s.labels.read().bit_to_name.len(), 64);
-        s.add_label(n, "LA_GOUTTE_DE_TROP");
+        assert_eq!(s.labels.read().etiquettes().count(), 64);
     }
 
     /// ── L'INVARIANT, SOUS SEQUENCE ALEATOIRE ──────────────────────────
@@ -35800,7 +35869,7 @@ mod tests {
             );
             for (bit, attendu) in par_bit.iter().enumerate() {
                 assert_eq!(
-                    s.label_live_counts[bit].load(Ordering::Relaxed),
+                    s.label_live_counts.lire(bit as u16),
                     *attendu,
                     "{etape} : label_live_counts[{bit}] contre balayage"
                 );
@@ -35843,10 +35912,9 @@ mod tests {
             // comparee a `total_live_nodes` : un noeud multi-etiquette compte
             // dans plusieurs bits. L'invariant juste est un ENCADREMENT —
             // aucun compteur de label ne peut depasser le total.
-            for bit in 0..64usize {
+            for bit in 0..64u16 {
                 assert!(
-                    s.label_live_counts[bit].load(Ordering::Relaxed)
-                        <= s.total_live_nodes.load(Ordering::Relaxed),
+                    s.label_live_counts.lire(bit) <= s.total_live_nodes.load(Ordering::Relaxed),
                     "{etape} : label_live_counts[{bit}] depasse node_count()"
                 );
             }
@@ -36041,8 +36109,8 @@ mod tests {
             let mut bits = rec.label_bitset;
             let mut premier = None;
             while bits != 0 {
-                let bit = bits.trailing_zeros() as usize;
-                if let Some(nom) = reg.bit_to_name.get(bit) {
+                let bit = bits.trailing_zeros() as u16;
+                if let Some(nom) = reg.nom_de(bit) {
                     premier = Some(nom.to_string());
                     break;
                 }
@@ -50439,7 +50507,7 @@ impl SubstrateStore {
         // the caller is responsible for endpoint liveness.
         let edge_type_id = self
             .intern_edge_type(edge_type)
-            .expect("edge-type registry overflow (>65535 types); lifted in step 3");
+            .unwrap_or_else(|e| panic!("create_edge : {e} (`valider_noms` le dit sans arrêter)"));
         // T17i T1 : pre-hydrate the typed-degree registry **before**
         // `splice_edge_at_head` writes the new edge to the zone. If
         // this is the first call on a fresh store (or first post-
@@ -50763,7 +50831,7 @@ mod indice_libre_tests {
         r.interner_a("Blob", Some(2)).unwrap(); // trou en 1
         let bit = r.interner_a("Class", None).unwrap();
         assert_eq!(bit, 3);
-        assert_eq!(r.name_for(2).as_deref(), Some("Blob"));
+        assert_eq!(r.nom_de(2).as_deref(), Some("Blob"));
     }
 }
 

@@ -28,7 +28,7 @@
 //! étoile, `HKS(hub, t) = (1 + e^{-2t}) / 2` pour tout degré (0,5 à `t = 10`
 //! avec 8 comme avec 200 feuilles) : `search_by_role` ne sépare PAS un hub de 8
 //! feuilles d'un hub de 200. Le degré brut n'est pas encodé ; les valeurs ne
-//! sont pas comparables à celles d'avant #305 (sidecar `HKS2`).
+//! sont pas comparables à celles d'avant #305 (sidecar `HKS1`).
 //!
 //! # Surfaces
 //!
@@ -36,12 +36,13 @@
 //! - `CALL obrain.search_by_role(node_id, limit, label)`
 //!   YIELD node_id, distance — procédure GQL classée LECTURE.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use obrain_common::types::Value;
 use obrain_common::utils::error::{Error, Result};
 use obrain_core::graph::GraphStore;
 use obrain_substrate::SubstrateStore;
+use obrain_substrate::geometric::CsrAdjacency;
 
 use crate::query::plan::LogicalExpression;
 
@@ -59,21 +60,30 @@ pub struct RoleMatch {
     pub distance: f32,
 }
 
-/// (2026-09-06) Cache in-process des descripteurs HKS par store (couche
-/// « chaude » d'enrich-then-scan) : le premier `search_by_role` d'un process
-/// paie le calcul global (~776 ms sur runtime-dev) ; les appels suivants sur
-/// le même store (topologie inchangée — filigrane d'arêtes identique)
-/// réutilisent les descripteurs → scan/rank ~ms. La persistance froide
-/// (`enrich --hks`) est la suite prévue (proposition §6).
-static HKS_CACHE: std::sync::Mutex<Option<(usize, u64, std::sync::Arc<Vec<[f32; 3]>>)>> =
-    std::sync::Mutex::new(None);
+/// Les derniers descripteurs calculés, avec le graphe dont ils viennent. Le premier
+/// `search_by_role` d'un processus paie le calcul global (~776 ms sur runtime-dev) ; les
+/// suivants, sur le même graphe, n'ont plus que le classement.
+struct RolesGardes {
+    /// Le graphe tel que lu. Faible, pour ne pas le garder en vie ; et tant que cette poignée
+    /// existe, aucun autre graphe ne peut prendre son adresse.
+    graphe: Weak<CsrAdjacency>,
+    /// [`CsrAdjacency::empreinte_du_graphe`], pour un graphe relu à l'identique.
+    empreinte: u64,
+    descripteurs: Arc<Vec<[f32; 3]>>,
+}
+
+/// Le cache était à la clé (adresse du store, nombre de places de relations) : une autre base
+/// ouverte à la même adresse recevait les rôles de la précédente, et une suppression de
+/// relations ne se voyait pas (obrain#684).
+static HKS_CACHE: std::sync::Mutex<Option<RolesGardes>> = std::sync::Mutex::new(None);
 
 /// Nom du sidecar de cache des descripteurs HKS (persistance froide).
 const HKS_CACHE_FILENAME: &str = "substrate.hks_cache";
 /// "HKS2" : l'intégrateur HKS est passé d'Euler explicite à Tchebychev
-/// sur le laplacien normalisé symétrisé (#288) ; un sidecar "HKS1" contient
-/// des valeurs d'un autre opérateur et est ignoré (donc recalculé).
-const HKS_CACHE_MAGIC: &[u8; 4] = b"HKS2";
+/// sur le laplacien normalisé symétrisé (#288). "HKS3" : l'empreinte est celle du graphe, non
+/// plus le nombre de places de relations (#684). Un sidecar d'une version antérieure est
+/// ignoré, donc recalculé.
+const HKS_CACHE_MAGIC: &[u8; 4] = b"HKS3";
 
 /// Chemin du store (répertoire substrate).
 fn store_dir(substrate: &SubstrateStore) -> std::path::PathBuf {
@@ -81,73 +91,71 @@ fn store_dir(substrate: &SubstrateStore) -> std::path::PathBuf {
     sub.lock().path().to_path_buf()
 }
 
-/// (2026-09-06) Persistance FROIDE des descripteurs (enrich-then-scan) :
-/// lecture d'un sidecar `substrate.hks_cache` si l'empreinte (edge_hw)
-/// correspond, sinon calcul + écriture atomique (tmp+rename, dernier
-/// écrivain gagne). Un process NEUF lit 1,7 Mo en ~ms au lieu de recalculer
-/// (~845 ms sur runtime-dev).
-fn hks_descriptors_cached(substrate: &SubstrateStore) -> Result<std::sync::Arc<Vec<[f32; 3]>>> {
-    let ptr = std::ptr::from_ref::<SubstrateStore>(substrate) as usize;
-    let hw = substrate.edge_slot_high_water();
+/// Les descripteurs de rôle du graphe présent : gardés en mémoire, sinon lus dans
+/// `substrate.hks_cache` (1,7 Mo en ~ms au lieu de ~845 ms sur runtime-dev), sinon calculés
+/// puis écrits (fichier temporaire et `rename`, le dernier écrivain gagne).
+fn hks_descriptors_cached(substrate: &SubstrateStore) -> Arc<Vec<[f32; 3]>> {
+    let graphe = substrate.csr_cached();
+    let mut cache = (HKS_CACHE.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(garde) = &*cache
+        && std::ptr::eq(garde.graphe.as_ptr(), Arc::as_ptr(&graphe))
     {
-        let g = HKS_CACHE.lock().unwrap();
-        if let Some((p, h, cached)) = &*g
-            && *p == ptr
-            && *h == hw
-        {
-            return Ok(std::sync::Arc::clone(cached));
-        }
+        return Arc::clone(&garde.descripteurs);
     }
-    let dir = store_dir(substrate);
-    let path = dir.join(HKS_CACHE_FILENAME);
-    // Lecture du sidecar (empreinte identique → réutilisable).
-    if let Ok(bytes) = std::fs::read(&path)
-        && bytes.len() >= 20
-        && &bytes[..4] == HKS_CACHE_MAGIC
-        && u64::from_le_bytes(bytes[4..12].try_into().unwrap()) == hw
-    {
-        let n = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
-        if bytes.len() >= 16 + n * 12 {
-            let mut desc = Vec::with_capacity(n);
-            for i in 0..n {
-                let o = 16 + i * 12;
-                desc.push([
-                    f32::from_le_bytes(bytes[o..o + 4].try_into().unwrap()),
-                    f32::from_le_bytes(bytes[o + 4..o + 8].try_into().unwrap()),
-                    f32::from_le_bytes(bytes[o + 8..o + 12].try_into().unwrap()),
-                ]);
+    let empreinte = graphe.empreinte_du_graphe();
+    let connus = (cache.as_ref())
+        .filter(|garde| garde.empreinte == empreinte)
+        .map(|garde| Arc::clone(&garde.descripteurs));
+    drop(cache);
+    let descripteurs = connus.unwrap_or_else(|| {
+        let chemin = store_dir(substrate).join(HKS_CACHE_FILENAME);
+        Arc::new(lire_descripteurs(&chemin, empreinte).unwrap_or_else(|| {
+            let calcules = obrain_substrate::geometric::hks_descriptors_csr(&graphe);
+            if !substrate.est_lecture_seule() {
+                ecrire_descripteurs(&chemin, empreinte, &calcules);
             }
-            let arc = std::sync::Arc::new(desc);
-            *HKS_CACHE.lock().unwrap() = Some((ptr, hw, std::sync::Arc::clone(&arc)));
-            return Ok(arc);
-        }
+            calcules
+        }))
+    });
+    cache = (HKS_CACHE.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+    *cache = Some(RolesGardes {
+        graphe: Arc::downgrade(&graphe),
+        empreinte,
+        descripteurs: Arc::clone(&descripteurs),
+    });
+    descripteurs
+}
+
+/// Le sidecar, s'il décrit ce graphe. `None` : absent, d'une autre version, d'un autre graphe
+/// ou incomplet.
+fn lire_descripteurs(chemin: &std::path::Path, empreinte: u64) -> Option<Vec<[f32; 3]>> {
+    let octets = std::fs::read(chemin).ok()?;
+    let corps = (octets.strip_prefix(HKS_CACHE_MAGIC)?).strip_prefix(&empreinte.to_le_bytes())?;
+    let (nombre, corps) = corps.split_first_chunk::<4>()?;
+    if corps.len() != (u32::from_le_bytes(*nombre) as usize).checked_mul(12)? {
+        return None;
     }
-    // Calcul + persistance atomique.
-    let desc = obrain_substrate::geometric::compute_hks_descriptors(substrate)
-        .map_err(|e| Error::Internal(format!("search_by_role: hks: {e}")))?;
-    let arc = std::sync::Arc::new(desc);
-    {
-        let tmp = path.with_extension("hks_cache.tmp");
-        let mut buf = Vec::with_capacity(16 + arc.len() * 12);
-        buf.extend_from_slice(HKS_CACHE_MAGIC);
-        buf.extend_from_slice(&hw.to_le_bytes());
-        buf.extend_from_slice(&(arc.len() as u32).to_le_bytes());
-        for d in arc.iter() {
-            for v in d {
-                buf.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        let _ = std::fs::write(&tmp, &buf).and_then(|()| std::fs::rename(&tmp, &path));
+    let (descripteurs, _) = corps.as_chunks::<12>();
+    Some(
+        (descripteurs.iter())
+            .map(|d| {
+                std::array::from_fn(|k| f32::from_le_bytes(std::array::from_fn(|o| d[4 * k + o])))
+            })
+            .collect(),
+    )
+}
+
+fn ecrire_descripteurs(chemin: &std::path::Path, empreinte: u64, descripteurs: &[[f32; 3]]) {
+    let mut octets = Vec::with_capacity(16 + descripteurs.len() * 12);
+    octets.extend_from_slice(HKS_CACHE_MAGIC);
+    octets.extend_from_slice(&empreinte.to_le_bytes());
+    octets.extend_from_slice(&(descripteurs.len() as u32).to_le_bytes());
+    for valeur in descripteurs.iter().flatten() {
+        octets.extend_from_slice(&valeur.to_le_bytes());
     }
-    let mut g = HKS_CACHE.lock().unwrap();
-    if let Some((p, h, cached)) = &*g
-        && *p == ptr
-        && *h == hw
-    {
-        return Ok(std::sync::Arc::clone(cached));
-    }
-    *g = Some((ptr, hw, std::sync::Arc::clone(&arc)));
-    Ok(arc)
+    let temporaire = chemin.with_extension(format!("tmp{}", std::process::id()));
+    let _ =
+        std::fs::write(&temporaire, &octets).and_then(|()| std::fs::rename(&temporaire, chemin));
 }
 
 /// Calcule le classement des nœuds de rôle structurel le plus proche de
@@ -160,15 +168,20 @@ pub fn compute_search_by_role(
     limit: usize,
     label: Option<&str>,
 ) -> Result<Vec<RoleMatch>> {
-    let descriptors = hks_descriptors_cached(substrate)?;
-    let hw = descriptors.len();
+    let descriptors = hks_descriptors_cached(substrate);
+    // Calculés sur le même graphe, avant que des nœuds sans relation s'y ajoutent.
+    let descripteur = |n: u64| {
+        let connu = descriptors.get(n as usize).copied();
+        connu.unwrap_or(obrain_substrate::geometric::HKS_ISOLE)
+    };
+    let hw = substrate.slot_high_water() as usize;
     if anchor.0 == 0 || (anchor.0 as usize) >= hw {
         return Err(Error::Internal(format!(
             "search_by_role: nœud {} hors registre (0 < slot < {hw})",
             anchor.0
         )));
     }
-    let anchor_desc = descriptors[anchor.0 as usize];
+    let anchor_desc = descripteur(anchor.0);
     // Descripteur dégénéré (NaN/±inf — diffusion instable ou nœud hors
     // graphe) : l'ancre n'est pas comparable → erreur explicite.
     if !anchor_desc.iter().all(|v| v.is_finite()) {
@@ -178,33 +191,21 @@ pub fn compute_search_by_role(
         )));
     }
 
-    // Candidats : tous les slots vivants 1..hw (descripteurs FINIS
-    // uniquement — les nœuds dégénérés ne sont pas classables), ou le label.
-    let mut candidates: Vec<u64> = Vec::new();
-    if let Some(lbl) = label {
-        candidates = substrate
-            .nodes_by_label(lbl)
-            .into_iter()
-            .map(|n| n.0)
-            .filter(|&n| n != anchor.0 && (n as usize) < hw)
-            .collect();
-    } else {
-        candidates.reserve(hw.saturating_sub(1));
-        for slot in 1..hw {
-            if slot as u64 != anchor.0 && descriptors[slot].iter().all(|v| v.is_finite()) {
-                candidates.push(slot as u64);
-            }
-        }
-    }
+    // Candidats : les nœuds de la base, ou ceux du label. Pas les places 1..hw : celles d'un
+    // nœud supprimé ou jamais écrit ont un descripteur de nœud isolé, et sortaient au classement.
+    let candidates = (label.map_or_else(|| substrate.node_ids(), |l| substrate.nodes_by_label(l)))
+        .into_iter()
+        .map(|n| n.0)
+        .filter(|&n| n != anchor.0 && (n as usize) < hw)
+        .filter(|&n| descripteur(n).iter().all(|v| v.is_finite()));
 
     // Distance brute HKS (le bruit de l'estimateur Hutchinson ~0,1-0,2 ne
     // sépare pas seul deux formes voisines : cf. proposition §5 R1).
     let mut raw: Vec<(u64, f32)> = candidates
-        .into_iter()
         .map(|n| {
             (
                 n,
-                obrain_substrate::geometric::hks_distance(&anchor_desc, &descriptors[n as usize]),
+                obrain_substrate::geometric::hks_distance(&anchor_desc, &descripteur(n)),
             )
         })
         .collect();

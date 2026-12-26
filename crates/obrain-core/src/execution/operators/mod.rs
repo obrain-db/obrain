@@ -110,8 +110,7 @@ pub use shortest_path::ShortestPathOperator;
 pub use single_row::{EmptyOperator, NodeListOperator, ScalarResultOperator, SingleRowOperator};
 pub use sort::{NullOrder, SortDirection, SortKey, SortOperator};
 pub use typed_degree_topk::{
-    TYPED_DEGREE_REWRITE_COUNTER, TypedDegreeDirection, TypedDegreeTopKOperator,
-    reset_typed_degree_rewrite_counter, typed_degree_rewrite_counter,
+    TYPED_DEGREE_REWRITE_COUNTER, reset_typed_degree_rewrite_counter, typed_degree_rewrite_counter,
 };
 pub use union::UnionOperator;
 pub use unwind::UnwindOperator;

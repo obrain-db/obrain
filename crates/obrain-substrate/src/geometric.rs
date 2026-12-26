@@ -854,6 +854,28 @@ pub struct CsrAdjacency {
 }
 
 impl CsrAdjacency {
+    /// Un résumé du graphe tel que le voient les descripteurs de rôle : qui est relié à qui.
+    /// Ni les poids, qui bougent sans cesse et ne leur servent pas, ni les places sans relation
+    /// de la fin, dont le nombre dépend des réservations.
+    #[must_use]
+    pub fn empreinte_du_graphe(&self) -> u64 {
+        // Chaque morceau est haché avec le résumé du précédent pour graine.
+        let suite = |graine, mots: &[u32]| {
+            twox_hash::XxHash3_64::oneshot_with_seed(graine, bytemuck::cast_slice(mots))
+        };
+        let lignes =
+            (self.row_offsets).partition_point(|&debut| (debut as usize) < self.edges.len());
+        let mut resume = suite(self.edges.len() as u64, &self.row_offsets[..lignes]);
+        let mut cibles = [0u32; 1024];
+        for lot in self.edges.chunks(cibles.len()) {
+            for (place, (cible, _)) in cibles.iter_mut().zip(lot) {
+                *place = *cible;
+            }
+            resume = suite(resume, &cibles[..lot.len()]);
+        }
+        resume
+    }
+
     /// Snapshot the current outgoing-edge topology of `store`.
     ///
     /// Single-threaded: the substrate's zone mutex forces serialised
@@ -1197,7 +1219,7 @@ pub fn bottleneck_nodes(store: &SubstrateStore, threshold: f32) -> Vec<(NodeId, 
 // {0, 1 (×(k−1)), 2}) ; mesuré identique à 1e-7 pour 8 et 200 feuilles. Le
 // descripteur de rôle ne distingue donc PAS un hub de 8 feuilles d'un hub de
 // 200 : le degré brut doit venir d'un autre signal. Les valeurs ne sont pas
-// comparables à celles de l'opérateur `D − A` (d'où le sidecar `HKS2`).
+// comparables à celles de l'opérateur `D − A` (d'où le sidecar `HKS2`, puis `HKS3`).
 //
 // # Bench budget
 //
@@ -1411,6 +1433,14 @@ fn heat_apply_chebyshev(adj: &SymNormAdjacency, v: &[f64], ts: &[f64]) -> Vec<Ve
     outs
 }
 
+/// SplitMix64 : des bits sans rapport d'une entrée à la suivante.
+fn melanger(x: u64) -> u64 {
+    let x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
 /// Diagonal HKS at several timescales from ONE set of Hutchinson probes
 /// and ONE Chebyshev sequence per probe (shared across the `ts`).
 fn heat_kernel_signatures_multi(csr: &CsrAdjacency, ts: &[f32]) -> Vec<Vec<f32>> {
@@ -1421,20 +1451,17 @@ fn heat_kernel_signatures_multi(csr: &CsrAdjacency, ts: &[f32]) -> Vec<Vec<f32>>
     let adj = SymNormAdjacency::from_csr(csr);
     let ts64: Vec<f64> = ts.iter().map(|&t| t as f64).collect();
     let mut out: Vec<Vec<f64>> = ts.iter().map(|_| vec![0.0; hw]).collect();
-    // Deterministic Xorshift so tests are reproducible.
-    let mut rng_state: u64 = 0x9E37_79B9_7F4A_7C15 ^ (hw as u64).wrapping_mul(0x100_0193);
-    let mut next = || {
-        rng_state ^= rng_state << 13;
-        rng_state ^= rng_state >> 7;
-        rng_state ^= rng_state << 17;
-        rng_state
-    };
-    for _ in 0..HKS_HUTCHINSON_PROBES {
-        // Rademacher probe; slot 0 is the sentinel, pinned to 0.
-        let mut v = vec![0.0f64; hw];
-        for slot in v.iter_mut().skip(1) {
-            *slot = if (next() & 1) == 0 { 1.0 } else { -1.0 };
-        }
+    for sonde in 0..HKS_HUTCHINSON_PROBES as u64 {
+        // Rademacher probe; slot 0 is the sentinel, pinned to 0. Le signe ne dépend que de la
+        // sonde et de la place : un même graphe rend les mêmes valeurs, que la base ait
+        // réservé des places de plus ou non.
+        let v: Vec<f64> = (0..hw as u64)
+            .map(|place| match (place, melanger(sonde << 32 | place) & 1) {
+                (0, _) => 0.0,
+                (_, 0) => 1.0,
+                _ => -1.0,
+            })
+            .collect();
         let states = heat_apply_chebyshev(&adj, &v, &ts64);
         for (o, st) in out.iter_mut().zip(states.iter()) {
             for i in 0..hw {
@@ -1461,8 +1488,8 @@ fn heat_kernel_signatures_multi(csr: &CsrAdjacency, ts: &[f32]) -> Vec<Vec<f32>>
 /// `M = exp(−t L_sym)` applied by a Chebyshev expansion (see the private
 /// `heat_apply_chebyshev`) — stable for any degree.
 ///
-/// We use K = [`HKS_HUTCHINSON_PROBES`]. The PRNG is seeded deterministically
-/// from the graph's slot_high_water so tests are reproducible across runs.
+/// We use K = [`HKS_HUTCHINSON_PROBES`]. The probes depend only on their number
+/// and on the slot, so the same graph always yields the same values.
 pub fn heat_kernel_signature_with_csr(csr: &CsrAdjacency, t: f32) -> SubstrateResult<Vec<f32>> {
     Ok(heat_kernel_signatures_multi(csr, &[t]).remove(0))
 }
@@ -1474,14 +1501,22 @@ pub fn heat_kernel_signature_with_csr(csr: &CsrAdjacency, t: f32) -> SubstrateRe
 /// One CSR build, one shared Chebyshev sequence per probe evaluated at the
 /// three timescales (the largest, `t_global = 10`, sets the degree ≈ 45).
 pub fn compute_hks_descriptors(store: &SubstrateStore) -> SubstrateResult<Vec<[f32; 3]>> {
-    let csr = store.csr_cached();
-    let hs = heat_kernel_signatures_multi(&csr, &[HKS_T_LOCAL, HKS_T_MESO, HKS_T_GLOBAL]);
+    Ok(hks_descriptors_csr(&store.csr_cached()))
+}
+
+/// Le descripteur d'un nœud sans relation : la chaleur y reste.
+pub const HKS_ISOLE: [f32; 3] = [1.0; 3];
+
+/// [`compute_hks_descriptors`] sur un graphe déjà lu.
+#[must_use]
+pub fn hks_descriptors_csr(csr: &CsrAdjacency) -> Vec<[f32; 3]> {
+    let hs = heat_kernel_signatures_multi(csr, &[HKS_T_LOCAL, HKS_T_MESO, HKS_T_GLOBAL]);
     let hw = csr.slot_high_water as usize;
     let mut out = vec![[0.0_f32; 3]; hw];
     for i in 1..hw {
         out[i] = [hs[0][i], hs[1][i], hs[2][i]];
     }
-    Ok(out)
+    out
 }
 
 /// L2 distance between two HKS descriptors. Used by the retrieval

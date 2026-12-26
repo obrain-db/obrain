@@ -681,18 +681,27 @@ pub const FICHIER_PREFIXE: &str = "substrate.trigrammes.";
 pub const FORMAT_MAGIC: u32 = 0x5452_4947; // "TRIG"
 /// Version du format. Tout changement d'encodage l'incrémente : un fichier d'une
 /// autre version est IGNORÉ (et reconstruit), jamais relu de travers.
-pub const FORMAT_VERSION: u32 = 1;
+///
+/// 2 : mêmes octets que 1, mais un fichier n'a plus qu'une propriété.
+pub const FORMAT_VERSION: u32 = 2;
 /// Taille de l'en-tête, en octets.
 const ENTETE: usize = 96;
 
-/// Le nom de fichier d'une propriété : préfixe + nom assaini.
+/// Le nom de fichier d'une propriété, un seul par nom ([`crate::file::zone::nom_distinct`]) :
+/// `x-y` et `x_y` se lisaient l'une l'index de l'autre.
 #[must_use]
 pub fn nom_de_fichier(propriete: &str) -> String {
-    let assaini: String = propriete
-        .chars()
+    let nom = crate::file::zone::nom_distinct(propriete, crate::file::zone::Casse::Basse);
+    format!("{FICHIER_PREFIXE}{nom}.v{FORMAT_VERSION}")
+}
+
+/// Le fichier que laissait la version 1 du format : plusieurs propriétés pouvaient l'avoir écrit.
+#[must_use]
+pub fn ancien_fichier(propriete: &str) -> String {
+    let nom: String = (propriete.chars())
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
-    format!("{FICHIER_PREFIXE}{assaini}.v{FORMAT_VERSION}")
+    format!("{FICHIER_PREFIXE}{nom}.v1")
 }
 
 fn lire_u32(b: &[u8], o: usize) -> Option<u32> {

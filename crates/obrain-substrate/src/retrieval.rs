@@ -593,10 +593,14 @@ impl SubstrateTieredIndex {
 
     /// Les quatre zones d'un index nommé : paliers 0, 1, 2, puis projection.
     pub fn noms_de_zones(label: &str, propriete: &str) -> [String; 4] {
+        let palier = |niveau| {
+            let prefixe = crate::file::zone::prefixe_de_palier(niveau);
+            crate::file::zone::nom_d_index(&prefixe, label, propriete)
+        };
         [
-            crate::file::zone::tier_nomme(0, label, propriete),
-            crate::file::zone::tier_nomme(1, label, propriete),
-            crate::file::zone::tier_nomme(2, label, propriete),
+            palier(0),
+            palier(1),
+            palier(2),
             Projection::nom_fichier(label, propriete),
         ]
     }
@@ -685,7 +689,20 @@ impl SubstrateTieredIndex {
         if matches!(self.projection, Projection::Apprise(_)) {
             self.projection.ecrire_zone(sub, label, propriete)?;
         }
+        Self::retirer_anciennes_zones(sub, label, propriete);
         Ok(())
+    }
+
+    /// Retire les zones d'un index écrites sous le nom des versions antérieures.
+    fn retirer_anciennes_zones(sub: &SubstrateFile, label: &str, propriete: &str) {
+        if sub.is_memory() || sub.est_lecture_seule() {
+            return;
+        }
+        let paliers = [0, 1, 2].map(crate::file::zone::prefixe_de_palier);
+        let projection = crate::vec_projection::PREFIXE_FICHIER;
+        for prefixe in (paliers.iter().map(String::as_str)).chain([projection]) {
+            crate::file::zone::retirer_ancien_index(sub.path(), prefixe, label, propriete);
+        }
     }
 
     /// Charge un index nommé si, et seulement si, ses zones décrivent encore
@@ -813,6 +830,7 @@ impl SubstrateTieredIndex {
                 }
             }
         }
+        Self::retirer_anciennes_zones(sub, label, propriete);
         Ok(())
     }
 
@@ -1697,7 +1715,7 @@ mod tests_zones_nommees {
 
     fn empreinte(wal: u64, noeuds: u64) -> EmpreinteStore {
         EmpreinteStore {
-            wal_offset: wal,
+            fin_du_journal: wal,
             noeuds_vivants: noeuds,
         }
     }

@@ -543,6 +543,8 @@ impl CreateNodeOperator {
             validator.inject_defaults(&self.labels, resolved_props);
         }
 
+        valider_noms(self.store.as_ref(), None, resolved_props)?;
+
         // ── VÉRIFIER-PUIS-ÉCRIRE EST ATOMIQUE SOUS CONTRAINTE D'UNICITÉ ──
         // Le contrôle (Phase 1) lit l'index, l'écriture (Phase 3) le modifie.
         // Deux INSERT concurrents du même tuple lisaient tous deux « libre »
@@ -581,6 +583,32 @@ impl CreateNodeOperator {
         }
         Ok(())
     }
+}
+
+/// Refuse une écriture avant qu'elle commence, si le type de sa relation ou une de ses clés ne
+/// peut pas être retenu (obrain#680). La clé `*` porte une carte, qui se déplie.
+pub(super) fn valider_noms(
+    store: &dyn GraphStoreMut,
+    type_relation: Option<&str>,
+    proprietes: &[(String, Value)],
+) -> Result<(), OperatorError> {
+    let mut cles: Vec<&str> = Vec::with_capacity(proprietes.len());
+    for (nom, valeur) in proprietes {
+        match (nom.as_str(), valeur) {
+            (_, Value::Null) => {}
+            ("*", Value::Map(carte)) => cles.extend(
+                (carte.iter())
+                    .filter(|(_, v)| !matches!(v, Value::Null))
+                    .map(|(cle, _)| cle.as_str()),
+            ),
+            ("*", _) => {}
+            _ => cles.push(nom),
+        }
+    }
+    let types: Vec<&str> = type_relation.into_iter().collect();
+    store
+        .valider_noms(&types, &cles)
+        .map_err(OperatorError::Execution)
 }
 
 impl Operator for CreateNodeOperator {
@@ -890,6 +918,7 @@ impl Operator for CreateEdgeOperator {
                     }
                     validator.validate_edge_complete(&self.edge_type, &resolved_props)?;
                 }
+                valider_noms(self.store.as_ref(), Some(&self.edge_type), &resolved_props)?;
 
                 // Create the edge with MVCC versioning
                 let edge_id = self.store.create_edge_versioned(
@@ -1814,6 +1843,8 @@ impl Operator for SetPropertyOperator {
                         }
                     }
                 }
+
+                valider_noms(self.store.as_ref(), None, &resolved_props)?;
 
                 // Write all properties (use versioned methods when inside a transaction)
                 let tx_id = self.transaction_id;

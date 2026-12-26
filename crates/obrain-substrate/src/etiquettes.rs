@@ -127,6 +127,8 @@ pub(crate) struct LabelRegistry {
     membres: FxHashMap<u32, Arc<[u16]>>,
     /// Les ensembles qui contiennent une étiquette, triés.
     ensembles_de: FxHashMap<u16, Vec<u32>>,
+    /// Au-delà du plus haut identifiant porté, trous compris.
+    prochain: usize,
 }
 
 impl LabelRegistry {
@@ -143,11 +145,11 @@ impl LabelRegistry {
         }
         self.ids.insert(nom.clone(), id);
         self.noms.insert(id, nom);
+        self.prochain = self.prochain.max(usize::from(id) + 1);
     }
 
-    /// Le prochain identifiant libre : au-delà du plus haut porté, trous compris.
     pub(crate) fn prochain_id_libre(&self) -> usize {
-        (self.noms.keys().max()).map_or(0, |&id| usize::from(id) + 1)
+        self.prochain
     }
 
     /// Inscrit `nom` à l'identifiant donné par l'appelant, ou au suivant. Le même nom rend
@@ -361,7 +363,7 @@ mod tests {
     fn un_ensemble_se_relit_dans_son_nom() {
         for membres in [vec![64], vec![64, 65, 4096], vec![u16::MAX - 1]] {
             let nom = ensemble_de(membres.clone()).unwrap().unwrap();
-            assert!(est_un_ensemble(&nom) && nom.len() <= 63, "{nom:?}");
+            assert!(est_un_ensemble(&nom));
             assert_eq!(&*membres_du_nom(&nom).unwrap(), membres.as_slice());
         }
         assert_eq!(ensemble_de(vec![]).unwrap(), None);

@@ -177,7 +177,12 @@ fn scenario(d: usize) {
         .collect();
     db.close().unwrap();
     assert_eq!(
-        dir.join("substrate.vecproj.Doc.emb").is_file(),
+        dir.join(obrain_substrate::file::zone::nom_d_index(
+            "substrate.vecproj.",
+            "Doc",
+            "emb"
+        ))
+        .is_file(),
         d > 384,
         "zone de projection presente si et seulement si dim > 384"
     );

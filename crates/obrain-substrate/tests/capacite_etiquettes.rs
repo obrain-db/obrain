@@ -154,27 +154,29 @@ fn le_dictionnaire_ne_change_de_version_qu_a_la_65e_etiquette() {
     assert!(version() <= 8);
     s.create_node(&["Neuve"]);
     s.checkpoint().unwrap();
-    assert_eq!(version(), 9);
+    assert_eq!(version(), 10);
 }
 
 #[test]
-fn un_noeud_porte_au_plus_vingt_etiquettes_sans_bit() {
+fn un_noeud_porte_au_plus_1_365_etiquettes_sans_bit() {
+    const SANS_BIT: usize = 1_365;
     let td = tempfile::tempdir().unwrap();
     let s = SubstrateStore::create(td.path()).unwrap();
     for nom in noms(0, 64) {
         s.create_node(&[&nom]);
     }
-    let hors = noms(64, 85);
+    let hors = noms(64, 64 + SANS_BIT + 1);
     let hors: Vec<&str> = hors.iter().map(String::as_str).collect();
     assert!(s.valider_etiquettes(&hors).is_err());
-    s.valider_etiquettes(&hors[..20]).unwrap();
-    let id = s.create_node(&hors[..20]);
-    assert_eq!(etiquettes(&s, id).len(), 20);
-    let erreur = s.valider_etiquettes_du_noeud(id, &hors[20..]).unwrap_err();
-    assert!(erreur.contains("20"), "{erreur}");
+    s.valider_etiquettes(&hors[..SANS_BIT]).unwrap();
+    let id = s.create_node(&hors[..SANS_BIT]);
+    assert_eq!(etiquettes(&s, id).len(), SANS_BIT);
+    let trop = s.valider_etiquettes_du_noeud(id, &hors[SANS_BIT..]);
+    let erreur = trop.unwrap_err();
+    assert!(erreur.contains("1365"), "{erreur}");
     s.valider_etiquettes_du_noeud(id, &["L0", hors[3]]).unwrap();
     // Rien n'a été inscrit par ces contrôles.
-    assert_eq!(s.etiquettes_restantes(), PLACES - 64 - 20 - 1);
+    assert_eq!(s.etiquettes_restantes(), PLACES - 64 - SANS_BIT - 1);
 }
 
 #[test]
@@ -210,12 +212,12 @@ fn un_trou_ne_libere_pas_de_place() {
 fn un_nom_impossible_ne_reserve_pas_les_precedents() {
     let td = tempfile::tempdir().unwrap();
     let s = SubstrateStore::create(td.path()).unwrap();
-    let trop_long = "é".repeat(32);
+    let trop_long = "é".repeat(2_049);
     for nom in ["", &trop_long, "\u{1}000"] {
         assert!(s.bulk_import_labels_edges(&["Valide", nom], &[]).is_err());
         assert_eq!(s.etiquettes_restantes(), PLACES);
     }
-    let limite = format!("{}a", "é".repeat(31));
+    let limite = format!("{}ab", "é".repeat(2_047));
     s.bulk_import_labels_edges(&[&limite], &[]).unwrap();
     assert_eq!(s.node_count_by_label(&limite), 1);
 }

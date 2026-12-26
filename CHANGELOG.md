@@ -6,6 +6,63 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Un nom long ou de trop ne se perd plus (#680)
+
+- **Corrigé, perte de données** : une propriété dont la clé fait 64 octets ou plus, ou qui
+  était la 8 192e de la base, se lisait pendant la session et valait `null` à la
+  réouverture. Un type de relation dans le même cas arrêtait le processus. Une base porte
+  maintenant 65 534 clés et 65 533 types, de 4 096 octets au plus.
+- Au-delà, la requête est refusée avec un message, et n'écrit rien.
+- **Performance** : ouvrir une petite base passe de 6,7 à 1,5 ms, et de 8,6 à 2,5 ms après
+  un arrêt brutal. La table partagée des noms ne s'efface plus octet par octet.
+- **Format** : `substrate.noms` change de forme et se refait seul à la première ouverture.
+  Un processus d'une version antérieure qui tient la base ouverte en écriture partagée fait
+  refuser cette ouverture. Un nom de plus de 255 octets fait passer `substrate.dict` en
+  version 9, qu'un binaire antérieur refuse ; les autres bases gardent leur version.
+
+### Un index persisté d'un autre état n'est plus servi (#684)
+
+- **Corrigé, résultats faux** : après un checkpoint automatique puis un arrêt brutal, la
+  base rouverte pouvait reprendre l'index texte ou vectoriel de la fermeture précédente :
+  50 documents trouvés sur un mot disparu, aucun sur le nouveau.
+- **Corrigé, résultats faux** : `search_by_role` pouvait rendre les rôles d'une autre base
+  ouverte plus tôt dans le même processus, ne voyait pas les relations supprimées, et
+  classait des nœuds supprimés ou jamais créés. Il n'écrit plus rien en lecture seule.
+- **Corrigé** : une étiquette qui porte un `:` (`schema:Personne`) avait des index spatiaux
+  que les écritures n'atteignaient pas, et partageait parfois un index avec un autre couple.
+- **Performance** : les rôles ne se recalculent plus quand un nœud sans relation s'ajoute.
+  Leurs valeurs ne dépendent plus des places réservées, donc elles changent une fois.
+- **Format** : les index texte et vectoriels dont l'étiquette n'est pas en minuscules
+  changent de nom de fichier (`Doc` et `doc` partageaient le leur sur macOS). Chacun est
+  refait une fois, à sa première recherche, et l'ancien fichier retiré.
+
+### Deux noms différents n'ont plus le même fichier (#681)
+
+- **Corrigé, résultats faux puis arrêt du processus** : les types de relation `É` et `È`,
+  ou `A B` et `A_B`, se partageaient un fichier de degrés. Un parcours rendait des lignes
+  en moins, et rouvrir la base pouvait tuer le processus. Même cause pour les propriétés
+  `x-y` et `x_y` sous `CONTAINS`.
+- **Corrigé** : repermuter les nœuds d'une base juste ouverte doublait ses degrés par type.
+- **Format** : un nom usuel (`HAS_FILE`, `qualified_name`) garde le nom de son fichier de
+  degrés ; tout autre reçoit un haché du nom entier. Rien à faire : la base refait ces
+  fichiers une fois, avec tous les index de sous-chaînes. Un binaire antérieur refait les
+  siens.
+
+### « Les k nœuds les plus reliés » rend le bon compte (#679)
+
+- **Corrigé, résultats faux** : `OPTIONAL MATCH … WITH f, count(DISTINCT x) AS n RETURN …
+  ORDER BY n DESC LIMIT k` comptait les relations, non les voisins distincts ; se trompait
+  d'étiquette après un arrêt brutal ou un changement d'étiquette ; ignorait la longueur
+  d'un chemin ; et rendait ses propres colonnes, sans l'ordre, les alias ni les expressions
+  de `RETURN`.
+- **Performance** : le raccourci sert désormais quelle que soit l'étiquette du voisin. Sur
+  50 000 fichiers et 300 000 relations dont quelques-unes partent d'ailleurs, une branche
+  étiquetée passe de 518 à 12 ms, deux branches de 2 515 à 23 ms.
+- **Performance** : un second `OPTIONAL MATCH` part lui aussi des lignes, quand elles sont
+  peu nombreuses. Dix nœuds, deux branches, sur le même graphe : de 406 à 0,5 ms.
+- **API** : `TypedDegreeTopKOperator` et `TypedDegreeDirection` sont retirés
+  d'`obrain-core`.
+
 ### Une coupure de courant ne perd plus ce qui a été validé (#674)
 
 - **Corrigé, perte de données** : une propriété de 256 octets ou moins n'était pas dans le
@@ -13,6 +70,12 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   erreur, si elle datait d'après le dernier checkpoint. Un `kill -9` n'était pas concerné.
 - **Corrigé, perte de données** : une relation créée depuis le dernier checkpoint n'était
   plus atteinte depuis ses extrémités après une coupure.
+- **Corrigé, perte de données** : après un arrêt brutal qui coupe la dernière trame du
+  WAL, ce qui était écrit ensuite se posait derrière elle, et une seconde reprise s'y
+  arrêtait. L'ouverture repart maintenant de la dernière trame entière. Des octets faux
+  sont gardés à côté, dans `substrate.wal.abime`.
+- **Corrigé** : en écriture partagée, une trame coupée par la mort de son écrivain cachait
+  à la reprise tout ce que les autres avaient écrit après. Elle est sautée.
 - **Corrigé** : la table partagée des noms, abîmée par une coupure, donnait deux noms au
   même identifiant ou faisait refuser l'ouverture. La reprise la refait.
 - **Format** : trois trames neuves dans le WAL. Faites un checkpoint avec cette version

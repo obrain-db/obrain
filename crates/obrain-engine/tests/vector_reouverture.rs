@@ -16,6 +16,7 @@ use std::path::Path;
 
 use obrain_common::types::{NodeId, Value};
 use obrain_engine::ObrainDB;
+use obrain_substrate::file::zone::nom_d_index;
 
 const D: usize = 64;
 const N: usize = 500;
@@ -99,7 +100,11 @@ fn chercher(db: &ObrainDB, requetes: &[Vec<f32>]) -> Vec<Vec<(u64, f32)>> {
 }
 
 fn zone(dir: &Path, niveau: u8) -> std::path::PathBuf {
-    dir.join(format!("substrate.tier{niveau}.Doc.emb"))
+    dir.join(nom_d_index(
+        &format!("substrate.tier{niveau}."),
+        "Doc",
+        "emb",
+    ))
 }
 
 /// Base peuplée, index créé, fermée proprement. Rend les résultats de
@@ -124,7 +129,8 @@ fn base_de_depart(dir: &Path, corpus: &[Vec<f32>], requetes: &[Vec<f32>]) -> Vec
         );
     }
     assert!(
-        !dir.join("substrate.vecproj.Doc.emb").exists(),
+        !dir.join(nom_d_index("substrate.vecproj.", "Doc", "emb"))
+            .exists(),
         "pas de zone de projection pour une dimension <= 384 (identite)"
     );
     reference
@@ -407,4 +413,70 @@ fn mesure_chargement_contre_reconstruction() {
         "N = {n} : chargement {t_chargement:?} contre reconstruction {t_reconstruction:?} (rapport {:.1}x)",
         t_reconstruction.as_secs_f64() / t_chargement.as_secs_f64().max(1e-9)
     );
+}
+
+/// Un checkpoint tronque le WAL : sa position repasse par celle de la dernière fermeture. Un
+/// arrêt brutal à ce moment laisse des zones d'avant, que rien ne doit prendre pour à jour.
+#[test]
+fn un_index_d_avant_le_checkpoint_n_est_pas_charge_apres_un_arret_brutal() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let dir = td.path().join("base");
+    let morte = td.path().join("morte");
+    let tout = structures(N + NQ, 5);
+    let (corpus, requetes) = tout.split_at(N);
+    let tronquer = |db: &ObrainDB| {
+        let store = db.substrate_handle().expect("base sur disque");
+        store.definir_seuil_checkpoint(1);
+        store.checkpoint_si_wal_trop_gros();
+    };
+    base_de_depart(&dir, corpus, requetes);
+    {
+        let db = ouvrir(&dir);
+        chercher(&db, requetes);
+        tronquer(&db);
+        db.close().expect("close");
+    }
+    let db = ouvrir(&dir);
+    // Même nombre de nœuds, autres vecteurs : le corpus à l'envers.
+    for (id, v) in db.store().node_ids().iter().zip(corpus.iter().rev()) {
+        db.set_node_property(*id, "emb", Value::Vector(v.clone().into()));
+    }
+    tronquer(&db);
+    std::fs::create_dir(&morte).unwrap();
+    for f in std::fs::read_dir(&dir).unwrap() {
+        let f = f.unwrap();
+        if f.file_type().unwrap().is_file() {
+            std::fs::copy(f.path(), morte.join(f.file_name())).unwrap();
+        }
+    }
+    let relue = ouvrir(&morte);
+    assert_eq!(chercher(&relue, requetes), chercher(&db, requetes));
+    assert_eq!(
+        relue.nb_index_vectoriel_charges(),
+        0,
+        "l'index d'avant est reconstruit, pas repris"
+    );
+}
+
+/// Une version antérieure nommait les zones `substrate.tier0.Doc.emb`, le même fichier que pour
+/// l'étiquette `doc` là où la casse ne compte pas : elles sont refaites sous leur nom, et les
+/// anciennes s'en vont.
+#[test]
+fn des_zones_a_l_ancien_nom_sont_refaites_puis_retirees() {
+    let td = tempfile::tempdir().expect("tempdir");
+    let dir = td.path().join("base");
+    let tout = structures(N + NQ, 9);
+    let (corpus, requetes) = tout.split_at(N);
+    let reference = base_de_depart(&dir, corpus, requetes);
+    let ancienne = |niveau: u8| dir.join(format!("substrate.tier{niveau}.Doc.emb"));
+    for niveau in 0..3 {
+        std::fs::rename(zone(&dir, niveau), ancienne(niveau)).unwrap();
+    }
+    let db = ouvrir(&dir);
+    assert_eq!(chercher(&db, requetes), reference);
+    db.close().expect("close");
+    for niveau in 0..3 {
+        assert!(zone(&dir, niveau).is_file(), "palier {niveau} refait");
+        assert!(!ancienne(niveau).exists(), "ancien palier {niveau} retiré");
+    }
 }
