@@ -25,6 +25,12 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   réouverture. Un type de relation dans le même cas arrêtait le processus. Une base porte
   maintenant 65 534 clés et 65 533 types, de 4 096 octets au plus.
 - Au-delà, la requête est refusée avec un message, et n'écrit rien.
+- **Corrigé, perte de données** : en écriture partagée, un processus qui se fermait pendant
+  qu'un autre ouvrait la base pouvait faire effacer tout le WAL, ou donner à un nom la place
+  d'un autre. Mesuré : 13 % des séries de vingt ouvertures simultanées.
+- **Corrigé** : chaque type de relation tenait un fichier ouvert, chaque clé à vecteurs ou à
+  longues valeurs un ou deux. Une base de 250 types épuisait la limite de macOS. Il en reste
+  dix-sept, quel que soit leur nombre.
 - **Performance** : ouvrir une petite base passe de 6,7 à 1,5 ms, et de 8,6 à 2,5 ms après
   un arrêt brutal. La table partagée des noms ne s'efface plus octet par octet.
 - **Format** : `substrate.noms` change de forme et se refait seul à la première ouverture.

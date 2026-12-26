@@ -545,6 +545,16 @@ fn amorcer_registres_partages(
     Ok(())
 }
 
+/// De quoi voir qu'un fichier remplacé par `rename` n'est plus celui qu'on a lu.
+fn etat_du_fichier(chemin: &Path) -> Option<(u64, Option<std::time::SystemTime>, u64)> {
+    let m = std::fs::metadata(chemin).ok()?;
+    #[cfg(unix)]
+    let place = std::os::unix::fs::MetadataExt::ino(&m);
+    #[cfg(not(unix))]
+    let place = 0;
+    Some((m.len(), m.modified().ok(), place))
+}
+
 /// Une écriture directe (`set_node_property`) ne rend pas d'erreur : le refus se journalise.
 fn dire_cle_refusee(cle: &str, refus: &SubstrateError) {
     let debut: String = cle.chars().take(64).collect();
@@ -11138,6 +11148,7 @@ impl SubstrateStore {
         // Pas de repli : une identité non résoluble FAIT ÉCHOUER l'ouverture
         // (`?`). `unwrap_or(0)` transformait un store muet en store qui signe
         // « aucun écrivain » — la panne la plus difficile à voir.
+        let ecrivain_declare = ecrivain.clone();
         let writer_id = ecrivain.resoudre()?;
         // Identité de DOMAINE (#334, protocole TROIS FICHIERS) : `domaine.id`
         // (l'identité) + `domaine.init` (le marqueur d'initialisation), SÉPARÉS
@@ -11244,6 +11255,15 @@ impl SubstrateStore {
         let t_dict = web_time::Instant::now();
         let dict_span = tracing::info_span!("dict_load").entered();
         let dict_path = sub.path().join(DICT_FILENAME);
+        // (obrain#680) Un écrivain partagé s'ouvre sous le verrou de rejeu, dictionnaire
+        // compris. Pris après cette lecture, un pair avait le temps de rejouer, d'écrire un
+        // dictionnaire neuf, de tronquer le WAL et de se fermer : ses noms n'étaient plus nulle
+        // part pour nous, et nous redonnions leurs identifiants à d'autres.
+        let verrou_ouverture = ecriture_partagee
+            .then(|| crate::file::verrou_rejeu_bloquant(sub.path()))
+            .transpose()
+            .map_err(SubstrateError::Io)?;
+        let dict_lu = ecriture_partagee.then(|| etat_du_fichier(&dict_path));
         // (2026-09-17) MODE MÉMOIRE : il n'y a pas de répertoire, donc pas de
         // fichier à lire — mais le dictionnaire est une ZONE (`substrate.dict`),
         // celle que `crate::instantane::restaurer` écrit et que `persist_dict` ne
@@ -11537,17 +11557,27 @@ impl SubstrateStore {
         // l'ouverture en LECTURE SEULE — un lecteur qui créerait la table la
         // créerait VIDE, et un pair en écriture prendrait ce fichier vide pour la
         // vérité, donc réinternerait des noms déjà internés à d'autres indices.
+        //
+        // Refaire la table suppose d'être seul, et de connaître tous les noms. Un pair ouvert
+        // avant nous a pu réécrire le dictionnaire puis se fermer depuis notre lecture : on
+        // recommence alors, verrou en main, avec ce qu'il a laissé.
+        let seul = !(ecriture_partagee && writer.wal().un_autre_a_rejoue());
+        if seul && dict_lu.is_some_and(|lu| lu != etat_du_fichier(&dict_path)) {
+            let racine = substrate.lock().path().to_path_buf();
+            drop((borne_allocation, props_zone, pairs, substrate, writer));
+            let sub = SubstrateFile::open_shared_write(&racine)?;
+            let ouverte =
+                Self::from_substrate_partage(sub, sync_mode, partage, domaine, ecrivain_declare);
+            drop(verrou_ouverture);
+            return ouverte;
+        }
         let registres_partages = {
             let g = substrate.lock();
             if g.is_memory() || !partage {
                 None
             } else {
-                // Sous le verrou de rejeu : `ouvrir` efface une table absente ou d'un autre
-                // format, qu'un pair pourrait être en train de remplir.
-                let _seul = ecriture_partagee
-                    .then(|| crate::file::verrou_rejeu_bloquant(g.path()))
-                    .transpose()
-                    .map_err(SubstrateError::Io)?;
+                // Sous le verrou de rejeu, tenu depuis la lecture du dictionnaire : `ouvrir`
+                // efface une table absente, qu'un pair pourrait être en train de remplir.
                 let r = crate::registres_partages::RegistresPartages::ouvrir(g.path())?;
                 Some(r)
             }
@@ -11927,7 +11957,9 @@ impl SubstrateStore {
             // `lecture_seule_kill9_blob_vecteur` vérifie à l'empreinte près.
             // Un écrivain partagé le prend même sans rien à rejouer : un pair qui
             // rejoue, lui, ne doit pas le voir écrire (obrain#648).
-            if (wal_a_rejouer || ecriture_partagee) && !lecture_seule {
+            if ecriture_partagee {
+                verrou_rejeu = verrou_ouverture;
+            } else if wal_a_rejouer && !lecture_seule {
                 // On sérialise avec les pairs qui rejouent la même base.
                 let racine = guard
                     .wal_path()
@@ -11952,9 +11984,6 @@ impl SubstrateStore {
                         &snapshot.prop_keys,
                     )
                 };
-                // Un écrivain exclusif est seul : le demander lui ferait créer un registre
-                // d'append.
-                let seul = !(ecriture_partagee && store.writer.wal().un_autre_a_rejoue());
                 if !seul && !r.a_ce_format() {
                     return Err(SubstrateError::Internal(
                         "un processus d'une version antérieure tient cette base ouverte : sa \
@@ -11974,6 +12003,11 @@ impl SubstrateStore {
                 }
                 amorcer()?;
             }
+            // Demandé UNE fois. Un pair vivant dispense de rejouer ; s'il se ferme aussitôt
+            // après, une seconde question répondrait « personne », et on prendrait ce rejeu
+            // qui n'a pas eu lieu pour un WAL illisible dès son premier octet : tout le WAL
+            // serait retiré.
+            let un_pair_ecrit = ecriture_partagee && store.writer.wal().un_autre_a_rejoue();
             let rejeu = match store.writer.suivi() {
                 // Lecteur : le rejeu dit aussi où le suivi du WAL reprend.
                 // Sous un écrivain vivant, les zones sont déjà la vérité.
@@ -11990,9 +12024,7 @@ impl SubstrateStore {
                 // (obrain#648) Rejouer sous un écrivain vivant remet les zones qu'il
                 // projette dans un état PASSÉ, le temps de rattraper le présent : il
                 // chaîne alors ses relations sur ce passé, et en perd.
-                None if ecriture_partagee && store.writer.wal().un_autre_a_rejoue() => {
-                    Ok(crate::replay::ReplayStats::default())
-                }
+                None if un_pair_ecrit => Ok(crate::replay::ReplayStats::default()),
                 None => crate::replay::replay_from(&guard, debut),
             };
             match rejeu {
@@ -12016,7 +12048,7 @@ impl SubstrateStore {
                     // d'écrire : la reprise suivante ne lirait pas ce qu'on poserait derrière.
                     if !lecture_seule
                         && st.stopped_at < taille_wal
-                        && !(ecriture_partagee && store.writer.wal().un_autre_a_rejoue())
+                        && !un_pair_ecrit
                         && let Err(e) =
                             (store.writer.wal()).repartir_du_bord(st.stopped_at, st.abime)
                     {
@@ -12462,6 +12494,11 @@ impl SubstrateStore {
                 &store.edge_types.read().names(),
                 &store.prop_keys.read().names(),
             )?;
+        }
+        // Un pair a pu rejouer puis tronquer le WAL entre notre lecture du dictionnaire et la
+        // sienne : ses noms neufs ne sont ni dans l'un ni dans l'autre, mais dans la table.
+        if ecriture_partagee {
+            store.apprendre_tous_les_noms();
         }
 
         // Aretes inter-bases (V1) : snapshot sidecar puis fenetre WAL,
