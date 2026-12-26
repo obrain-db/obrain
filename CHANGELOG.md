@@ -6,6 +6,13 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### La première lecture entrante d'une base rouverte, treize fois plus vite
+
+- **Performance, substrat** : retrouver par où commencer pour lire les relations
+  entrantes relit toutes les relations, une fois par ouverture. Sur 4 millions de
+  nœuds et 5,6 millions de relations, avec deux cœurs, cela passe de 1,8 s à 0,14 s.
+  Se mesure par l'exemple `bench_tetes_entrantes`.
+
 ### Choisir un plan ne recompte plus la base (#664)
 
 - **Corrigé, performance** : pendant qu'un autre processus écrivait, préparer une
