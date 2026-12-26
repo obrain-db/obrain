@@ -1042,13 +1042,10 @@ pub mod zone {
     pub const TIER1: &str = "substrate.tier1";
     pub const TIER2: &str = "substrate.tier2";
 
-    /// Nom sûr pour un fichier de zone dérivé d'un identifiant libre (label,
-    /// propriété) : alphanumériques ASCII, `_` et `-` tels quels, tout le
-    /// reste en `%xx` (octets UTF-8). Injectif : deux identifiants distincts
-    /// donnent deux noms distincts, donc deux index ne se marchent pas dessus. Au-delà de
-    /// 100 octets écrits, c'est [`nom_distinct`] (`~` n'apparaît pas autrement) : un nom de
-    /// fichier s'arrête à 255.
-    pub fn nom_sur(s: &str) -> String {
+    /// Le nom de fichier que donnaient les versions antérieures à un nom libre : caractères
+    /// ordinaires tels quels, le reste en `%xx`. `Doc` et `doc` s'y confondent là où le
+    /// système de fichiers ignore la casse. Sert à retirer ces fichiers.
+    pub fn ancien_nom(s: &str) -> String {
         let mut out = String::with_capacity(s.len());
         for b in s.bytes() {
             if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
@@ -1057,10 +1054,34 @@ pub mod zone {
                 out.push_str(&format!("%{b:02x}"));
             }
         }
-        if out.len() > 100 {
-            return nom_distinct(s, Casse::Basse);
-        }
         out
+    }
+
+    /// Le fichier d'un index `(label, propriété)` : `<préfixe><label>.<propriété>`, un seul
+    /// par couple.
+    pub fn nom_d_index(prefixe: &str, label: &str, propriete: &str) -> String {
+        let [l, p] = [label, propriete].map(|n| nom_distinct(n, Casse::Basse));
+        format!("{prefixe}{l}.{p}")
+    }
+
+    /// Retire de `dossier` le fichier d'un index à son ancien nom, s'il en a changé. Son nom
+    /// est comparé à la lettre : sans casse, ce serait le fichier d'un autre index.
+    pub fn retirer_ancien_index(
+        dossier: &std::path::Path,
+        prefixe: &str,
+        label: &str,
+        propriete: &str,
+    ) {
+        let ancien = format!("{prefixe}{}.{}", ancien_nom(label), ancien_nom(propriete));
+        if ancien == nom_d_index(prefixe, label, propriete) || !dossier.join(&ancien).is_file() {
+            return;
+        }
+        let Ok(entrees) = std::fs::read_dir(dossier) else {
+            return;
+        };
+        if entrees.flatten().any(|e| e.file_name() == ancien.as_str()) {
+            let _ = std::fs::remove_file(dossier.join(ancien));
+        }
     }
 
     /// La casse où s'écrit d'habitude une famille de noms.
@@ -1105,17 +1126,12 @@ pub mod zone {
         sortie
     }
 
-    /// Zone de palier NOMMÉE d'un index vectoriel `(label, propriété)` :
-    /// `substrate.tier<niveau>.<label>.<propriété>`, `niveau` ∈ {0, 1, 2}.
-    /// Les zones non nommées [`TIER0`]..[`TIER2`] restent celles de l'index
+    /// Ce qui précède le couple dans la zone d'un palier d'index vectoriel, `niveau` ∈
+    /// {0, 1, 2}. Les zones non nommées [`TIER0`]..[`TIER2`] restent celles de l'index
     /// unique historique de la base (`SubstrateStore::load_tier_index`,
     /// `examples/rebuild_tiers.rs`).
-    pub fn tier_nomme(niveau: u8, label: &str, propriete: &str) -> String {
-        format!(
-            "substrate.tier{niveau}.{}.{}",
-            nom_sur(label),
-            nom_sur(propriete)
-        )
+    pub fn prefixe_de_palier(niveau: u8) -> String {
+        format!("substrate.tier{niveau}.")
     }
 
     pub const HILBERT: &str = "substrate.hilbert";

@@ -44,14 +44,15 @@ pub const TIER_PERSIST_VERSION_V1: u32 = 1;
 pub const FLAG_HAS_EMPREINTE: u32 = 1 << 1;
 
 /// Empreinte conservatrice de l'état du store au moment où une zone de
-/// palier a été écrite : offset du WAL et nombre de nœuds vivants. Une
+/// palier a été écrite : fin du journal et nombre de nœuds vivants. Une
 /// réouverture ne charge l'index que si l'empreinte décrit encore le store ;
 /// toute mutation la change (les écritures de vecteurs aussi, grâce au
 /// marqueur `WalPayload::VecColumnWrite`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct EmpreinteStore {
-    /// `WalWriter::offset()` au moment de l'écriture.
-    pub wal_offset: u64,
+    /// `SubstrateStore::fin_du_journal()` au moment de l'écriture : pas la position dans le
+    /// fichier du WAL, qui repasse par les mêmes valeurs une fois tronqué.
+    pub fin_du_journal: u64,
     /// Nombre de nœuds vivants au moment de l'écriture.
     pub noeuds_vivants: u64,
 }
@@ -121,7 +122,7 @@ pub struct TierPersistHeader {
     /// de l'écriture. Mêmes octets que l'ex-`_reserved[0]` des en-têtes v1,
     /// que `slot_remap` lisait déjà : la v1 se lit donc sans conversion.
     pub remap_epoch: u32,
-    /// [`EmpreinteStore::wal_offset`] en deux mots petit-boutistes
+    /// [`EmpreinteStore::fin_du_journal`] en deux mots petit-boutistes
     /// `[bas, haut]` (un `u64` imposerait un rembourrage que `Pod` refuse).
     /// Valide si [`FLAG_HAS_EMPREINTE`] est levé (v2).
     pub empreinte_wal: [u32; 2],
@@ -163,7 +164,7 @@ impl TierPersistHeader {
 
     /// Pose l'empreinte et lève [`FLAG_HAS_EMPREINTE`].
     pub fn poser_empreinte(&mut self, e: EmpreinteStore) {
-        self.empreinte_wal = [e.wal_offset as u32, (e.wal_offset >> 32) as u32];
+        self.empreinte_wal = [e.fin_du_journal as u32, (e.fin_du_journal >> 32) as u32];
         self.empreinte_noeuds = [e.noeuds_vivants as u32, (e.noeuds_vivants >> 32) as u32];
         self.flags |= FLAG_HAS_EMPREINTE;
     }
@@ -176,7 +177,8 @@ impl TierPersistHeader {
             return None;
         }
         Some(EmpreinteStore {
-            wal_offset: u64::from(self.empreinte_wal[0]) | (u64::from(self.empreinte_wal[1]) << 32),
+            fin_du_journal: u64::from(self.empreinte_wal[0])
+                | (u64::from(self.empreinte_wal[1]) << 32),
             noeuds_vivants: u64::from(self.empreinte_noeuds[0])
                 | (u64::from(self.empreinte_noeuds[1]) << 32),
         })
@@ -733,7 +735,7 @@ mod tests_v2 {
         let records: Vec<Tier0> = (0..n).map(t0).collect();
         let s2o: Vec<u32> = (0..n).map(|i| i * 10).collect();
         let e = EmpreinteStore {
-            wal_offset: 0x1_2345_6789,
+            fin_du_journal: 0x1_2345_6789,
             noeuds_vivants: 0x9_8765_4321,
         };
         {
@@ -797,7 +799,7 @@ mod tests_v2 {
         let records: Vec<Tier0> = (0..5).map(t0).collect();
         let s2o: Vec<u32> = (0..5).collect();
         let e = EmpreinteStore {
-            wal_offset: 1,
+            fin_du_journal: 1,
             noeuds_vivants: 5,
         };
         {

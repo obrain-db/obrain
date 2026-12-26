@@ -208,7 +208,7 @@ impl super::ObrainDB {
             // `ef` = largeur de candidats du cascade (k0 ; k1 = k0 / 10),
             // comme le `ef` d'un HNSW : plus large, plus de recall, plus de
             // latence. `None` = largeurs par defaut de l'index (4 000 / 400).
-            let cle = format!("{label}:{property}");
+            let cle = crate::database::cle_index::cle_index(label, property);
 
             // Verrou en LECTURE, et l'Arc est clone AVANT de le relacher : la
             // recherche elle-meme se fait hors verrou, donc N recherches
@@ -469,7 +469,7 @@ impl super::ObrainDB {
         // (2026-08-13, T17b) Le pendant de `create_text_index` : on consulte
         // le registre porte par la base au lieu de refuser.
         if self.substrate_store.is_some() {
-            let cle = format!("{label}:{property}");
+            let cle = crate::database::cle_index::cle_index(label, property);
             // Arc clone SOUS lecture partagee, puis verrou relache : la
             // recherche BM25 elle-meme se fait hors du verrou de registre.
             // Meme reconstruction a la demande que pour le vectoriel.
@@ -548,12 +548,12 @@ impl super::ObrainDB {
         // comme `text_search` et `vector_search`. La procedure, elle, nomme
         // ce cas au lieu de le sauter.
         if self.substrate_store.is_some() {
-            let cle_texte = format!("{label}:{text_property}");
+            let cle_texte = crate::database::cle_index::cle_index(label, text_property);
             if !self.substrate_text_indexes.read().contains_key(&cle_texte) {
                 self.rebatir_index_declare("text", label, text_property);
             }
             if query_vector.is_some() {
-                let cle_vecteur = format!("{label}:{vector_property}");
+                let cle_vecteur = crate::database::cle_index::cle_index(label, vector_property);
                 if !self
                     .substrate_vector_indexes
                     .read()
@@ -643,7 +643,7 @@ impl super::hybrid_procedure::RechercheHybride for PoigneeRechercheHybride {
             if self
                 .textes
                 .read()
-                .contains_key(&format!("{label}:{property}"))
+                .contains_key(&crate::database::cle_index::cle_index(label, property))
             {
                 EtatIndex::Charge
             } else if self.declare("text", label, property) {
@@ -672,7 +672,7 @@ impl super::hybrid_procedure::RechercheHybride for PoigneeRechercheHybride {
         if self
             .vecteurs
             .read()
-            .contains_key(&format!("{label}:{property}"))
+            .contains_key(&crate::database::cle_index::cle_index(label, property))
         {
             EtatIndex::Charge
         } else if self.declare("vector", label, property) {
@@ -705,7 +705,7 @@ impl super::hybrid_procedure::RechercheHybride for PoigneeRechercheHybride {
         let index_texte = if self.substrate_store.is_some() {
             self.textes
                 .read()
-                .get(&format!("{label}:{text_property}"))
+                .get(&crate::database::cle_index::cle_index(label, text_property))
                 .cloned()
         } else {
             self.store.get_text_index(label, text_property)
@@ -724,7 +724,10 @@ impl super::hybrid_procedure::RechercheHybride for PoigneeRechercheHybride {
             let entree = self
                 .vecteurs
                 .read()
-                .get(&format!("{label}:{vector_property}"))
+                .get(&crate::database::cle_index::cle_index(
+                    label,
+                    vector_property,
+                ))
                 .cloned();
             if let Some((dim_native, index)) = entree {
                 // Même garde que `vector_search` : on valide sur la dimension
@@ -789,7 +792,7 @@ pub(crate) fn chercher_top_k(
     ef: Option<usize>,
     permis: impl FnOnce() -> Option<std::collections::HashSet<NodeId>>,
 ) -> Result<Option<Vec<(NodeId, f32)>>> {
-    let cle = format!("{label}:{property}");
+    let cle = crate::database::cle_index::cle_index(label, property);
     // Verrou en LECTURE, et l'Arc est clone AVANT de le relacher : la
     // recherche elle-meme se fait hors verrou, donc N recherches
     // concurrentes sur le meme index ne se serialisent pas, et une

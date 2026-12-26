@@ -171,7 +171,11 @@ fn un_index_produit_par_un_autre_tokenizer_est_refuse() {
         let db = base_indexee(&chemin);
         db.close().expect("close");
     }
-    let fichier = chemin.join("substrate.textidx.Doc.text");
+    let fichier = chemin.join(obrain_substrate::file::zone::nom_d_index(
+        "substrate.textidx.",
+        "Doc",
+        "text",
+    ));
     let brut = std::fs::read(&fichier).expect("le fichier d'index doit exister");
     let identite = b"simple(min_length=2);bm25(k1=1.2,b=0.75)";
     let position = brut

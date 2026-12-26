@@ -15,7 +15,7 @@
 //! rename), comme les catalogues déclaratifs du substrat.
 //!
 //! Un index n'est valide que pour l'état du store qui l'a produit : le fichier
-//! porte donc une **empreinte** (offset du WAL + nombre de nœuds vivants). Elle
+//! porte donc une **empreinte** (fin du journal + nombre de nœuds vivants). Elle
 //! est *conservatrice* à dessein : toute écriture invalide l'empreinte, même
 //! une écriture qui ne touche pas le label indexé. Un index périmé rendrait des
 //! résultats FAUX (un document ajouté serait introuvable, un document supprimé
@@ -29,8 +29,6 @@
 //! simplement reconstruire.
 
 #[cfg(feature = "text-index")]
-use std::fmt::Write as _;
-#[cfg(feature = "text-index")]
 use std::io::{BufReader, BufWriter, Read, Write};
 #[cfg(feature = "text-index")]
 use std::path::PathBuf;
@@ -42,28 +40,28 @@ use std::sync::Arc;
 // ce qui est la vérité, pas un mensonge de compilation.
 #[cfg(feature = "text-index")]
 use obrain_core::index::text::{BM25Config, InvertedIndex, SimpleTokenizer};
+#[cfg(feature = "text-index")]
+use obrain_substrate::file::zone;
 
 /// Signature du fichier — un format qui se reconnaît, et qui se refuse.
 #[cfg(feature = "text-index")]
 const MAGIC: &[u8; 8] = b"OBTIDX01";
 
+/// Ce qui précède le couple dans le nom du fichier.
+#[cfg(feature = "text-index")]
+const PREFIXE: &str = "substrate.textidx.";
+
 impl super::ObrainDB {
-    /// Le chemin du fichier d'index texte d'un couple (label, propriété).
-    ///
-    /// Le nom est échappé : un label ou une propriété peut porter un caractère
-    /// interdit par le système de fichiers, et un nom mal échappé écrirait
-    /// ailleurs — on encode donc tout ce qui n'est pas alphanumérique en `%XX`.
+    /// Le chemin du fichier d'index texte d'un couple (label, propriété), un seul par couple.
     #[cfg(feature = "text-index")]
     fn chemin_index_texte(&self, label: &str, property: &str) -> Option<PathBuf> {
         let base = self.config.path.as_ref()?;
-        Some(base.join(format!(
-            "substrate.textidx.{}.{}",
-            echapper_nom(label),
-            echapper_nom(property)
-        )))
+        Some(base.join(zone::nom_d_index(PREFIXE, label, property)))
     }
 
-    /// L'empreinte de l'état du store : `(offset du WAL, nœuds vivants)`.
+    /// L'empreinte de l'état du store : `(fin du journal, nœuds vivants)`. Pas la position
+    /// dans le fichier du WAL, qu'un checkpoint tronque : elle repasse par les mêmes valeurs,
+    /// et un index d'avant répondait à la place du bon (obrain#684).
     ///
     /// Elle change à la moindre écriture — volontairement. Un index texte ne
     /// sait pas quelles écritures le concernent ; prétendre le savoir
@@ -71,11 +69,8 @@ impl super::ObrainDB {
     /// résultats faux. Voir l'en-tête de ce module.
     #[cfg(feature = "text-index")]
     fn empreinte_store(&self) -> (u64, u64) {
-        let offset = self
-            .substrate_store
-            .as_ref()
-            .map_or(0, |s| s.writer().wal().offset());
-        (offset, self.data_store().node_ids().len() as u64)
+        let fin = (self.substrate_store.as_ref()).map_or(0, |s| s.fin_du_journal());
+        (fin, self.data_store().node_ids().len() as u64)
     }
 
     /// Change dès que cette base ou un autre processus écrit, et jamais à la fermeture.
@@ -95,8 +90,10 @@ impl super::ObrainDB {
         let Some(chemin) = self.chemin_index_texte(label, property) else {
             return; // base en mémoire : rien à persister, et c'est honnête
         };
+        self.journal_sur_le_disque();
         let (offset, noeuds) = self.empreinte_store();
-        let temporaire = chemin.with_extension("tmp");
+        // À ce processus : en écriture partagée, un autre peut persister le même index.
+        let temporaire = chemin.with_extension(format!("tmp{}", std::process::id()));
         let ecrire = || -> std::io::Result<()> {
             let fichier = std::fs::File::create(&temporaire)?;
             let mut w = BufWriter::new(fichier);
@@ -134,14 +131,19 @@ impl super::ObrainDB {
             );
             return;
         }
+        if let Some(base) = self.config.path.as_ref() {
+            zone::retirer_ancien_index(base, PREFIXE, label, property);
+        }
         // L'empreinte du moment est retenue : c'est elle qui dira, à la
         // fermeture, si cet index a vu une écriture depuis sa construction.
-        self.index_texte_empreintes
-            .write()
-            .insert(format!("{label}:{property}"), offset);
-        self.index_texte_epochs
-            .write()
-            .insert(format!("{label}:{property}"), self.temoin_des_ecritures());
+        self.index_texte_empreintes.write().insert(
+            crate::database::cle_index::cle_index(label, property),
+            offset,
+        );
+        self.index_texte_epochs.write().insert(
+            crate::database::cle_index::cle_index(label, property),
+            self.temoin_des_ecritures(),
+        );
         self.index_texte_persistes
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -233,12 +235,14 @@ impl super::ObrainDB {
         );
         // Un index chargé est À JOUR par construction (c'est la condition du
         // chargement) : son empreinte est celle du store tel qu'il est.
-        self.index_texte_empreintes
-            .write()
-            .insert(format!("{label}:{property}"), offset);
-        self.index_texte_epochs
-            .write()
-            .insert(format!("{label}:{property}"), self.temoin_des_ecritures());
+        self.index_texte_empreintes.write().insert(
+            crate::database::cle_index::cle_index(label, property),
+            offset,
+        );
+        self.index_texte_epochs.write().insert(
+            crate::database::cle_index::cle_index(label, property),
+            self.temoin_des_ecritures(),
+        );
         self.index_texte_charges
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(Arc::new(parking_lot::RwLock::new(index)))
@@ -273,9 +277,10 @@ impl super::ObrainDB {
         }
         let cles: Vec<String> = self.substrate_text_indexes.read().keys().cloned().collect();
         for cle in cles {
-            let Some((label, property)) = cle.split_once(':') else {
+            let Some((label, property)) = super::cle_index::lire_cle(&cle) else {
                 continue;
             };
+            let label = label.as_ref();
             // C'est l'ÉPOQUE qui décide ici : elle ne bouge pas à la fermeture,
             // et elle bouge à chaque écriture (voir `index_texte_epochs`).
             let a_jour = self
@@ -335,7 +340,7 @@ impl super::ObrainDB {
                 continue;
             }
             let (label, property) = (decl.label.as_str(), decl.propriete.as_str());
-            let key = format!("{label}:{property}");
+            let key = crate::database::cle_index::cle_index(label, property);
             if let Some(index) = self.charger_index_texte(label, property) {
                 self.substrate_text_indexes.write().insert(key, index);
                 charges += 1;
@@ -378,23 +383,4 @@ impl super::ObrainDB {
             );
         }
     }
-}
-
-/// Échappe un nom pour qu'il soit utilisable comme composant de fichier.
-///
-/// Tout ce qui n'est pas `[A-Za-z0-9_-]` devient `%XX` : un label contenant
-/// `/`, `..` ou un espace ne peut donc pas écrire ailleurs que dans le
-/// répertoire du store, ni produire un nom ambigu.
-#[cfg(feature = "text-index")]
-fn echapper_nom(nom: &str) -> String {
-    let mut sortie = String::with_capacity(nom.len());
-    for octet in nom.bytes() {
-        match octet {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => sortie.push(octet as char),
-            _ => {
-                let _ = write!(sortie, "%{octet:02X}");
-            }
-        }
-    }
-    sortie
 }

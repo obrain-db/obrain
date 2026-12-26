@@ -16640,15 +16640,17 @@ impl SubstrateStore {
         la
     }
 
-    /// La fin du WAL, dans une numérotation qui ne recule pas quand il est tronqué.
-    fn lsn_du_wal(&self) -> u64 {
+    /// La fin du WAL, dans une numérotation qui ne recule pas quand il est tronqué. C'est
+    /// elle, et non la position dans le fichier, qui dit si un index persisté date de
+    /// l'état présent.
+    pub fn fin_du_journal(&self) -> u64 {
         let wal = self.writer.wal();
         // Ce que les pairs ont publié : notre position n'avance que par nos écritures.
         let publiee = (self.pairs.as_ref()).and_then(crate::suivi_pairs::SuiviPairs::fin_publiee);
         wal.ancre() + wal.offset().max(publiee.unwrap_or(0))
     }
 
-    /// La position, dans le segment présent, d'un LSN de [`Self::lsn_du_wal`]. `None` :
+    /// La position, dans le segment présent, d'un LSN de [`Self::fin_du_journal`]. `None` :
     /// il est d'un segment tronqué depuis.
     fn debut_dans_le_wal(&self, lsn: u64) -> Option<u64> {
         lsn.checked_sub(self.writer.wal().ancre())
@@ -26611,7 +26613,7 @@ impl GraphStore for SubstrateStore {
         // En LSN et non en position : tronqué par un checkpoint puis réécrit, le WAL
         // repasse par les mêmes positions, et un fichier d'avant y passait pour
         // presque à jour.
-        let ancre_wal = self.lsn_du_wal();
+        let ancre_wal = self.fin_du_journal();
         let ancre_slots = self.slot_high_water();
         let _t_fn = web_time::Instant::now();
         if let Some(chemin) = self.chemin_trigrammes(propriete) {

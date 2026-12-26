@@ -145,7 +145,7 @@ impl super::Planner {
         }
 
         // 3. L'index : `None` (aucun index pour ce couple) → balayage.
-        let cle = format!("{label}:{property}");
+        let cle = crate::database::cle_index::cle_index(label, property);
         // PARITÉ DES ERREURS (revue de #282) : si un nœud du label porte sur
         // cette propriété une valeur non nulle qui n'est pas un point, le
         // balayage REFUSE la requête (`distance() attend deux points`). L'index
