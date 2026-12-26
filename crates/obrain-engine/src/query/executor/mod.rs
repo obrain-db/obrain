@@ -434,7 +434,7 @@ impl Default for Executor {
 }
 
 /// Converts an operator error to a common error.
-fn convert_operator_error(err: OperatorError) -> Error {
+pub(crate) fn convert_operator_error(err: OperatorError) -> Error {
     match err {
         OperatorError::TypeMismatch { expected, found } => Error::TypeMismatch { expected, found },
         OperatorError::ColumnNotFound(name) => {

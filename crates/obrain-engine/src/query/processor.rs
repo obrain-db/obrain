@@ -155,6 +155,8 @@ pub struct QueryProcessor {
     /// Le cache de plans de la base et le graphe courant de la session : une requête à
     /// paramètres y retrouve sa traduction, qui ne dépend que de son texte.
     traductions: Option<(Arc<QueryCache>, Option<String>)>,
+    /// Ce que la requête met en défaut, jugé quand elle finit.
+    suspectes: Arc<crate::catalog::Suspectes>,
 }
 
 impl QueryProcessor {
@@ -191,6 +193,7 @@ impl QueryProcessor {
             recherche_hybride: None,
             index_spatiaux: None,
             traductions: None,
+            suspectes: Arc::default(),
             #[cfg(feature = "vector-index")]
             index_vectoriels_nommes: None,
         }
@@ -225,6 +228,7 @@ impl QueryProcessor {
             recherche_hybride: None,
             index_spatiaux: None,
             traductions: None,
+            suspectes: Arc::default(),
             #[cfg(feature = "vector-index")]
             index_vectoriels_nommes: None,
         }
@@ -260,6 +264,7 @@ impl QueryProcessor {
             recherche_hybride: None,
             index_spatiaux: None,
             traductions: None,
+            suspectes: Arc::default(),
             #[cfg(feature = "vector-index")]
             index_vectoriels_nommes: None,
         })
@@ -520,7 +525,7 @@ impl QueryProcessor {
         // La session y met le sien (`Session::processeur`). Tant qu'elle ne le
         // faisait pas, une requete a parametres ne voyait ni les procedures ni
         // les contraintes de la base (obrain#559).
-        .avec_catalogue(Arc::clone(&self.catalog))
+        .avec_catalogue(Arc::clone(&self.catalog), Arc::clone(&self.suspectes))
         // Aretes inter-bases (V2) : sans cette ligne, le planner du
         // processeur ignorait le registre multi-store (trou P1).
         .with_session_context(self.session_context.clone());
@@ -568,7 +573,7 @@ impl QueryProcessor {
         if optimized_plan.profile {
             let (mut physical_plan, entries) = planner.plan_profiled(&optimized_plan)?;
             let executor = Executor::with_columns(physical_plan.columns.clone());
-            let _lignes = executor.execute(physical_plan.operator.as_mut())?;
+            let _lignes = self.jouer(&executor, physical_plan.operator.as_mut())?;
             #[cfg(not(target_arch = "wasm32"))]
             let total_time_ms = start_time.elapsed().as_secs_f64() * 1000.0;
             #[cfg(target_arch = "wasm32")]
@@ -581,7 +586,7 @@ impl QueryProcessor {
 
         // 6. Execute and collect results
         let executor = Executor::with_columns(physical_plan.columns.clone());
-        let mut result = executor.execute(physical_plan.operator.as_mut())?;
+        let mut result = self.jouer(&executor, physical_plan.operator.as_mut())?;
 
         // Add execution metrics
         let rows_scanned = result.rows.len() as u64; // Approximate: rows returned
@@ -593,6 +598,21 @@ impl QueryProcessor {
         result.rows_scanned = Some(rows_scanned);
 
         Ok(result)
+    }
+
+    /// Joue un plan, puis juge ce qu'il a mis en défaut.
+    fn jouer(
+        &self,
+        executor: &Executor,
+        plan: &mut dyn obrain_core::execution::operators::Operator,
+    ) -> Result<QueryResult> {
+        let lignes = executor.execute(plan);
+        if lignes.is_err() {
+            self.suspectes.oublier();
+            return lignes;
+        }
+        (self.suspectes.juger()).map_err(crate::query::executor::convert_operator_error)?;
+        lignes
     }
 
     /// Le plan de `query`, avant ses paramètres : repris du cache quand la base en a un.
@@ -722,6 +742,7 @@ impl QueryProcessor {
             recherche_hybride: None,
             index_spatiaux: None,
             traductions: None,
+            suspectes: Arc::default(),
             #[cfg(feature = "vector-index")]
             index_vectoriels_nommes: None,
             // (2026-08-14) CE CHAMP MANQUAIT, et le trou n'etait visible que

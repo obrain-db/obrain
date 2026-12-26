@@ -259,6 +259,18 @@ Require a property to exist on every node with the label:
 CREATE CONSTRAINT person_has_email FOR (p:Person) REQUIRE p.email EXISTS
 ```
 
+### When Constraints Are Checked
+
+`UNIQUE` and the uniqueness of a `NODE KEY` are checked before each row is written. Declared types, `NOT NULL` and the presence of `NODE KEY` properties are checked when an updating statement ends, on what it touched, so a statement may pass through an invalid state:
+
+```sql
+-- Valid: the node has a name when the statement ends
+MATCH (n:Draft) SET n:Person, n.name = 'Alix'
+
+-- Refused, and nothing is written
+MATCH (p:Person) SET p.name = null
+```
+
 ### Declaring Twice, Other Spelling
 
 ```sql
