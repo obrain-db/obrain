@@ -12175,6 +12175,17 @@ impl SubstrateStore {
                         }
                         *pz.write() = relue;
                     }
+                    // (obrain#674) Ce qui suit la dernière trame lue est à retirer avant
+                    // d'écrire : la reprise suivante ne lirait pas ce qu'on poserait derrière.
+                    if !lecture_seule
+                        && st.stopped_at < taille_wal
+                        && !(ecriture_partagee && store.writer.wal().un_autre_a_rejoue())
+                        && let Err(e) =
+                            (store.writer.wal()).repartir_du_bord(st.stopped_at, st.abime)
+                    {
+                        tracing::error!(error = %e, bord = st.stopped_at,
+                            "queue du WAL non réparée : une reprise ne lira pas ce qui la suit");
+                    }
                     if st.applied > 0 || st.decode_errors > 0 {
                         tracing::info!(
                             appliques = st.applied,

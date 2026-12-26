@@ -4885,7 +4885,35 @@ impl WalWriter {
             guard.queue_a_repairer = None;
             return Ok(None);
         }
-        let avant = taille;
+        self.couper_la_queue(&mut guard, dernier_bon)?;
+        Ok(Some(ReparationQueue {
+            avant: taille,
+            apres: dernier_bon,
+            octets_retires: taille - dernier_bon,
+        }))
+    }
+
+    /// (obrain#674) Retire ce que le rejeu n'a pas pu lire, à partir de `bord`. Une trame posée
+    /// derrière une queue déchirée serait perdue à la reprise suivante, qui s'arrêterait au
+    /// même endroit. À appeler seul sur la base. `abime` : ce n'est pas une queue déchirée, mais
+    /// des octets faux ; ils sont gardés à côté, dans `<wal>.abime`.
+    pub(crate) fn repartir_du_bord(&self, bord: u64, abime: bool) -> SubstrateResult<()> {
+        self.refuser_si_lecture_seule("la réparation de la queue du WAL")?;
+        let mut guard = self.inner.lock();
+        if guard.taille_reelle()? <= bord || !matches!(guard.medium, WalMedium::File(_)) {
+            return Ok(());
+        }
+        if abime {
+            let mut temoin = self.path.clone().into_os_string();
+            temoin.push(".abime");
+            if !std::path::Path::new(&temoin).exists() {
+                std::fs::copy(&self.path, &temoin)?;
+            }
+        }
+        self.couper_la_queue(&mut guard, bord)
+    }
+
+    fn couper_la_queue(&self, guard: &mut WriterInner, dernier_bon: u64) -> SubstrateResult<()> {
         guard.annuler_jusqua(dernier_bon)?;
         self.offset.store(dernier_bon, Ordering::Release);
         // ── LA RÉPARATION EST UNE TRONCATURE : ELLE S'ANNONCE ────────────────
@@ -4906,11 +4934,7 @@ impl WalWriter {
             dernier_bon,
         )?;
         guard.queue_a_repairer = None;
-        Ok(Some(ReparationQueue {
-            avant,
-            apres: dernier_bon,
-            octets_retires: avant - dernier_bon,
-        }))
+        Ok(())
     }
 
     /// Branche le suivi des pairs, une fois, à l'ouverture.
@@ -5046,6 +5070,8 @@ impl WalReader {
             stop_on_error: true,
             queue_incomplete: false,
             trou: None,
+            ecart: None,
+            porte_des_pages: false,
         }
     }
 
@@ -5260,6 +5286,11 @@ pub struct WalIter<'a> {
     /// incomplète — un trou n'est pas une frontière de crash, c'est un contenu
     /// qui ment sur ce qui suit.
     trou: Option<(u64, u64)>,
+    /// LSN moins position des trames lues : le même pour toutes.
+    ecart: Option<u64>,
+    /// (obrain#674) Une trame de pages est passée : ce WAL est d'un binaire qui n'y laisse pas
+    /// de trou. Voir [`Self::next`].
+    porte_des_pages: bool,
 }
 
 /// Un en-tête de frame entièrement nul n'est JAMAIS une frame valide : le champ
@@ -5275,6 +5306,28 @@ fn debut_de_trou(octets: &[u8]) -> bool {
 }
 
 impl WalIter<'_> {
+    /// Un écrivain est mort au milieu de son `write`, que le noyau coupe alors à un bord de
+    /// page ; un autre a continué juste après, donc AVANT la fin que cette trame annonce. Rend
+    /// où reprend la première trame entière de cette étendue (obrain#674).
+    ///
+    /// Une trame seulement abîmée n'est pas concernée : la suivante commence là où elle finit.
+    fn apres_une_trame_coupee(&self) -> Option<usize> {
+        let reste = &self.bytes[self.cursor..];
+        let annoncee = u32::from_le_bytes(reste.get(..4)?.try_into().ok()?) as usize;
+        // Une longueur qu'aucune trame n'atteint n'est pas d'une trame coupée.
+        if annoncee > MAX_FRAME_BYTES {
+            return None;
+        }
+        let fin = (annoncee.saturating_add(WAL_HEADER_SIZE)).min(reste.len());
+        (1..fin).map(|recul| self.cursor + recul).find(|&debut| {
+            let suite = &self.bytes[debut..];
+            let lsn = |s: &[u8]| Some(u64::from_le_bytes(s.get(8..16)?.try_into().ok()?));
+            lsn(suite).is_some_and(|lsn| {
+                (self.ecart).is_none_or(|ecart| lsn.wrapping_sub(debut as u64) == ecart)
+            }) && WalRecord::decode(suite).is_ok()
+        })
+    }
+
     /// Saute un trou de zéros et reprend à la première trame VALIDE.
     ///
     /// La longueur est le premier champ de l'en-tête, en petit-boutiste : une
@@ -5411,6 +5464,15 @@ impl<'a> Iterator for WalIter<'a> {
                 self.cursor = self.bytes.len();
                 return None;
             }
+            // (obrain#674) Un binaire qui journalise les pages écrit toujours à la fin
+            // réelle : un trou n'y vient que d'une coupure de courant, qui a gardé une page du
+            // WAL et perdu la précédente. Rien de synchronisé n'est après lui, et une trame de
+            // page posée sans celles d'avant couperait la chaîne d'un nœud.
+            if self.porte_des_pages {
+                self.cursor = self.bytes.len();
+                self.queue_incomplete = true;
+                return None;
+            }
             // Le trou est NOMMÉ (bornes publiées par `WalIter::trou()`) — puis on
             // reprend à la première trame valide APRÈS lui.
             let offset = self.cursor as u64;
@@ -5418,10 +5480,31 @@ impl<'a> Iterator for WalIter<'a> {
             self.trou = Some((offset, longueur));
             return self.reprendre_apres_trou();
         }
-        match WalRecord::decode(reste) {
+        let mut lue = WalRecord::decode(reste);
+        if lue
+            .as_ref()
+            .is_err_and(|e| !matches!(e, crate::SubstrateError::WalOpcodeInconnu { .. }))
+            && let Some(reprise) = self.apres_une_trame_coupee()
+        {
+            tracing::warn!(
+                debut = self.cursor,
+                reprise,
+                "wal : trame coupée par la mort de son écrivain, sautée"
+            );
+            self.cursor = reprise;
+            lue = WalRecord::decode(&self.bytes[reprise..]);
+        }
+        match lue {
             Ok((rec, used)) => {
                 let at = self.cursor as u64;
                 self.cursor += used;
+                self.ecart = Some(rec.lsn.wrapping_sub(at));
+                self.porte_des_pages |= matches!(
+                    rec.payload,
+                    WalPayload::PropsEcrites { .. }
+                        | WalPayload::LiensArete { .. }
+                        | WalPayload::TeteSortante { .. }
+                );
                 Some(Ok((rec, at, used)))
             }
             // ── UNE QUEUE INCOMPLÈTE N'EST PAS UNE CORRUPTION (2026-09-17) ──
@@ -5622,6 +5705,68 @@ mod tests {
         let lus: Vec<_> = WalReader::open(&p).unwrap().iter_from(0).collect();
         assert_eq!(lus.len(), 1);
         assert!(lus[0].is_ok());
+    }
+
+    /// (obrain#674) Un écrivain tué au milieu de son `write` laisse le début de sa trame ; un
+    /// autre continue juste après. Quelle que soit la coupe, on relit tout ce qui suit.
+    #[test]
+    fn une_trame_coupee_au_milieu_du_wal_se_saute() {
+        let trame = |lsn: u64, payload: WalPayload| {
+            let mut octets = Vec::new();
+            let rec = WalRecord {
+                payload,
+                ..sample(lsn, false)
+            };
+            rec.encode_into(&mut octets).unwrap();
+            octets
+        };
+        let pages = |n: usize| WalPayload::PropsEcrites {
+            octets: vec![0x5A; n],
+        };
+        let entiere = trame(0, pages(300));
+        for coupe in 1..entiere.len() {
+            let mut fichier = trame(1, pages(40));
+            let debut = fichier.len();
+            fichier.extend(&trame(debut as u64 + 1, pages(300))[..coupe]);
+            let suivante = fichier.len();
+            fichier.extend(trame(suivante as u64 + 1, WalPayload::TxCommit { tx: 7 }));
+            fichier.extend(trame(
+                fichier.len() as u64 + 1,
+                WalPayload::TxCommit { tx: 8 },
+            ));
+            let lecteur = WalReader::depuis_octets(fichier);
+            let lues: Vec<_> = (lecteur.iter_from(0))
+                .map(|r| r.map(|(rec, ou, _)| (ou, rec.payload)).unwrap())
+                .collect();
+            assert_eq!(lues.len(), 3, "coupée à {coupe}");
+            assert_eq!(lues[1].0, suivante as u64, "coupée à {coupe}");
+            // Un suivi qui reprend au bord de la trame coupée.
+            let suite = lecteur.iter_from(debut as u64).filter(Result::is_ok);
+            assert_eq!(suite.count(), 2, "coupée à {coupe}");
+        }
+    }
+
+    /// (obrain#674) Après une trame de pages, un trou n'est que le reste d'une coupure de courant.
+    #[test]
+    fn un_trou_apres_une_trame_de_pages_arrete_la_lecture() {
+        let mut fichier = Vec::new();
+        for payload in [
+            WalPayload::PropsEcrites { octets: vec![1; 9] },
+            WalPayload::TxCommit { tx: 7 },
+        ] {
+            let rec = WalRecord {
+                payload,
+                ..sample(1, false)
+            };
+            let mut trame = Vec::new();
+            rec.encode_into(&mut trame).unwrap();
+            fichier.extend(trame);
+            fichier.extend([0; 4096]);
+        }
+        let lecteur = WalReader::depuis_octets(fichier);
+        let mut trames = lecteur.iter_from(0);
+        assert_eq!(trames.by_ref().count(), 1);
+        assert!(trames.queue_incomplete());
     }
 
     /// Une trame ABÎMÉE (non nulle) reste une frontière de crash : le

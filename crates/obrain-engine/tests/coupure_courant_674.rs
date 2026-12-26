@@ -229,3 +229,60 @@ fn la_base_relevee_continue() {
         assert!(base.contains(ligne), "perdue : {ligne}");
     }
 }
+
+/// Une coupure ou un écrivain tué laisse derrière la dernière trame entière du WAL un début de
+/// trame, des zéros, ou des zéros puis d'anciennes trames. La reprise repart de la dernière : ce
+/// qui est validé ensuite survit à une seconde coupure.
+#[test]
+fn deux_coupures_de_suite() {
+    let scene = scene();
+    let wal = PathBuf::from("substrate.wal");
+    let entier = &scene.fin[&wal];
+    let restes: [(&str, Vec<u8>); 4] = [
+        ("début de trame", entier[..30].to_vec()),
+        ("zéros", vec![0; 3 * PAGE]),
+        ("trou", [vec![0; PAGE], entier[..5000].to_vec()].concat()),
+        ("octets faux", vec![0xA5; 700]),
+    ];
+    for (nom, reste) in restes {
+        let base = scene.dossier.path().join(format!("deux {nom}"));
+        // Le disque n'a gardé des pages que leur version de `avant`.
+        let couper = |avant: &BTreeMap<PathBuf, Vec<u8>>, fin: &BTreeMap<PathBuf, Vec<u8>>| {
+            let _ = std::fs::remove_dir_all(&base);
+            for (chemin, apres) in fin {
+                let garde = match avant.get(chemin) {
+                    Some(avant) if *chemin != wal => page_a_page(avant, apres, &mut || false),
+                    None if *chemin != wal => vec![0; apres.len()],
+                    _ => apres.clone(),
+                };
+                let cible = base.join(chemin);
+                std::fs::create_dir_all(cible.parent().unwrap()).unwrap();
+                std::fs::write(cible, garde).unwrap();
+            }
+        };
+        let mut fin = scene.fin.clone();
+        fin.get_mut(&wal).unwrap().extend(&reste);
+        couper(&scene.checkpoint, &fin);
+        let db = ObrainDB::open(&base).unwrap_or_else(|e| panic!("{nom} : {e}"));
+        pareil(nom, &photo(&db), &scene.attendu);
+        let ouverte = fichiers(&base);
+        let s = db.session();
+        for i in 0..20 {
+            let requete = format!("INSERT (:Seconde {{i: {}, vie: 'neuve {i}'}})", 7000 + i);
+            s.execute(&requete).unwrap();
+        }
+        s.execute("MATCH (a:A) SET a.v = 77, a.second = true")
+            .unwrap();
+        let attendu = photo(&db);
+        let apres = fichiers(&base);
+        drop(s);
+        drop(db);
+        couper(&ouverte, &apres);
+        let db = ObrainDB::open(&base).unwrap_or_else(|e| panic!("{nom}, encore : {e}"));
+        pareil(&format!("{nom}, encore"), &photo(&db), &attendu);
+        assert_eq!(
+            base.join("substrate.wal.abime").exists(),
+            nom == "octets faux"
+        );
+    }
+}
