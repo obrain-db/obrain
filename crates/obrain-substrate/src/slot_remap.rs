@@ -1863,7 +1863,7 @@ mod tests {
             flags: 0,
             // (jalon 2) appartenance : fixture publique.
             tenant_id: 0,
-            _reserve: 0,
+            ensemble: 0,
         }
     }
 

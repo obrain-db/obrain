@@ -37,7 +37,7 @@ fn node(i: u32) -> NodeRecord {
         centrality_cached: 0,
         flags: 0,
         tenant_id: 0,
-        _reserve: 0,
+        ensemble: 0,
     }
 }
 

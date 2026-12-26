@@ -1,167 +1,289 @@
-//! ── LE PLAFOND D'ÉTIQUETTES NE DOIT PLUS TUER LE PROCESSUS ─────────────────
-//!
-//! Défaut mesuré le 2026-09-16 : le substrat porte un `label_bitset: u64`, donc
-//! **64 étiquettes distinctes par base**. Au 65ᵉ label, `create_node` — dont le
-//! contrat est INFAILLIBLE — appelait `.expect("label registry overflow (>64
-//! labels)")` : le processus ABANDONNAIT. Une seule requête (ou un agent avec
-//! droit d'écriture) suffisait donc à tuer le démon.
-//!
-//! Le contrat reste : 64 étiquettes, pas une de plus. Ce qui change, c'est la
-//! RÉPONSE : l'exécuteur demande la capacité AVANT de créer
-//! (`GraphStore::valider_etiquettes`) et refuse la requête avec un message qui
-//! dit la limite et la sortie. C'est la garantie du filet : une limite dure est
-//! acceptable, une limite qui tue ne l'est pas.
-//!
-//! Ce test est le filet, et il a été VÉRIFIÉ PAR MUTATION : en retirant les deux
-//! appels à `valider_etiquettes` de l'opérateur de mutation, la requête fait
-//! tomber le processus —
-//! `panicked at store.rs:19870: label registry overflow (>64 labels)` — et le
-//! test échoue. C'est exactement le défaut : une REQUÊTE (ou un agent avec droit
-//! d'écriture) pouvait tuer le démon. Avec les gardes, elle est refusée et la
-//! base reste interrogeable.
+//! Une base porte plus de 64 étiquettes de nœud (#594). Les 64 premières ont un bit de
+//! l'enregistrement ; les autres, au plus 1 365 par nœud, sont désignées par un ensemble. Ce qui
+//! dépasse est refusé avant d'écrire : une requête ne tue plus le processus.
 
-use obrain_engine::ObrainDB;
+use obrain_common::types::Value;
+use obrain_engine::{ObrainDB, Session};
 
-#[test]
-fn le_65e_label_est_refuse_proprement_et_le_processus_survit() {
-    let db = ObrainDB::new_in_memory();
-    let session = db.session();
+/// Les types de sommets d'une ontologie réelle : ils ne tenaient pas dans une base.
+const SOMMETS: &[&str] = &[
+    "DATA",
+    "VALUE",
+    "UNIT",
+    "VARIABLE",
+    "PROPERTY",
+    "ENTITY",
+    "AGENT",
+    "OBJECT",
+    "LOCATION",
+    "CONCEPT",
+    "CATEGORY",
+    "DEFINITION",
+    "SYMBOL",
+    "REPRESENTATION",
+    "PROPOSITION",
+    "CLAIM",
+    "FACT",
+    "AXIOM",
+    "ASSUMPTION",
+    "HYPOTHESIS",
+    "CONJECTURE",
+    "QUESTION",
+    "ANSWER",
+    "ARGUMENT",
+    "PROOF",
+    "COUNTEREXAMPLE",
+    "OBSERVATION",
+    "EVIDENCE",
+    "SOURCE",
+    "DOCUMENT",
+    "DATASET",
+    "MEASUREMENT",
+    "EXPERIMENT",
+    "EVENT",
+    "STATE",
+    "PROCESS",
+    "ACTION",
+    "TRANSITION",
+    "TIME_POINT",
+    "TIME_INTERVAL",
+    "GOAL",
+    "SUBGOAL",
+    "CONSTRAINT",
+    "DECISION",
+    "OPTION",
+    "RISK",
+    "COST",
+    "BENEFIT",
+    "MODEL",
+    "THEORY",
+    "RULE",
+    "ALGORITHM",
+    "FUNCTION",
+    "OPERATOR",
+    "SPACE",
+    "DISTRIBUTION",
+    "METRIC",
+    "TOOL",
+    "CAPABILITY",
+    "TASK",
+    "ERROR",
+    "RESULT",
+    "MEMORY",
+    "TRACE",
+    "SUMMARY",
+    "VERSION",
+    "CONTEXT",
+    "CLUSTER",
+    "PATH",
+    "ATTRACTOR",
+    "BOUNDARY",
+    "UNKNOWN",
+];
 
-    // 64 étiquettes distinctes : la capacité exacte du substrat.
-    for i in 0..64 {
-        session
-            .execute(&format!("CREATE (:L{i} {{i: {i}}})"))
-            .unwrap_or_else(|e| panic!("création du label {i} refusée : {e}"));
-    }
-    let avant = session
-        .execute("MATCH (n) RETURN count(n) AS n")
-        .expect("comptage après 64 étiquettes");
-    let compte = format!("{:?}", avant.rows);
-    assert!(compte.contains("64"), "64 nœuds attendus, obtenu {compte}");
-
-    // 65ᵉ étiquette : la requête DOIT rendre une erreur explicite.
-    let err = session
-        .execute("CREATE (:L65 {i: 65})")
-        .expect_err("le 65ᵉ label doit être refusé, pas créer un nœud de plus");
-    let message = format!("{err:?}");
-    assert!(
-        message.contains("64") && message.to_lowercase().contains("etiquette")
-            || message.contains("L65"),
-        "le refus doit dire la LIMITE et ce qui a été demandé : {message}"
-    );
-
-    // ── LE PROCESSUS EST TOUJOURS LÀ, ET LA BASE INTACTE ──────────────────
-    // C'est l'assertion qui porte tout le test : avant le correctif, on
-    // n'arrivait jamais ici.
-    let apres = session
-        .execute("MATCH (n) RETURN count(n) AS n")
-        .expect("la base doit rester interrogeable après un refus");
-    assert_eq!(
-        format!("{:?}", apres.rows),
-        compte,
-        "aucun nœud n'a été créé par la requête refusée"
-    );
-
-    // Une étiquette DÉJÀ connue reste utilisable : le refus porte sur la
-    // capacité, pas sur l'écriture.
-    session
-        .execute("CREATE (:L0 {i: 0})")
-        .expect("réutiliser une étiquette existante doit marcher");
-    let final_ = session
-        .execute("MATCH (n) RETURN count(n) AS n")
-        .expect("comptage final");
-    assert!(
-        format!("{:?}", final_.rows).contains("65"),
-        "le nœud réutilisant L0 doit exister"
-    );
+fn entier(s: &Session, requete: &str) -> i64 {
+    let rendu = s.execute(requete);
+    let rendu = rendu.unwrap_or_else(|e| panic!("{requete} : {e}"));
+    rendu.rows[0][0].as_int64().unwrap()
 }
 
-fn base_avec_etiquettes(nombre: usize) -> ObrainDB {
+fn jouer(s: &Session, requete: &str) {
+    s.execute(requete)
+        .unwrap_or_else(|e| panic!("{requete} : {e}"));
+}
+
+/// Un nœud de chaque type, relié au suivant ; les derniers types n'ont pas de bit.
+fn peupler(db: &ObrainDB) {
+    let s = db.session();
+    for (i, sommet) in SOMMETS.iter().enumerate() {
+        jouer(&s, &format!("INSERT (:`{sommet}` {{i: {i}}})"));
+    }
+    for i in 1..SOMMETS.len() {
+        let j = i - 1;
+        jouer(
+            &s,
+            &format!("MATCH (a {{i: {j}}}), (b {{i: {i}}}) INSERT (a)-[:SUIVI]->(b)"),
+        );
+    }
+}
+
+fn verifier(db: &ObrainDB, quand: &str) {
+    assert!(SOMMETS.len() > 64);
+    let s = db.session();
+    for (i, sommet) in SOMMETS.iter().enumerate() {
+        let trouve = format!("MATCH (n:`{sommet}`) RETURN n.i");
+        assert_eq!(entier(&s, &trouve), i as i64, "{quand} : {sommet}");
+        let compte = format!("MATCH (n:`{sommet}`) RETURN count(n)");
+        assert_eq!(entier(&s, &compte), 1, "{quand} : {sommet}");
+        if i > 0 {
+            let avant = SOMMETS[i - 1];
+            let relie = format!("MATCH (:`{avant}`)-[r:SUIVI]->(:`{sommet}`) RETURN count(r)");
+            assert_eq!(entier(&s, &relie), 1, "{quand} : {avant} puis {sommet}");
+        }
+    }
+    let par_type = "MATCH (n) RETURN labels(n) AS l, count(*) AS c";
+    assert_eq!(s.execute(par_type).unwrap().rows.len(), SOMMETS.len());
+    let mut comptes: Vec<String> = db.label_counts().into_iter().map(|(l, _)| l).collect();
+    comptes.sort_unstable();
+    let mut attendus: Vec<String> = SOMMETS.iter().map(|s| (*s).to_string()).collect();
+    attendus.sort_unstable();
+    assert_eq!(comptes, attendus, "{quand}");
+}
+
+#[test]
+fn soixante_douze_types_de_sommets() {
+    let td = tempfile::tempdir().unwrap();
+    let chemin = td.path().join("base");
+    {
+        let db = ObrainDB::open_substrate(&chemin).unwrap();
+        peupler(&db);
+        verifier(&db, "vivante");
+        db.close().unwrap();
+    }
+    verifier(&ObrainDB::open_substrate(&chemin).unwrap(), "rouverte");
+    verifier(&ObrainDB::open_read_only(&chemin).unwrap(), "en lecture");
+}
+
+#[test]
+fn une_etiquette_sans_bit_se_pose_se_retire_et_s_annule() {
+    let db = ObrainDB::new_in_memory();
+    peupler(&db);
+    let mut s = db.session();
+    let compte = |s: &Session, e: &str| entier(s, &format!("MATCH (n:{e}) RETURN count(n)"));
+    jouer(&s, "MATCH (n) WHERE n.i < 10 SET n:Marque:UNKNOWN");
+    assert_eq!((compte(&s, "Marque"), compte(&s, "UNKNOWN")), (10, 11));
+    jouer(&s, "MATCH (n:Marque) WHERE n.i < 4 REMOVE n:Marque");
+    assert_eq!((compte(&s, "Marque"), compte(&s, "UNKNOWN")), (6, 11));
+    let requete = "MATCH (n {i: 5}) RETURN labels(n)";
+    let etiquettes = s.execute(requete).unwrap().rows[0][0].clone();
+    let attendues: Vec<Value> = ["ENTITY", "UNKNOWN", "Marque"].map(Value::from).into();
+    assert_eq!(etiquettes, Value::List(attendues.into()));
+
+    s.begin_transaction().unwrap();
+    jouer(&s, "MATCH (n:Marque) REMOVE n:Marque");
+    jouer(&s, "MATCH (n {i: 40}) SET n:Marque:Autre");
+    jouer(&s, "INSERT (:Marque:BOUNDARY {i: 1000})");
+    assert_eq!((compte(&s, "Marque"), compte(&s, "BOUNDARY")), (2, 2));
+    assert_eq!(compte(&db.session(), "Marque"), 6, "rien n'est validé");
+    s.rollback().unwrap();
+    assert_eq!((compte(&s, "Marque"), compte(&s, "BOUNDARY")), (6, 1));
+    assert_eq!(compte(&s, "Autre"), 0);
+    assert_eq!(s.execute(requete).unwrap().rows[0][0], etiquettes);
+
+    jouer(&s, "MATCH (n:Marque) DETACH DELETE n");
+    assert_eq!((compte(&s, "Marque"), compte(&s, "UNKNOWN")), (0, 5));
+}
+
+/// Une base dont les 64 bits sont pris.
+fn base_pleine() -> ObrainDB {
     let db = ObrainDB::new_in_memory();
     let session = db.session();
-    for i in 0..nombre {
-        session.execute(&format!("INSERT (:L{i})")).unwrap();
+    for i in 0..64 {
+        jouer(&session, &format!("INSERT (:L{i})"));
     }
     db
 }
 
-fn refuser_nom_neuf(requete: &str) {
-    let db = base_avec_etiquettes(64);
-    let s = db.session();
-    let avant = db.label_counts();
-    let erreur = s.execute(requete).expect_err("plus de place");
-    let message = erreur.to_string();
+/// Une étiquette sans bit de plus qu'un nœud n'en porte.
+fn une_de_trop() -> String {
+    let noms: Vec<String> = (0..1_366).map(|i| format!(":Neuf{i}")).collect();
+    noms.concat()
+}
+
+/// La requête est refusée, le processus reste, et la base n'a pas bougé.
+#[track_caller]
+fn refuser<T>(db: &ObrainDB, jouee: Result<T, impl ToString>) {
+    let message = jouee.err().expect("1 366 étiquettes sans bit").to_string();
     assert!(
-        message.contains("64") && message.contains("Neuf"),
-        "{requete} : {message}"
-    );
-    assert_eq!(db.label_counts(), avant);
-    s.execute("MERGE (n:L0)").unwrap();
-    assert_eq!(db.label_counts(), avant);
-    s.execute("MATCH (n:L0) SET n:L1").unwrap();
-    assert_eq!(
-        s.execute("MATCH (n:L1) RETURN count(n)").unwrap().rows[0][0],
-        obrain_common::types::Value::Int64(2)
-    );
-}
-
-#[test]
-fn set_refuse_la_65e_etiquette() {
-    refuser_nom_neuf("MATCH (n:L0) SET n:Neuf");
-}
-
-#[test]
-fn merge_refuse_la_65e_etiquette() {
-    refuser_nom_neuf("MERGE (n:Neuf)");
-}
-
-#[test]
-fn set_verifie_toute_la_liste_avant_de_prendre_la_derniere_place() {
-    let db = base_avec_etiquettes(63);
-    let s = db.session();
-    let avant = db.label_counts();
-    let erreur = s
-        .execute("MATCH (n:L0) SET n:Premier:Second")
-        .expect_err("une seule place");
-    let message = erreur.to_string();
-    assert!(
-        message.contains("Premier") && message.contains("Second"),
+        message.contains("1365") && message.contains("64"),
         "{message}"
     );
-    assert_eq!(db.label_counts(), avant);
-    s.execute("MATCH (n:L0) SET n:L1:Dernier:Dernier").unwrap();
-    assert_eq!(
-        s.execute("MATCH (n:Dernier) RETURN count(n)").unwrap().rows[0][0],
-        obrain_common::types::Value::Int64(1)
-    );
+    assert_eq!(db.label_counts().len(), 64);
+    let s = db.session();
+    assert_eq!(entier(&s, "MATCH (n) RETURN count(n)"), 64);
+    assert_eq!(entier(&s, "MATCH (n:L0) RETURN count(n)"), 1);
 }
 
 #[test]
-fn set_sans_cible_ne_demande_aucune_place() {
-    let db = base_avec_etiquettes(64);
+fn un_noeud_n_a_pas_plus_de_1_365_etiquettes_sans_bit() {
+    let neuves = une_de_trop();
+    for requete in [
+        format!("INSERT ({neuves})"),
+        format!("INSERT (:L3{neuves})"),
+        format!("MERGE (n{neuves})"),
+        format!("MATCH (n:L0) SET n{neuves}"),
+    ] {
+        let db = base_pleine();
+        refuser(&db, db.session().execute(&requete));
+    }
+}
+
+#[test]
+fn le_plafond_compte_les_etiquettes_deja_portees() {
+    let db = base_pleine();
     let s = db.session();
+    let suite = |nom: &str, n: usize| {
+        let noms: Vec<String> = (0..n).map(|i| format!(":{nom}{i}")).collect();
+        noms.concat()
+    };
+    let (portees, voulues) = (suite("Portee", 700), suite("Voulue", 666));
+    jouer(&s, &format!("MATCH (n:L0) SET n{portees}"));
+    let erreur = s.execute(&format!("MATCH (n:L0) SET n{voulues}"));
+    let message = erreur.expect_err("700 + 666").to_string();
+    assert!(message.contains("1365"), "{message}");
+    assert_eq!(entier(&s, "MATCH (n:Voulue0) RETURN count(n)"), 0);
+    // Une étiquette déjà portée, ou qui a un bit, ne compte pas.
+    let une_de_moins = voulues.rsplit_once(':').unwrap().0;
+    jouer(&s, &format!("MATCH (n:L0) SET n:L1:Portee3{une_de_moins}"));
+    assert_eq!(entier(&s, "MATCH (n:Voulue0) RETURN count(n)"), 1);
+    assert_eq!(entier(&s, "MATCH (n:L1) RETURN count(n)"), 2);
+}
+
+#[test]
+fn set_sans_cible_ne_demande_rien() {
+    let db = base_pleine();
+    let s = db.session();
+    let neuves = une_de_trop();
     let avant = db.label_counts();
-    s.execute("MATCH (n:Absent) SET n:Neuf").unwrap();
-    s.execute("MATCH (a:L0) OPTIONAL MATCH (a)-->(b) SET b:Neuf")
-        .unwrap();
+    jouer(&s, &format!("MATCH (n:Absent) SET n{neuves}"));
+    jouer(
+        &s,
+        &format!("MATCH (a:L0) OPTIONAL MATCH (a)-->(b) SET b{neuves}"),
+    );
     assert_eq!(db.label_counts(), avant);
 }
 
 #[cfg(feature = "cypher")]
 #[test]
 fn cypher_merge_controle_seulement_la_branche_executee() {
-    let db = base_avec_etiquettes(64);
+    let db = base_pleine();
     let s = db.session();
-    let avant = db.label_counts();
-    s.execute_cypher("MERGE (n:L0) ON CREATE SET n:Neuf")
+    let neuves = une_de_trop();
+    s.execute_cypher(&format!("MERGE (n:L0) ON CREATE SET n{neuves}"))
         .unwrap();
-    let erreur = s
-        .execute_cypher("MERGE (n:L0) ON MATCH SET n:Neuf")
-        .expect_err("le SET de la branche ON MATCH dépasse le plafond");
-    let message = erreur.to_string();
-    assert!(
-        message.contains("64") && message.contains("Neuf"),
-        "{message}"
+    refuser(
+        &db,
+        s.execute_cypher(&format!("MERGE (n:L0) ON MATCH SET n{neuves}")),
     );
-    assert_eq!(db.label_counts(), avant);
+}
+
+/// Ce qui se déclare sur une étiquette vaut aussi pour une étiquette sans bit.
+#[test]
+fn une_contrainte_et_un_index_sur_une_etiquette_sans_bit() {
+    let db = base_pleine();
+    let s = db.session();
+    jouer(
+        &s,
+        "CREATE CONSTRAINT une_cle FOR (p:Personne) REQUIRE p.cle IS UNIQUE",
+    );
+    db.create_property_index("cle");
+    for i in 0..50 {
+        jouer(&s, &format!("INSERT (:Personne:L{i} {{cle: {i}}})"));
+    }
+    assert!(s.execute("INSERT (:Personne {cle: 7})").is_err());
+    jouer(&s, "INSERT (:Autre {cle: 7})");
+    assert!(s.execute("MATCH (n:Autre) SET n:Personne").is_err());
+    let lu = "MATCH (p:Personne {cle: 7}) RETURN count(p)";
+    assert_eq!(entier(&s, lu), 1);
+    assert_eq!(entier(&s, "MATCH (n:Personne:L7) RETURN n.cle"), 7);
 }

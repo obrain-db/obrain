@@ -1284,12 +1284,10 @@ pub trait GraphStoreMut: GraphStore {
     ///
     /// ── POURQUOI CE CONTRÔLE EXISTE, ET POURQUOI IL EST SÉPARÉ ───────────────
     /// `create_node` est INFAILLIBLE par contrat (des centaines d'appelants) :
-    /// le substrat ne peut donc pas lui rendre une erreur. Or il existe une
-    /// limite RÉELLE — le `label_bitset` d'un `NodeRecord` fait 64 bits, donc
-    /// 64 étiquettes distinctes par base — et dépasser cette limite faisait
-    /// **abandonner le processus** (`.expect("label registry overflow (>64
-    /// labels)")`). Une requête — ou un agent avec droit d'écriture — pouvait
-    /// donc tuer le démon.
+    /// le substrat ne peut donc pas lui rendre une erreur. Or il a des limites
+    /// (noms par base, étiquettes par nœud), et les dépasser faisait
+    /// **abandonner le processus**. Une requête — ou un agent avec droit
+    /// d'écriture — pouvait donc tuer le démon.
     ///
     /// Ce contrôle est ADDITIF et FACULTATIF (défaut : « oui ») pour deux
     /// raisons : il ne change pas une signature que tout le dépôt utilise, et il
@@ -1304,6 +1302,16 @@ pub trait GraphStoreMut: GraphStore {
     /// internées (le message est destiné à l'utilisateur, pas au journal).
     fn valider_etiquettes(&self, _labels: &[&str]) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Comme [`Self::valider_etiquettes`], pour un nœud existant qui les reçoit en plus des
+    /// siennes.
+    ///
+    /// # Errors
+    ///
+    /// Les mêmes, et un nœud qui en porterait trop.
+    fn valider_etiquettes_du_noeud(&self, _noeud: NodeId, labels: &[&str]) -> Result<(), String> {
+        self.valider_etiquettes(labels)
     }
 
     /// Les types de relation et les clés de propriété d'une écriture peuvent-ils être retenus ?

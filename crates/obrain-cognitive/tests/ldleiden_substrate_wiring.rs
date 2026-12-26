@@ -49,7 +49,7 @@ fn sample_node(i: u32, community: u32) -> NodeRecord {
         // `PUBLIC` (0) dit la vérité de ce banc-ci : un substrat mono-tenant,
         // dont tous les nœuds sont publics. `_reserve` reste 0 en v3.
         tenant_id: obrain_substrate::tenant::PUBLIC,
-        _reserve: 0,
+        ensemble: 0,
     }
 }
 
