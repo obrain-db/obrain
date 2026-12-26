@@ -44,6 +44,17 @@ fn copier_la_ligne(chunk: &DataChunk, ligne: usize, builder: &mut DataChunkBuild
     builder.advance_row();
 }
 
+/// What an update wrote on an entity that already existed.
+#[derive(Clone, Copy, Debug)]
+pub enum Ecrites<'a> {
+    /// These properties: assigned, or removed.
+    Cles(&'a [String]),
+    /// All of them (`SET n = {…}`).
+    Tout,
+    /// None, but the node received these labels.
+    Etiquettes(&'a [String]),
+}
+
 /// Trait for validating schema constraints during mutation operations.
 ///
 /// Implementors check type definitions, NOT NULL, and UNIQUE constraints
@@ -137,6 +148,24 @@ pub trait ConstraintValidator: Send + Sync {
     ) -> Result<(), OperatorError> {
         let _ = (edge_type, source_labels, target_labels);
         Ok(())
+    }
+
+    /// Whether [`Self::noeud_ecrit`] and [`Self::relation_ecrite`] have anything to check:
+    /// an update tells them nothing otherwise.
+    fn surveille_les_mises_a_jour(&self) -> bool {
+        false
+    }
+
+    /// An existing node was just updated. Its types and required properties are checked when
+    /// the statement ends, on the state it leaves: `SET n:P, n.name = 'b'` is valid even
+    /// though the node enters `:P` without a name.
+    fn noeud_ecrit(&self, noeud: NodeId, ecrites: Ecrites<'_>) {
+        let _ = (noeud, ecrites);
+    }
+
+    /// Same as [`Self::noeud_ecrit`], for a relationship.
+    fn relation_ecrite(&self, relation: EdgeId, ecrites: Ecrites<'_>) {
+        let _ = (relation, ecrites);
     }
 
     /// Injects default values for properties that are defined in a type but
@@ -1325,6 +1354,15 @@ impl Operator for AddLabelOperator {
                     }
                 }
 
+                let surveillant =
+                    (self.validator.as_ref()).filter(|v| v.surveille_les_mises_a_jour());
+                let recues: Vec<String> = if surveillant.is_some() {
+                    let portees = labels_du_noeud(self.store.as_ref() as &dyn GraphStore, node_id);
+                    (self.labels.iter().filter(|l| !portees.contains(l)).cloned()).collect()
+                } else {
+                    Vec::new()
+                };
+
                 // Add all labels
                 for label in &self.labels {
                     if let Some(tid) = self.transaction_id {
@@ -1332,6 +1370,9 @@ impl Operator for AddLabelOperator {
                     } else {
                         self.store.add_label(node_id, label);
                     }
+                }
+                if let Some(v) = surveillant.filter(|_| !recues.is_empty()) {
+                    v.noeud_ecrit(node_id, Ecrites::Etiquettes(&recues));
                 }
 
                 // Copy input columns to output
@@ -1586,6 +1627,20 @@ impl SetPropertyOperator {
         self
     }
 
+    fn surveille(&self) -> bool {
+        (self.validator.as_ref()).is_some_and(|v| v.surveille_les_mises_a_jour())
+    }
+
+    fn signaler(&self, entite: u64, ecrites: Ecrites<'_>) {
+        if let Some(validator) = &self.validator {
+            if self.is_edge {
+                validator.relation_ecrite(EdgeId(entite), ecrites);
+            } else {
+                validator.noeud_ecrit(NodeId(entite), ecrites);
+            }
+        }
+    }
+
     /// Sets the entity labels (for node constraint validation).
     pub fn with_labels(mut self, labels: Vec<String>) -> Self {
         self.labels = labels;
@@ -1648,6 +1703,11 @@ impl Operator for SetPropertyOperator {
                 if self.remove {
                     for (prop_name, _source) in &self.properties {
                         self.remove_entity_property(entity_id, prop_name);
+                    }
+                    if self.surveille() {
+                        let cles: Vec<String> =
+                            self.properties.iter().map(|(cle, _)| cle.clone()).collect();
+                        self.signaler(entity_id, Ecrites::Cles(&cles));
                     }
 
                     // Copy input columns to output (pass-through)
@@ -1739,6 +1799,23 @@ impl Operator for SetPropertyOperator {
                                 &maj,
                                 colonnes,
                             )?;
+                        }
+                    }
+                }
+
+                // Ce que cette ligne va écrire, pour les contraintes de type et d'existence.
+                let mut cles = Vec::new();
+                let mut tout = false;
+                let surveille = self.surveille();
+                if surveille {
+                    for (nom, valeur) in &resolved_props {
+                        match (nom.as_str(), valeur) {
+                            ("*", Value::Map(carte)) => {
+                                tout |= self.replace;
+                                cles.extend(carte.keys().map(|cle| cle.as_str().to_string()));
+                            }
+                            ("*", _) => {}
+                            _ => cles.push(nom.clone()),
                         }
                     }
                 }
@@ -1864,6 +1941,14 @@ impl Operator for SetPropertyOperator {
                         self.store
                             .set_node_property(NodeId(entity_id), &prop_name, value);
                     }
+                }
+                if surveille {
+                    let ecrites = if tout {
+                        Ecrites::Tout
+                    } else {
+                        Ecrites::Cles(&cles)
+                    };
+                    self.signaler(entity_id, ecrites);
                 }
 
                 // Copy input columns to output

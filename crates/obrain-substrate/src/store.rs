@@ -265,7 +265,7 @@ pub(crate) fn premier_sidecar_herite_non_vide(dir: &Path) -> Option<&'static str
         let porte = if nom == EXTEDGES_FILENAME {
             match bincode::serde::decode_from_slice::<EntreesExtedges, _>(
                 &octets,
-                bincode::config::standard(),
+                bincode::config::standard().with_limit::<{ crate::decodage::TAILLE_MAX }>(),
             ) {
                 Ok(((_version, entrees), _)) => !entrees.is_empty(),
                 Err(_) => true,
@@ -10651,9 +10651,12 @@ impl SubstrateStore {
     }
 
     fn wal_inline_decode_value(bytes: &[u8]) -> Result<Value, String> {
-        bincode::serde::decode_from_slice::<Value, _>(bytes, bincode::config::standard())
-            .map(|(v, _)| v)
-            .map_err(|e| e.to_string())
+        bincode::serde::decode_from_slice::<Value, _>(
+            bytes,
+            bincode::config::standard().with_limit::<{ crate::decodage::TAILLE_MAX }>(),
+        )
+        .map(|(v, _)| v)
+        .map_err(|e| e.to_string())
     }
 
     /// Rejoue les proprietes scalaires inline du WAL dans les sidecars
@@ -11143,8 +11146,10 @@ impl SubstrateStore {
             return;
         };
         type Entries = (u32, Vec<(u64, u64, String, Option<String>, String, String)>);
-        let decoded: Result<(Entries, usize), _> =
-            bincode::serde::decode_from_slice(&bytes, bincode::config::standard());
+        let decoded: Result<(Entries, usize), _> = bincode::serde::decode_from_slice(
+            &bytes,
+            bincode::config::standard().with_limit::<{ crate::decodage::TAILLE_MAX }>(),
+        );
         match decoded {
             Ok(((_version, entries), _)) => {
                 let mut max_id = 0u64;
@@ -13709,59 +13714,82 @@ impl SubstrateStore {
 
         let synapse = self.type_synapse();
         let designes = Designes::nouveau(edge_hw);
-        let vivante = |slot: u64| {
-            (self.writer.read_edge(slot).ok().flatten())
-                .filter(|rec| rec.flags & edge_flags::TOMBSTONED == 0 && rec.src != 0)
-        };
-        type Partiel = (FxHashMap<NodeId, EdgeId>, Vec<EdgeId>);
-        let partiels: Vec<Partiel> = (1..edge_hw)
-            .into_par_iter()
-            .fold(Partiel::default, |(mut hautes, mut synapses), slot| {
-                if let Some(rec) = vivante(slot) {
-                    let id = EdgeId(slot);
-                    if hors_chaine_possible(&rec, synapse) {
-                        synapses.push(id);
-                    } else {
-                        // Balayage croissant : la dernière vue est la plus haute.
-                        hautes.insert(NodeId(u64::from(rec.dst)), id);
+        let tetes = TetesEntrantes::pour(self.next_node_id.load(Ordering::Acquire));
+        let lots: Vec<u64> = (1..edge_hw).step_by(Self::LOT_DE_RELATIONS).collect();
+        let synapses: Vec<(NodeId, EdgeId)> = (lots.par_iter())
+            .flat_map_iter(|premiere| {
+                let (mut chainees, mut synapses) = (Vec::new(), Vec::new());
+                self.relations_vivantes(
+                    *premiere,
+                    edge_hw,
+                    |_| true,
+                    |id, rec| {
+                        let relation = (NodeId(u64::from(rec.dst)), id);
+                        if hors_chaine_possible(rec, synapse) {
+                            synapses.push(relation);
+                            return;
+                        }
+                        chainees.push(relation);
                         let suivante = Self::offset_to_edge_id(rec.next_to);
                         if suivante.0 != 0 {
                             designes.noter(suivante);
                         }
-                    }
-                }
-                (hautes, synapses)
+                    },
+                );
+                tetes.retenir_les_plus_hautes(&chainees);
+                synapses
             })
             .collect();
-        let tetes = TetesEntrantes::default();
-        let mut hors_chaine = FxHashSet::default();
-        for (hautes, synapses) in partiels {
-            for (dst, id) in hautes {
-                tetes.retenir_la_plus_haute(dst, id);
-            }
-            for id in synapses {
-                let Some(rec) = vivante(id.0) else { continue };
-                if self.est_chainee_depuis_sa_source(id, &rec) {
-                    tetes.retenir_la_plus_haute(NodeId(u64::from(rec.dst)), id);
-                } else {
-                    hors_chaine.insert(id);
-                }
-            }
-        }
-        let autres: Vec<(NodeId, EdgeId)> = (1..edge_hw)
-            .into_par_iter()
-            .filter(|slot| !designes.contient(EdgeId(*slot)))
-            .filter_map(|slot| {
-                let (rec, id) = (vivante(slot)?, EdgeId(slot));
-                let dst = NodeId(u64::from(rec.dst));
-                (tetes.principale(dst) != Some(id) && !hors_chaine.contains(&id))
-                    .then_some((dst, id))
+        let (chainees, hors_chaine): (Vec<_>, Vec<_>) =
+            (synapses.into_iter()).partition(|(_, id)| {
+                let rec = self.writer.read_edge(id.0).ok().flatten();
+                rec.is_some_and(|rec| self.est_chainee_depuis_sa_source(*id, &rec))
+            });
+        tetes.retenir_les_plus_hautes(&chainees);
+        let hors_chaine: FxHashSet<EdgeId> = hors_chaine.into_iter().map(|(_, id)| id).collect();
+
+        // Celles que nulle autre ne désigne, et qui ne sont pas la principale.
+        let autres: Vec<(NodeId, EdgeId)> = (lots.par_iter())
+            .flat_map_iter(|premiere| {
+                let mut autres = Vec::new();
+                let sans_precedente = |id| !designes.contient(id);
+                self.relations_vivantes(*premiere, edge_hw, sans_precedente, |id, rec| {
+                    autres.push((NodeId(u64::from(rec.dst)), id));
+                });
+                tetes.garder_les_autres(&mut autres);
+                autres.retain(|(_, id)| !hors_chaine.contains(id));
+                autres
             })
             .collect();
         for (dst, id) in autres {
             tetes.ajouter(dst, id);
         }
         tetes
+    }
+
+    /// Relations lues sous une seule prise du verrou de leur zone.
+    const LOT_DE_RELATIONS: usize = 1 << 16;
+
+    /// Les relations vivantes d'un lot, parmi celles qui sont `voulues`.
+    fn relations_vivantes(
+        &self,
+        premiere: u64,
+        edge_hw: u64,
+        voulues: impl Fn(EdgeId) -> bool,
+        mut voir: impl FnMut(EdgeId, &EdgeRecord),
+    ) {
+        let fin = edge_hw.min(premiere + Self::LOT_DE_RELATIONS as u64);
+        let lues = self.writer.with_edge_zone_records(|lire| {
+            for id in (premiere..fin).map(EdgeId).filter(|id| voulues(*id)) {
+                let vivante = |rec: &EdgeRecord| !rec.is_tombstoned() && rec.src != 0;
+                if let Some(rec) = lire(id.0).filter(vivante) {
+                    voir(id, &rec);
+                }
+            }
+        });
+        if let Err(pourquoi) = lues {
+            tracing::error!(target: "substrate", %pourquoi, premiere, "relations illisibles");
+        }
     }
 
     /// Return the per-community slot range maps, building them on first

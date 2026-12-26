@@ -7,7 +7,7 @@
 
 use super::single_row::ligne_sans_colonne;
 use super::{
-    ConstraintValidator, Operator, OperatorError, OperatorResult, PropertySource,
+    ConstraintValidator, Ecrites, Operator, OperatorError, OperatorResult, PropertySource,
     SharedWriteTracker,
 };
 use crate::execution::chunk::{DataChunk, DataChunkBuilder};
@@ -499,6 +499,9 @@ impl MergeOperator {
                 (None, _) => self.store.set_node_property(node_id, key, value.clone()),
             }
         }
+        if let Some(v) = surveillant(self.validator.as_ref(), resolved_on_match) {
+            v.noeud_ecrit(node_id, Ecrites::Cles(&cles(resolved_on_match)));
+        }
         Ok(())
     }
 }
@@ -573,6 +576,18 @@ impl Operator for MergeOperator {
     fn name(&self) -> &'static str {
         "Merge"
     }
+}
+
+/// Le contrôleur, s'il a quelque chose à vérifier après un `ON MATCH SET` qui écrit.
+fn surveillant<'a>(
+    validator: Option<&'a Arc<dyn ConstraintValidator>>,
+    ecrites: &[(String, Value)],
+) -> Option<&'a Arc<dyn ConstraintValidator>> {
+    validator.filter(|v| !ecrites.is_empty() && v.surveille_les_mises_a_jour())
+}
+
+fn cles(ecrites: &[(String, Value)]) -> Vec<String> {
+    ecrites.iter().map(|(cle, _)| cle.clone()).collect()
 }
 
 /// Configuration for a relationship merge operation.
@@ -827,6 +842,9 @@ impl MergeRelationshipOperator {
                 }
                 (None, _) => self.store.set_edge_property(edge_id, key, value.clone()),
             }
+        }
+        if let Some(v) = surveillant(self.validator.as_ref(), resolved_on_match) {
+            v.relation_ecrite(edge_id, Ecrites::Cles(&cles(resolved_on_match)));
         }
         Ok(())
     }

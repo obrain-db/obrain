@@ -216,13 +216,15 @@ fn decode_bytes_ref(zone: &PropsZone, h: HeapRef) -> SubstrateResult<Value> {
     match bytes[0] {
         BYTES_DISCRIMINATOR_RAW => Ok(Value::Bytes(Arc::from(&bytes[1..]))),
         BYTES_DISCRIMINATOR_BINCODE => {
-            let (decoded, _consumed) =
-                bincode::serde::decode_from_slice::<Value, _>(&bytes[1..], bincode_config())
-                    .map_err(|e| {
-                        SubstrateError::WalBadFrame(format!(
-                            "bincode decode of BytesRef payload failed: {e}"
-                        ))
-                    })?;
+            let (decoded, _consumed) = bincode::serde::decode_from_slice::<Value, _>(
+                &bytes[1..],
+                bincode_config().with_limit::<{ crate::decodage::TAILLE_MAX }>(),
+            )
+            .map_err(|e| {
+                SubstrateError::WalBadFrame(format!(
+                    "bincode decode of BytesRef payload failed: {e}"
+                ))
+            })?;
             Ok(decoded)
         }
         d => Err(SubstrateError::WalBadFrame(format!(

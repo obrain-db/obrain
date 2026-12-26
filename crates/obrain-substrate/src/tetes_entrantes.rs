@@ -15,12 +15,19 @@
 //! ne désigne, et un nœud peut en avoir plusieurs : ensemble, leurs chaînes passent par
 //! toutes les relations vivantes. L'écriture n'y change rien, une base déjà dans cet
 //! état se relit entière.
+//!
+//! Les retrouver relit toutes les relations, à la première lecture entrante ou à la
+//! première relation écrite de chaque ouverture. Les identifiants des nœuds se suivent
+//! et presque tous ont une relation entrante : un tableau tient le départ principal de
+//! chacun, et tous les fils le remplissent à la fois.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use dashmap::DashMap;
 use obrain_common::types::{EdgeId, NodeId};
 use obrain_common::utils::hash::FxBuildHasher;
+use parking_lot::{Mutex, RwLock};
 use smallvec::SmallVec;
 
 use crate::record::{EdgeRecord, U48};
@@ -32,22 +39,76 @@ pub(crate) fn hors_chaine_possible(rec: &EdgeRecord, synapse: Option<u16>) -> bo
     synapse == Some(rec.edge_type) && rec.next_from == U48::ZERO && rec.next_to == U48::ZERO
 }
 
+/// Nœuds par tranche : 512 Kio.
+const TRANCHE: usize = 1 << 16;
+
+/// Un départ par nœud, 0 s'il n'en a pas.
+type Tranche = Arc<[AtomicU64]>;
+
+fn place(noeud: NodeId) -> (usize, usize) {
+    let noeud = noeud.0 as usize;
+    (noeud / TRANCHE, noeud % TRANCHE)
+}
+
+/// Grandir ajoute des tranches et n'en déplace aucune : ce qu'un fil écrit dans la
+/// sienne n'est jamais perdu.
+#[derive(Debug, Default)]
+struct Principales(RwLock<Vec<Tranche>>);
+
+impl Principales {
+    fn grandir(&self, combien: usize) {
+        let mut tranches = self.0.write();
+        while tranches.len() < combien {
+            let vide = std::iter::repeat_with(AtomicU64::default);
+            tranches.push(vide.take(TRANCHE).collect());
+        }
+    }
+
+    fn lire(&self, noeud: NodeId) -> Option<EdgeId> {
+        let (tranche, rang) = place(noeud);
+        let tete = self.0.read().get(tranche)?[rang].load(Ordering::Acquire);
+        (tete != 0).then_some(EdgeId(tete))
+    }
+
+    fn ecrire(&self, noeud: NodeId, tete: EdgeId) {
+        let (tranche, rang) = place(noeud);
+        if self.0.read().len() <= tranche {
+            self.grandir(tranche + 1);
+        }
+        self.0.read()[tranche][rang].store(tete.0, Ordering::Release);
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct TetesEntrantes {
-    principales: DashMap<NodeId, EdgeId, FxBuildHasher>,
+    principales: Principales,
     /// Les départs suivants des nœuds qui ont plusieurs chaînes.
     autres: DashMap<NodeId, Vec<EdgeId>, FxBuildHasher>,
     a_des_autres: AtomicBool,
+    /// Une écriture à la fois : elles lisent les départs d'un nœud avant de les changer.
+    ecriture: Mutex<()>,
 }
 
 impl TetesEntrantes {
+    /// De quoi tenir les nœuds `0..borne`.
+    pub(crate) fn pour(borne: u32) -> Self {
+        let tetes = Self::default();
+        (tetes.principales).grandir((borne as usize).div_ceil(TRANCHE));
+        tetes
+    }
+
+    /// Combien de nœuds ont un départ.
     pub(crate) fn len(&self) -> usize {
-        self.principales.len()
+        let tranches = self.principales.0.read();
+        (tranches.iter())
+            .flat_map(|t| t.iter())
+            .filter(|t| t.load(Ordering::Relaxed) != 0)
+            .count()
     }
 
     /// La tête devant laquelle une nouvelle relation se chaîne.
     pub(crate) fn principale(&self, dst: NodeId) -> Option<EdgeId> {
-        self.principales.get(&dst).map(|t| *t)
+        self.principales.lire(dst)
     }
 
     /// Tous les départs, le principal d'abord.
@@ -65,7 +126,14 @@ impl TetesEntrantes {
     pub(crate) fn liste(self) -> impl Iterator<Item = (NodeId, EdgeId)> {
         let autres = (self.autres.into_iter())
             .flat_map(|(dst, autres)| autres.into_iter().map(move |a| (dst, a)));
-        self.principales.into_iter().chain(autres)
+        let tranches = self.principales.0.into_inner().into_iter().enumerate();
+        let principales = tranches.flat_map(|(rang, tranche)| {
+            (0..TRANCHE).filter_map(move |i| {
+                let tete = tranche[i].load(Ordering::Acquire);
+                (tete != 0).then_some((NodeId((rang * TRANCHE + i) as u64), EdgeId(tete)))
+            })
+        });
+        principales.chain(autres)
     }
 
     #[inline]
@@ -74,20 +142,50 @@ impl TetesEntrantes {
     }
 
     pub(crate) fn poser(&self, dst: NodeId, tete: EdgeId) {
-        self.principales.insert(dst, tete);
+        let _seule = self.ecriture.lock();
+        self.principales.ecrire(dst, tete);
     }
 
-    /// La relation vivante d'identifiant le plus haut reste la principale.
-    pub(crate) fn retenir_la_plus_haute(&self, dst: NodeId, id: EdgeId) {
-        (self.principales.entry(dst))
-            .and_modify(|t| t.0 = t.0.max(id.0))
-            .or_insert(id);
+    /// La relation vivante d'identifiant le plus haut reste la principale. Plusieurs fils
+    /// peuvent en donner à la fois, pendant le balayage.
+    pub(crate) fn retenir_les_plus_hautes(&self, relations: &[(NodeId, EdgeId)]) {
+        let plus_loin = (relations.iter()).map(|(dst, _)| place(*dst).0 + 1).max();
+        let combien = plus_loin.unwrap_or(0);
+        if self.principales.0.read().len() < combien {
+            self.principales.grandir(combien);
+        }
+        let tranches = self.principales.0.read();
+        for (dst, id) in relations {
+            let (tranche, rang) = place(*dst);
+            tranches[tranche][rang].fetch_max(id.0, Ordering::AcqRel);
+        }
+    }
+
+    /// Ne laisse, de ces relations, que celles qui ne sont pas le départ principal de
+    /// leur nœud.
+    pub(crate) fn garder_les_autres(&self, relations: &mut Vec<(NodeId, EdgeId)>) {
+        let tranches = self.principales.0.read();
+        relations.retain(|(dst, id)| {
+            let (tranche, rang) = place(*dst);
+            let principale = tranches
+                .get(tranche)
+                .map(|t| t[rang].load(Ordering::Acquire));
+            principale != Some(id.0)
+        });
     }
 
     /// Un départ de plus pour `dst`.
     pub(crate) fn ajouter(&self, dst: NodeId, id: EdgeId) {
-        let mut principale = self.principales.entry(dst).or_insert(id);
-        if *principale == id {
+        let _seule = self.ecriture.lock();
+        self.ajouter_seul(dst, id);
+    }
+
+    fn ajouter_seul(&self, dst: NodeId, id: EdgeId) {
+        let Some(principale) = self.principales.lire(dst) else {
+            self.principales.ecrire(dst, id);
+            return;
+        };
+        if principale == id {
             return;
         }
         let mut autres = self.autres.entry(dst).or_default();
@@ -97,9 +195,9 @@ impl TetesEntrantes {
         }
         if principale.0 < id.0 {
             // La plus récente en tête, comme après un balayage.
-            let ancienne = std::mem::replace(&mut *principale, id);
+            self.principales.ecrire(dst, id);
             for a in autres.iter_mut().filter(|a| **a == id) {
-                *a = ancienne;
+                *a = principale;
             }
         }
     }
@@ -107,11 +205,10 @@ impl TetesEntrantes {
     /// Un autre processus a chaîné `id`, qui mène à `suivante` : ce départ-là devient
     /// `id`, ou c'est une chaîne de plus.
     pub(crate) fn prendre(&self, dst: NodeId, id: EdgeId, suivante: EdgeId) {
+        let _seule = self.ecriture.lock();
         if suivante.0 != 0 {
-            if let Some(mut principale) = self.principales.get_mut(&dst)
-                && *principale == suivante
-            {
-                *principale = id;
+            if self.principales.lire(dst) == Some(suivante) {
+                self.principales.ecrire(dst, id);
                 return;
             }
             if self.plusieurs()
@@ -122,12 +219,13 @@ impl TetesEntrantes {
                 return;
             }
         }
-        self.ajouter(dst, id);
+        self.ajouter_seul(dst, id);
     }
 
     /// `id` quitte la chaîne et menait à `suivante` : ce départ-là, s'il en était un,
     /// devient `suivante`.
     pub(crate) fn retirer(&self, dst: NodeId, id: EdgeId, suivante: EdgeId) {
+        let _seule = self.ecriture.lock();
         if self.plusieurs()
             && let Some(mut autres) = self.autres.get_mut(&dst)
         {
@@ -138,20 +236,16 @@ impl TetesEntrantes {
                 a.0 != 0
             });
         }
-        if self.principale(dst) != Some(id) {
+        if self.principales.lire(dst) != Some(id) {
             return;
         }
         let relais = if suivante.0 == 0 && self.plusieurs() {
             (self.autres.get_mut(&dst)).and_then(|mut autres| autres.pop())
         } else {
-            Some(suivante).filter(|s| s.0 != 0)
+            Some(suivante)
         };
-        match relais {
-            Some(tete) => self.poser(dst, tete),
-            None => {
-                self.principales.remove(&dst);
-            }
-        }
+        // 0 : plus aucune relation n'y mène.
+        self.principales.ecrire(dst, relais.unwrap_or(EdgeId(0)));
     }
 }
 
@@ -216,6 +310,45 @@ mod tests {
         assert_eq!(tetes(&t), [3], "l'autre chaîne prend le relais");
         t.retirer(B, EdgeId(3), FIN);
         assert!(tetes(&t).is_empty());
+    }
+
+    /// Le balayage finit dans n'importe quel ordre, et au-delà de ce qui était prévu.
+    #[test]
+    fn la_plus_haute_reste_la_principale() {
+        let t = TetesEntrantes::pour(3);
+        let loin = NodeId(5 * TRANCHE as u64 + 7);
+        t.retenir_les_plus_hautes(&[(B, EdgeId(5)), (loin, EdgeId(4)), (B, EdgeId(2))]);
+        t.retenir_les_plus_hautes(&[(B, EdgeId(8))]);
+        assert_eq!(
+            (t.principale(B), t.principale(loin)),
+            (Some(EdgeId(8)), Some(EdgeId(4)))
+        );
+        assert_eq!((t.len(), t.principale(NodeId(1))), (2, None));
+        let mut relations = vec![(B, EdgeId(8)), (B, EdgeId(5)), (NodeId(1), EdgeId(1))];
+        t.garder_les_autres(&mut relations);
+        assert_eq!(relations, [(B, EdgeId(5)), (NodeId(1), EdgeId(1))]);
+        t.ajouter(B, EdgeId(5));
+        let mut liste: Vec<_> = t.liste().map(|(n, e)| (n.0, e.0)).collect();
+        liste.sort_unstable();
+        assert_eq!(liste, [(2, 5), (2, 8), (loin.0, 4)]);
+    }
+
+    /// Un fil écrit dans une tranche pendant qu'un autre en ajoute.
+    #[test]
+    fn grandir_ne_perd_aucune_ecriture() {
+        let t = TetesEntrantes::default();
+        std::thread::scope(|s| {
+            for fil in 0..4u64 {
+                let t = &t;
+                s.spawn(move || {
+                    for n in (fil..8_000).step_by(4).map(|n| NodeId(n * 97)) {
+                        t.poser(n, EdgeId(n.0 + 1));
+                    }
+                });
+            }
+        });
+        assert_eq!(t.len(), 8_000);
+        assert!((0..8_000).all(|n| t.principale(NodeId(n * 97)) == Some(EdgeId(n * 97 + 1))));
     }
 
     #[test]

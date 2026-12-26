@@ -437,18 +437,9 @@ La règle, portée par le crate interne `obrain-bases-banc` :
   - cibles **lectrices** : une copie par base et par binaire de test (pas une par test, **pas partagée entre binaires** : chaque binaire lancé par `cargo test` prend la sienne), ouverte en lecture seule, supprimée à la sortie du processus. La cible ne reçoit aucun chemin : seulement de quoi ouvrir la copie en lecture seule. Un refus de copie est mémorisé : les tests suivants du binaire échouent avec le même message, sans retenter ;
   - cibles **écrivaines** : une copie privée par appel, supprimée à la fin de la cible — `po_vs_neo4j_bench`, `property_index_po_bench` (crée des index), `t17i_db_open_bench` (mesure l'ouverture en écriture), `t17i_upgrade_then_measure`, `t5_batch_wal_perf_bench_po`, `t5_diagnose_real_bottleneck`, les réparations de `t17j_t4_diagnose`, `t17l_hilbert_enricher_on_po`. `OBRAIN_BENCH_GARDER_COPIE=1` conserve cette copie (`obrain-banc-gardee-*`, chemin imprimé) — c'est ainsi qu'on récupère une base réparée.
 
-### Ce que « lecture seule » garantit aujourd'hui — et pourquoi tout le monde copie
+### Pourquoi même un banc lecteur copie
 
-`open_read_only` garantit que **la session refuse les mutations demandées par l'appelant**. Il ne garantit **pas** que rien n'est écrit sur le disque. `SubstrateFile::open_read_only` emprunte le même `open_inner` que l'écriture partagée, et le drapeau `read_only` du store n'est posé qu'après sa construction. Mesuré sur une base laissée par un écrivain interrompu (fenêtre WAL non vide, un graphe nommé), ouverte en lecture seule puis refermée sans une requête : `substrate.nodes`, `substrate.edges`, `substrate.degrees.node.u32`, `substrate.alloc` et les zones du graphe nommé sont réécrits. Sur un répertoire sans `substrate.meta`, `open_read_only` **crée** une base (24 fichiers).
-
-C'est un défaut du moteur, pas encore corrigé. Sa reproduction minimale est dans `crates/obrain-engine/tests/bases_reelles_non_ouvertes.rs`, rouge par construction, derrière le cfg des défauts connus :
-
-```bash
-RUSTFLAGS="--cfg defauts_connus" cargo test -p obrain-engine \
-  --test bases_reelles_non_ouvertes defaut_moteur -- --nocapture
-```
-
-Tant qu'il n'est pas corrigé, la seule protection réelle d'une base est de ne pas l'ouvrir : d'où la copie, pour les lecteurs aussi.
+`open_read_only` n'écrit aucun octet dans la base (README, « La lecture seule n'écrit pas » ; `crates/obrain-engine/tests/lecture_seule_contrat.rs`). La copie reste la règle pour une autre raison : un lecteur prend le verrou partagé, donc un écrivain exclusif ne peut plus ouvrir la base pendant le banc, et un écrivain vivant ferait bouger les chiffres.
 
 ### Ce que coûte la copie — et quand elle est refusée
 
@@ -506,14 +497,14 @@ Deux tests verrouillent la règle et tournent, eux, à chaque `cargo test` : `cr
 
 ### Ce qui ouvre encore directement le chemin qu'on lui donne
 
-**Règle générale : tout exemple (`cargo run --example …`) et tout outil qui prend un chemin en argument l'ouvre tel quel — en écriture sauf mention contraire, et même « en lecture seule » il peut y écrire (défaut ci-dessus).** Rien n'y est deviné, mais rien n'y est copié non plus : leur passer une copie, jamais une base vivante.
+**Règle générale : tout exemple (`cargo run --example …`) et tout outil qui prend un chemin en argument l'ouvre tel quel, en écriture sauf mention contraire.** Rien n'y est deviné, mais rien n'y est copié non plus : leur passer une copie, jamais une base vivante.
 
 | Cible | Désignation | Ce qu'elle fait au chemin reçu |
 |---|---|---|
 | `obrain-engine/tests/fabrique_base.rs` (`#[ignore]`) | `OBRAIN_BANC_BASE` | **crée** une base (refuse si le chemin existe) — c'est son objet |
 | maintenance : `add_name_index`, `fix_file_names`, `mig_slots512`, `backfill_tms`, `slots512_qc`, `conv_micros`, `cree_store_melange_j4` (engine) ; `compact_blob_columns`, `strip_skipped_props`, `rebuild_tiers`, `vectorize_list_props`, `checkpoint_cli` (substrate) | argument | modifient la base — c'est leur objet |
 | `banc_ns_j2`, `sim_conversations`, `perf_churn`, `perf_point_lookup`, `bench_texte_gql`, `bench_intention_contient` (engine) ; `inspect`, `replay_bench`, `bench_trigrammes`, `cognitive_quality` (substrate) ; `persist` (indexer, crée la base de sortie) ; `examples/rust/bench_load.rs` | argument | ouverture en écriture (`bench_texte_gql` et `bench_intention_contient` : en lecture seule si `OBRAIN_LECTURE_SEULE=1`) |
-| `banc_get_egalite`, `banc_open_ro_j4`, `sonde_j4`, `sonde_edges_j4`, `bench_agregat_groupe` (engine) ; `position_scan` (cognitive) | argument | `open_read_only` — peut donc y écrire |
+| `banc_get_egalite`, `banc_open_ro_j4`, `sonde_j4`, `sonde_edges_j4`, `bench_agregat_groupe` (engine) ; `position_scan` (cognitive) | argument | `open_read_only` : n'y écrit rien |
 | `audit_props`, `probe_prop_shape` (substrate) | argument | lecture de fichiers, sans passer par le moteur |
 | `bench_corpus`, `bench_index`, `bench_queries`, `queries` (indexer) | argument | lisent un dépôt de sources, pas une base |
 | `bench_checkpoint_elu`, `bench_contention_n` (substrate) | `CHECKPOINT_DIR` (défaut `/tmp/obrain-bench-checkpoint.obrain`) | créent et écrivent leur propre base |
