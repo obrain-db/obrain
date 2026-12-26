@@ -12062,6 +12062,7 @@ impl SubstrateStore {
         // (2026-11-23) Verrou de rejeu : tenu du rejeu jusqu'à la vérification
         // des compteurs. Voir `file::verrou_rejeu_bloquant`.
         let mut verrou_rejeu: Option<crate::file::VerrouRejeu> = None;
+        let wal_a_rejouer;
         {
             let substrate_arc = store.writer.substrate();
             let guard = substrate_arc.lock();
@@ -12079,6 +12080,7 @@ impl SubstrateStore {
             } else {
                 0
             };
+            wal_a_rejouer = taille_wal > debut;
             // (2026-09-06, fix CONSTAT-REMAP-PROPS-DETACHEMENT) Capturé ici :
             // si la fenêtre rejouée contient une permutation de slots, les
             // chaînes PropsZone v2 peuvent porter des stamps d'avant-remap
@@ -12097,7 +12099,7 @@ impl SubstrateStore {
             // `lecture_seule_kill9_blob_vecteur` vérifie à l'empreinte près.
             // Un écrivain partagé le prend même sans rien à rejouer : un pair qui
             // rejoue, lui, ne doit pas le voir écrire (obrain#648).
-            if (taille_wal > debut || ecriture_partagee) && !lecture_seule {
+            if (wal_a_rejouer || ecriture_partagee) && !lecture_seule {
                 // On sérialise avec les pairs qui rejouent la même base.
                 let racine = guard
                     .wal_path()
@@ -12126,7 +12128,7 @@ impl SubstrateStore {
                 // d'append.
                 let seul = !(ecriture_partagee && store.writer.wal().un_autre_a_rejoue());
                 let a_refaire = seul
-                    && (taille_wal > debut
+                    && (wal_a_rejouer
                         || amorcer()
                             .inspect_err(|e| tracing::warn!(error = %e, "table des noms refaite"))
                             .is_err());
@@ -12235,7 +12237,7 @@ impl SubstrateStore {
             && !store.substrate.lock().is_memory()
             && let Some(pz) = &store.props_zone
         {
-            pz.write().suivre_les_ecrits();
+            pz.write().suivre_les_ecrits(wal_a_rejouer);
         }
 
         // Rechargement des graphes nommes depuis `graphs/`. Le repertoire
@@ -18302,12 +18304,12 @@ impl SubstrateStore {
     /// propriétés. À appeler sous le verrou qui les a écrites : voir
     /// [`PropsZone::prendre_ecrits`].
     fn journaliser_pages(&self, pz: &mut PropsZone) -> SubstrateResult<()> {
-        match pz.prendre_ecrits() {
-            Some(octets) => self
-                .writer
-                .append_payload(crate::wal::WalPayload::PropsEcrites { octets }),
-            None => Ok(()),
-        }
+        let Some(octets) = pz.prendre_ecrits() else {
+            return Ok(());
+        };
+        #[cfg(test)]
+        crate::ecrivain_tue::mourir_ici();
+        (self.writer).append_payload(crate::wal::WalPayload::PropsEcrites { octets })
     }
 
     /// (obrain#181) Construit EN LOT les carriers packés des entités que

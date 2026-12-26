@@ -7,14 +7,69 @@
 //!
 //! Un morceau : la position dans son fichier (6 octets, bit de poids fort pour le tas), la
 //! longueur (2 octets), les octets.
+//!
+//! Une page se remplit par ajouts : un en-tête, dont la fin de ce qui est écrit, puis les
+//! entrées. Le journal porte toujours l'en-tête entier et toute l'entrée ajoutée, jamais ce
+//! qui les borde. Un écrivain tué entre sa page et sa trame laisse en effet une entrée dont le
+//! WAL ne sait rien : une trame qui déborderait dessus la couperait au rejeu, et la chaîne du
+//! nœud avec elle.
 
 use crate::error::{SubstrateError, SubstrateResult};
 
 const ENTETE: usize = 8;
+/// La marque et le propriétaire ouvrent toute page.
+const IDENTITE: usize = 8;
 const DU_TAS: u64 = 1 << 47;
 
 /// Un morceau relu : `(du tas, position, octets)`.
 pub(crate) type Morceau<'a> = (bool, u64, &'a [u8]);
+
+/// La forme d'une page, d'un emplacement ou d'un contrôle de carrier : la taille de son en-tête,
+/// et où il dit la fin de ce qui est écrit, comptée après lui.
+struct Forme {
+    entete: usize,
+    fin: Option<usize>,
+}
+
+impl Forme {
+    fn de(du_tas: bool, taille: usize) -> Self {
+        use crate::{heap::HeapPageHeader, page::PropertyPageHeader, unite::CarrierControl};
+        use std::mem::{offset_of, size_of};
+        if du_tas {
+            return Self {
+                entete: size_of::<HeapPageHeader>(),
+                fin: Some(offset_of!(HeapPageHeader, free_offset)),
+            };
+        }
+        if taille == size_of::<CarrierControl>() {
+            return Self {
+                entete: taille,
+                fin: None,
+            };
+        }
+        Self {
+            entete: size_of::<PropertyPageHeader>(),
+            fin: Some(offset_of!(PropertyPageHeader, free_offset)),
+        }
+    }
+
+    /// Où s'arrête ce qui est écrit dans `page`.
+    fn fin(&self, page: &[u8]) -> usize {
+        self.fin.map_or(self.entete, |place| {
+            let ecrits = u16::from_le_bytes([page[place], page[place + 1]]);
+            (self.entete + usize::from(ecrits)).min(page.len())
+        })
+    }
+}
+
+/// Efface ce qui suit la fin de ce qui est écrit : le reste d'une entrée que le WAL ne connaît
+/// pas, ou d'une vie antérieure de la page.
+pub(crate) fn effacer_la_suite(du_tas: bool, page: &mut [u8]) {
+    let fin = Forme::de(du_tas, page.len()).fin(page);
+    if page[fin..].iter().any(|o| *o != 0) {
+        page[fin..].fill(0);
+    }
+}
 
 /// Les morceaux d'une écriture, dans l'ordre où elle les a faits.
 #[derive(Default)]
@@ -29,39 +84,49 @@ impl Ecrits {
         self.0
     }
 
-    /// Ce qui passe de `avant` à `apres` à `position`. Une page se réécrit en entier pour une
-    /// entrée de quelques octets : seuls les mots changés sont retenus.
-    pub(crate) fn noter(&mut self, du_tas: bool, position: u64, avant: &[u8], apres: &[u8]) {
+    /// Ce qui passe de `avant` à `apres` à `position`. `entiere` : tout ce qui y est écrit, parce
+    /// que le WAL ne connaît peut-être pas `avant`.
+    pub(crate) fn noter(
+        &mut self,
+        du_tas: bool,
+        position: u64,
+        avant: &[u8],
+        apres: &[u8],
+        entiere: bool,
+    ) {
         debug_assert_eq!(avant.len(), apres.len());
-        const LIGNE: usize = 64;
-        const MOT: usize = 8;
-        let n = apres.len();
-        let differe = |i: usize| avant[i..(i + MOT).min(n)] != apres[i..(i + MOT).min(n)];
-        // Le début et la fin du morceau en cours.
-        let mut morceau: Option<(usize, usize)> = None;
-        let mut i = 0;
-        while i < n {
-            let fin = (i + LIGNE).min(n);
-            if i % LIGNE == 0 && avant[i..fin] == apres[i..fin] {
-                i = fin;
-                continue;
-            }
-            if differe(i) {
-                let fin = (i + MOT).min(n);
-                morceau = Some(match morceau {
-                    // Un trou plus court qu'un en-tête coûte moins qu'un morceau de plus.
-                    Some((debut, precedente)) if i - precedente <= ENTETE => (debut, fin),
-                    Some((debut, precedente)) => {
-                        self.pousser(du_tas, position + debut as u64, &apres[debut..precedente]);
-                        (i, fin)
-                    }
-                    None => (i, fin),
-                });
-            }
-            i += MOT;
+        if avant == apres && !entiere {
+            return;
         }
-        if let Some((debut, fin)) = morceau {
-            self.pousser(du_tas, position + debut as u64, &apres[debut..fin]);
+        let forme = Forme::de(du_tas, apres.len());
+        let fin = forme.fin(apres);
+        // La même page, à qui l'on ajoute : le journal en a déjà le début.
+        let ajoute = !entiere && avant[..IDENTITE] == apres[..IDENTITE] && forme.fin(avant) <= fin;
+        let connu = if ajoute {
+            forme.fin(avant)
+        } else {
+            forme.entete
+        };
+        if connu == forme.entete {
+            self.pousser(du_tas, position, &apres[..fin]);
+            return;
+        }
+        self.pousser(du_tas, position, &apres[..forme.entete]);
+        // Une entrée d'avant, corrigée sur place.
+        let mut debut = None;
+        for i in forme.entete..=connu {
+            let differe = i < connu && avant[i] != apres[i];
+            match debut {
+                None if differe => debut = Some(i),
+                Some(d) if !differe => {
+                    self.pousser(du_tas, position + d as u64, &apres[d..i]);
+                    debut = None;
+                }
+                _ => {}
+            }
+        }
+        if fin > connu {
+            self.pousser(du_tas, position + connu as u64, &apres[connu..fin]);
         }
     }
 
@@ -103,37 +168,91 @@ pub(crate) fn morceaux(mut octets: &[u8]) -> impl Iterator<Item = SubstrateResul
 mod tests {
     use super::*;
 
-    /// Rejouer les morceaux sur l'état d'avant rend l'état d'après, à l'octet près.
-    #[test]
-    fn les_morceaux_rendent_la_page() {
-        let mut graine = 0x5EED_0674_u64;
-        let mut suivant = |borne: usize| {
+    fn au_hasard(mut graine: u64) -> impl FnMut(usize) -> usize {
+        move |borne| {
             graine ^= graine << 13;
             graine ^= graine >> 7;
             graine ^= graine << 17;
             usize::try_from(graine % borne as u64).unwrap()
-        };
-        for taille in [64, 512, 4096] {
-            for _ in 0..300 {
-                let avant: Vec<u8> = (0..taille).map(|_| suivant(4) as u8).collect();
-                let mut apres = avant.clone();
-                for _ in 0..suivant(6) {
-                    let debut = suivant(taille);
-                    let fin = (debut + 1 + suivant(40)).min(taille);
-                    apres[debut..fin].fill(suivant(256) as u8);
+        }
+    }
+
+    /// Ajoute une entrée à une page, comme un écrivain : l'en-tête compte, puis scelle.
+    fn ajouter(du_tas: bool, page: &mut [u8], suivant: &mut impl FnMut(usize) -> usize) -> bool {
+        let forme = Forme::de(du_tas, page.len());
+        let (debut, n) = (forme.fin(page), 1 + suivant(60));
+        if debut + n > page.len() {
+            return false;
+        }
+        // Des zéros aussi : ils ne se distinguent pas de ce qui n'est pas écrit.
+        page[debut..debut + n].fill_with(|| suivant(3) as u8);
+        let place = forme.fin.unwrap();
+        let fin = u16::try_from(debut + n - forme.entete).unwrap();
+        page[place..place + 2].copy_from_slice(&fin.to_le_bytes());
+        page[8] = suivant(256) as u8;
+        true
+    }
+
+    /// Des écrivains se suivent sur une page ; certains meurent entre elle et leur trame. Quelle
+    /// que soit la version que le disque en garde, le rejeu rend ce que le dernier y a laissé.
+    #[test]
+    fn le_rejeu_rend_la_page_malgre_les_morts() {
+        let mut suivant = au_hasard(0x5EED_0674);
+        for (du_tas, taille) in [(false, 512), (false, 4096), (true, 4096)] {
+            for _ in 0..200 {
+                let mut page = vec![0u8; taille];
+                let mut versions = vec![page.clone()];
+                let mut journal = Ecrits::default();
+                // Le journal ne connaît pas la page : celle du dernier checkpoint.
+                page[..4].copy_from_slice(&[7, 7, 7, 7]);
+                for _ in 0..suivant(5) {
+                    ajouter(du_tas, &mut page, &mut suivant);
                 }
-                let mut ecrits = Ecrits::default();
-                ecrits.noter(true, 8192, &avant, &apres);
-                assert_eq!(ecrits.is_empty(), avant == apres);
-                let trame = ecrits.into_octets();
-                let mut rejouee = avant;
-                for morceau in morceaux(&trame) {
-                    let (du_tas, position, octets) = morceau.unwrap();
-                    assert!(du_tas);
-                    let debut = usize::try_from(position - 8192).unwrap();
-                    rejouee[debut..debut + octets.len()].copy_from_slice(octets);
+                // Ce que le dernier écrivain à porter sa trame a laissé.
+                let mut journalisee = page.clone();
+                let mut entiere = false;
+                if suivant(2) == 0 {
+                    versions = vec![page.clone()];
+                } else {
+                    journal.noter(du_tas, 8192, &versions[0], &page, false);
+                    versions.push(page.clone());
                 }
-                assert_eq!(rejouee, apres);
+                // Un mort ne laisse un reste qu'à l'écrivain d'après : lui journalise tout.
+                for _ in 0..suivant(40) {
+                    let avant = page.clone();
+                    let corrige = suivant(6) == 0;
+                    if corrige {
+                        let i = Forme::de(du_tas, taille).entete;
+                        page[i] ^= 1;
+                    } else if !ajouter(du_tas, &mut page, &mut suivant) {
+                        break;
+                    }
+                    if !corrige && suivant(5) == 0 {
+                        entiere = true;
+                    } else {
+                        journal.noter(du_tas, 8192, &avant, &page, entiere);
+                        entiere = false;
+                        journalisee.clone_from(&page);
+                    }
+                    versions.push(page.clone());
+                }
+                let trame = journal.into_octets();
+                if trame.is_empty() {
+                    continue;
+                }
+                let derniere = versions.len() - 1;
+                for sur_le_disque in versions.iter().skip(derniere.saturating_sub(12)) {
+                    let mut rejouee = sur_le_disque.clone();
+                    for morceau in morceaux(&trame) {
+                        let (tas, position, octets) = morceau.unwrap();
+                        assert_eq!(tas, du_tas);
+                        let debut = usize::try_from(position - 8192).unwrap();
+                        rejouee[debut..debut + octets.len()].copy_from_slice(octets);
+                    }
+                    effacer_la_suite(du_tas, &mut rejouee);
+                    // L'ajout d'un mort que personne n'a suivi peut se perdre.
+                    assert_eq!(rejouee, journalisee);
+                }
             }
         }
     }
@@ -141,7 +260,7 @@ mod tests {
     #[test]
     fn une_trame_coupee_rend_une_erreur_et_finit() {
         let mut ecrits = Ecrits::default();
-        ecrits.noter(false, 0, &[0; 64], &[1; 64]);
+        ecrits.noter(false, 0, &[0; 16], &[1; 16], false);
         let trame = ecrits.into_octets();
         for coupe in 1..trame.len() {
             let lus: Vec<_> = morceaux(&trame[..coupe]).collect();

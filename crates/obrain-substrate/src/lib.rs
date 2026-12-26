@@ -40,6 +40,8 @@ pub mod degree_column;
 pub mod dict;
 pub mod domaine_id;
 mod ecrits;
+#[cfg(test)]
+mod ecrivain_tue;
 pub mod engram;
 pub mod engram_bitset;
 pub mod engram_recall;

@@ -523,6 +523,7 @@ fn replay_from_amorcant(
             }
         }
     }
+    pages.finir();
     stats.pages_de_proprietes = pages.fin_props;
     stats.pages_de_tas = pages.fin_tas;
     // ── LES TRANSACTIONS EN VOL SONT ÉCARTÉES, PAS PUBLIÉES (2026-11-01) ────
@@ -796,9 +797,35 @@ struct PagesDeProprietes {
     tas: Option<ZoneFile>,
     fin_props: u64,
     fin_tas: u64,
+    touchees: std::collections::BTreeSet<(bool, u64)>,
 }
 
 impl PagesDeProprietes {
+    /// Le rejeu est fini : rien ne suit plus, dans ces pages, ce que leur en-tête dit écrit.
+    fn finir(&mut self) {
+        use crate::unite::{CARRIER_PACKED_MAGIC, UNITE_SIZE};
+        for (du_tas, page) in std::mem::take(&mut self.touchees) {
+            let zone = if du_tas {
+                &mut self.tas
+            } else {
+                &mut self.props
+            };
+            let debut = page as usize * crate::page::PAGE_SIZE;
+            let page = zone.as_mut().and_then(|z| {
+                z.as_slice_mut()
+                    .get_mut(debut..debut + crate::page::PAGE_SIZE)
+            });
+            let Some(page) = page else { continue };
+            if !du_tas && page[..4] == CARRIER_PACKED_MAGIC.to_le_bytes() {
+                for emplacement in page.chunks_mut(UNITE_SIZE).skip(1) {
+                    crate::ecrits::effacer_la_suite(false, emplacement);
+                }
+            } else {
+                crate::ecrits::effacer_la_suite(du_tas, page);
+            }
+        }
+    }
+
     fn reposer(&mut self, substrate: &SubstrateFile, octets: &[u8]) -> SubstrateResult<()> {
         for morceau in crate::ecrits::morceaux(octets) {
             let (du_tas, position, octets) = morceau?;
@@ -815,6 +842,7 @@ impl PagesDeProprietes {
             };
             let fin = position + octets.len() as u64;
             *fin_vue = (*fin_vue).max(fin.div_ceil(crate::page::PAGE_SIZE as u64));
+            (self.touchees).insert((du_tas, position / crate::page::PAGE_SIZE as u64));
             if fin > zone.as_slice().len() as u64 {
                 zone.grow_to(fin.next_multiple_of(crate::page::PAGE_SIZE as u64))?;
             }
