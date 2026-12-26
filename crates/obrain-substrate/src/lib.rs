@@ -35,6 +35,7 @@ pub mod borne_allocation;
 mod chaines_longues;
 pub mod checkpoint;
 pub mod compteurs;
+mod decodage;
 pub mod degree_column;
 pub mod dict;
 pub mod domaine_id;

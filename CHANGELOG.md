@@ -17,6 +17,14 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   touche pas la propriété en cause.
 - **Corrigé** : une propriété déclarée `MAP` refusait toute map.
 
+### Un fichier altéré rend une erreur, pas une panique
+
+- **Corrigé, robustesse** : une longueur absurde dans une trame du WAL, une valeur, une
+  colonne longue ou un fichier de relations externes faisait paniquer le lecteur
+  (« capacity overflow »). Le CRC du WAL arrêtait déjà une corruption ordinaire ; les
+  autres fichiers n'en ont pas. Une longueur est maintenant bornée avant d'être réservée.
+- Le WAL est essayé avec des milliers d'octets altérés à chaque passage des tests.
+
 ### La première lecture entrante d'une base rouverte, treize fois plus vite
 
 - **Performance, substrat** : retrouver par où commencer pour lire les relations
@@ -117,6 +125,7 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - **Coût** : en écriture partagée, un `SET` de 20 000 nœuds passe de 95 à 124 ms.
   Créations, écritures isolées et lectures : pas d'écart mesurable. Un écrivain
   exclusif n'est pas concerné.
+
 ### Une recherche de texte voit ce qui vient d'être écrit (#662)
 
 - **Corrigé, substrat** : dans une base rouverte dont l'index de texte est
@@ -2500,6 +2509,7 @@ Le défaut de fond reste dans le **substrat** (une ouverture qui bloque au lieu
 de rendre « déjà ouvert en écriture par un autre processus »). Je ne l'ai pas
 corrigé : le fichier est partagé avec l'autre agent et le risque de le modifier
 sans pouvoir vérifier est plus grand que le bénéfice.
+
 ### La traversée d'une synapse, enfin automatique (axe 4 achevé)
 
 Jusqu'ici le modèle apprenait qu'un lien existait (`obrain_mondes` lui donnait les
@@ -2560,6 +2570,7 @@ La leçon vaut d'être écrite : j'ai attribué à l'infrastructure un symptôme
 venait de mon code, et j'ai « prudemment » désactivé une fonctionnalité sur cette
 base. Un diagnostic qu'on ne vérifie pas en désactivant le suspect coûte deux
 fois — une fois en erreur, une fois en capacité perdue.
+
 ### L'ENTRETIEN EST LE RÉGIME, pas une option (pleine cognition)
 
 Consigne de l'utilisateur : « tous les enrichissements doivent être de base, on
