@@ -66,8 +66,8 @@ ses transactions, ne sont pas fermés (`close()`) ou détruits.
   ouvre en lecture seule, comme `open`.
 - **Vecteurs.** Une liste GQL `[1.0, 0.0]` n'est pas un vecteur indexable ; écrivez
   les embeddings avec `create_node` ou `set_node_property`.
-- **`CALL obrain.hybrid_search` (GQL)** dépend de la PR #125, non fusionnée.
-  La méthode Python `db.hybrid_search(...)` est disponible.
+- **Recherche hybride** : `CALL obrain.hybrid_search` en GQL, ou la méthode
+  `db.hybrid_search(...)`.
 - **Pas de moteur cognitif** dans la wheel : elle est compilée avec la feature
   `full` (langages de requête, index, algorithmes, RDF).
 
