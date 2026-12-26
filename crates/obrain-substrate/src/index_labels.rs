@@ -62,9 +62,13 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use obrain_common::utils::hash::FxHashMap;
 use parking_lot::{RwLock, RwLockReadGuard, RwLockUpgradableReadGuard, RwLockWriteGuard};
 
-/// Un `label_bitset` porte au plus 64 labels.
+use crate::etiquettes::{Etiquettes, ids_des_bits};
+use crate::record::NodeRecord;
+
+/// Combien d'étiquettes ont un bit du record.
 pub(crate) const NB_BITS: usize = 64;
 
 /// Au-delà de ce nombre d'ajouts hors ordre en attente, la liste est fusionnée
@@ -134,28 +138,70 @@ impl Liste {
 /// L'index construit : une liste par bit.
 pub(crate) struct Etat {
     listes: Vec<Liste>,
+    /// (obrain#594) Slots par ensemble d'étiquettes sans bit.
+    ensembles: FxHashMap<u32, Liste>,
+}
+
+/// Une liste de l'index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cle {
+    Bit(u16),
+    Ensemble(u32),
+}
+
+impl Cle {
+    /// Le record appartient-il à la liste ?
+    #[inline]
+    pub(crate) fn designe(self, rec: &NodeRecord) -> bool {
+        match self {
+            Self::Bit(bit) => rec.label_bitset & (1 << bit) != 0,
+            Self::Ensemble(ensemble) => rec.ensemble == ensemble,
+        }
+    }
 }
 
 impl Etat {
     fn vide() -> Self {
         Self {
             listes: (0..NB_BITS).map(|_| Liste::default()).collect(),
+            ensembles: FxHashMap::default(),
         }
     }
 
-    fn noter(&mut self, slot: u32, mut bits: u64) {
-        while bits != 0 {
-            let b = bits.trailing_zeros() as usize;
-            self.listes[b].ajouter(slot);
-            bits &= bits - 1;
+    fn noter(&mut self, slot: u32, etiquettes: Etiquettes) {
+        for bit in ids_des_bits(etiquettes.bits) {
+            self.listes[usize::from(bit)].ajouter(slot);
+        }
+        if etiquettes.ensemble != 0 {
+            (self.ensembles.entry(etiquettes.ensemble).or_default()).ajouter(slot);
+        }
+    }
+
+    fn toutes(&self) -> impl Iterator<Item = &Liste> {
+        self.listes.iter().chain(self.ensembles.values())
+    }
+
+    fn liste_mut(&mut self, cle: Cle) -> &mut Liste {
+        match cle {
+            Cle::Bit(bit) => &mut self.listes[usize::from(bit)],
+            Cle::Ensemble(ensemble) => self.ensembles.entry(ensemble).or_default(),
+        }
+    }
+
+    fn liste(&self, cle: Cle) -> Option<&Liste> {
+        match cle {
+            Cle::Bit(bit) => self.listes.get(usize::from(bit)),
+            Cle::Ensemble(ensemble) => self.ensembles.get(&ensemble),
         }
     }
 
     /// Candidats triés du bit `bit`. Appelé seulement après
     /// [`IndexLabels::lecture_prete`], qui a fusionné la liste.
-    pub(crate) fn candidats(&self, bit: usize) -> &[u32] {
-        debug_assert!(self.listes[bit].ajouts.is_empty());
-        &self.listes[bit].tries
+    pub(crate) fn candidats(&self, cle: Cle) -> &[u32] {
+        self.liste(cle).map_or(&[], |liste| {
+            debug_assert!(liste.ajouts.is_empty());
+            &liste.tries
+        })
     }
 }
 
@@ -206,12 +252,12 @@ impl IndexLabels {
     /// `slot`. À appeler APRÈS l'écriture de la zone, verrou de zone relâché.
     /// Sans effet tant que l'index n'est pas construit : la construction lira
     /// la zone, écriture comprise.
-    pub(crate) fn noter(&self, slot: u32, bits: u64) {
-        if !self.actif || bits == 0 {
+    pub(crate) fn noter(&self, slot: u32, etiquettes: Etiquettes) {
+        if !self.actif || etiquettes == Etiquettes::default() {
             return;
         }
         if let Some(e) = self.etat.write().as_mut() {
-            e.noter(slot, bits);
+            e.noter(slot, etiquettes);
         }
     }
 
@@ -237,33 +283,33 @@ impl IndexLabels {
     /// l'index.
     pub(crate) fn lecture_prete(
         &self,
-        bit: usize,
-        batir: impl FnOnce(&mut dyn FnMut(u32, u64)) -> bool,
+        cle: Cle,
+        batir: impl FnOnce(&mut dyn FnMut(u32, Etiquettes)) -> bool,
     ) -> Option<RwLockReadGuard<'_, Option<Etat>>> {
-        if !self.actif || bit >= NB_BITS {
+        if !self.actif {
             return None;
         }
         let g = self.etat.upgradable_read();
-        if g.as_ref().is_some_and(|e| e.listes[bit].ajouts.is_empty()) {
+        if (g.as_ref()).is_some_and(|e| e.liste(cle).is_none_or(|l| l.ajouts.is_empty())) {
             self.requetes.fetch_add(1, Ordering::Relaxed);
             return Some(RwLockUpgradableReadGuard::downgrade(g));
         }
         let mut w = RwLockUpgradableReadGuard::upgrade(g);
         if w.is_none() {
             let mut e = Etat::vide();
-            if !batir(&mut |slot, bits| e.noter(slot, bits)) {
+            if !batir(&mut |slot, etiquettes| e.noter(slot, etiquettes)) {
                 return None;
             }
             // La croissance par doublement réserve jusqu'à 2× : 32 Mo pour
             // 5 M d'entrées mesurées, 20 Mo utiles.
-            for l in &mut e.listes {
+            for l in e.listes.iter_mut().chain(e.ensembles.values_mut()) {
                 l.tries.shrink_to_fit();
             }
             *w = Some(e);
             self.constructions.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(e) = w.as_mut() {
-            e.listes[bit].fusionner();
+            e.liste_mut(cle).fusionner();
         }
         self.requetes.fetch_add(1, Ordering::Relaxed);
         Some(RwLockWriteGuard::downgrade(w))
@@ -273,15 +319,15 @@ impl IndexLabels {
     /// `garder(slot)` est vrai. `filtrer` reçoit la liste et rend les slots à
     /// garder ; il est appelé index tenu en ÉCRITURE (même ordre de verrous que
     /// la construction).
-    pub(crate) fn compacter(&self, bit: usize, filtrer: impl FnOnce(&[u32]) -> Option<Vec<u32>>) {
-        if !self.actif || bit >= NB_BITS {
+    pub(crate) fn compacter(&self, cle: Cle, filtrer: impl FnOnce(&[u32]) -> Option<Vec<u32>>) {
+        if !self.actif {
             return;
         }
         let mut w = self.etat.write();
         let Some(e) = w.as_mut() else {
             return;
         };
-        let liste = &mut e.listes[bit];
+        let liste = e.liste_mut(cle);
         liste.fusionner();
         if let Some(gardes) = filtrer(&liste.tries) {
             liste.tries = gardes;
@@ -294,11 +340,10 @@ impl IndexLabels {
         let (construit, entrees, octets) = match g.as_ref() {
             Some(e) => (
                 true,
-                e.listes
-                    .iter()
+                (e.toutes())
                     .map(|l| (l.tries.len() + l.ajouts.len()) as u64)
                     .sum(),
-                e.listes.iter().map(|l| l.octets() as u64).sum(),
+                e.toutes().map(|l| l.octets() as u64).sum(),
             ),
             None => (false, 0, 0),
         };
@@ -329,11 +374,17 @@ impl Drop for GardeInvalidation<'_> {
 /// liste (invariant) : seuls les bits NOUVEAUX sont à noter. Un record
 /// tombstoné a pu être compacté hors de toutes ses listes : s'il revit, tous
 /// ses bits sont à noter.
-pub(crate) fn bits_a_noter(ancien_bits: u64, ancien_tombstone: bool, nouveau_bits: u64) -> u64 {
+pub(crate) fn a_noter(ancien: Etiquettes, ancien_tombstone: bool, neuf: Etiquettes) -> Etiquettes {
     if ancien_tombstone {
-        nouveau_bits
-    } else {
-        nouveau_bits & !ancien_bits
+        return neuf;
+    }
+    Etiquettes {
+        bits: neuf.bits & !ancien.bits,
+        ensemble: if neuf.ensemble == ancien.ensemble {
+            0
+        } else {
+            neuf.ensemble
+        },
     }
 }
 
@@ -353,9 +404,11 @@ mod tests {
     }
 
     #[test]
-    fn bits_a_noter_vivant_et_revenant() {
-        assert_eq!(bits_a_noter(0b011, false, 0b110), 0b100);
-        assert_eq!(bits_a_noter(0b011, true, 0b011), 0b011);
-        assert_eq!(bits_a_noter(0b011, false, 0b001), 0);
+    fn seul_ce_qui_est_neuf_est_note_sauf_pour_un_revenant() {
+        let e = |bits, ensemble| Etiquettes { bits, ensemble };
+        assert_eq!(a_noter(e(0b011, 0), false, e(0b110, 0)), e(0b100, 0));
+        assert_eq!(a_noter(e(0b011, 7), true, e(0b011, 7)), e(0b011, 7));
+        assert_eq!(a_noter(e(0b011, 7), false, e(0b001, 7)), e(0, 0));
+        assert_eq!(a_noter(e(0b011, 7), false, e(0b011, 8)), e(0, 8));
     }
 }

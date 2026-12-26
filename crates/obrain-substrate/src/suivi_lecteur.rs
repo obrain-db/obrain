@@ -307,6 +307,8 @@ struct Pose {
     vivant: bool,
     /// Nœud : ses étiquettes, quand la trame les donne.
     etiquettes: Option<u64>,
+    /// (obrain#594) Et l'ensemble de celles qui n'ont pas de bit.
+    ensemble: Option<u32>,
     depuis: Instant,
 }
 
@@ -744,7 +746,9 @@ impl SuiviLecteur {
         let noeuds: Vec<_> = (noeuds.into_iter())
             .filter(|(id, p)| {
                 let posee = lire_noeud(*id).is_some_and(|r| {
-                    r.is_live() == p.vivant && p.etiquettes.is_none_or(|e| e == r.label_bitset)
+                    r.is_live() == p.vivant
+                        && p.etiquettes.is_none_or(|e| e == r.label_bitset)
+                        && p.ensemble.is_none_or(|e| e == r.ensemble)
                 });
                 !posee && attendue(p)
             })
@@ -761,7 +765,8 @@ impl SuiviLecteur {
         let mut n = self.nouveautes.lock();
         // Une trame plus récente sur le même emplacement a le dernier mot.
         for (id, p) in noeuds {
-            n.poses_noeuds.entry(id).or_insert(p);
+            let pose = n.poses_noeuds.entry(id).or_insert(p);
+            pose.ensemble = pose.ensemble.or(p.ensemble);
         }
         for (id, p) in aretes {
             n.poses_aretes.entry(id).or_insert(p);
@@ -986,11 +991,19 @@ fn attendre_pose(trame: &WalPayload, nouveautes: &mut Nouveautes) {
             flags,
             ..
         } => (*node_id, noeud(*flags), Some(*label_bitset)),
+        // Suit la trame du nœud, dans le même lot.
+        WalPayload::EnsembleNoeud { node_id, ensemble } => {
+            if let Some(pose) = nouveautes.poses_noeuds.get_mut(node_id) {
+                pose.ensemble = Some(*ensemble);
+            }
+            return;
+        }
         WalPayload::NodeDelete { node_id } => (*node_id, false, None),
         WalPayload::EdgeInsert { edge_id, .. } | WalPayload::EdgeDelete { edge_id } => {
             let pose = Pose {
                 vivant: matches!(trame, WalPayload::EdgeInsert { .. }),
                 etiquettes: None,
+                ensemble: None,
                 depuis,
             };
             nouveautes.poses_aretes.insert(*edge_id, pose);
@@ -1001,6 +1014,8 @@ fn attendre_pose(trame: &WalPayload, nouveautes: &mut Nouveautes) {
     let pose = Pose {
         vivant,
         etiquettes,
+        // Ce que la trame ne dit pas n'a pas changé.
+        ensemble: (nouveautes.poses_noeuds.get(&id)).and_then(|p| p.ensemble),
         depuis,
     };
     nouveautes.poses_noeuds.insert(id, pose);

@@ -25,7 +25,7 @@ fn noeud(communaute: u32, centralite: u16) -> NodeRecord {
         centrality_cached: centralite,
         flags: 0,
         tenant_id: 0,
-        _reserve: 0,
+        ensemble: 0,
     }
 }
 

@@ -44,7 +44,7 @@ fn sample_node(community: u32, centrality: u16) -> NodeRecord {
         centrality_cached: centrality,
         flags: 0,
         tenant_id: 0,
-        _reserve: 0,
+        ensemble: 0,
     }
 }
 
