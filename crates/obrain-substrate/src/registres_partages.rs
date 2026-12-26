@@ -366,7 +366,7 @@ impl RegistresPartages {
     /// Ouvre (ou crée) les registres partagés d'un répertoire de substrat.
     ///
     /// Un fichier d'une autre magie est RÉINITIALISÉ ; celui d'une autre version de layout est
-    /// laissé au store ([`Self::a_ce_format`]). C'est sans danger : la table
+    /// laissé au store (`a_ce_format`). C'est sans danger : la table
     /// d'internement n'est pas la source de vérité (le dictionnaire et le WAL le
     /// sont), et le store la REPUBLIE depuis le dictionnaire juste après
     /// l'ouverture de chaque processus — le pire cas est un nom interné deux
