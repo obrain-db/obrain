@@ -11709,30 +11709,18 @@ impl SubstrateStore {
         // l'ouverture en LECTURE SEULE — un lecteur qui créerait la table la
         // créerait VIDE, et un pair en écriture prendrait ce fichier vide pour la
         // vérité, donc réinternerait des noms déjà internés à d'autres indices.
-        let mut noms_a_refaire = false;
         let registres_partages = {
             let g = substrate.lock();
             if g.is_memory() || !partage {
                 None
             } else {
+                // Sous le verrou de rejeu : `ouvrir` efface une table absente ou d'un autre
+                // format, qu'un pair pourrait être en train de remplir.
+                let _seul = ecriture_partagee
+                    .then(|| crate::file::verrou_rejeu_bloquant(g.path()))
+                    .transpose()
+                    .map_err(SubstrateError::Io)?;
                 let r = crate::registres_partages::RegistresPartages::ouvrir(g.path())?;
-                // Amorçage AVANT publication du store : le dictionnaire de CE
-                // processus (donc ce que le disque porte déjà) entre dans la table.
-                let amorcee = amorcer_registres_partages(
-                    &r,
-                    &snapshot.labels,
-                    &snapshot.edge_types,
-                    &snapshot.prop_keys,
-                );
-                match amorcee {
-                    // (obrain#674) Seul sur la base, une table qui contredit le dictionnaire
-                    // vient d'une coupure de courant : elle se refait après le rejeu.
-                    Err(e) if !ecriture_partagee || !writer.wal().un_autre_a_rejoue() => {
-                        tracing::warn!(error = %e, "table des noms à refaire");
-                        noms_a_refaire = true;
-                    }
-                    autre => autre?,
-                }
                 Some(r)
             }
         };
@@ -12119,22 +12107,33 @@ impl SubstrateStore {
                 verrou_rejeu =
                     Some(crate::file::verrou_rejeu_bloquant(&racine).map_err(SubstrateError::Io)?);
             }
-            // (obrain#674) La table partagée des noms n'est pas synchronisée : une coupure de
-            // courant en laisse n'importe quel mélange. Le premier à rejouer la refait depuis le
-            // dictionnaire, puis le rejeu y ajoute les noms du WAL. Sous le verrou : qui n'a pas
-            // rejoué attend, ce nettoyage ne prend rien à personne.
-            if let Some(r) = &store.registres_partages
-                && (taille_wal > debut || noms_a_refaire)
-                // Un écrivain exclusif est seul : demander lui ferait créer un registre d'append.
-                && !(ecriture_partagee && store.writer.wal().un_autre_a_rejoue())
-            {
-                r.initialiser();
-                amorcer_registres_partages(
-                    r,
-                    &snapshot.labels,
-                    &snapshot.edge_types,
-                    &snapshot.prop_keys,
-                )?;
+            // Amorçage AVANT publication du store : le dictionnaire de CE processus (donc ce
+            // que le disque porte déjà) entre dans la table. (obrain#674) Elle n'est pas
+            // synchronisée : une coupure de courant en laisse n'importe quel mélange. Le
+            // premier à rejouer la refait donc, et le rejeu y ajoute les noms du WAL. Sous le
+            // verrou de bout en bout : un pair qui s'amorcerait pendant ce nettoyage verrait des
+            // indices pris et sans nom.
+            if let Some(r) = &store.registres_partages {
+                let amorcer = || {
+                    amorcer_registres_partages(
+                        r,
+                        &snapshot.labels,
+                        &snapshot.edge_types,
+                        &snapshot.prop_keys,
+                    )
+                };
+                // Un écrivain exclusif est seul : le demander lui ferait créer un registre
+                // d'append.
+                let seul = !(ecriture_partagee && store.writer.wal().un_autre_a_rejoue());
+                let a_refaire = seul
+                    && (taille_wal > debut
+                        || amorcer()
+                            .inspect_err(|e| tracing::warn!(error = %e, "table des noms refaite"))
+                            .is_err());
+                if a_refaire {
+                    r.initialiser();
+                }
+                amorcer()?;
             }
             let rejeu = match store.writer.suivi() {
                 // Lecteur : le rejeu dit aussi où le suivi du WAL reprend.
