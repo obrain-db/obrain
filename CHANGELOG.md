@@ -6,6 +6,14 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Un fichier altéré rend une erreur, pas une panique
+
+- **Corrigé, robustesse** : une longueur absurde dans une trame du WAL, une valeur, une
+  colonne longue ou un fichier de relations externes faisait paniquer le lecteur
+  (« capacity overflow »). Le CRC du WAL arrêtait déjà une corruption ordinaire ; les
+  autres fichiers n'en ont pas. Une longueur est maintenant bornée avant d'être réservée.
+- Le WAL est essayé avec des milliers d'octets altérés à chaque passage des tests.
+
 ### La première lecture entrante d'une base rouverte, treize fois plus vite
 
 - **Performance, substrat** : retrouver par où commencer pour lire les relations

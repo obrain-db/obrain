@@ -265,7 +265,7 @@ pub(crate) fn premier_sidecar_herite_non_vide(dir: &Path) -> Option<&'static str
         let porte = if nom == EXTEDGES_FILENAME {
             match bincode::serde::decode_from_slice::<EntreesExtedges, _>(
                 &octets,
-                bincode::config::standard(),
+                bincode::config::standard().with_limit::<{ crate::decodage::TAILLE_MAX }>(),
             ) {
                 Ok(((_version, entrees), _)) => !entrees.is_empty(),
                 Err(_) => true,
@@ -10651,9 +10651,12 @@ impl SubstrateStore {
     }
 
     fn wal_inline_decode_value(bytes: &[u8]) -> Result<Value, String> {
-        bincode::serde::decode_from_slice::<Value, _>(bytes, bincode::config::standard())
-            .map(|(v, _)| v)
-            .map_err(|e| e.to_string())
+        bincode::serde::decode_from_slice::<Value, _>(
+            bytes,
+            bincode::config::standard().with_limit::<{ crate::decodage::TAILLE_MAX }>(),
+        )
+        .map(|(v, _)| v)
+        .map_err(|e| e.to_string())
     }
 
     /// Rejoue les proprietes scalaires inline du WAL dans les sidecars
@@ -11143,8 +11146,10 @@ impl SubstrateStore {
             return;
         };
         type Entries = (u32, Vec<(u64, u64, String, Option<String>, String, String)>);
-        let decoded: Result<(Entries, usize), _> =
-            bincode::serde::decode_from_slice(&bytes, bincode::config::standard());
+        let decoded: Result<(Entries, usize), _> = bincode::serde::decode_from_slice(
+            &bytes,
+            bincode::config::standard().with_limit::<{ crate::decodage::TAILLE_MAX }>(),
+        );
         match decoded {
             Ok(((_version, entries), _)) => {
                 let mut max_id = 0u64;

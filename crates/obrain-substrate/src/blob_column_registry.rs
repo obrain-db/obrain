@@ -201,9 +201,12 @@ pub(crate) fn decode_blob_payload(bytes: &[u8]) -> Option<Value> {
         BLOB_TAG_BYTES => Some(Value::Bytes(Arc::from(payload))),
         // (2026-08-19) Pendant de l encodage ci-dessus. Une charge illisible
         // rend None comme les autres cas — meme contrat de tolerance.
-        BLOB_TAG_BINCODE => bincode::serde::decode_from_slice(payload, bincode::config::standard())
-            .ok()
-            .map(|(v, _)| v),
+        BLOB_TAG_BINCODE => bincode::serde::decode_from_slice(
+            payload,
+            bincode::config::standard().with_limit::<{ crate::decodage::TAILLE_MAX }>(),
+        )
+        .ok()
+        .map(|(v, _)| v),
         _ => None,
     }
 }
