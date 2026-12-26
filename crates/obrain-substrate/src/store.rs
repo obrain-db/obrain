@@ -11727,7 +11727,7 @@ impl SubstrateStore {
                 match amorcee {
                     // (obrain#674) Seul sur la base, une table qui contredit le dictionnaire
                     // vient d'une coupure de courant : elle se refait après le rejeu.
-                    Err(e) if !writer.wal().un_autre_a_rejoue() => {
+                    Err(e) if !ecriture_partagee || !writer.wal().un_autre_a_rejoue() => {
                         tracing::warn!(error = %e, "table des noms à refaire");
                         noms_a_refaire = true;
                     }
@@ -12125,7 +12125,8 @@ impl SubstrateStore {
             // rejoué attend, ce nettoyage ne prend rien à personne.
             if let Some(r) = &store.registres_partages
                 && (taille_wal > debut || noms_a_refaire)
-                && !store.writer.wal().un_autre_a_rejoue()
+                // Un écrivain exclusif est seul : demander lui ferait créer un registre d'append.
+                && !(ecriture_partagee && store.writer.wal().un_autre_a_rejoue())
             {
                 r.initialiser();
                 amorcer_registres_partages(
