@@ -212,6 +212,11 @@ pub struct PropsZone {
     /// (obrain#674) Ce que les écritures ont changé depuis le dernier
     /// [`Self::prendre_ecrits`]. `None` : personne ne les journalise (mémoire, lecture seule).
     ecrits: Option<Ecrits>,
+    /// Un écrivain est mort : le WAL ne connaît peut-être pas ce qu'il a laissé dans une page.
+    /// La première fois que chacune est écrite, elle y va entière ; celles-ci l'ont été.
+    a_journaliser_entieres: Option<std::collections::HashSet<(bool, u64)>>,
+    /// Les morts dont on a tenu compte : `BorneAllocation::verrous_repris`.
+    morts_vus: u64,
 }
 
 /// L'entrée courante de chaque clé, et le rang de l'unité d'où elle vient (0 : la tête).
@@ -256,6 +261,8 @@ impl PropsZone {
             resumes: Resumes::default(),
             page_manquee: std::sync::atomic::AtomicBool::new(false),
             ecrits: None,
+            a_journaliser_entieres: None,
+            morts_vus: 0,
         })
     }
 
@@ -274,6 +281,7 @@ impl PropsZone {
         borne.publier_filigrane_pages_tas(u64::from(self.next_heap_page_idx));
         self.next_page_idx = self.next_page_idx.max(Self::en_u32(borne.pages_props()));
         self.next_heap_page_idx = self.next_heap_page_idx.max(Self::en_u32(borne.pages_tas()));
+        self.morts_vus = borne.verrous_repris();
         self.borne = Some(borne);
         self.partage = partage;
         if !partage {
@@ -591,6 +599,12 @@ impl PropsZone {
     /// LE point d'écriture dans une page projetée, adressable : `octets` à `debut` de la page.
     fn poser(&mut self, du_tas: bool, page_idx: u32, debut: usize, octets: &[u8]) {
         let position = page_idx as usize * PAGE_SIZE + debut;
+        if let Some(borne) = &self.borne
+            && borne.verrous_repris() != self.morts_vus
+        {
+            self.morts_vus = borne.verrous_repris();
+            self.a_journaliser_entieres = Some(std::collections::HashSet::new());
+        }
         let zone = if du_tas {
             &mut self.heap
         } else {
@@ -598,14 +612,19 @@ impl PropsZone {
         };
         let place = &mut zone.as_slice_mut()[position..position + octets.len()];
         if let Some(ecrits) = &mut self.ecrits {
-            ecrits.noter(du_tas, position as u64, place, octets);
+            let deja = (self.a_journaliser_entieres.as_mut())
+                .is_none_or(|deja| !deja.insert((du_tas, position as u64)));
+            ecrits.noter(du_tas, position as u64, place, octets, !deja);
         }
         place.copy_from_slice(octets);
     }
 
     /// Retient désormais ce que les écritures changent, pour le WAL (obrain#674).
-    pub(crate) fn suivre_les_ecrits(&mut self) {
+    /// `apres_un_arret` : le WAL n'était pas vide à l'ouverture, un écrivain a pu mourir.
+    pub(crate) fn suivre_les_ecrits(&mut self, apres_un_arret: bool) {
         self.ecrits.get_or_insert_default();
+        self.a_journaliser_entieres = apres_un_arret.then(std::collections::HashSet::new);
+        self.morts_vus = self.borne.as_ref().map_or(0, |b| b.verrous_repris());
     }
 
     /// Ce que les écritures ont changé depuis le dernier appel, au format de `ecrits.rs`. À
