@@ -435,6 +435,17 @@ impl TypedDegreeRegistry {
             .unwrap_or(0)
     }
 
+    /// Les degrés `(sortant, entrant)` de `slot`, tous types confondus.
+    pub fn total(&self, slot: u32) -> (u32, u32) {
+        self.columns.iter().fold((0, 0), |(sortant, entrant), tc| {
+            let col = tc.col.read();
+            (
+                sortant + col.out_degree(slot),
+                entrant + col.in_degree(slot),
+            )
+        })
+    }
+
     /// Read in-degree for `(edge_type_id, slot)`. Returns 0 if no
     /// column exists for that type.
     pub fn in_degree(&self, edge_type_id: u16, slot: u32) -> u32 {

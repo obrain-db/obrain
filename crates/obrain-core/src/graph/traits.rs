@@ -444,6 +444,18 @@ pub trait GraphStore: Send + Sync {
         }
     }
 
+    /// About how many edges of this type leave (`Outgoing`) or reach (`Incoming`) the nodes with
+    /// this label, or both. Same purpose as [`Self::node_count_hint`]. `None`: unknown.
+    fn labelled_edge_count_hint(
+        &self,
+        edge_type: &str,
+        label: &str,
+        direction: Direction,
+    ) -> Option<usize> {
+        let _ = (edge_type, label, direction);
+        None
+    }
+
     // --- Entity metadata ---
 
     /// Returns the type string of an edge.

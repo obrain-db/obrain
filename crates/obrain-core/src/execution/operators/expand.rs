@@ -10,6 +10,8 @@ use crate::graph::GraphStore;
 use obrain_common::types::{
     EdgeId, EpochId, LogicalType, NodeId, PropertyKey, TransactionId, Value,
 };
+use obrain_common::utils::cancel::Vigie;
+use obrain_common::utils::hash::FxHashMap;
 use std::cell::Cell;
 use std::sync::Arc;
 
@@ -23,6 +25,32 @@ thread_local! {
 /// monotone ; comparer deux lectures).
 pub fn relations_lues() -> u64 {
     RELATIONS_LUES.with(Cell::get)
+}
+
+/// À partir d'autant de relations, un nœud ne se relit pas à chaque ligne qui y passe.
+const MOYEU: usize = 64;
+
+/// Combien de relations garder en tout, moyeux compris : 16 Mio.
+const RELATIONS_GARDEES: usize = 1 << 20;
+
+/// Ce qu'un saut a retenu des nœuds qui ont bien plus de relations que ce qu'il en garde.
+///
+/// `(appel)-[:CALLS]->(f)<-[:CONTAINS]-(fichier)` relisait tous les appelants de `f` à chacun de
+/// ses appels, pour y trouver son fichier : le carré de leur nombre.
+#[derive(Default)]
+struct Moyeux {
+    par_noeud: FxHashMap<NodeId, Box<[(NodeId, EdgeId)]>>,
+    gardees: usize,
+}
+
+impl Moyeux {
+    fn garder(&mut self, noeud: NodeId, lues: usize, retenues: &[(NodeId, EdgeId)]) {
+        let place = retenues.len() + 1;
+        if lues >= MOYEU && lues >= 4 * place && self.gardees + place <= RELATIONS_GARDEES {
+            self.gardees += place;
+            self.par_noeud.insert(noeud, retenues.into());
+        }
+    }
 }
 
 /// An expand operator that traverses edges from source nodes.
@@ -75,6 +103,10 @@ pub struct ExpandOperator {
     /// present.  Safe for read-only queries where the transaction has no
     /// pending writes, avoiding the cost of walking version chains.
     read_only: bool,
+    /// Rempli seulement si `read_only` : la requête ne change pas ce qu'elle a lu.
+    moyeux: Moyeux,
+    /// Un lot peut lire tout le graphe avant de rendre une ligne.
+    vigie: Vigie,
     /// Contexte de session — porte le registre multi-store (aretes
     /// inter-bases V2). Sans registre, comportement historique inchange.
     session_context: SessionContext,
@@ -115,6 +147,8 @@ impl ExpandOperator {
             transaction_id: None,
             viewing_epoch: None,
             read_only: false,
+            moyeux: Moyeux::default(),
+            vigie: Vigie::new(),
         }
     }
 
@@ -217,6 +251,7 @@ impl ExpandOperator {
         if self.current_row >= chunk.row_count() {
             return Ok(false);
         }
+        self.vigie.tick()?;
 
         let col = chunk.column(self.source_column).ok_or_else(|| {
             OperatorError::ColumnNotFound(format!("Column {} not found", self.source_column))
@@ -332,14 +367,24 @@ impl ExpandOperator {
             }
         }
 
-        self.current_edges = match cible {
-            Some(cible) => self.relations_vers(source_id, cible),
-            None => {
-                let mut relations = self.lire_les_relations(source_id, self.direction);
-                relations.retain(|(voisin, relation)| self.est_retenue(*voisin, *relation));
-                relations
-            }
-        };
+        match cible {
+            Some(cible) => self.current_edges = self.relations_vers(source_id, cible),
+            None => match self.moyeux.par_noeud.get(&source_id) {
+                Some(gardees) => self.current_edges.extend_from_slice(gardees),
+                None => {
+                    let mut relations = self.lire_les_relations(source_id, self.direction);
+                    let lues = relations.len();
+                    if lues >= MOYEU {
+                        super::verifier_annulation()?;
+                    }
+                    relations.retain(|(voisin, relation)| self.est_retenue(*voisin, *relation));
+                    if self.read_only {
+                        self.moyeux.garder(source_id, lues, &relations);
+                    }
+                    self.current_edges = relations;
+                }
+            },
+        }
         self.current_edge_idx = 0;
 
         // Aretes inter-bases (V2) : bras EXTERNE de l'expansion — les
