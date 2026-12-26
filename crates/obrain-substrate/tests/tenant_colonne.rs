@@ -189,7 +189,7 @@ fn writers_posent_tenant_public_et_readers_le_rendent() {
             .expect("record lu");
         assert!(rec.is_live());
         assert_eq!(rec.tenant_id, tenant::PUBLIC, "writer -> tenant 0 = public");
-        assert_eq!(rec._reserve, 0);
+        assert_eq!(rec.ensemble, 0);
     }
     // Et sur le disque nu, aux octets 32..36.
     assert_eq!(tenant_sur_disque(td.path(), a.0 as u32), tenant::PUBLIC);

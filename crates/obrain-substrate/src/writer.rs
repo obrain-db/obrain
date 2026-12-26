@@ -31,10 +31,12 @@
 //! of these primitives.
 
 use crate::error::{SubstrateError, SubstrateResult};
+use crate::etiquettes::{Etiquettes, Filtre};
 use crate::file::{SubstrateFile, Zone, ZoneFile};
 use crate::hilbert::{
     compute_hilbert_permutation_page_aligned, hilbert_key_from_features, zorder_key_from_features,
 };
+use crate::index_labels::Cle;
 use crate::meta::meta_flags;
 use crate::record::{EdgeRecord, NODES_PER_PAGE, NodeRecord, U48};
 use crate::slot_remap::{self, RemapContext, SlotRemapRegistry};
@@ -259,6 +261,10 @@ fn trame_tete_sortante(node_id: u32, tete: U48) -> WalRecord {
     })
 }
 
+fn trame_ensemble(node_id: u32, ensemble: u32) -> WalRecord {
+    trame(WalPayload::EnsembleNoeud { node_id, ensemble })
+}
+
 fn trame_liens(edge_id: u64, edge: &EdgeRecord) -> WalRecord {
     trame(WalPayload::LiensArete {
         edge_id,
@@ -390,10 +396,10 @@ impl Writer {
     ///    1..=n, 1..=m).
     pub(crate) fn bulk_write(
         &self,
-        node_bitsets: &[u64],
+        noeuds: &[Etiquettes],
         edges: &[(u32, u32, u16)],
     ) -> SubstrateResult<(u32, u64)> {
-        let n = node_bitsets.len();
+        let n = noeuds.len();
         let m = edges.len() as u64;
         if n == 0 {
             return Ok((0, m));
@@ -406,13 +412,12 @@ impl Writer {
             let total = (n as u64 + 1) * NodeRecord::SIZE as u64;
             ensure_room(zf, total as usize, self.min_headroom)?;
             let bytes = zf.as_slice_mut();
-            for (i, &bits) in node_bitsets.iter().enumerate() {
+            for (i, &etiquettes) in noeuds.iter().enumerate() {
                 let slot = i as u64 + 1;
                 let rec = NodeRecord {
-                    label_bitset: bits,
                     // (jalon 1) l'ecriture en masse est une ecriture reelle.
                     flags: crate::record::node_flags::ALLOCATED,
-                    ..NodeRecord::default()
+                    ..NodeRecord::default().avec_etiquettes(etiquettes)
                 };
                 let off = (slot * NodeRecord::SIZE as u64) as usize;
                 bytes[off..off + NodeRecord::SIZE].copy_from_slice(bytemuck::bytes_of(&rec));
@@ -571,7 +576,7 @@ impl Writer {
         let bits = self.with_node_zone(|zf| {
             let offset = idx as usize * NodeRecord::SIZE;
             ensure_room(zf, offset + NodeRecord::SIZE, self.min_headroom)?;
-            let bits = bits_a_noter_sur(zf.as_slice(), offset, &node);
+            let bits = etiquettes_a_noter(zf.as_slice(), offset, &node);
             let bytes = bytemuck::bytes_of(&node);
             zf.as_slice_mut()[offset..offset + NodeRecord::SIZE].copy_from_slice(bytes);
             Ok(bits)
@@ -670,26 +675,25 @@ impl Writer {
                 tenant_id: node.tenant_id,
             },
         };
-        match precede {
-            None => {
-                self.wal.append(rec)?;
-            }
-            Some(payload) => {
-                let decl = WalRecord {
-                    lsn: 0,
-                    timestamp: unix_micros(),
-                    flags: 0,
-                    payload,
-                };
-                self.wal.append_batch([decl, rec])?;
-            }
+        // (obrain#594) L'emplacement peut avoir servi à un nœud qui avait un ensemble.
+        let ancien = if node.ensemble == 0 {
+            self.read_node(idx)?.map_or(0, |n| n.ensemble)
+        } else {
+            0
+        };
+        let ensemble = (node.ensemble != ancien).then(|| trame_ensemble(idx, node.ensemble));
+        if precede.is_none() && ensemble.is_none() {
+            self.wal.append(rec)?;
+        } else {
+            let decl = precede.map(trame);
+            self.wal
+                .append_batch(decl.into_iter().chain([rec]).chain(ensemble))?;
         }
 
-        // (2) mmap mutation.
         let bits = self.with_node_zone(|zf| {
             let offset = idx as usize * NodeRecord::SIZE;
             ensure_room(zf, offset + NodeRecord::SIZE, self.min_headroom)?;
-            let bits = bits_a_noter_sur(zf.as_slice(), offset, &node);
+            let bits = etiquettes_a_noter(zf.as_slice(), offset, &node);
             let bytes = bytemuck::bytes_of(&node);
             zf.as_slice_mut()[offset..offset + NodeRecord::SIZE].copy_from_slice(bytes);
             Ok(bits)
@@ -730,19 +734,23 @@ impl Writer {
                 tenant_id: node.tenant_id,
             },
         };
-        // (obrain#674) La tête des relations sortantes n'est pas dans la trame : quand elle
-        // change, elle a la sienne.
-        let avant = (self.read_node(idx)?).map_or(U48::ZERO, |n| n.first_edge_off);
-        if avant == node.first_edge_off {
+        // (obrain#674, #594) La tête des relations sortantes et l'ensemble ne sont pas dans la
+        // trame : quand ils changent, ils ont la leur.
+        let avant = self.read_node(idx)?.unwrap_or_default();
+        let tete = (avant.first_edge_off != node.first_edge_off)
+            .then(|| trame_tete_sortante(idx, node.first_edge_off));
+        let ensemble =
+            (avant.ensemble != node.ensemble).then(|| trame_ensemble(idx, node.ensemble));
+        if tete.is_none() && ensemble.is_none() {
             self.wal.append(rec)?;
         } else {
-            (self.wal).append_batch([rec, trame_tete_sortante(idx, node.first_edge_off)])?;
+            (self.wal).append_batch([rec].into_iter().chain(tete).chain(ensemble))?;
         }
 
         let bits = self.with_node_zone(|zf| {
             let offset = idx as usize * NodeRecord::SIZE;
             ensure_room(zf, offset + NodeRecord::SIZE, self.min_headroom)?;
-            let bits = bits_a_noter_sur(zf.as_slice(), offset, &node);
+            let bits = etiquettes_a_noter(zf.as_slice(), offset, &node);
             let bytes = bytemuck::bytes_of(&node);
             zf.as_slice_mut()[offset..offset + NodeRecord::SIZE].copy_from_slice(bytes);
             Ok(bits)
@@ -989,7 +997,7 @@ impl Writer {
         })?;
         // Un revenant a pu être compacté hors de ses listes : tous ses bits.
         if ecrit {
-            self.index_labels.noter(idx, updated.label_bitset);
+            self.index_labels.noter(idx, updated.etiquettes());
         }
         Ok(())
     }
@@ -4764,25 +4772,21 @@ pub(crate) fn armer_echec_append_scellement(v: bool) {
     ECHEC_APPEND_SCELLEMENT.with(|c| c.set(v));
 }
 
-/// Bits que l'écriture de `nouveau` à `offset` doit noter dans l'index de
-/// labels, d'après le record qu'elle remplace (zéros au-delà de la zone).
-fn bits_a_noter_sur(octets: &[u8], offset: usize, nouveau: &NodeRecord) -> u64 {
+/// Ce que l'index doit apprendre de l'écriture de `nouveau` à `offset`.
+fn etiquettes_a_noter(octets: &[u8], offset: usize, nouveau: &NodeRecord) -> Etiquettes {
     match octets.get(offset..offset + NodeRecord::SIZE) {
         Some(b) => {
             let ancien = bytemuck::from_bytes::<NodeRecord>(b);
-            crate::index_labels::bits_a_noter(
-                ancien.label_bitset,
+            crate::index_labels::a_noter(
+                ancien.etiquettes(),
                 ancien.is_tombstoned(),
-                nouveau.label_bitset,
+                nouveau.etiquettes(),
             )
         }
-        None => nouveau.label_bitset,
+        None => nouveau.etiquettes(),
     }
 }
 
-// ═════════════════════════════════════════════════════════════════════
-// INDEX DE LABELS (obrain#120 pt 5) — voir `crate::index_labels`
-// ═════════════════════════════════════════════════════════════════════
 impl Writer {
     /// Slots VISIBLES (`est_visible_pour(portee)`) portant le bit `bit`, dans
     /// `1..hw`, croissants, au plus `max` — exactement ce que rend le balayage
@@ -4797,29 +4801,48 @@ impl Writer {
     /// `for_each_node_record_annulable`).
     pub(crate) fn noeuds_par_label_indexes(
         &self,
-        bit: u8,
+        id: u16,
+        filtre: &Filtre,
         hw: u32,
         portee: Option<u32>,
         max: usize,
     ) -> Option<Vec<u32>> {
-        let bit = bit as usize;
-        if !self.index_labels.actif() || bit >= crate::index_labels::NB_BITS {
+        if !self.index_labels.actif() {
             return None;
         }
-        let garde = self.index_labels.lecture_prete(bit, |noter| {
+        if id < crate::etiquettes::BITS {
+            return self.noeuds_d_une_liste(Cle::Bit(id), hw, portee, max);
+        }
+        // Un nœud n'a qu'un ensemble : les listes sont disjointes.
+        let mut out = Vec::new();
+        for &ensemble in filtre.ensembles() {
+            out.extend(self.noeuds_d_une_liste(Cle::Ensemble(ensemble), hw, portee, max)?);
+        }
+        out.sort_unstable();
+        out.truncate(max);
+        Some(out)
+    }
+
+    fn noeuds_d_une_liste(
+        &self,
+        cle: Cle,
+        hw: u32,
+        portee: Option<u32>,
+        max: usize,
+    ) -> Option<Vec<u32>> {
+        let garde = self.index_labels.lecture_prete(cle, |noter| {
             // Toute la zone, pas seulement `1..hw` : un slot au-delà du
             // filigrane (bloc sauté, import en cours) entrera dans `1..hw`
             // sans forcément être réécrit par ce `Writer`.
             self.for_each_node_record(u32::MAX, |slot, rec| {
-                if rec.label_bitset != 0 && !rec.is_tombstoned() {
-                    noter(slot, rec.label_bitset);
+                if rec.etiquettes() != Etiquettes::default() && !rec.is_tombstoned() {
+                    noter(slot, rec.etiquettes());
                 }
                 true
             })
             .is_ok()
         })?;
         let etat = garde.as_ref()?;
-        let mask = 1u64 << bit;
         let mut out: Vec<u32> = Vec::new();
         if max < 4096 {
             out.reserve(max);
@@ -4828,7 +4851,7 @@ impl Writer {
         let mut complet = true;
         let mut vigie = obrain_common::utils::cancel::Vigie::new();
         let lu = self.with_node_zone_records(|lire| {
-            for &slot in etat.candidats(bit) {
+            for &slot in etat.candidats(cle) {
                 if slot >= hw {
                     break;
                 }
@@ -4837,7 +4860,7 @@ impl Writer {
                     break;
                 }
                 match lire(slot) {
-                    Some(rec) if rec.label_bitset & mask != 0 && !rec.is_tombstoned() => {
+                    Some(rec) if cle.designe(&rec) && !rec.is_tombstoned() => {
                         if rec.est_visible_pour(portee) {
                             out.push(slot);
                             if out.len() >= max {
@@ -4854,15 +4877,12 @@ impl Writer {
         crate::compteurs::ajouter_slots_noeuds_lus((out.len() + perimes) as u64);
         lu.ok()?;
         if complet && perimes > crate::index_labels::SEUIL_COMPACTION && perimes > out.len() {
-            self.index_labels.compacter(bit, |candidats| {
+            self.index_labels.compacter(cle, |candidats| {
                 self.with_node_zone_records(|lire| {
                     candidats
                         .iter()
                         .copied()
-                        .filter(|&s| {
-                            lire(s)
-                                .is_some_and(|r| r.label_bitset & mask != 0 && !r.is_tombstoned())
-                        })
+                        .filter(|&s| lire(s).is_some_and(|r| cle.designe(&r) && !r.is_tombstoned()))
                         .collect()
                 })
                 .ok()
@@ -4944,7 +4964,7 @@ mod tests {
             flags: 0,
             // (jalon 2) appartenance : fixture publique.
             tenant_id: 0,
-            _reserve: 0,
+            ensemble: 0,
         }
     }
 

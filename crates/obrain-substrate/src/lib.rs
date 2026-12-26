@@ -48,6 +48,7 @@ pub mod engram_recall;
 pub mod error;
 pub mod es;
 mod etendue;
+mod etiquettes;
 pub mod file;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod flux_commits;

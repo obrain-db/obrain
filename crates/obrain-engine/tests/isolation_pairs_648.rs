@@ -9,11 +9,19 @@ use obrain_common::types::Value;
 use obrain_engine::ObrainDB;
 
 mod lectures_532;
-use lectures_532::{ECRITURES, LECTURES, VOISINE, egales, lire, remplir};
+use lectures_532::{ECRITURES, LECTURES, VOISINE, egales, lire, prendre_les_bits, remplir};
 
 fn base(td: &tempfile::TempDir) -> PathBuf {
+    base_dont(td, false)
+}
+
+/// `sans_bit` : aucune étiquette du graphe n'a de bit.
+fn base_dont(td: &tempfile::TempDir, sans_bit: bool) -> PathBuf {
     let chemin = td.path().join("b");
     let db = ObrainDB::open_substrate(&chemin).unwrap();
+    if sans_bit {
+        prendre_les_bits(&db);
+    }
     remplir(&db);
     db.close().unwrap();
     chemin
@@ -23,9 +31,18 @@ fn base(td: &tempfile::TempDir) -> PathBuf {
 /// pendant, lisent la base d'avant ; puis `ROLLBACK` ou `COMMIT`.
 #[test]
 fn matrice() {
+    comparer_au_temoin(false);
+}
+
+#[test]
+fn matrice_d_etiquettes_sans_bit() {
+    comparer_au_temoin(true);
+}
+
+fn comparer_au_temoin(sans_bit: bool) {
     for (ecriture, valider) in ECRITURES.iter().flat_map(|e| [(e, false), (e, true)]) {
         let (td, temoin) = (tempfile::tempdir().unwrap(), ObrainDB::new_in_memory());
-        let chemin = base(&td);
+        let chemin = base_dont(&td, sans_bit);
         remplir(&temoin);
         let avant = lire(&temoin.session());
         for q in *ecriture {

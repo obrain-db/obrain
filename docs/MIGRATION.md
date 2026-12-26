@@ -11,10 +11,19 @@ tags:
 
 ## Before importing node labels (v0.0.1)
 
-A database can represent **64 distinct node labels**. Each name occupies one
-bit of `NodeRecord.label_bitset`. A label still occupies its bit after its
-last node loses the label or is deleted. Gaps below the last assigned bit
-cannot be reused. Edge types and property keys have separate registries.
+A database holds up to **65 535 names**, shared by its node labels and by the
+combinations of labels described below. The first 64 labels each own one bit
+of `NodeRecord.label_bitset`. The labels after them have none: a node that
+carries some of them points to the *set* it carries, and each distinct set is
+one more name. A node carries at most 1 365 labels without a bit.
+
+A name stays registered after its last node loses the label or is deleted.
+Edge types and property keys have separate registries.
+
+A small set of labels combined freely can produce many sets. Labels used
+alone or in a few fixed combinations cannot: 200 node kinds, one label each,
+use 336 names (200 labels, 136 sets). Register the labels you filter on most
+first, so that they get a bit.
 
 For a new database, check the distinct label names in the entire input
 and in the writes the application will perform later. For an existing
@@ -30,14 +39,18 @@ cargo run --locked -p obrain-substrate --example verifier_etiquettes -- \
 Set `OBRAIN_COPY` to the directory containing `substrate.meta`. The example
 opens the copy read-only. With no names it lists the registered names and
 remaining capacity. With names it also lists missing ones and exits with an
-error if the request exceeds capacity. Duplicates count once. For the shared
-on-disk registry use nonempty names of at most 63 UTF-8 bytes.
+error if the request exceeds capacity. Duplicates count once. Names are
+nonempty and at most 4 096 UTF-8 bytes.
 
-The check cannot reserve bits or predict another writer's allocations. If
+The check cannot reserve names or predict another writer's allocations. If
 capacity is insufficient, decide which labels can be reused or which graphs
 belong in separate databases before importing. A full registry can still
 accept writes using known names. Changing a label to a property changes
 queries and constraints and requires an explicit migration decision.
+
+A database that has a 65th label cannot be opened by an earlier release:
+its dictionary is at version 10, and an earlier release refuses it. One with
+64 labels or fewer is written byte for byte as before.
 
 See [the example](../crates/obrain-substrate/examples/verifier_etiquettes.rs)
 and [the capacity tests](../crates/obrain-substrate/tests/capacite_etiquettes.rs).

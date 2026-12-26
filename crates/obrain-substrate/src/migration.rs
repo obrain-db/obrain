@@ -414,7 +414,7 @@ pub fn reecrire_zone_nodes_2_vers_3(
                 // tout-zero donc invisible ; un tombstone reste un tombstone
                 // public. JAMAIS la sentinelle A5 ici.
                 tenant_id: tenant::PUBLIC,
-                _reserve: 0,
+                ensemble: 0,
             };
             w.write_all(bytemuck::bytes_of(&v3))?;
             if slot % 4096 == 0 {

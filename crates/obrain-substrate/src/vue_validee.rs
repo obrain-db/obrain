@@ -1978,6 +1978,10 @@ impl GraphStoreMut for VueValidee {
         GraphStoreMut::valider_etiquettes(&*self.base, labels)
     }
 
+    fn valider_etiquettes_du_noeud(&self, noeud: NodeId, labels: &[&str]) -> Result<(), String> {
+        GraphStoreMut::valider_etiquettes_du_noeud(&*self.base, noeud, labels)
+    }
+
     fn valider_noms(&self, types: &[&str], cles: &[&str]) -> Result<(), String> {
         GraphStoreMut::valider_noms(&*self.base, types, cles)
     }
