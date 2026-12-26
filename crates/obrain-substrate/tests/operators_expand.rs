@@ -362,6 +362,72 @@ fn expansion(
     (rendues, relations_lues() - avant)
 }
 
+/// Une fonction appelée de partout, et le seul fichier qui la contient : ce fichier se cherche une
+/// fois, pas à chaque appel. Une requête qui écrit relit, elle, à chaque ligne.
+#[test]
+fn un_moyeu_ne_se_relit_pas_a_chaque_ligne() {
+    let (store, dyn_store) = test_store();
+    let [fichier, moyeu, voisin] = [(); 3].map(|()| store.create_node(&["N"]));
+    store.create_edge(fichier, moyeu, "CONTAINS");
+    store.create_edge(fichier, voisin, "CONTAINS");
+    for _ in 0..500 {
+        let appelant = store.create_node(&["N"]);
+        store.create_edge(appelant, moyeu, "CALLS");
+    }
+    let sources = || (0..400).map(|i| [Some(if i % 4 == 0 { voisin } else { moyeu }), None]);
+    let jouer = |lecture_seule: bool, types: &[&str]| {
+        let types = types.iter().map(ToString::to_string).collect();
+        let entree = Box::new(Paires(sources().collect()));
+        let store = Arc::clone(&dyn_store);
+        let mut expansion = ExpandOperator::new(store, entree, 0, Direction::Incoming, types)
+            .with_read_only(lecture_seule);
+        let (avant, mut rendues) = (relations_lues(), Vec::new());
+        while let Some(lot) = expansion.next().unwrap() {
+            for ligne in 0..lot.row_count() {
+                let noeud = |colonne| lot.column(colonne).unwrap().get_node_id(ligne);
+                let relation = lot.column(2).unwrap().get_edge_id(ligne);
+                rendues.push((noeud(0), relation, noeud(3)));
+            }
+        }
+        (rendues, relations_lues() - avant)
+    };
+    let (attendues, relues) = jouer(false, &["CONTAINS"]);
+    let (rendues, lues) = jouer(true, &["contains"]);
+    assert_eq!(attendues.len(), 400);
+    assert_eq!(rendues, attendues);
+    assert_eq!((relues, lues), (300 * 501 + 100, 501 + 100));
+    // Tout y passe : le garder ne ferait rien gagner.
+    let (toutes, lues) = jouer(true, &[]);
+    assert_eq!((toutes.len(), lues), (300 * 501 + 100, 300 * 501 + 100));
+}
+
+/// Une expansion qui lit beaucoup sans rien rendre s'arrête quand on le lui demande.
+#[test]
+fn une_expansion_sans_resultat_s_annule() {
+    use obrain_common::utils::cancel::{CancelToken, scope_en_vigueur};
+    /// Annule la requête en rendant ses lignes : l'expansion est déjà entrée dans sa boucle.
+    struct Annule(CancelToken, Paires);
+    impl Operator for Annule {
+        fn next(&mut self) -> OperatorResult {
+            self.0.cancel();
+            self.1.next()
+        }
+        fn reset(&mut self) {}
+        fn name(&self) -> &'static str {
+            "Annule"
+        }
+    }
+    let (store, dyn_store) = test_store();
+    let seul = store.create_node(&["N"]);
+    let jeton = CancelToken::new();
+    let entree = Annule(jeton.clone(), Paires(vec![[Some(seul), None]; 2_000]));
+    let types = vec!["R".to_string()];
+    let mut expansion =
+        ExpandOperator::new(dyn_store, Box::new(entree), 0, Direction::Incoming, types);
+    let lu = scope_en_vigueur(&jeton, || expansion.next());
+    assert!(lu.is_err(), "{lu:?}");
+}
+
 /// Vers une cible déjà liée, l'expansion rend les relations que garderait le filtre, d'où qu'elle
 /// les lise : boucles et relations parallèles comprises.
 #[test]

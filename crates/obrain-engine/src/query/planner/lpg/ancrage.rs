@@ -32,6 +32,7 @@ use std::collections::HashSet;
 
 use obrain_common::types::{NodeId, Value};
 use obrain_core::execution::operators::CibleDeSonde;
+use obrain_core::graph::Direction;
 
 use super::genres::{Genre, Noms, noms_visibles};
 use super::optionnel_correle::{a_le_label, lignes_d_ancrage, meme_noeud, sens_inverse};
@@ -1003,20 +1004,26 @@ impl super::Planner {
         }
     }
 
-    /// Les relations de ces types que porte en moyenne un nœud de cette étiquette. S'ils sont
-    /// peu, elles se comptent ; sinon, comme si tous leurs départs l'avaient. Un projet qui
-    /// contient tout en a beaucoup ; un fichier, peu.
+    /// Les relations de ces types que porte en moyenne un nœud de cette étiquette. Un projet qui
+    /// contient tout en a beaucoup ; un fichier, peu. Le magasin en tient le compte ; sinon elles
+    /// se comptent s'ils sont peu, ou l'on fait comme si tous leurs bouts avaient l'étiquette.
     pub(super) fn degre_moyen(
         &self,
         label: Option<&str>,
         sens: ExpandDirection,
         types: &[String],
     ) -> u128 {
-        if let Some(label) = label
-            && self.lignes_du_scan(Some(label)) <= PEU
-            && let Some(compte) = self.degre_compte(label, sens, types)
-        {
-            return compte;
+        if let Some(label) = label {
+            let porteurs = self.lignes_du_scan(Some(label));
+            if let Some(relations) = self.relations_au_bout(label, sens, types) {
+                // Au moins une : l'histogramme ignore ce qu'un autre processus vient d'écrire.
+                return relations.div_ceil(porteurs).max(1);
+            }
+            if porteurs <= PEU
+                && let Some(compte) = self.degre_compte(label, sens, types)
+            {
+                return compte;
+            }
         }
         let relations = if types.is_empty() {
             self.store.edge_count_hint(None)
@@ -1029,6 +1036,27 @@ impl super::Planner {
         relations.map_or(DEGRE_ATTENDU, |relations: usize| {
             (relations as u128 * bouts).div_ceil(self.lignes_du_scan(label))
         })
+    }
+
+    /// Les relations de ces types qui, dans ce sens, partent des nœuds de cette étiquette.
+    fn relations_au_bout(
+        &self,
+        label: &str,
+        sens: ExpandDirection,
+        types: &[String],
+    ) -> Option<u128> {
+        let sens = match sens {
+            ExpandDirection::Outgoing => Direction::Outgoing,
+            ExpandDirection::Incoming => Direction::Incoming,
+            ExpandDirection::Both => Direction::Both,
+        };
+        if types.is_empty() {
+            return None;
+        }
+        (types.iter())
+            .map(|t| self.store.labelled_edge_count_hint(t, label, sens))
+            .sum::<Option<usize>>()
+            .map(|relations| relations as u128)
     }
 
     /// Le degré moyen des quelques nœuds de cette étiquette, lu dans la colonne des degrés.
@@ -1340,6 +1368,32 @@ mod tests {
         assert_eq!(designe(Some("Skill"), &[parmi("id", 0..17)]), Some(Err(3)));
         assert_eq!(designe(None, &[egale("etat", 1)]), None);
         assert_eq!(designe(None, &[parmi("etat", 0..2)]), None);
+    }
+
+    /// Le degré moyen est celui de l'étiquette, pas celui du type : un trait n'est contenu que par
+    /// un fichier, même quand presque tout ce qui est contenu n'est pas un trait.
+    #[test]
+    fn le_degre_moyen_est_celui_de_l_etiquette() {
+        let store = SubstrateStore::open_tempfile().unwrap();
+        for f in 0..300 {
+            let fichier = store.create_node(&["File"]);
+            for k in 0..10 {
+                let contenu = store.create_node(&[if k + f == 0 { "Trait" } else { "Function" }]);
+                store.create_edge(fichier, contenu, "CONTAINS");
+            }
+        }
+        let planner = Planner::new(Arc::new(store));
+        let degre = |label: &str, sens, types: &[&str]| {
+            let types: Vec<String> = types.iter().map(ToString::to_string).collect();
+            planner.degre_moyen(Some(label), sens, &types)
+        };
+        let (sort, entre) = (ExpandDirection::Outgoing, ExpandDirection::Incoming);
+        assert_eq!(degre("Trait", entre, &["CONTAINS"]), 1);
+        assert_eq!(degre("Function", entre, &["CONTAINS"]), 1);
+        assert_eq!(degre("File", sort, &["CONTAINS"]), 10);
+        assert_eq!(degre("File", ExpandDirection::Both, &["CONTAINS"]), 10);
+        // Au moins une, même si aucune n'est connue.
+        assert_eq!(degre("Function", sort, &["CONTAINS", "ABSENT"]), 1);
     }
 
     /// Une étiquette se lit à la place d'un index qui désigne plus de nœuds qu'elle n'en porte.
