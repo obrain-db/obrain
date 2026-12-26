@@ -300,6 +300,8 @@ impl MergeOperator {
             validator.validate_node_complete(&self.config.labels, &effective_props)?;
         }
 
+        super::mutation::valider_noms(self.store.as_ref(), None, &effective_props)?;
+
         let all_props: Vec<(PropertyKey, Value)> = effective_props
             .into_iter()
             .map(|(k, v)| (PropertyKey::new(k.as_str()), v))
@@ -483,6 +485,7 @@ impl MergeOperator {
                 )?;
             }
         }
+        super::mutation::valider_noms(self.store.as_ref(), None, resolved_on_match)?;
         for (key, value) in resolved_on_match {
             // `SET n.x = null` retire la clé : jamais un NULL stocké.
             match (self.transaction_id, value) {
@@ -781,6 +784,9 @@ impl MergeRelationshipOperator {
             validator.validate_edge_complete(&self.config.edge_type, &effective_props)?;
         }
 
+        let type_relation = Some(self.config.edge_type.as_str());
+        super::mutation::valider_noms(self.store.as_ref(), type_relation, &effective_props)?;
+
         let all_props: Vec<(PropertyKey, Value)> = (effective_props.into_iter())
             .map(|(k, v)| (PropertyKey::new(k), v))
             .collect();
@@ -827,6 +833,7 @@ impl MergeRelationshipOperator {
         {
             tracker.record_edge_write(tx, edge_id)?;
         }
+        super::mutation::valider_noms(self.store.as_ref(), None, resolved_on_match)?;
         for (key, value) in resolved_on_match {
             // `SET r.x = null` retire la clé : jamais un NULL stocké.
             match (self.transaction_id, value) {

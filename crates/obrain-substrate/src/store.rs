@@ -544,6 +544,12 @@ fn amorcer_registres_partages(
     Ok(())
 }
 
+/// Une écriture directe (`set_node_property`) ne rend pas d'erreur : le refus se journalise.
+fn dire_cle_refusee(cle: &str, refus: &SubstrateError) {
+    let debut: String = cle.chars().take(64).collect();
+    tracing::error!(cle = %debut, %refus, "propriété NON écrite : sa clé n'a pas de place");
+}
+
 /// Property keys that are NOT rehydrated into the in-memory `DashMap`
 /// during `SubstrateStore::load_properties`.
 ///
@@ -12134,8 +12140,17 @@ impl SubstrateStore {
                 // Un écrivain exclusif est seul : le demander lui ferait créer un registre
                 // d'append.
                 let seul = !(ecriture_partagee && store.writer.wal().un_autre_a_rejoue());
+                if !seul && !r.a_ce_format() {
+                    return Err(SubstrateError::Internal(
+                        "un processus d'une version antérieure tient cette base ouverte : sa \
+                         table des noms (`substrate.noms`) n'a pas ce format. Fermez-le, puis \
+                         rouvrez."
+                            .into(),
+                    ));
+                }
                 let a_refaire = seul
                     && (wal_a_rejouer
+                        || !r.a_ce_format()
                         || amorcer()
                             .inspect_err(|e| tracing::warn!(error = %e, "table des noms refaite"))
                             .is_err());
@@ -16197,6 +16212,9 @@ impl SubstrateStore {
         // qui ne stockent que l'identifiant, désignaient alors deux propriétés).
         use crate::registres_partages::Espace;
         let neuf = self.prop_keys.read().lookup(key).is_none();
+        if neuf {
+            crate::registres_partages::verifier_longueur(key)?;
+        }
         let global = self.interne_global(Espace::Cles, key)?;
         let id = {
             let mut reg = self.prop_keys.write();
@@ -22076,6 +22094,49 @@ impl SubstrateStore {
         Ok(())
     }
 
+    /// Le même contrôle pour des types ou des clés, dans la requête qui va les écrire.
+    fn noms_possibles(
+        &self,
+        espace: crate::registres_partages::Espace,
+        noms: &[&str],
+        connu: impl Fn(&str) -> bool,
+        prochain: impl Fn() -> usize,
+    ) -> Result<(), String> {
+        let mut neufs: Vec<&str> = Vec::new();
+        for &nom in noms {
+            if !connu(nom) && !neufs.contains(&nom) {
+                crate::registres_partages::verifier_longueur(nom).map_err(|e| e.to_string())?;
+                neufs.push(nom);
+            }
+        }
+        if neufs.is_empty() {
+            return Ok(());
+        }
+        // Avec une table, c'est elle qui sait : un pair a pu prendre des places, ou ce nom même.
+        let prises = if let Some(table) = &self.registres_partages {
+            neufs.retain(|nom| table.indice_de(espace, nom).is_none());
+            table.reservations(espace) as usize
+        } else {
+            prochain()
+        };
+        let places = (espace.dernier_indice() as usize + 1).saturating_sub(prises);
+        if neufs.len() <= places {
+            return Ok(());
+        }
+        let (quoi, lequel) = match espace {
+            crate::registres_partages::Espace::Cles => ("clés de propriété", "clé"),
+            _ => ("types de relation", "type"),
+        };
+        Err(format!(
+            "une base porte au plus {} {quoi} distincts ; {} de trop, dont {:?}. Un nom reste \
+             compté même quand plus rien ne le porte. Utilisez un {lequel} existant, ou une \
+             base séparée.",
+            espace.dernier_indice(),
+            neufs.len() - places,
+            neufs[places].chars().take(64).collect::<String>(),
+        ))
+    }
+
     fn intern_labels_to_bitset(&self, labels: &[&str]) -> SubstrateResult<u64> {
         // (2026-08-15, garantie zero perte) Un label interne entre deux
         // checkpoints ne vivait QUE dans le snapshot dict — ecrit au
@@ -23351,6 +23412,9 @@ impl SubstrateStore {
         // obtiennent le même id.
         use crate::registres_partages::Espace;
         let neuf = self.edge_types.read().id_for(name).is_none();
+        if neuf {
+            crate::registres_partages::verifier_longueur(name)?;
+        }
         // ── ID BIEN CONNU RÉSERVÉ À SYNAPSE (2026-11-24) ─────────────────
         // « SYNAPSE » ne passe PAS par la table partagée : son id est réservé
         // (`record::SYNAPSE_EDGE_TYPE_ID`, et `Espace::Types::premier_indice`
@@ -30712,13 +30776,14 @@ impl SubstrateStore {
         // `all_property_keys()` reports it regardless of which downstream
         // path takes the write (dense vec column, blob column, PropsZone
         // v2, or the DashMap fallback — the last of which would otherwise
-        // bypass the registry entirely). Idempotent; overflow at >u16 keys
-        // is swallowed here to match the best-effort semantics of the
-        // DashMap-fallback path below.
+        // bypass the registry entirely). Idempotent.
+        // (obrain#680) Une clé qui n'a plus de place n'est pas écrite. L'écarter en
+        // silence laissait la valeur en mémoire : lue pendant la session, perdue après.
         // Point unique : interne ET journalise. L internement MUET qui vivait
         // ici rendait `neuf` faux pour les sites v2 en aval, donc aucun
         // `KeyIntern` n arrivait au WAL — voir `interner_cle_journalisee`.
-        let _ = self.interner_cle_journalisee(key);
+        self.interner_cle_journalisee(key)
+            .inspect_err(|e| dire_cle_refusee(key, e))?;
         // T16.7: `Value::Vector` writes bypass the DashMap + props
         // sidecar and go straight to a dense mmap'd column. This keeps
         // embeddings off the anon heap. Scalar values still take the
@@ -31187,6 +31252,18 @@ impl GraphStoreMut for SubstrateStore {
     /// processus comme avant.
     fn valider_etiquettes(&self, labels: &[&str]) -> Result<(), String> {
         self.etiquettes_possibles(labels)
+    }
+
+    fn valider_noms(&self, types: &[&str], cles: &[&str]) -> Result<(), String> {
+        use crate::registres_partages::Espace;
+        {
+            let reg = self.edge_types.read();
+            let connu = |nom: &str| reg.id_for(nom).is_some();
+            self.noms_possibles(Espace::Types, types, connu, || reg.prochain_id_libre())?;
+        }
+        let reg = self.prop_keys.read();
+        let connu = |nom: &str| reg.lookup(nom).is_some();
+        self.noms_possibles(Espace::Cles, cles, connu, || reg.prochain_id_libre())
     }
 
     /// (2026-09-05) Verrou du composé MERGE find→create→re-query. Le store
@@ -32359,12 +32436,14 @@ impl GraphStoreMut for SubstrateStore {
         // coût : un mutex feuille).
         let ctx_dispatch = self.dispatch_contexte_avant(id, key);
         // Intern the key up-front (mirrors `set_node_property`; see comment
-        // there). Overflow is swallowed to match best-effort DashMap-fallback
-        // semantics.
+        // there, about overflow too).
         // Point unique : interne ET journalise. L internement MUET qui vivait
         // ici rendait `neuf` faux pour les sites v2 en aval, donc aucun
         // `KeyIntern` n arrivait au WAL — voir `interner_cle_journalisee`.
-        let _ = self.interner_cle_journalisee(key);
+        if let Err(e) = self.interner_cle_journalisee(key) {
+            dire_cle_refusee(key, &e);
+            return;
+        }
         if let Value::Vector(ref v) = value {
             // EdgeId is u64 in the trait, but `VecColumnWriter::write_slot`
             // takes u32. In practice no substrate deployment has come close
@@ -50586,7 +50665,7 @@ impl SubstrateStore {
         // the caller is responsible for endpoint liveness.
         let edge_type_id = self
             .intern_edge_type(edge_type)
-            .expect("edge-type registry overflow (>65535 types); lifted in step 3");
+            .unwrap_or_else(|e| panic!("create_edge : {e} (`valider_noms` le dit sans arrêter)"));
         // T17i T1 : pre-hydrate the typed-degree registry **before**
         // `splice_edge_at_head` writes the new edge to the zone. If
         // this is the first call on a fresh store (or first post-

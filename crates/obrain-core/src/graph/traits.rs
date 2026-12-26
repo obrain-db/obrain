@@ -1306,6 +1306,19 @@ pub trait GraphStoreMut: GraphStore {
         Ok(())
     }
 
+    /// Les types de relation et les clés de propriété d'une écriture peuvent-ils être retenus ?
+    ///
+    /// `create_edge` et `set_node_property` ne rendent pas d'erreur : le premier arrête le
+    /// processus quand le type n'a plus de place, le second n'écrit pas la valeur et le
+    /// journalise. Un appelant qui peut refuser demande donc avant d'écrire (obrain#680).
+    ///
+    /// # Errors
+    ///
+    /// Un message pour l'utilisateur : un nom trop long, ou plus de place pour un nom neuf.
+    fn valider_noms(&self, _types: &[&str], _cles: &[&str]) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Creates a new node within a transaction context.
     fn create_node_versioned(
         &self,
