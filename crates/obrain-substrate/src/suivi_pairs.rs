@@ -26,7 +26,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use obrain_common::types::{EdgeId, NodeId, PropertyKey, TransactionId};
@@ -65,6 +65,9 @@ pub(crate) struct SuiviPairs {
     /// Un pair a changé des relations depuis notre ouverture : les colonnes de degrés
     /// d'ici ne connaissent ni ses écritures ni les types qu'il a créés (obrain#657).
     degres_incertains: AtomicBool,
+    /// Combien de fois les pairs ont ajouté au WAL, vu d'ici, et quand pour la dernière.
+    ajouts: AtomicU64,
+    dernier_ajout: Mutex<Option<Instant>>,
     /// Où finissait le WAL à notre ouverture. Ce qui précède est dans les colonnes.
     fin_a_l_ouverture: u64,
 }
@@ -78,6 +81,8 @@ impl SuiviPairs {
         let curseur = CurseurWal::nouveau(wal, borne);
         Self {
             degres_incertains: AtomicBool::new(false),
+            ajouts: AtomicU64::new(0),
+            dernier_ajout: Mutex::new(Some(Instant::now())),
             fin_a_l_ouverture: curseur.fin_publiee().unwrap_or(0),
             curseur: Arc::new(curseur),
             seul: Mutex::new(()),
@@ -99,6 +104,18 @@ impl SuiviPairs {
     #[inline]
     pub(crate) fn degres_incertains(&self) -> bool {
         self.degres_incertains.load(Ordering::Acquire)
+    }
+
+    /// Avance avec chaque ajout des pairs, et ne revient jamais à une valeur déjà vue,
+    /// contrairement à la taille du WAL.
+    pub(crate) fn ajouts(&self) -> u64 {
+        self.ajouts.load(Ordering::Acquire)
+    }
+
+    /// Ce que ces ajouts annoncent est-il dans les zones ? Une trame peut précéder son
+    /// écriture.
+    pub(crate) fn ajouts_poses(&self) -> bool {
+        (self.dernier_ajout.lock()).is_none_or(|quand| quand.elapsed() >= POSE)
     }
 
     pub(crate) fn comptes_perimes(&self) {
@@ -179,6 +196,8 @@ impl SuiviPairs {
             store.suivre_une_colonne(&rec.payload, nouvelle);
             self.appliquer(store, rec.payload);
         }
+        *self.dernier_ajout.lock() = Some(Instant::now());
+        self.ajouts.fetch_add(1, Ordering::AcqRel);
         self.curseur.avancer(suite.generation, suite.fin);
     }
 

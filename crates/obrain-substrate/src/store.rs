@@ -2484,18 +2484,8 @@ struct ReversePartOf {
     par_session: std::collections::HashMap<u32, Vec<u64>>,
 }
 
-/// Clé du cache CSR : (époque des features, TAILLE DU WAL).
-///
-/// L'époque capte NOS mutations ; la taille du WAL capte celles d'un PAIR —
-/// elle est un atome par processus et ne les voit pas (mesuré :
-/// `feature_epoch_ne_voit_pas_les_ecritures_d_un_pair`). Sans la seconde
-/// moitié, une base ouverte en écriture partagée sert un CSR périmé sans rien
-/// signaler. Voir `csr_cached` et `tests/csr_cache_partage.rs`.
-///
-/// Troisième composante : la révision structurelle locale du `Writer`
-/// (tombstones, réactivations, mises à jour et poids d'arête). Sans fichier WAL
-/// (`open_memory`) la taille vaut 0 et l'époque ne bouge pas sur ces écritures :
-/// c'est elle qui rend le CSR exact (#292).
+/// Clé du cache CSR : (époque des features, ajouts des pairs au WAL, révision structurelle
+/// locale). Voir `csr_cached` et `tests/csr_cache_partage.rs`.
 type CleCsr = (u64, u64, u64);
 
 /// Une entrée du cache CSR : sa clé et l'adjacence construite.
@@ -2617,9 +2607,7 @@ pub struct SubstrateStore {
     ///
     /// `CsrAdjacency::build` coûte **238 ms** mesurés sur 5,11 M d'arêtes
     /// (`examples/mesure_csr.rs`), et `geometric.rs` l'appelle 7 fois.
-    /// Clé = (époque des features, TAILLE DU WAL). L'époque capte nos
-    /// mutations ; la taille du WAL capte celles d'un PAIR, que l'époque
-    /// (atome par processus) ne voit pas — voir `csr_cached`.
+    /// Clé : voir `csr_cached`.
     csr_cache: parking_lot::RwLock<Option<EntreeCsr>>,
     /// Dedicated property map for nodes (T17e Phase 2). Entries are only
     /// materialised when a property is actually set — nodes without
@@ -30382,43 +30370,29 @@ impl SubstrateStore {
     /// Mesuré : `CsrAdjacency::build` = **238 ms** sur 5,11 M d'arêtes
     /// (`examples/mesure_csr.rs`), appelé 7 fois par `geometric.rs`.
     ///
-    /// Clé = `(feature_epoch, taille du WAL, révision structurelle)`.
+    /// Clé = `(feature_epoch, ajouts des pairs, révision structurelle)`.
     /// `feature_epoch` n'avance que par `ecrire_node` / `ecrire_edge`
     /// (créations et réécritures complètes) : il NE voit PAS `tombstone_edge`,
     /// `tombstone_node`, `revive_*`, `update_edge` ni les écritures de poids.
     /// Ces écritures-là font avancer `Writer::structure_rev`, la troisième
-    /// composante. La taille du WAL rattrape les écritures d'un PAIR (atome
-    /// d'époque par processus) pour un store sur fichier.
+    /// composante. Les deux sont propres à ce processus : les écritures d'un PAIR
+    /// se comptent en suivant son WAL ([`crate::suivi_pairs`]).
     ///
-    /// NE TRAITE PAS : (1) le group commit (`OBRAIN_GROUP_COMMIT=1`), où la
-    /// taille du fichier WAL ne bouge qu'à la pose du tampon — une écriture
-    /// d'un PAIR peut donc rester invisible un court instant ; nos propres
-    /// écritures, elles, sont couvertes par la révision ; (2) la troncature du
-    /// WAL, qui ramène la taille à 0 et peut recréer une clé déjà vue après une
-    /// écriture d'un pair. Un CSR périmé fausserait SILENCIEUSEMENT HKS, Ricci,
-    /// le pas de chaleur, la résistance effective et les géodésiques.
+    /// Une trame d'un pair peut précéder son écriture : un CSR bâti dans ce court
+    /// instant est rendu, pas gardé.
     ///
     /// Un appelant qui aurait besoin d'un instantané strictement cohérent avec
     /// un état donné doit continuer d'appeler `CsrAdjacency::build` : le cache
     /// ne promet pas l'atomicité entre la clé lue et le build.
     pub fn csr_cached(&self) -> std::sync::Arc<crate::geometric::CsrAdjacency> {
-        // L'époque seule ne suffit PAS : c'est un atome PAR PROCESSUS, donc un
-        // pair qui crée une arête ne la fait pas bouger (mesuré : test
-        // `feature_epoch_ne_voit_pas_les_ecritures_d_un_pair`). La TAILLE DU
-        // WAL, elle, est partagée : toute mutation d'un pair y ajoute une trame.
-        // Sans elle, une base ouverte en écriture partagée servirait un CSR
-        // périmé en silence — HKS, Ricci, géodésiques sur une topologie morte.
         // La révision est lue AVANT le build : une écriture concurrente fait
         // reconstruire au prochain appel, jamais servir du périmé.
-        let (epoch, wal_len) = {
-            let sub = self.substrate.lock();
-            let len = sub.wal_path().metadata().map(|m| m.len()).unwrap_or(0);
-            (
-                sub.feature_epoch.load(std::sync::atomic::Ordering::Acquire),
-                len,
-            )
-        };
-        let cle = (epoch, wal_len, self.writer.structure_rev());
+        self.suivre_les_pairs();
+        let (ajouts, a_garder) =
+            (self.pairs.as_ref()).map_or((0, true), |p| (p.ajouts(), p.ajouts_poses()));
+        let epoch =
+            (self.substrate.lock().feature_epoch).load(std::sync::atomic::Ordering::Acquire);
+        let cle = (epoch, ajouts, self.writer.structure_rev());
         {
             let cache = self.csr_cache.read();
             if let Some((c, csr)) = cache.as_ref()
@@ -30430,7 +30404,9 @@ impl SubstrateStore {
         // Construit HORS du verrou du cache : `build` lit les zones et prend
         // ses propres verrous, et `parking_lot::RwLock` n'est pas réentrant.
         let csr = std::sync::Arc::new(crate::geometric::CsrAdjacency::build(self));
-        *self.csr_cache.write() = Some((cle, std::sync::Arc::clone(&csr)));
+        if a_garder {
+            *self.csr_cache.write() = Some((cle, std::sync::Arc::clone(&csr)));
+        }
         csr
     }
 
