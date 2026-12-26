@@ -171,9 +171,12 @@ impl PropertiesSnapshotV1 {
                 "props snapshot : CRC stocké {stored_crc:#x}, calculé {computed_crc:#x}"
             )));
         }
-        bincode::serde::decode_from_slice::<Self, _>(&body[8..], bincode_config())
-            .map(|(snap, _)| snap)
-            .map_err(|e| SubstrateError::Internal(format!("props snapshot : décodage : {e}")))
+        bincode::serde::decode_from_slice::<Self, _>(
+            &body[8..],
+            bincode_config().with_limit::<{ crate::decodage::TAILLE_MAX }>(),
+        )
+        .map(|(snap, _)| snap)
+        .map_err(|e| SubstrateError::Internal(format!("props snapshot : décodage : {e}")))
     }
 
     /// Atomically write the snapshot to `<path>`. Uses a tmp file + rename

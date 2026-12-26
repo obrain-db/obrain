@@ -1130,7 +1130,7 @@ impl WalRecord {
             offset: 0,
         })?;
 
-        let cfg = bincode_config();
+        let cfg = bincode_config().with_limit::<{ crate::decodage::TAILLE_MAX }>();
         let (payload, _used): (WalPayload, usize) =
             bincode::serde::decode_from_slice(payload_bytes, cfg)
                 .map_err(|e| SubstrateError::WalDecode(e.to_string()))?;
