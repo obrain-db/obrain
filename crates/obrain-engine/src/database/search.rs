@@ -220,6 +220,7 @@ impl super::ObrainDB {
             // une seule fois, plutot qu'a l'ouverture — construire un cascade
             // en 384 dimensions au demarrage d'une base de 151 Go serait un
             // cout non borne payé a chaque redemarrage du watchdog.
+            self.informer_les_index();
             let absent = !self.substrate_vector_indexes.read().contains_key(&cle);
             if absent {
                 self.rebatir_index_declare("vector", label, property);
@@ -473,6 +474,7 @@ impl super::ObrainDB {
             // Arc clone SOUS lecture partagee, puis verrou relache : la
             // recherche BM25 elle-meme se fait hors du verrou de registre.
             // Meme reconstruction a la demande que pour le vectoriel.
+            self.informer_les_index();
             let absent = !self.substrate_text_indexes.read().contains_key(&cle);
             if absent {
                 self.rebatir_index_declare("text", label, property);
@@ -694,6 +696,9 @@ impl super::hybrid_procedure::RechercheHybride for PoigneeRechercheHybride {
     ) -> Result<Vec<(NodeId, f64)>> {
         use obrain_core::index::text::fuse_results;
 
+        if let Some(store) = &self.substrate_store {
+            store.informer_les_index();
+        }
         let fusion_method = fusion.unwrap_or_default();
         let mut sources: Vec<Vec<(NodeId, f64)>> = Vec::new();
         // Chaque source est sur-échantillonnée (2k) pour que la fusion ait de
@@ -928,6 +933,9 @@ impl super::vector_query_nodes::IndexVectorielsNommes for PoigneeIndexVectoriels
                 connus.join(", ")
             )));
         };
+        if let Some(store) = &self.substrate_store {
+            store.informer_les_index();
+        }
         chercher_top_k(&self.vecteurs, &label, &property, query, k, None, || None)?.ok_or_else(
             || {
                 Error::Internal(format!(
