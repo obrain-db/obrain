@@ -4,31 +4,16 @@
 //! donné un nœud, classe les autres nœuds par similarité de RÔLE STRUCTUREL —
 //! indépendamment de leur contenu (labels, propriétés, valeurs).
 //!
-//! ## Sémantique (v1, proposition `docs/PROPOSAL-SEARCH-BY-ROLE-2026-09-05.md`)
+//! ## Sémantique
 //!
-//! Descripteur de rôle du nœud `u` = **HKS 3 échelles** `[h(t_local),
-//! h(t_meso), h(t_global)]` (diagonale du noyau de chaleur — `geometric.rs`),
-//! invariant au contenu par construction (adjacence seule). Distance entre
-//! rôles : `hks_distance` (plus petite = même rôle). `label` optionnel :
-//! restreindre les candidats à un label (« trouve le twin dans l'autre
-//! composant »).
+//! Le rôle d'un nœud est fait de ses degrés et de ceux de son voisinage, à deux sauts
+//! ([`obrain_substrate::roles`], qui dit ce que ce choix vaut, mesuré). La distance est celle
+//! des rôles, plus un quart de l'écart entre leurs coefficients de regroupement : elle vaut 0
+//! pour deux nœuds de même rôle. `label` restreint les candidats à une étiquette (« trouve le
+//! jumeau dans l'autre composant »).
 //!
-//! Lecture pure : CSR + diffusions HKS en mémoire, aucune mutation, aucun
-//! refresh. Coût dominant = `compute_hks_descriptors` (CSR + 3 diffusions) :
-//! MESURÉ sur dgx, degré moyen ≈ 8, 661 ms à 10⁵ nœuds et 8,35 s à 10⁶ nœuds
-//! (voir `# Bench budget` dans `geometric.rs`) ; l'ancien « ~112 ms » décrivait
-//! l'opérateur d'avant #305.
-//!
-//! ## Opérateur et conséquence sur le rôle (#346, décision : VOULU)
-//!
-//! La diffusion utilise le laplacien normalisé `L_sym = I − D^{-1/2} A D^{-1/2}`
-//! (et non `L = D − A`) : son spectre est dans [0, 2] quel que soit le degré, ce
-//! qui rend le développement de Tchebychev stable sans connaître `d_max`.
-//! Contrepartie : le descripteur est invariant d'échelle en degré. Sur une
-//! étoile, `HKS(hub, t) = (1 + e^{-2t}) / 2` pour tout degré (0,5 à `t = 10`
-//! avec 8 comme avec 200 feuilles) : `search_by_role` ne sépare PAS un hub de 8
-//! feuilles d'un hub de 200. Le degré brut n'est pas encodé ; les valeurs ne
-//! sont pas comparables à celles d'avant #305 (sidecar `HKS1`).
+//! Lecture pure. Le premier appel lit tout le graphe, les suivants ne font que classer, tant que
+//! personne n'écrit.
 //!
 //! # Surfaces
 //!
@@ -43,6 +28,7 @@ use obrain_common::utils::error::{Error, Result};
 use obrain_core::graph::GraphStore;
 use obrain_substrate::SubstrateStore;
 use obrain_substrate::geometric::CsrAdjacency;
+use obrain_substrate::roles::{self, Role};
 
 use crate::query::plan::LogicalExpression;
 
@@ -56,124 +42,73 @@ pub const SEARCH_BY_ROLE_DEFAULT_LIMIT: usize = 20;
 pub struct RoleMatch {
     /// Nœud candidat (slot substrate).
     pub node_id: u64,
-    /// Distance de rôle HKS (0 = rôle identique).
+    /// Distance de rôle (0 = rôle identique).
     pub distance: f32,
 }
 
-/// Les derniers descripteurs calculés, avec le graphe dont ils viennent. Le premier
-/// `search_by_role` d'un processus paie le calcul global (~776 ms sur runtime-dev) ; les
-/// suivants, sur le même graphe, n'ont plus que le classement.
+/// Les derniers rôles calculés, avec le graphe dont ils viennent.
 struct RolesGardes {
     /// Le graphe tel que lu. Faible, pour ne pas le garder en vie ; et tant que cette poignée
     /// existe, aucun autre graphe ne peut prendre son adresse.
     graphe: Weak<CsrAdjacency>,
     /// [`CsrAdjacency::empreinte_du_graphe`], pour un graphe relu à l'identique.
     empreinte: u64,
-    descripteurs: Arc<Vec<[f32; 3]>>,
+    roles: Arc<Vec<Role>>,
 }
 
 /// Le cache était à la clé (adresse du store, nombre de places de relations) : une autre base
 /// ouverte à la même adresse recevait les rôles de la précédente, et une suppression de
 /// relations ne se voyait pas (obrain#684).
-static HKS_CACHE: std::sync::Mutex<Option<RolesGardes>> = std::sync::Mutex::new(None);
+static ROLES: std::sync::Mutex<Option<RolesGardes>> = std::sync::Mutex::new(None);
 
-/// Nom du sidecar de cache des descripteurs HKS (persistance froide).
-const HKS_CACHE_FILENAME: &str = "substrate.hks_cache";
-/// "HKS2" : l'intégrateur HKS est passé d'Euler explicite à Tchebychev
-/// sur le laplacien normalisé symétrisé (#288). "HKS3" : l'empreinte est celle du graphe, non
-/// plus le nombre de places de relations (#684). Un sidecar d'une version antérieure est
-/// ignoré, donc recalculé.
-const HKS_CACHE_MAGIC: &[u8; 4] = b"HKS3";
-
-/// Chemin du store (répertoire substrate).
-fn store_dir(substrate: &SubstrateStore) -> std::path::PathBuf {
-    let sub = substrate.writer().substrate();
-    sub.lock().path().to_path_buf()
-}
-
-/// Les descripteurs de rôle du graphe présent : gardés en mémoire, sinon lus dans
-/// `substrate.hks_cache` (1,7 Mo en ~ms au lieu de ~845 ms sur runtime-dev), sinon calculés
-/// puis écrits (fichier temporaire et `rename`, le dernier écrivain gagne).
-fn hks_descriptors_cached(substrate: &SubstrateStore) -> Arc<Vec<[f32; 3]>> {
+/// Les rôles du graphe présent : gardés en mémoire, sinon calculés.
+fn roles_gardes(substrate: &SubstrateStore) -> Arc<Vec<Role>> {
     let graphe = substrate.csr_cached();
-    let mut cache = (HKS_CACHE.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(garde) = &*cache
+    let mut gardes = (ROLES.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(garde) = &*gardes
         && std::ptr::eq(garde.graphe.as_ptr(), Arc::as_ptr(&graphe))
     {
-        return Arc::clone(&garde.descripteurs);
+        return Arc::clone(&garde.roles);
     }
     let empreinte = graphe.empreinte_du_graphe();
-    let connus = (cache.as_ref())
+    let connus = (gardes.as_ref())
         .filter(|garde| garde.empreinte == empreinte)
-        .map(|garde| Arc::clone(&garde.descripteurs));
-    drop(cache);
-    let descripteurs = connus.unwrap_or_else(|| {
-        let chemin = store_dir(substrate).join(HKS_CACHE_FILENAME);
-        Arc::new(lire_descripteurs(&chemin, empreinte).unwrap_or_else(|| {
-            let calcules = obrain_substrate::geometric::hks_descriptors_csr(&graphe);
-            if !substrate.est_lecture_seule() {
-                ecrire_descripteurs(&chemin, empreinte, &calcules);
-            }
-            calcules
-        }))
+        .map(|garde| Arc::clone(&garde.roles));
+    drop(gardes);
+    let roles = connus.unwrap_or_else(|| {
+        oublier_l_ancien_fichier(substrate);
+        Arc::new(roles::roles(&graphe))
     });
-    cache = (HKS_CACHE.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
-    *cache = Some(RolesGardes {
+    gardes = (ROLES.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+    *gardes = Some(RolesGardes {
         graphe: Arc::downgrade(&graphe),
         empreinte,
-        descripteurs: Arc::clone(&descripteurs),
+        roles: Arc::clone(&roles),
     });
-    descripteurs
+    roles
 }
 
-/// Le sidecar, s'il décrit ce graphe. `None` : absent, d'une autre version, d'un autre graphe
-/// ou incomplet.
-fn lire_descripteurs(chemin: &std::path::Path, empreinte: u64) -> Option<Vec<[f32; 3]>> {
-    let octets = std::fs::read(chemin).ok()?;
-    let corps = (octets.strip_prefix(HKS_CACHE_MAGIC)?).strip_prefix(&empreinte.to_le_bytes())?;
-    let (nombre, corps) = corps.split_first_chunk::<4>()?;
-    if corps.len() != (u32::from_le_bytes(*nombre) as usize).checked_mul(12)? {
-        return None;
+/// Les rôles se gardaient dans un fichier de la base, douze octets par nœud, quand les calculer
+/// prenait des dizaines de secondes. Plus rien ne le lit.
+fn oublier_l_ancien_fichier(substrate: &SubstrateStore) {
+    if !substrate.est_lecture_seule() {
+        let base = substrate.writer().substrate().lock().path().to_path_buf();
+        let _ = std::fs::remove_file(base.join("substrate.hks_cache"));
     }
-    let (descripteurs, _) = corps.as_chunks::<12>();
-    Some(
-        (descripteurs.iter())
-            .map(|d| {
-                std::array::from_fn(|k| f32::from_le_bytes(std::array::from_fn(|o| d[4 * k + o])))
-            })
-            .collect(),
-    )
-}
-
-fn ecrire_descripteurs(chemin: &std::path::Path, empreinte: u64, descripteurs: &[[f32; 3]]) {
-    let mut octets = Vec::with_capacity(16 + descripteurs.len() * 12);
-    octets.extend_from_slice(HKS_CACHE_MAGIC);
-    octets.extend_from_slice(&empreinte.to_le_bytes());
-    octets.extend_from_slice(&(descripteurs.len() as u32).to_le_bytes());
-    for valeur in descripteurs.iter().flatten() {
-        octets.extend_from_slice(&valeur.to_le_bytes());
-    }
-    let temporaire = obrain_substrate::wal_io::chemin_tmp_unique(chemin);
-    let _ =
-        std::fs::write(&temporaire, &octets).and_then(|()| std::fs::rename(&temporaire, chemin));
 }
 
 /// Calcule le classement des nœuds de rôle structurel le plus proche de
-/// `anchor` (HKS 3 échelles). `label = Some(l)` restreint les candidats aux
-/// nœuds portant le label `l`. L'ancre elle-même est exclue. O(CSR+HKS) +
-/// O(k log k).
+/// `anchor`. `label = Some(l)` restreint les candidats aux nœuds portant le
+/// label `l`. L'ancre elle-même est exclue.
 pub fn compute_search_by_role(
     substrate: &SubstrateStore,
     anchor: obrain_common::types::NodeId,
     limit: usize,
     label: Option<&str>,
 ) -> Result<Vec<RoleMatch>> {
-    let descriptors = hks_descriptors_cached(substrate);
+    let roles = roles_gardes(substrate);
     // Calculés sur le même graphe, avant que des nœuds sans relation s'y ajoutent.
-    let descripteur = |n: u64| {
-        let connu = descriptors.get(n as usize).copied();
-        connu.unwrap_or(obrain_substrate::geometric::HKS_ISOLE)
-    };
+    let role = |n: u64| roles.get(n as usize).copied().unwrap_or_default();
     let hw = substrate.slot_high_water() as usize;
     if anchor.0 == 0 || (anchor.0 as usize) >= hw {
         return Err(Error::Internal(format!(
@@ -181,44 +116,25 @@ pub fn compute_search_by_role(
             anchor.0
         )));
     }
-    let anchor_desc = descripteur(anchor.0);
-    // Descripteur dégénéré (NaN/±inf — diffusion instable ou nœud hors
-    // graphe) : l'ancre n'est pas comparable → erreur explicite.
-    if !anchor_desc.iter().all(|v| v.is_finite()) {
-        return Err(Error::Internal(format!(
-            "search_by_role: l'ancre {} n'a pas de descripteur HKS fini (nœud isolé ou diffusion instable)",
-            anchor.0
-        )));
-    }
+    let ancre = role(anchor.0);
 
     // Candidats : les nœuds de la base, ou ceux du label. Pas les places 1..hw : celles d'un
-    // nœud supprimé ou jamais écrit ont un descripteur de nœud isolé, et sortaient au classement.
-    let candidates = (label.map_or_else(|| substrate.node_ids(), |l| substrate.nodes_by_label(l)))
-        .into_iter()
-        .map(|n| n.0)
-        .filter(|&n| n != anchor.0 && (n as usize) < hw)
-        .filter(|&n| descripteur(n).iter().all(|v| v.is_finite()));
-
-    // Distance brute HKS (le bruit de l'estimateur Hutchinson ~0,1-0,2 ne
-    // sépare pas seul deux formes voisines : cf. proposition §5 R1).
-    let mut raw: Vec<(u64, f32)> = candidates
-        .map(|n| {
-            (
-                n,
-                obrain_substrate::geometric::hks_distance(&anchor_desc, &descripteur(n)),
-            )
-        })
-        .collect();
-    // Comparateur TOTAL (total_cmp) : les descripteurs HKS peuvent contenir
-    // des NaN (nœuds isolés) — partial_cmp rendrait un ordre non total et le
-    // tri paniquerait (« user-provided comparison function »).
-    raw.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    // nœud supprimé ou jamais écrit ont le rôle d'un nœud isolé, et sortaient au classement.
+    let mut raw: Vec<(u64, f32)> = (label
+        .map_or_else(|| substrate.node_ids(), |l| substrate.nodes_by_label(l)))
+    .into_iter()
+    .map(|n| n.0)
+    .filter(|&n| n != anchor.0 && (n as usize) < hw)
+    .map(|n| (n, roles::distance(&ancre, &role(n))))
+    .collect();
+    let par_distance =
+        |a: &(u64, f32), b: &(u64, f32)| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0));
 
     // PRÉ-RANK BORNÉ puis RE-RANK augmenté : la distance de rôle finale =
-    // hks + λ·|clustering(ancre) − clustering(candidat)| — la clustering
-    // sépare nettement hub de clique (≈1) de hub d'étoile (0) là où la seule
-    // HKS reste dans le bruit. Clustering calculée sur le pré-rank (2×limit)
-    // seulement → coût borné (voisinages locaux, degré plafonné).
+    // rôle + λ·|clustering(ancre) − clustering(candidat)|. Le regroupement
+    // sépare ce que les degrés confondent : dans un anneau et dans un triangle,
+    // tous valent deux. Calculé sur le pré-rank (2×limit) seulement → coût
+    // borné (voisinages locaux, degré plafonné).
     const CLUSTER_LAMBDA: f32 = 0.25;
     const CLUSTER_MAX_DEGREE: usize = 2048;
     let cluster_of = |sub: &SubstrateStore, n: u64| -> f32 {
@@ -262,12 +178,15 @@ pub fn compute_search_by_role(
     let keep = raw
         .len()
         .min((limit.max(1) * 2).min(SEARCH_BY_ROLE_MAX_LIMIT));
+    if keep < raw.len() {
+        raw.select_nth_unstable_by(keep, par_distance);
+        raw.truncate(keep);
+    }
     let mut out: Vec<RoleMatch> = raw
         .into_iter()
-        .take(keep)
-        .map(|(n, hks)| RoleMatch {
+        .map(|(n, ecart)| RoleMatch {
             node_id: n,
-            distance: hks + CLUSTER_LAMBDA * (anchor_cluster - cluster_of(substrate, n)).abs(),
+            distance: ecart + CLUSTER_LAMBDA * (anchor_cluster - cluster_of(substrate, n)).abs(),
         })
         .collect();
     out.sort_by(|a, b| {
@@ -281,7 +200,7 @@ pub fn compute_search_by_role(
 
 impl super::ObrainDB {
     /// (2026-09-05) Nœuds au rôle structurel le plus proche de `node_id`
-    /// (HKS 3 échelles, invariant au contenu). `label` restreint les
+    /// (invariant au contenu). `label` restreint les
     /// candidats. Nécessite un store substrate.
     pub fn search_by_role(
         &self,

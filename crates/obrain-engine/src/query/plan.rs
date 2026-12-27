@@ -374,8 +374,7 @@ const PROCEDURES_DE_LECTURE: &[&str] = &[
     // recency/degré/conflits depuis la fenêtre CDC + degrés. Jamais d'écriture.
     "obrain.relief",
     "relief",
-    // Rôle structurel (search_by_role) : CSR + diffusions HKS en mémoire —
-    // aucune écriture, aucun refresh.
+    // Rôle structurel (search_by_role) : calculé en mémoire, sans rien écrire.
     "obrain.search_by_role",
     "search_by_role",
     // Dissonance d'état (search_conflicts) : lecture pure de la fenêtre CDC.

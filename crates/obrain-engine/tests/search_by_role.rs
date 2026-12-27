@@ -28,8 +28,12 @@ fn clique5(db: &ObrainDB, label: &str) -> Vec<u64> {
 
 /// Crée une étoile : centre + 4 feuilles ; rend (centre, feuilles).
 fn star(db: &ObrainDB, label: &str) -> (u64, Vec<u64>) {
+    etoile(db, label, 4)
+}
+
+fn etoile(db: &ObrainDB, label: &str, feuilles: usize) -> (u64, Vec<u64>) {
     let centre = db.create_node(&[label]).0;
-    let leaves: Vec<u64> = (0..4).map(|_| db.create_node(&[label]).0).collect();
+    let leaves: Vec<u64> = (0..feuilles).map(|_| db.create_node(&[label]).0).collect();
     for l in &leaves {
         db.create_edge(
             obrain_common::types::NodeId(centre),
@@ -56,25 +60,12 @@ fn search_by_role_retrouve_le_jumeau_structurel_cross_contenu() {
             .iter()
             .find(|r| k2.contains(&r.node_id))
             .expect("jumeau K2 présent");
-        // Bruit de l'estimateur Hutchinson (~0,1-0,2, doc geometric.rs) : pas
-        // d'égalité exacte — on vérifie que le jumeau (même rôle, contenu
-        // différent : L1 vs L2) est DISTINCTIVEMENT plus proche que la forme
-        // différente (étoile).
         let sc_row = rows
             .iter()
             .find(|r| r.node_id == sc)
             .expect("étoile présente");
-        assert!(
-            twin.distance + 0.02 < sc_row.distance,
-            "jumeau K5→K5 (dist {}) nettement plus proche que l'étoile (dist {})",
-            twin.distance,
-            sc_row.distance
-        );
-        assert!(
-            twin.distance < 1.0,
-            "jumeau à distance bornée, got {}",
-            twin.distance
-        );
+        assert_eq!((twin.node_id, twin.distance), (k2[0], 0.0));
+        assert!(sc_row.distance > 1.0, "étoile à {}", sc_row.distance);
         (k1, k2, sc)
     };
     let _ = (k1, k2, star_centre);
@@ -97,14 +88,7 @@ fn search_by_role_label_filtre_les_candidats() {
             r.node_id
         );
     }
-    // Le bruit de l'estimateur Hutchinson interdit l'égalité exacte : on
-    // vérifie que le classement restreint L2 place un hub du K5 L2 en tête.
-    assert!(
-        rows[0].node_id == k2[0] || rows[0].node_id == k2[1],
-        "un hub L2 en tête (dist {}), got node {}",
-        rows[0].distance,
-        rows[0].node_id
-    );
+    assert_eq!((rows[0].node_id, rows[0].distance), (k2[0], 0.0));
 }
 
 #[test]
@@ -181,4 +165,44 @@ fn search_by_role_respecte_la_limite() {
         assert!(r.distance >= prev, "tri croissant par distance");
         prev = r.distance;
     }
+}
+
+/// Des équipes de tailles diverses, chacune avec son chef, ses membres et un local partagé : le
+/// chef d'une équipe retrouve les autres chefs, le plus proche par la taille d'abord. Le noyau de
+/// chaleur ne voyait pas l'échelle du degré.
+#[test]
+fn les_plus_proches_ont_la_meme_place_et_la_meme_echelle() {
+    let td = tempfile::tempdir().unwrap();
+    let db = ObrainDB::open_substrate(td.path().join("b")).unwrap();
+    let local = db.create_node(&["Local"]);
+    let chefs: Vec<u64> = [8, 9, 12, 60, 200]
+        .into_iter()
+        .map(|taille| {
+            let (chef, _) = etoile(&db, "Equipe", taille);
+            db.create_edge(obrain_common::types::NodeId(chef), local, "A");
+            chef
+        })
+        .collect();
+    let trouves: Vec<u64> = (db.search_by_role(chefs[0], 4, None).unwrap().iter())
+        .map(|r| r.node_id)
+        .collect();
+    assert_eq!(trouves, chefs[1..]);
+}
+
+/// Un voisinage de même degré partout, mais noué ou non : le regroupement les sépare.
+#[test]
+fn un_triangle_n_est_pas_un_bout_d_anneau() {
+    let td = tempfile::tempdir().unwrap();
+    let db = ObrainDB::open_substrate(td.path().join("b")).unwrap();
+    let cycle = |taille: usize| {
+        let ids: Vec<_> = (0..taille).map(|_| db.create_node(&["N"])).collect();
+        for i in 0..taille {
+            db.create_edge(ids[i], ids[(i + 1) % taille], "T");
+        }
+        ids[0].0
+    };
+    let (premier, second, anneau) = (cycle(3), cycle(3), cycle(6));
+    let r = db.search_by_role(premier, 100, None).unwrap();
+    let ecart = |n| r.iter().find(|r| r.node_id == n).unwrap().distance;
+    assert_eq!((ecart(second), ecart(anneau)), (0.0, 0.25));
 }

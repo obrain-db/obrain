@@ -167,7 +167,7 @@ Non calculées, **absentes du résultat** (pas de colonne NULL : le module les �
 
 | Forme | Arguments | Colonnes | Features / magasin | Jumeau Rust |
 |---|---|---|---|---|
-| `obrain.search_by_role(node_id [, limit, label])` | `label` chaîne, `null`/`false` = aucun | `node_id, distance` (Float64) | `algos`, substrat. Rôle structurel HKS à 3 échelles, invariant au contenu | `search_by_role(u64, usize, Option<&str>) -> Vec<RoleMatch{node_id,distance:f32}>` |
+| `obrain.search_by_role(node_id [, limit, label])` | `label` chaîne, `null`/`false` = aucun | `node_id, distance` (Float64) | `algos`, substrat. Rôle structurel, invariant au contenu : degrés du nœud et de son voisinage à deux sauts | `search_by_role(u64, usize, Option<&str>) -> Vec<RoleMatch{node_id,distance:f32}>` |
 | `obrain.search_causes(node_id [, limit, depth])` | — | `node_id, level, score` | `algos`, substrat. BFS **inverse** | `search_causes(u64,usize,usize) -> Vec<CauseRow{node_id,level,score}>` |
 | `obrain.search_effects(node_id [, limit, depth])` | — | `node_id, level, score` | idem, BFS **direct** | `search_effects(…)` |
 | `obrain.reachable_count(from_label, edge_type [, min_hops, max_hops])` **ou** `({from_label, edge_type, min_hops, max_hops})` | `min_hops ≤ max_hops` sinon erreur nommée | `hop_count, distinct_count` | `algos`, substrat | `reachable_count(&str,&str,usize,usize) -> Vec<ReachableCountRow>` |
@@ -546,7 +546,8 @@ hôte, même passage) :
   de la même requête.
 - `hybrid_search` k = 6 répété : GQL **211 µs** contre **202 µs** en Rust (≈5 %).
 - `search_by_role` : **20 518 µs** au premier appel (taille 200) contre **117 µs** répété —
-  le premier appel paie la construction du noyau HKS, pas la requête.
+  le premier appel payait la construction du noyau de chaleur. Les rôles se lisent depuis
+  dans les degrés (#296), et ce banc n'a pas été rejoué.
 - `queryNodes` k = 10 : médiane répétée **386 µs**, p95 **938 µs** (queue ≈2,4× la
   médiane) — le p95 importe plus que la médiane pour cette forme.
 - Ouvertures : `open_substrate` (réouverture) **2 549 µs** ; `search_delta` sur la fenêtre
