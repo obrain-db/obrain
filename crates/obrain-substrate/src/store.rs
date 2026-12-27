@@ -32634,9 +32634,6 @@ impl GraphStoreMut for SubstrateStore {
         // celui de son entrée d'index ne se croisent pas avec une écriture.
         let _verrou_entite = self.verrou_entite(id.0);
         let _un_ecrivain = self.verrou_ecriture_noeud(id).lock();
-        // (T5) Notifie AVANT l'effacement : l'index vectoriel doit perdre le noeud
-        // meme si la colonne de vecteurs n'est pas effacee (limite documentee).
-        self.notify_node_property_removed(id, key);
         // (2026-08-19) LA VALEUR RENDUE ÉTAIT AVEUGLE À PropsZone v2 — la
         // réserve que `2482d022` avait consignée en corrigeant l'arête.
         //
@@ -32746,6 +32743,10 @@ impl GraphStoreMut for SubstrateStore {
         {
             self.prop_index_remove(&PropertyKey::new(key), old, id);
         }
+        // Après l'effacement : un index qui relit le nœud lisait la valeur qu'on retirait, et le
+        // gardait. Notifié même si la colonne de vecteurs n'est pas effacée (limite
+        // documentée) : l'index vectoriel doit perdre le nœud.
+        self.notify_node_property_removed(id, key);
         avant
     }
 
