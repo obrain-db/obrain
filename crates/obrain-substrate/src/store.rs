@@ -11219,7 +11219,7 @@ impl SubstrateStore {
     }
 
     /// Snapshot du registre au flush — pendant de `persist_properties`.
-    /// Atomique (tmp + rename) ; bincode de tuples plats, version 1.
+    /// Atomique et durable ; bincode de tuples plats, version 1. Inchangé, il n'est pas réécrit.
     /// Une base sans arete externe et sans fichier existant ne paie rien.
     fn persist_external_edges(&self) -> SubstrateResult<()> {
         self.exiger_ecriture("la persistance des arêtes externes")?;
@@ -11243,12 +11243,12 @@ impl SubstrateStore {
         entries.sort_by_key(|t| t.0);
         let bytes = bincode::serde::encode_to_vec(&(1u32, entries), bincode::config::standard())
             .map_err(|e| SubstrateError::Internal(format!("extedges encode: {e}")))?;
-        let tmp = crate::wal_io::chemin_tmp_unique(&path);
-        std::fs::write(&tmp, &bytes)
-            .map_err(|e| SubstrateError::Internal(format!("extedges write: {e}")))?;
-        std::fs::rename(&tmp, &path)
-            .map_err(|e| SubstrateError::Internal(format!("extedges rename: {e}")))?;
-        Ok(())
+        if std::fs::read(&path).is_ok_and(|ecrits| ecrits == bytes) {
+            return Ok(());
+        }
+        // Synchronisé : le checkpoint qui suit tronque le journal, seule autre trace.
+        crate::publication::publier(&path, |f| std::io::Write::write_all(f, &bytes))
+            .map_err(|e| SubstrateError::Internal(format!("extedges write: {e}")))
     }
 
     /// Recharge le snapshot `substrate.extedges` a l'ouverture. Jamais
@@ -12792,6 +12792,13 @@ impl SubstrateStore {
         // meme sequence que les proprietes inline. Jamais fatal.
         store.load_external_edges();
         store.merge_wal_external_edges();
+        // Celles que seul le WAL porte encore : le contrôle d'avant l'ouverture ne lit que les
+        // fichiers.
+        if ecriture_partagee && !store.external_by_id.is_empty() {
+            return Err(SubstrateError::BaseHeritee {
+                sidecar: EXTEDGES_FILENAME.into(),
+            });
+        }
         tracing::info!(
             phase = "merge_wal_post_flush",
             elapsed_ms = t_merges.elapsed().as_millis() as u64,
@@ -18873,10 +18880,11 @@ impl SubstrateStore {
     /// Les VECTEURS (#205) vont droit à la colonne dense, sans trame WAL par
     /// vecteur : une seule trame `VecColumnWrite` par clé et par appel déplace
     /// l'offset du WAL, pour qu'un index vectoriel persisté ne soit pas validé
-    /// à tort (O-VEC C3). Conséquence sur la durabilité : avant le checkpoint
-    /// de l'appelant, une coupure peut laisser les scalaires du lot lisibles
-    /// et ses vecteurs absents. Un import interrompu se REFAIT (c'est ce que
-    /// fait `ingestion_native`, qui ne prend ce chemin que sur base vide).
+    /// à tort (O-VEC C3). Si le processus meurt avant le checkpoint de
+    /// l'appelant, la reprise rend tout ce que la colonne porte (#714). Une
+    /// coupure de courant, elle, peut perdre les vecteurs et garder les
+    /// scalaires : l'import se REFAIT (c'est ce que fait `ingestion_native`,
+    /// qui ne prend ce chemin que sur base vide).
     /// Avec une transaction à valeur d'avant en vol, les vecteurs reprennent
     /// le chemin unitaire, comme tout `bulk_import_edge_props`.
     ///
@@ -19257,9 +19265,7 @@ impl SubstrateStore {
         // trames WAL par vecteur (`VecColumnWrite`, puis `VecColumnSet` qui porte
         // le vecteur entier, ~3 Ko à 768 dimensions). Le checkpoint final
         // (`checkpoint_elu` → `flush`) synchronise `vec_columns` avant de
-        // persister le dictionnaire. Une coupure AVANT ce checkpoint peut laisser
-        // les scalaires lisibles et les vecteurs absents : l'import se refait
-        // (voir la doc de la fonction).
+        // persister le dictionnaire. Avant lui : voir la doc de la fonction.
         //
         // Ce qui est gardé du chemin unitaire :
         // - UNE trame `VecColumnWrite` par clé et par appel, avant la première
@@ -31758,6 +31764,11 @@ impl GraphStoreMut for SubstrateStore {
         to_key: &str,
     ) -> Option<EdgeId> {
         self.refuser_mutation_en_lecture_seule("create_external_edge");
+        // Le registre et ses numéros sont ceux d'un processus : son flush écraserait les arêtes
+        // d'un pair. Une base qui en porte ne s'ouvre d'ailleurs pas ainsi.
+        if self.ecriture_partagee {
+            return None;
+        }
         // Meme contrat permissif que create_edge sur les extremites : la
         // liveness de la source est la responsabilite de l'appelant (le
         // moteur la verifie et enseigne ; ici on n'invente pas un refus

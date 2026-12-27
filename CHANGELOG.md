@@ -18,6 +18,16 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   (`docs/MIGRATION.md`). Une ouverture qui trouve une telle colonne l'écrit dans le journal
   d'événements.
 
+### L'écriture partagée refuse les arêtes vers une autre base (#716)
+
+- **Corrigé** : une arête vers une autre base créée en écriture partagée se perdait au checkpoint
+  d'un autre processus, et deux processus pouvaient donner le même numéro. Une base qui en porte
+  était déjà refusée dans ce mode ; la création l'est maintenant aussi, avec un message qui le
+  dit, de même que l'ouverture quand seul le journal en porte.
+- **Corrigé** : leur fichier n'était pas synchronisé avant que le checkpoint tronque le journal.
+  Une coupure de courant pouvait les perdre.
+- **Performance** : il n'est plus réécrit à chaque flush, seulement quand elles changent.
+
 ### Un processus en retard ne retire plus les colonnes de ses pairs (#715)
 
 - **Corrigé** : en écriture partagée, le processus qui publiait le dictionnaire n'y déclarait que
