@@ -159,9 +159,8 @@ const BORNE_TRAME_PLAUSIBLE: usize = 64 * 1024 * 1024;
 
 /// (obrain#120) Taille maximale d'une valeur blob (octet de type compris)
 /// journalisée dans le WAL par `BlobColumnWrite`. Au-delà, la valeur est
-/// écrite dans sa colonne mais PAS journalisée : elle ne survit pas à un
-/// `kill -9` avant le prochain flush (limite documentée, verrouillée par
-/// `limite_v0_0_1_une_valeur_au_dela_du_plafond_wal_n_est_pas_journalisee`).
+/// écrite dans sa colonne, que le journal désigne sans porter la valeur : elle
+/// survit à un `kill -9`, pas à une coupure de courant avant le prochain flush.
 /// Moitié de `BORNE_TRAME_PLAUSIBLE` (constante privée) : une trame journalisée est toujours
 /// rejouable, et une valeur de cette taille double au plus une fois son
 /// écriture disque (le WAL est tronqué au checkpoint suivant, déclenché dès
@@ -22693,11 +22692,11 @@ impl SubstrateStore {
     fn journaliser_vecteur(&self, entity_kind: EntityKind, slot: u32, key: &str, vector: &[f32]) {
         let octets = std::mem::size_of_val(vector);
         if octets > BLOB_WAL_MAX_BYTES {
-            tracing::error!(
+            tracing::warn!(
                 target: "substrate::vec_columns",
                 "vecteur de {octets} o > plafond WAL {BLOB_WAL_MAX_BYTES} o (key={key:?}, \
-                 ek={entity_kind:?}, slot={slot}) : NON journalise — il ne survivra pas a \
-                 un kill avant le prochain flush"
+                 ek={entity_kind:?}, slot={slot}) : non journalise — une coupure de courant \
+                 avant le prochain flush le perdrait"
             );
             return;
         }
@@ -23077,11 +23076,22 @@ impl SubstrateStore {
         // crash pour CETTE entrée, et le dit.
         self.ecrire_blob_sans_journal(entity_kind, slot, key, tagged);
         if tagged.len() > BLOB_WAL_MAX_BYTES {
-            tracing::error!(
+            // La colonne est désignée au rejeu, qui y relit la valeur (#714).
+            if let Some(key_id) = self.resoudre_cle_vecteur(key)
+                && let Err(e) =
+                    (self.writer).append_payload(crate::wal::WalPayload::VecColumnWrite {
+                        entity_kind: entity_kind as u8,
+                        slot,
+                        key_id,
+                    })
+            {
+                tracing::error!(key, slot, erreur = %e, "colonne écrite sans marqueur au journal");
+            }
+            tracing::warn!(
                 target: "substrate::blob_columns",
                 "valeur blob de {} o > plafond WAL {} o (key={key:?}, ek={entity_kind:?}, \
-                 slot={slot}) : NON journalisee — elle ne survivra pas a un kill avant \
-                 le prochain flush",
+                 slot={slot}) : non journalisee — une coupure de courant avant le prochain \
+                 flush la perdrait",
                 tagged.len(),
                 BLOB_WAL_MAX_BYTES
             );

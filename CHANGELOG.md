@@ -12,7 +12,8 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   directement dans leurs colonnes, que la base ne déclarait qu'au checkpoint suivant. Le processus
   tué avant, les fichiers étaient pleins et toutes ces valeurs se lisaient absentes ; les
   ouvertures suivantes n'en disaient rien. La reprise relit maintenant dans chaque colonne écrite
-  tout ce que son fichier porte.
+  tout ce que son fichier porte. Une valeur de plus de 32 Mio, que le journal ne porte pas, survit
+  de même au `kill -9`.
 - **Ajouté** : pour une base déjà dans cet état, `SubstrateStore::colonnes_incompletes` et
   `completer_les_colonnes`, et l'exemple `completer_colonnes BASE [--ecrire]`
   (`docs/MIGRATION.md`). Une ouverture qui trouve une telle colonne l'écrit dans le journal
