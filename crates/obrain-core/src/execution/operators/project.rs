@@ -1,6 +1,6 @@
 //! Project operator for selecting and transforming columns.
 
-use super::filter::{ExpressionPredicate, FilterExpression, SessionContext};
+use super::filter::{ExpressionPredicate, FilterExpression, Predicate, SessionContext};
 use super::{Operator, OperatorError, OperatorResult};
 use crate::execution::DataChunk;
 use crate::graph::GraphStore;
@@ -79,6 +79,11 @@ pub struct ProjectOperator {
     viewing_epoch: Option<EpochId>,
     /// Session context for introspection functions in expression evaluation.
     session_context: SessionContext,
+    /// La requête n'écrit pas.
+    read_only: bool,
+    /// L'évaluateur de chaque expression, bâti au premier lot : il retient des lectures d'un lot
+    /// à l'autre. `None` pour les projections qui n'en ont pas besoin.
+    evaluators: Vec<Option<ExpressionPredicate>>,
 }
 
 impl ProjectOperator {
@@ -97,6 +102,8 @@ impl ProjectOperator {
             transaction_id: None,
             viewing_epoch: None,
             session_context: SessionContext::default(),
+            read_only: false,
+            evaluators: Vec::new(),
         }
     }
 
@@ -116,6 +123,8 @@ impl ProjectOperator {
             transaction_id: None,
             viewing_epoch: None,
             session_context: SessionContext::default(),
+            read_only: false,
+            evaluators: Vec::new(),
         }
     }
 
@@ -136,6 +145,31 @@ impl ProjectOperator {
         self
     }
 
+    /// La requête n'écrit pas : une expression garde d'une ligne à l'autre ce qu'elle lit.
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    /// L'évaluateur de `projection`, si c'est une expression.
+    fn evaluator(&self, projection: &ProjectExpr) -> Option<ExpressionPredicate> {
+        let ProjectExpr::Expression {
+            expr,
+            variable_columns,
+        } = projection
+        else {
+            return None;
+        };
+        let store = Arc::clone(self.store.as_ref()?);
+        let evaluator = ExpressionPredicate::new(expr.clone(), variable_columns.clone(), store)
+            .with_session_context(self.session_context.clone())
+            .with_read_only(self.read_only);
+        Some(match self.viewing_epoch {
+            Some(epoch) => evaluator.with_transaction_context(epoch, self.transaction_id),
+            None => evaluator,
+        })
+    }
+
     /// Creates a project operator that selects specific columns.
     pub fn select_columns(
         child: Box<dyn Operator>,
@@ -153,6 +187,13 @@ impl Operator for ProjectOperator {
         let Some(input) = self.child.next()? else {
             return Ok(None);
         };
+
+        if self.evaluators.is_empty() {
+            self.evaluators = self.projections.iter().map(|p| self.evaluator(p)).collect();
+        }
+        // Un lot où presque tout est écarté se lit ligne à ligne : l'annoncer lirait aussi les
+        // lignes écartées.
+        let dense = input.row_count() * 2 >= input.total_row_count();
 
         // Create output chunk
         let mut output = DataChunk::with_capacity(&self.output_types, input.row_count());
@@ -367,29 +408,18 @@ impl Operator for ProjectOperator {
                         output_col.push_value(value);
                     }
                 }
-                ProjectExpr::Expression {
-                    expr,
-                    variable_columns,
-                } => {
+                ProjectExpr::Expression { .. } => {
                     let output_col = output
                         .column_mut(i)
                         .expect("column exists: index matches projection schema");
 
-                    let store = self.store.as_ref().ok_or_else(|| {
+                    let evaluator = self.evaluators[i].as_ref().ok_or_else(|| {
                         OperatorError::Execution(
                             "Store required for expression evaluation".to_string(),
                         )
                     })?;
-
-                    // Use the ExpressionPredicate for expression evaluation
-                    let mut evaluator = ExpressionPredicate::new(
-                        expr.clone(),
-                        variable_columns.clone(),
-                        Arc::clone(store),
-                    )
-                    .with_session_context(self.session_context.clone());
-                    if let (Some(ep), tx_id) = (self.viewing_epoch, self.transaction_id) {
-                        evaluator = evaluator.with_transaction_context(ep, tx_id);
+                    if dense {
+                        evaluator.prepare_chunk(&input);
                     }
 
                     for row in input.selected_indices() {

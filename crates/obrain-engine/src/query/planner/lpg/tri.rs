@@ -308,6 +308,7 @@ impl super::Planner {
             Arc::clone(&self.store) as Arc<dyn GraphStore>,
         )
         .with_transaction_context(self.viewing_epoch, self.transaction_id)
+        .with_read_only(self.read_only)
         .with_session_context(self.session_context.clone());
         Ok((Box::new(operateur), colonnes))
     }

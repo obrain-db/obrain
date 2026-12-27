@@ -6,6 +6,13 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Une lecture ne relit pas un nœud qui revient (#189)
+
+- **Performance** : une requête qui n'écrit pas garde, d'une ligne à l'autre, les propriétés et
+  les types de relation qu'elle a lus. Des millions de chemins passent par quelques milliers de
+  nœuds, et chaque ligne les relisait. Un million de chemins filtrés puis notés, à la forme des
+  notes propagées de Project Orchestrator, passent de 3,7 s à 2,1 s.
+
 ### Un index vectoriel suit toutes les écritures (#697)
 
 - **Corrigé, résultats faux** : `SET n:Doc` et `REMOVE n:Doc` n'atteignaient pas un index vectoriel
