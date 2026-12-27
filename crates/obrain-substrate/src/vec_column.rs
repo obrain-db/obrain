@@ -34,8 +34,9 @@
 //! There is intentionally **no** slot-to-offset index in v1: columns
 //! are dense-keyed by entity slot id. Sparse entities (those without
 //! this property) still reserve their slot; the convention is
-//! "all-zero slot == absent". Callers that need presence semantics
-//! either wrap this with a side-bitset or choose a sentinel value.
+//! "all-zero slot == absent", bit for bit. A vector someone wrote as
+//! all zeros carries `-0.0` first, so that it stays a value
+//! (`vec_column_registry::a_ecrire`).
 //!
 //! A 64 B Pod header keeps the layout stable; CRC32 covers the
 //! payload region only (not the header itself), matching the

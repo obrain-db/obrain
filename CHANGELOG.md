@@ -6,6 +6,45 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Un index vectoriel suit toutes les écritures (#697)
+
+- **Corrigé, résultats faux** : `SET n:Doc` et `REMOVE n:Doc` n'atteignaient pas un index vectoriel
+  de `:Doc`. L'annulation d'une transaction non plus : un nœud supprimé puis rendu ne se trouvait
+  plus par `vector_search`.
+- **Corrigé, résultats faux** : ce qui s'écrivait pendant la construction d'un index vectoriel
+  était perdu. Une écriture n'attend pas la fin de la construction.
+- **Performance** : `set_node_property` d'un vecteur indexé l'insérait deux fois. Sur des vecteurs
+  de 384, une écriture passe de 360 à 180 µs.
+
+### Un vecteur se remplace, se retire et s'annule comme une autre valeur (#696)
+
+- **Corrigé, perte de données** : un vecteur d'une autre dimension que le premier de sa propriété
+  était perdu sans erreur. Il se garde maintenant comme une valeur longue.
+- **Corrigé, résultats faux** : `REMOVE n.v` et `SET n.v = null` rendaient un succès et le vecteur
+  se relisait. Un nombre ou un texte écrit à sa place restait masqué.
+- **Corrigé, résultats faux** : une transaction annulée laissait le vecteur qu'elle avait posé
+  sur un nœud qui n'en avait pas.
+- **Corrigé, résultats faux** : `WHERE n.v = $vecteur` ne rendait rien une fois un index de `v` bâti.
+- **Changé** : un vecteur écrit tout à zéro est une valeur, il ne se lit plus absent. Ceux
+  qu'une version antérieure a écrits restent absents.
+
+### Un index de texte suit les écritures des requêtes (#685)
+
+- **Corrigé, résultats faux** : `SET`, `CREATE`, `MERGE`, `REMOVE` et `DELETE` n'atteignaient pas
+  un index de texte. Un texte neuf était introuvable, et l'ancien se trouvait toujours, jusqu'à la
+  réouverture. L'annulation d'une transaction l'atteint aussi.
+- **Corrigé, résultats faux** : ce qui s'écrivait pendant la construction d'un index de texte
+  était perdu. Une écriture n'attend pas la fin de la construction.
+- **Corrigé, résultats faux** : `REMOVE n.pos` laissait le nœud à son ancienne place dans
+  l'index spatial.
+- **Performance** : mettre à jour un document ne parcourt plus tout l'index.
+
+### Une base sur disque garde sa configuration (#695)
+
+- **Corrigé** : `ObrainDB::with_config` sur un chemin ne gardait que le chemin et le mode d'accès.
+  Le délai des requêtes (`with_query_timeout`), la limite de mémoire, l'exécution factorisée et
+  l'intervalle de ramassage étaient perdus sans un mot : aucune requête n'était limitée.
+
 ### Un index se bâtit quand il vaut son prix (#693)
 
 - **Performance** : l'index d'une propriété se bâtissait à sa deuxième demande, en lisant toute

@@ -20,6 +20,8 @@ mod creation;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use creation::ErreurCreationBase;
 pub(crate) mod cle_index;
+#[cfg(any(feature = "text-index", feature = "vector-index"))]
+mod constructions;
 mod crud;
 #[cfg(feature = "embed")]
 mod embed;
@@ -41,6 +43,8 @@ mod schema_catalog;
 /// persistees (`substrate.textidx.<label>.<propriete>`) avec une EMPREINTE du
 /// store, et rechargees a l'ouverture quand elle correspond encore.
 mod text_index_persist;
+#[cfg(feature = "text-index")]
+mod text_index_vivant;
 mod vector_index_persist;
 /// Vérification a posteriori des contraintes déclarées sur les données
 /// (API directe du store, import en masse, `CREATE CONSTRAINT`).
@@ -257,6 +261,9 @@ pub struct ObrainDB {
             std::collections::HashMap<String, (usize, Arc<obrain_substrate::SubstrateTieredIndex>)>,
         >,
     >,
+    /// Ceux qui se bâtissent, et ce qui s'écrit pendant ce temps.
+    #[cfg(feature = "vector-index")]
+    constructions_vectorielles: Arc<constructions::Constructions>,
     /// (O-VEC C3) Index vectoriels CHARGÉS depuis leurs zones nommées sans
     /// reconstruction, depuis l'ouverture.
     pub(super) index_vectoriel_charges: std::sync::atomic::AtomicUsize,
@@ -354,14 +361,10 @@ pub struct ObrainDB {
     /// (`CALL obrain.hybrid_search`) en garde un clone, comme pour le
     /// registre vectoriel ci-dessus.
     #[cfg(feature = "text-index")]
-    pub(super) substrate_text_indexes: Arc<
-        parking_lot::RwLock<
-            std::collections::HashMap<
-                String,
-                Arc<parking_lot::RwLock<obrain_core::index::text::InvertedIndex>>,
-            >,
-        >,
-    >,
+    pub(super) substrate_text_indexes: Arc<text_index_vivant::RegistreTexte>,
+    /// Ceux qui se bâtissent, et ce qui s'écrit pendant ce temps.
+    #[cfg(feature = "text-index")]
+    constructions_texte: Arc<constructions::Constructions>,
     /// Index SPATIAUX déclarés : `label:propriété` → index en mémoire.
     ///
     /// Un verrou par index (et non un registre verrouillé en bloc) : une
@@ -770,15 +773,6 @@ impl ObrainDB {
             .unwrap_or_default()
     }
 
-    /// Ouvre le store en READ-ONLY (verrou partagé) quand `read_only=true`.
-    /// `with_config(Config::read_only(...))` passe par ici : le verrou
-    /// partagé du substrate permet à plusieurs processus de lire le même
-    /// store simultanément (contrat promis par `Config::read_only`, tenu
-    /// depuis 2026-08-31).
-    pub(crate) fn open_substrate_read_only(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        Self::open_substrate_inner(path, OuvertureSubstrat::LectureSeule, false)
-    }
-
     /// Comme [`open_substrate`](Self::open_substrate), avec une identité
     /// d'écrivain DÉCLARÉE par l'appelant (#334).
     ///
@@ -800,7 +794,8 @@ impl ObrainDB {
         path: impl AsRef<std::path::Path>,
         ecrivain: obrain_substrate::writer_id::EcrivainOuverture,
     ) -> Result<Self> {
-        Self::open_substrate_inner_pour_ecrivain(path, OuvertureSubstrat::OuCreer, false, ecrivain)
+        let config = Config::persistent(path.as_ref());
+        Self::ouvrir_le_substrat(config, OuvertureSubstrat::OuCreer, false, ecrivain)
     }
 
     fn open_substrate_inner(
@@ -808,21 +803,28 @@ impl ObrainDB {
         mode: OuvertureSubstrat,
         observe: bool,
     ) -> Result<Self> {
-        Self::open_substrate_inner_pour_ecrivain(
-            path,
-            mode,
-            observe,
-            obrain_substrate::writer_id::EcrivainOuverture::Implicite,
-        )
+        let config = if mode == OuvertureSubstrat::LectureSeule {
+            Config::read_only(path.as_ref())
+        } else {
+            Config::persistent(path.as_ref())
+        };
+        let ecrivain = obrain_substrate::writer_id::EcrivainOuverture::Implicite;
+        Self::ouvrir_le_substrat(config, mode, observe, ecrivain)
     }
 
-    fn open_substrate_inner_pour_ecrivain(
-        path: impl AsRef<std::path::Path>,
+    /// Ouvre la base que désigne `config`, qui reste celle de la base ouverte.
+    fn ouvrir_le_substrat(
+        config: Config,
         mode: OuvertureSubstrat,
         observe: bool,
         ecrivain: obrain_substrate::writer_id::EcrivainOuverture,
     ) -> Result<Self> {
-        let path_ref = path.as_ref();
+        let Some(chemin) = config.path.clone() else {
+            return Err(obrain_common::utils::error::Error::Internal(
+                "une base du substrat s'ouvre par son chemin".to_string(),
+            ));
+        };
+        let path_ref = chemin.as_path();
         let read_only = mode == OuvertureSubstrat::LectureSeule;
         // ── UNE BASE, UNE INSTANCE PAR PROCESSUS (V1-EXHAUSTIF, 2026-11-01) ──
         // Le verrou de répertoire est PARTAGÉ entre les ouvertures d'un même
@@ -900,7 +902,7 @@ impl ObrainDB {
                 },
             )?
         };
-        Self::with_substrate_store(store, Some(path_ref), read_only, observe)
+        Self::with_substrate_store(store, config, observe)
     }
 
     /// Opens (or creates) a substrate-backed database with an explicit WAL
@@ -951,7 +953,7 @@ impl ObrainDB {
                 path_ref.display()
             )));
         };
-        let mut db = Self::with_substrate_store(store, Some(path_ref), false, false)?;
+        let mut db = Self::with_substrate_store(store, Config::persistent(path_ref), false)?;
         // (O-VEC C3) Un pair peut écrire : la persistance des index vectoriels
         // à la fermeture applique la règle prudente (WAL immobile).
         db.ecriture_partagee = true;
@@ -993,15 +995,14 @@ impl ObrainDB {
                 },
             )?
         };
-        Self::with_substrate_store(store, Some(path_ref), false, false)
+        Self::with_substrate_store(store, Config::persistent(path_ref), false)
     }
 
     /// Arme l'ÉCHÉANCE GLOBALE des requêtes sur une base déjà ouverte.
     ///
     /// ── POURQUOI CETTE ENTRÉE EXISTE (2026-08-24) ─────────────────────
     ///
-    /// `Config::with_query_timeout` existe depuis longtemps, mais elle ne
-    /// sert qu'à `ObrainDB::with_config`. Les appelants qui passent par
+    /// `Config::with_query_timeout` ne sert qu'à `ObrainDB::with_config`. Les appelants qui passent par
     /// `open_substrate` — c'est-à-dire TOUS les appelants de production
     /// depuis la bascule T17 — n'avaient aucun moyen de l'armer : le chemin
     /// construit sa `Config` lui-même. Résultat mesuré : `query_timeout`
@@ -1152,8 +1153,10 @@ impl ObrainDB {
     /// `open_substrate_with_mode` (T5 batch-WAL) shares the exact same
     /// wiring instead of risking drift between two copies.
     ///
-    /// `path` porte le chemin REEL du store : `Some` pour une base sur
-    /// disque, `None` pour un tempfile.
+    /// `config` porte le chemin REEL du store : `Some` pour une base sur
+    /// disque, `None` pour un tempfile. Elle reste celle de la base ouverte :
+    /// refaite ici, elle perdait le délai des requêtes et la limite de mémoire
+    /// que l'appelant y avait mis (obrain#695).
     ///
     /// (2026-08-13) Cette fonction codait `Config::in_memory()` en dur, quel
     /// que soit le store qu'on lui passait. Consequence : toute base ouverte
@@ -1165,10 +1168,12 @@ impl ObrainDB {
     #[cfg_attr(not(feature = "cognitive"), allow(unused_variables))]
     fn with_substrate_store(
         store: obrain_substrate::SubstrateStore,
-        path: Option<&std::path::Path>,
-        read_only: bool,
+        config: Config,
         observe: bool,
     ) -> Result<Self> {
+        let chemin = config.path.clone();
+        let path = chemin.as_deref();
+        let read_only = config.access_mode == crate::config::AccessMode::ReadOnly;
         // Keep a typed handle in addition to the erased `GraphStoreMut` one:
         // cognitive stores reach for the substrate column APIs (reinforce /
         // decay_all / iter_live_synapse_weights) which are not part of the
@@ -1196,10 +1201,6 @@ impl ObrainDB {
             enregistrer_substrat_vivant(p, &typed);
         }
         let erased: Arc<dyn GraphStoreMut> = Arc::clone(&typed) as Arc<dyn GraphStoreMut>;
-        let config = match path {
-            Some(p) => Config::persistent(p),
-            None => Config::in_memory(),
-        };
         let mut db = Self::with_store(erased, config)?;
         db.substrate_store = Some(Arc::clone(&typed));
         // ── LE MODE LECTURE SEULE EST POSÉ AVANT TOUTE HYDRATATION ──
@@ -1250,26 +1251,7 @@ impl ObrainDB {
         #[cfg(not(all(feature = "rdf", feature = "wal")))]
         let _ = read_only;
 
-        // (T5) Observateur d'index vectoriels : tout chemin d'ecriture de vecteur,
-        // de suppression de noeud ou de propriete entretient les index, GQL compris.
-        #[cfg(feature = "vector-index")]
-        typed.add_mutation_observer(Arc::new(
-            crate::database::vector_index_persist::ObservateurIndexVectoriel {
-                registre: Arc::clone(&db.substrate_vector_indexes),
-                compteur: Arc::clone(&db.ecritures_vectorielles_vues),
-                store: Arc::downgrade(&typed),
-            },
-        ));
-
-        // Index SPATIAUX : même contrat, même point unique (toute écriture de
-        // propriété, GQL comprise). Inconditionnel — le spatial n'a aucune
-        // feature à demander.
-        typed.add_mutation_observer(Arc::new(
-            crate::database::spatial_procedure::ObservateurIndexSpatial::nouveau(
-                Arc::clone(&db.substrate_spatial_indexes),
-                &typed,
-            ),
-        ));
+        db.suivre_les_ecritures(&typed);
 
         // (2026-08-31) PERSISTANCE CDC — le journal survit au redémarrage.
         // `with_store` construit un `CdcLog` vide ; on y attache le persistor
@@ -1505,23 +1487,25 @@ impl ObrainDB {
         // substrate backend has its own transaction + persistence model
         // and the legacy LpgStore MVCC suite is no longer covered by
         // this entry point.
-        if let Some(ref db_path) = config.path {
+        if config.path.is_some() {
             // Persistent: delegate straight to the substrate open path.
             // (2026-08-31) ReadOnly → ouverture en VERROU PARTAGÉ : plusieurs
             // processus peuvent lire le même store simultanément (le contrat
             // de `Config::read_only`, qui promettait « shared file lock » mais
-            // ouvrait en exclusif). `open_substrate_read_only` pose le
+            // ouvrait en exclusif). `OuvertureSubstrat::LectureSeule` pose le
             // `LOCK_SH` côté substrate.
             let is_read_only = config.access_mode == crate::config::AccessMode::ReadOnly;
-            let db = if is_read_only {
-                Self::open_substrate_read_only(db_path)?
+            let mode = if is_read_only {
+                OuvertureSubstrat::LectureSeule
             } else {
-                Self::open_substrate_inner(db_path, OuvertureSubstrat::OuCreer, observe)?
+                OuvertureSubstrat::OuCreer
             };
+            let ecrivain = obrain_substrate::writer_id::EcrivainOuverture::Implicite;
+            let db = Self::ouvrir_le_substrat(config, mode, observe, ecrivain)?;
             // (2026-08-31) FIX READ-ONLY PERDU SUR LE CHEMIN SUBSTRATE.
             //
-            // `open_substrate` → `with_substrate_store` construit la Config
-            // elle-même (`Config::persistent`) et pose `read_only: false` —
+            // `with_substrate_store` construisait la Config
+            // elle-même (`Config::persistent`) et posait `read_only: false` —
             // le mode ReadOnly de `Config::read_only` était silencieusement
             // droppé. Conséquence mesurée au bench : le close d'une session
             // read-only déclenchait quand même le `flush()` substrate complet
@@ -1782,6 +1766,8 @@ impl ObrainDB {
             substrate_vector_indexes: Arc::new(parking_lot::RwLock::new(
                 std::collections::HashMap::new(),
             )),
+            #[cfg(feature = "vector-index")]
+            constructions_vectorielles: Arc::default(),
             index_texte_charges: std::sync::atomic::AtomicUsize::new(0),
             index_texte_persistes: std::sync::atomic::AtomicUsize::new(0),
             index_vectoriel_charges: std::sync::atomic::AtomicUsize::new(0),
@@ -1808,6 +1794,8 @@ impl ObrainDB {
             substrate_text_indexes: Arc::new(parking_lot::RwLock::new(
                 std::collections::HashMap::new(),
             )),
+            #[cfg(feature = "text-index")]
+            constructions_texte: Arc::default(),
             substrate_spatial_indexes: Arc::new(
                 crate::database::spatial_procedure::RegistreSpatial::nouveau(),
             ),
@@ -1832,29 +1820,38 @@ impl ObrainDB {
         };
         // (T5) Meme observateur d'index vectoriels que le chemin fichier : une base en
         // memoire doit entretenir ses index pour TOUT chemin d'ecriture (GQL compris).
-        #[cfg(feature = "vector-index")]
-        if let Some(ref typed) = db.substrate_store {
-            typed.add_mutation_observer(Arc::new(
-                crate::database::vector_index_persist::ObservateurIndexVectoriel {
-                    registre: Arc::clone(&db.substrate_vector_indexes),
-                    compteur: Arc::clone(&db.ecritures_vectorielles_vues),
-                    store: Arc::downgrade(typed),
-                },
-            ));
-        }
-        // Index SPATIAUX : même raison, et INCONDITIONNEL — le spatial n'a
-        // aucune feature à demander. Sans cette ligne, une base en mémoire (le
-        // cas de tous les tests et de l'atelier) n'entretiendrait pas ses
-        // index : mesuré, une écriture après `CREATE INDEX` restait invisible.
-        if let Some(ref typed) = db.substrate_store {
-            typed.add_mutation_observer(Arc::new(
-                crate::database::spatial_procedure::ObservateurIndexSpatial::nouveau(
-                    Arc::clone(&db.substrate_spatial_indexes),
-                    typed,
-                ),
-            ));
+        if let Some(typed) = db.substrate_store.clone() {
+            db.suivre_les_ecritures(&typed);
         }
         Ok(db)
+    }
+
+    /// Les index en mémoire suivent les écritures : le store les prévient à ses points uniques,
+    /// donc toutes les entrées comptent, API directe et requêtes. Une base en mémoire et une base
+    /// sur disque s'ouvrent par deux chemins ; un index branché sur un seul ne suivait que là.
+    fn suivre_les_ecritures(&self, store: &Arc<obrain_substrate::SubstrateStore>) {
+        #[cfg(feature = "vector-index")]
+        store.add_mutation_observer(Arc::new(
+            crate::database::vector_index_persist::ObservateurIndexVectoriel {
+                registre: Arc::clone(&self.substrate_vector_indexes),
+                constructions: Arc::clone(&self.constructions_vectorielles),
+                compteur: Arc::clone(&self.ecritures_vectorielles_vues),
+                store: Arc::downgrade(store),
+            },
+        ));
+        #[cfg(feature = "text-index")]
+        store.add_mutation_observer(Arc::new(text_index_vivant::ObservateurIndexTexte {
+            registre: Arc::clone(&self.substrate_text_indexes),
+            constructions: Arc::clone(&self.constructions_texte),
+            store: Arc::downgrade(store),
+        }));
+        // Le spatial n'a aucune feature à demander.
+        store.add_mutation_observer(Arc::new(
+            crate::database::spatial_procedure::ObservateurIndexSpatial::nouveau(
+                Arc::clone(&self.substrate_spatial_indexes),
+                store,
+            ),
+        ));
     }
 
     /// Creates a database backed by a custom [`GraphStoreMut`] implementation.
@@ -1937,6 +1934,8 @@ impl ObrainDB {
             substrate_vector_indexes: Arc::new(parking_lot::RwLock::new(
                 std::collections::HashMap::new(),
             )),
+            #[cfg(feature = "vector-index")]
+            constructions_vectorielles: Arc::default(),
             index_texte_charges: std::sync::atomic::AtomicUsize::new(0),
             index_texte_persistes: std::sync::atomic::AtomicUsize::new(0),
             index_vectoriel_charges: std::sync::atomic::AtomicUsize::new(0),
@@ -1963,6 +1962,8 @@ impl ObrainDB {
             substrate_text_indexes: Arc::new(parking_lot::RwLock::new(
                 std::collections::HashMap::new(),
             )),
+            #[cfg(feature = "text-index")]
+            constructions_texte: Arc::default(),
             substrate_spatial_indexes: Arc::new(
                 crate::database::spatial_procedure::RegistreSpatial::nouveau(),
             ),

@@ -45,7 +45,7 @@
 //! ```
 //!
 //! Every node claims to have an embedding. Until the read path filters
-//! all-zero slots the way `VecColumnRegistry::read_nonzero` already does,
+//! all-zero slots the way `VecColumnRegistry::read_present` already does,
 //! this conversion changes query semantics and must not be run on a base
 //! anything reads from.
 //!

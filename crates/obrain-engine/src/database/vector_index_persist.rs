@@ -31,8 +31,8 @@
 //!   (`nb_ecritures_vectorielles_noeuds`, incrémenté à chaque écriture routée
 //!   vers une colonne) est égal au compteur miroir du moteur
 //!   (`ecritures_vectorielles_vues`, incrémenté par chaque chemin d'API qui
-//!   entretient les index). Une écriture qui contourne le moteur (GQL `SET`,
-//!   défaut connu T5) rend les compteurs inégaux ⇒ les zones sont SUPPRIMÉES
+//!   entretient les index). Une écriture qui échappe à l'observateur
+//!   rend les compteurs inégaux ⇒ les zones sont SUPPRIMÉES
 //!   et la réouverture reconstruit — le comportement d'avant, jamais un index
 //!   périmé ;
 //! * base en écriture PARTAGÉE : un pair a pu écrire sans que ce processus le
@@ -45,9 +45,22 @@
 use std::sync::Arc;
 
 #[cfg(feature = "vector-index")]
+use obrain_common::types::{EdgeId, NodeId, PropertyKey, Value};
+#[cfg(feature = "vector-index")]
 use obrain_substrate::retrieval::EmpreinteStore;
 #[cfg(feature = "vector-index")]
 use obrain_substrate::{SubstrateTieredIndex, VectorIndex as _};
+
+#[cfg(feature = "vector-index")]
+use super::constructions::Constructions;
+
+/// Ce que le store était quand un index l'a lu. Voir [`super::ObrainDB::date_du_store`].
+#[cfg(feature = "vector-index")]
+#[derive(Clone, Copy)]
+pub(super) struct DateDuStore {
+    empreinte: EmpreinteStore,
+    temoin: u64,
+}
 
 impl super::ObrainDB {
     /// Porte le WAL au disque avant d'y écrire un index daté de sa fin. Une coupure de courant
@@ -83,8 +96,18 @@ impl super::ObrainDB {
         })
     }
 
-    /// Persiste un index dans ses zones nommées, estampillé de l'empreinte
-    /// courante. Sans effet sur une base en mémoire (rien de durable à
+    /// L'état du store, à prendre AVANT de lire ce qu'on y range : une écriture survenue entre
+    /// les deux fait refuser l'index à la réouverture, au lieu de le faire croire à jour.
+    #[cfg(feature = "vector-index")]
+    pub(super) fn date_du_store(&self) -> DateDuStore {
+        DateDuStore {
+            empreinte: self.empreinte_store_vectorielle(),
+            temoin: self.temoin_du_wal(),
+        }
+    }
+
+    /// Persiste un index dans ses zones nommées, estampillé de la date de ce
+    /// qu'il contient. Sans effet sur une base en mémoire (rien de durable à
     /// écrire). Un échec est journalisé : l'index sera reconstruit à la
     /// prochaine ouverture, jamais lu faux.
     #[cfg(feature = "vector-index")]
@@ -93,6 +116,7 @@ impl super::ObrainDB {
         label: &str,
         property: &str,
         index: &SubstrateTieredIndex,
+        date: DateDuStore,
     ) {
         let Some(ref sub) = self.substrate_store else {
             return;
@@ -101,13 +125,12 @@ impl super::ObrainDB {
             return; // base en mémoire : rien à persister, et c'est honnête
         }
         self.journal_sur_le_disque();
-        let empreinte = self.empreinte_store_vectorielle();
         let cle = crate::database::cle_index::cle_index(label, property);
-        match sub.avec_substrate(|s| index.persister_nomme(s, label, property, empreinte)) {
+        match sub.avec_substrate(|s| index.persister_nomme(s, label, property, date.empreinte)) {
             Ok(()) => {
                 self.index_vectoriel_empreintes
                     .write()
-                    .insert(cle, self.temoin_du_wal());
+                    .insert(cle, date.temoin);
                 self.index_vectoriel_persistes
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -220,7 +243,7 @@ impl super::ObrainDB {
                 ecritures_store == ecritures_vues
             };
             if a_tout_vu {
-                self.persister_index_vectoriel(label, property, &idx);
+                self.persister_index_vectoriel(label, property, &idx, self.date_du_store());
             } else {
                 tracing::info!(
                     label,
@@ -270,13 +293,14 @@ impl super::ObrainDB {
 /// ── L'OBSERVATEUR D'INDEX VECTORIELS (T5) ───────────────────────────────────
 ///
 /// Installé sur le store à l'ouverture (`add_mutation_observer`). Le store le
-/// prévient depuis ses points UNIQUES d'écriture (`set_node_property` pour un
-/// `Value::Vector`, `delete_node`, `remove_node_property`), donc TOUS les
-/// chemins — API Rust, GQL `SET` / `CREATE` / `MERGE` — entretiennent les index,
-/// sans crochet dans les opérateurs.
+/// prévient depuis ses points UNIQUES d'écriture, donc TOUS les chemins — API Rust, GQL `SET` /
+/// `CREATE` / `MERGE` — entretiennent les index, sans crochet dans les opérateurs.
 ///
 /// Il ne détient qu'un `Weak` du store (le store le détient déjà : un `Arc`
 /// ferait un cycle) et partage le registre et le compteur du moteur.
+///
+/// Vecteur ou autre valeur, étiquette posée ou retirée, nœud supprimé ou rendu par une
+/// annulation : l'état du nœud se relit, et l'index s'y conforme (obrain#697).
 ///
 /// Le compteur `ecritures_vectorielles_vues` s'incrémente ICI, à chaque
 /// écriture vue : il égale donc le compteur du store par construction, et la
@@ -284,86 +308,108 @@ impl super::ObrainDB {
 /// réellement manqué une écriture.
 #[cfg(feature = "vector-index")]
 pub(super) struct ObservateurIndexVectoriel {
-    pub(super) registre: Arc<
-        parking_lot::RwLock<std::collections::HashMap<String, (usize, Arc<SubstrateTieredIndex>)>>,
-    >,
+    pub(super) registre: Arc<RegistreVectoriel>,
+    pub(super) constructions: Arc<Constructions>,
     pub(super) compteur: Arc<std::sync::atomic::AtomicU64>,
     pub(super) store: std::sync::Weak<obrain_substrate::SubstrateStore>,
 }
 
+/// Les index vectoriels d'une base, par `étiquette:propriété`, avec leur dimension native.
 #[cfg(feature = "vector-index")]
-impl obrain_substrate::StoreMutationObserver for ObservateurIndexVectoriel {
-    fn node_created(&self, _id: obrain_common::types::NodeId, _epoch: u64) {}
+pub(super) type RegistreVectoriel =
+    parking_lot::RwLock<std::collections::HashMap<String, (usize, Arc<SubstrateTieredIndex>)>>;
 
-    fn edge_created(
-        &self,
-        _id: obrain_common::types::EdgeId,
-        _src: obrain_common::types::NodeId,
-        _dst: obrain_common::types::NodeId,
-        _epoch: u64,
-    ) {
+/// Met l'entrée de `id` au niveau du store : porte-t-il l'étiquette, et un vecteur de la bonne
+/// dimension ? Une base peut porter plusieurs modèles sur la même propriété : un embedding d'une
+/// autre largeur est ignoré.
+#[cfg(feature = "vector-index")]
+pub(super) fn relire(
+    constructions: &Constructions,
+    store: &obrain_substrate::SubstrateStore,
+    (dimension, index): (usize, &SubstrateTieredIndex),
+    id: NodeId,
+    (label, propriete): (&str, &str),
+) {
+    use obrain_core::graph::traits::GraphStore as _;
+    let _entree = constructions.entree(id);
+    let porte = store.node_has_label(id, label).unwrap_or(false);
+    let valeur = porte.then(|| store.get_node_property(id, &PropertyKey::new(propriete)));
+    match valeur.flatten() {
+        Some(Value::Vector(v)) if v.len() == dimension => index.insert(id.0 as u32, &v),
+        _ => index.delete(id.0 as u32),
     }
+}
 
-    fn vector_written(&self, id: obrain_common::types::NodeId, key: &str, vector: &[f32]) {
-        self.compteur
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        let Some(store) = self.store.upgrade() else {
-            return;
-        };
-        // Copie des entrées concernées : l'insertion se fait HORS du verrou du
-        // registre.
-        let concernes: Vec<(String, usize, Arc<SubstrateTieredIndex>)> = self
-            .registre
-            .read()
-            .iter()
-            .filter(|(cle, _)| super::cle_index::porte_sur(cle, key))
-            .map(|(cle, (dim, idx))| (cle.clone(), *dim, Arc::clone(idx)))
-            .collect();
+#[cfg(feature = "vector-index")]
+impl ObservateurIndexVectoriel {
+    /// `id` a pu changer pour les index dont la clé répond à `concerne`.
+    fn rafraichir(&self, id: NodeId, concerne: impl Fn(&str) -> bool) {
+        // Un index qui se bâtit retient `id` d'abord : prêt entre-temps, il est au registre.
+        self.constructions.retenir(id, &concerne);
+        let concernes: Vec<(String, (usize, Arc<SubstrateTieredIndex>))> =
+            (self.registre.read().iter())
+                .filter(|(cle, _)| concerne(cle))
+                .map(|(cle, index)| (cle.clone(), index.clone()))
+                .collect();
         if concernes.is_empty() {
             return;
         }
-        use obrain_core::graph::traits::GraphStore as _;
-        let Some(noeud) = store.get_node(id) else {
+        let Some(store) = self.store.upgrade() else {
             return;
         };
-        for (cle, dim_native, idx) in concernes {
-            let Some((label, _)) = super::cle_index::lire_cle(&cle) else {
-                continue;
-            };
-            // Un embedding d'une autre largeur est ignoré — jamais fatal : une
-            // base peut porter plusieurs modèles sur la même propriété.
-            if dim_native == vector.len()
-                && noeud.labels.iter().any(|l| l.as_str() == label.as_ref())
-            {
-                idx.insert(id.0 as u32, vector);
+        for (cle, (dimension, index)) in concernes {
+            if let Some((label, propriete)) = super::cle_index::lire_cle(&cle) {
+                let dedans = (dimension, &*index);
+                relire(&self.constructions, &store, dedans, id, (&label, propriete));
             }
         }
     }
 
-    fn node_deleted(&self, id: obrain_common::types::NodeId) {
-        // `delete` est sans effet si le nœud n'est pas indexé : pas besoin des
-        // labels (déjà tombstonés ici).
-        let indexes: Vec<Arc<SubstrateTieredIndex>> = self
-            .registre
-            .read()
-            .values()
-            .map(|(_, idx)| Arc::clone(idx))
-            .collect();
-        for idx in indexes {
-            idx.delete(id.0 as u32);
-        }
+    /// Le store compte ce qui passe par ses colonnes de vecteurs ; un compte égal ici dit, à la
+    /// fermeture, que les index ont tout vu.
+    fn compter(&self) {
+        self.compteur
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+#[cfg(feature = "vector-index")]
+impl obrain_substrate::StoreMutationObserver for ObservateurIndexVectoriel {
+    fn node_created(&self, _id: NodeId, _epoch: u64) {}
+
+    fn edge_created(&self, _id: EdgeId, _src: NodeId, _dst: NodeId, _epoch: u64) {}
+
+    /// `node_property_set` suit : c'est lui qui met l'index à jour.
+    fn vector_written(&self, _id: NodeId, _key: &str, _vector: &[f32]) {
+        self.compter();
     }
 
-    fn node_property_removed(&self, id: obrain_common::types::NodeId, key: &str) {
-        let indexes: Vec<Arc<SubstrateTieredIndex>> = self
-            .registre
-            .read()
-            .iter()
-            .filter(|(cle, _)| super::cle_index::porte_sur(cle, key))
-            .map(|(_, (_, idx))| Arc::clone(idx))
-            .collect();
-        for idx in indexes {
-            idx.delete(id.0 as u32);
-        }
+    fn vector_erased(&self, _id: NodeId, _key: &str) {
+        self.compter();
+    }
+
+    fn node_property_set(&self, id: NodeId, key: &str) {
+        self.rafraichir(id, |cle| super::cle_index::porte_sur(cle, key));
+    }
+
+    fn node_property_removed(&self, id: NodeId, key: &str) {
+        self.rafraichir(id, |cle| super::cle_index::porte_sur(cle, key));
+    }
+
+    fn node_deleted(&self, id: NodeId) {
+        self.rafraichir(id, |_| true);
+    }
+
+    fn node_revived(&self, id: NodeId) {
+        self.rafraichir(id, |_| true);
+    }
+
+    fn node_label_added(&self, id: NodeId, label: &str) {
+        let prefixe = super::cle_index::cle_index(label, "");
+        self.rafraichir(id, |cle| cle.starts_with(&prefixe));
+    }
+
+    fn node_label_removed(&self, id: NodeId, label: &str) {
+        self.node_label_added(id, label);
     }
 }
