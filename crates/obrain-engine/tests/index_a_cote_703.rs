@@ -95,3 +95,130 @@ fn fermer_pendant_la_construction() {
     let db = ObrainDB::open(&chemin).unwrap();
     assert_eq!(chercher(&db, 5), [[Value::Int64(5)]]);
 }
+
+/// Des nœuds nommés, assez pour que l'index de `CONTAINS` se bâtisse à côté.
+fn noms(db: &ObrainDB) {
+    db.session()
+        .execute_cypher(&format!(
+            "UNWIND range(1, {NOEUDS}) AS i CREATE (:Fiche {{rang: i, nom: 'fiche-' + toString(100000 + i)}})"
+        ))
+        .unwrap();
+}
+
+/// Les rangs des fiches dont le nom contient `texte`, et le nombre de nœuds balayés pour cela.
+fn contient(db: &ObrainDB, texte: &str) -> (Vec<i64>, u64) {
+    use obrain_core::execution::operators::noeuds_balayes;
+    let avant = noeuds_balayes();
+    let requete =
+        format!("MATCH (f:Fiche) WHERE f.nom CONTAINS '{texte}' RETURN f.rang ORDER BY f.rang");
+    let r = db.session().execute_cypher(&requete).unwrap();
+    let rangs = r.rows.iter().map(|l| l[0].as_int64().unwrap()).collect();
+    (rangs, noeuds_balayes() - avant)
+}
+
+/// Cherche jusqu'à ce que l'index de `CONTAINS` soit bâti, en vérifiant chaque réponse.
+fn attendre_contains(db: &ObrainDB) {
+    for rang in 1..RENOMMEES {
+        assert_eq!(contient(db, &format!("-{}", 100_000 + rang)).0, [rang]);
+        if db.attendre_preparation_index() {
+            return;
+        }
+    }
+    panic!("aucun index réclamé");
+}
+
+#[test]
+fn contains_ne_batit_pas_son_index_dans_la_requete() {
+    let dossier = tempfile::tempdir().unwrap();
+    let chemin = dossier.path().join("base");
+    let db = ObrainDB::open(&chemin).unwrap();
+    noms(&db);
+    // Le fichier de l'index ne sert plus après la troncature du WAL où il commence : qu'elle ait
+    // lieu ici, et pas à la fermeture.
+    db.substrate_handle().unwrap().checkpoint().unwrap();
+    assert!(contient(&db, "-100007").1 >= NOEUDS as u64, "elle balaie");
+    attendre_contains(&db);
+    assert_eq!(
+        contient(&db, "-100007"),
+        (vec![7], 0),
+        "elle ne balaie plus"
+    );
+    db.close().unwrap();
+    drop(db);
+
+    // Gardé sur disque : le processus suivant n'a rien à bâtir. Il suit ses écritures.
+    let db = ObrainDB::open(&chemin).unwrap();
+    assert_eq!(contient(&db, "-100008"), (vec![8], 0));
+    assert!(!db.attendre_preparation_index());
+    let jouer = |requete: &str| db.session().execute_cypher(requete).unwrap();
+    jouer("MATCH (f:Fiche {rang: 7}) SET f.nom = 'autre-nom'");
+    jouer("CREATE (:Fiche {rang: 0, nom: 'encore-autre-nom'})");
+    assert_eq!(contient(&db, "-100007"), (vec![], 0));
+    assert_eq!(contient(&db, "autre-nom"), (vec![0, 7], 0));
+}
+
+const DOSSIER: &str = "OBRAIN_TEST_INDEX_A_COTE";
+/// Le premier rang que l'autre processus renomme.
+const RENOMMEES: i64 = 200;
+
+/// Un autre processus renomme des fiches, l'une après l'autre, avant, pendant et après la
+/// construction de l'index : aucune ne manque, ni sous son nom neuf, ni sous l'ancien.
+#[test]
+fn contains_n_oublie_rien_de_ce_qu_un_autre_processus_ecrit() {
+    if let Ok(chemin) = std::env::var(DOSSIER) {
+        let chemin = std::path::PathBuf::from(chemin);
+        let db = ObrainDB::open_shared_write(chemin.join("base")).unwrap();
+        let mut renommees = 0;
+        while !chemin.join("assez").exists() && renommees < 20_000 {
+            let rang = RENOMMEES + renommees;
+            db.session()
+                .execute_cypher(&format!(
+                    "MATCH (f:Fiche {{rang: {rang}}}) SET f.nom = 'neuf-{renommees:05}.'"
+                ))
+                .unwrap();
+            renommees += 1;
+            std::fs::write(chemin.join("commence"), "").unwrap();
+        }
+        db.close().unwrap();
+        std::fs::write(chemin.join("renommees"), renommees.to_string()).unwrap();
+        return;
+    }
+    for lecture_seule in [true, false] {
+        let dossier = tempfile::tempdir().unwrap();
+        let chemin = dossier.path().join("base");
+        {
+            let db = ObrainDB::open(&chemin).unwrap();
+            noms(&db);
+            db.close().unwrap();
+        }
+        let db = if lecture_seule {
+            ObrainDB::open_read_only(&chemin).unwrap()
+        } else {
+            ObrainDB::open_shared_write(&chemin).unwrap()
+        };
+        let mut autre = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "contains_n_oublie_rien_de_ce_qu_un_autre_processus_ecrit",
+            ])
+            .env(DOSSIER, dossier.path())
+            .spawn()
+            .unwrap();
+        while !dossier.path().join("commence").exists() {
+            assert!(autre.try_wait().unwrap().is_none(), "l'autre est tombé");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        attendre_contains(&db);
+        std::fs::write(dossier.path().join("assez"), "").unwrap();
+        assert!(autre.wait().unwrap().success());
+        let renommees = std::fs::read_to_string(dossier.path().join("renommees")).unwrap();
+        let renommees: i64 = renommees.parse().unwrap();
+        for i in 0..renommees {
+            let cas = format!("lecture seule {lecture_seule}, écriture {i} sur {renommees}");
+            let (rang, neuf) = (RENOMMEES + i, format!("neuf-{i:05}."));
+            assert_eq!(contient(&db, &neuf), (vec![rang], 0), "{cas}");
+            let ancien = format!("-{}", 100_000 + rang);
+            assert_eq!(contient(&db, &ancien), (vec![], 0), "{cas}");
+        }
+    }
+}
