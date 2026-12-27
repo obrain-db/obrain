@@ -1,5 +1,6 @@
 //! Filter operator for applying predicates.
 
+use super::retenues::{Retenues, legere};
 use super::{Operator, OperatorResult};
 use crate::execution::{ChunkZoneHints, DataChunk, SelectionVector};
 use crate::graph::Direction;
@@ -10,6 +11,7 @@ use crate::index::geo::{nombre_f64, point_lon_lat};
 use obrain_common::types::{
     EdgeId, EpochId, HashableValue, NodeId, PropertyKey, TransactionId, Value, value_cmp,
 };
+use obrain_common::utils::hash::FxHashMap;
 #[cfg(feature = "regex")]
 use regex::Regex;
 #[cfg(all(feature = "regex-lite", not(feature = "regex")))]
@@ -361,6 +363,8 @@ struct ProprietePreExtraite {
     cle: PropertyKey,
     /// Une case par ligne du chunk : (identifiant prouvant la validité, valeur).
     lignes: Vec<(NodeId, Option<Value>)>,
+    /// Ce que les lots précédents ont lu, quand la requête n'écrit pas.
+    retenues: Retenues<NodeId, Option<Value>>,
 }
 
 /// Réponse de la pré-extraction pour une (ligne, variable, propriété).
@@ -1033,7 +1037,7 @@ pub struct ExpressionPredicate {
     /// The expression to evaluate.
     expression: FilterExpression,
     /// Map from variable name to column index.
-    variable_columns: HashMap<String, usize>,
+    variable_columns: FxHashMap<String, usize>,
     /// The graph store for property lookups.
     store: Arc<dyn GraphStore>,
     /// Transaction ID for MVCC-aware lookups.
@@ -1067,6 +1071,12 @@ pub struct ExpressionPredicate {
     /// couvertes par un verdict texte (voir [`compte_occurrences`]). Sert à ne
     /// PAS matérialiser une propriété que les verdicts suffisent à trancher.
     occurrences: Vec<(String, String, usize, usize)>,
+    /// La requête n'écrit pas : ce qui a été lu d'une entité vaut pour les lignes suivantes.
+    read_only: bool,
+    /// Les propriétés lues sur les éléments d'une liste (`[n IN nodes(p) | n.nom]`), par nom.
+    elements: std::sync::Mutex<Vec<(String, Retenues<NodeId, Option<Value>>)>>,
+    /// Le type des relations lues sur les éléments d'une liste (`[r IN relationships(p) | type(r)]`).
+    types: std::sync::Mutex<Retenues<obrain_common::types::EdgeId, Option<Value>>>,
 }
 
 /// A lazily-computed, cloneable value.
@@ -1385,6 +1395,7 @@ impl ExpressionPredicate {
                 variable,
                 propriete,
                 lignes: Vec::new(),
+                retenues: Retenues::default(),
             })
             .collect();
         let verdicts_texte = predicats
@@ -1404,7 +1415,7 @@ impl ExpressionPredicate {
         trace_filtre::ACTIVE.store(reglages::trace(), std::sync::atomic::Ordering::Relaxed);
         Self {
             expression,
-            variable_columns,
+            variable_columns: variable_columns.into_iter().collect(),
             store,
             transaction_id: None,
             viewing_epoch: None,
@@ -1413,6 +1424,9 @@ impl ExpressionPredicate {
             props_chunk: std::sync::Mutex::new(props_chunk),
             verdicts_texte: std::sync::Mutex::new(verdicts_texte),
             occurrences,
+            read_only: false,
+            elements: std::sync::Mutex::default(),
+            types: std::sync::Mutex::default(),
         }
     }
 
@@ -1517,10 +1531,15 @@ impl ExpressionPredicate {
                 continue;
             }
             let t_lot = web_time::Instant::now();
-            let valeurs = self.store.get_node_property_batch(&ids, &entree.cle);
+            let lues = if self.read_only {
+                self.lire_les_nouveaux(&ids, entree)
+            } else {
+                let valeurs = self.store.get_node_property_batch(&ids, &entree.cle);
+                ids.iter().copied().zip(valeurs).collect()
+            };
             let ms_lot = t_lot.elapsed().as_secs_f64() * 1000.0;
             if trace {
-                let presents = valeurs.iter().filter(|v| v.is_some()).count();
+                let presents = lues.iter().filter(|(_, v)| v.is_some()).count();
                 eprintln!(
                     "[filtre] {}.{} : {} lignes, {} valeurs présentes, lot {:.2} ms ({:.0} ns/ligne)",
                     entree.variable,
@@ -1531,7 +1550,7 @@ impl ExpressionPredicate {
                     ms_lot * 1e6 / ids.len() as f64
                 );
             }
-            entree.lignes = ids.into_iter().zip(valeurs).collect();
+            entree.lignes = lues;
         }
         if trace {
             eprintln!(
@@ -1545,6 +1564,34 @@ impl ExpressionPredicate {
             );
             trace_filtre::remise_a_zero();
         }
+    }
+
+    /// Un lot où seuls se lisent les nœuds que les lots précédents n'ont pas lus.
+    fn lire_les_nouveaux(
+        &self,
+        ids: &[NodeId],
+        entree: &mut ProprietePreExtraite,
+    ) -> Vec<(NodeId, Option<Value>)> {
+        let mut lues: Vec<(NodeId, Option<Value>)> = Vec::with_capacity(ids.len());
+        let (mut rangs, mut nouveaux) = (Vec::new(), Vec::new());
+        for (rang, id) in ids.iter().enumerate() {
+            let deja = entree.retenues.deja_lu(*id);
+            if deja.is_none() {
+                rangs.push(rang);
+                nouveaux.push(*id);
+            }
+            lues.push((*id, deja.flatten()));
+        }
+        if !nouveaux.is_empty() {
+            let valeurs = (self.store).get_node_property_batch(&nouveaux, &entree.cle);
+            for (rang, valeur) in rangs.into_iter().zip(valeurs) {
+                if legere(&valeur) {
+                    entree.retenues.retenir(ids[rang], valeur.clone());
+                }
+                lues[rang].1 = valeur;
+            }
+        }
+        lues
     }
 
     /// La propriété est-elle ENTIÈREMENT couverte par des verdicts ACTIFS ?
@@ -1807,6 +1854,12 @@ impl ExpressionPredicate {
         self
     }
 
+    /// La requête n'écrit pas : l'évaluateur garde d'une ligne à l'autre ce qu'il lit.
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
     /// Sets the session context for introspection functions.
     pub fn with_session_context(mut self, context: SessionContext) -> Self {
         self.session_context = context;
@@ -1876,6 +1929,22 @@ impl ExpressionPredicate {
     /// ont, par contrat, la sémantique EXACTE de `get_node_*` + `get_property`
     /// (visibilité d'époque et de transaction comprises).
     fn propriete_de_noeud(&self, id: NodeId, propriete: &str) -> Option<Value> {
+        if !self.read_only {
+            return self.lire_propriete_de_noeud(id, propriete);
+        }
+        let mut elements = self.elements.lock().unwrap_or_else(|e| e.into_inner());
+        let rang = match elements.iter().position(|(nom, _)| nom == propriete) {
+            Some(rang) => rang,
+            None => {
+                elements.push((propriete.to_string(), Retenues::default()));
+                elements.len() - 1
+            }
+        };
+        let lire = || self.lire_propriete_de_noeud(id, propriete);
+        elements[rang].1.obtenir(id, lire, legere)
+    }
+
+    fn lire_propriete_de_noeud(&self, id: NodeId, propriete: &str) -> Option<Value> {
         let cle = obrain_common::types::PropertyKey::new(propriete);
         if let (Some(ep), Some(tx)) = (self.viewing_epoch, self.transaction_id) {
             self.store.get_node_property_versioned(id, &cle, ep, tx)
@@ -1917,9 +1986,9 @@ impl ExpressionPredicate {
                     .cloned()
                     .unwrap_or(Value::Null),
             ),
-            ("type", Value::Int64(i)) => self
-                .resolve_edge(obrain_common::types::EdgeId(*i as u64))
-                .map(|e| Value::String(e.edge_type.clone())),
+            ("type", Value::Int64(i)) => {
+                self.type_de_relation(obrain_common::types::EdgeId(*i as u64))
+            }
             _ => None,
         }
     }
@@ -1962,6 +2031,16 @@ impl ExpressionPredicate {
         }
     }
 
+    /// Le type d'une relation, `None` si elle n'est pas visible.
+    fn type_de_relation(&self, id: obrain_common::types::EdgeId) -> Option<Value> {
+        let lire = || self.resolve_edge(id).map(|r| Value::String(r.edge_type));
+        if !self.read_only {
+            return lire();
+        }
+        let mut types = self.types.lock().unwrap_or_else(|e| e.into_inner());
+        types.obtenir(id, lire, |_| true)
+    }
+
     /// Type d'une arête désignée par son identifiant.
     fn type_d_un_identifiant(&self, id: i64, genre: GenreElement) -> Option<Value> {
         if genre == GenreElement::Noeud {
@@ -1969,8 +2048,8 @@ impl ExpressionPredicate {
                 "type() attend une relation : l'identifiant {id} désigne un nœud"
             ));
         }
-        match self.resolve_edge(obrain_common::types::EdgeId(id as u64)) {
-            Some(arete) => Some(Value::String(arete.edge_type.clone())),
+        match self.type_de_relation(obrain_common::types::EdgeId(id as u64)) {
+            Some(nom) => Some(nom),
             None => self.signale_erreur(format!(
                 "type() attend une relation : l'identifiant {id} n'en désigne aucune"
             )),
