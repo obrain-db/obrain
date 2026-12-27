@@ -93,7 +93,8 @@ const BLOB_TAG_BINCODE: u8 = 3;
 ///
 /// `Value::Vector` is intentionally NOT handled here — vectors live in
 /// the dense `vec_columns` zones (fixed `dim × dtype`), not in the
-/// variable-length blob arena.
+/// variable-length blob arena. Only a vector that its column cannot hold
+/// (another dimension) goes there, through [`encode_en_bincode`].
 pub(crate) fn encode_blob_payload(value: &Value) -> Option<Vec<u8>> {
     match value {
         Value::String(s) => {
@@ -172,18 +173,20 @@ pub(crate) fn encode_blob_payload(value: &Value) -> Option<Vec<u8>> {
         // ni 4 076 o. Les faire passer par cet encodage coûterait une
         // allocation par écriture pour un test toujours faux.
         Value::List(_) | Value::Map(_) | Value::Path { .. } => {
-            let encoded = bincode::serde::encode_to_vec(value, bincode::config::standard()).ok()?;
-            if encoded.len() > BLOB_COLUMN_THRESHOLD_BYTES {
-                let mut out = Vec::with_capacity(1 + encoded.len());
-                out.push(BLOB_TAG_BINCODE);
-                out.extend_from_slice(&encoded);
-                Some(out)
-            } else {
-                None
-            }
+            encode_en_bincode(value).filter(|out| out.len() > 1 + BLOB_COLUMN_THRESHOLD_BYTES)
         }
         _ => None,
     }
+}
+
+/// `value` en bincode derrière son étiquette, quelle que soit sa taille : ce que la colonne
+/// blob porte des valeurs sans encodage propre.
+pub(crate) fn encode_en_bincode(value: &Value) -> Option<Vec<u8>> {
+    let encoded = bincode::serde::encode_to_vec(value, bincode::config::standard()).ok()?;
+    let mut out = Vec::with_capacity(1 + encoded.len());
+    out.push(BLOB_TAG_BINCODE);
+    out.extend_from_slice(&encoded);
+    Some(out)
 }
 
 /// Rebuild a [`Value`] from a tagged blob payload. `None` on an unknown

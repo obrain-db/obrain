@@ -48,7 +48,9 @@
 //! replaces. Tightening crash-safety (per-write WAL) is a T17
 //! concern, not T16.7.
 
+use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use dashmap::DashMap;
 use obrain_common::types::PropertyKey;
@@ -57,6 +59,34 @@ use parking_lot::RwLock;
 use crate::error::{SubstrateError, SubstrateResult};
 use crate::file::SubstrateFile;
 use crate::vec_column::{EntityKind, VecColSpec, VecColumnWriter, VecDType};
+
+/// Rien n'a été écrit ici, ou ce qui l'était a été retiré : tous les bits sont nuls.
+///
+/// Une colonne est dense : écrire l'emplacement N réserve à zéro ceux qui le précèdent. Un
+/// vecteur écrit tout à zéro s'en distingue par [`a_ecrire`].
+fn est_absent(donnees: &[f32]) -> bool {
+    (donnees.chunks(64)).all(|c| c.iter().fold(0, |bits, x| bits | x.to_bits()) == 0)
+}
+
+/// Le vecteur nul porté par une colonne : sa première composante y vaut `-0.0`.
+fn est_le_vecteur_nul(donnees: &[f32]) -> bool {
+    matches!(donnees, [un, suite @ ..]
+        if un.to_bits() == (-0.0f32).to_bits() && est_absent(suite))
+}
+
+/// Ce qu'une colonne porte pour `vecteur`. Un vecteur tout à zéro est une valeur, et y prend
+/// `-0.0` en tête : sans cela il se lirait comme un emplacement jamais écrit. Une version
+/// antérieure le lit absent, comme elle lisait déjà tout vecteur nul.
+pub(crate) fn a_ecrire(vecteur: &[f32]) -> Cow<'_, [f32]> {
+    if !est_absent(vecteur) {
+        return Cow::Borrowed(vecteur);
+    }
+    let mut porte = vecteur.to_vec();
+    if let Some(un) = porte.first_mut() {
+        *un = -0.0;
+    }
+    Cow::Owned(porte)
+}
 
 /// Routing table + open-writer cache for vector-typed properties.
 ///
@@ -87,6 +117,8 @@ pub(crate) struct VecColumnRegistry {
     /// per node. Columns are registered rarely (first write / open), so
     /// a copy-on-write `Arc<Vec<_>>` snapshot is the right trade.
     keys_by_kind: DashMap<EntityKind, Arc<Vec<PropertyKey>>>,
+    /// Une colonne existe. Sans elle, une écriture scalaire n'a rien à consulter ici.
+    une_colonne: AtomicBool,
 }
 
 impl VecColumnRegistry {
@@ -95,12 +127,14 @@ impl VecColumnRegistry {
             by_key: DashMap::new(),
             writers: DashMap::new(),
             keys_by_kind: DashMap::new(),
+            une_colonne: AtomicBool::new(false),
         }
     }
 
     /// Record `key` in the per-kind key snapshot (idempotent). Must be
     /// called wherever `by_key` gains an entry.
     fn note_key(&self, key: &PropertyKey, ek: EntityKind) {
+        self.une_colonne.store(true, Ordering::Release);
         let mut entry = self
             .keys_by_kind
             .entry(ek)
@@ -400,7 +434,7 @@ impl VecColumnRegistry {
     /// `Value::Vector` today (it is `Arc<[f32]>`).
     ///
     /// (obrain#196) Test-only: every store read path goes through
-    /// [`Self::read_nonzero`], because a dense slot that was grown past but
+    /// [`Self::read_present`], because a dense slot that was grown past but
     /// never written reads as zeros and must surface as an ABSENT property.
     #[cfg(test)]
     pub(crate) fn read(&self, key: &PropertyKey, ek: EntityKind, slot: u32) -> Option<Arc<[f32]>> {
@@ -413,44 +447,111 @@ impl VecColumnRegistry {
         Some(Arc::from(data))
     }
 
-    /// Like [`Self::read`] but applies the all-zero-sentinel presence
-    /// check on the mmap borrow, INSIDE the column lock, BEFORE the
-    /// heap copy (T2 get_node perf). Absent slots (grown past, never
-    /// written) cost a linear scan of `dim` floats but zero allocation
-    /// — on bulk hydration most registered columns are absent for any
-    /// given node, so this is the common case.
-    pub(crate) fn read_nonzero(
+    /// Le vecteur de `slot`, `None` s'il n'y en a pas.
+    ///
+    /// La présence se juge sur l'emprunt du mmap, sous le verrou de la colonne, avant toute
+    /// copie : à l'hydratation, la plupart des colonnes sont absentes d'un nœud donné, et ne
+    /// coûtent alors qu'un balayage.
+    pub(crate) fn read_present(
         &self,
         key: &PropertyKey,
         ek: EntityKind,
         slot: u32,
     ) -> Option<Arc<[f32]>> {
+        self.sur_l_emplacement(key, ek, slot, |donnees| {
+            if est_absent(donnees) {
+                None
+            } else if est_le_vecteur_nul(donnees) {
+                Some(Arc::from(vec![0.0; donnees.len()]))
+            } else {
+                Some(Arc::from(donnees))
+            }
+        })?
+    }
+
+    /// (obrain#196) `slot` est réservé dans la colonne de `(key, ek)`, sans vecteur : jamais
+    /// écrit, ou retiré.
+    pub(crate) fn slot_is_absent(&self, key: &PropertyKey, ek: EntityKind, slot: u32) -> bool {
+        (self.sur_l_emplacement(key, ek, slot, est_absent)).unwrap_or(false)
+    }
+
+    /// La dimension du vecteur que porte `slot`, `None` s'il n'en porte pas.
+    pub(crate) fn dimension_presente(
+        &self,
+        key: &PropertyKey,
+        ek: EntityKind,
+        slot: u32,
+    ) -> Option<usize> {
+        self.sur_l_emplacement(key, ek, slot, |d| (!est_absent(d)).then_some(d.len()))?
+    }
+
+    /// `slot` porte déjà `porte`, au bit près. Un emplacement que la colonne n'atteint pas
+    /// vaut un emplacement à zéro.
+    pub(crate) fn porte_deja(
+        &self,
+        key: &PropertyKey,
+        ek: EntityKind,
+        slot: u32,
+        porte: &[f32],
+    ) -> bool {
+        let memes_bits = |d: &[f32]| {
+            d.len() == porte.len() && (d.iter().zip(porte)).all(|(a, b)| a.to_bits() == b.to_bits())
+        };
+        self.sur_l_emplacement(key, ek, slot, memes_bits)
+            .unwrap_or_else(|| est_absent(porte))
+    }
+
+    /// Les emplacements qui portent exactement `vecteur`. Le verrou de la colonne est rendu
+    /// toutes les 4 096 lectures : un balayage ne retient pas les écrivains.
+    pub(crate) fn emplacements_egaux(
+        &self,
+        key: &PropertyKey,
+        ek: EntityKind,
+        vecteur: &[f32],
+    ) -> Vec<u32> {
+        let mut trouves = Vec::new();
+        let colonne = (self.spec_for(key, ek)).filter(|s| s.dim as usize == vecteur.len());
+        let Some(writer) = colonne.and_then(|spec| Some(self.writers.get(&spec)?.clone())) else {
+            return trouves;
+        };
+        let mut premier = 0;
+        loop {
+            let guard = writer.read();
+            let fin = guard.n_slots().min(premier + 4_096);
+            trouves.extend((premier..fin).filter(|slot| {
+                (guard.read_slot_f32(*slot)).is_some_and(|d| d == vecteur && !est_absent(d))
+            }));
+            if fin == guard.n_slots() {
+                return trouves;
+            }
+            premier = fin;
+        }
+    }
+
+    /// La colonne de `(key, ek)` peut recevoir un vecteur de cette dimension : le premier
+    /// écrit fixe celle de tous.
+    pub(crate) fn accepte(&self, key: &PropertyKey, ek: EntityKind, dimension: usize) -> bool {
+        dimension > 0
+            && u32::try_from(dimension).is_ok_and(|dim| {
+                (self.spec_for(key, ek)).is_none_or(|s| s.dim == dim && s.dtype == VecDType::F32)
+            })
+    }
+
+    /// `f` sur les octets de `slot`, sous le verrou de lecture de sa colonne.
+    fn sur_l_emplacement<R>(
+        &self,
+        key: &PropertyKey,
+        ek: EntityKind,
+        slot: u32,
+        f: impl FnOnce(&[f32]) -> R,
+    ) -> Option<R> {
+        if !self.une_colonne.load(Ordering::Acquire) {
+            return None;
+        }
         let spec = self.spec_for(key, ek)?;
         let writer = self.writers.get(&spec)?.clone();
         let guard = writer.read();
-        let data: &[f32] = guard.read_slot_f32(slot)?;
-        if data.iter().all(|x| *x == 0.0) {
-            return None;
-        }
-        Some(Arc::from(data))
-    }
-
-    /// (obrain#196) `true` si `slot` existe dans la colonne de `(key, ek)` et
-    /// n'y porte que des zéros : un emplacement réservé par la densité de la
-    /// colonne, jamais écrit — ou écrit tout à zéro, ce que le format ne
-    /// distingue pas. Les lectures du store le rendent ABSENT ; cette sonde
-    /// sert aux diagnostics qui veulent compter ces emplacements.
-    pub(crate) fn slot_is_zero(&self, key: &PropertyKey, ek: EntityKind, slot: u32) -> bool {
-        let Some(spec) = self.spec_for(key, ek) else {
-            return false;
-        };
-        let Some(writer) = self.writers.get(&spec).map(|w| w.clone()) else {
-            return false;
-        };
-        let guard = writer.read();
-        guard
-            .read_slot_f32(slot)
-            .is_some_and(|data| data.iter().all(|x| *x == 0.0))
+        guard.read_slot_f32(slot).map(f)
     }
 
     /// T17k — bulk iteration of every registered vec column whose
@@ -459,14 +560,9 @@ impl VecColumnRegistry {
     ///
     /// **Presence semantics.** Vec columns are dense: writing slot `N`
     /// grows `n_slots` past any intermediate slots, whose bytes are
-    /// zero-initialised by the mmap. To distinguish "node really has
-    /// an all-zero embedding" from "slot was grown past, never
-    /// written", this iterator uses the all-zero sentinel convention:
-    /// vectors whose every element equals `0.0` are treated as absent.
-    /// In practice legitimate embeddings are never exactly all-zero
-    /// (cosine normalisation would be undefined), so this convention
-    /// matches production use. Callers who need to distinguish the
-    /// two must call [`Self::read`] with the specific key and inspect.
+    /// zero-initialised by the mmap. Such a slot, never written or
+    /// erased, is absent; an all-zero vector someone did write is
+    /// stored apart from it (see [`a_ecrire`]) and yielded.
     ///
     /// Returns owned pairs because the underlying mmap borrows die
     /// with the per-column lock guard — hot paths that need the
@@ -482,11 +578,11 @@ impl VecColumnRegistry {
         // T2 get_node perf: O(1) Arc-cloned key snapshot instead of a
         // full DashMap iteration + key clones per call, and the
         // all-zero sentinel is checked on the mmap borrow INSIDE the
-        // column lock (`read_nonzero`) so absent columns cost a scan,
+        // column lock (`read_present`) so absent columns cost a scan,
         // not a scan + a heap copy of up to `dim` floats.
         let keys = self.keys_for(ek);
         keys.iter()
-            .filter_map(|k| Some((k.clone(), self.read_nonzero(k, ek, slot)?)))
+            .filter_map(|k| Some((k.clone(), self.read_present(k, ek, slot)?)))
             .collect()
     }
 

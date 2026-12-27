@@ -10408,8 +10408,8 @@ impl SubstrateStore {
     ///
     /// REPLI. Si la colonne n'existe pas encore, ou si la dimension diverge de
     /// celle déjà enregistrée, chaque entrée retombe sur `set_node_property`,
-    /// qui crée la colonne ou journalise le rejet. Aucune écriture n'est
-    /// perdue en silence.
+    /// qui crée la colonne ou range la valeur en colonne longue. Aucune
+    /// écriture n'est perdue.
     ///
     /// Rend le nombre d'entrées écrites par le chemin rapide.
     pub fn ecrire_vecteurs_en_lot(&self, key: &str, entrees: &[(NodeId, Arc<[f32]>)]) -> usize {
@@ -10455,13 +10455,14 @@ impl SubstrateStore {
         let mut ecrites = 0usize;
         for (id, v) in entrees {
             // Une dimension hétérogène dans le lot ne doit pas corrompre la
-            // colonne : elle repart au chemin unitaire, qui la rejette avec un
-            // message nommant la spec attendue.
+            // colonne : elle repart au chemin unitaire, qui range la valeur
+            // ailleurs.
             if v.len() != dim {
                 self.set_node_property(*id, key, Value::Vector(Arc::clone(v)));
                 continue;
             }
-            let octets: &[u8] = bytemuck::cast_slice(v);
+            let porte = crate::vec_column_registry::a_ecrire(v);
+            let octets: &[u8] = bytemuck::cast_slice(&porte);
             if let Err(e) = ecrivain.write().write_slot(id.0 as u32, octets) {
                 tracing::error!(
                     target: "substrate::vec_columns",
@@ -10474,7 +10475,7 @@ impl SubstrateStore {
             // (obrain#120) Le vecteur au WAL, APRÈS la colonne, comme le chemin
             // unitaire (`journaliser_vecteur`) : sans trame, un vecteur écrit
             // par lot puis acquitté était perdu au `kill -9` avant flush.
-            self.journaliser_vecteur(EntityKind::Node, id.0 as u32, key, v);
+            self.journaliser_vecteur(EntityKind::Node, id.0 as u32, key, &porte);
             ecrites += 1;
         }
         ecrites
@@ -15496,7 +15497,7 @@ impl SubstrateStore {
             // Clause 2 — une source qui survivra au sidecar hérité.
             let en_colonne = self
                 .vec_columns
-                .read_nonzero(&key, EntityKind::Node, nid.0 as u32)
+                .read_present(&key, EntityKind::Node, nid.0 as u32)
                 .is_some()
                 || self
                     .blob_columns
@@ -15632,7 +15633,7 @@ impl SubstrateStore {
             }
             let en_colonne = self
                 .vec_columns
-                .read_nonzero(&key, EntityKind::Edge, eid.0 as u32)
+                .read_present(&key, EntityKind::Edge, eid.0 as u32)
                 .is_some()
                 || self
                     .blob_columns
@@ -19032,7 +19033,7 @@ impl SubstrateStore {
         let cles_ombrees: Vec<&str> = cles
             .keys()
             .copied()
-            .filter(|k| self.cle_a_colonne_blob(&PropertyKey::new(*k)))
+            .filter(|k| self.cle_a_ombre(EntityKind::Node, &PropertyKey::new(*k)))
             .collect();
         if !cles_ombrees.is_empty() {
             let differees_du_slot: std::collections::HashSet<(u32, &str)> =
@@ -19041,7 +19042,9 @@ impl SubstrateStore {
                 let slot = premier_slot + i as u32;
                 for (k, _) in liste {
                     if cles_ombrees.contains(k) && !differees_du_slot.contains(&(slot, *k)) {
-                        self.effacer_ombre_blob(EntityKind::Node, slot, k);
+                        let cle = PropertyKey::new(*k);
+                        self.effacer_ombre_blob(EntityKind::Node, slot, &cle);
+                        self.effacer_ombre_vecteur(EntityKind::Node, slot, &cle);
                     }
                 }
             }
@@ -19180,7 +19183,10 @@ impl SubstrateStore {
                     continue;
                 }
             }
-            if vecteurs_en_lot && let Value::Vector(vecteur) = v {
+            if vecteurs_en_lot
+                && let Value::Vector(vecteur) = v
+                && (self.vec_columns).accepte(&PropertyKey::new(k), EntityKind::Node, vecteur.len())
+            {
                 let id = NodeId(u64::from(slot));
                 if !self.is_live_on_disk(id) {
                     continue;
@@ -19216,7 +19222,7 @@ impl SubstrateStore {
                         k,
                         &pk,
                         prop_key_id,
-                        vecteur,
+                        &crate::vec_column_registry::a_ecrire(vecteur),
                     ) {
                         self.ecritures_vectorielles_noeuds
                             .fetch_add(1, Ordering::AcqRel);
@@ -19362,11 +19368,7 @@ impl SubstrateStore {
         let ombrees: Vec<&str> = cles
             .keys()
             .copied()
-            .filter(|k| {
-                self.blob_columns
-                    .spec_for(&PropertyKey::new(*k), EntityKind::Edge)
-                    .is_some()
-            })
+            .filter(|k| self.cle_a_ombre(EntityKind::Edge, &PropertyKey::new(*k)))
             .collect();
         // Miroir de la DashMap pendant l'hydratation (même garde que l'unitaire).
         let miroir = self.dashmap_aretes_hydratee.load(Ordering::Acquire);
@@ -19374,7 +19376,9 @@ impl SubstrateStore {
             let slot = premier_slot + i as u32;
             for (k, v) in liste {
                 if ombrees.contains(k) {
-                    self.effacer_ombre_blob(EntityKind::Edge, slot, k);
+                    let cle = PropertyKey::new(*k);
+                    self.effacer_ombre_blob(EntityKind::Edge, slot, &cle);
+                    self.effacer_ombre_vecteur(EntityKind::Edge, slot, &cle);
                 }
                 if miroir {
                     self.edge_properties
@@ -22305,7 +22309,29 @@ impl SubstrateStore {
     /// means the spec drifted (different dim for the same key) or the
     /// zone could not be grown; both are programming bugs and land in
     /// the `error!` log.
-    fn route_vector_write(&self, entity_kind: EntityKind, slot: u32, key: &str, vector: &[f32]) {
+    ///
+    /// Rend `true` si la colonne porte le vecteur. Elle ne le peut pas quand un premier
+    /// écrivain concurrent vient de fixer une autre dimension : l'appelant range alors la
+    /// valeur en colonne longue.
+    fn route_vector_write(
+        &self,
+        entity_kind: EntityKind,
+        slot: u32,
+        key: &str,
+        vector: &[f32],
+    ) -> bool {
+        let porte = crate::vec_column_registry::a_ecrire(vector);
+        self.porter_en_colonne_vectorielle(entity_kind, slot, key, &porte)
+    }
+
+    /// Pose `porte` tel quel : les octets d'un vecteur, ou des zéros pour le retirer.
+    fn porter_en_colonne_vectorielle(
+        &self,
+        entity_kind: EntityKind,
+        slot: u32,
+        key: &str,
+        porte: &[f32],
+    ) -> bool {
         // (2026-08-21) DEUX VERROUS GLOBAUX ONT ETE SORTIS DU CHEMIN CHAUD.
         //
         // Ce chemin est emprunte UNE FOIS PAR VECTEUR. Persister une propriete
@@ -22332,7 +22358,7 @@ impl SubstrateStore {
 
         // 1. Identifiant de clef (lecture d'abord) : voir `resoudre_cle_vecteur`.
         let Some(prop_key_id) = self.resoudre_cle_vecteur(key) else {
-            return;
+            return false;
         };
 
         // 2. (O-VEC C3) MARQUEUR WAL, AVANT la colonne. Le vecteur ne va pas
@@ -22362,9 +22388,11 @@ impl SubstrateStore {
         }
         // 3. Colonne (chemin rapide ou création), PUIS le vecteur au WAL
         //    (obrain#120) — voir `journaliser_vecteur` pour l'ordre.
-        if self.ecrire_vecteur_colonne(entity_kind, slot, key, &pk, prop_key_id, vector) {
-            self.journaliser_vecteur(entity_kind, slot, key, vector);
+        let ecrit = self.ecrire_vecteur_colonne(entity_kind, slot, key, &pk, prop_key_id, porte);
+        if ecrit {
+            self.journaliser_vecteur(entity_kind, slot, key, porte);
         }
+        ecrit
     }
 
     /// (obrain#120) Identifiant de la clé d'un vecteur : lecture du registre
@@ -22517,8 +22545,7 @@ impl SubstrateStore {
             return;
         };
         let pk = PropertyKey::new(key);
-        let deja = self.vec_columns.read_nonzero(&pk, entity_kind, slot);
-        if deja.is_none_or(|v| v[..] != *vector) {
+        if !(self.vec_columns).porte_deja(&pk, entity_kind, slot, vector) {
             self.ecrire_vecteur_colonne(entity_kind, slot, key, &pk, prop_key_id, vector);
         }
     }
@@ -22628,18 +22655,18 @@ impl SubstrateStore {
     /// Un échec est journalisé en `error!` et NON avalé en silence : il laisse
     /// une valeur périmée en travers d'une lecture, ce qui est un mensonge, pas
     /// une dégradation.
-    fn effacer_ombre_blob(&self, entity_kind: EntityKind, slot: u32, key: &str) {
-        let pk = PropertyKey::new(key);
+    fn effacer_ombre_blob(&self, entity_kind: EntityKind, slot: u32, pk: &PropertyKey) {
+        let key = pk.as_str();
         // Même ordre que `route_blob_write` (colonne d'abord, trame ensuite),
         // pour la même raison : l'offset du flush est capturé avant le `sync`.
-        self.effacer_blob_sans_journal(entity_kind, slot, &pk);
+        self.effacer_blob_sans_journal(entity_kind, slot, pk);
         // (obrain#120) L'effacement est JOURNALISÉ dès qu'une colonne blob
         // existe pour la clé : sans cette trame, le rejeu d'un
         // `BlobColumnWrite` antérieur de la fenêtre ressusciterait la valeur
         // longue par-dessus la valeur courte qui l'a remplacée. Aucune
         // colonne pour la clé (l'écrasante majorité des écritures
         // scalaires) : aucune trame, aucun coût de plus qu'un `get`.
-        if self.blob_columns.spec_for(&pk, entity_kind).is_some()
+        if self.blob_columns.spec_for(pk, entity_kind).is_some()
             && let Err(e) = self
                 .writer
                 .append_payload(crate::wal::WalPayload::BlobColumnClear {
@@ -22671,36 +22698,25 @@ impl SubstrateStore {
         }
     }
 
-    /// Journalise en `error!` un retrait qui porte sur une clé servie par une
-    /// colonne VECTORIELLE dense : il ne l'efface pas, et rend donc un succès
-    /// pour un geste sans effet.
+    /// Retire de sa colonne le vecteur de `(key, entity_kind, slot)`, s'il y en a un.
     ///
-    /// (2026-08-20) `clear_slot` ne répond PAS à ce cas : `VecColumnRegistry`
-    /// n'a aucune primitive d'effacement, et son format n'a pas de sentinelle
-    /// d'absence autre que la convention « tout à zéro = absent ».
-    ///
-    /// (obrain#196) La lecture UNITAIRE ([`Self::lire_propriete_noeud_vivant`])
-    /// suit désormais cette convention (`read_nonzero`) : un emplacement jamais
-    /// écrit se lit NULL. Le retrait, lui, n'écrit toujours pas de zéros —
-    /// c'est un geste d'écriture, journalisé, à décider à part ; le chemin
-    /// est maintenant ouvert. Le reste de la note d'origine : fermer ce trou
-    /// demandait soit une sentinelle dans le format de colonne, relu par tout
-    /// le parc, soit la convention du zéro — retenue par #196, qui rend
-    /// INVISIBLE un vecteur écrit tout à zéro. Le retrait vectoriel est rare,
-    /// là où les ~30 colonnes blob de PO sont du texte qu'on retire
-    /// vraiment. En attendant, le silence devient bruyant : c'est la « voie
-    /// 3 » de `3ee40aa4`, le filet et non le remède. Mesuré et figé par
-    /// `le_retrait_n_efface_pas_encore_les_colonnes_vectorielles_denses`.
-    fn signaler_colonne_vectorielle_non_effacee(&self, entity_kind: EntityKind, key: &str) {
-        if self
-            .vec_columns
-            .spec_for(&PropertyKey::new(key), entity_kind)
-            .is_some()
-        {
-            tracing::error!(
-                target: "substrate::vec_columns",
-                "retrait de {key:?} (ek={entity_kind:?}) : la colonne VECTORIELLE                  dense n a PAS ete effacee — la valeur restera lisible et le                  retrait a pourtant rendu un succes"
-            );
+    /// La colonne vectorielle répond avant toutes les autres : sans ce geste, un retrait rend
+    /// un succès et le vecteur se relit, et toute valeur d'un autre type reste masquée. Même
+    /// chemin qu'une écriture (marqueur, colonne, trame), donc même tenue à un `kill -9` ; une
+    /// version antérieure rejoue la trame et lit, elle aussi, une absence.
+    fn effacer_ombre_vecteur(&self, entity_kind: EntityKind, slot: u32, key: &PropertyKey) {
+        if let Some(dimension) = self.vec_columns.dimension_presente(key, entity_kind, slot) {
+            let zeros = vec![0.0; dimension];
+            self.porter_en_colonne_vectorielle(entity_kind, slot, key.as_str(), &zeros);
+        }
+    }
+
+    /// La valeur, telle que la colonne blob la porte : trop longue pour les pages, ou vecteur
+    /// que sa colonne dense ne peut pas tenir (celle-ci n'a qu'une dimension).
+    fn encoder_en_colonne_longue(value: &Value) -> Option<Vec<u8>> {
+        match value {
+            Value::Vector(_) => crate::blob_column_registry::encode_en_bincode(value),
+            _ => encode_blob_payload(value),
         }
     }
 
@@ -24602,6 +24618,12 @@ impl SubstrateStore {
         self.blob_columns.spec_for(key, EntityKind::Node).is_some()
     }
 
+    /// Une colonne lue avant les pages peut masquer ce qu'on y écrit sous cette clé.
+    fn cle_a_ombre(&self, ek: EntityKind, key: &PropertyKey) -> bool {
+        self.blob_columns.spec_for(key, ek).is_some()
+            || self.vec_columns.spec_for(key, ek).is_some()
+    }
+
     /// Retire `(value → id)` de l'index de `key`. Sans effet si la clé n'est
     /// pas enregistrée ou la valeur absente. Retire aussi l'entrée de valeur
     /// devenue vide — sinon un flux MERGE à ids uniques laisserait une
@@ -24886,9 +24908,18 @@ impl SubstrateStore {
             candidats.extend(hits);
         }
         for (cle, attendu) in conditions {
+            // Un vecteur vit dans sa colonne dense, que rien d'autre ne balaie.
+            if let Value::Vector(v) = attendu {
+                let slots = (self.vec_columns).emplacements_egaux(
+                    &PropertyKey::new(*cle),
+                    EntityKind::Node,
+                    v,
+                );
+                candidats.extend(slots.into_iter().map(|slot| NodeId(u64::from(slot))));
+            }
             // Une valeur blob-sized, ou un INSTANT (une écriture longue du
             // même instant peut vivre en colonne blob — revue 3, C1).
-            let peut_vivre_en_blob = encode_blob_payload(attendu).is_some()
+            let peut_vivre_en_blob = Self::encoder_en_colonne_longue(attendu).is_some()
                 || matches!(attendu, Value::String(s)
                     if obrain_common::types::value_cmp::instant_de_chaine(s).is_some());
             if peut_vivre_en_blob
@@ -24934,8 +24965,8 @@ impl SubstrateStore {
     /// — approximatif ET rembourré à `L2_DIM`. Le recall exige un score cosinus
     /// EXACT en f32 pleine largeur (1024 dim) et des filtres identiques à
     /// aujourd'hui. On lit donc directement le veccol dense via
-    /// `VecColumnRegistry::read_nonzero` (qui applique la sentinelle
-    /// all-zero = absent) et on calcule le cosinus exact, parallélisé par rayon.
+    /// `VecColumnRegistry::read_present` (`None` sur un emplacement jamais
+    /// écrit) et on calcule le cosinus exact, parallélisé par rayon.
     ///
     /// DÉTERMINISME. Le tri final est `(similarité desc, node-offset asc)` :
     /// deux candidats à égalité de score sortent TOUJOURS dans le même ordre,
@@ -24953,7 +24984,7 @@ impl SubstrateStore {
     /// masquerait ces `List` par des zéros. Passer la même valeur aux deux
     /// (`vec_key == list_key`) donne le comportement mono-clé.
     ///
-    /// DURÉE DE GARDE. On ne tient AUCUN verrou store large : `read_nonzero`
+    /// DURÉE DE GARDE. On ne tient AUCUN verrou store large : `read_present`
     /// prend un verrou PAR COLONNE, le temps d'une seule lecture de slot. La
     /// leçon d'atelier — le coût, c'est la durée de garde — est respectée.
     ///
@@ -24969,9 +25000,10 @@ impl SubstrateStore {
     ///     score fini, ordre offset asc (= l'ordre de scan que le tri stable
     ///     du moteur préserve) ;
     ///   • embedding TOUT-ZÉRO → le legacy rend 0.0 (ε au dénominateur).
-    ///     Ici : score FINI 0.0. En veccol, tout-zéro est indistinguable
-    ///     d'absent (sentinelle) — on tranche par la List (préservée par la
-    ///     migration additive) : List tout-zéro → 0.0 ; pas de List → absent ;
+    ///     Ici : score FINI 0.0. Une colonne écrite par une version antérieure
+    ///     ne distingue pas un vecteur nul d'une absence — on tranche alors par
+    ///     la List (préservée par la migration additive) : List tout-zéro →
+    ///     0.0 ; pas de List → absent ;
     ///   • similarité NON FINIE (valeurs stockées pathologiques, inf→NaN) →
     ///     similarité NULL, donc DANS LE BLOC NULL de tête, déterministe
     ///     (offset asc). Divergence assumée et documentée vs legacy sur ce
@@ -25025,12 +25057,12 @@ impl SubstrateStore {
                 let v: Vec<f32> =
                     match self
                         .vec_columns
-                        .read_nonzero(&pk_vec, EntityKind::Node, nid.0 as u32)
+                        .read_present(&pk_vec, EntityKind::Node, nid.0 as u32)
                     {
                         Some(arc) => arc.to_vec(), // veccol (sentinelle all-zero déjà appliquée)
                         // CONTOURNEMENT DU SHADOW VECCOL : la colonne veccol est
                         // dense — dès qu'un nœud migré écrit un slot élevé, les
-                        // slots inférieurs sont lisibles à zéro. `read_nonzero` les
+                        // slots inférieurs sont lisibles à zéro. `read_present` les
                         // écarte (None), mais `lire_propriete_noeud_vivant`
                         // consulte le veccol d'abord et rendrait ce zéro, masquant
                         // la List d'un nœud non migré. On lit donc HORS veccol.
@@ -25328,7 +25360,7 @@ impl SubstrateStore {
     /// colonne ». Elle ne lit rien d'autre que la colonne.
     pub fn emplacement_vectoriel_nul(&self, id: NodeId, key: &PropertyKey) -> bool {
         self.vec_columns
-            .slot_is_zero(key, EntityKind::Node, id.0 as u32)
+            .slot_is_absent(key, EntityKind::Node, id.0 as u32)
     }
 
     pub(crate) fn lire_propriete_noeud_vivant(
@@ -25346,16 +25378,16 @@ impl SubstrateStore {
         // valeur — `n.embedding` d'une note SANS embedding valait
         // `[0.0, …]` et `n.embedding IS NULL` était faux (mesuré sur PO :
         // `list_notes_without_embedding` rendait 1 ligne au lieu de 50).
-        // `read_nonzero` applique la convention du format (« tout à zéro =
+        // `read_present` applique la convention du format (« tout à zéro =
         // absent », `vec_column.rs`), celle que l'hydratation complète
         // (`iter_props_for_entity`) appliquait déjà : `RETURN n` et `n.p`
         // disent désormais la même chose. Un emplacement nul passe aux zones
         // suivantes, qui rendent la valeur si elle vit ailleurs, NULL sinon.
-        // Prix assumé : un vecteur écrit tout à zéro se lit absent — il
-        // l'était déjà pour `RETURN n`.
+        // Un vecteur que quelqu'un a écrit tout à zéro reste une valeur : la
+        // colonne l'en distingue (`vec_column_registry::a_ecrire`).
         if let Some(arc) = self
             .vec_columns
-            .read_nonzero(key, EntityKind::Node, id.0 as u32)
+            .read_present(key, EntityKind::Node, id.0 as u32)
         {
             return Some(Value::Vector(arc));
         }
@@ -25405,7 +25437,7 @@ impl SubstrateStore {
         // de la colonne dense est une absence, pas un vecteur de zéros.
         if let Some(arc) = self
             .vec_columns
-            .read_nonzero(key, EntityKind::Edge, id.0 as u32)
+            .read_present(key, EntityKind::Edge, id.0 as u32)
         {
             return Some(Value::Vector(arc));
         }
@@ -25466,6 +25498,9 @@ impl SubstrateStore {
         // nul — `read_value` sort sur `spec_for` sans prendre de verrou de
         // colonne quand la clé n'en a pas, le cas de l'écrasante majorité.
         let cle = PropertyKey::new(key);
+        if let Some(v) = (self.vec_columns).read_present(&cle, EntityKind::Node, id.0 as u32) {
+            return Some(Value::Vector(v));
+        }
         if let Some(v) = self
             .blob_columns
             .read_value(&cle, EntityKind::Node, id.0 as u32)
@@ -25501,11 +25536,8 @@ impl SubstrateStore {
     /// donc RE-SUPPRIMAIT au lieu de restaurer. Une transaction annulée
     /// perdait la propriété définitivement.
     ///
-    /// On ne passe PAS par `lire_propriete_arete_vivante` : celui-ci
-    /// interroge d'abord les colonnes VECTORIELLES, que le retrait ne touche
-    /// toujours pas. Annoncer une valeur qu'on n'efface pas serait pire que
-    /// d'en annoncer aucune. On lit donc exactement les zones que le retrait
-    /// affecte, dans le même ordre LWW : colonne blob, chaîne v2, DashMap.
+    /// On lit exactement les zones que le retrait affecte, dans l'ordre de la
+    /// lecture : colonne vectorielle, colonne blob, chaîne v2, DashMap.
     ///
     /// (2026-08-20) La colonne blob a rejoint cette liste — voir le pavé de
     /// [`Self::valeur_effacable_de_noeud`] : le retrait l'efface désormais,
@@ -25515,6 +25547,9 @@ impl SubstrateStore {
         // Idem nœud : la colonne blob répond avant la chaîne v2, et le
         // retrait l'efface désormais.
         let cle = PropertyKey::new(key);
+        if let Some(v) = (self.vec_columns).read_present(&cle, EntityKind::Edge, id.0 as u32) {
+            return Some(Value::Vector(v));
+        }
         if let Some(v) = self
             .blob_columns
             .read_value(&cle, EntityKind::Edge, id.0 as u32)
@@ -30860,7 +30895,10 @@ impl SubstrateStore {
         // sidecar and go straight to a dense mmap'd column. This keeps
         // embeddings off the anon heap. Scalar values still take the
         // in-memory path.
-        if let Value::Vector(ref v) = value {
+        let pkey = PropertyKey::new(key);
+        if let Value::Vector(ref v) = value
+            && (self.vec_columns).accepte(&pkey, EntityKind::Node, v.len())
+        {
             // (MP-3b, revue du 24/11) Le chemin VECTEUR de NŒUD sortait AVANT le
             // verrou d'entité, alors que son pendant ARÊTE le prend : deux
             // processus qui écrivaient un vecteur sur le même nœud pouvaient
@@ -30868,12 +30906,26 @@ impl SubstrateStore {
             // verrou intra-processus. Même asymétrie que celle corrigée sur les
             // scalaires d'arête — on ferme.
             let _verrou_entite = self.verrou_entite(id.0);
-            self.route_vector_write(EntityKind::Node, id.0 as u32, key, v);
-            if vivant_exige {
-                self.notify_vector_written(id, key, v);
-                self.notify_node_property_set(id, key);
+            let ecrit = {
+                let _un_ecrivain = self.verrou_ecriture_noeud(id).lock();
+                // Un index d'égalité ne range pas les vecteurs : l'entrée de la valeur
+                // remplacée en sort, sans quoi elle s'accumule et fausse les décomptes.
+                let ancienne = (self.property_indexes.contains_key(&pkey))
+                    .then(|| self.lire_propriete_noeud_vivant(id, &pkey))
+                    .flatten();
+                let ecrit = self.route_vector_write(EntityKind::Node, id.0 as u32, key, v);
+                if ecrit && let Some(ancienne) = ancienne {
+                    self.prop_index_remove(&pkey, &ancienne, id);
+                }
+                ecrit
+            };
+            if ecrit {
+                if vivant_exige {
+                    self.notify_vector_written(id, key, v);
+                    self.notify_node_property_set(id, key);
+                }
+                return Ok(());
             }
-            return Ok(());
         }
         // T16.7 Step 4d: oversized `Value::String` / `Value::Bytes`
         // payloads route to the blob-column registry. `encode_blob_payload`
@@ -30902,8 +30954,7 @@ impl SubstrateStore {
         // cette E/S allonge la détention pour CE nœud.
         let _verrou_entite = self.verrou_entite(id.0);
         let _un_ecrivain = self.verrou_ecriture_noeud(id).lock();
-        let pkey = PropertyKey::new(key);
-        if let Some(tagged) = encode_blob_payload(&value) {
+        if let Some(tagged) = Self::encoder_en_colonne_longue(&value) {
             // Une chaîne datetime longue est un INSTANT que l'index doit
             // connaître (revue 4, A2) : l'entrée entre AVANT que la valeur
             // soit lisible, comme sur le chemin scalaire.
@@ -30930,6 +30981,8 @@ impl SubstrateStore {
             });
             point_de_crash("noeud:blob:avant_route");
             self.route_blob_write(EntityKind::Node, id.0 as u32, key, &tagged);
+            // La nouvelle valeur d'abord, l'ombre ensuite (obrain#172).
+            self.effacer_ombre_vecteur(EntityKind::Node, id.0 as u32, &pkey);
             point_de_crash("noeud:blob:apres_route");
             // Clé enregistrée PENDANT l'écriture (construction qui n'a pas vu le
             // blob) : l'entrée entre en queue, comme sur le chemin scalaire
@@ -31159,7 +31212,8 @@ impl SubstrateStore {
                 f(self);
             }
         });
-        self.effacer_ombre_blob(EntityKind::Node, id.0 as u32, key);
+        self.effacer_ombre_blob(EntityKind::Node, id.0 as u32, &pkey);
+        self.effacer_ombre_vecteur(EntityKind::Node, id.0 as u32, &pkey);
         point_de_crash("noeud:remplacement_inline:apres_tout");
         // ── (2026-08-19) RECENSEMENT DES LECTEURS DE LA DASHMAP ─────────
         //
@@ -32522,20 +32576,25 @@ impl GraphStoreMut for SubstrateStore {
             dire_cle_refusee(key, &e);
             return;
         }
-        if let Value::Vector(ref v) = value {
+        let pkey = PropertyKey::new(key);
+        if let Value::Vector(ref v) = value
+            && (self.vec_columns).accepte(&pkey, EntityKind::Edge, v.len())
+        {
             // EdgeId is u64 in the trait, but `VecColumnWriter::write_slot`
             // takes u32. In practice no substrate deployment has come close
             // to 2^32 live edges; if that ever changes, the vec-column
             // schema needs a v2 bump to widen the slot field.
             let slot = id.0 as u32;
-            self.route_vector_write(EntityKind::Edge, slot, key, v);
-            self.maintenance_apres_prop_dispatch(ctx_dispatch, id, key);
-            return;
+            if self.route_vector_write(EntityKind::Edge, slot, key, v) {
+                self.maintenance_apres_prop_dispatch(ctx_dispatch, id, key);
+                return;
+            }
         }
-        if let Some(tagged) = encode_blob_payload(&value) {
+        if let Some(tagged) = Self::encoder_en_colonne_longue(&value) {
             let slot = id.0 as u32;
             point_de_crash("arete:blob:avant_route");
             self.route_blob_write(EntityKind::Edge, slot, key, &tagged);
+            self.effacer_ombre_vecteur(EntityKind::Edge, slot, &pkey);
             point_de_crash("arete:blob:apres_route");
             self.maintenance_apres_prop_dispatch(ctx_dispatch, id, key);
             return;
@@ -32595,7 +32654,8 @@ impl GraphStoreMut for SubstrateStore {
                     "EdgePropSetInline WAL append failed — write is memory-only until next flush");
         }
         point_de_crash("arete:remplacement_inline:entre_les_deux");
-        self.effacer_ombre_blob(EntityKind::Edge, id.0 as u32, key);
+        self.effacer_ombre_blob(EntityKind::Edge, id.0 as u32, &pkey);
+        self.effacer_ombre_vecteur(EntityKind::Edge, id.0 as u32, &pkey);
         point_de_crash("arete:remplacement_inline:apres_tout");
         // (2026-08-19) Voir le pave de `set_node_property` : quand la chaine
         // v2 de l ARETE a pris l ecriture, la redoubler ici n a plus de
@@ -32686,8 +32746,9 @@ impl GraphStoreMut for SubstrateStore {
         //
         // COÛT : un `get` de DashMap par retrait, court-circuité avant tout
         // verrou de colonne dès qu'aucune colonne blob n'existe pour la clé.
-        self.effacer_ombre_blob(EntityKind::Node, id.0 as u32, key);
-        self.signaler_colonne_vectorielle_non_effacee(EntityKind::Node, key);
+        let pkey = PropertyKey::new(key);
+        self.effacer_ombre_blob(EntityKind::Node, id.0 as u32, &pkey);
+        self.effacer_ombre_vecteur(EntityKind::Node, id.0 as u32, &pkey);
         // T17c Step 3c — write a tombstone to the PropsZone chain so
         // the LWW read path (get_node_property) sees the deletion
         // even when the DashMap sidecar no longer has the entry.
@@ -32744,8 +32805,7 @@ impl GraphStoreMut for SubstrateStore {
             self.prop_index_remove(&PropertyKey::new(key), old, id);
         }
         // Après l'effacement : un index qui relit le nœud lisait la valeur qu'on retirait, et le
-        // gardait. Notifié même si la colonne de vecteurs n'est pas effacée (limite
-        // documentée) : l'index vectoriel doit perdre le nœud.
+        // gardait.
         self.notify_node_property_removed(id, key);
         avant
     }
@@ -33025,8 +33085,9 @@ impl GraphStoreMut for SubstrateStore {
         // laissait la valeur lisible. Mesuré par
         // `un_retrait_de_propriete_efface_bien_la_colonne_blob`, qui éprouve
         // les deux chemins. Voir le pavé de `remove_node_property`.
-        self.effacer_ombre_blob(EntityKind::Edge, id.0 as u32, key);
-        self.signaler_colonne_vectorielle_non_effacee(EntityKind::Edge, key);
+        let pkey = PropertyKey::new(key);
+        self.effacer_ombre_blob(EntityKind::Edge, id.0 as u32, &pkey);
+        self.effacer_ombre_vecteur(EntityKind::Edge, id.0 as u32, &pkey);
         // T17f Step 4: write a tombstone on the PropsZone v2 edge chain
         // so the LWW read path (`get_edge_property`) sees the deletion
         // even when the DashMap sidecar no longer has the entry.
@@ -43674,10 +43735,9 @@ mod tests {
                 autre => panic!("noeud {k} : {autre:?}"),
             }
         }
-        // L'intrus a ete rejete par le chemin unitaire : la colonne garde DIM.
-        if let Some(Value::Vector(v)) = store.get_node_property(ids[3], &cle) {
-            assert_eq!(v.len(), DIM, "la colonne ne doit PAS avoir change de spec");
-        }
+        // L'intrus part au chemin unitaire, qui le range hors de la colonne : elle garde DIM.
+        let intrus = store.get_node_property(ids[3], &cle);
+        assert_eq!(intrus, Some(Value::Vector(vecteur_test(3, DIM * 2))));
     }
 
     #[test]
@@ -49970,60 +50030,24 @@ mod tests {
         );
     }
 
-    /// ── (2026-08-20) CE QUE CE COMMIT NE RÉPARE PAS, ET QUI EST MESURÉ ──
-    ///
-    /// Le trou de la suppression existe AUSSI pour les colonnes VECTORIELLES
-    /// denses, et `clear_slot` n'y répond pas : `VecColumnRegistry` n'a
-    /// AUCUNE primitive d'effacement, et son format n'a pas de sentinelle
-    /// d'absence autre que la convention « tout à zéro = absent » — que la
-    /// lecture unitaire suit depuis obrain#196 (`read_nonzero`), mais que le
-    /// retrait n'écrit pas : il ne pose aucun zéro.
-    ///
-    /// Le fermer demande soit une sentinelle dans le format de colonne — donc
-    /// une extension relue par tout le parc — soit basculer le chemin de
-    /// lecture unitaire sur la convention du zéro, ce qui rendrait INVISIBLE
-    /// tout vecteur légitimement nul. Les deux sont des décisions à part
-    /// entière, sur une famille dont le retrait est rare, là où les ~30
-    /// colonnes blob de PO sont, elles, du texte qu'on retire vraiment.
-    ///
-    /// Ce test FIGE la mesure plutôt que l'oubli : le jour où quelqu'un
-    /// ferme le trou vectoriel, il rougit et se transforme en test de
-    /// non-régression. C'est le contraire d'un test qui entérine un défaut —
-    /// il en garde la trace exécutable, avec l'issue de secours nommée.
+    /// Le retrait d'un vecteur l'efface de sa colonne dense, et rend ce qu'il efface : c'est
+    /// cette valeur qu'une annulation restaure (obrain-db/obrain#696).
     #[test]
     #[allow(unsafe_code)]
-    fn le_retrait_n_efface_pas_encore_les_colonnes_vectorielles_denses() {
+    fn le_retrait_efface_les_colonnes_vectorielles_denses() {
         let _guard = props_v2_env_lock();
         use obrain_core::graph::traits::GraphStore;
-        use std::sync::Arc;
 
+        let vecteur = Value::Vector(vec![1.0f32, 2.0, 3.0, 4.0].into());
         let mut id = NodeId(0);
-        let vecteur: Arc<[f32]> = Arc::from(vec![1.0f32, 2.0, 3.0, 4.0].as_slice());
         let (_td, s) = base_v2_sans_dashmap(|s| {
-            let a = s.create_node(&["Doc"]);
-            s.set_node_property(
-                a,
-                "emb",
-                Value::Vector(Arc::from(vec![1.0f32, 2.0, 3.0, 4.0].as_slice())),
-            );
-            id = a;
+            id = s.create_node(&["Doc"]);
+            s.set_node_property(id, "emb", vecteur.clone());
         });
-
-        assert_eq!(
-            s.remove_node_property(id, "emb"),
-            None,
-            "le retrait n'annonce rien, et c'est COHÉRENT : il n'efface rien \
-             non plus. Annoncer une valeur qu'on n'efface pas rouvrirait \
-             `baf5741f` dans l'autre sens"
-        );
-        assert_eq!(
-            s.get_node_property(id, &PropertyKey::new("emb")),
-            Some(Value::Vector(vecteur)),
-            "MESURE, non approbation : le vecteur survit à son propre \
-             retrait. Si ce test rougit, c'est que le trou vectoriel a été \
-             fermé — inverser alors les deux assertions et supprimer ce \
-             commentaire"
-        );
+        let emb = PropertyKey::new("emb");
+        assert_eq!(s.remove_node_property(id, "emb"), Some(vecteur));
+        assert_eq!(s.get_node_property(id, &emb), None);
+        assert_eq!(s.remove_node_property(id, "emb"), None, "déjà retiré");
     }
 
     /// ── (2026-08-20) LA CARTOGRAPHIE, ÉPROUVÉE DE BOUT EN BOUT ──────────

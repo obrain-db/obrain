@@ -6,6 +6,18 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Un vecteur se remplace, se retire et s'annule comme une autre valeur (#696)
+
+- **Corrigé, perte de données** : un vecteur d'une autre dimension que le premier de sa propriété
+  était perdu sans erreur. Il se garde maintenant comme une valeur longue.
+- **Corrigé, résultats faux** : `REMOVE n.v` et `SET n.v = null` rendaient un succès et le vecteur
+  se relisait. Un nombre ou un texte écrit à sa place restait masqué.
+- **Corrigé, résultats faux** : une transaction annulée laissait le vecteur qu'elle avait posé
+  sur un nœud qui n'en avait pas.
+- **Corrigé, résultats faux** : `WHERE n.v = $vecteur` ne rendait rien une fois un index de `v` bâti.
+- **Changé** : un vecteur écrit tout à zéro est une valeur, il ne se lit plus absent. Ceux
+  qu'une version antérieure a écrits restent absents.
+
 ### Un index de texte suit les écritures des requêtes (#685)
 
 - **Corrigé, résultats faux** : `SET`, `CREATE`, `MERGE`, `REMOVE` et `DELETE` n'atteignaient pas
