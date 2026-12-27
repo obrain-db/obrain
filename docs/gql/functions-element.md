@@ -143,6 +143,12 @@ RETURN length([1, 2, 3])     -- 3 (alias)
 ```sql
 -- Reverse a list
 RETURN reverse([1, 2, 3])   -- [3, 2, 1]
+
+-- Distinct elements, first occurrence kept (what DISTINCT considers equal)
+RETURN apoc.coll.toSet([3, 1, 3])   -- [3, 1]
+
+-- Sorted like ORDER BY: ascending, nulls last
+RETURN apoc.coll.sort([3, null, 1]) -- [1, 3, null]
 ```
 
 ### Range

@@ -287,6 +287,8 @@ impl NomsDuPlan {
             "last",
             "tail",
             "reverse",
+            "apoc.coll.toset",
+            "apoc.coll.sort",
             "tolist",
             "totypedlist",
             "__component",

@@ -866,8 +866,10 @@ pub(crate) fn expression_kind(
             expression_kind(&args[0], entree).element()
         }
         LogicalExpression::FunctionCall { name, args, .. }
-            if matches!(name.to_ascii_lowercase().as_str(), "tail" | "reverse")
-                && args.len() == 1 =>
+            if matches!(
+                name.to_ascii_lowercase().as_str(),
+                "tail" | "reverse" | "apoc.coll.toset" | "apoc.coll.sort"
+            ) && args.len() == 1 =>
         {
             match expression_kind(&args[0], entree) {
                 k @ (VariableKind::NodeList | VariableKind::EdgeList) => k,
