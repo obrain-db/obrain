@@ -26,12 +26,11 @@
 //!
 //! ## Famille 8 — `WITH *` (requête PO `ana_11`)
 //!
-//! `WITH … WITH * … ORDER BY` rendait « Expected end of query ». Les fonctions
-//! `apoc.coll.sort` / `apoc.coll.toSet` n'existent pas dans obrain, et l'issue
-//! dit explicitement que c'est attendu ; mais l'erreur de SYNTAXE sur `WITH *`
-//! survenait avant, et c'est elle qui est épinglée ici. L'absence d'`apoc` doit
-//! se manifester comme une fonction inconnue, pas comme une fin de requête
-//! inattendue.
+//! `WITH … WITH * … ORDER BY` rendait « Expected end of query ». L'erreur
+//! de SYNTAXE sur `WITH *` cachait celle des fonctions `apoc` manquantes, et c'est
+//! elle qui est épinglée ici. `apoc.coll.sort` et `apoc.coll.toSet` existent depuis
+//! #704 ; une fonction `apoc` absente doit se manifester comme une fonction inconnue,
+//! pas comme une fin de requête inattendue.
 //!
 //! ```bash
 //! cargo test -p obrain-engine --features cypher --test familles_195_6_et_8
@@ -167,8 +166,8 @@ fn famille_8_with_etoile_ne_projette_rien_de_moins() {
     assert_eq!(r.rows, vec![vec![Value::Int64(7)]]);
 }
 
-/// L'absence des fonctions `apoc.*` est attendue, mais elle doit se dire comme
-/// une fonction inconnue — jamais comme « Expected end of query », qui était le
+/// Une fonction `apoc.*` qui n'existe pas doit se dire comme une fonction
+/// inconnue — jamais comme « Expected end of query », qui était le
 /// symptôme de la famille 8.
 #[test]
 fn famille_8_apoc_absent_est_une_fonction_inconnue() {
@@ -177,9 +176,12 @@ fn famille_8_apoc_absent_est_une_fonction_inconnue() {
         .execute_cypher("CREATE (:File {path: 'a'})")
         .unwrap();
     match db.session().execute_cypher(
-        "MATCH (f:File) WITH f, collect(f.path) AS ps RETURN apoc.coll.sort(ps) AS tri",
+        "MATCH (f:File) WITH f, collect(f.path) AS ps RETURN apoc.coll.shuffle(ps) AS melange",
     ) {
-        Ok(r) => panic!("apoc.coll.sort ne devrait pas exister, obtenu {:?}", r.rows),
+        Ok(r) => panic!(
+            "apoc.coll.shuffle ne devrait pas exister, obtenu {:?}",
+            r.rows
+        ),
         Err(e) => {
             let msg = format!("{e}").to_lowercase();
             assert!(
