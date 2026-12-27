@@ -100,20 +100,20 @@ pub fn roles(csr: &CsrAdjacency) -> Vec<Role> {
     let siens: Vec<f32> = degres.iter().map(|d| d.ln_1p()).collect();
     let voisins = liens.moyennes(&degres, &siens, 2);
     let au_dela = liens.moyennes(&degres, &voisins, 4);
-    (siens
-        .chunks_exact(2)
-        .zip(voisins.chunks_exact(4))
-        .zip(au_dela.chunks_exact(8)))
-    .map(|((siens, voisins), au_dela)| {
-        let mut role = Role::default();
-        let valeurs = siens.iter().chain(voisins).chain(au_dela);
-        for (octet, valeur) in role.iter_mut().zip(valeurs) {
-            // Une valeur de plus de 255 seizièmes s'arrête à 255.
-            *octet = (valeur * PAS).round() as u8;
-        }
-        role
-    })
-    .collect()
+    let siens = siens.as_chunks::<2>().0.iter();
+    let voisins = voisins.as_chunks::<4>().0.iter();
+    let au_dela = au_dela.as_chunks::<8>().0.iter();
+    (siens.zip(voisins).zip(au_dela))
+        .map(|((siens, voisins), au_dela)| {
+            let mut role = Role::default();
+            let valeurs = siens.iter().chain(voisins).chain(au_dela);
+            for (octet, valeur) in role.iter_mut().zip(valeurs) {
+                // Une valeur de plus de 255 seizièmes s'arrête à 255.
+                *octet = (valeur * PAS).round() as u8;
+            }
+            role
+        })
+        .collect()
 }
 
 /// L'écart entre deux rôles, en unités de logarithme : 0 pour un même rôle.
