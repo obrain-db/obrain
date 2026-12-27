@@ -193,6 +193,9 @@ pub struct Config {
     pub factorized_execution: bool,
 
     /// WAL durability mode. Only used when `wal_enabled` is true.
+    ///
+    /// A database opened on a path syncs its WAL at every commit, whatever this says:
+    /// `ObrainDB::open_substrate_with_mode` is what relaxes it.
     pub wal_durability: DurabilityMode,
 
     /// Storage format for persistent databases.
