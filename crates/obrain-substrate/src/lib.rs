@@ -82,6 +82,8 @@ pub mod repair_props;
 pub mod replay;
 pub mod reservation;
 pub mod result_buf;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod retassage;
 pub mod retrieval;
 pub mod simd;
 pub mod simplex_incidence;

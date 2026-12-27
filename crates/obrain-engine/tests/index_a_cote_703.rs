@@ -70,12 +70,12 @@ fn les_ecritures_pendant_la_construction_y_sont() {
         }
         let changer = format!("MATCH (c:Cible {{cle: {cle}}}) SET c.cle = {}", -cle);
         db.session().execute_cypher(&changer).unwrap();
-        assert!(chercher(&db, cle).is_empty(), "tour {tour}");
+        assert_eq!(chercher(&db, cle).len(), 0, "tour {tour}");
     }
     db.attendre_preparation_index();
     assert!(db.has_property_index("cle"));
     for tour in 0..40i64 {
-        assert!(chercher(&db, 1_000_000 + tour).is_empty());
+        assert_eq!(chercher(&db, 1_000_000 + tour).len(), 0);
         assert_eq!(chercher(&db, -1_000_000 - tour).len(), 1);
     }
 }
