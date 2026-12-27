@@ -5218,6 +5218,7 @@ pub fn plus_ancienne_declaration_en_vol(
             | WalPayload::TxPairPropriete { tx, .. }
             | WalPayload::TxPairEtiquettes { tx, .. }
             | WalPayload::TxPairEnsemble { tx, .. }
+            | WalPayload::TxPairTient { tx, .. }
             | WalPayload::TxPairSuppression { tx, .. }
             | WalPayload::TxPairDebut { tx, .. }
                 if tx != obrain_common::types::TransactionId::SYSTEM.0 =>

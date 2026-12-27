@@ -8833,6 +8833,59 @@ impl SubstrateStore {
         !tenue.is_empty()
     }
 
+    /// Où en est ce que les autres processus ont validé. À relever avant que la transaction
+    /// lise ; `None` : aucun autre processus ne peut écrire.
+    pub(crate) fn position_des_pairs(&self) -> Option<u64> {
+        self.ecriture_partagee.then(|| {
+            self.suivre_les_pairs();
+            self.attentes.position()
+        })
+    }
+
+    /// `tx`, qui a commencé à lire à `depuis`, va écrire cette entité : la tenir jusqu'à sa fin.
+    /// Le premier la tient ; qui a pu la lire avant qu'un autre la valide ne l'écrit pas
+    /// (obrain#721).
+    ///
+    /// Regarder et le dire se font sous le verrou de l'entité : de deux processus qui commencent
+    /// au même instant, le second voit la trame du premier.
+    pub(crate) fn tenir(
+        &self,
+        nature: EntityKind,
+        id: u64,
+        tx: u64,
+        depuis: u64,
+    ) -> Result<(), &'static str> {
+        use crate::attente::{Entite, Origine};
+        const TENUE: &str = "is being written by another process";
+        let Some(entite) = Entite::de(nature as u8, id).filter(|_| self.ecriture_partagee) else {
+            return Ok(());
+        };
+        if self.attentes.tenue_par(tx, entite) {
+            return Ok(());
+        }
+        // Hors du verrou : défaire la transaction d'un mort écrit sur des entités.
+        if self.tenu_par_un_pair(nature, id) {
+            return Err(TENUE);
+        }
+        let _verrou = self.verrou_entite(id);
+        self.suivre_les_pairs();
+        if !self.attentes.pairs_sur(nature, id).is_empty() {
+            return Err(TENUE);
+        }
+        if self.attentes.validee_depuis(entite, depuis) {
+            return Err("was changed by another process since this transaction started");
+        }
+        if self.attentes.tenue(Origine::Ici, tx, entite) {
+            self.ouvrir_aux_pairs(tx);
+            self.declarer_aux_pairs(&WalPayload::TxPairTient {
+                tx,
+                entity_kind: nature as u8,
+                id,
+            });
+        }
+        Ok(())
+    }
+
     /// Les compteurs tenus en mémoire disent-ils les zones ? Ceux d'un écrivain partagé
     /// ne suivent que son processus : ils se refont une fois que les pairs se taisent.
     /// L'appelant tient `Attentes::repos`.

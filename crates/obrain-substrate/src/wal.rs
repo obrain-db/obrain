@@ -255,6 +255,10 @@ pub enum WalKind {
 
     /// (obrain#594) `TxPairEtiquettes`, pour un nœud qui en a.
     TxPairEnsemble = 0x67,
+
+    /// (obrain#721) La transaction d'un écrivain partagé tient cette entité : elle va l'écrire.
+    /// Voir [`Self::TxPairPropriete`].
+    TxPairTient = 0x68,
     Checkpoint = 0xF0,
     NoOp = 0xFE,
     EndOfLog = 0xFF,
@@ -328,6 +332,7 @@ impl WalKind {
             0x65 => TeteSortante,
             0x66 => EnsembleNoeud,
             0x67 => TxPairEnsemble,
+            0x68 => TxPairTient,
             0xF0 => Checkpoint,
             0xFE => NoOp,
             0xFF => EndOfLog,
@@ -921,6 +926,12 @@ pub enum WalPayload {
         avant: u64,
         ensemble: u32,
     },
+    /// (obrain#721) Avant sa première écriture sur cette entité. EN FIN D'ENUM.
+    TxPairTient {
+        tx: u64,
+        entity_kind: u8,
+        id: u64,
+    },
 }
 
 impl WalPayload {
@@ -987,6 +998,7 @@ impl WalPayload {
             TeteSortante { .. } => K::TeteSortante,
             EnsembleNoeud { .. } => K::EnsembleNoeud,
             TxPairEnsemble { .. } => K::TxPairEnsemble,
+            TxPairTient { .. } => K::TxPairTient,
             PropSetVersioned { .. } => K::PropSetVersioned,
             VecColumnWrite { .. } => K::VecColumnWrite,
             BlobColumnWrite { .. } => K::BlobColumnWrite,
@@ -1471,6 +1483,7 @@ mod tests {
         assert_eq!(WalKind::from_u8(0x65), Some(WalKind::TeteSortante));
         assert_eq!(WalKind::from_u8(0x66), Some(WalKind::EnsembleNoeud));
         assert_eq!(WalKind::from_u8(0x67), Some(WalKind::TxPairEnsemble));
+        assert_eq!(WalKind::from_u8(0x68), Some(WalKind::TxPairTient));
     }
 
     /// Chantier SlotRemappable — les variantes V2 font l'aller-retour, et
@@ -1877,6 +1890,11 @@ mod tests {
                 node_id: 4,
                 avant: 0b11,
                 ensemble: 70,
+            },
+            WalPayload::TxPairTient {
+                tx: 7,
+                entity_kind: 0,
+                id: 4,
             },
             WalPayload::PropSetVersioned {
                 node_id: 1,

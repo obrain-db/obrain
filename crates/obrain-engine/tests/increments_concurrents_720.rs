@@ -1,6 +1,7 @@
 //! (obrain#720) Chaque incrément validé compte. Une transaction qui commençait entre la validation
 //! d'une autre et le moment où ses écritures se voient lisait l'ancienne valeur, sans que leur
 //! conflit soit vu : elle réécrivait par-dessus.
+#![cfg(feature = "cypher")]
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

@@ -122,6 +122,8 @@ pub(crate) struct Touchee<E> {
     pub(crate) proprietes: Vec<(PropertyKey, Pile<Option<Value>>)>,
     pub(crate) etiquettes: Pile<Vec<arcstr::ArcStr>>,
     pub(crate) suppression: Pile<Option<E>>,
+    /// Celles qui la tiennent sans l'avoir encore changée (obrain#721).
+    tenue_par: SmallVec<[u64; 1]>,
 }
 
 impl<E> Default for Touchee<E> {
@@ -131,6 +133,7 @@ impl<E> Default for Touchee<E> {
             proprietes: Vec::new(),
             etiquettes: Pile::default(),
             suppression: Pile::default(),
+            tenue_par: SmallVec::new(),
         }
     }
 }
@@ -141,6 +144,7 @@ impl<E: Clone> Touchee<E> {
             && self.proprietes.is_empty()
             && self.etiquettes.0.is_empty()
             && self.suppression.0.is_empty()
+            && self.tenue_par.is_empty()
     }
 
     pub(crate) fn propriete(&self, cle: &PropertyKey) -> Option<&Pile<Option<Value>>> {
@@ -162,6 +166,16 @@ impl<E: Clone> Touchee<E> {
             .chain((self.proprietes.iter()).flat_map(|(_, p)| p.0.iter().map(|(tx, _)| *tx)))
             .chain(self.etiquettes.0.iter().map(|(tx, _)| *tx))
             .chain(self.suppression.0.iter().map(|(tx, _)| *tx))
+            .chain(self.tenue_par.iter().copied())
+    }
+
+    /// `false` : `tx` la tenait déjà, ou vient de la créer, et nul autre ne la voit.
+    fn tenir(&mut self, tx: u64) -> bool {
+        let neuve = self.creee_par != Some(tx) && !self.tenue_par.contains(&tx);
+        if neuve {
+            self.tenue_par.push(tx);
+        }
+        neuve
     }
 
     /// Existe-t-elle pour `lecteur` ? `None` : comme dans les zones.
@@ -382,11 +396,25 @@ pub(crate) enum Entite {
     Arete(EdgeId),
 }
 
+impl Entite {
+    /// Celle que désigne une trame.
+    pub(crate) fn de(nature: u8, id: u64) -> Option<Self> {
+        EntityKind::from_u8(nature).map(|nature| match nature {
+            EntityKind::Node => Self::Noeud(NodeId(id)),
+            EntityKind::Edge => Self::Arete(EdgeId(id)),
+        })
+    }
+}
+
 #[derive(Debug, Default)]
 struct Journal {
     /// Combien d'entrées ont été oubliées.
     oubliees: u64,
     entrees: VecDeque<Entite>,
+    /// Où en était le journal quand un pair a validé une écriture sur chacune.
+    validees: FxHashMap<Entite, u64>,
+    /// Celles d'avant cette position sont oubliées.
+    validees_depuis: u64,
 }
 
 /// Au-delà, les plus anciennes s'oublient : une lecture qui les attendait se refait.
@@ -403,6 +431,19 @@ impl Journal {
             self.oubliees += 1;
         }
         self.entrees.push_back(entite);
+    }
+
+    fn noter_validee(&mut self, entite: Entite) {
+        self.noter(entite);
+        if self.validees.len() == JOURNAL_MAX {
+            self.oublier_les_validees();
+        }
+        self.validees.insert(entite, self.position());
+    }
+
+    fn oublier_les_validees(&mut self) {
+        self.validees.clear();
+        self.validees_depuis = self.position();
     }
 }
 
@@ -484,6 +525,19 @@ impl Attentes {
         ))
     }
 
+    /// Un pair a-t-il validé une écriture sur `entite` depuis que le journal en était à
+    /// `position` ? Vrai aussi quand c'est oublié.
+    pub(crate) fn validee_depuis(&self, entite: Entite, position: u64) -> bool {
+        let journal = self.journal.lock();
+        position < journal.validees_depuis
+            || (journal.validees.get(&entite)).is_some_and(|validee| *validee > position)
+    }
+
+    /// Un pair l'a écrite hors transaction : c'est validé.
+    pub(crate) fn validee_hors_transaction(&self, entite: Entite) {
+        self.journal.lock().noter_validee(entite);
+    }
+
     /// `read_recursive` : une lecture de la vue peut en appeler une autre pendant
     /// qu'un écrivain attend.
     pub(crate) fn lire(&self) -> RwLockReadGuard<'_, Etat> {
@@ -533,13 +587,14 @@ impl Attentes {
         if !f(&mut etat) {
             return false;
         }
+        let neuve = !etat.par_tx.contains_key(&tx);
         let entites = etat.par_tx.entry(tx).or_default();
         entites.origine = origine;
         match entite {
             Entite::Noeud(id) => entites.noeuds.push(id),
             Entite::Arete(id) => entites.aretes.push(id),
         }
-        if entites.domaines & domaine == 0 {
+        if neuve || entites.domaines & domaine != domaine {
             entites.domaines |= domaine;
             self.publier(&etat);
         }
@@ -554,6 +609,24 @@ impl Attentes {
 
     // Les inscriptions rendent `true` la première fois : c'est là que l'écrivain
     // partagé prévient ses pairs (obrain#648).
+
+    /// `tx` va écrire cette entité. Rien n'est à cacher : aucun domaine.
+    pub(crate) fn tenue(&self, origine: Origine, tx: u64, entite: Entite) -> bool {
+        let f = |e: &mut Etat| match entite {
+            Entite::Noeud(id) => e.noeuds.entry(id).or_default().tenir(tx),
+            Entite::Arete(id) => e.aretes.entry(id).or_default().tenir(tx),
+        };
+        self.inscrire(origine, tx, 0, f, entite)
+    }
+
+    /// `tx` la tient-elle déjà ?
+    pub(crate) fn tenue_par(&self, tx: u64, entite: Entite) -> bool {
+        let etat = self.lire();
+        match entite {
+            Entite::Noeud(id) => (etat.noeuds.get(&id)).is_some_and(|t| t.tenue_par.contains(&tx)),
+            Entite::Arete(id) => (etat.aretes.get(&id)).is_some_and(|t| t.tenue_par.contains(&tx)),
+        }
+    }
 
     pub(crate) fn noeud_cree(&self, origine: Origine, tx: u64, id: NodeId) -> bool {
         let f = |e: &mut Etat| {
@@ -761,6 +834,7 @@ impl Attentes {
             let mut journal = self.journal.lock();
             journal.oubliees = journal.position() + 1;
             journal.entrees.clear();
+            journal.oublier_les_validees();
         }
         for tx in pairs {
             self.clore(tx, true, zones);
@@ -778,8 +852,15 @@ impl Attentes {
         };
         if entites.origine == Origine::Pair {
             let mut journal = self.journal.lock();
-            (entites.noeuds.iter()).for_each(|id| journal.noter(Entite::Noeud(*id)));
-            (entites.aretes.iter()).for_each(|id| journal.noter(Entite::Arete(*id)));
+            let touchees = (entites.noeuds.iter().copied().map(Entite::Noeud))
+                .chain(entites.aretes.iter().copied().map(Entite::Arete));
+            for entite in touchees {
+                if validee {
+                    journal.noter_validee(entite);
+                } else {
+                    journal.noter(entite);
+                }
+            }
         }
         if etat.par_tx.is_empty() {
             // Elle était seule : rien de ce registre ne lui survit.
@@ -804,6 +885,7 @@ impl Attentes {
                 continue;
             };
             index.retirer(id, t);
+            t.tenue_par.retain(|autre| *autre != tx);
             clore_proprietes(t, tx, validee, |cle| zones.propriete_noeud(id, cle));
             if validee {
                 t.etiquettes.valider(tx, || zones.etiquettes(id));
@@ -826,6 +908,7 @@ impl Attentes {
                 .filter_map(|(_, avant)| avant.as_ref())
                 .flat_map(|a| [a.src, a.dst])
                 .collect();
+            t.tenue_par.retain(|autre| *autre != tx);
             clore_proprietes(t, tx, validee, |cle| zones.propriete_arete(id, cle));
             if validee {
                 t.suppression.valider(tx, || zones.arete(id));
