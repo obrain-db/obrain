@@ -56,23 +56,30 @@ use std::sync::Arc;
 // `obrain_substrate::retrieval::VectorIndex` continue de compiler sans changement.
 pub use obrain_core::index::vector::{NodeOffset, VectorIndex};
 
+use crate::voies::produit;
+
 // ---------------------------------------------------------------------------
 // Largeurs du cascade et source des vecteurs natifs (rerank exact)
 // ---------------------------------------------------------------------------
 
-/// Largeur par défaut du préfiltre L0 : candidats conservés après le balayage
-/// des empreintes 128 bits.
-///
-/// MESURÉ (spike cascade-768, 10/11/2026, projection PCA 768→384 + rerank
-/// exact) : recall@10 = 0,986 sur les 32 521 vecteurs réels de PO, 0,997 à
-/// 1 M de vecteurs structurés ; à 1 000, respectivement 0,97 et 0,972.
-pub const K0_DEFAUT: usize = 4_000;
+/// Largeur du préfiltre L0 d'un petit index : candidats conservés après le balayage
+/// des empreintes 128 bits. Elle croît avec l'index, voir [`LargeursCascade::pour`].
+pub const K0_DEFAUT: usize = 8_000;
 
-/// Largeur par défaut après le re-classement L1 : ce sont ces candidats que
-/// le niveau L2 (f16) classe, puis que le rerank exact départage quand une
-/// [`SourceNative`] est branchée. Coût du rerank : `k1` produits scalaires
-/// en dimension native (≈ 0,3 ms pour 400 vecteurs 768-d lus en mmap).
-pub const K1_DEFAUT: usize = 400;
+/// La même, d'un grand index : au-delà, le re-classement L1 coûterait plus que le balayage.
+pub const K0_MAX: usize = 128_000;
+
+/// Largeur après le re-classement L1 d'un petit index : ce sont ces candidats que le niveau L2
+/// (f16) classe.
+pub const K1_DEFAUT: usize = 800;
+
+/// La même, d'un grand index.
+pub const K1_MAX: usize = 3_200;
+
+/// Combien de ceux-là le rerank exact départage, quand une [`SourceNative`] est branchée : quatre
+/// fois ce qui est demandé, au moins ceci. L2 classe déjà bien, et relire un vecteur natif coûte
+/// plus que tout le reste : au-delà, le rappel ne bouge plus (obrain#347).
+pub const RECLASSES_MIN: usize = 200;
 
 /// Largeurs du cascade pour une recherche : `k0` candidats gardés après L0,
 /// `k1` après L1. Le scan borne toujours `k ≤ k1 ≤ k0 ≤ n`.
@@ -80,7 +87,7 @@ pub const K1_DEFAUT: usize = 400;
 pub struct LargeursCascade {
     /// Candidats conservés après le préfiltre L0.
     pub k0: usize,
-    /// Candidats conservés après L1 — et soumis au rerank exact.
+    /// Candidats conservés après L1 et classés par L2. Le rerank exact prend les premiers.
     pub k1: usize,
 }
 
@@ -94,9 +101,22 @@ impl Default for LargeursCascade {
 }
 
 impl LargeursCascade {
+    /// Les largeurs d'un index de `n` vecteurs : le quart pour L0, et le vingtième de celui-là
+    /// pour L1, entre [`K0_DEFAUT`] et [`K0_MAX`], [`K1_DEFAUT`] et [`K1_MAX`].
+    ///
+    /// À largeur fixe, L0 garde une part de l'index qui fond quand il grandit, et ce sont les
+    /// requêtes aux voisins lointains qui perdent les leurs (obrain#347).
+    #[must_use]
+    pub fn pour(n: usize) -> Self {
+        let k0 = (n / 4).clamp(K0_DEFAUT, K0_MAX);
+        Self {
+            k0,
+            k1: (k0 / 20).clamp(K1_DEFAUT, K1_MAX),
+        }
+    }
+
     /// Largeurs dérivées d'une seule largeur de candidats — le `ef` des API
-    /// de recherche : `k0 = ef`, `k1 = max(1, ef / 10)` (le rapport des
-    /// défauts 4 000 / 400).
+    /// de recherche : `k0 = ef`, `k1 = max(1, ef / 10)`.
     pub fn depuis_k0(k0: usize) -> Self {
         let k0 = k0.max(1);
         Self {
@@ -119,6 +139,18 @@ impl LargeursCascade {
 pub trait SourceNative: Send + Sync {
     /// Copie le vecteur natif du nœud `offset` dans `dest`. `false` si absent.
     fn lire_natif(&self, offset: NodeOffset, dest: &mut Vec<f32>) -> bool;
+
+    /// Donne à `recevoir` le vecteur natif de chacun de ces nœuds qui en a un, avec son rang
+    /// dans `offsets`. À fournir par une source qui sait le prêter sans le copier.
+    fn visiter(&self, offsets: &[NodeOffset], recevoir: &mut dyn FnMut(usize, &[f32])) {
+        let mut tampon = Vec::new();
+        for (rang, offset) in offsets.iter().enumerate() {
+            tampon.clear();
+            if self.lire_natif(*offset, &mut tampon) {
+                recevoir(rang, &tampon);
+            }
+        }
+    }
 }
 
 impl<F> SourceNative for F
@@ -188,7 +220,8 @@ pub struct SubstrateTieredIndex {
     /// la requête.
     projection: Projection,
     /// Largeurs par défaut des recherches passant par `search_top_k`.
-    largeurs: RwLock<LargeursCascade>,
+    /// `None` : celles de sa taille.
+    largeurs: RwLock<Option<LargeursCascade>>,
     /// Source des vecteurs natifs pour le rerank exact ; `None` = score L2.
     source: RwLock<Option<Arc<dyn SourceNative>>>,
     /// Chantier SlotRemappable — epoch de repermutation observé quand les
@@ -225,19 +258,14 @@ fn empreinte(vecteur: &[f32]) -> u64 {
 /// l'un des deux n'a pas de direction, ou leurs dimensions diffèrent.
 #[must_use]
 pub fn cosinus_natif(query: &[f32], vecteur: &[f32]) -> Option<f32> {
-    let norme_q = query.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let norme_q = produit(query, query).sqrt();
     (query.len() == vecteur.len() && norme_q > 0.0 && norme_q.is_finite())
         .then(|| cosinus_exact(query, norme_q, vecteur))
         .flatten()
 }
 
 fn cosinus_exact(query: &[f32], norme_q: f32, vecteur: &[f32]) -> Option<f32> {
-    let mut ps = 0f32;
-    let mut nv = 0f32;
-    for (a, b) in query.iter().zip(vecteur) {
-        ps += a * b;
-        nv += b * b;
-    }
+    let (ps, nv) = (produit(query, vecteur), produit(vecteur, vecteur));
     (nv > 0.0 && nv.is_finite()).then(|| ps / (norme_q * nv.sqrt()))
 }
 
@@ -290,7 +318,7 @@ impl SubstrateTieredIndex {
             b2: Tier2Builder::new(),
             dim: projection.dim_entree(),
             projection,
-            largeurs: RwLock::new(LargeursCascade::default()),
+            largeurs: RwLock::new(None),
             source: RwLock::new(None),
             slots_epoch_at_load: None,
         }
@@ -301,14 +329,16 @@ impl SubstrateTieredIndex {
         &self.projection
     }
 
-    /// Largeurs par défaut des recherches (`search_top_k`).
+    /// Largeurs des recherches qui n'en donnent pas (`search_top_k`) : celles qui ont été
+    /// réglées, sinon celles de la taille de l'index.
     pub fn largeurs(&self) -> LargeursCascade {
-        *self.largeurs.read()
+        (*self.largeurs.read())
+            .unwrap_or_else(|| LargeursCascade::pour(self.inner.read().slot_to_offset.len()))
     }
 
     /// Règle les largeurs par défaut des recherches.
     pub fn definir_largeurs(&self, largeurs: LargeursCascade) {
-        *self.largeurs.write() = largeurs;
+        *self.largeurs.write() = Some(largeurs);
     }
 
     /// Branche (ou débranche, avec `None`) la source des vecteurs natifs
@@ -392,7 +422,7 @@ impl SubstrateTieredIndex {
             b2: Tier2Builder::new(),
             dim: projection.dim_entree(),
             projection,
-            largeurs: RwLock::new(LargeursCascade::default()),
+            largeurs: RwLock::new(None),
             source: RwLock::new(None),
             // Parts fournies par l'appelant, sans base de reference :
             // pas de garde (voir `load_from_zones`, qui estampille).
@@ -893,7 +923,7 @@ impl SubstrateTieredIndex {
     ///
     /// Sans source native : le cascade rend directement `k` résultats au
     /// score L2 (f16, projeté). Avec source native : le cascade rend
-    /// `max(k, k1)` candidats, reclassés par cosinus exact sur les vecteurs
+    /// les premiers (voir [`RECLASSES_MIN`]), reclassés par cosinus exact sur les vecteurs
     /// natifs, puis tronqués à `k`. Le rerank s'exécute HORS du verrou de
     /// lecture de l'index. Ties : score décroissant puis offset croissant.
     pub fn chercher(
@@ -916,7 +946,9 @@ impl SubstrateTieredIndex {
             // Clamp k to the corpus size — the cascade panics otherwise.
             let k_eff = k.min(n);
             let demande = if source.is_some() {
-                k_eff.max(largeurs.k1).min(n)
+                k_eff
+                    .max(largeurs.k1.min(RECLASSES_MIN.max(4 * k_eff)))
+                    .min(n)
             } else {
                 k_eff
             };
@@ -938,7 +970,7 @@ impl SubstrateTieredIndex {
         // tie-break is `slot` ascending, which aligns with NodeOffset
         // ascending *iff* insertions happened in offset order. To keep
         // the trait's contract ("ties broken by ascending NodeOffset")
-        // we do a final stable sort — the working set is ≤ max(k, k1),
+        // we do a final stable sort — the working set is small,
         // so the cost is negligible.
         out.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
@@ -958,24 +990,21 @@ impl SubstrateTieredIndex {
         query: &[f32],
         candidats: Vec<(NodeOffset, f32)>,
     ) -> Vec<(NodeOffset, f32)> {
-        let norme_q = query.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let norme_q = produit(query, query).sqrt();
         if norme_q <= 0.0 || !norme_q.is_finite() {
             return candidats;
         }
-        let mut tampon: Vec<f32> = Vec::with_capacity(self.dim);
-        let mut absents = 0usize;
-        let out: Vec<(NodeOffset, f32)> = candidats
-            .into_iter()
-            .map(|(offset, score_cascade)| {
-                tampon.clear();
-                if !source.lire_natif(offset, &mut tampon) || tampon.len() != query.len() {
-                    absents += 1;
-                    return (offset, score_cascade);
+        let offsets: Vec<NodeOffset> = candidats.iter().map(|c| c.0).collect();
+        let mut out = candidats;
+        let mut absents = out.len();
+        source.visiter(&offsets, &mut |rang, vecteur| {
+            if vecteur.len() == query.len() {
+                absents -= 1;
+                if let Some(exact) = cosinus_exact(query, norme_q, vecteur) {
+                    out[rang].1 = exact;
                 }
-                let exact = cosinus_exact(query, norme_q, &tampon);
-                (offset, exact.unwrap_or(score_cascade))
-            })
-            .collect();
+            }
+        });
         if absents > 0 {
             tracing::debug!(
                 absents,
@@ -1149,7 +1178,7 @@ impl VectorIndex for SubstrateTieredIndex {
     }
 
     fn search_top_k(&self, query: &[f32], k: usize) -> Vec<(NodeOffset, f32)> {
-        self.chercher(query, k, *self.largeurs.read())
+        self.chercher(query, k, self.largeurs())
     }
 
     fn search_top_k_ef(&self, query: &[f32], k: usize, ef: usize) -> Vec<(NodeOffset, f32)> {
@@ -1769,6 +1798,21 @@ mod tests_rerank {
             avec_400 - sans_400,
             avec_1600 - sans_400
         );
+    }
+
+    #[test]
+    fn les_largeurs_suivent_la_taille_de_l_index() {
+        let pour = |n| (LargeursCascade::pour(n).k0, LargeursCascade::pour(n).k1);
+        assert_eq!(pour(0), (K0_DEFAUT, K1_DEFAUT));
+        assert_eq!(pour(32_000), (K0_DEFAUT, K1_DEFAUT));
+        assert_eq!(pour(200_000), (50_000, 2_500));
+        assert_eq!(pour(50_000_000), (K0_MAX, K1_MAX));
+
+        let index = SubstrateTieredIndex::new(4);
+        assert_eq!(index.largeurs(), LargeursCascade::default());
+        let reglees = LargeursCascade { k0: 7, k1: 3 };
+        index.definir_largeurs(reglees);
+        assert_eq!(index.largeurs(), reglees);
     }
 
     #[test]

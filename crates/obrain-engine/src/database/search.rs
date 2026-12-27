@@ -207,7 +207,7 @@ impl super::ObrainDB {
         if self.substrate_store.is_some() {
             // `ef` = largeur de candidats du cascade (k0 ; k1 = k0 / 10),
             // comme le `ef` d'un HNSW : plus large, plus de recall, plus de
-            // latence. `None` = largeurs par defaut de l'index (4 000 / 400).
+            // latence. `None` = largeurs de la taille de l'index.
             let cle = crate::database::cle_index::cle_index(label, property);
 
             // Verrou en LECTURE, et l'Arc est clone AVANT de le relacher : la

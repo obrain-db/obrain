@@ -13,6 +13,33 @@ use obrain_common::utils::error::Result;
 /// les memes paliers au bit pres.
 const GRAINE_PROJECTION: u64 = 0x0B2A_1A5E_ED00_0001;
 
+/// Les vecteurs d'une propriete, pour le rerank exact d'un index.
+struct VecteursDuStore {
+    store: std::sync::Weak<obrain_substrate::SubstrateStore>,
+    cle: obrain_common::types::PropertyKey,
+}
+
+impl obrain_substrate::SourceNative for VecteursDuStore {
+    fn lire_natif(&self, offset: obrain_substrate::NodeOffset, dest: &mut Vec<f32>) -> bool {
+        let mut lu = false;
+        self.visiter(&[offset], &mut |_, v| {
+            dest.extend_from_slice(v);
+            lu = true;
+        });
+        lu
+    }
+
+    fn visiter(
+        &self,
+        offsets: &[obrain_substrate::NodeOffset],
+        recevoir: &mut dyn FnMut(usize, &[f32]),
+    ) {
+        if let Some(store) = self.store.upgrade() {
+            store.visiter_vecteurs(offsets, &self.cle, recevoir);
+        }
+    }
+}
+
 impl super::ObrainDB {
     // =========================================================================
     // PROPERTY INDEX API
@@ -589,34 +616,19 @@ impl super::ObrainDB {
     ///
     /// Rend `true` si un index a ete rebati.
     /// (O-VEC C4) Source des vecteurs NATIFS pour le rerank exact d'un index :
-    /// relit la colonne par le chemin public des proprietes (`Value::Vector`,
-    /// `Arc<[f32]>`), sans copie dans l'index. `None` sans substrat.
+    /// la colonne du store, sans copie dans l'index. `None` sans substrat.
     pub(super) fn source_native_vectorielle(
         &self,
         property: &str,
     ) -> Option<std::sync::Arc<dyn obrain_substrate::SourceNative>> {
-        self.substrate_store.as_ref()?;
         // Reference FAIBLE : l'index vit dans le registre, partage avec l'observateur
         // que le store detient lui-meme. Une reference forte ferait un cycle
         // (store -> observateur -> registre -> index -> store) : le store ne
         // serait jamais libere et le verrou du repertoire resterait pris.
-        let data = std::sync::Arc::downgrade(&self.data_store());
-        let cle = obrain_common::types::PropertyKey::new(property);
-        Some(std::sync::Arc::new(
-            move |offset: obrain_substrate::NodeOffset, dest: &mut Vec<f32>| {
-                let Some(data) = data.upgrade() else {
-                    return false;
-                };
-                match data.get_node_property(obrain_common::types::NodeId(u64::from(offset)), &cle)
-                {
-                    Some(obrain_common::types::Value::Vector(v)) => {
-                        dest.extend_from_slice(&v);
-                        true
-                    }
-                    _ => false,
-                }
-            },
-        ))
+        Some(std::sync::Arc::new(VecteursDuStore {
+            store: std::sync::Arc::downgrade(self.substrate_store.as_ref()?),
+            cle: obrain_common::types::PropertyKey::new(property),
+        }))
     }
 
     // ── INDEX SPATIAL ───────────────────────────────────────────────────────

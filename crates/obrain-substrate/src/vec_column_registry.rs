@@ -628,6 +628,26 @@ impl VecColumnRegistry {
         guard.read_slot_f32(slot).map(f)
     }
 
+    /// Donne à `recevoir` le vecteur de chacun de ces emplacements qui en a un, avec son rang :
+    /// emprunté au fichier, la colonne cherchée et verrouillée une seule fois.
+    pub(crate) fn visiter(
+        &self,
+        key: &PropertyKey,
+        ek: EntityKind,
+        slots: &[u32],
+        mut recevoir: impl FnMut(usize, &[f32]),
+    ) {
+        let colonne = (self.spec_for(key, ek))
+            .and_then(|spec| self.writers.get(&spec).map(|w| w.value().clone()));
+        let Some(colonne) = colonne else { return };
+        let colonne = colonne.read();
+        for (rang, slot) in slots.iter().enumerate() {
+            if let Some(v) = colonne.read_slot_f32(*slot).filter(|v| !est_absent(v)) {
+                recevoir(rang, v);
+            }
+        }
+    }
+
     /// T17k — bulk iteration of every registered vec column whose
     /// `EntityKind` matches `ek`, yielding the `(PropertyKey, vector)`
     /// pair when `slot` has a meaningful value on that column.
