@@ -440,6 +440,17 @@ impl Attentes {
             })
     }
 
+    /// Les nœuds qu'une autre transaction que celle de `lecteur` a touchés.
+    pub(crate) fn noeuds_des_autres(&self, lecteur: u64) -> Vec<NodeId> {
+        if self.vides() {
+            return Vec::new();
+        }
+        (self.lire().noeuds.iter())
+            .filter(|(_, touchee)| touchee.ecrivains().any(|tx| tx != lecteur))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     /// Avance quand un pair déclare dans l'un de ces domaines.
     pub(crate) fn declarations(&self, domaines: u8) -> u64 {
         (self.declarations.iter().enumerate())

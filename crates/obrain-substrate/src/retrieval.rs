@@ -221,6 +221,26 @@ fn empreinte(vecteur: &[f32]) -> u64 {
     obrain_common::utils::hash::hash_one(&octets).max(1)
 }
 
+/// Le cosinus que rend une recherche pour un nœud dont voici le vecteur, au bit près. `None` :
+/// l'un des deux n'a pas de direction, ou leurs dimensions diffèrent.
+#[must_use]
+pub fn cosinus_natif(query: &[f32], vecteur: &[f32]) -> Option<f32> {
+    let norme_q = query.iter().map(|x| x * x).sum::<f32>().sqrt();
+    (query.len() == vecteur.len() && norme_q > 0.0 && norme_q.is_finite())
+        .then(|| cosinus_exact(query, norme_q, vecteur))
+        .flatten()
+}
+
+fn cosinus_exact(query: &[f32], norme_q: f32, vecteur: &[f32]) -> Option<f32> {
+    let mut ps = 0f32;
+    let mut nv = 0f32;
+    for (a, b) in query.iter().zip(vecteur) {
+        ps += a * b;
+        nv += b * b;
+    }
+    (nv > 0.0 && nv.is_finite()).then(|| ps / (norme_q * nv.sqrt()))
+}
+
 impl SubstrateTieredIndex {
     /// Create a new empty index for embeddings of dimensionality `dim`.
     ///
@@ -952,17 +972,8 @@ impl SubstrateTieredIndex {
                     absents += 1;
                     return (offset, score_cascade);
                 }
-                let mut ps = 0f32;
-                let mut nv = 0f32;
-                for (a, b) in query.iter().zip(&tampon) {
-                    ps += a * b;
-                    nv += b * b;
-                }
-                if nv > 0.0 && nv.is_finite() {
-                    (offset, ps / (norme_q * nv.sqrt()))
-                } else {
-                    (offset, score_cascade)
-                }
+                let exact = cosinus_exact(query, norme_q, &tampon);
+                (offset, exact.unwrap_or(score_cascade))
             })
             .collect();
         if absents > 0 {
