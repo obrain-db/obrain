@@ -83,6 +83,62 @@ pub fn point_lon_lat(v: &Value) -> Option<(f64, f64)> {
     }
 }
 
+/// Longitude et latitude dans la forme de Neo4j, `point({longitude: …, latitude: …})` ou
+/// `point({x: …, y: …, srid: 4326})`. `lire` donne la valeur d'une clé.
+///
+/// # Errors
+///
+/// Une coordonnée manque, le point a une troisième dimension, ou son repère n'est pas WGS 84 :
+/// Obrain ne mesure de distances que sur la Terre.
+pub fn point_de_carte(lire: impl Fn(&str) -> Option<Value>) -> Result<(Value, Value), String> {
+    if let Some(cle) = ["height", "z"].into_iter().find(|cle| lire(cle).is_some()) {
+        return Err(format!(
+            "point() : `{cle}`, une troisième dimension n'est pas prise en charge"
+        ));
+    }
+    let srid = match lire("srid") {
+        None => None,
+        Some(srid) if nombre_f64(&srid) == Some(4326.0) => Some(()),
+        Some(srid) => {
+            return Err(format!(
+                "point() : srid {srid} n'est pas pris en charge, seul 4326 l'est"
+            ));
+        }
+    };
+    let crs = match lire("crs") {
+        None => None,
+        Some(Value::String(crs)) if crs.eq_ignore_ascii_case("wgs-84") => Some(()),
+        Some(crs) => {
+            return Err(format!(
+                "point() : crs {crs} n'est pas pris en charge, seul 'wgs-84' l'est"
+            ));
+        }
+    };
+    match (lire("longitude"), lire("latitude"), lire("x"), lire("y")) {
+        (Some(lon), Some(lat), ..) => Ok((lon, lat)),
+        (None, None, Some(lon), Some(lat)) if srid.or(crs).is_some() => Ok((lon, lat)),
+        (None, None, Some(_), Some(_)) => Err(
+            "point({x, y}) est un point du plan, qui n'est pas pris en charge ; pour une longitude \
+             et une latitude, ajouter `srid: 4326`"
+                .to_string(),
+        ),
+        _ => Err("point() attend `longitude` et `latitude`".to_string()),
+    }
+}
+
+/// La longitude (`longitude`, `x`) ou la latitude (`latitude`, `y`) d'un point. `None` pour toute
+/// autre valeur, ou tout autre nom.
+#[must_use]
+pub fn composant_de_point(valeur: &Value, nom: &str) -> Option<f64> {
+    let rang = match nom {
+        "longitude" | "x" => 0,
+        "latitude" | "y" => 1,
+        _ => return None,
+    };
+    let (lon, lat) = point_lon_lat(valeur)?;
+    Some([lon, lat][rang])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

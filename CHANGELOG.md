@@ -6,6 +6,26 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### L'index de `CONTAINS` se bâtit à côté
+
+- **Performance** : comme celui d'une recherche par égalité (#703), l'index de `CONTAINS`,
+  `STARTS WITH` et `ENDS WITH` d'une grande base se bâtit sur un autre fil. La requête qui passait
+  le seuil l'attendait : 56 s, sur 3,9 millions de nœuds et un disque lent. Les écritures ne
+  l'attendent plus non plus.
+- **Corrigé** : une écriture survenue pendant la construction faisait renoncer à l'index jusqu'à la
+  fermeture. Il les prend maintenant, celles d'un autre processus comprises.
+- **Corrigé** : une propriété de plus de 2 millions de textes était relue en entier à chaque
+  recherche, pour renoncer à l'indexer.
+- **Modifié** : `confier_les_index` et `batir_index_confie` prennent un `IndexConfie`.
+
+### Les points s'écrivent aussi comme dans Neo4j
+
+- **Ajouté** : `point({longitude: …, latitude: …})`, `point({x: …, y: …, srid: 4326})` et
+  `point.distance(a, b)`, servis par l'index spatial comme `point(lon, lat)` et `distance`. Un
+  point du plan ou à trois dimensions est refusé, en disant pourquoi.
+- **Ajouté** : `p.longitude`, `p.latitude`, `p.x` et `p.y` sur un point. Ils rendaient NULL sur une
+  variable, et une erreur sur une propriété.
+
 ### Suivre une relation coûte moins de la moitié
 
 - **Performance** : un saut relisait chaque relation trois fois après l'avoir lue, pour son type,

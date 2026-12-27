@@ -1931,9 +1931,18 @@ const PLAFOND_DELTA_FENETRE: u64 = 1 << 20; // 1 Mio
 /// déclare et on construit à la demande.
 pub const SEUIL_NOEUDS_PASSE_HATIVE: u64 = 50_000;
 
-/// Prend une propriété à indexer, et la fait passer à [`SubstrateStore::batir_index_confie`] sur
-/// un autre fil. `false` : il ne l'a pas prise.
-type AtelierDIndex = Box<dyn Fn(&str) -> bool + Send + Sync>;
+/// Un index que l'usage réclame, sur la propriété qu'il porte.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum IndexConfie {
+    /// Celui d'une recherche par égalité.
+    Egalite(PropertyKey),
+    /// Celui de `CONTAINS`, `STARTS WITH` et `ENDS WITH`.
+    SousChaines(PropertyKey),
+}
+
+/// Prend un index à bâtir, et le fait passer à [`SubstrateStore::batir_index_confie`] sur un
+/// autre fil. `false` : il ne l'a pas pris.
+type AtelierDIndex = Box<dyn Fn(&IndexConfie) -> bool + Send + Sync>;
 
 /// Ce que coûte de ranger un nœud dans l'index de sous-chaînes, en nœuds balayés : 2,94 s pour
 /// `qualified_name`, que 190 ms suffisent à balayer.
@@ -2833,11 +2842,11 @@ pub struct SubstrateStore {
     /// À partir de combien de demandes, ou de fois la base relue, l'index d'égalité est
     /// construit.
     egalite_des_la: u32,
-    /// (obrain#703) Qui bâtit un index d'égalité hors du chemin des requêtes. Le store n'a pas
+    /// (obrain#703) Qui bâtit un index hors du chemin des requêtes. Le store n'a pas
     /// de fil à lui : [`Self::confier_les_index`].
     atelier_d_index: std::sync::OnceLock<AtelierDIndex>,
-    /// Les propriétés que l'atelier a reçues et n'a pas rendues.
-    index_confies: DashMap<PropertyKey, ()>,
+    /// Les index que l'atelier a reçus et n'a pas rendus.
+    index_confies: DashMap<IndexConfie, ()>,
     /// Combien : une lecture atomique, là où toute recherche passe.
     nb_index_confies: std::sync::atomic::AtomicUsize,
     /// Propriétés dont la FENÊTRE a déjà été relue dans ce processus (pour ne la
@@ -6099,24 +6108,34 @@ impl SubstrateStore {
     /// Un index que l'usage réclame se bâtira par `atelier`, au lieu de faire attendre la
     /// requête qui passe le seuil (obrain#703) : 20 s, sur une base de 3,9 millions de nœuds, à
     /// une requête qui en prenait 50 ms. Ne change aucun résultat. Le premier appel compte.
-    pub fn confier_les_index(&self, atelier: impl Fn(&str) -> bool + Send + Sync + 'static) {
+    pub fn confier_les_index(
+        &self,
+        atelier: impl Fn(&IndexConfie) -> bool + Send + Sync + 'static,
+    ) {
         let _ = self.atelier_d_index.set(Box::new(atelier));
     }
 
     /// Bâtit l'index que [`Self::confier_les_index`] a fait passer, sur le fil qui l'appelle.
     /// [`Self::annuler_preparation_index`] l'arrête.
-    pub fn batir_index_confie(&self, propriete: &str) {
+    pub fn batir_index_confie(&self, index: &IndexConfie) {
         PREPARATION_EN_ARRIERE_PLAN.with(|c| c.set(true));
         if !self.preparation_annulee.load(Ordering::Acquire) {
-            self.assurer_index_bati_depuis_v2(&[propriete]);
+            match index {
+                IndexConfie::Egalite(cle) => {
+                    self.assurer_index_bati_depuis_v2(&[cle.as_str()]);
+                }
+                IndexConfie::SousChaines(cle) => {
+                    self.batir_les_trigrammes(cle.as_str());
+                }
+            }
         }
         PREPARATION_EN_ARRIERE_PLAN.with(|c| c.set(false));
-        self.reprendre_l_index(&PropertyKey::new(propriete));
+        self.reprendre_l_index(index);
     }
 
-    /// L'atelier n'a plus `propriete`.
-    fn reprendre_l_index(&self, propriete: &PropertyKey) {
-        if self.index_confies.remove(propriete).is_some() {
+    /// L'atelier n'a plus cet index.
+    fn reprendre_l_index(&self, index: &IndexConfie) {
+        if self.index_confies.remove(index).is_some() {
             self.nb_index_confies.fetch_sub(1, Ordering::AcqRel);
         }
     }
@@ -6125,26 +6144,29 @@ impl SubstrateStore {
     /// que toute la base à relire s'en passe ; les autres l'attendent.
     fn index_en_chantier(&self, propriete: &PropertyKey) -> bool {
         self.nb_index_confies.load(Ordering::Acquire) > 0
-            && self.index_confies.contains_key(propriete)
+            && (self.index_confies).contains_key(&IndexConfie::Egalite(propriete.clone()))
             && !self.index_batis_depuis_v2.contains_key(propriete)
     }
 
     /// Fait bâtir à côté l'index d'une grande base. `false` : à l'appelant de le faire.
-    fn confier_l_index(&self, propriete: &str, base: u64) -> bool {
-        if base <= SEUIL_NOEUDS_PASSE_HATIVE || self.egalite_des_la <= 1 {
+    fn confier_l_index(&self, index: IndexConfie, base: u64) -> bool {
+        let des_la = match index {
+            IndexConfie::Egalite(_) => self.egalite_des_la,
+            IndexConfie::SousChaines(_) => self.trigrammes_des_la,
+        };
+        if base <= SEUIL_NOEUDS_PASSE_HATIVE || des_la <= 1 {
             return false;
         }
         let Some(atelier) = self.atelier_d_index.get() else {
             return false;
         };
-        let cle = PropertyKey::new(propriete);
-        if self.index_confies.insert(cle.clone(), ()).is_some() {
+        if self.index_confies.insert(index.clone(), ()).is_some() {
             return true;
         }
         self.nb_index_confies.fetch_add(1, Ordering::AcqRel);
-        let pris = atelier(propriete);
+        let pris = atelier(&index);
         if !pris {
-            self.reprendre_l_index(&cle);
+            self.reprendre_l_index(&index);
         }
         pris
     }
@@ -17034,6 +17056,8 @@ impl SubstrateStore {
         use rayon::prelude::*;
         let out: Vec<(u32, String)> = tous
             .par_chunks(8192)
+            // La base se ferme : ce qui reste à lire ne servira pas.
+            .take_any_while(|_| !self.preparation_annulee.load(Ordering::Acquire))
             .map(|lot| {
                 let valeurs = self.get_node_property_batch(lot, &cle);
                 let mut local: Vec<(u32, String)> = Vec::with_capacity(lot.len());
@@ -17048,7 +17072,93 @@ impl SubstrateStore {
                 a.append(&mut b);
                 a
             });
-        Some(out)
+        (!self.preparation_annulee.load(Ordering::Acquire)).then_some(out)
+    }
+
+    /// Bâtit l'index de sous-chaînes de `propriete`, et le garde sur disque si cette base
+    /// s'écrit. `false` : il n'y en a pas, et le balayage reste.
+    ///
+    /// ── ON ÉCRIT PENDANT QU'IL SE BÂTIT ─────────────────────────────────────
+    ///
+    /// Tout ce qui s'écrit depuis le début entre au tampon — par ce processus
+    /// (`noter_trigrammes`) et par les autres (`apprendre_les_valeurs`) — et
+    /// l'index posé ne le vide pas : index et tampon réunis n'oublient rien.
+    /// Avant ce tampon, un index bâti pendant qu'on écrivait était incomplet, et
+    /// comme un gramme inconnu PROUVE l'absence, il rendait zéro ligne au lieu de
+    /// 30 825 (mesuré en production) ; il fallait le refuser.
+    ///
+    /// Le FICHIER ne porte pas le tampon. Il ne s'écrit donc que si rien n'a été
+    /// écrit entre-temps.
+    fn batir_les_trigrammes(&self, propriete: &str) -> bool {
+        let Some(etat) = self.trigrammes.as_ref() else {
+            return false;
+        };
+        // Une base ouverte en lecture seule n'écrit RIEN : une ouverture `--read-only` du store
+        // de production a laissé là sept fichiers d'index (81 Mo), que le verrou partagé des
+        // données ne protège pas. `OBRAIN_TRIGRAMMES_PERSISTER=1` le permet explicitement, pour
+        // le processus qui rafraîchit les index d'un store qui vit.
+        let a_garder = !self.read_only.load(Ordering::Relaxed)
+            || std::env::var("OBRAIN_TRIGRAMMES_PERSISTER").is_ok_and(|v| v == "1");
+        if a_garder {
+            // Toute écriture de texte s'annonce au WAL dès maintenant : `texte_est_persiste`.
+            self.textes_persistes.insert(propriete.to_string(), true);
+        }
+        let (ancre_wal, ancre_slots) = (self.fin_du_journal(), self.slot_high_water());
+        self.trigrammes_notes.insert(propriete.to_string(), ());
+        let seuil = {
+            let mut etat = etat.write();
+            etat.commencer(propriete);
+            etat.seuil()
+        };
+        // PLAFOND : construire un index sur une propriété démesurée coûterait plus que les
+        // requêtes n'économisent.
+        let index = (self.valeurs_texte_pour_index(propriete))
+            .filter(|valeurs| valeurs.len() <= PLAFOND_VALEURS_TRIGRAMMES)
+            .map(|valeurs| {
+                Arc::new(crate::props_trigram_index::PropsTrigramIndex::construire(
+                    &valeurs, seuil,
+                ))
+            });
+        // Le verrou ne se prend que pour poser : écrire et chercher ne l'attendent pas.
+        let Some(index) = index.filter(|index| etat.write().poser(propriete, Arc::clone(index)))
+        else {
+            // Relire toute la base à chaque requête serait pire que de balayer.
+            self.trigrammes_refuses.insert(propriete.to_string(), ());
+            self.textes_persistes.remove(propriete);
+            tracing::debug!(propriete, "index de trigrammes : pas bâti, on balaie");
+            return false;
+        };
+        self.trigrammes_construits.insert(propriete.to_string(), ());
+        tracing::debug!(
+            propriete,
+            grammes = index.grammes(),
+            "index de trigrammes construit"
+        );
+        // ── ET ON LE PERSISTE, sous les ancres lues avant lui ───────────────
+        //
+        // C'est ce qui rendra la PROCHAINE invocation rapide. L'échec
+        // d'écriture n'est pas fatal : on perd une optimisation, jamais une
+        // réponse.
+        if !a_garder || self.fin_du_journal() != ancre_wal {
+            // Le fichier d'avant, s'il y en a un, compte sur ces annonces.
+            self.textes_persistes.remove(propriete);
+            return true;
+        }
+        if let Some(chemin) = self.chemin_trigrammes(propriete) {
+            match index.ecrire_fichier(&chemin, ancre_wal, ancre_slots) {
+                Ok(()) => {
+                    let ancien = crate::props_trigram_index::ancien_fichier(propriete);
+                    let _ = std::fs::remove_file(chemin.with_file_name(ancien));
+                    tracing::debug!(propriete, "index de trigrammes persisté");
+                }
+                Err(e) => tracing::warn!(
+                    propriete,
+                    erreur = %e,
+                    "index de trigrammes : écriture du fichier impossible (non fatal)"
+                ),
+            }
+        }
+        true
     }
 
     /// Pousse `(clé d'ordre, slot)` dans l'étage mémoire de l'index ordonné.
@@ -27528,185 +27638,15 @@ impl GraphStore for SubstrateStore {
                 );
                 return None;
             }
-            // ── ON NE BÂTIT PAS UN INDEX PENDANT QU'ON ÉCRIT (2026-09-16) ───
-            //
-            // DÉFAUT MESURÉ, EN PRODUCTION. J'ai rafraîchi les index persistés du
-            // store VIVANT sans l'arrêter (le harness le tenait, l'ouverture en
-            // lecture seule prend un verrou partagé). Le store était écrit
-            // PENDANT la construction : l'index bâti sur cette lecture en course
-            // est INCOMPLET — et comme le crochet tient « gramme inconnu des
-            // valeurs ⇒ aucune correspondance » pour une PREUVE, un gramme manquant
-            // rendait zéro ligne au lieu de 30 825.
-            //
-            //   V1 `qualified_name CONTAINS '.crates.'` :
-            //     balayage 30 825 · index fraîchement écrit 0   ✗✗
-            //
-            // Une réponse RAPIDE ET FAUSSE est le pire résultat possible : le banc
-            // à seuils l'aurait célébrée (2,30 ms, sous le seuil) s'il n'avait
-            // mesuré que le temps. C'est la comparaison des VALEURS qui l'a prise.
-            //
-            // La règle : un index de sous-chaînes ne vaut que sur un SNAPSHOT.
-            // On mesure donc l'ancre AVANT et APRÈS la construction ; si elle a
-            // bougé, l'index est incomplet et on le REFUSE — ni en mémoire, ni
-            // persisté — et on balaie, ce qui est toujours correct.
             if self.trigrammes_refuses.contains_key(propriete) {
-                return None; // déjà refusé : la base était écrite pendant la lecture
-            }
-            // Notées dès avant la lecture des valeurs, par ce processus et ses pairs.
-            self.trigrammes_notes.insert(propriete.to_string(), ());
-            let ancre_avant = self.taille_wal();
-            let Some(valeurs) = self.valeurs_texte_pour_index(propriete) else {
-                // La passe d'énumération a échoué : l'index serait bâti sur un
-                // ensemble incomplet. On le REFUSE (comme pour une écriture
-                // pendant la lecture) et le balayage reprend — toujours correct.
-                self.trigrammes_refuses.insert(propriete.to_string(), ());
-                return None;
-            };
-            let ancre_apres = self.taille_wal();
-            if ancre_apres != ancre_avant {
-                self.trigrammes_refuses.insert(propriete.to_string(), ());
-                tracing::warn!(
-                    propriete,
-                    ancre_avant,
-                    ancre_apres,
-                    "index de trigrammes REFUSÉ : la base a été écrite pendant la                      construction — l'index serait incomplet, on balaie"
-                );
                 return None;
             }
-            // PLAFOND : construire un index sur une propriété démesurée
-            // coûterait plus que la requête n'économise. On se TAIT.
-            if valeurs.len() > PLAFOND_VALEURS_TRIGRAMMES {
-                tracing::debug!(
-                    propriete,
-                    valeurs = valeurs.len(),
-                    plafond = PLAFOND_VALEURS_TRIGRAMMES,
-                    "index de trigrammes : propriété trop volumineuse — pas de construction"
-                );
+            // Une grande base se lit à côté : `CONTAINS` attendait 56 s, sur 3,9 millions de
+            // nœuds, une réponse que le balayage rend en 1 s.
+            if self.confier_l_index(IndexConfie::SousChaines(key.clone()), base)
+                || !self.batir_les_trigrammes(propriete)
+            {
                 return None;
-            }
-            etat.write().construire(propriete, &valeurs);
-            // ── LA CONSTRUCTION EST OPT-IN, ET CE N'EST PAS UN HASARD ───────
-            //
-            // MESURÉ (2026-09-16) : cette construction lit un INSTANTANÉ à l'ancre
-            // `ancre_apres`. Tout ce qui est écrit ENSUITE n'est couvert par RIEN,
-            // contrairement au fichier persisté qui, lui, a sa fenêtre. Sur le
-            // store VIVANT, l'index en mémoire rendait donc **0** là où le
-            // balayage rend **30 825** — une fois sur trois.
-            //
-            // Le contrôle qui l'établit : sur une copie STATIQUE, la MÊME
-            // construction rend le bon compte (30 825) ; le défaut n'apparaît
-            // qu'avec un écrivain concurrent, et il est INTERMITTENT.
-            //
-            // J'ai tenté de la compléter par sa fenêtre juste après :
-            // `completer_trigrammes_par_fenetre` — MESURÉ PIRE (0 sur 10, contre
-            // 6 sur 8) ✗, parce que cette complétion REMPLACE l'index de l'état au
-            // lieu de le fusionner : il ne restait que le delta. Retiré.
-            //
-            // Ce qu'il faudrait : FUSIONNER l'instantané et la fenêtre, et faire
-            // porter à la consultation la même union par plages que le chemin du
-            // fichier. Tant que ce n'est pas fait, la construction en mémoire ne
-            // doit pas être activée sur un store écrit par un autre processus.
-            self.trigrammes_construits.insert(propriete.to_string(), ());
-            tracing::debug!(
-                propriete,
-                valeurs = valeurs.len(),
-                grammes = etat.read().grammes(propriete),
-                "index de trigrammes construit"
-            );
-            // ── ET ON LE PERSISTE, sous les ancres qu'on vient de lire ────
-            // C'est ce qui rendra la PROCHAINE invocation rapide. L'échec
-            // d'écriture n'est pas fatal : on perd une optimisation, jamais une
-            // réponse.
-            // ── ON N'ÉCRIT RIEN SUR UNE BASE OUVERTE EN LECTURE SEULE ────
-            //
-            // Défaut constaté, et il a fallu le voir pour le croire : une
-            // ouverture `--read-only` du store de PRODUCTION a laissé ce code
-            // persister sept fichiers d'index (81 Mo) dans son répertoire. Le
-            // verrou partagé protège les fichiers de DONNÉES, pas ce fichier
-            // LATÉRAL — que mon `ecrire_fichier` créait sans demander.
-            //
-            // Un mode lecture seule qui écrit n'est pas un mode lecture seule.
-            // La persistance devient donc un acte EXPLICITE : elle n'a lieu que
-            // sur une base ouverte en écriture (`OBRAIN_TRIGRAMMES_DES_LA=1` sur
-            // une base inscriptible, ou la commande de préchauffage).
-            // ── UNE BASE EN LECTURE SEULE N'ÉCRIT QUE SUR DEMANDE ───────────
-            //
-            // Défaut constaté (et corrigé) : une ouverture `--read-only` du store
-            // de PRODUCTION laissait ce code persister sept fichiers d'index.
-            // Un mode lecture seule qui écrit n'est pas un mode lecture seule.
-            //
-            // MAIS le pont du harness ouvre le store en PARTAGE, pas en
-            // exclusif — c'est le seul processus capable de rafraîchir les index
-            // pendant que le store vit. Sans cela, le rafraîchissement exigerait
-            // de QUIESCER le store, donc d'arrêter le harness.
-            //
-            // D'où cet INTERRUPTEUR EXPLICITE : `OBRAIN_TRIGRAMMES_PERSISTER=1`.
-            // Par défaut, une base en lecture seule n'écrit RIEN. Avec lui, elle
-            // persiste son index — un CACHE, à côté des données, jamais dedans —
-            // et l'écriture est atomique (fichier temporaire puis `rename`), donc
-            // deux processus concurrents ne peuvent pas s'abîmer.
-            let droit_ecrire = !self.read_only.load(std::sync::atomic::Ordering::Relaxed)
-                || std::env::var("OBRAIN_TRIGRAMMES_PERSISTER").is_ok_and(|v| v == "1");
-            if !droit_ecrire {
-                tracing::debug!(
-                    propriete,
-                    "index de trigrammes : base en LECTURE SEULE — pas de persistance"
-                );
-                // ── LE SILENCE DE L'INDEX REND LA MAIN AU BALAYAGE ──────────
-                //
-                // DÉFAUT MESURÉ (2026-09-16), et il atteignait l'utilisateur :
-                // le PREMIER `CONTAINS` d'un service rendait ZÉRO ligne.
-                //
-                // Cette ligne faisait `candidats(...).unwrap_or_default()` : un
-                // `None` — « l'index n'a rien à dire sur cette aiguille » — y
-                // devenait un VECTEUR VIDE, c'est-à-dire « aucune valeur ne
-                // correspond », affirmé sans preuve. C'est exactement ce que la
-                // doctrine de ce module interdit partout ailleurs : « un ensemble
-                // vide rendu par ignorance affirme zéro, définitif et sans
-                // erreur, là où le balayage rendrait la vérité ».
-                //
-                // Les aiguilles de MOINS DE TROIS OCTETS tombent ici à coup sûr
-                // (`candidats` rend `None` : un trigramme fait trois octets, donc
-                // l'index ne peut rien promettre) — et le prédicat racine de
-                // `/api/viz/space` est `qualified_name CONTAINS '.'`, un point.
-                // D'où le symptôme exact : **le premier niveau qu'un utilisateur
-                // ouvre restait vide**, et le corps vide était ensuite mis en
-                // cache par la route.
-                //
-                // Pourquoi seulement au DEUXIÈME appel du processus : la
-                // construction de l'index est opt-in à partir de la N-ième
-                // demande (`trigrammes_des_la`) ; le premier appel balaie donc
-                // par cette garde-là, le deuxième construit l'index PUIS tombe
-                // ici. Le troisième, l'index étant déjà construit, sort par le
-                // `?` plus bas — qui, lui, propageait correctement le silence.
-                // La lecture seule est le seul mode où `droit_ecrire` est faux :
-                // c'est le mode de `viz serve`, et de lui seul.
-                let Some(cands) = etat.read().candidats(propriete, aiguille) else {
-                    tracing::debug!(
-                        propriete,
-                        "index de trigrammes : MUET pour cette aiguille (moins de trois octets, ou rien à dire) — on balaie"
-                    );
-                    return None;
-                };
-                return self.reverifier_texte(cands, key, predicat);
-            }
-            if let Some(chemin) = self.chemin_trigrammes(propriete) {
-                let garde = etat.read();
-                if let Some(index) = garde.indexe(propriete) {
-                    self.textes_persistes.insert(propriete.to_string(), true);
-                    match index.ecrire_fichier(&chemin, ancre_wal, ancre_slots) {
-                        Ok(()) => {
-                            let ancien = crate::props_trigram_index::ancien_fichier(propriete);
-                            let _ = std::fs::remove_file(chemin.with_file_name(ancien));
-                            tracing::debug!(propriete, "index de trigrammes persisté");
-                        }
-                        Err(e) => tracing::warn!(
-                            propriete,
-                            erreur = %e,
-                            "index de trigrammes : écriture du fichier impossible (non fatal)"
-                        ),
-                    }
-                }
             }
         }
 
@@ -28449,7 +28389,7 @@ impl GraphStore for SubstrateStore {
         }
         let base = self.node_count_hint(None) as u64;
         (self.egalite_relus).assez(propriete, sans_lui, base, self.egalite_des_la, 1)
-            && !self.confier_l_index(propriete, base)
+            && !self.confier_l_index(IndexConfie::Egalite(PropertyKey::new(propriete)), base)
     }
 
     fn combien_par_index(&self, property: &str, value: &Value) -> Option<u64> {

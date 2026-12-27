@@ -235,3 +235,77 @@ fn geofence_en_where_ecarte_les_noeuds_sans_coordonnees() {
 fn distance_d_un_null_est_null() {
     assert_eq!(evaluer("distance(point(2.0, 48.0), null)"), Value::Null);
 }
+
+/// Les formes de Neo4j : la carte, dans n'importe quel ordre, et `point.distance`.
+#[test]
+fn les_formes_de_neo4j_rendent_la_meme_chose() {
+    let paris = evaluer("point(2.3522, 48.8566)");
+    for forme in [
+        "point({longitude: 2.3522, latitude: 48.8566})",
+        "point({latitude: 48.8566, longitude: 2.3522, srid: 4326})",
+        "point({x: 2.3522, y: 48.8566, crs: 'WGS-84'})",
+    ] {
+        assert_eq!(evaluer(forme), paris, "{forme}");
+    }
+    assert_eq!(
+        evaluer("point({longitude: null, latitude: 48.0})"),
+        Value::Null
+    );
+    assert_eq!(
+        evaluer(
+            "point.distance(point({longitude: 2.3522, latitude: 48.8566}), point(4.8357, 45.7640))"
+        ),
+        evaluer("distance(point(2.3522, 48.8566), point(4.8357, 45.7640))")
+    );
+}
+
+/// Les coordonnées d'un point se lisent, sur une variable comme sur une propriété ; et la carte
+/// peut venir d'un paramètre.
+#[cfg(feature = "cypher")]
+#[test]
+fn les_coordonnees_d_un_point_se_lisent() {
+    let db = ObrainDB::new_in_memory();
+    let s = db.session();
+    for requete in [
+        "WITH point({longitude: 2.5, latitude: 48.5}) AS p RETURN p.longitude, p.latitude, p.x, p.y",
+        "CREATE (v:V {pos: point(2.5, 48.5)}) RETURN v.pos.longitude, v.pos.latitude, v.pos.x, v.pos.y",
+    ] {
+        let r = s.execute_cypher(requete).unwrap();
+        let attendu = [2.5, 48.5, 2.5, 48.5].map(Value::Float64);
+        assert_eq!(r.rows, [attendu], "{requete}");
+    }
+    let carte = [("longitude", 2.3522), ("latitude", 48.8566)]
+        .map(|(cle, v)| (cle.into(), Value::Float64(v)));
+    let r = db
+        .execute_cypher_with_params(
+            "RETURN point($p)",
+            std::iter::once((
+                "p".to_string(),
+                Value::Map(std::sync::Arc::new(carte.into())),
+            ))
+            .collect(),
+        )
+        .unwrap();
+    assert_eq!(r.rows, [[evaluer("point(2.3522, 48.8566)")]]);
+}
+
+#[test]
+fn point_dit_ce_qui_ne_va_pas_dans_sa_carte() {
+    for (forme, raison) in [
+        ("point({x: 1.0, y: 2.0})", "srid: 4326"),
+        ("point({longitude: 1.0})", "`longitude` et `latitude`"),
+        (
+            "point({longitude: 1.0, latitude: 2.0, height: 3.0})",
+            "troisième dimension",
+        ),
+        ("point({longitude: 1.0, latitude: 2.0, srid: 7203})", "7203"),
+        (
+            "point({longitude: 1.0, latitude: 95.0})",
+            "hors de [-90, 90]",
+        ),
+        ("point({longitude: 'est', latitude: 2.0})", "deux nombres"),
+    ] {
+        let m = refus(forme);
+        assert!(m.contains(raison), "{forme} : {m}");
+    }
+}
