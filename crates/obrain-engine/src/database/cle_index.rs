@@ -33,6 +33,7 @@ pub(crate) fn lire_cle(cle: &str) -> Option<(Cow<'_, str>, &str)> {
 
 /// Cette clé est-elle celle d'un index sur `propriete` ? Sans allouer : une écriture le demande
 /// pour chaque index.
+#[cfg(any(feature = "text-index", feature = "vector-index", test))]
 pub(crate) fn porte_sur(cle: &str, propriete: &str) -> bool {
     cle.split_once(':').is_some_and(|(_, p)| p == propriete)
 }

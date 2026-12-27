@@ -126,6 +126,7 @@ fn une_petite_etiquette_se_balaie_sans_indexer_toute_la_base() {
     for _ in 0..2 {
         assert_eq!(jouer(&db, requete).0.len(), 1);
     }
+    db.attendre_preparation_index();
     assert!(db.has_property_index("id"));
 }
 
