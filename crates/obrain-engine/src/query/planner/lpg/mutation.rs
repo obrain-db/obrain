@@ -992,8 +992,8 @@ impl super::Planner {
             return self.plan_static_result(result, &call.yield_items);
         }
 
-        // Rôle structurel (CALL obrain.search_by_role — HKS 3 échelles,
-        // invariant au contenu). Lecture pure sur substrate.
+        // Rôle structurel (CALL obrain.search_by_role, invariant au
+        // contenu). Lecture pure sur substrate.
         if let Some(result) = crate::database::search_by_role::try_execute_search_by_role_procedure(
             &resolved_name,
             &call.arguments,
