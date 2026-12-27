@@ -795,16 +795,12 @@ impl PropsTrigramIndex {
         };
         tete[64..68].copy_from_slice(&somme_tete.to_le_bytes());
 
-        let tmp = chemin.with_extension("tmp");
-        {
-            use std::io::Write;
-            let mut f = std::fs::File::create(&tmp)?;
+        crate::publication::publier(chemin, |f| {
+            use std::io::Write as _;
             f.write_all(&tete)?;
             f.write_all(&annuaire)?;
-            f.write_all(&payload)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, chemin)?;
+            f.write_all(&payload)
+        })?;
         Ok(())
     }
 }

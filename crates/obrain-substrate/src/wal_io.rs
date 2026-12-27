@@ -1823,7 +1823,13 @@ impl WriterInner {
             WalMedium::File(f) => {
                 #[cfg(unix)]
                 {
-                    f.lire_a(debut, &mut zone)?;
+                    match f.lire_a(debut, &mut zone) {
+                        // Tronqué depuis la mesure de `taille` : nos octets n'y sont plus.
+                        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                            return Ok(false);
+                        }
+                        lu => lu?,
+                    }
                 }
                 #[cfg(not(unix))]
                 {
@@ -5164,13 +5170,19 @@ pub fn plus_ancienne_declaration_en_vol(
         return Ok(None);
     }
     let fichier = es.ouvrir_donnees(wal, false)?;
-    let taille = fichier.taille()?;
-    let depuis = if depuis > taille { 0 } else { depuis };
-    if depuis == taille {
-        return Ok(None);
-    }
-    let mut octets = vec![0u8; (taille - depuis) as usize];
-    fichier.lire_a(depuis, &mut octets)?;
+    let (depuis, octets) = loop {
+        let taille = fichier.taille()?;
+        let depuis = if depuis > taille { 0 } else { depuis };
+        if depuis == taille {
+            return Ok(None);
+        }
+        let mut octets = vec![0u8; (taille - depuis) as usize];
+        match fichier.lire_a(depuis, &mut octets) {
+            // Un pair a tronqué le journal entre les deux : le nouveau se balaie à son tour.
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+            lu => break lu.map(|()| (depuis, octets))?,
+        }
+    };
     let lecteur = WalReader { bytes: octets };
 
     enum Entite {

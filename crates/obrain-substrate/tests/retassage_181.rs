@@ -17,7 +17,7 @@ fn proprietes(i: u32) -> Vec<(String, Value)> {
         ("id".to_string(), Value::from(format!("evenement-{i}"))),
         ("rang".to_string(), Value::Int64(i64::from(i))),
         ("poids".to_string(), Value::Float64(f64::from(i) / 7.0)),
-        ("actif".to_string(), Value::Bool(i % 2 == 0)),
+        ("actif".to_string(), Value::Bool(i.is_multiple_of(2))),
         ("genre".to_string(), Value::from("message")),
         (
             "liste".to_string(),

@@ -2035,10 +2035,35 @@ const FICHIER_PROCEDURES: &str = "substrate.proccat";
 /// fichier, et rend une liste vide.
 const FICHIER_TYPES: &str = "substrate.typecat";
 
-/// Sérialise lire-modifier-réécrire de `substrate.typecat` dans le processus
-/// (un store par base, plusieurs bases possibles : le verrou est global, le
-/// coût nul — le DDL est rare).
-static VERROU_TYPECAT: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+/// Sérialise lire-modifier-réécrire d'un catalogue (index, procédures, types) entre toutes les
+/// ouvertures de la base : le `flock` entre processus et entre ouvertures, le verrou du
+/// processus là où il n'y a pas de `flock`. Il est global, le coût nul : le DDL est rare.
+struct VerrouCatalogue {
+    _fichier: Option<VerrouDictionnaire>,
+    _processus: parking_lot::MutexGuard<'static, ()>,
+}
+
+impl VerrouCatalogue {
+    fn prendre(catalogue: &Path) -> Self {
+        static PROCESSUS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let processus = PROCESSUS.lock();
+        Self {
+            _fichier: VerrouDictionnaire::prendre(catalogue),
+            _processus: processus,
+        }
+    }
+}
+
+/// Le contenu de ce fichier ; vide s'il n'existe pas.
+fn lire_si_present(chemin: &Path) -> std::io::Result<String> {
+    match std::fs::read_to_string(chemin) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        lu => lu,
+    }
+}
+
+/// Les catalogues dont le verrou n'est pas une zone de la base.
+pub(crate) const CATALOGUES: [&str; 3] = [FICHIER_CATALOGUE, FICHIER_PROCEDURES, FICHIER_TYPES];
 
 /// Chantier SlotRemappable — adaptateur enrôlant la colonne de degrés
 /// totale (`substrate.degrees.node.u32`) détenue par le store dans le
@@ -7850,6 +7875,12 @@ impl SubstrateStore {
         self.lire_catalogue().into_iter().map(|(d, _)| d).collect()
     }
 
+    /// Tenu pendant une lecture-réécriture de ce catalogue. Une base en lecture seule refuse
+    /// de l'écrire, et ne crée pas le fichier du verrou.
+    fn verrouiller(&self, catalogue: &Path) -> Option<VerrouCatalogue> {
+        (!self.est_lecture_seule()).then(|| VerrouCatalogue::prendre(catalogue))
+    }
+
     /// Lit le catalogue avec le NOM facultatif de chaque declaration
     /// (6e colonne, #209).
     ///
@@ -7860,9 +7891,15 @@ impl SubstrateStore {
     /// sixieme : il relit le catalogue sans erreur (il perdrait seulement les
     /// noms s'il le reecrivait).
     fn lire_catalogue(&self) -> Vec<(DeclarationIndex, Option<String>)> {
-        let Ok(contenu) = std::fs::read_to_string(self.chemin_catalogue()) else {
-            return Vec::new();
-        };
+        self.lire_catalogue_strict().unwrap_or_else(|e| {
+            tracing::warn!(erreur = %e, "catalogue d'index illisible, ignoré");
+            Vec::new()
+        })
+    }
+
+    /// Avant une réécriture : repartir d'une liste vide effacerait ce qu'on n'a pas su lire.
+    fn lire_catalogue_strict(&self) -> SubstrateResult<Vec<(DeclarationIndex, Option<String>)>> {
+        let contenu = lire_si_present(&self.chemin_catalogue())?;
         let mut sorties = Vec::new();
         for ligne in contenu.lines() {
             if ligne.is_empty() || ligne.starts_with('#') {
@@ -7890,7 +7927,7 @@ impl SubstrateStore {
                     .map(|n| (*n).to_string()),
             ));
         }
-        sorties
+        Ok(sorties)
     }
 
     /// Reecrit le catalogue en entier, ATOMIQUEMENT.
@@ -7911,7 +7948,6 @@ impl SubstrateStore {
         self.exiger_ecriture("l'écriture du catalogue d'index")?;
         use std::io::Write as _;
         let chemin = self.chemin_catalogue();
-        let temporaire = chemin.with_extension("indexcat.tmp");
         let mut texte = String::from(
             "# catalogue d'index obrain — genre\tlabel\tpropriete\tdimension\tmetrique[\tnom]\n",
         );
@@ -7930,18 +7966,14 @@ impl SubstrateStore {
             }
             texte.push('\n');
         }
-        {
-            let mut f = std::fs::File::create(&temporaire)?;
-            f.write_all(texte.as_bytes())?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&temporaire, &chemin)?;
+        crate::publication::publier(&chemin, |f| f.write_all(texte.as_bytes()))?;
         Ok(())
     }
 
     /// Declare un index comme devant exister. Idempotent.
     pub fn declarer_index(&self, decl: DeclarationIndex) -> SubstrateResult<()> {
-        let mut decls = self.lire_catalogue();
+        let _verrou = self.verrouiller(&self.chemin_catalogue());
+        let mut decls = self.lire_catalogue_strict()?;
         if decls.iter().any(|(d, _)| {
             d.genre == decl.genre && d.label == decl.label && d.propriete == decl.propriete
         }) {
@@ -7960,7 +7992,8 @@ impl SubstrateStore {
         propriete: &str,
     ) -> SubstrateResult<()> {
         self.exiger_ecriture("le retrait d'un index déclaré")?;
-        let decls = self.lire_catalogue();
+        let _verrou = self.verrouiller(&self.chemin_catalogue());
+        let decls = self.lire_catalogue_strict()?;
         let restantes: Vec<(DeclarationIndex, Option<String>)> = decls
             .iter()
             .filter(|(d, _)| !(d.genre == genre && d.label == label && d.propriete == propriete))
@@ -8007,7 +8040,8 @@ impl SubstrateStore {
                 "nom d'index invalide {nom:?} : vide, ou contient une tabulation ou un saut de ligne"
             )));
         }
-        let mut decls = self.lire_catalogue();
+        let _verrou = self.verrouiller(&self.chemin_catalogue());
+        let mut decls = self.lire_catalogue_strict()?;
         if let Some((autre, _)) = decls.iter().find(|(d, n)| {
             d.genre == genre
                 && n.as_deref() == Some(nom)
@@ -8092,9 +8126,15 @@ impl SubstrateStore {
     /// illisible est IGNOREE plutot que fatale : perdre une procedure doit
     /// degrader un CALL, jamais empecher l'ouverture.
     pub fn declarations_procedure(&self) -> Vec<DeclarationProcedure> {
-        let Ok(contenu) = std::fs::read_to_string(self.chemin_catalogue_procedures()) else {
-            return Vec::new();
-        };
+        self.declarations_procedure_strict().unwrap_or_else(|e| {
+            tracing::warn!(erreur = %e, "catalogue de procédures illisible, ignoré");
+            Vec::new()
+        })
+    }
+
+    /// Voir [`Self::lire_catalogue_strict`].
+    fn declarations_procedure_strict(&self) -> SubstrateResult<Vec<DeclarationProcedure>> {
+        let contenu = lire_si_present(&self.chemin_catalogue_procedures())?;
         let mut sorties = Vec::new();
         for ligne in contenu.lines() {
             let ligne = ligne.trim();
@@ -8108,7 +8148,7 @@ impl SubstrateStore {
                 }
             }
         }
-        sorties
+        Ok(sorties)
     }
 
     /// Parse une ligne `name\tparams\treturns\tbody` en declaration.
@@ -8155,26 +8195,21 @@ impl SubstrateStore {
         self.exiger_ecriture("l'écriture du catalogue de procédures")?;
         use std::io::Write as _;
         let chemin = self.chemin_catalogue_procedures();
-        let temporaire = chemin.with_extension("proccat.tmp");
         let mut texte =
             String::from("# catalogue de procedures obrain — name\\tparams\\treturns\\tbody\n");
         for d in decls {
             texte.push_str(&Self::declaration_vers_ligne(d));
             texte.push('\n');
         }
-        {
-            let mut f = std::fs::File::create(&temporaire)?;
-            f.write_all(texte.as_bytes())?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&temporaire, &chemin)?;
+        crate::publication::publier(&chemin, |f| f.write_all(texte.as_bytes()))?;
         Ok(())
     }
 
     /// Declare durablement une procedure (remplace par nom — idempotent pour
     /// `CREATE OR REPLACE`, l'ordre du fichier ne porte pas de semantique).
     pub fn declarer_procedure(&self, decl: DeclarationProcedure) -> SubstrateResult<()> {
-        let mut decls = self.declarations_procedure();
+        let _verrou = self.verrouiller(&self.chemin_catalogue_procedures());
+        let mut decls = self.declarations_procedure_strict()?;
         decls.retain(|d| d.name != decl.name);
         decls.push(decl);
         self.ecrire_catalogue_procedures(&decls)
@@ -8203,11 +8238,7 @@ impl SubstrateStore {
     /// formée. Seule lecture sûre avant une réécriture : `declarer_type`
     /// repartant d'une liste vide effacerait tous les autres types.
     pub fn declarations_type_strict(&self) -> SubstrateResult<Vec<DeclarationType>> {
-        let contenu = match std::fs::read_to_string(self.chemin_catalogue_types()) {
-            Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
-        };
+        let contenu = lire_si_present(&self.chemin_catalogue_types())?;
         let mut sorties = Vec::new();
         for (n, ligne) in contenu.lines().enumerate() {
             let ligne = ligne.trim();
@@ -8247,19 +8278,13 @@ impl SubstrateStore {
         self.exiger_ecriture("l'écriture du catalogue de types")?;
         use std::io::Write as _;
         let chemin = self.chemin_catalogue_types();
-        let temporaire = chemin.with_extension("typecat.tmp");
         let mut texte =
             String::from("# catalogue de types obrain — genre\tnom\tdefinition(JSON)\n");
         for d in decls {
             // JSON compact : une définition sur UNE ligne (le contrat du format).
             texte.push_str(&format!("{}\t{}\t{}\n", d.genre, d.nom, d.definition));
         }
-        {
-            let mut f = std::fs::File::create(&temporaire)?;
-            f.write_all(texte.as_bytes())?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&temporaire, &chemin)?;
+        crate::publication::publier(&chemin, |f| f.write_all(texte.as_bytes()))?;
         #[cfg(unix)]
         if let Some(dossier) = chemin.parent() {
             std::fs::File::open(dossier)?.sync_all()?;
@@ -8271,12 +8296,12 @@ impl SubstrateStore {
     /// fichier ne porte pas de sémantique, un `CREATE OR REPLACE` réécrit la
     /// même ligne.
     ///
-    /// Lire-modifier-réécrire est SÉRIALISÉ (verrou du processus) : deux
-    /// déclarations simultanées ne se perdent pas l'une l'autre. Un fichier
-    /// illisible fait ÉCHOUER la déclaration au lieu d'être réécrit avec la
+    /// Lire-modifier-réécrire est SÉRIALISÉ (`VerrouCatalogue`) : deux
+    /// déclarations simultanées ne se perdent pas l'une l'autre, d'un processus
+    /// ou de deux. Un fichier illisible fait ÉCHOUER la déclaration au lieu d'être réécrit avec la
     /// seule nouvelle ligne.
     pub fn declarer_type(&self, genre: &str, nom: &str, definition: &str) -> SubstrateResult<()> {
-        let _verrou = VERROU_TYPECAT.lock();
+        let _verrou = self.verrouiller(&self.chemin_catalogue_types());
         let mut decls = self.declarations_type_strict()?;
         decls.retain(|d| !(d.genre == genre && d.nom == nom));
         decls.push(DeclarationType {
@@ -8291,7 +8316,7 @@ impl SubstrateStore {
     /// refus d'un fichier illisible que [`Self::declarer_type`].
     pub fn retirer_type(&self, genre: &str, nom: &str) -> SubstrateResult<()> {
         self.exiger_ecriture("le retrait d'un type déclaré")?;
-        let _verrou = VERROU_TYPECAT.lock();
+        let _verrou = self.verrouiller(&self.chemin_catalogue_types());
         let decls = self.declarations_type_strict()?;
         let restantes: Vec<DeclarationType> = decls
             .iter()
@@ -8307,7 +8332,8 @@ impl SubstrateStore {
     /// Retire la declaration d'une procedure. Idempotent.
     pub fn retirer_declaration_procedure(&self, name: &str) -> SubstrateResult<()> {
         self.exiger_ecriture("le retrait d'une procédure déclarée")?;
-        let decls = self.declarations_procedure();
+        let _verrou = self.verrouiller(&self.chemin_catalogue_procedures());
+        let decls = self.declarations_procedure_strict()?;
         let restantes: Vec<DeclarationProcedure> =
             decls.iter().filter(|d| d.name != name).cloned().collect();
         if restantes.len() == decls.len() {
@@ -11150,7 +11176,7 @@ impl SubstrateStore {
         entries.sort_by_key(|t| t.0);
         let bytes = bincode::serde::encode_to_vec(&(1u32, entries), bincode::config::standard())
             .map_err(|e| SubstrateError::Internal(format!("extedges encode: {e}")))?;
-        let tmp = path.with_extension("extedges.tmp");
+        let tmp = crate::wal_io::chemin_tmp_unique(&path);
         std::fs::write(&tmp, &bytes)
             .map_err(|e| SubstrateError::Internal(format!("extedges write: {e}")))?;
         std::fs::rename(&tmp, &path)
@@ -15124,23 +15150,13 @@ impl SubstrateStore {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let contenu = format!("acheve=1\npages_v2={pages}\nhorodatage_unix={horodatage}\n");
-        let temporaire =
-            chemin.with_file_name(format!("{PROPS_V2_MIGRATION_ACHEVEE_FILENAME}.tmp"));
-        {
-            use std::io::Write;
-            let mut f = std::fs::File::create(&temporaire).map_err(|e| {
-                SubstrateError::Internal(format!(
-                    "marqueur v2 : création de {} impossible : {e}",
-                    temporaire.display()
-                ))
-            })?;
+        crate::publication::publier(&chemin, |f| {
+            use std::io::Write as _;
             f.write_all(contenu.as_bytes())
-                .map_err(SubstrateError::Io)?;
-            f.sync_all().map_err(SubstrateError::Io)?;
-        }
-        std::fs::rename(&temporaire, &chemin).map_err(|e| {
+        })
+        .map_err(|e| {
             SubstrateError::Internal(format!(
-                "marqueur v2 : rename vers {} impossible : {e}",
+                "marqueur v2 : écriture de {} impossible : {e}",
                 chemin.display()
             ))
         })?;
