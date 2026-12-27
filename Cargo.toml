@@ -37,7 +37,6 @@ description = "A high-performance, embeddable graph database with support for LP
 [workspace.dependencies]
 # Internal crates (default-features = false to allow per-crate control)
 obrain-common = { path = "crates/obrain-common", version = "0.0.1" }
-obrain-dense-fragments = { path = "crates/obrain-dense-fragments", version = "0.0.1" }
 obrain-core = { path = "crates/obrain-core", version = "0.0.1", default-features = false }
 obrain-adapters = { path = "crates/obrain-adapters", version = "0.0.1", default-features = false }
 obrain-engine = { path = "crates/obrain-engine", version = "0.0.1", default-features = false }
