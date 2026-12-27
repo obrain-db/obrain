@@ -6,6 +6,23 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Suivre une relation coûte moins de la moitié
+
+- **Performance** : un saut relisait chaque relation trois fois après l'avoir lue, pour son type,
+  sa visibilité et celle du nœud d'arrivée, et retenait chacune pour repérer un cycle. Tout se
+  décide maintenant au passage. Un saut compté passe de 282 à 111 ns par relation, deux sauts de
+  449 à 192, un saut groupé et trié de 660 à 505 (420 000 relations, 2 cœurs).
+- **Ajouté** : `GraphStore::relations_retenues` et `TypesDemandes`. Un magasin qui ne les
+  redéfinit pas se comporte comme avant.
+
+### Une base ne prend plus de disque pour ses zéros
+
+- **Corrigé** : une colonne a une place par nœud, et peu de nœuds en remplissent la plupart. La
+  création d'une colonne de degrés et la permutation de Hilbert y écrivaient des zéros, que le
+  disque gardait : 5,3 Gio sur une base de 4 millions de nœuds et 80 types de relation, où les
+  colonnes de degrés portaient 241 Mio utiles sur 2 461.
+- **Modifié** : `retasser` rend cette place à une base qui en a déjà.
+
 ### `search_by_role` trouve des nœuds de même rôle (#296)
 
 - **Modifié** : le rôle d'un nœud se lit dans ses degrés et ceux de son voisinage, à deux sauts,

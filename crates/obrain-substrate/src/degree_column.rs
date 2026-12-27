@@ -169,7 +169,7 @@ impl DegreeColumn {
         //
         // On met donc à zéro NOUS-MÊMES la région du payload, sans supposer quoi
         // que ce soit de `ensure_room`.
-        zf.as_slice_mut()[HEADER_SIZE..HEADER_SIZE + payload_bytes].fill(0);
+        crate::creux::effacer(&mut zf.as_slice_mut()[HEADER_SIZE..HEADER_SIZE + payload_bytes]);
         // Write header with crc32=0, flags=0 — le payload est désormais
         // réellement à zéro, et `persist` recalcule la CRC.
         let mut header = DegreeHeader {
@@ -402,7 +402,7 @@ impl DegreeColumn {
     /// le CRC (via `persist_header_crc`/`flush`) après le rescan.
     pub(crate) fn zero_out_in(&mut self) {
         let payload_end = HEADER_SIZE + (self.n_slots as usize) * DEGREE_RECORD_SIZE;
-        self.zf.as_slice_mut()[HEADER_SIZE..payload_end].fill(0);
+        crate::creux::effacer(&mut self.zf.as_slice_mut()[HEADER_SIZE..payload_end]);
     }
 
     /// (2026-09-05) Sommes des degrés out et in sur les slots
@@ -441,8 +441,10 @@ impl DegreeColumn {
             crate::slot_remap::permute_dense_payload(payload, DEGREE_RECORD_SIZE, old_to_new)
         };
         ensure_room(&mut self.zf, HEADER_SIZE + permuted.len(), 0)?;
-        self.zf.as_slice_mut()[HEADER_SIZE..HEADER_SIZE + permuted.len()]
-            .copy_from_slice(&permuted);
+        crate::creux::poser(
+            &mut self.zf.as_slice_mut()[HEADER_SIZE..HEADER_SIZE + permuted.len()],
+            &permuted,
+        );
         self.n_slots = (permuted.len() / DEGREE_RECORD_SIZE) as u32;
 
         // En-tête complet EN DERNIER : CRC + epoch, puis durabilité.

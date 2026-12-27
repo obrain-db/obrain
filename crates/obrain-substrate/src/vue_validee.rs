@@ -24,7 +24,7 @@ use obrain_common::memory::arena::AllocError;
 use obrain_common::types::{EdgeId, EpochId, NodeId, PropertyKey, TransactionId, Value};
 use obrain_common::utils::hash::{FxHashMap, FxHashSet};
 use obrain_core::graph::lpg::{CompareOp, Edge, Node};
-use obrain_core::graph::traits::PredicatTexte;
+use obrain_core::graph::traits::{PredicatTexte, TypesDemandes, VueDeLecture};
 use obrain_core::graph::{Direction, ExternalEdge, GraphStore, GraphStoreMut};
 use obrain_core::statistics::Statistics;
 
@@ -1331,6 +1331,20 @@ impl GraphStore for VueValidee {
         )
     }
 
+    fn relations_retenues(
+        &self,
+        node: NodeId,
+        direction: Direction,
+        types: &TypesDemandes,
+        vue: VueDeLecture,
+    ) -> (Vec<(NodeId, EdgeId)>, usize) {
+        self.lire(
+            NOEUDS | ARETES,
+            |b| GraphStore::relations_retenues(b, node, direction, types, vue),
+            |v| v.relations_retenues(node, direction, types, vue),
+        )
+    }
+
     fn out_degree(&self, node: NodeId) -> usize {
         self.lire(
             NOEUDS | ARETES,
@@ -2458,6 +2472,125 @@ mod tests {
                 );
             });
         }
+    }
+
+    /// Un graphe où tout se mêle : trois types, boucles, relations doubles, suppressions.
+    fn graphe_mele(s: &SubstrateStore) -> Vec<NodeId> {
+        let ids: Vec<NodeId> = (0..30).map(|_| s.create_node(&["N"])).collect();
+        let mut tirage = 7_u64;
+        let mut tirer = |parmi: usize| {
+            tirage = tirage
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (tirage >> 33) as usize % parmi
+        };
+        let relations: Vec<EdgeId> = (0..200)
+            .map(|_| {
+                let (a, b) = (ids[tirer(30)], ids[tirer(30)]);
+                s.create_edge(a, b, ["R", "s", "Autre"][tirer(3)])
+            })
+            .collect();
+        for relation in relations.iter().step_by(9) {
+            assert!(s.delete_edge(*relation));
+        }
+        s.delete_node(ids[29]);
+        ids
+    }
+
+    /// Ce que rend `relations_retenues` est ce que `edges_from` et `relation_retenue` rendent
+    /// l'un après l'autre, comme le fait la version par défaut du trait.
+    fn memes_relations(s: &dyn GraphStore, ids: &[NodeId], quand: &str) -> usize {
+        let types = [
+            &[][..],
+            &["R"],
+            &["autre"],
+            &["r", "S"],
+            &["R", "s", "Autre"],
+            &["Absent"],
+        ]
+        .map(|noms| TypesDemandes::new(noms.iter().map(ToString::to_string).collect()));
+        let vues = [
+            None,
+            Some((EPOQUE, None)),
+            Some((EPOQUE, Some(TX))),
+            Some((EpochId(5), Some(TransactionId(8)))),
+        ];
+        let mut rendues = 0;
+        for &id in ids {
+            for direction in [
+                Direction::Outgoing,
+                Direction::Incoming,
+                Direction::Both,
+                Direction::Undirected,
+            ] {
+                for (types, vue) in types.iter().flat_map(|t| vues.map(|v| (t, v))) {
+                    let mut attendu = s.edges_from(id, direction);
+                    let lues = attendu.len();
+                    attendu.retain(|r| s.relation_retenue(r.0, r.1, types, vue));
+                    let (obtenu, obtenu_lues) = s.relations_retenues(id, direction, types, vue);
+                    let cas = format!("{quand}, {id:?}, {direction:?}, {types:?}, {vue:?}");
+                    assert_eq!(obtenu, attendu, "{cas}");
+                    // Celles que cache le locataire sont lues aussi.
+                    assert!(obtenu_lues >= lues, "{cas}");
+                    rendues += obtenu.len();
+                }
+            }
+        }
+        rendues
+    }
+
+    #[test]
+    fn relations_retenues_rend_ce_que_rend_le_chemin_d_avant() {
+        let td = tempfile::tempdir().unwrap();
+        let base = Arc::new(SubstrateStore::create(td.path().join("b")).unwrap());
+        let mut ids = graphe_mele(&base);
+        let vue = VueValidee::nouvelle(Arc::clone(&base), Arc::default());
+        let calme = memes_relations(&*base, &ids, "rien en attente");
+        assert!(calme > 5_000, "{calme}");
+        assert_eq!(memes_relations(&vue, &ids, "vue, rien en attente"), calme);
+
+        // Une transaction en cours crée un nœud et des relations, en supprime d'autres.
+        ids.push(base.create_node_versioned(&["N"], EPOQUE, TX));
+        let neuf = ids[30];
+        base.create_edge_versioned(ids[0], neuf, "R", EPOQUE, TX);
+        base.create_edge_versioned(neuf, ids[1], "Nouveau", EPOQUE, TX);
+        let supprimee = base.edges_from(ids[2], Direction::Both)[0].1;
+        assert!(base.delete_edge_versioned(supprimee, EPOQUE, TX));
+        assert!(base.delete_node_versioned(ids[3], EPOQUE, TX));
+        memes_relations(&*base, &ids, "transaction en cours");
+        memes_relations(&vue, &ids, "vue, transaction en cours");
+        let sienne = VueValidee::nouvelle(Arc::clone(&base), Arc::new(TX.0.into()));
+        memes_relations(&sienne, &ids, "sa propre vue");
+
+        base.discard_uncommitted_versions(TX);
+        memes_relations(&*base, &ids, "annulée");
+        assert_eq!(
+            memes_relations(&vue, &ids[..30], "vue, annulée"),
+            calme,
+            "rien ne reste de la transaction"
+        );
+    }
+
+    /// Un lecteur qui a un locataire ne voit ni les nœuds d'un autre, ni ce qui y mène.
+    #[test]
+    fn relations_retenues_respecte_le_locataire() {
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("b");
+        let s = SubstrateStore::create(&chemin).unwrap();
+        let ids = graphe_mele(&s);
+        let tout = memes_relations(&s, &ids, "sans locataire");
+        for (rang, id) in ids.iter().enumerate().take(29) {
+            let mut fiche = s.writer().read_node(id.0 as u32).unwrap().unwrap();
+            fiche.tenant_id = [0, 1, 2, u32::MAX][rang % 4];
+            s.writer().update_node(id.0 as u32, fiche).unwrap();
+        }
+        s.flush().unwrap();
+        drop(s);
+        let s = SubstrateStore::open(&chemin).unwrap();
+        s.avec_principal(crate::PrincipalSubstrat::nouveau(1).unwrap())
+            .unwrap();
+        let siennes = memes_relations(&s, &ids, "locataire 1");
+        assert!(0 < siennes && siennes < tout / 2, "{siennes} sur {tout}");
     }
 
     /// Pendant qu'un autre fil recompte, les compteurs ne disent rien.

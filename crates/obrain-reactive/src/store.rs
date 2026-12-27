@@ -12,7 +12,7 @@ use obrain_common::types::{EdgeId, EpochId, NodeId, PropertyKey, TransactionId, 
 use obrain_common::utils::hash::FxHashMap;
 use obrain_core::graph::Direction;
 use obrain_core::graph::lpg::{CompareOp, Edge, Node};
-use obrain_core::graph::traits::{GraphStore, GraphStoreMut};
+use obrain_core::graph::traits::{GraphStore, GraphStoreMut, TypesDemandes, VueDeLecture};
 use obrain_core::statistics::Statistics;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -233,6 +233,16 @@ impl<S: GraphStoreMut> GraphStore for InstrumentedStore<S> {
 
     fn edges_from(&self, node: NodeId, direction: Direction) -> Vec<(NodeId, EdgeId)> {
         self.inner.edges_from(node, direction)
+    }
+
+    fn relations_retenues(
+        &self,
+        node: NodeId,
+        direction: Direction,
+        types: &TypesDemandes,
+        vue: VueDeLecture,
+    ) -> (Vec<(NodeId, EdgeId)>, usize) {
+        self.inner.relations_retenues(node, direction, types, vue)
     }
 
     fn out_degree(&self, node: NodeId) -> usize {

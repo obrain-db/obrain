@@ -30,6 +30,68 @@ use obrain_common::memory::arena::AllocError;
 use obrain_common::types::{EdgeId, EpochId, NodeId, PropertyKey, TransactionId, Value};
 use obrain_common::utils::hash::FxHashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// Les types de relation qu'un saut demande, sans égard à la casse. Aucun : tous.
+#[derive(Debug, Default)]
+pub struct TypesDemandes {
+    noms: Vec<String>,
+    /// Par numéro de type dans le magasin : pas encore su, demandé, ou non.
+    verdicts: Vec<AtomicU8>,
+}
+
+impl TypesDemandes {
+    const DEMANDE: u8 = 1;
+    const ECARTE: u8 = 2;
+
+    /// Ceux de ces noms.
+    #[must_use]
+    pub fn new(noms: Vec<String>) -> Self {
+        let connus = if noms.is_empty() { 0 } else { 256 };
+        Self {
+            noms,
+            verdicts: (0..connus).map(|_| AtomicU8::new(0)).collect(),
+        }
+    }
+
+    /// Leurs noms, tels que demandés.
+    #[must_use]
+    pub fn noms(&self) -> &[String] {
+        &self.noms
+    }
+
+    /// Ce type est-il demandé ?
+    #[must_use]
+    pub fn retient(&self, nom: &str) -> bool {
+        self.noms.is_empty() || (self.noms.iter()).any(|demande| nom.eq_ignore_ascii_case(demande))
+    }
+
+    /// Le type de ce numéro est-il demandé ? Un magasin où un numéro garde son nom ne le lit
+    /// qu'une fois. Un nom encore inconnu (`None`) n'est pas demandé, et se redemandera.
+    pub fn retient_le_numero(&self, numero: u16, nom: impl FnOnce() -> Option<ArcStr>) -> bool {
+        if self.noms.is_empty() {
+            return true;
+        }
+        let place = self.verdicts.get(usize::from(numero));
+        match place.map(|v| v.load(Ordering::Relaxed)) {
+            Some(Self::DEMANDE) => true,
+            Some(Self::ECARTE) => false,
+            _ => {
+                let Some(nom) = nom() else { return false };
+                let demande = self.retient(&nom);
+                if let Some(place) = place {
+                    let verdict = if demande { Self::DEMANDE } else { Self::ECARTE };
+                    place.store(verdict, Ordering::Relaxed);
+                }
+                demande
+            }
+        }
+    }
+}
+
+/// L'époque d'une lecture, et la transaction qui la fait si elle a pu écrire. `None` : ce que le
+/// magasin porte.
+pub type VueDeLecture = Option<(EpochId, Option<TransactionId>)>;
 
 // ---------------------------------------------------------------------------
 // Aretes inter-bases (2026-08-17, spec << aretes inter-bases natives >> V1)
@@ -249,6 +311,54 @@ pub trait GraphStore: Send + Sync {
 
     /// Returns (target_node, edge_id) pairs for edges from a node.
     fn edges_from(&self, node: NodeId, direction: Direction) -> Vec<(NodeId, EdgeId)>;
+
+    /// Les relations de `node` dans ce sens qui sont d'un des types demandés et que cette lecture
+    /// voit, elles et le nœud de l'autre bout ; et combien il a fallu en lire.
+    ///
+    /// Ce que [`Self::edges_from`] rend, passé par [`Self::relation_retenue`]. Un magasin qui a
+    /// le type sous la main en suivant ses relations évite de relire chacune trois fois.
+    fn relations_retenues(
+        &self,
+        node: NodeId,
+        direction: Direction,
+        types: &TypesDemandes,
+        vue: VueDeLecture,
+    ) -> (Vec<(NodeId, EdgeId)>, usize) {
+        let mut relations = self.edges_from(node, direction);
+        let lues = relations.len();
+        relations.retain(|&(bout, relation)| self.relation_retenue(bout, relation, types, vue));
+        (relations, lues)
+    }
+
+    /// Une relation d'un des types demandés, visible, qui arrive à un nœud visible ?
+    fn relation_retenue(
+        &self,
+        bout: NodeId,
+        relation: EdgeId,
+        types: &TypesDemandes,
+        vue: VueDeLecture,
+    ) -> bool {
+        let du_type = types.noms().is_empty() || {
+            // Une transaction qui a écrit lit aussi le type de ses propres relations.
+            let lu = match vue {
+                Some((epoque, Some(tx))) => self.edge_type_versioned(relation, epoque, tx),
+                _ => self.edge_type(relation),
+            };
+            lu.is_some_and(|lu| types.retient(&lu))
+        };
+        du_type
+            && match vue {
+                Some((epoque, Some(tx))) => {
+                    self.is_edge_visible_versioned(relation, epoque, tx)
+                        && self.is_node_visible_versioned(bout, epoque, tx)
+                }
+                Some((epoque, None)) => {
+                    self.is_edge_visible_at_epoch(relation, epoque)
+                        && self.is_node_visible_at_epoch(bout, epoque)
+                }
+                None => true,
+            }
+    }
 
     /// Returns the out-degree of a node (number of outgoing edges).
     fn out_degree(&self, node: NodeId) -> usize;

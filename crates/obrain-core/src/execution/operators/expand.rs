@@ -7,6 +7,7 @@ use crate::execution::base_registry::{
 };
 use crate::graph::Direction;
 use crate::graph::GraphStore;
+use crate::graph::traits::{TypesDemandes, VueDeLecture};
 use obrain_common::types::{
     EdgeId, EpochId, LogicalType, NodeId, PropertyKey, TransactionId, Value,
 };
@@ -25,6 +26,20 @@ thread_local! {
 /// monotone ; comparer deux lectures).
 pub fn relations_lues() -> u64 {
     RELATIONS_LUES.with(Cell::get)
+}
+
+fn compter_les_lues(nombre: usize) {
+    RELATIONS_LUES.with(|lues| lues.set(lues.get() + nombre as u64));
+}
+
+/// Une transaction qui n'écrit pas n'a rien en attente : son époque suffit, sans relire les
+/// versions.
+pub(super) fn vue_de_lecture(
+    epoque: Option<EpochId>,
+    transaction: Option<TransactionId>,
+    lecture_seule: bool,
+) -> VueDeLecture {
+    epoque.map(|epoque| (epoque, transaction.filter(|_| !lecture_seule)))
 }
 
 /// À partir d'autant de relations, un nœud ne se relit pas à chaque ligne qui y passe.
@@ -69,7 +84,7 @@ pub struct ExpandOperator {
     /// Direction of edge traversal.
     direction: Direction,
     /// Edge type filter (empty = match all types, multiple = match any).
-    edge_types: Vec<String>,
+    edge_types: TypesDemandes,
     /// Résolution CANONIQUE (insensible à la casse) du type unique demandé,
     /// pour le pré-filtre typed-degree : `None` = pas encore résolu,
     /// `Some(None)` = aucune correspondance (pré-filtre désactivé),
@@ -134,7 +149,7 @@ impl ExpandOperator {
             source_column,
             target_column: None,
             direction,
-            edge_types,
+            edge_types: TypesDemandes::new(edge_types),
             typed_prefilter_canonical: None,
             chunk_capacity: 2048,
             current_input: None,
@@ -160,12 +175,8 @@ impl ExpandOperator {
         if let Some(cached) = &self.typed_prefilter_canonical {
             return cached.clone();
         }
-        let resolved = if self.edge_types.len() == 1 {
-            let requested = &self.edge_types[0];
-            self.store
-                .all_edge_types()
-                .into_iter()
-                .find(|t| t.eq_ignore_ascii_case(requested.as_str()))
+        let resolved = if self.edge_types.noms().len() == 1 {
+            (self.store.all_edge_types().into_iter()).find(|t| self.edge_types.retient(t))
         } else {
             None
         };
@@ -337,7 +348,7 @@ impl ExpandOperator {
         // sans redéploiement ; le remède définitif est `obrain repair
         // degrees` (rebuild des sidecars depuis un scan des arêtes).
         if prefiltre_des_degres()
-            && self.edge_types.len() == 1
+            && self.edge_types.noms().len() == 1
             && self.store.supports_typed_degree()
             && self.direction == Direction::Outgoing
         {
@@ -372,12 +383,10 @@ impl ExpandOperator {
             None => match self.moyeux.par_noeud.get(&source_id) {
                 Some(gardees) => self.current_edges.extend_from_slice(gardees),
                 None => {
-                    let mut relations = self.lire_les_relations(source_id, self.direction);
-                    let lues = relations.len();
+                    let (relations, lues) = self.relations_de(source_id);
                     if lues >= MOYEU {
                         super::verifier_annulation()?;
                     }
-                    relations.retain(|(voisin, relation)| self.est_retenue(*voisin, *relation));
                     if self.read_only {
                         self.moyeux.garder(source_id, lues, &relations);
                     }
@@ -398,11 +407,16 @@ impl ExpandOperator {
         Ok(true)
     }
 
-    /// Les relations de `noeud` dans ce sens, sans autre condition.
-    fn lire_les_relations(&self, noeud: NodeId, sens: Direction) -> Vec<(NodeId, EdgeId)> {
-        let relations: Vec<_> = self.store.edges_from(noeud, sens).into_iter().collect();
-        RELATIONS_LUES.with(|lues| lues.set(lues.get() + relations.len() as u64));
-        relations
+    /// Les relations retenues de `noeud` dans ce sens, et combien il a fallu en lire.
+    fn relations_de(&self, noeud: NodeId) -> (Vec<(NodeId, EdgeId)>, usize) {
+        let (relations, lues) =
+            (self.store).relations_retenues(noeud, self.direction, &self.edge_types, self.vue());
+        compter_les_lues(lues);
+        (relations, lues)
+    }
+
+    fn vue(&self) -> VueDeLecture {
+        vue_de_lecture(self.viewing_epoch, self.transaction_id, self.read_only)
     }
 
     /// Celles qui vont de `source` à `cible`, lues depuis celui des deux qui en a le moins.
@@ -425,42 +439,16 @@ impl ExpandOperator {
         } else {
             (source, cible, self.direction)
         };
-        (self.lire_les_relations(bout, sens).into_iter())
-            .filter(|(voisin, relation)| *voisin == autre && self.est_retenue(cible, *relation))
+        let relations = self.store.edges_from(bout, sens);
+        compter_les_lues(relations.len());
+        let vue = self.vue();
+        (relations.into_iter())
+            .filter(|&(voisin, relation)| {
+                voisin == autre
+                    && (self.store).relation_retenue(cible, relation, &self.edge_types, vue)
+            })
             .map(|(_, relation)| (cible, relation))
             .collect()
-    }
-
-    /// Une relation de l'un des types demandés, visible, qui arrive à un nœud visible ?
-    fn est_retenue(&self, cible: NodeId, relation: EdgeId) -> bool {
-        // When `read_only` is true we can skip the more expensive versioned lookups because the
-        // transaction has no pending writes: epoch-only visibility is sufficient and avoids
-        // walking MVCC version chains.
-        let epoch = self.viewing_epoch;
-        let transaction = self.transaction_id.filter(|_| !self.read_only);
-        let du_type = self.edge_types.is_empty() || {
-            // Use versioned type lookup only when we need to see
-            // PENDING (uncommitted) edges created by this transaction.
-            let lu = match (epoch, transaction) {
-                (Some(ep), Some(tx)) => self.store.edge_type_versioned(relation, ep, tx),
-                _ => self.store.edge_type(relation),
-            };
-            lu.is_some_and(|lu| {
-                (self.edge_types.iter()).any(|demande| lu.as_str().eq_ignore_ascii_case(demande))
-            })
-        };
-        du_type
-            && match (epoch, transaction) {
-                (Some(ep), Some(tx)) => {
-                    self.store.is_edge_visible_versioned(relation, ep, tx)
-                        && self.store.is_node_visible_versioned(cible, ep, tx)
-                }
-                (Some(ep), None) => {
-                    self.store.is_edge_visible_at_epoch(relation, ep)
-                        && self.store.is_node_visible_at_epoch(cible, ep)
-                }
-                (None, _) => true,
-            }
     }
 
     /// Expansion complete depuis un noeud DISTANT (`slug`) : ses aretes
@@ -488,15 +476,10 @@ impl ExpandOperator {
         // les epoques/transactions de la base primaire n'ont aucun sens
         // dans un autre store.
         for (target_id, edge_id) in store.edges_from(source_id, self.direction) {
-            if !self.edge_types.is_empty() {
-                let matches = store.edge_type(edge_id).is_some_and(|t| {
-                    self.edge_types
-                        .iter()
-                        .any(|et| t.as_str().eq_ignore_ascii_case(et.as_str()))
-                });
-                if !matches {
-                    continue;
-                }
+            if !self.edge_types.noms().is_empty()
+                && !(store.edge_type(edge_id)).is_some_and(|t| self.edge_types.retient(&t))
+            {
+                continue;
             }
             // NB: on ne vérifie PAS `cle_reservee_noeud` ici : un refus global
             // avant le WHERE empêcherait les requêtes avec prédicat d'exclure
@@ -538,12 +521,7 @@ impl ExpandOperator {
             return Ok(());
         }
         for e in source_store.external_edges_from(source_id) {
-            if !self.edge_types.is_empty()
-                && !self
-                    .edge_types
-                    .iter()
-                    .any(|et| e.edge_type.eq_ignore_ascii_case(et.as_str()))
-            {
+            if !self.edge_types.retient(&e.edge_type) {
                 continue;
             }
             // (V3) Resolution GARDEE : droits du lecteur sur le store

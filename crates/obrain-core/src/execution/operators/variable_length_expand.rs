@@ -1,5 +1,6 @@
 //! Variable-length expand operator for multi-hop path traversal.
 
+use super::expand::vue_de_lecture;
 use super::{Operator, OperatorError, OperatorResult, SessionContext};
 use crate::execution::DataChunk;
 use crate::execution::base_registry::{
@@ -8,6 +9,7 @@ use crate::execution::base_registry::{
 };
 use crate::graph::Direction;
 use crate::graph::GraphStore;
+use crate::graph::traits::TypesDemandes;
 use obrain_common::types::{
     EdgeId, EpochId, LogicalType, NodeId, PropertyKey, TransactionId, Value,
 };
@@ -50,29 +52,11 @@ pub(super) fn relations_visibles(
     store: &dyn GraphStore,
     noeud: NodeId,
     direction: Direction,
-    types: &[String],
+    types: &TypesDemandes,
     vue: &Vue,
 ) -> Vec<(NodeId, EdgeId)> {
-    let bon_type = |arete: EdgeId| {
-        types.is_empty()
-            || store.edge_type(arete).is_some_and(|type_lu| {
-                (types.iter()).any(|t| type_lu.as_str().eq_ignore_ascii_case(t.as_str()))
-            })
-    };
-    let visible = |voisin: NodeId, arete: EdgeId| match (vue.epoque, vue.transaction) {
-        (None, _) => true,
-        (Some(epoque), Some(tx)) if !vue.lecture_seule => {
-            store.is_edge_visible_versioned(arete, epoque, tx)
-                && store.is_node_visible_versioned(voisin, epoque, tx)
-        }
-        (Some(epoque), _) => {
-            store.is_edge_visible_at_epoch(arete, epoque)
-                && store.is_node_visible_at_epoch(voisin, epoque)
-        }
-    };
-    (store.edges_from(noeud, direction).into_iter())
-        .filter(|&(voisin, arete)| bon_type(arete) && visible(voisin, arete))
-        .collect()
+    let vue = vue_de_lecture(vue.epoque, vue.transaction, vue.lecture_seule);
+    store.relations_retenues(noeud, direction, types, vue).0
 }
 
 /// Path traversal mode controlling which paths are allowed.
@@ -104,7 +88,7 @@ pub struct VariableLengthExpandOperator {
     /// Direction of edge traversal.
     direction: Direction,
     /// Edge type filter (empty = match all types, multiple = match any).
-    edge_types: Vec<String>,
+    edge_types: TypesDemandes,
     /// Minimum number of hops.
     min_hops: u32,
     /// Maximum number of hops (`u32::MAX` : the pattern gives none).
@@ -336,7 +320,7 @@ impl VariableLengthExpandOperator {
             input,
             source_column,
             direction,
-            edge_types,
+            edge_types: TypesDemandes::new(edge_types),
             min_hops,
             max_hops: max_hops.max(min_hops), // Ensure max >= min
             path_limit: None,
@@ -625,15 +609,10 @@ impl VariableLengthExpandOperator {
             // base primaire n'y ont aucun sens), type + vivacite.
             let (_slug, store) = self.base_de(node.base);
             for (t, e) in store.edges_from(node.id, self.direction) {
-                if !self.edge_types.is_empty() {
-                    let ok = store.edge_type(e).is_some_and(|ty| {
-                        self.edge_types
-                            .iter()
-                            .any(|et| ty.as_str().eq_ignore_ascii_case(et.as_str()))
-                    });
-                    if !ok {
-                        continue;
-                    }
+                if !self.edge_types.noms().is_empty()
+                    && !(store.edge_type(e)).is_some_and(|ty| self.edge_types.retient(&ty))
+                {
+                    continue;
                 }
                 if store.get_node_labels(t).is_none() {
                     continue;
@@ -656,12 +635,7 @@ impl VariableLengthExpandOperator {
         {
             let (_slug, src_store) = self.base_de(node.base);
             for e in src_store.external_edges_from(node.id) {
-                if !self.edge_types.is_empty()
-                    && !self
-                        .edge_types
-                        .iter()
-                        .any(|et| e.edge_type.eq_ignore_ascii_case(et.as_str()))
-                {
+                if !self.edge_types.retient(&e.edge_type) {
                     continue;
                 }
                 let Some(target_store) = reg.store_for_reader(
