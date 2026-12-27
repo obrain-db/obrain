@@ -6,6 +6,14 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Une base ne prend plus de disque pour ses zéros
+
+- **Corrigé** : une colonne a une place par nœud, et peu de nœuds en remplissent la plupart. La
+  création d'une colonne de degrés et la permutation de Hilbert y écrivaient des zéros, que le
+  disque gardait : 5,3 Gio sur une base de 4 millions de nœuds et 80 types de relation, où les
+  colonnes de degrés portaient 241 Mio utiles sur 2 461.
+- **Modifié** : `retasser` rend cette place à une base qui en a déjà.
+
 ### `search_by_role` trouve des nœuds de même rôle (#296)
 
 - **Modifié** : le rôle d'un nœud se lit dans ses degrés et ceux de son voisinage, à deux sauts,

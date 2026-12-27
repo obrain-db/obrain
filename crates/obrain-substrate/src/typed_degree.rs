@@ -46,16 +46,9 @@
 //!
 //! ## Memory / disk cost
 //!
-//! Per-type column = 64 B header + 8 B × n_slots. For a store with K
-//! edge types and N nodes :
-//!
-//! - PO (1.36M nodes × 63 types) : ~630 MB total
-//! - Wikipedia (4.56M × 5 types)  : ~185 MB
-//! - Megalaw (8.13M × 10 types)   : ~650 MB
-//!
-//! Lazy creation mitigates this : rare edge types (< 1% of nodes) can
-//! be left uncolumned (fallback walk). For now the simplest policy is
-//! "create column on first edge of that type".
+//! A column is 64 B + 8 B per node slot long, but the file system only stores
+//! the blocks someone wrote: a type that few nodes carry costs a few KiB. On a
+//! base of 4M nodes and 80 types, 241 MiB out of 2 461 (`creux.rs`).
 
 #![allow(unsafe_code)]
 
