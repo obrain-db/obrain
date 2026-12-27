@@ -57,6 +57,7 @@ fn chauffer(store: &SubstrateStore) {
     let _ = store.noeuds_par_predicat_texte(
         &PropertyKey::new("name"),
         &PredicatTexte::Contient("chauffage"),
+        0,
     );
 }
 
@@ -83,7 +84,7 @@ fn par_balayage_prefixe(store: &SubstrateStore, ids: &[NodeId], prefixe: &str) -
 
 fn par_index(store: &SubstrateStore, terme: &str) -> Option<Vec<NodeId>> {
     let cle = PropertyKey::new("name");
-    let mut r = store.noeuds_par_predicat_texte(&cle, &PredicatTexte::Contient(terme))?;
+    let mut r = store.noeuds_par_predicat_texte(&cle, &PredicatTexte::Contient(terme), 0)?;
     r.sort_unstable_by_key(|n| n.0);
     Some(r)
 }
@@ -152,7 +153,7 @@ fn le_chemin_indexe_rend_exactement_les_memes_noeuds_que_le_balayage() {
         // graphe de code, et elle n'avait AUCUNE poussée avant le 2026-09-13.
         let pred = PredicatTexte::CommencePar("obr");
         let obtenu =
-            GraphStore::noeuds_par_predicat_texte(&store, &PropertyKey::new("name"), &pred)
+            GraphStore::noeuds_par_predicat_texte(&store, &PropertyKey::new("name"), &pred, 0)
                 .expect("STARTS WITH doit être servi par l'index de trigrammes");
         assert_eq!(
             obtenu,
@@ -287,19 +288,19 @@ fn la_premiere_demande_ne_construit_pas_l_index() {
     // 1re demande : l'index n'existe pas encore, on rend `None` — donc le
     // balayage, exactement le coût d'avant l'index.
     assert_eq!(
-        store.noeuds_par_predicat_texte(&cle, &PredicatTexte::Contient("iam")),
+        store.noeuds_par_predicat_texte(&cle, &PredicatTexte::Contient("iam"), 0),
         None,
         "première demande : pas de construction, l'appelant balaie"
     );
     // 2e demande : l'index se construit, et il répond — exactement.
     assert_eq!(
-        store.noeuds_par_predicat_texte(&cle, &PredicatTexte::Contient("iam")),
+        store.noeuds_par_predicat_texte(&cle, &PredicatTexte::Contient("iam"), 0),
         Some(vec![a]),
         "deuxième demande : l'index est construit et sert la requête"
     );
     // 3e demande : servie par l'index, sans reconstruction.
     assert_eq!(
-        store.noeuds_par_predicat_texte(&cle, &PredicatTexte::Contient("iam")),
+        store.noeuds_par_predicat_texte(&cle, &PredicatTexte::Contient("iam"), 0),
         Some(vec![a])
     );
 }

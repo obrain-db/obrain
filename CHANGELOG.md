@@ -6,6 +6,25 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Un index se bâtit quand il vaut son prix (#693)
+
+- **Performance** : l'index d'une propriété se bâtissait à sa deuxième demande, en lisant toute
+  la base, dans la requête. Chercher une alerte parmi quelques milliers prend 30 ms par
+  balayage ; la deuxième recherche en attendait 20 s sur une base de 3,9 millions de nœuds. Il se
+  bâtit maintenant quand ce qu'il a fait relire vaut deux fois la base, et l'index de
+  sous-chaînes seize fois. Rien ne change jusqu'à 50 000 nœuds.
+- **Performance** : une clé que la ligne donne (`MATCH (a) MATCH (b {id: a.b_id})`, `EXISTS { … }`,
+  `UNWIND`) et qui n'a pas d'index se cherche dans une table de l'étiquette, dressée une fois par
+  requête, au lieu de relire l'étiquette à chaque ligne.
+- **Performance** : entre une valeur écrite que tout un projet partage et une clé que la ligne
+  donne, la recherche prend la plus sélective. `EXISTS { MATCH (f:File {project_id: $p}) WHERE
+  f.path = x.file_path }` relisait tous les fichiers du projet pour chaque `x` : 800 fichiers
+  et 11 200 fonctions passent de 8,7 s à 57 ms.
+- **Performance** : Cypher, Gremlin, GraphQL et SQL/PGQ retiennent d'une ligne à l'autre ce
+  qu'une lecture peut retenir. Seul GQL le faisait.
+- **Corrigé, résultats faux** : quand une clé cherchée par index ne s'évaluait pas (division par
+  zéro, propriété d'un entier), la requête rendait zéro ligne au lieu de le dire.
+
 ### Une colonne de degrés fausse n'est plus lue (#691)
 
 - **Corrigé, résultats faux** : quand la colonne des degrés tous types confondus ne disait pas

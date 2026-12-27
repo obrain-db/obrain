@@ -185,8 +185,8 @@ impl MergeOperator {
     /// reste inchangee : labels ET toutes les proprietes sont recontrolees
     /// sur chaque candidat, l'index n'est qu'un accelerateur.
     ///
-    /// L'index est DEMANDÉ, comme le fait un `MATCH` : le magasin compte les demandes d'une
-    /// propriété et bâtit son index à la deuxième. Tant que `MERGE` ne prenait que l'index déjà
+    /// L'index est DEMANDÉ, comme le fait un `MATCH` : le magasin compte ce que l'on relit
+    /// faute de lui, et le bâtit quand c'est assez. Tant que `MERGE` ne prenait que l'index déjà
     /// bâti, une étiquette qu'il était seul à écrire n'en avait jamais : chaque ligne relisait
     /// tous ses nœuds, et un import de 8 000 lignes prenait plus d'une minute (obrain#585).
     /// La recherche est celle d'une contrainte d'unicité : complète, bornée à l'étiquette, et
@@ -196,8 +196,11 @@ impl MergeOperator {
         store: &dyn GraphStore,
         resolved_match_props: &[(String, Value)],
     ) -> Vec<NodeId> {
+        let sans_lui = std::cell::LazyCell::new(|| {
+            store.node_count_hint(self.config.labels.first().map(String::as_str)) as u64
+        });
         let indexable = |(cle, _): &(String, Value)| {
-            store.has_property_index(cle) || store.peut_indexer_propriete(cle)
+            store.has_property_index(cle) || store.peut_indexer_propriete(cle, *sans_lui)
         };
         let candidates: Vec<NodeId> = match self.config.labels.first() {
             Some(label) if resolved_match_props.iter().any(indexable) => {

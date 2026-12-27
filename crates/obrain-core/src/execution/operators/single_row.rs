@@ -10,6 +10,19 @@
 use super::{Operator, OperatorResult};
 use crate::execution::DataChunk;
 use obrain_common::types::{LogicalType, NodeId};
+use std::cell::Cell;
+
+thread_local! {
+    /// Nœuds rendus par les `NodeListOperator` de CE fil. Observabilité des tests : une liste
+    /// relue à chaque ligne externe se voit ici, pas seulement au chronomètre.
+    static ENUMERES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Nœuds rendus par les listes de ce fil depuis sa création (compteur monotone ; comparer deux
+/// lectures).
+pub fn noeuds_enumeres() -> u64 {
+    ENUMERES.with(Cell::get)
+}
 
 /// La ligne d'une clause qui n'a pas d'entrée : une seule, sans colonne.
 pub(super) fn ligne_sans_colonne() -> DataChunk {
@@ -138,6 +151,7 @@ impl Operator for NodeListOperator {
         }
 
         let end = (self.position + self.chunk_size).min(self.nodes.len());
+        ENUMERES.with(|n| n.set(n.get() + (end - self.position) as u64));
         let count = end - self.position;
 
         let schema = [LogicalType::Node];

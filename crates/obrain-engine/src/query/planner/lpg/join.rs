@@ -176,6 +176,17 @@ impl super::Planner {
         }
     }
 
+    /// Combien de fois se joue ce qui se joue pour chaque ligne d'`entree`, à peu près. Une fois,
+    /// si le plan n'en montre rien.
+    pub(super) fn lignes_a_jouer(&self, entree: &LogicalOperator) -> u128 {
+        (super::optionnel_correle::lignes_d_ancrage(entree))
+            // Une liste dont la longueur ne se lit pas.
+            .filter(|lignes| *lignes < u128::MAX)
+            .or_else(|| self.lignes_attendues(entree))
+            .unwrap_or(1)
+            .max(1)
+    }
+
     /// Combien de lignes attendre de `op`, d'après les mêmes compteurs : ce qu'il lit au plus,
     /// puis le degré moyen de chaque saut. `None` : on ne sait pas.
     pub(super) fn lignes_attendues(&self, op: &LogicalOperator) -> Option<u128> {
@@ -499,6 +510,7 @@ impl super::Planner {
         &self,
         sous_plan: &LogicalOperator,
         importees: &[String],
+        entree: &LogicalOperator,
         colonnes: &[String],
         dehors: &Noms,
     ) -> Result<SousPlanCorrele> {
@@ -507,7 +519,10 @@ impl super::Planner {
         // Ce qui l'entoure est rendu ensuite : un sous-plan peut en contenir un autre.
         let etat_dessus = self.correlated_param_state.replace(Some(Arc::clone(&etat)));
         let genres_dessus = self.genres_importes.replace(dehors.clone());
+        let rejeux_dessus = self.rejeux.get();
+        (self.rejeux).set(rejeux_dessus.saturating_mul(self.lignes_a_jouer(entree)));
         let planifie = self.planifier_sous_plan_correle(sous_plan);
+        self.rejeux.set(rejeux_dessus);
         *self.genres_importes.borrow_mut() = genres_dessus;
         *self.correlated_param_state.borrow_mut() = etat_dessus;
         let (op, colonnes) = planifie?;
@@ -620,8 +635,14 @@ impl super::Planner {
             apply.shared_variables.clone()
         };
 
-        let (inner_op, inner_columns, param_state, param_col_indices) =
-            self.plan_sous_plan_correle(&apply.subplan, &shared_vars, &outer_columns, &dehors)?;
+        let (inner_op, inner_columns, param_state, param_col_indices) = self
+            .plan_sous_plan_correle(
+                &apply.subplan,
+                &shared_vars,
+                &apply.input,
+                &outer_columns,
+                &dehors,
+            )?;
 
         // Inner subquery RETURN materializes values, so register as scalar
         // to prevent the outer RETURN from misinterpreting them as node IDs.

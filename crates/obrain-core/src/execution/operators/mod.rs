@@ -48,6 +48,7 @@ mod set_ops;
 mod shortest_path;
 pub mod single_row;
 mod sort;
+mod table_d_egalite;
 mod typed_degree_topk;
 mod union;
 mod unwind;
@@ -77,7 +78,7 @@ pub use filter::{
     compilations_de_regex, lectures_d_etiquettes,
 };
 pub use horizontal_aggregate::{EntityKind, HorizontalAggregateOperator};
-pub use index_seek::{CibleDeSonde, IndexSeekJoinOperator};
+pub use index_seek::{CibleDeSonde, IndexSeekJoinOperator, Reserve};
 pub use join::{
     EqualityCondition, HashJoinOperator, HashKey, JoinCondition, JoinType, NestedLoopJoinOperator,
 };
@@ -107,7 +108,9 @@ pub use scan::{ScanOperator, noeuds_balayes};
 pub use semantique_agregat::{AggregateSemantics, valeur_sur_ensemble_vide};
 pub use set_ops::{ExceptOperator, IntersectOperator, OtherwiseOperator};
 pub use shortest_path::ShortestPathOperator;
-pub use single_row::{EmptyOperator, NodeListOperator, ScalarResultOperator, SingleRowOperator};
+pub use single_row::{
+    EmptyOperator, NodeListOperator, ScalarResultOperator, SingleRowOperator, noeuds_enumeres,
+};
 pub use sort::{NullOrder, SortDirection, SortKey, SortOperator};
 pub use typed_degree_topk::{
     TYPED_DEGREE_REWRITE_COUNTER, reset_typed_degree_rewrite_counter, typed_degree_rewrite_counter,

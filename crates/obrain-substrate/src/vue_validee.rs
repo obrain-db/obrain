@@ -1623,8 +1623,8 @@ impl GraphStore for VueValidee {
         )
     }
 
-    fn peut_indexer_propriete(&self, propriete: &str) -> bool {
-        GraphStore::peut_indexer_propriete(&*self.base, propriete)
+    fn peut_indexer_propriete(&self, propriete: &str, sans_lui: u64) -> bool {
+        GraphStore::peut_indexer_propriete(&*self.base, propriete, sans_lui)
     }
 
     fn combien_par_index(&self, property: &str, value: &Value) -> Option<u64> {
@@ -1639,11 +1639,12 @@ impl GraphStore for VueValidee {
         &self,
         key: &PropertyKey,
         predicat: &PredicatTexte<'_>,
+        sans_lui: u64,
     ) -> Option<Vec<NodeId>> {
         self.lire_cle(
             key.as_str(),
-            |b| GraphStore::noeuds_par_predicat_texte(b, key, predicat),
-            |v| v.noeuds_par_predicat_texte(key, predicat),
+            |b| GraphStore::noeuds_par_predicat_texte(b, key, predicat, sans_lui),
+            |v| v.noeuds_par_predicat_texte(key, predicat, sans_lui),
         )
     }
 
