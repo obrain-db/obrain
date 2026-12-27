@@ -27,13 +27,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use obrain_common::types::{LogicalType, PropertyKey, Value};
+use obrain_common::types::{EdgeId, LogicalType, PropertyKey, Value};
 use obrain_core::execution::chunk::DataChunkBuilder;
 use obrain_core::execution::operators::{
     BinaryFilterOp, ExpressionPredicate, FilterExpression, FilterOperator, ListPredicateKind,
     Operator, OperatorResult, Predicate, UnaryFilterOp,
 };
-use obrain_core::execution::{ChunkZoneHints, DataChunk};
+use obrain_core::execution::{ChunkZoneHints, DataChunk, ValueVector};
 use obrain_core::graph::GraphStore;
 use obrain_substrate::SubstrateStore;
 
@@ -205,6 +205,74 @@ fn test_filter_comparison() {
     let result = filter.next().unwrap().unwrap();
     // Should have 30, 40, 50 (3 values)
     assert_eq!(result.row_count(), 3);
+}
+
+/// `r1 <> r2 AND r2 <> r3`, ce qu'ajoute un motif de trois relations, se tranche sur les
+/// identifiants. Une colonne sans nature, un NULL ou une forme voisine donnent le même verdict
+/// par le chemin ordinaire.
+#[test]
+fn des_relations_differentes() {
+    let store: Arc<dyn GraphStore> = Arc::new(SubstrateStore::open_tempfile().unwrap());
+    let colonne = |typee: bool, ids: &[Option<i64>]| {
+        let mut colonne = ValueVector::with_type(if typee {
+            LogicalType::Edge
+        } else {
+            LogicalType::Any
+        });
+        for id in ids {
+            match id {
+                Some(id) if typee => colonne.push_edge_id(EdgeId::new(*id as u64)),
+                id => colonne.push_value(id.map_or(Value::Null, Value::Int64)),
+            }
+        }
+        colonne
+    };
+    let variable = |nom: &str| Box::new(FilterExpression::Variable(nom.to_string()));
+    let binaire = |left, op, right| Box::new(FilterExpression::Binary { left, op, right });
+    let differentes = |a, b| binaire(variable(a), BinaryFilterOp::Ne, variable(b));
+    let motif = binaire(
+        differentes("r1", "r2"),
+        BinaryFilterOp::And,
+        differentes("r2", "r3"),
+    );
+    // La même chose, dite autrement : le chemin ordinaire.
+    let autrement = binaire(
+        motif.clone(),
+        BinaryFilterOp::And,
+        Box::new(FilterExpression::Literal(Value::Bool(true))),
+    );
+    for typee in [[true; 3], [true, false, true], [false; 3]] {
+        let ids = [
+            [Some(1), Some(1), Some(1), None, Some(4), Some(2)],
+            [Some(2), Some(1), Some(2), Some(2), None, Some(1)],
+            [Some(3), Some(3), Some(2), Some(3), Some(4), Some(2)],
+        ];
+        let chunk = DataChunk::new(
+            (typee.iter().zip(ids))
+                .map(|(&t, ids)| colonne(t, &ids))
+                .collect(),
+        );
+        let verdicts = |expression: &FilterExpression| {
+            let colonnes = ["r1", "r2", "r3"]
+                .iter()
+                .zip(0..)
+                .map(|(n, c)| ((*n).to_string(), c));
+            let predicat = ExpressionPredicate::new(
+                expression.clone(),
+                colonnes.collect(),
+                Arc::clone(&store),
+            );
+            (0..6)
+                .map(|ligne| predicat.evaluate(&chunk, ligne))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            verdicts(&motif),
+            [true, false, false, false, false, true],
+            "{typee:?}"
+        );
+        assert_eq!(verdicts(&autrement), verdicts(&motif), "{typee:?}");
+    }
 }
 
 #[test]

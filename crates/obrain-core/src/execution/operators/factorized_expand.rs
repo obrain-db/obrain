@@ -14,12 +14,14 @@
 
 use std::sync::Arc;
 
+use super::expand::vue_de_lecture;
 use super::{FactorizedOperator, Operator, OperatorError, OperatorResult};
 use crate::execution::DataChunk;
 use crate::execution::factorized_chunk::FactorizedChunk;
 use crate::execution::vector::ValueVector;
 use crate::graph::Direction;
 use crate::graph::GraphStore;
+use crate::graph::traits::TypesDemandes;
 use obrain_common::types::{EdgeId, EpochId, LogicalType, NodeId, TransactionId};
 
 /// Result type for factorized operations.
@@ -57,7 +59,7 @@ pub struct FactorizedExpandOperator {
     /// Direction of edge traversal.
     direction: Direction,
     /// Edge type filter (empty = match all types, multiple = match any).
-    edge_types: Vec<String>,
+    edge_types: TypesDemandes,
     /// Transaction ID for MVCC visibility (None = use current epoch).
     transaction_id: Option<TransactionId>,
     /// Epoch for version visibility.
@@ -84,7 +86,7 @@ impl FactorizedExpandOperator {
             input,
             source_column,
             direction,
-            edge_types,
+            edge_types: TypesDemandes::new(edge_types),
             transaction_id: None,
             viewing_epoch: None,
             read_only: false,
@@ -118,43 +120,10 @@ impl FactorizedExpandOperator {
 
     /// Gets neighbors for a source node with type and visibility filtering.
     fn get_neighbors(&self, source_id: NodeId) -> Vec<(NodeId, EdgeId)> {
-        let epoch = self.viewing_epoch;
-        let transaction_id = self.transaction_id;
-        let use_versioned = !self.read_only;
-
-        self.store
-            .edges_from(source_id, self.direction)
-            .into_iter()
-            .filter(|(target_id, edge_id)| {
-                // Filter by edge type if specified
-                let type_matches = if self.edge_types.is_empty() {
-                    true
-                } else if let Some(actual_type) = self.store.edge_type(*edge_id) {
-                    self.edge_types
-                        .iter()
-                        .any(|t| actual_type.as_str().eq_ignore_ascii_case(t.as_str()))
-                } else {
-                    false
-                };
-
-                if !type_matches {
-                    return false;
-                }
-
-                // Filter by visibility
-                if let Some(epoch) = epoch {
-                    if use_versioned && let Some(tx) = transaction_id {
-                        self.store.is_edge_visible_versioned(*edge_id, epoch, tx)
-                            && self.store.is_node_visible_versioned(*target_id, epoch, tx)
-                    } else {
-                        self.store.is_edge_visible_at_epoch(*edge_id, epoch)
-                            && self.store.is_node_visible_at_epoch(*target_id, epoch)
-                    }
-                } else {
-                    true
-                }
-            })
-            .collect()
+        let vue = vue_de_lecture(self.viewing_epoch, self.transaction_id, self.read_only);
+        (self.store)
+            .relations_retenues(source_id, self.direction, &self.edge_types, vue)
+            .0
     }
 
     /// Processes an input chunk and produces a factorized chunk with expansion.
@@ -449,9 +418,8 @@ impl FactorizedExpandChain {
         direction: Direction,
         edge_types: Vec<String>,
     ) -> Result<(), OperatorError> {
-        let epoch = self.viewing_epoch;
-        let transaction_id = self.transaction_id;
-        let use_versioned = !self.read_only;
+        let types = TypesDemandes::new(edge_types);
+        let vue = vue_de_lecture(self.viewing_epoch, self.transaction_id, self.read_only);
 
         // Get the deepest level to find source nodes
         let deepest_level = chunk.level_count() - 1;
@@ -481,42 +449,7 @@ impl FactorizedExpandChain {
                 OperatorError::Execution("Expected node ID in source column".into())
             })?;
 
-            // Get neighbors with filtering
-            let neighbors: Vec<(NodeId, EdgeId)> = self
-                .store
-                .edges_from(source_id, direction)
-                .into_iter()
-                .filter(|(target_id, edge_id)| {
-                    // Filter by edge type if specified
-                    let type_matches = if edge_types.is_empty() {
-                        true
-                    } else if let Some(actual_type) = self.store.edge_type(*edge_id) {
-                        edge_types
-                            .iter()
-                            .any(|t| actual_type.as_str().eq_ignore_ascii_case(t.as_str()))
-                    } else {
-                        false
-                    };
-
-                    if !type_matches {
-                        return false;
-                    }
-
-                    // Filter by visibility
-                    if let Some(e) = epoch {
-                        if use_versioned && let Some(tx) = transaction_id {
-                            self.store.is_edge_visible_versioned(*edge_id, e, tx)
-                                && self.store.is_node_visible_versioned(*target_id, e, tx)
-                        } else {
-                            self.store.is_edge_visible_at_epoch(*edge_id, e)
-                                && self.store.is_node_visible_at_epoch(*target_id, e)
-                        }
-                    } else {
-                        true
-                    }
-                })
-                .collect();
-
+            let (neighbors, _) = (self.store).relations_retenues(source_id, direction, &types, vue);
             for (target_id, edge_id) in neighbors {
                 edge_ids.push_edge_id(edge_id);
                 target_ids.push_node_id(target_id);

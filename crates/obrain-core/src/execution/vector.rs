@@ -442,6 +442,34 @@ impl ValueVector {
         }
     }
 
+    /// Une colonne faite des lignes `lignes` de celle-ci, dans cet ordre : même stockage, mêmes
+    /// NULL.
+    ///
+    /// # Panics
+    ///
+    /// Une ligne au-delà de [`Self::len`].
+    #[must_use]
+    pub fn prendre(&self, lignes: &[usize]) -> Self {
+        fn choisir<T: Clone>(valeurs: &[T], lignes: &[usize]) -> Vec<T> {
+            lignes.iter().map(|&l| valeurs[l].clone()).collect()
+        }
+        Self {
+            data: match &self.data {
+                VectorData::Bool(v) => VectorData::Bool(choisir(v, lignes)),
+                VectorData::Int64(v) => VectorData::Int64(choisir(v, lignes)),
+                VectorData::Float64(v) => VectorData::Float64(choisir(v, lignes)),
+                VectorData::String(v) => VectorData::String(choisir(v, lignes)),
+                VectorData::NodeId(v) => VectorData::NodeId(choisir(v, lignes)),
+                VectorData::EdgeId(v) => VectorData::EdgeId(choisir(v, lignes)),
+                VectorData::Generic(v) => VectorData::Generic(choisir(v, lignes)),
+            },
+            validity: (self.validity.as_ref())
+                .map(|_| lignes.iter().map(|&l| !self.is_null(l)).collect()),
+            data_type: self.data_type.clone(),
+            len: lignes.len(),
+        }
+    }
+
     /// Gets an edge ID at index.
     #[must_use]
     pub fn get_edge_id(&self, index: usize) -> Option<EdgeId> {
