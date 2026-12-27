@@ -19,6 +19,21 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   (`docs/MIGRATION.md`). Une ouverture qui trouve une telle colonne l'écrit dans le journal
   d'événements.
 
+### Une recherche vectorielle trouve plus de vrais voisins, en moins de temps (#347)
+
+- **Performance** : `vector_search` sur 60 000 vecteurs de 768 dimensions passe de 6,4 ms à 1,5,
+  et la construction de l'index de 15 s à 8,5. Le temps était dans des sommes que le compilateur
+  ne vectorisait pas, un décodage f16 refait à chaque candidat, et des vecteurs natifs copiés un
+  par un, là où 200 lus dans la colonne donnent le même rappel.
+- **Modifié** : les largeurs de la cascade suivent la taille de l'index au lieu de rester à
+  4 000 et 400. Sur 127 000 plongements réels, le rappel@10 passe de 0,951 à 0,995, et celui des
+  5 % de requêtes les moins bien servies de 0,70 à 1,00. `definir_largeurs` et `ef` les fixent
+  toujours.
+- **Corrigé** : les distances de `obrain_core::index::vector` lisaient au-delà du second vecteur
+  quand il était plus court que le premier. Elles s'arrêtent à la partie commune.
+- **Ajouté** : `SubstrateStore::visiter_vecteurs`, `SourceNative::visiter`,
+  `LargeursCascade::pour`.
+
 ### L'écriture partagée refuse les arêtes vers une autre base (#716)
 
 - **Corrigé** : une arête vers une autre base créée en écriture partagée se perdait au checkpoint

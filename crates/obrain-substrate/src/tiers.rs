@@ -10,6 +10,8 @@
 
 use bytemuck::{Pod, Zeroable};
 
+use crate::voies::{produit, produit_signes};
+
 pub const L0_BITS: usize = 128;
 pub const L1_BITS: usize = 512;
 pub const L2_DIM: usize = 384;
@@ -115,34 +117,25 @@ fn insert_topk(best: &mut Vec<(u32, u32)>, item: (u32, u32), k: usize) {
 // f16 → f32 helpers for L2 cosine
 // ---------------------------------------------------------------------------
 
-/// Convert a raw f16 bit pattern (`u16`) to `f32`.
+/// Convert a raw f16 bit pattern (`u16`) to `f32`, exactly.
 ///
-/// Minimal decoder — sufficient for the cosine similarity path; not suitable for
-/// training-grade math (doesn't handle denormals beyond the usual 0 bias).
+/// Sans branche, pour qu'une boucle dessus se vectorise : l'exposant est lu tel quel, puis
+/// recadré par une multiplication, exacte pour les nombres normaux comme pour les autres.
 #[inline]
 pub fn f16_to_f32(bits: u16) -> f32 {
-    let sign = (bits >> 15) & 0x1;
-    let exp = (bits >> 10) & 0x1F;
-    let mant = bits & 0x3FF;
-    let sign_f = if sign == 1 { -1.0 } else { 1.0 };
-
-    if exp == 0 {
-        // Subnormal or zero.
-        if mant == 0 {
-            return sign_f * 0.0;
-        }
-        return sign_f * (mant as f32) * 2f32.powi(-24);
-    }
-    if exp == 0x1F {
-        // Inf / NaN.
-        if mant == 0 {
-            return sign_f * f32::INFINITY;
-        }
-        return f32::NAN;
-    }
-    let e = exp as i32 - 15;
-    let m = 1.0 + (mant as f32) / 1024.0;
-    sign_f * m * 2f32.powi(e)
+    const RECADRAGE: f32 = f32::from_bits((127 + 112) << 23);
+    let bits = u32::from(bits);
+    let (signe, reste) = ((bits & 0x8000) << 16, (bits & 0x7FFF) << 13);
+    let fini = (f32::from_bits(reste) * RECADRAGE).to_bits();
+    let infini_ou_nan = reste | 0x7F80_0000;
+    f32::from_bits(
+        signe
+            | if bits & 0x7C00 == 0x7C00 {
+                infini_ou_nan
+            } else {
+                fini
+            },
+    )
 }
 
 /// Convert an `f32` to an IEEE-754 half-precision `u16` bit pattern.
@@ -307,16 +300,11 @@ impl Tier0Builder {
         let mut bits = [0u64; 2];
         // Hot loop: for each of the 128 output bits, compute the dot
         // product of one matrix row with the embedding and emit the
-        // sign bit. Inner loop is unconditionally vectorisable by the
-        // compiler (sequential float adds with a sign in {-1, +1}).
+        // sign bit.
         for out_bit in 0..L0_BITS {
             let row_start = out_bit * self.input_dim;
             let row = &self.matrix[row_start..row_start + self.input_dim];
-            let mut acc = 0.0f32;
-            for (w, e) in row.iter().zip(embedding.iter()) {
-                acc += (*w as f32) * *e;
-            }
-            if acc >= 0.0 {
+            if produit_signes(row, embedding) >= 0.0 {
                 let word = out_bit >> 6; // out_bit / 64
                 let bit = out_bit & 0x3F; // out_bit % 64
                 bits[word] |= 1u64 << bit;
@@ -421,11 +409,7 @@ impl Tier1Builder {
         for out_bit in 0..L1_BITS {
             let row_start = out_bit * self.input_dim;
             let row = &self.matrix[row_start..row_start + self.input_dim];
-            let mut acc = 0.0f32;
-            for (w, e) in row.iter().zip(embedding.iter()) {
-                acc += (*w as f32) * *e;
-            }
-            if acc >= 0.0 {
+            if produit_signes(row, embedding) >= 0.0 {
                 let word = out_bit >> 6; // out_bit / 64
                 let bit = out_bit & 0x3F; // out_bit % 64
                 bits[word] |= 1u64 << bit;
@@ -537,20 +521,39 @@ impl Tier2Builder {
 
 /// Compute cosine similarity between two [`Tier2`] embeddings (f16 decoded to f32).
 pub fn tier2_cosine(a: &Tier2, b: &Tier2) -> f32 {
-    let mut dot = 0.0f32;
-    let mut na = 0.0f32;
-    let mut nb = 0.0f32;
-    for i in 0..L2_DIM {
-        let x = f16_to_f32(a.0[i]);
-        let y = f16_to_f32(b.0[i]);
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
+    RequeteL2::nouvelle(a).cosinus(b)
+}
+
+#[inline(never)]
+fn decoder(vecteur: &Tier2) -> [f32; L2_DIM] {
+    let mut v = [0f32; L2_DIM];
+    for (x, bits) in v.iter_mut().zip(&vecteur.0) {
+        *x = f16_to_f32(*bits);
     }
-    if na == 0.0 || nb == 0.0 {
-        return 0.0;
+    v
+}
+
+/// Une requête du palier L2, décodée une fois pour tous ses candidats.
+pub(crate) struct RequeteL2 {
+    vecteur: [f32; L2_DIM],
+    norme: f32,
+}
+
+impl RequeteL2 {
+    pub(crate) fn nouvelle(requete: &Tier2) -> Self {
+        let vecteur = decoder(requete);
+        let norme = produit(&vecteur, &vecteur).sqrt();
+        Self { vecteur, norme }
     }
-    dot / (na.sqrt() * nb.sqrt())
+
+    pub(crate) fn cosinus(&self, candidat: &Tier2) -> f32 {
+        let v = decoder(candidat);
+        let norme = produit(&v, &v).sqrt();
+        if self.norme == 0.0 || norme == 0.0 {
+            return 0.0;
+        }
+        produit(&self.vecteur, &v) / (self.norme * norme)
+    }
 }
 
 #[cfg(test)]
@@ -596,6 +599,26 @@ mod tests {
         assert_eq!(top[0].1, 0);
         assert_eq!(top[1].1, 1);
         assert_eq!(top[2].1, 2);
+    }
+
+    /// Les 65 536 motifs, contre leur définition.
+    #[test]
+    fn f16_to_f32_est_exact() {
+        for bits in 0..=u16::MAX {
+            let (exposant, mantisse) = (i32::from(bits >> 10 & 0x1F), f32::from(bits & 0x3FF));
+            let grandeur = match (exposant, mantisse) {
+                (0x1F, 0.0) => f32::INFINITY,
+                (0x1F, _) => f32::NAN,
+                (0, m) => m * 2f32.powi(-24),
+                (e, m) => (1.0 + m / 1024.0) * 2f32.powi(e - 15),
+            };
+            let attendu = if bits >> 15 == 1 { -grandeur } else { grandeur };
+            let lu = f16_to_f32(bits);
+            assert!(
+                lu.to_bits() == attendu.to_bits() || (lu.is_nan() && attendu.is_nan()),
+                "{bits:#06x} : {lu} au lieu de {attendu}"
+            );
+        }
     }
 
     #[test]

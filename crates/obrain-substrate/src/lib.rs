@@ -106,6 +106,7 @@ pub mod vec_column;
 pub mod vec_column_registry;
 pub mod vec_projection;
 pub mod view;
+mod voies;
 mod vue_validee;
 pub mod wal;
 pub mod wal_io;
@@ -180,8 +181,8 @@ pub use replay::{ReplayStats, replay_from};
 pub use reservation::{IssueReservation, PROP_CLE, PROP_DEFINITION, ReservationIndex, hash_cle};
 pub use result_buf::ResultBuf;
 pub use retrieval::{
-    EmpreinteStore, K0_DEFAUT, K1_DEFAUT, LargeursCascade, NodeOffset, SourceNative,
-    SubstrateTieredIndex, VectorIndex,
+    EmpreinteStore, K0_DEFAUT, K0_MAX, K1_DEFAUT, K1_MAX, LargeursCascade, NodeOffset,
+    SourceNative, SubstrateTieredIndex, VectorIndex,
 };
 pub use simplex_incidence::{SIMPLEX_POSTINGS_FILENAME, SimplexIncidenceZone};
 pub use simplex_passes::{
