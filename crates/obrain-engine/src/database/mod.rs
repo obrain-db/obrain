@@ -1843,14 +1843,14 @@ impl ObrainDB {
     #[cfg(not(target_arch = "wasm32"))]
     fn batir_les_index_a_cote(&self, store: &Arc<obrain_substrate::SubstrateStore>) {
         let (faible, fils) = (Arc::downgrade(store), Arc::clone(&self.index_en_chantier));
-        store.confier_les_index(move |propriete| {
+        store.confier_les_index(move |index| {
             let Some(store) = faible.upgrade() else {
                 return false;
             };
-            let nom = propriete.to_string();
+            let index = index.clone();
             let fil = std::thread::Builder::new()
                 .name("obrain-index".into())
-                .spawn(move || store.batir_index_confie(&nom));
+                .spawn(move || store.batir_index_confie(&index));
             let mut fils = fils.lock();
             fils.retain(|f| !f.is_finished());
             fil.map(|f| fils.push(f)).is_ok()
