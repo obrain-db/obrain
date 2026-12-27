@@ -87,6 +87,7 @@ pub mod result_buf;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod retassage;
 pub mod retrieval;
+pub mod roles;
 pub mod simd;
 pub mod simplex_incidence;
 pub mod simplex_passes;

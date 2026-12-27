@@ -6,6 +6,19 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### `search_by_role` trouve des nœuds de même rôle (#296)
+
+- **Modifié** : le rôle d'un nœud se lit dans ses degrés et ceux de son voisinage, à deux sauts,
+  au lieu du noyau de chaleur à trois échelles. Sur un graphe de 3,8 millions de nœuds reliés,
+  81 % des dix plus proches portent la même étiquette, contre 15 %. Le sens des relations et
+  l'échelle du degré comptent : un centre de 8 feuilles n'a plus le rôle d'un centre de 200. Les
+  distances ne se comparent pas à celles d'avant ; 0 reste « même rôle », sans bruit.
+- **Performance** : sur ce même graphe, le premier appel passe de 51 s à 2,1 s, les suivants de
+  0,37 s à 0,13 s.
+- **Retiré** : le fichier `substrate.hks_cache`, effacé au premier appel.
+- **Ajouté** : `obrain_substrate::roles`, et l'exemple `mesure_roles BASE`, qui juge les rôles par
+  les étiquettes d'une base.
+
 ### Longues chaînes de filtres au-dessus d'un saut
 
 - **Corrigé, moteur** : une chaîne de `has()` Gremlin posée après un saut se préparait en un
