@@ -44,6 +44,8 @@ use super::{
     Result,
 };
 
+use obrain_core::index::geo::point_de_carte;
+
 /// Un littéral numérique, ou `None`.
 fn nombre(expr: &LogicalExpression) -> Option<f64> {
     match expr {
@@ -54,7 +56,7 @@ fn nombre(expr: &LogicalExpression) -> Option<f64> {
 
 /// `(lon, lat)` d'un argument de `distance()` qui désigne un point FIXE.
 ///
-/// Trois formes, et pas une de trop : le plieur de constantes peut avoir déjà
+/// Quatre formes, et pas une de trop : le plieur de constantes peut avoir déjà
 /// remplacé `point(a, b)` par sa valeur, et un utilisateur peut écrire la liste
 /// directement.
 fn point_fixe(expr: &LogicalExpression) -> Option<(f64, f64)> {
@@ -71,6 +73,27 @@ fn point_fixe(expr: &LogicalExpression) -> Option<(f64, f64)> {
                 return None;
             }
             Some((lon, lat))
+        }
+        // La forme de Neo4j : la même vérification que la fonction, sur des littéraux.
+        LogicalExpression::FunctionCall { name, args, .. }
+            if name.eq_ignore_ascii_case("point") && args.len() == 1 =>
+        {
+            let LogicalExpression::Map(carte) = &args[0] else {
+                return None;
+            };
+            let litteral = |(cle, valeur): &(String, LogicalExpression)| match valeur {
+                LogicalExpression::Literal(v) => Some((cle.clone(), v.clone())),
+                _ => None,
+            };
+            let carte = carte.iter().map(litteral).collect::<Option<Vec<_>>>()?;
+            let lire = |cle: &str| Some(carte.iter().find(|(c, _)| c == cle)?.1.clone());
+            let (lon, lat) = point_de_carte(lire).ok()?;
+            let point = [lon, lat].map(LogicalExpression::Literal).to_vec();
+            point_fixe(&LogicalExpression::FunctionCall {
+                name: name.clone(),
+                args: point,
+                distinct: false,
+            })
         }
         LogicalExpression::Literal(v) => obrain_core::index::geo::point_lon_lat(v),
         LogicalExpression::List(items) if items.len() == 2 => {
@@ -124,7 +147,10 @@ impl super::Planner {
         let LogicalExpression::FunctionCall { name, args, .. } = appel else {
             return Ok(None);
         };
-        if !name.eq_ignore_ascii_case("distance") || args.len() != 2 {
+        let est_distance = ["distance", "point.distance"]
+            .iter()
+            .any(|connu| name.eq_ignore_ascii_case(connu));
+        if !est_distance || args.len() != 2 {
             return Ok(None);
         }
         let LogicalExpression::Property { variable, property } = &args[0] else {
