@@ -945,8 +945,10 @@ impl BlobColumnWriter {
         {
             let mut tmp = sub.open_named_zone(&tmp_name)?;
             ensure_room(&mut tmp, BLOB_HEADER_SIZE + permuted.len(), 0)?;
-            tmp.as_slice_mut()[BLOB_HEADER_SIZE..BLOB_HEADER_SIZE + permuted.len()]
-                .copy_from_slice(&permuted);
+            crate::creux::poser(
+                &mut tmp.as_slice_mut()[BLOB_HEADER_SIZE..BLOB_HEADER_SIZE + permuted.len()],
+                &permuted,
+            );
             let idx_crc = {
                 let mut h = crc32fast::Hasher::new();
                 h.update(&tmp.as_slice()[BLOB_HEADER_SIZE..BLOB_HEADER_SIZE + permuted.len()]);

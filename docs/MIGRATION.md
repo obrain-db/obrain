@@ -25,7 +25,9 @@ The source is left untouched. The copy takes about as much time as reading
 every node and relationship twice: each one is compared with the source before
 `$DESTINATION` gets its name. `du -sh` on both tells what was gained; one
 million nodes with six short properties went from 4,100 MiB of properties to
-558. Keep the source until the application has run on the copy.
+558. The copy also gives back the blocks of zeros that older versions wrote in
+their columns, 5.3 GiB on one database of 4 million nodes. Keep the source until
+the application has run on the copy.
 
 ## Recovering vectors and long values that read as absent
 

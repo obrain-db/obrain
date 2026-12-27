@@ -682,7 +682,7 @@ impl VecColumnWriter {
                         (HEADER_SIZE + old * stride, HEADER_SIZE + (old + 1) * stride);
                     let (dst_beg, dst_end) =
                         (HEADER_SIZE + new * stride, HEADER_SIZE + (new + 1) * stride);
-                    dst[dst_beg..dst_end].copy_from_slice(&src[src_beg..src_end]);
+                    crate::creux::poser(&mut dst[dst_beg..dst_end], &src[src_beg..src_end]);
                 }
             }
 

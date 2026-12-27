@@ -107,8 +107,7 @@ fn copier(source: &Path, destination: &Path) -> SubstrateResult<()> {
     for entree in std::fs::read_dir(source)? {
         let entree = entree?;
         if entree.file_type()?.is_file() {
-            // Une copie sur écriture là où le système de fichiers sait en faire.
-            std::fs::copy(entree.path(), destination.join(entree.file_name()))?;
+            crate::creux::copier(&entree.path(), &destination.join(entree.file_name()))?;
         }
     }
     Ok(())
