@@ -370,8 +370,9 @@ impl Operator for ProjectOperator {
                                 }
                                 // Valeur temporelle liée à une variable
                                 // (`WITH datetime(..) AS t RETURN t.year`, #213).
-                                Some(v) => super::filter::composant_temporel(&v, property)
-                                    .map_or(Value::Null, Value::Int64),
+                                Some(v) => {
+                                    super::filter::composant(&v, property).unwrap_or(Value::Null)
+                                }
                                 None => Value::Null,
                             }
                         };

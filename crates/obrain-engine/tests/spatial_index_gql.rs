@@ -271,3 +271,34 @@ fn la_requete_gql_rend_les_memes_lignes_avec_et_sans_index() {
         );
     }
 }
+
+/// `point.distance(n.pos, point({longitude: …, latitude: …}))`, la forme de Neo4j, passe par
+/// l'index comme l'autre : elle ne balaie rien, et rend les mêmes lignes.
+#[test]
+fn la_forme_de_neo4j_passe_par_l_index() {
+    use obrain_core::execution::operators::noeuds_balayes;
+    let db = ObrainDB::new_in_memory();
+    peupler(&db, "Lieu");
+    let requete = |distance: &str, point: &str| {
+        format!("MATCH (n:Lieu) WHERE {distance}(n.pos, {point}) <= 700.0 RETURN n.pos AS p")
+    };
+    let formes = [
+        requete("distance", "point(2.012, 48.010)"),
+        requete(
+            "point.distance",
+            "point({longitude: 2.012, latitude: 48.010})",
+        ),
+        requete("distance", "point({srid: 4326, y: 48.010, x: 2.012})"),
+    ];
+    let attendu = positions(&db, &formes[0]);
+    assert!(!attendu.is_empty());
+    let avant = noeuds_balayes();
+    assert_eq!(positions(&db, &formes[1]), attendu, "par balayage");
+    assert!(noeuds_balayes() > avant);
+    creer_index(&db);
+    for forme in &formes {
+        let avant = noeuds_balayes();
+        assert_eq!(positions(&db, forme), attendu, "{forme}");
+        assert_eq!(noeuds_balayes(), avant, "{forme}");
+    }
+}

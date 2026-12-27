@@ -894,6 +894,7 @@ pub(crate) fn expression_kind(
                 "sqrt",
                 "point",
                 "distance",
+                "point.distance",
                 "exp",
                 "log",
                 "toupper",
