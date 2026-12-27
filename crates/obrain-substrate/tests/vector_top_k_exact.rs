@@ -13,10 +13,8 @@
 //!     La sortie de `vector_top_k` était déjà la bonne ; seule sa
 //!     justification a changé ;
 //!   • puis les scores FINIS, tri `(similarité desc, offset asc)` ;
-//!   • embedding TOUT-ZÉRO adossé à une List → score FINI 0.0 (parité avec
-//!     l'ε du dénominateur legacy) — la leçon RESTE rappelable ;
-//!   • veccol tout-zéro SANS List → absent (indistinguable d'un slot jamais
-//!     écrit ; en production la migration additive garantit la List) ;
+//!   • embedding TOUT-ZÉRO, en colonne ou en List → score FINI 0.0 (parité
+//!     avec l'ε du dénominateur legacy) — la leçon RESTE rappelable ;
 //!   • aucun embedding → absent (parité `WHERE n.embedding IS NOT NULL`).
 //!
 //! La référence série calcule sur les données CONNUES (mode de stockage
@@ -99,14 +97,11 @@ fn reference_top_k<F: Fn(NodeId) -> bool>(
 ) -> Vec<(NodeId, Option<f32>)> {
     let mut scored: Vec<(f32, u64)> = Vec::new();
     let mut bloc_null: Vec<u64> = Vec::new();
-    for (id, v, mode) in connus {
+    for (id, v, _) in connus {
         if !filtre(*id) {
             continue;
         }
         let tout_zero = v.iter().all(|x| *x == 0.0);
-        if tout_zero && *mode == Stockage::Veccol {
-            continue; // veccol tout-zéro sans List → absent
-        }
         if v.len() != query.len() {
             bloc_null.push(id.0); // dim ≠ → similarité NULL → bloc de tête
             continue;
@@ -236,9 +231,9 @@ fn filtre_identique_des_deux_cotes() {
     }
 }
 
-/// Veccol tout-zéro SANS List : absent (aucune List pour trancher).
+/// Veccol tout-zéro SANS List : un vecteur écrit nul est là, de score 0.0.
 #[test]
-fn veccol_tout_zero_sans_liste_est_absent() {
+fn veccol_tout_zero_sans_liste_a_un_score_nul() {
     let store = Arc::new(SubstrateStore::open_tempfile().unwrap());
     let mut connus: Vec<(NodeId, Vec<f32>, Stockage)> = Vec::new();
     for i in 0..30u64 {
@@ -266,14 +261,9 @@ fn veccol_tout_zero_sans_liste_est_absent() {
     );
     let attendu = reference_top_k(&connus, &query, k, |_| true);
     assert_meme_classement(&actual, &attendu);
-    for (n, _) in &actual {
-        assert!(
-            !zeros.contains(&n.0),
-            "veccol tout-zéro sans List remonté : {}",
-            n.0
-        );
-    }
-    assert_eq!(actual.len(), 30);
+    let nuls = actual.iter().filter(|(n, _)| zeros.contains(&n.0));
+    assert!(nuls.map(|(_, score)| *score).eq([Some(0.0); 3]));
+    assert_eq!(actual.len(), 33);
 }
 
 /// M1 — tout-zéro adossé à une List : score FINI 0.0, la leçon RESTE

@@ -534,18 +534,11 @@ fn cas_limites_store_vide_et_singleton() {
 /// absent » (`iter_props_for_entity`, `vector_top_k`) doivent continuer à
 /// le voir absent.
 ///
-/// NUANCE DE FORMAT (documentée, pré-existante) : la colonne vec est
-/// DENSE et sans bitmap de présence. Un slot au-delà de `n_slots` est
-/// « absent par la borne » ; un slot INTÉRIEUR tout-zéro est « absent par
-/// convention » — convention honorée par `read_nonzero` /
-/// `iter_props_for_entity` / `vector_top_k`, mais PAS par
-/// `vec_columns.read`, sur lequel s'appuie `get_node_property` (déjà le
-/// cas avant ce chantier pour les trous d'écriture épars, cf.
-/// `sparse_writes_are_zero_filled_between`). Comme la donnée doit suivre
-/// son nœud vers des slots plus hauts, le remap étend la couverture : un
-/// slot jadis hors borne peut devenir intérieur, donc « présent à zéro »
-/// via ce seul chemin. Aucune donnée n'est inventée — le vecteur y est
-/// tout-zéro — mais l'assertion porte ici sur l'invariant qui compte.
+/// La colonne vec est DENSE et sans bitmap de présence : un slot au-delà de
+/// `n_slots` est « absent par la borne », un slot INTÉRIEUR à zéro « absent
+/// par convention ». Comme la donnée doit suivre son nœud vers des slots plus
+/// hauts, le remap étend la couverture : un slot jadis hors borne peut devenir
+/// intérieur, et doit rester absent.
 #[test]
 fn veccol_slot_sans_embedding_n_herite_jamais_de_la_donnee_d_autrui() {
     // La sentinelle « tout-zéro == absent » doit voyager sans jamais
