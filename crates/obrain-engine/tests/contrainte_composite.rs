@@ -419,9 +419,9 @@ fn echec_de_persistance_fait_echouer_la_commande() {
     let db = ObrainDB::open_substrate(&chemin).expect("ouverture");
     let session = db.session();
 
-    // `substrate.typecat` est écrit par tmp + rename : un RÉPERTOIRE à la place
-    // du fichier temporaire fait échouer l'écriture, sans toucher aux droits.
-    let obstacle = chemin.join("substrate.typecat.tmp");
+    // Un RÉPERTOIRE à la place du catalogue ne se lit ni ne se remplace, sans toucher
+    // aux droits.
+    let obstacle = chemin.join("substrate.typecat");
     std::fs::create_dir(&obstacle).unwrap();
 
     let r = session.execute_cypher(CC);
@@ -446,6 +446,8 @@ fn echec_de_persistance_fait_echouer_la_commande() {
 
     // Même règle pour DROP : s'il ne peut pas être persisté, il échoue et la
     // contrainte reste en vigueur.
+    let catalogue = chemin.join("de_cote");
+    std::fs::rename(&obstacle, &catalogue).unwrap();
     std::fs::create_dir(&obstacle).unwrap();
     assert!(session.execute_cypher("DROP CONSTRAINT cc").is_err());
     assert!(
@@ -453,6 +455,7 @@ fn echec_de_persistance_fait_echouer_la_commande() {
         "un DROP non persisté laisse la contrainte en vigueur"
     );
     std::fs::remove_dir(&obstacle).unwrap();
+    std::fs::rename(&catalogue, &obstacle).unwrap();
 
     drop(session);
     drop(db);

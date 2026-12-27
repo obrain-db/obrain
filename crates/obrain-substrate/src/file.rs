@@ -3046,6 +3046,8 @@ impl SubstrateFile {
             }
         };
 
+        crate::publication::retirer_les_abandonnes(&path, exclusif);
+
         // SAFETY: we just opened the file and hold an advisory lock on it for
         // the lifetime of the returned `SubstrateFile` — exclusif (`open`) ou
         // partagé (`open_shared_write` : d'autres écrivains partagés peuvent
@@ -3215,12 +3217,14 @@ impl SubstrateFile {
         // emporté (« un instantané transporte un verrou »), un store restauré
         // recréant un fichier dont il n'a que faire. Même précédent, et même
         // raison, que l'ancre du WAL juste au-dessus.
-        let fence_dict = format!(
-            "{}{}",
-            crate::store::DICT_FILENAME_PUB,
-            crate::store::SUFFIXE_FENCE_DICTIONNAIRE
-        );
-        noms.retain(|n| n != &fence_dict);
+        // Ceux des catalogues non plus, ni les temporaires d'une publication en cours.
+        let verrouilles = [crate::store::DICT_FILENAME_PUB];
+        let verrouilles = [&verrouilles[..], &crate::store::CATALOGUES[..]].concat();
+        noms.retain(|n| {
+            let verrou = n.strip_suffix(crate::store::SUFFIXE_FENCE_DICTIONNAIRE);
+            !verrou.is_some_and(|v| verrouilles.contains(&v))
+                && !crate::publication::est_un_temporaire(n)
+        });
         // ── LE VERROU ET LE JOURNAL DU DOMAINE NE SONT PAS DES ZONES ─────────
         // `substrate.domaine.lock` (verrou `flock`) et `domaine.fork` (journal de
         // fork transitoire) ne portent AUCUN octet de données persistées : l'un
@@ -3331,19 +3335,11 @@ impl SubstrateFile {
         use std::io::Write as _;
         const ZGRID_MAGIC: u32 = 0x5A47_5244; // "ZGRD"
         let final_path = self.path.join(zone::ZGRID);
-        let tmp_path = self.path.join(format!("{}.tmp", zone::ZGRID));
         let mut bytes = [0u8; 12];
         bytes[0..4].copy_from_slice(&ZGRID_MAGIC.to_le_bytes());
         bytes[4..8].copy_from_slice(&order.to_le_bytes());
         bytes[8..12].copy_from_slice(&max_degree.to_le_bytes());
-        let res = (|| -> std::io::Result<()> {
-            let mut f = std::fs::File::create(&tmp_path)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-            std::fs::rename(&tmp_path, &final_path)?;
-            Ok(())
-        })();
-        match res {
+        match crate::publication::publier(&final_path, |f| f.write_all(&bytes)) {
             Ok(()) => Ok(()),
             Err(e) => {
                 tracing::warn!(

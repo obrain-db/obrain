@@ -153,7 +153,7 @@ fn ecrire_descripteurs(chemin: &std::path::Path, empreinte: u64, descripteurs: &
     for valeur in descripteurs.iter().flatten() {
         octets.extend_from_slice(&valeur.to_le_bytes());
     }
-    let temporaire = chemin.with_extension(format!("tmp{}", std::process::id()));
+    let temporaire = obrain_substrate::wal_io::chemin_tmp_unique(chemin);
     let _ =
         std::fs::write(&temporaire, &octets).and_then(|()| std::fs::rename(&temporaire, chemin));
 }

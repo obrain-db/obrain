@@ -717,18 +717,14 @@ impl AbonneDurable {
         {
             return Ok(false);
         }
-        let tmp = self.fichier_curseur.with_extension("tmp");
-        {
-            let mut f = File::create(&tmp).map_err(err_es(&tmp))?;
+        crate::publication::publier(&self.fichier_curseur, |f| {
             writeln!(
                 f,
                 "{MAGIE_CURSEUR} {} {:08x}",
                 curseur.lsn, curseur.empreinte
             )
-            .map_err(err_es(&tmp))?;
-            f.sync_all().map_err(err_es(&tmp))?;
-        }
-        std::fs::rename(&tmp, &self.fichier_curseur).map_err(err_es(&self.fichier_curseur))?;
+        })
+        .map_err(err_es(&self.fichier_curseur))?;
         if let Some(dir) = self.fichier_curseur.parent() {
             // Durabilité du rename lui-même.
             if let Ok(d) = File::open(dir) {
