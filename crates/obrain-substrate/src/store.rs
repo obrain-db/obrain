@@ -19544,6 +19544,7 @@ impl SubstrateStore {
                     // d'un blob ne croise pas un écrivain concurrent du nœud.
                     let _verrou_entite = self.verrou_entite(id.0);
                     let _un_ecrivain = self.verrou_ecriture_noeud(id).lock();
+                    self.noter_trigrammes(k, slot, v);
                     point_de_crash("noeud:blob:avant_route");
                     if marqueur_pose {
                         self.ecrire_blob_sans_journal(EntityKind::Node, slot, k, &tagged);
@@ -31442,6 +31443,9 @@ impl SubstrateStore {
                     f(self);
                 }
             });
+            // Avant que la valeur soit lisible : l'index de sous-chaînes ne la voyait pas passer,
+            // et un texte long écrit après lui restait introuvable.
+            self.noter_trigrammes(key, id.0 as u32, &value);
             point_de_crash("noeud:blob:avant_route");
             self.route_blob_write(EntityKind::Node, id.0 as u32, key, &tagged);
             // La nouvelle valeur d'abord, l'ombre ensuite (obrain#172).
