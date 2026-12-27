@@ -210,6 +210,35 @@ struct Inner {
     l0: Vec<Tier0>,
     l1: Vec<Tier1>,
     l2: Vec<Tier2>,
+    /// Empreinte du vecteur natif de chaque slot, pour [`SubstrateTieredIndex::mettre_a_jour`].
+    /// Zéro : inconnue, l'index vient d'un fichier.
+    empreintes: Vec<u64>,
+}
+
+/// Jamais zéro, qui dit « inconnue ».
+fn empreinte(vecteur: &[f32]) -> u64 {
+    let octets: &[u8] = bytemuck::cast_slice(vecteur);
+    obrain_common::utils::hash::hash_one(&octets).max(1)
+}
+
+/// Le cosinus que rend une recherche pour un nœud dont voici le vecteur, au bit près. `None` :
+/// l'un des deux n'a pas de direction, ou leurs dimensions diffèrent.
+#[must_use]
+pub fn cosinus_natif(query: &[f32], vecteur: &[f32]) -> Option<f32> {
+    let norme_q = query.iter().map(|x| x * x).sum::<f32>().sqrt();
+    (query.len() == vecteur.len() && norme_q > 0.0 && norme_q.is_finite())
+        .then(|| cosinus_exact(query, norme_q, vecteur))
+        .flatten()
+}
+
+fn cosinus_exact(query: &[f32], norme_q: f32, vecteur: &[f32]) -> Option<f32> {
+    let mut ps = 0f32;
+    let mut nv = 0f32;
+    for (a, b) in query.iter().zip(vecteur) {
+        ps += a * b;
+        nv += b * b;
+    }
+    (nv > 0.0 && nv.is_finite()).then(|| ps / (norme_q * nv.sqrt()))
 }
 
 impl SubstrateTieredIndex {
@@ -254,6 +283,7 @@ impl SubstrateTieredIndex {
                 l0: Vec::new(),
                 l1: Vec::new(),
                 l2: Vec::new(),
+                empreintes: Vec::new(),
             }),
             b0: Tier0Builder::with_default_seed(L2_DIM),
             b1: Tier1Builder::with_default_seed(L2_DIM),
@@ -350,6 +380,7 @@ impl SubstrateTieredIndex {
     ) -> Self {
         Self {
             inner: RwLock::new(Inner {
+                empreintes: vec![0; slot_to_offset.len()],
                 offset_to_slot,
                 slot_to_offset,
                 l0,
@@ -941,17 +972,8 @@ impl SubstrateTieredIndex {
                     absents += 1;
                     return (offset, score_cascade);
                 }
-                let mut ps = 0f32;
-                let mut nv = 0f32;
-                for (a, b) in query.iter().zip(&tampon) {
-                    ps += a * b;
-                    nv += b * b;
-                }
-                if nv > 0.0 && nv.is_finite() {
-                    (offset, ps / (norme_q * nv.sqrt()))
-                } else {
-                    (offset, score_cascade)
-                }
+                let exact = cosinus_exact(query, norme_q, &tampon);
+                (offset, exact.unwrap_or(score_cascade))
             })
             .collect();
         if absents > 0 {
@@ -961,6 +983,45 @@ impl SubstrateTieredIndex {
             );
         }
         out
+    }
+}
+
+impl SubstrateTieredIndex {
+    /// [`VectorIndex::insert`], sauf si `node_offset` y est déjà avec ce vecteur. Rend si
+    /// l'index a changé.
+    ///
+    /// Relire un vecteur coûte bien moins que de le projeter sur trois paliers : à appeler
+    /// quand on sait seulement que le nœud a PU changer.
+    pub fn mettre_a_jour(&self, node_offset: NodeOffset, embedding: &[f32]) -> bool {
+        let empreinte = empreinte(embedding);
+        let connue = {
+            let guard = self.inner.read();
+            let slot = guard.offset_to_slot.get(&node_offset).copied();
+            slot.map(|slot| guard.empreintes[slot])
+        };
+        if connue == Some(empreinte) {
+            return false;
+        }
+        if connue == Some(0) && embedding.len() == self.dim {
+            // Chargé d'un fichier : le dernier palier, le moins cher à refaire, dit si c'est
+            // le même vecteur, à la précision où l'index le connaît.
+            let tier2 = self.b2.project(&self.projeter(embedding));
+            let mut guard = self.inner.write();
+            if let Some(&slot) = guard.offset_to_slot.get(&node_offset)
+                && guard.l2[slot].0 == tier2.0
+            {
+                guard.empreintes[slot] = empreinte;
+                return false;
+            }
+        }
+        self.insert(node_offset, embedding);
+        true
+    }
+
+    /// Les nœuds indexés.
+    #[must_use]
+    pub fn noeuds(&self) -> Vec<NodeOffset> {
+        self.inner.read().slot_to_offset.clone()
     }
 }
 
@@ -986,6 +1047,8 @@ impl VectorIndex for SubstrateTieredIndex {
         let tier1 = self.b1.project(&p);
         let tier2 = self.b2.project(&p);
 
+        let empreinte = empreinte(embedding);
+
         let mut guard = self.inner.write();
         if let Some(&slot) = guard.offset_to_slot.get(&node_offset) {
             // Update in place — keep the slot stable so ongoing scans
@@ -994,6 +1057,7 @@ impl VectorIndex for SubstrateTieredIndex {
             guard.l0[slot] = tier0;
             guard.l1[slot] = tier1;
             guard.l2[slot] = tier2;
+            guard.empreintes[slot] = empreinte;
             return;
         }
         let slot = guard.slot_to_offset.len();
@@ -1001,6 +1065,7 @@ impl VectorIndex for SubstrateTieredIndex {
         guard.l0.push(tier0);
         guard.l1.push(tier1);
         guard.l2.push(tier2);
+        guard.empreintes.push(empreinte);
         guard.offset_to_slot.insert(node_offset, slot);
     }
 
@@ -1019,12 +1084,14 @@ impl VectorIndex for SubstrateTieredIndex {
             guard.l0.swap(slot, last);
             guard.l1.swap(slot, last);
             guard.l2.swap(slot, last);
+            guard.empreintes.swap(slot, last);
             guard.offset_to_slot.insert(swapped, slot);
         }
         guard.slot_to_offset.pop();
         guard.l0.pop();
         guard.l1.pop();
         guard.l2.pop();
+        guard.empreintes.pop();
     }
 
     fn rebuild(&self, pairs: &[(NodeOffset, Vec<f32>)]) {
@@ -1068,6 +1135,8 @@ impl VectorIndex for SubstrateTieredIndex {
             map.insert(*off, i);
         }
 
+        let empreintes = pairs.par_iter().map(|(_, emb)| empreinte(emb)).collect();
+
         // Swap in the new state under the write lock. Cheap — just
         // moves of Vec headers.
         let mut guard = self.inner.write();
@@ -1075,6 +1144,7 @@ impl VectorIndex for SubstrateTieredIndex {
         guard.l0 = l0;
         guard.l1 = l1;
         guard.l2 = l2;
+        guard.empreintes = empreintes;
         guard.offset_to_slot = map;
     }
 
@@ -1170,6 +1240,33 @@ mod tests {
             let hits = idx.search_top_k(&emb(n, DIM), 1);
             assert_eq!(hits[0].0, n);
         }
+    }
+
+    /// Un vecteur déjà là est reconnu : inséré, bâti d'un lot, déplacé par un retrait, ou
+    /// chargé d'un fichier, qui ne garde pas les empreintes.
+    #[test]
+    fn mettre_a_jour_ne_refait_que_ce_qui_change() {
+        let idx = SubstrateTieredIndex::new(DIM);
+        for n in [10, 20, 30] {
+            assert!(idx.mettre_a_jour(n, &emb(n, DIM)));
+            assert!(!idx.mettre_a_jour(n, &emb(n, DIM)));
+        }
+        idx.delete(10); // 30 prend sa place
+        assert!(!idx.mettre_a_jour(30, &emb(30, DIM)));
+        assert!(idx.mettre_a_jour(20, &emb(21, DIM)));
+        assert_eq!(idx.search_top_k(&emb(21, DIM), 1)[0].0, 20);
+        let mut noeuds = idx.noeuds();
+        noeuds.sort_unstable();
+        assert_eq!(noeuds, [20, 30]);
+
+        idx.rebuild(&[(1, emb(1, DIM)), (2, emb(2, DIM))]);
+        assert!(!idx.mettre_a_jour(2, &emb(2, DIM)));
+        idx.inner.write().empreintes.fill(0);
+        for _ in 0..2 {
+            assert!(!idx.mettre_a_jour(2, &emb(2, DIM)));
+        }
+        assert!(idx.mettre_a_jour(1, &emb(3, DIM)));
+        assert_eq!(idx.search_top_k(&emb(3, DIM), 1)[0].0, 1);
     }
 
     #[test]
