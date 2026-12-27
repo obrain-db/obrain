@@ -103,6 +103,8 @@
 //! tests. La zone persistée (pages, CRC, ancres, reconstruction depuis v2),
 //! sur le modèle de [`crate::props_index`], vient s'y brancher sans le changer.
 
+use std::sync::Arc;
+
 use obrain_common::utils::hash::FxHashMap;
 
 /// Largeur de la fenêtre, en octets. Trois est le compromis usuel : un
@@ -472,7 +474,7 @@ impl Tampon {
 pub struct TrigrammesDeStore {
     seuil: u32,
     /// Index construits, par nom de propriété.
-    indexes: FxHashMap<String, PropsTrigramIndex>,
+    indexes: FxHashMap<String, Arc<PropsTrigramIndex>>,
     /// Écritures survenues depuis la construction, par propriété puis par
     /// gramme : le seul endroit où un nœud neuf se fait connaître.
     tampon: FxHashMap<String, Tampon>,
@@ -507,31 +509,28 @@ impl TrigrammesDeStore {
     /// Le nombre de grammes indexés pour une propriété (0 si non construite).
     #[must_use]
     pub fn grammes(&self, propriete: &str) -> usize {
-        self.indexes
-            .get(propriete)
-            .map_or(0, PropsTrigramIndex::grammes)
+        (self.indexes.get(propriete)).map_or(0, |index| index.grammes())
     }
 
-    /// L'index CONSTRUIT d'une propriété, s'il existe — c'est ce que le store
-    /// persiste après une construction.
-    #[must_use]
-    pub fn indexe(&self, propriete: &str) -> Option<&PropsTrigramIndex> {
-        self.indexes.get(propriete)
-    }
-
-    /// Construit l'index d'une propriété depuis ses valeurs.
-    ///
-    /// Le tampon n'est PAS vidé : il ne contient que des écritures POSTÉRIEURES
-    /// à une construction précédente, et les rejouer dans la nouvelle serait au
-    /// pire des doublons, que l'intersection absorbe. Le vider risquerait, lui,
-    /// d'oublier une écriture arrivée PENDANT cette construction — c'est-à-dire
-    /// de fabriquer un faux négatif.
-    pub fn construire(&mut self, propriete: &str, valeurs: &[(u32, String)]) {
-        self.indexes.insert(
-            propriete.to_string(),
-            PropsTrigramIndex::construire(valeurs, self.seuil),
-        );
+    /// Commence une construction : ce qui déborde du tampon à partir d'ici manquerait à
+    /// l'index, et [`Self::poser`] le refusera.
+    pub fn commencer(&mut self, propriete: &str) {
         self.debordes.remove(propriete);
+    }
+
+    /// Pose l'index d'une propriété, bâti depuis [`Self::commencer`] hors de tout verrou.
+    /// `false` : le tampon a débordé entre-temps, et il ne sert pas.
+    ///
+    /// Le tampon n'est PAS vidé : il porte ce qui s'est écrit PENDANT la construction, que la
+    /// lecture des valeurs a pu manquer. L'oublier fabriquerait un faux négatif ; le garder ne
+    /// coûte au pire que des doublons, que l'intersection absorbe.
+    #[must_use]
+    pub fn poser(&mut self, propriete: &str, index: Arc<PropsTrigramIndex>) -> bool {
+        if self.debordes.contains_key(propriete) {
+            return false;
+        }
+        self.indexes.insert(propriete.to_string(), index);
+        true
     }
 
     /// Note une ÉCRITURE : les grammes de la nouvelle valeur entrent au tampon.
@@ -1199,6 +1198,33 @@ mod tests {
         assert_eq!(idx.candidats("ab"), None);
     }
 
+    fn bati(etat: &mut TrigrammesDeStore, valeurs: &[(u32, String)]) {
+        etat.commencer("nom");
+        let index = PropsTrigramIndex::construire(valeurs, etat.seuil());
+        assert!(etat.poser("nom", Arc::new(index)));
+    }
+
+    /// Un tampon qui déborde pendant une construction a perdu ce qui s'écrivait : l'index ne
+    /// se pose pas. La construction suivante repart d'un tampon neuf.
+    #[test]
+    fn un_debordement_pendant_la_construction_refuse_l_index() {
+        let mut etat = TrigrammesDeStore::new(SEUIL_DEFAUT);
+        let index = Arc::new(PropsTrigramIndex::construire(&[], SEUIL_DEFAUT));
+        etat.commencer("nom");
+        let mut slot = 0;
+        while !etat.debordes.contains_key("nom") {
+            slot += 1;
+            etat.noter_ecriture("nom", slot, &format!("valeur {slot:x} {:x}", slot * 7919));
+        }
+        assert!(!etat.poser("nom", Arc::clone(&index)));
+        assert!(!etat.est_construit("nom"));
+        assert_eq!(etat.candidats("nom", "valeur"), None, "il se tait");
+        etat.commencer("nom");
+        etat.noter_ecriture("nom", 7, "pendant");
+        assert!(etat.poser("nom", index));
+        assert_eq!(etat.candidats("nom", "pendant"), Some(vec![7]));
+    }
+
     /// LA GARANTIE APRÈS ÉCRITURE — celle qui a motivé le tampon.
     ///
     /// Sans lui, ce test échouerait : l'index construit avant l'écriture ne
@@ -1207,7 +1233,10 @@ mod tests {
     #[test]
     fn une_ecriture_apres_construction_est_trouvee_par_le_tampon() {
         let mut etat = TrigrammesDeStore::new(SEUIL_DEFAUT);
-        etat.construire("nom", &[(1, "alpha".to_string()), (2, "beta".to_string())]);
+        bati(
+            &mut etat,
+            &[(1, "alpha".to_string()), (2, "beta".to_string())],
+        );
         assert_eq!(
             etat.candidats("nom", "zzz"),
             Some(vec![]),
@@ -1226,7 +1255,7 @@ mod tests {
             (0..40).map(|i| (i, format!("commun {i:02}"))).collect();
         valeurs.push((100, "commun rare".into()));
         let mut etat = TrigrammesDeStore::new(8);
-        etat.construire("nom", &valeurs);
+        bati(&mut etat, &valeurs);
         let ecritures = [
             (70, "rare b"),
             (12, "commun rare"),
@@ -1261,7 +1290,7 @@ mod tests {
     #[test]
     fn l_index_et_le_tampon_se_reunissent() {
         let mut etat = TrigrammesDeStore::new(SEUIL_DEFAUT);
-        etat.construire("nom", &[(1, "token-ancien".to_string())]);
+        bati(&mut etat, &[(1, "token-ancien".to_string())]);
         etat.noter_ecriture("nom", 2, "token-nouveau");
         assert_eq!(etat.candidats("nom", "token"), Some(vec![1, 2]));
     }
@@ -1272,7 +1301,7 @@ mod tests {
     #[test]
     fn une_reecriture_laisse_un_faux_positif_et_jamais_un_manque() {
         let mut etat = TrigrammesDeStore::new(SEUIL_DEFAUT);
-        etat.construire("nom", &[(1, "ancien-mot".to_string())]);
+        bati(&mut etat, &[(1, "ancien-mot".to_string())]);
         etat.noter_ecriture("nom", 1, "nouveau-mot");
         let c = etat.candidats("nom", "nouveau").expect("servi");
         assert!(c.contains(&1), "la VALEUR VIVANTE doit être trouvée");
