@@ -215,6 +215,10 @@ pub struct ObrainDB {
     /// non couvert). Attendu par [`Self::close`] : il tient une référence au
     /// substrat, qui ne doit pas survivre à la fermeture.
     pub(super) preparation_index: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Les fils qui bâtissent un index que l'usage a réclamé (obrain#703). Attendus par
+    /// [`Self::close`], pour la même raison.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) index_en_chantier: Arc<parking_lot::Mutex<Vec<std::thread::JoinHandle<()>>>>,
     /// Miroir du journal OPFS, rempli par `open_browser` (wasm32 seulement).
     /// `persist` y publie l'instantané du store ; absent pour toute autre base.
     #[cfg(target_arch = "wasm32")]
@@ -1062,13 +1066,18 @@ impl ObrainDB {
     /// Attend la fin du fil de PRÉPARATION des index d'égalité lancé à
     /// l'ouverture (voir `with_substrate_store`). Rend `true` si un tel fil
     /// existait. Sans effet sur les résultats : il rend seulement observable
-    /// que la préparation a eu lieu hors du chemin des requêtes.
+    /// que la préparation a eu lieu hors du chemin des requêtes. De même pour
+    /// les index que l'usage a réclamés depuis.
     pub fn attendre_preparation_index(&self) -> bool {
-        let Some(fil) = self.preparation_index.lock().take() else {
-            return false;
-        };
-        let _ = fil.join();
-        true
+        #[allow(unused_mut)]
+        let mut fils: Vec<_> = self.preparation_index.lock().take().into_iter().collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        fils.append(&mut self.index_en_chantier.lock());
+        let un_fil = !fils.is_empty();
+        for fil in fils {
+            let _ = fil.join();
+        }
+        un_fil
     }
 
     /// Reste-t-il un index d'égalité à préparer (zone héritée à compléter,
@@ -1760,6 +1769,8 @@ impl ObrainDB {
             // qui envoie chercher au mauvais endroit.
             substrate_store: Some(typed),
             preparation_index: parking_lot::Mutex::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            index_en_chantier: Arc::default(),
             #[cfg(target_arch = "wasm32")]
             miroir: None,
             base_registry: parking_lot::RwLock::new(None),
@@ -1826,10 +1837,31 @@ impl ObrainDB {
         Ok(db)
     }
 
+    /// Prête un fil au store pour chaque index que l'usage réclame : la requête qui passe le
+    /// seuil n'attend pas qu'il soit bâti (obrain#703). Le store n'en bâtit qu'un à la fois.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn batir_les_index_a_cote(&self, store: &Arc<obrain_substrate::SubstrateStore>) {
+        let (faible, fils) = (Arc::downgrade(store), Arc::clone(&self.index_en_chantier));
+        store.confier_les_index(move |propriete| {
+            let Some(store) = faible.upgrade() else {
+                return false;
+            };
+            let nom = propriete.to_string();
+            let fil = std::thread::Builder::new()
+                .name("obrain-index".into())
+                .spawn(move || store.batir_index_confie(&nom));
+            let mut fils = fils.lock();
+            fils.retain(|f| !f.is_finished());
+            fil.map(|f| fils.push(f)).is_ok()
+        });
+    }
+
     /// Les index en mémoire suivent les écritures : le store les prévient à ses points uniques,
     /// donc toutes les entrées comptent, API directe et requêtes. Une base en mémoire et une base
     /// sur disque s'ouvrent par deux chemins ; un index branché sur un seul ne suivait que là.
     fn suivre_les_ecritures(&self, store: &Arc<obrain_substrate::SubstrateStore>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.batir_les_index_a_cote(store);
         #[cfg(feature = "vector-index")]
         store.add_mutation_observer(Arc::new(
             crate::database::vector_index_persist::ObservateurIndexVectoriel {
@@ -1928,6 +1960,8 @@ impl ObrainDB {
             external_store: Some(store),
             substrate_store: None,
             preparation_index: parking_lot::Mutex::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            index_en_chantier: Arc::default(),
             #[cfg(target_arch = "wasm32")]
             miroir: None,
             base_registry: parking_lot::RwLock::new(None),
@@ -2623,15 +2657,13 @@ impl ObrainDB {
         if !*is_open {
             return Ok(());
         }
-        // Le fil de préparation des index tient une référence au substrat :
-        // on lui demande de s'arrêter (il rend la main au lot suivant) et on
-        // l'attend, pour que la fermeture relâche réellement la base.
-        if let Some(fil) = self.preparation_index.lock().take() {
-            if let Some(ref substrat) = self.substrate_store {
-                substrat.annuler_preparation_index();
-            }
-            let _ = fil.join();
+        // Les fils qui bâtissent un index tiennent une référence au substrat :
+        // on leur demande de s'arrêter (ils rendent la main au lot suivant) et
+        // on les attend, pour que la fermeture relâche réellement la base.
+        if let Some(ref substrat) = self.substrate_store {
+            substrat.annuler_preparation_index();
         }
+        self.attendre_preparation_index();
         // (2026-11-25) Thinkers : arrêt AVANT toute fermeture du substrat.
         // Les tiques lisent/écrivent le store ; on les joint avant le flush /
         // la désinscription, pour qu'aucune tâche ne survive à la fermeture.

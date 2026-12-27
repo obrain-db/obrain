@@ -1930,6 +1930,10 @@ const PLAFOND_DELTA_FENETRE: u64 = 1 << 20; // 1 Mio
 /// déclare et on construit à la demande.
 pub const SEUIL_NOEUDS_PASSE_HATIVE: u64 = 50_000;
 
+/// Prend une propriété à indexer, et la fait passer à [`SubstrateStore::batir_index_confie`] sur
+/// un autre fil. `false` : il ne l'a pas prise.
+type AtelierDIndex = Box<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// Ce que coûte de ranger un nœud dans l'index de sous-chaînes, en nœuds balayés : 2,94 s pour
 /// `qualified_name`, que 190 ms suffisent à balayer.
 const PRIX_DES_TRIGRAMMES: u64 = 8;
@@ -2791,6 +2795,13 @@ pub struct SubstrateStore {
     /// À partir de combien de demandes, ou de fois la base relue, l'index d'égalité est
     /// construit.
     egalite_des_la: u32,
+    /// (obrain#703) Qui bâtit un index d'égalité hors du chemin des requêtes. Le store n'a pas
+    /// de fil à lui : [`Self::confier_les_index`].
+    atelier_d_index: std::sync::OnceLock<AtelierDIndex>,
+    /// Les propriétés que l'atelier a reçues et n'a pas rendues.
+    index_confies: DashMap<PropertyKey, ()>,
+    /// Combien : une lecture atomique, là où toute recherche passe.
+    nb_index_confies: std::sync::atomic::AtomicUsize,
     /// Propriétés dont la FENÊTRE a déjà été relue dans ce processus (pour ne la
     /// relire qu'une fois chacune).
     trigrammes_fenetres: DashMap<String, ()>,
@@ -6005,6 +6016,59 @@ impl SubstrateStore {
         PREPARATION_EN_ARRIERE_PLAN.with(|c| c.set(true));
         self.preparer_index_egalite_interruptible();
         PREPARATION_EN_ARRIERE_PLAN.with(|c| c.set(false));
+    }
+
+    /// Un index que l'usage réclame se bâtira par `atelier`, au lieu de faire attendre la
+    /// requête qui passe le seuil (obrain#703) : 20 s, sur une base de 3,9 millions de nœuds, à
+    /// une requête qui en prenait 50 ms. Ne change aucun résultat. Le premier appel compte.
+    pub fn confier_les_index(&self, atelier: impl Fn(&str) -> bool + Send + Sync + 'static) {
+        let _ = self.atelier_d_index.set(Box::new(atelier));
+    }
+
+    /// Bâtit l'index que [`Self::confier_les_index`] a fait passer, sur le fil qui l'appelle.
+    /// [`Self::annuler_preparation_index`] l'arrête.
+    pub fn batir_index_confie(&self, propriete: &str) {
+        PREPARATION_EN_ARRIERE_PLAN.with(|c| c.set(true));
+        if !self.preparation_annulee.load(Ordering::Acquire) {
+            self.assurer_index_bati_depuis_v2(&[propriete]);
+        }
+        PREPARATION_EN_ARRIERE_PLAN.with(|c| c.set(false));
+        self.reprendre_l_index(&PropertyKey::new(propriete));
+    }
+
+    /// L'atelier n'a plus `propriete`.
+    fn reprendre_l_index(&self, propriete: &PropertyKey) {
+        if self.index_confies.remove(propriete).is_some() {
+            self.nb_index_confies.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// L'index de `propriete` se bâtit à côté, et ne répond pas encore. Une requête qui a mieux
+    /// que toute la base à relire s'en passe ; les autres l'attendent.
+    fn index_en_chantier(&self, propriete: &PropertyKey) -> bool {
+        self.nb_index_confies.load(Ordering::Acquire) > 0
+            && self.index_confies.contains_key(propriete)
+            && !self.index_batis_depuis_v2.contains_key(propriete)
+    }
+
+    /// Fait bâtir à côté l'index d'une grande base. `false` : à l'appelant de le faire.
+    fn confier_l_index(&self, propriete: &str, base: u64) -> bool {
+        if base <= SEUIL_NOEUDS_PASSE_HATIVE || self.egalite_des_la <= 1 {
+            return false;
+        }
+        let Some(atelier) = self.atelier_d_index.get() else {
+            return false;
+        };
+        let cle = PropertyKey::new(propriete);
+        if self.index_confies.insert(cle.clone(), ()).is_some() {
+            return true;
+        }
+        self.nb_index_confies.fetch_add(1, Ordering::AcqRel);
+        let pris = atelier(propriete);
+        if !pris {
+            self.reprendre_l_index(&cle);
+        }
+        pris
     }
 
     /// Y a-t-il quelque chose à préparer ? Vrai si la zone persistée est
@@ -11754,6 +11818,9 @@ impl SubstrateStore {
             trigrammes_refuses: DashMap::new(),
             trigrammes_relus: Relus::default(),
             egalite_relus: Relus::default(),
+            atelier_d_index: std::sync::OnceLock::new(),
+            index_confies: DashMap::new(),
+            nb_index_confies: std::sync::atomic::AtomicUsize::new(0),
             trigrammes_fenetres: DashMap::new(),
             trigrammes_notes: DashMap::new(),
             textes_persistes: DashMap::new(),
@@ -27929,12 +27996,18 @@ impl GraphStore for SubstrateStore {
     /// pour cette propriété — voir `peut_indexer_propriete` du trait.
     ///
     /// La règle est celle de `Relus`. `OBRAIN_EGALITE_DES_LA=1` retrouve la construction au
-    /// premier appel.
+    /// premier appel. Sur une grande base, l'index se bâtit à côté (`confier_les_index`), et la
+    /// réponse reste « non » jusqu'à ce qu'il soit prêt.
     fn peut_indexer_propriete(&self, propriete: &str, sans_lui: u64) -> bool {
-        self.has_property_index(propriete) || {
-            let base = self.node_count_hint(None) as u64;
-            (self.egalite_relus).assez(propriete, sans_lui, base, self.egalite_des_la, 1)
+        if self.has_property_index(propriete) {
+            return true;
         }
+        if self.index_en_chantier(&PropertyKey::new(propriete)) {
+            return false;
+        }
+        let base = self.node_count_hint(None) as u64;
+        (self.egalite_relus).assez(propriete, sans_lui, base, self.egalite_des_la, 1)
+            && !self.confier_l_index(propriete, base)
     }
 
     fn combien_par_index(&self, property: &str, value: &Value) -> Option<u64> {
@@ -27953,8 +28026,8 @@ impl GraphStore for SubstrateStore {
     /// elle, se lit dans `declarations_index()` (un fichier relu à chaque
     /// appel : trop cher pour ce chemin).
     fn has_property_index(&self, property: &str) -> bool {
-        self.property_indexes
-            .contains_key(&PropertyKey::new(property))
+        let cle = PropertyKey::new(property);
+        self.property_indexes.contains_key(&cle) && !self.index_en_chantier(&cle)
     }
 
     // T17e Phase 2: these scans iterate `node_properties` directly — a
