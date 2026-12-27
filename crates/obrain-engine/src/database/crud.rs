@@ -2,138 +2,11 @@
 
 #[cfg(feature = "wal")]
 use obrain_adapters::storage::wal::WalRecord;
-#[cfg(feature = "vector-index")]
-use obrain_substrate::VectorIndex as _;
 
 impl super::ObrainDB {
-    /// Indexe un noeud dans TOUS les registres du substrat portant ce label.
-    ///
-    /// (2026-08-13) Quatre chemins d'ecriture — `add_node_label`,
-    /// `remove_node_label`, `batch_create_nodes`, `delete_node` — entretenaient
-    /// les index par le registre vectoriel du store (supprimé) /
-    /// puis `get_text_index()`. En mode substrat,
-    /// `self.store` est le store FANTOCHE : ces appels rendent None ou vide, et
-    /// l'entretien ne se faisait tout simplement pas. Un index construit restait
-    /// fige des qu'on passait par l'un de ces chemins.
-    ///
-    /// Les deux helpers ci-dessous font le travail contre les VRAIS registres,
-    /// une bonne fois, pour que les quatre appelants disent la meme chose.
-    #[allow(dead_code)]
-    // Sans `vector-index` ni `text-index`, il n'y a aucun index à tenir : `id`, `label` et
-    // leurs dérivés ne servent qu'aux blocs gatés ci-dessous.
-    #[cfg_attr(
-        not(any(feature = "vector-index", feature = "text-index")),
-        allow(unused_variables)
-    )]
-    pub(super) fn substrat_indexer_pour_label(
-        &self,
-        id: obrain_common::types::NodeId,
-        label: &str,
-    ) {
-        if self.substrate_store.is_none() {
-            return;
-        }
-        let Some(node) = self.data_store().get_node(id) else {
-            return;
-        };
-        let prefixe = crate::database::cle_index::cle_index(label, "");
-
-        #[cfg(feature = "vector-index")]
-        {
-            let entrees: Vec<(
-                String,
-                usize,
-                std::sync::Arc<obrain_substrate::SubstrateTieredIndex>,
-            )> = self
-                .substrate_vector_indexes
-                .read()
-                .iter()
-                .filter(|(cle, _)| cle.starts_with(&prefixe))
-                .map(|(cle, (d, i))| (cle.clone(), *d, std::sync::Arc::clone(i)))
-                .collect();
-            for (cle, dim_native, idx) in entrees {
-                let Some(propriete) = cle.strip_prefix(&prefixe) else {
-                    continue;
-                };
-                let pk = obrain_common::types::PropertyKey::new(propriete);
-                if let Some(obrain_common::types::Value::Vector(v)) = node.properties.get(&pk)
-                    && v.len() == dim_native
-                {
-                    idx.insert(id.0 as u32, v);
-                }
-            }
-        }
-
-        // Index spatiaux du label. La valeur peut avoir changé de NATURE : un
-        // nœud dont la propriété cesse d'être un point doit SORTIR de l'index,
-        // sinon il resterait à son ancienne position — pire qu'absent,
-        // puisqu'il répondrait à une requête sur un lieu où il n'est plus.
-        {
-            let entrees = self.substrate_spatial_indexes.pour_label(&prefixe);
-            for (cle, idx) in entrees {
-                let Some(propriete) = cle.strip_prefix(&prefixe) else {
-                    continue;
-                };
-                let pk = obrain_common::types::PropertyKey::new(propriete);
-                match node.properties.get(&pk) {
-                    Some(v) => {
-                        if let Some((lon, lat)) = obrain_core::index::geo::point_lon_lat(v) {
-                            idx.write().inserer(id.0 as u32, lon, lat);
-                        } else {
-                            idx.write().retirer(id.0 as u32);
-                        }
-                    }
-                    None => {
-                        idx.write().retirer(id.0 as u32);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Retire un noeud de tous les registres du substrat portant ce label.
-    ///
-    /// Ne consulte PAS le noeud : il peut deja avoir disparu (suppression), ou
-    /// avoir perdu le label. C'est justement pour ca qu'on prend le label en
-    /// argument au lieu de le relire.
-    // Sans `vector-index` ni `text-index`, il n'y a aucun index à tenir : `id`, `label` et
-    // leurs dérivés ne servent qu'aux blocs gatés ci-dessous.
-    #[cfg_attr(
-        not(any(feature = "vector-index", feature = "text-index")),
-        allow(unused_variables)
-    )]
-    #[allow(dead_code)]
-    pub(super) fn substrat_desindexer_pour_label(
-        &self,
-        id: obrain_common::types::NodeId,
-        label: &str,
-    ) {
-        if self.substrate_store.is_none() {
-            return;
-        }
-        let prefixe = crate::database::cle_index::cle_index(label, "");
-
-        #[cfg(feature = "vector-index")]
-        for (cle, (_dim, idx)) in self.substrate_vector_indexes.read().iter() {
-            if cle.starts_with(&prefixe) {
-                idx.delete(id.0 as u32);
-            }
-        }
-
-        // Index spatiaux du label : le nœud sort, quel que soit l'état de sa
-        // propriété (elle peut déjà avoir disparu avec lui).
-        {
-            let entrees: Vec<_> = self
-                .substrate_spatial_indexes
-                .pour_label(&prefixe)
-                .into_iter()
-                .map(|(_, i)| i)
-                .collect();
-            for idx in entrees {
-                idx.write().retirer(id.0 as u32);
-            }
-        }
-    }
+    // Les index du substrat (vectoriel, texte, spatial) suivent les écritures par leurs
+    // observateurs (`ObrainDB::suivre_les_ecritures`) : rien à entretenir ici. Les blocs
+    // `text-index` qui restent servent un store externe.
 
     // === Node Operations ===
 
@@ -368,31 +241,12 @@ impl super::ObrainDB {
             })
             .unwrap_or_default();
 
-        // Les labels doivent etre lus AVANT la suppression, et contre le VRAI
-        // store — apres, le noeud n'existe plus.
-        #[cfg(feature = "vector-index")]
-        let labels_avant: Vec<String> = self
-            .data_store()
-            .get_node(id)
-            .map(|n| n.labels.iter().map(|l| l.as_str().to_string()).collect())
-            .unwrap_or_default();
-
         // Contrat documenté (« Deletes a node and all its edges ») : les arêtes
         // incidentes partent AVANT le nœud. Sans ce détachement, une arête entrante
         // survivait à son nœud — mesuré sur le noyau : une arête CONTENT fantôme
         // pointait vers un Blob après la suppression du fichier qui le contenait.
         self.data_store().delete_node_edges(id);
         let result = self.data_store().delete_node(id);
-
-        // Désindexation substrat : les labels sont capturés AVANT la suppression
-        // (`labels_avant`), car le nœud n'existe plus après. Les index vectoriels
-        // du substrat sont retirés par l'observateur (T5), pas ici.
-        #[cfg(feature = "vector-index")]
-        if result {
-            for label in &labels_avant {
-                self.substrat_desindexer_pour_label(id, label);
-            }
-        }
 
         // Remove from text indexes after successful deletion
         #[cfg(feature = "text-index")]
@@ -428,13 +282,6 @@ impl super::ObrainDB {
         key: &str,
         value: obrain_common::types::Value,
     ) {
-        // Extract vector data before the value is moved into the store
-        #[cfg(feature = "vector-index")]
-        let vector_data = match &value {
-            obrain_common::types::Value::Vector(v) => Some(v.clone()),
-            _ => None,
-        };
-
         // Log to WAL first
         #[cfg(feature = "wal")]
         if let Err(e) = self.log_wal(&WalRecord::SetNodeProperty {
@@ -463,35 +310,6 @@ impl super::ObrainDB {
             cdc_old_value,
             cdc_new_value,
         );
-
-        // Auto-insert into matching vector indexes
-        #[cfg(feature = "vector-index")]
-        if let Some(vec) = vector_data
-            && let Some(node) = self.data_store().get_node(id)
-        {
-            // (2026-08-13, T17b) ENTRETIEN DU REGISTRE SUBSTRAT.
-            // Sans ceci, un index construit par `create_vector_index` restait
-            // FIGE : l'ecriture d'un nouvel embedding ne l'atteignait pas, et
-            // la recherche rendait l'ancien voisinage sans le dire. Un index
-            // fige est plus dangereux qu'un index absent — l'absence se voit.
-            // La dimension est verifiee : le cascade n'accepte que L2_DIM, et
-            // un vecteur d'une autre largeur doit etre IGNORE, pas paniquer.
-            {
-                for label in &node.labels {
-                    let cle = crate::database::cle_index::cle_index(label.as_str(), key);
-                    let entree = self.substrate_vector_indexes.read().get(&cle).cloned();
-                    // Comparaison sur la dimension NATIVE de l'index (c'est lui
-                    // qui projette, O-VEC C4). Un embedding d'une autre largeur
-                    // est ignore — jamais fatal : une base peut porter plusieurs
-                    // modeles sur la meme propriete.
-                    if let Some((dim_native, idx)) = entree
-                        && dim_native == vec.len()
-                    {
-                        idx.insert(id.0 as u32, &vec);
-                    }
-                }
-            }
-        }
 
         // Auto-update matching text indexes
         #[cfg(feature = "text-index")]
@@ -559,14 +377,6 @@ impl super::ObrainDB {
             }
         }
 
-        // (2026-08-13) Registres du substrat. Un vecteur ecrit AVANT que le
-        // label n'existe n'etait indexe par personne : le chemin d'ecriture de
-        // propriete ne voyait pas le label, et ce chemin-ci n'interrogeait que
-        // le store fantoche.
-        if result {
-            self.substrat_indexer_pour_label(id, label);
-        }
-
         result
     }
 
@@ -621,12 +431,6 @@ impl super::ObrainDB {
             for index in text_indexes_to_clean {
                 index.write().remove(id);
             }
-        }
-
-        // (2026-08-13) Le noeud perd ce label : il sort des index qui y sont
-        // attaches. Symetrique de `add_node_label`.
-        if result {
-            self.substrat_desindexer_pour_label(id, label);
         }
 
         result
@@ -1033,13 +837,6 @@ impl super::ObrainDB {
                 id
             })
             .collect();
-
-        // (2026-08-13) Meme entretien pour le substrat. Sans ceci, un lot cree
-        // APRES `create_vector_index` restait invisible a la recherche — la
-        // base repondait, sans les noeuds du lot, et rien ne le signalait.
-        for &id in &ids {
-            self.substrat_indexer_pour_label(id, label);
-        }
 
         ids
     }

@@ -2253,13 +2253,16 @@ pub trait StoreMutationObserver: Send + Sync {
     /// lequel passe toute ecriture de vecteur. Defaut : sans effet.
     fn vector_written(&self, _id: obrain_common::types::NodeId, _key: &str, _vector: &[f32]) {}
 
+    /// Le vecteur d'un NŒUD vient de quitter sa colonne : retiré, ou remplacé par une valeur
+    /// qu'elle ne porte pas. L'événement de la propriété elle-même suit. Défaut : sans effet.
+    fn vector_erased(&self, _id: obrain_common::types::NodeId, _key: &str) {}
+
     /// (T5) Un noeud vient d'etre supprime (tombstone pose). Defaut : sans effet.
     fn node_deleted(&self, _id: obrain_common::types::NodeId) {}
 
-    /// (T5) `remove_node_property` a ete appele sur un noeud vivant. Notifie
-    /// AUSSI pour une propriete vectorielle, dont la colonne n'est pas
-    /// effacee (limite documentee) : l'observateur peut retirer le noeud de
-    /// ses index. Defaut : sans effet.
+    /// (T5) `remove_node_property` a ete appele sur un noeud vivant, et la
+    /// valeur n'est plus lisible : l'observateur peut retirer le noeud de ses
+    /// index. Defaut : sans effet.
     fn node_property_removed(&self, _id: obrain_common::types::NodeId, _key: &str) {}
 
     /// (2026-11-12, câblage cognitif) Une propriété de NŒUD vient d'être
@@ -22708,6 +22711,11 @@ impl SubstrateStore {
         if let Some(dimension) = self.vec_columns.dimension_presente(key, entity_kind, slot) {
             let zeros = vec![0.0; dimension];
             self.porter_en_colonne_vectorielle(entity_kind, slot, key.as_str(), &zeros);
+            if entity_kind == EntityKind::Node {
+                for observer in self.observateurs() {
+                    observer.vector_erased(NodeId(u64::from(slot)), key.as_str());
+                }
+            }
         }
     }
 

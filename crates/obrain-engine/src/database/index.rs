@@ -178,6 +178,13 @@ impl super::ObrainDB {
             let _ = (metric, m, ef_construction);
             let prop_key = PropertyKey::new(property);
             let data = self.data_store();
+            let key = crate::database::cle_index::cle_index(label, property);
+            #[cfg(feature = "vector-index")]
+            let _tour = self.constructions_vectorielles.tour();
+            #[cfg(feature = "vector-index")]
+            let construction = self.constructions_vectorielles.commencer(&key);
+            #[cfg(feature = "vector-index")]
+            let date = self.date_du_store();
             let nodes = data.nodes_by_label(label);
 
             // Dimension : celle annoncee, sinon celle du premier vecteur trouve.
@@ -272,14 +279,28 @@ impl super::ObrainDB {
                 None => index,
             };
             let index = std::sync::Arc::new(index);
-            let key = crate::database::cle_index::cle_index(label, property);
             self.substrate_vector_indexes
                 .write()
                 .insert(key, (dim, std::sync::Arc::clone(&index)));
+            // L'index reçoit déjà les écritures : celles d'avant étaient retenues.
+            #[cfg(feature = "vector-index")]
+            if let Some(ref store) = self.substrate_store {
+                while let Some(ecrits) = construction.prendre() {
+                    for id in ecrits {
+                        super::vector_index_persist::relire(
+                            &self.constructions_vectorielles,
+                            store,
+                            (dim, &index),
+                            id,
+                            (label, property),
+                        );
+                    }
+                }
+            }
             // (O-VEC C3) Persistance immediate : une base rouverte sans ecriture
             // rechargera ces zones au lieu de tout rebatir.
             #[cfg(feature = "vector-index")]
-            self.persister_index_vectoriel(label, property, &index);
+            self.persister_index_vectoriel(label, property, &index, date);
 
             // (2026-08-14) DECLARATION DURABLE. L'index lui-meme est une
             // structure derivee — on sait toujours le rebatir depuis les
@@ -444,7 +465,8 @@ impl super::ObrainDB {
         // périmé, même si l'index, lui, l'a vue.
         let etat = self.etat_du_store();
         let durable = self.config.path.is_some();
-        let contenu = self.constructions_texte.batir(
+        let contenu = super::text_index_vivant::batir(
+            &self.constructions_texte,
             &self.substrate_text_indexes,
             store,
             (label, property),
