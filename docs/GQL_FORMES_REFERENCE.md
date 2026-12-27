@@ -198,7 +198,7 @@ YIELD node_id, score
 ```
 
 - **4 à 6 arguments** (`attend 4 à 6 arguments`). `query_vector` : liste de nombres, `Value::Vector`, `null`, ou paramètre ; **sans vecteur, seul BM25 contribue**. Options (map **en dernier**, une seule) : `k` (défaut 10), `fusion` `'rrf'`(défaut)|`'weighted'`, `rrf_k` (défaut 60), `weights` (défaut `[0.5,0.5]`). Option inconnue → `option inconnue 'x' (admises : k, fusion, rrf_k, weights)`.
-- Features : `hybrid-search` (⇒ `text-index` + `vector-index`) + `algos`. Prérequis : index texte sur `:label(text_property)` (`create_text_index`) ; index vectoriel sur `:label(vector_property)` dès qu'un vecteur est donné (`create_vector_index`). Un index **déclaré mais non chargé** est nommé, pas sauté. Lecture pure.
+- Features : `hybrid-search` (⇒ `text-index` + `vector-index`) + `algos`. Prérequis : index texte sur `:label(text_property)` (`create_text_index`) ; index vectoriel sur `:label(vector_property)` dès qu'un vecteur est donné (`create_vector_index`). Un index vectoriel **déclaré mais non chargé** est nommé, pas sauté. Lecture pure.
 - Jumeau Rust : `ObrainDB::hybrid_search(label, text, vec_prop, query_text, Option<&[f32]>, k, Option<FusionMethod>) -> …` (`database/search.rs:525`) — **même poignée, même fusion**. L'API Rust est tolérante (fusionne ce qui existe), la procédure est stricte.
 - Exemples **TEST** (`crates/obrain/tests/readme_examples.rs:411-480`, README.fr.md:104-111) :
   ```sql

@@ -96,6 +96,11 @@ impl IndexInformes {
         self.reste.store(true, Ordering::Release);
     }
 
+    /// Des nœuds attendent encore d'être relus.
+    pub(crate) fn reste(&self) -> bool {
+        self.reste.load(Ordering::Acquire)
+    }
+
     /// Un segment du WAL a disparu sans avoir été lu jusqu'au bout.
     pub(crate) fn tout_retenir(&self) {
         if self.suivis.load(Ordering::Acquire) {

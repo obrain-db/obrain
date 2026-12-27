@@ -203,7 +203,13 @@ impl super::ObrainDB {
         // colonnes est deja fait a l'ecriture.
         if self.substrate_store.is_some() {
             let _ = (metric, m, ef_construction);
+            #[cfg(not(feature = "vector-index"))]
             self.informer_les_index();
+            // Avant le balayage : une écriture faite pendant qu'il lit rend les zones périmées,
+            // même si l'index, lui, l'a vue.
+            #[cfg(feature = "vector-index")]
+            let empreinte = (self.substrate_store.as_ref())
+                .and_then(|store| super::index_gardes::dater_pour(store, property));
             let prop_key = PropertyKey::new(property);
             let data = self.data_store();
             let key = crate::database::cle_index::cle_index(label, property);
@@ -211,8 +217,6 @@ impl super::ObrainDB {
             let _tour = self.constructions_vectorielles.tour();
             #[cfg(feature = "vector-index")]
             let construction = self.constructions_vectorielles.commencer(&key);
-            #[cfg(feature = "vector-index")]
-            let date = self.date_du_store();
             let nodes = data.nodes_by_label(label);
 
             // Dimension : celle annoncee, sinon celle du premier vecteur trouve.
@@ -328,7 +332,9 @@ impl super::ObrainDB {
             // (O-VEC C3) Persistance immediate : une base rouverte sans ecriture
             // rechargera ces zones au lieu de tout rebatir.
             #[cfg(feature = "vector-index")]
-            self.persister_index_vectoriel(label, property, &index, date);
+            if let Some(empreinte) = empreinte {
+                self.persister_index_vectoriel(label, property, &index, empreinte);
+            }
 
             // (2026-08-14) DECLARATION DURABLE. L'index lui-meme est une
             // structure derivee — on sait toujours le rebatir depuis les
@@ -446,8 +452,8 @@ impl super::ObrainDB {
         // substrat n'a aucun index texte, et n'en a pas besoin : le BM25 de
         // obrain-core se construit tres bien a partir de ses donnees, par le
         // meme parcours que le chemin LpgStore juste en dessous.
-        if self.substrate_store.is_some() {
-            self.batir_index_texte(label, property, false);
+        if let Some(store) = &self.substrate_store {
+            self.index_texte.batir(store, label, property);
             self.declarer_index_substrat(obrain_substrate::DeclarationIndex {
                 genre: "text".to_string(),
                 label: label.to_string(),
@@ -482,31 +488,6 @@ impl super::ObrainDB {
         Ok(())
     }
 
-    /// Bâtit l'index texte de `:label(property)` et le persiste. `sauf_si_present` : une autre
-    /// recherche l'attendait aussi, et l'a bâti.
-    #[cfg(feature = "text-index")]
-    fn batir_index_texte(&self, label: &str, property: &str, sauf_si_present: bool) {
-        let Some(ref store) = self.substrate_store else {
-            return;
-        };
-        // Prise AVANT le balayage : une écriture faite pendant qu'il lit rend le fichier
-        // périmé, même si l'index, lui, l'a vue.
-        self.informer_les_index();
-        let etat = self.etat_du_store();
-        let durable = self.config.path.is_some();
-        let contenu = super::text_index_vivant::batir(
-            &self.constructions_texte,
-            &self.substrate_text_indexes,
-            store,
-            (label, property),
-            sauf_si_present,
-            |index| durable.then(|| super::text_index_persist::ContenuTexte::de(index)),
-        );
-        if let Some(Some(contenu)) = contenu {
-            self.persister_index_texte(label, property, contenu, etat);
-        }
-    }
-
     /// Drops a text index on a label+property pair.
     ///
     /// Returns `true` if the index existed and was removed.
@@ -514,11 +495,7 @@ impl super::ObrainDB {
     pub fn drop_text_index(&self, label: &str, property: &str) -> bool {
         // (T17b) Le substrat a desormais SON registre — porte par la base.
         if self.substrate_store.is_some() {
-            let retire = self
-                .substrate_text_indexes
-                .write()
-                .remove(&crate::database::cle_index::cle_index(label, property))
-                .is_some();
+            let retire = self.index_texte.retirer(label, property);
             // Comme pour le vectoriel : la declaration part meme si l'index
             // n'etait pas encore en memoire.
             self.retirer_declaration_substrat("text", label, property);
@@ -542,30 +519,44 @@ impl super::ObrainDB {
         // base sans index si la reconstruction echoue, plutot qu'avec un
         // ancien index qu'on croirait a jour.
         if self.substrate_store.is_some() {
-            self.substrate_text_indexes
-                .write()
-                .remove(&crate::database::cle_index::cle_index(label, property));
+            self.index_texte.retirer(label, property);
             return self.create_text_index(label, property);
         }
         self.store.remove_text_index(label, property);
         self.create_text_index(label, property)
     }
 
+    /// Le nombre d'index texte lus de leur fichier depuis l'ouverture (introspection : c'est ce
+    /// qui permet de vérifier qu'une base rouverte ne les a pas rebâtis).
+    #[must_use]
+    pub fn nb_index_texte_charges(&self) -> usize {
+        #[cfg(feature = "text-index")]
+        return (self.index_texte.charges).load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(feature = "text-index"))]
+        0
+    }
+
+    /// Le nombre d'index texte écrits en entier sur le disque depuis l'ouverture
+    /// (introspection).
+    #[must_use]
+    pub fn nb_index_texte_persistes(&self) -> usize {
+        #[cfg(feature = "text-index")]
+        return (self.index_texte.persistes).load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(feature = "text-index"))]
+        0
+    }
+
     /// L'index texte (label, propriete) est-il PRESENT dans le registre ?
     ///
     /// (2026-09-09, P2) Predicat de presence pour le chemin a chaud de
-    /// `runtime_search`. Un index present suit les ecritures de ce
-    /// processus ; celles d'un autre, en ecriture partagee, ne l'atteignent pas : a
-    /// l'appelant d'en juger. « Absent » dit avec certitude
-    /// qu'une recherche echouerait ou declencherait une reconstruction : le
-    /// predicate permet de ne reconstruire qu'a bon escient, au lieu de
+    /// `runtime_search` : le predicate permet de ne construire qu'a bon escient, au lieu de
     /// REBUILD integral a chaque requete (le comportement de
-    /// `create_text_index`).
+    /// `create_text_index`). Un index present suit les ecritures ; sur une base rouverte, la
+    /// premiere recherche le lit de son fichier.
     #[cfg(feature = "text-index")]
     pub fn has_text_index(&self, label: &str, property: &str) -> bool {
-        let cle = crate::database::cle_index::cle_index(label, property);
         if self.substrate_store.is_some() {
-            self.substrate_text_indexes.read().contains_key(&cle)
+            self.index_texte.contient(label, property)
         } else {
             self.store.get_text_index(label, property).is_some()
         }
@@ -818,7 +809,7 @@ impl super::ObrainDB {
         if let Some(idx) = self.substrate_spatial_indexes.get(&cle) {
             return Ok(idx);
         }
-        // Reconstruction DIRECTE, sans passer par `rebatir_index_declare` :
+        // Reconstruction DIRECTE, sans passer par `ouvrir_index_vectoriel` :
         // ce dernier est gaté sur les features `vector-index`/`text-index`,
         // alors qu'un index spatial n'a aucune feature à demander.
         let store = self.data_store();
@@ -892,99 +883,50 @@ impl super::ObrainDB {
         }
     }
 
-    #[cfg(any(feature = "vector-index", feature = "text-index"))]
-    pub(super) fn rebatir_index_declare(&self, genre: &str, label: &str, property: &str) -> bool {
+    /// Ouvre un index vectoriel déclaré que ce processus ne tient pas : lu de ses zones, ou
+    /// rebâti depuis la colonne. `false` : il n'est pas déclaré, ou ça a échoué.
+    #[cfg(feature = "vector-index")]
+    pub(super) fn ouvrir_index_vectoriel(&self, label: &str, property: &str) -> bool {
         let Some(ref sub) = self.substrate_store else {
             return false;
         };
-        let Some(decl) = sub
-            .declarations_index()
-            .into_iter()
-            .find(|d| d.genre == genre && d.label == label && d.propriete == property)
+        let Some(decl) = (sub.declarations_index().into_iter())
+            .find(|d| d.genre == "vector" && d.label == label && d.propriete == property)
         else {
             return false;
         };
+        // Abandonner l'appel qui le demande tronquerait un index que les suivants croiront.
+        let _jusqu_au_bout = obrain_common::utils::cancel::frontiere(Some(true), None);
+        self.informer_les_index();
+        // `dim` est la dimension NATIVE : l'index porte sa projection
+        // (identite <= 384, PCA apprise relue de sa zone au-dela).
+        if let Some(dim) = decl.dimension
+            && self.charger_index_vectoriel(label, property, dim)
+        {
+            return true;
+        }
         tracing::info!(
-            genre,
             label,
             property,
-            "index declare absent du registre — reconstruction a la demande"
+            "index vectoriel déclaré : reconstruction à la demande"
         );
-        self.informer_les_index();
-        let ok = match genre {
-            // (O-VEC C3) D'abord les zones persistees : chargees si elles
-            // decrivent encore le store (empreinte, epoch, CRC, projection) ;
-            // sinon reconstruction par balayage, puis reecriture.
-            #[cfg(feature = "vector-index")]
-            "vector" => {
-                // `dim` est la dimension NATIVE : l'index porte sa projection
-                // (identite <= 384, PCA apprise relue de sa zone au-dela).
-                if let Some(dim) = decl.dimension
-                    && let Some(index) = self.charger_index_vectoriel(label, property, dim)
-                {
-                    self.substrate_vector_indexes.write().insert(
-                        crate::database::cle_index::cle_index(label, property),
-                        (dim, index),
-                    );
-                    true
-                } else {
-                    let ok = self
-                        .create_vector_index(
-                            label,
-                            property,
-                            decl.dimension,
-                            decl.metrique.as_deref(),
-                            None,
-                            None,
-                        )
-                        .is_ok();
-                    if ok {
-                        self.index_vectoriel_reconstruits
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    ok
-                }
-            }
-            #[cfg(not(feature = "vector-index"))]
-            "vector" => self
-                .create_vector_index(
-                    label,
-                    property,
-                    decl.dimension,
-                    decl.metrique.as_deref(),
-                    None,
-                    None,
-                )
-                .is_ok(),
-            #[cfg(feature = "text-index")]
-            "text" => {
-                self.batir_index_texte(label, property, true);
+        let (dimension, metrique) = (decl.dimension, decl.metrique.as_deref());
+        match self.create_vector_index(label, property, dimension, metrique, None, None) {
+            Ok(()) => {
+                self.index_vectoriel_reconstruits
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 true
             }
-            // Sans la feature `text-index`, la methode n'existe pas. On ne
-            // peut pas reconstruire : `false` dit l'echec, la declaration
-            // survit, et le journal juste en dessous l'explique.
-            #[cfg(not(feature = "text-index"))]
-            "text" => false,
-            // L'index spatial se rebâtit depuis les propriétés, comme le
-            // vectoriel : rien de persistant à recharger, la déclaration suffit.
-            "spatial" => self.create_spatial_index(label, property).is_ok(),
-            _ => false,
-        };
-        if !ok {
-            // La declaration survit a un echec de reconstruction : les donnees
-            // peuvent etre revenues demain (propriete pas encore reecrite,
-            // dimension momentanement incoherente). Effacer l'intention parce
-            // qu'une tentative a echoue serait perdre l'information la plus
-            // durable au profit de la plus circonstancielle.
-            tracing::warn!(
-                genre,
-                label,
-                property,
-                "reconstruction de l'index declare echouee"
-            );
+            Err(erreur) => {
+                // La declaration survit a un echec de reconstruction : les donnees
+                // peuvent etre revenues demain (propriete pas encore reecrite,
+                // dimension momentanement incoherente). Effacer l'intention parce
+                // qu'une tentative a echoue serait perdre l'information la plus
+                // durable au profit de la plus circonstancielle.
+                tracing::warn!(%erreur, label, property, "index vectoriel déclaré : échec");
+                false
+            }
         }
-        ok
     }
 }
 
@@ -1066,7 +1008,7 @@ impl super::ObrainDB {
             .read()
             .contains_key(&crate::database::cle_index::cle_index(label, property))
         {
-            self.rebatir_index_declare("vector", label, property);
+            self.ouvrir_index_vectoriel(label, property);
         }
         Ok(())
     }
@@ -1129,10 +1071,10 @@ impl super::ObrainDB {
                 .read()
                 .contains_key(&crate::database::cle_index::cle_index(label, property))
             {
-                // Echec = journalise par `rebatir_index_declare` ; la procedure
+                // Echec = journalise par `ouvrir_index_vectoriel` ; la procedure
                 // nommera l'index « declare mais pas charge » au lieu de
                 // rendre vide.
-                self.rebatir_index_declare("vector", label, property);
+                self.ouvrir_index_vectoriel(label, property);
             }
         }
         *self.noms_index_vectoriels.write() = noms;

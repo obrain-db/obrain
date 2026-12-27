@@ -175,6 +175,7 @@ use crate::error::{SubstrateError, SubstrateResult};
 use crate::etiquettes::{self, BITS, Etiquettes, Filtre, LabelRegistry, ParEtiquette};
 use crate::file::SubstrateFile;
 use crate::meta::meta_flags;
+use crate::noeuds_ecrits;
 use crate::page::PropertyEntry;
 use crate::principal::PrincipalSubstrat;
 use crate::props_codec::{decode_value, encode_value};
@@ -1821,9 +1822,19 @@ struct MarqueurHorsTransaction<'a> {
     actif: bool,
 }
 
+impl MarqueurHorsTransaction<'_> {
+    /// Un index gardé sur le disque attend-il de cette trame le nom du nœud ? Demandé après
+    /// l'écriture : l'index bâti entre-temps l'a lue.
+    fn complete_un_index(&self) -> bool {
+        matches!(self.entity_kind, EntityKind::Node)
+            && !ECRITURE_INTERNE.with(std::cell::Cell::get)
+            && self.store.cle_d_un_index_garde(self.key)
+    }
+}
+
 impl Drop for MarqueurHorsTransaction<'_> {
     fn drop(&mut self) {
-        if !self.actif || std::thread::panicking() {
+        if std::thread::panicking() || !(self.actif || self.complete_un_index()) {
             return;
         }
         let (tx, entity_kind, id) = (TransactionId::SYSTEM.0, self.entity_kind as u8, self.id);
@@ -1914,14 +1925,6 @@ pub struct DeclarationIndex {
 fn ms(d: std::time::Duration) -> String {
     format!("{:.2} ms", d.as_secs_f64() * 1000.0)
 }
-
-/// Nom du fichier de catalogue, dans le repertoire du substrat.
-/// Plafond du DELTA que la fenêtre de trigrammes accepte de rejouer.
-///
-/// MESURÉ (store vivant) : rejouer 1,71 Mo de WAL coûte ~270 ms, quand un
-/// balayage en coûte ~150 ms. Au-delà de ce plafond, le fichier persisté est une
-/// RÉGRESSION — on le refuse, et on balaie.
-const PLAFOND_DELTA_FENETRE: u64 = 1 << 20; // 1 Mio
 
 /// Seuil (en nœuds) au-dessous duquel la passe d'index des propriétés déclarées
 /// est payée À L'OUVERTURE.
@@ -2337,7 +2340,8 @@ pub trait StoreMutationObserver: Send + Sync {
     fn node_changed_by_peer(&self, _id: obrain_common::types::NodeId, _key: Option<&str>) {}
 
     /// Un AUTRE PROCESSUS a changé des nœuds qu'on ne sait plus nommer : un segment du WAL a
-    /// disparu avant d'avoir été lu jusqu'au bout. Tout ce qu'un index contient, ou devrait
+    /// disparu avant d'avoir été lu jusqu'au bout. Ou la repermutation des places a donné
+    /// d'autres identifiants aux nœuds. Tout ce qu'un index contient, ou devrait
     /// contenir, est à relire. Même moment que
     /// [`Self::node_changed_by_peer`]. Défaut : sans effet.
     fn any_node_changed_by_peer(&self) {}
@@ -2852,11 +2856,13 @@ pub struct SubstrateStore {
     /// Propriétés dont la FENÊTRE a déjà été relue dans ce processus (pour ne la
     /// relire qu'une fois chacune).
     trigrammes_fenetres: DashMap<String, ()>,
+    /// Propriétés dont ce processus n'a pas pu compléter le fichier, et l'ancre de celui-ci.
+    trigrammes_fichiers_refuses: DashMap<String, u64>,
     /// Propriétés dont le fichier persisté sert, ou va servir : chaque écriture
     /// s'ajoute au tampon, que la fenêtre relue ne contient pas.
     trigrammes_notes: DashMap<String, ()>,
-    /// Voir [`SubstrateStore::texte_est_persiste`].
-    textes_persistes: DashMap<String, bool>,
+    /// Voir [`SubstrateStore::cle_d_un_index_garde`].
+    cles_d_index_gardes: DashMap<String, bool>,
     /// À partir de combien de demandes, dans le même processus, l'index d'une
     /// propriété est construit ([`Relus`]). 2 par défaut : la première requête balaie
     /// (coût connu, aucune régression), les suivantes construisent dès que cela
@@ -6587,93 +6593,56 @@ impl SubstrateStore {
         Ok(())
     }
 
-    /// Parcourt la fenêtre WAL `[debut, fin du fichier)` et rend les slots de
-    /// nœuds dont une valeur indexée a PU changer depuis `debut` — ceux que
-    /// nomment les records de nœud (création, mise à jour, suppression,
-    /// déplacement de tête de chaîne) et les records de propriétés du régime
-    /// hérité.
+    /// Les nœuds que nomme le WAL depuis la position `debut` ([`noeuds_ecrits::dans_le_wal`]).
     ///
-    /// Rend `None` — et l'appelant reconstruit — quand la fenêtre n'est pas
-    /// EXPLIQUABLE : offset au-delà de la taille du WAL (troncature sous la
-    /// fusion), trame déchirée ou indécodable DANS la fenêtre, ou record de
-    /// permutation/compaction de slots (l'index persisté référence des
-    /// slots ; un remap les déplace).
+    /// `None`, et l'appelant reconstruit, quand cette fenêtre n'est pas EXPLICABLE : position
+    /// au-delà de la fin (troncature), trame déchirée ou indécodable, ou nœuds qui ont changé
+    /// de numéro.
     fn slots_noeuds_de_la_fenetre(&self, debut: u64) -> Option<Vec<u32>> {
-        let wal_path = self.substrate.lock().wal_path();
-        let mut f = std::fs::File::open(&wal_path).ok()?;
-        let taille = f.metadata().ok()?.len();
-        if debut > taille {
-            // Ne devrait pas arriver (debut ≤ offset ≤ taille) — mais un WAL
-            // tronqué entre la fusion et l'ouverture rend la fenêtre
-            // inexistante : inexpliquable.
-            return None;
+        let wal = self.writer.wal();
+        // Nos dernières trames sont peut-être encore en mémoire.
+        if wal.octets_en_tampon() > 0 {
+            wal.fsync().ok()?;
         }
-        use std::io::{Read as _, Seek as _, SeekFrom};
-        f.seek(SeekFrom::Start(debut)).ok()?;
-        let mut data = Vec::new();
-        f.read_to_end(&mut data).ok()?;
-        let mut slots: Vec<u32> = Vec::new();
-        let mut vus: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        let mut off = 0usize;
-        while off + crate::wal::WAL_HEADER_SIZE <= data.len() {
-            let ln = u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
-                as usize;
-            // Préfiltre identique à `merge_wal_inline_props` : réservés nuls
-            // + trame dans les bornes. Toute anomalie DANS la fenêtre =
-            // inexpliquable (on refuse, on ne resynchronise pas : la fenêtre
-            // est récente et doit être intègre).
-            if data[off + 6] != 0
-                || data[off + 7] != 0
-                || off + crate::wal::WAL_HEADER_SIZE + ln > data.len()
-            {
-                return None;
-            }
-            let (rec, consomme) = match crate::wal::WalRecord::decode(&data[off..]) {
-                Ok(v) => v,
-                Err(_) => return None,
+        // Un pair peut être en train d'ajouter une trame au-delà de ce qui est publié.
+        let fin = wal.publie().map_or_else(|| wal.offset(), |(_, fin)| fin);
+        let mut octets = vec![0; usize::try_from(fin.checked_sub(debut)?).ok()?];
+        let fichier = (crate::es::espace().ouvrir_donnees(wal.path(), false)).ok()?;
+        fichier.lire_a(debut, &mut octets).ok()?;
+        let mentions = noeuds_ecrits::dans_le_wal(&octets)?;
+        Some(mentions.into_iter().map(|[noeud, _]| noeud).collect())
+    }
+
+    /// Les nœuds écrits depuis `date`, une [`Self::fin_du_journal`], et peut-être d'autres.
+    /// Un index gardé à cette date est à jour une fois ceux-là relus.
+    ///
+    /// `None` : on ne les connaît pas tous, et il est à rebâtir.
+    #[must_use]
+    pub fn noeuds_ecrits_depuis(&self, date: u64) -> Option<Vec<NodeId>> {
+        let wal = self.writer.wal();
+        let dossier = wal.path().parent()?;
+        // Un autre processus a pu tronquer le WAL sans que le nôtre l'ait encore vu.
+        let debut_du_segment = || {
+            let durable = crate::wal_io::lire_ancre_durable(wal.path());
+            durable.map_or(0, |a| a.ancre).max(wal.ancre())
+        };
+        for _ in 0..3 {
+            let segment = debut_du_segment();
+            let tronques = if date < segment {
+                noeuds_ecrits::depuis(dossier, date, segment)
+            } else {
+                Some(Vec::new())
             };
-            match rec.payload {
-                WalPayload::HilbertRepermute { .. }
-                | WalPayload::HilbertRepermuteV2 { .. }
-                | WalPayload::CompactCommunity { .. }
-                | WalPayload::CompactCommunityV2 { .. } => {
-                    return None;
-                }
-                WalPayload::NodeInsert { node_id, .. }
-                | WalPayload::NodeUpdate { node_id, .. }
-                // (jalon 2) Les trames tenant V3 sont aussi EXPLICABLES —
-                // sans elles, toute ecriture v3 rendait la fenetre
-                // inexpliquable et l extension refusee (30 au lieu de 31).
-                | WalPayload::NodeInsertV3 { node_id, .. }
-                | WalPayload::NodeUpdateV3 { node_id, .. }
-                | WalPayload::NodeDelete { node_id }
-                | WalPayload::NodePropHeadUpdate { node_id, .. }
-                | WalPayload::PropSetInline { node_id, .. }
-                | WalPayload::PropRemoveInline { node_id, .. }
-                    if vus.insert(node_id) => {
-                        slots.push(node_id);
-                    }
-                // Un `SET` qui tient dans la page de tête du nœud ne déplace pas
-                // cette tête : sa déclaration est sa seule trace (obrain#662).
-                WalPayload::TxProprieteAvant {
-                    entity_kind, id, ..
-                }
-                | WalPayload::TxPairPropriete {
-                    entity_kind, id, ..
-                } if entity_kind == EntityKind::Node as u8 => {
-                    let node_id = id as u32;
-                    if vus.insert(node_id) {
-                        slots.push(node_id);
-                    }
-                }
-                _ => {}
+            let presents = self.slots_noeuds_de_la_fenetre(date.saturating_sub(segment));
+            if debut_du_segment() == segment {
+                let mut noeuds = tronques?;
+                noeuds.extend(presents?);
+                noeuds.sort_unstable();
+                noeuds.dedup();
+                return Some(noeuds.into_iter().map(|n| NodeId(u64::from(n))).collect());
             }
-            off += consomme;
         }
-        if off != data.len() {
-            return None;
-        }
-        Some(slots)
+        None
     }
 
     /// Relit l'état COURANT des chaînes v2 des slots donnés : pour chaque
@@ -8054,6 +8023,9 @@ impl SubstrateStore {
         }) {
             return Ok(());
         }
+        if matches!(&*decl.genre, "text" | "vector") {
+            self.annoncer_les_ecritures_de(&decl.propriete);
+        }
         decls.push((decl, None));
         self.ecrire_catalogue(&decls)
     }
@@ -8876,12 +8848,6 @@ impl SubstrateStore {
         self.rebuild_counts_only().unwrap();
     }
 
-    /// Avance quand un autre processus a écrit. Ne recule jamais.
-    pub fn ajouts_des_pairs(&self) -> u64 {
-        self.suivre_les_pairs();
-        (self.pairs.as_ref()).map_or(0, crate::suivi_pairs::SuiviPairs::ajouts)
-    }
-
     /// Un autre processus a-t-il une transaction ouverte sur cette entité ? Celle d'un
     /// processus mort est défaite ici : elle ne tient plus rien.
     pub(crate) fn tenu_par_un_pair(&self, nature: EntityKind, id: u64) -> bool {
@@ -9102,6 +9068,8 @@ impl SubstrateStore {
         pairs.index().suivre();
         self.suivre_les_pairs();
         pairs.informer_les_index(|a_dire| {
+            // Dit une seule fois : la requête qui le demande peut être abandonnée, pas ceci.
+            let _jusqu_au_bout = obrain_common::utils::cancel::frontiere(Some(true), None);
             for observateur in self.observateurs() {
                 match &a_dire {
                     ADire::Noeuds(noeuds) => {
@@ -9165,6 +9133,7 @@ impl SubstrateStore {
             let mut etat = etat.write();
             self.trigrammes_construits.clear();
             self.trigrammes_fenetres.clear();
+            self.trigrammes_fichiers_refuses.clear();
             self.trigrammes_notes.clear();
             *etat = crate::props_trigram_index::TrigrammesDeStore::new(etat.seuil());
         }
@@ -12031,8 +12000,9 @@ impl SubstrateStore {
             index_confies: DashMap::new(),
             nb_index_confies: std::sync::atomic::AtomicUsize::new(0),
             trigrammes_fenetres: DashMap::new(),
+            trigrammes_fichiers_refuses: DashMap::new(),
             trigrammes_notes: DashMap::new(),
-            textes_persistes: DashMap::new(),
+            cles_d_index_gardes: DashMap::new(),
             egalite_des_la: std::env::var("OBRAIN_EGALITE_DES_LA")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -16864,73 +16834,60 @@ impl SubstrateStore {
         )
     }
 
-    /// Complète le tampon de trigrammes par les valeurs écrites DEPUIS l'ancre
-    /// du fichier persisté — la FENÊTRE.
+    /// Complète le tampon de trigrammes par les valeurs écrites depuis l'ancre du fichier
+    /// persisté ([`Self::noeuds_ecrits_depuis`]) : le fichier porte l'état d'avant, le tampon
+    /// tout ce qui a été écrit ensuite, et les deux décrivent l'état courant.
     ///
-    /// C'est le chaînon qui rend le fichier ancien utilisable : le fichier porte
-    /// l'état d'avant son écriture, la fenêtre porte tout ce qui a été écrit
-    /// ensuite, et l'union des deux décrit l'état courant. Le WAL étant
-    /// append-only, `[ancre_fichier, maintenant]` est intégralement relisible.
-    ///
-    /// Rend `false` si rien n'a pu être relu ; l'appelant sert alors ce que le
-    /// fichier seul contient, ou retombe sur le balayage — jamais une réponse
-    /// amputée, puisque la revérification tranche sur les valeurs réelles.
-    fn completer_trigrammes_par_fenetre(&self, propriete: &str, ancre_fichier: u64) -> bool {
-        let Some(etat) = self.trigrammes.as_ref() else {
+    /// `false` : on ne sait pas ce qui a changé, ou le relire coûterait plus que de balayer. Le
+    /// fichier est amputé et ne sert pas ; un nœud écrit après son ancre serait introuvable.
+    fn completer_les_trigrammes(&self, propriete: &str, ancre_fichier: u64) -> bool {
+        let (Some(etat), Some(noeuds)) = (
+            self.trigrammes.as_ref(),
+            self.noeuds_ecrits_depuis(ancre_fichier),
+        ) else {
             return false;
         };
-        let Some(slots) = self.slots_noeuds_de_la_fenetre(ancre_fichier) else {
-            if std::env::var_os("OBRAIN_DEBUG_TEXTE").is_some() {
-                eprintln!("[fenetre] {propriete} : WAL illisible depuis {ancre_fichier}");
-            }
+        // Relire un nœud coûte ce que coûte d'en balayer six (1,2 µs contre 0,2).
+        if noeuds.len() > (self.slot_high_water() as usize / 8).max(1 << 12) {
             return false;
-        };
-        // ── CE QUI COÛTE DANS LA FENÊTRE, ET CE QUI NE COÛTE PAS ────────────
-        //
-        // J'ai essayé de lire UNE SEULE colonne (`get_node_property_batch`) au
-        // lieu de matérialiser toutes les propriétés de chaque nœud de la fenêtre :
-        // **mesuré 215–225 ms contre 216 ms — aucun gain**, et le changement a été
-        // RETIRÉ. Le coût dominant n'est donc pas la matérialisation des valeurs,
-        // c'est la LECTURE ET LE DÉCODAGE DU WAL depuis l'ancre
-        // (`slots_noeuds_de_la_fenetre`), proportionnel à ce que le store a écrit
-        // depuis. Corollaire, et il est structurant : le seul remède est de
-        // RAFRAÎCHIR le fichier — c'est-à-dire d'écrire, donc d'un writer.
-        let Some(pkid) = self.prop_keys.read().lookup(propriete) else {
-            return false;
-        };
-        let Ok(vivants) = self.valeurs_vivantes_des_slots(&slots) else {
-            return false;
-        };
-        let mut valeurs = 0usize;
-        {
-            let mut e = etat.write();
-            for (slot, carte) in &vivants {
-                if let Some(Value::String(s)) = carte.get(&pkid) {
-                    e.noter_ecriture(propriete, *slot, s.as_str());
-                    valeurs += 1;
-                }
+        }
+        let valeurs = self.get_node_property_batch(&noeuds, &PropertyKey::new(propriete));
+        let mut etat = etat.write();
+        etat.ouvrir_le_tampon(propriete);
+        for (noeud, valeur) in noeuds.iter().zip(&valeurs) {
+            if let Some(Value::String(texte)) = valeur {
+                etat.noter_ecriture(propriete, noeud.0 as u32, texte);
             }
         }
         tracing::debug!(
             propriete,
             ancre_fichier,
-            slots = slots.len(),
-            valeurs,
-            "index de trigrammes : fenêtre complétée depuis l'ancre du fichier"
+            relus = noeuds.len(),
+            "index de trigrammes : complété depuis l'ancre du fichier"
         );
         true
     }
 
-    /// Un index de texte de cette clé est-il sur le disque ? Il se complète par ce que le
-    /// WAL dit des nœuds écrits depuis lui : une écriture hors transaction qui tient dans
-    /// la page de son nœud n'y laisse rien, et doit s'y annoncer (obrain#662).
-    fn texte_est_persiste(&self, propriete: &str) -> bool {
-        if let Some(connu) = self.textes_persistes.get(propriete) {
+    /// Un index de cette clé, de sous-chaînes, de mots ou de vecteurs, est-il gardé sur le
+    /// disque ? Il se complète par les nœuds que le WAL nomme : une écriture hors transaction
+    /// qui tient dans la page de son nœud n'y nomme rien, et doit s'y annoncer (obrain#662).
+    fn cle_d_un_index_garde(&self, propriete: &str) -> bool {
+        if let Some(connu) = self.cles_d_index_gardes.get(propriete) {
             return *connu;
         }
-        let la = (self.chemin_trigrammes(propriete)).is_some_and(|chemin| chemin.exists());
-        self.textes_persistes.insert(propriete.to_string(), la);
-        la
+        let trigrammes = (self.chemin_trigrammes(propriete)).is_some_and(|chemin| chemin.exists());
+        let garde = trigrammes
+            || (self.declarations_index().iter())
+                .any(|d| d.propriete == propriete && matches!(&*d.genre, "text" | "vector"));
+        self.cles_d_index_gardes
+            .insert(propriete.to_string(), garde);
+        garde
+    }
+
+    /// Un index de `propriete` va être gardé sur le disque : dès maintenant, toute écriture de
+    /// cette propriété nomme son nœud au WAL. À appeler avant de le dater.
+    pub fn annoncer_les_ecritures_de(&self, propriete: &str) {
+        self.cles_d_index_gardes.insert(propriete.to_string(), true);
     }
 
     /// La fin du WAL, dans une numérotation qui ne recule pas quand il est tronqué. C'est
@@ -16943,10 +16900,28 @@ impl SubstrateStore {
         wal.ancre() + wal.offset().max(publiee.unwrap_or(0))
     }
 
-    /// La position, dans le segment présent, d'un LSN de [`Self::fin_du_journal`]. `None` :
-    /// il est d'un segment tronqué depuis.
-    fn debut_dans_le_wal(&self, lsn: u64) -> Option<u64> {
-        lsn.checked_sub(self.writer.wal().ancre())
+    /// Fait apprendre aux index du moteur ce que les autres processus ont écrit, et rend la
+    /// date d'un index à jour : un fichier qui la porte vaut tant que [`Self::fin_du_journal`]
+    /// la rend encore. Ce qui s'écrit ensuite la dépasse.
+    ///
+    /// À demander AVANT de lire ce qu'on date. `None` : une transaction est ouverte, et ce
+    /// qu'elle a écrit peut être défait sans qu'un index gardé sur disque l'apprenne.
+    #[must_use]
+    pub fn dater_les_index(&self) -> Option<u64> {
+        let date = self.fin_du_journal();
+        self.informer_les_index();
+        if let Some(pairs) = &self.pairs
+            && pairs.index().reste()
+        {
+            // Une trame d'avant la date peut précéder son écriture : elle se relit posée.
+            std::thread::sleep(crate::suivi_pairs::POSE);
+            self.informer_les_index();
+        }
+        // Une transaction close depuis a laissé sa clôture au WAL, donc après la date.
+        let aucune_ouverte = self.attentes.vides()
+            && self.en_attente_noeuds.is_empty()
+            && self.tx_undo.read().is_empty();
+        aucune_ouverte.then_some(date)
     }
 
     /// Le chemin du fichier persisté d'une propriété, dans le répertoire du store.
@@ -16992,21 +16967,6 @@ impl SubstrateStore {
     /// `qualified_name` (347 748 valeurs) sur le banc figé. Ce coût est payé
     /// UNE FOIS par processus et par propriété, à la première requête qui
     /// demande l'index ; c'est précisément ce que la persistance supprimera.
-    /// Taille du WAL — l'ANCRE qui dit si la base a été écrite.
-    ///
-    /// Le WAL est en ajout seul : sa taille ne fait que croître, et elle change
-    /// dès qu'une écriture est validée. C'est donc un détecteur d'écriture
-    /// concurrente à la fois **bon marché** (un `metadata`) et **sans faux
-    /// négatif** : aucune écriture ne peut passer inaperçue.
-    fn taille_wal(&self) -> u64 {
-        self.substrate
-            .lock()
-            .wal_path()
-            .metadata()
-            .map(|m| m.len())
-            .unwrap_or(0)
-    }
-
     fn valeurs_texte_pour_index(&self, propriete: &str) -> Option<Vec<(u32, String)>> {
         let cle = PropertyKey::new(propriete);
         // ── LA SOURCE DES VALEURS FAIT AUTORITÉ (2026-09-14) ────────────────
@@ -17100,8 +17060,8 @@ impl SubstrateStore {
         let a_garder = !self.read_only.load(Ordering::Relaxed)
             || std::env::var("OBRAIN_TRIGRAMMES_PERSISTER").is_ok_and(|v| v == "1");
         if a_garder {
-            // Toute écriture de texte s'annonce au WAL dès maintenant : `texte_est_persiste`.
-            self.textes_persistes.insert(propriete.to_string(), true);
+            // Toute écriture de texte s'annonce au WAL dès maintenant : `cle_d_un_index_garde`.
+            self.cles_d_index_gardes.insert(propriete.to_string(), true);
         }
         let (ancre_wal, ancre_slots) = (self.fin_du_journal(), self.slot_high_water());
         self.trigrammes_notes.insert(propriete.to_string(), ());
@@ -17124,7 +17084,7 @@ impl SubstrateStore {
         else {
             // Relire toute la base à chaque requête serait pire que de balayer.
             self.trigrammes_refuses.insert(propriete.to_string(), ());
-            self.textes_persistes.remove(propriete);
+            self.cles_d_index_gardes.remove(propriete);
             tracing::debug!(propriete, "index de trigrammes : pas bâti, on balaie");
             return false;
         };
@@ -17141,7 +17101,7 @@ impl SubstrateStore {
         // réponse.
         if !a_garder || self.fin_du_journal() != ancre_wal {
             // Le fichier d'avant, s'il y en a un, compte sur ces annonces.
-            self.textes_persistes.remove(propriete);
+            self.cles_d_index_gardes.remove(propriete);
             return true;
         }
         if let Some(chemin) = self.chemin_trigrammes(propriete) {
@@ -18344,8 +18304,20 @@ impl SubstrateStore {
     /// `Writer::bulk_sort_by_hilbert` refuse de s'exécuter si la fenêtre
     /// n'est pas vide : l'encadrement est vérifié, pas seulement
     /// documenté.
+    ///
+    /// Les nœuds changent d'identifiant : les index sont relus en entier ensuite.
     pub fn repermuter_par_hilbert(&self, order: u32, max_degree: u32) -> SubstrateResult<()> {
         self.exiger_ecriture("la repermutation de Hilbert")?;
+        self.repermuter_les_places(order, max_degree)?;
+        // Hors de la barrière : les index lisent la base.
+        self.oublier_les_index_batis();
+        for observateur in self.observateurs() {
+            observateur.any_node_changed_by_peer();
+        }
+        Ok(())
+    }
+
+    fn repermuter_les_places(&self, order: u32, max_degree: u32) -> SubstrateResult<()> {
         // BARRIÈRE : exclusive de ce point à la fin du dernier `flush`. Aucune
         // création PRÉPARÉE ne peut déclarer un slot entre le balayage ci-dessous et
         // la permutation, et aucune section de publication/abandon ne peut s'y
@@ -19544,6 +19516,7 @@ impl SubstrateStore {
                     // d'un blob ne croise pas un écrivain concurrent du nœud.
                     let _verrou_entite = self.verrou_entite(id.0);
                     let _un_ecrivain = self.verrou_ecriture_noeud(id).lock();
+                    self.noter_trigrammes(k, slot, v);
                     point_de_crash("noeud:blob:avant_route");
                     if marqueur_pose {
                         self.ecrire_blob_sans_journal(EntityKind::Node, slot, k, &tagged);
@@ -27424,49 +27397,10 @@ impl GraphStore for SubstrateStore {
                     cand_fichier_du_fichier = Some(cands);
                     return Some(f);
                 }
-                // ── LA FENÊTRE DOIT ÊTRE PROUVÉE, SINON ON REFUSE LE FICHIER ──
-                //
-                // Règle du module : un index dont on ne peut pas prouver qu'il
-                // décrit l'état courant ne répond PAS. Un fichier ancien n'est
-                // utilisable que si le DELTA a été intégralement relu ; si la
-                // fenêtre est illisible (WAL tronqué, trame indécodable, record
-                // de répermutation des slots), le fichier est AMPUTÉ et doit
-                // être refusé.
-                //
-                // Ce n'est pas théorique : la première version servait le fichier
-                // quand même, et un nœud écrit APRÈS l'ancre est devenu
-                // INTROUVABLE — vérifié, le même nœud se retrouvait sans l'index.
-                // Un faux négatif silencieux est le pire des résultats.
-                // ── LE DELTA VAUT-IL LE REJEU ? (2026-09-15, mesuré) ────────
-                //
-                // La fenêtre se paie une fois par processus, proportionnellement
-                // à ce que le store a écrit depuis l'ancre du fichier. MESURÉ sur
-                // le store VIVANT : un delta d'un JOUR (1,71 Mo de WAL) fait
-                // rejouer la fenêtre en **~270 ms**, alors qu'un balayage coûte
-                // **~150 ms**. Autrement dit, un fichier persisté trop ancien
-                // DEVENAIT UNE RÉGRESSION : mesuré 13 requêtes sur 18 au-dessus du
-                // seuil, contre 9 sans lui.
-                //
-                // Au-delà du plafond, on REFUSE donc le fichier et on balaie : un
-                // index ne peut plus nuire. Le seuil est calibré sur les deux
-                // coûts mesurés (rejeu ≈ 160 ns/octet de WAL, balayage ≈ 150 ms
-                // sur 418 000 nœuds), soit un point d'équilibre vers 0,9 Mo.
-                let Some(debut) = self.debut_dans_le_wal(f.ancre_wal()) else {
-                    return None; // le segment qu'il décrit a été tronqué
-                };
-                let delta = self.taille_wal().saturating_sub(debut);
-                if delta > PLAFOND_DELTA_FENETRE {
-                    tracing::debug!(
-                        propriete,
-                        delta_octets = delta,
-                        plafond = PLAFOND_DELTA_FENETRE,
-                        "index de trigrammes : delta trop gros pour la fenêtre — fichier REFUSÉ, on balaie"
-                    );
-                    if std::env::var_os("OBRAIN_DEBUG_TEXTE").is_some() {
-                        eprintln!(
-                            "[store] {propriete} : delta de {delta} octets > plafond — fichier refusé"
-                        );
-                    }
+                // Déjà refusé par ce processus : demander coûte la lecture du WAL.
+                if (self.trigrammes_fichiers_refuses.get(propriete))
+                    .is_some_and(|ancre| *ancre == f.ancre_wal())
+                {
                     return None;
                 }
                 // Le fichier répond : les candidats sont acquis, on peut
@@ -27476,7 +27410,7 @@ impl GraphStore for SubstrateStore {
                 let _t_fen = web_time::Instant::now();
                 // Notées dès avant la relecture : ce qui s'écrit pendant n'échappe pas.
                 self.trigrammes_notes.insert(propriete.to_string(), ());
-                let _ok_fen = self.completer_trigrammes_par_fenetre(propriete, debut);
+                let _ok_fen = self.completer_les_trigrammes(propriete, f.ancre_wal());
                 if std::env::var_os("OBRAIN_DEBUG_TEXTE").is_some() {
                     eprintln!(
                         "[trace] REJEU FENETRE = {:.2}ms (ancre_fichier={}, ok={})",
@@ -27489,6 +27423,7 @@ impl GraphStore for SubstrateStore {
                     self.trigrammes_fenetres.insert(propriete.to_string(), ());
                     Some(f)
                 } else {
+                    (self.trigrammes_fichiers_refuses).insert(propriete.to_string(), f.ancre_wal());
                     tracing::debug!(
                         propriete,
                         ancre_fichier = f.ancre_wal(),
@@ -27514,22 +27449,10 @@ impl GraphStore for SubstrateStore {
             if let Some(fichier) = fichier {
                 // UNION du fichier et du tampon : le fichier porte l'état
                 // d'avant, le tampon le delta (et les écritures de session).
-                // `None` = « rien à dire », donc ∅ dans l'union ; `Some(vide)`
-                // = absence prouvée, donc vide aussi. L'union est un
-                // SUR-ENSEMBLE, et `reverifier_texte` tranche.
-                // ── L'UNION PAR PLAGES (2026-09-16) ────────────────────────
+                // L'union est un SUR-ENSEMBLE, et `reverifier_texte` tranche.
                 //
-                // Le fichier décrit `[début, ancre]`, la fenêtre décrit
-                // `[ancre, maintenant]`. Quand l'une des deux se TAIT — tous les
-                // trigrammes du terme y sont communs — elle ne dit pas « rien ne
-                // correspond », et elle ne dit pas non plus « je ne sais rien » :
-                // elle SAIT quelles valeurs sont dans sa plage. Elle apporte donc
-                // sa PLAGE, ce qui reste un sur-ensemble exact.
-                //
-                // La fenêtre est petite et énumérable (`slots_noeuds_de_la_fenetre`) :
-                // sa plage se paie. Le FICHIER, lui, couvre tout l'avant : s'il se
-                // tait, on ne peut pas énumérer sa plage, et l'honnêteté est de ne
-                // rien affirmer — on rend `None` et on balaie.
+                // Le fichier se tait quand tous les trigrammes du terme y sont communs :
+                // on ne peut pas énumérer ce qu'il couvre, et on balaie.
                 let _t_cand = web_time::Instant::now();
                 // Candidats du fichier : déjà calculés si l'on vient du chemin
                 // « fichier plus ancien » (ils ont servi à décider du rejeu) ;
@@ -27554,24 +27477,15 @@ impl GraphStore for SubstrateStore {
                         x.dedup();
                         Some(x)
                     }
-                    (Some(x), None) => {
-                        // La fenêtre se tait : elle apporte ses SLOTS.
-                        match (self.debut_dans_le_wal(fichier.ancre_wal()))
-                            .and_then(|debut| self.slots_noeuds_de_la_fenetre(debut))
-                        {
-                            Some(plage) => {
-                                let mut liste = x;
-                                liste.extend(plage);
-                                liste.sort_unstable();
-                                liste.dedup();
-                                tracing::debug!(
-                                    propriete,
-                                    "index de trigrammes : fenêtre MUETTE — sa PLAGE ajoutée aux candidats du fichier"
-                                );
-                                Some(liste)
-                            }
-                            None => None, // plage illisible : on n'affirme rien
-                        }
+                    // Le tampon a débordé : ce qui suit l'ancre s'ajoute en entier.
+                    (Some(mut x), None) => {
+                        let suite = self.noeuds_ecrits_depuis(fichier.ancre_wal());
+                        suite.map(|suite| {
+                            x.extend(suite.iter().map(|n| n.0 as u32));
+                            x.sort_unstable();
+                            x.dedup();
+                            x
+                        })
                     }
                     // Le fichier se tait : sa plage n'est pas énumérable, et
                     // affirmer quoi que ce soit risquerait un faux négatif.
@@ -31332,11 +31246,7 @@ impl SubstrateStore {
         vivant_exige: bool,
     ) -> SubstrateResult<()> {
         self.refuser_mutation_en_lecture_seule("set_node_property");
-        let mut marqueur = self.marquer_ecriture_hors_transaction(EntityKind::Node, id.0, key);
-        if !marqueur.actif && matches!(value, Value::String(_)) {
-            marqueur.actif =
-                !ECRITURE_INTERNE.with(std::cell::Cell::get) && self.texte_est_persiste(key);
-        }
+        let _marqueur = self.marquer_ecriture_hors_transaction(EntityKind::Node, id.0, key);
         if vivant_exige && !self.is_live_on_disk(id) {
             // LpgStore silently no-ops on missing nodes; match that contract.
             return Ok(());
@@ -31442,6 +31352,9 @@ impl SubstrateStore {
                     f(self);
                 }
             });
+            // Avant que la valeur soit lisible : l'index de sous-chaînes ne la voyait pas passer,
+            // et un texte long écrit après lui restait introuvable.
+            self.noter_trigrammes(key, id.0 as u32, &value);
             point_de_crash("noeud:blob:avant_route");
             self.route_blob_write(EntityKind::Node, id.0 as u32, key, &tagged);
             // La nouvelle valeur d'abord, l'ombre ensuite (obrain#172).

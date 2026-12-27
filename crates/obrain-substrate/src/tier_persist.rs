@@ -342,6 +342,23 @@ pub fn write_tier_zone_estampille<T: Pod>(
     Ok(())
 }
 
+/// L'empreinte que porte l'en-tête d'une zone de palier, sans regarder ce qui le suit.
+pub(crate) fn empreinte_de_zone(zf: &ZoneFile) -> Option<EmpreinteStore> {
+    let octets = zf.as_slice().get(..HEADER_SIZE)?;
+    bytemuck::pod_read_unaligned::<TierPersistHeader>(octets).empreinte()
+}
+
+/// Change l'empreinte d'une zone de palier, et elle seule : le CRC ne porte pas sur l'en-tête.
+pub(crate) fn redater_zone(zf: &mut ZoneFile, empreinte: EmpreinteStore) -> SubstrateResult<()> {
+    let octets = &mut zf.as_slice_mut()[..HEADER_SIZE];
+    let mut en_tete = bytemuck::pod_read_unaligned::<TierPersistHeader>(octets);
+    en_tete.poser_empreinte(empreinte);
+    octets.copy_from_slice(bytemuck::bytes_of(&en_tete));
+    zf.msync()?;
+    zf.fsync()?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Read path
 // ---------------------------------------------------------------------------
