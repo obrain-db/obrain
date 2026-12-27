@@ -208,6 +208,7 @@ impl super::Planner {
                 Arc::clone(&self.store) as Arc<dyn GraphStore>,
             )
             .with_transaction_context(self.viewing_epoch, self.transaction_id)
+            .with_read_only(self.read_only)
             .with_session_context(self.session_context.clone()),
         );
         Ok((self.resoudre_items_entites(items, operator), columns))
@@ -458,6 +459,7 @@ impl super::Planner {
                 Arc::clone(&self.store) as Arc<dyn GraphStore>,
             )
             .with_transaction_context(self.viewing_epoch, self.transaction_id)
+            .with_read_only(self.read_only)
             .with_session_context(self.session_context.clone()),
         );
 
@@ -984,6 +986,7 @@ impl super::Planner {
                 Arc::clone(&self.store) as Arc<dyn GraphStore>,
             )
             .with_transaction_context(self.viewing_epoch, self.transaction_id)
+            .with_read_only(self.read_only)
             .with_session_context(self.session_context.clone()),
         )
     }

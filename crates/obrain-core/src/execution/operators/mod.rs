@@ -42,6 +42,7 @@ mod mutation;
 mod parameter_scan;
 mod project;
 pub mod push;
+mod retenues;
 mod scan;
 pub mod semantique_agregat;
 mod set_ops;
@@ -104,6 +105,7 @@ pub use push::{
 };
 #[cfg(feature = "spill")]
 pub use push::{SpillableAggregatePushOperator, SpillableSortPushOperator};
+pub use retenues::lectures_resservies;
 pub use scan::{ScanOperator, noeuds_balayes};
 pub use semantique_agregat::{AggregateSemantics, valeur_sur_ensemble_vide};
 pub use set_ops::{ExceptOperator, IntersectOperator, OtherwiseOperator};

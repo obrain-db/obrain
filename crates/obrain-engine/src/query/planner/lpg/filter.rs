@@ -373,6 +373,7 @@ impl super::Planner {
             Arc::clone(&self.store) as Arc<dyn GraphStore>,
         )
         .with_transaction_context(self.viewing_epoch, self.transaction_id)
+        .with_read_only(self.read_only)
         .with_session_context(self.session_context.clone());
 
         // Create the filter operator
@@ -948,6 +949,7 @@ impl super::Planner {
             Arc::clone(&self.store) as Arc<dyn GraphStore>,
         )
         .with_transaction_context(self.viewing_epoch, self.transaction_id)
+        .with_read_only(self.read_only)
         .with_session_context(self.session_context.clone());
         Box::new(FilterOperator::new(op, Box::new(predicate)))
     }
@@ -1383,6 +1385,7 @@ impl super::Planner {
             Arc::clone(&self.store) as Arc<dyn GraphStore>,
         )
         .with_transaction_context(self.viewing_epoch, self.transaction_id)
+        .with_read_only(self.read_only)
         .with_session_context(self.session_context.clone());
         let filtres = Box::new(FilterOperator::new(liste, Box::new(relu)));
         Ok(Some((filtres, columns)))
@@ -2127,6 +2130,7 @@ impl super::Planner {
                 Arc::clone(&self.store) as Arc<dyn GraphStore>,
             )
             .with_transaction_context(self.viewing_epoch, self.transaction_id)
+            .with_read_only(self.read_only)
             .with_session_context(self.session_context.clone());
             let filtered = Box::new(FilterOperator::new(node_list_op, Box::new(predicate)));
             Ok(Some((filtered, columns)))
@@ -2270,6 +2274,7 @@ impl super::Planner {
                 Arc::clone(&self.store) as Arc<dyn GraphStore>,
             )
             .with_transaction_context(self.viewing_epoch, self.transaction_id)
+            .with_read_only(self.read_only)
             .with_session_context(self.session_context.clone());
             let filtered = Box::new(FilterOperator::new(node_list_op, Box::new(predicate)));
             return Ok(Some((filtered, columns)));
@@ -2495,6 +2500,7 @@ impl super::Planner {
                 Arc::clone(&self.store) as Arc<dyn GraphStore>,
             )
             .with_transaction_context(self.viewing_epoch, self.transaction_id)
+            .with_read_only(self.read_only)
             .with_session_context(self.session_context.clone()))
         };
         let key_expr = valeur(&cle)?;
@@ -2537,6 +2543,7 @@ impl super::Planner {
                 Arc::clone(&self.store) as Arc<dyn GraphStore>,
             )
             .with_transaction_context(self.viewing_epoch, self.transaction_id)
+            .with_read_only(self.read_only)
             .with_session_context(self.session_context.clone());
             let filtered = Box::new(FilterOperator::new(join_op, Box::new(predicate)));
             return Ok(Some((filtered, columns)));
@@ -3306,6 +3313,7 @@ impl super::Planner {
             Arc::clone(&self.store) as Arc<dyn GraphStore>,
         )
         .with_transaction_context(self.viewing_epoch, self.transaction_id)
+        .with_read_only(self.read_only)
         .with_session_context(self.session_context.clone());
         Ok(Some((
             Box::new(FilterOperator::new(node_list_op, Box::new(predicat))),
