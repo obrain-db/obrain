@@ -155,6 +155,7 @@ use obrain_engine::{ObrainDB, Session, Config};
 | `crates/bindings/` | Bindings C, C#, Dart, Go, Node.js et Python. Construits et testés en CI, sur aucun registre. |
 | `obrain-web` | WebAssembly pour le navigateur, paquet d'essai. |
 | `obrain-indexer` | Indexeur de code vers un graphe. |
+| `obrain-dense-fragments` | Découpe les notes en fragments UTF-8 avec recouvrement, valide les pages de vecteurs et retrouve le passage le plus proche de la requête. Le transport et la persistance restent à la charge de l’appelant. |
 | `obrain-bases-banc` | Désigne les bases réelles aux bancs, qui n'en ouvrent que des copies. |
 
 Le CLI vit dans `obrain-db/obrain-cli`.
