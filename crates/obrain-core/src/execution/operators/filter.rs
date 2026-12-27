@@ -2,6 +2,7 @@
 
 use super::retenues::{Retenues, legere};
 use super::{Operator, OperatorResult};
+use crate::execution::NatureId;
 use crate::execution::{ChunkZoneHints, DataChunk, SelectionVector};
 use crate::graph::Direction;
 use crate::graph::GraphStore;
@@ -1077,6 +1078,32 @@ pub struct ExpressionPredicate {
     elements: std::sync::Mutex<Vec<(String, Retenues<NodeId, Option<Value>>)>>,
     /// Le type des relations lues sur les éléments d'une liste (`[r IN relationships(p) | type(r)]`).
     types: std::sync::Mutex<Retenues<obrain_common::types::EdgeId, Option<Value>>>,
+    /// Les colonnes que l'expression veut différentes deux à deux, si elle ne demande rien
+    /// d'autre : c'est ce qu'un motif de plusieurs relations ajoute, `r1 <> r2 AND …`.
+    differentes: Vec<(usize, usize)>,
+}
+
+/// Les paires de variables qu'une conjonction de `a <> b` veut différentes. `None` si elle dit
+/// autre chose.
+fn paires_differentes(
+    expression: &FilterExpression,
+    colonnes: &HashMap<String, usize>,
+    paires: &mut Vec<(usize, usize)>,
+) -> Option<()> {
+    let FilterExpression::Binary { left, op, right } = expression else {
+        return None;
+    };
+    match (left.as_ref(), op, right.as_ref()) {
+        (gauche, BinaryFilterOp::And, droite) => {
+            paires_differentes(gauche, colonnes, paires)?;
+            paires_differentes(droite, colonnes, paires)
+        }
+        (FilterExpression::Variable(a), BinaryFilterOp::Ne, FilterExpression::Variable(b)) => {
+            paires.push((*colonnes.get(a)?, *colonnes.get(b)?));
+            Some(())
+        }
+        _ => None,
+    }
 }
 
 /// A lazily-computed, cloneable value.
@@ -1413,7 +1440,12 @@ impl ExpressionPredicate {
             })
             .collect();
         trace_filtre::ACTIVE.store(reglages::trace(), std::sync::atomic::Ordering::Relaxed);
+        let mut differentes = Vec::new();
+        if paires_differentes(&expression, &variable_columns, &mut differentes).is_none() {
+            differentes.clear();
+        }
         Self {
+            differentes,
             expression,
             variable_columns: variable_columns.into_iter().collect(),
             store,
@@ -6078,8 +6110,31 @@ impl ExpressionPredicate {
     }
 }
 
+impl ExpressionPredicate {
+    /// Le verdict des seules `differentes`, sans passer par des [`Value`]. `None` si l'une
+    /// d'elles n'est pas une colonne de relations locales : NULL, liste, relation d'une autre
+    /// base.
+    fn sont_differentes(&self, chunk: &DataChunk, row: usize) -> Option<bool> {
+        let relation = |colonne: usize| {
+            let colonne = chunk.column(colonne)?;
+            (colonne.nature() == Some(NatureId::Arete)).then_some(())?;
+            colonne.get_edge_id(row)
+        };
+        let mut toutes = true;
+        for &(a, b) in &self.differentes {
+            toutes &= relation(a)? != relation(b)?;
+        }
+        Some(toutes)
+    }
+}
+
 impl Predicate for ExpressionPredicate {
     fn evaluate(&self, chunk: &DataChunk, row: usize) -> bool {
+        if !self.differentes.is_empty()
+            && let Some(verdict) = self.sont_differentes(chunk, row)
+        {
+            return verdict;
+        }
         match self.eval(chunk, row) {
             Some(Value::Bool(b)) => b,
             _ => false,

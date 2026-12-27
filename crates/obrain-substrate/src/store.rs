@@ -117,7 +117,9 @@ use obrain_common::types::{
 use obrain_common::utils::hash::{FxHashMap, FxHashSet};
 use obrain_core::graph::Direction;
 use obrain_core::graph::lpg::{CompareOp, Edge, Node};
-use obrain_core::graph::traits::{GraphStore, GraphStoreMut, PredicatTexte};
+use obrain_core::graph::traits::{
+    GraphStore, GraphStoreMut, PredicatTexte, TypesDemandes, VueDeLecture,
+};
 use obrain_core::graph::{EXTERNAL_EDGE_ID_BIT, ExternalEdge};
 use obrain_core::statistics::Statistics;
 use parking_lot::{Mutex, RwLock};
@@ -4416,6 +4418,46 @@ fn etat_correspond(courant: &EtatPropriete, attendu: &EtatPropriete) -> bool {
 enum DomaineOuverture {
     Creation,
     Reouverture,
+}
+
+/// Repère un cycle dans une chaîne sans retenir ses maillons : celui qu'on garde de côté change
+/// après 64 pas, puis 128, puis 256… Dans un cycle, on finit par le revoir, et tout le cycle est
+/// alors passé.
+struct Repere {
+    maillon: EdgeId,
+    pas: usize,
+    prochain: usize,
+}
+
+impl Repere {
+    fn au_depart(maillon: EdgeId) -> Self {
+        Self {
+            maillon,
+            pas: 0,
+            prochain: 64,
+        }
+    }
+
+    fn revient_a(&mut self, maillon: EdgeId) -> bool {
+        if maillon == self.maillon {
+            return true;
+        }
+        self.pas += 1;
+        if self.pas == self.prochain {
+            *self = Self {
+                maillon,
+                pas: 0,
+                prochain: 2 * self.prochain,
+            };
+        }
+        false
+    }
+}
+
+/// Chaque relation une fois, à sa première place.
+fn sans_les_revus(chaine: &mut Vec<(EdgeRecord, EdgeId)>) {
+    let mut vus: FxHashSet<u64> = FxHashSet::default();
+    chaine.retain(|(_, id)| vus.insert(id.0));
 }
 
 impl SubstrateStore {
@@ -23948,7 +23990,7 @@ impl SubstrateStore {
         // mais ferait dépendre l'absence d'interblocage de la bonne conduite
         // des futurs appelants. Le Vec intermédiaire est un prix dérisoire
         // face aux N acquisitions qu'il remplace.
-        let mut chaine: Vec<(EdgeRecord, EdgeId)> = Vec::new();
+        let mut chaine: Vec<(EdgeRecord, EdgeId)> = Vec::with_capacity(16);
         let depart = Self::offset_to_edge_id(src_rec.first_edge_off);
         let _ = self.writer.with_edge_zone_records(|lire| {
             let mut cur = depart;
@@ -23968,9 +24010,9 @@ impl SubstrateStore {
             // en **85 µs**. Le coût était constant quel que soit le nœud
             // interrogé, ce qui interdisait de l'attribuer à une requête.
             //
-            // On retient donc les maillons DÉJÀ vus : le cycle est constaté au
-            // premier doublon, la marche s'arrête en µs au lieu de 145 ms. Ce
-            // qui est rendu ne change pas de NATURE — le préfixe collecté reste
+            // Le cycle est donc constaté dès qu'on le reparcourt, et la marche
+            // s'arrête en µs au lieu de 145 ms. Ce qui est rendu ne change pas de
+            // NATURE — les maillons revus une fois ôtés, ce qui est collecté reste
             // l'ensemble complet et distinct des arêtes du nœud, puisque toute
             // répétition prouve que le cycle a déjà été parcouru. Ce que la
             // sûreté des écritures exige est préservé : `delete_node_edges`
@@ -23980,16 +24022,8 @@ impl SubstrateStore {
             //
             // Il n'y a plus d'autre garde : le nombre de relations connues ici
             // n'en est pas une, un lecteur en suit de plus récentes que lui.
-            let mut vus: FxHashSet<u64> = FxHashSet::default();
+            let mut repere = Repere::au_depart(cur);
             while cur.0 != 0 {
-                if !vus.insert(cur.0) {
-                    tracing::error!(
-                        target: "substrate",
-                        "walk_outgoing_chain cycle detected at src={}, cur={}",
-                        src.0, cur.0
-                    );
-                    return;
-                }
                 let Some(rec) = lire(cur.0) else {
                     return;
                 };
@@ -23998,6 +24032,15 @@ impl SubstrateStore {
                     chaine.push((rec, cur));
                 }
                 cur = next;
+                if repere.revient_a(cur) {
+                    tracing::error!(
+                        target: "substrate",
+                        "walk_outgoing_chain cycle detected at src={}, cur={}",
+                        src.0, cur.0
+                    );
+                    sans_les_revus(&mut chaine);
+                    return;
+                }
             }
         });
         for (rec, id) in &chaine {
@@ -24241,27 +24284,17 @@ impl SubstrateStore {
         // (2026-08-07) UN SEUL verrou de zone — voir `walk_outgoing_chain`.
         let mut chaine: Vec<(EdgeRecord, EdgeId)> = Vec::new();
         let _ = self.writer.with_edge_zone_records(|lire| {
-            // Même correctif que `walk_outgoing_chain` : le cycle se CONSTATE au
-            // premier maillon revu, au lieu d'attendre un garde de ~1,25 M de pas
-            // (145 ms par nœud fautif). Le préfixe rendu reste l'ensemble complet
+            // Même correctif que `walk_outgoing_chain` : le cycle se CONSTATE en
+            // le reparcourant, au lieu d'attendre un garde de ~1,25 M de pas
+            // (145 ms par nœud fautif). Ce qui est rendu reste l'ensemble complet
             // et distinct des arêtes entrantes du nœud — voir la démonstration
             // là-bas — donc l'écriture (`delete_node_edges`) continue de voir
             // « complet ou vide, jamais à moitié ».
-            let mut vus: FxHashSet<u64> = FxHashSet::default();
-            for (rang, depart) in departs.iter().enumerate() {
+            let mut un_cycle = false;
+            for depart in &departs {
                 let mut cur = *depart;
+                let mut repere = Repere::au_depart(cur);
                 while cur.0 != 0 {
-                    if !vus.insert(cur.0) {
-                        // Une chaîne suivante peut rejoindre une déjà lue.
-                        if rang == 0 {
-                            tracing::error!(
-                                target: "substrate",
-                                "walk_incoming_chain cycle detected at dst={}, cur={}",
-                                dst.0, cur.0
-                            );
-                        }
-                        break;
-                    }
                     let Some(rec) = lire(cur.0) else {
                         break;
                     };
@@ -24270,7 +24303,20 @@ impl SubstrateStore {
                         chaine.push((rec, cur));
                     }
                     cur = next;
+                    if repere.revient_a(cur) {
+                        tracing::error!(
+                            target: "substrate",
+                            "walk_incoming_chain cycle detected at dst={}, cur={}",
+                            dst.0, cur.0
+                        );
+                        un_cycle = true;
+                        break;
+                    }
                 }
+            }
+            // Une chaîne peut rejoindre une déjà lue.
+            if un_cycle || departs.len() > 1 {
+                sans_les_revus(&mut chaine);
             }
         });
         for (rec, id) in &chaine {
@@ -25661,6 +25707,46 @@ impl SubstrateStore {
             }
         });
         out
+    }
+
+    /// Celles dont l'autre bout est vivant pour ce lecteur ([`Self::is_live_on_disk`]), sous un
+    /// seul verrou.
+    fn garder_les_bouts_vivants(&self, mut paires: Vec<(NodeId, EdgeId)>) -> Vec<(NodeId, EdgeId)> {
+        let connus = 1..u64::from(self.next_node_id.load(Ordering::Acquire));
+        // Au-delà de ce que ce processus connaît, un pair a pu en créer : il faut reprojeter.
+        if !paires.iter().all(|p| connus.contains(&p.0.0)) {
+            paires.retain(|p| self.is_live_on_disk(p.0));
+            return paires;
+        }
+        let portee = self.portee_tenant();
+        let lu = self.writer.with_node_zone_records(|lire| {
+            paires.retain(|p| lire(p.0.0 as u32).is_some_and(|rec| rec.est_visible_pour(portee)));
+        });
+        if lu.is_err() {
+            paires.clear();
+        }
+        paires
+    }
+
+    /// Les relations vivantes de `node` dans ce sens : leur fiche, l'autre bout, leur
+    /// identifiant.
+    fn suivre_les_relations(
+        &self,
+        node: NodeId,
+        direction: Direction,
+        mut visiter: impl FnMut(&EdgeRecord, NodeId, EdgeId),
+    ) {
+        if direction != Direction::Incoming {
+            self.walk_outgoing_chain(node, |rec, id| visiter(rec, NodeId(rec.dst.into()), id));
+        }
+        if direction != Direction::Outgoing {
+            self.walk_incoming_chain(node, |rec, id| {
+                // Une boucle est déjà parmi les sortantes. `Both` la rend deux fois.
+                if direction != Direction::Undirected || u64::from(rec.src) != node.0 {
+                    visiter(rec, NodeId(rec.src.into()), id);
+                }
+            });
+        }
     }
 
     /// (jalon 3) Compte les extremites lointaines dans la portee — le
@@ -27812,29 +27898,9 @@ impl GraphStore for SubstrateStore {
             return Vec::new();
         }
         let mut out = Vec::new();
-        match direction {
-            Direction::Outgoing => {
-                self.walk_outgoing_chain(node, |rec, edge_id| {
-                    out.push((NodeId(rec.dst as u64), edge_id));
-                });
-            }
-            Direction::Incoming => {
-                self.walk_incoming_chain(node, |rec, edge_id| {
-                    out.push((NodeId(rec.src as u64), edge_id));
-                });
-            }
-            Direction::Both | Direction::Undirected => {
-                self.walk_outgoing_chain(node, |rec, edge_id| {
-                    out.push((NodeId(rec.dst as u64), edge_id));
-                });
-                self.walk_incoming_chain(node, |rec, edge_id| {
-                    // Une boucle est déjà parmi les sortantes.
-                    if direction == Direction::Both || rec.src as u64 != node.0 {
-                        out.push((NodeId(rec.src as u64), edge_id));
-                    }
-                });
-            }
-        }
+        self.suivre_les_relations(node, direction, |_, bout, relation| {
+            out.push((bout, relation))
+        });
         // ── (jalon 3) CASCADE A1, APRES LES MARCHES ──────────────────────
         // L'extremite lointaine invisible ⇒ ni l'arete ni le voisin ne sont
         // rendus. La passe est APRES les marches et non dedans : les marches
@@ -27843,6 +27909,40 @@ impl GraphStore for SubstrateStore {
         // rien d'autre ne pratique. Une passe, un verrou, tout le lot.
         // Sans principal, elle ne filtre que la sentinelle (A5).
         self.filtrer_paires_par_extremite(out)
+    }
+
+    fn relations_retenues(
+        &self,
+        node: NodeId,
+        direction: Direction,
+        types: &TypesDemandes,
+        vue: VueDeLecture,
+    ) -> (Vec<(NodeId, EdgeId)>, usize) {
+        // Les gardes de `edges_from`.
+        if !self.is_live_on_disk(node) || obrain_common::utils::cancel::is_cancelled() {
+            return (Vec::new(), 0);
+        }
+        let mut lues = 0;
+        let mut relations = Vec::new();
+        self.suivre_les_relations(node, direction, |rec, bout, relation| {
+            lues += 1;
+            if types.retient_le_numero(rec.edge_type, || {
+                self.edge_types.read().name_for(rec.edge_type)
+            }) {
+                relations.push((bout, relation));
+            }
+        });
+        // La marche n'a gardé que des relations vivantes, d'un nœud visible : reste l'autre bout.
+        let relations = match vue {
+            None => self.filtrer_paires_par_extremite(relations),
+            Some(_) if self.visibilite_triviale() => self.garder_les_bouts_vivants(relations),
+            Some((epoque, transaction)) => {
+                let transaction = transaction.map(|t| t.0);
+                relations.retain(|r| self.noeud_visible_pour(r.0, epoque.0, transaction));
+                relations
+            }
+        };
+        (relations, lues)
     }
 
     fn out_degree(&self, node: NodeId) -> usize {
@@ -40687,8 +40787,8 @@ mod tests {
         // ensuite bel et bien VISITÉ. Payé à chaque lecture du sens entrant :
         // 849-905 ms par question de l'engine, contre 85 µs en sortant.
         //
-        // La marche s'arrête maintenant au premier maillon revu. Le préfixe
-        // collecté est alors l'ensemble COMPLET et DISTINCT des arêtes du nœud —
+        // La marche s'arrête maintenant quand elle revient sur ses pas. Ce qu'elle
+        // rend est alors l'ensemble COMPLET et DISTINCT des arêtes du nœud —
         // toute répétition prouve que le cycle a déjà été parcouru — donc les
         // trois arêtes réelles, une fois chacune. C'est ce que l'assertion
         // encode, et c'est aussi ce qui rend vrai l'invariant dont dépend
@@ -40706,6 +40806,66 @@ mod tests {
             "chain acyclic after repair (got {fixed})"
         );
         assert_eq!(s.repair_outgoing_chain(src), 0, "idempotent");
+    }
+
+    /// Une chaîne de `longueur` maillons dont le dernier renvoie au rang `retour` : les deux
+    /// marches rendent chaque relation une fois, dans l'ordre, où que le cycle commence.
+    #[test]
+    fn une_chaine_qui_boucle_rend_chaque_relation_une_fois() {
+        for (longueur, retour) in [
+            (1, 0),
+            (2, 1),
+            (64, 63),
+            (65, 0),
+            (300, 0),
+            (300, 170),
+            (300, 299),
+        ] {
+            let (_td, s) = store();
+            let moyeu = s.create_node(&["N"]);
+            let (mut sortantes, mut entrantes) = (Vec::new(), Vec::new());
+            for _ in 0..longueur {
+                let autre = s.create_node(&["N"]);
+                sortantes.push(s.create_edge(moyeu, autre, "R"));
+                entrantes.push(s.create_edge(autre, moyeu, "R"));
+            }
+            // La dernière créée est en tête.
+            sortantes.reverse();
+            entrantes.reverse();
+            let sans_boucle = [Direction::Outgoing, Direction::Incoming].map(|d| {
+                s.edges_from(moyeu, d)
+                    .into_iter()
+                    .map(|r| r.1)
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(sans_boucle, [sortantes.clone(), entrantes.clone()]);
+
+            for (chaine, sortante) in [(&sortantes, true), (&entrantes, false)] {
+                let queue = chaine[longueur - 1].0;
+                let mut fiche = s.writer.read_edge(queue).unwrap().unwrap();
+                let suivante = if sortante {
+                    &mut fiche.next_from
+                } else {
+                    &mut fiche.next_to
+                };
+                *suivante = SubstrateStore::edge_slot_to_offset(chaine[retour]);
+                s.writer.update_edge(queue, fiche).unwrap();
+            }
+            for (direction, attendu) in [
+                (Direction::Outgoing, &sortantes),
+                (Direction::Incoming, &entrantes),
+            ] {
+                let rendues: Vec<EdgeId> = s
+                    .edges_from(moyeu, direction)
+                    .into_iter()
+                    .map(|r| r.1)
+                    .collect();
+                assert_eq!(
+                    &rendues, attendu,
+                    "{longueur} maillons, retour en {retour}, {direction:?}"
+                );
+            }
+        }
     }
 
     #[test]

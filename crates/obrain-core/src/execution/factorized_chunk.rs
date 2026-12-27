@@ -369,49 +369,27 @@ impl FactorizedChunk {
             return DataChunk::empty();
         }
 
-        // Collect all column types across all levels
-        let mut all_columns: Vec<ValueVector> = Vec::new();
-
-        // For a single level, just flatten each column
-        if self.levels.len() == 1 {
-            let level = &self.levels[0];
-            for col in &level.columns {
-                all_columns.push(col.flatten(None));
-            }
-            return DataChunk::new(all_columns);
-        }
-
-        // Multi-level: need to expand according to multiplicities
-        // Build column data by iterating through logical rows
-        let row_iter = self.logical_row_iter();
-        let total_cols: usize = self.levels.iter().map(|l| l.column_count()).sum();
-
-        // Pre-allocate output columns
-        let mut output_columns: Vec<ValueVector> = Vec::with_capacity(total_cols);
-        for level in &self.levels {
-            for col in &level.columns {
-                output_columns.push(ValueVector::with_capacity(
-                    col.data_type(),
-                    self.logical_row_count,
-                ));
-            }
-        }
-
-        // Iterate through all logical rows
-        for indices in row_iter {
-            let mut col_offset = 0;
-            for (level_idx, level) in self.levels.iter().enumerate() {
-                let level_idx_value = indices.get(level_idx).copied().unwrap_or(0);
-                for (col_idx, col) in level.columns.iter().enumerate() {
-                    if let Some(value) = col.get_physical(level_idx_value) {
-                        output_columns[col_offset + col_idx].push_value(value);
-                    }
+        // Par niveau, la place de chaque ligne. Un niveau de plus répète les lignes d'au-dessus
+        // autant de fois qu'elles y ont d'enfants.
+        let mut places: Vec<Vec<usize>> = vec![(0..self.levels[0].group_count).collect()];
+        for niveau in &self.levels[1..] {
+            let (mut lignes, mut enfants) = (Vec::new(), Vec::new());
+            if let (Some(colonne), Some(parents)) = (niveau.columns.first(), places.last()) {
+                for (ligne, &parent) in parents.iter().enumerate() {
+                    let (debut, fin) = colonne.range_for_parent(parent);
+                    enfants.extend(debut..fin);
+                    lignes.resize(enfants.len(), ligne);
                 }
-                col_offset += level.column_count();
             }
+            for places in &mut places {
+                *places = lignes.iter().map(|&l| places[l]).collect();
+            }
+            places.push(enfants);
         }
-
-        DataChunk::new(output_columns)
+        let colonnes = (self.levels.iter().zip(&places))
+            .flat_map(|(niveau, places)| niveau.columns.iter().map(|c| c.data().prendre(places)))
+            .collect();
+        DataChunk::new(colonnes)
     }
 
     /// Returns an iterator over logical rows without materializing.
@@ -1259,6 +1237,61 @@ mod tests {
         assert_eq!(flattened.row_count(), 2);
         assert_eq!(flattened.column(0).unwrap().get_int64(0), Some(1));
         assert_eq!(flattened.column(0).unwrap().get_int64(1), Some(2));
+    }
+
+    /// Trois niveaux, des parents sans enfant à chacun, des NULL et des textes : les mêmes lignes,
+    /// dans le même ordre, que le parcours ligne à ligne.
+    #[test]
+    fn aplatir_rend_les_lignes_du_parcours() {
+        let colonne = |valeurs: Vec<Value>| {
+            let mut colonne = ValueVector::with_type(LogicalType::Any);
+            for valeur in valeurs {
+                colonne.push_value(valeur);
+            }
+            colonne
+        };
+        let relations = |n: u64| {
+            let mut colonne = ValueVector::with_type(LogicalType::Edge);
+            for i in 0..n {
+                colonne.push_edge_id(obrain_common::types::EdgeId::new(i));
+            }
+            colonne
+        };
+        let texte = |i: i64| Value::from(format!("t{i}").as_str());
+        let mut chunk = FactorizedChunk::with_flat_level(
+            vec![colonne((0..4).map(Value::Int64).collect())],
+            vec!["a".into()],
+        );
+        let milieu = (0..5).map(|i| if i == 2 { Value::Null } else { texte(i) });
+        chunk.add_level(
+            vec![relations(5), colonne(milieu.collect())],
+            vec!["r".into(), "b".into()],
+            &[0, 2, 2, 4, 5],
+        );
+        chunk.add_level(vec![relations(6)], vec!["s".into()], &[0, 1, 1, 4, 4, 6]);
+
+        let plat = chunk.flatten();
+        let attendu: Vec<Vec<Option<Value>>> = (chunk.logical_row_iter())
+            .map(|places| {
+                (chunk.levels.iter().zip(places))
+                    .flat_map(|(n, place)| n.columns.iter().map(move |c| c.get_physical(place)))
+                    .collect()
+            })
+            .collect();
+        let obtenu: Vec<Vec<Option<Value>>> = (0..plat.row_count())
+            .map(|l| {
+                (0..4)
+                    .map(|c| plat.column(c).unwrap().get_value(l))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(obtenu, attendu);
+        assert_eq!(obtenu.len(), 6);
+        assert_eq!(obtenu[1][2], Some(Value::Null));
+        assert_eq!(
+            plat.column(1).unwrap().get_edge_id(5),
+            chunk.levels[1].columns[0].data().get_edge_id(4)
+        );
     }
 
     #[test]

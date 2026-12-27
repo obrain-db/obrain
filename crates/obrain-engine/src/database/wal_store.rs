@@ -10,7 +10,7 @@ use obrain_adapters::storage::wal::{LpgWal, WalRecord};
 use obrain_common::types::{EdgeId, EpochId, NodeId, PropertyKey, TransactionId, Value};
 use obrain_common::utils::hash::FxHashMap;
 use obrain_core::graph::lpg::{CompareOp, Edge, Node};
-use obrain_core::graph::traits::PredicatTexte;
+use obrain_core::graph::traits::{PredicatTexte, TypesDemandes, VueDeLecture};
 use obrain_core::graph::{Direction, GraphStore, GraphStoreMut};
 use obrain_core::statistics::Statistics;
 
@@ -280,6 +280,16 @@ impl GraphStore for WalGraphStore {
 
     fn edges_from(&self, node: NodeId, direction: Direction) -> Vec<(NodeId, EdgeId)> {
         GraphStore::edges_from(self.inner.as_ref(), node, direction)
+    }
+
+    fn relations_retenues(
+        &self,
+        node: NodeId,
+        direction: Direction,
+        types: &TypesDemandes,
+        vue: VueDeLecture,
+    ) -> (Vec<(NodeId, EdgeId)>, usize) {
+        self.inner.relations_retenues(node, direction, types, vue)
     }
 
     fn out_degree(&self, node: NodeId) -> usize {

@@ -14,6 +14,7 @@ use super::{Operator, OperatorError, OperatorResult};
 use crate::execution::chunk::DataChunkBuilder;
 use crate::graph::Direction;
 use crate::graph::GraphStore;
+use crate::graph::traits::TypesDemandes;
 use hashbrown::hash_map::Entry;
 use obrain_common::types::{EdgeId, EpochId, LogicalType, NodeId, TransactionId, Value};
 use obrain_common::utils::cancel::Vigie;
@@ -36,7 +37,7 @@ pub struct ShortestPathOperator {
     /// Column index of the target node.
     target_column: usize,
     /// Edge type filter (empty means all types).
-    edge_types: Vec<String>,
+    edge_types: TypesDemandes,
     /// Direction of edge traversal.
     direction: Direction,
     /// Whether to keep every path of a kept length (vs. just enough of them).
@@ -193,7 +194,7 @@ impl ShortestPathOperator {
             input,
             source_column,
             target_column,
-            edge_types,
+            edge_types: TypesDemandes::new(edge_types),
             direction,
             all_paths: false,
             combien: 1,
