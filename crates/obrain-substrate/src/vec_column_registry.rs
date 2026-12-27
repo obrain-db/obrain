@@ -237,19 +237,93 @@ impl VecColumnRegistry {
 
     /// Toutes les colonnes que le répertoire porte, telles qu'elles y sont.
     pub(crate) fn reprendre(&self, sub: &SubstrateFile, noms: &[String]) -> SubstrateResult<()> {
-        for fichier in std::fs::read_dir(sub.path())? {
-            let nom = fichier?.file_name();
-            let spec = nom.to_str().and_then(VecColSpec::parse_filename);
-            if let Some(spec) = spec
-                && let Some(cle) = noms
-                    .get(usize::from(spec.prop_key_id))
-                    .filter(|n| !n.is_empty())
-                && let Some(c) = self.colonne(sub, &PropertyKey::new(cle.as_str()), spec)?
-            {
+        for (spec, cle) in self.du_repertoire(sub, noms)? {
+            if let Some(c) = self.colonne(sub, &cle, spec)? {
                 c.write().reprendre()?;
             }
         }
         Ok(())
+    }
+
+    /// Les colonnes du répertoire que `voulue` retient, jusqu'où leur fichier porte quelque
+    /// chose : un lot y écrit sans trame par valeur, et leur en-tête attendait un checkpoint
+    /// (obrain#714).
+    pub(crate) fn retrouver(
+        &self,
+        sub: &SubstrateFile,
+        noms: &[String],
+        voulue: impl Fn(&VecColSpec) -> bool,
+        borne: impl Fn(EntityKind) -> u32,
+    ) -> SubstrateResult<()> {
+        let toutes = self.du_repertoire(sub, noms)?;
+        for (spec, cle) in &toutes {
+            // Deux dimensions pour une clé que ce store ne connaît pas : rien ne dit laquelle vaut.
+            let seule = || {
+                let autre = |(s, _): &&(VecColSpec, PropertyKey)| {
+                    (s.entity_kind, s.prop_key_id) == (spec.entity_kind, spec.prop_key_id)
+                };
+                toutes.iter().filter(autre).count() == 1
+            };
+            if voulue(spec)
+                && (self.spec_for(cle, spec.entity_kind).is_some() || seule())
+                && let Some(c) = self.colonne(sub, cle, *spec)?
+            {
+                c.write().retrouver(borne(spec.entity_kind));
+            }
+        }
+        Ok(())
+    }
+
+    /// Celles que le répertoire porte et que ce store ne connaît pas, leur clé n'ayant ici
+    /// aucune colonne.
+    pub(crate) fn inconnues(
+        &self,
+        sub: &SubstrateFile,
+        noms: &[String],
+    ) -> SubstrateResult<Vec<(VecColSpec, PropertyKey)>> {
+        let mut l = self.du_repertoire(sub, noms)?;
+        l.retain(|(spec, cle)| self.spec_for(cle, spec.entity_kind).is_none());
+        Ok(l)
+    }
+
+    /// Celles-là, et celles dont le fichier porte plus que ce que ce store en lit.
+    pub(crate) fn incompletes(
+        &self,
+        sub: &SubstrateFile,
+        noms: &[String],
+        borne: impl Fn(EntityKind) -> u32,
+    ) -> SubstrateResult<Vec<(VecColSpec, PropertyKey)>> {
+        let mut l = self.du_repertoire(sub, noms)?;
+        l.retain(|(spec, cle)| match self.spec_for(cle, spec.entity_kind) {
+            None => true,
+            Some(connue) => {
+                connue == *spec
+                    && (self.writers.get(spec).map(|w| w.clone())).is_some_and(|w| {
+                        let w = w.read();
+                        w.portes(borne(spec.entity_kind)) > w.n_slots()
+                    })
+            }
+        });
+        Ok(l)
+    }
+
+    /// Chaque colonne du répertoire dont la clé a un nom.
+    fn du_repertoire(
+        &self,
+        sub: &SubstrateFile,
+        noms: &[String],
+    ) -> SubstrateResult<Vec<(VecColSpec, PropertyKey)>> {
+        let mut l = Vec::new();
+        for fichier in std::fs::read_dir(sub.path())? {
+            let nom = fichier?.file_name();
+            if let Some(spec) = nom.to_str().and_then(VecColSpec::parse_filename)
+                && let Some(cle) =
+                    (noms.get(usize::from(spec.prop_key_id))).filter(|n| !n.is_empty())
+            {
+                l.push((spec, PropertyKey::new(cle.as_str())));
+            }
+        }
+        Ok(l)
     }
 
     /// Look up the spec for a (key, entity_kind) pair, if any. This

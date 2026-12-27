@@ -6,6 +6,25 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Un import en lot tué garde ses vecteurs et ses textes longs (#714)
+
+- **Corrigé** : `bulk_import_node_props` écrit vecteurs et valeurs de plus de 256 octets
+  directement dans leurs colonnes, que la base ne déclarait qu'au checkpoint suivant. Le processus
+  tué avant, les fichiers étaient pleins et toutes ces valeurs se lisaient absentes ; les
+  ouvertures suivantes n'en disaient rien. La reprise relit maintenant dans chaque colonne écrite
+  tout ce que son fichier porte.
+- **Ajouté** : pour une base déjà dans cet état, `SubstrateStore::colonnes_incompletes` et
+  `completer_les_colonnes`, et l'exemple `completer_colonnes BASE [--ecrire]`
+  (`docs/MIGRATION.md`). Une ouverture qui trouve une telle colonne l'écrit dans le journal
+  d'événements.
+
+### Un processus en retard ne retire plus les colonnes de ses pairs (#715)
+
+- **Corrigé** : en écriture partagée, le processus qui publiait le dictionnaire n'y déclarait que
+  les colonnes de vecteurs et de textes longs qu'il connaissait. Celles qu'un pair venait de créer
+  en sortaient, et tout ce qu'elles portaient se lisait absent à la réouverture. Les colonnes déjà
+  déclarées le restent.
+
 ### Une recherche par index ne montre que le validé (#712)
 
 - **Corrigé** : `CALL obrain.hybrid_search`, `CALL db.index.vector.queryNodes`,

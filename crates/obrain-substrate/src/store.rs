@@ -10891,6 +10891,9 @@ impl SubstrateStore {
         // (obrain#120) Trames `VecColumnSet` rejouées — même règle que les
         // blobs (`rejouer_blobs`).
         let mut vecteurs_rejoues = 0u64;
+        // Les clés dont une colonne a été écrite : un lot n'y laisse qu'une trame, pour la
+        // première de ses valeurs.
+        let mut colonnes_ecrites: FxHashSet<(EntityKind, u16)> = FxHashSet::default();
         // RELEVE DES COMPTEURS (2026-07-25, 2e verrou trouve par la preuve
         // kill -9 en production) : next_node_id / next_edge_id vivent dans
         // le dict, persiste au flush SEULEMENT. Apres un kill, la session
@@ -11023,6 +11026,9 @@ impl SubstrateStore {
                         };
                         self.rejouer_blob(ek, slot, key, tagged);
                         blobs_rejoues += 1;
+                        if let Some(id) = self.prop_keys.read().lookup(key) {
+                            colonnes_ecrites.insert((ek, id));
+                        }
                     }
                 }
                 WalPayload::BlobColumnClear {
@@ -11061,6 +11067,15 @@ impl SubstrateStore {
                         };
                         self.rejouer_vecteur(ek, slot, key, vector);
                         vecteurs_rejoues += 1;
+                    }
+                }
+                WalPayload::VecColumnWrite {
+                    entity_kind,
+                    key_id,
+                    ..
+                } => {
+                    if dans_fenetre && let Some(ek) = EntityKind::from_u8(entity_kind) {
+                        colonnes_ecrites.insert((ek, key_id));
                     }
                 }
                 WalPayload::NodeInsert { node_id, .. }
@@ -11129,6 +11144,12 @@ impl SubstrateStore {
         if max_edge_id > 0 {
             self.next_edge_id
                 .fetch_max(max_edge_id + 1, Ordering::AcqRel);
+        }
+        if !colonnes_ecrites.is_empty()
+            && let Err(e) =
+                self.retrouver_les_colonnes(|genre, cle| colonnes_ecrites.contains(&(genre, cle)))
+        {
+            tracing::warn!(erreur = %e, "colonnes écrites par un lot non reprises");
         }
         if set + removed + edge_set + blobs_rejoues + vecteurs_rejoues > 0 || skipped_bytes > 0 {
             tracing::info!(
@@ -12760,6 +12781,11 @@ impl SubstrateStore {
         // sienne : ses noms neufs ne sont ni dans l'un ni dans l'autre, mais dans la table.
         if ecriture_partagee {
             store.apprendre_tous_les_noms();
+        }
+
+        // En écriture partagée, la colonne peut être celle qu'un pair vient de créer.
+        if !ecriture_partagee {
+            store.signaler_les_colonnes_inconnues();
         }
 
         // Aretes inter-bases (V1) : snapshot sidecar puis fenetre WAL,
@@ -14490,6 +14516,21 @@ impl SubstrateStore {
                     fusionner_noms("edge_types", &disque.edge_types, &snapshot.edge_types, &pt)?;
                 snapshot.prop_keys =
                     fusionner_noms("prop_keys", &disque.prop_keys, &snapshot.prop_keys, &pc)?;
+                // Les colonnes qu'un pair a créées, et dont ce processus n'a pas encore lu les
+                // trames : sans leur déclaration, tout ce qu'elles portent se lirait absent.
+                for c in &disque.vec_columns {
+                    let de_la_cle = |l: &crate::vec_column::VecColSpec| {
+                        (l.entity_kind, l.prop_key_id) == (c.entity_kind, c.prop_key_id)
+                    };
+                    if !snapshot.vec_columns.iter().any(de_la_cle) {
+                        snapshot.vec_columns.push(*c);
+                    }
+                }
+                for c in &disque.blob_columns {
+                    if !snapshot.blob_columns.contains(c) {
+                        snapshot.blob_columns.push(*c);
+                    }
+                }
             }
 
             // (iv) Le résultat fusionné == notre tmp pré-fsyncé ? `rename` direct
@@ -22767,6 +22808,151 @@ impl SubstrateStore {
         {
             tracing::warn!(erreur = %e, "colonnes d'un autre processus non reprises");
         }
+    }
+
+    /// Les colonnes de ces clés, jusqu'où leur fichier porte quelque chose (obrain#714).
+    fn retrouver_les_colonnes(
+        &self,
+        voulue: impl Fn(EntityKind, u16) -> bool,
+    ) -> SubstrateResult<()> {
+        let noms = self.prop_keys.read().names();
+        let sub = self.substrate.lock();
+        (self.blob_columns).retrouver(&sub, &noms, |s| voulue(s.entity_kind, s.prop_key_id))?;
+        self.vec_columns.retrouver(
+            &sub,
+            &noms,
+            |s| voulue(s.entity_kind, s.prop_key_id),
+            |genre| self.emplacements(genre),
+        )
+    }
+
+    /// Combien d'emplacements ont été donnés à des nœuds, ou à des relations.
+    fn emplacements(&self, genre: EntityKind) -> u32 {
+        match genre {
+            EntityKind::Node => self.slot_high_water(),
+            EntityKind::Edge => u32::try_from(self.edge_slot_high_water()).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// Le répertoire porte des colonnes que la base ne déclare pas : le dire.
+    fn signaler_les_colonnes_inconnues(&self) {
+        let noms = self.prop_keys.read().names();
+        let sub = self.substrate.lock();
+        let (Ok(vecteurs), Ok(blobs)) = (
+            self.vec_columns.inconnues(&sub, &noms),
+            self.blob_columns.inconnues(&sub, &noms),
+        ) else {
+            return;
+        };
+        let cles: Vec<&str> = (vecteurs.iter().map(|(_, cle)| cle.as_str()))
+            .chain(blobs.iter().map(|(_, cle)| cle.as_str()))
+            .collect();
+        if !cles.is_empty() {
+            tracing::warn!(
+                ?cles,
+                "des colonnes de ce répertoire ne sont pas déclarées : leurs valeurs se lisent \
+                 absentes (SubstrateStore::completer_les_colonnes les rend)"
+            );
+        }
+    }
+
+    /// Les colonnes de vecteurs et de valeurs longues dont le répertoire porte plus que ce que la
+    /// base en lit : leur fichier et leur clé. Un import coupé avant son checkpoint les laissait
+    /// ainsi avant obrain#714 : leurs valeurs sont là, et se lisent absentes.
+    ///
+    /// # Errors
+    ///
+    /// Le répertoire ne se lit pas.
+    pub fn colonnes_incompletes(&self) -> SubstrateResult<Vec<(String, String)>> {
+        let incompletes = self.incompletes()?;
+        Ok(incompletes.into_iter().map(|(_, noms)| noms).collect())
+    }
+
+    /// [`Self::colonnes_incompletes`], chacune avec sa nature et le numéro de sa clé.
+    #[allow(clippy::type_complexity)]
+    fn incompletes(&self) -> SubstrateResult<Vec<((EntityKind, u16), (String, String))>> {
+        let noms = self.prop_keys.read().names();
+        let sub = self.substrate.lock();
+        if sub.is_memory() {
+            return Ok(Vec::new());
+        }
+        let vecteurs = (self.vec_columns).incompletes(&sub, &noms, |g| self.emplacements(g))?;
+        let blobs = self.blob_columns.incompletes(&sub, &noms)?;
+        let mut l: Vec<_> = (vecteurs.iter())
+            .map(|(s, cle)| {
+                (
+                    (s.entity_kind, s.prop_key_id),
+                    (s.filename(), cle.to_string()),
+                )
+            })
+            .chain((blobs.iter()).map(|(s, cle)| {
+                (
+                    (s.entity_kind, s.prop_key_id),
+                    (s.idx_filename(), cle.to_string()),
+                )
+            }))
+            .collect();
+        l.sort_by(|(_, a), (_, b)| a.cmp(b));
+        Ok(l)
+    }
+
+    /// Rend lisible tout ce que portent les [`Self::colonnes_incompletes`], et nomme celles qui le
+    /// sont devenues. Une propriété retirée d'un nœud pendant que sa colonne était inconnue y
+    /// reprend sa valeur.
+    ///
+    /// Restent inconnues deux colonnes de vecteurs d'une même clé, de dimensions différentes :
+    /// rien ne dit laquelle vaut. Et toute colonne inconnue, si les nœuds ont été renumérotés
+    /// depuis la création de la base : elle n'a pas suivi, et donnerait à un nœud la valeur d'un
+    /// autre.
+    ///
+    /// # Errors
+    ///
+    /// Base en lecture seule ou en écriture partagée.
+    pub fn completer_les_colonnes(&self) -> SubstrateResult<Vec<(String, String)>> {
+        self.exiger_ecriture("compléter une colonne")?;
+        let avant = self.incompletes()?;
+        if avant.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.ecriture_partagee {
+            return Err(SubstrateError::Internal(
+                "compléter une colonne demande une ouverture exclusive".into(),
+            ));
+        }
+        let exclues: FxHashSet<(EntityKind, u16)> = {
+            let noms = self.prop_keys.read().names();
+            let sub = self.substrate.lock();
+            if crate::slot_remap::current_remap_epoch(&sub)? == 0 {
+                FxHashSet::default()
+            } else {
+                let vecteurs = self.vec_columns.inconnues(&sub, &noms)?;
+                let blobs = self.blob_columns.inconnues(&sub, &noms)?;
+                (vecteurs.iter().map(|(s, _)| (s.entity_kind, s.prop_key_id)))
+                    .chain(blobs.iter().map(|(s, _)| (s.entity_kind, s.prop_key_id)))
+                    .collect()
+            }
+        };
+        let retenues: FxHashSet<(EntityKind, u16)> = (avant.iter())
+            .map(|(id, _)| *id)
+            .filter(|id| !exclues.contains(id))
+            .collect();
+        // Un index persisté se croit à jour tant que le journal n'a pas avancé, un index chargé
+        // tant que ce compte n'a pas bougé.
+        (self.ecritures_vectorielles_noeuds).fetch_add(1, Ordering::AcqRel);
+        for (genre, key_id) in &retenues {
+            (self.writer).append_payload(crate::wal::WalPayload::VecColumnWrite {
+                entity_kind: *genre as u8,
+                slot: 0,
+                key_id: *key_id,
+            })?;
+        }
+        self.retrouver_les_colonnes(|genre, cle| retenues.contains(&(genre, cle)))?;
+        self.flush()?;
+        let restent = self.colonnes_incompletes()?;
+        Ok((avant.into_iter())
+            .map(|(_, noms)| noms)
+            .filter(|c| !restent.contains(c))
+            .collect())
     }
 
     /// Interior helper: route an oversized `Value::String` or
