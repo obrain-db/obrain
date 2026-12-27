@@ -6,6 +6,16 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Un index vectoriel suit toutes les écritures (#697)
+
+- **Corrigé, résultats faux** : `SET n:Doc` et `REMOVE n:Doc` n'atteignaient pas un index vectoriel
+  de `:Doc`. L'annulation d'une transaction non plus : un nœud supprimé puis rendu ne se trouvait
+  plus par `vector_search`.
+- **Corrigé, résultats faux** : ce qui s'écrivait pendant la construction d'un index vectoriel
+  était perdu. Une écriture n'attend pas la fin de la construction.
+- **Performance** : `set_node_property` d'un vecteur indexé l'insérait deux fois. Sur des vecteurs
+  de 384, une écriture passe de 360 à 180 µs.
+
 ### Un vecteur se remplace, se retire et s'annule comme une autre valeur (#696)
 
 - **Corrigé, perte de données** : un vecteur d'une autre dimension que le premier de sa propriété

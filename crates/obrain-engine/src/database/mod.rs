@@ -20,6 +20,8 @@ mod creation;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use creation::ErreurCreationBase;
 pub(crate) mod cle_index;
+#[cfg(any(feature = "text-index", feature = "vector-index"))]
+mod constructions;
 mod crud;
 #[cfg(feature = "embed")]
 mod embed;
@@ -259,6 +261,9 @@ pub struct ObrainDB {
             std::collections::HashMap<String, (usize, Arc<obrain_substrate::SubstrateTieredIndex>)>,
         >,
     >,
+    /// Ceux qui se bâtissent, et ce qui s'écrit pendant ce temps.
+    #[cfg(feature = "vector-index")]
+    constructions_vectorielles: Arc<constructions::Constructions>,
     /// (O-VEC C3) Index vectoriels CHARGÉS depuis leurs zones nommées sans
     /// reconstruction, depuis l'ouverture.
     pub(super) index_vectoriel_charges: std::sync::atomic::AtomicUsize,
@@ -359,7 +364,7 @@ pub struct ObrainDB {
     pub(super) substrate_text_indexes: Arc<text_index_vivant::RegistreTexte>,
     /// Ceux qui se bâtissent, et ce qui s'écrit pendant ce temps.
     #[cfg(feature = "text-index")]
-    constructions_texte: Arc<text_index_vivant::ConstructionsTexte>,
+    constructions_texte: Arc<constructions::Constructions>,
     /// Index SPATIAUX déclarés : `label:propriété` → index en mémoire.
     ///
     /// Un verrou par index (et non un registre verrouillé en bloc) : une
@@ -1761,6 +1766,8 @@ impl ObrainDB {
             substrate_vector_indexes: Arc::new(parking_lot::RwLock::new(
                 std::collections::HashMap::new(),
             )),
+            #[cfg(feature = "vector-index")]
+            constructions_vectorielles: Arc::default(),
             index_texte_charges: std::sync::atomic::AtomicUsize::new(0),
             index_texte_persistes: std::sync::atomic::AtomicUsize::new(0),
             index_vectoriel_charges: std::sync::atomic::AtomicUsize::new(0),
@@ -1827,6 +1834,7 @@ impl ObrainDB {
         store.add_mutation_observer(Arc::new(
             crate::database::vector_index_persist::ObservateurIndexVectoriel {
                 registre: Arc::clone(&self.substrate_vector_indexes),
+                constructions: Arc::clone(&self.constructions_vectorielles),
                 compteur: Arc::clone(&self.ecritures_vectorielles_vues),
                 store: Arc::downgrade(store),
             },
@@ -1926,6 +1934,8 @@ impl ObrainDB {
             substrate_vector_indexes: Arc::new(parking_lot::RwLock::new(
                 std::collections::HashMap::new(),
             )),
+            #[cfg(feature = "vector-index")]
+            constructions_vectorielles: Arc::default(),
             index_texte_charges: std::sync::atomic::AtomicUsize::new(0),
             index_texte_persistes: std::sync::atomic::AtomicUsize::new(0),
             index_vectoriel_charges: std::sync::atomic::AtomicUsize::new(0),

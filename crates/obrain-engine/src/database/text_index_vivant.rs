@@ -4,87 +4,55 @@
 //! et l'ancien texte d'un nœud restait trouvable. L'observateur est prévenu par le store, à ses
 //! points uniques d'écriture, comme ceux des index vectoriels et spatiaux.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
 use obrain_common::types::{EdgeId, NodeId, PropertyKey, Value};
 use obrain_core::graph::GraphStore;
 use obrain_core::index::text::{BM25Config, InvertedIndex};
 use obrain_substrate::SubstrateStore;
-use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
+use parking_lot::{RwLock, RwLockWriteGuard};
 
 use super::cle_index::{cle_index, lire_cle, porte_sur};
+use super::constructions::Constructions;
 
 pub(super) type IndexTexte = Arc<RwLock<InvertedIndex>>;
 /// Les index texte d'une base, par `étiquette:propriété`.
 pub(super) type RegistreTexte = RwLock<HashMap<String, IndexTexte>>;
 
-/// Les index texte qui se bâtissent.
-///
-/// Bâtir lit toute une étiquette, parfois des minutes : une écriture n'attend pas. Elle laisse
-/// son nœud ici, et l'index le relit avant de se dire prêt. Sans cela, ce qui s'écrivait derrière
-/// le balayage était perdu.
-#[derive(Default)]
-pub(super) struct ConstructionsTexte {
-    /// Une construction à la fois : deux sur le même couple se prendraient leurs nœuds.
-    une_seule: Mutex<()>,
-    /// Les nœuds écrits depuis le début de la construction, par clé d'index.
-    en_attente: Mutex<HashMap<String, HashSet<NodeId>>>,
-}
-
-impl ConstructionsTexte {
-    /// L'index `cle` se bâtit-il ? `id` lui est alors laissé.
-    fn attendre(&self, cle: &str, id: NodeId) -> bool {
-        let mut en_attente = self.en_attente.lock();
-        let noeuds = en_attente.get_mut(cle);
-        noeuds.map(|noeuds| noeuds.insert(id)).is_some()
+/// Bâtit l'index de `:label(propriete)`, l'installe, et passe ce qu'il contient à `publier`. Une
+/// recherche attend qu'il soit prêt. `sauf_si_present` : un autre fil a pu le bâtir pendant qu'on
+/// attendait son tour.
+pub(super) fn batir<R>(
+    constructions: &Constructions,
+    registre: &RegistreTexte,
+    store: &SubstrateStore,
+    (label, propriete): (&str, &str),
+    sauf_si_present: bool,
+    publier: impl FnOnce(&InvertedIndex) -> R,
+) -> Option<R> {
+    let cle = cle_index(label, propriete);
+    let _tour = constructions.tour();
+    if sauf_si_present && registre.read().contains_key(&cle) {
+        return None;
     }
-
-    /// Bâtit l'index de `:label(propriete)`, l'installe, et passe ce qu'il contient à `publier`.
-    /// Une recherche attend qu'il soit prêt. `sauf_si_present` : un autre fil a pu le bâtir
-    /// pendant qu'on attendait son tour.
-    pub(super) fn batir<R>(
-        &self,
-        registre: &RegistreTexte,
-        store: &SubstrateStore,
-        (label, propriete): (&str, &str),
-        sauf_si_present: bool,
-        publier: impl FnOnce(&InvertedIndex) -> R,
-    ) -> Option<R> {
-        let cle = cle_index(label, propriete);
-        let _une_seule = self.une_seule.lock();
-        if sauf_si_present && registre.read().contains_key(&cle) {
-            return None;
-        }
-        let index: IndexTexte = Arc::new(RwLock::new(InvertedIndex::new(BM25Config::default())));
-        let mut garde = index.write();
-        self.en_attente.lock().insert(cle.clone(), HashSet::new());
-        registre.write().insert(cle.clone(), Arc::clone(&index));
-        // Un nœud à la fois : la chaîne est relâchée après insertion. Sur une étiquette de huit
-        // millions de documents, tout charger d'un coup allouerait autant de chaînes.
-        for id in store.nodes_by_label(label) {
+    let index: IndexTexte = Arc::new(RwLock::new(InvertedIndex::new(BM25Config::default())));
+    let mut garde = index.write();
+    let construction = constructions.commencer(&cle);
+    registre.write().insert(cle, Arc::clone(&index));
+    // Un nœud à la fois : la chaîne est relâchée après insertion. Sur une étiquette de huit
+    // millions de documents, tout charger d'un coup allouerait autant de chaînes.
+    for id in store.nodes_by_label(label) {
+        relire(store, &mut garde, id, label, propriete);
+        #[cfg(test)]
+        tests::apres_un_noeud(id);
+    }
+    while let Some(ecrits) = construction.prendre() {
+        for id in ecrits {
             relire(store, &mut garde, id, label, propriete);
-            #[cfg(test)]
-            tests::apres_un_noeud(id);
         }
-        loop {
-            let ecrits = {
-                let mut en_attente = self.en_attente.lock();
-                match en_attente.get_mut(&cle).map(std::mem::take) {
-                    Some(ecrits) if !ecrits.is_empty() => ecrits,
-                    // Plus rien : les écritures suivantes attendent l'index lui-même.
-                    _ => {
-                        en_attente.remove(&cle);
-                        break;
-                    }
-                }
-            };
-            for id in ecrits {
-                relire(store, &mut garde, id, label, propriete);
-            }
-        }
-        Some(publier(&garde))
     }
+    Some(publier(&garde))
 }
 
 /// Met l'entrée de `id` au niveau du store : porte-t-il l'étiquette, et quel texte ?
@@ -113,7 +81,7 @@ fn relire(
 /// `Weak`.
 pub(super) struct ObservateurIndexTexte {
     pub(super) registre: Arc<RegistreTexte>,
-    pub(super) constructions: Arc<ConstructionsTexte>,
+    pub(super) constructions: Arc<Constructions>,
     pub(super) store: Weak<SubstrateStore>,
 }
 
@@ -136,8 +104,9 @@ impl ObservateurIndexTexte {
         let Some(store) = self.store.upgrade() else {
             return;
         };
+        let retenu_par = self.constructions.retenir(id, &concerne);
         for (cle, index) in concernes {
-            if self.constructions.attendre(&cle, id) {
+            if retenu_par.contains(&cle) {
                 continue;
             }
             let Some((label, propriete)) = lire_cle(&cle) else {
@@ -241,7 +210,7 @@ mod tests {
         assert_eq!(trouves("gamma").len(), 1);
         assert_eq!(trouves("delta"), [ailleurs]);
         // Rien n'attend plus : l'écriture suivante atteint l'index elle-même.
-        assert!(db.constructions_texte.en_attente.lock().is_empty());
+        assert!(db.constructions_texte.aucune());
         db.set_node_property(noeuds[4], "t", Value::from("beta"));
         assert_eq!(trouves("beta"), [noeuds[0], noeuds[4]]);
     }
