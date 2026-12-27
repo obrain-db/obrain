@@ -76,6 +76,7 @@ pub mod props_ord_index;
 pub mod props_snapshot;
 pub mod props_trigram_index;
 pub mod props_zone;
+pub mod publication;
 pub mod record;
 pub mod registres_partages;
 pub mod repair_props;

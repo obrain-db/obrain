@@ -6,6 +6,18 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Deux ouvertures d'une base publient sans se gêner (#709)
+
+- **Corrigé** : les fichiers réécrits en entier (index de propriétés, catalogues, index texte)
+  passaient par un temporaire dont le nom ne distinguait pas deux ouvertures. L'une tronquait le
+  fichier que l'autre venait de projeter, et le processus mourait en `SIGBUS`. Chaque écriture a
+  maintenant le sien ; ceux d'un processus tué partent à l'ouverture suivante.
+- **Corrigé** : deux `CREATE INDEX`, `CREATE PROCEDURE` ou `CREATE CONSTRAINT` simultanés
+  pouvaient se perdre l'un l'autre. Une déclaration se lit et se réécrit sous un verrou, d'un
+  processus à l'autre aussi. Un catalogue illisible n'est plus réécrit.
+- **Corrigé** : une fermeture ou un checkpoint échouait en `UnexpectedEof` quand un autre
+  processus tronquait le WAL au même instant.
+
 ### Une base écrite à une page par nœud se retasse (#181)
 
 - **Ajouté** : `obrain_substrate::retassage::retasser`, et l'exemple `retasser SOURCE DESTINATION`.

@@ -135,10 +135,7 @@ impl super::ObrainDB {
         self.journal_sur_le_disque();
         let ContenuTexte { identite, postings } = contenu;
         let (offset, noeuds) = etat.empreinte;
-        // À ce processus : en écriture partagée, un autre peut persister le même index.
-        let temporaire = chemin.with_extension(format!("tmp{}", std::process::id()));
-        let ecrire = move |temporaire: &std::path::Path| -> std::io::Result<()> {
-            let fichier = std::fs::File::create(temporaire)?;
+        let ecrire = move |fichier: &mut std::fs::File| -> std::io::Result<()> {
             let mut w = BufWriter::new(fichier);
             w.write_all(MAGIC)?;
             w.write_all(&offset.to_le_bytes())?;
@@ -161,11 +158,9 @@ impl super::ObrainDB {
                     w.write_all(&doc_len.to_le_bytes())?;
                 }
             }
-            w.flush()?;
-            w.get_ref().sync_all()?;
-            Ok(())
+            w.flush()
         };
-        if let Err(e) = ecrire(&temporaire).and_then(|()| std::fs::rename(&temporaire, &chemin)) {
+        if let Err(e) = obrain_substrate::publication::publier(&chemin, ecrire) {
             tracing::warn!(
                 erreur = %e, label, property,
                 "index texte NON persiste — il sera reconstruit a la prochaine ouverture"

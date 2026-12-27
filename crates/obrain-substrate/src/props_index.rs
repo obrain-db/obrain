@@ -124,8 +124,10 @@
 use crate::error::{SubstrateError, SubstrateResult};
 use crate::file::{SubstrateFile, ZoneFile};
 use crate::page::PAGE_SIZE;
+use crate::publication::Temporaire;
 use bytemuck::{Pod, Zeroable};
 use obrain_common::types::{OrderableValue, Value};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Nom canonique du fichier d'index ordonné.
@@ -1005,25 +1007,16 @@ impl PropsIndexZone {
         racine[8..12].copy_from_slice(&crc.to_le_bytes());
 
         // ── ÉCRITURE ATOMIQUE ──
-        // Nom temporaire dérivé du PID : deux processus qui fusionneraient la
-        // même base ne s'écraseraient pas mutuellement en cours d'écriture.
-        // (Le `rename` final reste le point de sérialisation.)
-        let tmp = self
-            .chemin
-            .with_extension(format!("tmp.{}", crate::wal_io::pid_portable()));
-        {
-            use std::io::Write as _;
-            let mut f = std::fs::File::create(&tmp)?;
+        // Deux ouvertures qui fusionnent la même base ont chacune leur temporaire ; le
+        // `rename` final reste le point de sérialisation.
+        let neuf = Temporaire::ecrire(&self.chemin, |f| {
             f.write_all(&racine)?;
-            for p in &pages {
-                f.write_all(p)?;
-            }
-            f.sync_all()?; // les octets AVANT le rename : c'est l'ordre qui rend l'échange sûr.
-        }
+            pages.iter().try_for_each(|p| f.write_all(p))
+        })?;
         // La zone doit être relâchée avant que le `rename` ne remplace le
         // fichier sous sa projection.
         self.zone = None;
-        std::fs::rename(&tmp, &self.chemin)?;
+        neuf.publier(&self.chemin)?;
         if let Some(rep) = self.chemin.parent()
             && let Ok(d) = std::fs::File::open(rep)
         {

@@ -142,14 +142,8 @@ impl Projection {
     /// (fichier temporaire, `fsync`, `rename`).
     pub fn ecrire(&self, dir: &Path, label: &str, propriete: &str) -> SubstrateResult<()> {
         let chemin = dir.join(Self::nom_fichier(label, propriete));
-        let temporaire = chemin.with_extension("vecproj.tmp");
         let octets = self.en_octets();
-        {
-            let mut f = std::fs::File::create(&temporaire)?;
-            f.write_all(&octets)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&temporaire, &chemin)?;
+        crate::publication::publier(&chemin, |f| f.write_all(&octets))?;
         Ok(())
     }
 
@@ -801,10 +795,9 @@ mod tests {
         let p = Projection::Apprise(ProjectionApprise::ajuster(&ech, D, 5).unwrap());
         p.ecrire(&dir, "Doc", "emb").unwrap();
         assert!(super::chemin(&dir, "Doc", "emb").is_file());
-        assert!(
-            !super::chemin(&dir, "Doc", "emb")
-                .with_extension("vecproj.tmp")
-                .exists(),
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
             "le temporaire est renommé"
         );
         assert_eq!(Projection::lire(&dir, "Doc", "emb").unwrap(), Some(p));

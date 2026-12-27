@@ -59,6 +59,8 @@
 use crate::error::{SubstrateError, SubstrateResult};
 use crate::file::{SubstrateFile, ZoneFile};
 use crate::page::PAGE_SIZE;
+use crate::publication::Temporaire;
+use std::io::Write as _;
 
 /// Octets d'une entrée de série — DÉRIVÉ du type partagé
 /// [`EntreeIndex`], jamais écrit en dur : la largeur de la clé d'ordre
@@ -405,20 +407,12 @@ impl PropsOrdIndexZone {
         let crc = crc32fast::hash(&racine);
         racine[8..12].copy_from_slice(&crc.to_le_bytes());
 
-        let tmp = self
-            .chemin
-            .with_extension(format!("tmp.{}", crate::wal_io::pid_portable()));
-        {
-            use std::io::Write as _;
-            let mut f = std::fs::File::create(&tmp)?;
+        let neuf = Temporaire::ecrire(&self.chemin, |f| {
             f.write_all(&racine)?;
-            for p in &pages {
-                f.write_all(p)?;
-            }
-            f.sync_all()?;
-        }
+            pages.iter().try_for_each(|p| f.write_all(p))
+        })?;
         self.zone = None;
-        std::fs::rename(&tmp, &self.chemin)?;
+        neuf.publier(&self.chemin)?;
         if let Some(rep) = self.chemin.parent()
             && let Ok(d) = std::fs::File::open(rep)
         {
