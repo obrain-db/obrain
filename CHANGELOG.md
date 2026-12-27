@@ -6,6 +6,18 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Un index que l'usage réclame se bâtit à côté (#703)
+
+- **Performance** : la requête qui avait assez relu pour qu'un index vaille son prix le
+  bâtissait elle-même. Sur une base de 3,9 millions de nœuds elle attendait 20 s, une fois par
+  propriété. Un fil le bâtit maintenant à côté, à partir de 50 000 nœuds ; les requêtes balaient
+  jusqu'à ce qu'il soit prêt. `close` arrête la construction en cours.
+
+### `apoc.coll.toSet` et `apoc.coll.sort` (#704)
+
+- **Ajouté** : les éléments distincts d'une liste, et une liste triée comme `ORDER BY`. Project
+  Orchestrator les emploie, et recevait « fonction inconnue ».
+
 ### Une lecture ne relit pas un nœud qui revient (#189)
 
 - **Performance** : une requête qui n'écrit pas garde, d'une ligne à l'autre, les propriétés et
