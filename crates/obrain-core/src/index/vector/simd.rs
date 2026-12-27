@@ -112,10 +112,19 @@ pub fn compute_distance_simd(a: &[f32], b: &[f32], metric: DistanceMetric) -> f3
     }
 }
 
+/// Ce que les deux vecteurs ont en commun. Les versions `unsafe` lisent `b` sur la longueur de
+/// `a` : plus court, elles liraient au-delà.
+#[inline]
+fn communes<'a>(a: &'a [f32], b: &'a [f32]) -> (&'a [f32], &'a [f32]) {
+    let n = a.len().min(b.len());
+    (&a[..n], &b[..n])
+}
+
 /// SIMD-accelerated dot product.
 #[inline]
 #[allow(unreachable_code)]
 pub fn dot_product_simd(a: &[f32], b: &[f32]) -> f32 {
+    let (a, b) = communes(a, b);
     #[cfg(target_arch = "x86_64")]
     {
         if has_avx2() {
@@ -142,6 +151,7 @@ pub fn dot_product_simd(a: &[f32], b: &[f32]) -> f32 {
 #[inline]
 #[allow(unreachable_code)]
 pub fn euclidean_distance_squared_simd(a: &[f32], b: &[f32]) -> f32 {
+    let (a, b) = communes(a, b);
     #[cfg(target_arch = "x86_64")]
     {
         if has_avx2() {
@@ -173,6 +183,7 @@ pub fn euclidean_distance_simd(a: &[f32], b: &[f32]) -> f32 {
 #[inline]
 #[allow(unreachable_code)]
 pub fn cosine_distance_simd(a: &[f32], b: &[f32]) -> f32 {
+    let (a, b) = communes(a, b);
     #[cfg(target_arch = "x86_64")]
     {
         if has_avx2() {
@@ -198,6 +209,7 @@ pub fn cosine_distance_simd(a: &[f32], b: &[f32]) -> f32 {
 #[inline]
 #[allow(unreachable_code)]
 pub fn manhattan_distance_simd(a: &[f32], b: &[f32]) -> f32 {
+    let (a, b) = communes(a, b);
     #[cfg(target_arch = "x86_64")]
     {
         if has_avx2() {
@@ -826,6 +838,17 @@ mod tests {
             approx_eq(simd_dot, scalar_dot),
             "Odd dims: SIMD={simd_dot}, Scalar={scalar_dot}"
         );
+    }
+
+    #[test]
+    fn des_longueurs_differentes_se_comparent_sur_leur_partie_commune() {
+        let (long, court) = (vec![2.0f32; 40], vec![1.0f32; 9]);
+        for (a, b) in [(&long, &court), (&court, &long)] {
+            assert_eq!(dot_product_simd(a, b), 18.0);
+            assert_eq!(euclidean_distance_squared_simd(a, b), 9.0);
+            assert_eq!(manhattan_distance_simd(a, b), 9.0);
+            assert!(cosine_distance_simd(a, b).abs() < EPSILON);
+        }
     }
 
     #[test]

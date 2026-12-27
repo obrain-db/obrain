@@ -36,11 +36,10 @@
 //!
 //! The cascade is fully deterministic: stable top-K (ties broken by
 //! ascending node-offset). Parallel splits do not introduce any
-//! non-determinism because the per-shard top-K results are merged in
-//! a deterministic `(distance, node-offset)` order.
+//! non-determinism: they only fill distances and count them.
 
 use crate::popcount::{t0_hamming, t1_hamming, xor_popcount_t0_scalar, xor_popcount_t1_scalar};
-use crate::tiers::{Tier0, Tier1, Tier2, tier2_cosine};
+use crate::tiers::{RequeteL2, Tier0, Tier1, Tier2};
 
 use rayon::prelude::*;
 
@@ -127,35 +126,25 @@ pub fn scan_tiered(
     let k1 = config.k1.min(k0).max(k);
 
     // ── Stage L0 ─────────────────────────────────────────────────────
-    let l0_top = if n >= config.parallel_threshold {
-        l0_top_k_parallel(query.l0, l0, k0)
-    } else {
-        l0_top_k_serial(query.l0, l0, k0)
-    };
+    let l0_top = l0_plus_proches(query.l0, l0, k0, n >= config.parallel_threshold);
 
     // ── Stage L1 ─────────────────────────────────────────────────────
     // Re-score the L0 candidates with the larger 512-bit fingerprint.
-    // Using `t1_hamming` inline (scalar reference) is faster than
-    // calling `xor_popcount_t1` on 1-element slices in a loop — the
-    // dispatched path is optimised for *contiguous* corpora, not
-    // gathered single-element reads from `l0_top`'s indirection list.
-    // On a modern core, 1 000 × `t1_hamming` (8 × u64 popcnt each) is
-    // ≈ 8 000 popcnts ≈ 8 µs — L1d-resident, negligible vs L0.
-    let mut l1_scored: Vec<(u32, u32)> = Vec::with_capacity(l0_top.len());
-    for &(idx, _l0_dist) in &l0_top {
-        let d = t1_hamming(&l1[idx as usize], &query.l1);
-        l1_scored.push((idx, d));
+    let mut l1_scored = distances_l1(&query.l1, l1, &l0_top);
+    // Les k1 premiers, sans ordre entre eux : L2 les reclasse.
+    if k1 < l1_scored.len() {
+        l1_scored.select_nth_unstable_by_key(k1 - 1, |&(idx, d)| (d, idx));
+        l1_scored.truncate(k1);
     }
-    l1_scored.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    l1_scored.truncate(k1);
 
     // ── Stage L2 ─────────────────────────────────────────────────────
     // Exact f16 cosine — this is the final ranking signal.
+    let requete = RequeteL2::nouvelle(&query.l2);
     let mut hits: Vec<ScanHit> = l1_scored
         .iter()
         .map(|&(idx, _)| ScanHit {
             node_offset: idx,
-            cosine: tier2_cosine(&query.l2, &l2[idx as usize]),
+            cosine: requete.cosinus(&l2[idx as usize]),
         })
         .collect();
     // Highest cosine first; deterministic tie-break by node_offset asc.
@@ -169,249 +158,141 @@ pub fn scan_tiered(
     hits
 }
 
-// ---------------------------------------------------------------------------
-// L0 top-K — single-pass bucket-capture kernel.
-//
-// Why not `xor_popcount → sort_by`?
-//
-// The naive "materialise a `Vec<u32>` of all distances, then sort" path is
-// O(n · log n) in comparisons and touches the data *twice* (one streaming
-// write to `dists`, one re-read to sort). For 10⁶ nodes, that means:
-//
-// * ~16 MB corpus stream read (L2-bound on Apple M2, ~1.5 ms)
-// * ~4 MB `dists` stream write + re-read (another ~300 µs)
-// * ~40 ms full sort (10⁶ × ~40 ns per comparison)
-//
-// The sort dominates, and even the "no-sort, O(n) partition" variant via
-// `select_nth_unstable` still pays the second read.
-//
-// The engram-recall module already solved this exact shape for
-// 64-bit-overlap scans (see `engram_recall::top_k_by_overlap`): one
-// streaming sweep, per-distance buckets of `k` slots, a 129-entry
-// histogram pinned in L1d. Final Vec is drained in ascending distance
-// order — no final `sort_by` needed. On M2 that hits the L1d-bandwidth
-// floor (~150 µs / 10⁶ lanes on 8 MB), which scales to ~300 µs on a
-// 16 MB L0 column once the extra cache-line load is priced in.
-//
-// Distances are in `[0, 128]`, so `L0_LEVELS = 129`. The `65 × k × 4`
-// hist+buckets footprint from engram-recall is doubled here (129 × k × 4),
-// still L1d-resident for reasonable `k` (k=1000 → 516 KB — spills to L2,
-// but the *hot* rows cluster around the median popcount, not the tails).
-// ---------------------------------------------------------------------------
-
-/// Single-threaded L0 top-K by ascending Hamming distance. Returns
-/// `(node_offset, hamming)` pairs pre-sorted (ascending distance,
-/// ascending offset on ties).
-///
-/// Implementation: single-pass bucket capture with scalar `count_ones`.
-/// `count_ones()` compiles to NEON `cnt.16b` on aarch64 and to the
-/// `popcnt` instruction on x86_64 — already 1 µop per u64, so the hot
-/// loop is memory-bandwidth bound, not ALU bound. Going wider (AVX-512
-/// `vpopcntq`) would only help if we batched *many* fingerprints per
-/// iteration, which conflicts with the serial bucket-capture RAW chain
-/// on `hist[level]`.
-fn l0_top_k_serial(query: Tier0, corpus: &[Tier0], k: usize) -> Vec<(u32, u32)> {
-    if k == 0 || corpus.is_empty() {
-        return Vec::new();
+/// La distance L1 de chaque candidat retenu par L0. `t1_hamming` un par un : les versions de
+/// [`crate::popcount`] sont faites pour un corpus contigu, pas pour des candidats épars.
+#[allow(unsafe_code)] // Un seul appel, sous sa détection.
+fn distances_l1(query: &Tier1, l1: &[Tier1], candidats: &[u32]) -> Vec<(u32, u32)> {
+    #[inline(always)]
+    fn mesurer(query: &Tier1, l1: &[Tier1], candidats: &[u32]) -> Vec<(u32, u32)> {
+        (candidats.iter())
+            .map(|&idx| (idx, t1_hamming(&l1[idx as usize], query)))
+            .collect()
     }
-    let mut hist = [0u32; L0_LEVELS];
-    let mut buckets: Vec<u32> = vec![0u32; L0_LEVELS * k];
-    let mut level_base = [0usize; L0_LEVELS];
-    for (lv, slot) in level_base.iter_mut().enumerate() {
-        *slot = lv * k;
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "popcnt")]
+        fn mesurer_popcnt(q: &Tier1, l1: &[Tier1], c: &[u32]) -> Vec<(u32, u32)> {
+            mesurer(q, l1, c)
+        }
+        if std::is_x86_feature_detected!("popcnt") {
+            // SAFETY: l'instruction vient d'être détectée.
+            return unsafe { mesurer_popcnt(query, l1, candidats) };
+        }
     }
-    capture_l0_bucket(corpus, query, 0, &mut hist, &mut buckets, &level_base, k);
-    drain_l0_bucket_asc(&hist, &buckets, &level_base, k)
+    mesurer(query, l1, candidats)
 }
 
-/// Parallel L0 top-K. Shard the corpus across `rayon::current_num_threads()`
-/// workers — one contiguous slice per thread — so each worker allocates
-/// its bucket table exactly once, not once per fixed-size micro-shard.
-///
-/// Sharding into many small chunks (what the previous implementation did)
-/// moves the hot spot from the popcount kernel onto the allocator: at
-/// 10⁶ nodes × 8 K-entry shards × `129 × k × 4 B` bucket tables, we end
-/// up allocating ~64 MB per query — the `malloc`/`free` roundtrips alone
-/// cost more than the scan itself.
-///
-/// One shard per worker gives each thread a contiguous L0 range large
-/// enough to saturate its L1d→L2 path, while keeping the per-query
-/// allocation footprint at `num_threads × 129 × k × 4 B` (≈ 4 MB for
-/// 8 threads × k = 1000). That's a single allocator hit per worker and
-/// scales with cores rather than with corpus size.
-fn l0_top_k_parallel(query: Tier0, corpus: &[Tier0], k: usize) -> Vec<(u32, u32)> {
-    if k == 0 || corpus.is_empty() {
-        return Vec::new();
-    }
-    let n = corpus.len();
-    // One shard per rayon worker — big contiguous slices, so the bucket
-    // table is reused across every element of the shard.
-    let num_workers = rayon::current_num_threads().max(1);
-    // Ceiling-divide so the last shard may be slightly smaller than the
-    // rest (never larger — otherwise the tail grows without bound).
-    let shard_size = n.div_ceil(num_workers);
-    let shards: Vec<(usize, &[Tier0])> = (0..n)
-        .step_by(shard_size)
-        .map(|start| (start, &corpus[start..(start + shard_size).min(n)]))
-        .collect();
+// ---------------------------------------------------------------------------
+// L0 — les k0 empreintes les plus proches.
+//
+// Les distances tiennent dans [0, 128] : un premier passage les écrit, un octet chacune, et les
+// compte ; le compte donne la distance où s'arrêter, et un second passage sur ces octets relève
+// qui est en deçà. Ni tri, ni table par distance : une telle table fait `129 × k0`, et ses
+// défauts de page coûtent plus que le balayage dès que k0 suit la taille de l'index.
+// ---------------------------------------------------------------------------
 
-    // ── ANNULATION À TRAVERS RAYON (2026-08-24) ──────────────────────
-    //
-    // Un thread-local ne franchit pas une frontière de thread : sans cette
-    // capture, un top-K parallèle continuerait de brûler ses N cœurs après
-    // l'annulation. La réinstallation coûte UNE portée par shard — donc
-    // par worker, pas par élément — parce que le sharding est déjà taillé
-    // sur `rayon::current_num_threads()`.
-    //
-    // `current()` ne rend un jeton que si la frontière écriture/lecture l'a
-    // mis en vigueur : sur un chemin d'ÉCRITURE, la capture vaut `None` et
-    // `propagate` est un `no-op`. Le câblage est donc sûr sans que ce site
-    // ait à savoir ce qu'il sert.
-    let jeton = obrain_common::utils::cancel::current();
-    let local_tops: Vec<Vec<(u32, u32)>> = shards
-        .par_iter()
-        .map(|(start, slice)| {
-            obrain_common::utils::cancel::propagate(jeton.as_ref(), || {
-                // Contrôle en TÊTE de shard : rien n'est encore alloué, rien
-                // n'est en main. Un shard abandonné rend son top-K vide ; le
-                // jeton étant monotone, le contrôle que le moteur refait à la
-                // remontée voit le même jeton armé et convertit ce partiel en
-                // `Err`. Aucun top-K tronqué ne peut passer pour complet.
-                if obrain_common::utils::cancel::is_cancelled() {
-                    return Vec::new();
-                }
-                let mut hist = [0u32; L0_LEVELS];
-                // Allocated once per worker — reused for the whole shard.
-                let mut buckets: Vec<u32> = vec![0u32; L0_LEVELS * k];
-                let mut level_base = [0usize; L0_LEVELS];
-                for (lv, slot) in level_base.iter_mut().enumerate() {
-                    *slot = lv * k;
-                }
-                capture_l0_bucket(
-                    slice,
-                    query,
-                    *start as u32,
-                    &mut hist,
-                    &mut buckets,
-                    &level_base,
-                    k,
-                );
-                drain_l0_bucket_asc(&hist, &buckets, &level_base, k)
+type Histogramme = [u32; L0_LEVELS];
+
+/// Les `k` nœuds dont l'empreinte est la plus proche, par numéro croissant ; à égalité de
+/// distance, les plus petits numéros. `parallele` : à partager entre les fils de rayon.
+fn l0_plus_proches(query: Tier0, corpus: &[Tier0], k: usize, parallele: bool) -> Vec<u32> {
+    let mut distances = vec![0u8; corpus.len()];
+    let compte = if parallele {
+        // Une part par fil. Un thread-local ne franchit pas la frontière d'un fil : sans cette
+        // capture, un balayage annulé continuerait de brûler ses cœurs. Le jeton ne vaut que
+        // sur un chemin de lecture ; ailleurs, `propagate` ne fait rien.
+        let jeton = obrain_common::utils::cancel::current();
+        let part = (corpus.len().div_ceil(rayon::current_num_threads())).max(1);
+        (corpus.par_chunks(part).zip(distances.par_chunks_mut(part)))
+            .map(|(corpus, distances)| {
+                obrain_common::utils::cancel::propagate(jeton.as_ref(), || {
+                    if obrain_common::utils::cancel::is_cancelled() {
+                        [0; L0_LEVELS]
+                    } else {
+                        mesurer_l0(query, corpus, distances)
+                    }
+                })
             })
-        })
-        .collect();
+            .reduce(
+                || [0; L0_LEVELS],
+                |mut a, b| {
+                    a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
+                    a
+                },
+            )
+    } else {
+        mesurer_l0(query, corpus, &mut distances)
+    };
+    // Une part annulée n'a rien compté. Un résultat vide : le moteur, qui relit le même jeton à
+    // la remontée, en fait une erreur.
+    if obrain_common::utils::cancel::is_cancelled() {
+        return Vec::new();
+    }
 
-    // Merge: each local top-K is already sorted by (distance, offset).
-    // Total input = k × num_workers (e.g. 1 000 × 8 = 8 K entries) — a
-    // single sort is well under 50 µs and dwarfed by the parallel scan.
-    let mut merged: Vec<(u32, u32)> = local_tops.into_iter().flatten().collect();
-    merged.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    merged.truncate(k);
-    merged
+    let mut en_deca = 0usize;
+    let mut seuil = 0usize;
+    while seuil < L0_LEVELS - 1 && en_deca + (compte[seuil] as usize) < k {
+        en_deca += compte[seuil] as usize;
+        seuil += 1;
+    }
+    relever(&distances, seuil as u8, en_deca + compte[seuil] as usize, k)
 }
 
-/// Single-pass bucket-capture kernel. Writes into `hist` (counts per
-/// distance level) and `buckets` (per-level capture arrays of up to `k`
-/// node offsets, stored contiguously `levels × k`).
-///
-/// `offset_base` is the global offset of the first entry in `corpus` —
-/// used by the parallel path so each shard can record absolute node
-/// offsets without a post-merge re-indexing pass.
-#[inline]
-fn capture_l0_bucket(
-    corpus: &[Tier0],
-    query: Tier0,
-    offset_base: u32,
-    hist: &mut [u32; L0_LEVELS],
-    buckets: &mut [u32],
-    level_base: &[usize; L0_LEVELS],
-    k: usize,
-) {
-    // 4-way unroll: four independent `count_ones` calls let the hardware
-    // issue four popcounts in parallel. The bucket captures stay serial
-    // within a chunk (the `hist[level] += 1` is a RAW chain that can't
-    // be vectorised without split state), but the popcount latency hides
-    // behind the capture work.
-    let (chunks, rem) = corpus.as_chunks::<4>();
-    let rem_start = corpus.len() - rem.len();
-    let mut idx: u32 = offset_base;
-
-    for ch in chunks {
-        let da = t0_hamming(ch[0], query) as usize;
-        let db = t0_hamming(ch[1], query) as usize;
-        let dc = t0_hamming(ch[2], query) as usize;
-        let dd = t0_hamming(ch[3], query) as usize;
-
-        let ca = hist[da] as usize;
-        if ca < k {
-            buckets[level_base[da] + ca] = idx;
-        }
-        hist[da] = ca as u32 + 1;
-
-        let cb = hist[db] as usize;
-        if cb < k {
-            buckets[level_base[db] + cb] = idx + 1;
-        }
-        hist[db] = cb as u32 + 1;
-
-        let cc = hist[dc] as usize;
-        if cc < k {
-            buckets[level_base[dc] + cc] = idx + 2;
-        }
-        hist[dc] = cc as u32 + 1;
-
-        let cd = hist[dd] as usize;
-        if cd < k {
-            buckets[level_base[dd] + cd] = idx + 3;
-        }
-        hist[dd] = cd as u32 + 1;
-
-        idx += 4;
+/// Les numéros des distances au plus égales à `seuil`, qui sont `nombre` ; puis, s'il y en a plus
+/// que `k`, sans les derniers de ceux qui y sont égaux.
+fn relever(distances: &[u8], seuil: u8, nombre: usize, k: usize) -> Vec<u32> {
+    // Une place de plus : chaque numéro s'écrit, et seul un retenu avance la suite.
+    let mut retenus = vec![0u32; nombre + 1];
+    let mut n = 0;
+    for (i, d) in distances.iter().enumerate() {
+        retenus[n] = i as u32;
+        n += usize::from(*d <= seuil);
     }
-    for (j, v) in rem.iter().enumerate() {
-        let i = offset_base + (rem_start + j) as u32;
-        let d = t0_hamming(*v, query) as usize;
-        let count = hist[d] as usize;
-        if count < k {
-            buckets[level_base[d] + count] = i;
+    retenus.truncate(n);
+    let mut en_trop = n.saturating_sub(k);
+    if en_trop > 0 {
+        let mut gardes = vec![0u32; k];
+        let mut place = k;
+        for i in retenus.into_iter().rev() {
+            if en_trop > 0 && distances[i as usize] == seuil {
+                en_trop -= 1;
+            } else {
+                place -= 1;
+                gardes[place] = i;
+            }
         }
-        hist[d] = count as u32 + 1;
+        return gardes;
     }
+    retenus
 }
 
-/// Drain the buckets in **ascending** distance order (smallest Hamming
-/// first = highest L0 similarity). The result is already sorted by
-/// `(distance, offset)` because:
-///
-/// * within a level, captures are inserted in ascending offset order
-///   (single forward scan);
-/// * we walk levels ascending;
-///
-/// so no final `sort_by` is needed.
+/// Écrit chaque distance, et rend combien il y en a de chaque.
 #[inline]
-fn drain_l0_bucket_asc(
-    hist: &[u32; L0_LEVELS],
-    buckets: &[u32],
-    level_base: &[usize; L0_LEVELS],
-    k: usize,
-) -> Vec<(u32, u32)> {
-    let mut out: Vec<(u32, u32)> = Vec::with_capacity(k);
-    for level in 0..L0_LEVELS {
-        let stored = (hist[level] as usize).min(k);
-        if stored == 0 {
-            continue;
+#[allow(unsafe_code)] // Un seul appel, sous sa détection.
+fn mesurer_l0(query: Tier0, corpus: &[Tier0], distances: &mut [u8]) -> Histogramme {
+    #[inline(always)]
+    fn mesurer(query: Tier0, corpus: &[Tier0], distances: &mut [u8]) -> Histogramme {
+        let mut compte = [0; L0_LEVELS];
+        for (empreinte, distance) in corpus.iter().zip(distances) {
+            let d = t0_hamming(*empreinte, query);
+            *distance = d as u8;
+            compte[d as usize] += 1;
         }
-        let need = k - out.len();
-        let take = stored.min(need);
-        let base = level_base[level];
-        for j in 0..take {
-            out.push((buckets[base + j], level as u32));
+        compte
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // Un binaire x86-64 ordinaire compte les bits sans l'instruction faite pour.
+        #[target_feature(enable = "popcnt")]
+        fn mesurer_popcnt(q: Tier0, corpus: &[Tier0], distances: &mut [u8]) -> Histogramme {
+            mesurer(q, corpus, distances)
         }
-        if out.len() >= k {
-            break;
+        if std::is_x86_feature_detected!("popcnt") {
+            // SAFETY: l'instruction vient d'être détectée.
+            return unsafe { mesurer_popcnt(query, corpus, distances) };
         }
     }
-    out
+    mesurer(query, corpus, distances)
 }
 
 // ---------------------------------------------------------------------------
@@ -467,7 +348,7 @@ pub fn scan_tiered_scalar(
         .iter()
         .map(|&(idx, _)| ScanHit {
             node_offset: idx,
-            cosine: tier2_cosine(&query.l2, &l2[idx as usize]),
+            cosine: crate::tiers::tier2_cosine(&query.l2, &l2[idx as usize]),
         })
         .collect();
     hits.sort_by(|a, b| {
@@ -631,6 +512,26 @@ mod tests {
         let cfg = ScanConfig::default();
         let hits = scan_tiered(&q, &l0, &l1, &l2, 20, cfg);
         assert_eq!(hits.len(), 20);
+    }
+
+    /// Beaucoup d'égalités : à la distance où L0 s'arrête, ce sont les plus petits numéros qui
+    /// passent, à un fil comme à plusieurs.
+    #[test]
+    fn l0_departage_les_egalites_par_numero() {
+        let n = 5_000usize;
+        let corpus: Vec<Tier0> = (0..n as u64)
+            .map(|i| Tier0([(1 << (i % 7)) - 1, 0]))
+            .collect();
+        let mut attendus: Vec<u32> = (0..n as u32).collect();
+        attendus.sort_by_key(|i| (i % 7, *i));
+        for k in [1, 700, 715, 716, 3_000, n - 1, n] {
+            let mut premiers = attendus[..k].to_vec();
+            premiers.sort_unstable();
+            for parallele in [false, true] {
+                let lus = l0_plus_proches(Tier0([0, 0]), &corpus, k, parallele);
+                assert_eq!(lus, premiers, "k = {k}, parallele = {parallele}");
+            }
+        }
     }
 
     #[test]

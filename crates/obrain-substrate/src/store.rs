@@ -22815,6 +22815,27 @@ impl SubstrateStore {
         }
     }
 
+    /// Donne à `recevoir` le vecteur `cle` de chacun de ces nœuds qui en a un, avec son rang, sans
+    /// le copier quand sa colonne le porte.
+    pub fn visiter_vecteurs(
+        &self,
+        noeuds: &[u32],
+        cle: &PropertyKey,
+        mut recevoir: impl FnMut(usize, &[f32]),
+    ) {
+        let mut vus = vec![false; noeuds.len()];
+        (self.vec_columns).visiter(cle, EntityKind::Node, noeuds, |rang, v| {
+            vus[rang] = true;
+            recevoir(rang, v);
+        });
+        // Une dimension que la colonne ne prend pas est ailleurs.
+        for (rang, noeud) in noeuds.iter().enumerate().filter(|(rang, _)| !vus[*rang]) {
+            if let Some(Value::Vector(v)) = self.get_node_property(NodeId((*noeud).into()), cle) {
+                recevoir(rang, &v);
+            }
+        }
+    }
+
     /// Les colonnes de ces clés, jusqu'où leur fichier porte quelque chose (obrain#714).
     fn retrouver_les_colonnes(
         &self,
