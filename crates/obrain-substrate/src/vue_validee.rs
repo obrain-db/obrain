@@ -1988,14 +1988,16 @@ impl GraphStoreMut for VueValidee {
         relie
     }
 
-    fn noeud_tenu_ailleurs(&self, id: NodeId) -> bool {
-        self.base
-            .tenu_par_un_pair(crate::store::EntityKind::Node, id.0)
+    fn position_des_pairs(&self) -> Option<u64> {
+        self.base.position_des_pairs()
     }
 
-    fn arete_tenue_ailleurs(&self, id: EdgeId) -> bool {
-        self.base
-            .tenu_par_un_pair(crate::store::EntityKind::Edge, id.0)
+    fn tenir_noeud(&self, id: NodeId, tx: TransactionId, depuis: u64) -> Result<(), &'static str> {
+        (self.base).tenir(crate::store::EntityKind::Node, id.0, tx.0, depuis)
+    }
+
+    fn tenir_arete(&self, id: EdgeId, tx: TransactionId, depuis: u64) -> Result<(), &'static str> {
+        (self.base).tenir(crate::store::EntityKind::Edge, id.0, tx.0, depuis)
     }
 
     fn edge_created_by_other_transaction(&self, id: EdgeId, tx: TransactionId) -> bool {

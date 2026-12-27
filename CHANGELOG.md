@@ -19,6 +19,26 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
   (`docs/MIGRATION.md`). Une ouverture qui trouve une telle colonne l'écrit dans le journal
   d'événements.
 
+### Deux processus ne perdent plus de mise à jour (#721)
+
+- **Corrigé** : en écriture partagée, deux processus qui incrémentaient le même compteur en
+  perdaient de 20 à 40 %, sans erreur. Une transaction tient maintenant chaque entité avant de
+  l'écrire, face aux autres processus, et apprend s'ils l'ont validée depuis qu'elle lit : elle
+  reçoit alors un conflit, comme entre deux sessions. Une requête seule se rejoue d'elle-même.
+- **Ajouté** : la trame de journal `TxPairTient`, qu'un écrivain partagé écrit seul. Un binaire
+  antérieur refuse ce journal en la nommant.
+- **Modifié** : `GraphStoreMut::tenir_noeud`, `tenir_arete` et `position_des_pairs` remplacent
+  `noeud_tenu_ailleurs` et `arete_tenue_ailleurs`.
+- **Performance** : une microseconde de plus par entité modifiée, en écriture partagée seulement.
+
+### Deux sessions concurrentes ne perdent plus de mise à jour (#720)
+
+- **Corrigé** : une transaction qui commençait entre la validation d'une autre et le moment où ses
+  écritures se voient lisait l'ancienne valeur, sans que leur conflit soit vu. Sur un compteur que
+  quatre fils incrémentent, 2 à 4 % des incréments validés étaient perdus par des transactions
+  explicites, un sur mille par des requêtes seules. Le conflit est maintenant rendu, et une requête
+  seule se rejoue d'elle-même.
+
 ### Une recherche vectorielle trouve plus de vrais voisins, en moins de temps (#347)
 
 - **Performance** : `vector_search` sur 60 000 vecteurs de 768 dimensions passe de 6,4 ms à 1,5,

@@ -2293,6 +2293,7 @@ fn apply(
         | WalPayload::TxPairSuppression { .. }
         | WalPayload::TxPairDebut { .. }
         | WalPayload::TxPairEnsemble { .. }
+        | WalPayload::TxPairTient { .. }
         // (obrain#674) Reposées par la boucle, qui tient les deux fichiers ouverts.
         | WalPayload::PropsEcrites { .. } => Ok(Applied::Yes),
 

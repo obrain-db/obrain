@@ -1286,20 +1286,34 @@ pub trait GraphStoreMut: GraphStore {
         false
     }
 
-    /// (obrain#648) Un AUTRE processus a-t-il une transaction ouverte sur ce nœud ?
+    /// (obrain#721) Où en est ce que les AUTRES processus ont validé. Une transaction le relève
+    /// avant de lire. `None` : aucun autre processus n'écrit.
+    fn position_des_pairs(&self) -> Option<u64> {
+        None
+    }
+
+    /// `tx`, qui lit depuis `depuis` ([`Self::position_des_pairs`]), va écrire ce nœud.
     ///
     /// À demander avant de l'écrire : le premier écrivain gagne, comme entre deux
     /// transactions d'un même processus. Une transaction dont le processus est mort ne
     /// tient rien.
-    fn noeud_tenu_ailleurs(&self, id: NodeId) -> bool {
-        let _ = id;
-        false
+    ///
+    /// # Errors
+    ///
+    /// Un autre processus le tient, ou l'a changé depuis `depuis`.
+    fn tenir_noeud(&self, id: NodeId, tx: TransactionId, depuis: u64) -> Result<(), &'static str> {
+        let _ = (id, tx, depuis);
+        Ok(())
     }
 
-    /// Voir [`Self::noeud_tenu_ailleurs`].
-    fn arete_tenue_ailleurs(&self, id: EdgeId) -> bool {
-        let _ = id;
-        false
+    /// Voir [`Self::tenir_noeud`].
+    ///
+    /// # Errors
+    ///
+    /// Un autre processus la tient, ou l'a changée depuis `depuis`.
+    fn tenir_arete(&self, id: EdgeId, tx: TransactionId, depuis: u64) -> Result<(), &'static str> {
+        let _ = (id, tx, depuis);
+        Ok(())
     }
 
     /// Whether an edge is still pending creation by another transaction.

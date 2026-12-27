@@ -102,6 +102,8 @@ pub struct TransactionInfo {
     /// Set of entities read by this transaction (for serializable isolation),
     /// scopées par graphe comme `write_set`.
     pub read_set: HashSet<(u64, EntityId)>,
+    /// Par graphe, où en étaient les autres processus à sa première requête (obrain#721).
+    pairs: Vec<(u64, u64)>,
 }
 
 impl TransactionInfo {
@@ -113,7 +115,23 @@ impl TransactionInfo {
             start_epoch,
             write_set: HashSet::new(),
             read_set: HashSet::new(),
+            pairs: Vec::new(),
         }
+    }
+}
+
+/// Une transaction validée dont les écritures deviennent visibles. Relâchée, elles le sont.
+///
+/// Entre les deux, qui commence lit encore l'ancien état. Sa transaction date donc d'avant
+/// celle-ci : écrire ce que celle-ci a écrit est un conflit, pas une suite.
+pub(crate) struct Publication<'a> {
+    manager: &'a TransactionManager,
+    pub(crate) epoque: EpochId,
+}
+
+impl Drop for Publication<'_> {
+    fn drop(&mut self) {
+        (self.manager.en_publication.lock()).remove(&self.epoque.as_u64());
     }
 }
 
@@ -130,6 +148,8 @@ pub struct TransactionManager {
     /// Committed transaction epochs (for conflict detection).
     /// Maps TransactionId -> commit epoch.
     committed_epochs: RwLock<FxHashMap<TransactionId, EpochId>>,
+    /// Les époques validées dont les écritures ne se voient pas encore. Voir [`Publication`].
+    en_publication: parking_lot::Mutex<std::collections::BTreeSet<u64>>,
     /// (2026-11-08, CONC-1) File EQUITABLE des statements auto-commit
     /// REJOUES apres un conflit write-write. Voir
     /// [`Self::file_des_rejoues`].
@@ -170,6 +190,7 @@ impl TransactionManager {
             active_count: AtomicU64::new(0),
             transactions: RwLock::new(FxHashMap::default()),
             committed_epochs: RwLock::new(FxHashMap::default()),
+            en_publication: parking_lot::Mutex::default(),
             file_rejoues: parking_lot::FairMutex::new(()),
         }
     }
@@ -202,12 +223,39 @@ impl TransactionManager {
     pub fn begin_with_isolation(&self, isolation_level: IsolationLevel) -> TransactionId {
         let transaction_id =
             TransactionId::new(self.next_transaction_id.fetch_add(1, Ordering::Relaxed));
-        let epoch = EpochId::new(self.current_epoch.load(Ordering::Acquire));
-
-        let info = TransactionInfo::new(epoch, isolation_level);
-        self.transactions.write().insert(transaction_id, info);
+        let mut transactions = self.transactions.write();
+        let info = TransactionInfo::new(self.epoque_visible(), isolation_level);
+        transactions.insert(transaction_id, info);
+        drop(transactions);
         self.active_count.fetch_add(1, Ordering::Relaxed);
         transaction_id
+    }
+
+    /// Où en étaient les autres processus quand cette transaction a commencé à lire ce graphe.
+    /// `position` n'est demandée que la première fois ; `None` : ils n'écrivent pas.
+    pub(crate) fn pairs_au_depart(
+        &self,
+        transaction_id: TransactionId,
+        scope: u64,
+        position: impl FnOnce() -> Option<u64>,
+    ) -> Option<u64> {
+        let connue = |info: &TransactionInfo| {
+            (info.pairs.iter()).find_map(|(s, p)| (*s == scope).then_some(*p))
+        };
+        if let Some(p) = (self.transactions.read().get(&transaction_id)).and_then(connue) {
+            return Some(p);
+        }
+        let p = position()?;
+        if let Some(info) = self.transactions.write().get_mut(&transaction_id) {
+            info.pairs.push((scope, p));
+        }
+        Some(p)
+    }
+
+    /// La dernière époque dont toutes les écritures se voient, celles d'avant comprises.
+    fn epoque_visible(&self) -> EpochId {
+        let en_cours = self.en_publication.lock().first().copied();
+        en_cours.map_or_else(|| self.current_epoch(), |e| EpochId::new(e - 1))
     }
 
     /// Returns the isolation level of a transaction.
@@ -341,6 +389,15 @@ impl TransactionManager {
     /// - There's a write-write conflict with another committed transaction
     /// - (Serializable only) There's a read-write conflict (SSI violation)
     pub fn commit(&self, transaction_id: TransactionId) -> Result<EpochId> {
+        (self.commit_a_publier(transaction_id)).map(|publication| publication.epoque)
+    }
+
+    /// [`Self::commit`], quand les écritures ne se voient pas encore : à relâcher dès qu'elles
+    /// se voient.
+    pub(crate) fn commit_a_publier(
+        &self,
+        transaction_id: TransactionId,
+    ) -> Result<Publication<'_>> {
         let mut txns = self.transactions.write();
         let committed = self.committed_epochs.read();
 
@@ -439,7 +496,12 @@ impl TransactionManager {
 
         // Commit successful - advance epoch atomically
         // SeqCst ensures all threads see commits in a consistent total order
-        let commit_epoch = EpochId::new(self.current_epoch.fetch_add(1, Ordering::SeqCst) + 1);
+        let commit_epoch = {
+            let mut en_publication = self.en_publication.lock();
+            let epoque = self.current_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+            en_publication.insert(epoque);
+            EpochId::new(epoque)
+        };
 
         // Now update state
         if let Some(info) = txns.get_mut(&transaction_id) {
@@ -453,7 +515,10 @@ impl TransactionManager {
             .write()
             .insert(transaction_id, commit_epoch);
 
-        Ok(commit_epoch)
+        Ok(Publication {
+            manager: self,
+            epoque: commit_epoch,
+        })
     }
 
     /// Aborts a transaction.
@@ -576,7 +641,7 @@ impl TransactionManager {
             .filter(|info| info.state == TransactionState::Active)
             .map(|info| info.start_epoch)
             .min()
-            .unwrap_or_else(|| self.current_epoch())
+            .unwrap_or_else(|| self.epoque_visible())
     }
 
     /// Returns the number of active transactions.
@@ -600,11 +665,14 @@ impl TransactionManager {
         let mut txns = self.transactions.write();
         let mut committed = self.committed_epochs.write();
 
-        // Find the minimum start epoch among active transactions
+        // Find the minimum start epoch among active transactions, and the one a transaction
+        // starting now would get while a commit is still being published.
+        let en_publication = self.en_publication.lock().first().copied();
         let min_active_start = txns
             .values()
             .filter(|info| info.state == TransactionState::Active)
             .map(|info| info.start_epoch)
+            .chain(en_publication.map(|e| EpochId::new(e - 1)))
             .min();
 
         let initial_count = txns.len();

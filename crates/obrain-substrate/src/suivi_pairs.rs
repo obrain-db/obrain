@@ -33,7 +33,7 @@ use obrain_common::types::{EdgeId, NodeId, PropertyKey, TransactionId};
 use obrain_common::utils::hash::FxHashMap;
 use parking_lot::Mutex;
 
-use crate::attente::Origine;
+use crate::attente::{Entite, Origine};
 use crate::etiquettes::Etiquettes;
 use crate::index_informes::{ADire, Ecrit, IndexInformes, Quoi};
 use crate::registres_partages::Espace;
@@ -322,7 +322,19 @@ impl SuiviPairs {
                 key,
                 ..
             } if tx == TransactionId::SYSTEM.0 => {
+                if let Some(entite) = Entite::de(entity_kind, id) {
+                    attentes.validee_hors_transaction(entite);
+                }
                 store.relire_hors_transaction(entity_kind, id, &PropertyKey::new(key.as_str()));
+            }
+            WalPayload::TxPairTient {
+                tx,
+                entity_kind,
+                id,
+            } if !a_nous(tx) => {
+                if let Some(entite) = Entite::de(entity_kind, id) {
+                    attentes.tenue(Pair, tx, entite);
+                }
             }
             WalPayload::TxPairPropriete {
                 tx,
