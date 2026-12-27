@@ -24,7 +24,7 @@ use obrain_common::utils::error::{Error, Result};
 use parking_lot::RwLock;
 
 use crate::query::plan::LogicalExpression;
-use obrain_core::graph::GraphStore as _;
+use obrain_core::graph::GraphStore;
 use obrain_core::index::geo::point_lon_lat;
 use obrain_core::index::spatial::SpatialIndex;
 
@@ -347,26 +347,29 @@ pub trait IndexSpatiaux: Send + Sync {
     /// Nom inconnu — une erreur qui le nomme, jamais un `false` muet.
     fn supprimer(&self, nom_ou_ident: &str) -> Result<bool>;
 
-    /// Les nœuds à moins de `rayon_m` mètres, par distance croissante.
+    /// Les nœuds à moins de `rayon_m` mètres, par distance croissante. `vue` : le store tel
+    /// que l'appelant a le droit de le lire.
     ///
     /// # Errors
     ///
     /// Index inconnu.
     fn rayon(
         &self,
+        vue: &dyn GraphStore,
         nom_ou_ident: &str,
         lon: f64,
         lat: f64,
         rayon_m: f64,
     ) -> Result<Vec<(NodeId, f64)>>;
 
-    /// Les `k` nœuds les plus proches, par distance croissante.
+    /// Les `k` nœuds les plus proches, par distance croissante. `vue` : voir [`Self::rayon`].
     ///
     /// # Errors
     ///
     /// Index inconnu.
     fn plus_proches(
         &self,
+        vue: &dyn GraphStore,
         nom_ou_ident: &str,
         lon: f64,
         lat: f64,
@@ -613,6 +616,25 @@ impl PoigneeIndexSpatiaux {
     }
 }
 
+fn en_noeuds(trouves: Vec<(u32, f64)>) -> Vec<(NodeId, f64)> {
+    (trouves.into_iter())
+        .map(|(id, d)| (NodeId(u64::from(id)), d))
+        .collect()
+}
+
+/// La distance de `(lon, lat)` au point que `vue` lit sur ce nœud, s'il y porte le label.
+fn distance_pour(
+    vue: &dyn GraphStore,
+    id: NodeId,
+    (label, propriete): (&str, &str),
+    (lon, lat): (f64, f64),
+) -> Option<f64> {
+    let valeur = super::recherche_validee::valeur(vue, id, label, propriete)?;
+    let (x, y) = obrain_core::index::geo::point_lon_lat(&valeur)?;
+    let distance = obrain_core::index::geo::haversine_m(lon, lat, x, y);
+    distance.is_finite().then_some(distance)
+}
+
 impl IndexSpatiaux for PoigneeIndexSpatiaux {
     fn creer(&self, nom: &str, label: &str, propriete: &str) -> Result<usize> {
         if let Some((l, p)) = self
@@ -671,34 +693,38 @@ impl IndexSpatiaux for PoigneeIndexSpatiaux {
 
     fn rayon(
         &self,
+        vue: &dyn GraphStore,
         nom_ou_ident: &str,
         lon: f64,
         lat: f64,
         rayon_m: f64,
     ) -> Result<Vec<(NodeId, f64)>> {
-        let idx = self.index(nom_ou_ident)?;
-        let garde = idx.read();
-        Ok(garde
-            .dans_rayon(lon, lat, rayon_m)
-            .into_iter()
-            .map(|(id, d)| (NodeId(u64::from(id)), d))
-            .collect())
+        let ((label, propriete), idx) = (self.resoudre(nom_ou_ident)?, self.index(nom_ou_ident)?);
+        super::recherche_validee::les_premiers(
+            vue,
+            usize::MAX,
+            |_| Ok(en_noeuds(idx.read().dans_rayon(lon, lat, rayon_m))),
+            |id| distance_pour(vue, id, (&label, &propriete), (lon, lat)).filter(|d| *d <= rayon_m),
+            f64::total_cmp,
+        )
     }
 
     fn plus_proches(
         &self,
+        vue: &dyn GraphStore,
         nom_ou_ident: &str,
         lon: f64,
         lat: f64,
         k: usize,
     ) -> Result<Vec<(NodeId, f64)>> {
-        let idx = self.index(nom_ou_ident)?;
-        let garde = idx.read();
-        Ok(garde
-            .plus_proches(lon, lat, k)
-            .into_iter()
-            .map(|(id, d)| (NodeId(u64::from(id)), d))
-            .collect())
+        let ((label, propriete), idx) = (self.resoudre(nom_ou_ident)?, self.index(nom_ou_ident)?);
+        super::recherche_validee::les_premiers(
+            vue,
+            k,
+            |n| Ok(en_noeuds(idx.read().plus_proches(lon, lat, n))),
+            |id| distance_pour(vue, id, (&label, &propriete), (lon, lat)),
+            f64::total_cmp,
+        )
     }
 
     fn non_points(&self, nom_ou_ident: &str) -> Result<usize> {
@@ -976,6 +1002,7 @@ pub fn try_execute_spatial_procedure(
     resolved_name: &str,
     arguments: &[LogicalExpression],
     poignee: Option<&Arc<dyn IndexSpatiaux>>,
+    vue: &dyn GraphStore,
 ) -> Result<Option<obrain_adapters::plugins::AlgorithmResult>> {
     use obrain_adapters::plugins::AlgorithmResult;
 
@@ -1018,14 +1045,14 @@ pub fn try_execute_spatial_procedure(
     let dernier = nombre(nom, &valeurs[3], if fenetre { "rayon_m" } else { "k" })?;
 
     let lignes = if fenetre {
-        poignee.rayon(&index, lon, lat, dernier)?
+        poignee.rayon(vue, &index, lon, lat, dernier)?
     } else {
         if dernier < 0.0 || dernier.fract() != 0.0 {
             return Err(Error::Internal(format!(
                 "{nom} : k doit être un entier positif, reçu {dernier}"
             )));
         }
-        poignee.plus_proches(&index, lon, lat, dernier as usize)?
+        poignee.plus_proches(vue, &index, lon, lat, dernier as usize)?
     };
 
     let mut result = AlgorithmResult::new(COLONNES.iter().map(|c| (*c).to_string()).collect());

@@ -383,6 +383,32 @@ impl InvertedIndex {
         self.empreintes = empreintes;
     }
 
+    /// The BM25 score of a `text` that the index does not hold, against what it holds. Zero when
+    /// no term of `query` is in it.
+    #[must_use]
+    pub fn score(&self, query: &str, text: &str) -> f64 {
+        let termes = self.tokenizer.tokenize(text);
+        let dl = termes.len() as f64;
+        let n = (self.live_docs as f64).max(1.0);
+        let avg_dl = if self.live_docs == 0 {
+            dl
+        } else {
+            self.total_length as f64 / n
+        };
+        (self.tokenizer.tokenize(query).iter())
+            .map(|terme| {
+                let tf = termes.iter().filter(|t| *t == terme).count() as f64;
+                if tf == 0.0 {
+                    return 0.0;
+                }
+                let df = (self.postings.get(terme.as_str())).map_or(0, |l| self.portee(l)) as f64;
+                let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
+                let BM25Config { k1, b } = self.config;
+                idf * ((tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avg_dl)))
+            })
+            .sum()
+    }
+
     /// Searches the index using BM25 scoring.
     ///
     /// Returns up to `k` results sorted by descending BM25 score.
@@ -710,6 +736,11 @@ mod tests {
             documents.sort_unstable();
             assert!(documents.iter().eq(textes.keys()));
             for requete in ["graphe", "rust index", "zone zone page", "absent"] {
+                for (id, score) in index.search(requete, 50) {
+                    let seul = index.score(requete, &textes[&id]);
+                    assert_eq!(seul.to_bits(), score.to_bits(), "{requete}, {id}");
+                }
+                assert_eq!(index.score(requete, "ailleurs"), 0.0);
                 let trier = |index: &InvertedIndex| {
                     let mut l: Vec<(NodeId, u64)> = (index.search(requete, 10_000).into_iter())
                         .map(|(id, score)| (id, score.to_bits()))

@@ -6,6 +6,16 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Une recherche par index ne montre que le validé (#712)
+
+- **Corrigé** : `CALL obrain.hybrid_search`, `CALL db.index.vector.queryNodes`,
+  `CALL obrain.cognitive.search` et les recherches spatiales répondaient d'après l'état courant.
+  Un nœud qu'une autre transaction réécrivait ou supprimait disparaissait des résultats avant sa
+  validation, et ce qu'elle écrivait y paraissait. Ils répondent maintenant comme `MATCH` : le
+  validé, et ses propres écritures. L'API directe (`text_search`, `vector_search`…) lit toujours
+  l'état courant, comme `store()`.
+- **Ajouté** : `GraphStore::read_current`, `InvertedIndex::score`.
+
 ### Un index déjà chargé voit ce qu'un autre processus écrit (#708)
 
 - **Corrigé** : en écriture partagée, ou depuis un lecteur, une recherche dans un index texte,

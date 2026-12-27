@@ -567,6 +567,7 @@ impl super::ObrainDB {
         }
 
         self.poignee_recherche_hybride().hybrid_search(
+            &*self.data_store(),
             label,
             text_property,
             vector_property,
@@ -686,6 +687,7 @@ impl super::hybrid_procedure::RechercheHybride for PoigneeRechercheHybride {
 
     fn hybrid_search(
         &self,
+        vue: &dyn obrain_core::graph::GraphStore,
         label: &str,
         text_property: &str,
         vector_property: &str,
@@ -694,6 +696,7 @@ impl super::hybrid_procedure::RechercheHybride for PoigneeRechercheHybride {
         k: usize,
         fusion: Option<obrain_core::index::text::FusionMethod>,
     ) -> Result<Vec<(NodeId, f64)>> {
+        use super::recherche_validee::{les_premiers, valeur};
         use obrain_core::index::text::fuse_results;
 
         if let Some(store) = &self.substrate_store {
@@ -716,7 +719,19 @@ impl super::hybrid_procedure::RechercheHybride for PoigneeRechercheHybride {
             self.store.get_text_index(label, text_property)
         };
         if let Some(index) = index_texte {
-            let resultats = index.read().search(query_text, sur_echantillon);
+            let resultats = les_premiers(
+                vue,
+                sur_echantillon,
+                |n| Ok(index.read().search(query_text, n)),
+                |id| {
+                    match valeur(vue, id, label, text_property)? {
+                        Value::String(texte) => Some(index.read().score(query_text, &texte)),
+                        _ => None,
+                    }
+                    .filter(|score| *score > 0.0)
+                },
+                |a, b| b.total_cmp(a),
+            )?;
             if !resultats.is_empty() {
                 sources.push(resultats);
             }
@@ -747,11 +762,17 @@ impl super::hybrid_procedure::RechercheHybride for PoigneeRechercheHybride {
                 // SCORE, pas distance : la fusion pondérée normalise des
                 // scores CROISSANTS (min-max), comme ceux de BM25. Le RRF, lui,
                 // ne voit que le rang, identique dans les deux sens.
-                let resultats: Vec<(NodeId, f64)> = index
-                    .search_top_k(query, sur_echantillon)
-                    .into_iter()
-                    .map(|(offset, cosinus)| (NodeId(u64::from(offset)), f64::from(cosinus)))
-                    .collect();
+                let resultats = les_premiers(
+                    vue,
+                    sur_echantillon,
+                    |n| {
+                        Ok((index.search_top_k(query, n).into_iter())
+                            .map(|(slot, cosinus)| (NodeId(u64::from(slot)), f64::from(cosinus)))
+                            .collect())
+                    },
+                    |id| cosinus_pour(vue, id, (label, vector_property), query).map(f64::from),
+                    |a, b| b.total_cmp(a),
+                )?;
                 if !resultats.is_empty() {
                     sources.push(resultats);
                 }
@@ -779,6 +800,21 @@ pub(crate) type RegistreVectoriel = std::sync::Arc<
         >,
     >,
 >;
+
+/// Le cosinus de `query` et du vecteur que `vue` lit sur ce nœud, s'il y porte le label et un
+/// vecteur de cette dimension.
+#[cfg(feature = "vector-index")]
+fn cosinus_pour(
+    vue: &dyn obrain_core::graph::GraphStore,
+    id: NodeId,
+    (label, property): (&str, &str),
+    query: &[f32],
+) -> Option<f32> {
+    match super::recherche_validee::valeur(vue, id, label, property)? {
+        Value::Vector(v) => obrain_substrate::retrieval::cosinus_natif(query, &v),
+        _ => None,
+    }
+}
 
 /// LA recherche k-NN sur un index du registre — celle de
 /// `ObrainDB::vector_search` ET de `CALL db.index.vector.queryNodes` (#209).
@@ -899,7 +935,13 @@ pub(crate) struct PoigneeIndexVectoriels {
 
 #[cfg(feature = "vector-index")]
 impl super::vector_query_nodes::IndexVectorielsNommes for PoigneeIndexVectoriels {
-    fn chercher_par_nom(&self, nom: &str, query: &[f32], k: usize) -> Result<Vec<(NodeId, f32)>> {
+    fn chercher_par_nom(
+        &self,
+        vue: &dyn obrain_core::graph::GraphStore,
+        nom: &str,
+        query: &[f32],
+        k: usize,
+    ) -> Result<Vec<(NodeId, f32)>> {
         use super::vector_query_nodes::NOM;
         use obrain_common::utils::error::Error;
 
@@ -936,15 +978,24 @@ impl super::vector_query_nodes::IndexVectorielsNommes for PoigneeIndexVectoriels
         if let Some(store) = &self.substrate_store {
             store.informer_les_index();
         }
-        chercher_top_k(&self.vecteurs, &label, &property, query, k, None, || None)?.ok_or_else(
-            || {
-                Error::Internal(format!(
-                    "{NOM} : l'index vectoriel '{nom}' (:{label}({property})) est déclaré mais \
-                     n'est pas chargé dans ce processus (reconstruction échouée, ou nom posé \
-                     par un autre processus) — ouvre une nouvelle session, ou appelle \
-                     ObrainDB::vector_search('{label}', '{property}', …) une fois."
-                ))
-            },
+        let chercher = |n| {
+            chercher_top_k(&self.vecteurs, &label, &property, query, n, None, || None)?.ok_or_else(
+                || {
+                    Error::Internal(format!(
+                        "{NOM} : l'index vectoriel '{nom}' (:{label}({property})) est déclaré \
+                         mais n'est pas chargé dans ce processus (reconstruction échouée, ou nom \
+                         posé par un autre processus) — ouvre une nouvelle session, ou appelle \
+                         ObrainDB::vector_search('{label}', '{property}', …) une fois."
+                    ))
+                },
+            )
+        };
+        super::recherche_validee::les_premiers(
+            vue,
+            k,
+            chercher,
+            |id| cosinus_pour(vue, id, (&label, &property), query).map(|c| 1.0 - c),
+            f32::total_cmp,
         )
     }
 }
