@@ -35,18 +35,20 @@ use parking_lot::Mutex;
 
 use crate::attente::Origine;
 use crate::etiquettes::Etiquettes;
-use crate::index_informes::{ADire, Ecrit, IndexInformes, Quoi};
 use crate::registres_partages::Espace;
 use crate::store::{EntityKind, SubstrateStore};
 use crate::suivi_lecteur::CurseurWal;
 use crate::wal::WalPayload;
+
+/// Un nœud écrit : une clé, ou tout (`None`).
+pub(crate) type Ecrit = (NodeId, Option<PropertyKey>);
 
 /// Ce qu'il faut savoir d'une transaction d'un pair jusqu'à sa clôture.
 #[derive(Default)]
 struct Ouverte {
     /// Le processus qui la tient.
     auteur: Option<u64>,
-    /// Les index tenus ici sont à compléter.
+    /// Les index d'égalité bâtis ici sont à compléter.
     ecrits: Vec<Ecrit>,
     /// Relations qu'elle crée ou supprime, à reprendre dans les chaînes entrantes d'ici.
     aretes: Vec<EdgeId>,
@@ -67,8 +69,6 @@ pub(crate) struct SuiviPairs {
     /// Combien de fois les pairs ont ajouté au WAL, vu d'ici, et quand pour la dernière.
     ajouts: AtomicU64,
     dernier_ajout: Mutex<Option<Instant>>,
-    /// Ce que les index du moteur ont à apprendre.
-    index: IndexInformes,
     /// Où finissait le WAL à notre ouverture. Ce qui précède est dans les colonnes.
     fin_a_l_ouverture: u64,
 }
@@ -82,7 +82,6 @@ impl SuiviPairs {
         let curseur = CurseurWal::nouveau(wal, borne);
         Self {
             degres_incertains: AtomicBool::new(false),
-            index: IndexInformes::default(),
             ajouts: AtomicU64::new(0),
             dernier_ajout: Mutex::new(Some(Instant::now())),
             fin_a_l_ouverture: curseur.fin_publiee().unwrap_or(0),
@@ -161,15 +160,6 @@ impl SuiviPairs {
         self.curseur.a_jour()
     }
 
-    pub(crate) fn index(&self) -> &IndexInformes {
-        &self.index
-    }
-
-    /// Dit aux index du moteur ce que les pairs ont validé.
-    pub(crate) fn informer_les_index(&self, dire: impl FnOnce(ADire)) {
-        self.index.dire(POSE, dire);
-    }
-
     #[cold]
     pub(crate) fn lire(&self, store: &SubstrateStore) {
         let _seul = self.seul.lock();
@@ -181,7 +171,6 @@ impl SuiviPairs {
             self.ouvertes.lock().clear();
             // Ce que portait la fin de l'ancien segment n'a peut-être pas été lu.
             store.oublier_les_index_batis();
-            self.index.tout_retenir();
             self.degres_incertains.store(true, Ordering::Release);
             if self.creations {
                 store.apprendre_tous_les_noms();
@@ -223,19 +212,12 @@ impl SuiviPairs {
             quoi(self.ouvertes.lock().entry(tx).or_default());
         };
         match &trame {
-            WalPayload::NodeInsert { node_id, .. }
-            | WalPayload::NodeInsertV3 { node_id, .. }
-            | WalPayload::NodeUpdate { node_id, .. }
-            | WalPayload::NodeUpdateV3 { node_id, .. }
-            | WalPayload::NodeDelete { node_id } => {
-                self.comptes_perimes();
-                // Ce qu'une transaction ouverte écrit se dit à sa clôture.
-                let id = u64::from(*node_id);
-                if attentes.pairs_sur(EntityKind::Node, id).is_empty() {
-                    self.index.retenir_hors_transaction(NodeId(id), POSE);
-                }
-            }
-            WalPayload::EdgeInsert { .. }
+            WalPayload::NodeInsert { .. }
+            | WalPayload::NodeInsertV3 { .. }
+            | WalPayload::NodeUpdate { .. }
+            | WalPayload::NodeUpdateV3 { .. }
+            | WalPayload::NodeDelete { .. }
+            | WalPayload::EdgeInsert { .. }
             | WalPayload::EdgeUpdate { .. }
             | WalPayload::EdgeDelete { .. } => self.comptes_perimes(),
             WalPayload::LabelIntern { label_id, name } if self.creations => {
@@ -254,7 +236,6 @@ impl SuiviPairs {
                 let close = self.ouvertes.lock().remove(tx).unwrap_or_default();
                 // Une entrée en trop est sans effet : les candidats sont revérifiés.
                 store.apprendre_les_valeurs(&close.ecrits);
-                self.index.retenir(&close.ecrits);
                 store.reprendre_les_tetes(&close.aretes);
             }
             // Un lecteur les suit déjà.
@@ -270,19 +251,12 @@ impl SuiviPairs {
                 if *entity_kind == EntityKind::Edge as u8 {
                     noter(*tx, &|o| o.aretes.push(EdgeId(*id)));
                 } else {
-                    noter(*tx, &|o| o.ecrits.push((NodeId(*id), Quoi::Tout)));
+                    noter(*tx, &|o| o.ecrits.push((NodeId(*id), None)));
                 }
-            }
-            WalPayload::TxPairEtiquettes { tx, node_id, .. }
-            | WalPayload::TxPairEnsemble { tx, node_id, .. }
-                if !a_nous(*tx) =>
-            {
-                let id = NodeId(u64::from(*node_id));
-                noter(*tx, &|o| o.ecrits.push((id, Quoi::Etiquettes)));
             }
             WalPayload::TxNoeudEnAttente { tx, node_id } if !a_nous(*tx) => {
                 let id = NodeId(u64::from(*node_id));
-                noter(*tx, &|o| o.ecrits.push((id, Quoi::Tout)));
+                noter(*tx, &|o| o.ecrits.push((id, None)));
             }
             WalPayload::TxPairPropriete {
                 tx,
@@ -298,10 +272,9 @@ impl SuiviPairs {
                 key,
                 ..
             } if *entity_kind == EntityKind::Node as u8 && !a_nous(*tx) => {
-                let ecrit = (NodeId(*id), Quoi::Propriete(PropertyKey::new(key.as_str())));
+                let ecrit = (NodeId(*id), Some(PropertyKey::new(key.as_str())));
                 if *tx == TransactionId::SYSTEM.0 {
-                    store.apprendre_les_valeurs(std::slice::from_ref(&ecrit));
-                    self.index.retenir(&[ecrit]);
+                    store.apprendre_les_valeurs(&[ecrit]);
                 } else {
                     noter(*tx, &|o| o.ecrits.push(ecrit.clone()));
                 }

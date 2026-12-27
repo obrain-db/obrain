@@ -520,27 +520,6 @@ impl VecColumnWriter {
         Ok(())
     }
 
-    /// Le nombre d'emplacements que le fichier porte, sous `borne` : jusqu'au dernier non nul.
-    /// Plus que ce que dit l'en-tête quand un lot les a écrits, et que le checkpoint qui
-    /// l'aurait mis à jour n'a pas eu lieu (obrain#714).
-    pub(crate) fn portes(&self, borne: u32) -> u32 {
-        let donnees = self.zf.as_slice().get(HEADER_SIZE..).unwrap_or(&[]);
-        let pas = self.spec.slot_stride();
-        let vide = |slot: &usize| {
-            let octets = &donnees[slot * pas..(slot + 1) * pas];
-            (octets.chunks(64)).all(|c| c.iter().fold(0, |tout, o| tout | o) == 0)
-        };
-        let connus = self.n_slots as usize;
-        let fin = (donnees.len() / pas).min(borne as usize).max(connus);
-        let vides = (connus..fin).rev().take_while(vide).count();
-        (fin - vides) as u32
-    }
-
-    /// La colonne va jusqu'au dernier vecteur que son fichier porte. Voir [`Self::portes`].
-    pub(crate) fn retrouver(&mut self, borne: u32) {
-        self.n_slots = self.portes(borne);
-    }
-
     /// Finalise the column: compute the CRC over the live payload
     /// region, write the header, `msync`, `fsync`. Consumes the
     /// writer — the file is durable on return.

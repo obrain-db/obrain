@@ -71,9 +71,7 @@ fn ecrire_gros(db: &ObrainDB) {
     for (nom, taille) in [("sous", 1usize << 20), ("dessus", plafond + 1)] {
         let id = db.create_node(&["Gros"]);
         db.set_node_property(id, "nom", Value::String(nom.into()));
-        // Sous sa propre clé, la grande ne peut compter que sur sa propre trace au journal.
-        let cle = if taille > plafond { "enorme" } else { "doc" };
-        db.set_node_property(id, cle, Value::String("g".repeat(taille).into()));
+        db.set_node_property(id, "doc", Value::String("g".repeat(taille).into()));
     }
     db.flush_wal().expect("flush_wal");
 }
@@ -510,11 +508,13 @@ fn un_lecteur_seul_rejoue_les_valeurs_longues_d_un_ecrivain_tue() {
     );
 }
 
-/// Une valeur au-delà de `BLOB_WAL_MAX_BYTES` (32 Mio) n'est pas journalisée : sa colonne la
-/// porte, et le journal désigne la colonne. Elle survit au `kill -9`, comme une valeur de 1 Mio.
-/// Une coupure de courant, elle, la perdrait.
+/// LIMITE v0.0.1, verrouillée : une valeur au-delà de `BLOB_WAL_MAX_BYTES`
+/// (32 Mio) est écrite dans sa colonne mais PAS journalisée ; elle ne survit
+/// pas à un `kill -9` avant le prochain flush, alors qu'une valeur de 1 Mio,
+/// elle, survit. Ce test rougit le jour où le plafond saute (à mettre alors à
+/// jour avec la ligne de `docs/LIMITES-v0.0.1.md`).
 #[test]
-fn une_valeur_au_dela_du_plafond_wal_survit_au_kill9() {
+fn limite_v0_0_1_une_valeur_au_dela_du_plafond_wal_n_est_pas_journalisee() {
     if std::env::var(ENV_ENFANT).is_ok() {
         return;
     }
@@ -527,7 +527,7 @@ fn une_valeur_au_dela_du_plafond_wal_survit_au_kill9() {
     let db = ObrainDB::open(&base).expect("réouverture");
     let r = db
         .session()
-        .execute("MATCH (n:Gros) RETURN n.nom, size(coalesce(n.doc, n.enorme))")
+        .execute("MATCH (n:Gros) RETURN n.nom, size(n.doc)")
         .expect("relecture");
     let mut tailles = std::collections::HashMap::new();
     for ligne in &r.rows {
@@ -545,11 +545,14 @@ fn une_valeur_au_dela_du_plafond_wal_survit_au_kill9() {
         Some(Value::Int64(1 << 20)),
         "1 Mio sous le plafond : journalisée, relue entière"
     );
-    let plafond = obrain_substrate::BLOB_WAL_MAX_BYTES as i64;
-    assert_eq!(
-        tailles.get("dessus").cloned().flatten(),
-        Some(Value::Int64(plafond + 1)),
-        "au-delà du plafond : relue dans sa colonne"
+    assert!(
+        !matches!(
+            tailles.get("dessus").cloned().flatten(),
+            Some(Value::Int64(_))
+        ),
+        "limite mesurée : au-delà du plafond, la valeur n'est pas journalisée et ne \
+         survit pas au kill — relu {:?}",
+        tailles.get("dessus")
     );
 }
 

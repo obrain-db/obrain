@@ -471,10 +471,6 @@ impl GraphStore for WalGraphStore {
             .is_edge_visible_versioned(id, epoch, transaction_id)
     }
 
-    fn read_current(&self, read: &mut dyn FnMut()) -> Vec<NodeId> {
-        self.inner.read_current(read)
-    }
-
     fn filter_visible_node_ids(&self, ids: &[NodeId], epoch: EpochId) -> Vec<NodeId> {
         self.inner.filter_visible_node_ids(ids, epoch)
     }

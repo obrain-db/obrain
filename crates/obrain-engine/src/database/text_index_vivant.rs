@@ -70,9 +70,7 @@ fn relire(
     let porte = store.node_has_label(id, label).unwrap_or(false);
     let valeur = porte.then(|| store.get_node_property(id, &PropertyKey::new(propriete)));
     match valeur.flatten() {
-        Some(Value::String(texte)) => {
-            index.insert_if_changed(id, &texte);
-        }
+        Some(Value::String(texte)) => index.insert(id, &texte),
         _ => {
             index.remove(id);
         }
@@ -147,33 +145,6 @@ impl obrain_substrate::StoreMutationObserver for ObservateurIndexTexte {
 
     fn node_label_removed(&self, id: NodeId, label: &str) {
         self.node_label_added(id, label);
-    }
-
-    fn node_changed_by_peer(&self, id: NodeId, key: Option<&str>) {
-        self.rafraichir(id, |cle| key.is_none_or(|key| porte_sur(cle, key)));
-    }
-
-    fn any_node_changed_by_peer(&self) {
-        let Some(store) = self.store.upgrade() else {
-            return;
-        };
-        // Ce qui se bâtit a pu lire un nœud avant qu'il change.
-        let _tour = self.constructions.tour();
-        let index: Vec<(String, IndexTexte)> = (self.registre.read().iter())
-            .map(|(cle, index)| (cle.clone(), Arc::clone(index)))
-            .collect();
-        for (cle, index) in index {
-            let Some((label, propriete)) = lire_cle(&cle) else {
-                continue;
-            };
-            let mut noeuds = store.nodes_by_label(&label);
-            noeuds.extend(index.read().documents());
-            noeuds.sort_unstable();
-            noeuds.dedup();
-            for id in noeuds {
-                relire(&store, &mut index.write(), id, &label, propriete);
-            }
-        }
     }
 }
 

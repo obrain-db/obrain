@@ -71,7 +71,6 @@ mod query;
 #[cfg(feature = "rdf")]
 mod rdf_ops;
 pub mod reachable_count;
-pub(crate) mod recherche_validee;
 mod search;
 pub mod search_by_role;
 pub mod search_causality;

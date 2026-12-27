@@ -152,14 +152,11 @@ impl super::Planner {
         // ne peut pas la refuser à sa place avec le même texte : il se replie
         // sur le balayage, qui refusera. Le résultat est alors une erreur, pas
         // un résultat lent — rien n'est perdu en se repliant.
-        // Le compte des non-points est celui de l'état courant : si une autre transaction tient
-        // des nœuds, le balayage, qui lit le validé, est seul juge.
-        let mut non_points = Ok(0);
-        let tenus = (self.store).read_current(&mut || non_points = poignee.non_points(&cle));
-        if !matches!(non_points, Ok(0)) || !tenus.is_empty() {
-            return Ok(None);
+        match poignee.non_points(&cle) {
+            Ok(0) => {}
+            Ok(_) | Err(_) => return Ok(None),
         }
-        let Ok(hits) = poignee.rayon(&*self.store, &cle, lon, lat, rayon) else {
+        let Ok(hits) = poignee.rayon(&cle, lon, lat, rayon) else {
             return Ok(None);
         };
 

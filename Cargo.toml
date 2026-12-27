@@ -4,6 +4,7 @@ members = [
     "crates/obrain",
     "crates/obrain-web",
     "crates/obrain-common",
+    "crates/obrain-dense-fragments",
     "crates/obrain-core",
     "crates/obrain-adapters",
     "crates/obrain-engine",

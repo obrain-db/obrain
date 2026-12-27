@@ -1052,7 +1052,6 @@ impl super::Planner {
                 &resolved_name,
                 &call.arguments,
                 self.recherche_hybride.as_ref(),
-                &*self.store,
             )?
         {
             return self.plan_static_result(result, &call.yield_items);
@@ -1070,7 +1069,6 @@ impl super::Planner {
                 &resolved_name,
                 &call.arguments,
                 self.index_vectoriels_nommes.as_ref(),
-                &*self.store,
             )?
         {
             return self.plan_static_result_avec_noeuds(
@@ -1087,7 +1085,6 @@ impl super::Planner {
             &resolved_name,
             &call.arguments,
             self.index_spatiaux.as_ref(),
-            &*self.store,
         )? {
             return self.plan_static_result_avec_noeuds(
                 result,

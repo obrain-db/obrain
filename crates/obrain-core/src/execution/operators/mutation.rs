@@ -2114,10 +2114,9 @@ impl Operator for CreateExternalEdgeOperator {
                         .is_none()
                 {
                     return Err(OperatorError::Execution(
-                        "cette base ne prend pas d'arete vers une autre base : \
-                         elle est ouverte en ecriture partagee (l'ouvrir en \
-                         exclusif), ou son stockage n'en tient pas (base \
-                         substrate requise)"
+                        "le backend de stockage courant ne materialise pas les \
+                         aretes inter-bases (registre externe absent) — base \
+                         substrate requise"
                             .to_string(),
                     ));
                 }

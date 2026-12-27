@@ -159,8 +159,9 @@ const BORNE_TRAME_PLAUSIBLE: usize = 64 * 1024 * 1024;
 
 /// (obrain#120) Taille maximale d'une valeur blob (octet de type compris)
 /// journalisée dans le WAL par `BlobColumnWrite`. Au-delà, la valeur est
-/// écrite dans sa colonne, que le journal désigne sans porter la valeur : elle
-/// survit à un `kill -9`, pas à une coupure de courant avant le prochain flush.
+/// écrite dans sa colonne mais PAS journalisée : elle ne survit pas à un
+/// `kill -9` avant le prochain flush (limite documentée, verrouillée par
+/// `limite_v0_0_1_une_valeur_au_dela_du_plafond_wal_n_est_pas_journalisee`).
 /// Moitié de `BORNE_TRAME_PLAUSIBLE` (constante privée) : une trame journalisée est toujours
 /// rejouable, et une valeur de cette taille double au plus une fois son
 /// écriture disque (le WAL est tronqué au checkpoint suivant, déclenché dès
@@ -2318,18 +2319,6 @@ pub trait StoreMutationObserver: Send + Sync {
     /// dit : sans elle, un index qui a retiré le nœud à la suppression ne le
     /// réapprend jamais (revue de #282, test vu rouge). Défaut : sans effet.
     fn node_revived(&self, _id: obrain_common::types::NodeId) {}
-
-    /// Un AUTRE PROCESSUS a changé ce nœud : une propriété, ou tout (`None`). L'état se relit
-    /// au store. Dit quand l'écriture est validée, à la demande de
-    /// [`SubstrateStore::informer_les_index`], et pas à l'instant où elle a lieu. Défaut : sans
-    /// effet.
-    fn node_changed_by_peer(&self, _id: obrain_common::types::NodeId, _key: Option<&str>) {}
-
-    /// Un AUTRE PROCESSUS a changé des nœuds qu'on ne sait plus nommer : un segment du WAL a
-    /// disparu avant d'avoir été lu jusqu'au bout. Tout ce qu'un index contient, ou devrait
-    /// contenir, est à relire. Même moment que
-    /// [`Self::node_changed_by_peer`]. Défaut : sans effet.
-    fn any_node_changed_by_peer(&self) {}
 
     /// (2026-11-12, câblage cognitif) Même événement que `edge_created`, avec
     /// le TYPE de l'arête : un observateur qui doit ignorer certains types
@@ -8937,10 +8926,9 @@ impl SubstrateStore {
         }
     }
 
-    /// Un pair a écrit ces nœuds : un index d'égalité ou de trigrammes bâti ici ne
+    /// Un pair a écrit ces nœuds, une clé ou toutes (`None`) : un index bâti ici ne
     /// connaît que ce que ce processus a écrit depuis.
-    pub(crate) fn apprendre_les_valeurs(&self, ecrits: &[crate::index_informes::Ecrit]) {
-        use crate::index_informes::Quoi;
+    pub(crate) fn apprendre_les_valeurs(&self, ecrits: &[crate::suivi_pairs::Ecrit]) {
         if self.property_indexes.is_empty()
             && self.trigrammes_construits.is_empty()
             && self.trigrammes_notes.is_empty()
@@ -8953,50 +8941,17 @@ impl SubstrateStore {
             }
             self.noter_trigrammes(cle.as_str(), id.0 as u32, valeur);
         };
-        for (id, quoi) in ecrits {
-            match quoi {
-                Quoi::Propriete(cle) => {
-                    if let Some(valeur) = self.get_node_property(*id, cle) {
-                        apprendre(*id, cle, &valeur);
-                    }
+        for (id, cle) in ecrits {
+            if let Some(cle) = cle {
+                if let Some(valeur) = self.get_node_property(*id, cle) {
+                    apprendre(*id, cle, &valeur);
                 }
-                // Ces index ne connaissent pas les étiquettes.
-                Quoi::Etiquettes => {}
-                Quoi::Tout => {
-                    for (cle, valeur) in self.get_node(*id).iter().flat_map(|n| n.properties.iter())
-                    {
-                        apprendre(*id, cle, valeur);
-                    }
+            } else if let Some(noeud) = self.get_node(*id) {
+                for (cle, valeur) in noeud.properties.iter() {
+                    apprendre(*id, cle, valeur);
                 }
             }
         }
-    }
-
-    /// Fait apprendre aux index du moteur ce que les autres processus ont validé
-    /// ([`StoreMutationObserver::node_changed_by_peer`]). À appeler avant de chercher dans un
-    /// tel index, avant d'en bâtir ou d'en charger un, et sans tenir aucun de leurs verrous.
-    ///
-    /// Sans effet sur une base que ce processus est seul à écrire.
-    pub fn informer_les_index(&self) {
-        use crate::index_informes::ADire;
-        let Some(pairs) = &self.pairs else {
-            return;
-        };
-        pairs.index().suivre();
-        self.suivre_les_pairs();
-        pairs.informer_les_index(|a_dire| {
-            for observateur in self.observateurs() {
-                match &a_dire {
-                    ADire::Noeuds(noeuds) => {
-                        for (id, cle) in noeuds {
-                            let cle = cle.as_ref().map(PropertyKey::as_str);
-                            observateur.node_changed_by_peer(*id, cle);
-                        }
-                    }
-                    ADire::Tout => observateur.any_node_changed_by_peer(),
-                }
-            }
-        });
     }
 
     /// Les balayages vont jusqu'où les pairs ont écrit (obrain#657).
@@ -10890,9 +10845,6 @@ impl SubstrateStore {
         // (obrain#120) Trames `VecColumnSet` rejouées — même règle que les
         // blobs (`rejouer_blobs`).
         let mut vecteurs_rejoues = 0u64;
-        // Les clés dont une colonne a été écrite : un lot n'y laisse qu'une trame, pour la
-        // première de ses valeurs.
-        let mut colonnes_ecrites: FxHashSet<(EntityKind, u16)> = FxHashSet::default();
         // RELEVE DES COMPTEURS (2026-07-25, 2e verrou trouve par la preuve
         // kill -9 en production) : next_node_id / next_edge_id vivent dans
         // le dict, persiste au flush SEULEMENT. Apres un kill, la session
@@ -11025,9 +10977,6 @@ impl SubstrateStore {
                         };
                         self.rejouer_blob(ek, slot, key, tagged);
                         blobs_rejoues += 1;
-                        if let Some(id) = self.prop_keys.read().lookup(key) {
-                            colonnes_ecrites.insert((ek, id));
-                        }
                     }
                 }
                 WalPayload::BlobColumnClear {
@@ -11066,15 +11015,6 @@ impl SubstrateStore {
                         };
                         self.rejouer_vecteur(ek, slot, key, vector);
                         vecteurs_rejoues += 1;
-                    }
-                }
-                WalPayload::VecColumnWrite {
-                    entity_kind,
-                    key_id,
-                    ..
-                } => {
-                    if dans_fenetre && let Some(ek) = EntityKind::from_u8(entity_kind) {
-                        colonnes_ecrites.insert((ek, key_id));
                     }
                 }
                 WalPayload::NodeInsert { node_id, .. }
@@ -11144,12 +11084,6 @@ impl SubstrateStore {
             self.next_edge_id
                 .fetch_max(max_edge_id + 1, Ordering::AcqRel);
         }
-        if !colonnes_ecrites.is_empty()
-            && let Err(e) =
-                self.retrouver_les_colonnes(|genre, cle| colonnes_ecrites.contains(&(genre, cle)))
-        {
-            tracing::warn!(erreur = %e, "colonnes écrites par un lot non reprises");
-        }
         if set + removed + edge_set + blobs_rejoues + vecteurs_rejoues > 0 || skipped_bytes > 0 {
             tracing::info!(
                 set,
@@ -11218,7 +11152,7 @@ impl SubstrateStore {
     }
 
     /// Snapshot du registre au flush — pendant de `persist_properties`.
-    /// Atomique et durable ; bincode de tuples plats, version 1. Inchangé, il n'est pas réécrit.
+    /// Atomique (tmp + rename) ; bincode de tuples plats, version 1.
     /// Une base sans arete externe et sans fichier existant ne paie rien.
     fn persist_external_edges(&self) -> SubstrateResult<()> {
         self.exiger_ecriture("la persistance des arêtes externes")?;
@@ -11242,12 +11176,12 @@ impl SubstrateStore {
         entries.sort_by_key(|t| t.0);
         let bytes = bincode::serde::encode_to_vec(&(1u32, entries), bincode::config::standard())
             .map_err(|e| SubstrateError::Internal(format!("extedges encode: {e}")))?;
-        if std::fs::read(&path).is_ok_and(|ecrits| ecrits == bytes) {
-            return Ok(());
-        }
-        // Synchronisé : le checkpoint qui suit tronque le journal, seule autre trace.
-        crate::publication::publier(&path, |f| std::io::Write::write_all(f, &bytes))
-            .map_err(|e| SubstrateError::Internal(format!("extedges write: {e}")))
+        let tmp = crate::wal_io::chemin_tmp_unique(&path);
+        std::fs::write(&tmp, &bytes)
+            .map_err(|e| SubstrateError::Internal(format!("extedges write: {e}")))?;
+        std::fs::rename(&tmp, &path)
+            .map_err(|e| SubstrateError::Internal(format!("extedges rename: {e}")))?;
+        Ok(())
     }
 
     /// Recharge le snapshot `substrate.extedges` a l'ouverture. Jamais
@@ -12782,22 +12716,10 @@ impl SubstrateStore {
             store.apprendre_tous_les_noms();
         }
 
-        // En écriture partagée, la colonne peut être celle qu'un pair vient de créer.
-        if !ecriture_partagee {
-            store.signaler_les_colonnes_inconnues();
-        }
-
         // Aretes inter-bases (V1) : snapshot sidecar puis fenetre WAL,
         // meme sequence que les proprietes inline. Jamais fatal.
         store.load_external_edges();
         store.merge_wal_external_edges();
-        // Celles que seul le WAL porte encore : le contrôle d'avant l'ouverture ne lit que les
-        // fichiers.
-        if ecriture_partagee && !store.external_by_id.is_empty() {
-            return Err(SubstrateError::BaseHeritee {
-                sidecar: EXTEDGES_FILENAME.into(),
-            });
-        }
         tracing::info!(
             phase = "merge_wal_post_flush",
             elapsed_ms = t_merges.elapsed().as_millis() as u64,
@@ -14522,21 +14444,6 @@ impl SubstrateStore {
                     fusionner_noms("edge_types", &disque.edge_types, &snapshot.edge_types, &pt)?;
                 snapshot.prop_keys =
                     fusionner_noms("prop_keys", &disque.prop_keys, &snapshot.prop_keys, &pc)?;
-                // Les colonnes qu'un pair a créées, et dont ce processus n'a pas encore lu les
-                // trames : sans leur déclaration, tout ce qu'elles portent se lirait absent.
-                for c in &disque.vec_columns {
-                    let de_la_cle = |l: &crate::vec_column::VecColSpec| {
-                        (l.entity_kind, l.prop_key_id) == (c.entity_kind, c.prop_key_id)
-                    };
-                    if !snapshot.vec_columns.iter().any(de_la_cle) {
-                        snapshot.vec_columns.push(*c);
-                    }
-                }
-                for c in &disque.blob_columns {
-                    if !snapshot.blob_columns.contains(c) {
-                        snapshot.blob_columns.push(*c);
-                    }
-                }
             }
 
             // (iv) Le résultat fusionné == notre tmp pré-fsyncé ? `rename` direct
@@ -18879,11 +18786,10 @@ impl SubstrateStore {
     /// Les VECTEURS (#205) vont droit à la colonne dense, sans trame WAL par
     /// vecteur : une seule trame `VecColumnWrite` par clé et par appel déplace
     /// l'offset du WAL, pour qu'un index vectoriel persisté ne soit pas validé
-    /// à tort (O-VEC C3). Si le processus meurt avant le checkpoint de
-    /// l'appelant, la reprise rend tout ce que la colonne porte (#714). Une
-    /// coupure de courant, elle, peut perdre les vecteurs et garder les
-    /// scalaires : l'import se REFAIT (c'est ce que fait `ingestion_native`,
-    /// qui ne prend ce chemin que sur base vide).
+    /// à tort (O-VEC C3). Conséquence sur la durabilité : avant le checkpoint
+    /// de l'appelant, une coupure peut laisser les scalaires du lot lisibles
+    /// et ses vecteurs absents. Un import interrompu se REFAIT (c'est ce que
+    /// fait `ingestion_native`, qui ne prend ce chemin que sur base vide).
     /// Avec une transaction à valeur d'avant en vol, les vecteurs reprennent
     /// le chemin unitaire, comme tout `bulk_import_edge_props`.
     ///
@@ -19264,7 +19170,9 @@ impl SubstrateStore {
         // trames WAL par vecteur (`VecColumnWrite`, puis `VecColumnSet` qui porte
         // le vecteur entier, ~3 Ko à 768 dimensions). Le checkpoint final
         // (`checkpoint_elu` → `flush`) synchronise `vec_columns` avant de
-        // persister le dictionnaire. Avant lui : voir la doc de la fonction.
+        // persister le dictionnaire. Une coupure AVANT ce checkpoint peut laisser
+        // les scalaires lisibles et les vecteurs absents : l'import se refait
+        // (voir la doc de la fonction).
         //
         // Ce qui est gardé du chemin unitaire :
         // - UNE trame `VecColumnWrite` par clé et par appel, avant la première
@@ -22692,11 +22600,11 @@ impl SubstrateStore {
     fn journaliser_vecteur(&self, entity_kind: EntityKind, slot: u32, key: &str, vector: &[f32]) {
         let octets = std::mem::size_of_val(vector);
         if octets > BLOB_WAL_MAX_BYTES {
-            tracing::warn!(
+            tracing::error!(
                 target: "substrate::vec_columns",
                 "vecteur de {octets} o > plafond WAL {BLOB_WAL_MAX_BYTES} o (key={key:?}, \
-                 ek={entity_kind:?}, slot={slot}) : non journalise — une coupure de courant \
-                 avant le prochain flush le perdrait"
+                 ek={entity_kind:?}, slot={slot}) : NON journalise — il ne survivra pas a \
+                 un kill avant le prochain flush"
             );
             return;
         }
@@ -22815,172 +22723,6 @@ impl SubstrateStore {
         }
     }
 
-    /// Donne à `recevoir` le vecteur `cle` de chacun de ces nœuds qui en a un, avec son rang, sans
-    /// le copier quand sa colonne le porte.
-    pub fn visiter_vecteurs(
-        &self,
-        noeuds: &[u32],
-        cle: &PropertyKey,
-        mut recevoir: impl FnMut(usize, &[f32]),
-    ) {
-        let mut vus = vec![false; noeuds.len()];
-        (self.vec_columns).visiter(cle, EntityKind::Node, noeuds, |rang, v| {
-            vus[rang] = true;
-            recevoir(rang, v);
-        });
-        // Une dimension que la colonne ne prend pas est ailleurs.
-        for (rang, noeud) in noeuds.iter().enumerate().filter(|(rang, _)| !vus[*rang]) {
-            if let Some(Value::Vector(v)) = self.get_node_property(NodeId((*noeud).into()), cle) {
-                recevoir(rang, &v);
-            }
-        }
-    }
-
-    /// Les colonnes de ces clés, jusqu'où leur fichier porte quelque chose (obrain#714).
-    fn retrouver_les_colonnes(
-        &self,
-        voulue: impl Fn(EntityKind, u16) -> bool,
-    ) -> SubstrateResult<()> {
-        let noms = self.prop_keys.read().names();
-        let sub = self.substrate.lock();
-        (self.blob_columns).retrouver(&sub, &noms, |s| voulue(s.entity_kind, s.prop_key_id))?;
-        self.vec_columns.retrouver(
-            &sub,
-            &noms,
-            |s| voulue(s.entity_kind, s.prop_key_id),
-            |genre| self.emplacements(genre),
-        )
-    }
-
-    /// Combien d'emplacements ont été donnés à des nœuds, ou à des relations.
-    fn emplacements(&self, genre: EntityKind) -> u32 {
-        match genre {
-            EntityKind::Node => self.slot_high_water(),
-            EntityKind::Edge => u32::try_from(self.edge_slot_high_water()).unwrap_or(u32::MAX),
-        }
-    }
-
-    /// Le répertoire porte des colonnes que la base ne déclare pas : le dire.
-    fn signaler_les_colonnes_inconnues(&self) {
-        let noms = self.prop_keys.read().names();
-        let sub = self.substrate.lock();
-        let (Ok(vecteurs), Ok(blobs)) = (
-            self.vec_columns.inconnues(&sub, &noms),
-            self.blob_columns.inconnues(&sub, &noms),
-        ) else {
-            return;
-        };
-        let cles: Vec<&str> = (vecteurs.iter().map(|(_, cle)| cle.as_str()))
-            .chain(blobs.iter().map(|(_, cle)| cle.as_str()))
-            .collect();
-        if !cles.is_empty() {
-            tracing::warn!(
-                ?cles,
-                "des colonnes de ce répertoire ne sont pas déclarées : leurs valeurs se lisent \
-                 absentes (SubstrateStore::completer_les_colonnes les rend)"
-            );
-        }
-    }
-
-    /// Les colonnes de vecteurs et de valeurs longues dont le répertoire porte plus que ce que la
-    /// base en lit : leur fichier et leur clé. Un import coupé avant son checkpoint les laissait
-    /// ainsi avant obrain#714 : leurs valeurs sont là, et se lisent absentes.
-    ///
-    /// # Errors
-    ///
-    /// Le répertoire ne se lit pas.
-    pub fn colonnes_incompletes(&self) -> SubstrateResult<Vec<(String, String)>> {
-        let incompletes = self.incompletes()?;
-        Ok(incompletes.into_iter().map(|(_, noms)| noms).collect())
-    }
-
-    /// [`Self::colonnes_incompletes`], chacune avec sa nature et le numéro de sa clé.
-    #[allow(clippy::type_complexity)]
-    fn incompletes(&self) -> SubstrateResult<Vec<((EntityKind, u16), (String, String))>> {
-        let noms = self.prop_keys.read().names();
-        let sub = self.substrate.lock();
-        if sub.is_memory() {
-            return Ok(Vec::new());
-        }
-        let vecteurs = (self.vec_columns).incompletes(&sub, &noms, |g| self.emplacements(g))?;
-        let blobs = self.blob_columns.incompletes(&sub, &noms)?;
-        let mut l: Vec<_> = (vecteurs.iter())
-            .map(|(s, cle)| {
-                (
-                    (s.entity_kind, s.prop_key_id),
-                    (s.filename(), cle.to_string()),
-                )
-            })
-            .chain((blobs.iter()).map(|(s, cle)| {
-                (
-                    (s.entity_kind, s.prop_key_id),
-                    (s.idx_filename(), cle.to_string()),
-                )
-            }))
-            .collect();
-        l.sort_by(|(_, a), (_, b)| a.cmp(b));
-        Ok(l)
-    }
-
-    /// Rend lisible tout ce que portent les [`Self::colonnes_incompletes`], et nomme celles qui le
-    /// sont devenues. Une propriété retirée d'un nœud pendant que sa colonne était inconnue y
-    /// reprend sa valeur.
-    ///
-    /// Restent inconnues deux colonnes de vecteurs d'une même clé, de dimensions différentes :
-    /// rien ne dit laquelle vaut. Et toute colonne inconnue, si les nœuds ont été renumérotés
-    /// depuis la création de la base : elle n'a pas suivi, et donnerait à un nœud la valeur d'un
-    /// autre.
-    ///
-    /// # Errors
-    ///
-    /// Base en lecture seule ou en écriture partagée.
-    pub fn completer_les_colonnes(&self) -> SubstrateResult<Vec<(String, String)>> {
-        self.exiger_ecriture("compléter une colonne")?;
-        let avant = self.incompletes()?;
-        if avant.is_empty() {
-            return Ok(Vec::new());
-        }
-        if self.ecriture_partagee {
-            return Err(SubstrateError::Internal(
-                "compléter une colonne demande une ouverture exclusive".into(),
-            ));
-        }
-        let exclues: FxHashSet<(EntityKind, u16)> = {
-            let noms = self.prop_keys.read().names();
-            let sub = self.substrate.lock();
-            if crate::slot_remap::current_remap_epoch(&sub)? == 0 {
-                FxHashSet::default()
-            } else {
-                let vecteurs = self.vec_columns.inconnues(&sub, &noms)?;
-                let blobs = self.blob_columns.inconnues(&sub, &noms)?;
-                (vecteurs.iter().map(|(s, _)| (s.entity_kind, s.prop_key_id)))
-                    .chain(blobs.iter().map(|(s, _)| (s.entity_kind, s.prop_key_id)))
-                    .collect()
-            }
-        };
-        let retenues: FxHashSet<(EntityKind, u16)> = (avant.iter())
-            .map(|(id, _)| *id)
-            .filter(|id| !exclues.contains(id))
-            .collect();
-        // Un index persisté se croit à jour tant que le journal n'a pas avancé, un index chargé
-        // tant que ce compte n'a pas bougé.
-        (self.ecritures_vectorielles_noeuds).fetch_add(1, Ordering::AcqRel);
-        for (genre, key_id) in &retenues {
-            (self.writer).append_payload(crate::wal::WalPayload::VecColumnWrite {
-                entity_kind: *genre as u8,
-                slot: 0,
-                key_id: *key_id,
-            })?;
-        }
-        self.retrouver_les_colonnes(|genre, cle| retenues.contains(&(genre, cle)))?;
-        self.flush()?;
-        let restent = self.colonnes_incompletes()?;
-        Ok((avant.into_iter())
-            .map(|(_, noms)| noms)
-            .filter(|c| !restent.contains(c))
-            .collect())
-    }
-
     /// Interior helper: route an oversized `Value::String` or
     /// `Value::Bytes` write to the [`BlobColumnRegistry`]. Interns the
     /// property-key, locks the substrate for the duration of
@@ -23097,22 +22839,11 @@ impl SubstrateStore {
         // crash pour CETTE entrée, et le dit.
         self.ecrire_blob_sans_journal(entity_kind, slot, key, tagged);
         if tagged.len() > BLOB_WAL_MAX_BYTES {
-            // La colonne est désignée au rejeu, qui y relit la valeur (#714).
-            if let Some(key_id) = self.resoudre_cle_vecteur(key)
-                && let Err(e) =
-                    (self.writer).append_payload(crate::wal::WalPayload::VecColumnWrite {
-                        entity_kind: entity_kind as u8,
-                        slot,
-                        key_id,
-                    })
-            {
-                tracing::error!(key, slot, erreur = %e, "colonne écrite sans marqueur au journal");
-            }
-            tracing::warn!(
+            tracing::error!(
                 target: "substrate::blob_columns",
                 "valeur blob de {} o > plafond WAL {} o (key={key:?}, ek={entity_kind:?}, \
-                 slot={slot}) : non journalisee — une coupure de courant avant le prochain \
-                 flush la perdrait",
+                 slot={slot}) : NON journalisee — elle ne survivra pas a un kill avant \
+                 le prochain flush",
                 tagged.len(),
                 BLOB_WAL_MAX_BYTES
             );
@@ -31795,11 +31526,6 @@ impl GraphStoreMut for SubstrateStore {
         to_key: &str,
     ) -> Option<EdgeId> {
         self.refuser_mutation_en_lecture_seule("create_external_edge");
-        // Le registre et ses numéros sont ceux d'un processus : son flush écraserait les arêtes
-        // d'un pair. Une base qui en porte ne s'ouvre d'ailleurs pas ainsi.
-        if self.ecriture_partagee {
-            return None;
-        }
         // Meme contrat permissif que create_edge sur les extremites : la
         // liveness de la source est la responsabilite de l'appelant (le
         // moteur la verifie et enseigne ; ici on n'invente pas un refus

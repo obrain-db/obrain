@@ -1168,19 +1168,6 @@ pub trait GraphStore: Send + Sync {
         self.get_edge_versioned(id, epoch, transaction_id).is_some()
     }
 
-    /// Runs `read`, which looks at something that follows the store's current state, uncommitted
-    /// writes included: an in-memory index. Returns the nodes that `read` may have found in a
-    /// state this reader must not see. The caller drops them from what it read, then judges each
-    /// one from this store.
-    ///
-    /// `read` can run several times: a rollback may have undone what it was looking at.
-    ///
-    /// By default there is nothing to hide.
-    fn read_current(&self, read: &mut dyn FnMut()) -> Vec<NodeId> {
-        read();
-        Vec::new()
-    }
-
     /// Filters node IDs to only those visible at the given epoch (batch).
     ///
     /// More efficient than per-node calls because implementations can hold
@@ -1391,8 +1378,7 @@ pub trait GraphStoreMut: GraphStore {
     /// Cree une arete EXTERNE `src -[edge_type]-> (to_host, to_store,
     /// to_key)`, stockee dans CE store (le store SOURCE — une seule WAL,
     /// atomicite mono-store, spec paragraphe 1). `to_host = None` = hote local.
-    /// Rend `None` quand le backend ne materialise pas le registre, ou pas dans
-    /// ce mode d'ouverture (le substrat en écriture partagée) :
+    /// Rend `None` quand le backend ne materialise pas le registre :
     /// l'appelant en fait une erreur enseignante, jamais un silence.
     fn create_external_edge(
         &self,

@@ -86,7 +86,7 @@
 //!
 //! CÂBLÉ, mais sans appelant de production à ce jour :
 //!
-//!   · `tiered_scan::l0_plus_proches` — une portée par worker, plus un
+//!   · `tiered_scan::l0_top_k_parallel` — une portée par worker, plus un
 //!     contrôle en tête de shard.
 //!
 //! LECTURES SANS APPELANT DE PRODUCTION — `grep` ne trouve que des

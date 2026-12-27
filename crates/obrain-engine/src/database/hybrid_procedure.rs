@@ -52,8 +52,6 @@ use obrain_common::types::{NodeId, PropertyKey, Value};
 use obrain_common::utils::error::{Error, Result};
 use obrain_core::index::text::FusionMethod;
 
-use obrain_core::graph::GraphStore;
-
 use crate::query::plan::{LogicalExpression, UnaryOp};
 
 /// Nom qualifié de la procédure.
@@ -89,15 +87,12 @@ pub trait RechercheHybride: Send + Sync {
     /// `vector_property` si `query_vector` est fourni, fusion des sources
     /// disponibles. Rend `(node_id, score)` par score décroissant.
     ///
-    /// `vue` : le store tel que l'appelant a le droit de le lire.
-    ///
     /// # Errors
     ///
     /// Dimension de requête incohérente avec l'index vectoriel.
     #[allow(clippy::too_many_arguments)]
     fn hybrid_search(
         &self,
-        vue: &dyn GraphStore,
         label: &str,
         text_property: &str,
         vector_property: &str,
@@ -126,7 +121,6 @@ pub fn try_execute_hybrid_search_procedure(
     resolved_name: &str,
     arguments: &[LogicalExpression],
     poignee: Option<&Arc<dyn RechercheHybride>>,
-    vue: &dyn GraphStore,
 ) -> Result<Option<AlgorithmResult>> {
     if !est_hybrid_search(resolved_name) {
         return Ok(None);
@@ -139,7 +133,6 @@ pub fn try_execute_hybrid_search_procedure(
     let args = ArgumentsHybride::depuis(arguments)?;
     verifier_index(poignee.as_ref(), &args)?;
     let lignes = poignee.hybrid_search(
-        vue,
         &args.label,
         &args.text_property,
         &args.vector_property,
