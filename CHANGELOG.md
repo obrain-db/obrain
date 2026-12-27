@@ -6,6 +6,12 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Une base sur disque garde sa configuration (#695)
+
+- **Corrigé** : `ObrainDB::with_config` sur un chemin ne gardait que le chemin et le mode d'accès.
+  Le délai des requêtes (`with_query_timeout`), la limite de mémoire, l'exécution factorisée et
+  l'intervalle de ramassage étaient perdus sans un mot : aucune requête n'était limitée.
+
 ### Un index se bâtit quand il vaut son prix (#693)
 
 - **Performance** : l'index d'une propriété se bâtissait à sa deuxième demande, en lisant toute
