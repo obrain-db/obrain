@@ -31,12 +31,19 @@ fn map_int(m: &BTreeMap<PropertyKey, Value>, key: &str) -> Option<i64> {
     }
 }
 
+/// Ce que `valeur.nom` lit sur une valeur qui n'est ni une entité ni une carte : un composant de
+/// date ou de durée, la longitude ou la latitude d'un point. `None` : elle n'en a pas de ce nom.
+pub(crate) fn composant(valeur: &Value, nom: &str) -> Option<Value> {
+    (composant_temporel(valeur, nom).map(Value::Int64))
+        .or_else(|| crate::index::geo::composant_de_point(valeur, nom).map(Value::Float64))
+}
+
 /// Composant d'une valeur temporelle (date, datetime, datetime à fuseau,
 /// durée) lue par son nom. `None` si la valeur n'est pas temporelle ou si le
 /// composant n'existe pas pour ce type. Utilisé par l'accès
 /// `variable.propriété` quand la variable porte une valeur temporelle et non
 /// un nœud ou une arête (#213) ; même décomposeur que `__component`.
-pub(crate) fn composant_temporel(valeur: &Value, nom: &str) -> Option<i64> {
+fn composant_temporel(valeur: &Value, nom: &str) -> Option<i64> {
     match valeur {
         Value::Duration(d) => d.component(nom),
         Value::Date(d) => composant_de_date(nom, Some(*d), None),
@@ -66,7 +73,7 @@ fn valeur_a_l_index(valeur: &Value, index: &Value) -> Option<Value> {
         (Value::Map(carte), Value::String(cle)) => {
             carte.get(&PropertyKey::new(cle.as_str())).cloned()
         }
-        (valeur, Value::String(cle)) => composant_temporel(valeur, cle).map(Value::Int64),
+        (valeur, Value::String(cle)) => composant(valeur, cle),
         _ => None,
     }
 }
@@ -2267,7 +2274,7 @@ impl ExpressionPredicate {
                     Some(Value::Map(map)) => return map.get(&key).cloned(),
                     // Valeur temporelle liée à une variable (`WITH datetime(..)
                     // AS t … t.year`) : même décomposeur que `__component`.
-                    Some(v) => return composant_temporel(&v, property).map(Value::Int64),
+                    Some(v) => return composant(&v, property),
                     None => {}
                 }
                 None
@@ -4540,14 +4547,37 @@ impl ExpressionPredicate {
             // Null en entrée → Null : une ligne sans coordonnées ne doit pas
             // faire échouer toute la requête.
             "point" => {
-                if args.len() != 2 {
-                    return self.signale_erreur(format!(
-                        "point() attend 2 arguments (lon, lat), {} reçu(s)",
-                        args.len()
-                    ));
-                }
-                let lon = self.eval_expr(&args[0], chunk, row)?;
-                let lat = self.eval_expr(&args[1], chunk, row)?;
+                let (lon, lat) = match args {
+                    [lon, lat] => (
+                        self.eval_expr(lon, chunk, row)?,
+                        self.eval_expr(lat, chunk, row)?,
+                    ),
+                    // La forme de Neo4j.
+                    [carte] => match self.eval_expr(carte, chunk, row)? {
+                        Value::Null => return Some(Value::Null),
+                        Value::Map(carte) => {
+                            match crate::index::geo::point_de_carte(|cle| {
+                                carte.get(&PropertyKey::new(cle)).cloned()
+                            }) {
+                                Ok(point) => point,
+                                Err(raison) => return self.signale_erreur(raison),
+                            }
+                        }
+                        _ => {
+                            return self.signale_erreur(
+                                "point() attend 2 arguments (lon, lat), ou une carte \
+                                 {longitude, latitude}"
+                                    .to_string(),
+                            );
+                        }
+                    },
+                    _ => {
+                        return self.signale_erreur(format!(
+                            "point() attend 2 arguments (lon, lat), {} reçu(s)",
+                            args.len()
+                        ));
+                    }
+                };
                 if matches!(lon, Value::Null) || matches!(lat, Value::Null) {
                     return Some(Value::Null);
                 }
@@ -4566,7 +4596,7 @@ impl ExpressionPredicate {
                     vec![Value::Float64(lon), Value::Float64(lat)].into(),
                 ))
             }
-            "distance" => {
+            "distance" | "point.distance" => {
                 if args.len() != 2 {
                     return self.signale_erreur(format!(
                         "distance() attend 2 points, {} argument(s) reçu(s)",
@@ -5404,11 +5434,14 @@ impl ExpressionPredicate {
                         ))
                     }),
                     Value::Null => Some(Value::Null),
-                    autre => self.signale_erreur(format!(
-                        "accès à la propriété '{propriete}' d'une valeur de type {} : seuls une \
-                         durée, une map, un nœud ou une arête ont des composants",
-                        autre.type_name()
-                    )),
+                    autre => composant(&autre, &propriete).or_else(|| {
+                        self.signale_erreur(format!(
+                            "accès à la propriété '{propriete}' d'une valeur de type {} : seuls \
+                             une durée, un point, une map, un nœud ou une arête ont des \
+                             composants",
+                            autre.type_name()
+                        ))
+                    }),
                 }
             }
             "duration" | "toduration" => {

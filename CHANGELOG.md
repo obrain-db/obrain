@@ -6,6 +6,14 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Les points s'écrivent aussi comme dans Neo4j
+
+- **Ajouté** : `point({longitude: …, latitude: …})`, `point({x: …, y: …, srid: 4326})` et
+  `point.distance(a, b)`, servis par l'index spatial comme `point(lon, lat)` et `distance`. Un
+  point du plan ou à trois dimensions est refusé, en disant pourquoi.
+- **Ajouté** : `p.longitude`, `p.latitude`, `p.x` et `p.y` sur un point. Ils rendaient NULL sur une
+  variable, et une erreur sur une propriété.
+
 ### Suivre une relation coûte moins de la moitié
 
 - **Performance** : un saut relisait chaque relation trois fois après l'avoir lue, pour son type,
