@@ -20,6 +20,11 @@ pub fn noeuds_balayes() -> u64 {
     NOEUDS_BALAYES.with(Cell::get)
 }
 
+/// Un autre opérateur a lu `n` nœuds d'un balayage.
+pub(super) fn compter_balayes(n: usize) {
+    NOEUDS_BALAYES.with(|c| c.set(c.get() + n as u64));
+}
+
 /// A scan operator that reads nodes from storage.
 pub struct ScanOperator {
     /// The store to scan from.
@@ -297,7 +302,7 @@ impl Operator for ScanOperator {
 
         chunk.set_count(count);
         self.position = end;
-        NOEUDS_BALAYES.with(|c| c.set(c.get() + count as u64));
+        compter_balayes(count);
 
         Ok(Some(chunk))
     }

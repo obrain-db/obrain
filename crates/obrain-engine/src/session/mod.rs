@@ -3081,8 +3081,9 @@ impl Session {
         if optimized_plan.explain {
             use crate::query::processor::{annotate_pushdown_hints, explain_result};
             let (epoque, transaction) = self.get_transaction_context();
+            let ecrit = optimized_plan.root.mutations_avec(Some(&self.catalog));
             let mut plan =
-                (self.create_planner_for_store(Arc::clone(&active), epoque, transaction))
+                (self.create_planner_for_store(Arc::clone(&active), epoque, transaction, ecrit))
                     .tel_que_joue(optimized_plan);
             annotate_pushdown_hints(&mut plan.root, active.as_ref());
             return Ok(explain_result(&plan));
@@ -3097,6 +3098,7 @@ impl Session {
                     Arc::clone(&active),
                     viewing_epoch,
                     transaction_id,
+                    has_mutations,
                 );
                 let planner = planner.avec_marqueur_segment(marqueur.clone());
                 let (mut physical_plan, entries) = planner.plan_profiled(&optimized_plan)?;
@@ -3170,15 +3172,11 @@ impl Session {
             // le cas `Message`/`session` (192 ms → 15 ms au total).
             // Détail et protocole : `examples/banc_plan_froid.rs`.
             //
-            // Safe to use read-only fast path when: this query has no mutations AND
-            // there is no active transaction that may have prior uncommitted writes.
-            let has_active_tx = self.current_transaction.lock().is_some();
-            let read_only = !has_mutations && !has_active_tx;
-            let planner = self.create_planner_for_store_with_read_only(
+            let planner = self.create_planner_for_store(
                 Arc::clone(&active),
                 viewing_epoch,
                 transaction_id,
-                read_only,
+                has_mutations,
             );
             // (2026-08-31) RUN 21 — annoter les hints de pushdown (dont
             // SourceCap) sur une COPIE du plan logique avant la planification
@@ -3455,8 +3453,9 @@ impl Session {
         if optimized_plan.explain {
             use crate::query::processor::{annotate_pushdown_hints, explain_result};
             let (epoque, transaction) = self.get_transaction_context();
+            let ecrit = optimized_plan.root.mutations_avec(Some(&self.catalog));
             let mut plan =
-                (self.create_planner_for_store(Arc::clone(&active), epoque, transaction))
+                (self.create_planner_for_store(Arc::clone(&active), epoque, transaction, ecrit))
                     .tel_que_joue(optimized_plan);
             annotate_pushdown_hints(&mut plan.root, active.as_ref());
             return Ok(explain_result(&plan));
@@ -3471,6 +3470,7 @@ impl Session {
                     Arc::clone(&active),
                     viewing_epoch,
                     transaction_id,
+                    has_mutations,
                 );
                 let planner = planner.avec_marqueur_segment(marqueur.clone());
                 let (mut physical_plan, entries) = planner.plan_profiled(&optimized_plan)?;
@@ -3504,8 +3504,12 @@ impl Session {
             let (viewing_epoch, transaction_id) = self.get_transaction_context();
 
             // Convert to physical plan with transaction context
-            let planner =
-                self.create_planner_for_store(Arc::clone(&active), viewing_epoch, transaction_id);
+            let planner = self.create_planner_for_store(
+                Arc::clone(&active),
+                viewing_epoch,
+                transaction_id,
+                has_mutations,
+            );
             let planner = planner.avec_marqueur_segment(marqueur.clone());
             let mut physical_plan = planner.plan(&optimized_plan)?;
 
@@ -3584,8 +3588,12 @@ impl Session {
             let (viewing_epoch, transaction_id) = self.get_transaction_context();
 
             // Convert to physical plan with transaction context
-            let planner =
-                self.create_planner_for_store(Arc::clone(&active), viewing_epoch, transaction_id);
+            let planner = self.create_planner_for_store(
+                Arc::clone(&active),
+                viewing_epoch,
+                transaction_id,
+                has_mutations,
+            );
             let mut physical_plan = planner.plan(&optimized_plan)?;
 
             // Execute the plan
@@ -3703,8 +3711,12 @@ impl Session {
 
         let result = self.with_auto_commit(Nature::Plan(has_mutations), || {
             let (viewing_epoch, transaction_id) = self.get_transaction_context();
-            let planner =
-                self.create_planner_for_store(Arc::clone(&active), viewing_epoch, transaction_id);
+            let planner = self.create_planner_for_store(
+                Arc::clone(&active),
+                viewing_epoch,
+                transaction_id,
+                has_mutations,
+            );
             let mut physical_plan = planner.plan(&optimized_plan)?;
             let executor = Executor::with_columns(physical_plan.columns.clone())
                 .with_deadline(self.query_deadline());
@@ -3853,8 +3865,12 @@ impl Session {
 
         let result = self.with_auto_commit(Nature::Plan(has_mutations), || {
             let (viewing_epoch, transaction_id) = self.get_transaction_context();
-            let planner =
-                self.create_planner_for_store(Arc::clone(&active), viewing_epoch, transaction_id);
+            let planner = self.create_planner_for_store(
+                Arc::clone(&active),
+                viewing_epoch,
+                transaction_id,
+                has_mutations,
+            );
             let mut physical_plan = planner.plan(&optimized_plan)?;
             let executor = Executor::with_columns(physical_plan.columns.clone())
                 .with_deadline(self.query_deadline());
@@ -5122,19 +5138,6 @@ impl Session {
         }
     }
 
-    /// Creates a planner with transaction context and constraint validator.
-    ///
-    /// The `store` parameter is the graph store to plan against (use
-    /// `self.active_store()` for graph-aware execution).
-    fn create_planner_for_store(
-        &self,
-        store: Arc<dyn GraphStoreMut>,
-        viewing_epoch: EpochId,
-        transaction_id: Option<TransactionId>,
-    ) -> crate::query::Planner {
-        self.create_planner_for_store_with_read_only(store, viewing_epoch, transaction_id, false)
-    }
-
     /// Construit le SessionContext porte par TOUT planner de cette
     /// session : contexte schema/graphe, introspection paresseuse, et
     /// registre multi-store (aretes inter-bases V2). Utilise par
@@ -5206,14 +5209,24 @@ impl Session {
         Ok(processeur)
     }
 
-    fn create_planner_for_store_with_read_only(
+    /// Creates a planner with transaction context and constraint validator.
+    ///
+    /// The `store` parameter is the graph store to plan against (use
+    /// `self.active_store()` for graph-aware execution). `ecrit` : le plan modifie la base.
+    fn create_planner_for_store(
         &self,
         store: Arc<dyn GraphStoreMut>,
         viewing_epoch: EpochId,
         transaction_id: Option<TransactionId>,
-        read_only: bool,
+        ecrit: bool,
     ) -> crate::query::Planner {
         use crate::query::Planner;
+
+        // Safe to use read-only fast path when: this query has no mutations AND
+        // there is no active transaction that may have prior uncommitted writes.
+        // Seul GQL le disait : les autres langages refaisaient à chaque ligne ce qu'une
+        // lecture peut retenir.
+        let read_only = !ecrit && self.current_transaction.lock().is_none();
 
         let session_context = self.build_session_context(Arc::clone(&store));
 

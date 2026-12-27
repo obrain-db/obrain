@@ -113,6 +113,12 @@ pub struct Planner {
     /// `plan_operator` when encountering `ParameterScan`.
     pub(super) correlated_param_state:
         std::cell::RefCell<Option<Arc<obrain_core::execution::operators::ParameterState>>>,
+    /// Combien de fois se joue ce que l'on planifie : une, ou une par ligne de ce qui entoure
+    /// un sous-plan corrélé ([`Self::rejoue`]).
+    pub(super) rejeux: std::cell::Cell<u128>,
+    /// Ce que ce plan a déjà dit au magasin relire faute d'un index, par propriété et par
+    /// étiquette, et sa réponse : une clause planifiée deux fois ne se compte qu'une.
+    pub(super) index_demandes: std::cell::RefCell<HashMap<(String, Option<String>), (u64, bool)>>,
     /// Variables from variable-length expand patterns (group-list variables).
     /// Used by the aggregate planner to detect horizontal aggregation (GE09).
     pub(super) group_list_variables: std::cell::RefCell<std::collections::HashSet<String>>,
@@ -242,6 +248,8 @@ impl Planner {
             validator: None,
             catalog: None,
             correlated_param_state: std::cell::RefCell::new(None),
+            rejeux: std::cell::Cell::new(1),
+            index_demandes: std::cell::RefCell::default(),
             group_list_variables: std::cell::RefCell::new(std::collections::HashSet::new()),
             genres_importes: std::cell::RefCell::new(genres::Noms::new()),
             noms_du_plan: std::cell::RefCell::default(),
@@ -321,6 +329,8 @@ impl Planner {
             validator: None,
             catalog: None,
             correlated_param_state: std::cell::RefCell::new(None),
+            rejeux: std::cell::Cell::new(1),
+            index_demandes: std::cell::RefCell::default(),
             group_list_variables: std::cell::RefCell::new(std::collections::HashSet::new()),
             genres_importes: std::cell::RefCell::new(genres::Noms::new()),
             noms_du_plan: std::cell::RefCell::default(),
@@ -3430,21 +3440,28 @@ mod tests {
         assert_eq!(columns, vec!["a".to_string(), "b".to_string()]);
     }
 
-    /// Sans index sur la propriete, le seek ne doit PAS s'activer (une sonde
-    /// non indexee par ligne externe serait un scan complet par ligne).
+    /// Sans index sur la propriete, l'operateur cherche dans une table des noeuds du label
+    /// (`Reserve`) : pas de produit cartesien, et pas d'index bati a la premiere demande.
     #[test]
-    fn test_correlated_seek_requires_index() {
+    fn test_correlated_seek_without_index() {
         let store = Arc::new(SubstrateStore::open_tempfile().unwrap());
         let a1 = store.create_node(&["A"]);
         store.set_node_property(a1, "fk", Value::from("x1"));
         let b1 = store.create_node(&["B"]);
         store.set_node_property(b1, "k", Value::from("x1"));
-        // PAS de create_property_index("k")
+        for _ in 0..3 {
+            store.create_node(&["B"]);
+        }
 
-        let planner = Planner::new(store as Arc<dyn GraphStoreMut>);
-        let (op, _columns) = planner.plan_filter(&correlated_filter_op()).unwrap();
+        let planner = Planner::new(Arc::clone(&store) as Arc<dyn GraphStoreMut>);
+        let (mut op, _columns) = planner.plan_filter(&correlated_filter_op()).unwrap();
 
-        assert_ne!(op.name(), "IndexSeekJoin", "sans index : chemin generique");
+        assert_eq!(op.name(), "IndexSeekJoin");
+        let lignes = op.next().unwrap().expect("a1 et b1 ont la meme cle");
+        assert_eq!(lignes.row_count(), 1);
+        assert_eq!(lignes.column(1).unwrap().get_node_id(0), Some(b1));
+        assert!(op.next().unwrap().is_none());
+        assert!(!store.has_property_index("k"));
     }
 
     /// Cle NULL/absente : logique trivaluee — zero ligne appariee pour la

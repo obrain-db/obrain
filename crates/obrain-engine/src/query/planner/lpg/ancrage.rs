@@ -62,7 +62,7 @@ const DEGRES_LUS: usize = 256;
 
 /// Un index qui désigne plus de nœuds ne donne que leur nombre : les lire tous pour choisir
 /// coûterait plus que bien des requêtes.
-const REGARDES: usize = 16;
+pub(super) const REGARDES: usize = 16;
 
 /// Un nœud qui a plus de relations est un moyeu : on ne le traverse qu'à la fin.
 const MOYEU: u128 = 64;
@@ -759,7 +759,7 @@ impl super::Planner {
                         parmi: None,
                     };
                 }
-                CibleDeSonde::Propriete(nom) if !self.indexee(&nom, batir) => {}
+                CibleDeSonde::Propriete(nom) if !self.indexee(&nom, label.as_deref(), batir) => {}
                 _ => {
                     acces = Acces::ParLigne {
                         plusieurs: true,
@@ -771,9 +771,40 @@ impl super::Planner {
         acces
     }
 
-    pub(super) fn indexee(&self, propriete: &str, batir: bool) -> bool {
+    /// Un index sert-il une valeur écrite de cette propriété ? `batir` : quitte à le demander,
+    /// plutôt que de lire tous les nœuds de `label`.
+    pub(super) fn indexee(&self, propriete: &str, label: Option<&str>, batir: bool) -> bool {
         self.store.has_property_index(propriete)
-            || (batir && self.store.peut_indexer_propriete(propriete))
+            || (batir && self.vaut_son_index(propriete, label, self.lus_pour_une_valeur(label)))
+    }
+
+    /// Combien de nœuds de `label` ce plan lira pour trouver ceux qui portent une valeur écrite :
+    /// une petite étiquette se filtre une fois, à la planification ; une grande à chaque rejeu.
+    pub(super) fn lus_pour_une_valeur(&self, label: Option<&str>) -> u128 {
+        let tous = self.lignes_du_scan(label);
+        if tous <= u128::from(super::filter::plafond_materialisation()) {
+            tous
+        } else {
+            self.lus_a_chaque_rejeu(label)
+        }
+    }
+
+    /// Combien de nœuds de `label` ce plan lira, s'il les relit à chaque rejeu.
+    pub(super) fn lus_a_chaque_rejeu(&self, label: Option<&str>) -> u128 {
+        self.lignes_du_scan(label).saturating_mul(self.rejeux.get())
+    }
+
+    /// Faut-il bâtir l'index de `propriete`, sans lequel ce plan lira `lus` nœuds de `label` ?
+    pub(super) fn vaut_son_index(&self, propriete: &str, label: Option<&str>, lus: u128) -> bool {
+        let lus = u64::try_from(lus).unwrap_or(u64::MAX);
+        let mut demandes = self.index_demandes.borrow_mut();
+        let cle = (propriete.to_string(), label.map(str::to_string));
+        let (dits, reponse) = demandes.entry(cle).or_insert((0, false));
+        if lus > *dits {
+            *reponse = self.store.peut_indexer_propriete(propriete, lus - *dits);
+            *dits = lus;
+        }
+        *reponse
     }
 
     /// Ce que désignent des valeurs écrites, par un identifiant ou par un index : ces nœuds, ou
@@ -796,7 +827,7 @@ impl super::Planner {
         let egalites: Vec<(String, Value)> = (conjoints.iter())
             .flat_map(|conjoint| self.extract_equality_conditions(conjoint, noeud))
             .collect();
-        if egalites.iter().any(|(nom, _)| self.indexee(nom, batir)) {
+        if self.une_indexee(&egalites, label, batir) {
             // Chaque clause qui part d'un nœud redemande ce qui le désigne.
             let connue = (self.designations.borrow().iter())
                 .find(|(l, e, _)| l.as_deref() == label && *e == egalites)
@@ -804,7 +835,7 @@ impl super::Planner {
             if connue.is_some() {
                 return connue;
             }
-            let acces = self.peser(self.combien_egaux(&egalites, batir), label, || {
+            let acces = self.peser(self.combien_egaux(&egalites, label, batir), label, || {
                 let egalites: Vec<(&str, Value)> = (egalites.iter())
                     .map(|(nom, valeur)| (&**nom, valeur.clone()))
                     .collect();
@@ -816,7 +847,7 @@ impl super::Planner {
         }
         let (propriete, valeurs) = (conjoints.iter())
             .filter_map(|conjoint| valeurs_enumerees(conjoint, noeud))
-            .find(|(nom, _)| self.indexee(nom, batir))?;
+            .find(|(nom, _)| self.indexee(nom, label, batir))?;
         let combien = self.combien_enumeres(propriete, &valeurs);
         Some(self.peser(combien, label, || {
             (valeurs.into_iter())
@@ -1411,12 +1442,29 @@ mod tests {
         assert!(!lit_moins(&[("projet", 1)], None));
         // La plus sélective des égalités compte.
         assert!(!lit_moins(&[("projet", 1), ("id", 7)], Some("Skill")));
-        // L'index d'`etat` se bâtit à la deuxième demande, qui doit l'interroger pour cela : elle
-        // ne choisit pas l'étiquette. Il est ensuite là pour répondre.
-        assert!(lit_moins(&[("projet", 1), ("etat", 1)], Some("Skill")));
-        assert!(!lit_moins(&[("projet", 1), ("etat", 1)], Some("Skill")));
+    }
+
+    /// Un plan demande une fois l'index qui manque ; le deuxième, sur une petite base, l'a.
+    #[test]
+    fn un_index_se_batit_a_la_deuxieme_demande_d_une_petite_base() {
+        let store = projet().store;
+        let egalites = [("projet", 1), ("etat", 1)]
+            .map(|(nom, valeur)| (nom.to_string(), Value::Int64(valeur)));
+        let lit_l_etiquette = || {
+            let planner = Planner::new(Arc::clone(&store));
+            let une_fois = planner.l_etiquette_lit_moins(&egalites, Some("Skill"));
+            assert_eq!(
+                planner.l_etiquette_lit_moins(&egalites, Some("Skill")),
+                une_fois
+            );
+            une_fois
+        };
+        assert!(lit_l_etiquette());
+        // Il faut l'interroger pour qu'il se bâtisse : on ne choisit pas l'étiquette.
+        assert!(!lit_l_etiquette());
         let etat = [("etat", Value::Int64(1))];
-        assert_eq!(planner.store.find_nodes_by_properties(&etat).len(), 20);
-        assert!(lit_moins(&[("projet", 1), ("etat", 1)], Some("Skill")));
+        assert_eq!(store.find_nodes_by_properties(&etat).len(), 20);
+        // Il répond : l'étiquette lit de nouveau moins.
+        assert!(lit_l_etiquette());
     }
 }

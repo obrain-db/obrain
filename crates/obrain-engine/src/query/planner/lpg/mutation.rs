@@ -322,8 +322,13 @@ impl super::Planner {
         // lie pas (obrain#509).
         if let Some(importees) = variables_importees(&left_join.right) {
             let dehors = self.genres_visibles(&left_join.left);
-            let sous_plan =
-                self.plan_sous_plan_correle(&left_join.right, importees, &left_columns, &dehors)?;
+            let sous_plan = self.plan_sous_plan_correle(
+                &left_join.right,
+                importees,
+                &left_join.left,
+                &left_columns,
+                &dehors,
+            )?;
             let memoire = Self::se_rejoue(&left_join.right);
             return Ok(self.jouer_par_ligne(left_op, left_columns, sous_plan, &[], memoire));
         }

@@ -31,8 +31,19 @@ fn une(db: &ObrainDB, requete: &str) -> Value {
 
 #[test]
 fn un_entier_ne_donne_pas_la_propriete_du_noeud_de_meme_identifiant() {
+    refuser_la_propriete_d_un_entier(&base());
+}
+
+/// `WHERE z.x = a.ref.x` cherche par l'index : la faute s'y dit aussi. Il rendait zéro ligne.
+#[test]
+fn un_index_ne_cache_pas_la_faute() {
     let db = base();
-    let id = une(&db, "MATCH (b:B) RETURN id(b)");
+    db.create_property_index("x");
+    refuser_la_propriete_d_un_entier(&db);
+}
+
+fn refuser_la_propriete_d_un_entier(db: &ObrainDB) {
+    let id = une(db, "MATCH (b:B) RETURN id(b)");
     let Value::Int64(id) = id else { unreachable!() };
     for requete in [
         "MATCH (a:A) RETURN a.ref.x".to_string(),
@@ -63,8 +74,8 @@ fn un_entier_ne_donne_pas_la_propriete_du_noeud_de_meme_identifiant() {
         }
     }
     // Rien n'a été écrit au passage.
-    assert_eq!(une(&db, "MATCH (d:D) RETURN count(d)"), Value::Int64(0));
-    assert_eq!(une(&db, "MATCH (a:A) RETURN a.vu"), Value::Null);
+    assert_eq!(une(db, "MATCH (d:D) RETURN count(d)"), Value::Int64(0));
+    assert_eq!(une(db, "MATCH (a:A) RETURN a.vu"), Value::Null);
 }
 
 #[test]

@@ -292,6 +292,14 @@ impl<S: GraphStoreMut> GraphStore for InstrumentedStore<S> {
         self.inner.has_property_index(property)
     }
 
+    fn peut_indexer_propriete(&self, propriete: &str, sans_lui: u64) -> bool {
+        self.inner.peut_indexer_propriete(propriete, sans_lui)
+    }
+
+    fn combien_par_index(&self, property: &str, value: &Value) -> Option<u64> {
+        self.inner.combien_par_index(property, value)
+    }
+
     fn find_nodes_by_property(&self, property: &str, value: &Value) -> Vec<NodeId> {
         self.inner.find_nodes_by_property(property, value)
     }

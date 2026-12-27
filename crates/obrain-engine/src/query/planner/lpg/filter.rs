@@ -17,7 +17,7 @@ use crate::query::translators::common::wrap_limit;
 use crate::query::translators::sous_requetes::variables_importees;
 
 use super::ancrage::{liste_ecrite, valeurs_enumerees};
-use obrain_core::execution::operators::{AggregateSemantics, CibleDeSonde};
+use obrain_core::execution::operators::{AggregateSemantics, CibleDeSonde, Reserve};
 
 /// Égalité planifiée via le comparateur CANONIQUE — le même verdict que `=`
 /// dans l'évaluateur (correctif E). L'ancien dialecte local (Int64↔Float64
@@ -63,6 +63,9 @@ pub(super) fn trop_de_candidats(candidats: usize, total: usize, variable: &str) 
 type CleDuConjoint =
     for<'a> fn(&'a LogicalExpression, &str) -> Option<(CibleDeSonde, &'a LogicalExpression)>;
 
+/// Un conjoint qui fixe un nœud, par son rang : ce que la clé en désigne, et ce qui la donne.
+type CleDeNoeud = (usize, CibleDeSonde, LogicalExpression);
+
 /// Les lignes d'un `WHERE` à sous-requêtes, à mesure qu'on les filtre.
 struct LignesExternes<'a> {
     op: Box<dyn Operator>,
@@ -72,33 +75,6 @@ struct LignesExternes<'a> {
     columns: Vec<String>,
     /// Les variables que le plan lie : au moins ses colonnes.
     noms: HashSet<String>,
-}
-
-/// `entree` déroule-t-elle une liste que la requête écrit, de deux éléments ou plus : une
-/// liste, un paramètre qui en vaut une, ou `range(a, b)` ? Ce qui la suit est alors joué
-/// plusieurs fois.
-fn plusieurs_lignes(entree: &LogicalOperator) -> bool {
-    let entier = |e: &LogicalExpression| match e {
-        LogicalExpression::Literal(Value::Int64(n)) => Some(*n),
-        _ => None,
-    };
-    match entree {
-        LogicalOperator::Unwind(deroule) => match &deroule.expression {
-            LogicalExpression::List(elements) => elements.len() >= 2,
-            LogicalExpression::Literal(Value::List(elements)) => elements.len() >= 2,
-            LogicalExpression::FunctionCall { name, args, .. }
-                if name.eq_ignore_ascii_case("range") =>
-            {
-                match args.as_slice() {
-                    [de, a] => entier(de).zip(entier(a)).is_some_and(|(de, a)| a > de),
-                    _ => false,
-                }
-            }
-            _ => false,
-        },
-        LogicalOperator::Project(projet) => plusieurs_lignes(&projet.input),
-        _ => false,
-    }
 }
 
 /// La colonne `compte` d'une sous-requête comptée. Une jointure y laisse NULL quand elle ne rend
@@ -138,6 +114,34 @@ impl super::Planner {
         self.avec_la_fermeture(filter, || self.plan_filter_pose(filter))
     }
 
+    /// Les filtres empilés sur un scan, en un seul : `(f:File {project_id: $p}) WHERE f.path =
+    /// x.path` en pose deux, et chacun choisissait seul l'index à lire. `None` : il n'y en a
+    /// qu'un, ou l'un d'eux joue une sous-requête.
+    fn filtres_d_un_scan(filter: &FilterOp) -> Option<FilterOp> {
+        let mut dessous = filter.input.as_ref();
+        let mut predicate = filter.predicate.clone();
+        while let LogicalOperator::Filter(autre) = dessous {
+            if Self::se_joue_a_part(
+                &autre.predicate,
+                &Self::collect_plan_variables(&autre.input),
+            ) {
+                return None;
+            }
+            predicate = LogicalExpression::Binary {
+                left: Box::new(autre.predicate.clone()),
+                op: BinaryOp::And,
+                right: Box::new(predicate),
+            };
+            dessous = &autre.input;
+        }
+        let empiles = matches!(filter.input.as_ref(), LogicalOperator::Filter(_));
+        (empiles && matches!(dessous, LogicalOperator::NodeScan(_))).then(|| FilterOp {
+            predicate,
+            input: Box::new(dessous.clone()),
+            pushdown_hint: None,
+        })
+    }
+
     fn plan_filter_pose(&self, filter: &FilterOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
         // Check for complex EXISTS/NOT EXISTS patterns and rewrite as semi/anti join.
         // Simple single-hop EXISTS patterns are evaluated by the filter itself
@@ -172,6 +176,10 @@ impl super::Planner {
                 noms: outer_vars,
             };
             return self.filtrer_les_lignes(lignes, &dehors, &filter.predicate);
+        }
+
+        if let Some(ensemble) = Self::filtres_d_un_scan(filter) {
+            return self.plan_filter_pose(&ensemble);
         }
 
         // (#522) Les raccourcis qui suivent lisent le magasin À LA PLANIFICATION, avant toute
@@ -867,7 +875,7 @@ impl super::Planner {
                 if existe {
                     jouee = Cow::Owned(wrap_limit(jouee.into_owned(), CountExpr::Literal(1)));
                 }
-                self.compter_par_apply(op, &columns, dehors, &jouee, &importees, &compte)?
+                self.compter_par_apply((op, plan), &columns, dehors, &jouee, &importees, &compte)?
             }
             None => self.compter_par_jointure(op, &columns, plan, subquery, &compte)?,
         };
@@ -998,7 +1006,7 @@ impl super::Planner {
         is_negated: bool,
     ) -> Result<LignesExternes<'a>> {
         let (inner_op, _, param_state, rangs) =
-            self.plan_sous_plan_correle(subquery, importees, &lignes.columns, dehors)?;
+            self.plan_sous_plan_correle(subquery, importees, lignes.plan, &lignes.columns, dehors)?;
         let memoire = Self::se_rejoue(subquery);
         Ok(lignes.avec(|op| {
             Box::new(
@@ -1106,9 +1114,14 @@ impl super::Planner {
             noms,
         } = lignes;
         let (compte_op, avec_compte) = match depuis_la_ligne {
-            Some((jouee, importees)) => {
-                self.compter_par_apply(lignes_op, &columns, dehors, &jouee, &importees, COMPTE)?
-            }
+            Some((jouee, importees)) => self.compter_par_apply(
+                (lignes_op, plan),
+                &columns,
+                dehors,
+                &jouee,
+                &importees,
+                COMPTE,
+            )?,
             None => self.compter_par_jointure(lignes_op, &columns, plan, subquery, COMPTE)?,
         };
 
@@ -1132,7 +1145,7 @@ impl super::Planner {
     /// jouée pour chacune avec les variables `importees`.
     fn compter_par_apply(
         &self,
-        left_op: Box<dyn Operator>,
+        (left_op, gauche): (Box<dyn Operator>, &LogicalOperator),
         left_columns: &[String],
         dehors: &Noms,
         subquery: &LogicalOperator,
@@ -1155,7 +1168,7 @@ impl super::Planner {
             semantics: AggregateSemantics::default(),
         });
         let (inner_op, _, etat, rangs) =
-            self.plan_sous_plan_correle(&resume, importees, left_columns, dehors)?;
+            self.plan_sous_plan_correle(&resume, importees, gauche, left_columns, dehors)?;
         let apply = ApplyOperator::new_correlated(left_op, inner_op, etat, rangs);
         let op = Box::new(apply.with_memoire(Self::se_rejoue(subquery)));
         let mut columns = left_columns.to_vec();
@@ -1680,9 +1693,12 @@ impl super::Planner {
         // LENT que le chemin générique (585 ms contre 499 ms sur `id`).
         // Sans gain démontré, on rend la main. Un NULL dans la liste, ou une
         // valeur qu'aucun index ne sert, aussi : l'évaluateur en juge.
+        let label = scan.label.as_deref();
         let servi = |conjoint: &LogicalExpression| {
-            valeurs_enumerees(conjoint, &scan.variable)
-                .is_some_and(|(property, _)| self.indexee(property, true))
+            valeurs_enumerees(conjoint, &scan.variable).is_some_and(|(property, _)| {
+                self.store.has_property_index(property)
+                    || self.vaut_son_index(property, label, self.lus_a_chaque_rejeu(label))
+            })
         };
         let Some(rang) = conjoints.iter().position(servi) else {
             return Ok(None);
@@ -1801,16 +1817,37 @@ impl super::Planner {
         Ok(Some((Box::new(croise), colonnes)))
     }
 
+    /// Un index sert-il l'une de ces égalités ? On n'en demande un que s'il n'y en a aucun.
+    pub(super) fn une_indexee(
+        &self,
+        egalites: &[(String, Value)],
+        label: Option<&str>,
+        batir: bool,
+    ) -> bool {
+        (egalites.iter()).any(|(nom, _)| self.store.has_property_index(nom))
+            || (egalites.iter()).any(|(nom, _)| self.indexee(nom, label, batir))
+    }
+
     /// Combien de nœuds l'index désigne pour ces égalités : la plus sélective compte, le magasin
     /// part d'elle. `None` : il ne sait pas les compter, ou bâtira l'index de l'une d'elles s'il
     /// est interrogé. Elle peut être la plus sélective.
-    pub(super) fn combien_egaux(&self, egalites: &[(String, Value)], batir: bool) -> Option<u128> {
-        let mut le_moins = None;
-        for (nom, valeur) in egalites {
-            if self.indexee(nom, batir) {
-                let combien = u128::from(self.store.combien_par_index(nom, valeur)?);
-                le_moins = Some(le_moins.map_or(combien, |n: u128| n.min(combien)));
-            }
+    pub(super) fn combien_egaux(
+        &self,
+        egalites: &[(String, Value)],
+        label: Option<&str>,
+        batir: bool,
+    ) -> Option<u128> {
+        let (tenues, autres): (Vec<_>, Vec<_>) =
+            (egalites.iter()).partition(|(nom, _)| self.store.has_property_index(nom));
+        let mut le_moins: Option<u128> = None;
+        for (nom, valeur) in tenues {
+            let combien = u128::from(self.store.combien_par_index(nom, valeur)?);
+            le_moins = Some(le_moins.map_or(combien, |n| n.min(combien)));
+        }
+        // Sans un index de plus, on lit ce que désignent les autres, ou l'étiquette.
+        let lus = (self.lus_pour_une_valeur(label)).min(le_moins.unwrap_or(u128::MAX));
+        if batir && (autres.iter()).any(|(nom, _)| self.vaut_son_index(nom, label, lus)) {
+            return None;
         }
         le_moins
     }
@@ -1830,7 +1867,7 @@ impl super::Planner {
         label: Option<&str>,
     ) -> bool {
         label.is_some_and(|label| {
-            let designes = self.combien_egaux(egalites, true);
+            let designes = self.combien_egaux(egalites, Some(label), true);
             designes.is_some_and(|n| n > self.lignes_du_scan(Some(label)))
         })
     }
@@ -1879,10 +1916,22 @@ impl super::Planner {
         // contrat du trait réserve au planificateur : « le substrat sait-il
         // répondre par index, même à construire ? ». Elle est évaluée APRÈS
         // `has_property_index` (court-circuit : aucun effet de bord quand
-        // l'index existe) ; le substrat la compte par propriété et ne
-        // construit qu'à la Nième demande (2 par défaut) — la première
-        // requête d'un processus jetable balaie comme avant.
-        let has_indexed_condition = conditions.iter().any(|(prop, _)| self.indexee(prop, true));
+        // l'index existe) ; le substrat compte ce que chaque propriété a fait
+        // relire — la première requête d'un processus jetable balaie comme avant.
+        let label = scan_label.as_deref();
+        // Chaque ligne externe relirait ce que ces égalités désignent. Une autre clé, que la
+        // ligne donne, en désigne souvent moins : `EXISTS { MATCH (f:File {project_id: $p})
+        // WHERE f.path = x.path }` relisait les neuf mille fichiers du projet pour chaque `x`.
+        let peu = |n: u128| n <= super::ancrage::REGARDES as u128;
+        if scan_input.is_some()
+            && !self
+                .combien_egaux(&conditions, label, false)
+                .is_some_and(peu)
+            && let Some(plan) = self.try_plan_correlated_index_seek(filter)?
+        {
+            return Ok(Some(plan));
+        }
+        let has_indexed_condition = self.une_indexee(&conditions, label, true);
         // `(s:Skill {project_id: $p})` lisait tout le projet pour y trouver vingt compétences.
         let par_index = has_indexed_condition
             && !self.l_etiquette_lit_moins(&conditions, scan_label.as_deref());
@@ -2319,9 +2368,8 @@ impl super::Planner {
     /// relisait tous les noeuds pour chaque identifiant.
     ///
     /// Garde-fous :
-    /// - propriete NON indexee et que le substrat ne sait pas (encore)
-    ///   indexer → `Ok(None)` (une sonde non indexee serait un scan complet
-    ///   PAR LIGNE externe, pire que le produit croise) ;
+    /// - propriete NON indexee, et dont l'index ne vaut pas (encore) ce qu'il coute : l'operateur
+    ///   range lui-meme les noeuds du label, une fois ([`Reserve`]) ;
     /// - `expr` sans variable (litteral, dont NULL) → `Ok(None)`, le chemin
     ///   par litteral et la logique trivaluee du chemin generique s'en
     ///   chargent ;
@@ -2344,28 +2392,24 @@ impl super::Planner {
         };
         let scan_variable = scan.variable.clone();
 
+        let mut conjoints = Vec::new();
+        Self::decouper_conjoints(&filter.predicate, &mut conjoints);
         // Avec plusieurs bases, un identifiant n'en designe un noeud que dans la sienne.
         let une_base = self.session_context.base_registry.is_none();
-        let par_identifiant = une_base
-            .then(|| {
-                Self::separer_la_cle(&filter.predicate, &scan_variable, Self::cle_d_identifiant)
-            })
-            .flatten();
-        let Some((cible, key_logical, remaining)) = par_identifiant.or_else(|| {
-            Self::separer_la_cle(&filter.predicate, &scan_variable, Self::cle_de_propriete)
-        }) else {
-            return Ok(None);
+        let par_identifiant = (une_base
+            .then(|| Self::cles_du_noeud(&conjoints, &scan_variable, Self::cle_d_identifiant)))
+        .and_then(|cles| cles.into_iter().next());
+        // Ce que la requete fixe d'autre sur ce noeud. Une cle correlee lit la ligne externe :
+        // au moins une variable, et rien que des variables externes.
+        let mut egalites = match &par_identifiant {
+            Some(_) => Vec::new(),
+            None => Self::cles_du_noeud(&conjoints, &scan_variable, Self::cle_de_propriete),
         };
-
-        // La cle doit etre correlee : au moins une variable, et rien que des
-        // variables externes. Un litteral pur (zero variable) appartient au
-        // chemin d'index par litteral. Un identifiant ecrit n'en a pas : celui-la
-        // le sert, une fois par ligne externe.
-        let mut key_vars: HashSet<String> = HashSet::new();
-        Self::collect_expression_variables(&key_logical, &mut key_vars);
-        if key_vars.is_empty() && matches!(cible, CibleDeSonde::Propriete(_)) {
-            return Ok(None);
-        }
+        let correlee = |(_, _, cle): &CleDeNoeud| {
+            let mut variables = HashSet::new();
+            Self::collect_expression_variables(cle, &mut variables);
+            !variables.is_empty()
+        };
 
         // ── MÊME PORTE QUE LE CHEMIN LITTÉRAL (#248, puis #189 F3) ──
         //
@@ -2373,20 +2417,12 @@ impl super::Planner {
         // mémoire : ce chemin ne le demandait jamais, donc le substrat ne le
         // bâtissait jamais pour lui, et `UNWIND $paths AS p MATCH (n {path:
         // p})` restait un produit croisé |paths| × V à chaque appel (code_46
-        // de PO : 12 à 59 s). `peut_indexer_propriete` (évaluée APRÈS, et
-        // après la garde de corrélation ci-dessus : elle compte la demande)
-        // laisse le substrat bâtir l'index à la Nième demande, comme pour
-        // `try_plan_filter_with_property_index`.
+        // de PO : 12 à 59 s).
         //
-        // La sonde se rejoue à chaque ligne externe. Dès qu'il y en a plusieurs, relire
-        // l'étiquette pour chacune coûte plus que bâtir l'index une fois : la demande compte
-        // alors double, et la première requête d'un processus n'attend plus la suivante
-        // (2 000 lignes sur 4 000 nœuds : 3,4 s, puis 7 ms).
-        if let CibleDeSonde::Propriete(property) = &cible
-            && !(self.store.has_property_index(property)
-                || self.store.peut_indexer_propriete(property)
-                || (plusieurs_lignes(outer) && self.store.peut_indexer_propriete(property)))
-        {
+        // Sans index, l'opérateur range une fois l'étiquette, ou ce que désignent les valeurs
+        // écrites, et cherche dans cette table : c'est lire et écrire, à compter deux fois. Une
+        // étiquette qui fait la moitié de la base se range donc aussi bien pour tout le monde.
+        if par_identifiant.is_none() && !egalites.iter().any(correlee) {
             return Ok(None);
         }
 
@@ -2396,22 +2432,78 @@ impl super::Planner {
             // au chemin generique, comme plan_node_scan.
             return Ok(None);
         }
-        if !key_vars.iter().all(|v| outer_columns.contains(v)) {
-            return Ok(None);
+        let lisible = |(_, _, cle): &CleDeNoeud| {
+            let mut variables = HashSet::new();
+            Self::collect_expression_variables(cle, &mut variables);
+            variables.iter().all(|v| outer_columns.contains(v))
+        };
+        egalites.retain(lisible);
+        let mut reserve = Reserve::default();
+        let (rang, cible, cle) = match par_identifiant {
+            Some(cle) if lisible(&cle) => cle,
+            Some(_) => return Ok(None),
+            None => {
+                let label = scan.label.as_deref();
+                let tenue = |nom: &str| self.store.has_property_index(nom);
+                let ecrites = self.extract_equality_conditions(&filter.predicate, &scan_variable);
+                let etiquette = self.lignes_du_scan(label);
+                let designes =
+                    (self.combien_egaux(&ecrites, label, false)).filter(|n| *n < etiquette);
+                let taille = designes.unwrap_or(etiquette);
+                let vaut = |nom: &str| self.vaut_son_index(nom, label, taille.saturating_mul(2));
+                let par = |servie: &dyn Fn(&str) -> bool| {
+                    let nommee = |cible: &CibleDeSonde| matches!(cible, CibleDeSonde::Propriete(nom) if servie(nom));
+                    egalites
+                        .iter()
+                        .position(|cle| correlee(cle) && nommee(&cle.1))
+                };
+                let servie = par(&tenue).or_else(|| par(&vaut));
+                let Some(premiere) = servie.or_else(|| egalites.iter().position(correlee)) else {
+                    return Ok(None);
+                };
+                reserve.sans_index = servie.is_none();
+                reserve.taille = u64::try_from(taille).unwrap_or(u64::MAX);
+                if designes.is_some() {
+                    reserve.parmi = ecrites.into_iter().filter(|(nom, _)| tenue(nom)).collect();
+                }
+                egalites.remove(premiere)
+            }
+        };
+        // Une clé dont l'évaluation peut échouer se réévalue au-dessus, où la faute se dit.
+        let dehors = self.genres_visibles(outer);
+        let infaillible = match &cle {
+            LogicalExpression::Literal(_) | LogicalExpression::Variable(_) => true,
+            LogicalExpression::Property { variable, .. } => {
+                self.sorte_d_entite(variable, &dehors).is_some()
+            }
+            _ => false,
+        };
+        if infaillible {
+            conjoints.remove(rang);
         }
+        let remaining = Self::recoler_conjoints(conjoints);
 
         let outer_variable_columns: HashMap<String, usize> = outer_columns
             .iter()
             .enumerate()
             .map(|(i, name)| (name.clone(), i))
             .collect();
-        let key_expr = ExpressionPredicate::new(
-            self.convert_expression(&key_logical)?,
-            outer_variable_columns,
-            Arc::clone(&self.store) as Arc<dyn GraphStore>,
-        )
-        .with_transaction_context(self.viewing_epoch, self.transaction_id)
-        .with_session_context(self.session_context.clone());
+        let valeur = |cle: &LogicalExpression| -> Result<ExpressionPredicate> {
+            Ok(ExpressionPredicate::new(
+                self.convert_expression(cle)?,
+                outer_variable_columns.clone(),
+                Arc::clone(&self.store) as Arc<dyn GraphStore>,
+            )
+            .with_transaction_context(self.viewing_epoch, self.transaction_id)
+            .with_session_context(self.session_context.clone()))
+        };
+        let key_expr = valeur(&cle)?;
+        let mut autres = Vec::with_capacity(egalites.len());
+        for (_, cible, cle) in &egalites {
+            if let CibleDeSonde::Propriete(propriete) = cible {
+                autres.push((propriete.clone(), valeur(cle)?));
+            }
+        }
 
         let mut output_schema: Vec<LogicalType> =
             outer_columns.iter().map(|_| LogicalType::Any).collect();
@@ -2419,7 +2511,7 @@ impl super::Planner {
         let mut columns = outer_columns;
         columns.push(scan_variable.clone());
 
-        let join_op: Box<dyn Operator> = Box::new(IndexSeekJoinOperator::new(
+        let sonde = IndexSeekJoinOperator::new(
             outer_op,
             key_expr,
             cible,
@@ -2428,7 +2520,9 @@ impl super::Planner {
             self.viewing_epoch,
             self.transaction_id,
             output_schema,
-        ));
+        );
+        let join_op: Box<dyn Operator> =
+            Box::new(sonde.avec_les_egalites(autres).avec_la_reserve(reserve));
 
         // Predicat residuel au-dessus de la jointure, avec la carte complete.
         if let Some(remaining) = remaining {
@@ -2451,47 +2545,21 @@ impl super::Planner {
         Ok(Some((join_op, columns)))
     }
 
-    /// Cherche dans un arbre AND un conjoint dont `cle` sait tirer une cle de `scan_variable`.
-    ///
-    /// Retourne `(cible, expr, predicat_residuel)` — le residuel est le reste
-    /// de l'arbre AND, `None` quand le conjoint etait le predicat entier.
-    fn separer_la_cle(
-        predicate: &LogicalExpression,
+    /// Les conjoints dont `cle` sait tirer une cle de `scan_variable`, et leur rang. La cle se
+    /// lit sur la ligne externe, qui n'a pas encore ce noeud.
+    fn cles_du_noeud(
+        conjoints: &[LogicalExpression],
         scan_variable: &str,
         cle: CleDuConjoint,
-    ) -> Option<(CibleDeSonde, LogicalExpression, Option<LogicalExpression>)> {
-        let LogicalExpression::Binary {
-            left,
-            op: BinaryOp::And,
-            right,
-        } = predicate
-        else {
-            let (cible, expression) = cle(predicate, scan_variable)?;
-            // La cle se lit sur la ligne externe, qui n'a pas encore ce noeud.
-            let mut lues = HashSet::new();
-            Self::collect_expression_variables(expression, &mut lues);
-            return (!lues.contains(scan_variable)).then(|| (cible, expression.clone(), None));
-        };
-        let avec = |reste: Option<LogicalExpression>, autre: &LogicalExpression, avant: bool| {
-            let Some(reste) = reste else {
-                return autre.clone();
-            };
-            let (left, right) = if avant {
-                (reste, autre.clone())
-            } else {
-                (autre.clone(), reste)
-            };
-            LogicalExpression::Binary {
-                left: Box::new(left),
-                op: BinaryOp::And,
-                right: Box::new(right),
-            }
-        };
-        if let Some((cible, trouvee, reste)) = Self::separer_la_cle(left, scan_variable, cle) {
-            return Some((cible, trouvee, Some(avec(reste, right, true))));
-        }
-        let (cible, trouvee, reste) = Self::separer_la_cle(right, scan_variable, cle)?;
-        Some((cible, trouvee, Some(avec(reste, left, false))))
+    ) -> Vec<CleDeNoeud> {
+        (conjoints.iter().enumerate())
+            .filter_map(|(rang, conjoint)| {
+                let (cible, expression) = cle(conjoint, scan_variable)?;
+                let mut lues = HashSet::new();
+                Self::collect_expression_variables(expression, &mut lues);
+                (!lues.contains(scan_variable)).then(|| (rang, cible, expression.clone()))
+            })
+            .collect()
     }
 
     /// `scan_variable.p = expr`, ou son symetrique.
@@ -3133,6 +3201,8 @@ impl super::Planner {
         // l'est aussi ; le `dedup` absorbe les nœuds qui satisfont plusieurs
         // termes (`iam` et `IAM` sur la même valeur, par exemple).
         let mut trouves: Vec<NodeId> = Vec::new();
+        let sans_lui = self.lus_a_chaque_rejeu(scan_label.as_deref());
+        let sans_lui = u64::try_from(sans_lui).unwrap_or(u64::MAX);
         for (propriete, op, aiguille) in &conditions {
             let cle = obrain_common::types::PropertyKey::new(propriete);
             // L'opérateur LOGIQUE devient le prédicat du substrat : c'est lui
@@ -3146,7 +3216,7 @@ impl super::Planner {
                 BinaryOp::EndsWith => obrain_core::graph::traits::PredicatTexte::FiniPar(aiguille),
                 _ => return Ok(None),
             };
-            match self.store.noeuds_par_predicat_texte(&cle, &predicat) {
+            match (self.store).noeuds_par_predicat_texte(&cle, &predicat, sans_lui) {
                 // Une seule condition non servie ⇒ on ne planifie RIEN : servir
                 // les autres rendrait une liste AMPUTÉE de ce terme-là.
                 None => return Ok(None),
@@ -3563,7 +3633,7 @@ fn elagage_actif() -> bool {
 /// `OBRAIN_PLAN_MATERIALISATION_MAX=<n>` règle le plafond (0 = jamais
 /// matérialiser) ; lire l'interrupteur ne coûte rien, il est lu une fois par
 /// processus.
-fn plafond_materialisation() -> u64 {
+pub(super) fn plafond_materialisation() -> u64 {
     static PLAFOND: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *PLAFOND.get_or_init(|| {
         std::env::var("OBRAIN_PLAN_MATERIALISATION_MAX")

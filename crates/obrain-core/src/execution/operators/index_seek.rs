@@ -18,12 +18,10 @@
 //!   `has_property_index == false`). Cote store la cle d'index est canonique
 //!   vis-a-vis de l'egalite : une sonde `Int64(5)` TROUVE un `Float64(5.0)`
 //!   stocke, et une sonde `Float64(5.0)` trouve un `Int64(5)` ;
-//! - autre type de cle (Float64 NON entier, temporel, liste…) : l'index n'a
-//!   pas de seau pour ces valeurs, et le store les chercherait par un
-//!   balayage complet A CHAQUE ligne externe. Pour ne pas perdre de lignes,
-//!   on retombe sur une comparaison generique coercee sur les candidats du
-//!   label (materialises UNE fois, paresseusement) — jamais un resultat
-//!   vide silencieux ;
+//! - autre type de cle (Float64 NON entier, temporel, liste…), ou propriete que
+//!   le store n'indexe pas : il les chercherait par un balayage complet A CHAQUE
+//!   ligne externe. On range alors les noeuds du label dans une table, une fois
+//!   ([`TableDEgalite`]), et on y cherche avec la meme egalite ;
 //! - la cle peut aussi designer le noeud par son identifiant : `id(b) = a.fk`,
 //!   `id(b) IN a.fks` ([`CibleDeSonde::Identifiant`]). C'est la forme d'un traitement
 //!   par lots (`UNWIND $ids AS i MATCH (n) WHERE id(n) = i`), qui relisait tous
@@ -36,20 +34,14 @@
 
 use std::sync::Arc;
 
-use obrain_common::types::{EpochId, LogicalType, NodeId, TransactionId, Value};
+use obrain_common::types::{EpochId, LogicalType, NodeId, PropertyKey, TransactionId, Value};
 
 use super::filter::ExpressionPredicate;
-use super::{Operator, OperatorResult};
+use super::table_d_egalite::TableDEgalite;
+use super::{Operator, OperatorError, OperatorResult};
 use crate::execution::DataChunk;
 use crate::execution::chunk::DataChunkBuilder;
 use crate::graph::GraphStore;
-
-/// Égalité de jointure via le comparateur CANONIQUE — même verdict que `=`
-/// dans l'évaluateur : Int64↔Float64 exact (plus d'EPSILON), flottants IEEE
-/// stricts, classes disjointes → pas de correspondance.
-fn values_equal_coerced(a: &Value, b: &Value) -> bool {
-    obrain_common::types::value_cmp::egaler(a, b) == Some(true)
-}
 
 /// Vrai si le store sait chercher cette valeur PAR SON INDEX d'egalite :
 /// Bool, Int64, String — et un Float64 EXACTEMENT egal a un entier, que la
@@ -107,6 +99,25 @@ fn noeuds_enumeres(cle: &Value) -> Vec<NodeId> {
         .collect()
 }
 
+/// La cle d'une ligne externe.
+enum ValeurDeCle {
+    /// Nulle ou absente : elle n'egale rien.
+    Aucune,
+    Une(Value),
+    /// L'expression ne s'evalue pas (division par zero, propriete d'un entier). On ne sait donc
+    /// pas chercher : le predicat, au-dessus, juge chaque noeud, et refuse la requete s'il en
+    /// vient a evaluer cette cle. Rendre « aucun noeud » cachait la faute.
+    Faute,
+}
+
+fn evaluer(cle: &ExpressionPredicate, chunk: &DataChunk, row: usize) -> ValeurDeCle {
+    match cle.eval_at(chunk, row) {
+        None | Some(Value::Null) if cle.take_eval_error().is_some() => ValeurDeCle::Faute,
+        None | Some(Value::Null) => ValeurDeCle::Aucune,
+        Some(valeur) => ValeurDeCle::Une(valeur),
+    }
+}
+
 /// Jointure indexee correlee : `outer ⋈ (b:label) ON b.property = key_expr(ligne)`.
 ///
 /// Modele d'execution calque sur `NestedLoopJoinOperator` (trait [`Operator`],
@@ -120,6 +131,14 @@ pub struct IndexSeekJoinOperator {
     key_expr: ExpressionPredicate,
     /// Ce que la cle designe du cote interne.
     cible: CibleDeSonde,
+    /// D'autres proprietes que la requete fixe sur le meme noeud, et leur valeur a chaque ligne.
+    autres: Vec<(String, ExpressionPredicate)>,
+    /// Ou chercher sans index du store.
+    reserve: Reserve,
+    /// Les noeuds de la reserve, ranges par leurs valeurs : `property`, puis `autres`.
+    table: Option<TableDEgalite>,
+    /// Combien de noeuds l'index a fait relire de trop, pour n'avoir que `property`.
+    relus: u64,
     /// Label optionnel du cote interne (reverifie par candidat).
     label: Option<String>,
     /// Store pour les sondes d'index et les tests de visibilite.
@@ -142,9 +161,17 @@ pub struct IndexSeekJoinOperator {
     current_matches: Vec<NodeId>,
     /// Position dans `current_matches`.
     current_match_pos: usize,
-    /// Repli pour cles non projetables : candidats du label, materialises
-    /// UNE seule fois au premier besoin (None = jamais demande).
-    fallback_pool: Option<Vec<NodeId>>,
+}
+
+/// Les noeuds parmi lesquels chercher quand l'index du store ne sert pas.
+#[derive(Debug, Clone, Default)]
+pub struct Reserve {
+    /// L'index de la cle n'existe pas, et ne vaut pas ce qu'il coute.
+    pub sans_index: bool,
+    /// Des valeurs ecrites qui designent moins de noeuds que le label, par un index.
+    pub parmi: Vec<(String, Value)>,
+    /// Combien de noeuds cela fait, a peu pres.
+    pub taille: u64,
 }
 
 impl IndexSeekJoinOperator {
@@ -164,6 +191,10 @@ impl IndexSeekJoinOperator {
             outer,
             key_expr,
             cible,
+            autres: Vec::new(),
+            reserve: Reserve::default(),
+            table: None,
+            relus: 0,
             label,
             store,
             viewing_epoch,
@@ -174,41 +205,128 @@ impl IndexSeekJoinOperator {
             current_outer_pos: 0,
             current_matches: Vec::new(),
             current_match_pos: 0,
-            fallback_pool: None,
         }
     }
 
-    /// Candidats pour une cle NON projetable dans l'index : comparaison
-    /// generique coercee sur le pool du label. Le pool (ids seulement) est
-    /// materialise une fois ; les proprietes sont relues par ligne car la
-    /// visibilite MVCC depend de la transaction.
-    fn generic_candidates(&mut self, property: &str, key: &Value) -> Vec<NodeId> {
-        if self.fallback_pool.is_none() {
-            let pool = match &self.label {
+    /// Les autres egalites que la requete impose au meme noeud. Le predicat complet les
+    /// reverifie au-dessus : elles ne servent qu'a en lire moins.
+    #[must_use]
+    pub fn avec_les_egalites(mut self, autres: Vec<(String, ExpressionPredicate)>) -> Self {
+        self.autres = autres;
+        self
+    }
+
+    /// Ou chercher quand l'index du store ne sert pas. Par defaut, dans tout le label.
+    ///
+    /// Ce qu'on y lit se garde d'un rejeu a l'autre : le plan ne doit rien ecrire de ce que
+    /// cette clause lit, comme pour une liste de noeuds dressee a la planification.
+    #[must_use]
+    pub fn avec_la_reserve(mut self, reserve: Reserve) -> Self {
+        self.reserve = reserve;
+        self
+    }
+
+    /// Les noeuds dont `property` vaut `key`, et qui verifient les autres egalites si cela
+    /// en designe moins.
+    fn par_propriete(
+        &mut self,
+        property: &str,
+        key: Value,
+        chunk: &DataChunk,
+        row: usize,
+    ) -> Result<Vec<NodeId>, OperatorError> {
+        // Quelques noeuds a relire coutent moins que de peser les autres cles.
+        const PEU: u64 = 8;
+        let par_index = !self.reserve.sans_index && is_index_probe_safe(&key);
+        if par_index && self.table.is_none() {
+            let peu = |n: u64| n <= PEU;
+            if self.autres.is_empty()
+                || (self.store.combien_par_index(property, &key)).is_some_and(peu)
+            {
+                return Ok(self.du_label(self.store.find_nodes_by_property(property, &key)));
+            }
+        }
+        let mut valeurs = vec![key];
+        for (_, valeur) in &self.autres {
+            match evaluer(valeur, chunk, row) {
+                ValeurDeCle::Aucune => return Ok(Vec::new()),
+                ValeurDeCle::Faute => return self.toute_la_reserve(),
+                ValeurDeCle::Une(valeur) => valeurs.push(valeur),
+            }
+        }
+        if par_index && self.table.is_none() && !self.une_table_lirait_moins(property, &valeurs) {
+            let noms = std::iter::once(property).chain(self.autres.iter().map(|(nom, _)| &**nom));
+            let egalites: Vec<(&str, Value)> = (noms.zip(valeurs))
+                .filter(|(_, valeur)| is_index_probe_safe(valeur))
+                .collect();
+            return Ok(self.du_label(self.store.find_nodes_by_properties(&egalites)));
+        }
+        if self.table.is_none() {
+            self.table = Some(self.ranger(property)?);
+        }
+        Ok((self.table.as_ref()).map_or_else(Vec::new, |table| table.chercher(&valeurs)))
+    }
+
+    /// Les index du store designent-ils a chaque ligne tant de noeuds que les ranger tous, une
+    /// fois, par toutes leurs cles en lirait moins ? Tout un projet porte le meme `project_id`.
+    fn une_table_lirait_moins(&mut self, property: &str, valeurs: &[Value]) -> bool {
+        let tenue = |nom: &str| self.store.has_property_index(nom);
+        if self.autres.iter().all(|(nom, _)| tenue(nom)) {
+            return false; // Le store part deja de la plus selective.
+        }
+        let noms = std::iter::once(property).chain(self.autres.iter().map(|(nom, _)| &**nom));
+        let designes = (noms.zip(valeurs))
+            .filter_map(|(nom, valeur)| self.store.combien_par_index(nom, valeur))
+            .min();
+        self.relus = self.relus.saturating_add(designes.unwrap_or(0));
+        self.relus > self.reserve.taille
+    }
+
+    /// Les noeuds parmi lesquels chercher sans cle.
+    fn toute_la_reserve(&self) -> Result<Vec<NodeId>, OperatorError> {
+        super::verifier_annulation()?;
+        let noeuds = if self.reserve.parmi.is_empty() {
+            match &self.label {
                 Some(label) => self.store.nodes_by_label(label),
                 None => self.store.node_ids(),
+            }
+        } else {
+            let egalites: Vec<(&str, Value)> = (self.reserve.parmi.iter())
+                .map(|(nom, valeur)| (&**nom, valeur.clone()))
+                .collect();
+            self.du_label(self.store.find_nodes_by_properties(&egalites))
+        };
+        super::scan::compter_balayes(noeuds.len());
+        Ok(noeuds)
+    }
+
+    /// Lit la reserve, une fois, et la range.
+    fn ranger(&self, property: &str) -> Result<TableDEgalite, OperatorError> {
+        const LOT: usize = 4096;
+        let noeuds = self.toute_la_reserve()?;
+        let cles: Vec<PropertyKey> = std::iter::once(property)
+            .chain(self.autres.iter().map(|(nom, _)| &**nom))
+            .map(PropertyKey::new)
+            .collect();
+        let mut table = TableDEgalite::default();
+        for lot in noeuds.chunks(LOT) {
+            super::verifier_annulation()?;
+            let lire = |cle| match self.transaction_id {
+                Some(transaction) => (self.store).get_node_property_batch_versioned(
+                    lot,
+                    cle,
+                    self.viewing_epoch,
+                    transaction,
+                ),
+                None => (self.store).get_node_property_batch_at_epoch(lot, cle, self.viewing_epoch),
             };
-            self.fallback_pool = Some(pool);
+            let mut colonnes: Vec<_> = cles.iter().map(|cle| lire(cle).into_iter()).collect();
+            for noeud in lot {
+                let valeurs = colonnes.iter_mut().map(|c| c.next().flatten()).collect();
+                table.ranger(*noeud, valeurs);
+            }
         }
-        let epoch = self.viewing_epoch;
-        let tx = self.transaction_id;
-        self.fallback_pool
-            .as_ref()
-            .expect("fallback_pool vient d'etre materialise")
-            .iter()
-            .copied()
-            .filter(|&id| {
-                let node = if let Some(tx) = tx {
-                    self.store.get_node_versioned(id, epoch, tx)
-                } else {
-                    self.store.get_node_at_epoch(id, epoch)
-                };
-                node.is_some_and(|n| {
-                    n.get_property(property)
-                        .is_some_and(|v| values_equal_coerced(v, key))
-                })
-            })
-            .collect()
+        Ok(table)
     }
 
     /// Ceux de `noeuds` qui portent le label : ni l'index ni un identifiant ne le
@@ -222,27 +340,26 @@ impl IndexSeekJoinOperator {
 
     /// Calcule les candidats internes pour une ligne externe.
     ///
-    /// Cle NULL/absente → vide (trivalue). Sinon sonde d'index (ou repli
-    /// generique), puis reverification label + visibilite MVCC.
-    fn matches_for_row(&mut self, chunk: &DataChunk, row: usize) -> Vec<NodeId> {
-        let key = match self.key_expr.eval_at(chunk, row) {
-            None | Some(Value::Null) => return Vec::new(),
-            Some(v) => v,
+    /// `key_expr` peut echouer seulement si le predicat au-dessus la reevalue ([`ValeurDeCle`]).
+    /// Cle NULL/absente → vide (trivalue). Sinon sonde d'index (ou table
+    /// des noeuds du label), puis reverification label + visibilite MVCC.
+    fn matches_for_row(
+        &mut self,
+        chunk: &DataChunk,
+        row: usize,
+    ) -> Result<Vec<NodeId>, OperatorError> {
+        let key = match evaluer(&self.key_expr, chunk, row) {
+            ValeurDeCle::Aucune => return Ok(Vec::new()),
+            ValeurDeCle::Faute => return self.toute_la_reserve(),
+            ValeurDeCle::Une(valeur) => valeur,
         };
 
         let candidates = match &self.cible {
             CibleDeSonde::Identifiant => self.du_label(noeud_designe(&key).into_iter().collect()),
             CibleDeSonde::IdentifiantDansUneListe => self.du_label(noeuds_enumeres(&key)),
-            // `find_nodes_by_property` integre son propre repli scan quand
-            // l'index n'existe pas — pas de court-circuit ici.
-            CibleDeSonde::Propriete(property) if is_index_probe_safe(&key) => {
-                self.du_label(self.store.find_nodes_by_property(property, &key))
-            }
-            // Valeur non projetable par `index_value_key` : le pool est
-            // deja restreint au label.
             CibleDeSonde::Propriete(property) => {
                 let property = property.clone();
-                self.generic_candidates(&property, &key)
+                self.par_propriete(&property, key, chunk, row)?
             }
         };
 
@@ -253,12 +370,12 @@ impl IndexSeekJoinOperator {
         // les candidats, et la carte `en_attente_noeuds` consultee — la ou
         // les tests unitaires par candidat prenaient un verrou par noeud.
         let epoch = self.viewing_epoch;
-        if let Some(tx) = self.transaction_id {
+        Ok(if let Some(tx) = self.transaction_id {
             self.store
                 .filter_visible_node_ids_versioned(&candidates, epoch, tx)
         } else {
             self.store.filter_visible_node_ids(&candidates, epoch)
-        }
+        })
     }
 
     /// Emet `(ligne externe ++ node)` dans le builder.
@@ -318,7 +435,7 @@ impl Operator for IndexSeekJoinOperator {
                         .current_outer_chunk
                         .take()
                         .expect("chunk externe present : charge dans la boucle ci-dessus");
-                    self.current_matches = self.matches_for_row(&chunk, outer_row);
+                    self.current_matches = self.matches_for_row(&chunk, outer_row)?;
                     self.current_outer_chunk = Some(chunk);
                 }
 
@@ -359,7 +476,7 @@ impl Operator for IndexSeekJoinOperator {
         self.current_outer_pos = 0;
         self.current_matches.clear();
         self.current_match_pos = 0;
-        self.fallback_pool = None;
+        // La table reste : ce plan n'ecrit rien de ce qu'elle a lu.
     }
 
     fn name(&self) -> &'static str {

@@ -1930,6 +1930,46 @@ const PLAFOND_DELTA_FENETRE: u64 = 1 << 20; // 1 Mio
 /// déclare et on construit à la demande.
 pub const SEUIL_NOEUDS_PASSE_HATIVE: u64 = 50_000;
 
+/// Ce que coûte de ranger un nœud dans l'index de sous-chaînes, en nœuds balayés : 2,94 s pour
+/// `qualified_name`, que 190 ms suffisent à balayer.
+const PRIX_DES_TRIGRAMMES: u64 = 8;
+
+/// Combien de fois, par propriété, ce processus a demandé un index qu'il n'avait pas, et combien
+/// de nœuds il a relus faute de lui.
+#[derive(Default)]
+struct Relus(DashMap<String, (u32, u64)>);
+
+impl Relus {
+    /// Faut-il bâtir l'index de `propriete`, sans lequel l'appelant va lire `sans_lui` nœuds
+    /// d'une base qui en porte `base` ?
+    ///
+    /// Le bâtir lit toute la base. Tant que cela ne se remarque guère
+    /// (`SEUIL_NOEUDS_PASSE_HATIVE`), c'est à la demande `des_la`, la deuxième : la première,
+    /// peut-être la seule du processus, balaie.
+    ///
+    /// Au-delà, c'est quand on a relu `des_la` fois `prix` fois la base : on ne perd jamais
+    /// plus que quelques fois le meilleur choix, sans savoir ce qui sera demandé ensuite. La
+    /// deuxième recherche d'une alerte parmi quelques milliers, que le balayage rend en 30 ms,
+    /// attendait 20 s que l'on indexe 3,9 millions de nœuds.
+    fn assez(&self, propriete: &str, sans_lui: u64, base: u64, des_la: u32, prix: u64) -> bool {
+        if des_la <= 1 {
+            return true;
+        }
+        let ajouter = |(demandes, relus): &mut (u32, u64)| {
+            *demandes = demandes.saturating_add(1);
+            *relus = relus.saturating_add(sans_lui);
+            (*demandes, *relus)
+        };
+        let connue = self.0.get_mut(propriete);
+        let (demandes, relus) = match connue {
+            Some(mut compte) => ajouter(&mut compte),
+            None => ajouter(&mut self.0.entry(propriete.to_string()).or_default()),
+        };
+        let assez = (base.max(1).saturating_mul(prix)).saturating_mul(u64::from(des_la));
+        (base <= SEUIL_NOEUDS_PASSE_HATIVE && demandes >= des_la) || relus >= assez
+    }
+}
+
 const FICHIER_CATALOGUE: &str = "substrate.indexcat";
 
 /// Declaration DURABLE d'une procedure stockee (`CREATE PROCEDURE`).
@@ -2739,16 +2779,14 @@ pub struct SubstrateStore {
     /// secondes — et sur un store vivant, elle échouerait à chaque fois. Une
     /// boucle de reconstruction serait pire que l'absence d'index.
     trigrammes_refuses: DashMap<String, ()>,
-    /// Nombre de DEMANDES de candidats par propriété, dans ce processus —
-    /// c'est ce compteur qui décide de construire l'index (voir la garde
-    /// adaptative de `noeuds_par_predicat_texte`). Sans lui, un processus
-    /// jetable paierait 2,9 s de construction pour une seule requête, ce qui a
-    /// été MESURÉ comme une régression (1,10 s → 2,32 s au CLI).
-    trigrammes_demandes: DashMap<String, u32>,
-    /// Nombre de DEMANDES par propriété pour l'index d'ÉGALITÉ, dans ce
-    /// processus — même garde adaptative que pour les trigrammes.
-    egalite_demandes: DashMap<String, u32>,
-    /// À partir de combien de demandes l'index d'égalité est construit.
+    /// Ce que ce processus a relu, par propriété, faute d'un index de sous-chaînes. Sans ce
+    /// compte, un processus jetable paierait 2,9 s de construction pour une seule requête, ce
+    /// qui a été MESURÉ comme une régression (1,10 s → 2,32 s au CLI).
+    trigrammes_relus: Relus,
+    /// De même pour l'index d'ÉGALITÉ (`peut_indexer_propriete`).
+    egalite_relus: Relus,
+    /// À partir de combien de demandes, ou de fois la base relue, l'index d'égalité est
+    /// construit.
     egalite_des_la: u32,
     /// Propriétés dont la FENÊTRE a déjà été relue dans ce processus (pour ne la
     /// relire qu'une fois chacune).
@@ -2759,9 +2797,10 @@ pub struct SubstrateStore {
     /// Voir [`SubstrateStore::texte_est_persiste`].
     textes_persistes: DashMap<String, bool>,
     /// À partir de combien de demandes, dans le même processus, l'index d'une
-    /// propriété est construit. 2 par défaut : la première requête balaie
-    /// (coût connu, aucune régression), la deuxième construit, les suivantes
-    /// coûtent des microsecondes. Réglable par `OBRAIN_TRIGRAMMES_DES_LA`.
+    /// propriété est construit ([`Relus`]). 2 par défaut : la première requête balaie
+    /// (coût connu, aucune régression), les suivantes construisent dès que cela
+    /// vaut ce que cela coûte, puis prennent des microsecondes. Réglable par
+    /// `OBRAIN_TRIGRAMMES_DES_LA`.
     trigrammes_des_la: u32,
     /// ── ÉTAGE MÉMOIRE, BORNÉ, du même index — le « tampon » du motif LSM ──
     ///
@@ -11709,8 +11748,8 @@ impl SubstrateStore {
             },
             trigrammes_construits: DashMap::new(),
             trigrammes_refuses: DashMap::new(),
-            trigrammes_demandes: DashMap::new(),
-            egalite_demandes: DashMap::new(),
+            trigrammes_relus: Relus::default(),
+            egalite_relus: Relus::default(),
             trigrammes_fenetres: DashMap::new(),
             trigrammes_notes: DashMap::new(),
             textes_persistes: DashMap::new(),
@@ -26624,6 +26663,7 @@ impl GraphStore for SubstrateStore {
         &self,
         key: &PropertyKey,
         predicat: &PredicatTexte<'_>,
+        sans_lui: u64,
     ) -> Option<Vec<NodeId>> {
         // ── LES TROIS PRÉDICATS DE SOUS-CHAÎNE SONT SERVIX PAR LE MÊME INDEX ──
         //
@@ -26923,30 +26963,28 @@ impl GraphStore for SubstrateStore {
             // pour ne l'utiliser qu'une fois. Un index qui ralentit l'appelant
             // qui l'a demandé n'est pas un progrès.
             //
-            // La construction est donc payée à partir de la Nième demande sur
-            // la MÊME propriété DANS LE MÊME PROCESSUS. Ce que ça donne :
+            // La construction est donc payée quand la MÊME propriété, DANS LE
+            // MÊME PROCESSUS, a fait assez relire ([`Relus`]). Ce que ça donne :
             //   · processus jetable (CLI, script) : une requête, aucun index,
             //     ZÉRO régression — le balayage, exactement comme avant ;
             //   · processus qui vit (pont MCP, `viz serve` : mesuré de 1 à 11
-            //     JOURS d'uptime) : la 2e requête construit, toutes les
-            //     suivantes coûtent des microsecondes.
+            //     JOURS d'uptime) : les balayages paient l'index, puis chaque
+            //     requête coûte des microsecondes.
             //
             // `OBRAIN_TRIGRAMMES_DES_LA=1` retrouve l'ancien comportement
             // (construire au premier appel) ; une valeur très grande éteint la
             // construction sans éteindre le reste.
             let des_la = self.trigrammes_des_la;
-            let demandes = {
-                let mut e = self
-                    .trigrammes_demandes
-                    .entry(propriete.to_string())
-                    .or_insert(0u32);
-                *e = e.saturating_add(1);
-                *e
-            };
-            if demandes < des_la {
+            let base = GraphStore::node_count_hint(self, None) as u64;
+            if !(self.trigrammes_relus).assez(
+                propriete,
+                sans_lui,
+                base,
+                des_la,
+                PRIX_DES_TRIGRAMMES,
+            ) {
                 tracing::debug!(
                     propriete,
-                    demandes,
                     des_la,
                     "index de trigrammes : pas encore construit — cette requête balaie"
                 );
@@ -27847,25 +27885,13 @@ impl GraphStore for SubstrateStore {
     /// Vrai si l'index est DÉJÀ bâti, ou si le substrat accepte de le bâtir
     /// pour cette propriété — voir `peut_indexer_propriete` du trait.
     ///
-    /// ADAPTATIF, comme l'index de trigrammes : la construction est payée à
-    /// partir de la Nième demande sur la MÊME propriété dans le MÊME processus.
-    /// Un CLI qui pose UNE requête ne paie donc rien (il balaie, comme avant) ;
-    /// un pont MCP qui vit des jours construit à la 2e et sert ensuite en
-    /// microsecondes. `OBRAIN_EGALITE_DES_LA=1` retrouve la construction au
+    /// La règle est celle de `Relus`. `OBRAIN_EGALITE_DES_LA=1` retrouve la construction au
     /// premier appel.
-    fn peut_indexer_propriete(&self, propriete: &str) -> bool {
-        if self.has_property_index(propriete) {
-            return true;
+    fn peut_indexer_propriete(&self, propriete: &str, sans_lui: u64) -> bool {
+        self.has_property_index(propriete) || {
+            let base = self.node_count_hint(None) as u64;
+            (self.egalite_relus).assez(propriete, sans_lui, base, self.egalite_des_la, 1)
         }
-        let demandes = {
-            let mut e = self
-                .egalite_demandes
-                .entry(propriete.to_string())
-                .or_insert(0u32);
-            *e = e.saturating_add(1);
-            *e
-        };
-        demandes >= self.egalite_des_la
     }
 
     fn combien_par_index(&self, property: &str, value: &Value) -> Option<u64> {
@@ -27953,7 +27979,11 @@ impl GraphStore for SubstrateStore {
             return None;
         }
         let cle = PropertyKey::new(property);
-        let candidats = self.noeuds_par_predicat_texte(&cle, &PredicatTexte::Contient(needle))?;
+        let candidats = self.noeuds_par_predicat_texte(
+            &cle,
+            &PredicatTexte::Contient(needle),
+            self.node_count_hint(None) as u64,
+        )?;
         let mut out: Vec<NodeId> = candidats
             .into_iter()
             .filter(|id| {
@@ -28174,7 +28204,19 @@ impl GraphStore for SubstrateStore {
             })
             .collect();
         if !eligibles.is_empty() {
-            let cles: Vec<&str> = eligibles.iter().map(|&i| conditions[i].0).collect();
+            // Sans l'index qui manque, on lit ce que désignent les autres, ou l'étiquette.
+            let taille = |&i: &usize| {
+                let ik = index_value_key(&conditions[i].1)?;
+                self.taille_candidats(&PropertyKey::new(conditions[i].0), &ik, u64::MAX)
+            };
+            let sans_lui = (eligibles.iter().filter_map(taille))
+                .map(|(combien, _)| combien)
+                .min()
+                .unwrap_or(u64::MAX)
+                .min(self.node_count_hint(Some(label)) as u64);
+            let cles: Vec<&str> = (eligibles.iter().map(|&i| conditions[i].0))
+                .filter(|cle| GraphStore::peut_indexer_propriete(self, cle, sans_lui))
+                .collect();
             self.assurer_index_bati_depuis_v2(&cles);
         }
         let exactes: Vec<usize> = eligibles
@@ -28248,13 +28290,25 @@ impl GraphStore for SubstrateStore {
         // a, et part au balayage sinon (un seul passage éprouve toutes les
         // conditions à la fois).
         let toutes_projetables = sondes.len() == conditions.len();
+        // Ce que désigne la meilleure clé dont l'index répond déjà.
+        let designes = || -> Option<u64> {
+            (sondes.iter())
+                .filter_map(|(rang, ik)| self.taille_candidats(&cles[*rang], ik, u64::MAX))
+                .map(|(combien, _)| combien)
+                .min()
+        };
         // L'assurance n'est PAS payée d'avance : une clé dont l'index est
         // complet répond tout de suite. Ce n'est que si elle se tait qu'on la
         // complète, puis qu'on la remesure — voir `taille_assuree`.
+        //
+        // Et seulement si cela vaut ce que cela coûte. `{project_id: $p, status: $s}`,
+        // `project_id` indexé, lisait toute la base pour indexer `status`, au lieu des
+        // quelques milliers de nœuds du projet.
         let taille_assuree = |rang: usize, ik: &IndexValueKey, plafond: u64| {
             let key = &cles[rang];
             self.taille_candidats(key, ik, plafond).or_else(|| {
-                if toutes_projetables {
+                let vaut = |n| GraphStore::peut_indexer_propriete(self, key.as_str(), n);
+                if toutes_projetables && designes().is_none_or(vaut) {
                     self.assurer_index_pour_recherche(key, ik);
                 } else {
                     self.assurer_complement_herite(key, ik);
@@ -33245,6 +33299,29 @@ impl Drop for SubstrateStore {
 
 #[cfg(test)]
 mod tests {
+    /// Un index manquant se bâtit à la deuxième demande d'une petite base, et d'une grande
+    /// quand on l'a relue deux fois faute de lui.
+    #[test]
+    fn un_index_se_batit_quand_il_vaut_son_prix() {
+        let demandes = |sans_lui, base, des_la, prix| {
+            let relus = super::Relus::default();
+            (1..=5_000).find(|_| relus.assez("id", sans_lui, base, des_la, prix))
+        };
+        assert_eq!(demandes(10, 50_000, 2, 1), Some(2));
+        // 7 000 alertes sur 3,9 millions de nœuds : 1 115 recherches en relisent le double.
+        assert_eq!(demandes(7_000, 3_900_000, 2, 1), Some(1_115));
+        assert_eq!(demandes(3_900_000, 3_900_000, 2, 1), Some(2));
+        assert_eq!(demandes(3_900_000, 3_900_000, 2, 8), Some(16));
+        // Une seule requête qui relit autant n'attend pas la suivante.
+        assert_eq!(demandes(8_000_000, 3_900_000, 2, 1), Some(1));
+        assert_eq!(demandes(1, 3_900_000, 1, 8), Some(1));
+        assert_eq!(demandes(3_900_000, 3_900_000, u32::MAX, 8), None);
+        // Chaque propriété a son compte.
+        let relus = super::Relus::default();
+        assert!(!relus.assez("a", 1, 10, 2, 1) && !relus.assez("b", 1, 10, 2, 1));
+        assert!(relus.assez("a", 1, 10, 2, 1));
+    }
+
     use super::*;
 
     /// (MP-3c) Les gardes du chemin `is_live_on_disk` : un slot réellement
