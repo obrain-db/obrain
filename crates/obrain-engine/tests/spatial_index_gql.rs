@@ -291,7 +291,7 @@ fn la_forme_de_neo4j_passe_par_l_index() {
         requete("distance", "point({srid: 4326, y: 48.010, x: 2.012})"),
     ];
     let attendu = positions(&db, &formes[0]);
-    assert!(!attendu.is_empty());
+    assert_ne!(attendu.len(), 0);
     let avant = noeuds_balayes();
     assert_eq!(positions(&db, &formes[1]), attendu, "par balayage");
     assert!(noeuds_balayes() > avant);
