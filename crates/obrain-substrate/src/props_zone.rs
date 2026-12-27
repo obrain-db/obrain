@@ -979,25 +979,13 @@ impl PropsZone {
         Ok(())
     }
 
-    /// Porte de staging du chantier slots 512 (RFC propszone-pages-partagees,
-    /// branche feat/slots512-wiring). **DÉFAUT : OFF** — le comportement de
-    /// production est inchangé tant qu'elle n'est pas posée. `=1` autorise
-    /// l'écriture de débuts de chaîne PACKÉS (carriers 4K à 7 slots de 512).
-    /// Ne pas activer en prod sans la garde de version prévue au flip (les
-    /// vieux binaires compteraient le magic packé comme padding).
+    /// Sept chaînes courtes par page de 4 Kio, au lieu d'une (`unite.rs`), pour toute écriture :
+    /// unitaire ou en lot, nœud ou relation. `OBRAIN_PROPS_SLOTS_512=0` retrouve une page par
+    /// chaîne. Une base déjà écrite ainsi se retasse (`retassage.rs`).
     pub fn slots_512_actifs() -> bool {
         std::env::var("OBRAIN_PROPS_SLOTS_512")
             .map(|v| v == "1")
             .unwrap_or(true)
-    }
-
-    /// (obrain#181) Lecture EXPLICITE de la même variable, pour le seul import
-    /// en lot des nœuds : vraie uniquement si `OBRAIN_PROPS_SLOTS_512` vaut
-    /// exactement `1`. Absente ou `0` : faux, le lot garde ses pages de 4 Kio.
-    /// Ne remplace pas [`Self::slots_512_actifs`], dont le défaut (vrai si la
-    /// variable est absente) reste celui de l'unitaire et du lot d'arêtes.
-    pub fn slots_512_explicites() -> bool {
-        std::env::var("OBRAIN_PROPS_SLOTS_512").is_ok_and(|v| v == "1")
     }
 
     /// (feat/slots512-wiring, étape 2a) Écrit un DÉBUT de chaîne packé :

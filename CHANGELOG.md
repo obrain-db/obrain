@@ -6,6 +6,18 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Une base écrite à une page par nœud se retasse (#181)
+
+- **Ajouté** : `obrain_substrate::retassage::retasser`, et l'exemple `retasser SOURCE DESTINATION`.
+  Il recopie une base fermée, sa zone de propriétés au plus serré, et relit chaque nœud et chaque
+  relation contre la source, qu'il ne modifie pas. Un million de nœuds à six propriétés :
+  4 100 Mio de propriétés deviennent 558, en 13 s, et lire une propriété de tous passe de 2 s à
+  0,5 s à froid.
+- **Changé** : l'import en lot des nœuds range lui aussi sept nœuds courts par page. Il ne le
+  faisait qu'avec `OBRAIN_PROPS_SLOTS_512=1`, alors que les écritures unitaires le font depuis
+  #265. Le même million s'importe en 2,5 s au lieu de 4,7, dans 850 Mo au lieu de 4,3 Go. La
+  valeur `0` retrouve une page par nœud.
+
 ### Un index que l'usage réclame se bâtit à côté (#703)
 
 - **Performance** : la requête qui avait assez relu pour qu'un index vaille son prix le

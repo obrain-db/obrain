@@ -1,8 +1,7 @@
-//! #181 — activation EXPLICITE des carriers dans le lot de nœuds.
+//! #181 — le lot de nœuds et le chemin unitaire suivent le même réglage.
 //!
-//! `OBRAIN_PROPS_SLOTS_512=1` : le lot de nœuds pose des carriers packés.
-//! Variable absente ou `0` : le lot garde ses pages de 4 Kio. Le chemin
-//! unitaire, lui, garde son défaut (`slots_512_actifs` : actif si absente).
+//! Variable `OBRAIN_PROPS_SLOTS_512` absente ou `1` : tous deux posent des
+//! carriers packés. `0` : tous deux gardent des pages de 4 Kio.
 //!
 //! Chaque cellule {absente, `0`, `1`} × {lot, unitaire} tourne dans un
 //! PROCESSUS ENFANT : le parent ne modifie jamais la variable de son propre
@@ -201,9 +200,9 @@ fn jouer(chemin: &str, cellule: &str) -> (String, usize, usize) {
     (e, c, s)
 }
 
-/// Le lot de nœuds ne packe que sur `1` ; l'unitaire garde son défaut.
+/// Le lot de nœuds et l'unitaire packent, sauf si on le leur interdit.
 #[test]
-fn le_lot_de_noeuds_ne_packe_que_sur_activation_explicite() {
+fn le_lot_de_noeuds_packe_par_defaut() {
     if std::env::var(ENV_ENFANT).is_ok() {
         return;
     }
@@ -215,11 +214,8 @@ fn le_lot_de_noeuds_ne_packe_que_sur_activation_explicite() {
     let uni_0 = jouer("unitaire", "0");
     let uni_1 = jouer("unitaire", "1");
 
-    // Lot : absente = 0 = pages legacy, aucun carrier, aucune tête en slot.
-    assert_eq!(
-        lot_absente, lot_0,
-        "lot : variable absente = `0` (voie legacy)"
-    );
+    // Lot : absente = `1`, et `0` rend les pages de 4 Kio.
+    assert_eq!(lot_absente, lot_1, "lot : variable absente = `1`");
     assert_eq!((lot_0.1, lot_0.2), (0, 0), "lot `0` : aucun carrier");
     // Lot `1` : carriers pour les nœuds courts, les riches restent en pages.
     assert_eq!(lot_1.2, courts, "lot `1` : une tête en slot par nœud court");

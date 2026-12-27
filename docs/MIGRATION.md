@@ -9,6 +9,24 @@ tags:
 
 # Migration Guide — LpgStore → SubstrateStore
 
+## Shrinking a database written with one page per node
+
+Databases written before #265, or filled by a bulk import before v0.0.1, give
+each node its own 4 KiB property page, almost always mostly empty. Current
+writes pack seven short nodes per page. To rewrite an existing database, close
+it and run
+
+```sh
+cargo run --release --locked -p obrain-substrate --example retasser -- \
+  "$SOURCE" "$DESTINATION"
+```
+
+The source is left untouched. The copy takes about as much time as reading
+every node and relationship twice: each one is compared with the source before
+`$DESTINATION` gets its name. `du -sh` on both tells what was gained; one
+million nodes with six short properties went from 4,100 MiB of properties to
+558. Keep the source until the application has run on the copy.
+
 ## Before importing node labels (v0.0.1)
 
 A database holds up to **65 535 names**, shared by its node labels and by the
