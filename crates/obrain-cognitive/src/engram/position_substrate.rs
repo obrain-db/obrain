@@ -368,55 +368,25 @@ mod tests {
         assert_eq!(p.position(real).unwrap(), &[0.3, 0.3, 0.3, 0.3]);
     }
 
-    /// Comportement RÉEL de la base face à deux dimensions (mesuré, pas supposé).
-    ///
-    /// Une colonne vecteur du substrate ne porte qu'UNE dimension : écrire 8
-    /// coordonnées sur un nœud puis 5 sur un autre ne laisse **pas** deux
-    /// dimensions coexister — la seconde écriture ne se matérialise pas et le
-    /// nœud reste absent de la colonne. Observe : `load` réussit avec dim 8 et
-    /// **un seul** nœud.
-    ///
-    /// Conséquence assumée : le cas « dimensions mixtes » est inatteignable par
-    /// ce chemin, et la garde `PosError::InconsistentDimensions` est défensive
-    /// (utile si la clé est alimentée par un autre écrivain). Ce test fige le
-    /// comportement observé pour qu'une évolution du substrate ne passe pas
-    /// inaperçue en silence.
+    /// Deux dimensions sous la même clé : le store garde les deux (obrain#696), et le chargement
+    /// le dit au lieu d'en retenir une. Quand tout est réécrit dans la nouvelle, il la charge.
     #[test]
-    fn a_second_dimension_does_not_land_in_the_column() {
+    fn two_dimensions_are_reported() {
         let store = SubstrateStore::open_tempfile().unwrap();
-        let a = store.create_node(&["N"]);
-        store.set_node_property(
-            a,
-            DEFAULT_POSITION_KEY,
-            Value::Vector(Arc::from([0.1f32; 8].as_slice())),
-        );
-        let b = store.create_node(&["N"]);
-        store.set_node_property(
-            b,
-            DEFAULT_POSITION_KEY,
-            Value::Vector(Arc::from([0.1f32; 5].as_slice())),
-        );
+        let (a, b) = (store.create_node(&["N"]), store.create_node(&["N"]));
+        let position = |dim: usize| Value::Vector(vec![0.1f32; dim].into());
+        store.set_node_property(a, DEFAULT_POSITION_KEY, position(8));
+        store.set_node_property(b, DEFAULT_POSITION_KEY, position(5));
         store.flush().unwrap();
-
-        let p = SubstratePositionProvider::load(&store, DEFAULT_POSITION_KEY)
-            .expect("la base ne présente pas de dimensions mixtes : une seule a été retenue");
-        assert_eq!(p.dim(), 8);
-        assert_eq!(
-            p.len(),
-            1,
-            "seul le nœud à la dimension de la colonne est présent"
-        );
-        assert!(p.position(a).is_some());
+        let mixte = SubstratePositionProvider::load(&store, DEFAULT_POSITION_KEY);
         assert!(
-            p.position(b).is_none(),
-            "l'écriture à dimension différente ne doit pas produire de position"
+            matches!(mixte, Err(PosError::InconsistentDimensions { .. })),
+            "{mixte:?}"
         );
-        println!(
-            "dimension mixte : colonne à 8 dims, 2e écriture (5 dims) non matérialisée — \
-             load = {} nœud(s), dim {}",
-            p.len(),
-            p.dim()
-        );
+
+        store.set_node_property(a, DEFAULT_POSITION_KEY, position(5));
+        let p = SubstratePositionProvider::load(&store, DEFAULT_POSITION_KEY).unwrap();
+        assert_eq!((p.dim(), p.len()), (5, 2));
     }
 
     #[test]
