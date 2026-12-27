@@ -20,12 +20,14 @@ mod creation;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use creation::ErreurCreationBase;
 pub(crate) mod cle_index;
-#[cfg(any(feature = "text-index", feature = "vector-index"))]
+#[cfg(feature = "vector-index")]
 mod constructions;
 mod crud;
 #[cfg(feature = "embed")]
 mod embed;
 mod index;
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
+mod index_gardes;
 /// Persistance navigateur (wasm32 seulement) : `open_browser` et `persist`.
 #[cfg(target_arch = "wasm32")]
 mod navigateur;
@@ -41,7 +43,8 @@ mod procedure_catalog;
 mod schema_catalog;
 /// (2026-09-17) L'INDEX TEXTE SURVIT AU PROCESSUS : les publications sont
 /// persistees (`substrate.textidx.<label>.<propriete>`) avec une EMPREINTE du
-/// store, et rechargees a l'ouverture quand elle correspond encore.
+/// store, et relues a la premiere recherche, completees de ce qui a change depuis.
+#[cfg(feature = "text-index")]
 mod text_index_persist;
 #[cfg(feature = "text-index")]
 mod text_index_vivant;
@@ -282,11 +285,11 @@ pub struct ObrainDB {
     /// fermeture avant de persister un index.
     #[cfg(feature = "vector-index")]
     pub(super) ecritures_vectorielles_vues: Arc<std::sync::atomic::AtomicU64>,
-    /// (O-VEC C3) Offset du WAL à la dernière synchronisation (chargement ou
-    /// persistance) de chaque index vectoriel, par clé `label:prop`.
+    /// Ce que portent les zones de chaque index vectoriel bâti ou chargé.
     #[cfg(feature = "vector-index")]
-    pub(super) index_vectoriel_empreintes:
-        parking_lot::RwLock<std::collections::HashMap<String, u64>>,
+    index_vectoriel_zones: parking_lot::RwLock<
+        std::collections::HashMap<String, vector_index_persist::ZonesVectorielles>,
+    >,
     /// (#209) Noms des index vectoriels (`CREATE VECTOR INDEX <nom> …`,
     /// `CALL db.index.vector.queryNodes('<nom>', …)`) : nom → `(label,
     /// propriété)`. CACHE du catalogue durable (`substrate.indexcat`, 6e
@@ -309,67 +312,13 @@ pub struct ObrainDB {
     /// écrire sans que ce processus le voie.
     pub(super) ecriture_partagee: bool,
 
-    /// Index texte (BM25) du mode SUBSTRAT, cles par `"label:propriete"`.
+    /// Index texte (BM25) du mode SUBSTRAT. Le substrat n'en a pas : ils se bâtissent à partir
+    /// de ses données (`text_index_vivant`).
     ///
-    /// (2026-08-13, T17b) Le message de refus de `create_text_index` affirmait
-    /// que « substrate mode exposes BM25 retrieval via SubstrateTieredIndex ».
-    /// C'est FAUX : `SubstrateTieredIndex` est un cascade VECTORIEL (L0 bits /
-    /// L1 bits / L2 f16), et un grep sur tout `obrain-substrate` ne trouve ni
-    /// InvertedIndex ni BM25. Le substrat n'a aucun index texte.
-    ///
-    /// Il n'en a pas besoin : `obrain_core::index::text::InvertedIndex` se
-    /// construit tres bien A PARTIR de donnees du substrat, en iterant
-    /// `nodes_by_label` + `get_node_property` — c'est exactement ce que faisait
-    /// deja le chemin LpgStore. Seul le REGISTRE manquait, et le defaut de
-    /// trait `add_text_index` (corps vide) faisait passer l'enregistrement
-    /// pour un succes.
-    ///
-    /// `RwLock` externe : plusieurs recherches concurrentes ne prennent qu'une
-    /// lecture partagee du registre, et l'Arc est clone avant relachement.
-    /// `RwLock` interne : impose par le type de `InvertedIndex`, qui est mute
-    /// a l'insertion.
-    ///
-    /// GATE : ce champ nomme `obrain_core::index::text::InvertedIndex`, un
-    /// type qui n'existe que sous la fonctionnalite `text-index`. Le champ
-    /// doit donc porter le meme cfg que le type qu'il nomme — sans quoi le
-    /// crate ne compile plus SEUL, alors que `cargo check --workspace` le
-    /// masque en unifiant les fonctionnalites entre crates.
-    /// Nombre d'index texte CHARGÉS depuis le disque (introspection : c'est ce
-    /// qui permet de VÉRIFIER qu'une réouverture n'a pas reconstruit).
-    pub(super) index_texte_charges: std::sync::atomic::AtomicUsize,
-    /// Nombre d'index texte persistés (introspection).
-    pub(super) index_texte_persistes: std::sync::atomic::AtomicUsize,
-    /// L'empreinte (offset du WAL) à laquelle chaque index texte a été construit
-    /// ou chargé : elle porte la validité INTER-SESSIONS (au réveil, l'offset du
-    /// store dit si le fichier décrit encore ce store).
+    /// `Arc` : la poignée de recherche hybride (`CALL obrain.hybrid_search`) et l'observateur
+    /// des écritures le tiennent aussi.
     #[cfg(feature = "text-index")]
-    pub(super) index_texte_empreintes: parking_lot::RwLock<std::collections::HashMap<String, u64>>,
-    /// L'EPOQUE à laquelle chaque index texte a été construit ou chargé : elle
-    /// porte la validité INTRA-SESSION.
-    ///
-    /// ── POURQUOI DEUX SIGNAUX, ET PAS UN ────────────────────────────────────
-    /// Mesuré : l'offset du WAL BOUGE à la fermeture elle-même (551 → 583, les
-    /// écritures de flush), alors que l'EPOQUE, elle, ne bouge PAS
-    /// (`epoque=5` avant et après la fermeture) et s'incrémente à chaque
-    /// écriture (5 → 1 après réouverture, puis 2 après un `SET` de propriété).
-    ///
-    /// Aucun des deux ne suffit seul : l'offset empêcherait tout index d'être
-    /// réputé à jour à la fermeture (il ne correspond jamais), et l'époch est
-    /// remise à zéro à chaque réouverture (elle ne peut donc rien dire de la
-    /// validité d'un fichier écrit par une session précédente). On demande donc à
-    /// chacun ce qu'il sait : l'époch décide « cet index a-t-il vu une écriture
-    /// depuis sa construction ? » (donc : réécrire ou effacer), l'offset décide
-    /// « ce fichier décrit-il encore ce store ? » (donc : charger ou reconstruire).
-    #[cfg(feature = "text-index")]
-    pub(super) index_texte_epochs: parking_lot::RwLock<std::collections::HashMap<String, u64>>,
-    /// `Arc` (et non `RwLock` nu) : la poignée de recherche hybride
-    /// (`CALL obrain.hybrid_search`) en garde un clone, comme pour le
-    /// registre vectoriel ci-dessus.
-    #[cfg(feature = "text-index")]
-    pub(super) substrate_text_indexes: Arc<text_index_vivant::RegistreTexte>,
-    /// Ceux qui se bâtissent, et ce qui s'écrit pendant ce temps.
-    #[cfg(feature = "text-index")]
-    constructions_texte: Arc<constructions::Constructions>,
+    index_texte: Arc<text_index_vivant::RegistreTexte>,
     /// Index SPATIAUX déclarés : `label:propriété` → index en mémoire.
     ///
     /// Un verrou par index (et non un registre verrouillé en bloc) : une
@@ -1395,11 +1344,20 @@ impl ObrainDB {
         // rejoue : le type vecu disparaissait a la fermeture. Le fichier
         // `substrate.typecat` porte l'intention, le catalogue RAM s'y plie.
         db.hydrater_types();
-        // (2026-09-17) INDEX TEXTE : recharge les index déclarés depuis
-        // `substrate.textidx.*` quand leur empreinte décrit encore ce store.
-        // Sans cela, chaque ouverture repayait un balayage complet du label.
+        // Les index texte déclarés suivent les écritures dès maintenant. Leur contenu se lit à
+        // la première recherche.
         #[cfg(feature = "text-index")]
-        db.hydrater_index_textuels();
+        if let Some(store) = &db.substrate_store {
+            let mut declares = store.declarations_index();
+            declares.retain(|d| d.genre == "text");
+            for d in &declares {
+                db.index_texte.declarer(&d.label, &d.propriete);
+            }
+            if !declares.is_empty() {
+                // Ce que d'autres processus écrivent à partir d'ici leur sera dit.
+                store.informer_les_index();
+            }
+        }
 
         Ok(db)
     }
@@ -1780,15 +1738,13 @@ impl ObrainDB {
             )),
             #[cfg(feature = "vector-index")]
             constructions_vectorielles: Arc::default(),
-            index_texte_charges: std::sync::atomic::AtomicUsize::new(0),
-            index_texte_persistes: std::sync::atomic::AtomicUsize::new(0),
             index_vectoriel_charges: std::sync::atomic::AtomicUsize::new(0),
             index_vectoriel_reconstruits: std::sync::atomic::AtomicUsize::new(0),
             index_vectoriel_persistes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "vector-index")]
             ecritures_vectorielles_vues: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(feature = "vector-index")]
-            index_vectoriel_empreintes: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            index_vectoriel_zones: parking_lot::RwLock::new(std::collections::HashMap::new()),
             #[cfg(feature = "vector-index")]
             noms_index_vectoriels: Arc::new(parking_lot::RwLock::new(
                 std::collections::HashMap::new(),
@@ -1799,15 +1755,7 @@ impl ObrainDB {
             prechargement_noms_vectoriels: parking_lot::Mutex::new(()),
             ecriture_partagee: false,
             #[cfg(feature = "text-index")]
-            index_texte_empreintes: parking_lot::RwLock::new(std::collections::HashMap::new()),
-            #[cfg(feature = "text-index")]
-            index_texte_epochs: parking_lot::RwLock::new(std::collections::HashMap::new()),
-            #[cfg(feature = "text-index")]
-            substrate_text_indexes: Arc::new(parking_lot::RwLock::new(
-                std::collections::HashMap::new(),
-            )),
-            #[cfg(feature = "text-index")]
-            constructions_texte: Arc::default(),
+            index_texte: Arc::default(),
             substrate_spatial_indexes: Arc::new(
                 crate::database::spatial_procedure::RegistreSpatial::nouveau(),
             ),
@@ -1874,8 +1822,7 @@ impl ObrainDB {
         ));
         #[cfg(feature = "text-index")]
         store.add_mutation_observer(Arc::new(text_index_vivant::ObservateurIndexTexte {
-            registre: Arc::clone(&self.substrate_text_indexes),
-            constructions: Arc::clone(&self.constructions_texte),
+            registre: Arc::clone(&self.index_texte),
             store: Arc::downgrade(store),
         }));
         // Le spatial n'a aucune feature à demander.
@@ -1971,15 +1918,13 @@ impl ObrainDB {
             )),
             #[cfg(feature = "vector-index")]
             constructions_vectorielles: Arc::default(),
-            index_texte_charges: std::sync::atomic::AtomicUsize::new(0),
-            index_texte_persistes: std::sync::atomic::AtomicUsize::new(0),
             index_vectoriel_charges: std::sync::atomic::AtomicUsize::new(0),
             index_vectoriel_reconstruits: std::sync::atomic::AtomicUsize::new(0),
             index_vectoriel_persistes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "vector-index")]
             ecritures_vectorielles_vues: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(feature = "vector-index")]
-            index_vectoriel_empreintes: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            index_vectoriel_zones: parking_lot::RwLock::new(std::collections::HashMap::new()),
             #[cfg(feature = "vector-index")]
             noms_index_vectoriels: Arc::new(parking_lot::RwLock::new(
                 std::collections::HashMap::new(),
@@ -1990,15 +1935,7 @@ impl ObrainDB {
             prechargement_noms_vectoriels: parking_lot::Mutex::new(()),
             ecriture_partagee: false,
             #[cfg(feature = "text-index")]
-            index_texte_empreintes: parking_lot::RwLock::new(std::collections::HashMap::new()),
-            #[cfg(feature = "text-index")]
-            index_texte_epochs: parking_lot::RwLock::new(std::collections::HashMap::new()),
-            #[cfg(feature = "text-index")]
-            substrate_text_indexes: Arc::new(parking_lot::RwLock::new(
-                std::collections::HashMap::new(),
-            )),
-            #[cfg(feature = "text-index")]
-            constructions_texte: Arc::default(),
+            index_texte: Arc::default(),
             substrate_spatial_indexes: Arc::new(
                 crate::database::spatial_procedure::RegistreSpatial::nouveau(),
             ),
@@ -2736,23 +2673,12 @@ impl ObrainDB {
             tracing::error!("substrate flush during close failed: {e}");
         }
 
-        // ── LES INDEX TEXTE SONT REPERSISTÉS ICI, APRÈS LE FLUSH ────────────
-        // L'empreinte du store (offset du WAL) BOUGE pendant la fermeture
-        // elle-même — mesuré : 551 → 583, les écritures de flush. Un index
-        // persisté au moment de sa construction porte donc une empreinte qui ne
-        // correspond plus dès la première réouverture, et il serait reconstruit
-        // à chaque fois : la persistance ne servirait à rien.
-        //
-        // Mais on ne peut pas pour autant tout réécrire : l'index en RAM n'est
-        // PAS maintenu par les écritures, donc à la fermeture il peut être
-        // PÉRIMÉ — le graver ferait croire à une réouverture qu'il décrit l'état
-        // actuel (c'est le premier jet de ce chantier, et le test l'a démasqué).
-        // La fonction décide donc index par index : elle réécrit ceux qui n'ont
-        // rien vu passer, et EFFACE les autres.
-        #[cfg(feature = "text-index")]
-        self.repersister_index_textuels();
-        #[cfg(feature = "vector-index")]
-        self.repersister_index_vectoriels();
+        // ── LES INDEX SONT REPERSISTÉS ICI, APRÈS LE FLUSH ──────────────────
+        // L'empreinte du store (la fin du WAL) BOUGE pendant la fermeture
+        // elle-même. Un fichier écrit plus tôt ne correspondrait plus à la
+        // réouverture, et l'index serait reconstruit à chaque fois.
+        #[cfg(any(feature = "vector-index", feature = "text-index"))]
+        self.repersister_les_index();
 
         *is_open = false;
         #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]

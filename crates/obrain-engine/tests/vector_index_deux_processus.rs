@@ -109,9 +109,7 @@ fn vecteur_du_pair_visible(db: &ObrainDB) -> bool {
 
 /// Le lecteur final : un processus neuf rouvre la base et cherche l'axe 5.
 ///
-/// Garantie de C3, inconditionnelle : un index qui IGNORE le pair n'est jamais
-/// chargé (il est reconstruit). Garantie conditionnelle : si le store montre le
-/// vecteur du pair à ce processus, l'index reconstruit le trouve.
+/// Le store montre le vecteur du pair à ce processus, et l'index le trouve.
 fn verifier_trouve(dir: &Path) {
     let db = ObrainDB::open_shared_write(dir).expect("reouverture");
     let visible = vecteur_du_pair_visible(&db);
@@ -119,19 +117,12 @@ fn verifier_trouve(dir: &Path) {
         .vector_search("Doc", "emb", &axe(5), 1, None, None)
         .expect("recherche vectorielle");
     assert_eq!(hits.len(), 1);
-    assert_eq!(
-        db.nb_index_vectoriel_charges(),
-        0,
-        "un index persiste qui ignore l'ecriture du pair ne doit JAMAIS etre charge"
-    );
-    assert_eq!(
-        db.nb_index_vectoriel_reconstruits(),
-        1,
-        "il est reconstruit depuis la colonne"
-    );
+    // L'index gardé est chargé, puis complété par ce que le pair a écrit (obrain#731).
+    assert_eq!(db.nb_index_vectoriel_charges(), 1);
+    assert_eq!(db.nb_index_vectoriel_reconstruits(), 0);
     // Garantie écrite : le vecteur du pair doit être visible par un troisième
     // processus (écriture partagée, fermeture du pair puis du tenant), et l'index
-    // reconstruit doit le trouver. Régression : l'en-tête de colonne écrasait les
+    // doit le trouver. Régression : l'en-tête de colonne écrasait les
     // slots du pair (n_slots périmé au moment de la fermeture).
     assert!(
         visible,
@@ -139,7 +130,7 @@ fn verifier_trouve(dir: &Path) {
     );
     assert!(
         hits[0].1 < 1e-3,
-        "le vecteur du pair est visible mais l'index reconstruit ne le trouve pas (distance {})",
+        "le vecteur du pair est visible mais l'index ne le trouve pas (distance {})",
         hits[0].1
     );
     db.close().expect("close");

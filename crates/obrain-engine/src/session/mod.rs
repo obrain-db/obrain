@@ -3027,8 +3027,7 @@ impl Session {
                 // par `cancel::scope` n'est pas encore en vigueur ici — mais
                 // conserve comme SECOND VERROU, et celui-la se justifie :
                 // le DDL construit des index (`create_vector_index`,
-                // `create_text_index`, le `rebatir_index_declare` du
-                // catalogue) en balayant `nodes_by_label`. Un index bati sur
+                // `create_text_index`, `ouvrir_index_vectoriel`) en balayant `nodes_by_label`. Un index bati sur
                 // un balayage TRONQUE est PERSISTE, et toutes les requetes
                 // suivantes le croiront : le degat survivrait a la requete
                 // annulee. C'est la seule categorie de degat qui survit, elle

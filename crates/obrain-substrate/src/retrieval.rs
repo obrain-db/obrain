@@ -45,6 +45,7 @@ use parking_lot::RwLock;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 // (2026-08-13, T17b) `NodeOffset` et `VectorIndex` ont ete remontes dans
 // `obrain-core::index::vector` — le trait ne mentionnait que u32, &[f32] et
@@ -235,6 +236,8 @@ pub struct SubstrateTieredIndex {
     /// table déjà remappée sur disque par des valeurs fausses.
     /// [`Self::persist_to_zones`] refuse alors d'écrire.
     slots_epoch_at_load: Option<u32>,
+    /// Voir [`Self::revision`].
+    revision: AtomicU64,
 }
 
 struct Inner {
@@ -321,6 +324,7 @@ impl SubstrateTieredIndex {
             largeurs: RwLock::new(None),
             source: RwLock::new(None),
             slots_epoch_at_load: None,
+            revision: AtomicU64::new(0),
         }
     }
 
@@ -427,6 +431,7 @@ impl SubstrateTieredIndex {
             // Parts fournies par l'appelant, sans base de reference :
             // pas de garde (voir `load_from_zones`, qui estampille).
             slots_epoch_at_load: None,
+            revision: AtomicU64::new(0),
         }
     }
 
@@ -895,6 +900,60 @@ impl SubstrateTieredIndex {
         Ok(())
     }
 
+    /// Change avec le contenu, jamais sans lui : deux lectures égales, et rien n'a été ajouté,
+    /// remplacé ni retiré entre elles.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    /// Le contenu change. À appeler sous le verrou d'écriture.
+    fn changer(&self) {
+        self.revision.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// L'empreinte que portent les zones d'un index, s'il y en a : l'état du store qu'il décrit.
+    #[must_use]
+    pub fn empreinte_nommee(
+        sub: &SubstrateFile,
+        label: &str,
+        propriete: &str,
+    ) -> Option<EmpreinteStore> {
+        let [n0, ..] = Self::noms_de_zones(label, propriete);
+        let zone = sub.open_named_zone_read_only(&n0).ok()?;
+        tier_persist::empreinte_de_zone(&zone)
+    }
+
+    /// Donne l'empreinte `a` aux zones d'un index que rien n'a changé depuis qu'elles portent
+    /// `de`. `false` : elles ne la portent pas (un autre processus a pu y mettre son index), et
+    /// l'index est à écrire en entier.
+    pub fn redater_nomme(
+        sub: &SubstrateFile,
+        label: &str,
+        propriete: &str,
+        de: EmpreinteStore,
+        a: EmpreinteStore,
+    ) -> SubstrateResult<bool> {
+        let [n0, n1, n2, _] = Self::noms_de_zones(label, propriete);
+        let mut zones = Vec::with_capacity(3);
+        for nom in [n0, n1, n2] {
+            // Lire d'abord : ouvrir en écriture créerait celle qui manque.
+            let porte = match sub.open_named_zone_read_only(&nom) {
+                Ok(zone) => tier_persist::empreinte_de_zone(&zone),
+                Err(_) => None,
+            };
+            if porte != Some(de) {
+                return Ok(false);
+            }
+            zones.push(sub.open_named_zone(&nom)?);
+        }
+        // Interrompu, les paliers portent deux empreintes et le chargement les refuse.
+        for zone in &mut zones {
+            tier_persist::redater_zone(zone, a)?;
+        }
+        Ok(true)
+    }
+
     /// Projette un vecteur natif en `L2_DIM`. Panique si la longueur n'est
     /// pas la dimension native de l'index (contrat du trait).
     fn projeter(&self, v: &[f32]) -> Vec<f32> {
@@ -1087,6 +1146,7 @@ impl VectorIndex for SubstrateTieredIndex {
             guard.l1[slot] = tier1;
             guard.l2[slot] = tier2;
             guard.empreintes[slot] = empreinte;
+            self.changer();
             return;
         }
         let slot = guard.slot_to_offset.len();
@@ -1096,6 +1156,7 @@ impl VectorIndex for SubstrateTieredIndex {
         guard.l2.push(tier2);
         guard.empreintes.push(empreinte);
         guard.offset_to_slot.insert(node_offset, slot);
+        self.changer();
     }
 
     fn delete(&self, node_offset: NodeOffset) {
@@ -1121,6 +1182,7 @@ impl VectorIndex for SubstrateTieredIndex {
         guard.l1.pop();
         guard.l2.pop();
         guard.empreintes.pop();
+        self.changer();
     }
 
     fn rebuild(&self, pairs: &[(NodeOffset, Vec<f32>)]) {
@@ -1175,6 +1237,7 @@ impl VectorIndex for SubstrateTieredIndex {
         guard.l2 = l2;
         guard.empreintes = empreintes;
         guard.offset_to_slot = map;
+        self.changer();
     }
 
     fn search_top_k(&self, query: &[f32], k: usize) -> Vec<(NodeOffset, f32)> {

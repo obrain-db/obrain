@@ -3,56 +3,269 @@
 //! Seule l'API directe l'entretenait : un `SET` ou un `INSERT` par requête ne l'atteignait pas,
 //! et l'ancien texte d'un nœud restait trouvable. L'observateur est prévenu par le store, à ses
 //! points uniques d'écriture, comme ceux des index vectoriels et spatiaux.
+//!
+//! Un index déclaré est au registre dès l'ouverture, sans son contenu : la première recherche le
+//! lit de son fichier, ou le bâtit. D'ici là, ce qui s'écrit lui laisse les nœuds à relire.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Weak};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 
 use obrain_common::types::{EdgeId, NodeId, PropertyKey, Value};
 use obrain_core::graph::GraphStore;
 use obrain_core::index::text::{BM25Config, InvertedIndex};
 use obrain_substrate::SubstrateStore;
-use parking_lot::{RwLock, RwLockWriteGuard};
+use parking_lot::{Mutex, RwLock};
 
-use super::cle_index::{cle_index, lire_cle, porte_sur};
-use super::constructions::Constructions;
+use super::cle_index::{cle_index, porte_sur};
+use super::index_gardes::{Empreinte, dater_pour};
+use super::text_index_persist::{FichierTexte, Garde, charger, ecrire, garder};
 
-pub(super) type IndexTexte = Arc<RwLock<InvertedIndex>>;
 /// Les index texte d'une base, par `étiquette:propriété`.
-pub(super) type RegistreTexte = RwLock<HashMap<String, IndexTexte>>;
+#[derive(Default)]
+pub(super) struct RegistreTexte {
+    index: RwLock<HashMap<String, Arc<IndexTexte>>>,
+    /// Lus d'un fichier depuis l'ouverture.
+    pub(super) charges: AtomicUsize,
+    /// Écrits en entier depuis l'ouverture.
+    pub(super) persistes: AtomicUsize,
+}
 
-/// Bâtit l'index de `:label(propriete)`, l'installe, et passe ce qu'il contient à `publier`. Une
-/// recherche attend qu'il soit prêt. `sauf_si_present` : un autre fil a pu le bâtir pendant qu'on
-/// attendait son tour.
-pub(super) fn batir<R>(
-    constructions: &Constructions,
-    registre: &RegistreTexte,
-    store: &SubstrateStore,
-    (label, propriete): (&str, &str),
-    sauf_si_present: bool,
-    publier: impl FnOnce(&InvertedIndex) -> R,
-) -> Option<R> {
-    let cle = cle_index(label, propriete);
-    let _tour = constructions.tour();
-    if sauf_si_present && registre.read().contains_key(&cle) {
-        return None;
+impl RegistreTexte {
+    /// L'index de `:label(propriete)`, s'il existe. Un autre processus a pu le déclarer depuis
+    /// l'ouverture.
+    pub(super) fn trouver(
+        &self,
+        store: &SubstrateStore,
+        label: &str,
+        propriete: &str,
+    ) -> Option<Arc<IndexTexte>> {
+        let cle = cle_index(label, propriete);
+        if let Some(index) = self.index.read().get(&cle) {
+            return Some(Arc::clone(index));
+        }
+        let declare = (store.declarations_index().iter())
+            .any(|d| d.genre == "text" && d.label == label && d.propriete == propriete);
+        declare.then(|| self.declarer(label, propriete))
     }
-    let index: IndexTexte = Arc::new(RwLock::new(InvertedIndex::new(BM25Config::default())));
-    let mut garde = index.write();
-    let construction = constructions.commencer(&cle);
-    registre.write().insert(cle, Arc::clone(&index));
-    // Un nœud à la fois : la chaîne est relâchée après insertion. Sur une étiquette de huit
-    // millions de documents, tout charger d'un coup allouerait autant de chaînes.
-    for id in store.nodes_by_label(label) {
-        relire(store, &mut garde, id, label, propriete);
-        #[cfg(test)]
-        tests::apres_un_noeud(id);
+
+    /// Un index déclaré a sa place, et suit les écritures.
+    pub(super) fn declarer(&self, label: &str, propriete: &str) -> Arc<IndexTexte> {
+        let mut index = self.index.write();
+        let place = index.entry(cle_index(label, propriete));
+        Arc::clone(place.or_insert_with(|| Arc::new(IndexTexte::neuf(label, propriete))))
     }
-    while let Some(ecrits) = construction.prendre() {
-        for id in ecrits {
-            relire(store, &mut garde, id, label, propriete);
+
+    /// Bâtit l'index de `:label(propriete)` à neuf, à la place de celui qu'il y a.
+    pub(super) fn batir(&self, store: &SubstrateStore, label: &str, propriete: &str) {
+        let index = Arc::new(IndexTexte::neuf(label, propriete));
+        let place = cle_index(label, propriete);
+        // Avant de lire le store : il reçoit les écritures dès maintenant.
+        self.index.write().insert(place, Arc::clone(&index));
+        index.preparer(store, || index.balayer(self, store));
+    }
+
+    pub(super) fn retirer(&self, label: &str, propriete: &str) -> bool {
+        (self.index.write())
+            .remove(&cle_index(label, propriete))
+            .is_some()
+    }
+
+    pub(super) fn contient(&self, label: &str, propriete: &str) -> bool {
+        self.index.read().contains_key(&cle_index(label, propriete))
+    }
+
+    /// Ceux dont le contenu est en mémoire.
+    pub(super) fn ouverts(&self) -> Vec<Arc<IndexTexte>> {
+        let mut index = self.ceux(|_| true);
+        index.retain(|index| index.contenu.get().is_some());
+        index
+    }
+
+    /// Ceux dont la clé répond à `concerne`.
+    fn ceux(&self, concerne: impl Fn(&str) -> bool) -> Vec<Arc<IndexTexte>> {
+        (self.index.read().iter())
+            .filter(|(cle, _)| concerne(cle))
+            .map(|(_, index)| Arc::clone(index))
+            .collect()
+    }
+}
+
+pub(super) struct IndexTexte {
+    label: String,
+    propriete: String,
+    contenu: OnceLock<RwLock<InvertedIndex>>,
+    /// Tenu par qui lit ou bâtit le contenu : les autres recherches l'attendent.
+    preparation: Mutex<()>,
+    /// Ce qui s'écrit tant que le contenu n'est pas là.
+    a_relire: Mutex<ARelire>,
+    /// Ce que porte son fichier, s'il a été lu ou écrit.
+    fichier: Mutex<Option<FichierTexte>>,
+}
+
+#[derive(Default)]
+struct ARelire {
+    noeuds: HashSet<NodeId>,
+    /// Des nœuds ont changé qu'on ne sait pas nommer, pendant que le contenu se prépare.
+    tout: bool,
+}
+
+impl IndexTexte {
+    fn neuf(label: &str, propriete: &str) -> Self {
+        Self {
+            label: label.to_string(),
+            propriete: propriete.to_string(),
+            contenu: OnceLock::new(),
+            preparation: Mutex::default(),
+            a_relire: Mutex::default(),
+            fichier: Mutex::default(),
         }
     }
-    Some(publier(&garde))
+
+    fn couple(&self) -> (&str, &str) {
+        (&self.label, &self.propriete)
+    }
+
+    /// Le contenu. La première recherche le lit de son fichier, ou le bâtit.
+    pub(super) fn ouvrir(
+        &self,
+        registre: &RegistreTexte,
+        store: &SubstrateStore,
+    ) -> &RwLock<InvertedIndex> {
+        let lire = || match charger(store, self.couple()) {
+            Some((index, fichier)) => {
+                *self.fichier.lock() = Some(fichier);
+                registre.charges.fetch_add(1, Ordering::Relaxed);
+                index
+            }
+            None => self.balayer(registre, store),
+        };
+        self.preparer(store, lire)
+    }
+
+    /// Installe ce que rend `lire`, une fois relus les nœuds écrits entre-temps.
+    fn preparer(
+        &self,
+        store: &SubstrateStore,
+        lire: impl FnOnce() -> InvertedIndex,
+    ) -> &RwLock<InvertedIndex> {
+        if let Some(contenu) = self.contenu.get() {
+            return contenu;
+        }
+        let _seul = self.preparation.lock();
+        if let Some(contenu) = self.contenu.get() {
+            return contenu;
+        }
+        // Abandonner la requête qui le demande tronquerait un index que les suivantes croiront.
+        let _jusqu_au_bout = obrain_common::utils::cancel::frontiere(Some(true), None);
+        let mut index = lire();
+        loop {
+            let mut a_relire = self.a_relire.lock();
+            if a_relire.noeuds.is_empty() && !a_relire.tout {
+                // Sous ce verrou : l'écriture suivante trouve le contenu.
+                return self.contenu.get_or_init(|| RwLock::new(index));
+            }
+            let ARelire { noeuds, tout } = std::mem::take(&mut *a_relire);
+            drop(a_relire);
+            let noeuds = if tout {
+                self.tous(store, &index)
+            } else {
+                noeuds.into_iter().collect()
+            };
+            for noeud in noeuds {
+                relire(store, &mut index, noeud, self.couple());
+            }
+        }
+    }
+
+    /// Les nœuds que l'index contient, ou devrait contenir.
+    fn tous(&self, store: &SubstrateStore, index: &InvertedIndex) -> Vec<NodeId> {
+        let mut noeuds = store.nodes_by_label(&self.label);
+        noeuds.extend(index.documents());
+        noeuds.sort_unstable();
+        noeuds.dedup();
+        noeuds
+    }
+
+    /// Bâtit le contenu en lisant toute l'étiquette, et le garde sur disque.
+    fn balayer(&self, registre: &RegistreTexte, store: &SubstrateStore) -> InvertedIndex {
+        // Avant le balayage : une écriture faite pendant qu'il lit suit cette date.
+        let empreinte = dater_pour(store, &self.propriete);
+        let mut index = InvertedIndex::new(BM25Config::default());
+        // Un nœud à la fois : la chaîne est relâchée après insertion. Sur une étiquette de huit
+        // millions de documents, tout charger d'un coup allouerait autant de chaînes.
+        for id in store.nodes_by_label(&self.label) {
+            relire(store, &mut index, id, self.couple());
+            #[cfg(test)]
+            tests::apres_un_noeud(id);
+        }
+        let fichier = empreinte.and_then(|date| ecrire(store, self.couple(), &index, date));
+        if fichier.is_some() {
+            registre.persistes.fetch_add(1, Ordering::Relaxed);
+        }
+        *self.fichier.lock() = fichier;
+        index
+    }
+
+    /// À la fermeture. Un index que personne n'a ouvert garde son fichier tel quel : la
+    /// prochaine session relira ce qui lui manque.
+    pub(super) fn garder(
+        &self,
+        registre: &RegistreTexte,
+        store: &SubstrateStore,
+        empreinte: Empreinte,
+    ) {
+        let Some(contenu) = self.contenu.get() else {
+            return;
+        };
+        let mut fichier = self.fichier.lock();
+        match garder(store, self.couple(), &contenu.read(), *fichier, empreinte) {
+            Garde::Laisse => {}
+            Garde::Redate(porte) => *fichier = Some(porte),
+            Garde::Ecrit(porte) => {
+                registre.persistes.fetch_add(1, Ordering::Relaxed);
+                *fichier = Some(porte);
+            }
+        }
+    }
+
+    /// Le contenu s'il est là, sinon `noter` ce qu'il devra relire.
+    fn contenu_ou(&self, noter: impl FnOnce(&mut ARelire)) -> Option<&RwLock<InvertedIndex>> {
+        if let Some(contenu) = self.contenu.get() {
+            return Some(contenu);
+        }
+        let mut a_relire = self.a_relire.lock();
+        let contenu = self.contenu.get();
+        if contenu.is_none() {
+            noter(&mut a_relire);
+        }
+        contenu
+    }
+
+    /// `id` a pu changer.
+    fn a_change(&self, store: &SubstrateStore, id: NodeId) {
+        let noter = |a_relire: &mut ARelire| {
+            a_relire.noeuds.insert(id);
+        };
+        if let Some(contenu) = self.contenu_ou(noter) {
+            relire(store, &mut contenu.write(), id, self.couple());
+        }
+    }
+
+    /// Des nœuds ont pu changer, on ne sait pas lesquels.
+    fn tout_a_change(&self, store: &SubstrateStore) {
+        // Un contenu que personne ne prépare lira la base telle qu'elle est maintenant. Celui
+        // qu'on prépare l'a peut-être déjà lue, et ce fil est peut-être celui qui le prépare :
+        // ne pas l'attendre.
+        let en_preparation = self.preparation.try_lock().is_none();
+        let Some(contenu) = self.contenu_ou(|a_relire| a_relire.tout |= en_preparation) else {
+            return;
+        };
+        let noeuds = self.tous(store, &contenu.read());
+        for id in noeuds {
+            relire(store, &mut contenu.write(), id, self.couple());
+        }
+    }
 }
 
 /// Met l'entrée de `id` au niveau du store : porte-t-il l'étiquette, et quel texte ?
@@ -60,12 +273,11 @@ pub(super) fn batir<R>(
 /// Une notification dit que `id` a pu changer, pas ce qu'il est devenu : elles arrivent dans le
 /// désordre. L'état se relit sous le verrou de l'index, donc le dernier à passer lit le dernier
 /// état.
-fn relire(
+pub(super) fn relire(
     store: &SubstrateStore,
-    index: &mut RwLockWriteGuard<'_, InvertedIndex>,
+    index: &mut InvertedIndex,
     id: NodeId,
-    label: &str,
-    propriete: &str,
+    (label, propriete): (&str, &str),
 ) {
     let porte = store.node_has_label(id, label).unwrap_or(false);
     let valeur = porte.then(|| store.get_node_property(id, &PropertyKey::new(propriete)));
@@ -83,38 +295,21 @@ fn relire(
 /// `Weak`.
 pub(super) struct ObservateurIndexTexte {
     pub(super) registre: Arc<RegistreTexte>,
-    pub(super) constructions: Arc<Constructions>,
     pub(super) store: Weak<SubstrateStore>,
 }
 
 impl ObservateurIndexTexte {
     /// `id` a pu changer pour les index dont la clé répond à `concerne`.
     fn rafraichir(&self, id: NodeId, concerne: impl Fn(&str) -> bool) {
-        let concernes: Vec<(String, IndexTexte)> = {
-            let registre = self.registre.read();
-            if registre.is_empty() {
-                return;
-            }
-            (registre.iter())
-                .filter(|(cle, _)| concerne(cle))
-                .map(|(cle, index)| (cle.clone(), Arc::clone(index)))
-                .collect()
-        };
+        let concernes = self.registre.ceux(concerne);
         if concernes.is_empty() {
             return;
         }
         let Some(store) = self.store.upgrade() else {
             return;
         };
-        let retenu_par = self.constructions.retenir(id, &concerne);
-        for (cle, index) in concernes {
-            if retenu_par.contains(&cle) {
-                continue;
-            }
-            let Some((label, propriete)) = lire_cle(&cle) else {
-                continue;
-            };
-            relire(&store, &mut index.write(), id, &label, propriete);
+        for index in concernes {
+            index.a_change(&store, id);
         }
     }
 }
@@ -157,22 +352,8 @@ impl obrain_substrate::StoreMutationObserver for ObservateurIndexTexte {
         let Some(store) = self.store.upgrade() else {
             return;
         };
-        // Ce qui se bâtit a pu lire un nœud avant qu'il change.
-        let _tour = self.constructions.tour();
-        let index: Vec<(String, IndexTexte)> = (self.registre.read().iter())
-            .map(|(cle, index)| (cle.clone(), Arc::clone(index)))
-            .collect();
-        for (cle, index) in index {
-            let Some((label, propriete)) = lire_cle(&cle) else {
-                continue;
-            };
-            let mut noeuds = store.nodes_by_label(&label);
-            noeuds.extend(index.read().documents());
-            noeuds.sort_unstable();
-            noeuds.dedup();
-            for id in noeuds {
-                relire(&store, &mut index.write(), id, &label, propriete);
-            }
+        for index in self.registre.ceux(|_| true) {
+            index.tout_a_change(&store);
         }
     }
 }
@@ -238,8 +419,7 @@ mod tests {
         assert_eq!(trouves("beta"), [noeuds[0]]);
         assert_eq!(trouves("gamma").len(), 1);
         assert_eq!(trouves("delta"), [ailleurs]);
-        // Rien n'attend plus : l'écriture suivante atteint l'index elle-même.
-        assert!(db.constructions_texte.aucune());
+        // L'écriture suivante atteint l'index elle-même.
         db.set_node_property(noeuds[4], "t", Value::from("beta"));
         assert_eq!(trouves("beta"), [noeuds[0], noeuds[4]]);
     }

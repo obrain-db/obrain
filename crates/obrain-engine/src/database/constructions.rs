@@ -1,4 +1,4 @@
-//! Les index qui se bâtissent pendant que la base s'écrit.
+//! Les index vectoriels qui se bâtissent pendant que la base s'écrit.
 //!
 //! Bâtir lit toute une étiquette, parfois des minutes : une écriture n'attend pas. Elle laisse
 //! son nœud ici, et l'index le relit avant de se dire prêt. Sans cela, ce qui s'écrivait derrière
@@ -11,7 +11,6 @@ use obrain_common::types::NodeId;
 use parking_lot::{Mutex, MutexGuard};
 
 /// Tranches de [`Constructions::entree`].
-#[cfg(feature = "vector-index")]
 const TRANCHES: usize = 64;
 
 pub(super) struct Constructions {
@@ -22,7 +21,6 @@ pub(super) struct Constructions {
     /// Un index se bâtit. Chaque écriture de propriété le demande : sans cela, elles se
     /// suivraient toutes au verrou.
     en_cours: AtomicBool,
-    #[cfg(feature = "vector-index")]
     entrees: [Mutex<()>; TRANCHES],
 }
 
@@ -32,7 +30,6 @@ impl Default for Constructions {
             une_seule: Mutex::default(),
             en_attente: Mutex::default(),
             en_cours: AtomicBool::new(false),
-            #[cfg(feature = "vector-index")]
             entrees: [const { Mutex::new(()) }; TRANCHES],
         }
     }
@@ -42,7 +39,6 @@ impl Constructions {
     /// Pour un index sans verrou propre : l'entrée de `id` s'y met à jour sous celui-ci, lecture
     /// du store comprise. Une notification dit que `id` a pu changer, pas ce qu'il est devenu :
     /// le dernier à passer lit le dernier état.
-    #[cfg(feature = "vector-index")]
     pub(super) fn entree(&self, id: NodeId) -> MutexGuard<'_, ()> {
         self.entrees[(id.0 % TRANCHES as u64) as usize].lock()
     }
@@ -90,11 +86,6 @@ impl Constructions {
         en_attente.remove(cle);
         self.en_cours
             .store(!en_attente.is_empty(), Ordering::SeqCst);
-    }
-
-    #[cfg(test)]
-    pub(super) fn aucune(&self) -> bool {
-        self.en_attente.lock().is_empty()
     }
 }
 

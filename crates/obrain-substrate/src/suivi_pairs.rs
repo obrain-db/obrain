@@ -75,7 +75,7 @@ pub(crate) struct SuiviPairs {
 
 /// Hors transaction, la trame précède l'écriture de la zone sans que rien n'annonce la
 /// fin : un décompte attend que la dernière lue soit posée.
-const POSE: Duration = Duration::from_millis(20);
+pub(crate) const POSE: Duration = Duration::from_millis(20);
 
 impl SuiviPairs {
     pub(crate) fn nouveau(wal: PathBuf, borne: &std::path::Path, creations: bool) -> Self {

@@ -223,7 +223,7 @@ impl super::ObrainDB {
             self.informer_les_index();
             let absent = !self.substrate_vector_indexes.read().contains_key(&cle);
             if absent {
-                self.rebatir_index_declare("vector", label, property);
+                self.ouvrir_index_vectoriel(label, property);
             }
             // (#209) Le calcul lui-meme vit dans `chercher_top_k`, partage avec
             // `CALL db.index.vector.queryNodes` : une seule recherche, deux
@@ -469,29 +469,18 @@ impl super::ObrainDB {
         // unification (T17b).
         // (2026-08-13, T17b) Le pendant de `create_text_index` : on consulte
         // le registre porte par la base au lieu de refuser.
-        if self.substrate_store.is_some() {
-            let cle = crate::database::cle_index::cle_index(label, property);
-            // Arc clone SOUS lecture partagee, puis verrou relache : la
-            // recherche BM25 elle-meme se fait hors du verrou de registre.
-            // Meme reconstruction a la demande que pour le vectoriel.
+        if let Some(store) = &self.substrate_store {
             self.informer_les_index();
-            let absent = !self.substrate_text_indexes.read().contains_key(&cle);
-            if absent {
-                self.rebatir_index_declare("text", label, property);
-            }
-            let index = {
-                let registre = self.substrate_text_indexes.read();
-                match registre.get(&cle) {
-                    Some(i) => std::sync::Arc::clone(i),
-                    None => {
-                        return Err(Error::Internal(format!(
-                            "Aucun index texte pour :{label}({property}). \
-                             Appelle create_text_index() d'abord."
-                        )));
-                    }
-                }
+            let Some(index) = self.index_texte.trouver(store, label, property) else {
+                return Err(Error::Internal(format!(
+                    "Aucun index texte pour :{label}({property}). \
+                     Appelle create_text_index() d'abord."
+                )));
             };
-            let resultats = index.read().search(query, k);
+            let resultats = index
+                .ouvrir(&self.index_texte, store)
+                .read()
+                .search(query, k);
             return Ok(resultats);
         }
 
@@ -546,23 +535,14 @@ impl super::ObrainDB {
         //
         // Ce que l'API Rust fait EN PLUS de la procedure, et qu'elle seule
         // peut faire parce qu'elle tient `&self` : la reconstruction a la
-        // demande d'un index declare mais absent du registre (base rouverte),
-        // comme `text_search` et `vector_search`. La procedure, elle, nomme
+        // demande d'un index VECTORIEL declare mais absent du registre (base
+        // rouverte), comme `vector_search`. La procedure, elle, nomme
         // ce cas au lieu de le sauter.
-        if self.substrate_store.is_some() {
-            let cle_texte = crate::database::cle_index::cle_index(label, text_property);
-            if !self.substrate_text_indexes.read().contains_key(&cle_texte) {
-                self.rebatir_index_declare("text", label, text_property);
-            }
-            if query_vector.is_some() {
-                let cle_vecteur = crate::database::cle_index::cle_index(label, vector_property);
-                if !self
-                    .substrate_vector_indexes
-                    .read()
-                    .contains_key(&cle_vecteur)
-                {
-                    self.rebatir_index_declare("vector", label, vector_property);
-                }
+        if self.substrate_store.is_some() && query_vector.is_some() {
+            let cle_vecteur = crate::database::cle_index::cle_index(label, vector_property);
+            let absent = !(self.substrate_vector_indexes.read()).contains_key(&cle_vecteur);
+            if absent {
+                self.ouvrir_index_vectoriel(label, vector_property);
             }
         }
 
@@ -588,7 +568,7 @@ impl super::ObrainDB {
         std::sync::Arc::new(PoigneeRechercheHybride {
             substrate_store: self.substrate_store.clone(),
             store: std::sync::Arc::clone(&self.store),
-            textes: std::sync::Arc::clone(&self.substrate_text_indexes),
+            textes: std::sync::Arc::clone(&self.index_texte),
             vecteurs: std::sync::Arc::clone(&self.substrate_vector_indexes),
         })
     }
@@ -604,14 +584,7 @@ impl super::ObrainDB {
 pub(crate) struct PoigneeRechercheHybride {
     substrate_store: Option<std::sync::Arc<obrain_substrate::SubstrateStore>>,
     store: std::sync::Arc<dyn obrain_core::graph::GraphStoreMut>,
-    textes: std::sync::Arc<
-        parking_lot::RwLock<
-            std::collections::HashMap<
-                String,
-                std::sync::Arc<parking_lot::RwLock<obrain_core::index::text::InvertedIndex>>,
-            >,
-        >,
-    >,
+    textes: std::sync::Arc<super::text_index_vivant::RegistreTexte>,
     vecteurs: std::sync::Arc<
         parking_lot::RwLock<
             std::collections::HashMap<
@@ -642,17 +615,10 @@ impl PoigneeRechercheHybride {
 impl super::hybrid_procedure::RechercheHybride for PoigneeRechercheHybride {
     fn etat_index_texte(&self, label: &str, property: &str) -> super::hybrid_procedure::EtatIndex {
         use super::hybrid_procedure::EtatIndex;
-        if self.substrate_store.is_some() {
-            if self
-                .textes
-                .read()
-                .contains_key(&crate::database::cle_index::cle_index(label, property))
-            {
-                EtatIndex::Charge
-            } else if self.declare("text", label, property) {
-                EtatIndex::DeclareNonCharge
-            } else {
-                EtatIndex::Absent
+        if let Some(store) = &self.substrate_store {
+            match self.textes.trouver(store, label, property) {
+                Some(_) => EtatIndex::Charge,
+                None => EtatIndex::Absent,
             }
         } else if self.store.get_text_index(label, property).is_some() {
             EtatIndex::Charge
@@ -708,15 +674,17 @@ impl super::hybrid_procedure::RechercheHybride for PoigneeRechercheHybride {
         // quoi reclasser ; `fuse_results` tronque à k.
         let sur_echantillon = k.saturating_mul(2).max(k);
 
-        // Texte (BM25). L'Arc est cloné SOUS le verrou de registre, puis le
-        // verrou relâché : la recherche se fait hors verrou.
-        let index_texte = if self.substrate_store.is_some() {
-            self.textes
-                .read()
-                .get(&crate::database::cle_index::cle_index(label, text_property))
-                .cloned()
-        } else {
-            self.store.get_text_index(label, text_property)
+        // Texte (BM25). La recherche se fait hors du verrou de registre.
+        let (du_registre, du_store);
+        let index_texte = match &self.substrate_store {
+            Some(store) => {
+                du_registre = self.textes.trouver(store, label, text_property);
+                (du_registre.as_ref()).map(|index| index.ouvrir(&self.textes, store))
+            }
+            None => {
+                du_store = self.store.get_text_index(label, text_property);
+                du_store.as_deref()
+            }
         };
         if let Some(index) = index_texte {
             let resultats = les_premiers(

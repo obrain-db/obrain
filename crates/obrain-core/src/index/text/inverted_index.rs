@@ -109,6 +109,8 @@ pub struct InvertedIndex {
     live_docs: usize,
     /// Sum of all document lengths (for average calculation).
     total_length: u64,
+    /// See [`Self::revision`].
+    revision: u64,
     /// Tokenizer used for indexing and querying.
     tokenizer: Box<dyn Tokenizer>,
     /// BM25 configuration.
@@ -215,6 +217,7 @@ impl InvertedIndex {
             node_to_doc: HashMap::new(),
             live_docs: 0,
             total_length: 0,
+            revision: 0,
             tokenizer: Box::new(SimpleTokenizer::new()),
             config,
         }
@@ -230,6 +233,7 @@ impl InvertedIndex {
             node_to_doc: HashMap::new(),
             live_docs: 0,
             total_length: 0,
+            revision: 0,
             tokenizer,
             config,
         }
@@ -276,6 +280,7 @@ impl InvertedIndex {
         // Attribution UNE fois de l'id dense, AVANT d'écrire les postings.
         let doc_id = self.get_or_assign_doc(id, doc_len);
         self.empreintes[doc_id as usize] = empreinte(text);
+        self.revision += 1;
 
         // Count term frequencies
         let mut term_freqs: HashMap<&str, u32> = HashMap::new();
@@ -314,6 +319,12 @@ impl InvertedIndex {
         true
     }
 
+    /// Moves each time the content changes: a copy taken at this revision still holds it.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// The indexed documents, in no particular order.
     pub fn documents(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.node_to_doc.keys().copied()
@@ -332,6 +343,7 @@ impl InvertedIndex {
         let doc_len = std::mem::replace(&mut self.doc_lengths[doc_id as usize], RETIRE);
         self.total_length -= u64::from(doc_len);
         self.live_docs -= 1;
+        self.revision += 1;
         // Un compactage lit tout l'index. À un retiré pour quatre vivants, chaque retrait en
         // paie la valeur de quelques documents.
         if self.retires() > self.live_docs / 4 + RETIRES_TOLERES {
