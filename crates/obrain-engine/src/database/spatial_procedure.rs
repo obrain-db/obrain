@@ -592,8 +592,16 @@ impl PoigneeIndexSpatiaux {
         }
     }
 
+    /// Voir [`obrain_substrate::SubstrateStore::informer_les_index`].
+    fn informer(&self) {
+        if let Some(store) = &self.substrate_store {
+            store.informer_les_index();
+        }
+    }
+
     /// L'index d'un nom, chargé ou reconstruit À LA DEMANDE.
     fn index(&self, nom_ou_ident: &str) -> Result<Arc<RwLock<SpatialIndex>>> {
+        self.informer();
         let (label, propriete) = self.resoudre(nom_ou_ident)?;
         let cle = crate::database::cle_index::cle_index(&label, &propriete);
         if let Some(idx) = self.spatiaux.get(&cle) {
@@ -627,6 +635,7 @@ impl IndexSpatiaux for PoigneeIndexSpatiaux {
                     .to_string(),
             ));
         };
+        self.informer();
         let idx = self.spatiaux.rebatir_sous_verrou(
             &crate::database::cle_index::cle_index(label, propriete),
             || construire_index(&*self.store, label, propriete),
@@ -901,6 +910,26 @@ impl obrain_substrate::StoreMutationObserver for ObservateurIndexSpatial {
     /// relu dit qu'il le porte à nouveau.
     fn node_label_removed(&self, id: obrain_common::types::NodeId, label: &str) {
         self.rafraichir_label(id, label);
+    }
+
+    fn node_changed_by_peer(&self, id: obrain_common::types::NodeId, key: Option<&str>) {
+        match key {
+            Some(key) => self.rafraichir(id, key),
+            None => self.rafraichir_partout(id),
+        }
+    }
+
+    /// L'arbre se rebâtit d'un coup : point par point, tout passerait dans sa surcouche.
+    fn any_node_changed_by_peer(&self) {
+        let Some(store) = self.store.upgrade() else {
+            return;
+        };
+        for (cle, _) in self.registre.tous_avec_cle() {
+            if let Some((label, propriete)) = couple(&cle) {
+                (self.registre)
+                    .rebatir_sous_verrou(&cle, || construire_index(&*store, &label, &propriete));
+            }
+        }
     }
 }
 

@@ -2320,6 +2320,18 @@ pub trait StoreMutationObserver: Send + Sync {
     /// réapprend jamais (revue de #282, test vu rouge). Défaut : sans effet.
     fn node_revived(&self, _id: obrain_common::types::NodeId) {}
 
+    /// Un AUTRE PROCESSUS a changé ce nœud : une propriété, ou tout (`None`). L'état se relit
+    /// au store. Dit quand l'écriture est validée, à la demande de
+    /// [`SubstrateStore::informer_les_index`], et pas à l'instant où elle a lieu. Défaut : sans
+    /// effet.
+    fn node_changed_by_peer(&self, _id: obrain_common::types::NodeId, _key: Option<&str>) {}
+
+    /// Un AUTRE PROCESSUS a changé des nœuds qu'on ne sait plus nommer : un segment du WAL a
+    /// disparu avant d'avoir été lu jusqu'au bout. Tout ce qu'un index contient, ou devrait
+    /// contenir, est à relire. Même moment que
+    /// [`Self::node_changed_by_peer`]. Défaut : sans effet.
+    fn any_node_changed_by_peer(&self) {}
+
     /// (2026-11-12, câblage cognitif) Même événement que `edge_created`, avec
     /// le TYPE de l'arête : un observateur qui doit ignorer certains types
     /// (les arêtes `SYNAPSE` que la cognition écrit elle-même) en a besoin.
@@ -8926,9 +8938,10 @@ impl SubstrateStore {
         }
     }
 
-    /// Un pair a écrit ces nœuds, une clé ou toutes (`None`) : un index bâti ici ne
+    /// Un pair a écrit ces nœuds : un index d'égalité ou de trigrammes bâti ici ne
     /// connaît que ce que ce processus a écrit depuis.
-    pub(crate) fn apprendre_les_valeurs(&self, ecrits: &[crate::suivi_pairs::Ecrit]) {
+    pub(crate) fn apprendre_les_valeurs(&self, ecrits: &[crate::index_informes::Ecrit]) {
+        use crate::index_informes::Quoi;
         if self.property_indexes.is_empty()
             && self.trigrammes_construits.is_empty()
             && self.trigrammes_notes.is_empty()
@@ -8941,17 +8954,50 @@ impl SubstrateStore {
             }
             self.noter_trigrammes(cle.as_str(), id.0 as u32, valeur);
         };
-        for (id, cle) in ecrits {
-            if let Some(cle) = cle {
-                if let Some(valeur) = self.get_node_property(*id, cle) {
-                    apprendre(*id, cle, &valeur);
+        for (id, quoi) in ecrits {
+            match quoi {
+                Quoi::Propriete(cle) => {
+                    if let Some(valeur) = self.get_node_property(*id, cle) {
+                        apprendre(*id, cle, &valeur);
+                    }
                 }
-            } else if let Some(noeud) = self.get_node(*id) {
-                for (cle, valeur) in noeud.properties.iter() {
-                    apprendre(*id, cle, valeur);
+                // Ces index ne connaissent pas les étiquettes.
+                Quoi::Etiquettes => {}
+                Quoi::Tout => {
+                    for (cle, valeur) in self.get_node(*id).iter().flat_map(|n| n.properties.iter())
+                    {
+                        apprendre(*id, cle, valeur);
+                    }
                 }
             }
         }
+    }
+
+    /// Fait apprendre aux index du moteur ce que les autres processus ont validé
+    /// ([`StoreMutationObserver::node_changed_by_peer`]). À appeler avant de chercher dans un
+    /// tel index, avant d'en bâtir ou d'en charger un, et sans tenir aucun de leurs verrous.
+    ///
+    /// Sans effet sur une base que ce processus est seul à écrire.
+    pub fn informer_les_index(&self) {
+        use crate::index_informes::ADire;
+        let Some(pairs) = &self.pairs else {
+            return;
+        };
+        pairs.index().suivre();
+        self.suivre_les_pairs();
+        pairs.informer_les_index(|a_dire| {
+            for observateur in self.observateurs() {
+                match &a_dire {
+                    ADire::Noeuds(noeuds) => {
+                        for (id, cle) in noeuds {
+                            let cle = cle.as_ref().map(PropertyKey::as_str);
+                            observateur.node_changed_by_peer(*id, cle);
+                        }
+                    }
+                    ADire::Tout => observateur.any_node_changed_by_peer(),
+                }
+            }
+        });
     }
 
     /// Les balayages vont jusqu'où les pairs ont écrit (obrain#657).

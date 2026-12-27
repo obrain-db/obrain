@@ -176,6 +176,7 @@ impl super::ObrainDB {
         // colonnes est deja fait a l'ecriture.
         if self.substrate_store.is_some() {
             let _ = (metric, m, ef_construction);
+            self.informer_les_index();
             let prop_key = PropertyKey::new(property);
             let data = self.data_store();
             let key = crate::database::cle_index::cle_index(label, property);
@@ -463,6 +464,7 @@ impl super::ObrainDB {
         };
         // Prise AVANT le balayage : une écriture faite pendant qu'il lit rend le fichier
         // périmé, même si l'index, lui, l'a vue.
+        self.informer_les_index();
         let etat = self.etat_du_store();
         let durable = self.config.path.is_some();
         let contenu = super::text_index_vivant::batir(
@@ -638,6 +640,7 @@ impl super::ObrainDB {
                  sur un store externe — seule une base substrat en porte."
             )));
         }
+        self.informer_les_index();
         let store = self.data_store();
         let index = self.substrate_spatial_indexes.rebatir_sous_verrou(
             &crate::database::cle_index::cle_index(label, property),
@@ -797,6 +800,7 @@ impl super::ObrainDB {
         &self,
         nom_ou_ident: &str,
     ) -> Result<Arc<RwLock<obrain_core::index::spatial::SpatialIndex>>> {
+        self.informer_les_index();
         let (label, property) = self.resoudre_index_spatial(nom_ou_ident)?;
         let cle = crate::database::cle_index::cle_index(&label, &property);
         if let Some(idx) = self.substrate_spatial_indexes.get(&cle) {
@@ -869,6 +873,13 @@ impl super::ObrainDB {
         ))
     }
 
+    /// Voir [`obrain_substrate::SubstrateStore::informer_les_index`].
+    pub(super) fn informer_les_index(&self) {
+        if let Some(store) = &self.substrate_store {
+            store.informer_les_index();
+        }
+    }
+
     #[cfg(any(feature = "vector-index", feature = "text-index"))]
     pub(super) fn rebatir_index_declare(&self, genre: &str, label: &str, property: &str) -> bool {
         let Some(ref sub) = self.substrate_store else {
@@ -887,6 +898,7 @@ impl super::ObrainDB {
             property,
             "index declare absent du registre — reconstruction a la demande"
         );
+        self.informer_les_index();
         let ok = match genre {
             // (O-VEC C3) D'abord les zones persistees : chargees si elles
             // decrivent encore le store (empreinte, epoch, CRC, projection) ;

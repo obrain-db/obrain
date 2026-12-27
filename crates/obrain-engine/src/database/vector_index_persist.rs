@@ -335,7 +335,9 @@ pub(super) fn relire(
     let porte = store.node_has_label(id, label).unwrap_or(false);
     let valeur = porte.then(|| store.get_node_property(id, &PropertyKey::new(propriete)));
     match valeur.flatten() {
-        Some(Value::Vector(v)) if v.len() == dimension => index.insert(id.0 as u32, &v),
+        Some(Value::Vector(v)) if v.len() == dimension => {
+            index.mettre_a_jour(id.0 as u32, &v);
+        }
         _ => index.delete(id.0 as u32),
     }
 }
@@ -411,5 +413,37 @@ impl obrain_substrate::StoreMutationObserver for ObservateurIndexVectoriel {
 
     fn node_label_removed(&self, id: NodeId, label: &str) {
         self.node_label_added(id, label);
+    }
+
+    fn node_changed_by_peer(&self, id: NodeId, key: Option<&str>) {
+        self.rafraichir(id, |cle| {
+            key.is_none_or(|key| super::cle_index::porte_sur(cle, key))
+        });
+    }
+
+    fn any_node_changed_by_peer(&self) {
+        use obrain_core::graph::traits::GraphStore as _;
+        let Some(store) = self.store.upgrade() else {
+            return;
+        };
+        // Ce qui se bâtit a pu lire un nœud avant qu'il change.
+        let _tour = self.constructions.tour();
+        let index: Vec<(String, (usize, Arc<SubstrateTieredIndex>))> = (self.registre.read())
+            .iter()
+            .map(|(cle, index)| (cle.clone(), index.clone()))
+            .collect();
+        for (cle, (dimension, index)) in index {
+            let Some((label, propriete)) = super::cle_index::lire_cle(&cle) else {
+                continue;
+            };
+            let mut noeuds = store.nodes_by_label(&label);
+            noeuds.extend(index.noeuds().into_iter().map(|n| NodeId(u64::from(n))));
+            noeuds.sort_unstable();
+            noeuds.dedup();
+            for id in noeuds {
+                let dedans = (dimension, &*index);
+                relire(&self.constructions, &store, dedans, id, (&label, propriete));
+            }
+        }
     }
 }

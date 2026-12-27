@@ -56,6 +56,7 @@ pub mod geometric;
 pub mod heap;
 pub mod hilbert;
 pub mod horloge_hybride;
+mod index_informes;
 pub mod index_labels;
 pub mod instantane;
 #[cfg(test)]

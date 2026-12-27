@@ -6,6 +6,18 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Un index déjà chargé voit ce qu'un autre processus écrit (#708)
+
+- **Corrigé** : en écriture partagée, ou depuis un lecteur, une recherche dans un index texte,
+  vectoriel ou spatial ne trouvait que ce que son propre processus avait écrit depuis son
+  ouverture. L'ancien texte d'un nœud restait trouvable, un nouveau ne l'était pas. Chaque
+  recherche apprend d'abord ce que les autres ont validé : 50 µs après une écriture, 10 ms après
+  2 000, rien quand personne d'autre n'écrit.
+- **Ajouté** : `StoreMutationObserver::node_changed_by_peer` et `any_node_changed_by_peer`,
+  `SubstrateStore::informer_les_index`, `InvertedIndex::insert_if_changed`,
+  `SubstrateTieredIndex::mettre_a_jour`.
+- **Performance** : réécrire un nœud avec le même texte ou le même vecteur ne le réindexe plus.
+
 ### Deux ouvertures d'une base publient sans se gêner (#709)
 
 - **Corrigé** : les fichiers réécrits en entier (index de propriétés, catalogues, index texte)

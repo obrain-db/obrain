@@ -96,6 +96,9 @@ pub struct InvertedIndex {
     /// uniquement à la sortie de `search` pour rendre les résultats (et à
     /// l'export), jamais dans la boucle chaude de scoring.
     doc_ids: Vec<NodeId>,
+    /// Doc dense → empreinte de son texte, pour [`InvertedIndex::insert_if_changed`]. Zéro :
+    /// inconnue, l'index vient d'un fichier.
+    empreintes: Vec<u64>,
     /// `NodeId` → doc dense. La branche AVANT du bimap, touchée uniquement par
     /// les opérations d'écriture (`insert`/`remove`/`contains`) — jamais par
     /// `search`. C'est le seul `HashMap` restant, et il est hors du chemin
@@ -195,6 +198,11 @@ thread_local! {
         const { std::cell::RefCell::new(Scratch { scores: Vec::new(), touched: Vec::new() }) };
 }
 
+/// Jamais zéro, qui dit « inconnue ».
+fn empreinte(texte: &str) -> u64 {
+    obrain_common::utils::hash::hash_one(&texte).max(1)
+}
+
 impl InvertedIndex {
     /// Creates a new inverted index with the given BM25 configuration.
     #[must_use]
@@ -203,6 +211,7 @@ impl InvertedIndex {
             postings: HashMap::new(),
             doc_lengths: Vec::new(),
             doc_ids: Vec::new(),
+            empreintes: Vec::new(),
             node_to_doc: HashMap::new(),
             live_docs: 0,
             total_length: 0,
@@ -217,6 +226,7 @@ impl InvertedIndex {
             postings: HashMap::new(),
             doc_lengths: Vec::new(),
             doc_ids: Vec::new(),
+            empreintes: Vec::new(),
             node_to_doc: HashMap::new(),
             live_docs: 0,
             total_length: 0,
@@ -240,6 +250,7 @@ impl InvertedIndex {
         let doc_id = self.doc_lengths.len() as u32;
         self.doc_lengths.push(doc_len);
         self.doc_ids.push(node_id);
+        self.empreintes.push(0);
         self.node_to_doc.insert(node_id, doc_id);
         self.live_docs += 1;
         self.total_length += u64::from(doc_len);
@@ -264,6 +275,7 @@ impl InvertedIndex {
 
         // Attribution UNE fois de l'id dense, AVANT d'écrire les postings.
         let doc_id = self.get_or_assign_doc(id, doc_len);
+        self.empreintes[doc_id as usize] = empreinte(text);
 
         // Count term frequencies
         let mut term_freqs: HashMap<&str, u32> = HashMap::new();
@@ -286,6 +298,25 @@ impl InvertedIndex {
                     doc_len,
                 });
         }
+    }
+
+    /// [`Self::insert`], unless `id` is already indexed with this very text. Returns whether the
+    /// index changed.
+    ///
+    /// Reading a text costs far less than cutting it into terms: a caller that only knows that
+    /// `id` *may* have changed calls this one.
+    pub fn insert_if_changed(&mut self, id: NodeId, text: &str) -> bool {
+        let connue = (self.node_to_doc.get(&id)).map(|d| self.empreintes[*d as usize]);
+        if connue == Some(empreinte(text)) {
+            return false;
+        }
+        self.insert(id, text);
+        true
+    }
+
+    /// The indexed documents, in no particular order.
+    pub fn documents(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.node_to_doc.keys().copied()
     }
 
     /// Removes a document from the index.
@@ -327,12 +358,14 @@ impl InvertedIndex {
     fn compacter(&mut self) {
         let mut nouveaux = vec![u32::MAX; self.doc_lengths.len()];
         let (mut doc_lengths, mut doc_ids) = (Vec::new(), Vec::new());
+        let mut empreintes = Vec::new();
         for (ancien, (longueur, noeud)) in (self.doc_lengths.iter().zip(&self.doc_ids)).enumerate()
         {
             if *longueur != RETIRE {
                 nouveaux[ancien] = doc_lengths.len() as u32;
                 doc_lengths.push(*longueur);
                 doc_ids.push(*noeud);
+                empreintes.push(self.empreintes[ancien]);
             }
         }
         self.postings.retain(|_, liste| {
@@ -347,6 +380,7 @@ impl InvertedIndex {
         }
         self.doc_lengths = doc_lengths;
         self.doc_ids = doc_ids;
+        self.empreintes = empreintes;
     }
 
     /// Searches the index using BM25 scoring.
@@ -616,6 +650,7 @@ impl InvertedIndex {
         // bimap) + `HashMap<NodeId,u32>` (branche avant, hors chemin chaud).
         let doc_lengths_bytes = self.doc_lengths.capacity() * std::mem::size_of::<u32>()
             + self.doc_ids.capacity() * std::mem::size_of::<NodeId>()
+            + self.empreintes.capacity() * std::mem::size_of::<u64>()
             + self.node_to_doc.capacity()
                 * (std::mem::size_of::<NodeId>() + std::mem::size_of::<u32>() + 1);
         postings_overhead + postings_data + doc_lengths_bytes
@@ -667,6 +702,13 @@ mod tests {
             assert_eq!(index.exporter_postings(), neuf.exporter_postings());
             assert_eq!(index.term_count(), neuf.term_count());
             assert_eq!(index.len(), textes.len());
+            // Chaque texte est reconnu, après les compactages aussi.
+            for (id, texte) in &textes {
+                assert!(!index.insert_if_changed(*id, texte), "{id}");
+            }
+            let mut documents: Vec<NodeId> = index.documents().collect();
+            documents.sort_unstable();
+            assert!(documents.iter().eq(textes.keys()));
             for requete in ["graphe", "rust index", "zone zone page", "absent"] {
                 let trier = |index: &InvertedIndex| {
                     let mut l: Vec<(NodeId, u64)> = (index.search(requete, 10_000).into_iter())
