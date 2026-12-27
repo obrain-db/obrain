@@ -102,6 +102,8 @@ pub struct TransactionInfo {
     /// Set of entities read by this transaction (for serializable isolation),
     /// scopées par graphe comme `write_set`.
     pub read_set: HashSet<(u64, EntityId)>,
+    /// Par graphe, où en étaient les autres processus à sa première requête (obrain#721).
+    pairs: Vec<(u64, u64)>,
 }
 
 impl TransactionInfo {
@@ -113,6 +115,7 @@ impl TransactionInfo {
             start_epoch,
             write_set: HashSet::new(),
             read_set: HashSet::new(),
+            pairs: Vec::new(),
         }
     }
 }
@@ -226,6 +229,27 @@ impl TransactionManager {
         drop(transactions);
         self.active_count.fetch_add(1, Ordering::Relaxed);
         transaction_id
+    }
+
+    /// Où en étaient les autres processus quand cette transaction a commencé à lire ce graphe.
+    /// `position` n'est demandée que la première fois ; `None` : ils n'écrivent pas.
+    pub(crate) fn pairs_au_depart(
+        &self,
+        transaction_id: TransactionId,
+        scope: u64,
+        position: impl FnOnce() -> Option<u64>,
+    ) -> Option<u64> {
+        let connue = |info: &TransactionInfo| {
+            (info.pairs.iter()).find_map(|(s, p)| (*s == scope).then_some(*p))
+        };
+        if let Some(p) = (self.transactions.read().get(&transaction_id)).and_then(connue) {
+            return Some(p);
+        }
+        let p = position()?;
+        if let Some(info) = self.transactions.write().get_mut(&transaction_id) {
+            info.pairs.push((scope, p));
+        }
+        Some(p)
     }
 
     /// La dernière époque dont toutes les écritures se voient, celles d'avant comprises.

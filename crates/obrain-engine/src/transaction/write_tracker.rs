@@ -6,7 +6,7 @@ use obrain_common::types::{EdgeId, NodeId, TransactionId};
 use obrain_core::execution::operators::{OperatorError, WriteTracker};
 use obrain_core::graph::GraphStoreMut;
 
-use super::TransactionManager;
+use super::{EntityId, TransactionManager};
 
 /// Implements [`WriteTracker`] by forwarding to
 /// [`TransactionManager::record_write_scoped`] avec le scope du store
@@ -20,7 +20,8 @@ use super::TransactionManager;
 pub struct TransactionWriteTracker {
     manager: Arc<TransactionManager>,
     scope: u64,
-    store: Option<Arc<dyn GraphStoreMut>>,
+    /// Le graphe écrit, et où en étaient les autres processus au départ de la transaction.
+    pairs: Option<(Arc<dyn GraphStoreMut>, u64)>,
 }
 
 impl TransactionWriteTracker {
@@ -30,28 +31,35 @@ impl TransactionWriteTracker {
         Self {
             manager,
             scope,
-            store: None,
+            pairs: None,
         }
     }
 
-    /// Demande aussi à `store` ce que tiennent les autres processus (obrain#648).
+    /// Tient aussi dans `store` ce que `transaction_id` écrit, face aux autres processus
+    /// (obrain#648, obrain#721). À appeler avant que la transaction y lise.
     #[must_use]
-    pub fn sur(mut self, store: Arc<dyn GraphStoreMut>) -> Self {
-        self.store = Some(store);
+    pub fn sur(mut self, store: Arc<dyn GraphStoreMut>, transaction_id: TransactionId) -> Self {
+        self.pairs = (self.manager)
+            .pairs_au_depart(transaction_id, self.scope, || store.position_des_pairs())
+            .map(|depuis| (store, depuis));
         self
     }
 
-    fn refuser_si(
+    /// D'abord entre les transactions de ce processus, puis face aux autres.
+    fn ecrire(
         &self,
-        entite: impl std::fmt::Debug,
-        tenue: impl Fn(&dyn GraphStoreMut) -> bool,
+        transaction_id: TransactionId,
+        entite: impl Into<EntityId> + std::fmt::Debug + Copy,
+        tenir: impl FnOnce(&dyn GraphStoreMut, u64) -> Result<(), &'static str>,
     ) -> Result<(), OperatorError> {
-        if self.store.as_deref().is_some_and(tenue) {
-            return Err(OperatorError::WriteConflict(format!(
-                "{entite:?} is being written by another process"
-            )));
-        }
-        Ok(())
+        self.manager
+            .record_write_scoped(self.scope, transaction_id, entite)
+            .map_err(|e| OperatorError::WriteConflict(e.to_string()))?;
+        let Some((store, depuis)) = &self.pairs else {
+            return Ok(());
+        };
+        tenir(store.as_ref(), *depuis)
+            .map_err(|pourquoi| OperatorError::WriteConflict(format!("{entite:?} {pourquoi}")))
     }
 }
 
@@ -61,10 +69,9 @@ impl WriteTracker for TransactionWriteTracker {
         transaction_id: TransactionId,
         node_id: NodeId,
     ) -> Result<(), OperatorError> {
-        self.refuser_si(node_id, |s| s.noeud_tenu_ailleurs(node_id))?;
-        self.manager
-            .record_write_scoped(self.scope, transaction_id, node_id)
-            .map_err(|e| OperatorError::WriteConflict(e.to_string()))
+        self.ecrire(transaction_id, node_id, |store, depuis| {
+            store.tenir_noeud(node_id, transaction_id, depuis)
+        })
     }
 
     fn record_edge_write(
@@ -72,10 +79,9 @@ impl WriteTracker for TransactionWriteTracker {
         transaction_id: TransactionId,
         edge_id: EdgeId,
     ) -> Result<(), OperatorError> {
-        self.refuser_si(edge_id, |s| s.arete_tenue_ailleurs(edge_id))?;
-        self.manager
-            .record_write_scoped(self.scope, transaction_id, edge_id)
-            .map_err(|e| OperatorError::WriteConflict(e.to_string()))
+        self.ecrire(transaction_id, edge_id, |store, depuis| {
+            store.tenir_arete(edge_id, transaction_id, depuis)
+        })
     }
 }
 
