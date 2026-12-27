@@ -6,6 +6,17 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Un index de texte suit les écritures des requêtes (#685)
+
+- **Corrigé, résultats faux** : `SET`, `CREATE`, `MERGE`, `REMOVE` et `DELETE` n'atteignaient pas
+  un index de texte. Un texte neuf était introuvable, et l'ancien se trouvait toujours, jusqu'à la
+  réouverture. L'annulation d'une transaction l'atteint aussi.
+- **Corrigé, résultats faux** : ce qui s'écrivait pendant la construction d'un index de texte
+  était perdu. Une écriture n'attend pas la fin de la construction.
+- **Corrigé, résultats faux** : `REMOVE n.pos` laissait le nœud à son ancienne place dans
+  l'index spatial.
+- **Performance** : mettre à jour un document ne parcourt plus tout l'index.
+
 ### Une base sur disque garde sa configuration (#695)
 
 - **Corrigé** : `ObrainDB::with_config` sur un chemin ne gardait que le chemin et le mode d'accès.

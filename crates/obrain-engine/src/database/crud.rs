@@ -64,29 +64,6 @@ impl super::ObrainDB {
             }
         }
 
-        #[cfg(feature = "text-index")]
-        {
-            let entrees: Vec<(
-                String,
-                std::sync::Arc<parking_lot::RwLock<obrain_core::index::text::InvertedIndex>>,
-            )> = self
-                .substrate_text_indexes
-                .read()
-                .iter()
-                .filter(|(cle, _)| cle.starts_with(&prefixe))
-                .map(|(cle, i)| (cle.clone(), std::sync::Arc::clone(i)))
-                .collect();
-            for (cle, idx) in entrees {
-                let Some(propriete) = cle.strip_prefix(&prefixe) else {
-                    continue;
-                };
-                let pk = obrain_common::types::PropertyKey::new(propriete);
-                if let Some(obrain_common::types::Value::String(t)) = node.properties.get(&pk) {
-                    idx.write().insert(id, t);
-                }
-            }
-        }
-
         // Index spatiaux du label. La valeur peut avoir changé de NATURE : un
         // nœud dont la propriété cesse d'être un point doit SORTIR de l'index,
         // sinon il resterait à son ancienne position — pire qu'absent,
@@ -140,22 +117,6 @@ impl super::ObrainDB {
         for (cle, (_dim, idx)) in self.substrate_vector_indexes.read().iter() {
             if cle.starts_with(&prefixe) {
                 idx.delete(id.0 as u32);
-            }
-        }
-
-        #[cfg(feature = "text-index")]
-        {
-            let entrees: Vec<
-                std::sync::Arc<parking_lot::RwLock<obrain_core::index::text::InvertedIndex>>,
-            > = self
-                .substrate_text_indexes
-                .read()
-                .iter()
-                .filter(|(cle, _)| cle.starts_with(&prefixe))
-                .map(|(_, i)| std::sync::Arc::clone(i))
-                .collect();
-            for idx in entrees {
-                idx.write().remove(id);
             }
         }
 
@@ -283,10 +244,8 @@ impl super::ObrainDB {
             );
         }
 
-        // Auto-insert into matching text indexes for the new node. Deux
-        // registres : celui du store (LpgStore) et celui du substrat, que
-        // lit `text_search`. Ne mettre à jour que le premier laissait un
-        // nœud créé après `create_text_index` invisible à la recherche.
+        // Auto-insert into matching text indexes for the new node. Ceux du
+        // substrat suivent par leur observateur (`text_index_vivant`).
         #[cfg(feature = "text-index")]
         if let Some(node) = self.data_store().get_node(id) {
             for label in &node.labels {
@@ -296,16 +255,6 @@ impl super::ObrainDB {
                             self.store.get_text_index(label.as_str(), prop_key.as_ref())
                     {
                         index.write().insert(id, text);
-                    }
-                    if let obrain_common::types::Value::String(text) = prop_val {
-                        let cle = crate::database::cle_index::cle_index(
-                            label.as_str(),
-                            prop_key.as_ref(),
-                        );
-                        let idx = self.substrate_text_indexes.read().get(&cle).cloned();
-                        if let Some(idx) = idx {
-                            idx.write().insert(id, text);
-                        }
                     }
                 }
             }
@@ -412,18 +361,6 @@ impl super::ObrainDB {
                     for (key, index) in self.store.text_index_entries() {
                         if key.starts_with(&prefix) {
                             indexes.push(index);
-                        }
-                    }
-                    // (2026-08-13, T17b) ENTRETIEN DU REGISTRE SUBSTRAT.
-                    // Sans ceci, un index texte construit par
-                    // `create_text_index` en mode substrat ne se nettoyait
-                    // JAMAIS a la suppression d'un noeud : le document
-                    // restait dans le BM25 et ressortait dans les
-                    // recherches, en pointant un noeud disparu.
-                    // Les deux registres portent le meme type, on fusionne.
-                    for (key, index) in self.substrate_text_indexes.read().iter() {
-                        if key.starts_with(&prefix) {
-                            indexes.push(std::sync::Arc::clone(index));
                         }
                     }
                 }
@@ -573,23 +510,6 @@ impl super::ObrainDB {
                         idx.insert(id, text);
                     } else {
                         idx.remove(id);
-                    }
-                }
-            }
-            // (T17b) Meme entretien pour le registre texte du substrat : un
-            // BM25 qui ne suit pas les ecritures rend des documents perimes
-            // en pointant des noeuds dont le texte a change.
-            {
-                for label in &node.labels {
-                    let cle = crate::database::cle_index::cle_index(label.as_str(), key);
-                    let idx = self.substrate_text_indexes.read().get(&cle).cloned();
-                    if let Some(idx) = idx {
-                        match text_val.as_deref() {
-                            Some(t) => idx.write().insert(id, t),
-                            None => {
-                                idx.write().remove(id);
-                            }
-                        }
                     }
                 }
             }
@@ -1032,18 +952,6 @@ impl super::ObrainDB {
             for label in &node.labels {
                 if let Some(index) = self.store.get_text_index(label.as_str(), key) {
                     index.write().remove(id);
-                }
-            }
-            // (T17b) Ici la propriete est RETIREE : le document sort de
-            // l'index, il n'y a pas de nouveau texte a indexer. Le bloc
-            // symetrique du chemin d'ecriture, lui, reindexe.
-            {
-                for label in &node.labels {
-                    let cle = crate::database::cle_index::cle_index(label.as_str(), key);
-                    let idx = self.substrate_text_indexes.read().get(&cle).cloned();
-                    if let Some(idx) = idx {
-                        idx.write().remove(id);
-                    }
                 }
             }
         }

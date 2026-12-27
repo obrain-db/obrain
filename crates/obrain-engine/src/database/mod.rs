@@ -41,6 +41,8 @@ mod schema_catalog;
 /// persistees (`substrate.textidx.<label>.<propriete>`) avec une EMPREINTE du
 /// store, et rechargees a l'ouverture quand elle correspond encore.
 mod text_index_persist;
+#[cfg(feature = "text-index")]
+mod text_index_vivant;
 mod vector_index_persist;
 /// Vérification a posteriori des contraintes déclarées sur les données
 /// (API directe du store, import en masse, `CREATE CONSTRAINT`).
@@ -354,14 +356,10 @@ pub struct ObrainDB {
     /// (`CALL obrain.hybrid_search`) en garde un clone, comme pour le
     /// registre vectoriel ci-dessus.
     #[cfg(feature = "text-index")]
-    pub(super) substrate_text_indexes: Arc<
-        parking_lot::RwLock<
-            std::collections::HashMap<
-                String,
-                Arc<parking_lot::RwLock<obrain_core::index::text::InvertedIndex>>,
-            >,
-        >,
-    >,
+    pub(super) substrate_text_indexes: Arc<text_index_vivant::RegistreTexte>,
+    /// Ceux qui se bâtissent, et ce qui s'écrit pendant ce temps.
+    #[cfg(feature = "text-index")]
+    constructions_texte: Arc<text_index_vivant::ConstructionsTexte>,
     /// Index SPATIAUX déclarés : `label:propriété` → index en mémoire.
     ///
     /// Un verrou par index (et non un registre verrouillé en bloc) : une
@@ -1248,26 +1246,7 @@ impl ObrainDB {
         #[cfg(not(all(feature = "rdf", feature = "wal")))]
         let _ = read_only;
 
-        // (T5) Observateur d'index vectoriels : tout chemin d'ecriture de vecteur,
-        // de suppression de noeud ou de propriete entretient les index, GQL compris.
-        #[cfg(feature = "vector-index")]
-        typed.add_mutation_observer(Arc::new(
-            crate::database::vector_index_persist::ObservateurIndexVectoriel {
-                registre: Arc::clone(&db.substrate_vector_indexes),
-                compteur: Arc::clone(&db.ecritures_vectorielles_vues),
-                store: Arc::downgrade(&typed),
-            },
-        ));
-
-        // Index SPATIAUX : même contrat, même point unique (toute écriture de
-        // propriété, GQL comprise). Inconditionnel — le spatial n'a aucune
-        // feature à demander.
-        typed.add_mutation_observer(Arc::new(
-            crate::database::spatial_procedure::ObservateurIndexSpatial::nouveau(
-                Arc::clone(&db.substrate_spatial_indexes),
-                &typed,
-            ),
-        ));
+        db.suivre_les_ecritures(&typed);
 
         // (2026-08-31) PERSISTANCE CDC — le journal survit au redémarrage.
         // `with_store` construit un `CdcLog` vide ; on y attache le persistor
@@ -1808,6 +1787,8 @@ impl ObrainDB {
             substrate_text_indexes: Arc::new(parking_lot::RwLock::new(
                 std::collections::HashMap::new(),
             )),
+            #[cfg(feature = "text-index")]
+            constructions_texte: Arc::default(),
             substrate_spatial_indexes: Arc::new(
                 crate::database::spatial_procedure::RegistreSpatial::nouveau(),
             ),
@@ -1832,29 +1813,37 @@ impl ObrainDB {
         };
         // (T5) Meme observateur d'index vectoriels que le chemin fichier : une base en
         // memoire doit entretenir ses index pour TOUT chemin d'ecriture (GQL compris).
-        #[cfg(feature = "vector-index")]
-        if let Some(ref typed) = db.substrate_store {
-            typed.add_mutation_observer(Arc::new(
-                crate::database::vector_index_persist::ObservateurIndexVectoriel {
-                    registre: Arc::clone(&db.substrate_vector_indexes),
-                    compteur: Arc::clone(&db.ecritures_vectorielles_vues),
-                    store: Arc::downgrade(typed),
-                },
-            ));
-        }
-        // Index SPATIAUX : même raison, et INCONDITIONNEL — le spatial n'a
-        // aucune feature à demander. Sans cette ligne, une base en mémoire (le
-        // cas de tous les tests et de l'atelier) n'entretiendrait pas ses
-        // index : mesuré, une écriture après `CREATE INDEX` restait invisible.
-        if let Some(ref typed) = db.substrate_store {
-            typed.add_mutation_observer(Arc::new(
-                crate::database::spatial_procedure::ObservateurIndexSpatial::nouveau(
-                    Arc::clone(&db.substrate_spatial_indexes),
-                    typed,
-                ),
-            ));
+        if let Some(typed) = db.substrate_store.clone() {
+            db.suivre_les_ecritures(&typed);
         }
         Ok(db)
+    }
+
+    /// Les index en mémoire suivent les écritures : le store les prévient à ses points uniques,
+    /// donc toutes les entrées comptent, API directe et requêtes. Une base en mémoire et une base
+    /// sur disque s'ouvrent par deux chemins ; un index branché sur un seul ne suivait que là.
+    fn suivre_les_ecritures(&self, store: &Arc<obrain_substrate::SubstrateStore>) {
+        #[cfg(feature = "vector-index")]
+        store.add_mutation_observer(Arc::new(
+            crate::database::vector_index_persist::ObservateurIndexVectoriel {
+                registre: Arc::clone(&self.substrate_vector_indexes),
+                compteur: Arc::clone(&self.ecritures_vectorielles_vues),
+                store: Arc::downgrade(store),
+            },
+        ));
+        #[cfg(feature = "text-index")]
+        store.add_mutation_observer(Arc::new(text_index_vivant::ObservateurIndexTexte {
+            registre: Arc::clone(&self.substrate_text_indexes),
+            constructions: Arc::clone(&self.constructions_texte),
+            store: Arc::downgrade(store),
+        }));
+        // Le spatial n'a aucune feature à demander.
+        store.add_mutation_observer(Arc::new(
+            crate::database::spatial_procedure::ObservateurIndexSpatial::nouveau(
+                Arc::clone(&self.substrate_spatial_indexes),
+                store,
+            ),
+        ));
     }
 
     /// Creates a database backed by a custom [`GraphStoreMut`] implementation.
@@ -1963,6 +1952,8 @@ impl ObrainDB {
             substrate_text_indexes: Arc::new(parking_lot::RwLock::new(
                 std::collections::HashMap::new(),
             )),
+            #[cfg(feature = "text-index")]
+            constructions_texte: Arc::default(),
             substrate_spatial_indexes: Arc::new(
                 crate::database::spatial_procedure::RegistreSpatial::nouveau(),
             ),

@@ -398,27 +398,7 @@ impl super::ObrainDB {
         // obrain-core se construit tres bien a partir de ses donnees, par le
         // meme parcours que le chemin LpgStore juste en dessous.
         if self.substrate_store.is_some() {
-            let mut index = InvertedIndex::new(BM25Config::default());
-            let prop_key = PropertyKey::new(property);
-            let data = self.data_store();
-            // Meme boucle que le chemin legacy : un noeud a la fois, la chaine
-            // est relachee apres insertion. Sur un label a 8 M de documents,
-            // tout charger d'un coup allouerait des millions de String
-            // simultanement.
-            for &node_id in &data.nodes_by_label(label) {
-                if let Some(Value::String(text)) = data.get_node_property(node_id, &prop_key) {
-                    index.insert(node_id, text.as_str());
-                }
-            }
-            let key = crate::database::cle_index::cle_index(label, property);
-            // ── PERSISTER AVANT D'INSTALLER (l'index est déplacé au partage) ──
-            // L'export a lieu ici, une fois, pendant qu'on tient encore l'index
-            // par valeur : après le `Arc::new`, il appartient au registre et on
-            // ne le relirait plus sans verrou.
-            self.persister_index_texte(label, property, &index);
-            self.substrate_text_indexes
-                .write()
-                .insert(key, Arc::new(RwLock::new(index)));
+            self.batir_index_texte(label, property, false);
             self.declarer_index_substrat(obrain_substrate::DeclarationIndex {
                 genre: "text".to_string(),
                 label: label.to_string(),
@@ -451,6 +431,29 @@ impl super::ObrainDB {
         self.store
             .add_text_index(label, property, Arc::new(RwLock::new(index)));
         Ok(())
+    }
+
+    /// Bâtit l'index texte de `:label(property)` et le persiste. `sauf_si_present` : une autre
+    /// recherche l'attendait aussi, et l'a bâti.
+    #[cfg(feature = "text-index")]
+    fn batir_index_texte(&self, label: &str, property: &str, sauf_si_present: bool) {
+        let Some(ref store) = self.substrate_store else {
+            return;
+        };
+        // Prise AVANT le balayage : une écriture faite pendant qu'il lit rend le fichier
+        // périmé, même si l'index, lui, l'a vue.
+        let etat = self.etat_du_store();
+        let durable = self.config.path.is_some();
+        let contenu = self.constructions_texte.batir(
+            &self.substrate_text_indexes,
+            store,
+            (label, property),
+            sauf_si_present,
+            |index| durable.then(|| super::text_index_persist::ContenuTexte::de(index)),
+        );
+        if let Some(Some(contenu)) = contenu {
+            self.persister_index_texte(label, property, contenu, etat);
+        }
     }
 
     /// Drops a text index on a label+property pair.
@@ -500,15 +503,13 @@ impl super::ObrainDB {
     /// L'index texte (label, propriete) est-il PRESENT dans le registre ?
     ///
     /// (2026-09-09, P2) Predicat de presence pour le chemin a chaud de
-    /// `runtime_search`. « Present » ne dit pas « FRAIS » — la fraicheur est
-    /// jugee par l'appelant via une generation (epoch de commit, comparee
-    /// entre deux appels du meme process). Mais « absent » dit avec certitude
+    /// `runtime_search`. Un index present suit les ecritures de ce
+    /// processus ; celles d'un autre, en ecriture partagee, ne l'atteignent pas : a
+    /// l'appelant d'en juger. « Absent » dit avec certitude
     /// qu'une recherche echouerait ou declencherait une reconstruction : le
     /// predicate permet de ne reconstruire qu'a bon escient, au lieu de
     /// REBUILD integral a chaque requete (le comportement de
-    /// `create_text_index`, volontairement inchange : `import_events` s'en
-    /// sert pour rafraichir apres des ecritures GQL qui n'entretiennent pas
-    /// l'index incrementalement).
+    /// `create_text_index`).
     #[cfg(feature = "text-index")]
     pub fn has_text_index(&self, label: &str, property: &str) -> bool {
         let cle = crate::database::cle_index::cle_index(label, property);
@@ -910,7 +911,10 @@ impl super::ObrainDB {
                 )
                 .is_ok(),
             #[cfg(feature = "text-index")]
-            "text" => self.create_text_index(label, property).is_ok(),
+            "text" => {
+                self.batir_index_texte(label, property, true);
+                true
+            }
             // Sans la feature `text-index`, la methode n'existe pas. On ne
             // peut pas reconstruire : `false` dit l'echec, la declaration
             // survit, et le journal juste en dessous l'explique.

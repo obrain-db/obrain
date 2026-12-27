@@ -51,6 +51,33 @@ const MAGIC: &[u8; 8] = b"OBTIDX01";
 #[cfg(feature = "text-index")]
 const PREFIXE: &str = "substrate.textidx.";
 
+/// Ce qu'un fichier d'index texte contient : lu sous le verrou de l'index, écrit sans lui.
+#[cfg(feature = "text-index")]
+pub(super) struct ContenuTexte {
+    identite: String,
+    postings: Vec<(String, Vec<(u64, u32, u32)>)>,
+}
+
+#[cfg(feature = "text-index")]
+impl ContenuTexte {
+    pub(super) fn de(index: &InvertedIndex) -> Self {
+        Self {
+            identite: index.identite(),
+            postings: index.exporter_postings(),
+        }
+    }
+}
+
+/// L'état du store qu'un index décrit.
+#[cfg(feature = "text-index")]
+#[derive(Clone, Copy)]
+pub(super) struct EtatDuStore {
+    /// Pour le fichier, d'une ouverture à l'autre.
+    empreinte: (u64, u64),
+    /// Pour cette base ouverte : a-t-on écrit depuis ?
+    ecritures: u64,
+}
+
 impl super::ObrainDB {
     /// Le chemin du fichier d'index texte d'un couple (label, propriété), un seul par couple.
     #[cfg(feature = "text-index")]
@@ -82,20 +109,36 @@ impl super::ObrainDB {
         self.data_store().current_epoch().as_u64() + pairs
     }
 
-    /// Persiste l'index d'un couple (label, propriété). Best-effort : un échec
-    /// est journalisé, jamais fatal — l'index en RAM sert la session courante,
+    /// L'état du store que décrit un index bâti à partir de maintenant.
+    #[cfg(feature = "text-index")]
+    pub(super) fn etat_du_store(&self) -> EtatDuStore {
+        EtatDuStore {
+            empreinte: self.empreinte_store(),
+            ecritures: self.temoin_des_ecritures(),
+        }
+    }
+
+    /// Persiste l'index d'un couple (label, propriété), qui décrit `etat`. Best-effort : un
+    /// échec est journalisé, jamais fatal — l'index en RAM sert la session courante,
     /// la reconstruction reste le filet des suivantes.
     #[cfg(feature = "text-index")]
-    pub(super) fn persister_index_texte(&self, label: &str, property: &str, index: &InvertedIndex) {
+    pub(super) fn persister_index_texte(
+        &self,
+        label: &str,
+        property: &str,
+        contenu: ContenuTexte,
+        etat: EtatDuStore,
+    ) {
         let Some(chemin) = self.chemin_index_texte(label, property) else {
             return; // base en mémoire : rien à persister, et c'est honnête
         };
         self.journal_sur_le_disque();
-        let (offset, noeuds) = self.empreinte_store();
+        let ContenuTexte { identite, postings } = contenu;
+        let (offset, noeuds) = etat.empreinte;
         // À ce processus : en écriture partagée, un autre peut persister le même index.
         let temporaire = chemin.with_extension(format!("tmp{}", std::process::id()));
-        let ecrire = || -> std::io::Result<()> {
-            let fichier = std::fs::File::create(&temporaire)?;
+        let ecrire = move |temporaire: &std::path::Path| -> std::io::Result<()> {
+            let fichier = std::fs::File::create(temporaire)?;
             let mut w = BufWriter::new(fichier);
             w.write_all(MAGIC)?;
             w.write_all(&offset.to_le_bytes())?;
@@ -105,10 +148,8 @@ impl super::ObrainDB {
             // fichier avec un autre tokenizer (mots vides, longueur minimale,
             // stemmer, langue) rendrait un vocabulaire périmé SANS ERREUR. On
             // l'écrit donc, et on refuse au chargement ce qui ne correspond plus.
-            let identite = index.identite();
             w.write_all(&(identite.len() as u32).to_le_bytes())?;
             w.write_all(identite.as_bytes())?;
-            let postings = index.exporter_postings();
             w.write_all(&(postings.len() as u64).to_le_bytes())?;
             for (terme, pubs) in postings {
                 w.write_all(&(terme.len() as u32).to_le_bytes())?;
@@ -124,7 +165,7 @@ impl super::ObrainDB {
             w.get_ref().sync_all()?;
             Ok(())
         };
-        if let Err(e) = ecrire().and_then(|()| std::fs::rename(&temporaire, &chemin)) {
+        if let Err(e) = ecrire(&temporaire).and_then(|()| std::fs::rename(&temporaire, &chemin)) {
             tracing::warn!(
                 erreur = %e, label, property,
                 "index texte NON persiste — il sera reconstruit a la prochaine ouverture"
@@ -142,7 +183,7 @@ impl super::ObrainDB {
         );
         self.index_texte_epochs.write().insert(
             crate::database::cle_index::cle_index(label, property),
-            self.temoin_des_ecritures(),
+            etat.ecritures,
         );
         self.index_texte_persistes
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -292,8 +333,8 @@ impl super::ObrainDB {
             if a_jour {
                 let garde = self.substrate_text_indexes.read();
                 if let Some(index) = garde.get(&cle) {
-                    let index = index.read();
-                    self.persister_index_texte(label, property, &index);
+                    let contenu = ContenuTexte::de(&index.read());
+                    self.persister_index_texte(label, property, contenu, self.etat_du_store());
                 }
             } else {
                 // PÉRIMÉ : le fichier ne doit pas survivre à la fermeture.

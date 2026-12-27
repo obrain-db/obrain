@@ -56,6 +56,12 @@ struct PostingList {
     postings: Vec<Posting>,
 }
 
+/// La longueur d'un document retiré. Un document indexé a au moins un terme.
+const RETIRE: u32 = 0;
+
+/// On ne compacte pas pour moins de documents retirés que cela.
+const RETIRES_TOLERES: usize = 256;
+
 /// An in-memory inverted index with Okapi BM25 scoring.
 ///
 /// Supports insert, remove, and ranked search operations. Designed
@@ -82,9 +88,9 @@ pub struct InvertedIndex {
     postings: HashMap<String, PostingList>,
     /// Doc dense → longueur du document (en tokens). `Vec` plat au lieu de la
     /// `HashMap<NodeId, u32>` d'origine : l'id dense EST l'index. Un document
-    /// supprimé laisse sa case en l'état (l'id dense n'est jamais réutilisé —
-    /// attribué UNE fois), donc la taille du `Vec` est le prochain id à
-    /// attribuer, et le nombre de documents VIVANTS est `live_docs`.
+    /// retiré y vaut [`RETIRE`], et ses postings restent jusqu'au prochain
+    /// [`InvertedIndex::compacter`], qui renumérote. La taille du `Vec` est donc le
+    /// prochain id à attribuer, et le nombre de documents VIVANTS est `live_docs`.
     doc_lengths: Vec<u32>,
     /// Doc dense → `NodeId` d'origine. La branche INVERSE du bimap, lue
     /// uniquement à la sortie de `search` pour rendre les résultats (et à
@@ -229,9 +235,8 @@ impl InvertedIndex {
         if let Some(&doc_id) = self.node_to_doc.get(&node_id) {
             return doc_id;
         }
-        // Attribution monotone : l'id dense n'est jamais réutilisé, même après
-        // suppression (le trou reste). C'est ce qui rend le bimap stable et le
-        // `Vec` accumulateur réutilisable sans réindexation.
+        // Attribution monotone : l'id dense d'un document retiré n'est pas repris,
+        // et un compactage garde l'ordre. Les listes restent donc triées sans tri.
         let doc_id = self.doc_lengths.len() as u32;
         self.doc_lengths.push(doc_len);
         self.doc_ids.push(node_id);
@@ -286,26 +291,62 @@ impl InvertedIndex {
     /// Removes a document from the index.
     ///
     /// Returns `true` if the document was found and removed.
+    ///
+    /// Le document est marqué, et ses postings partent au compactage suivant : les chercher
+    /// demandait de parcourir tout l'index, à chaque mise à jour d'un nœud (obrain#685).
     pub fn remove(&mut self, id: NodeId) -> bool {
         let Some(doc_id) = self.node_to_doc.remove(&id) else {
             return false;
         };
-
-        let doc_len = self.doc_lengths[doc_id as usize];
+        let doc_len = std::mem::replace(&mut self.doc_lengths[doc_id as usize], RETIRE);
         self.total_length -= u64::from(doc_len);
         self.live_docs -= 1;
-        // On NE réutilise PAS l'id dense : `doc_lengths[doc_id]` et
-        // `doc_ids[doc_id]` restent en l'état (valeur morte), inatteignables
-        // puisque plus aucun posting vivant ne porte ce `doc_id`. C'est le prix
-        // de la stabilité du bimap, payé en quelques cases mortes au pire.
-
-        // Remove from all posting lists
-        self.postings.retain(|_, list| {
-            list.postings.retain(|p| p.doc_id != doc_id);
-            !list.postings.is_empty()
-        });
-
+        // Un compactage lit tout l'index. À un retiré pour quatre vivants, chaque retrait en
+        // paie la valeur de quelques documents.
+        if self.retires() > self.live_docs / 4 + RETIRES_TOLERES {
+            self.compacter();
+        }
         true
+    }
+
+    /// Combien de documents retirés gardent leurs postings.
+    fn retires(&self) -> usize {
+        self.doc_lengths.len() - self.live_docs
+    }
+
+    /// Combien de documents vivants porte `liste`.
+    fn portee(&self, liste: &PostingList) -> usize {
+        if self.retires() == 0 {
+            return liste.postings.len();
+        }
+        let vivant = |p: &&Posting| self.doc_lengths[p.doc_id as usize] != RETIRE;
+        liste.postings.iter().filter(vivant).count()
+    }
+
+    /// Jette les postings des documents retirés, et renumérote les autres dans le même ordre.
+    fn compacter(&mut self) {
+        let mut nouveaux = vec![u32::MAX; self.doc_lengths.len()];
+        let (mut doc_lengths, mut doc_ids) = (Vec::new(), Vec::new());
+        for (ancien, (longueur, noeud)) in (self.doc_lengths.iter().zip(&self.doc_ids)).enumerate()
+        {
+            if *longueur != RETIRE {
+                nouveaux[ancien] = doc_lengths.len() as u32;
+                doc_lengths.push(*longueur);
+                doc_ids.push(*noeud);
+            }
+        }
+        self.postings.retain(|_, liste| {
+            liste.postings.retain_mut(|p| {
+                p.doc_id = nouveaux[p.doc_id as usize];
+                p.doc_id != u32::MAX
+            });
+            !liste.postings.is_empty()
+        });
+        for doc_id in self.node_to_doc.values_mut() {
+            *doc_id = nouveaux[*doc_id as usize];
+        }
+        self.doc_lengths = doc_lengths;
+        self.doc_ids = doc_ids;
     }
 
     /// Searches the index using BM25 scoring.
@@ -322,6 +363,7 @@ impl InvertedIndex {
 
         let n = self.live_docs as f64;
         let avg_dl = self.total_length as f64 / n;
+        let retires = self.retires() > 0;
 
         SCRATCH.with(|cell| {
             let scratch = &mut *cell.borrow_mut();
@@ -341,8 +383,8 @@ impl InvertedIndex {
                     continue;
                 };
 
-                // IDF: log((N - df + 0.5) / (df + 0.5) + 1)
-                let df = posting_list.postings.len() as f64;
+                // IDF: log((N - df + 0.5) / (df + 0.5) + 1), sur les documents vivants.
+                let df = self.portee(posting_list) as f64;
                 let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
 
                 for posting in &posting_list.postings {
@@ -361,6 +403,9 @@ impl InvertedIndex {
                             + self.config.k1 * (1.0 - self.config.b + self.config.b * dl / avg_dl));
 
                     let idx = posting.doc_id as usize;
+                    if retires && self.doc_lengths[idx] == RETIRE {
+                        continue;
+                    }
                     // Journal du PREMIER contact : chaque contribution BM25 est
                     // strictement positive (idf > 0, tf_component > 0), donc
                     // `scores[idx] == 0.0` signifie « pas encore touché dans
@@ -458,6 +503,7 @@ impl InvertedIndex {
                 let mut pubs: Vec<(u64, u32, u32)> = liste
                     .postings
                     .iter()
+                    .filter(|p| self.doc_lengths[p.doc_id as usize] != RETIRE)
                     .map(|p| (self.doc_ids[p.doc_id as usize].0, p.term_freq, p.doc_len))
                     .collect();
                 // Ordre STABLE : deux exportations du même index doivent donner
@@ -468,6 +514,7 @@ impl InvertedIndex {
                 pubs.sort_unstable();
                 (terme.clone(), pubs)
             })
+            .filter(|(_, pubs)| !pubs.is_empty())
             .collect();
         sortie.sort_by(|a, b| a.0.cmp(&b.0));
         sortie
@@ -546,7 +593,12 @@ impl InvertedIndex {
     /// Returns the number of unique terms in the index.
     #[must_use]
     pub fn term_count(&self) -> usize {
-        self.postings.len()
+        if self.retires() == 0 {
+            return self.postings.len();
+        }
+        (self.postings.values())
+            .filter(|liste| self.portee(liste) > 0)
+            .count()
     }
 
     /// Returns estimated heap memory in bytes.
@@ -573,6 +625,88 @@ impl InvertedIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Après des ajouts, des mises à jour et des retraits au hasard, l'index répond comme un
+    /// index neuf des seuls documents restants : mêmes nœuds, mêmes scores au bit près, mêmes
+    /// postings.
+    #[test]
+    fn un_index_modifie_vaut_un_index_neuf() {
+        let mots = [
+            "graphe", "noeud", "arete", "index", "texte", "zone", "page", "rust",
+        ];
+        let mut graine = 7u64;
+        let mut hasard = |n: u64| {
+            graine = graine
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (graine >> 33) % n
+        };
+        let mut index = InvertedIndex::new(BM25Config::default());
+        let mut textes = std::collections::BTreeMap::new();
+        for tour in 0..6_000 {
+            let id = NodeId::new(hasard(900));
+            if hasard(3) == 0 {
+                assert_eq!(index.remove(id), textes.remove(&id).is_some());
+            } else {
+                let n = hasard(6) + 1;
+                let texte: Vec<&str> = (0..n)
+                    .map(|_| mots[hasard(mots.len() as u64) as usize])
+                    .collect();
+                let texte = format!("{} propre{id}", texte.join(" "));
+                index.insert(id, &texte);
+                textes.insert(id, texte);
+            }
+            assert!(index.retires() <= index.live_docs / 4 + RETIRES_TOLERES);
+            if tour % 500 != 499 {
+                continue;
+            }
+            let mut neuf = InvertedIndex::new(BM25Config::default());
+            for (id, texte) in &textes {
+                neuf.insert(*id, texte);
+            }
+            assert_eq!(index.exporter_postings(), neuf.exporter_postings());
+            assert_eq!(index.term_count(), neuf.term_count());
+            assert_eq!(index.len(), textes.len());
+            for requete in ["graphe", "rust index", "zone zone page", "absent"] {
+                let trier = |index: &InvertedIndex| {
+                    let mut l: Vec<(NodeId, u64)> = (index.search(requete, 10_000).into_iter())
+                        .map(|(id, score)| (id, score.to_bits()))
+                        .collect();
+                    l.sort_unstable();
+                    l
+                };
+                assert_eq!(trier(&index), trier(&neuf), "{requete}");
+                assert_eq!(
+                    index.search(requete, 10),
+                    neuf.search(requete, 10),
+                    "{requete}"
+                );
+            }
+        }
+    }
+
+    /// Retirer un document ne parcourt pas l'index : ses postings partent en lot.
+    #[test]
+    fn les_retires_partent_en_lot() {
+        let mut index = InvertedIndex::new(BM25Config::default());
+        for id in 0..2_000 {
+            index.insert(NodeId::new(id), "commun");
+        }
+        // À chaque mise à jour, le document prend un nouveau numéro.
+        for _ in 0..3 {
+            for id in 0..2_000 {
+                index.insert(NodeId::new(id), "commun");
+            }
+        }
+        assert!(index.retires() > 0, "tout est compacté à chaque retrait");
+        assert!(index.doc_lengths.len() <= 2_000 + 2_000 / 4 + RETIRES_TOLERES + 1);
+        assert_eq!(index.search("commun", 5_000).len(), 2_000);
+        for id in 0..2_000 {
+            assert!(index.remove(NodeId::new(id)));
+        }
+        assert!(index.is_empty() && index.search("commun", 5).is_empty());
+        assert_eq!(index.term_count(), 0);
+    }
 
     #[test]
     fn test_insert_and_search() {
