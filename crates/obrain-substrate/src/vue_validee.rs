@@ -1888,6 +1888,25 @@ impl GraphStore for VueValidee {
         )
     }
 
+    fn read_current(&self, read: &mut dyn FnMut()) -> Vec<NodeId> {
+        let lecteur = self.lecteur.load(Ordering::Acquire);
+        let attentes = self.base.attentes();
+        // Une transaction s'inscrit avant d'écrire : ce que `read` a pu voir d'elle est su
+        // ensuite, sauf si une annulation l'a défait et rayé entre les deux.
+        let mut essais = 0;
+        loop {
+            let annulations = attentes.annulations();
+            read();
+            std::sync::atomic::fence(Ordering::Acquire);
+            self.base.suivre_les_pairs();
+            let autres = attentes.noeuds_des_autres(lecteur);
+            essais += 1;
+            if attentes.annulations() == annulations || essais > ESSAIS_PAIRS {
+                return autres;
+            }
+        }
+    }
+
     fn filter_visible_node_ids(&self, ids: &[NodeId], epoch: EpochId) -> Vec<NodeId> {
         let lecteur = self.lecteur.load(Ordering::Acquire);
         let vite = |b: &SubstrateStore| GraphStore::filter_visible_node_ids(b, ids, epoch);

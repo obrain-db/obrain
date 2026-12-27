@@ -476,6 +476,19 @@ impl BlobColumnWriter {
         Ok(())
     }
 
+    /// Voir [`crate::vec_column::VecColumnWriter::portes`].
+    pub(crate) fn portes(&self) -> u32 {
+        self.slots_ecrits().max(self.n_slots)
+    }
+
+    /// Voir [`crate::vec_column::VecColumnWriter::retrouver`]. La fin d'arène se reprend à part
+    /// ([`Self::reprendre_arene`]).
+    pub(crate) fn retrouver(&mut self) {
+        let portes = self.portes();
+        self.dirty |= portes > self.n_slots;
+        self.n_slots = portes;
+    }
+
     fn entree(&self, slot: u32) -> Option<BlobSlotEntry> {
         let place = BLOB_HEADER_SIZE + slot as usize * BLOB_SLOT_STRIDE;
         let octets = self.idx.as_slice().get(place..place + BLOB_SLOT_STRIDE)?;

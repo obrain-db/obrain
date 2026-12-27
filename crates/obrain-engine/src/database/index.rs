@@ -13,6 +13,33 @@ use obrain_common::utils::error::Result;
 /// les memes paliers au bit pres.
 const GRAINE_PROJECTION: u64 = 0x0B2A_1A5E_ED00_0001;
 
+/// Les vecteurs d'une propriete, pour le rerank exact d'un index.
+struct VecteursDuStore {
+    store: std::sync::Weak<obrain_substrate::SubstrateStore>,
+    cle: obrain_common::types::PropertyKey,
+}
+
+impl obrain_substrate::SourceNative for VecteursDuStore {
+    fn lire_natif(&self, offset: obrain_substrate::NodeOffset, dest: &mut Vec<f32>) -> bool {
+        let mut lu = false;
+        self.visiter(&[offset], &mut |_, v| {
+            dest.extend_from_slice(v);
+            lu = true;
+        });
+        lu
+    }
+
+    fn visiter(
+        &self,
+        offsets: &[obrain_substrate::NodeOffset],
+        recevoir: &mut dyn FnMut(usize, &[f32]),
+    ) {
+        if let Some(store) = self.store.upgrade() {
+            store.visiter_vecteurs(offsets, &self.cle, recevoir);
+        }
+    }
+}
+
 impl super::ObrainDB {
     // =========================================================================
     // PROPERTY INDEX API
@@ -176,6 +203,7 @@ impl super::ObrainDB {
         // colonnes est deja fait a l'ecriture.
         if self.substrate_store.is_some() {
             let _ = (metric, m, ef_construction);
+            self.informer_les_index();
             let prop_key = PropertyKey::new(property);
             let data = self.data_store();
             let key = crate::database::cle_index::cle_index(label, property);
@@ -463,6 +491,7 @@ impl super::ObrainDB {
         };
         // Prise AVANT le balayage : une écriture faite pendant qu'il lit rend le fichier
         // périmé, même si l'index, lui, l'a vue.
+        self.informer_les_index();
         let etat = self.etat_du_store();
         let durable = self.config.path.is_some();
         let contenu = super::text_index_vivant::batir(
@@ -587,34 +616,19 @@ impl super::ObrainDB {
     ///
     /// Rend `true` si un index a ete rebati.
     /// (O-VEC C4) Source des vecteurs NATIFS pour le rerank exact d'un index :
-    /// relit la colonne par le chemin public des proprietes (`Value::Vector`,
-    /// `Arc<[f32]>`), sans copie dans l'index. `None` sans substrat.
+    /// la colonne du store, sans copie dans l'index. `None` sans substrat.
     pub(super) fn source_native_vectorielle(
         &self,
         property: &str,
     ) -> Option<std::sync::Arc<dyn obrain_substrate::SourceNative>> {
-        self.substrate_store.as_ref()?;
         // Reference FAIBLE : l'index vit dans le registre, partage avec l'observateur
         // que le store detient lui-meme. Une reference forte ferait un cycle
         // (store -> observateur -> registre -> index -> store) : le store ne
         // serait jamais libere et le verrou du repertoire resterait pris.
-        let data = std::sync::Arc::downgrade(&self.data_store());
-        let cle = obrain_common::types::PropertyKey::new(property);
-        Some(std::sync::Arc::new(
-            move |offset: obrain_substrate::NodeOffset, dest: &mut Vec<f32>| {
-                let Some(data) = data.upgrade() else {
-                    return false;
-                };
-                match data.get_node_property(obrain_common::types::NodeId(u64::from(offset)), &cle)
-                {
-                    Some(obrain_common::types::Value::Vector(v)) => {
-                        dest.extend_from_slice(&v);
-                        true
-                    }
-                    _ => false,
-                }
-            },
-        ))
+        Some(std::sync::Arc::new(VecteursDuStore {
+            store: std::sync::Arc::downgrade(self.substrate_store.as_ref()?),
+            cle: obrain_common::types::PropertyKey::new(property),
+        }))
     }
 
     // ── INDEX SPATIAL ───────────────────────────────────────────────────────
@@ -638,6 +652,7 @@ impl super::ObrainDB {
                  sur un store externe — seule une base substrat en porte."
             )));
         }
+        self.informer_les_index();
         let store = self.data_store();
         let index = self.substrate_spatial_indexes.rebatir_sous_verrou(
             &crate::database::cle_index::cle_index(label, property),
@@ -797,6 +812,7 @@ impl super::ObrainDB {
         &self,
         nom_ou_ident: &str,
     ) -> Result<Arc<RwLock<obrain_core::index::spatial::SpatialIndex>>> {
+        self.informer_les_index();
         let (label, property) = self.resoudre_index_spatial(nom_ou_ident)?;
         let cle = crate::database::cle_index::cle_index(&label, &property);
         if let Some(idx) = self.substrate_spatial_indexes.get(&cle) {
@@ -869,6 +885,13 @@ impl super::ObrainDB {
         ))
     }
 
+    /// Voir [`obrain_substrate::SubstrateStore::informer_les_index`].
+    pub(super) fn informer_les_index(&self) {
+        if let Some(store) = &self.substrate_store {
+            store.informer_les_index();
+        }
+    }
+
     #[cfg(any(feature = "vector-index", feature = "text-index"))]
     pub(super) fn rebatir_index_declare(&self, genre: &str, label: &str, property: &str) -> bool {
         let Some(ref sub) = self.substrate_store else {
@@ -887,6 +910,7 @@ impl super::ObrainDB {
             property,
             "index declare absent du registre — reconstruction a la demande"
         );
+        self.informer_les_index();
         let ok = match genre {
             // (O-VEC C3) D'abord les zones persistees : chargees si elles
             // decrivent encore le store (empreinte, epoch, CRC, projection) ;

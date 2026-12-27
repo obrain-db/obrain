@@ -508,7 +508,7 @@ impl ProjectionApprise {
         let mut out: Vec<f32> = self
             .matrice
             .chunks_exact(self.dim_entree)
-            .map(|ligne| ligne.iter().zip(&centre).map(|(a, b)| a * b).sum::<f32>())
+            .map(|ligne| crate::voies::produit(ligne, &centre))
             .collect();
         normaliser(&mut out);
         out

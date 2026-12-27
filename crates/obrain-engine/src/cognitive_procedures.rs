@@ -97,7 +97,7 @@ pub fn try_execute_cognitive_procedure_avec_candidats(
             Ok(Some(result))
         }
         "obrain.cognitive.search" => {
-            let result = execute_search(arguments, engine, source_candidats)?;
+            let result = execute_search(arguments, engine, &*store, source_candidats)?;
             Ok(Some(result))
         }
         "obrain.cognitive.detect_gaps" => {
@@ -651,6 +651,7 @@ fn execute_distill(
 fn execute_search(
     arguments: &[LogicalExpression],
     engine: &Arc<dyn CognitiveEngine>,
+    vue: &dyn GraphStore,
     source_candidats: SourceCandidats,
 ) -> Result<AlgorithmResult> {
     use obrain_cognitive::search::{SearchConfig, SearchPipeline, SearchWeights};
@@ -708,7 +709,7 @@ fn execute_search(
     // Un nom inconnu ou un index non chargé est une ERREUR nommée par la
     // poignée — jamais une liste vide.
     let vector_candidates =
-        candidats_vectoriels(source_candidats, &nom_index, &query_embedding, limit)?;
+        candidats_vectoriels(source_candidats, vue, &nom_index, &query_embedding, limit)?;
 
     // Build the pipeline from cognitive engine stores
     #[allow(unused_mut)]
@@ -774,6 +775,7 @@ fn execute_search(
 /// couverture du code neuf refuse une fonction neuve non mesurée.
 fn candidats_vectoriels(
     source_candidats: SourceCandidats,
+    vue: &dyn GraphStore,
     nom_index: &str,
     query_embedding: &[f64],
     limit: usize,
@@ -783,7 +785,7 @@ fn candidats_vectoriels(
         let requete: Vec<f32> = query_embedding.iter().map(|x| *x as f32).collect();
         match source_candidats {
             SourceCandidats::IndexVectoriels(poignee) => Ok(poignee
-                .chercher_par_nom(nom_index, &requete, limit)?
+                .chercher_par_nom(vue, nom_index, &requete, limit)?
                 .into_iter()
                 .map(|(id, distance)| (id, (1.0 - f64::from(distance)).clamp(0.0, 1.0)))
                 .collect()),
@@ -792,7 +794,7 @@ fn candidats_vectoriels(
     }
     #[cfg(not(feature = "vector-index"))]
     {
-        let _ = (source_candidats, nom_index, query_embedding, limit);
+        let _ = (source_candidats, vue, nom_index, query_embedding, limit);
         Err(source_absente())
     }
 }
