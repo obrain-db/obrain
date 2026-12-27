@@ -118,13 +118,17 @@ impl super::Planner {
     /// x.path` en pose deux, et chacun choisissait seul l'index à lire. `None` : il n'y en a
     /// qu'un, ou l'un d'eux joue une sous-requête.
     fn filtres_d_un_scan(filter: &FilterOp) -> Option<FilterOp> {
+        let sous_les_filtres = Self::sous_les_filtres(&filter.input);
+        let empiles = matches!(filter.input.as_ref(), LogicalOperator::Filter(_));
+        if !(empiles && matches!(sous_les_filtres, LogicalOperator::NodeScan(_))) {
+            return None;
+        }
+        // Un filtre ne lie rien : sous chacun, les variables sont celles du scan.
+        let noms = Self::collect_plan_variables(sous_les_filtres);
         let mut dessous = filter.input.as_ref();
         let mut predicate = filter.predicate.clone();
         while let LogicalOperator::Filter(autre) = dessous {
-            if Self::se_joue_a_part(
-                &autre.predicate,
-                &Self::collect_plan_variables(&autre.input),
-            ) {
+            if Self::se_joue_a_part(&autre.predicate, &noms) {
                 return None;
             }
             predicate = LogicalExpression::Binary {
@@ -134,12 +138,20 @@ impl super::Planner {
             };
             dessous = &autre.input;
         }
-        let empiles = matches!(filter.input.as_ref(), LogicalOperator::Filter(_));
-        (empiles && matches!(dessous, LogicalOperator::NodeScan(_))).then(|| FilterOp {
+        Some(FilterOp {
             predicate,
-            input: Box::new(dessous.clone()),
+            input: Box::new(sous_les_filtres.clone()),
             pushdown_hint: None,
         })
+    }
+
+    /// Le plan sous les filtres empilés en tête de `op`.
+    fn sous_les_filtres(op: &LogicalOperator) -> &LogicalOperator {
+        let mut dessous = op;
+        while let LogicalOperator::Filter(filtre) = dessous {
+            dessous = &filtre.input;
+        }
+        dessous
     }
 
     fn plan_filter_pose(&self, filter: &FilterOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
@@ -727,6 +739,7 @@ impl super::Planner {
     }
 
     fn collect_plan_variables_into(op: &LogicalOperator, vars: &mut HashSet<String>) {
+        let op = Self::sous_les_filtres(op);
         match op {
             LogicalOperator::NodeScan(s) => {
                 vars.insert(s.variable.clone());

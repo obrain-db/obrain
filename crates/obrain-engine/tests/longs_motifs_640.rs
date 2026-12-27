@@ -42,9 +42,11 @@ fn mille_triplets_sparql() {
 }
 
 /// Trois mille `has()`, posés sur un scan, puis au-dessus d'un saut qu'ils ne peuvent pas
-/// traverser : la pile garde chacun d'eux.
+/// traverser : la pile garde chacun d'eux. Au-dessus du saut, la préparation croissait comme le
+/// cube de leur nombre : six minutes, contre une seconde.
 #[test]
 fn trois_mille_has_gremlin() {
+    let debut_du_test = std::time::Instant::now();
     const N: usize = 3_000;
     let db = ObrainDB::new_in_memory();
     let s = db.session();
@@ -61,4 +63,6 @@ fn trois_mille_has_gremlin() {
             .unwrap();
         assert!(r.rows.is_empty(), "{debut}");
     }
+    let duree = debut_du_test.elapsed();
+    assert!(duree.as_secs() < 60, "{duree:?}");
 }

@@ -6,6 +6,12 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Longues chaînes de filtres au-dessus d'un saut
+
+- **Corrigé, moteur** : une chaîne de `has()` Gremlin posée après un saut se préparait en un
+  temps qui croissait comme le cube de sa longueur. 1 000 `has()` : 6,5 s → 32 ms ; 2 000 :
+  52 s → 0,11 s (machine à 2 cœurs). Les tests de #640 passent de 6 min à 2 s.
+
 ### Un import en lot tué garde ses vecteurs et ses textes longs (#714)
 
 - **Corrigé** : `bulk_import_node_props` écrit vecteurs et valeurs de plus de 256 octets
