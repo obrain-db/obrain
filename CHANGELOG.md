@@ -6,6 +6,12 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### `CONTAINS` trouve les textes de plus de 256 octets écrits après l'index
+
+- **Corrigé** : un tel texte a sa propre colonne, et l'index de `CONTAINS`, `STARTS WITH` et
+  `ENDS WITH` ne le voyait pas passer. Écrit après la construction de l'index, il manquait aux
+  résultats, sans erreur, jusqu'à ce que l'index se rebâtisse.
+
 ### L'index de `CONTAINS` se bâtit à côté
 
 - **Performance** : comme celui d'une recherche par égalité (#703), l'index de `CONTAINS`,
