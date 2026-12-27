@@ -4215,8 +4215,8 @@ impl Session {
         // Validate the transaction first (conflict detection) before committing data.
         // If this fails, we rollback the data changes instead of making them permanent.
         let touched = self.touched_graphs.lock().clone();
-        let commit_epoch = match self.transaction_manager.commit(transaction_id) {
-            Ok(epoch) => epoch,
+        let publication = match self.transaction_manager.commit_a_publier(transaction_id) {
+            Ok(publication) => publication,
             Err(e) => {
                 // Conflict detected: rollback the data changes
                 for graph_name in &touched {
@@ -4273,10 +4273,12 @@ impl Session {
         };
 
         // Finalize PENDING epochs: make uncommitted versions visible at the commit epoch.
+        let commit_epoch = publication.epoque;
         for graph_name in &touched {
             let store = self.resolve_store(graph_name);
             store.finalize_version_epochs(transaction_id, commit_epoch);
         }
+        drop(publication);
 
         // Commit succeeded: discard undo logs (make changes permanent)
         // Une erreur de journal RDF est rendue à l'appelant (après le nettoyage
