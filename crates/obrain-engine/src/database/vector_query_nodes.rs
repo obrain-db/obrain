@@ -39,6 +39,7 @@ use std::sync::Arc;
 use obrain_adapters::plugins::AlgorithmResult;
 use obrain_common::types::{NodeId, Value};
 use obrain_common::utils::error::{Error, Result};
+use obrain_core::graph::GraphStore;
 
 use crate::query::plan::LogicalExpression;
 
@@ -56,12 +57,18 @@ pub const COLONNES_NOEUD: [&str; 1] = ["node"];
 pub trait IndexVectorielsNommes: Send + Sync {
     /// Recherche les `k` plus proches voisins de `query` dans l'index nommé
     /// `nom`. Rend `(nœud, distance)` par distance croissante — exactement
-    /// le contrat de `ObrainDB::vector_search`.
+    /// le contrat de `ObrainDB::vector_search`, sur ce que `vue` a le droit de lire.
     ///
     /// # Errors
     ///
     /// Nom inconnu, index déclaré mais pas chargé, dimension incohérente.
-    fn chercher_par_nom(&self, nom: &str, query: &[f32], k: usize) -> Result<Vec<(NodeId, f32)>>;
+    fn chercher_par_nom(
+        &self,
+        vue: &dyn GraphStore,
+        nom: &str,
+        query: &[f32],
+        k: usize,
+    ) -> Result<Vec<(NodeId, f32)>>;
 }
 
 /// Ce nom désigne-t-il la procédure ? Correspondance EXACTE, comme Neo4j
@@ -84,6 +91,7 @@ pub fn try_execute_query_nodes_procedure(
     resolved_name: &str,
     arguments: &[LogicalExpression],
     poignee: Option<&Arc<dyn IndexVectorielsNommes>>,
+    vue: &dyn GraphStore,
 ) -> Result<Option<AlgorithmResult>> {
     if !est_query_nodes(resolved_name) {
         return Ok(None);
@@ -124,7 +132,7 @@ pub fn try_execute_query_nodes_procedure(
     };
     let query = vecteur(&valeurs[2])?;
 
-    let mut lignes = poignee.chercher_par_nom(&nom, &query, k)?;
+    let mut lignes = poignee.chercher_par_nom(vue, &nom, &query, k)?;
     // Le cascade rend déjà les distances croissantes ; le tri explicite (stable)
     // GARANTIT l'ordre par score décroissant que promet la procédure.
     lignes.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));

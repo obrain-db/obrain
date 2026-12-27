@@ -27,6 +27,25 @@ every node and relationship twice: each one is compared with the source before
 million nodes with six short properties went from 4,100 MiB of properties to
 558. Keep the source until the application has run on the copy.
 
+## Recovering vectors and long values that read as absent
+
+Before v0.0.1, two defects left vectors and values over 256 bytes in their
+files while the database read them as absent, without saying so: a bulk import
+killed before its checkpoint, and two processes in shared writing where the
+late one published the dictionary. An open now logs a warning when it finds
+files the database does not know. To list every file that holds more than what
+is read, without writing anything:
+
+```sh
+cargo run --release --locked -p obrain-substrate --example completer_colonnes -- "$BASE"
+```
+
+To make those values readable, stop every program that uses the database, copy
+it, then add `--ecrire`. A property removed from a node while its file was
+unknown gets its old value back. If the nodes were renumbered since the
+database was created, unknown files are left out: they would give a node the
+value of another.
+
 ## Before importing node labels (v0.0.1)
 
 A database holds up to **65 535 names**, shared by its node labels and by the
