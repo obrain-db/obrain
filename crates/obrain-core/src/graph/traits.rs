@@ -1391,7 +1391,8 @@ pub trait GraphStoreMut: GraphStore {
     /// Cree une arete EXTERNE `src -[edge_type]-> (to_host, to_store,
     /// to_key)`, stockee dans CE store (le store SOURCE — une seule WAL,
     /// atomicite mono-store, spec paragraphe 1). `to_host = None` = hote local.
-    /// Rend `None` quand le backend ne materialise pas le registre :
+    /// Rend `None` quand le backend ne materialise pas le registre, ou pas dans
+    /// ce mode d'ouverture (le substrat en écriture partagée) :
     /// l'appelant en fait une erreur enseignante, jamais un silence.
     fn create_external_edge(
         &self,
