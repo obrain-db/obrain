@@ -614,7 +614,7 @@ fn genre_element(list_expr: &FilterExpression) -> GenreElement {
             "relationships" | "edges" | "__genre_aretes" => GenreElement::Arete,
             // `tail(relationships(p))`, `head(…)`, `reverse(…)` : le genre
             // est celui de la liste d'origine.
-            "tail" | "head" | "reverse" => {
+            "tail" | "head" | "reverse" | "apoc.coll.toset" | "apoc.coll.sort" => {
                 args.first().map_or(GenreElement::Inconnu, genre_element)
             }
             _ => GenreElement::Inconnu,
@@ -4412,6 +4412,36 @@ impl ExpressionPredicate {
                     }
                     _ => None,
                 }
+            }
+            // Les éléments distincts, dans l'ordre où ils viennent : ce que `DISTINCT` confond.
+            "apoc.coll.toset" => {
+                let [liste] = args else {
+                    return None;
+                };
+                let Value::List(items) = self.eval_expr(liste, chunk, row)? else {
+                    return None;
+                };
+                let mut vus = std::collections::HashSet::with_capacity(items.len());
+                let distincts = (items.iter())
+                    .filter(|v| vus.insert(HashableValue::new((*v).clone())))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                Some(Value::List(distincts.into()))
+            }
+            // L'ordre de `ORDER BY` : croissant, les nuls à la fin.
+            "apoc.coll.sort" => {
+                let [liste] = args else {
+                    return None;
+                };
+                let Value::List(items) = self.eval_expr(liste, chunk, row)? else {
+                    return None;
+                };
+                let mut tries = items.to_vec();
+                tries.sort_by(|a, b| {
+                    let nuls = matches!(a, Value::Null).cmp(&matches!(b, Value::Null));
+                    nuls.then_with(|| value_cmp::comparer_total(a, b))
+                });
+                Some(Value::List(tries.into()))
             }
             // vector(list) - converts a list of numbers to a Vector
             "vector" => {

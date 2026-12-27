@@ -375,7 +375,7 @@ fn genre_appel(nom: &str, args: &[LogicalExpression], noms: &Noms) -> Genre {
         "relationships" | "edges" => Genre::Arete.en_liste(),
         "startnode" | "endnode" => Genre::Noeud,
         "head" | "last" => premier().element(),
-        "tail" | "reverse" => premier().partie(),
+        "tail" | "reverse" | "apoc.coll.toset" | "apoc.coll.sort" => premier().partie(),
         // Une liste ressort telle quelle, le reste dans une liste d'un élément.
         "tolist" | "totypedlist" => match premier() {
             genre @ (Genre::Liste(_) | Genre::Nul | Genre::Melange | Genre::Inconnu) => genre,
