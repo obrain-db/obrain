@@ -232,6 +232,19 @@ fn longueur_de_liste(liste: &LogicalExpression) -> u128 {
         LogicalExpression::Literal(Value::List(elements)) => elements.len() as u128,
         LogicalExpression::List(elements) => elements.len() as u128,
         LogicalExpression::Literal(_) | LogicalExpression::Parameter(_) => u128::MAX,
+        LogicalExpression::FunctionCall { name, args, .. }
+            if name.eq_ignore_ascii_case("range") =>
+        {
+            let borne = |e: &LogicalExpression| match e {
+                LogicalExpression::Literal(Value::Int64(n)) => Some(i128::from(*n)),
+                _ => None,
+            };
+            match args.as_slice() {
+                [de, a] => (borne(de).zip(borne(a)))
+                    .map_or(1, |(de, a)| u128::try_from(a - de + 1).unwrap_or(0)),
+                _ => 1,
+            }
+        }
         _ => 1,
     }
 }

@@ -181,7 +181,7 @@ impl ObrainDB {
             );
 
         let (mut ids, route, examines): (Vec<NodeId>, RouteContient, usize) =
-            match store.noeuds_par_predicat_texte(&cle, &predicat) {
+            match store.noeuds_par_predicat_texte(&cle, &predicat, total as u64) {
                 Some(ids) if total == 0 || ids.len() <= plafond => {
                     let n = ids.len();
                     (ids, RouteContient::Index, n)

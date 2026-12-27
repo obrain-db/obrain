@@ -239,7 +239,7 @@ fn main() {
         let cle = PropertyKey::new(&propriete);
         sonde = Some(
             mesurer(tours, || {
-                store.noeuds_par_predicat_texte(&cle, &PredicatTexte::Contient(&aiguille))
+                store.noeuds_par_predicat_texte(&cle, &PredicatTexte::Contient(&aiguille), 0)
             })
             .0,
         );

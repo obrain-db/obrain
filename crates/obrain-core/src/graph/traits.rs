@@ -684,9 +684,13 @@ pub trait GraphStore: Send + Sync {
     /// MESURÉ : la même requête, `session` DÉCLARÉ, tombe à **0,27 ms**. Ce
     /// n'était donc pas un problème de données mais de porte.
     ///
+    /// `sans_lui` : combien de nœuds l'appelant lira si la réponse est non. Construire lit
+    /// toute la base : c'est à faire quand on a relu autant, pas à la deuxième demande d'une
+    /// étiquette de mille nœuds.
+    ///
     /// Le défaut rend `false` : aucune implémentation n'est présumée capable de
     /// construire un index qu'elle n'a pas.
-    fn peut_indexer_propriete(&self, _propriete: &str) -> bool {
+    fn peut_indexer_propriete(&self, _propriete: &str, _sans_lui: u64) -> bool {
         false
     }
 
@@ -723,12 +727,16 @@ pub trait GraphStore: Send + Sync {
     ///     fait `find_nodes_in_range`. L'appelant n'a donc pas
     ///     à réévaluer le prédicat.
     ///
+    /// `sans_lui` : combien de nœuds l'appelant lira si la réponse est `None`, comme pour
+    /// [`Self::peut_indexer_propriete`].
+    ///
     /// Le défaut rend `None` : toute implémentation sans index de sous-chaînes
     /// (projections, wrappers, magasins en mémoire) garde le chemin d'origine.
     fn noeuds_par_predicat_texte(
         &self,
         _key: &PropertyKey,
         _predicat: &PredicatTexte<'_>,
+        _sans_lui: u64,
     ) -> Option<Vec<NodeId>> {
         None
     }
