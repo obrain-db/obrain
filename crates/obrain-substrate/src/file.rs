@@ -1126,6 +1126,9 @@ pub mod zone {
         sortie
     }
 
+    /// Ce qui précède le couple dans le fichier d'un index texte.
+    pub const PREFIXE_INDEX_TEXTE: &str = "substrate.textidx.";
+
     /// Ce qui précède le couple dans la zone d'un palier d'index vectoriel, `niveau` ∈
     /// {0, 1, 2}. Les zones non nommées [`TIER0`]..[`TIER2`] restent celles de l'index
     /// unique historique de la base (`SubstrateStore::load_tier_index`,

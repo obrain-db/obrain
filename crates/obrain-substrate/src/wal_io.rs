@@ -4626,6 +4626,14 @@ impl WalWriter {
         }
         let jeter = (|| -> SubstrateResult<()> {
             if matches!(guard.medium, WalMedium::File(_)) {
+                // Plus personne n'ajoute rien : le segment laisse les nœuds qu'il nomme.
+                let dossier = self.path.parent().unwrap_or(Path::new(""));
+                let lire = || crate::es::espace().lire_tout(&self.path);
+                if let Err(erreur) = crate::noeuds_ecrits::retenir(dossier, (base, nouvelle), lire)
+                {
+                    tracing::warn!(%erreur, "nœuds du segment tronqué non retenus : les index \
+                        gardés sur disque seront rebâtis");
+                }
                 // EXACTE : un `rename` refusé n'est pas une publication (E5).
                 publier_ancre_exacte(&self.ancre_path, nouvelle, 0)?;
             }

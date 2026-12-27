@@ -533,6 +533,12 @@ impl TrigrammesDeStore {
         true
     }
 
+    /// À partir d'ici, le tampon porte toutes les écritures que le fichier de cette propriété
+    /// ne connaît pas : un gramme qu'il n'a pas n'est dans aucune d'elles.
+    pub fn ouvrir_le_tampon(&mut self, propriete: &str) {
+        self.tampon.entry(propriete.to_string()).or_default();
+    }
+
     /// Note une ÉCRITURE : les grammes de la nouvelle valeur entrent au tampon.
     ///
     /// Appelée pour chaque écriture de chaîne d'une propriété dont l'index est
@@ -595,16 +601,9 @@ impl TrigrammesDeStore {
                 continue;
             }
             if de_index.is_none() && du_tampon.is_none() {
-                // ABSENCE PROUVÉE : l'index est construit pour cette propriété,
-                // le gramme n'y a JAMAIS été rencontré, et le tampon ne le
-                // porte pas — donc aucune valeur vivante ni écrite ne le porte,
-                // donc aucune ne peut contenir le terme. On CONCLUT.
-                if index.is_some_and(|i| !i.gramme_connu(&g)) {
-                    return Some(Vec::new());
-                }
-                // Sinon (gramme commun écarté par le seuil, ou index absent) :
-                // on continue — la réponse se relâche, elle ne se fausse pas.
-                continue;
+                // ABSENCE PROUVÉE : ni l'index, s'il est construit, ni le tampon n'ont
+                // jamais rencontré ce gramme. Aucune valeur ne peut contenir le terme.
+                return Some(Vec::new());
             }
             sources.push((de_index.unwrap_or(&VIDE), du_tampon));
         }
@@ -836,9 +835,7 @@ impl TrigrammesFichier {
     ///
     /// Or un fichier ancien n'est pas faux : il décrit l'état d'AVANT, et ce qui
     /// manque est exactement ce qui a été écrit DEPUIS son ancre — que le store
-    /// sait retrouver (`slots_noeuds_de_la_fenetre` + `valeurs_vivantes_des_slots`,
-    /// la machinerie dont se servent déjà les index ordonné et d'égalité pour
-    /// étendre leur fenêtre). L'appelant complète alors son tampon, et
+    /// sait retrouver (`SubstrateStore::noeuds_ecrits_depuis`). L'appelant complète alors son tampon, et
     /// `fichier ∪ tampon` décrit l'état courant.
     ///
     /// La sûreté tient à trois faits : le WAL est append-only (la fenêtre

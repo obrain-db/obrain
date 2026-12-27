@@ -66,6 +66,7 @@ pub mod jump;
 pub mod meta;
 pub mod migration;
 pub mod miroir;
+mod noeuds_ecrits;
 #[cfg(target_arch = "wasm32")]
 pub mod opfs;
 pub mod page;

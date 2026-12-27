@@ -6,6 +6,28 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Un index gardé sur disque se complète au lieu de se rebâtir (#731)
+
+- **Performance** : une seule écriture, même sans rapport, faisait jeter l'index texte, et
+  l'index vectoriel si la session n'y avait pas cherché ; un checkpoint, tous les 8 Mio de WAL,
+  faisait jeter l'index de `CONTAINS`. La recherche suivante relisait toute la base. L'index gardé
+  relit maintenant les seuls nœuds écrits depuis lui, même après un arrêt brutal. Première
+  recherche d'une session qui suit une écriture : 6 000 → 16 ms sur 40 000 vecteurs de 768
+  dimensions, 2 286 → 458 ms sur 60 000 textes de 100 mots, 16 → 0,8 ms pour `CONTAINS`.
+- **Performance** : la fermeture ne réécrit plus un index que rien n'a changé (379 → 3 ms pour
+  94 Mio). Un index texte se lit à la première recherche et non à l'ouverture (395 → 2 ms).
+- **Corrigé** : en écriture partagée, l'index texte lu à l'ouverture ignorait ce qu'un autre
+  processus écrivait avant la première recherche.
+- **Corrigé** : une écriture faite par un autre fil pendant qu'un index vectoriel se lisait du
+  disque n'y entrait pas.
+- **Corrigé** : après `repermuter_par_hilbert`, qui change les identifiants, une recherche
+  rendait d'autres nœuds jusqu'à la réouverture.
+- **Corrigé** : `CALL obrain.hybrid_search` refusait l'index texte d'une base rouverte après une
+  écriture, tant qu'un appel à `text_search` ne l'avait pas chargé.
+- **Ajouté** : `SubstrateStore::noeuds_ecrits_depuis`, et le fichier `substrate.noeuds_ecrits`,
+  8 octets par nœud écrit, 8 Mio au plus, tant que la base garde un index.
+- **Retiré** : `SubstrateStore::ajouts_des_pairs`.
+
 ### `CONTAINS` trouve les textes de plus de 256 octets écrits après l'index
 
 - **Corrigé** : un tel texte a sa propre colonne, et l'index de `CONTAINS`, `STARTS WITH` et

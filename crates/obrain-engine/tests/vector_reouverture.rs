@@ -179,9 +179,8 @@ fn des_ecritures_par_l_api_rendent_l_index_a_jour_et_persistable() {
     let (requetes, nouveaux) = reste.split_at(NQ);
     base_de_depart(&dir, corpus, requetes);
 
-    // Réouverture : des écritures AVANT toute recherche (le registre est vide,
-    // l'index persisté ne les a pas vues) ⇒ l'empreinte ne colle plus ⇒
-    // reconstruction à la première recherche, qui voit les nouveaux noeuds.
+    // Réouverture : des écritures AVANT toute recherche. Le registre est vide, l'index
+    // persisté ne les a pas vues : il les relit quand la première recherche le charge.
     let ids_avant: Vec<NodeId>;
     {
         let db = ouvrir(&dir);
@@ -193,8 +192,8 @@ fn des_ecritures_par_l_api_rendent_l_index_a_jour_et_persistable() {
             hits[0].0, ids_avant[0],
             "le noeud ecrit avant la recherche est retrouve"
         );
-        assert_eq!(db.nb_index_vectoriel_charges(), 0);
-        assert_eq!(db.nb_index_vectoriel_reconstruits(), 1);
+        assert_eq!(db.nb_index_vectoriel_charges(), 1);
+        assert_eq!(db.nb_index_vectoriel_reconstruits(), 0);
         // Des écritures APRÈS : l'index en mémoire est entretenu par l'API.
         let ids_apres = ecrire(&db, &nouveaux[30..]);
         let hits = db
@@ -202,8 +201,8 @@ fn des_ecritures_par_l_api_rendent_l_index_a_jour_et_persistable() {
             .unwrap();
         assert_eq!(hits[0].0, ids_apres[5]);
         db.close().expect("close");
-        // Toutes les écritures sont passées par le moteur ⇒ persisté à la
-        // fermeture (persistances : reconstruction + fermeture).
+        // Peu de choses ont changé : les zones restent, et la réouverture les complète.
+        assert_eq!(db.nb_index_vectoriel_persistes(), 0);
     }
     {
         let db = ouvrir(&dir);
@@ -277,6 +276,120 @@ fn une_ecriture_gql_est_vue_par_l_index_puis_persistee_et_rechargee() {
             );
         }
     }
+}
+
+/// Une session qui n'écrit aucun vecteur ne réécrit pas l'index : ses zones changent de date
+/// (obrain#731).
+#[test]
+fn un_index_que_rien_ne_change_ne_se_reecrit_pas() {
+    let td = tempfile::tempdir().unwrap();
+    let requetes = structures(NQ, 12);
+    let reference = base_de_depart(td.path(), &structures(N, 11), &requetes);
+    for tour in 0..4 {
+        let db = ouvrir(td.path());
+        assert_eq!(chercher(&db, &requetes), reference, "tour {tour}");
+        assert_eq!(db.nb_index_vectoriel_charges(), 1, "tour {tour}");
+        if tour % 2 == 0 {
+            db.session().execute("CREATE (:Autre {vu: true})").unwrap();
+        }
+        db.close().unwrap();
+        assert_eq!(db.nb_index_vectoriel_persistes(), 0, "tour {tour}");
+    }
+}
+
+/// Écriture partagée : l'index de celui qui ferme contient les vecteurs de l'autre.
+#[test]
+fn en_ecriture_partagee_l_index_se_garde_a_la_fermeture() {
+    use obrain_core::graph::traits::GraphStoreMut as _;
+    let td = tempfile::tempdir().unwrap();
+    let requetes = structures(NQ, 14);
+    base_de_depart(td.path(), &structures(N, 13), &requetes);
+    let db = ObrainDB::open_shared_write(td.path()).unwrap();
+    chercher(&db, &requetes[..1]);
+    let autre = obrain_substrate::SubstrateStore::open_shared_write(td.path()).unwrap();
+    let ajouts: Vec<NodeId> = (requetes.iter())
+        .map(|v| {
+            let id = autre.create_node(&["Doc"]);
+            autre.set_node_property(id, "emb", Value::Vector(v.clone().into()));
+            id
+        })
+        .collect();
+    db.close().unwrap();
+    drop(db);
+    let db = ObrainDB::open_shared_write(td.path()).unwrap();
+    for (trouves, ajoute) in chercher(&db, &requetes).iter().zip(&ajouts) {
+        assert_eq!(trouves[0].0, ajoute.as_u64());
+    }
+    assert_eq!(db.nb_index_vectoriel_charges(), 1);
+    assert_eq!(db.nb_index_vectoriel_reconstruits(), 0);
+}
+
+/// La première recherche lit l'index pendant qu'un autre fil écrit : rien ne lui échappe.
+#[test]
+fn ce_qui_s_ecrit_pendant_la_lecture_de_l_index_se_trouve() {
+    let td = tempfile::tempdir().unwrap();
+    let tout = structures(N + 300, 16);
+    let (corpus, ajouts) = tout.split_at(N);
+    base_de_depart(td.path(), corpus, &corpus[..1]);
+    for lot in ajouts.chunks(20) {
+        let db = ouvrir(td.path());
+        let ecrits = std::thread::scope(|fils| {
+            let ecrits = fils.spawn(|| ecrire(&db, lot));
+            fils.spawn(|| chercher(&db, &corpus[..1]));
+            ecrits.join().unwrap()
+        });
+        let premiers = chercher(&db, lot);
+        let premiers: Vec<u64> = premiers.iter().map(|trouves| trouves[0].0).collect();
+        let attendus: Vec<u64> = ecrits.iter().map(|id| id.as_u64()).collect();
+        assert_eq!(premiers, attendus);
+        assert_eq!(db.nb_index_vectoriel_charges(), 1);
+        db.close().unwrap();
+    }
+}
+
+/// Une permutation des places renomme tous les nœuds : l'index la suit.
+#[test]
+fn l_index_suit_une_permutation_des_places() {
+    let td = tempfile::tempdir().unwrap();
+    let corpus = structures(N, 15);
+    let db = ouvrir(td.path());
+    let noeuds = ecrire(&db, &corpus);
+    for (rang, id) in noeuds.iter().enumerate() {
+        db.set_node_property(*id, "rang", Value::from(rang as i64));
+        // Les places se rangent par degré sortant.
+        for k in 0..rang % 13 {
+            db.create_edge(*id, noeuds[(rang + k + 1) % N], "R");
+        }
+    }
+    db.create_vector_index("Doc", "emb", Some(D), Some("cosine"), None, None)
+        .unwrap();
+    let rangs = |db: &ObrainDB| -> Vec<Value> {
+        let premiers = chercher(db, &corpus);
+        let rang = |id: u64| db.get_node(NodeId(id))?.get_property("rang").cloned();
+        (premiers.iter())
+            .map(|trouves| rang(trouves[0].0).unwrap())
+            .collect()
+    };
+    let attendus: Vec<Value> = (0..N as i64).map(Value::from).collect();
+    assert_eq!(rangs(&db), attendus);
+    let places = |db: &ObrainDB| -> Vec<Option<Value>> {
+        let rang = |id: &NodeId| db.get_node(*id)?.get_property("rang").cloned();
+        noeuds.iter().map(rang).collect()
+    };
+    let avant = places(&db);
+    db.substrate_handle()
+        .unwrap()
+        .repermuter_par_hilbert(8, 64)
+        .unwrap();
+    assert_ne!(
+        places(&db),
+        avant,
+        "rien n'a bougé : le test ne prouve rien"
+    );
+    assert_eq!(rangs(&db), attendus);
+    db.close().unwrap();
+    drop(db);
+    assert_eq!(rangs(&ouvrir(td.path())), attendus);
 }
 
 #[test]
@@ -416,9 +529,10 @@ fn mesure_chargement_contre_reconstruction() {
 }
 
 /// Un checkpoint tronque le WAL : sa position repasse par celle de la dernière fermeture. Un
-/// arrêt brutal à ce moment laisse des zones d'avant, que rien ne doit prendre pour à jour.
+/// arrêt brutal à ce moment laisse des zones d'avant, que rien ne doit prendre pour à jour. Ce
+/// qui leur manque se relit, bien que le WAL ait été tronqué.
 #[test]
-fn un_index_d_avant_le_checkpoint_n_est_pas_charge_apres_un_arret_brutal() {
+fn un_index_d_avant_le_checkpoint_se_complete_apres_un_arret_brutal() {
     let td = tempfile::tempdir().expect("tempdir");
     let dir = td.path().join("base");
     let morte = td.path().join("morte");
@@ -451,11 +565,7 @@ fn un_index_d_avant_le_checkpoint_n_est_pas_charge_apres_un_arret_brutal() {
     }
     let relue = ouvrir(&morte);
     assert_eq!(chercher(&relue, requetes), chercher(&db, requetes));
-    assert_eq!(
-        relue.nb_index_vectoriel_charges(),
-        0,
-        "l'index d'avant est reconstruit, pas repris"
-    );
+    assert_eq!(relue.nb_index_vectoriel_charges(), 1);
 }
 
 /// Une version antérieure nommait les zones `substrate.tier0.Doc.emb`, le même fichier que pour

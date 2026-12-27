@@ -2,7 +2,7 @@
 //!
 //! Jusqu'ici, `create_vector_index` bâtissait le cascade L0/L1/L2 **en RAM par
 //! processus** (`substrate_vector_indexes`) ; une base rouverte le rebâtissait
-//! à la première recherche (`rebatir_index_declare`), par un balayage complet
+//! à la première recherche (`ouvrir_index_vectoriel`), par un balayage complet
 //! du label et une reprojection de chaque vecteur — O(N) payé par chaque
 //! ouverture, prohibitif au million.
 //!
@@ -15,29 +15,19 @@
 //! repermutation des slots.
 //!
 //! ── CE QUI DÉCIDE DE LA VALIDITÉ ───────────────────────────────────────────
-//! À la réouverture, l'index n'est chargé que si son empreinte décrit encore
-//! le store (`SubstrateTieredIndex::charger_nomme`). L'empreinte est
-//! conservatrice : toute mutation la change — y compris une écriture de
-//! vecteur, grâce au marqueur WAL `VecColumnWrite` (sans lui, réécrire le
-//! vecteur d'un nœud existant ne déplaçait pas l'offset et validait un index
-//! périmé). Sinon : reconstruction depuis la colonne, puis réécriture.
+//! À la réouverture, les nœuds écrits depuis cette empreinte sont relus un par un
+//! (`SubstrateStore::noeuds_ecrits_depuis`). Si on ne les connaît pas tous, ou si les places ont
+//! été permutées : reconstruction depuis la colonne, puis réécriture.
 //!
 //! ── QUAND ON PERSISTE ──────────────────────────────────────────────────────
-//! À la création (`create_vector_index`) et à la FERMETURE, après le flush,
-//! à l'état exact où la base s'arrête. À la fermeture, un index n'est
-//! réécrit que s'il a VU chaque écriture de vecteur :
+//! À la création (`create_vector_index`) et à la FERMETURE, après le flush, à l'état exact où
+//! la base s'arrête : [`super::ObrainDB::repersister_les_index`]. Un index que rien n'a changé
+//! depuis ses zones n'est que redaté ; il les garde si presque rien n'a changé.
 //!
-//! * base en écriture exclusive : le compteur du store
-//!   (`nb_ecritures_vectorielles_noeuds`, incrémenté à chaque écriture routée
-//!   vers une colonne) est égal au compteur miroir du moteur
-//!   (`ecritures_vectorielles_vues`, incrémenté par chaque chemin d'API qui
-//!   entretient les index). Une écriture qui échappe à l'observateur
-//!   rend les compteurs inégaux ⇒ les zones sont SUPPRIMÉES
-//!   et la réouverture reconstruit — le comportement d'avant, jamais un index
-//!   périmé ;
-//! * base en écriture PARTAGÉE : un pair a pu écrire sans que ce processus le
-//!   voie ; règle des index texte — l'offset du WAL doit être inchangé depuis
-//!   la dernière synchronisation de l'index.
+//! Garde : le compteur du store (`nb_ecritures_vectorielles_noeuds`) est égal au compteur
+//! miroir du moteur (`ecritures_vectorielles_vues`). Une écriture qui échapperait à
+//! l'observateur les rendrait inégaux : les zones sont alors SUPPRIMÉES et la réouverture
+//! reconstruit.
 //!
 //! Reconstruire reste toujours possible et correct : c'est le filet.
 
@@ -49,63 +39,23 @@ use obrain_common::types::{EdgeId, NodeId, PropertyKey, Value};
 #[cfg(feature = "vector-index")]
 use obrain_substrate::retrieval::EmpreinteStore;
 #[cfg(feature = "vector-index")]
-use obrain_substrate::{SubstrateTieredIndex, VectorIndex as _};
+use obrain_substrate::{SubstrateFile, SubstrateTieredIndex, VectorIndex as _};
 
 #[cfg(feature = "vector-index")]
 use super::constructions::Constructions;
+#[cfg(feature = "vector-index")]
+use super::index_gardes::{Empreinte, ce_qui_manque, journal_sur_le_disque, peu_de_choses};
 
-/// Ce que le store était quand un index l'a lu. Voir [`super::ObrainDB::date_du_store`].
+/// Ce que portent les zones d'un index tenu en mémoire.
 #[cfg(feature = "vector-index")]
 #[derive(Clone, Copy)]
-pub(super) struct DateDuStore {
+pub(super) struct ZonesVectorielles {
+    /// [`SubstrateTieredIndex::revision`] de ce qu'elles contiennent.
+    revision: u64,
     empreinte: EmpreinteStore,
-    temoin: u64,
 }
 
 impl super::ObrainDB {
-    /// Porte le WAL au disque avant d'y écrire un index daté de sa fin. Une coupure de courant
-    /// en jetterait sinon la queue, et d'autres écritures reprendraient sa numérotation sous un
-    /// index qui, lui, est resté.
-    #[cfg(any(feature = "vector-index", feature = "text-index"))]
-    pub(super) fn journal_sur_le_disque(&self) {
-        if let Some(ref store) = self.substrate_store
-            && let Err(e) = store.writer().fsync_wal()
-        {
-            tracing::warn!(erreur = %e, "WAL non synchronisé avant d'écrire un index");
-        }
-    }
-
-    /// L'empreinte de l'état du store, la même que celle des index texte : la fin du journal
-    /// et le nombre de nœuds vivants. La fin du journal, et non la position dans le fichier du
-    /// WAL : un checkpoint le tronque, et la position repasse par celle d'une fermeture
-    /// d'avant. L'index de ce temps-là passait alors pour à jour (obrain#684).
-    #[cfg(feature = "vector-index")]
-    fn empreinte_store_vectorielle(&self) -> EmpreinteStore {
-        EmpreinteStore {
-            fin_du_journal: (self.substrate_store.as_ref()).map_or(0, |s| s.fin_du_journal()),
-            noeuds_vivants: self.data_store().node_ids().len() as u64,
-        }
-    }
-
-    /// Notre position dans le WAL, et combien de fois les autres processus y ont ajouté :
-    /// ce qu'ils écrivent ne bouge pas la première.
-    #[cfg(feature = "vector-index")]
-    fn temoin_du_wal(&self) -> u64 {
-        (self.substrate_store.as_ref()).map_or(0, |s| {
-            (s.fin_du_journal()).wrapping_add(s.ajouts_des_pairs() << 40)
-        })
-    }
-
-    /// L'état du store, à prendre AVANT de lire ce qu'on y range : une écriture survenue entre
-    /// les deux fait refuser l'index à la réouverture, au lieu de le faire croire à jour.
-    #[cfg(feature = "vector-index")]
-    pub(super) fn date_du_store(&self) -> DateDuStore {
-        DateDuStore {
-            empreinte: self.empreinte_store_vectorielle(),
-            temoin: self.temoin_du_wal(),
-        }
-    }
-
     /// Persiste un index dans ses zones nommées, estampillé de la date de ce
     /// qu'il contient. Sans effet sur une base en mémoire (rien de durable à
     /// écrire). Un échec est journalisé : l'index sera reconstruit à la
@@ -116,7 +66,7 @@ impl super::ObrainDB {
         label: &str,
         property: &str,
         index: &SubstrateTieredIndex,
-        date: DateDuStore,
+        empreinte: Empreinte,
     ) {
         let Some(ref sub) = self.substrate_store else {
             return;
@@ -124,13 +74,16 @@ impl super::ObrainDB {
         if self.config.path.is_none() {
             return; // base en mémoire : rien à persister, et c'est honnête
         }
-        self.journal_sur_le_disque();
+        journal_sur_le_disque(sub);
         let cle = crate::database::cle_index::cle_index(label, property);
-        match sub.avec_substrate(|s| index.persister_nomme(s, label, property, date.empreinte)) {
+        // Avant d'écrire : ce qui change pendant ce temps refera écrire l'index.
+        let zones = ZonesVectorielles {
+            revision: index.revision(),
+            empreinte: en_zones(empreinte),
+        };
+        match sub.avec_substrate(|s| index.persister_nomme(s, label, property, zones.empreinte)) {
             Ok(()) => {
-                self.index_vectoriel_empreintes
-                    .write()
-                    .insert(cle, date.temoin);
+                self.index_vectoriel_zones.write().insert(cle, zones);
                 self.index_vectoriel_persistes
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -139,42 +92,76 @@ impl super::ObrainDB {
                     erreur = %e, label, property,
                     "index vectoriel NON persiste — il sera reconstruit a la prochaine ouverture"
                 );
-                self.index_vectoriel_empreintes.write().remove(&cle);
+                self.index_vectoriel_zones.write().remove(&cle);
             }
         }
     }
 
-    /// Charge un index persisté si ses zones décrivent encore le store
-    /// (empreinte, epoch de remap, CRC, projection). `None` ⇒ reconstruire.
+    /// Charge un index persisté (epoch de remap, CRC, projection), relit les nœuds écrits
+    /// depuis lui, et l'installe. `false` ⇒ reconstruire.
     #[cfg(feature = "vector-index")]
     pub(super) fn charger_index_vectoriel(
         &self,
         label: &str,
         property: &str,
         dim_native: usize,
-    ) -> Option<Arc<SubstrateTieredIndex>> {
-        let sub = self.substrate_store.as_ref()?;
-        self.config.path.as_ref()?;
-        let empreinte = self.empreinte_store_vectorielle();
+    ) -> bool {
+        let (Some(sub), Some(_)) = (&self.substrate_store, &self.config.path) else {
+            return false;
+        };
+        let cle = crate::database::cle_index::cle_index(label, property);
+        let _tour = self.constructions_vectorielles.tour();
+        if self.substrate_vector_indexes.read().contains_key(&cle) {
+            return true; // une autre recherche l'attendait aussi
+        }
+        // Avant de chercher ce qui manque : ce qui s'écrit ensuite est retenu.
+        let construction = self.constructions_vectorielles.commencer(&cle);
+        let nommee = |s: &SubstrateFile| SubstrateTieredIndex::empreinte_nommee(s, label, property);
+        let Some(porte) = sub.avec_substrate(nommee) else {
+            return false;
+        };
+        let Some(a_relire) = ce_qui_manque(sub, label, de_zones(porte)) else {
+            return false;
+        };
         let charge = match sub.avec_substrate(|s| {
-            SubstrateTieredIndex::charger_nomme(s, label, property, dim_native, empreinte)
+            SubstrateTieredIndex::charger_nomme(s, label, property, dim_native, porte)
         }) {
-            Ok(Some(i)) => i,
-            Ok(None) => return None,
+            Ok(Some(i)) => Arc::new(i),
+            Ok(None) => return false,
             Err(e) => {
                 tracing::info!(
                     erreur = %e, label, property,
                     "zones d'index vectoriel illisibles — reconstruction"
                 );
-                return None;
+                return false;
             }
         };
         // Le rerank exact relit les vecteurs natifs dans la colonne (C4).
         charge.definir_source_native(self.source_native_vectorielle(property));
-        self.index_vectoriel_empreintes.write().insert(
-            crate::database::cle_index::cle_index(label, property),
-            self.temoin_du_wal(),
+        self.index_vectoriel_zones.write().insert(
+            cle.clone(),
+            ZonesVectorielles {
+                revision: charge.revision(),
+                empreinte: porte,
+            },
         );
+        let relire_tous = |noeuds: &mut dyn Iterator<Item = NodeId>| {
+            for noeud in noeuds {
+                let dedans = (dim_native, &*charge);
+                relire(
+                    &self.constructions_vectorielles,
+                    sub,
+                    dedans,
+                    noeud,
+                    (label, property),
+                );
+            }
+        };
+        relire_tous(&mut a_relire.into_iter());
+        (self.substrate_vector_indexes.write()).insert(cle, (dim_native, Arc::clone(&charge)));
+        while let Some(ecrits) = construction.prendre() {
+            relire_tous(&mut ecrits.into_iter());
+        }
         self.index_vectoriel_charges
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tracing::info!(
@@ -183,7 +170,7 @@ impl super::ObrainDB {
             vecteurs = charge.len(),
             "index vectoriel CHARGE depuis ses zones (pas de reconstruction)"
         );
-        Some(Arc::new(charge))
+        true
     }
 
     /// Retire les zones persistées d'un index (suppression, ou index jugé
@@ -198,31 +185,23 @@ impl super::ObrainDB {
         {
             tracing::warn!(erreur = %e, label, property, "zones d'index vectoriel non supprimees");
         }
-        self.index_vectoriel_empreintes
+        self.index_vectoriel_zones
             .write()
             .remove(&crate::database::cle_index::cle_index(label, property));
     }
 
-    /// À la fermeture, après le flush : réécrit les index qui ont vu chaque
-    /// écriture, supprime les zones des autres (voir l'en-tête du module).
+    /// La part de [`Self::repersister_les_index`] qui touche les index vectoriels.
     #[cfg(feature = "vector-index")]
-    pub(super) fn repersister_index_vectoriels(&self) {
+    pub(super) fn repersister_index_vectoriels(&self, empreinte: Empreinte) {
         let Some(ref sub) = self.substrate_store else {
             return;
         };
-        if self.config.path.is_none() || self.read_only {
-            return;
-        }
         let entrees: Vec<(String, Arc<SubstrateTieredIndex>)> = self
             .substrate_vector_indexes
             .read()
             .iter()
             .map(|(cle, (_, idx))| (cle.clone(), Arc::clone(idx)))
             .collect();
-        if entrees.is_empty() {
-            return;
-        }
-        let offset_courant = self.temoin_du_wal();
         let ecritures_store = sub.nb_ecritures_vectorielles_noeuds();
         let ecritures_vues = self
             .ecritures_vectorielles_vues
@@ -232,35 +211,60 @@ impl super::ObrainDB {
                 continue;
             };
             let label = label.as_ref();
-            let a_tout_vu = if self.ecriture_partagee {
-                // Un pair a pu écrire : seul un WAL immobile depuis la dernière
-                // synchronisation prouve que l'index n'a rien manqué.
-                self.index_vectoriel_empreintes
-                    .read()
-                    .get(&cle)
-                    .is_some_and(|o| *o == offset_courant)
-            } else {
-                ecritures_store == ecritures_vues
-            };
-            if a_tout_vu {
-                self.persister_index_vectoriel(label, property, &idx, self.date_du_store());
-            } else {
+            if ecritures_store != ecritures_vues {
                 tracing::info!(
                     label,
                     property,
                     ecritures_store,
                     ecritures_vues,
-                    partage = self.ecriture_partagee,
                     "index vectoriel non persiste a la fermeture : des ecritures lui ont echappe"
                 );
                 self.supprimer_zones_index_vectoriel(label, property);
+            } else if !self.redater_index_vectoriel(&cle, &idx, empreinte) {
+                self.persister_index_vectoriel(label, property, &idx, empreinte);
             }
         }
     }
 
+    /// Redate les zones d'un index si elles contiennent ce qu'il contient, ou les laisse
+    /// ([`peu_de_choses`]). `false` : il est à écrire en entier.
+    #[cfg(feature = "vector-index")]
+    fn redater_index_vectoriel(
+        &self,
+        cle: &str,
+        index: &SubstrateTieredIndex,
+        empreinte: Empreinte,
+    ) -> bool {
+        let mut toutes = self.index_vectoriel_zones.write();
+        let (Some(zones), Some((label, property)), Some(sub)) = (
+            toutes.get_mut(cle),
+            super::cle_index::lire_cle(cle),
+            &self.substrate_store,
+        ) else {
+            return false;
+        };
+        if peu_de_choses(
+            (de_zones(zones.empreinte), zones.revision),
+            (empreinte, index.revision()),
+        ) {
+            return true;
+        }
+        if zones.revision != index.revision() {
+            return false;
+        }
+        let a = en_zones(empreinte);
+        let redatees = sub.avec_substrate(|s| {
+            SubstrateTieredIndex::redater_nomme(s, &label, property, zones.empreinte, a)
+        });
+        let redatees = redatees.unwrap_or(false);
+        if redatees {
+            zones.empreinte = a;
+        }
+        redatees
+    }
+
     /// `true` si la base est ouverte en écriture PARTAGÉE
-    /// (`open_shared_write`) : un pair peut écrire sans que ce processus le
-    /// voie, ce qui durcit les règles de persistance des index.
+    /// (`open_shared_write`) : d'autres processus peuvent y écrire.
     #[must_use]
     pub fn est_en_ecriture_partagee(&self) -> bool {
         self.ecriture_partagee
@@ -312,6 +316,20 @@ pub(super) struct ObservateurIndexVectoriel {
     pub(super) constructions: Arc<Constructions>,
     pub(super) compteur: Arc<std::sync::atomic::AtomicU64>,
     pub(super) store: std::sync::Weak<obrain_substrate::SubstrateStore>,
+}
+
+/// L'empreinte, telle que les zones la portent.
+#[cfg(feature = "vector-index")]
+fn en_zones((fin_du_journal, noeuds_vivants): Empreinte) -> EmpreinteStore {
+    EmpreinteStore {
+        fin_du_journal,
+        noeuds_vivants,
+    }
+}
+
+#[cfg(feature = "vector-index")]
+fn de_zones(empreinte: EmpreinteStore) -> Empreinte {
+    (empreinte.fin_du_journal, empreinte.noeuds_vivants)
 }
 
 /// Les index vectoriels d'une base, par `étiquette:propriété`, avec leur dimension native.
