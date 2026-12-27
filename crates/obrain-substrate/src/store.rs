@@ -10411,8 +10411,8 @@ impl SubstrateStore {
     ///
     /// REPLI. Si la colonne n'existe pas encore, ou si la dimension diverge de
     /// celle déjà enregistrée, chaque entrée retombe sur `set_node_property`,
-    /// qui crée la colonne ou journalise le rejet. Aucune écriture n'est
-    /// perdue en silence.
+    /// qui crée la colonne ou range la valeur en colonne longue. Aucune
+    /// écriture n'est perdue.
     ///
     /// Rend le nombre d'entrées écrites par le chemin rapide.
     pub fn ecrire_vecteurs_en_lot(&self, key: &str, entrees: &[(NodeId, Arc<[f32]>)]) -> usize {
@@ -10458,8 +10458,8 @@ impl SubstrateStore {
         let mut ecrites = 0usize;
         for (id, v) in entrees {
             // Une dimension hétérogène dans le lot ne doit pas corrompre la
-            // colonne : elle repart au chemin unitaire, qui la rejette avec un
-            // message nommant la spec attendue.
+            // colonne : elle repart au chemin unitaire, qui range la valeur
+            // ailleurs.
             if v.len() != dim {
                 self.set_node_property(*id, key, Value::Vector(Arc::clone(v)));
                 continue;
@@ -43743,10 +43743,9 @@ mod tests {
                 autre => panic!("noeud {k} : {autre:?}"),
             }
         }
-        // L'intrus a ete rejete par le chemin unitaire : la colonne garde DIM.
-        if let Some(Value::Vector(v)) = store.get_node_property(ids[3], &cle) {
-            assert_eq!(v.len(), DIM, "la colonne ne doit PAS avoir change de spec");
-        }
+        // L'intrus part au chemin unitaire, qui le range hors de la colonne : elle garde DIM.
+        let intrus = store.get_node_property(ids[3], &cle);
+        assert_eq!(intrus, Some(Value::Vector(vecteur_test(3, DIM * 2))));
     }
 
     #[test]
