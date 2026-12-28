@@ -687,6 +687,80 @@ pub(crate) fn finalize_aggregate_projection(
     )
 }
 
+/// Chaque clé du groupe, telle qu'elle est écrite, et la colonne où l'agrégat la sort.
+pub(crate) fn cles_du_groupe(group_by: &[LogicalExpression]) -> Vec<(LogicalExpression, String)> {
+    let noms = crate::query::planner::common::group_key_column_names(group_by);
+    group_by.iter().cloned().zip(noms).collect()
+}
+
+/// Dans une expression jouée après un agrégat, une clé du groupe se lit dans sa colonne.
+/// `cles` donne, pour chaque écriture d'une clé, le nom de cette colonne.
+pub(crate) fn lire_les_cles_du_groupe(
+    expression: &mut LogicalExpression,
+    cles: &[(LogicalExpression, String)],
+) {
+    let lisible = |cle: &LogicalExpression, lies: &[String]| {
+        lies.is_empty() || !cle.noms_lus().iter().any(|nom| lies.contains(nom))
+    };
+    expression.visiter(&mut Vec::new(), &mut |e, lies| {
+        if let Some((_, colonne)) =
+            (cles.iter()).find(|(cle, _)| cle.s_ecrit_comme(e) && lisible(cle, lies))
+        {
+            *e = LogicalExpression::Variable(colonne.clone());
+        }
+    });
+}
+
+/// Ce qui se joue après un agrégat ne lit que ses colonnes : les clés du groupe et les
+/// agrégats. `RETURN n.a + count(*)` rendait NULL, sans erreur (obrain#737).
+pub(crate) fn rester_dans_le_groupe(
+    items: &mut [ReturnItem],
+    group_by: &[LogicalExpression],
+    cles: &[(LogicalExpression, String)],
+    aggregates: &[crate::query::plan::AggregateExpr],
+) -> Result<()> {
+    use crate::query::planner::common::{expression_to_string, group_key_column_names};
+
+    let colonnes = group_key_column_names(group_by);
+    for item in items {
+        lire_les_cles_du_groupe(&mut item.expression, cles);
+        let mut perdue = None;
+        (item.expression.clone()).visiter(&mut Vec::new(), &mut |e, lies| {
+            let hors_du_groupe = |nom: &String| {
+                !lies.contains(nom)
+                    && !colonnes.contains(nom)
+                    // `length(p)` se lit dans une colonne cachée, qui suit la clé `p`.
+                    && !colonnes.iter().any(|c| c == variable_porteuse(nom))
+                    && !aggregates.iter().any(|a| a.alias.as_ref() == Some(nom))
+            };
+            if let LogicalExpression::Variable(nom)
+            | LogicalExpression::Property { variable: nom, .. }
+            | LogicalExpression::Labels(nom)
+            | LogicalExpression::Type(nom)
+            | LogicalExpression::Id(nom)
+            | LogicalExpression::MapProjection { base: nom, .. } = &*e
+                && hors_du_groupe(nom)
+            {
+                let ecrite = match e {
+                    LogicalExpression::Property { .. } => expression_to_string(e),
+                    _ => variable_porteuse(nom).to_string(),
+                };
+                perdue.get_or_insert(ecrite);
+            }
+        });
+        if let Some(perdue) = perdue {
+            return Err(Error::Query(QueryError::new(
+                QueryErrorKind::Semantic,
+                format!(
+                    "'{perdue}' is read next to an aggregate but is not a grouping key: return it \
+                     as a column of its own too, or aggregate it"
+                ),
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Ce qu'une variable visible désigne.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VariableKind {

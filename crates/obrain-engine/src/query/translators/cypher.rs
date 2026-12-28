@@ -5,11 +5,11 @@
 
 use super::common::{
     AggregateItem, RelationLongue, VariableKind, bornes_du_plus_court_chemin,
-    bout_de_merge_sans_description, check_bound_kind, collect_expression_variables,
+    bout_de_merge_sans_description, check_bound_kind, cles_du_groupe, collect_expression_variables,
     combine_with_and, distinguer_relations, expression_kind, fermer_foreach,
     finalize_aggregate_projection, is_aggregate_function, jouer_pour_ses_ecritures, ouvrir_foreach,
-    refuser_actions_sur_chemin, to_aggregate_function, unicite_a_confronter, visible_variables,
-    wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
+    refuser_actions_sur_chemin, rester_dans_le_groupe, to_aggregate_function, unicite_a_confronter,
+    visible_variables, wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
 use super::ecritures::{Actions, CARTE, Ecriture, poser_en_relevant};
 use super::motif_ecriture::{Liees, Relation};
@@ -1863,7 +1863,7 @@ impl CypherTranslator {
     ) -> Result<LogicalOperator> {
         // WITH can work with or without prior input (e.g., standalone WITH [1,2,3] AS nums)
         // If there's no input, use Empty which produces a single row for projection evaluation
-        let input = input.unwrap_or(LogicalOperator::Empty);
+        let mut input = input.unwrap_or(LogicalOperator::Empty);
 
         // `WITH *, expr AS alias` : on explicite `*` en variables de la portee
         // (tri stable, sans variables internes) suivies des items, puis on
@@ -1924,8 +1924,8 @@ impl CypherTranslator {
         });
 
         let mut plan = if has_aggregates {
-            let (aggregates, group_by, post_return) =
-                self.extract_aggregates_and_groups_from_items(&with_clause.items, false)?;
+            let (aggregates, group_by, mut post_return) = self
+                .extract_aggregates_and_groups_from_items(&mut input, &with_clause.items, false)?;
 
             let agg_op = LogicalOperator::Aggregate(AggregateOp {
                 semantics: AggregateSemantics::OpenCypher,
@@ -1934,6 +1934,7 @@ impl CypherTranslator {
                 input: Box::new(input),
                 having: None,
             });
+            let agg_op = self.releveur(|r| r.sur_le_groupe(agg_op, post_return.as_mut()))?;
 
             if let Some(return_items) = post_return {
                 let projections = return_items
@@ -2238,7 +2239,7 @@ impl CypherTranslator {
         input: Option<LogicalOperator>,
     ) -> Result<LogicalOperator> {
         // Standalone RETURN (e.g. RETURN 2 * 3) uses Empty as a single-row source
-        let input = input.unwrap_or(LogicalOperator::Empty);
+        let mut input = input.unwrap_or(LogicalOperator::Empty);
 
         // Check if RETURN contains aggregate functions
         let has_aggregates = match &return_clause.items {
@@ -2267,8 +2268,8 @@ impl CypherTranslator {
                 }
                 ast::ReturnItems::Explicit(items) => items,
             };
-            let (aggregates, group_by, post_return) =
-                self.extract_aggregates_and_groups_from_items(items, true)?;
+            let (aggregates, group_by, mut post_return) =
+                self.extract_aggregates_and_groups_from_items(&mut input, items, true)?;
 
             let agg_op = LogicalOperator::Aggregate(AggregateOp {
                 semantics: AggregateSemantics::OpenCypher,
@@ -2277,6 +2278,7 @@ impl CypherTranslator {
                 input: Box::new(input),
                 having: None,
             });
+            let agg_op = self.releveur(|r| r.sur_le_groupe(agg_op, post_return.as_mut()))?;
 
             if let Some(return_items) = post_return {
                 Ok(wrap_return(agg_op, return_items, return_clause.distinct))
@@ -2317,6 +2319,7 @@ impl CypherTranslator {
     /// `ReturnOp` must be chained to evaluate the outer expression.
     fn extract_aggregates_and_groups_from_items(
         &self,
+        input: &mut LogicalOperator,
         items: &[ast::ProjectionItem],
         pour_un_return: bool,
     ) -> Result<(
@@ -2366,13 +2369,20 @@ impl CypherTranslator {
             }
         }
 
+        self.releveur(|r| r.sous_l_agregat(input, &mut group_by, &mut aggregates))?;
+
         // La règle qui décide de la projection d'après-agrégat (alias, clés
         // calculées homonymes, agrégats sans alias) vaut pour `WITH` comme pour
         // `RETURN`, en Cypher comme en GQL : elle est dans `common`, pas ici.
-        let post_return =
+        let mut post_return =
             finalize_aggregate_projection(&mut aggregates, &group_by, post_items, pour_un_return);
+        if let Some(items) = &mut post_return {
+            let cles = cles_du_groupe(&group_by);
+            rester_dans_le_groupe(items, &group_by, &cles, &aggregates)?;
+        }
         Ok((aggregates, group_by, post_return))
     }
+
     /// Hisse **chaque** agrégat contenu dans `expr` vers une variable `_agg_N`,
     /// rend l'expression réécrite — donc traduisible normalement — et empile les
     /// agrégats extraits dans `found`.
@@ -2518,8 +2528,26 @@ impl CypherTranslator {
                 let hp = self.hoist_aggregates(predicate, agg_counter, found)?;
                 **predicate = hp;
             }
-            // Littéraux, variables, paramètres, sous-requêtes et projections de
-            // carte ne portent pas d'agrégat hissable ici.
+            ast::Expression::Reduce {
+                initial,
+                list,
+                expression,
+                ..
+            } => {
+                for partie in [initial, list, expression] {
+                    let h = self.hoist_aggregates(partie, agg_counter, found)?;
+                    **partie = h;
+                }
+            }
+            ast::Expression::MapProjection { entries, .. } => {
+                for entree in entries {
+                    if let ast::MapProjectionEntry::LiteralEntry(_, valeur) = entree {
+                        *valeur = self.hoist_aggregates(valeur, agg_counter, found)?;
+                    }
+                }
+            }
+            // Littéraux, variables, paramètres et sous-requêtes ne portent pas d'agrégat
+            // hissable ici.
             _ => {}
         }
         Ok(out)
@@ -3773,9 +3801,18 @@ fn contains_aggregate(expr: &ast::Expression) -> bool {
             where_clause.as_deref().is_some_and(contains_aggregate)
                 || contains_aggregate(projection)
         }
-        ast::Expression::Reduce { initial, list, .. } => {
-            contains_aggregate(initial) || contains_aggregate(list)
-        }
+        ast::Expression::Reduce {
+            initial,
+            list,
+            expression,
+            ..
+        } => [initial, list, expression]
+            .iter()
+            .any(|e| contains_aggregate(e)),
+        ast::Expression::MapProjection { entries, .. } => entries.iter().any(|entree| {
+            matches!(entree, ast::MapProjectionEntry::LiteralEntry(_, valeur)
+                if contains_aggregate(valeur))
+        }),
         _ => false,
     }
 }

@@ -298,6 +298,20 @@ pub(crate) fn a_relever_pour_ecrire(
     }
 }
 
+/// Contient-elle une sous-requête que l'évaluateur ne sait pas jouer sur une ligne ? Il ne sait
+/// que chercher ou compter un saut seul.
+fn hors_de_l_evaluateur(expression: &LogicalExpression) -> bool {
+    match expression {
+        LogicalExpression::PatternComprehension { .. } | LogicalExpression::ValueSubquery(_) => {
+            true
+        }
+        LogicalExpression::CountSubquery(corps) | LogicalExpression::ExistsSubquery(corps) => {
+            corps.saut_seul().is_none()
+        }
+        autre => (autre.sur_la_ligne().into_iter()).any(hors_de_l_evaluateur),
+    }
+}
+
 /// Cette expression contient-elle une sous-requête, où que ce soit ?
 pub(crate) fn contient_une_sous_requete(expression: &LogicalExpression) -> bool {
     !sous_requetes(expression).is_empty()
@@ -358,6 +372,46 @@ impl Releveur<'_> {
         let mut expression = expression;
         self.relever(&mut entree, &mut expression, None)?;
         Ok((entree, expression))
+    }
+
+    /// Les sous-requêtes que lit un agrégat, dans une clé ou un argument, se calculent avant
+    /// lui, sauf un saut seul, qui s'évalue sur la ligne.
+    pub(crate) fn sous_l_agregat(
+        &self,
+        entree: &mut LogicalOperator,
+        cles: &mut [LogicalExpression],
+        agregats: &mut [AggregateExpr],
+    ) -> Result<()> {
+        let arguments = (agregats.iter_mut())
+            .flat_map(|a| a.expression.iter_mut().chain(a.expression2.iter_mut()));
+        for lue in cles.iter_mut().chain(arguments) {
+            self.relever_ici(entree, lue)?;
+        }
+        Ok(())
+    }
+
+    /// Celles qui entourent un agrégat se calculent après lui, sur le groupe.
+    pub(crate) fn sur_le_groupe(
+        &self,
+        groupe: LogicalOperator,
+        colonnes: Option<&mut Vec<ReturnItem>>,
+    ) -> Result<LogicalOperator> {
+        let mut groupe = groupe;
+        for colonne in colonnes.into_iter().flatten() {
+            self.relever_ici(&mut groupe, &mut colonne.expression)?;
+        }
+        Ok(groupe)
+    }
+
+    fn relever_ici(
+        &self,
+        entree: &mut LogicalOperator,
+        expression: &mut LogicalExpression,
+    ) -> Result<()> {
+        if hors_de_l_evaluateur(expression) {
+            self.relever(entree, expression, Some(&(self.nom_neuf)()))?;
+        }
+        Ok(())
     }
 
     /// Relève celles d'`expression`, et ajoute leurs `Apply` à `entree`. `alias` : le nom de

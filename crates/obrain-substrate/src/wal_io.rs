@@ -3210,6 +3210,15 @@ impl WalWriter {
         self.octets_en_tampon.load(Ordering::Acquire)
     }
 
+    /// Tout ce que ce processus a ajouté est-il couvert par un `fsync` terminé, sans échec à
+    /// rendre ?
+    pub(crate) fn tout_est_durable(&self) -> bool {
+        let etat = self.synchro.lock();
+        self.octets_en_tampon() == 0
+            && etat.durable_seq >= etat.ecrit_seq
+            && self.echecs_append.lock().en_attente.is_none()
+    }
+
     /// Records actuellement en attente de pose (group commit éteint : toujours 0).
     pub fn records_en_tampon(&self) -> usize {
         self.inner.lock().groupe.records

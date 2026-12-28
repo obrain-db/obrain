@@ -217,12 +217,25 @@ impl super::Planner {
             );
         }
 
+        // `length(p)` se lit dans une colonne cachée, que le motif pose à côté du chemin. Elle
+        // le suit quand il est une clé : une même valeur pour tout le groupe.
+        let noms_des_cles = group_key_column_names(&agg.group_by);
+        let longueurs: Vec<String> = (agg.group_by.iter())
+            .filter_map(|cle| match cle {
+                LogicalExpression::Variable(nom) => Some(format!("_path_length_{nom}")),
+                _ => None,
+            })
+            .filter(|c| variable_columns.contains_key(c) && !noms_des_cles.contains(c))
+            .collect();
+
         // Convert group-by expressions to column indices
-        let group_columns: Vec<usize> = agg
+        let mut group_columns: Vec<usize> = agg
             .group_by
             .iter()
             .map(|expr| self.resolve_expression_to_column_with_properties(expr, &variable_columns))
             .collect::<Result<Vec<_>>>()?;
+
+        group_columns.extend(longueurs.iter().map(|nom| variable_columns[nom]));
 
         // Convert aggregate expressions to physical form
         let physical_aggregates: Vec<PhysicalAggregateExpr> = agg
@@ -262,7 +275,7 @@ impl super::Planner {
         let mut output_columns = Vec::new();
 
         // Add group-by columns
-        for nom in group_key_column_names(&agg.group_by) {
+        for nom in noms_des_cles.into_iter().chain(longueurs) {
             output_schema.push(LogicalType::Any); // Group-by values can be any type
             output_columns.push(nom);
         }
