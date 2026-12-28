@@ -6,6 +6,13 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Un compte ne contredit plus le balayage de la même requête (#759)
+
+- **Corrigé** : dans une transaction, `count(b)` disait aussi les nœuds validés par une autre session
+  depuis le début, que `MATCH (b)` ne rendait pas. Le raccourci ne sert plus qu'à une requête qui lit
+  le présent. Hors transaction, l'époque d'une requête se relève après son instant : relevée avant,
+  une lecture sur 30 000 comptait un nœud de trop face à deux écrivains sans relâche.
+
 ### Une colonne presque vide ne coûte plus rien sur un Mac
 
 - **Corrigé** : sur macOS, chaque lecture d'un nœud demandait au système où étaient les trous de
