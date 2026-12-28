@@ -14,6 +14,8 @@ use obrain_core::graph::{Direction, GraphStore};
 use obrain_engine::ObrainDB;
 
 const BASE: &str = "OBRAIN_TEST_GARANTIES_BASE";
+/// Le pas d'écriture auquel le processus mourra, à compter de son ouverture.
+const PAS: &str = "OBRAIN_TEST_GARANTIES_PAS";
 /// Le processus ouvre la base pour lui seul.
 const EXCLUSIF: &str = "OBRAIN_TEST_GARANTIES_EXCLUSIF";
 
@@ -43,7 +45,25 @@ impl Pair {
         Self::lancer(commande, base, seuil)
     }
 
-    fn lancer(mut commande: Command, base: &Path, seuil: u64) -> Self {
+    fn lancer(commande: Command, base: &Path, seuil: u64) -> Self {
+        let mut pair = Self::demarrer(commande, base, seuil);
+        assert_eq!(pair.lire(), "prêt");
+        pair
+    }
+
+    /// S'ouvre et se referme en mourant au pas `n` ; `false` s'il a survécu.
+    fn meurt_au_pas(partage: bool, base: &Path, n: u64) -> bool {
+        let mut commande = Command::new(std::env::current_exe().unwrap());
+        commande.env(PAS, n.to_string());
+        if !partage {
+            commande.env(EXCLUSIF, "1");
+        }
+        let mut pair = Self::demarrer(commande, base, SEUIL_ORDINAIRE);
+        drop(pair.vers);
+        !pair.processus.wait().unwrap().success()
+    }
+
+    fn demarrer(mut commande: Command, base: &Path, seuil: u64) -> Self {
         let mut processus = commande
             .args(["--exact", "un_pair", "--nocapture"])
             .env(BASE, base)
@@ -52,13 +72,11 @@ impl Pair {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut pair = Self {
+        Self {
             vers: processus.stdin.take().unwrap(),
             depuis: BufReader::new(processus.stdout.take().unwrap()),
             processus,
-        };
-        assert_eq!(pair.lire(), "prêt");
-        pair
+        }
     }
 
     fn envoyer(&mut self, ordre: &str) {
@@ -109,6 +127,22 @@ impl Pair {
         assert!(!self.processus.wait().unwrap().success(), "{ordre}");
     }
 
+    /// Joue l'ordre, ou en meurt : `false`.
+    fn survit(&mut self, ordre: &str) -> bool {
+        self.envoyer(ordre);
+        loop {
+            let mut ligne = String::new();
+            if self.depuis.read_line(&mut ligne).unwrap() == 0 {
+                self.processus.wait().unwrap();
+                return false;
+            }
+            if let Some((_, suite)) = ligne.split_once('»') {
+                assert_eq!(suite.trim(), "", "{ordre}");
+                return true;
+            }
+        }
+    }
+
     fn tuer(mut self) {
         self.processus.kill().unwrap();
         self.processus.wait().unwrap();
@@ -143,6 +177,9 @@ fn un_pair() {
         println!("»{mot}");
         std::io::stdout().flush().unwrap();
     };
+    if let Ok(pas) = std::env::var(PAS) {
+        panne::armer_arret_au_pas(pas.parse().unwrap());
+    }
     let db = if std::env::var_os(EXCLUSIF).is_some() {
         ObrainDB::open(base).unwrap()
     } else {
@@ -185,6 +222,15 @@ fn un_pair() {
                     }
                 }
             }
+            // `defaire A | B` : dans une transaction, puis annulées.
+            "defaire" => {
+                let mut session = db.session();
+                session.begin_transaction().unwrap();
+                for q in reste.split(" | ") {
+                    session.execute_cypher(q).unwrap();
+                }
+                vide(session.rollback())
+            }
             // `chaque DE A requête` : `{i}` prend chaque valeur ; rend le nombre de réussites.
             "chaque" => {
                 let mut mots = reste.splitn(3, ' ');
@@ -211,6 +257,11 @@ fn un_pair() {
                     "revenue" => panne::PointTx::AreteRevenue,
                     _ => panic!("{reste}"),
                 });
+                String::new()
+            }
+            // Il mourra à ce pas-là d'écriture, à compter d'ici ; 0 : il vivra.
+            "pas" => {
+                panne::armer_arret_au_pas(reste.parse().unwrap());
                 String::new()
             }
             _ => panic!("{ordre}"),
@@ -426,9 +477,12 @@ fn par_l_index(db: &ObrainDB) -> String {
                     [Some("TIENT"), None].map(|t| GraphStore::in_degree_by_type(&*sub, id, t)),
                 ),
             ] {
-                let parcourues = sub.edges_from(id, sens).len();
-                if comptes != [parcourues; 2] {
-                    return format!("{id:?} {sens:?} : degrés {comptes:?}, {parcourues} relations");
+                let types: Vec<_> = (sub.edges_from(id, sens).into_iter())
+                    .map(|(_, arete)| GraphStore::edge_type(&*sub, arete).unwrap_or_default())
+                    .collect();
+                let tenues = types.iter().filter(|t| t.as_str() == "TIENT").count();
+                if comptes != [tenues, types.len()] {
+                    return format!("{id:?} {sens:?} : degrés {comptes:?}, relations {types:?}");
                 }
             }
         }
@@ -855,6 +909,11 @@ fn une_suppression_interrompue_se_defait_entiere() {
                     mort.tuer();
                 }
             }
+            // Un lecteur ne la rétablit pas : il lit comme si elle n'avait pas bougé.
+            let lecteur = ObrainDB::open_read_only(&base).unwrap();
+            let lues = vues.map(|q| texte(lecteur.session().execute_cypher(q)));
+            assert_eq!(lues, avant, "{ou}, relation {k}, lecteur");
+            drop(lecteur);
             // Qui la rétablit vient de s'ouvrir, puis tient la base depuis le début.
             let mut neuf = Pair::ouvrir(&base);
             for pair in [&mut neuf, &mut temoin] {
@@ -865,6 +924,338 @@ fn une_suppression_interrompue_se_defait_entiere() {
             let db = ObrainDB::open(&base).unwrap();
             let rouverte = vues.map(|q| texte(db.session().execute_cypher(q)));
             assert_eq!(rouverte, avant, "{ou}, relation {k}, rouverte");
+            db.close().unwrap();
+        }
+    }
+}
+
+/// Qui découvre ce qu'un mort a laissé.
+#[derive(Clone, Copy, PartialEq)]
+enum Reprise {
+    /// Un écrivain qui s'ouvre après lui, exclusif.
+    Exclusive,
+    /// Un écrivain qui s'ouvre après lui, partagé.
+    Partagee,
+    /// Un écrivain partagé qui était là, et un lecteur aussi.
+    Vivante,
+}
+
+/// Joue `invariants` et l'index, et rend ce qu'il y a de vrai pour les billets `x` et `y`.
+fn entier(joue: &mut dyn FnMut(&str) -> String, (x, y): (u64, u64), ou: &str) -> String {
+    for (requete, voulu) in invariants() {
+        assert_eq!(joue(requete), voulu, "{ou} : {requete}");
+    }
+    joue(&format!(
+        "MATCH (b:Billet) WHERE b.cle IN [{x}, {y}] \
+         OPTIONAL MATCH ()-[r]->(b) WITH b, min(left(type(r), 4)) AS type \
+         OPTIONAL MATCH (c:Compte)-[:TIENT]->(b) \
+         RETURN c.n, CASE b.cle WHEN {x} THEN 'x' ELSE 'y' END, CASE WHEN b:Vu THEN 1 ELSE 0 END, \
+                size(labels(b)), size(keys(b)), type ORDER BY b.cle"
+    ))
+}
+
+/// Mort à chaque pas de l'écriture, l'un après l'autre : une transaction est entière ou n'est pas,
+/// et tous sont d'accord là-dessus.
+fn mourir_a_chaque_pas(partage: bool, reprise: Reprise) {
+    // Le billet {x} est tenu par le compte 0 ; {y} n'existe pas.
+    let creer = "CREATE (:Billet {cle: {y}, long: '{long}'}) \
+                 | MATCH (b:Billet {cle: {y}}), (c:Compte {n: 1}) CREATE (c)-[:TIENT]->(b)";
+    let detruire = "MATCH (b:Billet {cle: {x}}) DETACH DELETE b";
+    let deplacer = "MATCH (:Compte)-[t:TIENT]->(b:Billet {cle: {x}}) DELETE t \
+                    | MATCH (b:Billet {cle: {x}}), (c:Compte {n: 2}) CREATE (c)-[:TIENT]->(b)";
+    let changer = "MATCH (b:Billet {cle: {x}}) SET b.cle = {y}, b:Vu";
+    let virer = "MATCH (c:Compte {n: 3}) SET c.solde = c.solde - 7 \
+                 | MATCH (c:Compte {n: 4}) SET c.solde = c.solde + 7";
+    // Une étiquette, une clé et un type que personne n'a encore nommés.
+    let nommer = "MATCH (b:Billet {cle: {x}}) SET b:Neuf{n}, b.neuve{n} = 1 \
+                  | MATCH (b:Billet {cle: {x}}), (c:Compte {n: 5}) CREATE (c)-[:NEUF{n} {neuf{n}: 1}]->(b)";
+    let (avant, rien) = ("0,x,0,1,2,TIEN", "");
+    let ordres = [
+        ("deux", creer, "0,x,0,1,2,TIEN;1,y,0,1,2,TIEN"),
+        ("defaire", creer, avant),
+        ("deux", detruire, rien),
+        ("defaire", detruire, avant),
+        ("deux", deplacer, "2,x,0,1,2,TIEN"),
+        ("defaire", deplacer, avant),
+        ("deux", changer, "0,y,1,2,2,TIEN"),
+        ("defaire", changer, avant),
+        ("deux", virer, avant),
+        ("defaire", virer, avant),
+        ("deux", nommer, "0,x,0,2,3,NEUF"),
+        ("defaire", nommer, avant),
+        ("checkpoint", "", avant),
+    ];
+    let long = "x".repeat(300);
+    let seul = nombre("OBRAIN_TEST_ORDRE", u64::MAX);
+    for (o, (verbe, corps, apres)) in ordres.into_iter().enumerate() {
+        if seul != u64::MAX && seul != o as u64 {
+            continue;
+        }
+        let dossier = tempfile::tempdir().unwrap();
+        let (seuil, base) = depart(&dossier, nombre("OBRAIN_TEST_GRAINE", 1));
+        let ouvrir = |partage: bool| {
+            if partage {
+                Pair::ouvrir_avec(&base, seuil)
+            } else {
+                Pair::exclusif(&base, seuil)
+            }
+        };
+        let mut la = (reprise == Reprise::Vivante).then(|| {
+            let temoin = ouvrir(true);
+            (temoin, ObrainDB::open_read_only(&base).unwrap())
+        });
+        // Ce qu'on a lu après la dernière mort.
+        let mut laisse: Option<((u64, u64), String)> = None;
+        for n in 1.. {
+            let ou = format!("ordre {o} ({verbe}), pas {n}");
+            let mut pair = ouvrir(partage);
+            if let Some((cles, lu)) = laisse.take() {
+                let repris = entier(&mut |q| pair.joue(q), cles, &format!("{ou}, repris"));
+                assert_eq!(repris, lu, "{ou}, repris");
+                assert_eq!(pair.dire("index"), "d'accord", "{ou}, repris");
+            }
+            let (x, y) = (n * 2 % 150, n * 2 % 150 + 1);
+            pair.joue(&format!(
+                "MATCH (b:Billet) WHERE b.cle IN [{x}, {y}] DETACH DELETE b"
+            ));
+            pair.joue(&format!(
+                "MATCH (c:Compte {{n: 0}}) CREATE (c)-[:TIENT]->(:Billet {{cle: {x}, long: '{long}'}})"
+            ));
+            pair.dire(&format!("pas {n}"));
+            let ordre = (corps.replace("{x}", &x.to_string()))
+                .replace("{y}", &y.to_string())
+                .replace("{n}", &n.to_string())
+                .replace("{long}", &long);
+            let vit = pair.survit(format!("{verbe} {ordre}").trim());
+            if vit {
+                pair.dire("pas 0");
+                pair.finir();
+            }
+            let voulus = if vit { &[apres][..] } else { &[avant, apres] };
+            let lire = |db: &ObrainDB, qui: &str| {
+                let ou = format!("{ou}, {qui}");
+                let mut joue = |q: &str| texte(db.session().execute_cypher(q));
+                let lu = entier(&mut joue, (x, y), &ou);
+                assert_eq!(par_l_index(db), "d'accord", "{ou}");
+                assert!(voulus.contains(&lu.as_str()), "{ou} : {lu}");
+                lu
+            };
+            let mut lu = lire(&ObrainDB::open_read_only(&base).unwrap(), "lecteur neuf");
+            if let Some((temoin, fidele)) = &mut la {
+                assert_eq!(lire(fidele, "lecteur fidèle"), lu, "{ou}");
+                let vu = entier(&mut |q| temoin.joue(q), (x, y), &format!("{ou}, témoin"));
+                assert_eq!(vu, lu, "{ou}, témoin");
+                assert_eq!(temoin.dire("index"), "d'accord", "{ou}, témoin");
+                // Le mort ne tient plus rien.
+                temoin.joue("MATCH (c:Compte) SET c.solde = c.solde");
+                temoin.joue(&format!(
+                    "MATCH (b:Billet) WHERE b.cle IN [{x}, {y}] SET b.cle = b.cle"
+                ));
+                // Validée sans avoir été annoncée, sa transaction l'est par qui écrit après lui.
+                lu = lire(fidele, "lecteur fidèle, après une écriture");
+            } else if partage != (reprise == Reprise::Partagee) {
+                let mut autre = ouvrir(!partage);
+                let vu = entier(&mut |q| autre.joue(q), (x, y), &format!("{ou}, reprise"));
+                assert_eq!(vu, lu, "{ou}, reprise");
+                assert_eq!(autre.dire("index"), "d'accord", "{ou}, reprise");
+                autre.finir();
+            }
+            if vit {
+                eprintln!("{verbe} {corps} : {n} pas");
+                break;
+            }
+            laisse = Some(((x, y), lu));
+        }
+        if let Some((temoin, fidele)) = la {
+            drop(fidele);
+            temoin.finir();
+        }
+    }
+}
+
+#[test]
+fn un_exclusif_mort_a_chaque_pas_repris_par_un_exclusif() {
+    mourir_a_chaque_pas(false, Reprise::Exclusive);
+}
+
+#[test]
+fn un_exclusif_mort_a_chaque_pas_repris_par_un_partage() {
+    mourir_a_chaque_pas(false, Reprise::Partagee);
+}
+
+#[test]
+fn un_partage_mort_a_chaque_pas_repris_par_un_exclusif() {
+    mourir_a_chaque_pas(true, Reprise::Exclusive);
+}
+
+#[test]
+fn un_partage_mort_a_chaque_pas_repris_par_un_partage() {
+    mourir_a_chaque_pas(true, Reprise::Partagee);
+}
+
+#[test]
+fn un_partage_mort_a_chaque_pas_devant_un_autre() {
+    mourir_a_chaque_pas(true, Reprise::Vivante);
+}
+
+/// Copie une base que personne ne tient.
+fn copier(de: &Path, vers: &Path) {
+    let _ = std::fs::remove_dir_all(vers);
+    std::fs::create_dir(vers).unwrap();
+    for f in std::fs::read_dir(de).unwrap().map(Result::unwrap) {
+        if f.file_type().unwrap().is_file() {
+            // Les tables partagées sont surtout des trous : on ne copie pas ses zéros.
+            let octets = std::fs::read(f.path()).unwrap();
+            let pleins = octets.iter().rposition(|o| *o != 0).map_or(0, |i| i + 1);
+            let mut copie = std::fs::File::create(vers.join(f.file_name())).unwrap();
+            copie.write_all(&octets[..pleins]).unwrap();
+            copie.set_len(octets.len() as u64).unwrap();
+        }
+    }
+}
+
+/// Ce que porte une base : tout, sauf les identifiants.
+fn portee(joue: &mut dyn FnMut(&str) -> String) -> [String; 4] {
+    [
+        "MATCH (n) RETURN count(n), sum(size(labels(n))), sum(size(keys(n)))",
+        "MATCH ()-[r]->() RETURN type(r), count(r) ORDER BY type(r)",
+        "MATCH (b:Billet) OPTIONAL MATCH (c:Compte)-[r]->(b) \
+         RETURN b.cle, c.n, type(r), size(labels(b)) ORDER BY b.cle, c.n, type(r)",
+        "MATCH (c:Compte) RETURN c.n, c.solde, size(labels(c)) ORDER BY c.n",
+    ]
+    .map(joue)
+}
+
+const BILLETS: &str = "MATCH (c:Compte) CREATE (c)-[:TIENT]->(:Billet {cle: c.n, long: 'long'})";
+
+/// Un mort laisse une transaction ouverte ; qui la défait meurt aussi, à chaque pas de son
+/// ouverture et de sa fermeture.
+#[test]
+fn mourir_en_reprenant_ne_laisse_rien_a_moitie() {
+    let ouverte = [
+        "MATCH (b:Billet {cle: 1}) DETACH DELETE b",
+        "MATCH (:Compte)-[t:TIENT]->(b:Billet {cle: 2}) DELETE t",
+        "MATCH (b:Billet {cle: 2}), (c:Compte {n: 7}) CREATE (c)-[:NEUF {k: 1}]->(b)",
+        "MATCH (b:Billet {cle: 3}) SET b.cle = 30, b:Vu, b.neuve = 1",
+        "MATCH (c:Compte {n: 4}) SET c.solde = 0",
+        "MATCH (c:Compte {n: 5}) CREATE (c)-[:TIENT]->(:Billet {cle: 50, long: 'long'})",
+    ];
+    for (mort_partage, partage) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dossier = tempfile::tempdir().unwrap();
+        let (_, laissee) = depart(&dossier, nombre("OBRAIN_TEST_GRAINE", 2));
+        let mut mort = if mort_partage {
+            Pair::ouvrir(&laissee)
+        } else {
+            Pair::exclusif(&laissee, SEUIL_ORDINAIRE)
+        };
+        mort.joue(BILLETS);
+        let avant = portee(&mut |q| mort.joue(q));
+        assert_eq!(mort.dire("commencer"), "");
+        for q in ouverte {
+            let r = mort.dire(&format!("tenue {q}"));
+            assert!(!r.starts_with('!'), "{q} : {r}");
+        }
+        mort.tuer();
+        let base = dossier.path().join("copie");
+        for n in (1..).step_by(nombre("OBRAIN_TEST_UN_PAS_SUR", 7) as usize) {
+            let ou = format!("mort partagé {mort_partage}, repris partagé {partage}, pas {n}");
+            copier(&laissee, &base);
+            let mort = Pair::meurt_au_pas(partage, &base, n);
+            let lecteur = ObrainDB::open_read_only(&base).unwrap();
+            let lu = portee(&mut |q| texte(lecteur.session().execute_cypher(q)));
+            assert_eq!(lu, avant, "{ou}, lecteur");
+            drop(lecteur);
+            // L'un ou l'autre : chacun suit la moitié des morts.
+            let mut suivant = if n % 2 == 0 {
+                Pair::ouvrir(&base)
+            } else {
+                Pair::exclusif(&base, SEUIL_ORDINAIRE)
+            };
+            assert_eq!(portee(&mut |q| suivant.joue(q)), avant, "{ou}, suivant");
+            assert_eq!(suivant.dire("index"), "d'accord", "{ou}, suivant");
+            suivant.finir();
+            if !mort {
+                eprintln!("{ou} : fini");
+                break;
+            }
+        }
+    }
+}
+
+/// Un écrivain meurt en s'ouvrant ou en se fermant, à chaque pas, pendant que d'autres
+/// travaillent : ils ne s'en aperçoivent pas.
+#[test]
+fn mourir_en_s_ouvrant_ne_gene_pas_les_autres() {
+    let dossier = tempfile::tempdir().unwrap();
+    let (_, base) = depart(&dossier, nombre("OBRAIN_TEST_GRAINE", 1));
+    let mut temoin = Pair::ouvrir(&base);
+    temoin.joue(BILLETS);
+    let fidele = ObrainDB::open_read_only(&base).unwrap();
+    for n in 1.. {
+        let mort = Pair::meurt_au_pas(true, &base, n);
+        let ou = format!("pas {n}");
+        temoin.joue(&format!(
+            "MATCH (c:Compte {{n: {}}}) SET c.solde = c.solde + 1, c:Neuf{n}",
+            n % 24
+        ));
+        let voulu = portee(&mut |q| temoin.joue(q));
+        assert_eq!(temoin.dire("index"), "d'accord", "{ou}, témoin");
+        let neuf = ObrainDB::open_read_only(&base).unwrap();
+        for (db, qui) in [(&fidele, "fidèle"), (&neuf, "neuf")] {
+            let lu = portee(&mut |q| texte(db.session().execute_cypher(q)));
+            assert_eq!(lu, voulu, "{ou}, lecteur {qui}");
+        }
+        if !mort {
+            eprintln!("{ou} : fini");
+            break;
+        }
+    }
+    drop(fidele);
+    temoin.finir();
+}
+
+/// Le courant coupé : les zones n'ont rien reçu de ce que le WAL porte. Un lecteur qui s'ouvre
+/// avant tout écrivain le sert quand même, et n'écrit rien.
+#[test]
+fn un_lecteur_sert_ce_que_seul_le_wal_porte() {
+    for partage in [false, true] {
+        let dossier = tempfile::tempdir().unwrap();
+        let (_, base) = depart(&dossier, 2);
+        let avant = dossier.path().join("avant");
+        copier(&base, &avant);
+        let mut pair = if partage {
+            Pair::ouvrir(&base)
+        } else {
+            Pair::exclusif(&base, SEUIL_ORDINAIRE)
+        };
+        for q in [
+            BILLETS,
+            "MATCH (b:Billet {cle: 1}) DETACH DELETE b",
+            "MATCH (b:Billet {cle: 3}) SET b.cle = 30, b:Vu, b.neuve = 1",
+            "MATCH (c:Compte {n: 4}), (b:Billet {cle: 6}) CREATE (c)-[:NEUF]->(b)",
+        ] {
+            pair.joue(q);
+        }
+        let voulu = portee(&mut |q| pair.joue(q));
+        pair.tuer();
+        for registre in [true, false] {
+            let coupee = dossier.path().join("coupee");
+            copier(&avant, &coupee);
+            for f in ["substrate.wal", "substrate.wal.lsn", "substrate.wal.reg"] {
+                if base.join(f).exists() && (registre || f != "substrate.wal.reg") {
+                    std::fs::copy(base.join(f), coupee.join(f)).unwrap();
+                }
+            }
+            let ou = format!("partagé {partage}, registre {registre}");
+            let lecteur = ObrainDB::open_read_only(&coupee).unwrap();
+            for fois in 0..2 {
+                let lu = portee(&mut |q| texte(lecteur.session().execute_cypher(q)));
+                assert_eq!(lu, voulu, "{ou}, lecture {fois}");
+            }
+            drop(lecteur);
+            let db = ObrainDB::open(&coupee).unwrap();
+            let repris = portee(&mut |q| texte(db.session().execute_cypher(q)));
+            assert_eq!(repris, voulu, "{ou}, repris");
             db.close().unwrap();
         }
     }

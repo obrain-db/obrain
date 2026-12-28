@@ -57,6 +57,27 @@ pub fn point_tx(point: PointTx) {
     }
 }
 
+/// 0 = désarmé ; sinon le nombre de pas que le processus fait encore.
+static PAS_RESTANTS: AtomicU64 = AtomicU64::new(0);
+
+/// Arme l'arrêt (`abort`, état d'un SIGKILL) au `rang`-ième [`pas`], à partir de 1.
+#[doc(hidden)]
+pub fn armer_arret_au_pas(rang: u64) {
+    PAS_RESTANTS.store(rang, Ordering::SeqCst);
+}
+
+/// Un pas de l'écriture sur disque : le substrat l'appelle avant de toucher une zone, et de part
+/// et d'autre de ce qu'il ajoute au WAL ou publie. Mourir à chacun, l'un après l'autre, éprouve
+/// tous les ordres d'écriture sans avoir à les nommer.
+#[doc(hidden)]
+#[inline]
+pub fn pas() {
+    if PAS_RESTANTS.load(Ordering::Relaxed) != 0 && PAS_RESTANTS.fetch_sub(1, Ordering::SeqCst) == 1
+    {
+        std::process::abort();
+    }
+}
+
 /// À appeler après le `rang`-ième temps d'une création de nœud avec
 /// propriétés (0 = nœud créé, aucune propriété).
 #[doc(hidden)]

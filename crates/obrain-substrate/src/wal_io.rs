@@ -3383,7 +3383,9 @@ impl WalWriter {
             }
 
             // ── UN SEUL write, ET SON COMPTE RÉEL ────────────────────────────
+            obrain_common::utils::panne::pas();
             let ecrits = guard.ecrire_atomique(buf)?;
+            obrain_common::utils::panne::pas();
             if ecrits == 0 {
                 // ── 0 OCTET = PROPRE : le disque a refusé la frame ENTIÈRE ───
                 // Rien n'a été posé, rien n'est déchiré : la queue est intacte
@@ -3744,6 +3746,16 @@ impl WalWriter {
         Ok(tour)
     }
 
+    /// Publie les trames qu'un mort a écrites sans les annoncer. Sans cela, elles
+    /// attendraient la prochaine trame de quelqu'un.
+    pub(crate) fn publier_ce_qu_un_mort_a_laisse(&self) -> SubstrateResult<()> {
+        let mut guard = self.inner.lock();
+        if let Some(reg) = self.registre_existant() {
+            self.prendre_le_tour(&mut guard, reg)?;
+        }
+        Ok(())
+    }
+
     /// Le précédent n'a pas fini : son tour lui a été repris, ou il a annoncé une plage qu'il
     /// n'a pas publiée.
     fn laisse_par_un_mort(reg: &RegistreAppend, tour: &Tour<'_>) -> bool {
@@ -3996,7 +4008,9 @@ impl WalWriter {
             if ECHEC_RACCOURCISSEMENT.with(|f| f.replace(false)) {
                 return Err(std::io::Error::other("raccourcissement refusé (sonde E5)").into());
             }
+            obrain_common::utils::panne::pas();
             guard.tronquer()?;
+            obrain_common::utils::panne::pas();
             Ok(())
         })();
         if let Err(e) = jeter {
