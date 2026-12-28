@@ -174,7 +174,6 @@ fn executer(ops: &[Op]) {
     }
     exiger_egalite(&s, "fin de séquence");
     let d = s.diagnostic_index_labels();
-    assert!(d.actif, "écrivain exclusif : l'index doit servir");
     // Anti-vacuité : dès qu'un porteur existe, c'est l'index qui a répondu.
     if LABELS
         .iter()
@@ -341,10 +340,6 @@ fn enfant_ecrivain_partage() {
     };
     let drapeaux = PathBuf::from(std::env::var("IL_DRAPEAUX").unwrap());
     let s = SubstrateStore::open_shared_write(&base).expect("écriture partagée");
-    assert!(
-        !s.diagnostic_index_labels().actif,
-        "écriture partagée : index inactif"
-    );
     let ids = s.nodes_by_label("A");
     for tour in 0..TOURS_LECTEUR {
         for id in ids.iter().skip(tour * 25).take(25) {
@@ -353,6 +348,7 @@ fn enfant_ecrivain_partage() {
         for _ in 0..10 {
             s.create_node(&["C"]);
         }
+        exiger_egalite(&s, "écriture partagée");
         s.fsync_wal().expect("fsync");
         annoncer(&format!(
             "TOUR{tour} {} {}",
@@ -385,7 +381,6 @@ fn lecteur_read_only_pendant_qu_un_ecrivain_ajoute_des_labels() {
     // lui (pages partagées du cache), son résultat doit rester celui de son
     // propre balayage.
     let vieux = SubstrateStore::open_read_only(&base).expect("lecteur");
-    assert!(!vieux.diagnostic_index_labels().actif);
     for tour in 0..TOURS_LECTEUR {
         let vue = e.attendre_ligne(&format!("TOUR{tour} "));
         exiger_egalite(&vieux, &format!("lecteur ancien, tour {tour}"));

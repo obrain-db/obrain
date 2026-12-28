@@ -2641,6 +2641,9 @@ pub struct SubstrateFile {
     /// uniquement (`open_read_only`). `Some` = aucune écriture n'atteint le
     /// disque par cette poignée : toutes les zones passent par [`ZonePrivee`].
     prive: Option<std::sync::Arc<RegistrePrive>>,
+    /// Les colonnes de degrés d'un écrivain PARTAGÉ, privées aussi. Voir
+    /// [`Self::open_zone_de_degres`].
+    degres_prives: Option<std::sync::Arc<RegistrePrive>>,
     /// (RFC zorder-superposition, chantier 3) Époque des MUTATIONS de
     /// features (centrality_cached, arêtes/degrés, communautés, tombstones).
     /// Incrémentée par les écritures writer (write_node/write_edge/
@@ -2802,6 +2805,7 @@ impl SubstrateFile {
             _ecrivain: None,
             ram: None,
             prive: Some(std::sync::Arc::new(RegistrePrive::default())),
+            degres_prives: None,
             feature_epoch: std::sync::atomic::AtomicU64::new(0),
         };
         let header = sf.meta_header();
@@ -2983,6 +2987,7 @@ impl SubstrateFile {
             partage: false,
             ram: Some(dir),
             prive: None,
+            degres_prives: None,
             feature_epoch: std::sync::atomic::AtomicU64::new(0),
         };
         sf.validate_header()?;
@@ -3083,6 +3088,7 @@ impl SubstrateFile {
             _ecrivain: Some(ecrivain),
             ram: None,
             prive: None,
+            degres_prives: (!exclusif).then(std::sync::Arc::default),
             feature_epoch: std::sync::atomic::AtomicU64::new(0),
         };
         // (jalon 0 — RFC principal-natif-v2 §3) MIGRATION A L'OUVERTURE.
@@ -3452,6 +3458,18 @@ impl SubstrateFile {
             return Ok(ZoneFile::open_privee(reg.zone(&self.path, filename)?));
         }
         ZoneFile::open_or_create(&self.path.join(filename))
+    }
+
+    /// La zone d'une colonne de degrés.
+    ///
+    /// Un écrivain partagé la lit et la refait dans sa seule mémoire : le fichier n'est qu'à
+    /// l'écrivain exclusif. Plusieurs processus qui y comptent, dont un peut mourir entre une
+    /// relation et son compte, ne laissent rien de juste.
+    pub(crate) fn open_zone_de_degres(&self, filename: &str) -> SubstrateResult<ZoneFile> {
+        match &self.degres_prives {
+            Some(reg) => Ok(ZoneFile::open_privee(reg.zone(&self.path, filename)?)),
+            None => self.open_named_zone(filename),
+        }
     }
 
     /// Ouvre une zone en LECTURE SEULE (le bridge RO partagé lit les zones

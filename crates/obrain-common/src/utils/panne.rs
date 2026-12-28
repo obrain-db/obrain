@@ -33,6 +33,10 @@ pub enum PointTx {
     NoeudEcrit = 1,
     /// `create_edge_versioned`, après l'écriture de l'arête.
     AreteEcrite = 2,
+    /// Une suppression : l'arête a quitté ses chaînes, elle n'a pas encore sa pierre tombale.
+    AreteDechainee = 3,
+    /// Une suppression annulée : l'arête est revenue, rien ne mène encore à elle.
+    AreteRevenue = 4,
 }
 
 /// 0 = désarmé ; sinon le `PointTx` où le processus s'arrête.

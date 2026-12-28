@@ -386,13 +386,11 @@ impl TypedDegreeRegistry {
         Ok(())
     }
 
-    /// (2026-09-05) Sommes out/in de la colonne du type (slots 1..n_slots,
-    /// sentinelle 0 exclue). `None` si aucune colonne n'est matérialisée
-    /// pour ce type. Oracle côté colonne de la vérification de péremption.
-    pub(crate) fn out_in_sums(&self, edge_type_id: u16) -> Option<(u64, u64)> {
-        let tc = self.columns.get(&edge_type_id)?;
-        let rl = tc.col.read();
-        Some(rl.sum_out_in())
+    /// La colonne du type compte-t-elle `relations` ? Une colonne absente en compte 0.
+    pub(crate) fn compte_ces_relations(&self, edge_type_id: u16, relations: u64) -> bool {
+        (self.columns.get(&edge_type_id)).map_or(relations == 0, |tc| {
+            tc.col.read().compte_ces_relations(relations)
+        })
     }
 
     /// Increment in-degree for `(edge_type_id, dst_slot)`. Same as
@@ -644,6 +642,28 @@ impl TypedDegreeRegistry {
         }
         Ok(())
     }
+}
+
+/// Retire du disque toutes les colonnes de degrés, celle de tous les types confondus aussi. Rend
+/// combien. Qui en projette une la garde.
+pub(crate) fn retirer_les_colonnes(dossier: &std::path::Path) -> std::io::Result<usize> {
+    let mut retirees = 0;
+    for entree in std::fs::read_dir(dossier)? {
+        let entree = entree?;
+        let nom = entree.file_name();
+        let de_degres = (nom.to_str())
+            .is_some_and(|n| n.starts_with("substrate.degrees.node.") && n.ends_with(".u32"));
+        if !de_degres {
+            continue;
+        }
+        match std::fs::remove_file(entree.path()) {
+            Ok(()) => retirees += 1,
+            // Un autre écrivain partagé les retire aussi.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(retirees)
 }
 
 /// Chantier SlotRemappable — enrôlement du registre de degrés typés dans

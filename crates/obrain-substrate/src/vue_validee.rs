@@ -843,7 +843,7 @@ impl GraphStore for Lente<'_> {
 
     fn nodes_by_label(&self, label: &str) -> Vec<NodeId> {
         self.balayer(
-            |b| b.nodes_by_label(label),
+            |b| b.porteurs(label, usize::MAX),
             |e| (e.index.reetiquetes(label).chain(e.index.supprimes(label))).collect(),
             |e, id| self.porte(e, id, label),
         )

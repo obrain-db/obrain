@@ -853,7 +853,12 @@ impl SuiviLecteur {
         self.borne_aretes.load(Ordering::Acquire)
     }
 
-    /// Les colonnes de degrés peuvent-elles répondre pour ce lecteur ?
+    /// Les degrés se comptent en parcourant, jusqu'à la fermeture.
+    pub(crate) fn douter_des_degres(&self) {
+        self.degres_incertains.store(true, Ordering::Release);
+    }
+
+    /// Les colonnes de degrés sont-elles hors d'usage pour ce lecteur ?
     pub(crate) fn degres_incertains(&self) -> bool {
         self.synchroniser();
         self.degres_incertains.load(Ordering::Acquire)

@@ -3180,6 +3180,8 @@ pub struct SubstrateStore {
     degres_types_verifies: DashMap<u16, bool>,
     /// Un seul fil vérifie et refait à la fois.
     verification_des_degres_types: Mutex<()>,
+    /// Écriture partagée : ce processus a déjà retiré du disque les colonnes de degrés.
+    degres_retires: std::sync::atomic::AtomicBool,
     /// (2026-09-12) Même économie pour la colonne GÉNÉRIQUE (T5, celle que lit
     /// `out_degree`) : la vérification de cohérence n'a lieu qu'une fois par
     /// store et par processus.
@@ -8514,70 +8516,33 @@ impl SubstrateStore {
     /// Miroir exact de `delete_edge` — et il y a bien plus a defaire que pour
     /// un noeud : six familles de compteurs et DEUX chaines d'adjacence.
     fn ressuscite_arete(&self, id: EdgeId, props: Option<PropertyMap>) {
-        if self.is_live_edge_on_disk(id) {
-            return;
-        }
+        // Bâties AVANT que la relation revienne : bâties après, elles la donneraient pour
+        // départ de sa propre chaîne.
+        self.incoming_heads();
         let Some(rec) = self.writer.read_edge(id.0).ok().flatten() else {
             return;
         };
+        if rec.src == 0 {
+            return;
+        }
+        if rec.flags & edge_flags::TOMBSTONED == 0 {
+            // Elle n'est pas morte, mais qui la supprimait a pu mourir entre ses chaînes et
+            // sa pierre tombale ; ou qui la rétablissait, entre l'enregistrement et la tête.
+            self.remettre_en_chaine(id, false);
+            return;
+        }
         let edge_type_id = rec.edge_type;
         let src_slot = rec.src;
         let dst_slot = rec.dst;
         self.deces_aretes.remove(&id);
-        if self.writer.revive_edge(id.0).is_err() {
-            tracing::error!(arete = id.0, "resurrection de l'arete impossible");
-            return;
-        }
-        self.hook_part_of_ajout(rec.dst, rec.edge_type, id.0);
+        self.preparer_les_degres(edge_type_id);
         // RECHAINAGE. Sans lui l'arete serait vivante et introuvable : aucune
         // traversee ne passe par les slots, toutes suivent les chaines.
         // Elle repart en TETE, pas a sa position d'origine — l'ordre d'une
         // chaine d'adjacence n'est pas une donnee observable, seule
         // l'appartenance l'est.
-        self.splice_edge_at_head(
-            id,
-            NodeId(u64::from(src_slot)),
-            NodeId(u64::from(dst_slot)),
-            edge_type_id,
-            None,
-        );
-
-        // (2026-08-19) LA TÊTE DE CHAÎNE v2 ÉTAIT PERDUE À LA RÉSURRECTION.
-        //
-        // Côté NŒUDS, `delete_node_versioned` s'était révélé SAIN (9a73af00) :
-        // le tombstone ne fait que lever un drapeau, `first_prop_off` survit,
-        // et la résurrection retrouve les propriétés d'elle-même. Côté
-        // ARÊTES la conclusion NE SE TRANSPOSE PAS, et le test l'a montré :
-        // l'arête ressuscitée rendait `{}`.
-        //
-        // Cause : `splice_edge_at_head` ne rechaîne pas, il FABRIQUE un
-        // `EdgeRecord` neuf (`first_prop_off: U48::ZERO`) et l'écrit sur le
-        // slot. La chaîne de pages v2 survivait bien au tombstone — c'est le
-        // POINTEUR vers elle que le rechaînage écrasait, laissant les pages
-        // orphelines. Sur une base v2 la capture DashMap de
-        // `delete_edge_versioned` est vide, donc plus rien ne rattrapait la
-        // perte : annuler la suppression d'une arête rendait une arête nue.
-        //
-        // On rend donc la tête lue AVANT la résurrection. L'écriture est
-        // séparée de `splice_edge_at_head`, qui a déjà relâché `splice_lock`
-        // — aucun verrou tenu en travers d'un autre.
-        //
-        // RÉSERVE, constatée et NON traitée ici : le même `EdgeRecord` neuf
-        // remet aussi à zéro `weight_u16`, `ricci_u8` et `engram_tag`. Ce
-        // sont des champs de record, pas des propriétés ; hors du périmètre
-        // de ce correctif, mais la perte est réelle.
-        if rec.first_prop_off.to_u64() != 0
-            && let Err(e) = self
-                .writer
-                .update_edge_first_prop_off(id.0 as u32, rec.first_prop_off)
-        {
-            tracing::error!(
-                arete = id.0,
-                erreur = %e,
-                "tête de chaîne de propriétés v2 non restaurée à la résurrection"
-            );
-        }
-
+        self.remettre_en_chaine(id, true);
+        self.hook_part_of_ajout(rec.dst, rec.edge_type, id.0);
         if let Some(props) = props {
             self.edge_properties.insert(id, props);
             self.noter_props_modifiees();
@@ -8598,10 +8563,7 @@ impl SubstrateStore {
 
         self.total_live_edges.fetch_add(1, Ordering::Relaxed);
         self.incr_edge_type_count(edge_type_id, 1);
-        self.incr_out_degree(src_slot, 1);
-        self.incr_in_degree(dst_slot, 1);
-        self.incr_typed_out_degree(edge_type_id, src_slot, 1);
-        self.incr_typed_in_degree(edge_type_id, dst_slot, 1);
+        self.compter_les_degres(edge_type_id, src_slot, dst_slot, 1);
         self.incr_edge_type_source_label(edge_type_id, de_source, 1);
         self.incr_edge_type_target_label(edge_type_id, de_cible, 1);
     }
@@ -12288,6 +12250,7 @@ impl SubstrateStore {
             typed_degrees_cell: OnceLock::new(),
             degres_types_verifies: DashMap::new(),
             verification_des_degres_types: Mutex::default(),
+            degres_retires: std::sync::atomic::AtomicBool::new(false),
             sante_des_degres: SanteDesDegres::default(),
             props_decode_echecs: std::sync::atomic::AtomicU64::new(0),
             read_only: std::sync::atomic::AtomicBool::new(lecture_seule),
@@ -12852,8 +12815,9 @@ impl SubstrateStore {
         // une colonne au CRC périmé se reconstruirait en mémoire à CHAQUE
         // ouverture — l'écrivain, lui, la répare une fois sur disque. Mesuré à
         // 5 M nœuds : 70 ms d'ouverture contre 40. L'initialisation est donc
-        // laissée au premier degré lu, une fois par session.
-        if !lecture_seule {
+        // laissée au premier degré lu, une fois par session. Un écrivain partagé, lui, ne
+        // compte pas ce qu'il écrit (`preparer_les_degres`).
+        if !lecture_seule && !ecriture_partagee {
             let _ = store.degrees();
         }
         drop(degrees_span);
@@ -12931,7 +12895,7 @@ impl SubstrateStore {
                 remap_registry.register(Arc::new(NodeDegreesRemap {
                     column: Arc::clone(degrees),
                 }));
-            } else {
+            } else if !ecriture_partagee {
                 tracing::warn!(
                     "slot_remap: colonne de degrés non initialisée à l'open — \
                      non enrôlée (le rejeu fichier reste couvert)"
@@ -13525,6 +13489,13 @@ impl SubstrateStore {
         store.annuler_proprietes_en_vol();
         if let Some(pairs) = &store.pairs {
             store.suivre_les_pairs();
+            // Une relation d'une transaction ouverte est dans la zone, pas encore validée.
+            if pairs.une_ouverte() {
+                pairs.douter_des_degres();
+                if let Some(suivi) = store.writer.suivi() {
+                    suivi.douter_des_degres();
+                }
+            }
             if seul_jusqu_a.is_some() && seul_jusqu_a == store.writer.wal().publie() {
                 pairs.comptes_faits();
             }
@@ -14951,14 +14922,14 @@ impl SubstrateStore {
         // if the lazy column has been materialised this session; a
         // read-only query path that never created/deleted edges leaves
         // it untouched.
-        if let Some(degrees) = self.degrees_cell.get() {
+        if let Some(degrees) = self.degrees_cell.get().filter(|_| !self.ecriture_partagee) {
             let mut col = degrees.write();
             col.persist_header_crc();
             col.msync()?;
         }
         // T17h T8: flush the per-edge-type degree columns. Same laziness
         // contract as T5 — only the materialised columns are touched.
-        if let Some(typed) = self.typed_degrees_cell.get() {
+        if let Some(typed) = (self.typed_degrees_cell.get()).filter(|_| !self.ecriture_partagee) {
             typed.flush()?;
         }
         // ── MODE MÉMOIRE : CE FLUSH ÉCHOUE, ET C'EST DOCUMENTÉ ────────────
@@ -24584,10 +24555,15 @@ impl SubstrateStore {
             // là-bas — donc l'écriture (`delete_node_edges`) continue de voir
             // « complet ou vide, jamais à moitié ».
             let mut un_cycle = false;
+            // Une chaîne peut rejoindre une déjà lue : la suite est la même.
+            let mut vus: FxHashSet<u64> = FxHashSet::default();
             for depart in &departs {
                 let mut cur = *depart;
                 let mut repere = Repere::au_depart(cur);
                 while cur.0 != 0 {
+                    if departs.len() > 1 && !vus.insert(cur.0) {
+                        break;
+                    }
                     let Some(rec) = lire(cur.0) else {
                         break;
                     };
@@ -24607,8 +24583,7 @@ impl SubstrateStore {
                     }
                 }
             }
-            // Une chaîne peut rejoindre une déjà lue.
-            if un_cycle || departs.len() > 1 {
+            if un_cycle {
                 sans_les_revus(&mut chaine);
             }
         });
@@ -24736,6 +24711,61 @@ impl SubstrateStore {
         self.incoming_heads().poser(dst, edge_id);
 
         edge
+    }
+
+    /// Une relation reprend sa place dans les chaînes de ses deux bouts, si elle n'y est
+    /// plus. `morte` : elle porte une pierre tombale, qui part du même geste. Elle est alors
+    /// hors de sa chaîne sortante : on l'en retire avant de la marquer.
+    ///
+    /// Du côté entrant, une seule chaîne mène à toutes les autres : elle passe devant. Sinon elle
+    /// garde sa suivante : un autre processus peut la tenir pour départ, et n'atteindre que par
+    /// elle ce qui la suit.
+    fn remettre_en_chaine(&self, id: EdgeId, morte: bool) {
+        let _chaines = self.seul_sur_les_chaines();
+        let Some(rec) = self.writer.read_edge(id.0).ok().flatten() else {
+            return;
+        };
+        let dst = NodeId(u64::from(rec.dst));
+        if !morte && hors_chaine_possible(&rec, self.type_synapse()) {
+            return;
+        }
+        let absente = morte || !self.est_chainee_depuis_sa_source(id, &rec);
+        let tetes = self.incoming_heads();
+        let departs = tetes.toutes(dst);
+        let mut entrante = departs.contains(&id);
+        if !morte && !entrante {
+            self.walk_incoming_chain(dst, |_, e| entrante |= e == id);
+        }
+        if !absente && entrante {
+            return;
+        }
+        let mut edge = rec;
+        edge.flags &= !edge_flags::TOMBSTONED;
+        if absente {
+            edge.next_from = (self.writer.read_node(rec.src).ok().flatten())
+                .map_or(U48::ZERO, |n| n.first_edge_off);
+        }
+        if !entrante && let &[seule] = departs.as_slice() {
+            edge.next_to = Self::edge_slot_to_offset(seule);
+        }
+        // L'enregistrement d'abord, les têtes ensuite : qui l'atteint la trouve entière. Il
+        // garde son poids, sa courbure et la tête de ses propriétés, au rejeu aussi. Un lecteur
+        // en lecture seule la reprend à la trame `EdgeInsert`.
+        let ecrite = if morte {
+            (self.writer.revive_edge(id.0)).and_then(|()| self.writer.write_edge(id.0, edge))
+        } else {
+            self.writer.poser_liens(id.0, &edge)
+        };
+        ecrite.expect("remettre_en_chaine : WAL ou zone");
+        obrain_common::utils::panne::point_tx(obrain_common::utils::panne::PointTx::AreteRevenue);
+        if absente {
+            let tete = Self::edge_slot_to_offset(id);
+            (self.writer.poser_tete_sortante(rec.src, tete))
+                .expect("remettre_en_chaine : tête sortante");
+        }
+        if !entrante {
+            tetes.prendre(dst, id, Self::offset_to_edge_id(edge.next_to));
+        }
     }
 
     /// Unlink `edge_id` from the outgoing chain of `src` and the incoming
@@ -26070,9 +26100,9 @@ impl SubstrateStore {
         n
     }
 
-    /// Les colonnes de degrés, qu'un écrivain partagé vivant met à jour en place,
-    /// comptent ses arêtes non validées. Un lecteur qui en a vu passer compte donc
-    /// en parcourant l'adjacence (obrain#599).
+    /// Un écrivain partagé ne compte pas ses relations dans les colonnes de degrés : dès qu'il
+    /// en a écrit une, ou qu'il a vu passer celle d'un autre, comme un lecteur, les degrés se
+    /// comptent en parcourant l'adjacence (obrain#599).
     fn degres_incertains(&self) -> bool {
         self.writer.suivi().is_some_and(|s| s.degres_incertains())
             || (self.pairs.as_ref())
@@ -26574,6 +26604,29 @@ impl SubstrateStore {
         };
         let hw = self.next_node_id.load(Ordering::Acquire);
         self.balayer_label(&filtre, hw, self.portee_tenant(), usize::MAX)
+    }
+
+    /// Les nœuds qui portent cette étiquette, dans l'ordre, `max` au plus. À jour des autres
+    /// processus au dernier [`Self::suivre_les_pairs`] : ne les suit pas, pour qui tient le
+    /// registre des attentes.
+    pub(crate) fn porteurs(&self, label: &str, max: usize) -> Vec<NodeId> {
+        if max == 0 {
+            return Vec::new();
+        }
+        let Some((id, filtre)) = self.filtre_d_etiquette(label) else {
+            return Vec::new();
+        };
+
+        // (obrain#120 pt 5) INDEX DE LABELS : O(porteurs) au lieu de O(slots).
+        // Même prédicat, même borne, même ordre, même plafond que le balayage
+        // (`balayer_label`) — l'index ne fait que désigner les slots à relire (voir
+        // `crate::index_labels`). `None` : construction impossible, et l'on balaie.
+        let hw = self.next_node_id.load(Ordering::Acquire);
+        let portee = self.portee_tenant();
+        if let Some(slots) = (self.writer).noeuds_par_label_indexes(id, &filtre, hw, portee, max) {
+            return slots.into_iter().map(|s| NodeId(u64::from(s))).collect();
+        }
+        self.balayer_label(&filtre, hw, portee, max)
     }
 
     /// Diagnostic de l'index de labels (actif, construit, constructions…).
@@ -28056,7 +28109,7 @@ impl GraphStore for SubstrateStore {
         // sentinelle y compterait encore (les sidecars sont entretenus a
         // l'ecriture, une sentinelle n'est jamais ecrite par un writer) ;
         // divergence theorique documentee, aucun store reel ne la porte.
-        if self.portee_tenant().is_some() || self.degres_incertains() {
+        if self.portee_tenant().is_some() {
             let type_id = match edge_type {
                 Some(name) => match self.edge_types.read().id_for(name) {
                     Some(t) => Some(t),
@@ -28077,7 +28130,7 @@ impl GraphStore for SubstrateStore {
             return 0;
         }
         // (jalon 3) Meme arbitrage que `out_degree_by_type`.
-        if self.portee_tenant().is_some() || self.degres_incertains() {
+        if self.portee_tenant().is_some() {
             let type_id = match edge_type {
                 Some(name) => match self.edge_types.read().id_for(name) {
                     Some(t) => Some(t),
@@ -28275,24 +28328,8 @@ impl GraphStore for SubstrateStore {
     /// Before this : `LIMIT 5` still scanned all 1.35M slots → 3-4s.
     /// After this  : the scan breaks after 5 matches → microseconds.
     fn nodes_by_label_capped(&self, label: &str, max: usize) -> Vec<NodeId> {
-        if max == 0 {
-            return Vec::new();
-        }
-        let Some((id, filtre)) = self.filtre_d_etiquette(label) else {
-            return Vec::new();
-        };
-
-        // (obrain#120 pt 5) INDEX DE LABELS : O(porteurs) au lieu de O(slots).
-        // Même prédicat, même borne, même ordre, même plafond que le balayage
-        // (`balayer_label`) — l'index ne fait que désigner les slots à relire (voir
-        // `crate::index_labels`). `None` : index inactif (lecture seule,
-        // écriture partagée) ou indisponible, et l'on balaie.
-        let hw = self.next_node_id.load(Ordering::Acquire);
-        let portee = self.portee_tenant();
-        if let Some(slots) = (self.writer).noeuds_par_label_indexes(id, &filtre, hw, portee, max) {
-            return slots.into_iter().map(|s| NodeId(u64::from(s))).collect();
-        }
-        self.balayer_label(&filtre, hw, portee, max)
+        self.suivre_les_pairs();
+        self.porteurs(label, max)
     }
 
     fn node_count(&self) -> usize {
@@ -30909,17 +30946,22 @@ impl SubstrateStore {
     }
 
     /// T17h T5 — query out-degree for a node. O(1) atomic load (après la
-    /// vérification unique de cohérence).
+    /// vérification unique de cohérence), sauf quand d'autres processus écrivent.
     pub fn out_degree(&self, node: NodeId) -> u32 {
+        if self.degres_incertains() {
+            return self.degre_filtre_par_portee(node, Direction::Outgoing, None) as u32;
+        }
         if !self.colonne_des_degres_juste() {
             return self.degres_sans_la_colonne(node).0;
         }
         self.degrees().read().out_degree(node.0 as u32)
     }
 
-    /// T17h T5 — query in-degree for a node. O(1) atomic load (après la
-    /// vérification unique de cohérence).
+    /// T17h T5 — query in-degree for a node, as [`Self::out_degree`].
     pub fn in_degree(&self, node: NodeId) -> u32 {
+        if self.degres_incertains() {
+            return self.degre_filtre_par_portee(node, Direction::Incoming, None) as u32;
+        }
         if !self.colonne_des_degres_juste() {
             return self.degres_sans_la_colonne(node).1;
         }
@@ -30953,12 +30995,61 @@ impl SubstrateStore {
         registry
     }
 
+    /// À appeler avant d'écrire, de supprimer ou de rétablir une relation de ce type.
+    ///
+    /// Un écrivain exclusif tient les colonnes de degrés. Un écrivain partagé y renonce, pour
+    /// lui et pour tous : il en retire les fichiers, que le prochain écrivain exclusif refait
+    /// en parcourant les relations. Les siennes ne sont qu'en mémoire
+    /// ([`SubstrateFile::open_zone_de_degres`]).
+    fn preparer_les_degres(&self, type_id: u16) {
+        if !self.ecriture_partagee {
+            self.typed_degrees_de(type_id);
+        } else if !self.degres_retires.load(Ordering::Acquire) {
+            self.retirer_les_degres();
+        }
+    }
+
+    #[cold]
+    fn retirer_les_degres(&self) {
+        let _seul = self.verification_des_degres_types.lock();
+        if let Some(pairs) = &self.pairs {
+            pairs.douter_des_degres();
+        }
+        let dossier = self.substrate.lock().path().to_path_buf();
+        let retires = match crate::typed_degree::retirer_les_colonnes(&dossier) {
+            Ok(retires) => retires,
+            Err(e) => {
+                // La relation suivante réessaiera.
+                tracing::error!(erreur = %e, "colonnes de degrés non retirées");
+                return;
+            }
+        };
+        if retires > 0 {
+            // Avant la relation : une coupure ne doit pas les ramener.
+            crate::slot_remap::fsync_repertoire(
+                &dossier.join(crate::degree_column::DEGREE_COLUMN_FILENAME),
+            );
+        }
+        self.degres_retires.store(true, Ordering::Release);
+    }
+
+    /// Une relation de ce type de plus (`delta` = 1) ou de moins (-1) entre ces deux nœuds.
+    fn compter_les_degres(&self, type_id: u16, src: u32, dst: u32, delta: i32) {
+        if self.ecriture_partagee {
+            return;
+        }
+        self.incr_out_degree(src, delta);
+        self.incr_in_degree(dst, delta);
+        self.incr_typed_out_degree(type_id, src, delta);
+        self.incr_typed_in_degree(type_id, dst, delta);
+    }
+
     /// Le registre, la colonne de ce type ouverte et vérifiée. À appeler AVANT d'écrire ou de
     /// supprimer une relation de ce type : la vérification compte celles de la zone, et celle
     /// qu'on écrit s'y ajouterait deux fois.
     ///
-    /// Une colonne en dessous des relations réelles ferait sauter tous les nœuds au pré-filtre,
-    /// donc rendre zéro ligne en silence. Une colonne périmée en annonce d'autres : toutes sont
+    /// Une colonne fausse ferait sauter des nœuds au pré-filtre, donc perdre des lignes en
+    /// silence. Une colonne périmée en annonce d'autres : toutes sont
     /// alors vérifiées, et refaites en un seul parcours des relations. En lecture seule aussi :
     /// les colonnes y sont privées, rien ne s'écrit.
     fn typed_degrees_de(&self, type_id: u16) -> &Arc<crate::typed_degree::TypedDegreeRegistry> {
@@ -31019,7 +31110,7 @@ impl SubstrateStore {
         })
     }
 
-    /// Les sommes de la colonne couvrent-elles les relations vivantes du type ?
+    /// La colonne compte-t-elle les relations vivantes du type ?
     fn degres_du_type_justes(
         &self,
         registre: &crate::typed_degree::TypedDegreeRegistry,
@@ -31031,8 +31122,7 @@ impl SubstrateStore {
         }
         let vivantes =
             (self.edge_type_live_counts.get(&type_id)).map_or(0, |n| n.load(Ordering::Relaxed));
-        let (sortants, entrants) = registre.out_in_sums(type_id).unwrap_or((0, 0));
-        sortants >= vivantes && entrants >= vivantes
+        registre.compte_ces_relations(type_id, vivantes)
     }
 
     /// (2026-09-05) Auto-guérison en place des colonnes périmées : remise à
@@ -31240,6 +31330,9 @@ impl SubstrateStore {
             return 0;
         };
         drop(reg);
+        if self.degres_incertains() {
+            return self.degre_filtre_par_portee(node, Direction::Outgoing, Some(id)) as u32;
+        }
         self.typed_degrees_de(id).out_degree(id, node.0 as u32)
     }
 
@@ -31250,6 +31343,9 @@ impl SubstrateStore {
             return 0;
         };
         drop(reg);
+        if self.degres_incertains() {
+            return self.degre_filtre_par_portee(node, Direction::Incoming, Some(id)) as u32;
+        }
         self.typed_degrees_de(id).in_degree(id, node.0 as u32)
     }
 
@@ -33037,10 +33133,11 @@ impl GraphStoreMut for SubstrateStore {
         // still-live edge and accounts for it. Our explicit
         // `incr_typed_*_degree(-1)` below then decrements it once,
         // leaving the correct final state.
-        let _ = self.typed_degrees_de(edge_type_id);
+        self.preparer_les_degres(edge_type_id);
         // Splice the edge out of both chains before tombstoning the slot
         // — future walks must never encounter the dead edge.
         self.unlink_edge_from_chains(id, &rec);
+        obrain_common::utils::panne::point_tx(obrain_common::utils::panne::PointTx::AreteDechainee);
         self.writer
             .tombstone_edge(id.0)
             .expect("tombstone_edge failed");
@@ -33051,12 +33148,8 @@ impl GraphStoreMut for SubstrateStore {
         // T17h T1: live counter decrements.
         self.total_live_edges.fetch_sub(1, Ordering::Relaxed);
         self.incr_edge_type_count(edge_type_id, -1);
-        // T17h T5: degree column decrements.
-        self.incr_out_degree(src_slot, -1);
-        self.incr_in_degree(dst_slot, -1);
-        // T17h T8: per-edge-type degree column decrements.
-        self.incr_typed_out_degree(edge_type_id, src_slot, -1);
-        self.incr_typed_in_degree(edge_type_id, dst_slot, -1);
+        // T17h T5, T8: degree columns, total and per edge type.
+        self.compter_les_degres(edge_type_id, src_slot, dst_slot, -1);
         // T17i T2: per-edge-type × target/source label histogram decrements.
         // Endpoints must be read BEFORE any cleanup that might tombstone
         // them ; if a caller deletes the edge AFTER deleting its nodes,
@@ -51503,7 +51596,7 @@ impl SubstrateStore {
         // iterates the pre-edge state and doesn't observe the new
         // edge — so our explicit `incr_typed_*_degree` below is the
         // single source of increment (no double-count).
-        let _ = self.typed_degrees_de(edge_type_id);
+        self.preparer_les_degres(edge_type_id);
         let id = self.allocate_edge_id();
         if let Some(tx) = tx_en_vol {
             self.attendre_la_porte(tx);
@@ -51518,12 +51611,8 @@ impl SubstrateStore {
         // T17h T1: live counter increments (total + per-edge-type).
         self.total_live_edges.fetch_add(1, Ordering::Relaxed);
         self.incr_edge_type_count(edge_type_id, 1);
-        // T17h T5: degree column increments (src.out, dst.in).
-        self.incr_out_degree(src.0 as u32, 1);
-        self.incr_in_degree(dst.0 as u32, 1);
-        // T17h T8: per-edge-type degree column increments.
-        self.incr_typed_out_degree(edge_type_id, src.0 as u32, 1);
-        self.incr_typed_in_degree(edge_type_id, dst.0 as u32, 1);
+        // T17h T5, T8: degree columns, total and per edge type (src.out, dst.in).
+        self.compter_les_degres(edge_type_id, src.0 as u32, dst.0 as u32, 1);
         // T17i T2: per-edge-type × target-label / source-label histograms.
         // Read the endpoints' label bitsets and increment the two
         // histograms for each set bit. Dangling endpoints (no NodeRecord)
@@ -58542,10 +58631,7 @@ mod reserves_naissance_differee_tests {
         let vivant = s.creer_noeud_scelle(&["structure"], &props()).unwrap();
         assert_eq!(s.nodes_by_label("structure"), vec![vivant]);
         let avant = s.diagnostic_index_labels();
-        assert!(
-            avant.actif && avant.construit,
-            "l'index sert ce store : {avant:?}"
-        );
+        assert!(avant.construit, "l'index sert ce store : {avant:?}");
 
         // Naissance posée en mmap (slot noté dans l'index) puis annulée.
         crate::writer::armer_echec_append_scellement(true);
