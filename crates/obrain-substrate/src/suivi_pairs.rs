@@ -358,13 +358,13 @@ impl SuiviPairs {
             | WalPayload::EdgeUpdate { .. }
             | WalPayload::EdgeDelete { .. } => self.comptes_perimes(),
             WalPayload::LabelIntern { label_id, name } if self.creations => {
-                store.apprendre_un_nom(Espace::Labels, *label_id, name.clone());
+                store.apprendre_un_nom(Espace::Labels, *label_id, name);
             }
             WalPayload::EdgeTypeIntern { type_id, name } if self.creations => {
-                store.apprendre_un_nom(Espace::Types, *type_id, name.clone());
+                store.apprendre_un_nom(Espace::Types, *type_id, name);
             }
             WalPayload::KeyIntern { key_id, name } if self.creations => {
-                store.apprendre_un_nom(Espace::Cles, *key_id, name.clone());
+                store.apprendre_un_nom(Espace::Cles, *key_id, name);
             }
             WalPayload::TxPairDebut { tx, auteur } => {
                 noter(*tx, &|o| o.auteur = Some(*auteur));

@@ -175,9 +175,14 @@ pub(crate) fn replay_from_amorce(
 /// privé, et un enregistrement à cheval sur une page figée et une page qui suit
 /// l'écrivain serait lu moitié ancien, moitié neuf : un nœud validé sans ses
 /// étiquettes (mesuré : 154 nœuds comptés, 153 rendus).
+///
+/// `publiee` : la fin publiée. Une trame au-delà est d'un écrivain mort, ou qui n'a pas
+/// fini : les autres ne la connaissent pas encore. La lire montrerait ici une transaction
+/// validée que les poignées déjà ouvertes disent ouverte.
 pub(crate) fn amorcer_sans_rejouer(
     substrate: &SubstrateFile,
     from_offset: u64,
+    publiee: u64,
 ) -> SubstrateResult<crate::suivi_lecteur::Amorce> {
     let reader = WalReader::open(substrate.wal_path())?;
     if let Some(e) = reader.premier_opcode_inconnu(from_offset) {
@@ -189,7 +194,11 @@ pub(crate) fn amorcer_sans_rejouer(
         let Ok((trame, offset, longueur)) = item else {
             break;
         };
-        amorce.lire(&trame.payload, offset + longueur as u64);
+        let fin = offset + longueur as u64;
+        if fin > publiee {
+            break;
+        }
+        amorce.lire(&trame.payload, fin);
     }
     Ok(amorce)
 }

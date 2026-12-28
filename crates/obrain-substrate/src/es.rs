@@ -356,6 +356,7 @@ impl EspaceFichiers for Natif {
     }
 
     fn renommer(&self, de: &Path, vers: &Path) -> io::Result<()> {
+        obrain_common::utils::panne::pas();
         fs::rename(de, vers)
     }
 

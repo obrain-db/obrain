@@ -2213,6 +2213,7 @@ impl ZoneFile {
 
     /// Borrow the mapped bytes mutably.
     pub fn as_slice_mut(&mut self) -> &mut [u8] {
+        obrain_common::utils::panne::pas();
         match &mut self.backing {
             ZoneBacking::Mmap { map, .. } => match map.as_mut() {
                 Some(m) => &mut m[..],

@@ -532,6 +532,7 @@ impl PropertiesStreamingWriter {
         drop(file);
 
         // (5) Atomic rename.
+        obrain_common::utils::panne::pas();
         std::fs::rename(&self.tmp_path, &self.final_path).map_err(SubstrateError::Io)?;
 
         self.phase = WriterPhase::Finished;
