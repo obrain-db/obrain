@@ -494,7 +494,7 @@ fn un_index_produit_par_un_autre_tokenizer_est_refuse() {
         "text",
     ));
     let brut = std::fs::read(&fichier).expect("le fichier d'index doit exister");
-    let identite = b"simple(min_length=2);bm25(k1=1.2,b=0.75)";
+    let identite = b"words(1);bm25(k1=1.2,b=0.75)";
     let position = brut
         .windows(identite.len())
         .position(|f| f == identite)
@@ -502,7 +502,7 @@ fn un_index_produit_par_un_autre_tokenizer_est_refuse() {
     // Même longueur, un seul chiffre change : le tokenizer ne serait plus le
     // même, et c'est tout ce qu'il faut pour que l'index soit invalide.
     let mut patche = brut.clone();
-    patche[position + "simple(min_length=".len()] = b'9';
+    patche[position + "words(".len()] = b'9';
     std::fs::write(&fichier, &patche).expect("patch");
 
     let db = ObrainDB::open(&chemin).expect("reopen");

@@ -6,6 +6,19 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Chercher comme on écrit (#756)
+
+- **Ajouté** : `ObrainDB::text_search_words`. Un nœud qui a tous les mots de la question passe devant
+  celui qui en répète un, et chaque mot compte selon sa rareté. Le dernier mot peut être en train de
+  s'écrire, une faute se rattrape, et `web socket` trouve `websocket`. Un filtre est interrogé par la
+  recherche elle-même : il ne coûte aucun résultat. `text_search` classe toujours par BM25.
+- **Changé** : un mot s'indexe sans sa casse ni ses accents, et un nom d'une seule pièce aussi par ses
+  parties (`getNodeProperty` se trouve par `node`). Plus aucun mot n'est écarté : ceux de la liste
+  anglaise sont aussi des noms, comme `this`. Un index gardé sur le disque est refait à sa première
+  ouverture. `SimpleTokenizer` garde l'ancien découpage, pour `InvertedIndex::with_tokenizer`.
+- **Performance** : l'index texte prend trois fois moins de mémoire : 68 Mo au lieu de 202 pour
+  100 000 textes (258 Mo), avec plus de mots dedans.
+
 ### Mémoire, vitesse et concurrence sur une base réelle (#752, #753, #754)
 
 Mesuré sur une base d'un million de nœuds à soixante-trois colonnes, faite comme celle du Project
