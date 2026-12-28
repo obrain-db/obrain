@@ -1184,6 +1184,75 @@ fn mourir_en_reprenant_ne_laisse_rien_a_moitie() {
 
 /// Un écrivain meurt en s'ouvrant ou en se fermant, à chaque pas, pendant que d'autres
 /// travaillent : ils ne s'en aperçoivent pas.
+/// Récrire une propriété finit par remplir l'unité qui la porte, et la fait récrire en place sans
+/// ce qui y était remplacé. Mort à chaque pas de cela, aucune valeur ne manque.
+#[test]
+fn mourir_en_tassant_une_chaine_ne_perd_aucune_valeur() {
+    let dossier = tempfile::tempdir().unwrap();
+    // `v` vient avant celles qu'on ne récrira pas, et tient moins de place : elles se décalent
+    // de moins que leur longueur, et une récriture coupée les abîmerait.
+    let depart = base(
+        &dossier,
+        &["CREATE (:T {v: true, a: 1, b: 'deux', c: 3.5, m: 0})\
+           -[:R {v: true, a: 4, m: 0}]->(:T2)"],
+    );
+    let copie = dossier.path().join("copie");
+    for n in 1.. {
+        // Toujours la même suite d'écritures : chacun de ses pas est vu.
+        let _ = std::fs::remove_dir_all(&copie);
+        copier(&depart, &copie);
+        let mut pair = Pair::exclusif(&copie, SEUIL_ORDINAIRE);
+        // Le journal porte entière une unité qu'il voit pour la première fois. Il l'a vue, et on
+        // le coupe : de ce qui y est déjà, il n'a plus rien.
+        for _ in 0..3 {
+            pair.joue("MATCH (t:T)-[r:R]->() SET t.m = 0, r.m = 0");
+        }
+        assert_eq!(pair.dire("checkpoint"), "");
+        pair.dire(&format!("pas {n}"));
+        // Assez pour remplir l'unité du nœud, et celle de la relation. Tantôt l'une, tantôt
+        // l'autre : celle que la transaction n'écrit pas, rien d'autre ne la rendrait. Dans cet
+        // ordre, l'unité du nœud se remplit sur `v`, et coupée ses entrées ne se lisent plus.
+        let mort = (1..=16).find(|i| {
+            let ecrire = if i % 3 == 2 {
+                format!("SET t.v = {0}, r.v = {0}", i % 2 == 0)
+            } else {
+                format!("SET t.m = {i}, r.m = {i}")
+            };
+            !pair.survit(&format!("deux MATCH (t:T)-[r:R]->() {ecrire}"))
+        });
+        if mort.is_none() {
+            pair.dire("pas 0");
+            pair.finir();
+        }
+        let requete = "MATCH (t:T)-[r:R]->() \
+                       RETURN t.a, t.b, t.c, r.a, size(keys(t)), size(keys(r)), t.v, t.m, r.v, r.m";
+        let lue = texte(
+            ObrainDB::open_read_only(&copie)
+                .unwrap()
+                .session()
+                .execute_cypher(requete),
+        );
+        let apres = |i: u64| {
+            let v = i < 2 || ((i - 2) / 3).is_multiple_of(2);
+            let m = if i % 3 == 2 { i - 1 } else { i };
+            format!("1,deux,Float64(3.5),4,5,3,Bool({v}),{m},Bool({v}),{m}")
+        };
+        // Celle dont il est mort a pu être validée.
+        let voulues = mort.map_or(vec![apres(16)], |i| vec![apres(i - 1), apres(i)]);
+        assert!(
+            voulues.contains(&lue),
+            "pas {n} : {lue} au lieu de {voulues:?}"
+        );
+        let mut reprise = Pair::exclusif(&copie, SEUIL_ORDINAIRE);
+        assert_eq!(reprise.joue(requete), lue, "pas {n}, reprise");
+        reprise.finir();
+        if mort.is_none() {
+            eprintln!("{n} pas");
+            break;
+        }
+    }
+}
+
 #[test]
 fn mourir_en_s_ouvrant_ne_gene_pas_les_autres() {
     let dossier = tempfile::tempdir().unwrap();

@@ -667,6 +667,14 @@ impl PropertyPage {
         Ok(free as u16)
     }
 
+    /// Retire toutes les entrées. Le propriétaire et la page suivante restent.
+    pub(crate) fn vider(&mut self) {
+        self.header.free_offset = 0;
+        self.header.entry_count = 0;
+        self.header.tombstones = 0;
+        self.payload.fill(0);
+    }
+
     /// Borrowing iterator over all entries (including tombstones) in the
     /// page, in write order.
     pub fn cursor(&self) -> PropertyCursor<'_> {

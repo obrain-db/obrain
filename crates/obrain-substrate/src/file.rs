@@ -986,6 +986,33 @@ fn est_zone_props_v2_nom(nom: &str) -> bool {
     nom == crate::props_zone::PROPS_V2_FILENAME || nom == crate::props_zone::PROPS_HEAP_V2_FILENAME
 }
 
+/// Cette zone gagne-t-elle à être projetée en pages de 2 Mio ?
+///
+/// Une colonne par clé ou par type, seulement si elle est à moitié remplie au moins. La plupart
+/// n'ont de valeur que pour quelques nœuds, loin les uns des autres, et une écriture isolée y
+/// donnait 2 Mio de disque et de mémoire à des zéros : 358 écritures réparties sur 1 Gio en
+/// prenaient 733 Mo au lieu de 1,4 (Linux 6.18, ext4). Pleine, elle se balaie un tiers plus vite
+/// en grandes pages.
+fn en_grandes_pages(chemin: &Path, fichier: &File, longueur: u64) -> bool {
+    let nom = chemin.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if est_zone_props_v2_nom(nom) {
+        return false;
+    }
+    if !est_zone_par_nom(chemin) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        (fichier.metadata()).is_ok_and(|m| m.blocks().saturating_mul(1024) >= longueur)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (fichier, longueur);
+        false
+    }
+}
+
 fn advise_huge_pages(map: &MmapMut, len: u64) {
     if !should_advise_huge_pages(len, huge_pages_enabled()) {
         // Sous le seuil, ou THP désactivé via OBRAIN_TMN_HUGEPAGE : on laisse le
@@ -1490,6 +1517,53 @@ impl Descripteur {
                 let m = std::fs::metadata(chemin)?;
                 Ok((identite(&m) == *projete).then_some(m.len()))
             }
+        }
+    }
+}
+
+/// Ce que le système de fichiers dit de ses trous.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod trous {
+    use std::fs::File;
+    use std::os::fd::AsRawFd as _;
+
+    /// Voir [`super::ZoneFile::fin_du_trou`]. `None` : il ne le dit pas, ou on ne s'y fie pas.
+    pub(super) fn suite(fichier: &File, position: u64) -> Option<u64> {
+        if !fiable(fichier) {
+            return None;
+        }
+        let position = libc::off_t::try_from(position).ok()?;
+        // SAFETY: un descripteur ouvert, et un appel qui ne lit que lui.
+        let lu = unsafe { libc::lseek(fichier.as_raw_fd(), position, libc::SEEK_DATA) };
+        if lu >= 0 {
+            return u64::try_from(lu).ok();
+        }
+        // Plus rien jusqu'au bout.
+        (std::io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO)).then_some(u64::MAX)
+    }
+
+    fn fiable(fichier: &File) -> bool {
+        let mut etat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: un descripteur ouvert, et la place que l'appel remplit.
+        if unsafe { libc::fstatfs(fichier.as_raw_fd(), etat.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        // SAFETY: remplie, l'appel ayant réussi.
+        let etat = unsafe { etat.assume_init() };
+        #[cfg(target_os = "linux")]
+        {
+            const EXT: i64 = 0xEF53;
+            const XFS: i64 = 0x5846_5342;
+            const BTRFS: i64 = 0x9123_683E;
+            const TMPFS: i64 = 0x0102_1994;
+            #[allow(clippy::unnecessary_cast)] // `f_type` change de largeur avec la libc.
+            let genre = etat.f_type as i64 & 0xFFFF_FFFF;
+            [EXT, XFS, BTRFS, TMPFS].contains(&genre)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let nom = etat.f_fstypename.iter().take_while(|c| **c != 0);
+            nom.map(|c| *c as u8).eq(*b"apfs")
         }
     }
 }
@@ -2020,8 +2094,7 @@ impl ZoneFile {
             // directory is exclusively locked (see SubstrateFile::open), and we
             // never truncate while a mmap is live.
             let m = unsafe { MmapOptions::new().len(len as usize).map_mut(&file)? };
-            let nom = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if !est_zone_props_v2_nom(nom) {
+            if en_grandes_pages(path, &file, len) {
                 advise_huge_pages(&m, len);
             }
             Some(m)
@@ -2172,6 +2245,11 @@ impl ZoneFile {
         matches!(&self.backing, ZoneBacking::Privee(z) if z.est_figee())
     }
 
+    /// Une zone sans fichier : aucun autre processus ne la voit, et elle meurt avec celui-ci.
+    pub(crate) fn en_memoire(&self) -> bool {
+        matches!(&self.backing, ZoneBacking::Ram(_))
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -2312,11 +2390,7 @@ impl ZoneFile {
                 // allocation/split 2 Mio (mesuré : prop page neuve 8,09 µs THP ON vs
                 // 6,89 µs OFF, −15 %). C'est la suite (b) documentée du pilotage
                 // `OBRAIN_TMN_HUGEPAGE` : conditionner par type de zone.
-                let est_zone_props_v2 = {
-                    let nom = self.path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    est_zone_props_v2_nom(nom)
-                };
-                if !est_zone_props_v2 {
+                if en_grandes_pages(&self.path, file, cible) {
                     advise_huge_pages(&m, cible);
                 }
                 *map = Some(m);
@@ -2454,6 +2528,37 @@ impl ZoneFile {
             }
         }
         Ok(())
+    }
+
+    /// Où recommencent les octets que le fichier porte, à partir de `position` : ce qui précède
+    /// est un trou, et se lit à zéro. `position` quand on ne sait pas.
+    ///
+    /// On ne le demande qu'aux systèmes de fichiers connus pour répondre de ce qu'une projection
+    /// a écrit et que le disque n'a pas encore : ext4, XFS, Btrfs et tmpfs le comptent, APFS dit
+    /// alors qu'il n'y a aucun trou. Un trou annoncé à tort ferait lire une valeur absente.
+    pub(crate) fn fin_du_trou(&self, position: u64) -> u64 {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let (fichier, chemin) = match &self.backing {
+                ZoneBacking::Mmap { file, .. } => (file, self.path.as_path()),
+                // Écrite en privé, elle porte plus que son fichier.
+                ZoneBacking::Privee(z) if !z.est_figee() => match &z.fichier {
+                    Some(f) => (f, z.chemin.as_path()),
+                    None => return position,
+                },
+                _ => return position,
+            };
+            let longueur = self.len();
+            if position >= longueur {
+                return position;
+            }
+            let Ok(f) = fichier.fichier(chemin) else {
+                return position;
+            };
+            trous::suite(&f, position).map_or(position, |fin| fin.min(longueur))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        position
     }
 
     pub fn msync(&self) -> SubstrateResult<()> {

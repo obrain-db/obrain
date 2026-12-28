@@ -198,6 +198,7 @@ use crate::record::{
 use crate::tetes_entrantes::{Designes, TetesEntrantes, hors_chaine_possible};
 pub(crate) use crate::vec_column::EntityKind;
 use crate::vec_column_registry::VecColumnRegistry;
+use crate::verrou_etale::{Ecriture, Lecture, Verrou};
 use crate::wal::{WalPayload, WalRecord};
 use crate::wal_io::SyncMode;
 use crate::writer::Writer;
@@ -685,7 +686,7 @@ impl EdgeTypeRegistry {
             match self.par_id.get(&id) {
                 None => {
                     // Id 1 libre : on réserve l'id bien connu.
-                    let name: ArcStr = name.into();
+                    let name = crate::noms_durables::nom(name);
                     self.name_to_id.insert(name.clone(), id);
                     self.par_id.insert(id, name.clone());
                     self.id_to_name.push(name);
@@ -723,7 +724,7 @@ impl EdgeTypeRegistry {
                     .unwrap_or_default()
             )));
         }
-        let name: ArcStr = name.into();
+        let name = crate::noms_durables::nom(name);
         self.name_to_id.insert(name.clone(), id);
         self.par_id.insert(id, name.clone());
         self.id_to_name.push(name);
@@ -748,7 +749,7 @@ impl EdgeTypeRegistry {
             }
             return;
         }
-        let arc: ArcStr = name.into();
+        let arc = crate::noms_durables::nom(name);
         self.name_to_id.insert(arc.clone(), id);
         self.par_id.insert(id, arc.clone());
         self.id_to_name.push(arc);
@@ -829,7 +830,7 @@ impl EdgeTypeRegistry {
             if name.is_empty() {
                 continue;
             }
-            let arc: ArcStr = name.as_str().into();
+            let arc = crate::noms_durables::nom(name);
             self.name_to_id.insert(arc.clone(), id as u16);
             self.par_id.insert(id as u16, arc.clone());
             self.id_to_name.push(arc);
@@ -904,7 +905,7 @@ impl PropertyKeyRegistry {
                     .unwrap_or_default()
             )));
         }
-        let name: ArcStr = name.into();
+        let name = crate::noms_durables::nom(name);
         self.name_to_id.insert(name.clone(), id);
         self.par_id.insert(id, name.clone());
         self.id_to_name.push(name);
@@ -946,7 +947,7 @@ impl PropertyKeyRegistry {
             }
             return;
         }
-        let arc: ArcStr = name.into();
+        let arc = crate::noms_durables::nom(name);
         self.name_to_id.insert(arc.clone(), id);
         self.par_id.insert(id, arc.clone());
         self.id_to_name.push(arc);
@@ -986,7 +987,7 @@ impl PropertyKeyRegistry {
             if name.is_empty() {
                 continue;
             }
-            let arc: ArcStr = name.as_str().into();
+            let arc = crate::noms_durables::nom(name);
             self.name_to_id.insert(arc.clone(), id as u16);
             self.par_id.insert(id as u16, arc.clone());
             self.id_to_name.push(arc);
@@ -1224,7 +1225,7 @@ impl<A> std::ops::Deref for Filigrane<A> {
 /// Un registre de noms qui apprend, chez un LECTEUR, ceux que les écrivains
 /// partagés vivants internent (obrain#599).
 struct RegistreNoms<T> {
-    registre: Arc<RwLock<T>>,
+    registre: Arc<Verrou<T>>,
     lecteur: Option<Arc<Writer>>,
     a_dire: NomsADire,
 }
@@ -1303,14 +1304,14 @@ impl ApprendNom for PropertyKeyRegistry {
 impl<T: ApprendNom> RegistreNoms<T> {
     fn neuf(registre: T, writer: &Arc<Writer>) -> Self {
         Self {
-            registre: Arc::new(RwLock::new(registre)),
+            registre: Arc::new(Verrou::new(registre)),
             lecteur: writer.suivi().is_some().then(|| Arc::clone(writer)),
             a_dire: NomsADire::default(),
         }
     }
 
     #[inline]
-    fn read(&self) -> parking_lot::RwLockReadGuard<'_, T> {
+    fn read(&self) -> Lecture<'_, T> {
         if let Some(suivi) = self.lecteur.as_ref().and_then(|w| w.suivi())
             && suivi.noms_a_prendre(T::ESPACE)
         {
@@ -1319,7 +1320,7 @@ impl<T: ApprendNom> RegistreNoms<T> {
         self.registre.read()
     }
 
-    fn write(&self) -> parking_lot::RwLockWriteGuard<'_, T> {
+    fn write(&self) -> Ecriture<'_, T> {
         self.registre.write()
     }
 
@@ -1340,7 +1341,7 @@ impl<T: ApprendNom> RegistreNoms<T> {
         }
     }
 
-    fn partager(&self) -> Arc<RwLock<T>> {
+    fn partager(&self) -> Arc<Verrou<T>> {
         Arc::clone(&self.registre)
     }
 
@@ -3358,7 +3359,10 @@ pub struct SubstrateStore {
     /// stays `None` and the legacy [`Self::load_properties`] /
     /// [`Self::persist_properties`] bincode sidecar path is the only
     /// property storage in play.
-    props_zone: Option<RwLock<PropsZone>>,
+    props_zone: Option<Verrou<PropsZone>>,
+    /// Tenu en écriture par le checkpoint qui coupe le journal. Voir
+    /// [`Self::ajouter_a_la_chaine`].
+    journal_coupe: RwLock<()>,
     /// Identité de l'ÉCRIVAIN (#343) — auteur des estampilles, INJECTÉE à
     /// l'ouverture par [`EcrivainOuverture`] et résolue une seule fois dans
     /// `from_substrate_partage`. Jamais déduite du répertoire du store, jamais
@@ -11978,7 +11982,7 @@ impl SubstrateStore {
                 .map_or(true, |m| m.len() == 0);
             let base_neuve = snapshot.next_node_id <= 1 && sidecar_vide;
             if !disable_env && (enable_env || zone_exists || base_neuve) {
-                Some(RwLock::new(PropsZone::open(&sub_guard)?))
+                Some(Verrou::new(PropsZone::open(&sub_guard)?))
             } else {
                 if disable_env && zone_exists {
                     // ── (2026-08-19) L ECHAPPATOIRE NE DOIT PAS AMPUTER ──
@@ -12355,6 +12359,7 @@ impl SubstrateStore {
             vec_columns: Arc::new(VecColumnRegistry::new()),
             blob_columns: Arc::new(BlobColumnRegistry::new()),
             props_zone,
+            journal_coupe: RwLock::new(()),
             writer_id,
             domaine_id: RwLock::new(domaine_id),
             horloge: Mutex::new(crate::horloge_hybride::HorlogeHybride::nouvelle()),
@@ -15281,6 +15286,8 @@ impl SubstrateStore {
         // que si rien n'a bouge depuis (`checkpoint_sous_fence`).
         let substrate = self.writer.substrate();
         let generation = self.generation_pour_etendues();
+        // Personne n'a au journal ce qu'il n'a pas encore posé dans la zone.
+        let journal = self.journal_coupe.write();
         let stats = match self.writer.sous_exclusion_ecritures(|| {
             let mut guard = substrate.lock();
             let couvert = self.fin_synchronisee.load(Ordering::Acquire);
@@ -15321,6 +15328,7 @@ impl SubstrateStore {
             }
             Err(e) => return Err(e),
         };
+        drop(journal);
         // La troncature vient d'invalider l'ancre WAL posée par le `flush()`
         // ci-dessus. On la repose sur le WAL NEUF, sans quoi l'index serait
         // declare non fiable a chaque reouverture suivant un checkpoint.
@@ -16801,7 +16809,7 @@ impl SubstrateStore {
     ///   notée : chaque écriture la relit.
     fn estampille_qui_recouvre(
         &self,
-        pz_lock: &parking_lot::RwLock<crate::props_zone::PropsZone>,
+        pz_lock: &Verrou<PropsZone>,
         genre: crate::page::OwnerKind,
         slot: u32,
         tete: Option<u64>,
@@ -16972,14 +16980,13 @@ impl SubstrateStore {
             let pv = encode_value(&mut pz, value)?;
             let entry =
                 PropertyEntry::new_stamped(prop_key_id, pv, self.writer_id, estampille.pack());
-            let tete = pz.append_entree_sur_chainee(
+            self.ajouter_a_la_chaine(
+                &mut pz,
                 slot,
                 crate::page::OwnerKind::Node,
                 tete_brute,
                 &entry,
-            )?;
-            self.journaliser_pages(&mut pz)?;
-            tete
+            )?
         };
         let nouvelle_tete_u48 = crate::record::U48::from_u64(nouvelle_tete);
         if nouvelle_tete_u48 != node_rec.first_prop_off {
@@ -17572,14 +17579,13 @@ impl SubstrateStore {
             let mut pz = pz_lock.write();
             let entry =
                 PropertyEntry::tombstone_stamped(prop_key_id, self.writer_id, estampille.pack());
-            let tete = pz.append_entree_sur_chainee(
+            self.ajouter_a_la_chaine(
+                &mut pz,
                 slot,
                 crate::page::OwnerKind::Node,
                 tete_brute,
                 &entry,
-            )?;
-            self.journaliser_pages(&mut pz)?;
-            tete
+            )?
         };
         let nouvelle_tete_u48 = crate::record::U48::from_u64(nouvelle_tete);
         if nouvelle_tete_u48 != node_rec.first_prop_off {
@@ -17656,7 +17662,7 @@ impl SubstrateStore {
                     Ok(Some(e)) => {
                         return match e.value {
                             crate::page::PropertyValue::StringRef(h) => {
-                                parking_lot::RwLockReadGuard::try_map(guard, |pz| {
+                                parking_lot::lock_api::RwLockReadGuard::try_map(guard, |pz| {
                                     pz.read_heap_view(h)
                                         .and_then(|b| std::str::from_utf8(b).ok())
                                 })
@@ -17732,7 +17738,7 @@ impl SubstrateStore {
                     Ok(Some(e)) => {
                         return match e.value {
                             crate::page::PropertyValue::StringRef(h) => {
-                                parking_lot::RwLockReadGuard::try_map(guard, |pz| {
+                                parking_lot::lock_api::RwLockReadGuard::try_map(guard, |pz| {
                                     pz.read_heap_view(h)
                                         .and_then(|b| std::str::from_utf8(b).ok())
                                 })
@@ -18107,14 +18113,13 @@ impl SubstrateStore {
             let pv = encode_value(&mut pz, value)?;
             let entry =
                 PropertyEntry::new_stamped(prop_key_id, pv, self.writer_id, estampille.pack());
-            let tete = pz.append_entree_sur_chainee(
+            self.ajouter_a_la_chaine(
+                &mut pz,
                 slot,
                 crate::page::OwnerKind::Edge,
                 tete_brute,
                 &entry,
-            )?;
-            self.journaliser_pages(&mut pz)?;
-            tete
+            )?
         };
         let nouvelle_tete_u48 = crate::record::U48::from_u64(nouvelle_tete);
         if nouvelle_tete_u48 != edge_rec.first_prop_off {
@@ -18163,14 +18168,13 @@ impl SubstrateStore {
             let mut pz = pz_lock.write();
             let entry =
                 PropertyEntry::tombstone_stamped(prop_key_id, self.writer_id, estampille.pack());
-            let tete = pz.append_entree_sur_chainee(
+            self.ajouter_a_la_chaine(
+                &mut pz,
                 slot,
                 crate::page::OwnerKind::Edge,
                 tete_brute,
                 &entry,
-            )?;
-            self.journaliser_pages(&mut pz)?;
-            tete
+            )?
         };
         let nouvelle_tete_u48 = crate::record::U48::from_u64(nouvelle_tete);
         if nouvelle_tete_u48 != edge_rec.first_prop_off {
@@ -18938,6 +18942,33 @@ impl SubstrateStore {
         })
     }
 
+    /// Ajoute `entry` à la chaîne `tete` et journalise ce qui a changé. Rend la nouvelle tête.
+    fn ajouter_a_la_chaine(
+        &self,
+        pz: &mut PropsZone,
+        slot: u32,
+        genre: crate::page::OwnerKind,
+        tete: Option<u64>,
+        entry: &PropertyEntry,
+    ) -> SubstrateResult<u64> {
+        // Le journal d'abord : tué en récrivant l'unité, on l'y retrouve. Un checkpoint qui le
+        // couperait entre les deux l'en empêcherait ; on ne l'attend pas, il attend cette zone.
+        // Un journal gardé en mémoire (`group_commit_actif`) meurt avec le processus.
+        if let Some(tete) = tete
+            && !self.writer.wal().group_commit_actif()
+            && let Some(_journal_entier) = self.journal_coupe.try_read()
+            && let Some(tassee) = pz.tasser_la_tete(slot, genre, tete, entry)
+        {
+            pz.annoncer(&tassee);
+            self.journaliser_pages(pz)?;
+            pz.remplacer(&tassee);
+            return Ok(tete);
+        }
+        let tete = pz.append_entree_sur_chainee(slot, genre, tete, entry)?;
+        self.journaliser_pages(pz)?;
+        Ok(tete)
+    }
+
     /// (obrain#674) Porte au WAL ce que l'écriture vient de changer dans les pages de
     /// propriétés. À appeler sous le verrou qui les a écrites : voir
     /// [`PropsZone::prendre_ecrits`].
@@ -18976,7 +19007,7 @@ impl SubstrateStore {
     /// échouer, comme pour les pages du lot.
     fn construire_carriers_en_lot<'v>(
         &self,
-        pz_lock: &parking_lot::RwLock<crate::props_zone::PropsZone>,
+        pz_lock: &Verrou<PropsZone>,
         courts: &[(u32, &'v [(&'v str, Value)])],
         cles: &std::collections::HashMap<&str, u16>,
         horloge: u64,
@@ -19062,7 +19093,7 @@ impl SubstrateStore {
     #[allow(clippy::type_complexity)]
     fn construire_pages_en_parallele<'v>(
         &self,
-        pz_lock: &parking_lot::RwLock<crate::props_zone::PropsZone>,
+        pz_lock: &Verrou<PropsZone>,
         premier_slot: u32,
         props: &[&'v [(&'v str, Value)]],
         cles: &std::collections::HashMap<&str, u16>,
@@ -19754,7 +19785,9 @@ impl SubstrateStore {
                 nb_unitaires += 1;
             }
         }
-        let vecteurs_en_lot = self.tx_avec_valeur_avant.lock().is_empty();
+        // En écriture partagée non plus : un pair n'apprend une valeur que par sa trame.
+        let vecteurs_en_lot =
+            !self.ecriture_partagee && self.tx_avec_valeur_avant.lock().is_empty();
         let mut ids_cles_vecteur: std::collections::HashMap<&str, Option<u16>> =
             std::collections::HashMap::new();
         // (#205) Les BLOBS (chaînes, `Bytes`, listes et cartes au-delà de 256 o)
@@ -23197,6 +23230,18 @@ impl SubstrateStore {
     /// Un autre processus a écrit ou effacé une valeur longue ou un vecteur (obrain#665).
     /// `vivant` : il écrit en ce moment, sous nos yeux.
     pub(crate) fn suivre_une_colonne(&self, trame: &WalPayload, vivant: bool) {
+        // Une valeur trop longue pour le journal n'y laisse que sa place.
+        if let WalPayload::VecColumnWrite {
+            entity_kind,
+            slot,
+            key_id,
+        } = trame
+        {
+            if let Some(entity_kind) = EntityKind::from_u8(*entity_kind) {
+                self.blob_columns.annoncer(entity_kind, *key_id, *slot);
+            }
+            return;
+        }
         let (WalPayload::BlobColumnWrite {
             entity_kind,
             slot,
@@ -24243,8 +24288,8 @@ impl SubstrateStore {
     fn apprendre_l_etiquette(&self, id: u16) -> Option<ArcStr> {
         let r = self.registres_partages.as_ref()?;
         let nom = r.nom_de_l_indice(crate::registres_partages::Espace::Labels, u32::from(id))?;
-        let arc: ArcStr = nom.as_str().into();
-        self.labels.write().poser_nom(id, arc.clone());
+        let arc = crate::noms_durables::nom(&nom);
+        self.labels.write().poser_nom(id, &arc);
         Some(arc)
     }
 
@@ -33843,7 +33888,7 @@ impl SubstrateStore {
 impl SubstrateStore {
     /// La zone props v2, si la base en a une. `None` sur une base heritee
     /// (sidecar bincode) : il n'y a alors aucun `HeapRef` a auditer.
-    pub(crate) fn zone_props_v2(&self) -> Option<&RwLock<PropsZone>> {
+    pub(crate) fn zone_props_v2(&self) -> Option<&Verrou<PropsZone>> {
         self.props_zone.as_ref()
     }
 
@@ -44682,6 +44727,84 @@ mod tests {
 
         let entries = collect_node_props_v2(&s, a_raw);
         assert_eq!(entries.len(), 2, "entries survived reopen: {:?}", entries);
+    }
+
+    /// Récrire une propriété ne fait pas grandir la zone, ne perd aucune autre valeur, ni ce
+    /// qu'une transaction annulée doit rendre, ni ce qui se relit après.
+    #[test]
+    fn recrire_sans_fin_ne_fait_pas_grandir_la_zone() {
+        let td = tempfile::tempdir().unwrap();
+        let fichier = td.path().join("kb");
+        for memoire in [false, true] {
+            let s = if memoire {
+                SubstrateStore::open_memory().unwrap()
+            } else {
+                SubstrateStore::create(&fichier).unwrap()
+            };
+            let (a, b) = (s.create_node(&["Doc"]), s.create_node(&["Doc"]));
+            let e = s.create_edge(a, b, "SUIT");
+            let fixes = |s: &SubstrateStore, quand: &str| {
+                let lire = |cle: &str| s.get_node_property(a, &PropertyKey::new(cle));
+                assert_eq!(lire("titre"), Some(Value::from("un titre")), "{quand}");
+                assert_eq!(lire("poids"), Some(Value::Float64(0.5)), "{quand}");
+                assert_eq!(lire("retiree"), None, "{quand}");
+                assert_eq!(
+                    s.get_edge_property(e, &PropertyKey::new("depuis")),
+                    Some(Value::Int64(2026)),
+                    "{quand}"
+                );
+            };
+            s.set_node_property(a, "titre", Value::from("un titre"));
+            s.set_node_property(a, "poids", Value::Float64(0.5));
+            s.set_node_property(a, "retiree", Value::Int64(1));
+            s.set_edge_property(e, "depuis", Value::Int64(2026));
+            let pages =
+                |s: &SubstrateStore| s.props_zone.as_ref().unwrap().read().frontiere_pages();
+            let au_depart = pages(&s);
+            for i in 0..5_000i64 {
+                s.set_node_property(a, "compte", Value::Int64(i));
+                s.set_edge_property(e, "compte", Value::Int64(i));
+                if i % 3 == 0 {
+                    s.remove_node_property(a, "retiree");
+                } else if i % 3 == 1 {
+                    s.set_node_property(a, "retiree", Value::Int64(i));
+                    s.remove_node_property(a, "retiree");
+                }
+                if i % 500 == 0 {
+                    // En mémoire, il n'y a pas de journal à couper.
+                    assert_eq!(s.checkpoint().is_err(), memoire);
+                    fixes(&s, &format!("à {i}"));
+                }
+            }
+            assert!(
+                pages(&s) <= au_depart + 1,
+                "{} puis {}",
+                au_depart,
+                pages(&s)
+            );
+
+            // La valeur d'avant ne se relit pas dans la chaîne : la transaction l'a gardée.
+            let tx = TransactionId(77);
+            for i in 0..200 {
+                s.set_node_property_versioned(a, "compte", Value::Int64(-i), tx);
+            }
+            s.rollback_transaction_properties(tx);
+            let compte = |s: &SubstrateStore| {
+                let cle = PropertyKey::new("compte");
+                (s.get_node_property(a, &cle), s.get_edge_property(e, &cle))
+            };
+            let dernier = Some(Value::Int64(4_999));
+            assert_eq!(compte(&s), (dernier.clone(), dernier.clone()));
+            fixes(&s, "après l'annulation");
+            assert_eq!(s.get_node(a).unwrap().properties.len(), 3);
+            if !memoire {
+                s.deverrouiller_pour_simuler_un_kill();
+                std::mem::forget(s);
+                let s = SubstrateStore::open(&fichier).unwrap();
+                assert_eq!(compte(&s), (dernier.clone(), dernier));
+                fixes(&s, "après une réouverture");
+            }
+        }
     }
 
     // -------------------------------------------------------------------

@@ -55,6 +55,7 @@
 //! le compact checkpoint fige la zone. Le journal mémoire reste la vue chaude ;
 //! la zone est la vérité froide.
 
+use obrain_substrate::file::ZoneFile;
 use obrain_substrate::{SubstrateError, SubstrateResult};
 
 use crate::cdc::ChangeEvent;
@@ -128,6 +129,16 @@ pub fn cdc_reload_cap() -> usize {
 pub struct CdcPersist {
     /// Le store substrate (zone `cdc_journal`).
     store: std::sync::Arc<obrain_substrate::SubstrateStore>,
+    /// Les deux zones où [`Self::append`] écrit, gardées d'un événement au suivant : les ouvrir et
+    /// les projeter à chacun prenait dix fois le temps de l'écriture qu'il raconte (obrain#754).
+    /// Elles sont partagées avec ceux qui les ouvrent de leur côté.
+    ouvertes: parking_lot::Mutex<Option<Zones>>,
+}
+
+/// Voir [`CdcPersist::ouvertes`].
+struct Zones {
+    journal: ZoneFile,
+    queue: ZoneFile,
 }
 
 impl std::fmt::Debug for CdcPersist {
@@ -141,7 +152,10 @@ impl std::fmt::Debug for CdcPersist {
 impl CdcPersist {
     /// Ouvre le persistor sur le store substrate.
     pub fn open(store: std::sync::Arc<obrain_substrate::SubstrateStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            ouvertes: parking_lot::Mutex::new(None),
+        }
     }
 
     /// Recharge le journal depuis la zone (au boot), PL AFONNÉ à
@@ -245,7 +259,23 @@ impl CdcPersist {
 
         let sub = self.store.writer().substrate();
         let guard = sub.lock();
-        let mut zf = guard.open_named_zone(CDC_JOURNAL_FILENAME)?;
+        let mut ouvertes = self.ouvertes.lock();
+        // Reprises d'ici : une erreur les laisse fermées, et le prochain événement les rouvre.
+        let mut zones = match ouvertes.take() {
+            Some(zones) => zones,
+            None => Zones {
+                journal: guard.open_named_zone(CDC_JOURNAL_FILENAME)?,
+                queue: guard.open_named_zone(CDC_TAIL_FILENAME)?,
+            },
+        };
+        Self::ajouter(&mut zones, event.timestamp, &frame)?;
+        *ouvertes = Some(zones);
+        Ok(())
+    }
+
+    /// Le corps de [`Self::append`], sous son verrou.
+    fn ajouter(zones: &mut Zones, ts: u64, frame: &[u8]) -> SubstrateResult<()> {
+        let zf = &mut zones.journal;
         // Zone vide → en-tête.
         if zf.len() < HEADER_LEN as u64 {
             zf.grow_to(HEADER_LEN as u64)?;
@@ -275,15 +305,10 @@ impl CdcPersist {
         // used). Échec ici → append entier en échec (fail-soft amont), journal
         // intact et cohérent.
         let off = used;
-        self.tail_push(
-            &guard,
-            event.timestamp,
-            (off + 4) as u64,
-            frame.len() as u32,
-        )?;
+        Self::tail_push(&mut zones.queue, ts, (off + 4) as u64, frame.len() as u32)?;
         // Écrit la frame.
         zf.as_slice_mut()[off..off + 4].copy_from_slice(&(frame.len() as u32).to_le_bytes());
-        zf.as_slice_mut()[off + 4..off + 4 + frame.len()].copy_from_slice(&frame);
+        zf.as_slice_mut()[off + 4..off + 4 + frame.len()].copy_from_slice(frame);
         // Met à jour count + used dans l'en-tête.
         let count = u64::from_le_bytes(zf.as_slice()[8..16].try_into().unwrap()) + 1;
         zf.as_slice_mut()[8..16].copy_from_slice(&count.to_le_bytes());
@@ -300,13 +325,11 @@ impl CdcPersist {
     /// précède la publication de `head`/`count` (lecteur cohérent à tout
     /// instant).
     fn tail_push(
-        &self,
-        sub: &obrain_substrate::file::SubstrateFile,
+        zf: &mut ZoneFile,
         ts: u64,
         payload_off: u64,
         frame_len: u32,
     ) -> SubstrateResult<()> {
-        let mut zf = sub.open_named_zone(CDC_TAIL_FILENAME)?;
         if zf.len() < TAIL_FILE_LEN as u64 {
             zf.grow_to(TAIL_FILE_LEN as u64)?;
         }
@@ -656,6 +679,32 @@ mod tests {
         p.compact(100).unwrap();
         assert_eq!(p.count(), 0);
         assert!(p.load(0).unwrap().is_empty(), "résultat attendu vide");
+    }
+
+    /// Les zones gardées ouvertes voient ce qu'une autre poignée du même journal y a fait : des
+    /// événements, un fichier plus long, une fenêtre avancée.
+    #[test]
+    fn deux_poignees_du_meme_journal_ne_se_perdent_rien() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(
+            obrain_substrate::SubstrateStore::create(dir.path().join("cdc5")).unwrap(),
+        );
+        let (a, b) = (
+            CdcPersist::open(std::sync::Arc::clone(&store)),
+            CdcPersist::open(store),
+        );
+        // Assez pour que chacune fasse grandir le fichier à son tour.
+        for i in 0..4_000u64 {
+            let qui = if (i / 700) % 2 == 0 { &a } else { &b };
+            qui.append(&mk_event(i)).unwrap();
+            if i == 2_000 {
+                b.compact(1_000).unwrap();
+            }
+        }
+        let ts: Vec<u64> = a.load(0).unwrap().iter().map(|(t, _)| *t).collect();
+        assert_eq!(ts, (1_000..4_000).collect::<Vec<u64>>());
+        assert_eq!(b.count(), 3_000);
+        assert_eq!(b.cold_zone_delta(3_990).unwrap().len(), 10);
     }
 
     #[test]

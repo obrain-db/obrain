@@ -61,6 +61,7 @@ use parking_lot::RwLock;
 use crate::degree_column::DegreeColumn;
 use crate::error::SubstrateResult;
 use crate::file::SubstrateFile;
+use crate::verrou_etale::Verrou;
 
 /// Filename prefix — full pattern is
 /// `substrate.degrees.node.<type_name>.u32`. Strips the u32 suffix from
@@ -185,7 +186,7 @@ pub struct TypedDegreeRegistry {
     substrate: Arc<parking_lot::Mutex<SubstrateFile>>,
     /// Edge-type name registry for filename resolution at persist /
     /// rebuild time. Same registry as `SubstrateStore::edge_types`.
-    edge_type_names: Arc<RwLock<crate::store::EdgeTypeRegistry>>,
+    edge_type_names: Arc<Verrou<crate::store::EdgeTypeRegistry>>,
     /// First-init latch (T17i T1). Cheap `parking_lot::Mutex<InitState>` :
     /// `ensure_initialized` locks, checks, performs the hydration
     /// body once, and flips to `Initialized`. All subsequent calls
@@ -204,7 +205,7 @@ impl TypedDegreeRegistry {
     /// first `incr_*` for a type, or all-at-once via `rebuild_from_scan`.
     pub(crate) fn new(
         substrate: Arc<parking_lot::Mutex<SubstrateFile>>,
-        edge_type_names: Arc<RwLock<crate::store::EdgeTypeRegistry>>,
+        edge_type_names: Arc<Verrou<crate::store::EdgeTypeRegistry>>,
     ) -> Self {
         Self {
             columns: DashMap::new(),
