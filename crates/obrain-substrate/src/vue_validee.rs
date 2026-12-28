@@ -12,8 +12,9 @@
 //!   raccourcis (histogrammes, index ordonnés d'une propriété en attente) se
 //!   taisent : leurs appelants savent s'en passer.
 //!
-//! Ce n'est PAS un instantané : deux lectures de la même transaction peuvent
-//! encadrer la validation d'une autre.
+//! Une requête qui ne fait que lire la prend à son début, et la garde telle
+//! ([`GraphStoreMut::instantane`], obrain#750). Une transaction, elle, n'est PAS un
+//! instantané : deux de ses requêtes peuvent encadrer la validation d'une autre.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -28,7 +29,7 @@ use obrain_core::graph::traits::{Garde, PredicatTexte, TypesDemandes, VueDeLectu
 use obrain_core::graph::{Direction, ExternalEdge, GraphStore, GraphStoreMut};
 use obrain_core::statistics::Statistics;
 
-use crate::attente::{ARETES, Entite, Etat, NOEUDS, PROPS_ARETES, PROPS_NOEUDS, TOUT};
+use crate::attente::{ARETES, Entite, Etat, Lecteur, NOEUDS, PROPS_ARETES, PROPS_NOEUDS, TOUT};
 use crate::store::SubstrateStore;
 
 /// Au-delà, un balayage que des annulations bousculent se refait sous le verrou.
@@ -49,11 +50,41 @@ pub(crate) struct VueValidee {
     /// La transaction de la session, 0 sans. Les identifiants ne resservent pas : un
     /// numéro resté là après la fin de sa transaction ne désigne plus personne.
     lecteur: Arc<AtomicU64>,
+    /// Pour une requête qui ne fait que lire : ce qui est validé après son début lui est
+    /// caché. `None` : elle voit tout ce qui est validé.
+    instant: Option<Instantane>,
+}
+
+/// L'instant d'une requête. Tant qu'il est tenu, ce qu'il faut pour y lire est gardé.
+struct Instantane {
+    base: Arc<SubstrateStore>,
+    instant: u64,
+}
+
+impl Drop for Instantane {
+    fn drop(&mut self) {
+        self.base.attentes().finir(self.instant, &*self.base);
+    }
 }
 
 impl VueValidee {
     pub(crate) fn nouvelle(base: Arc<SubstrateStore>, lecteur: Arc<AtomicU64>) -> Self {
-        Self { base, lecteur }
+        Self {
+            base,
+            lecteur,
+            instant: None,
+        }
+    }
+
+    fn lecteur(&self) -> Lecteur {
+        let tx = self.lecteur.load(Ordering::Acquire);
+        match &self.instant {
+            Some(i) => Lecteur {
+                tx,
+                instant: i.instant,
+            },
+            None => Lecteur::du_present(tx),
+        }
     }
 
     /// `vite` sur le store s'il n'y a rien à cacher dans ces `domaines`, `lentement`
@@ -69,7 +100,7 @@ impl VueValidee {
         vite: impl FnOnce(&SubstrateStore) -> R,
         lentement: impl Fn(&Lente<'_>) -> R,
     ) -> R {
-        let lecteur = self.lecteur.load(Ordering::Acquire);
+        let lecteur = self.lecteur();
         self.lire_vite(domaines, lecteur, vite).unwrap_or_else(|| {
             self.lire_lentement(domaines, lecteur, ESSAIS_PAIRS, lentement)
                 .unwrap_or_else(|perimee| perimee)
@@ -81,7 +112,7 @@ impl VueValidee {
     fn lire_vite<R>(
         &self,
         domaines: u8,
-        lecteur: u64,
+        lecteur: Lecteur,
         vite: impl FnOnce(&SubstrateStore) -> R,
     ) -> Option<R> {
         let attentes = self.base.attentes();
@@ -111,7 +142,7 @@ impl VueValidee {
         vite: impl FnOnce(&SubstrateStore) -> Vec<T>,
         lentement: impl Fn(&Lente<'_>, &[K]) -> Vec<T>,
     ) -> Vec<T> {
-        let lecteur = self.lecteur.load(Ordering::Acquire);
+        let lecteur = self.lecteur();
         if let Some(lus) = self.lire_vite(domaines, lecteur, vite) {
             return lus;
         }
@@ -141,7 +172,7 @@ impl VueValidee {
         lentement: impl Fn(&Lente<'_>) -> Vec<NodeId>,
         garder: impl Fn(&Lente<'_>, &Etat, NodeId) -> bool,
     ) -> Vec<NodeId> {
-        let lecteur = self.lecteur.load(Ordering::Acquire);
+        let lecteur = self.lecteur();
         if let Some(ids) = self.lire_vite(domaines, lecteur, vite) {
             return ids;
         }
@@ -178,7 +209,7 @@ impl VueValidee {
     /// rien touché pendant la dernière correction.
     fn reprendre<R>(
         &self,
-        lecteur: u64,
+        lecteur: Lecteur,
         lire: impl Fn(&Lente<'_>) -> R,
         corriger: impl Fn(&Lente<'_>, &mut R, &FxHashSet<Entite>),
     ) -> R {
@@ -217,7 +248,7 @@ impl VueValidee {
     fn compter_vite<R>(
         &self,
         domaines: u8,
-        lecteur: u64,
+        lecteur: Lecteur,
         vite: impl FnOnce(&SubstrateStore) -> R,
     ) -> Option<R> {
         self.base.assurer_comptes_a_jour();
@@ -234,7 +265,7 @@ impl VueValidee {
         vite: impl FnOnce(&SubstrateStore) -> Option<R>,
         lentement: impl FnOnce(&Lente<'_>) -> Option<R>,
     ) -> Option<R> {
-        let lecteur = self.lecteur.load(Ordering::Acquire);
+        let lecteur = self.lecteur();
         self.compter_vite(domaines, lecteur, vite)
             .unwrap_or_else(|| {
                 lentement(&Lente {
@@ -252,7 +283,7 @@ impl VueValidee {
         lentement: impl Fn(&Lente<'_>) -> R,
         repli: impl FnOnce() -> R,
     ) -> R {
-        let lecteur = self.lecteur.load(Ordering::Acquire);
+        let lecteur = self.lecteur();
         self.compter_vite(domaines, lecteur, vite)
             .unwrap_or_else(|| {
                 self.lire_lentement(domaines, lecteur, ESSAIS_AVANT_REPLI, lentement)
@@ -264,7 +295,7 @@ impl VueValidee {
     fn lire_lentement<R>(
         &self,
         domaines: u8,
-        lecteur: u64,
+        lecteur: Lecteur,
         essais_max: usize,
         lentement: impl Fn(&Lente<'_>) -> R,
     ) -> Result<R, R> {
@@ -321,7 +352,7 @@ impl VueValidee {
 /// Les lectures corrigées des entités en attente chez d'autres transactions.
 struct Lente<'a> {
     base: &'a SubstrateStore,
-    lecteur: u64,
+    lecteur: Lecteur,
 }
 
 impl Lente<'_> {
@@ -329,18 +360,18 @@ impl Lente<'_> {
         let Some(t) = etat.noeuds.get(&id) else {
             return self.base.get_node(id);
         };
-        if t.existe(self.lecteur) == Some(false) {
+        if t.existe(etat.qui(self.lecteur)) == Some(false) {
             return None;
         }
-        let mut noeud = match t.suppression.vue(self.lecteur) {
+        let mut noeud = match t.suppression.vue(etat.qui(self.lecteur)) {
             Some(avant) => avant.clone()?,
             None => self.base.get_node(id)?,
         };
-        if let Some(etiquettes) = t.etiquettes.vue(self.lecteur) {
+        if let Some(etiquettes) = t.etiquettes.vue(etat.qui(self.lecteur)) {
             noeud.labels = etiquettes.iter().cloned().collect();
         }
         for (cle, pile) in &t.proprietes {
-            match pile.vue(self.lecteur) {
+            match pile.vue(etat.qui(self.lecteur)) {
                 Some(Some(v)) => {
                     noeud.properties.insert(cle.clone(), v.clone());
                 }
@@ -357,15 +388,15 @@ impl Lente<'_> {
         let Some(t) = etat.aretes.get(&id) else {
             return self.base.get_edge(id);
         };
-        if t.existe(self.lecteur) == Some(false) {
+        if t.existe(etat.qui(self.lecteur)) == Some(false) {
             return None;
         }
-        let mut arete = match t.suppression.vue(self.lecteur) {
+        let mut arete = match t.suppression.vue(etat.qui(self.lecteur)) {
             Some(avant) => avant.clone()?,
             None => self.base.get_edge(id)?,
         };
         for (cle, pile) in &t.proprietes {
-            match pile.vue(self.lecteur) {
+            match pile.vue(etat.qui(self.lecteur)) {
                 Some(Some(v)) => {
                     arete.properties.insert(cle.clone(), v.clone());
                 }
@@ -379,8 +410,11 @@ impl Lente<'_> {
     }
 
     fn vivant(&self, etat: &Etat, id: NodeId) -> bool {
-        (etat.noeuds.get(&id).and_then(|t| t.existe(self.lecteur)))
-            .unwrap_or_else(|| self.base.is_live_on_disk(id))
+        (etat
+            .noeuds
+            .get(&id)
+            .and_then(|t| t.existe(etat.qui(self.lecteur))))
+        .unwrap_or_else(|| self.base.is_live_on_disk(id))
     }
 
     /// Le nœud existe-t-il, avec cette étiquette ?
@@ -388,13 +422,13 @@ impl Lente<'_> {
         let Some(t) = etat.noeuds.get(&id) else {
             return self.base.node_has_label(id, etiquette) == Some(true);
         };
-        if t.existe(self.lecteur) == Some(false) {
+        if t.existe(etat.qui(self.lecteur)) == Some(false) {
             return false;
         }
-        if let Some(avant) = t.etiquettes.vue(self.lecteur) {
+        if let Some(avant) = t.etiquettes.vue(etat.qui(self.lecteur)) {
             return avant.iter().any(|l| l == etiquette);
         }
-        match t.suppression.vue(self.lecteur) {
+        match t.suppression.vue(etat.qui(self.lecteur)) {
             Some(avant) => {
                 (avant.as_ref()).is_some_and(|n| n.labels.iter().any(|l| l == etiquette))
             }
@@ -415,10 +449,10 @@ impl Lente<'_> {
         let Some(t) = etat.aretes.get(&id) else {
             return self.base.edge_type(id);
         };
-        if t.existe(self.lecteur) == Some(false) {
+        if t.existe(etat.qui(self.lecteur)) == Some(false) {
             return None;
         }
-        match t.suppression.vue(self.lecteur) {
+        match t.suppression.vue(etat.qui(self.lecteur)) {
             Some(avant) => avant.as_ref().map(|a| a.edge_type.clone()),
             None => self.base.edge_type(id),
         }
@@ -428,13 +462,13 @@ impl Lente<'_> {
         let Some(t) = etat.noeuds.get(&id) else {
             return self.base.get_node_property(id, cle);
         };
-        if t.existe(self.lecteur) == Some(false) {
+        if t.existe(etat.qui(self.lecteur)) == Some(false) {
             return None;
         }
-        if let Some(avant) = t.propriete(cle).and_then(|p| p.vue(self.lecteur)) {
+        if let Some(avant) = t.propriete(cle).and_then(|p| p.vue(etat.qui(self.lecteur))) {
             return avant.clone();
         }
-        match t.suppression.vue(self.lecteur) {
+        match t.suppression.vue(etat.qui(self.lecteur)) {
             Some(avant) => avant.as_ref()?.properties.get(cle).cloned(),
             None => self.base.get_node_property(id, cle),
         }
@@ -444,13 +478,13 @@ impl Lente<'_> {
         let Some(t) = etat.aretes.get(&id) else {
             return self.base.get_edge_property(id, cle);
         };
-        if t.existe(self.lecteur) == Some(false) {
+        if t.existe(etat.qui(self.lecteur)) == Some(false) {
             return None;
         }
-        if let Some(avant) = t.propriete(cle).and_then(|p| p.vue(self.lecteur)) {
+        if let Some(avant) = t.propriete(cle).and_then(|p| p.vue(etat.qui(self.lecteur))) {
             return avant.clone();
         }
-        match t.suppression.vue(self.lecteur) {
+        match t.suppression.vue(etat.qui(self.lecteur)) {
             Some(avant) => avant.as_ref()?.properties.get(cle).cloned(),
             None => self.base.get_edge_property(id, cle),
         }
@@ -459,13 +493,17 @@ impl Lente<'_> {
     /// Le nœud est-il vivant ET né à `epoque` ? `None` : rien en attente sur lui.
     fn noeud_touche_visible(&self, etat: &Etat, id: NodeId, epoque: EpochId) -> Option<bool> {
         let t = etat.noeuds.get(&id)?;
-        let existe = (t.existe(self.lecteur)).unwrap_or_else(|| self.base.is_live_on_disk(id));
+        let existe =
+            (t.existe(etat.qui(self.lecteur))).unwrap_or_else(|| self.base.is_live_on_disk(id));
         Some(existe && self.base.noeud_ne_a(id, epoque))
     }
 
     fn arete_visible(&self, etat: &Etat, id: EdgeId) -> bool {
-        (etat.aretes.get(&id).and_then(|t| t.existe(self.lecteur)))
-            .unwrap_or_else(|| self.base.is_edge_visible_at_epoch(id, EpochId(u64::MAX)))
+        (etat
+            .aretes
+            .get(&id)
+            .and_then(|t| t.existe(etat.qui(self.lecteur))))
+        .unwrap_or_else(|| self.base.is_edge_visible_at_epoch(id, EpochId(u64::MAX)))
     }
 
     /// Un balayage du store, dont les nœuds touchés sont rejugés un à un par `garder` ;
@@ -769,18 +807,19 @@ impl GraphStore for Lente<'_> {
 
     fn edges_from(&self, node: NodeId, direction: Direction) -> Vec<(NodeId, EdgeId)> {
         let etat = self.base.attentes().lire();
-        if (etat.noeuds.get(&node)).is_some_and(|t| t.existe(self.lecteur) == Some(false)) {
+        if (etat.noeuds.get(&node)).is_some_and(|t| t.existe(etat.qui(self.lecteur)) == Some(false))
+        {
             return Vec::new();
         }
         let mut aretes = self.base.edges_from(node, direction);
         aretes.retain(|(_, id)| {
             // Celles qu'une autre transaction supprime viennent des `coupees` : elles
             // sont encore ici tant que sa suppression n'est pas faite.
-            (etat.aretes.get(id)).is_none_or(|t| t.existe(self.lecteur).is_none())
+            (etat.aretes.get(id)).is_none_or(|t| t.existe(etat.qui(self.lecteur)).is_none())
         });
         for id in etat.coupees.get(&node).into_iter().flatten() {
             let Some(Some(avant)) =
-                (etat.aretes.get(id)).and_then(|t| t.suppression.vue(self.lecteur))
+                (etat.aretes.get(id)).and_then(|t| t.suppression.vue(etat.qui(self.lecteur)))
             else {
                 continue;
             };
@@ -1432,7 +1471,7 @@ impl GraphStore for VueValidee {
     }
 
     fn node_ids_capped(&self, max: usize) -> Vec<NodeId> {
-        let lecteur = self.lecteur.load(Ordering::Acquire);
+        let lecteur = self.lecteur();
         self.lire_vite(NOEUDS, lecteur, |b| GraphStore::node_ids_capped(b, max))
             .unwrap_or_else(|| {
                 let mut ids = GraphStore::node_ids(self);
@@ -1457,7 +1496,7 @@ impl GraphStore for VueValidee {
     }
 
     fn nodes_by_label_capped(&self, label: &str, max: usize) -> Vec<NodeId> {
-        let lecteur = self.lecteur.load(Ordering::Acquire);
+        let lecteur = self.lecteur();
         self.lire_vite(NOEUDS, lecteur, |b| {
             GraphStore::nodes_by_label_capped(b, label, max)
         })
@@ -1828,7 +1867,7 @@ impl GraphStore for VueValidee {
 
     fn walked_edge_counts_by_type(&self) -> Option<std::collections::HashMap<String, usize>> {
         // Un parcours : il ne lit pas les compteurs.
-        let lecteur = self.lecteur.load(Ordering::Acquire);
+        let lecteur = self.lecteur();
         self.lire_vite(ARETES, lecteur, GraphStore::walked_edge_counts_by_type)?
     }
 
@@ -1903,7 +1942,7 @@ impl GraphStore for VueValidee {
     }
 
     fn read_current(&self, read: &mut dyn FnMut()) -> Vec<NodeId> {
-        let lecteur = self.lecteur.load(Ordering::Acquire);
+        let lecteur = self.lecteur();
         let attentes = self.base.attentes();
         // Une transaction s'inscrit avant d'écrire : ce que `read` a pu voir d'elle est su
         // ensuite, sauf si une annulation l'a défait et rayé entre les deux.
@@ -1922,7 +1961,7 @@ impl GraphStore for VueValidee {
     }
 
     fn filter_visible_node_ids(&self, ids: &[NodeId], epoch: EpochId) -> Vec<NodeId> {
-        let lecteur = self.lecteur.load(Ordering::Acquire);
+        let lecteur = self.lecteur();
         let vite = |b: &SubstrateStore| GraphStore::filter_visible_node_ids(b, ids, epoch);
         self.lire_vite(NOEUDS, lecteur, vite).unwrap_or_else(|| {
             self.lire_lentement(NOEUDS, lecteur, ESSAIS_AVANT_REPLI, |v| {
@@ -1942,7 +1981,7 @@ impl GraphStore for VueValidee {
         epoch: EpochId,
         transaction_id: TransactionId,
     ) -> Vec<NodeId> {
-        let lecteur = self.lecteur.load(Ordering::Acquire);
+        let lecteur = self.lecteur();
         let vite = |b: &SubstrateStore| {
             GraphStore::filter_visible_node_ids_versioned(b, ids, epoch, transaction_id)
         };
@@ -1971,14 +2010,28 @@ impl GraphStore for VueValidee {
 
 /// Les écritures vont au store telles quelles.
 impl GraphStoreMut for VueValidee {
+    fn instantane(&self) -> Option<Arc<dyn GraphStoreMut>> {
+        // Ce que des pairs ont validé avant ce début en fait partie.
+        self.base.suivre_les_pairs();
+        let instant = self.base.attentes().commencer();
+        Some(Arc::new(Self {
+            base: Arc::clone(&self.base),
+            lecteur: Arc::clone(&self.lecteur),
+            instant: Some(Instantane {
+                base: Arc::clone(&self.base),
+                instant,
+            }),
+        }))
+    }
+
     fn seul_a_verifier(&self) -> Option<Box<dyn Garde + '_>> {
-        (self.base).attendre_la_porte(self.lecteur.load(Ordering::Acquire));
+        (self.base).attendre_la_porte(self.lecteur().tx);
         self.base.seul_a_verifier()
     }
 
     fn attente_d_autrui(&self) -> Option<&dyn GraphStore> {
         self.base.suivre_les_pairs();
-        let autrui = (self.base.attentes()).etrangeres(self.lecteur.load(Ordering::Acquire), TOUT);
+        let autrui = (self.base.attentes()).etrangeres(self.lecteur(), TOUT);
         autrui.then(|| {
             self.base.apprendre_les_attentes();
             &*self.base as &dyn GraphStore
@@ -1998,12 +2051,11 @@ impl GraphStoreMut for VueValidee {
         if self.base.is_live_on_disk(id) {
             return false;
         }
-        let lecteur = self.lecteur.load(Ordering::Acquire);
+        let tx = self.lecteur().tx;
         self.base.suivre_les_pairs();
         let etat = self.base.attentes().lire();
         // Supprimé par la transaction de cette session : c'est son affaire.
-        !(etat.noeuds.get(&id))
-            .is_some_and(|t| t.creee_par == Some(lecteur) || t.suppression.porte(lecteur))
+        !(etat.noeuds.get(&id)).is_some_and(|t| t.creee_par == Some(tx) || t.suppression.porte(tx))
     }
 
     fn encore_relie(&self, id: NodeId) -> bool {

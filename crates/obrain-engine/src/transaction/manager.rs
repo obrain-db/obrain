@@ -1,11 +1,13 @@
 //! Transaction manager.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use obrain_common::types::{EdgeId, EpochId, NodeId, TransactionId};
 use obrain_common::utils::error::{Error, Result, TransactionError};
 use obrain_common::utils::hash::FxHashMap;
+use obrain_core::graph::GraphStoreMut;
 use parking_lot::RwLock;
 
 /// State of a transaction.
@@ -250,6 +252,23 @@ impl TransactionManager {
             info.pairs.push((scope, p));
         }
         Some(p)
+    }
+
+    /// `store` à un seul instant, pour une requête qui ne fait que lire (obrain#750), ou tel quel
+    /// s'il ne sait pas le faire.
+    ///
+    /// Le départ de la transaction se relève AVANT l'instant : ce qu'un autre processus valide
+    /// entre les deux est lu, ou fait refuser l'écriture qui en dépend. Dans l'autre ordre, ce
+    /// n'était ni l'un ni l'autre, et une mise à jour se perdait.
+    pub(crate) fn instantane(
+        &self,
+        store: Arc<dyn GraphStoreMut>,
+        transaction: Option<TransactionId>,
+    ) -> Arc<dyn GraphStoreMut> {
+        if let Some(id) = transaction {
+            self.pairs_au_depart(id, store.graph_scope(), || store.position_des_pairs());
+        }
+        store.instantane().unwrap_or(store)
     }
 
     /// La dernière époque dont toutes les écritures se voient, celles d'avant comprises.
