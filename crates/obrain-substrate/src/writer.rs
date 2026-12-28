@@ -346,10 +346,9 @@ impl Writer {
                 &crate::borne_allocation::BorneAllocation::chemin_pour(substrate.path()),
             ))
         });
-        // Seul écrivain de la zone : verrou exclusif (ou mémoire). Voir
-        // `crate::index_labels`, « Où il est INACTIF ».
-        let index_labels_actif =
-            !substrate.est_ecriture_partagee() && !substrate.est_lecture_seule();
+        let index_labels = crate::index_labels::IndexLabels::new(
+            substrate.est_ecriture_partagee() || substrate.est_lecture_seule(),
+        );
         Ok(Self {
             substrate: Arc::new(Mutex::new(substrate)),
             wal,
@@ -360,7 +359,7 @@ impl Writer {
             wal_baseline: std::sync::atomic::AtomicU64::new(0),
             simplex_index: Mutex::new(None),
             simplex_passes_cache: Mutex::new(None),
-            index_labels: crate::index_labels::IndexLabels::new(index_labels_actif),
+            index_labels,
             structure_rev: std::sync::atomic::AtomicU64::new(0),
             suivi,
         })
@@ -4836,8 +4835,7 @@ impl Writer {
     /// de `nodes_by_label_capped`, mais en ne lisant que les candidats de
     /// l'index.
     ///
-    /// `None` : index inactif (lecture seule, écriture partagée) ou
-    /// construction impossible — l'appelant balaie.
+    /// `None` : construction impossible — l'appelant balaie.
     ///
     /// Interruptible comme le balayage : un jeton armé arrête la vérification
     /// et rend le résultat partiel, que le moteur rattrape (même contrat que
@@ -4850,9 +4848,6 @@ impl Writer {
         portee: Option<u32>,
         max: usize,
     ) -> Option<Vec<u32>> {
-        if !self.index_labels.actif() {
-            return None;
-        }
         if id < crate::etiquettes::BITS {
             return self.noeuds_d_une_liste(Cle::Bit(id), hw, portee, max);
         }
@@ -4873,12 +4868,13 @@ impl Writer {
         portee: Option<u32>,
         max: usize,
     ) -> Option<Vec<u32>> {
+        let partage = self.index_labels.partage();
         let garde = self.index_labels.lecture_prete(cle, |noter| {
             // Toute la zone, pas seulement `1..hw` : un slot au-delà du
             // filigrane (bloc sauté, import en cours) entrera dans `1..hw`
             // sans forcément être réécrit par ce `Writer`.
             self.for_each_node_record(u32::MAX, |slot, rec| {
-                if rec.etiquettes() != Etiquettes::default() && !rec.is_tombstoned() {
+                if rec.etiquettes() != Etiquettes::default() && (partage || !rec.is_tombstoned()) {
                     noter(slot, rec.etiquettes());
                 }
                 true
@@ -4932,6 +4928,26 @@ impl Writer {
             });
         }
         Some(out)
+    }
+
+    /// Un pair annonce ces étiquettes pour ce nœud.
+    pub(crate) fn annoncer_etiquettes(&self, idx: u32, etiquettes: Etiquettes) {
+        self.index_labels.annoncer(idx, etiquettes);
+    }
+
+    /// La transaction d'un pair est finie, ou ses écritures sont posées : ce nœud a les
+    /// étiquettes que porte la zone.
+    pub(crate) fn relire_etiquettes(&self, id: obrain_common::types::NodeId) {
+        if let Ok(idx) = u32::try_from(id.0)
+            && let Ok(Some(rec)) = self.read_node(idx)
+        {
+            self.index_labels.annoncer(idx, rec.etiquettes());
+        }
+    }
+
+    /// Des trames des pairs n'ont pas été lues.
+    pub(crate) fn oublier_l_index_des_etiquettes(&self) {
+        self.index_labels.invalider();
     }
 
     /// Diagnostic de l'index de labels de ce `Writer`.

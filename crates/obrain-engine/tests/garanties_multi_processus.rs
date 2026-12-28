@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use obrain_common::types::Value;
+use obrain_common::utils::panne;
+use obrain_core::graph::{Direction, GraphStore};
 use obrain_engine::ObrainDB;
 
 const BASE: &str = "OBRAIN_TEST_GARANTIES_BASE";
@@ -86,6 +88,12 @@ impl Pair {
     fn finir(mut self) {
         drop(self.vers);
         assert!(self.processus.wait().unwrap().success());
+    }
+
+    /// Attend qu'il meure de l'ordre donné.
+    fn mourir(mut self, ordre: &str) {
+        self.envoyer(ordre);
+        assert!(!self.processus.wait().unwrap().success(), "{ordre}");
     }
 
     fn tuer(mut self) {
@@ -179,6 +187,15 @@ fn un_pair() {
                 banque(&db, mots.next().unwrap(), mots.next().unwrap())
             }
             "index" => par_l_index(&db),
+            // Le processus s'arrêtera là, comme tué.
+            "panne" => {
+                panne::armer_arret_tx(match reste {
+                    "déchaînée" => panne::PointTx::AreteDechainee,
+                    "revenue" => panne::PointTx::AreteRevenue,
+                    _ => panic!("{reste}"),
+                });
+                String::new()
+            }
             _ => panic!("{ordre}"),
         });
     }
@@ -371,6 +388,33 @@ fn par_l_index(db: &ObrainDB) -> String {
         if vus != tous {
             return format!("{etiquette} : {vus} par l'index, {tous} en tout");
         }
+        // L'index des étiquettes désigne les mêmes nœuds que la zone, relue en entier.
+        let sub = db.substrate_handle().unwrap();
+        let (designes, portes) = (
+            sub.nodes_by_label(etiquette),
+            sub.nodes_by_label_balayage(etiquette),
+        );
+        if designes != portes || !sub.diagnostic_index_labels().construit {
+            return format!("{etiquette} : {designes:?} par l'index, {portes:?} dans la zone");
+        }
+        // Un degré est le nombre de relations que l'on parcourt.
+        for id in portes {
+            for (sens, comptes) in [
+                (
+                    Direction::Outgoing,
+                    [Some("TIENT"), None].map(|t| GraphStore::out_degree_by_type(&*sub, id, t)),
+                ),
+                (
+                    Direction::Incoming,
+                    [Some("TIENT"), None].map(|t| GraphStore::in_degree_by_type(&*sub, id, t)),
+                ),
+            ] {
+                let parcourues = sub.edges_from(id, sens).len();
+                if comptes != [parcourues; 2] {
+                    return format!("{id:?} {sens:?} : degrés {comptes:?}, {parcourues} relations");
+                }
+            }
+        }
     }
     "d'accord".into()
 }
@@ -522,9 +566,23 @@ fn au_hasard(graine: u64, manches: u64) {
         SEUIL_ORDINAIRE
     };
     let dossier = tempfile::tempdir().unwrap();
+    // Une graine sur trois : soixante-quatre étiquettes d'abord, et celles du test n'ont plus de
+    // bit dans l'enregistrement du nœud.
+    let bits = if graine.is_multiple_of(3) {
+        format!(
+            ":Bit{}",
+            (0..64)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(":Bit")
+        )
+    } else {
+        ":Autre".to_string()
+    };
     let base = base(
         &dossier,
         &[
+            &format!("CREATE ({bits})"),
             "CREATE CONSTRAINT b FOR (n:Billet) REQUIRE n.cle IS UNIQUE",
             &format!(
                 "UNWIND range(0, {}) AS i CREATE (:Compte {{n: i, solde: {SOLDE}}})",
@@ -534,6 +592,8 @@ fn au_hasard(graine: u64, manches: u64) {
     );
     let ouvrir = || Pair::ouvrir_avec(&base, seuil);
     let mut pairs: Vec<Pair> = (0..PAIRS).map(|_| ouvrir()).collect();
+    // Ouvert avant le trafic, il le suit jusqu'au bout.
+    let fidele = ObrainDB::open_read_only(&base).unwrap();
     for m in 0..manches {
         for (i, pair) in pairs.iter_mut().enumerate() {
             pair.envoyer(&format!("banque {} 250", graine * 1000 + m * 10 + i as u64));
@@ -557,13 +617,18 @@ fn au_hasard(graine: u64, manches: u64) {
             totaux.windows(2).all(|t| t[0] == t[1]),
             "graine {graine}, manche {m} : {totaux:?}"
         );
-        let lecteur = ObrainDB::open_read_only(&base).unwrap();
-        assert_eq!(
-            TOTAUX.map(|q| texte(lecteur.session().execute_cypher(q))),
-            totaux[0],
-            "graine {graine}, lecteur, manche {m}"
-        );
+        let neuf = ObrainDB::open_read_only(&base).unwrap();
+        for (lecteur, qui) in [(&fidele, "fidèle"), (&neuf, "neuf")] {
+            let ou = format!("graine {graine}, manche {m}, lecteur {qui}");
+            let lu = |requete: &str| texte(lecteur.session().execute_cypher(requete));
+            assert_eq!(TOTAUX.map(lu), totaux[0], "{ou}");
+            for (requete, voulu) in invariants() {
+                assert_eq!(lu(requete), voulu, "{ou} : {requete}");
+            }
+            assert_eq!(par_l_index(lecteur), "d'accord", "{ou}");
+        }
     }
+    drop(fidele);
     let totaux = TOTAUX.map(|q| pairs[0].joue(q));
     pairs.into_iter().for_each(Pair::finir);
     let db = ObrainDB::open(&base).unwrap();
@@ -683,6 +748,103 @@ fn ce_qu_un_pair_declare_vaut_pour_les_autres() {
     );
     a.finir();
     b.finir();
+}
+
+/// Un écrivain meurt en supprimant une relation, ou en la rétablissant : elle est là pour tous,
+/// et ce qui la suivait dans les chaînes de ses deux bouts aussi.
+#[test]
+fn une_suppression_interrompue_se_defait_entiere() {
+    let vues = [
+        "MATCH ()-[t:TIENT]->() RETURN count(t)",
+        "MATCH (c:Compte) MATCH (c)-[t:TIENT]->(b) RETURN count(t), sum(t.k)",
+        "MATCH (b:Billet) MATCH (b)<-[t:TIENT]-(c) RETURN count(t), sum(t.k)",
+    ];
+    for ou in ["annoncée", "déchaînée", "revenue"] {
+        for k in 0..9 {
+            let dossier = tempfile::tempdir().unwrap();
+            let base = base(
+                &dossier,
+                &[
+                    "UNWIND range(0, 2) AS i CREATE (:Compte {n: i}), (:Billet {n: i})",
+                    "MATCH (c:Compte), (b:Billet) WITH c, b ORDER BY c.n, b.n \
+                     CREATE (c)-[:TIENT {k: 3 * c.n + b.n}]->(b)",
+                ],
+            );
+            let supprimer = format!(
+                "tenue MATCH (:Compte {{n: {}}})-[t:TIENT]->(:Billet {{n: {}}}) DELETE t",
+                k / 3,
+                k % 3
+            );
+            let mut temoin = Pair::ouvrir(&base);
+            let avant = vues.map(|q| temoin.joue(q));
+            assert_eq!(avant, ["9", "9,36", "9,36"]);
+            let mut mort = Pair::ouvrir(&base);
+            assert_eq!(mort.dire("commencer"), "");
+            match ou {
+                "déchaînée" => {
+                    mort.dire("panne déchaînée");
+                    mort.mourir(&supprimer);
+                }
+                "revenue" => {
+                    mort.dire(&supprimer);
+                    mort.dire("panne revenue");
+                    mort.mourir("annuler");
+                }
+                _ => {
+                    mort.dire(&supprimer);
+                    mort.tuer();
+                }
+            }
+            // Qui la rétablit vient de s'ouvrir, puis tient la base depuis le début.
+            let mut neuf = Pair::ouvrir(&base);
+            for pair in [&mut neuf, &mut temoin] {
+                assert_eq!(vues.map(|q| pair.joue(q)), avant, "{ou}, relation {k}");
+            }
+            neuf.finir();
+            temoin.finir();
+            let db = ObrainDB::open(&base).unwrap();
+            let rouverte = vues.map(|q| texte(db.session().execute_cypher(q)));
+            assert_eq!(rouverte, avant, "{ou}, relation {k}, rouverte");
+            db.close().unwrap();
+        }
+    }
+}
+
+/// Chacun compte les degrés pour soi : ce qu'un autre écrit, ou supprime, n'y laisse rien de faux.
+#[test]
+fn les_degres_disent_les_relations() {
+    let dossier = tempfile::tempdir().unwrap();
+    let base = base(&dossier, &["UNWIND range(0, 5) AS i CREATE (:D {n: i})"]);
+    let (mut a, mut b) = (Pair::ouvrir(&base), Pair::ouvrir(&base));
+    let creer = |i: u32| {
+        format!(
+            "MATCH (x:D {{n: {i}}}), (y:D {{n: {}}}) CREATE (x)-[:R]->(y)",
+            i + 1
+        )
+    };
+    a.joue(&creer(0));
+    a.joue(&creer(2));
+    b.joue(&creer(4));
+    a.joue("MATCH (:D {n: 2})-[r:R]->() DELETE r");
+    let requetes = [
+        "MATCH (d:D) WHERE (d)-[:R]->() RETURN count(d), sum(d.n)",
+        "MATCH (d:D) WHERE NOT ()-[:R]->(d) RETURN count(d), sum(d.n)",
+        "MATCH (d:D) RETURN sum(COUNT { (d)-[:R]-() })",
+    ];
+    let voulues = ["2,4", "4,9", "4"];
+    for pair in [&mut a, &mut b] {
+        assert_eq!(requetes.map(|q| pair.joue(q)), voulues);
+    }
+    let lire = |db: &ObrainDB| requetes.map(|q| texte(db.session().execute_cypher(q)));
+    assert_eq!(lire(&ObrainDB::open_read_only(&base).unwrap()), voulues);
+    a.finir();
+    b.finir();
+    assert_eq!(lire(&ObrainDB::open_read_only(&base).unwrap()), voulues);
+    for _ in 0..2 {
+        let db = ObrainDB::open(&base).unwrap();
+        assert_eq!(lire(&db), voulues);
+        db.close().unwrap();
+    }
 }
 
 #[test]

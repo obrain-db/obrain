@@ -6,6 +6,35 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Des degrés faux ne restent plus dans une base écrite à plusieurs (#746)
+
+- **Corrigé** : plusieurs écrivains partagés comptaient leurs relations dans les mêmes colonnes de
+  degrés, l'un pouvait les remettre à zéro sous l'autre, et un écrivain tué ne comptait pas sa
+  dernière relation. La base rouverte croyait la colonne, et un motif comme `(a)-[:R]->()` ou
+  `NOT ()-[:R]->(b)` perdait ou gagnait des nœuds.
+- **Modifié** : un écrivain partagé retire les colonnes de degrés du disque à sa première relation
+  écrite, et compte les degrés en parcourant. L'ouverture suivante en écriture exclusive les refait.
+- **Corrigé** : une colonne n'est crue que si elle compte exactement les relations de la base. Une
+  base déjà abîmée se répare en s'ouvrant en écriture exclusive.
+
+### Une étiquette se cherche dans son index quand d'autres processus écrivent (#742)
+
+- **Performance** : chaque `MATCH (n:Etiquette)` relisait la zone entière des nœuds dès que la base
+  était ouverte par `open_shared_write` ou `open_read_only`. L'index des étiquettes, jusque-là
+  réservé à un écrivain seul, suit maintenant ce que les autres processus écrivent.
+- **Retiré** : `DiagnosticIndexLabels::actif`, qui serait toujours vrai.
+
+### Un écrivain tué en supprimant une relation n'en fait plus disparaître (#744)
+
+- **Corrigé** : un écrivain partagé tué pendant qu'il supprimait une relation la laissait hors de la
+  chaîne de son origine. Annoncée vivante, elle n'était plus trouvée depuis ce nœud, même après une
+  réouverture. Qui défait la transaction la remet en place.
+- **Corrigé** : le processus qui rétablissait une relation juste après s'être ouvert perdait les
+  autres relations entrantes de son nœud d'arrivée, jusqu'à sa fermeture.
+- **Corrigé** : une relation rétablie, par un `ROLLBACK` aussi, garde son poids, sa courbure et son
+  empreinte d'engramme, remis à zéro jusque-là.
+- Une base déjà abîmée se répare avec `SubstrateStore::repair_outgoing_chains`.
+
 ### Une grande base ne se relit plus pour commencer, traverser ou fermer (#741)
 
 - **Performance** : `begin_transaction` comptait tous les nœuds et toutes les relations. À côté

@@ -145,7 +145,7 @@ impl DegreeColumn {
         // l'epoch de remap courant de la base, sinon le rejeu d'une
         // repermutation antérieure la re-permuterait à tort.
         let remap_epoch = crate::slot_remap::current_remap_epoch(sub)?;
-        let mut zf = sub.open_named_zone(filename)?;
+        let mut zf = sub.open_zone_de_degres(filename)?;
         let payload_bytes = (n_slots as usize) * DEGREE_RECORD_SIZE;
         let total_bytes = HEADER_SIZE + payload_bytes;
         // Une page de respiration, pas un mégaoctet (obrain-db/obrain#266) :
@@ -202,7 +202,7 @@ impl DegreeColumn {
     /// `rebuild_from_scan`. This matches the graceful-degradation
     /// contract of tier zones (never fatal at open).
     pub fn open_by_filename(sub: &SubstrateFile, filename: &str) -> SubstrateResult<Option<Self>> {
-        let zf = sub.open_named_zone(filename)?;
+        let zf = sub.open_zone_de_degres(filename)?;
         if zf.is_empty() {
             return Ok(None);
         }
@@ -320,36 +320,7 @@ impl DegreeColumn {
     ///
     /// Called by the writer on `create_node` when the allocator pushes
     /// `next_node_id` past the current `n_slots`.
-    /// Relit `n_slots` sur disque et ne garde que le plus grand. En écriture
-    /// partagée, un pair a pu agrandir la colonne depuis notre ouverture : notre
-    /// compteur en mémoire est alors périmé, et l'écrire en tête effacerait ses
-    /// slots (et ferait échouer le CRC à l'ouverture). On ne réduit jamais ; si le
-    /// disque est plus grand, on remappe la colonne à sa taille avant d'adopter.
-    fn reconcilier_avec_disque(&mut self) -> SubstrateResult<()> {
-        let disque = {
-            let slice = self.zf.as_slice();
-            if slice.len() < HEADER_SIZE {
-                return Ok(());
-            }
-            let h: &DegreeHeader = bytemuck::from_bytes(&slice[..HEADER_SIZE]);
-            if h.magic != DEGREE_MAGIC {
-                return Ok(());
-            }
-            h.n_slots
-        };
-        if disque > self.n_slots {
-            ensure_room(
-                &mut self.zf,
-                HEADER_SIZE + (disque as usize) * DEGREE_RECORD_SIZE,
-                0,
-            )?;
-            self.n_slots = disque;
-        }
-        Ok(())
-    }
-
     pub fn ensure_slot(&mut self, slot: u32) -> SubstrateResult<()> {
-        self.reconcilier_avec_disque()?;
         if slot < self.n_slots {
             return Ok(());
         }
@@ -405,11 +376,20 @@ impl DegreeColumn {
         crate::creux::effacer(&mut self.zf.as_slice_mut()[HEADER_SIZE..payload_end]);
     }
 
+    /// Ces degrés comptent-ils `relations` ? Chacune compte 1 chez chacun de ses bouts : les
+    /// deux sommes font ce nombre, et aucun degré ne le dépasse (un compte passé sous zéro
+    /// vaut quatre milliards).
+    pub(crate) fn compte_ces_relations(&self, relations: u64) -> bool {
+        let sous_le_total = |slot: u32| {
+            u64::from(self.out_degree(slot)) <= relations
+                && u64::from(self.in_degree(slot)) <= relations
+        };
+        self.sum_out_in() == (relations, relations) && (1..self.n_slots).all(sous_le_total)
+    }
+
     /// (2026-09-05) Sommes des degrés out et in sur les slots
     /// `1..n_slots` (le slot 0, sentinelle nulle, est exclu : aucun
-    /// nœud réel ne l'occupe). C'est l'oracle côté colonne de la
-    /// vérification de péremption — comparé aux compteurs vivants par
-    /// type re-comptés à l'ouverture.
+    /// nœud réel ne l'occupe).
     pub(crate) fn sum_out_in(&self) -> (u64, u64) {
         let mut so: u64 = 0;
         let mut si: u64 = 0;
@@ -430,7 +410,6 @@ impl DegreeColumn {
     /// plus ⇒ `open` rend `None` ⇒ `rebuild_from_scan` (jamais un
     /// résultat faux).
     pub fn remap_node_slots(&mut self, old_to_new: &[u32], epoch: u32) -> SubstrateResult<()> {
-        self.reconcilier_avec_disque()?;
         if epoch <= self.header_remap_epoch() {
             return Ok(()); // défensif — déjà appliquée
         }
@@ -474,12 +453,6 @@ impl DegreeColumn {
     /// Compute CRC over the payload and patch the header. Call before
     /// `msync` / `fsync` for durability.
     pub fn persist_header_crc(&mut self) {
-        // Écriture partagée : voir `reconcilier_avec_disque`. Un échec de
-        // remappage laisse un CRC incohérent, donc la colonne est rejetée à
-        // l'ouverture et reconstruite depuis le balayage : jamais un résultat faux.
-        if let Err(e) = self.reconcilier_avec_disque() {
-            tracing::error!(erreur = %e, "colonne de degrés : relecture de n_slots sur disque échouée");
-        }
         let payload_bytes = (self.n_slots as usize) * DEGREE_RECORD_SIZE;
         let payload_end = HEADER_SIZE + payload_bytes;
         let mut h = crc32fast::Hasher::new();
