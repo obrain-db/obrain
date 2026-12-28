@@ -161,6 +161,20 @@ pub fn chemin_registre(wal: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Un écrivain exclusif écrit le WAL sans tenir le registre : celui que des écrivains partagés
+/// ont laissé en dirait la fin d'avant. Un lecteur qui s'y fierait s'arrêterait au milieu d'une
+/// transaction, et cacherait ce qu'elle a validé. Le prochain écrivain partagé le recrée.
+///
+/// À appeler sous le verrou exclusif du répertoire : personne ne le projette.
+pub(crate) fn retirer(wal: &Path) {
+    let chemin = chemin_registre(wal);
+    if let Err(e) = std::fs::remove_file(&chemin)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(chemin = %chemin.display(), erreur = %e, "registre du WAL non retiré");
+    }
+}
+
 /// ── UNE VUE ATOMIQUE SUR UN MOT DU MAPPING ──────────────────────────────────
 ///
 /// SAFETY (le seul `unsafe` du module, même contrat que `registres_partages.rs`

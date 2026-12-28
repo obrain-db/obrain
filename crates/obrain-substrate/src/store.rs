@@ -3180,6 +3180,8 @@ pub struct SubstrateStore {
     degres_types_verifies: DashMap<u16, bool>,
     /// Un seul fil vérifie et refait à la fois.
     verification_des_degres_types: Mutex<()>,
+    /// Un seul fil juge la colonne de tous les types confondus.
+    jugement_des_degres: Mutex<()>,
     /// Écriture partagée : ce processus a déjà retiré du disque les colonnes de degrés.
     degres_retires: std::sync::atomic::AtomicBool,
     /// (2026-09-12) Même économie pour la colonne GÉNÉRIQUE (T5, celle que lit
@@ -9091,6 +9093,18 @@ impl SubstrateStore {
         }
     }
 
+    /// Une suppression ou un changement d'étiquettes, avant de l'écrire : `trame` dit comment
+    /// c'était. Un arrêt avant la validation le défait, et en écriture partagée les pairs lisent
+    /// comment c'était.
+    fn declarer_a_defaire(&self, tx: u64, trame: &WalPayload) {
+        if self.ecriture_partagee {
+            self.ouvrir_aux_pairs(tx);
+        } else {
+            self.tx_avec_valeur_avant.lock().insert(tx);
+        }
+        self.declarer_aux_pairs(trame);
+    }
+
     fn declarer_aux_pairs(&self, trame: &WalPayload) {
         if let Err(e) = self.writer.append_payload(trame.clone()) {
             tracing::error!(?trame, error = %e,
@@ -9344,12 +9358,10 @@ impl SubstrateStore {
         self.suivre_les_pairs();
         let avant = || self.get_node_labels(id).unwrap_or_default();
         if (self.attentes).etiquettes(Origine::Ici, tx.0, id, avant)
-            && self.ecriture_partagee
             && let Ok(Some(rec)) = self.writer.read_node(id.0 as u32)
         {
-            self.ouvrir_aux_pairs(tx.0);
             let (tx, node_id, avant) = (tx.0, id.0 as u32, rec.label_bitset);
-            self.declarer_aux_pairs(&match rec.ensemble {
+            let trame = match rec.ensemble {
                 0 => WalPayload::TxPairEtiquettes { tx, node_id, avant },
                 ensemble => WalPayload::TxPairEnsemble {
                     tx,
@@ -9357,7 +9369,8 @@ impl SubstrateStore {
                     avant,
                     ensemble,
                 },
-            });
+            };
+            self.declarer_a_defaire(tx, &trame);
         }
     }
 
@@ -9874,7 +9887,7 @@ impl SubstrateStore {
         struct Declaration {
             offset: u64,
             tx: u64,
-            /// Déclarée par un écrivain partagé (obrain#648).
+            /// Déclarée comme aux pairs (obrain#648) : ils la taisent d'eux-mêmes.
             pair: bool,
             entity_kind: u8,
             id: u64,
@@ -10006,8 +10019,10 @@ impl SubstrateStore {
             })
             .map(|(tx, _)| *tx)
             .collect();
+        // Sans auteur : d'un écrivain exclusif, mort puisque l'on ouvre.
+        let orpheline = |d: &Declaration| mortes.contains(&d.tx) || !auteurs.contains_key(&d.tx);
         let a_defaire: Vec<bool> = (declarations.iter())
-            .map(|d| d.etat == Etat::EnVol && (!d.pair || mortes.contains(&d.tx)))
+            .map(|d| d.etat == Etat::EnVol && (!d.pair || orpheline(d)))
             .collect();
         if mortes.is_empty() && !a_defaire.contains(&true) {
             return;
@@ -12250,6 +12265,7 @@ impl SubstrateStore {
             typed_degrees_cell: OnceLock::new(),
             degres_types_verifies: DashMap::new(),
             verification_des_degres_types: Mutex::default(),
+            jugement_des_degres: Mutex::default(),
             degres_retires: std::sync::atomic::AtomicBool::new(false),
             sante_des_degres: SanteDesDegres::default(),
             props_decode_echecs: std::sync::atomic::AtomicU64::new(0),
@@ -30626,102 +30642,8 @@ impl SubstrateStore {
         false
     }
 
-    /// LA COLONNE GÉNÉRIQUE PROUVE-T-ELLE SA COHÉRENCE AVEC LE GRAPHE ?
-    ///
-    /// Défaut mesuré le 2026-09-12, sur `runtime-dev` : `out_degree` annonçait
-    /// **48 253 968** arêtes sortantes pour un nœud dont le comptage réel donne
-    /// **28 368**, dans un graphe qui en compte **1 243 111**. Faux d'un facteur
-    /// 1 700 — et servi tel quel, sans un mot.
-    ///
-    /// Pourquoi ça passait : `DegreeColumn::open` valide le **magic, la version,
-    /// la taille et le CRC** — c'est-à-dire l'INTÉGRITÉ du fichier, jamais sa
-    /// COHÉRENCE avec le graphe. Une colonne écrite avant une coupure, puis
-    /// relue après une réparation de compteurs, est parfaitement intacte et
-    /// parfaitement fausse.
-    ///
-    /// Les colonnes TYPÉES avaient déjà leur contrôle (`ensure_typed_degree_health`,
-    /// 2026-09-05). La colonne générique — celle que lit `out_degree`, donc celle
-    /// dont dépendent les classements de hubs — n'en avait aucun. C'est ce trou
-    /// qu'on ferme ici, avec le MÊME invariant : la somme des degrés d'un côté
-    /// vaut le nombre d'arêtes vivantes.
-    ///
-    /// Coût : une passe sur les emplacements de la colonne (~1 ms pour 400 k
-    /// nœuds), **une seule fois par store et par processus** — elle vit dans le
-    /// `get_or_init` de `degrees()`.
-    fn incoherence_colonne_degres(
-        &self,
-        col: &crate::degree_column::DegreeColumn,
-    ) -> Option<String> {
-        self.assurer_compteurs_verifies();
-        let aretes = self.total_live_edges.load(Ordering::Relaxed);
-        if aretes == 0 {
-            return None;
-        }
-        // ── LA TAILLE D'ABORD : ELLE EST GRATUITE ET ELLE PARLE ─────────────
-        // Une colonne doit avoir AU MOINS un emplacement par nœud vivant. Mesuré
-        // sur `linux-full3` : 1 emplacement pour 1 553 071 nœuds — la colonne a
-        // été recréée alors que le compteur de nœuds n'était pas encore chargé.
-        // Tout degré lu au-delà du premier emplacement vaut alors 0, et le
-        // classement sort vide sans que rien ne le signale.
-        let vivants = self.total_live_nodes.load(Ordering::Relaxed);
-        if vivants > 0 && u64::from(col.n_slots()) < vivants {
-            return Some(format!(
-                "colonne TROP PETITE — {} emplacement(s) pour {vivants} nœuds vivants : les \
-                 degrés au-delà du premier sont lus à 0",
-                col.n_slots()
-            ));
-        }
-        let mut somme_out: u64 = 0;
-        let mut somme_in: u64 = 0;
-        let mut max_out: u32 = 0;
-        let mut max_in: u32 = 0;
-        for slot in 0..col.n_slots() {
-            let o = col.out_degree(slot);
-            let i = col.in_degree(slot);
-            somme_out += u64::from(o);
-            somme_in += u64::from(i);
-            if o > max_out {
-                max_out = o;
-            }
-            if i > max_in {
-                max_in = i;
-            }
-        }
-        // 1 · L'IMPOSSIBLE D'ABORD. Un nœud ne peut pas avoir plus d'arêtes
-        //     sortantes que le graphe n'en contient — aucune dérive légitime ne
-        //     produit ça. C'est le cas mesuré (48 M contre 1,24 M).
-        if u64::from(max_out) > aretes || u64::from(max_in) > aretes {
-            return Some(format!(
-                "degré IMPOSSIBLE — max sortant {max_out}, max entrant {max_in}, \
-                 pour {aretes} arêtes vivantes"
-            ));
-        }
-        // 2 · PUIS L'INEXACTITUDE. L'invariant est exact par construction :
-        //     chaque arête vivante compte 1 en sortie chez sa source et 1 en
-        //     entrée chez sa cible. On tolère une dérive infime (une poignée de
-        //     compteurs faux ne change pas un classement) mais on la SIGNALE :
-        //     si elle grossit, c'est un défaut d'écriture, et on veut le savoir
-        //     avant qu'il ne faille rescaner à chaque ouverture.
-        if somme_out != aretes || somme_in != aretes {
-            let ecart = (somme_out as i64 - aretes as i64)
-                .abs()
-                .max((somme_in as i64 - aretes as i64).abs()) as u64;
-            let tolerance = (aretes / 1000).max(2);
-            if ecart > tolerance {
-                return Some(format!(
-                    "somme INCOHÉRENTE — sortant {somme_out}, entrant {somme_in}, \
-                     pour {aretes} arêtes vivantes (écart {ecart})"
-                ));
-            }
-            tracing::debug!(
-                target: "substrate::degrees",
-                somme_out, somme_in, aretes, ecart,
-                "derive infime des compteurs de degres — tolerée (sous le seuil)"
-            );
-        }
-        None
-    }
-
+    /// La colonne des degrés tous types confondus. À lire après
+    /// [`Self::colonne_des_degres_juste`].
     pub(crate) fn degrees(&self) -> &Arc<RwLock<crate::degree_column::DegreeColumn>> {
         self.degrees_cell.get_or_init(|| {
             let sub = self.substrate.lock();
@@ -30850,33 +30772,41 @@ impl SubstrateStore {
     }
 
     /// La colonne des degrés tous types confondus dit-elle vrai ? Jugée une fois, au premier
-    /// accès réel ([`Self::incoherence_colonne_degres`], ~1 ms pour 400 k nœuds).
-    ///
-    /// Fausse, elle n'est ni lue (obrain#691) ni réparée d'office : remettre à zéro et rescanner
-    /// n'est pas atomique face à un écrivain, et cela a porté la somme des degrés de
-    /// `runtime-dev` à 45 fois ses arêtes. `obrain repair-degrees` le fait, service arrêté.
+    /// accès réel ou avant la première relation écrite, et refaite si elle ment. Le CRC ne
+    /// suffit pas : une colonne intacte peut être parfaitement fausse (obrain#691).
     fn colonne_des_degres_juste(&self) -> bool {
+        self.sante_des_degres
+            .est_juste()
+            .unwrap_or_else(|| self.juger_la_colonne_des_degres(false))
+    }
+
+    /// Un seul fil juge, et tout écrivain est passé par ici avant sa première relation
+    /// (`avant_d_ecrire`) : aucun ne compte pendant que la colonne se refait.
+    #[cold]
+    fn juger_la_colonne_des_degres(&self, avant_d_ecrire: bool) -> bool {
+        let _seul = self.jugement_des_degres.lock();
         if let Some(juste) = self.sante_des_degres.est_juste() {
             return juste;
         }
         self.assurer_compteurs_verifies();
-        // Sans arêtes connues il n'y a rien à juger, et rien à retenir : un accès précoce, à la
-        // réouverture, passait pour le seul contrôle.
-        if self.total_live_edges.load(Ordering::Relaxed) == 0 {
+        let relations = self.total_live_edges.load(Ordering::Relaxed);
+        // Rien à lire, et rien à retenir : à la réouverture, les relations arrivent peut-être.
+        if relations == 0 && !avant_d_ecrire {
             return true;
         }
-        let verdict = self.incoherence_colonne_degres(&self.degrees().read());
-        if let Some(raison) = &verdict {
+        let compte = || self.degrees().read().compte_ces_relations(relations);
+        let mut juste = compte();
+        if !juste {
+            let refaite = self.refaire_la_colonne_des_degres();
+            juste = refaite.is_ok() && compte();
             tracing::warn!(
                 target: "substrate::degrees",
-                raison = %raison,
-                "colonne de degrés tous types confondus incohérente : elle n'est plus lue, les \
-                 colonnes par type répondent (`obrain repair-degrees <store>` la refait, service \
-                 arrêté)"
+                relations, juste, erreur = ?refaite.err(),
+                "colonne de degrés tous types confondus fausse, refaite depuis les relations"
             );
         }
-        self.sante_des_degres.noter(verdict.is_none());
-        verdict.is_none()
+        self.sante_des_degres.noter(juste);
+        juste
     }
 
     /// Les degrés `(sortant, entrant)` d'un nœud sans la colonne tous types confondus.
@@ -30888,61 +30818,31 @@ impl SubstrateStore {
         (marche(Direction::Outgoing), marche(Direction::Incoming))
     }
 
-    /// RÉPARE LA COLONNE EN PLACE — remise à zéro puis UN rescan des arêtes.
-    ///
-    /// Pourquoi pas `rebuild_degrees_from_scan()`, qui existe déjà et fait
-    /// exactement ça ? Parce qu'il **crée un fichier de colonne NEUF**, et qu'à
-    /// ce moment de la vie du store la zone de degrés est DÉJÀ ouverte (c'est
-    /// `DegreeColumn::open` qui vient de la lire) : la création échoue. Constaté
-    /// en test — la reconstruction était demandée, le verdict était juste, et la
-    /// colonne corrompue restait servie parce que la réparation n'avait pas eu
-    /// lieu. Le chemin de `get_or_init` ne connaît pas ce problème : il appelle
-    /// la reconstruction AVANT que la zone soit ouverte.
-    ///
-    /// On remet donc à zéro la colonne EXISTANTE (soustraction exacte de ce
-    /// qu'elle porte, elle est en u32), puis on recompte depuis le scan — dans
-    /// le même fichier, donc sans conflit de zone.
-    fn reparer_colonne_degres_en_place(&self) -> SubstrateResult<()> {
-        let cellule = self.degrees();
-        {
-            let w = cellule.write();
-            let n = w.n_slots();
-            for slot in 0..n {
-                let o = w.out_degree(slot);
-                if o != 0 {
-                    w.incr_out(slot, -(o as i32));
-                }
-                let i = w.in_degree(slot);
-                if i != 0 {
-                    w.incr_in(slot, -(i as i32));
-                }
-            }
-        }
-        let edge_hw = self.next_edge_id.load(Ordering::Acquire);
+    /// La remet à zéro et y compte les relations, dans le même fichier : il est déjà ouvert.
+    fn refaire_la_colonne_des_degres(&self) -> SubstrateResult<()> {
+        let mut colonne = self.degrees().write();
+        colonne.ensure_slot(self.next_node_id.load(Ordering::Acquire).saturating_sub(1))?;
+        colonne.zero_out_in();
         let mut echec = None;
+        let edge_hw = self.next_edge_id.load(Ordering::Acquire);
         self.writer.for_each_edge_record(edge_hw, |_slot, rec| {
             // Un emplacement réservé et jamais écrit n'est pas une relation du nœud 0.
-            if rec.flags & crate::record::edge_flags::TOMBSTONED != 0
-                || rec.src == 0
-                || rec.dst == 0
-            {
+            if !rec.est_vivante() || rec.dst == 0 {
                 return true;
             }
-            let mut w = cellule.write();
-            if let Err(e) = w.ensure_slot(rec.src.max(rec.dst)) {
+            if let Err(e) = colonne.ensure_slot(rec.src.max(rec.dst)) {
                 echec = Some(e);
                 return false;
             }
-            w.incr_out(rec.src, 1);
-            w.incr_in(rec.dst, 1);
+            colonne.incr_out(rec.src, 1);
+            colonne.incr_in(rec.dst, 1);
             true
         })?;
         if let Some(e) = echec {
             return Err(e);
         }
-        let mut w = cellule.write();
-        w.persist_header_crc();
-        w.msync()
+        colonne.persist_header_crc();
+        colonne.msync()
     }
 
     /// T17h T5 — query out-degree for a node. O(1) atomic load (après la
@@ -31003,6 +30903,9 @@ impl SubstrateStore {
     /// ([`SubstrateFile::open_zone_de_degres`]).
     fn preparer_les_degres(&self, type_id: u16) {
         if !self.ecriture_partagee {
+            if self.sante_des_degres.est_juste().is_none() {
+                self.juger_la_colonne_des_degres(true);
+            }
             self.typed_degrees_de(type_id);
         } else if !self.degres_retires.load(Ordering::Acquire) {
             self.retirer_les_degres();
@@ -31214,8 +31117,8 @@ impl SubstrateStore {
         //
         // La reconstruction n'a jamais eu besoin de supprimer : il suffit de
         // REMETTRE À ZÉRO et de rescanner, sur la colonne existante. C'est ce que
-        // fait `reparer_colonne_degres_en_place`, et c'est ce qu'on appelle ici.
-        self.reparer_colonne_degres_en_place()?;
+        // fait `refaire_la_colonne_des_degres`, et c'est ce qu'on appelle ici.
+        self.refaire_la_colonne_des_degres()?;
         self.sante_des_degres.oublier();
         // Les colonnes TYPÉES ont leur propre auto-guérison (détection + heal,
         // 2026-09-05) : on les matérialise, on ne les efface pas.
@@ -33059,15 +32962,13 @@ impl GraphStoreMut for SubstrateStore {
         if transaction_id != TransactionId::SYSTEM && self.is_live_on_disk(id) {
             self.suivre_les_pairs();
             let avant = || self.get_node(id);
-            if (self.attentes).noeud_supprime(Origine::Ici, transaction_id.0, id, avant)
-                && self.ecriture_partagee
-            {
-                self.ouvrir_aux_pairs(transaction_id.0);
-                self.declarer_aux_pairs(&WalPayload::TxPairSuppression {
+            if (self.attentes).noeud_supprime(Origine::Ici, transaction_id.0, id, avant) {
+                let trame = WalPayload::TxPairSuppression {
                     tx: transaction_id.0,
                     entity_kind: EntityKind::Node as u8,
                     id: id.0,
-                });
+                };
+                self.declarer_a_defaire(transaction_id.0, &trame);
             }
         }
         let props = self.node_properties.get(&id).map(|r| r.value().clone());
@@ -33194,15 +33095,13 @@ impl GraphStoreMut for SubstrateStore {
         if transaction_id != TransactionId::SYSTEM && self.is_live_edge_on_disk(id) {
             self.suivre_les_pairs();
             let avant = || self.get_edge(id);
-            if (self.attentes).arete_supprimee(Origine::Ici, transaction_id.0, id, avant)
-                && self.ecriture_partagee
-            {
-                self.ouvrir_aux_pairs(transaction_id.0);
-                self.declarer_aux_pairs(&WalPayload::TxPairSuppression {
+            if (self.attentes).arete_supprimee(Origine::Ici, transaction_id.0, id, avant) {
+                let trame = WalPayload::TxPairSuppression {
                     tx: transaction_id.0,
                     entity_kind: EntityKind::Edge as u8,
                     id: id.0,
-                });
+                };
+                self.declarer_a_defaire(transaction_id.0, &trame);
             }
         }
         let props = self.edge_properties.get(&id).map(|r| r.value().clone());
@@ -51090,98 +50989,47 @@ mod tests {
         s2.retirer_declaration_procedure("absent").unwrap();
     }
 
-    // ═══════════════════════════════════════════════════════════════════════
-    // LA COLONNE DE DEGRÉS GÉNÉRIQUE PROUVE SA COHÉRENCE (2026-09-12)
-    //
-    // Défaut mesuré sur `runtime-dev` : `out_degree` annonçait 48 253 968
-    // arêtes sortantes pour un nœud qui en compte 28 368, dans un graphe de
-    // 1 243 111 arêtes. La colonne était INTACTE — magic, version et CRC
-    // valides — et parfaitement fausse : `DegreeColumn::open` ne vérifie que
-    // l'intégrité du fichier, jamais sa cohérence avec le graphe. Elle était
-    // donc servie telle quelle, sans un mot.
-    //
-    // Ces tests ancrent les deux faces : une colonne IMPOSSIBLE est détectée
-    // (et reconstruite à la réouverture), une colonne JUSTE n'est pas touchée.
-    // ═══════════════════════════════════════════════════════════════════════
-
-    /// La détection elle-même : une colonne qui ne PEUT PAS être vraie.
+    /// Une colonne intacte au sens du CRC, et fausse : un degré impossible, un degré de trop, un
+    /// compte passé sous zéro que d'autres rattrapent. Elle est refaite à la réouverture, au
+    /// premier degré lu ou avant la première relation écrite.
     #[test]
-    fn colonne_degres_impossible_est_detectee() {
-        let (_td, s) = store();
-        let a = s.create_node(&["A"]);
-        let b = s.create_node(&["B"]);
-        let c = s.create_node(&["C"]);
-        let _ = s.create_edge(a, b, "R");
-        let _ = s.create_edge(a, c, "R");
-        let _ = s.create_edge(c, a, "R");
-        assert_eq!(s.edge_count(), 3);
-        assert_eq!(s.out_degree(a), 2);
-
-        // Une colonne juste passe le contrôle.
-        assert!(
-            s.incoherence_colonne_degres(&s.degrees().read()).is_none(),
-            "une colonne cohérente ne doit pas être signalée"
-        );
-
-        // ── La corruption : INTACTE au sens du CRC, impossible au sens du graphe.
-        {
-            let col = s.degrees();
-            let mut w = col.write();
-            w.incr_out(a.0 as u32, 1_000_000);
-            w.persist_header_crc();
-        }
-        let raison = s
-            .incoherence_colonne_degres(&s.degrees().read())
-            .expect("un degré supérieur au nombre d'arêtes ne peut pas être vrai");
-        assert!(
-            raison.contains("IMPOSSIBLE"),
-            "la raison doit nommer l'impossibilité, pas une imprécision : {raison}"
-        );
-        assert_eq!(
-            s.out_degree(a),
-            1_000_002,
-            "en mémoire, la corruption est là"
-        );
-    }
-
-    /// À la réouverture, une colonne impossible est vue, laissée telle quelle sur le disque, et
-    /// n'est plus lue (obrain#691).
-    #[test]
-    fn colonne_degres_impossible_est_detectee_a_la_reouverture() {
-        let td = tempfile::tempdir().unwrap();
-        let path = td.path().join("kb");
-        let a = {
-            let s = SubstrateStore::create(&path).unwrap();
-            let a = s.create_node(&["A"]);
-            let b = s.create_node(&["B"]);
-            let c = s.create_node(&["C"]);
-            let _ = s.create_edge(a, b, "R");
-            let _ = s.create_edge(a, c, "R");
-            let _ = s.create_edge(c, a, "R");
-            {
-                let col = s.degrees();
-                let mut w = col.write();
-                w.incr_out(a.0 as u32, 1_000_000);
-                w.persist_header_crc();
-                w.msync().unwrap();
+    fn une_colonne_de_degres_fausse_est_refaite() {
+        for (de_trop, de_moins) in [(1_000_000, 0), (1, 0), (1, 2), (0, 2)] {
+            for ecrire_d_abord in [false, true] {
+                let td = tempfile::tempdir().unwrap();
+                let path = td.path().join("kb");
+                let (a, b, c) = {
+                    let s = SubstrateStore::create(&path).unwrap();
+                    let (a, b, c) = (
+                        s.create_node(&["A"]),
+                        s.create_node(&["B"]),
+                        s.create_node(&["C"]),
+                    );
+                    for (de, vers) in [(a, b), (a, c), (c, a)] {
+                        s.create_edge(de, vers, "R");
+                    }
+                    {
+                        let col = s.degrees().read();
+                        col.incr_out(a.0 as u32, de_trop);
+                        col.incr_out(b.0 as u32, -de_moins);
+                    }
+                    s.flush().unwrap();
+                    (a, b, c)
+                };
+                let s = SubstrateStore::open(&path).unwrap();
+                let neuves = u32::from(ecrire_d_abord);
+                if ecrire_d_abord {
+                    s.create_edge(a, b, "S");
+                }
+                assert_eq!(
+                    [a, b, c].map(|n| (s.out_degree(n), s.in_degree(n))),
+                    [(2 + neuves, 1), (0, 1 + neuves), (1, 1)],
+                    "{de_trop} de trop, {de_moins} de moins, écrire d'abord : {ecrire_d_abord}"
+                );
+                let colonne = s.degrees().read();
+                assert_eq!(colonne.out_degree(a.0 as u32), 2 + neuves);
             }
-            s.flush().unwrap();
-            a
-        };
-        let s2 = SubstrateStore::open(&path).unwrap();
-        assert_eq!(s2.edge_count(), 3, "les trois arêtes sont bien persistées");
-        // La lecture déclenche la vérification une fois — et elle DOIT voir.
-        let lu = s2.out_degree(a);
-        assert!(
-            s2.incoherence_colonne_degres(&s2.degrees().read())
-                .is_some(),
-            "une colonne impossible doit être DÉTECTÉE à la réouverture"
-        );
-        assert_eq!(lu, 2, "le degré vient des colonnes par type");
-        assert!(
-            s2.degrees().read().out_degree(a.0 as u32) > 1_000_000,
-            "la colonne n'est pas réparée d'office"
-        );
+        }
     }
 
     /// (obrain#691) Une colonne d'un seul emplacement, intacte, dans une base qui a des
@@ -51263,11 +51111,7 @@ mod tests {
         let s2 = SubstrateStore::open(&path).unwrap();
         assert_eq!(s2.edge_count(), 2);
         assert_eq!(s2.out_degree(a), 1, "colonne juste, servie telle quelle");
-        assert!(
-            s2.incoherence_colonne_degres(&s2.degrees().read())
-                .is_none(),
-            "et toujours jugée cohérente après reconstruction éventuelle"
-        );
+        assert!(s2.degrees().read().compte_ces_relations(2));
     }
 
     // ═══════════════════════════════════════════════════════════════════

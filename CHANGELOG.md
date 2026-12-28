@@ -6,6 +6,18 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Un écrivain exclusif tué ne laisse plus rien à moitié (#745)
+
+- **Corrigé** : tué au milieu d'une transaction, ou d'une requête seule, un écrivain exclusif
+  laissait supprimés les nœuds et les relations qu'il venait de supprimer, et changées les
+  étiquettes. Ils reviennent à l'ouverture suivante, en lecture seule aussi. C'était déjà le cas des
+  propriétés, et de tout en écriture partagée.
+- **Corrigé** : après un écrivain partagé puis un écrivain exclusif tué, un lecteur s'arrêtait au
+  milieu du WAL et cachait une partie de ce qui était validé.
+- **Corrigé** : la colonne de degrés de tous les types confondus est contrôlée exactement, et refaite
+  quand elle est fausse. Un écart d'un ou deux était toléré ; au-delà, elle n'était plus lue jusqu'à
+  un `obrain repair-degrees`.
+
 ### Des degrés faux ne restent plus dans une base écrite à plusieurs (#746)
 
 - **Corrigé** : plusieurs écrivains partagés comptaient leurs relations dans les mêmes colonnes de
