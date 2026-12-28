@@ -507,6 +507,7 @@ impl VecColumnWriter {
         if let Some(marque) = &self.marque {
             marque.oublier();
         }
+        self.zf.oublier_les_trous();
     }
 
     /// Write (or overwrite) slot `slot` with the raw byte content
@@ -818,6 +819,11 @@ impl VecColumnWriter {
         }
         let bytes = self.read_slot(slot)?;
         bytemuck::try_cast_slice::<u8, f32>(bytes).ok()
+    }
+
+    /// Voir [`ZoneFile::creuser`].
+    pub(crate) fn creuser(&mut self, seuil: u64) -> u64 {
+        self.zf.creuser(seuil)
     }
 
     /// Rend durables les vecteurs écrits depuis la dernière fois. Le writer reste ouvert :
