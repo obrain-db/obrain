@@ -813,6 +813,11 @@ impl Attentes {
         }
     }
 
+    /// Une transaction autre que `lecteur` a-t-elle écrit, ou tient-elle, quelque chose ?
+    pub(crate) fn d_autres_que(&self, lecteur: u64) -> bool {
+        !self.vides() && self.lire().par_tx.keys().any(|tx| *tx != lecteur)
+    }
+
     pub(crate) fn a_des_pairs(&self) -> bool {
         (self.lire().par_tx.values()).any(|e| e.origine == Origine::Pair)
     }

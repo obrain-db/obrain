@@ -15,6 +15,7 @@ use obrain_common::types::{
 use super::single_row::ligne_sans_colonne;
 use super::{Operator, OperatorError, OperatorResult, SharedWriteTracker};
 use crate::execution::chunk::{DataChunk, DataChunkBuilder};
+use crate::graph::traits::Garde;
 use crate::graph::{GraphStore, GraphStoreMut};
 
 /// L'entité que vise une écriture, à la ligne `ligne`. `None` : la variable vaut NULL, parce
@@ -174,33 +175,6 @@ pub trait ConstraintValidator: Send + Sync {
         let _ = (labels, properties);
     }
 }
-/// Verrou tenu le temps d'un « vérifier l'unicité puis écrire ».
-///
-/// Le contrôle d'unicité lit l'index, puis l'écriture le modifie : sans
-/// exclusion mutuelle, deux écrivains du même tuple lisent tous deux « libre »
-/// et écrivent tous deux (167 manches sur 400 mesurées sur deux `INSERT`
-/// concurrents). Le verrou est celui que `MERGE` tient déjà pour son composé
-/// chercher-puis-créer (`GraphStoreMut::merge_guard`, un mutex par store) :
-/// INSERT, SET, ajout de label et MERGE s'excluent donc mutuellement.
-///
-/// Il n'est pris QUE par une écriture soumise à une contrainte d'unicité —
-/// une écriture hors contrainte ne le voit jamais et reste parallèle.
-pub(crate) struct VerrouUnicite(Option<Arc<std::sync::Mutex<()>>>);
-
-impl VerrouUnicite {
-    /// Le verrou du store, s'il en a un.
-    pub(crate) fn du_store(store: &dyn GraphStoreMut) -> Self {
-        Self(store.merge_guard())
-    }
-
-    /// Prend le verrou ; relâché à la fin de vie de la garde rendue.
-    pub(crate) fn tenir(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
-        self.0
-            .as_ref()
-            .map(|m| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
-    }
-}
-
 /// (obrain#532) La relation vient d'être créée : si une autre transaction a supprimé
 /// l'un de ses bouts, validée ou non, elle resterait accrochée à un mort.
 pub(crate) fn refuser_un_bout_perdu(
@@ -517,6 +491,18 @@ impl CreateNodeOperator {
 }
 
 impl CreateNodeOperator {
+    /// Vérifier puis écrire est atomique sous une contrainte d'unicité : le contrôle lit
+    /// l'index, l'écriture le modifie, et deux `INSERT` du même tuple liraient tous deux
+    /// « libre ». Pris avant de créer le nœud, pour que personne ne le voie sans ses
+    /// propriétés ; et seulement si ces étiquettes portent une telle contrainte.
+    fn seul_si_unique(&self) -> Option<Box<dyn Garde + '_>> {
+        let contraintes = (self.validator.as_ref())?.unique_constrained_properties(&self.labels);
+        if contraintes.is_empty() {
+            return None;
+        }
+        self.store.seul_a_verifier()
+    }
+
     /// Validates and sets properties on a newly created node.
     fn validate_and_set_properties(
         &self,
@@ -544,19 +530,6 @@ impl CreateNodeOperator {
         }
 
         valider_noms(self.store.as_ref(), None, resolved_props)?;
-
-        // ── VÉRIFIER-PUIS-ÉCRIRE EST ATOMIQUE SOUS CONTRAINTE D'UNICITÉ ──
-        // Le contrôle (Phase 1) lit l'index, l'écriture (Phase 3) le modifie.
-        // Deux INSERT concurrents du même tuple lisaient tous deux « libre »
-        // et écrivaient tous deux. Le verrou couvre donc les deux phases, et
-        // il n'est pris que si ces labels portent une contrainte d'unicité.
-        let verrou = VerrouUnicite::du_store(self.store.as_ref());
-        let _unicite_tenue = self
-            .validator
-            .as_ref()
-            .is_some_and(|v| !v.unique_constrained_properties(&self.labels).is_empty())
-            .then(|| verrou.tenir())
-            .flatten();
 
         // Phase 1: Validate each property value
         if let Some(ref validator) = self.validator {
@@ -646,6 +619,7 @@ impl Operator for CreateNodeOperator {
                     self.store
                         .valider_etiquettes(&label_refs)
                         .map_err(OperatorError::Execution)?;
+                    let _seul = self.seul_si_unique();
                     let node_id = self.store.create_node_versioned(&label_refs, epoch, tx);
 
                     // Record write for conflict detection
@@ -696,6 +670,7 @@ impl Operator for CreateNodeOperator {
             self.store
                 .valider_etiquettes(&label_refs)
                 .map_err(OperatorError::Execution)?;
+            let _seul = self.seul_si_unique();
             let node_id = self.store.create_node_versioned(&label_refs, epoch, tx);
 
             // Record write for conflict detection
@@ -1357,8 +1332,7 @@ impl Operator for AddLabelOperator {
                 // `:T` sur un nœud qui porte un tuple déjà pris sous `:T`
                 // créait un doublon sans aucun contrôle. Vérifier et poser
                 // le label se font sous le même verrou.
-                let verrou = VerrouUnicite::du_store(self.store.as_ref());
-                let mut _unicite_tenue = None;
+                let mut _seul = None;
                 if let Some(ref validator) = self.validator {
                     let maj = MiseAJourNoeud {
                         noeud: node_id,
@@ -1368,7 +1342,7 @@ impl Operator for AddLabelOperator {
                         entre_sous_labels: true,
                     };
                     if let Some(colonnes) = colonnes_uniques_touchees(validator.as_ref(), &maj) {
-                        _unicite_tenue = verrou.tenir();
+                        _seul = self.store.seul_a_verifier();
                         controler_unicite_apres_mise_a_jour(
                             validator.as_ref(),
                             self.store.as_ref() as &dyn GraphStore,
@@ -1761,8 +1735,7 @@ impl Operator for SetPropertyOperator {
                 // Le verrou d'unicité, s'il est pris, est tenu jusqu'à la fin
                 // de l'itération : il couvre le contrôle ET les écritures de
                 // cette ligne.
-                let verrou = VerrouUnicite::du_store(self.store.as_ref());
-                let mut _unicite_tenue = None;
+                let mut seul = None;
                 if let Some(ref validator) = self.validator {
                     if self.is_edge {
                         if let Some(ref et) = self.edge_type_name {
@@ -1816,7 +1789,7 @@ impl Operator for SetPropertyOperator {
                         };
                         if let Some(colonnes) = colonnes_uniques_touchees(validator.as_ref(), &maj)
                         {
-                            _unicite_tenue = verrou.tenir();
+                            seul = self.store.seul_a_verifier();
                             controler_unicite_apres_mise_a_jour(
                                 validator.as_ref(),
                                 store_lecture,
@@ -1967,6 +1940,9 @@ impl Operator for SetPropertyOperator {
                         self.store
                             .set_node_property(NodeId(entity_id), &prop_name, value);
                     }
+                }
+                if let (true, Some(tid)) = (seul.is_some(), tx_id) {
+                    self.store.reecrit(NodeId(entity_id), tid);
                 }
                 if surveille {
                     let ecrites = if tout {

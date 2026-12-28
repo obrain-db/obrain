@@ -339,7 +339,7 @@ pub(crate) struct CurseurWal {
 
 /// Ce qui s'est ajouté depuis la dernière lecture.
 pub(crate) struct Suite {
-    /// Le segment a changé (troncature) : `lecteur` part de son début.
+    /// `lecteur` part du début du segment, et ce qui le précédait n'a pas été lu en entier.
     pub(crate) neuf: bool,
     pub(crate) lecteur: WalReader,
     pub(crate) generation: u64,
@@ -434,8 +434,18 @@ impl CurseurWal {
             let generation = Self::generation(registre);
             let fin = Self::fin(registre);
             let debut = self.fin_vue.load(Ordering::Acquire);
-            let neuf = generation != self.generation_vue.load(Ordering::Acquire) || fin < debut;
-            let debut = if neuf { 0 } else { debut };
+            let change = generation != self.generation_vue.load(Ordering::Acquire);
+            let neuf = if change {
+                // Lu jusqu'au bout, le segment vidé n'a rien emporté.
+                registre
+                    .mot(crate::wal_registre::OFF_SEGMENT_VIDE)
+                    .load(Ordering::Acquire)
+                    != crate::wal_registre::segment_vide(generation, debut)
+                    || generation != self.generation_vue.load(Ordering::Acquire) + 1
+            } else {
+                fin < debut
+            };
+            let debut = if change || neuf { 0 } else { debut };
             let octets = lire_plage(&self.wal, debut, fin);
             let complet = octets.len() as u64 == fin - debut;
             if essais >= ESSAIS_LECTURE {
@@ -472,13 +482,6 @@ impl CurseurWal {
 
     pub(crate) fn fin_publiee(&self) -> Option<u64> {
         self.registre.get().map(Self::fin)
-    }
-
-    /// Le segment lu jusqu'au bout vient d'être tronqué.
-    pub(crate) fn segment_neuf(&self) {
-        if let Some(r) = self.registre.get() {
-            self.avancer(Self::generation(r), 0);
-        }
     }
 
     /// Ce processus vient d'écrire `[debut, fin)` : rien à y apprendre. Sans effet si

@@ -10,7 +10,7 @@ use obrain_adapters::storage::wal::{LpgWal, WalRecord};
 use obrain_common::types::{EdgeId, EpochId, NodeId, PropertyKey, TransactionId, Value};
 use obrain_common::utils::hash::FxHashMap;
 use obrain_core::graph::lpg::{CompareOp, Edge, Node};
-use obrain_core::graph::traits::{PredicatTexte, TypesDemandes, VueDeLecture};
+use obrain_core::graph::traits::{Garde, PredicatTexte, TypesDemandes, VueDeLecture};
 use obrain_core::graph::{Direction, GraphStore, GraphStoreMut};
 use obrain_core::statistics::Statistics;
 
@@ -33,9 +33,6 @@ pub struct WalGraphStore {
     /// Shared tracker: the last graph context emitted to the WAL.
     /// Held across a (SwitchGraph + mutation) pair to prevent interleaving.
     wal_graph_context: Arc<parking_lot::Mutex<Option<String>>>,
-    /// (2026-09-05) Verrou par store du composé MERGE (unicité sous
-    /// sessions concurrentes) — voir `GraphStoreMut::merge_guard`.
-    merge_lock: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
 impl WalGraphStore {
@@ -50,7 +47,6 @@ impl WalGraphStore {
             wal,
             graph_name: None,
             wal_graph_context,
-            merge_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
         }
     }
 
@@ -61,15 +57,11 @@ impl WalGraphStore {
         graph_name: String,
         wal_graph_context: Arc<parking_lot::Mutex<Option<String>>>,
     ) -> Self {
-        // Cette enveloppe est refaite à chaque instruction : un verrou neuf
-        // n'exclurait personne. Celui du magasin survit à l'enveloppe.
-        let merge_lock = (inner.merge_guard()).unwrap_or_default();
         Self {
             inner,
             wal,
             graph_name: Some(graph_name),
             wal_graph_context,
-            merge_lock,
         }
     }
 
@@ -522,16 +514,19 @@ impl GraphStoreMut for WalGraphStore {
             wal: Arc::clone(&self.wal),
             graph_name: self.graph_name.clone(),
             wal_graph_context: Arc::clone(&self.wal_graph_context),
-            merge_lock: Arc::clone(&self.merge_lock),
         }))
     }
 
-    fn merge_guard(&self) -> Option<std::sync::Arc<std::sync::Mutex<()>>> {
-        Some(self.merge_lock.clone())
+    fn seul_a_verifier(&self) -> Option<Box<dyn Garde + '_>> {
+        self.inner.seul_a_verifier()
     }
 
     fn attente_d_autrui(&self) -> Option<&dyn GraphStore> {
         self.inner.attente_d_autrui()
+    }
+
+    fn reecrit(&self, id: NodeId, tx: TransactionId) {
+        self.inner.reecrit(id, tx);
     }
 
     fn bout_perdu(&self, id: NodeId) -> bool {

@@ -90,6 +90,7 @@ pub mod result_buf;
 pub mod retassage;
 pub mod retrieval;
 pub mod roles;
+mod schema_partage;
 pub mod simd;
 pub mod simplex_incidence;
 pub mod simplex_passes;
@@ -108,6 +109,7 @@ pub mod unite;
 pub mod vec_column;
 pub mod vec_column_registry;
 pub mod vec_projection;
+mod verrou_partage;
 pub mod view;
 mod voies;
 mod vue_validee;
@@ -187,6 +189,7 @@ pub use retrieval::{
     EmpreinteStore, K0_DEFAUT, K0_MAX, K1_DEFAUT, K1_MAX, LargeursCascade, NodeOffset,
     SourceNative, SubstrateTieredIndex, VectorIndex,
 };
+pub use schema_partage::ChangementDeSchema;
 pub use simplex_incidence::{SIMPLEX_POSTINGS_FILENAME, SimplexIncidenceZone};
 pub use simplex_passes::{
     DispatchConfig, DispatchSpec, MaterialiseStats, OrientationFace, SimplexPassesConfig,
@@ -197,9 +200,9 @@ pub use simplex_zone::{
     SimplexView, canonicalize_members, key_hash_members,
 };
 pub use store::{
-    BLOB_WAL_MAX_BYTES, DeclarationIndex, DeclarationProcedure, EdgePropsV2FinalizeStats,
-    EffetResolu, EstampilleComplete, EtatPropriete, IntegriteTentative, IssuePublication,
-    ModePublication, Precondition, PreparationDifferee, PropsV2FinalizeStats,
+    BLOB_WAL_MAX_BYTES, DeclarationIndex, DeclarationProcedure, DeclarationType,
+    EdgePropsV2FinalizeStats, EffetResolu, EstampilleComplete, EtatPropriete, IntegriteTentative,
+    IssuePublication, ModePublication, Precondition, PreparationDifferee, PropsV2FinalizeStats,
     REFERENCE_TENTATIVE_MAGIC, REFERENCE_TENTATIVE_VERSION, ReferenceTentative, ResolutionEffet,
     ResolutionTentative, SKIP_ON_LOAD_PROP_KEYS, StoreMutationObserver, SubstrateStore,
     TransformationPrete, VerdictEffet, noeuds_hydrates,

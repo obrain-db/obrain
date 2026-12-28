@@ -118,7 +118,7 @@ use obrain_common::utils::hash::{FxHashMap, FxHashSet};
 use obrain_core::graph::Direction;
 use obrain_core::graph::lpg::{CompareOp, Edge, Node};
 use obrain_core::graph::traits::{
-    GraphStore, GraphStoreMut, PredicatTexte, TypesDemandes, VueDeLecture,
+    Garde, GraphStore, GraphStoreMut, PredicatTexte, TypesDemandes, VueDeLecture,
 };
 use obrain_core::graph::{EXTERNAL_EDGE_ID_BIT, ExternalEdge};
 use obrain_core::statistics::Statistics;
@@ -342,15 +342,29 @@ fn chemin_fence_dictionnaire(dict: &Path) -> std::path::PathBuf {
 /// publié entre notre lecture et notre écriture ne serait dans aucune de nos trois
 /// sources. Un store qui refuserait de flusher parce qu'il n'a pas pu prendre sa
 /// ceinture transformerait une gêne en panne.
-struct VerrouDictionnaire {
+pub(crate) struct VerrouDictionnaire {
     /// Porte le `flock`. Jamais lu — c'est sa DURÉE DE VIE qui compte.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fichier: Option<Box<dyn crate::es::FichierVerrou>>,
 }
 
+/// Avant de vider le segment, et sous [`VerrouDictionnaire`] : la position où le rejeu devait
+/// commencer n'y désignera plus rien.
+pub(crate) fn oublier_la_reprise(dict: &Path) -> SubstrateResult<()> {
+    if !dict.exists() {
+        return Ok(());
+    }
+    let mut lu = crate::dict::DictSnapshot::load(dict)?;
+    if lu.wal_offset_at_flush != 0 {
+        lu.wal_offset_at_flush = 0;
+        lu.persist(dict)?;
+    }
+    Ok(())
+}
+
 impl VerrouDictionnaire {
     /// Prend le fence (BLOQUANT) ou rend `None` — auquel cas on publie sans lui.
-    fn prendre(dict: &Path) -> Option<Self> {
+    pub(crate) fn prendre(dict: &Path) -> Option<Self> {
         #[cfg(target_arch = "wasm32")]
         {
             // Aucun multi-processus dans un navigateur, et `fs2` n'y compile pas :
@@ -2536,6 +2550,8 @@ pub struct SubstrateStore {
     /// (`wal_offset_at_flush`) ; `dernier_offset_flush` garde son rôle d'offset
     /// brut pour la détection « WAL immobile ».
     borne_fenetre_rejeu: AtomicU64,
+    /// Le segment du WAL où cette borne se lit (sa génération). Un pair a pu le vider depuis.
+    segment_de_la_borne: AtomicU64,
     /// (O-VEC C3) Nombre d'écritures `Value::Vector` de NŒUDS routées vers
     /// les colonnes de vecteurs par CE processus (`route_vector_write`).
     /// Sert au moteur à vérifier qu'un index vectoriel en mémoire a vu
@@ -3475,6 +3491,16 @@ pub struct SubstrateStore {
     aretes_creees_par_tx: DashMap<EdgeId, u64>,
     /// L'état d'avant de ce que les transactions ouvertes ont touché (obrain#532).
     attentes: crate::attente::Attentes,
+
+    /// Voir [`GraphStoreMut::seul_a_verifier`].
+    seul_a_verifier: Mutex<()>,
+    /// Jusqu'où le dernier flush a rendu durable ce que le WAL décrit.
+    fin_synchronisee: AtomicU64,
+    /// Un checkpoint différé ne se retente pas avant que le WAL atteigne cette taille.
+    prochain_checkpoint: AtomicU64,
+
+    /// Celles d'une base que ce processus est seul à écrire ([`crate::schema_partage`]).
+    generations: crate::schema_partage::Generations,
     /// Ce que les autres processus ont en attente (obrain#648) : `None` pour un
     /// écrivain exclusif ou une base en mémoire, qui n'ont pas de pair.
     pairs: Option<crate::suivi_pairs::SuiviPairs>,
@@ -4474,6 +4500,10 @@ fn sans_les_revus(chaine: &mut Vec<(EdgeRecord, EdgeId)>) {
     let mut vus: FxHashSet<u64> = FxHashSet::default();
     chaine.retain(|(_, id)| vus.insert(id.0));
 }
+
+/// Combien de temps, porte fermée, une transaction qui commence attend, et celui qui veut
+/// tronquer attend celles qui finissent.
+const PATIENCE_PORTE: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl SubstrateStore {
     /// Lit une propriété d'un nœud AVEC son estampille complète (auteur +
@@ -5935,6 +5965,39 @@ impl SubstrateStore {
         self.borne_allocation
             .as_ref()
             .map(|b| b.verrouiller_entite(cle))
+    }
+
+    /// Entrer seul, tous processus confondus, dans cette section. `None` : personne d'autre
+    /// ne peut écrire.
+    pub(crate) fn section(
+        &self,
+        section: crate::borne_allocation::Section,
+    ) -> Option<crate::borne_allocation::VerrouEntite<'_>> {
+        let borne = self
+            .borne_allocation
+            .as_ref()
+            .filter(|_| self.ecriture_partagee)?;
+        Some(borne.entrer(section))
+    }
+
+    /// Être seul à changer les chaînes de relations, dans ce processus et dans les autres :
+    /// en coudre une lit la tête de son origine puis la remplace, et deux qui lisent la même
+    /// en perdent une. Une chaîne passe par les relations d'autres nœuds : un verrou par nœud
+    /// ne suffirait pas.
+    fn seul_sur_les_chaines(&self) -> impl Drop + '_ {
+        struct Garde<'a> {
+            // Rendus dans l'ordre inverse de la prise.
+            _ailleurs: Option<crate::borne_allocation::VerrouEntite<'a>>,
+            _ici: parking_lot::MutexGuard<'a, ()>,
+        }
+        impl Drop for Garde<'_> {
+            fn drop(&mut self) {}
+        }
+        let ici = self.splice_lock.lock();
+        Garde {
+            _ailleurs: self.section(crate::borne_allocation::Section::Chaines),
+            _ici: ici,
+        }
     }
 
     /// (obrain#386) Pose les têtes de chaîne de propriétés d'un lot SOUS le
@@ -8179,8 +8242,12 @@ impl SubstrateStore {
         })
     }
 
-    /// Voir [`Self::lire_catalogue_strict`].
-    fn declarations_procedure_strict(&self) -> SubstrateResult<Vec<DeclarationProcedure>> {
+    /// Comme [`Self::declarations_procedure`], mais un catalogue illisible est une erreur.
+    ///
+    /// # Errors
+    ///
+    /// Le fichier du catalogue existe et ne se lit pas.
+    pub fn declarations_procedure_strict(&self) -> SubstrateResult<Vec<DeclarationProcedure>> {
         let contenu = lire_si_present(&self.chemin_catalogue_procedures())?;
         let mut sorties = Vec::new();
         for ligne in contenu.lines() {
@@ -8815,6 +8882,59 @@ impl SubstrateStore {
         }
     }
 
+    pub(crate) fn generations(&self) -> crate::schema_partage::VueDesGenerations<'_> {
+        match self
+            .borne_allocation
+            .as_ref()
+            .filter(|_| self.ecriture_partagee)
+        {
+            Some(borne) => borne.generations(),
+            None => crate::schema_partage::VueDesGenerations {
+                schema: &self.generations.schema,
+                contraintes: &self.generations.contraintes,
+            },
+        }
+    }
+
+    /// Un autre processus peut-il écrire cette base pendant que celui-ci l'a ouverte pour
+    /// écrire ?
+    #[inline]
+    pub(crate) fn suit_des_pairs(&self) -> bool {
+        self.ecriture_partagee
+    }
+
+    /// Défait les transactions des processus morts, s'il y en a.
+    pub(crate) fn defaire_les_orphelines(&self) {
+        let Some(pairs) = self.pairs.as_ref().filter(|_| self.ecriture_partagee) else {
+            return;
+        };
+        if pairs.a_des_orphelines() {
+            self.annuler_proprietes_en_vol();
+        }
+    }
+
+    /// Voir [`crate::suivi_pairs::SuiviPairs::apprendre_les_attentes`].
+    pub(crate) fn apprendre_les_attentes(&self) {
+        if let Some(pairs) = self.pairs.as_ref().filter(|_| self.ecriture_partagee) {
+            pairs.apprendre_les_attentes(self);
+        }
+    }
+
+    /// Voir [`crate::suivi_pairs::SuiviPairs::relie_en_attente`].
+    pub(crate) fn relie_par_un_pair(&self, id: NodeId) -> bool {
+        let Some(pairs) = self.pairs.as_ref().filter(|_| self.ecriture_partagee) else {
+            return false;
+        };
+        self.suivre_les_pairs();
+        pairs.relie_en_attente(self, id)
+    }
+
+    /// Les deux nœuds de cette relation, si elle est dans la zone.
+    pub(crate) fn bouts_poses(&self, id: EdgeId) -> Option<[u32; 2]> {
+        let rec = self.writer.lire_arete_brute(id.0).ok().flatten()?;
+        (rec.src != 0).then_some([rec.src, rec.dst])
+    }
+
     /// Quand un autre processus écrit, remettre les compteurs à jour relit toute la base. Un
     /// plan n'a besoin que d'un ordre de grandeur : on n'y passe pas plus d'un vingtième
     /// du temps, ni plus d'une fois par seconde.
@@ -8893,6 +9013,7 @@ impl SubstrateStore {
         if self.attentes.tenue_par(tx, entite) {
             return Ok(());
         }
+        self.attendre_la_porte(tx);
         // Hors du verrou : défaire la transaction d'un mort écrit sur des entités.
         if self.tenu_par_un_pair(nature, id) {
             return Err(TENUE);
@@ -8970,6 +9091,47 @@ impl SubstrateStore {
         }
         let auteur = crate::borne_allocation::jeton_du_processus();
         self.declarer_aux_pairs(&WalPayload::TxPairDebut { tx, auteur });
+    }
+
+    /// À appeler avant la première écriture de `tx`, et sans rien tenir : les transactions
+    /// que l'on laisse finir en ont peut-être besoin. Voir [`crate::wal_registre`], « La
+    /// porte ».
+    #[inline]
+    pub(crate) fn attendre_la_porte(&self, tx: u64) {
+        if self.ecriture_partagee && tx != 0 && self.writer.wal().porte_fermee() {
+            self.attendre_la_porte_fermee(tx);
+        }
+    }
+
+    #[cold]
+    fn attendre_la_porte_fermee(&self, tx: u64) {
+        if self.tx_avec_valeur_avant.lock().contains(&tx) {
+            return;
+        }
+        // En lisant ce que les autres finissent d'écrire : lu avant d'être tronqué, le
+        // segment n'aura rien à nous faire refaire.
+        let debut = web_time::Instant::now();
+        while self.writer.wal().porte_fermee() && debut.elapsed() < PATIENCE_PORTE {
+            self.suivre_les_pairs();
+            std::thread::sleep(std::time::Duration::from_micros(200));
+            self.writer.wal().ouvrir_la_porte_d_un_mort();
+        }
+    }
+
+    /// La porte fermée, laisse finir les transactions ouvertes, ici et ailleurs. Rend la main
+    /// au bout de [`PATIENCE_PORTE`] : le WAL dira s'il en reste.
+    fn laisser_finir_les_transactions(&self) {
+        let Some(pairs) = &self.pairs else { return };
+        let debut = web_time::Instant::now();
+        loop {
+            self.suivre_les_pairs();
+            if !pairs.une_ouverte() && self.tx_avec_valeur_avant.lock().is_empty()
+                || debut.elapsed() >= PATIENCE_PORTE
+            {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
     }
 
     fn declarer_aux_pairs(&self, trame: &WalPayload) {
@@ -9654,6 +9816,9 @@ impl SubstrateStore {
             tracing::error!(tx = tx.0, error = %e,
                 "TxAnnulee non journalisée — la réouverture restaurera les valeurs d'avant \
                  de cette transaction annulée, par-dessus ce qui a pu être commité depuis");
+        }
+        if let Some(pairs) = &self.pairs {
+            pairs.close_ici(tx.0);
         }
     }
 
@@ -11633,7 +11798,7 @@ impl SubstrateStore {
         // peut pas écrire faute de répertoire. Sans cette branche, un store
         // restauré en mémoire aurait des zones exactes et des registres VIDES :
         // il ne saurait plus nommer ses labels.
-        let snapshot = if sub.is_memory() {
+        let mut snapshot = if sub.is_memory() {
             match sub.open_named_zone_read_only(DICT_FILENAME) {
                 Ok(zf) if !zf.is_empty() => crate::dict::DictSnapshot::from_bytes(zf.as_slice())?,
                 _ => crate::dict::DictSnapshot::default(),
@@ -11641,6 +11806,18 @@ impl SubstrateStore {
         } else {
             crate::dict::DictSnapshot::load(&dict_path)?
         };
+        // Cette position peut dater d'un segment vidé depuis : la suivre lirait le journal
+        // au milieu d'une trame, et le prendrait pour abîmé.
+        if snapshot.wal_offset_at_flush != 0
+            && !sub.is_memory()
+            && !crate::wal_io::est_un_bord(&sub.wal_path(), snapshot.wal_offset_at_flush)
+        {
+            tracing::debug!(
+                position = snapshot.wal_offset_at_flush,
+                "la position de reprise n'est pas de ce segment : tout le WAL est rejoué"
+            );
+            snapshot.wal_offset_at_flush = 0;
+        }
 
         // Avant le rejeu ou la croissance d'une zone, ne pas laisser un
         // écrivain entériner une copie plus courte que le reçu persistant.
@@ -12172,10 +12349,15 @@ impl SubstrateStore {
             naissances_aretes: DashMap::new(),
             aretes_creees_par_tx: DashMap::new(),
             attentes: crate::attente::Attentes::default(),
+            seul_a_verifier: Mutex::default(),
+            fin_synchronisee: AtomicU64::new(u64::MAX),
+            prochain_checkpoint: AtomicU64::new(0),
+            generations: crate::schema_partage::Generations::default(),
             pairs,
             deces_aretes: DashMap::new(),
             dernier_offset_flush: AtomicU64::new(0),
             borne_fenetre_rejeu: AtomicU64::new(0),
+            segment_de_la_borne: AtomicU64::new(0),
             ecritures_vectorielles_noeuds: AtomicU64::new(0),
             props_lot_chainees_sur_existant: AtomicU64::new(0),
             props_lot_poses_perdues: AtomicU64::new(0),
@@ -13929,6 +14111,12 @@ impl SubstrateStore {
         {
             self.suivre_les_tetes(suivi, tetes);
         }
+        if (self.pairs.as_ref()).is_some_and(crate::suivi_pairs::SuiviPairs::tetes_a_reprendre) {
+            let trouvees = self.chercher_les_tetes(self.next_edge_id.load(Ordering::Acquire));
+            for (dst, tete) in trouvees.liste() {
+                tetes.ajouter(dst, tete);
+            }
+        }
         tetes
     }
 
@@ -14281,7 +14469,7 @@ impl SubstrateStore {
             // restore in O(1) (no zone scan).
             counters: Some(self.snapshot_counters()),
             // MP-8 : la BORNE (pas l'offset brut) — voir `borne_de_fenetre`.
-            wal_offset_at_flush: self.borne_fenetre_rejeu.load(Ordering::Acquire),
+            wal_offset_at_flush: self.borne_de_ce_segment(),
             etendues: None,
         }
     }
@@ -14583,6 +14771,10 @@ impl SubstrateStore {
                     }
                     snapshot.etendues = Some(precedent);
                 }
+                // Un pair a pu vider le segment depuis : il a remis cette position à zéro
+                // sous ce même verrou ([`oublier_la_reprise`]).
+                snapshot.wal_offset_at_flush =
+                    (snapshot.wal_offset_at_flush).min(self.borne_de_ce_segment());
                 snapshot.next_node_id = snapshot.next_node_id.max(disque.next_node_id);
                 snapshot.next_edge_id = snapshot.next_edge_id.max(disque.next_edge_id);
                 snapshot.next_engram_id = snapshot.next_engram_id.max(disque.next_engram_id);
@@ -14700,6 +14892,7 @@ impl SubstrateStore {
         let generation = self.generation_pour_etendues();
         let wal = self.writer.wal();
         let ancre = wal.ancre();
+        let segment = self.segment_du_wal();
         let offset_du_flush = wal.offset();
         let fin_attendue = offset_du_flush + wal.octets_en_tampon();
         self.dernier_offset_flush
@@ -14721,6 +14914,7 @@ impl SubstrateStore {
         // sans déplacer la borne de rejeu au-delà de l'offset initial.
         let bord = self.borne_de_fenetre(debut_commit)?;
         let borne = offset_du_flush.min(bord);
+        self.segment_de_la_borne.store(segment, Ordering::Release);
         self.borne_fenetre_rejeu.store(borne, Ordering::Release);
         // (MP-3, revue du 24/11 — S2) La borne partagée porte désormais les
         // curseurs de PAGES de propriétés et de tas. En écriture partagée, une
@@ -14756,6 +14950,7 @@ impl SubstrateStore {
         if let Some(pz) = self.props_zone.as_ref() {
             pz.read().flush()?;
         }
+        self.fin_synchronisee.store(fin_commit, Ordering::Release);
         // T17h T5: flush the degree column (header CRC + msync). Only
         // if the lazy column has been materialised this session; a
         // read-only query path that never created/deleted edges leaves
@@ -14919,6 +15114,7 @@ impl SubstrateStore {
     /// Si une transaction reste ouverte, la borne reste figée et le WAL ne se
     /// tronque plus (refus au checkpoint, journalisé en `warn`).
     fn borne_de_fenetre(&self, offset_du_flush: u64) -> SubstrateResult<u64> {
+        // Un pair qui viderait le segment ici ferait relire le nouveau depuis son début.
         let wal = self.writer.wal();
         // Poser le tampon du group commit : le balayage doit voir toutes les
         // déclarations, y compris celles encore en mémoire.
@@ -14926,7 +15122,7 @@ impl SubstrateStore {
             wal.fsync()?;
         }
         let fin = wal.offset();
-        let depuis = self.borne_fenetre_rejeu.load(Ordering::Acquire);
+        let depuis = self.borne_de_ce_segment();
         let bord = match crate::wal_io::plus_ancienne_declaration_en_vol(wal.path(), depuis)? {
             Some(decl) => {
                 tracing::debug!(
@@ -14939,6 +15135,22 @@ impl SubstrateStore {
             None => fin,
         };
         Ok(offset_du_flush.min(bord))
+    }
+
+    /// La génération du WAL partagé. Constante pour un écrivain exclusif : personne d'autre
+    /// ne vide son segment.
+    fn segment_du_wal(&self) -> u64 {
+        self.writer.wal().publie().map_or(0, |(g, _)| g)
+    }
+
+    /// Où le rejeu peut commencer, 0 si le segment n'est plus celui du dernier flush.
+    fn borne_de_ce_segment(&self) -> u64 {
+        let borne = self.borne_fenetre_rejeu.load(Ordering::Acquire);
+        if self.segment_de_la_borne.load(Ordering::Acquire) == self.segment_du_wal() {
+            borne
+        } else {
+            0
+        }
     }
 
     /// ── CHECKPOINT ÉLU (Phase B, pièce 1) ────────────────────────────────────
@@ -14984,6 +15196,12 @@ impl SubstrateStore {
         // Flush BEFORE truncating: the WAL is only redundant once the
         // zones, dict and sidecar are all current.
         self.flush()?;
+        // Le plus long est fait, porte ouverte. Plus rien ne commence jusqu'à la troncature.
+        let _porte = (self.ecriture_partagee).then(|| {
+            let porte = wal.fermer_la_porte();
+            self.laisser_finir_les_transactions();
+            porte
+        });
 
         // (2026-08-14) L'EXIGENCE DEVIENT EFFECTIVE.
         //
@@ -14997,33 +15215,19 @@ impl SubstrateStore {
         // au-dessus : `msync_zones` prend `zones.read()` et le verrou n'est
         // pas reentrant.
         //
-        // POURQUOI CET ORDRE SUFFIT. Une ecriture qui se glisse entre le
-        // `flush()` et la prise du garde n'est pas perdue : le checkpoint
-        // fsync lui-meme les zones — via des mappages FRAIS, donc sans
-        // toucher `zones` — avant de tronquer le WAL. Sa donnee est donc
-        // durable dans les zones au moment ou son enregistrement de WAL
-        // disparait. Ce qui devait etre exclu, c'est l'ecriture PENDANT la
-        // troncature ; c'est exactement ce que fait le garde.
-        //
-        // ── CE QUE CE GARDE NE COUVRE TOUJOURS PAS (Phase B) ────────────────
-        // Il est INTRA-PROCESSUS. Un écrivain d'un AUTRE processus peut appender
-        // pendant la troncature : c'est le cas que la pièce 1 rend RÉCUPÉRABLE
-        // (détection `taille_apres < fin` + reprise) au lieu de l'interdire. La
-        // donnée de cet écrivain n'est pas perdue non plus : elle est dans les
-        // zones, que CE checkpoint msync avant de tronquer.
+        // POURQUOI CET ORDRE SUFFIT. Une ecriture qui se glisse entre le `flush()` et la
+        // prise du garde, ou celle d'un pair, fait grandir le WAL au-dela de ce que le flush
+        // a rendu durable : le checkpoint resynchronise alors ce qu'il faut, et ne tronque
+        // que si rien n'a bouge depuis (`checkpoint_sous_fence`).
         let substrate = self.writer.substrate();
         let generation = self.generation_pour_etendues();
         let stats = match self.writer.sous_exclusion_ecritures(|| {
             let mut guard = substrate.lock();
-            // Tout le segment est lu : après la troncature, le suivi des pairs reprend
-            // au début du neuf, sans croire avoir manqué quelque chose.
-            let pairs_lus = self.pairs.as_ref().filter(|p| p.a_jour());
-            let stats = crate::checkpoint::checkpoint_sous_election(&mut guard, &wal, &election)?;
-            if let Some(pairs) = pairs_lus {
-                pairs.segment_neuf();
-            }
+            let couvert = self.fin_synchronisee.load(Ordering::Acquire);
+            let stats = crate::checkpoint::checkpoint_sous_fence(&mut guard, &wal, Some(couvert))?;
             // Le segment a changé même si la publication du reçu échoue.
             self.borne_fenetre_rejeu.store(0, Ordering::Release);
+            (self.segment_de_la_borne).store(self.segment_du_wal(), Ordering::Release);
             // La troncature vient de changer de segment. Le checkpoint a
             // synchronisé les zones fraîches et exclu les transactions en vol.
             if generation.is_some() {
@@ -15158,7 +15362,7 @@ impl SubstrateStore {
             return;
         }
         let taille = self.writer.wal().offset();
-        if taille < seuil {
+        if taille < seuil || taille < self.prochain_checkpoint.load(Ordering::Relaxed) {
             return;
         }
         // Un seul checkpoint a la fois, et pas de recursion via `flush()`.
@@ -15182,16 +15386,24 @@ impl SubstrateStore {
         // le journalise en `debug` — pas en `warn` — sinon chaque flush d'un store
         // multi-écrivains produirait un avertissement mensonger.
         match self.checkpoint_elu() {
-            Ok(crate::checkpoint::CheckpointOutcome::Fait(stats)) => tracing::info!(
-                wal_avant_octets = stats.wal_offset_before,
-                ms = t.elapsed().as_millis() as u64,
-                "checkpoint automatique (élu) : WAL tronque"
-            ),
+            Ok(crate::checkpoint::CheckpointOutcome::Fait(stats)) => {
+                self.prochain_checkpoint.store(0, Ordering::Relaxed);
+                tracing::info!(
+                    wal_avant_octets = stats.wal_offset_before,
+                    ms = t.elapsed().as_millis() as u64,
+                    "checkpoint automatique (élu) : WAL tronque"
+                );
+            }
             // MP-8 : refus journalisé en `warn` par `checkpoint_sous_fence` ; ici seulement.
-            Ok(crate::checkpoint::CheckpointOutcome::Differe { .. }) => tracing::debug!(
-                ms = t.elapsed().as_millis() as u64,
-                "checkpoint automatique différé : transaction en vol non scellée"
-            ),
+            Ok(crate::checkpoint::CheckpointOutcome::Differe { .. }) => {
+                // Une transaction longue : le prochain flush la trouverait encore.
+                self.prochain_checkpoint
+                    .store(taille + seuil / 4, Ordering::Relaxed);
+                tracing::debug!(
+                    ms = t.elapsed().as_millis() as u64,
+                    "checkpoint automatique différé : transaction en vol non scellée"
+                );
+            }
             Ok(crate::checkpoint::CheckpointOutcome::NonElu { ref fence }) => tracing::debug!(
                 fence = %fence.display(),
                 ms = t.elapsed().as_millis() as u64,
@@ -22436,7 +22648,7 @@ impl SubstrateStore {
         delta: i64,
     ) {
         self.writer
-            .update_node(node_id.0 as u32, ancien.avec_etiquettes(neuves))
+            .modifier_node(node_id.0 as u32, &ancien, ancien.avec_etiquettes(neuves))
             .expect("update_node failed");
         (self.label_live_counts).avec(id, |compte| Self::apply_counter_delta(compte, delta));
         // La première étiquette d'un nœud décide de son groupe dans
@@ -23874,7 +24086,7 @@ impl SubstrateStore {
         }
         match self.writer.read_edge(id.0) {
             Ok(Some(rec)) => {
-                if rec.flags & edge_flags::TOMBSTONED != 0 {
+                if !rec.est_vivante() {
                     return false;
                 }
                 // (jalon 3, cascade A1) SOUS PRINCIPAL SEULEMENT : une
@@ -24137,8 +24349,8 @@ impl SubstrateStore {
     /// edge that closed the loop. Returns 1 if it cut a cycle, else 0.
     /// Idempotent; a healthy chain returns 0 and is left untouched.
     pub fn repair_outgoing_chain(&self, src: NodeId) -> usize {
-        let _splice_guard = self.splice_lock.lock();
-        let Some(mut src_rec) = self.writer.read_node(src.0 as u32).ok().flatten() else {
+        let _chaines = self.seul_sur_les_chaines();
+        let Some(src_rec) = self.writer.read_node(src.0 as u32).ok().flatten() else {
             return 0;
         };
         let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
@@ -24152,15 +24364,14 @@ impl SubstrateStore {
                         if let Some(mut prec) = self.writer.read_edge(p).ok().flatten() {
                             prec.next_from = U48::ZERO;
                             self.writer
-                                .update_edge(p, prec)
-                                .expect("repair_outgoing_chain update_edge");
+                                .poser_liens(p, &prec)
+                                .expect("repair_outgoing_chain poser_liens");
                         }
                     }
                     None => {
-                        src_rec.first_edge_off = U48::ZERO;
                         self.writer
-                            .update_node(src.0 as u32, src_rec)
-                            .expect("repair_outgoing_chain update_node");
+                            .poser_tete_sortante(src.0 as u32, U48::ZERO)
+                            .expect("repair_outgoing_chain poser_tete_sortante");
                     }
                 }
                 return 1;
@@ -24216,7 +24427,7 @@ impl SubstrateStore {
         dry_run: bool,
     ) -> SubstrateResult<crate::store::EdgeChainRebuildStats> {
         use std::collections::HashMap;
-        let _splice_guard = self.splice_lock.lock();
+        let _chaines = self.seul_sur_les_chaines();
         let edge_hw = self.next_edge_id.load(Ordering::Acquire);
         let node_hw = self.next_node_id.load(Ordering::Acquire);
 
@@ -24293,7 +24504,7 @@ impl SubstrateStore {
             if changed {
                 edges_rewritten += 1;
                 if !dry_run {
-                    self.writer.update_edge(slot, rec)?;
+                    self.writer.poser_liens(slot, &rec)?;
                 }
             }
         }
@@ -24303,16 +24514,19 @@ impl SubstrateStore {
         //     mortes, ou dont la tete designait une arete morte / mal-routee.
         let mut first_off_fixed: u64 = 0;
         for nid in 0..node_hw {
-            let Some(mut nr) = self.writer.read_node(nid)? else {
+            let Some(nr) = self.writer.read_node(nid)? else {
                 continue;
             };
             let want =
                 Self::edge_slot_to_offset(EdgeId(*want_first_off.get(&{ nid }).unwrap_or(&0)));
             if nr.first_edge_off != want {
-                nr.first_edge_off = want;
                 first_off_fixed += 1;
-                if !dry_run {
-                    self.writer.update_node(nid, nr)?;
+                if !dry_run && !self.writer.poser_tete_sortante(nid, want)? {
+                    let neuf = NodeRecord {
+                        first_edge_off: want,
+                        ..nr
+                    };
+                    self.writer.modifier_node(nid, &nr, neuf)?;
                 }
             }
         }
@@ -24470,7 +24684,7 @@ impl SubstrateStore {
     ) -> EdgeRecord {
         // Serialize the head read-modify-write against concurrent splices /
         // unlinks on the same source — prevents edge-chain cycle corruption.
-        let _splice_guard = self.splice_lock.lock();
+        let _chaines = self.seul_sur_les_chaines();
         // (1) fetch current outgoing head of src
         let mut src_rec = self
             .writer
@@ -24541,12 +24755,12 @@ impl SubstrateStore {
     fn unlink_edge_from_chains(&self, edge_id: EdgeId, rec: &EdgeRecord) {
         // Same lock as `splice_edge_at_head`: serialize head/chain mutation so
         // concurrent create/delete on the same source can't corrupt the chain.
-        let _splice_guard = self.splice_lock.lock();
+        let _chaines = self.seul_sur_les_chaines();
         let src_id = NodeId(rec.src as u64);
         let dst_id = NodeId(rec.dst as u64);
 
         // --- Outgoing chain ---
-        let mut src_rec = self
+        let src_rec = self
             .writer
             .read_node(src_id.0 as u32)
             .ok()
@@ -24554,10 +24768,9 @@ impl SubstrateStore {
             .unwrap_or_default();
         if Self::offset_to_edge_id(src_rec.first_edge_off) == edge_id {
             // Was head — drop to next_from.
-            src_rec.first_edge_off = rec.next_from;
             self.writer
-                .update_node(src_id.0 as u32, src_rec)
-                .expect("update_node (unlink src head) failed");
+                .poser_tete_sortante(src_id.0 as u32, rec.next_from)
+                .expect("poser_tete_sortante (unlink src head) failed");
         } else {
             // Walk until we find the predecessor pointing at edge_id.
             let target_off = Self::edge_slot_to_offset(edge_id);
@@ -24579,8 +24792,8 @@ impl SubstrateStore {
                 if prev_rec.next_from == target_off {
                     prev_rec.next_from = rec.next_from;
                     self.writer
-                        .update_edge(cur.0, prev_rec)
-                        .expect("update_edge (unlink src mid) failed");
+                        .poser_liens(cur.0, &prev_rec)
+                        .expect("poser_liens (unlink src mid) failed");
                     break;
                 }
                 cur = Self::offset_to_edge_id(prev_rec.next_from);
@@ -24612,8 +24825,8 @@ impl SubstrateStore {
                 if prev_rec.next_to == target_off {
                     prev_rec.next_to = rec.next_to;
                     self.writer
-                        .update_edge(cur.0, prev_rec)
-                        .expect("update_edge (unlink dst mid) failed");
+                        .poser_liens(cur.0, &prev_rec)
+                        .expect("poser_liens (unlink dst mid) failed");
                     break;
                 }
                 cur = Self::offset_to_edge_id(prev_rec.next_to);
@@ -26583,7 +26796,7 @@ impl GraphStore for SubstrateStore {
             return None;
         }
         let rec = self.writer.read_edge(id.0).ok().flatten()?;
-        if rec.is_tombstoned() {
+        if !rec.est_vivante() {
             return None;
         }
         // (jalon 3, cascade A1) Sous principal, le seek unitaire d'une
@@ -28277,7 +28490,7 @@ impl GraphStore for SubstrateStore {
             return None;
         }
         let rec = self.writer.read_edge(id.0).ok().flatten()?;
-        if rec.is_tombstoned() {
+        if !rec.est_vivante() {
             return None;
         }
         Some(self.resolve_edge_type_by_id(rec.edge_type))
@@ -29554,6 +29767,7 @@ impl SubstrateStore {
     /// Returns `(nodes_reset, edges_rewired)`.
     pub fn repair_outgoing_chains(&self) -> SubstrateResult<(u64, u64)> {
         self.exiger_ecriture("la réparation des chaînes sortantes")?;
+        let _chaines = self.seul_sur_les_chaines();
         let node_hw = self.next_node_id.load(Ordering::Acquire);
         let mut nodes_reset = 0u64;
         for slot in 1..node_hw {
@@ -29566,9 +29780,7 @@ impl SubstrateStore {
             if rec.first_edge_off.is_zero() {
                 continue;
             }
-            let mut new_rec = rec;
-            new_rec.first_edge_off = crate::record::U48::from_u64(0);
-            self.writer.update_node(slot, new_rec)?;
+            self.writer.poser_tete_sortante(slot, U48::ZERO)?;
             nodes_reset += 1;
         }
 
@@ -29589,12 +29801,9 @@ impl SubstrateStore {
                 next_from: prev_head_off,
                 ..edge
             };
-            self.writer.update_edge(edge_slot, new_edge)?;
-            let new_src = crate::record::NodeRecord {
-                first_edge_off: Self::edge_slot_to_offset(EdgeId(edge_slot)),
-                ..src_rec
-            };
-            self.writer.update_node(src_slot, new_src)?;
+            self.writer.poser_liens(edge_slot, &new_edge)?;
+            let tete = Self::edge_slot_to_offset(EdgeId(edge_slot));
+            self.writer.poser_tete_sortante(src_slot, tete)?;
             edges_rewired += 1;
         }
 
@@ -31774,20 +31983,25 @@ impl GraphStoreMut for SubstrateStore {
         self.noms_possibles(Espace::Cles, cles, connu, || reg.prochain_id_libre())
     }
 
-    /// (2026-09-05) Verrou du composé MERGE find→create→re-query. Le store
-    /// substrate ne sérialise pas ce composé (verrous par opération) : deux
-    /// MERGE concurrents peuvent chacun créer puis se croire vainqueur
-    /// (fenêtre de visibilité de l'index) → doublons. Verrou PROCESS-WIDE
-    /// partagé (les créations MERGE sont brèves ; évite d'instrumenter tous
-    /// les constructeurs d'un champ par instance).
-    fn merge_guard(&self) -> Option<std::sync::Arc<std::sync::Mutex<()>>> {
-        use std::sync::OnceLock;
-        static MERGE_LOCK: OnceLock<std::sync::Arc<std::sync::Mutex<()>>> = OnceLock::new();
-        Some(
-            MERGE_LOCK
-                .get_or_init(|| std::sync::Arc::new(std::sync::Mutex::new(())))
-                .clone(),
-        )
+    /// Un pair apprend une valeur quand elle est annoncée, une fois. Les suivantes, et
+    /// celles d'un nœud que `tx` a créé, ne le sont pas d'elles-mêmes.
+    fn reecrit(&self, id: NodeId, tx: TransactionId) {
+        if self.ecriture_partagee {
+            self.ouvrir_aux_pairs(tx.0);
+            self.declarer_aux_pairs(&WalPayload::TxPairTient {
+                tx: tx.0,
+                entity_kind: EntityKind::Node as u8,
+                id: id.0,
+            });
+        }
+    }
+
+    /// Le verrou de ce processus d'abord : un seul de ses fils attend les autres processus.
+    fn seul_a_verifier(&self) -> Option<Box<dyn Garde + '_>> {
+        let ici = self.seul_a_verifier.lock();
+        let ailleurs = self.section(crate::borne_allocation::Section::Unicite);
+        // Rendus dans l'ordre inverse de la prise.
+        Some(Box::new((ailleurs, ici)))
     }
 
     // --- Aretes inter-bases (V1) ---
@@ -31899,6 +32113,9 @@ impl GraphStoreMut for SubstrateStore {
         frontiere_par_tx::enregistrer(position + longueur as u64);
         // (obrain#164) `TxCommit` écrit : la transaction est close.
         self.tx_avec_valeur_avant.lock().remove(&transaction_id.0);
+        if let Some(pairs) = &self.pairs {
+            pairs.close_ici(transaction_id.0);
+        }
         Ok(())
     }
 
@@ -33795,6 +34012,34 @@ mod tests {
         assert!(s.is_live_edge_on_disk(e));
         assert!(!s.is_live_edge_on_disk(EdgeId(0)));
         assert!(!s.is_live_edge_on_disk(EdgeId(1_000_000)));
+    }
+
+    /// Un écrivain partagé réserve ses emplacements par lots : ceux qu'il n'a pas écrits ne
+    /// sont pas des relations, et les supprimer ne change aucun compte.
+    #[cfg(unix)]
+    #[test]
+    fn un_emplacement_reserve_n_est_pas_une_relation() {
+        let td = tempfile::tempdir().unwrap();
+        SubstrateStore::create(td.path()).unwrap().flush().unwrap();
+        let s = SubstrateStore::open_shared_write(td.path()).unwrap();
+        let (a, b) = (s.create_node(&["N"]), s.create_node(&["N"]));
+        let e = s.create_edge(a, b, "R");
+        s.flush().unwrap();
+        drop(s);
+        let s = SubstrateStore::open(td.path()).unwrap();
+        let vides: Vec<EdgeId> = (e.0 + 1..s.next_edge_id.load(Ordering::Acquire))
+            .map(EdgeId)
+            .collect();
+        assert!(
+            !vides.is_empty(),
+            "le lot n'a rien laissé : test sans objet"
+        );
+        for vide in vides {
+            assert!(s.get_edge(vide).is_none() && s.edge_type(vide).is_none());
+            assert!(!s.is_live_edge_on_disk(vide) && !s.delete_edge(vide));
+        }
+        assert!(s.get_edge(e).is_some());
+        assert_eq!(s.edge_count(), 1);
     }
 
     /// (MP-3c) En mémoire (`borne_allocation == None`, donc aucun pair
@@ -51143,6 +51388,7 @@ impl SubstrateStore {
         self.refuser_mutation_en_lecture_seule("create_node");
         let id = self.allocate_node_id();
         if let DeclarationEnVol::Transaction(tx) = en_vol {
+            self.attendre_la_porte(tx);
             self.attentes.noeud_cree(Origine::Ici, tx, id);
             self.ouvrir_aux_pairs(tx);
         }
@@ -51220,6 +51466,7 @@ impl SubstrateStore {
         let _ = self.typed_degrees();
         let id = self.allocate_edge_id();
         if let Some(tx) = tx_en_vol {
+            self.attendre_la_porte(tx);
             self.attentes.arete_creee(Origine::Ici, tx, id);
             self.ouvrir_aux_pairs(tx);
         }

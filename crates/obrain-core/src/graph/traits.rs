@@ -1338,18 +1338,31 @@ pub trait GraphStore: Send + Sync {
     }
 }
 
+/// Tient quelque chose jusqu'à ce qu'on la lâche ([`GraphStoreMut::seul_a_verifier`]).
+pub trait Garde {}
+
+impl<T> Garde for T {}
+
 /// Write operations for graph mutation.
 ///
 /// Separated from [`GraphStore`] so read-only wrappers (snapshots, read
 /// replicas) can implement only `GraphStore`. Any mutable store is also
 /// readable via the supertrait bound.
 pub trait GraphStoreMut: GraphStore {
-    /// (2026-09-05) Verrou de sérialisation du composé MERGE
-    /// find→create→re-query (unicité sous sessions concurrentes). Défaut :
-    /// pas de verrou ; les impls concernées (WalGraphStore par db) renvoient
-    /// un mutex PAR STORE. Object-safe (pas de générique).
-    fn merge_guard(&self) -> Option<std::sync::Arc<std::sync::Mutex<()>>> {
+    /// Être le seul, sur cette base, à « vérifier puis écrire » : chercher le motif d'un
+    /// `MERGE` puis le créer, trouver un tuple libre puis le prendre. Sans exclusion, deux
+    /// écrivains lisent tous deux « libre » et écrivent tous deux.
+    ///
+    /// Vaut entre les sessions, et entre les processus d'une base en écriture partagée. Elle
+    /// n'est pas réentrante. `None` : ce store n'exclut personne.
+    fn seul_a_verifier(&self) -> Option<Box<dyn Garde + '_>> {
         None
+    }
+
+    /// `tx`, seule à vérifier ([`Self::seul_a_verifier`]), vient de changer des propriétés de
+    /// ce nœud : que [`Self::attente_d_autrui`] le montre tel quel aux autres.
+    fn reecrit(&self, id: NodeId, tx: TransactionId) {
+        let _ = (id, tx);
     }
 
     /// (obrain#532) Ce store, vu par une session : ce que les autres transactions
@@ -1374,7 +1387,8 @@ pub trait GraphStoreMut: GraphStore {
     /// poser. La réponse est un conflit d'écriture, pas un doublon.
     ///
     /// À demander AVANT la lecture ordinaire : ce qui est validé entre les deux
-    /// se voit alors dans la seconde.
+    /// se voit alors dans la seconde. Et en étant seul à vérifier
+    /// ([`Self::seul_a_verifier`]).
     fn attente_d_autrui(&self) -> Option<&dyn GraphStore> {
         None
     }

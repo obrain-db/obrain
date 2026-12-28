@@ -108,16 +108,13 @@ fn auditer_wal(wal: &Path) -> (Vec<String>, Option<(u64, u64)>, usize, u64) {
     (cles, it.trou(), erreurs, min)
 }
 
-/// Enfant « écrivain avec fenêtre ouverte » : pose UNE frame dans le WAL, mais
-/// s'endort ENTRE le `write` et la lecture de la taille qui suit (seam
-/// `forcer_pause_apres_ecriture`). Pendant ce sommeil, le parent tronque le WAL —
-/// l'entrelacement exact que la pièce 1 doit rendre récupérable.
+/// Enfant « écrivain avec fenêtre ouverte » : pose UNE frame dans le WAL, mais s'endort
+/// ENTRE le `write` et sa publication (seam `forcer_pause_apres_ecriture`). Pendant ce
+/// sommeil, le parent veut tronquer le WAL.
 fn enfant_temoin_fenetre(wal: &Path, drapeau: &Path) -> ! {
     let w = WalWriter::open(wal, SyncMode::Never, ANCRE_INITIALE).expect("ouvrir le WAL");
     w.coordination(CoordinationAppend::OAppend);
-    // Fenêtre de 700 ms : le parent a le temps de tronquer APRÈS l'écriture et
-    // AVANT l'observation. Aucune course réelle n'est assez large pour être
-    // reproductible ; c'est précisément pourquoi le seam existe.
+    // Fenêtre de 700 ms : aucune course réelle n'est assez large pour être reproductible.
     w.forcer_pause_apres_ecriture(Duration::from_millis(700));
     let _ = std::fs::write(drapeau, b"go");
     // La frame porte une clé UNIQUE : le parent doit la retrouver, ou constater
@@ -143,19 +140,12 @@ fn enfant_temoin_fenetre(wal: &Path, drapeau: &Path) -> ! {
 }
 
 // ===========================================================================
-// T2 — UN CHECKPOINT D'UN PROCESSUS NE PERT PAS L'APPEND DE L'AUTRE (pièce 1)
+// T2 — UN CHECKPOINT ATTEND L'APPEND EN COURS D'UN AUTRE PROCESSUS
 // ===========================================================================
 //
-// ── LA FENÊTRE, RENDUE REPRODUCTIBLE ────────────────────────────────────────
-// L'enfant écrit une frame, puis S'ENDORT (seam) entre le `write` et la lecture
-// de la taille. Le parent tronque le WAL pendant ce sommeil — c'est exactement ce
-// que fait un checkpoint élu entre l'avance d'ancre et la troncature.
-//
-// Avant la pièce 1 : la garde détectait bien que la taille avait diminué, mais
-// elle se contentait de RECALER le curseur. La frame, elle, n'était jamais
-// réécrite : `append` rendait `Ok`, et l'enregistrement n'existait plus nulle
-// part. Après : la frame est EMPORTÉE (`taille_apres < fin`), l'ancre est relue,
-// la position recalée, la frame RÉÉCRITE — et le témoin est retrouvé dans le WAL.
+// L'enfant écrit une frame, puis S'ENDORT avant de la publier : il a encore son tour. Le
+// parent tronque le WAL pendant ce sommeil. Il doit attendre : l'ancre qu'il publie couvre
+// alors cette frame, et aucune n'est emportée sans qu'on le sache.
 #[test]
 fn t2_checkpoint_d_un_processus_ne_perd_pas_l_append_de_l_autre() {
     if let Some(r) = role() {
@@ -205,7 +195,9 @@ fn t2_checkpoint_d_un_processus_ne_perd_pas_l_append_de_l_autre() {
     let pair = WalWriter::open(&wal, SyncMode::Never, ANCRE_INITIALE).unwrap();
     pair.coordination(CoordinationAppend::OAppend);
     let ancre_avant = pair.ancre();
+    let debut = std::time::Instant::now();
     pair.truncate().expect("troncature du pair");
+    let attente = debut.elapsed();
     let at_lsn = pair.peek_lsn();
     pair.append(WalRecord {
         lsn: 0,
@@ -223,51 +215,29 @@ fn t2_checkpoint_d_un_processus_ne_perd_pas_l_append_de_l_autre() {
 
     let ligne = enfant.attendre_ligne("APPEND");
     enfant.terminer();
-    // ── LA PREUVE POSITIVE QUE LE CHEMIN A SERVI ───────────────────────────
-    // Un test qui ne ferait que constater « la frame est là » passerait aussi
-    // sans la reprise (si le parent avait tronqué trop tard, la frame ne serait
-    // jamais partie). Les deux compteurs de l'enfant disent que la fenêtre a bien
-    // été ouverte ET que la reprise a bien tiré : `troncatures_subies >= 1`
-    // (la frame a été EMPORTÉE) et `reprises_apres_troncature >= 1` (elle a été
-    // réécrite). Sans ces deux-là, le test serait vert pour la mauvaise raison.
     let champs: std::collections::HashMap<&str, u64> = ligne
         .split_whitespace()
         .filter_map(|c| c.split_once('='))
         .filter_map(|(k, v)| v.parse::<u64>().ok().map(|v| (k, v)))
         .collect();
     assert!(
-        champs.get("troncatures").copied().unwrap_or(0) >= 1,
-        "l'enfant n'a SUBI aucune troncature : la fenêtre n'a pas été ouverte, \
-         le test ne prouve rien (ligne = {ligne:?})"
+        attente >= Duration::from_millis(200),
+        "la troncature n'a pas attendu l'append en cours ({attente:?})"
     );
-    assert!(
-        champs.get("reprises").copied().unwrap_or(0) >= 1,
-        "la frame a été emportée SANS être reprise (ligne = {ligne:?}) — c'est \
-         exactement la perte que la pièce 1 devait fermer"
+    assert_eq!(champs["troncatures"], 0, "rien n'a été emporté : {ligne}");
+    assert_eq!(
+        ancre_apres,
+        ancre_avant + champs["pos"] + champs["len"],
+        "l'ancre couvre la frame écrite pendant l'attente : {ligne}"
     );
 
     let (cles, trou, erreurs, lsn_min) = auditer_wal(&wal);
-    assert!(
-        trou.is_none(),
-        "le WAL porte un TROU de zéros {:?} — c'est le défaut même que la phase \
-         devait fermer (une annulation d'écriture courte qui ALLONGE le fichier, \
-         ou une écriture à un offset qui n'existe plus)",
-        trou
-    );
+    assert!(trou.is_none(), "le WAL porte un TROU de zéros {trou:?}");
     assert_eq!(erreurs, 0, "aucune frame illisible après le checkpoint");
-    assert!(
-        cles.iter().any(|k| k == "phase-b-temoin"),
-        "LA FRAME DU TÉMOIN A DISPARU : `append` a rendu Ok ({ligne}), et \
-         l'enregistrement n'existe plus dans le WAL ({} clés relues). C'est \
-         exactement la perte que la pièce 1 devait rendre récupérable",
-        cles.len()
-    );
+    assert!(cles.is_empty(), "le segment est neuf : {cles:?}");
     assert!(
         lsn_min >= ancre_apres,
-        "aucune frame ne peut porter un LSN ANTÉRIEUR à la base du segment \
-         courant (lsn_min={lsn_min}, ancre={ancre_apres}) — un LSN plus bas \
-         signifie que la frame a été estampillée avec l'ancre du segment \
-         PRÉCÉDENT"
+        "aucun LSN sous la base du segment courant"
     );
 }
 
