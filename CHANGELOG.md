@@ -6,7 +6,7 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
-### Plusieurs processus qui écrivent la même base tiennent les mêmes promesses qu'un seul
+### Plusieurs processus qui écrivent la même base tiennent les mêmes promesses qu'un seul (#735)
 
 Quatre processus écrivent au hasard, l'un meurt en plein trafic, un autre le remplace, le WAL est
 vidé sans cesse. Chaque défaut ci-dessous y a été trouvé, mesuré, puis corrigé.
