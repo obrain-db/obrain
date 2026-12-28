@@ -1,6 +1,8 @@
 //! BM25-scored inverted index for full-text search.
 
-use super::tokenizer::{SimpleTokenizer, Tokenizer};
+use super::liste::{Liste, Publication};
+use super::tokenizer::{Tokenizer, WordTokenizer};
+use super::vocabulaire::Vocabulaire;
 use obrain_common::types::NodeId;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
@@ -24,40 +26,8 @@ impl Default for BM25Config {
     }
 }
 
-/// A posting entry: dense document ID, term frequency, and document length.
-///
-/// `doc_id` est l'**id dense** du document (u32, attribué une fois à
-/// l'insertion, voir [`InvertedIndex`]) — et non le `NodeId` u64 d'origine.
-/// C'est le cœur du correctif : l'accumulateur de scores s'indexe directement
-/// par `doc_id` dans un `Vec<f64>` (accès mémoire plat), sans hasher un
-/// `NodeId` ni insérer dans une `HashMap` — là était le goulot mesuré (13
-/// ns/posting contre 2,1 ns pour la seule arithmétique BM25).
-///
-/// `doc_len` reste porté en ligne (copié à l'insertion) pour que la boucle
-/// chaude de scoring ne fasse AUCUN lookup `doc_lengths` par posting visité —
-/// coût : +4 B par posting (mesuré sur un corpus 20 k-doc : index ~8 Mo →
-/// +~0,8 Mo, voir RFC §14 BM25 axe). Le passage `NodeId`(8 B) → `doc_id`(4 B)
-/// fait passer le posting de 16 à 12 octets.
-#[derive(Debug, Clone, Copy)]
-struct Posting {
-    doc_id: u32,
-    term_freq: u32,
-    doc_len: u32,
-}
-
-/// A posting list for a single term.
-///
-/// Les postings y sont triés par `doc_id` croissant : c'est gratuit à
-/// l'insertion (les ids denses sont attribués en ordre monotone croissant,
-/// donc l'append suit l'ordre), et cela rend les accès au `Vec` accumulateur
-/// séquentiels (cache-friendly).
-#[derive(Debug, Clone, Default)]
-struct PostingList {
-    postings: Vec<Posting>,
-}
-
 /// La longueur d'un document retiré. Un document indexé a au moins un terme.
-const RETIRE: u32 = 0;
+pub(super) const RETIRE: u32 = 0;
 
 /// On ne compacte pas pour moins de documents retirés que cela.
 const RETIRES_TOLERES: usize = 256;
@@ -84,18 +54,22 @@ const RETIRES_TOLERES: usize = 256;
 /// # }
 /// ```
 pub struct InvertedIndex {
-    /// Term → posting list.
-    postings: HashMap<String, PostingList>,
+    /// Les termes, chacun avec son numéro.
+    pub(super) vocabulaire: Vocabulaire,
+    /// Term number → posting list, par document croissant : c'est gratuit à l'insertion (les ids
+    /// denses sont attribués en ordre croissant) et cela rend les accès à l'accumulateur de
+    /// scores séquentiels.
+    pub(super) postings: Vec<Liste>,
     /// Doc dense → longueur du document (en tokens). `Vec` plat au lieu de la
     /// `HashMap<NodeId, u32>` d'origine : l'id dense EST l'index. Un document
     /// retiré y vaut [`RETIRE`], et ses postings restent jusqu'au prochain
     /// [`InvertedIndex::compacter`], qui renumérote. La taille du `Vec` est donc le
     /// prochain id à attribuer, et le nombre de documents VIVANTS est `live_docs`.
-    doc_lengths: Vec<u32>,
+    pub(super) doc_lengths: Vec<u32>,
     /// Doc dense → `NodeId` d'origine. La branche INVERSE du bimap, lue
     /// uniquement à la sortie de `search` pour rendre les résultats (et à
     /// l'export), jamais dans la boucle chaude de scoring.
-    doc_ids: Vec<NodeId>,
+    pub(super) doc_ids: Vec<NodeId>,
     /// Doc dense → empreinte de son texte, pour [`InvertedIndex::insert_if_changed`]. Zéro :
     /// inconnue, l'index vient d'un fichier.
     empreintes: Vec<u64>,
@@ -106,15 +80,15 @@ pub struct InvertedIndex {
     node_to_doc: HashMap<NodeId, u32>,
     /// Nombre de documents VIVANTS. Diffère de `doc_lengths.len()` qui compte
     /// aussi les trous laissés par les suppressions.
-    live_docs: usize,
+    pub(super) live_docs: usize,
     /// Sum of all document lengths (for average calculation).
-    total_length: u64,
+    pub(super) total_length: u64,
     /// See [`Self::revision`].
     revision: u64,
     /// Tokenizer used for indexing and querying.
-    tokenizer: Box<dyn Tokenizer>,
+    pub(super) tokenizer: Box<dyn Tokenizer>,
     /// BM25 configuration.
-    config: BM25Config,
+    pub(super) config: BM25Config,
 }
 
 /// Mélange déterministe de l'id (splitmix64) — anti-biais ET reproductible.
@@ -124,7 +98,7 @@ pub struct InvertedIndex {
 /// (le défaut « mono-cluster » que l'ancien commentaire signalait, banc hybride
 /// C2). Un mélange pseudo-aléatoire mais DÉTERMINISTE répartit les ex-æquo sans
 /// dépendre de l'ordre d'allocation des ids denses.
-fn melange(id: NodeId) -> u64 {
+pub(super) fn melange(id: NodeId) -> u64 {
     let mut z = id.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -210,7 +184,8 @@ impl InvertedIndex {
     #[must_use]
     pub fn new(config: BM25Config) -> Self {
         Self {
-            postings: HashMap::new(),
+            vocabulaire: Vocabulaire::default(),
+            postings: Vec::new(),
             doc_lengths: Vec::new(),
             doc_ids: Vec::new(),
             empreintes: Vec::new(),
@@ -218,7 +193,7 @@ impl InvertedIndex {
             live_docs: 0,
             total_length: 0,
             revision: 0,
-            tokenizer: Box::new(SimpleTokenizer::new()),
+            tokenizer: Box::new(WordTokenizer),
             config,
         }
     }
@@ -226,7 +201,8 @@ impl InvertedIndex {
     /// Creates a new inverted index with a custom tokenizer.
     pub fn with_tokenizer(config: BM25Config, tokenizer: Box<dyn Tokenizer>) -> Self {
         Self {
-            postings: HashMap::new(),
+            vocabulaire: Vocabulaire::default(),
+            postings: Vec::new(),
             doc_lengths: Vec::new(),
             doc_ids: Vec::new(),
             empreintes: Vec::new(),
@@ -293,16 +269,23 @@ impl InvertedIndex {
         // naturellement triée par `doc_id` (append dans l'ordre d'insertion),
         // sans tri explicite.
         for (term, freq) in term_freqs {
-            self.postings
-                .entry(term.to_string())
-                .or_default()
-                .postings
-                .push(Posting {
-                    doc_id,
-                    term_freq: freq,
-                    doc_len,
-                });
+            (self.liste_de(term)).ajouter(Publication { doc: doc_id, freq });
         }
+    }
+
+    /// La liste du terme, vide s'il est nouveau.
+    fn liste_de(&mut self, terme: &str) -> &mut Liste {
+        let numero = self.vocabulaire.donner(terme) as usize;
+        if numero == self.postings.len() {
+            self.postings.push(Liste::default());
+        }
+        &mut self.postings[numero]
+    }
+
+    /// Les publications de `terme`, si un document l'a.
+    pub(super) fn publications(&self, terme: &str) -> Option<&Liste> {
+        let numero = self.vocabulaire.trouver(terme)?;
+        Some(&self.postings[numero as usize])
     }
 
     /// [`Self::insert`], unless `id` is already indexed with this very text. Returns whether the
@@ -353,17 +336,17 @@ impl InvertedIndex {
     }
 
     /// Combien de documents retirés gardent leurs postings.
-    fn retires(&self) -> usize {
+    pub(super) fn retires(&self) -> usize {
         self.doc_lengths.len() - self.live_docs
     }
 
     /// Combien de documents vivants porte `liste`.
-    fn portee(&self, liste: &PostingList) -> usize {
+    pub(super) fn portee(&self, liste: &Liste) -> usize {
         if self.retires() == 0 {
-            return liste.postings.len();
+            return liste.len();
         }
-        let vivant = |p: &&Posting| self.doc_lengths[p.doc_id as usize] != RETIRE;
-        liste.postings.iter().filter(vivant).count()
+        let vivant = |p: &Publication| self.doc_lengths[p.doc as usize] != RETIRE;
+        liste.iter().filter(vivant).count()
     }
 
     /// Jette les postings des documents retirés, et renumérote les autres dans le même ordre.
@@ -380,13 +363,18 @@ impl InvertedIndex {
                 empreintes.push(self.empreintes[ancien]);
             }
         }
-        self.postings.retain(|_, liste| {
-            liste.postings.retain_mut(|p| {
-                p.doc_id = nouveaux[p.doc_id as usize];
-                p.doc_id != u32::MAX
-            });
-            !liste.postings.is_empty()
-        });
+        let anciens = std::mem::take(&mut self.vocabulaire);
+        for (numero, liste) in std::mem::take(&mut self.postings).iter().enumerate() {
+            let garder = |p: Publication| {
+                let doc = nouveaux[p.doc as usize];
+                (doc != u32::MAX).then_some(Publication { doc, ..p })
+            };
+            let restent: Liste = liste.iter().filter_map(garder).collect();
+            // Un terme que plus personne ne porte part avec sa liste.
+            if restent.len() != 0 {
+                *self.liste_de(anciens.mot(numero as u32)) = restent;
+            }
+        }
         for doc_id in self.node_to_doc.values_mut() {
             *doc_id = nouveaux[*doc_id as usize];
         }
@@ -413,7 +401,7 @@ impl InvertedIndex {
                 if tf == 0.0 {
                     return 0.0;
                 }
-                let df = (self.postings.get(terme.as_str())).map_or(0, |l| self.portee(l)) as f64;
+                let df = (self.publications(terme)).map_or(0, |l| self.portee(l)) as f64;
                 let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
                 let BM25Config { k1, b } = self.config;
                 idf * ((tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avg_dl)))
@@ -435,7 +423,6 @@ impl InvertedIndex {
 
         let n = self.live_docs as f64;
         let avg_dl = self.total_length as f64 / n;
-        let retires = self.retires() > 0;
 
         SCRATCH.with(|cell| {
             let scratch = &mut *cell.borrow_mut();
@@ -451,7 +438,7 @@ impl InvertedIndex {
             touched.clear();
 
             for token in &query_tokens {
-                let Some(posting_list) = self.postings.get(token.as_str()) else {
+                let Some(posting_list) = self.publications(token) else {
                     continue;
                 };
 
@@ -459,12 +446,14 @@ impl InvertedIndex {
                 let df = self.portee(posting_list) as f64;
                 let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
 
-                for posting in &posting_list.postings {
-                    let tf = f64::from(posting.term_freq);
-                    // Longueur du document portée en ligne sur le posting —
-                    // aucun lookup `doc_lengths` par posting dans la boucle
-                    // chaude.
-                    let dl = f64::from(posting.doc_len);
+                for posting in posting_list.iter() {
+                    let idx = posting.doc as usize;
+                    let doc_len = self.doc_lengths[idx];
+                    if doc_len == RETIRE {
+                        continue;
+                    }
+                    let tf = f64::from(posting.freq);
+                    let dl = f64::from(doc_len);
 
                     // BM25: IDF * (tf * (k1 + 1)) / (tf + k1 * (1 - b + b * dl / avgdl)).
                     // Formule volontairement IDENTIQUE (même ordre d'opérations
@@ -474,10 +463,6 @@ impl InvertedIndex {
                         / (tf
                             + self.config.k1 * (1.0 - self.config.b + self.config.b * dl / avg_dl));
 
-                    let idx = posting.doc_id as usize;
-                    if retires && self.doc_lengths[idx] == RETIRE {
-                        continue;
-                    }
                     // Journal du PREMIER contact : chaque contribution BM25 est
                     // strictement positive (idf > 0, tf_component > 0), donc
                     // `scores[idx] == 0.0` signifie « pas encore touché dans
@@ -485,7 +470,7 @@ impl InvertedIndex {
                     // `touched` sans hashset — et qui permet le reset par
                     // journal plutôt que par memset O(N).
                     if scores[idx] == 0.0 {
-                        touched.push(posting.doc_id);
+                        touched.push(posting.doc);
                     }
                     scores[idx] += idf * tf_component;
                 }
@@ -568,15 +553,14 @@ impl InvertedIndex {
     /// d'origine, ré-attribué en dense à la reconstruction).
     #[must_use]
     pub fn exporter_postings(&self) -> Vec<(String, Vec<(u64, u32, u32)>)> {
-        let mut sortie: Vec<(String, Vec<(u64, u32, u32)>)> = self
-            .postings
-            .iter()
-            .map(|(terme, liste)| {
+        let mut sortie: Vec<(String, Vec<(u64, u32, u32)>)> = (self.postings.iter())
+            .enumerate()
+            .map(|(numero, liste)| {
                 let mut pubs: Vec<(u64, u32, u32)> = liste
-                    .postings
                     .iter()
-                    .filter(|p| self.doc_lengths[p.doc_id as usize] != RETIRE)
-                    .map(|p| (self.doc_ids[p.doc_id as usize].0, p.term_freq, p.doc_len))
+                    .map(|p| (p, self.doc_lengths[p.doc as usize]))
+                    .filter(|(_, longueur)| *longueur != RETIRE)
+                    .map(|(p, longueur)| (self.doc_ids[p.doc as usize].0, p.freq, longueur))
                     .collect();
                 // Ordre STABLE : deux exportations du même index doivent donner
                 // les mêmes octets, sinon toute empreinte de vérification
@@ -584,7 +568,7 @@ impl InvertedIndex {
                 // (et non par l'id dense, qui dépend de l'ordre d'insertion),
                 // pour que l'export soit indépendant de l'historique d'insertion.
                 pubs.sort_unstable();
-                (terme.clone(), pubs)
+                (self.vocabulaire.mot(numero as u32).to_string(), pubs)
             })
             .filter(|(_, pubs)| !pubs.is_empty())
             .collect();
@@ -605,23 +589,19 @@ impl InvertedIndex {
     ) -> Self {
         let mut index = Self::with_tokenizer(config, tokenizer);
         for (terme, pubs) in postings {
-            let mut liste = PostingList::default();
-            for (id, freq, doc_len) in pubs {
-                let node_id = NodeId(id);
-                let doc_id = index.get_or_assign_doc(node_id, doc_len);
-                liste.postings.push(Posting {
-                    doc_id,
-                    term_freq: freq,
-                    doc_len,
-                });
-            }
+            let mut liste: Vec<Publication> = (pubs.into_iter())
+                .map(|(id, freq, doc_len)| Publication {
+                    doc: index.get_or_assign_doc(NodeId(id), doc_len),
+                    freq,
+                })
+                .collect();
             // Contrairement à `insert`, l'id dense est ici attribué dans
             // l'ordre de PREMIÈRE rencontre (par terme, par nœud trié), pas
             // dans l'ordre d'insertion d'origine : l'append ne garantit donc
             // plus le tri par `doc_id`. On trie explicitement pour rétablir
             // l'invariant des posting lists.
-            liste.postings.sort_unstable_by_key(|p| p.doc_id);
-            index.postings.insert(terme, liste);
+            liste.sort_unstable_by_key(|p| p.doc);
+            *index.liste_de(&terme) = liste.into_iter().collect();
         }
         index
     }
@@ -668,7 +648,7 @@ impl InvertedIndex {
         if self.retires() == 0 {
             return self.postings.len();
         }
-        (self.postings.values())
+        (self.postings.iter())
             .filter(|liste| self.portee(liste) > 0)
             .count()
     }
@@ -676,14 +656,9 @@ impl InvertedIndex {
     /// Returns estimated heap memory in bytes.
     #[must_use]
     pub fn heap_memory_bytes(&self) -> usize {
-        // Postings map: term strings + PostingList vecs
-        let postings_overhead = self.postings.capacity()
-            * (std::mem::size_of::<String>() + std::mem::size_of::<PostingList>() + 1);
-        let postings_data: usize = self
-            .postings
-            .iter()
-            .map(|(term, pl)| term.len() + pl.postings.capacity() * std::mem::size_of::<Posting>())
-            .sum();
+        let postings_data = self.vocabulaire.octets()
+            + self.postings.capacity() * std::mem::size_of::<Liste>()
+            + self.postings.iter().map(Liste::octets).sum::<usize>();
         // Doc lengths : `Vec<u32>` plat + `Vec<NodeId>` (branche inverse du
         // bimap) + `HashMap<NodeId,u32>` (branche avant, hors chemin chaud).
         let doc_lengths_bytes = self.doc_lengths.capacity() * std::mem::size_of::<u32>()
@@ -691,7 +666,7 @@ impl InvertedIndex {
             + self.empreintes.capacity() * std::mem::size_of::<u64>()
             + self.node_to_doc.capacity()
                 * (std::mem::size_of::<NodeId>() + std::mem::size_of::<u32>() + 1);
-        postings_overhead + postings_data + doc_lengths_bytes
+        postings_data + doc_lengths_bytes
     }
 }
 
@@ -965,19 +940,19 @@ mod tests {
                     let nf = index.live_docs as f64;
                     let avg = index.total_length as f64 / nf;
                     for token in &tokens {
-                        let Some(pl) = index.postings.get(token.as_str()) else {
+                        let Some(pl) = index.publications(token) else {
                             continue;
                         };
-                        let df = pl.postings.len() as f64;
+                        let df = pl.len() as f64;
                         let idf = ((nf - df + 0.5) / (df + 0.5) + 1.0).ln();
-                        for p in &pl.postings {
-                            let tf = f64::from(p.term_freq);
-                            let dl = f64::from(p.doc_len);
+                        for p in pl.iter() {
+                            let tf = f64::from(p.freq);
+                            let dl = f64::from(index.doc_lengths[p.doc as usize]);
                             let tc = (tf * (index.config.k1 + 1.0))
                                 / (tf
                                     + index.config.k1
                                         * (1.0 - index.config.b + index.config.b * dl / avg));
-                            let node_id = index.doc_ids[p.doc_id as usize];
+                            let node_id = index.doc_ids[p.doc as usize];
                             *scores.entry(node_id).or_insert(0.0) += idf * tc;
                         }
                     }
@@ -1044,16 +1019,16 @@ mod tests {
             let mut all: Vec<(NodeId, f64)> = Vec::with_capacity(m);
             let n = index.live_docs as f64;
             let avg = index.total_length as f64 / n;
-            if let Some(pl) = index.postings.get("common") {
-                let df = pl.postings.len() as f64;
+            if let Some(pl) = index.publications("common") {
+                let df = pl.len() as f64;
                 let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
-                for p in &pl.postings {
-                    let tf = f64::from(p.term_freq);
-                    let dl = f64::from(p.doc_len);
+                for p in pl.iter() {
+                    let tf = f64::from(p.freq);
+                    let dl = f64::from(index.doc_lengths[p.doc as usize]);
                     let tc = (tf * (index.config.k1 + 1.0))
                         / (tf
                             + index.config.k1 * (1.0 - index.config.b + index.config.b * dl / avg));
-                    all.push((index.doc_ids[p.doc_id as usize], idf * tc));
+                    all.push((index.doc_ids[p.doc as usize], idf * tc));
                 }
             }
             all.sort_by(|a, b| {
@@ -1157,11 +1132,8 @@ mod tests_export_import {
         }
 
         let export = original.exporter_postings();
-        let reconstruit = InvertedIndex::depuis_postings(
-            BM25Config::default(),
-            Box::new(SimpleTokenizer::new()),
-            export,
-        );
+        let reconstruit =
+            InvertedIndex::depuis_postings(BM25Config::default(), Box::new(WordTokenizer), export);
 
         assert_eq!(reconstruit.len(), original.len(), "mêmes documents");
         assert_eq!(
@@ -1193,11 +1165,10 @@ mod tests_export_import {
     /// partage plus son vocabulaire — et répondrait sans rien signaler.
     #[test]
     fn l_identite_distingue_les_reglages_et_la_config() {
-        let a =
-            InvertedIndex::with_tokenizer(BM25Config::default(), Box::new(SimpleTokenizer::new()));
+        let a = InvertedIndex::with_tokenizer(BM25Config::default(), Box::new(WordTokenizer));
         let b = InvertedIndex::with_tokenizer(
             BM25Config::default(),
-            Box::new(SimpleTokenizer::with_min_length(4)),
+            Box::new(super::super::SimpleTokenizer::with_min_length(4)),
         );
         assert_ne!(
             a.identite(),
@@ -1205,10 +1176,8 @@ mod tests_export_import {
             "deux longueurs minimales = deux vocabulaires : l'identité doit différer"
         );
 
-        let c = InvertedIndex::with_tokenizer(
-            BM25Config { k1: 2.0, b: 0.5 },
-            Box::new(SimpleTokenizer::new()),
-        );
+        let c =
+            InvertedIndex::with_tokenizer(BM25Config { k1: 2.0, b: 0.5 }, Box::new(WordTokenizer));
         assert_ne!(
             a.identite(),
             c.identite(),
@@ -1216,13 +1185,12 @@ mod tests_export_import {
         );
 
         // Et elle est STABLE : la même construction donne la même identité.
-        let d =
-            InvertedIndex::with_tokenizer(BM25Config::default(), Box::new(SimpleTokenizer::new()));
+        let d = InvertedIndex::with_tokenizer(BM25Config::default(), Box::new(WordTokenizer));
         assert_eq!(a.identite(), d.identite());
         assert!(
-            a.identite().contains("min_length=2"),
+            b.identite().contains("min_length=4"),
             "les réglages doivent être LISIBLES dans l'identité : {}",
-            a.identite()
+            b.identite()
         );
     }
 

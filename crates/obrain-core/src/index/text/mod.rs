@@ -8,7 +8,8 @@
 //! | Component | Feature | Description |
 //! |-----------|---------|-------------|
 //! | [`Tokenizer`] | `text-index` | Trait for text tokenization |
-//! | [`SimpleTokenizer`] | `text-index` | Unicode-aware tokenizer with stop words |
+//! | [`WordTokenizer`] | `text-index` | The default one: words without accents, names and their parts |
+//! | [`SimpleTokenizer`] | `text-index` | Without the common words of English |
 //! | [`InvertedIndex`] | `text-index` | BM25-scored inverted index |
 //! | [`FusionMethod`] | `hybrid-search` | Score fusion for combining search results |
 //!
@@ -30,10 +31,14 @@
 //! ```
 
 mod inverted_index;
+mod liste;
+mod mots;
 mod tokenizer;
+mod vocabulaire;
 
 pub use inverted_index::{BM25Config, InvertedIndex};
-pub use tokenizer::{SimpleTokenizer, Tokenizer};
+pub use mots::WordHit;
+pub use tokenizer::{SimpleTokenizer, Tokenizer, WordTokenizer};
 
 #[cfg(feature = "hybrid-search")]
 mod fusion;

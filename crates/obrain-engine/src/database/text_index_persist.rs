@@ -34,7 +34,7 @@
 use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::PathBuf;
 
-use obrain_core::index::text::{BM25Config, InvertedIndex, SimpleTokenizer};
+use obrain_core::index::text::{BM25Config, InvertedIndex, WordTokenizer};
 use obrain_substrate::SubstrateStore;
 use obrain_substrate::file::zone::{PREFIXE_INDEX_TEXTE, nom_d_index, retirer_ancien_index};
 
@@ -172,7 +172,7 @@ pub(super) fn charger(
         }
         postings.push((terme, pubs));
     }
-    let tokenizer = Box::new(SimpleTokenizer::new());
+    let tokenizer = Box::new(WordTokenizer);
     let mut index = InvertedIndex::depuis_postings(BM25Config::default(), tokenizer, postings);
     let fichier = FichierTexte {
         revision: index.revision(),
