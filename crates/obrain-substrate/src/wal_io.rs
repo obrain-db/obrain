@@ -3621,9 +3621,20 @@ impl WalWriter {
 
     /// Crée le registre d'append sans attendre le premier append : un lecteur
     /// ouvert entre-temps le suit dès sa première lecture (obrain#599).
-    pub(crate) fn preparer_registre(&self) {
+    ///
+    /// Une erreur s'il est impossible : les pairs ne verraient pas ce que nous écrivons, et
+    /// nous écririons sans attendre notre tour.
+    pub(crate) fn preparer_registre(&self) -> SubstrateResult<()> {
         let mut guard = self.inner.lock();
-        let _ = self.registre(&mut guard);
+        if self.registre(&mut guard).is_some() {
+            return Ok(());
+        }
+        let chemin = crate::wal_registre::chemin_registre(&self.path);
+        Err(std::io::Error::other(format!(
+            "écriture partagée : registre d'append indisponible ({})",
+            chemin.display()
+        ))
+        .into())
     }
 
     /// Le registre d'append de ce WAL, CRÉÉ à la première demande.
@@ -3671,7 +3682,10 @@ impl WalWriter {
                 }
                 // Des écrivains sont peut-être morts depuis, ou un écrivain exclusif a
                 // tronqué sans tenir le registre à jour : c'est le moment de mesurer.
-                let _tour = reg.prendre_le_tour();
+                let tour = reg.prendre_le_tour();
+                if Self::laisse_par_un_mort(reg, &tour) {
+                    self.tetes_reancrees.fetch_add(1, Ordering::Relaxed);
+                }
                 self.remettre_d_aplomb(guard, reg).ok()?;
                 self.adopter_l_ancre_partagee(reg);
                 self.reg_generation_vue
@@ -3706,10 +3720,7 @@ impl WalWriter {
         if tour.prise != Prise::Libre {
             self.attentes_de_publication.fetch_add(1, Ordering::Relaxed);
         }
-        if tour.prise == Prise::Reprise
-            || reg.tete_reservee().load(Ordering::Acquire)
-                != reg.fin_publiee().load(Ordering::Acquire)
-        {
+        if Self::laisse_par_un_mort(reg, &tour) {
             self.tetes_reancrees.fetch_add(1, Ordering::Relaxed);
             self.remettre_d_aplomb(guard, reg)?;
         }
@@ -3721,6 +3732,14 @@ impl WalWriter {
             self.reg_generation_vue.store(generation, Ordering::Release);
         }
         Ok(tour)
+    }
+
+    /// Le précédent n'a pas fini : son tour lui a été repris, ou il a annoncé une plage qu'il
+    /// n'a pas publiée.
+    fn laisse_par_un_mort(reg: &RegistreAppend, tour: &Tour<'_>) -> bool {
+        tour.prise == Prise::Reprise
+            || reg.tete_reservee().load(Ordering::Acquire)
+                != reg.fin_publiee().load(Ordering::Acquire)
     }
 
     /// Le registre redit ce qui est dans le fichier. À n'appeler qu'en ayant le tour.

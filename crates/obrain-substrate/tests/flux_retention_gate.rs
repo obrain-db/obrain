@@ -10,8 +10,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use obrain_common::types::{EpochId, TransactionId};
-use obrain_core::graph::GraphStoreMut as _;
+use obrain_common::types::{EpochId, NodeId, TransactionId};
+use obrain_core::graph::{GraphStore as _, GraphStoreMut as _};
 use obrain_substrate::SubstrateStore;
 use obrain_substrate::flux_commits::{
     AbonneDurable, CurseurFlux, FluxCommits, Lecture, LotFlux, RaisonResync,
@@ -345,13 +345,12 @@ fn confirm_current_end(temp: &Path) -> obrain_substrate::flux_commits::CurseurFl
     captured
 }
 
-/// #499 red/green. A peer acknowledges a commit after the elected checkpoint
-/// measured the segment and before it truncates. Before the fix the commit is
-/// discarded and the durable cursor reads an empty `AJour` batch (5de43c5,
-/// exit 101). The checkpoint must instead be deferred, leaving the commit
-/// readable from the same cursor, also after a real process restart.
+/// #499 red/green. A peer acknowledges a commit after the elected checkpoint measured the
+/// segment and before it truncates. The segment must not go before that commit is durable
+/// in the zones: the checkpoint synchronizes them again. What it then discards is said by an
+/// explicit `Resync`, never by an empty `AJour` batch (5de43c5, exit 101).
 #[test]
-fn ack_after_size_defers_truncation_and_stays_readable() {
+fn ack_after_size_is_made_durable_before_the_segment_goes() {
     let temp = fixture();
     let wal = temp.path().join("substrate.wal");
     let mut writer = Peer::spawn(temp.path(), "writer", 3, None);
@@ -367,37 +366,28 @@ fn ack_after_size_defers_truncation_and_stays_readable() {
 
     std::fs::write(&resume, b"resume").unwrap();
     let outcome = checkpointer.receive("CHECKPOINT");
-    let size_after_checkpoint = std::fs::metadata(&wal).unwrap().len();
     let base_after = lire_ancre_durable(&wal).unwrap().ancre;
-    let after = FluxCommits::new(&wal).lire(Some(captured)).unwrap();
-    eprintln!(
-        "[gate] outcome={outcome} size {size_after_ack}->{size_after_checkpoint} base {base_before}->{base_after} after={after:?}"
+    eprintln!("[gate] outcome={outcome} base {base_before}->{base_after}");
+    assert!(outcome.starts_with("Fait"), "{outcome}");
+    assert_eq!(
+        base_after,
+        base_before + size_after_ack,
+        "the anchor covers the late commit"
     );
-    assert!(
-        outcome.starts_with("Differe"),
-        "truncation without proven writer exclusion: {outcome}"
-    );
-    assert_eq!(size_after_checkpoint, size_after_ack, "nothing truncated");
-    assert_eq!(base_after, base_before, "no anchor published");
-    let batch = lot(after);
-    assert!(
-        batch.commits.iter().any(|event| event.tx == ids[0]),
-        "ACK tx={} must stay readable from durable cursor {captured:?}",
-        ids[0]
-    );
+    let explicit = |read: Lecture| match read {
+        Lecture::Resync(r) => assert_eq!(r.raison, RaisonResync::HistoriqueNonRetenu),
+        other => panic!("ACK tx={} lost in silence: {other:?}", ids[0]),
+    };
+    explicit(FluxCommits::new(&wal).lire(Some(captured)).unwrap());
 
     drop(writer);
     drop(checkpointer);
-    let reopened_writer = Peer::spawn(temp.path(), "writer", 4, None);
-    let mut restarted_subscriber = Peer::spawn(temp.path(), "subscriber", 0, None);
-    let persisted = restarted_subscriber.command("READ");
-    eprintln!("[gate] after real writer/subscriber restart: {persisted}");
+    explicit(FluxCommits::new(&wal).lire(Some(captured)).unwrap());
+    let store = SubstrateStore::open(temp.path()).unwrap();
     assert!(
-        persisted.contains(&format!("tx: {}", ids[0])),
-        "after restart: {persisted}"
+        store.get_node(NodeId(ids[1])).is_some(),
+        "the late commit is in the zones"
     );
-    restarted_subscriber.stop();
-    reopened_writer.stop();
 }
 
 /// Once the chain is closed, a peer commit is held (not written into the
@@ -416,7 +406,6 @@ fn closed_chain_holds_peer_then_relocates_it_after_truncation() {
 
     // BEGIN appends its pending declaration: it must wait for the new segment.
     writer.send("BEGIN");
-    // Well beyond DELAI_TETE_BLOQUEE: a live closure must not be re-anchored.
     assert!(
         writer
             .output
@@ -456,10 +445,9 @@ fn closed_chain_holds_peer_then_relocates_it_after_truncation() {
     checkpointer.stop();
 }
 
-/// #499 : l'exclusion des écrivains est REFUSÉE trois fois de suite (un pair
-/// acquitte un commit entre la mesure et la troncature). À chaque refus : rien
-/// n'est tronqué, l'ancre ne bouge pas, la tête n'est pas fermée (le pair commit
-/// aussitôt), et tout ce qui est acquitté reste lisible depuis le curseur confirmé
+/// #499 : le checkpoint est REFUSÉ trois fois de suite (un pair a une transaction
+/// ouverte). À chaque refus : rien n'est tronqué, l'ancre ne bouge pas, personne n'est
+/// retenu (le pair commit aussitôt), et tout ce qui est acquitté reste lisible depuis le curseur confirmé
 /// avant le premier refus, une fois chacun et dans l'ordre. Le WAL ne fait que
 /// GRANDIR tant que la fenêtre ne revient pas. Dès qu'un checkpoint trouve une
 /// fenêtre sûre (aucun pair en train de réserver), il aboutit : un curseur À JOUR
@@ -478,19 +466,17 @@ fn repeated_refusals_lose_nothing_keep_head_open_then_checkpoint_completes() {
     let mut txs = Vec::new();
     let mut sizes = vec![std::fs::metadata(&wal).unwrap().len()];
     for round in 1..=3 {
-        let (mut checkpointer, resume) = paused_checkpoint(temp.path(), "wal:truncate:after_size");
+        let mut checkpointer = Peer::spawn(temp.path(), "checkpoint", 0, None);
         let ids = writer.ids("BEGIN");
-        assert_eq!(writer.ids("COMMIT"), ids);
-        txs.push(ids[0]);
-        let size_after_ack = std::fs::metadata(&wal).unwrap().len();
-        std::fs::write(&resume, b"resume").unwrap();
-        let outcome = checkpointer.receive("CHECKPOINT");
+        let size_when_open = std::fs::metadata(&wal).unwrap().len();
+        let outcome = checkpointer.command("CHECKPOINT");
         assert!(outcome.starts_with("Differe"), "round {round}: {outcome}");
-        assert_eq!(
-            std::fs::metadata(&wal).unwrap().len(),
-            size_after_ack,
+        assert!(
+            std::fs::metadata(&wal).unwrap().len() >= size_when_open,
             "round {round}: nothing truncated"
         );
+        assert_eq!(writer.ids("COMMIT"), ids);
+        txs.push(ids[0]);
         assert_eq!(
             lire_ancre_durable(&wal).unwrap().ancre,
             base_before,

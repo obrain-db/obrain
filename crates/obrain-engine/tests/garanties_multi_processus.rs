@@ -13,6 +13,8 @@ use obrain_engine::ObrainDB;
 
 const BASE: &str = "OBRAIN_TEST_GARANTIES_BASE";
 
+const SEUIL_ORDINAIRE: u64 = 8 << 20;
+
 /// Un écrivain partagé dans son processus.
 struct Pair {
     processus: Child,
@@ -22,9 +24,15 @@ struct Pair {
 
 impl Pair {
     fn ouvrir(base: &Path) -> Self {
+        Self::ouvrir_avec(base, SEUIL_ORDINAIRE)
+    }
+
+    /// `seuil` : la taille du WAL, en octets, à partir de laquelle un checkpoint le vide.
+    fn ouvrir_avec(base: &Path, seuil: u64) -> Self {
         let mut processus = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "un_pair", "--nocapture"])
             .env(BASE, base)
+            .env("OBRAIN_WAL_CHECKPOINT_BYTES", seuil.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -56,6 +64,10 @@ impl Pair {
     fn dire(&mut self, ordre: &str) -> String {
         self.envoyer(ordre);
         self.lire()
+    }
+
+    fn gql(&mut self, requete: &str) -> String {
+        self.dire(&format!("gql {requete}"))
     }
 
     /// Une requête seule qui doit passer.
@@ -126,7 +138,8 @@ fn un_pair() {
             "tenue" => texte(tenue.execute_cypher(reste)),
             "valider" => vide(tenue.commit()),
             "annuler" => vide(tenue.rollback()),
-            "checkpoint" => vide(db.wal_checkpoint()),
+            "checkpoint" => vide(db.checkpoint()),
+            "gql" => texte(db.execute(reste)),
             // `dans N requête` : seule, N microsecondes plus tard.
             "dans" => {
                 let (n, requete) = reste.split_once(' ').unwrap();
@@ -165,6 +178,7 @@ fn un_pair() {
                 let mut mots = reste.split(' ').map(|m| m.parse::<u64>().unwrap());
                 banque(&db, mots.next().unwrap(), mots.next().unwrap())
             }
+            "index" => par_l_index(&db),
             _ => panic!("{ordre}"),
         });
     }
@@ -270,6 +284,97 @@ fn une_contrainte_creee_en_plein_trafic_tient() {
     pairs.into_iter().for_each(Pair::finir);
 }
 
+/// Une valeur unique ne se double pas non plus quand on la change, ni quand un nœud qui la
+/// porte prend l'étiquette.
+#[test]
+fn une_valeur_unique_ne_se_prend_pas_a_deux() {
+    let dossier = tempfile::tempdir().unwrap();
+    let base = base(
+        &dossier,
+        &[
+            "CREATE CONSTRAINT u FOR (n:U) REQUIRE n.k IS UNIQUE",
+            "UNWIND range(0, 3) AS p UNWIND range(0, 99) AS i \
+             CREATE (:U {p: p, i: i, k: 1000 + p * 1000 + i}), (:L {p: p, i: i, k: 9000 + i})",
+        ],
+    );
+    let mut pairs: Vec<Pair> = (0..PAIRS).map(|_| Pair::ouvrir(&base)).collect();
+    // Chacun a son nœud, tous veulent la même valeur.
+    let changees = ensemble(&mut pairs, |p| {
+        format!("chaque 0 100 MATCH (n:U {{p: {p}, i: {{i}}}}) SET n.k = {{i}}")
+    });
+    let etiquetees = ensemble(&mut pairs, |p| {
+        format!("chaque 0 100 MATCH (n:L {{p: {p}, i: {{i}}}}) SET n:U")
+    });
+    let total =
+        |faits: &[String]| -> usize { faits.iter().map(|f| f.parse::<usize>().unwrap()).sum() };
+    assert_eq!(total(&changees), 100, "{changees:?}");
+    assert_eq!(total(&etiquetees), 100, "{etiquetees:?}");
+    for pair in &mut pairs {
+        assert_eq!(
+            pair.joue("MATCH (n:U) RETURN count(n), count(DISTINCT n.k)"),
+            "500,500"
+        );
+    }
+    pairs.into_iter().for_each(Pair::finir);
+}
+
+#[test]
+fn merge_d_une_relation_ne_la_cree_qu_une_fois() {
+    let dossier = tempfile::tempdir().unwrap();
+    let base = base(
+        &dossier,
+        &[
+            "CREATE (:A)",
+            "UNWIND range(0, 149) AS i CREATE (:B {k: i})",
+        ],
+    );
+    let mut pairs: Vec<Pair> = (0..PAIRS).map(|_| Pair::ouvrir(&base)).collect();
+    let faits = ensemble(&mut pairs, |_| {
+        "chaque 0 150 MATCH (a:A), (b:B {k: {i}}) MERGE (a)-[r:R]->(b) \
+         ON CREATE SET r.c = 1 ON MATCH SET r.c = r.c + 1"
+            .into()
+    });
+    for pair in &mut pairs {
+        assert_eq!(
+            pair.joue("MATCH (:A)-[r:R]->(b:B) RETURN count(r), count(DISTINCT b), sum(r.c)"),
+            "150,150,600",
+            "{faits:?}"
+        );
+    }
+    pairs.into_iter().for_each(Pair::finir);
+}
+
+/// Un index bâti chez l'un sait ce que les autres écrivent, segment du WAL vidé ou non.
+fn par_l_index(db: &ObrainDB) -> String {
+    let compter = |q: &str| {
+        texte(db.session().execute_cypher(q))
+            .parse::<u64>()
+            .unwrap()
+    };
+    for (etiquette, cle, valeurs) in [
+        (
+            "Billet",
+            "cle",
+            (0..150).chain(1000..1150).collect::<Vec<_>>(),
+        ),
+        ("Jour", "n", (0..10).collect()),
+        ("Compte", "n", (0..COMPTES).collect()),
+    ] {
+        let vus: u64 = (valeurs.iter())
+            .map(|v| {
+                compter(&format!(
+                    "MATCH (x:{etiquette} {{{cle}: {v}}}) RETURN count(x)"
+                ))
+            })
+            .sum();
+        let tous = compter(&format!("MATCH (x:{etiquette}) RETURN count(x)"));
+        if vus != tous {
+            return format!("{etiquette} : {vus} par l'index, {tous} en tout");
+        }
+    }
+    "d'accord".into()
+}
+
 const COMPTES: u64 = 24;
 const SOLDE: u64 = 1000;
 
@@ -287,10 +392,7 @@ fn banque(db: &ObrainDB, graine: u64, combien: u64) -> String {
         let (a, v) = (hasard(COMPTES), hasard(50));
         let b = (a + 1 + hasard(COMPTES - 1)) % COMPTES;
         let cle = hasard(150);
-        let genre = match std::env::var("GENRES") {
-            Ok(g) => { let v: Vec<u64> = g.split(',').map(|x| x.parse().unwrap()).collect(); v[hasard(v.len() as u64) as usize] }
-            _ => hasard(100),
-        };
+        let genre = hasard(100);
         let requetes: Vec<String> = match genre {
             0..=39 => vec![
                 format!("MATCH (c:Compte {{n: {a}}}) SET c.solde = c.solde - {v}"),
@@ -359,7 +461,7 @@ fn banque(db: &ObrainDB, graine: u64, combien: u64) -> String {
 }
 
 /// Ce qui est vrai quand tous se taisent, quoi qu'il se soit passé.
-fn invariants() -> [(&'static str, String); 6] {
+fn invariants() -> [(&'static str, String); 7] {
     [
         (
             "MATCH (c:Compte) RETURN count(c), sum(c.solde)",
@@ -382,6 +484,13 @@ fn invariants() -> [(&'static str, String); 6] {
             "MATCH (j:Jour) WITH j.n AS k, count(*) AS n WHERE n > 1 RETURN count(k)",
             "0".into(),
         ),
+        // Une relation ne survit pas à son nœud.
+        (
+            "MATCH ()-[t:TIENT]->() WITH count(t) AS toutes \
+             OPTIONAL MATCH (:Compte)-[t:TIENT]->(b:Billet) \
+             WITH toutes, count(b) AS entieres RETURN toutes - entieres",
+            "0".into(),
+        ),
         (
             "MATCH (b:Billet) WHERE size(b.long) <> 300 RETURN count(b)",
             "0".into(),
@@ -395,10 +504,23 @@ const TOTAUX: [&str; 3] = [
     "MATCH (j:Jour) RETURN count(j), sum(j.vu)",
 ];
 
+/// Quatre processus écrivent au hasard ; à chaque manche l'un meurt en plein trafic, un autre
+/// prend sa place. Une graine impaire vide le WAL sans cesse, une paire presque jamais.
 #[test]
 fn au_hasard_avec_des_morts() {
-    let graine: u64 = std::env::var("OBRAIN_TEST_GRAINE").map_or(7, |g| g.parse().unwrap());
-    let manches: u64 = std::env::var("OBRAIN_TEST_MANCHES").map_or(6, |g| g.parse().unwrap());
+    let nombre = |nom: &str, sinon: u64| std::env::var(nom).map_or(sinon, |v| v.parse().unwrap());
+    let premiere = nombre("OBRAIN_TEST_GRAINE", 7);
+    for graine in premiere..premiere + nombre("OBRAIN_TEST_GRAINES", 2) {
+        au_hasard(graine, nombre("OBRAIN_TEST_MANCHES", 4));
+    }
+}
+
+fn au_hasard(graine: u64, manches: u64) {
+    let seuil = if graine % 2 == 1 {
+        64 << 10
+    } else {
+        SEUIL_ORDINAIRE
+    };
     let dossier = tempfile::tempdir().unwrap();
     let base = base(
         &dossier,
@@ -410,102 +532,131 @@ fn au_hasard_avec_des_morts() {
             ),
         ],
     );
-    let mut pairs: Vec<Pair> = (0..PAIRS).map(|_| Pair::ouvrir(&base)).collect();
+    let ouvrir = || Pair::ouvrir_avec(&base, seuil);
+    let mut pairs: Vec<Pair> = (0..PAIRS).map(|_| ouvrir()).collect();
     for m in 0..manches {
         for (i, pair) in pairs.iter_mut().enumerate() {
-            pair.envoyer(&format!("banque {} {}", graine * 1000 + m * 10 + i as u64, std::env::var("TOURS").unwrap_or("250".into())));
+            pair.envoyer(&format!("banque {} 250", graine * 1000 + m * 10 + i as u64));
         }
-        // L'un d'eux meurt au milieu ; un autre prend sa place pendant que le reste écrit.
         std::thread::sleep(std::time::Duration::from_millis(
             20 + (graine * 37 + m * 61) % 200,
         ));
-        if std::env::var("SANS_MORT").is_ok() { pairs.push(Pair::ouvrir(&base)); pairs.pop().unwrap().finir(); let faits: Vec<String> = pairs.iter_mut().map(Pair::lire).collect(); eprintln!("{faits:?}"); let garder = || { let _ = std::process::Command::new("cp").args(["-r", base.to_str().unwrap(), &format!("/tmp/sonde/base_{graine}")]).status(); }; for (requete, voulu) in invariants() { let lu = pairs[0].joue(requete); if lu != voulu { garder(); } assert_eq!(lu, voulu, "sans mort {m} {requete}"); } let t: Vec<_> = pairs.iter_mut().map(|p| TOTAUX.map(|q| p.joue(q))).collect(); if !t.windows(2).all(|x| x[0] == x[1]) { garder(); } assert!(t.windows(2).all(|x| x[0] == x[1]), "sans mort {m} : {t:?}"); continue; }
         pairs.remove(m as usize % PAIRS).tuer();
-        pairs.push(Pair::ouvrir(&base));
+        pairs.push(ouvrir());
         let faits: Vec<String> = pairs[..PAIRS - 1].iter_mut().map(Pair::lire).collect();
         let mut totaux = Vec::new();
         for (i, pair) in pairs.iter_mut().enumerate() {
+            let ou = format!("graine {graine}, manche {m}, pair {i} {faits:?}");
             for (requete, voulu) in invariants() {
-                let lu = pair.joue(requete);
-                if lu != voulu {
-                    eprintln!("DIAG {requete} : {lu} pas {voulu}");
-                    let vers = format!("/tmp/sonde/base_{graine}");
-                    let _ = std::process::Command::new("cp").args(["-r", base.to_str().unwrap(), &vers]).status();
-                    for _ in 0..2 {
-                        for q in [requete, "MATCH (b:Billet) WHERE NOT (:Compte)-[:TIENT]->(b) RETURN id(b), b.cle", "MATCH (b:Billet) WHERE NOT (:Compte)-[:TIENT]->(b) MATCH (x)-[r]->(b) RETURN id(b), id(r), type(r), id(x), labels(x)", "MATCH (b:Billet) WHERE NOT (:Compte)-[:TIENT]->(b) MATCH (x)-[r]->(y) WHERE id(y) = id(b) RETURN id(b), id(r), type(r), id(x), labels(x)"] {
-                            eprintln!("DIAG {}", pair.joue(q));
-                        }
-                        let l = ObrainDB::open_read_only(&base).unwrap();
-                        for q in [requete, "MATCH (b:Billet) WHERE NOT (:Compte)-[:TIENT]->(b) RETURN id(b), b.cle"] {
-                            eprintln!("DIAG lecteur {}", texte(l.session().execute_cypher(q)));
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(500));
-                    }
-                }
-                assert_eq!(
-                    pair.joue(requete),
-                    voulu,
-                    "manche {m}, pair {i} : {requete} {faits:?}"
-                );
+                assert_eq!(pair.joue(requete), voulu, "{ou} : {requete}");
             }
+            assert_eq!(pair.dire("index"), "d'accord", "{ou}");
             totaux.push(TOTAUX.map(|q| pair.joue(q)));
-            // Par l'index, chacun se retrouve.
-            for (n, c) in [("Billet", "cle"), ("Jour", "n")] {
-                let tous = pair.joue(&format!("MATCH (b:{n}) RETURN collect({{k: b.{c}, i: id(b)}})"));
-                let _ = &tous;
-                let combien: usize = pair.joue(&format!("MATCH (b:{n}) RETURN count(b)")).parse().unwrap();
-                let mut vus = 0;
-                let cles: Vec<u64> = if n == "Jour" { (0..10).collect() } else { (0..150).chain(1000..1150).collect() };
-                for k in cles {
-                    vus += pair.joue(&format!("MATCH (b:{n} {{{c}: {k}}}) RETURN count(b)")).parse::<usize>().unwrap();
-                }
-                if vus != combien { eprintln!("INDEX manche {m} pair {i} {n} : {vus} par l'index, {combien} en tout"); let vers = format!("/tmp/sonde/base_{graine}"); let _ = std::process::Command::new("cp").args(["-r", base.to_str().unwrap(), &vers]).status(); }
-                assert_eq!(vus, combien, "manche {m}, pair {i}, index {n}");
-            }
-        }
-        if !totaux.windows(2).all(|t| t[0] == t[1]) {
-            let vers = format!("/tmp/sonde/base_{graine}");
-            let _ = std::process::Command::new("cp").args(["-r", base.to_str().unwrap(), &vers]).status();
-            for tour in 0..2 {
-                for (i, pair) in pairs.iter_mut().enumerate() {
-                    for q in [TOTAUX[0], TOTAUX[1], "MATCH (b:Billet) RETURN count(b)", "MATCH (a)-[r:TIENT]->(b) RETURN count(r)", "MATCH (a:Compte)-[r:TIENT]->(b:Billet) RETURN count(r)", "MATCH ()-[r:TIENT]->() RETURN sum(id(r))", "MATCH ()-[r:TIENT]->() RETURN collect(id(r))"] {
-                        eprintln!("DIAG tour {tour} pair {i} {q} : {}", pair.joue(q));
-                    }
-                }
-                std::thread::sleep(std::time::Duration::from_millis(500));
-            }
         }
         assert!(
             totaux.windows(2).all(|t| t[0] == t[1]),
-            "manche {m} : {totaux:?}"
+            "graine {graine}, manche {m} : {totaux:?}"
         );
         let lecteur = ObrainDB::open_read_only(&base).unwrap();
         assert_eq!(
             TOTAUX.map(|q| texte(lecteur.session().execute_cypher(q))),
             totaux[0],
-            "lecteur, manche {m}"
+            "graine {graine}, lecteur, manche {m}"
         );
     }
     let totaux = TOTAUX.map(|q| pairs[0].joue(q));
-    let soldes = pairs[0].joue("MATCH (c:Compte) RETURN c.n, c.solde ORDER BY c.n");
     pairs.into_iter().for_each(Pair::finir);
-    let vers = format!("/tmp/sonde/base_{graine}");
-    let _ = std::process::Command::new("cp").args(["-r", base.to_str().unwrap(), &vers]).status();
     let db = ObrainDB::open(&base).unwrap();
-    let apres = texte(db.session().execute_cypher("MATCH (c:Compte) RETURN c.n, c.solde ORDER BY c.n"));
-    if apres != soldes { eprintln!("SOLDES avant {soldes}\nSOLDES apres {apres}"); } else { let _ = std::fs::remove_dir_all(&vers); }
     for (requete, voulu) in invariants() {
-        assert_eq!(
-            texte(db.session().execute_cypher(requete)),
-            voulu,
-            "rouverte : {requete}"
-        );
+        let lu = texte(db.session().execute_cypher(requete));
+        assert_eq!(lu, voulu, "graine {graine}, rouverte : {requete}");
     }
+    assert_eq!(par_l_index(&db), "d'accord", "graine {graine}, rouverte");
     assert_eq!(
         TOTAUX.map(|q| texte(db.session().execute_cypher(q))),
         totaux,
-        "rouverte"
+        "graine {graine}, rouverte"
     );
+    db.close().unwrap();
+}
+
+/// Sans relâche ni mort : le WAL se vide quand même.
+#[test]
+fn un_trafic_continu_n_empeche_pas_le_checkpoint() {
+    let dossier = tempfile::tempdir().unwrap();
+    let base = base(
+        &dossier,
+        &[&format!(
+            "UNWIND range(0, {}) AS i CREATE (:Compte {{n: i, solde: {SOLDE}}})",
+            COMPTES - 1
+        )],
+    );
+    const SEUIL: u64 = 100_000;
+    let mut pairs: Vec<Pair> = (0..PAIRS)
+        .map(|_| Pair::ouvrir_avec(&base, SEUIL))
+        .collect();
+    for (i, pair) in pairs.iter_mut().enumerate() {
+        pair.envoyer(&format!("banque {} 2500", 100 + i));
+    }
+    let wal = base.join("substrate.wal");
+    let fini = std::sync::atomic::AtomicBool::new(false);
+    let plus_grand = std::thread::scope(|s| {
+        let mesure = s.spawn(|| {
+            let mut plus_grand = 0;
+            while !fini.load(std::sync::atomic::Ordering::Relaxed) {
+                plus_grand = plus_grand.max(std::fs::metadata(&wal).unwrap().len());
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            plus_grand
+        });
+        let faits: Vec<String> = pairs.iter_mut().map(Pair::lire).collect();
+        fini.store(true, std::sync::atomic::Ordering::Relaxed);
+        eprintln!("{faits:?}");
+        mesure.join().unwrap()
+    });
+    eprintln!("WAL au plus grand : {plus_grand} octets");
+    assert!(plus_grand < 10 * SEUIL, "{plus_grand} octets");
+    let voulu = format!("{},{}", COMPTES, COMPTES * SOLDE);
+    for pair in &mut pairs {
+        assert_eq!(
+            pair.joue("MATCH (c:Compte) RETURN count(c), sum(c.solde)"),
+            voulu
+        );
+    }
+    pairs.into_iter().for_each(Pair::finir);
+}
+
+/// Types, contraintes, procédures : ce que l'un déclare vaut chez les autres déjà ouverts, et
+/// pour qui rouvre.
+#[test]
+fn un_type_change_vaut_chez_tous_et_apres() {
+    let dossier = tempfile::tempdir().unwrap();
+    let base = base(&dossier, &["CREATE (:Autre {k: 1})"]);
+    let (mut a, mut b) = (Pair::ouvrir(&base), Pair::ouvrir(&base));
+    for ordre in [
+        "CREATE NODE TYPE Capteur (id INTEGER NOT NULL)",
+        "ALTER NODE TYPE Capteur ADD PROPERTY lieu STRING NOT NULL",
+        "CREATE EDGE TYPE MESURE (pas INTEGER)",
+        "ALTER EDGE TYPE MESURE ADD PROPERTY seuil FLOAT",
+        "CREATE PROCEDURE uns() RETURNS (n INT) AS { MATCH (a:Autre) RETURN count(a) AS n }",
+    ] {
+        let dit = a.gql(ordre);
+        assert!(!dit.starts_with('!'), "{ordre} : {dit}");
+    }
+    let verifier = |dire: &mut dyn FnMut(&str) -> String, ou: &str| {
+        let types = dire("SHOW NODE TYPES") + &dire("SHOW EDGE TYPES");
+        for mot in ["Capteur", "lieu", "MESURE", "seuil"] {
+            assert!(types.contains(mot), "{ou} : {mot} absent de {types}");
+        }
+        let sans_lieu = dire("INSERT (:Capteur {id: 1})");
+        assert!(sans_lieu.starts_with('!'), "{ou} : {sans_lieu}");
+        assert_eq!(dire("CALL uns() YIELD n RETURN n"), "1", "{ou}");
+    };
+    verifier(&mut |q| b.gql(q), "chez un pair déjà ouvert");
+    a.finir();
+    b.finir();
+    let db = ObrainDB::open(&base).unwrap();
+    verifier(&mut |q| texte(db.execute(q)), "rouverte");
     db.close().unwrap();
 }
 

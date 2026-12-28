@@ -2701,6 +2701,15 @@ impl SubstrateFile {
                 format!("substrate directory does not exist: {}", path.display()),
             )));
         }
+        // Un verrou partagé se reprend sur PREUVE que son détenteur est mort
+        // (`wal_presence`). Sans elle, il faudrait voler un vivant ou attendre un mort.
+        if cfg!(not(unix)) {
+            return Err(SubstrateError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "shared write needs a proof that a process is dead, which this platform \
+                 does not give",
+            )));
+        }
         // ── BASE HÉRITÉE : REFUS AVANT TOUTE OUVERTURE ───────────────────────
         // Un sidecar non vide du régime hérité porte des propriétés ou des arêtes
         // externes tenus par l'état LOCAL d'un processus. En écriture partagée,

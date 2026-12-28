@@ -52,6 +52,8 @@ struct Ouverte {
     aretes: Vec<EdgeId>,
     /// Ce qu'elle a écrit et que les index d'égalité d'ici ne savent pas encore.
     a_apprendre: Vec<Ecrit>,
+    /// Relations qu'elle crée, que les têtes entrantes d'ici n'ont pas encore prises.
+    a_chainer: Vec<EdgeId>,
     /// Relations qu'elle crée, dont les extrémités ne sont pas encore dans `bouts`.
     a_situer: Vec<EdgeId>,
     /// Les nœuds que ces relations touchent.
@@ -186,7 +188,8 @@ impl SuiviPairs {
             .any(crate::borne_allocation::processus_mort)
     }
 
-    /// Les index d'égalité d'ici apprennent ce que les pairs ont écrit sans l'avoir validé.
+    /// Les index d'égalité et les têtes entrantes d'ici apprennent ce que les pairs ont écrit
+    /// sans l'avoir validé.
     ///
     /// Une trame précède son écriture : à n'appeler qu'en étant seul à « vérifier puis
     /// écrire », sinon une valeur à peine annoncée serait lue trop tôt.
@@ -195,6 +198,13 @@ impl SuiviPairs {
         let ecrits: Vec<Ecrit> = (ouvertes.values_mut())
             .flat_map(|o| std::mem::take(&mut o.a_apprendre))
             .collect();
+        for o in ouvertes.values_mut().filter(|o| !o.a_chainer.is_empty()) {
+            // Annoncée, pas encore posée : elle repassera.
+            let (posees, attendues) = (std::mem::take(&mut o.a_chainer).into_iter())
+                .partition(|arete| store.bouts_poses(*arete).is_some());
+            o.a_chainer = attendues;
+            store.reprendre_les_tetes(&posees);
+        }
         drop(ouvertes);
         store.apprendre_les_valeurs(&ecrits);
     }
@@ -322,6 +332,7 @@ impl SuiviPairs {
                 noter(*tx, &|o| {
                     o.aretes.push(EdgeId(*id));
                     o.a_situer.push(EdgeId(*id));
+                    o.a_chainer.push(EdgeId(*id));
                 });
             }
             WalPayload::TxPairSuppression {

@@ -336,7 +336,7 @@ impl Writer {
         // pouvoir suivre ce qui se déclare (obrain#599). Avant la borne
         // d'allocation, dont la publication annonce l'écrivain au lecteur.
         if coordination == crate::wal_io::CoordinationAppend::OAppend {
-            wal.preparer_registre();
+            wal.preparer_registre()?;
         }
         let suivi = (substrate.est_lecture_seule() && !substrate.is_memory()).then(|| {
             Arc::new(crate::suivi_lecteur::SuiviLecteur::nouveau(
