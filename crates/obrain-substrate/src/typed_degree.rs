@@ -216,62 +216,18 @@ impl TypedDegreeRegistry {
         }
     }
 
-    /// T17i T1 — deferred first-init entry point. Exactly one
-    /// caller runs the hydration body, the rest see `Initialized`
-    /// under the lock and return immediately.
+    /// Au premier usage : reprend les colonnes d'une base d'avant, sous leur ancien nom.
     ///
-    /// ### Body semantics
-    ///
-    /// The `rebuild_scan` closure is invoked **only** when no sidecar is
-    /// persisted on disk yet — a fresh store or a pre-T8 upgrade. When
-    /// some exist, each opens on first use and the rebuild is skipped.
-    ///
-    /// ### Concurrency
-    ///
-    /// The `parking_lot::Mutex` serialises the first init. The two
-    /// reasonable race paths :
-    /// - Thread A locks and starts init ; thread B contends on the
-    ///   mutex until A finishes. After A unlocks, B observes
-    ///   `Initialized` and returns.
-    /// - During A's rebuild scan, a concurrent `create_edge` may
-    ///   call `incr_out`/`incr_in` on a column not-yet-in-scan-range.
-    ///   The DashMap `get_or_create` atomically materialises the
-    ///   column, the increment lands ; A's rebuild iterates the
-    ///   persisted edges zone which already contains that edge
-    ///   (mmap is authoritative), so it increments the same column
-    ///   again — **and we get a double-count**. The caller must
-    ///   therefore ensure `ensure_initialized` is driven to
-    ///   completion **before** any concurrent mutator can fire. In
-    ///   practice this means `SubstrateStore::typed_degrees()`
-    ///   invokes ensure_initialized on every accessor call —
-    ///   before returning, so `incr_typed_out_degree` /
-    ///   `incr_typed_in_degree` always see a fully-initialised
-    ///   registry.
-    ///
-    /// ### Idempotency
-    ///
-    /// Subsequent calls are O(1) lock acquisition + a cheap
-    /// PartialEq compare. No rebuild scan is ever re-run.
-    pub(crate) fn ensure_initialized<F>(&self, rebuild_scan: F) -> SubstrateResult<()>
-    where
-        F: FnOnce(&Self) -> SubstrateResult<()>,
-    {
+    /// Une colonne se lit en entier pour s'ouvrir (son CRC), et il y en a une par type : les
+    /// autres s'ouvrent quand on les demande ([`Self::ouvrir`]), et celle qui manque ou qui ne
+    /// vaut rien est refaite par la vérification du store.
+    pub(crate) fn ensure_initialized(&self) -> SubstrateResult<()> {
         let mut state = self.init_state.lock();
         if *state == InitState::Initialized {
             return Ok(());
         }
-        // First init — do the work under the lock so concurrent
-        // callers wait for us.
-        //
-        // Une colonne se lit en entier pour s'ouvrir (son CRC), et il y en a une par type : on
-        // n'ouvre que celle qu'on demande ([`Self::ouvrir`]). Celle qui manque ou qui ne vaut
-        // rien est refaite par la vérification du store. Recompter par-dessus des colonnes déjà
-        // là doublerait chaque degré.
         if self.des_noms_d_avant() {
             self.open_existing_columns()?;
-        }
-        if self.columns.is_empty() && !self.une_sur_le_disque() {
-            rebuild_scan(self)?;
         }
         *state = InitState::Initialized;
         Ok(())
@@ -371,18 +327,16 @@ impl TypedDegreeRegistry {
         Ok(())
     }
 
-    /// (2026-09-05) Auto-guérison : remet à zéro la colonne d'un type
-    /// (le rescan des arêtes suit dans `SubstrateStore`). L'appelant doit
-    /// tenir le write-lock de la colonne — voir [`DegreeColumn::zero_out_in`].
-    pub(crate) fn zero_type(&self, edge_type_id: u16, n_slots_hint: u32) -> SubstrateResult<()> {
-        let tc = self.get_or_create(edge_type_id, n_slots_hint)?;
-        // zero_out_in réécrit TOUT le payload : la colonne devient sale, même
-        // si aucun `incr_*` ne suit (cas : type sans arête vivante après heal).
-        {
-            let mut wl = tc.col.write();
-            wl.zero_out_in();
-            tc.marquer_sale();
-        }
+    /// `compter` refait la colonne de ce type, seul à y toucher, et la rend durable.
+    pub(crate) fn refaire(
+        &self,
+        edge_type_id: u16,
+        compter: impl FnOnce(&mut DegreeColumn) -> SubstrateResult<()>,
+    ) -> SubstrateResult<()> {
+        let tc = self.get_or_create(edge_type_id, 0)?;
+        let mut col = tc.col.write();
+        compter(&mut col)?;
+        tc.dirty.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -572,13 +526,6 @@ impl TypedDegreeRegistry {
                 .or_insert_with(|| Arc::new(TypedColumn::opened(col)));
         }
         Ok(())
-    }
-
-    /// La colonne d'un type connu est-elle sur le disque ?
-    fn une_sur_le_disque(&self) -> bool {
-        let dossier = self.substrate.lock().path().to_path_buf();
-        (self.edge_type_names.read().tous().iter())
-            .any(|(_, nom)| dossier.join(filename_for_type(nom)).is_file())
     }
 
     /// Une base d'avant : la colonne d'un nom inhabituel y est sous son ancien nom.

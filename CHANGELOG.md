@@ -17,6 +17,9 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 - **Corrigé** : la colonne de degrés de tous les types confondus est contrôlée exactement, et refaite
   quand elle est fausse. Un écart d'un ou deux était toléré ; au-delà, elle n'était plus lue jusqu'à
   un `obrain repair-degrees`.
+- **Performance** : une colonne de degrés absente ou fausse se refait seule, en un balayage
+  parallèle, quand on la demande. Une seule qui manquait faisait refaire celles de tous les types :
+  18,6 s sur 11,3 M relations, à la première requête qui suivait une écriture partagée.
 
 ### Des degrés faux ne restent plus dans une base écrite à plusieurs (#746)
 
