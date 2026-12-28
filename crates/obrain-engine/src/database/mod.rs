@@ -2659,6 +2659,10 @@ impl ObrainDB {
         #[cfg(any(feature = "vector-index", feature = "text-index"))]
         self.repersister_les_index();
 
+        if let (Some(sub), Ok(())) = (&self.substrate_store, &flush) {
+            sub.creuser_les_colonnes();
+        }
+
         *is_open = false;
         #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
         {
