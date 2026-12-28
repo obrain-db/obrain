@@ -33861,20 +33861,22 @@ impl SubstrateStore {
         let r = self.flush();
         if r.is_ok() {
             self.ferme.store(true, Ordering::Release);
-            // Un pair écrit peut-être dans ces fichiers.
-            if !self.ecriture_partagee {
-                self.creuser_les_colonnes();
-            }
+            self.creuser_les_colonnes();
         }
         r
     }
 
     /// Rend le disque que des colonnes ont pris pour des zéros depuis l'ouverture. Une colonne a
     /// une place par nœud : sur une base réelle de 6,5 millions de nœuds, 59 colonnes de valeurs
-    /// longues prenaient 3,7 Go pour 0,3 Go d'entrées.
-    fn creuser_les_colonnes(&self) {
+    /// longues prenaient 3,7 Go pour 0,3 Go d'entrées. À appeler quand la base se ferme, une fois
+    /// tout rendu durable.
+    pub fn creuser_les_colonnes(&self) {
         /// En dessous, relire la colonne coûterait plus que ce qu'elle rendrait.
         const SEUIL: u64 = 32 << 20;
+        // Un pair écrit peut-être dans ces fichiers.
+        if self.ecriture_partagee || self.est_lecture_seule() {
+            return;
+        }
         let debut = std::time::Instant::now();
         let rendus = self.vec_columns.creuser(SEUIL) + self.blob_columns.creuser(SEUIL);
         if rendus != 0 {
