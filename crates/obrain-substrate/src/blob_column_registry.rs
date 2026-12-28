@@ -34,13 +34,12 @@
 
 use std::sync::Arc;
 
-use dashmap::DashMap;
 use obrain_common::types::{PropertyKey, Value};
-use parking_lot::RwLock;
 
 use crate::blob_column::{BlobColSpec, BlobColumnWriter};
 use crate::error::{SubstrateError, SubstrateResult};
 use crate::file::SubstrateFile;
+use crate::presence::{Colonne, Colonnes};
 use crate::vec_column::EntityKind;
 
 /// Default routing threshold for scalar string / bytes payloads:
@@ -238,12 +237,12 @@ pub(crate) fn should_route_to_blob(value: &Value) -> bool {
 
 /// Routing table + open-writer cache for blob-typed properties.
 pub(crate) struct BlobColumnRegistry {
-    /// `(PropertyKey, EntityKind) -> BlobColSpec`. Populated on first
+    /// One column per (key, entity), each behind its own `RwLock`. Populated on first
     /// oversized write for a given key, and pre-populated on open via
     /// [`Self::hydrate_from_dict`] from the persisted
     /// `DictSnapshot.blob_columns` list plus the prop-key names.
-    by_key: DashMap<(PropertyKey, EntityKind), BlobColSpec>,
-    /// `BlobColSpec -> Arc<RwLock<BlobColumnWriter>>`.
+    /// Reading a node or an edge only locks those that may hold a value for it (see
+    /// [`crate::presence`]).
     ///
     /// (2026-08-08) Mutex → RwLock. L'argument historique du Mutex —
     /// « write_slot peut faire grandir la mmap via ensure_room, ce qui
@@ -257,45 +256,38 @@ pub(crate) struct BlobColumnRegistry {
     /// par toutes les requêtes concurrentes, le convoi faisait passer des
     /// MATCH de 20 nœuds à 24 s et des MERGE unitaires à 24-40 s.
     /// `read_slot(&self)` sous `.read()` : les lecteurs concourent.
-    writers: DashMap<BlobColSpec, Arc<RwLock<BlobColumnWriter>>>,
-    /// T2 get_node perf (plan b30650e2, gotcha 7940daa7): per-EntityKind
-    /// snapshot of the registered keys, maintained at registration time
-    /// — same rationale as `VecColumnRegistry::keys_by_kind`:
-    /// `iter_props_for_entity` runs on every `get_node`, and blob
-    /// registries hold the most columns (~30 on PO), so the full DashMap
-    /// iteration + key clones per node dominated bulk hydration.
-    keys_by_kind: DashMap<EntityKind, Arc<Vec<PropertyKey>>>,
+    des_noeuds: Colonnes<BlobColumnWriter>,
+    des_relations: Colonnes<BlobColumnWriter>,
 }
 
 impl BlobColumnRegistry {
     pub(crate) fn new() -> Self {
         Self {
-            by_key: DashMap::new(),
-            writers: DashMap::new(),
-            keys_by_kind: DashMap::new(),
+            des_noeuds: Colonnes::new(),
+            des_relations: Colonnes::new(),
         }
     }
 
-    /// Record `key` in the per-kind key snapshot (idempotent). Must be
-    /// called wherever `by_key` gains an entry.
-    fn note_key(&self, key: &PropertyKey, ek: EntityKind) {
-        let mut entry = self
-            .keys_by_kind
-            .entry(ek)
-            .or_insert_with(|| Arc::new(Vec::new()));
-        if !entry.iter().any(|k| k == key) {
-            let mut v: Vec<PropertyKey> = (**entry).clone();
-            v.push(key.clone());
-            *entry = Arc::new(v);
+    fn colonnes(&self, ek: EntityKind) -> &Colonnes<BlobColumnWriter> {
+        match ek {
+            EntityKind::Node => &self.des_noeuds,
+            EntityKind::Edge => &self.des_relations,
         }
     }
 
-    /// O(1) snapshot of the keys registered for `ek`.
-    fn keys_for(&self, ek: EntityKind) -> Arc<Vec<PropertyKey>> {
-        self.keys_by_kind
-            .get(&ek)
-            .map(|e| Arc::clone(&e))
-            .unwrap_or_else(|| Arc::new(Vec::new()))
+    fn toutes(&self) -> impl Iterator<Item = &Colonne<BlobColumnWriter>> {
+        self.des_noeuds.toutes().chain(self.des_relations.toutes())
+    }
+
+    /// La colonne `spec`, ouverte ou créée au premier appel.
+    fn ouvrir(
+        &self,
+        sub: &SubstrateFile,
+        key: &PropertyKey,
+        spec: BlobColSpec,
+    ) -> SubstrateResult<&Colonne<BlobColumnWriter>> {
+        self.colonnes(spec.entity_kind)
+            .ouvrir(key, spec, || BlobColumnWriter::create(sub, spec))
     }
 
     /// Rehydrate the registry from persisted specs. Takes the
@@ -337,10 +329,8 @@ impl BlobColumnRegistry {
                 continue;
             };
             let key = PropertyKey::new(name.as_str());
-            let writer = BlobColumnWriter::create(sub, *spec)?;
-            self.writers.insert(*spec, Arc::new(RwLock::new(writer)));
-            self.note_key(&key, spec.entity_kind);
-            self.by_key.insert((key, spec.entity_kind), *spec);
+            let colonne = self.ouvrir(sub, &key, *spec)?;
+            self.colonnes(spec.entity_kind).imposer(colonne);
         }
         Ok(())
     }
@@ -352,23 +342,14 @@ impl BlobColumnRegistry {
         sub: &SubstrateFile,
         key: &PropertyKey,
         spec: BlobColSpec,
-    ) -> SubstrateResult<Option<Arc<RwLock<BlobColumnWriter>>>> {
+    ) -> SubstrateResult<Option<&Colonne<BlobColumnWriter>>> {
         if self
             .spec_for(key, spec.entity_kind)
             .is_some_and(|s| s != spec)
         {
             return Ok(None);
         }
-        let connue = self.writers.get(&spec).map(|w| w.clone());
-        let colonne = if let Some(c) = connue {
-            c
-        } else {
-            let neuve = Arc::new(RwLock::new(BlobColumnWriter::create(sub, spec)?));
-            (self.writers.entry(spec).or_insert(neuve)).clone()
-        };
-        self.note_key(key, spec.entity_kind);
-        (self.by_key.entry((key.clone(), spec.entity_kind))).or_insert(spec);
-        Ok(Some(colonne))
+        self.ouvrir(sub, key, spec).map(Some)
     }
 
     /// Un autre processus a écrit ce slot. `false` : à écrire ici aussi.
@@ -381,8 +362,21 @@ impl BlobColumnRegistry {
         rendre: bool,
     ) -> SubstrateResult<bool> {
         match self.colonne(sub, key, spec)? {
-            Some(c) => c.write().suivre(slot, rendre),
+            Some(c) => c.ecrivain.write().suivre(slot, rendre),
             None => Ok(true),
+        }
+    }
+
+    /// Un autre processus a pu écrire ce slot : l'y chercher.
+    pub(crate) fn annoncer(&self, entity_kind: EntityKind, prop_key_id: u16, slot: u32) {
+        let spec = BlobColSpec {
+            prop_key_id,
+            entity_kind,
+        };
+        if let Some(colonne) = self.colonnes(entity_kind).de_forme(spec)
+            && let Err(e) = colonne.ecrivain.write().suivre(slot, false)
+        {
+            tracing::warn!(slot, erreur = %e, "valeur d'un autre processus non suivie");
         }
     }
 
@@ -390,7 +384,7 @@ impl BlobColumnRegistry {
     pub(crate) fn reprendre(&self, sub: &SubstrateFile, noms: &[String]) -> SubstrateResult<()> {
         for (spec, cle) in self.du_repertoire(sub, noms)? {
             if let Some(c) = self.colonne(sub, &cle, spec)? {
-                c.write().reprendre()?;
+                c.ecrivain.write().reprendre()?;
             }
         }
         Ok(())
@@ -409,7 +403,7 @@ impl BlobColumnRegistry {
             if voulue(&spec)
                 && let Some(c) = self.colonne(sub, &cle, spec)?
             {
-                c.write().retrouver();
+                c.ecrivain.write().retrouver();
             }
         }
         Ok(())
@@ -434,16 +428,17 @@ impl BlobColumnRegistry {
         noms: &[String],
     ) -> SubstrateResult<Vec<(BlobColSpec, PropertyKey)>> {
         let mut l = self.du_repertoire(sub, noms)?;
-        l.retain(|(spec, cle)| match self.spec_for(cle, spec.entity_kind) {
-            None => true,
-            Some(connue) => {
-                connue == *spec
-                    && (self.writers.get(spec).map(|w| w.clone())).is_some_and(|w| {
-                        let w = w.read();
+        l.retain(
+            |(spec, cle)| match self.colonnes(spec.entity_kind).de(cle) {
+                None => true,
+                Some(connue) => {
+                    connue.forme == *spec && {
+                        let w = connue.ecrivain.read();
                         w.portes() > w.n_slots()
-                    })
-            }
-        });
+                    }
+                }
+            },
+        );
         Ok(l)
     }
 
@@ -470,7 +465,7 @@ impl BlobColumnRegistry {
     /// the cheap fast-path used by the read-side router — on a miss
     /// the caller falls through to the in-memory property map.
     pub(crate) fn spec_for(&self, key: &PropertyKey, ek: EntityKind) -> Option<BlobColSpec> {
-        self.by_key.get(&(key.clone(), ek)).map(|r| *r)
+        self.colonnes(ek).de(key).map(|c| c.forme)
     }
 
     /// Route an oversized `Value::String` / `Value::Bytes` write for a
@@ -498,24 +493,11 @@ impl BlobColumnRegistry {
             entity_kind: ek,
         };
 
-        // Register the spec on first sighting. Unlike vec_columns
+        // Get-or-create the column. Unlike vec_columns
         // there is no dim/dtype to enforce — only the (key, ek) pair
         // identifies the column.
-        self.note_key(key, ek);
-        self.by_key.entry((key.clone(), ek)).or_insert(spec);
-
-        // Get-or-create the writer.
-        let writer = if let Some(w) = self.writers.get(&spec) {
-            w.clone()
-        } else {
-            let w = Arc::new(RwLock::new(BlobColumnWriter::create(sub, spec)?));
-            self.writers
-                .entry(spec)
-                .or_insert_with(|| w.clone())
-                .clone()
-        };
-
-        writer.write().write_slot(slot, bytes)
+        let colonne = self.ouvrir(sub, key, spec)?;
+        colonne.ecrivain.write().write_slot(slot, bytes)
     }
 
     /// Marque ABSENTE la valeur blob de `(key, ek)` pour `slot`.
@@ -540,16 +522,13 @@ impl BlobColumnRegistry {
         ek: EntityKind,
         slot: u32,
     ) -> SubstrateResult<()> {
-        let Some(spec) = self.spec_for(key, ek) else {
+        let Some(writer) = self.colonnes(ek).de(key) else {
             return Ok(());
         };
-        // Le garde de DashMap est relâché à la fin de CETTE instruction, avant
-        // que le verrou de colonne ne soit pris ci-dessous.
-        let writer = match self.writers.get(&spec) {
-            Some(w) => w.clone(),
-            None => return Ok(()),
-        };
-        writer.write().clear_slot(slot)
+        if !writer.a_lire(slot) {
+            return Ok(());
+        }
+        writer.ecrivain.write().clear_slot(slot)
     }
 
     /// Copy the payload for `slot` out of the column registered for
@@ -563,9 +542,11 @@ impl BlobColumnRegistry {
     /// reconstructed [`Value`] should use [`Self::read_value`] instead,
     /// which strips the tag.
     pub(crate) fn read(&self, key: &PropertyKey, ek: EntityKind, slot: u32) -> Option<Arc<[u8]>> {
-        let spec = self.spec_for(key, ek)?;
-        let writer = self.writers.get(&spec)?.clone();
-        let guard = writer.read();
+        let colonne = self.colonnes(ek).de(key)?;
+        if !colonne.a_lire(slot) {
+            return None;
+        }
+        let guard = colonne.ecrivain.read();
         let data: &[u8] = guard.read_slot(slot)?;
         Some(Arc::from(data))
     }
@@ -596,9 +577,11 @@ impl BlobColumnRegistry {
         ek: EntityKind,
         slot: u32,
     ) -> Option<crate::view::BlobStrView> {
-        let spec = self.spec_for(key, ek)?;
-        let writer = self.writers.get(&spec)?.clone();
-        let guard = writer.read_arc();
+        let colonne = self.colonnes(ek).de(key)?;
+        if !colonne.a_lire(slot) {
+            return None;
+        }
+        let guard = colonne.ecrivain.read_arc();
         {
             let bytes = guard.read_slot(slot)?;
             let (tag, payload) = bytes.split_first()?;
@@ -625,9 +608,8 @@ impl BlobColumnRegistry {
         ek: EntityKind,
     ) -> Option<parking_lot::lock_api::ArcRwLockReadGuard<parking_lot::RawRwLock, BlobColumnWriter>>
     {
-        let spec = self.spec_for(key, ek)?;
-        let writer = self.writers.get(&spec)?.clone();
-        Some(writer.read_arc())
+        let colonne = self.colonnes(ek).de(key)?;
+        Some(colonne.ecrivain.read_arc())
     }
 
     /// Lit les valeurs d'un LOT de slots d'UNE colonne, sous une seule prise du
@@ -657,17 +639,15 @@ impl BlobColumnRegistry {
         spec: BlobColSpec,
         slots: &[Option<u32>],
     ) -> Vec<Option<Value>> {
-        // Le garde de `writers` est relâché à la fin de CETTE instruction (le
-        // temporaire du `get`), avant que le verrou de colonne ne soit pris —
-        // même ordre que `read`, et pas de verrou de registry tenu pendant la
-        // lecture de l'arène.
-        let writer = match self.writers.get(&spec) {
-            Some(w) => w.clone(),
-            // Colonne déclarée sans écrivain ouvert : même contrat que
-            // `read_value` (qui sort par `?` sur le `get`) — tout est absent.
-            None => return vec![None; slots.len()],
+        let Some(writer) = self.colonnes(spec.entity_kind).de_forme(spec) else {
+            // Colonne inconnue : même contrat que `read_value`, tout est absent.
+            return vec![None; slots.len()];
         };
-        let guard = writer.read();
+        // La présence se demande avant le verrou : l'apprendre le prend.
+        let slots: Vec<_> = (slots.iter())
+            .map(|s| s.filter(|s| writer.a_lire(*s)))
+            .collect();
+        let guard = writer.ecrivain.read();
         slots
             .iter()
             .map(|s| {
@@ -693,10 +673,10 @@ impl BlobColumnRegistry {
         predicats: &[obrain_core::graph::traits::PredicatTexte<'_>],
     ) -> Vec<Vec<Option<bool>>> {
         let mut out: Vec<Vec<Option<bool>>> = vec![vec![None; slots.len()]; predicats.len()];
-        let Some(writer) = self.writers.get(&spec).map(|w| w.clone()) else {
+        let Some(writer) = self.colonnes(spec.entity_kind).de_forme(spec) else {
             return out;
         };
-        let guard = writer.read();
+        let guard = writer.ecrivain.read();
         for (i, s) in slots.iter().enumerate() {
             let Some(slot) = *s else { continue };
             let Some(data) = guard.read_slot(slot) else {
@@ -726,28 +706,28 @@ impl BlobColumnRegistry {
     /// (idx entry with len==0 = absent), so this iterator is
     /// unambiguous: only truly-live payloads are surfaced.
     ///
-    /// Cost: `O(num_matching_cols × (lock + arena read + decode))`.
-    /// On PO Node typically ~30 blob cols → ~30 μs with UTF-8 decodes.
+    /// Cost: one lock, arena read and decode per column that may hold a value there — the
+    /// others are skipped without a lock (see [`crate::presence`]).
     pub(crate) fn iter_props_for_entity(
         &self,
         ek: EntityKind,
         slot: u32,
     ) -> Vec<(PropertyKey, Value)> {
-        // T2 get_node perf: O(1) Arc-cloned key snapshot instead of a
-        // full DashMap iteration + key clones per call. Absent slots
-        // already short-circuit inside `read_slot` (len == 0) before
-        // any copy, so no further presence optimisation is needed here.
-        let keys = self.keys_for(ek);
-        keys.iter()
-            .filter_map(|k| Some((k.clone(), self.read_value(k, ek, slot)?)))
-            .collect()
+        let mut portees = Vec::new();
+        self.colonnes(ek).pour(slot, |colonne| {
+            let ecrivain = colonne.ecrivain.read();
+            if let Some(v) = ecrivain.read_slot(slot).and_then(decode_blob_payload) {
+                portees.push((colonne.cle.clone(), v));
+            }
+        });
+        portees
     }
 
     /// Iterate every currently-registered spec. Used by
     /// `SubstrateStore::build_dict_snapshot` to populate the v4
     /// `blob_columns` list.
     pub(crate) fn specs_snapshot(&self) -> Vec<BlobColSpec> {
-        let mut out: Vec<BlobColSpec> = self.writers.iter().map(|e| *e.key()).collect();
+        let mut out: Vec<BlobColSpec> = self.toutes().map(|c| c.forme).collect();
         // Deterministic order: (entity_kind, prop_key_id) matches the
         // vec-column snapshot convention for easier diffing.
         out.sort_by_key(|s| (s.entity_kind as u8, s.prop_key_id));
@@ -759,8 +739,8 @@ impl BlobColumnRegistry {
     /// from `SubstrateStore::flush` so blob columns become durable at
     /// the same cadence as the rest of the substrate.
     pub(crate) fn sync_all(&self) -> SubstrateResult<()> {
-        for entry in self.writers.iter() {
-            entry.value().write().sync()?;
+        for colonne in self.toutes() {
+            colonne.ecrivain.write().sync()?;
         }
         Ok(())
     }
@@ -781,16 +761,13 @@ impl crate::slot_remap::SlotRemappable for BlobColumnRegistry {
         epoch: u32,
         _ctx: crate::slot_remap::RemapContext,
     ) -> SubstrateResult<()> {
-        for entry in self.writers.iter() {
-            if entry.key().entity_kind != EntityKind::Node {
-                continue;
-            }
+        for colonne in self.des_noeuds.toutes() {
             // Verrou pris PAR COLONNE, jamais tenu par l'appelant (cf. la
             // doc du trait `SlotRemappable`) — meme discipline que le
             // registre veccol.
             let sub = substrate.lock();
-            entry
-                .value()
+            colonne
+                .ecrivain
                 .write()
                 .remap_node_slots(&sub, old_to_new, epoch)?;
         }

@@ -50,14 +50,13 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
-use dashmap::DashMap;
 use obrain_common::types::PropertyKey;
 use parking_lot::RwLock;
 
 use crate::error::{SubstrateError, SubstrateResult};
 use crate::file::SubstrateFile;
+use crate::presence::{Colonne, Colonnes};
 use crate::vec_column::{EntityKind, VecColSpec, VecColumnWriter, VecDType};
 
 /// Rien n'a été écrit ici, ou ce qui l'était a été retiré : tous les bits sont nuls.
@@ -66,6 +65,17 @@ use crate::vec_column::{EntityKind, VecColSpec, VecColumnWriter, VecDType};
 /// vecteur écrit tout à zéro s'en distingue par [`a_ecrire`].
 fn est_absent(donnees: &[f32]) -> bool {
     (donnees.chunks(64)).all(|c| c.iter().fold(0, |bits, x| bits | x.to_bits()) == 0)
+}
+
+/// Le vecteur que portent ces octets, `None` s'il n'y en a pas.
+fn copier(donnees: &[f32]) -> Option<Arc<[f32]>> {
+    if est_absent(donnees) {
+        None
+    } else if est_le_vecteur_nul(donnees) {
+        Some(Arc::from(vec![0.0; donnees.len()]))
+    } else {
+        Some(Arc::from(donnees))
+    }
 }
 
 /// Le vecteur nul porté par une colonne : sa première composante y vaut `-0.0`.
@@ -94,64 +104,44 @@ pub(crate) fn a_ecrire(vecteur: &[f32]) -> Cow<'_, [f32]> {
 /// can share the registry across its various method paths without
 /// refactoring the store's ownership model.
 pub(crate) struct VecColumnRegistry {
-    /// `(PropertyKey, EntityKind) -> VecColSpec`. Populated on every
+    /// One column per (key, entity), each behind its own `RwLock` (see
+    /// [`crate::blob_column_registry::BlobColumnRegistry`]). Populated on the
     /// first write of a vector for a given key, and pre-populated on
     /// open from the persisted `DictSnapshot.vec_columns` list plus
     /// the prop-key names (so reads on a freshly-opened store can
     /// find the right spec from the property-key alone).
-    by_key: DashMap<(PropertyKey, EntityKind), VecColSpec>,
-    /// `VecColSpec -> Arc<RwLock<VecColumnWriter>>`.
-    ///
-    /// (2026-08-08) Mutex → RwLock — même correctif que
-    /// `BlobColumnRegistry::writers` (voir son commentaire pour la mesure
-    /// en production). L'exclusion lecteur/écrivain qui protège le remap
-    /// d'`ensure_room` est conservée par `.write()` sur `write_slot` ;
-    /// seule la sérialisation lecteur/lecteur — qui n'a jamais protégé
-    /// quoi que ce soit — disparaît.
-    writers: DashMap<VecColSpec, Arc<RwLock<VecColumnWriter>>>,
-    /// T2 get_node perf (plan b30650e2, gotcha 7940daa7): per-EntityKind
-    /// snapshot of the registered keys, maintained at registration time.
-    /// `iter_props_for_entity` runs on EVERY `get_node` — iterating and
-    /// cloning the whole `by_key` DashMap there made bulk hydration pay
-    /// O(all registered columns, both kinds) in iteration + key clones
-    /// per node. Columns are registered rarely (first write / open), so
-    /// a copy-on-write `Arc<Vec<_>>` snapshot is the right trade.
-    keys_by_kind: DashMap<EntityKind, Arc<Vec<PropertyKey>>>,
-    /// Une colonne existe. Sans elle, une écriture scalaire n'a rien à consulter ici.
-    une_colonne: AtomicBool,
+    des_noeuds: Colonnes<VecColumnWriter>,
+    des_relations: Colonnes<VecColumnWriter>,
 }
 
 impl VecColumnRegistry {
     pub(crate) fn new() -> Self {
         Self {
-            by_key: DashMap::new(),
-            writers: DashMap::new(),
-            keys_by_kind: DashMap::new(),
-            une_colonne: AtomicBool::new(false),
+            des_noeuds: Colonnes::new(),
+            des_relations: Colonnes::new(),
         }
     }
 
-    /// Record `key` in the per-kind key snapshot (idempotent). Must be
-    /// called wherever `by_key` gains an entry.
-    fn note_key(&self, key: &PropertyKey, ek: EntityKind) {
-        self.une_colonne.store(true, Ordering::Release);
-        let mut entry = self
-            .keys_by_kind
-            .entry(ek)
-            .or_insert_with(|| Arc::new(Vec::new()));
-        if !entry.iter().any(|k| k == key) {
-            let mut v: Vec<PropertyKey> = (**entry).clone();
-            v.push(key.clone());
-            *entry = Arc::new(v);
+    fn colonnes(&self, ek: EntityKind) -> &Colonnes<VecColumnWriter> {
+        match ek {
+            EntityKind::Node => &self.des_noeuds,
+            EntityKind::Edge => &self.des_relations,
         }
     }
 
-    /// O(1) snapshot of the keys registered for `ek`.
-    fn keys_for(&self, ek: EntityKind) -> Arc<Vec<PropertyKey>> {
-        self.keys_by_kind
-            .get(&ek)
-            .map(|e| Arc::clone(&e))
-            .unwrap_or_else(|| Arc::new(Vec::new()))
+    fn toutes(&self) -> impl Iterator<Item = &Colonne<VecColumnWriter>> {
+        self.des_noeuds.toutes().chain(self.des_relations.toutes())
+    }
+
+    /// La colonne `spec`, ouverte ou créée au premier appel.
+    fn ouvrir(
+        &self,
+        sub: &SubstrateFile,
+        key: &PropertyKey,
+        spec: VecColSpec,
+    ) -> SubstrateResult<&Colonne<VecColumnWriter>> {
+        self.colonnes(spec.entity_kind)
+            .ouvrir(key, spec, || VecColumnWriter::create(sub, spec))
     }
 
     /// Rehydrate the registry from persisted specs. Takes the
@@ -186,10 +176,8 @@ impl VecColumnRegistry {
                 continue;
             };
             let key = PropertyKey::new(name.as_str());
-            let writer = VecColumnWriter::create(sub, *spec)?;
-            self.writers.insert(*spec, Arc::new(RwLock::new(writer)));
-            self.note_key(&key, spec.entity_kind);
-            self.by_key.insert((key, spec.entity_kind), *spec);
+            let colonne = self.ouvrir(sub, &key, *spec)?;
+            self.colonnes(spec.entity_kind).imposer(colonne);
         }
         Ok(())
     }
@@ -201,23 +189,14 @@ impl VecColumnRegistry {
         sub: &SubstrateFile,
         key: &PropertyKey,
         spec: VecColSpec,
-    ) -> SubstrateResult<Option<Arc<RwLock<VecColumnWriter>>>> {
+    ) -> SubstrateResult<Option<&Colonne<VecColumnWriter>>> {
         if self
             .spec_for(key, spec.entity_kind)
             .is_some_and(|s| s != spec)
         {
             return Ok(None);
         }
-        let connue = self.writers.get(&spec).map(|w| w.clone());
-        let colonne = if let Some(c) = connue {
-            c
-        } else {
-            let neuve = Arc::new(RwLock::new(VecColumnWriter::create(sub, spec)?));
-            (self.writers.entry(spec).or_insert(neuve)).clone()
-        };
-        self.note_key(key, spec.entity_kind);
-        (self.by_key.entry((key.clone(), spec.entity_kind))).or_insert(spec);
-        Ok(Some(colonne))
+        self.ouvrir(sub, key, spec).map(Some)
     }
 
     /// Un autre processus a écrit ce slot. `false` : à écrire ici aussi.
@@ -230,7 +209,7 @@ impl VecColumnRegistry {
         rendre: bool,
     ) -> SubstrateResult<bool> {
         match self.colonne(sub, key, spec)? {
-            Some(c) => c.write().suivre(slot, rendre),
+            Some(c) => c.ecrivain.write().suivre(slot, rendre),
             None => Ok(true),
         }
     }
@@ -239,7 +218,7 @@ impl VecColumnRegistry {
     pub(crate) fn reprendre(&self, sub: &SubstrateFile, noms: &[String]) -> SubstrateResult<()> {
         for (spec, cle) in self.du_repertoire(sub, noms)? {
             if let Some(c) = self.colonne(sub, &cle, spec)? {
-                c.write().reprendre()?;
+                c.ecrivain.write().reprendre()?;
             }
         }
         Ok(())
@@ -268,7 +247,7 @@ impl VecColumnRegistry {
                 && (self.spec_for(cle, spec.entity_kind).is_some() || seule())
                 && let Some(c) = self.colonne(sub, cle, *spec)?
             {
-                c.write().retrouver(borne(spec.entity_kind));
+                c.ecrivain.write().retrouver(borne(spec.entity_kind));
             }
         }
         Ok(())
@@ -294,16 +273,17 @@ impl VecColumnRegistry {
         borne: impl Fn(EntityKind) -> u32,
     ) -> SubstrateResult<Vec<(VecColSpec, PropertyKey)>> {
         let mut l = self.du_repertoire(sub, noms)?;
-        l.retain(|(spec, cle)| match self.spec_for(cle, spec.entity_kind) {
-            None => true,
-            Some(connue) => {
-                connue == *spec
-                    && (self.writers.get(spec).map(|w| w.clone())).is_some_and(|w| {
-                        let w = w.read();
+        l.retain(
+            |(spec, cle)| match self.colonnes(spec.entity_kind).de(cle) {
+                None => true,
+                Some(connue) => {
+                    connue.forme == *spec && {
+                        let w = connue.ecrivain.read();
                         w.portes(borne(spec.entity_kind)) > w.n_slots()
-                    })
-            }
-        });
+                    }
+                }
+            },
+        );
         Ok(l)
     }
 
@@ -330,7 +310,7 @@ impl VecColumnRegistry {
     /// is the cheap fast-path used by the read-side router — on a
     /// miss the caller falls through to the in-memory property map.
     pub(crate) fn spec_for(&self, key: &PropertyKey, ek: EntityKind) -> Option<VecColSpec> {
-        self.by_key.get(&(key.clone(), ek)).map(|r| *r)
+        self.colonnes(ek).de(key).map(|c| c.forme)
     }
 
     /// (2026-08-21) Résout l'écrivain d'une colonne UNE fois, pour un lot.
@@ -365,15 +345,8 @@ impl VecColumnRegistry {
             dim,
             dtype: VecDType::F32,
         };
-        {
-            let existant = self.by_key.get(&(key.clone(), ek))?;
-            let ex = *existant;
-            drop(existant);
-            if ex != spec {
-                return None;
-            }
-        }
-        self.writers.get(&spec).map(|w| w.clone())
+        let colonne = self.colonnes(ek).de(key).filter(|c| c.forme == spec)?;
+        Some(Arc::clone(&colonne.ecrivain))
     }
 
     /// (2026-08-21) CHEMIN RAPIDE — ecrire dans une colonne DEJA enregistree,
@@ -418,17 +391,9 @@ impl VecColumnRegistry {
         };
         // La spec doit etre DEJA enregistree ET identique. Une divergence part
         // au chemin lent, qui rend le message de rejet detaille.
-        {
-            let existing = self.by_key.get(&(key.clone(), ek))?;
-            let ex = *existing;
-            drop(existing);
-            if ex != spec {
-                return None;
-            }
-        }
-        let writer = self.writers.get(&spec)?.clone();
+        let writer = self.colonnes(ek).de(key).filter(|c| c.forme == spec)?;
         let bytes: &[u8] = bytemuck::cast_slice(vector);
-        Some(writer.write().write_slot(slot, bytes))
+        Some(writer.ecrivain.write().write_slot(slot, bytes))
     }
 
     /// Route a `Value::Vector` write for a node/edge slot. Creates
@@ -467,38 +432,21 @@ impl VecColumnRegistry {
         // vector determines the shape; later writes with a different
         // dim must be rejected rather than silently written to a
         // different file (which would leave the old column stranded).
-        if let Some(existing) = self.by_key.get(&(key.clone(), ek)) {
-            let ex = *existing;
-            drop(existing);
-            if ex != spec {
-                return Err(SubstrateError::WalBadFrame(format!(
-                    "vec_column: cannot change spec for key {:?} ({:?}): \
-                     already registered as {:?}, now got {:?}",
-                    key, ek, ex, spec
-                )));
-            }
-        } else {
-            self.note_key(key, ek);
-            self.by_key.insert((key.clone(), ek), spec);
+        if let Some(ex) = self.spec_for(key, ek).filter(|ex| *ex != spec) {
+            return Err(SubstrateError::WalBadFrame(format!(
+                "vec_column: cannot change spec for key {:?} ({:?}): \
+                 already registered as {:?}, now got {:?}",
+                key, ek, ex, spec
+            )));
         }
 
         // Second: get-or-create the writer.
-        let writer = if let Some(w) = self.writers.get(&spec) {
-            w.clone()
-        } else {
-            let w = Arc::new(RwLock::new(VecColumnWriter::create(sub, spec)?));
-            // `entry().or_insert_with` would race with another thread
-            // creating the same spec. Use `entry` to be explicit.
-            self.writers
-                .entry(spec)
-                .or_insert_with(|| w.clone())
-                .clone()
-        };
+        let writer = self.ouvrir(sub, key, spec)?;
 
         // Third: write the payload. `write_slot` takes `&mut self`
         // so the write lock brackets the mmap mutation.
         let bytes: &[u8] = bytemuck::cast_slice(vector);
-        writer.write().write_slot(slot, bytes)
+        writer.ecrivain.write().write_slot(slot, bytes)
     }
 
     /// Copy the vector for `slot` out of the column registered for
@@ -512,9 +460,7 @@ impl VecColumnRegistry {
     /// never written reads as zeros and must surface as an ABSENT property.
     #[cfg(test)]
     pub(crate) fn read(&self, key: &PropertyKey, ek: EntityKind, slot: u32) -> Option<Arc<[f32]>> {
-        let spec = self.spec_for(key, ek)?;
-        let writer = self.writers.get(&spec)?.clone();
-        let guard = writer.read();
+        let guard = self.colonnes(ek).de(key)?.ecrivain.read();
         let data: &[f32] = guard.read_slot_f32(slot)?;
         // Copy out into an owned Arc<[f32]>. The borrow dies with
         // the lock guard, so we cannot hand out the mmap slice.
@@ -532,21 +478,19 @@ impl VecColumnRegistry {
         ek: EntityKind,
         slot: u32,
     ) -> Option<Arc<[f32]>> {
-        self.sur_l_emplacement(key, ek, slot, |donnees| {
-            if est_absent(donnees) {
-                None
-            } else if est_le_vecteur_nul(donnees) {
-                Some(Arc::from(vec![0.0; donnees.len()]))
-            } else {
-                Some(Arc::from(donnees))
-            }
-        })?
+        self.sur_l_emplacement(key, ek, slot, copier)?
     }
 
     /// (obrain#196) `slot` est réservé dans la colonne de `(key, ek)`, sans vecteur : jamais
     /// écrit, ou retiré.
     pub(crate) fn slot_is_absent(&self, key: &PropertyKey, ek: EntityKind, slot: u32) -> bool {
-        (self.sur_l_emplacement(key, ek, slot, est_absent)).unwrap_or(false)
+        let Some(colonne) = self.colonnes(ek).de(key) else {
+            return false;
+        };
+        let a_lire = colonne.a_lire(slot);
+        let guard = colonne.ecrivain.read();
+        slot < guard.n_slots()
+            && !(a_lire && guard.read_slot_f32(slot).is_none_or(|d| !est_absent(d)))
     }
 
     /// La dimension du vecteur que porte `slot`, `None` s'il n'en porte pas.
@@ -584,18 +528,22 @@ impl VecColumnRegistry {
         vecteur: &[f32],
     ) -> Vec<u32> {
         let mut trouves = Vec::new();
-        let colonne = (self.spec_for(key, ek)).filter(|s| s.dim as usize == vecteur.len());
-        let Some(writer) = colonne.and_then(|spec| Some(self.writers.get(&spec)?.clone())) else {
+        let Some(colonne) =
+            (self.colonnes(ek).de(key)).filter(|c| c.forme.dim as usize == vecteur.len())
+        else {
             return trouves;
         };
         let mut premier = 0;
         loop {
-            let guard = writer.read();
-            let fin = guard.n_slots().min(premier + 4_096);
-            trouves.extend((premier..fin).filter(|slot| {
+            let bout = colonne.ecrivain.read().n_slots();
+            let fin = bout.min(premier + 4_096);
+            // La présence se demande avant le verrou : l'apprendre le prend.
+            let presents: Vec<u32> = (premier..fin).filter(|s| colonne.a_lire(*s)).collect();
+            let guard = colonne.ecrivain.read();
+            trouves.extend(presents.into_iter().filter(|slot| {
                 (guard.read_slot_f32(*slot)).is_some_and(|d| d == vecteur && !est_absent(d))
             }));
-            if fin == guard.n_slots() {
+            if fin == bout {
                 return trouves;
             }
             premier = fin;
@@ -611,7 +559,8 @@ impl VecColumnRegistry {
             })
     }
 
-    /// `f` sur les octets de `slot`, sous le verrou de lecture de sa colonne.
+    /// `f` sur les octets de `slot`, sous le verrou de lecture de sa colonne ; `None` si elle
+    /// n'y porte rien.
     fn sur_l_emplacement<R>(
         &self,
         key: &PropertyKey,
@@ -619,12 +568,11 @@ impl VecColumnRegistry {
         slot: u32,
         f: impl FnOnce(&[f32]) -> R,
     ) -> Option<R> {
-        if !self.une_colonne.load(Ordering::Acquire) {
+        let colonne = self.colonnes(ek).de(key)?;
+        if !colonne.a_lire(slot) {
             return None;
         }
-        let spec = self.spec_for(key, ek)?;
-        let writer = self.writers.get(&spec)?.clone();
-        let guard = writer.read();
+        let guard = colonne.ecrivain.read();
         guard.read_slot_f32(slot).map(f)
     }
 
@@ -637,11 +585,15 @@ impl VecColumnRegistry {
         slots: &[u32],
         mut recevoir: impl FnMut(usize, &[f32]),
     ) {
-        let colonne = (self.spec_for(key, ek))
-            .and_then(|spec| self.writers.get(&spec).map(|w| w.value().clone()));
-        let Some(colonne) = colonne else { return };
-        let colonne = colonne.read();
-        for (rang, slot) in slots.iter().enumerate() {
+        let Some(colonne) = self.colonnes(ek).de(key) else {
+            return;
+        };
+        // La présence se demande avant le verrou : l'apprendre le prend.
+        let presents: Vec<(usize, &u32)> = (slots.iter().enumerate())
+            .filter(|(_, slot)| colonne.a_lire(**slot))
+            .collect();
+        let colonne = colonne.ecrivain.read();
+        for (rang, slot) in presents {
             if let Some(v) = colonne.read_slot_f32(*slot).filter(|v| !est_absent(v)) {
                 recevoir(rang, v);
             }
@@ -662,29 +614,28 @@ impl VecColumnRegistry {
     /// with the per-column lock guard — hot paths that need the
     /// whole property map of a node call this once and consume.
     ///
-    /// Cost: `O(num_matching_cols × (lock + dim floats compared))`.
-    /// On PO Node typically ≤ 10 vec columns → ~10 μs.
+    /// Cost: one lock and `dim` floats compared per column that may hold a vector there — the
+    /// others are skipped without a lock (see [`crate::presence`]).
     pub(crate) fn iter_props_for_entity(
         &self,
         ek: EntityKind,
         slot: u32,
     ) -> Vec<(PropertyKey, Arc<[f32]>)> {
-        // T2 get_node perf: O(1) Arc-cloned key snapshot instead of a
-        // full DashMap iteration + key clones per call, and the
-        // all-zero sentinel is checked on the mmap borrow INSIDE the
-        // column lock (`read_present`) so absent columns cost a scan,
-        // not a scan + a heap copy of up to `dim` floats.
-        let keys = self.keys_for(ek);
-        keys.iter()
-            .filter_map(|k| Some((k.clone(), self.read_present(k, ek, slot)?)))
-            .collect()
+        let mut portes = Vec::new();
+        self.colonnes(ek).pour(slot, |colonne| {
+            let ecrivain = colonne.ecrivain.read();
+            if let Some(v) = ecrivain.read_slot_f32(slot).and_then(copier) {
+                portes.push((colonne.cle.clone(), v));
+            }
+        });
+        portes
     }
 
     /// Iterate every currently-registered spec. Used by
     /// `SubstrateStore::build_dict_snapshot` to populate the v3
     /// `vec_columns` list.
     pub(crate) fn specs_snapshot(&self) -> Vec<VecColSpec> {
-        let mut out: Vec<VecColSpec> = self.writers.iter().map(|e| *e.key()).collect();
+        let mut out: Vec<VecColSpec> = self.toutes().map(|c| c.forme).collect();
         // Deterministic order for snapshot roundtrips + easier diffing.
         out.sort_by_key(|s| (s.entity_kind as u8, s.prop_key_id, s.dtype as u8, s.dim));
         out
@@ -694,8 +645,8 @@ impl VecColumnRegistry {
     /// `SubstrateStore::flush` so the vec columns become durable at the same cadence as the
     /// rest of the substrate. `partagee` : see [`VecColumnWriter::sync_avec_les_pairs`].
     pub(crate) fn sync_all(&self, partagee: bool) -> SubstrateResult<()> {
-        for entry in self.writers.iter() {
-            let mut colonne = entry.value().write();
+        for colonne in self.toutes() {
+            let mut colonne = colonne.ecrivain.write();
             if partagee {
                 colonne.sync_avec_les_pairs()?;
             } else {
@@ -727,13 +678,10 @@ impl crate::slot_remap::SlotRemappable for VecColumnRegistry {
         // Verrou pris PAR COLONNE, jamais tenu par l'appelant : c'est ce
         // qui evite l'interblocage avec les implementeurs qui reprennent
         // le mutex en interne (cf. la doc du trait `SlotRemappable`).
-        for entry in self.writers.iter() {
-            if entry.key().entity_kind != EntityKind::Node {
-                continue;
-            }
+        for colonne in self.des_noeuds.toutes() {
             let sub = substrate.lock();
-            entry
-                .value()
+            colonne
+                .ecrivain
                 .write()
                 .remap_node_slots(&sub, old_to_new, epoch)?;
         }

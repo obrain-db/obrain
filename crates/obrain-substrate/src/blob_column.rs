@@ -85,6 +85,7 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::error::{SubstrateError, SubstrateResult};
 use crate::file::{SubstrateFile, ZoneFile};
+use crate::presence::{Examen, Marque, ParTranches};
 use crate::vec_column::EntityKind;
 use crate::writer::ensure_room;
 
@@ -179,7 +180,8 @@ pub struct BlobColumnHeader {
     /// occupies `[0, arena_bytes)` of the dat file.
     pub arena_bytes: u64,
     /// CRC32 (IEEE polynomial) over the idx slot region —
-    /// `idx[BLOB_HEADER_SIZE .. BLOB_HEADER_SIZE + n_slots * 16]`.
+    /// `idx[BLOB_HEADER_SIZE .. BLOB_HEADER_SIZE + n_slots * 16]`, unless the reserved
+    /// word `RESERVE_SANS_CRC` says it was not computed.
     pub idx_crc32: u32,
     /// CRC32 (IEEE polynomial) over the live arena region —
     /// `dat[0 .. arena_bytes]`.
@@ -215,6 +217,11 @@ impl BlobColumnHeader {
             return None;
         }
         bytemuck::try_pod_read_unaligned::<BlobColumnHeader>(&bytes[..BLOB_HEADER_SIZE]).ok()
+    }
+
+    /// Ces entrées sont-elles celles que l'en-tête annonce ? Vrai s'il n'en annonce pas le CRC.
+    fn repertoire_juste(&self, entrees: &[u8]) -> bool {
+        self._reserved[RESERVE_SANS_CRC] != 0 || crc32fast::hash(entrees) == self.idx_crc32
     }
 
     /// Validate the header matches the expected spec. Any mismatch
@@ -353,12 +360,35 @@ pub struct BlobColumnWriter {
     commune: bool,
     /// Ce que ce processus a réservé et pas encore rempli.
     reserve: std::ops::Range<u64>,
+    /// Où dire les tranches qui portent une valeur ; `None` hors d'un registre.
+    marque: Option<Marque>,
+}
+
+impl ParTranches for BlobColumnWriter {
+    type Forme = BlobColSpec;
+    /// Une page de l'index.
+    const TRANCHE: u32 = (4096 / BLOB_SLOT_STRIDE) as u32;
+
+    fn examiner(&self, tranche: u32) -> Examen {
+        let taille = Self::TRANCHE as usize * BLOB_SLOT_STRIDE;
+        crate::presence::examiner(&self.idx, BLOB_HEADER_SIZE, taille, tranche)
+    }
+
+    fn suivre_dans(&mut self, marque: Marque) {
+        self.marque = Some(marque);
+    }
 }
 
 /// (obrain#665) Où finit l'arène, tous écrivains partagés compris : un `u64` de la réserve
 /// de l'en-tête, projeté par tous. Non nul, il dit aussi que l'arène a été écrite à
 /// plusieurs depuis le dernier `sync` d'un écrivain exclusif, et que son CRC est à refaire.
 const OFF_ARENE_COMMUNE: usize = 40;
+
+/// Où l'en-tête dit, dans sa réserve, que `idx_crc32` ne dit rien. Le répertoire se modifie en
+/// place : recalculer son CRC à chaque `sync` le relisait tout entier, zéros compris. Sur une base
+/// réelle de 9 millions de nœuds, 136 Mo par colonne touchée. Voir
+/// [`crate::vec_column::FLAG_SANS_CRC`].
+const RESERVE_SANS_CRC: usize = 4;
 
 impl BlobColumnWriter {
     /// Create (or re-open) a blob-column pair for the given spec.
@@ -418,7 +448,22 @@ impl BlobColumnWriter {
             remap_epoch,
             commune: sub.est_ecriture_partagee() && !sub.est_lecture_seule(),
             reserve: 0..0,
+            marque: None,
         })
+    }
+
+    /// `slot` va porter une valeur, ou un autre processus vient de la lui donner.
+    fn noter(&self, slot: u32) {
+        if let Some(marque) = &self.marque {
+            marque.noter(slot / Self::TRANCHE);
+        }
+    }
+
+    /// Les tranches ont pu changer sans que cette colonne l'ait dit.
+    fn oublier(&self) {
+        if let Some(marque) = &self.marque {
+            marque.oublier();
+        }
     }
 
     fn mot_commun(&mut self) -> SubstrateResult<&AtomicU64> {
@@ -451,6 +496,7 @@ impl BlobColumnWriter {
     /// dans le fichier tout ce qu'un lecteur avait pu rejouer en privé. `false` : ce lecteur
     /// reste sur sa copie, à lui d'y écrire la valeur.
     pub(crate) fn suivre(&mut self, slot: u32, rendre: bool) -> SubstrateResult<bool> {
+        self.noter(slot);
         let suit = !rendre || (self.idx.degeler()? & self.dat.degeler()?);
         let place = BLOB_HEADER_SIZE + slot as usize * BLOB_SLOT_STRIDE;
         if place + BLOB_SLOT_STRIDE > self.idx.as_slice().len() {
@@ -467,6 +513,7 @@ impl BlobColumnWriter {
 
     /// Des trames ont été manquées : reprendre la colonne telle qu'elle est au fichier.
     pub(crate) fn reprendre(&mut self) -> SubstrateResult<()> {
+        self.oublier();
         self.idx.degeler()?;
         self.dat.degeler()?;
         self.idx.rafraichir()?;
@@ -484,6 +531,7 @@ impl BlobColumnWriter {
     /// Voir [`crate::vec_column::VecColumnWriter::retrouver`]. La fin d'arène se reprend à part
     /// ([`Self::reprendre_arene`]).
     pub(crate) fn retrouver(&mut self) {
+        self.oublier();
         let portes = self.portes();
         self.dirty |= portes > self.n_slots;
         self.n_slots = portes;
@@ -521,19 +569,16 @@ impl BlobColumnWriter {
                 .is_some_and(|mot| mot.iter().any(|o| *o != 0));
         let dat_len = self.dat.as_slice().len() as u64;
         let mut fin = self.arena_end;
-        let mut k = BLOB_HEADER_SIZE;
-        while k + BLOB_SLOT_STRIDE <= idx_octets.len() {
-            if let Ok(e) = bytemuck::try_pod_read_unaligned::<BlobSlotEntry>(
-                &idx_octets[k..k + BLOB_SLOT_STRIDE],
-            ) && e.len > 0
-            {
-                let bout = e.arena_offset.saturating_add(e.len as u64);
-                if bout <= dat_len {
-                    fin = fin.max(bout);
+        crate::creux::pleins(&self.idx, BLOB_HEADER_SIZE, |entrees| {
+            for octets in entrees.as_chunks::<BLOB_SLOT_STRIDE>().0 {
+                if let Ok(e) = bytemuck::try_pod_read_unaligned::<BlobSlotEntry>(octets)
+                    && e.len > 0
+                    && e.fin() <= dat_len
+                {
+                    fin = fin.max(e.fin());
                 }
             }
-            k += BLOB_SLOT_STRIDE;
-        }
+        });
         if a_plusieurs || (fin > self.arena_end && !self.commune) {
             let mut h = crc32fast::Hasher::new();
             h.update(&self.dat.as_slice()[..fin as usize]);
@@ -643,6 +688,7 @@ impl BlobColumnWriter {
         }
 
         // (2) Write slot entry into idx.
+        self.noter(slot);
         let slot_offset = BLOB_HEADER_SIZE + (slot as usize) * BLOB_SLOT_STRIDE;
         let slot_end = slot_offset + BLOB_SLOT_STRIDE;
         ensure_room(&mut self.idx, slot_end, 0)?;
@@ -774,11 +820,17 @@ impl BlobColumnWriter {
         }
     }
 
-    /// Force-finalise current state: compute both CRCs, write header
-    /// into the idx file, `msync` + `fsync` both files. The writer
-    /// stays alive so subsequent `write_slot`s can extend the column.
-    /// Called from `SubstrateStore::flush`.
+    /// Make the current state durable: write the header into the idx file, with the
+    /// CRC of the arena but not that of the slot directory (see `RESERVE_SANS_CRC`),
+    /// `msync` + `fsync` both files. The writer stays alive so subsequent
+    /// `write_slot`s can extend the column. Called from `SubstrateStore::flush`.
     pub fn sync(&mut self) -> SubstrateResult<()> {
+        self.rendre_durable(false)
+    }
+
+    /// Corps commun de `finalize` et de `sync`. `controler` : avec le CRC du répertoire, qui
+    /// le relit tout entier.
+    fn rendre_durable(&mut self, controler: bool) -> SubstrateResult<()> {
         // (obrain#264) Colonne propre ET jamais balayée : aucune écriture dans
         // cette session, donc rien à rendre durable — et surtout PAS de
         // balayage ici. Mesuré : le déplacer du `open` vers ce `sync` rendait
@@ -808,18 +860,6 @@ impl BlobColumnWriter {
         // Ensure dat file has room for the live arena.
         ensure_room(&mut self.dat, self.arena_end as usize, 0)?;
 
-        // CRC over slot region. Recalculé intégralement : le répertoire de
-        // slots est modifié EN PLACE (une réécriture change l'entrée du slot),
-        // donc la combinaison incrémentale ne s'y applique pas. C'est
-        // acceptable : 16 o par slot, soit ~3 ordres de grandeur sous l'arène.
-        let idx_crc = {
-            let slice = self.idx.as_slice();
-            let payload = &slice[BLOB_HEADER_SIZE..idx_end];
-            let mut h = crc32fast::Hasher::new();
-            h.update(payload);
-            h.finalize()
-        };
-
         // CRC over arena region — tenu à jour au fil des appends par
         // `write_slot`. Plus aucune relecture de l'arène ici : c'est CE
         // recalcul qui imposait ~608 Mo/s de lecture disque permanente en
@@ -827,7 +867,11 @@ impl BlobColumnWriter {
         let arena_crc = self.arena_crc;
 
         let mut header = BlobColumnHeader::new(&self.spec, self.n_slots, self.arena_end);
-        header.idx_crc32 = idx_crc;
+        if controler {
+            header.idx_crc32 = crc32fast::hash(&self.idx.as_slice()[BLOB_HEADER_SIZE..idx_end]);
+        } else {
+            header._reserved[RESERVE_SANS_CRC] = 1;
+        }
         header.arena_crc32 = arena_crc;
         // Préservation de l'epoch de remap : un flush ne doit jamais le
         // remettre à zéro (sinon un rejeu ré-appliquerait la permutation).
@@ -847,7 +891,10 @@ impl BlobColumnWriter {
     /// Drop-consuming variant of [`Self::sync`]. Included for
     /// symmetry with [`crate::vec_column::VecColumnWriter::finalize`].
     pub fn finalize(mut self) -> SubstrateResult<()> {
-        self.sync()
+        // Le dernier `sync` l'a laissée sans CRC.
+        self.dirty |= BlobColumnHeader::try_read(self.idx.as_slice())
+            .is_some_and(|h| h._reserved[RESERVE_SANS_CRC] != 0);
+        self.rendre_durable(true)
     }
 
     /// (obrain#264) Le balayage de reprise de fin d'arène a-t-il eu lieu ?
@@ -972,6 +1019,7 @@ impl BlobColumnWriter {
         // L'ancien mmap pointe encore sur l'inode remplace : il ne doit
         // plus servir.
         self.idx = sub.open_named_zone(&idx_name)?;
+        self.oublier();
         self.n_slots = n_slots;
         self.remap_epoch = epoch;
         // L'en-tete sur disque est exact (ecrit dans le temporaire) : la
@@ -1041,12 +1089,7 @@ pub fn remap_node_file_for_replay(
     if idx.as_slice().len() < idx_end || (dat.as_slice().len() as u64) < header.arena_bytes {
         return Ok(Outcome::Absent);
     }
-    let idx_crc = {
-        let mut h = crc32fast::Hasher::new();
-        h.update(&idx.as_slice()[BLOB_HEADER_SIZE..idx_end]);
-        h.finalize()
-    };
-    if idx_crc != header.idx_crc32 {
+    if !header.repertoire_juste(&idx.as_slice()[BLOB_HEADER_SIZE..idx_end]) {
         return Ok(Outcome::Absent);
     }
     let arena_crc = {
@@ -1070,12 +1113,12 @@ pub fn remap_node_file_for_replay(
         arena_preallouee: header.arena_bytes,
         arena_crc: header.arena_crc32,
         dirty: false,
-        // Chemin rejeu : en-tête CRC-validé ci-dessus, aucun balayage voulu
-        // (comportement inchangé).
-        arene_reprise: true,
+        // Sans CRC, le répertoire a pu être écrit depuis l'en-tête, et l'arène avec lui.
+        arene_reprise: header._reserved[RESERVE_SANS_CRC] == 0,
         remap_epoch: header._reserved[0],
         commune: false,
         reserve: 0..0,
+        marque: None,
     };
     writer.remap_node_slots(sub, old_to_new, epoch)?;
     Ok(Outcome::Applied)
@@ -1144,13 +1187,7 @@ impl BlobColumnReader {
         }
 
         // CRC checks.
-        let idx_crc = {
-            let payload = &idx_slice[BLOB_HEADER_SIZE..idx_end];
-            let mut h = crc32fast::Hasher::new();
-            h.update(payload);
-            h.finalize()
-        };
-        if idx_crc != header.idx_crc32 {
+        if !header.repertoire_juste(&idx_slice[BLOB_HEADER_SIZE..idx_end]) {
             return Ok(None);
         }
         let arena_crc = {
@@ -1649,7 +1686,7 @@ mod tests {
         let spec = sample_spec(1);
         let mut w = BlobColumnWriter::create(&sub, spec).unwrap();
         w.write_slot(0, b"payload").unwrap();
-        w.sync().unwrap();
+        w.finalize().unwrap();
 
         // Flip a byte inside the slot region of the idx file.
         {
@@ -1660,6 +1697,40 @@ mod tests {
 
         let r = BlobColumnReader::open(&sub, spec).unwrap();
         assert!(r.is_none(), "corrupt idx CRC must degrade to None");
+    }
+
+    /// Un `sync` ne relit pas le répertoire ; `finalize` rend le contrôle à qui le veut.
+    #[test]
+    fn une_synchronisation_ne_controle_pas_le_repertoire() {
+        let sub = SubstrateFile::open_tempfile().unwrap();
+        let spec = sample_spec(1);
+        let entete = || {
+            let idx = sub.open_named_zone(&spec.idx_filename()).unwrap();
+            BlobColumnHeader::try_read(idx.as_slice()).unwrap()
+        };
+        let mut w = BlobColumnWriter::create(&sub, spec).unwrap();
+        w.write_slot(5, b"une").unwrap();
+        w.sync().unwrap();
+        assert_eq!(
+            (entete().idx_crc32, entete()._reserved[RESERVE_SANS_CRC]),
+            (0, 1)
+        );
+        w.write_slot(9000, b"autre").unwrap();
+        w.sync().unwrap();
+        let r = BlobColumnReader::open(&sub, spec).unwrap().unwrap();
+        assert_eq!(
+            (r.read_slot(5), r.read_slot(9000)),
+            (Some(&b"une"[..]), Some(&b"autre"[..]))
+        );
+
+        // Rien écrit depuis : le CRC se calcule quand même.
+        BlobColumnWriter::create(&sub, spec)
+            .unwrap()
+            .finalize()
+            .unwrap();
+        assert_eq!(entete()._reserved[RESERVE_SANS_CRC], 0);
+        assert_ne!(entete().idx_crc32, 0);
+        assert!(BlobColumnReader::open(&sub, spec).unwrap().is_some());
     }
 
     #[test]

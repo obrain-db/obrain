@@ -6,6 +6,30 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Mémoire, vitesse et concurrence sur une base réelle (#752, #753, #754)
+
+Mesuré sur une base d'un million de nœuds à soixante-trois colonnes, faite comme celle du Project
+Orchestrator : presque aucun nœud n'a de valeur dans plus d'une ou deux.
+
+- **Performance** : lire un nœud n'interroge plus que les colonnes qui ont une valeur près de lui.
+  `get_node` passe de 21 µs à 2,4 µs.
+- **Performance** : deux fils qui lisent vont deux fois plus vite qu'un seul. Ils allaient au même
+  rythme, ou deux fois moins vite sur les relations. Deux fils qui écrivent tiennent 0,9 fois le
+  débit d'un seul, au lieu de 0,3.
+- **Corrigé** : récrire une propriété ne fait plus grandir la base. Une unité pleine est récrite
+  sans les valeurs que d'autres ont remplacées : 4,8 M de réécritures laissent `substrate.props.v2`
+  à 571 Mo, contre 1,35 Go avant, et une écriture garde le même coût. Une base ouverte en écriture
+  partagée grandit encore : un autre processus peut lire l'unité au même moment.
+- **Corrigé** : sous Linux, une valeur isolée dans une colonne creuse prenait 2 Mio de disque et de
+  mémoire. La base de mesure passe de 2,9 Go à 801 Mo, et la mémoire résidente après lecture de
+  4,6 Go à 1,2 Go. Les colonnes pleines gardent les grandes pages.
+- **Performance** : un checkpoint ne relit plus l'index entier de chaque colonne de valeurs longues.
+- **Performance** : le journal des changements (`cdc`) garde ses fichiers ouverts. Il les ouvrait et
+  les projetait à chaque événement, soit dix fois le temps de l'écriture racontée.
+- **Changé** : les valeurs remplacées ne restent plus dans la chaîne d'un nœud.
+  `resoudre_effet_historique` et la résolution des tentatives répondent alors `Indetermine`, comme
+  leur documentation le prévoit pour une histoire compactée.
+
 ### Tué à n'importe quel pas de l'écriture, un processus ne laisse rien à moitié (#749)
 
 Chaque écriture sur disque est maintenant un pas où un test tue le processus, l'un après l'autre.

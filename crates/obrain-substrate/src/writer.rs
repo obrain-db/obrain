@@ -40,9 +40,10 @@ use crate::index_labels::Cle;
 use crate::meta::meta_flags;
 use crate::record::{EdgeRecord, NODES_PER_PAGE, NodeRecord, U48};
 use crate::slot_remap::{self, RemapContext, SlotRemapRegistry};
+use crate::verrou_etale::Verrou;
 use crate::wal::{WalPayload, WalRecord};
 use crate::wal_io::{SyncMode, WalWriter};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use std::sync::Arc;
 
 /// High-level write-through primitive for a substrate.
@@ -71,7 +72,7 @@ pub struct Writer {
     /// Les écritures gardent un accès exclusif via `.write()` — seules les
     /// lectures pures (`with_node_zone_read` / `with_edge_zone_read`)
     /// prennent `.read()` et peuvent courir ensemble.
-    zones: RwLock<ZoneCache>,
+    zones: Verrou<ZoneCache>,
     /// Growth policy: minimum bytes of headroom kept in each zone.
     min_headroom: u64,
     /// Chantier SlotRemappable — registre des side-cars slot-indexés
@@ -352,7 +353,7 @@ impl Writer {
         Ok(Self {
             substrate: Arc::new(Mutex::new(substrate)),
             wal,
-            zones: RwLock::new(ZoneCache::default()),
+            zones: Verrou::new(ZoneCache::default()),
             min_headroom: 1 << 20, // 1 MiB default
             remap_registry: SlotRemapRegistry::new(),
             derniere_permutation_remap: parking_lot::RwLock::new(None),

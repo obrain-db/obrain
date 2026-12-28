@@ -121,6 +121,16 @@ impl Resumes {
         self.un_au_moins.store(true, Ordering::Relaxed);
     }
 
+    /// Le contenu de cette unité vient de changer autrement que par un ajout.
+    pub(crate) fn oublier(&self, unite: u64) {
+        if self.un_au_moins.load(Ordering::Relaxed) {
+            let mut table = self.table.write();
+            if let Some(resume) = table.par_unite.remove(&unite) {
+                table.poids -= resume.poids();
+            }
+        }
+    }
+
     pub(crate) fn tout_oublier(&self) {
         *self.table.write() = Table::default();
         self.un_au_moins.store(false, Ordering::Relaxed);

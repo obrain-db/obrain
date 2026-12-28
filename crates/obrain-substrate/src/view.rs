@@ -52,8 +52,8 @@
 
 use crate::blob_column::BlobColumnWriter;
 use obrain_common::types::ArcStr;
-use parking_lot::lock_api::ArcRwLockReadGuard;
-use parking_lot::{MappedRwLockReadGuard, RawRwLock};
+use parking_lot::RawRwLock;
+use parking_lot::lock_api::{ArcRwLockReadGuard, MappedRwLockReadGuard};
 use std::fmt;
 use std::ops::Deref;
 
@@ -108,7 +108,7 @@ impl BlobStrView {
 /// Se déréférence en `&str` : `&*vue`, `vue.len()`, `tokenizer.encode(&vue)`…
 pub enum StrView<'a> {
     /// Emprunt direct au heap mmap de la PropsZone.
-    Zone(MappedRwLockReadGuard<'a, str>),
+    Zone(MappedRwLockReadGuard<'a, crate::verrou_etale::Etale, str>),
     /// Emprunt à une colonne blob (> 256 B) sous garde `Arc`.
     Blob(BlobStrView),
     /// `ArcStr` partagé (chemin hérité) — refcount, pas de copie d'octets.
