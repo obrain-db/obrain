@@ -8582,6 +8582,7 @@ impl SubstrateStore {
             .map_or_else(Etiquettes::default, |r| r.etiquettes());
 
         self.total_live_edges.fetch_add(1, Ordering::Relaxed);
+        if std::env::var_os("TRACE_COMPTES").is_some() { eprintln!("COMPTE pid {} plus {id:?} fin {:?}", std::process::id(), self.writer.wal().publie()); }
         self.incr_edge_type_count(edge_type_id, 1);
         self.incr_out_degree(src_slot, 1);
         self.incr_in_degree(dst_slot, 1);
@@ -9085,8 +9086,16 @@ impl SubstrateStore {
 
     #[cold]
     fn attendre_la_porte_fermee(&self, tx: u64) {
-        if !self.tx_avec_valeur_avant.lock().contains(&tx) {
-            self.writer.wal().attendre_la_porte(PATIENCE_PORTE);
+        if self.tx_avec_valeur_avant.lock().contains(&tx) {
+            return;
+        }
+        // En lisant ce que les autres finissent d'écrire : lu avant d'être tronqué, le
+        // segment n'aura rien à nous faire refaire.
+        let debut = web_time::Instant::now();
+        while self.writer.wal().porte_fermee() && debut.elapsed() < PATIENCE_PORTE {
+            self.suivre_les_pairs();
+            std::thread::sleep(std::time::Duration::from_micros(200));
+            self.writer.wal().ouvrir_la_porte_d_un_mort();
         }
     }
 
@@ -14069,6 +14078,12 @@ impl SubstrateStore {
             && suivi.aretes_a_prendre()
         {
             self.suivre_les_tetes(suivi, tetes);
+        }
+        if (self.pairs.as_ref()).is_some_and(crate::suivi_pairs::SuiviPairs::tetes_a_reprendre) {
+            let trouvees = self.chercher_les_tetes(self.next_edge_id.load(Ordering::Acquire));
+            for (dst, tete) in trouvees.liste() {
+                tetes.ajouter(dst, tete);
+            }
         }
         tetes
     }
@@ -30393,6 +30408,7 @@ impl SubstrateStore {
             }
         }
         self.total_live_edges.store(total_edges, Ordering::Relaxed);
+        if std::env::var_os("TRACE_COMPTES").is_some() { eprintln!("COMPTE pid {} refait {total_edges} fin {:?}", std::process::id(), self.writer.wal().publie()); }
         // Mise à jour EN PLACE, jamais `clear()` puis `insert` : un lecteur de
         // `live_count_by_edge_type` qui a déjà passé la vérification ne doit voir
         // à aucun instant un type d'arête absent (donc zéro) pendant un recomptage
@@ -33003,6 +33019,7 @@ impl GraphStoreMut for SubstrateStore {
         self.noter_props_modifiees();
         // T17h T1: live counter decrements.
         self.total_live_edges.fetch_sub(1, Ordering::Relaxed);
+        if std::env::var_os("TRACE_COMPTES").is_some() { eprintln!("COMPTE pid {} moins {id:?} fin {:?}", std::process::id(), self.writer.wal().publie()); }
         self.incr_edge_type_count(edge_type_id, -1);
         // T17h T5: degree column decrements.
         self.incr_out_degree(src_slot, -1);
@@ -51379,6 +51396,7 @@ impl SubstrateStore {
         // registry on demand; no DashMap to populate.
         // T17h T1: live counter increments (total + per-edge-type).
         self.total_live_edges.fetch_add(1, Ordering::Relaxed);
+        if std::env::var_os("TRACE_COMPTES").is_some() { eprintln!("COMPTE pid {} plus {id:?} fin {:?}", std::process::id(), self.writer.wal().publie()); }
         self.incr_edge_type_count(edge_type_id, 1);
         // T17h T5: degree column increments (src.out, dst.in).
         self.incr_out_degree(src.0 as u32, 1);

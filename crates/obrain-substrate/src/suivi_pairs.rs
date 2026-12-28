@@ -70,6 +70,9 @@ pub(crate) struct SuiviPairs {
     /// Un pair a changé des relations depuis notre ouverture : les colonnes de degrés
     /// d'ici ne connaissent ni ses écritures ni les types qu'il a créés (obrain#657).
     degres_incertains: AtomicBool,
+    /// Des relations de pairs ont pu être créées sans que les têtes entrantes d'ici les
+    /// aient prises.
+    tetes_incertaines: AtomicBool,
     /// Combien de fois les pairs ont ajouté au WAL, vu d'ici, et quand pour la dernière.
     ajouts: AtomicU64,
     dernier_ajout: Mutex<Option<Instant>>,
@@ -88,6 +91,7 @@ impl SuiviPairs {
         let curseur = CurseurWal::nouveau(wal, borne);
         Self {
             degres_incertains: AtomicBool::new(false),
+            tetes_incertaines: AtomicBool::new(false),
             index: IndexInformes::default(),
             ajouts: AtomicU64::new(0),
             dernier_ajout: Mutex::new(Some(Instant::now())),
@@ -112,6 +116,13 @@ impl SuiviPairs {
     #[inline]
     pub(crate) fn degres_incertains(&self) -> bool {
         self.degres_incertains.load(Ordering::Acquire)
+    }
+
+    /// Vrai une fois : à qui le demande de les reprendre toutes.
+    #[inline]
+    pub(crate) fn tetes_a_reprendre(&self) -> bool {
+        self.tetes_incertaines.load(Ordering::Acquire)
+            && self.tetes_incertaines.swap(false, Ordering::AcqRel)
     }
 
     /// Avance avec chaque ajout des pairs, et ne revient jamais à une valeur déjà vue,
@@ -231,6 +242,7 @@ impl SuiviPairs {
             store.oublier_les_index_batis();
             self.index.tout_retenir();
             self.degres_incertains.store(true, Ordering::Release);
+            self.tetes_incertaines.store(true, Ordering::Release);
             if self.creations {
                 store.apprendre_tous_les_noms();
             }

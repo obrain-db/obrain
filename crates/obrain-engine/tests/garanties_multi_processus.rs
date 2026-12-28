@@ -325,7 +325,7 @@ fn banque(db: &ObrainDB, graine: u64, combien: u64) -> String {
             )],
             _ => {
                 if tour % 3 == 0 {
-                    db.wal_checkpoint().unwrap();
+                    db.checkpoint().unwrap();
                 }
                 continue;
             }
@@ -419,7 +419,7 @@ fn au_hasard_avec_des_morts() {
         std::thread::sleep(std::time::Duration::from_millis(
             20 + (graine * 37 + m * 61) % 200,
         ));
-        if std::env::var("SANS_MORT").is_ok() { pairs.push(Pair::ouvrir(&base)); pairs.pop().unwrap().finir(); let faits: Vec<String> = pairs.iter_mut().map(Pair::lire).collect(); eprintln!("{faits:?}"); for (requete, voulu) in invariants() { assert_eq!(pairs[0].joue(requete), voulu, "sans mort {m} {requete}"); } continue; }
+        if std::env::var("SANS_MORT").is_ok() { pairs.push(Pair::ouvrir(&base)); pairs.pop().unwrap().finir(); let faits: Vec<String> = pairs.iter_mut().map(Pair::lire).collect(); eprintln!("{faits:?}"); let garder = || { let _ = std::process::Command::new("cp").args(["-r", base.to_str().unwrap(), &format!("/tmp/sonde/base_{graine}")]).status(); }; for (requete, voulu) in invariants() { let lu = pairs[0].joue(requete); if lu != voulu { garder(); } assert_eq!(lu, voulu, "sans mort {m} {requete}"); } let t: Vec<_> = pairs.iter_mut().map(|p| TOTAUX.map(|q| p.joue(q))).collect(); if !t.windows(2).all(|x| x[0] == x[1]) { garder(); } assert!(t.windows(2).all(|x| x[0] == x[1]), "sans mort {m} : {t:?}"); continue; }
         pairs.remove(m as usize % PAIRS).tuer();
         pairs.push(Pair::ouvrir(&base));
         let faits: Vec<String> = pairs[..PAIRS - 1].iter_mut().map(Pair::lire).collect();

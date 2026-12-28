@@ -72,10 +72,8 @@
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use memmap2::{MmapMut, MmapOptions};
-use web_time::Instant;
 
 use crate::borne_allocation::{jeton_du_processus, processus_mort};
 use crate::error::SubstrateResult;
@@ -122,6 +120,9 @@ pub(crate) const OFF_FIN_PUBLIEE: usize = 128;
 pub(crate) const OFF_GENERATION: usize = 192;
 /// Base des LSN du segment courant. Ligne de cache 4.
 const OFF_ANCRE: usize = 256;
+/// Où finissait le segment que la dernière troncature a vidé, et la génération qu'elle a
+/// ouverte. Voir [`RegistreAppend::ouvrir_une_generation`].
+pub(crate) const OFF_SEGMENT_VIDE: usize = 320;
 /// Le tour d'écrire (`crate::verrou_partage`). Sur sa propre ligne de cache.
 const OFF_TOUR: usize = 384;
 /// Celui qui va tronquer demande qu'aucune transaction ne commence. Voir
@@ -174,6 +175,11 @@ fn mot(map: &MmapMut, offset: usize) -> &AtomicU64 {
     // SAFETY: voir la doc ci-dessus — alignement et durée de vie garantis par la
     // construction de `RegistreAppend`.
     unsafe { &*(map.as_ptr().add(offset) as *const AtomicU64) }
+}
+
+/// Le mot de [`OFF_SEGMENT_VIDE`] : seize bits de la génération, la fin, et jamais zéro.
+pub(crate) fn segment_vide(generation: u64, fin: u64) -> u64 {
+    (generation << 48) | ((fin + 1) & ((1 << 48) - 1))
 }
 
 /// ── LE REGISTRE D'APPEND D'UN WAL ──────────────────────────────────────────
@@ -442,6 +448,19 @@ impl RegistreAppend {
         })
     }
 
+    /// Le WAL repart de son début. `vide` : le segment finissait là, et personne n'en perd
+    /// rien qu'il aurait lu jusqu'au bout. `None` : il a pu perdre des trames, tout est à
+    /// relire. Les têtes suivent, une fois ceci dit : à n'appeler qu'en ayant le tour.
+    pub(crate) fn ouvrir_une_generation(&self, vide: Option<u64>) -> u64 {
+        let generation = self.generation().load(Ordering::Acquire) + 1;
+        self.mot(OFF_SEGMENT_VIDE).store(
+            vide.map_or(0, |fin| segment_vide(generation, fin)),
+            Ordering::Release,
+        );
+        self.generation().store(generation, Ordering::Release);
+        generation
+    }
+
     /// Attend son tour. Tant que le garde vit, personne d'autre n'écrit ni ne tronque.
     pub(crate) fn prendre_le_tour(&self) -> Tour<'_> {
         let mot = self.mot(OFF_TOUR);
@@ -461,20 +480,12 @@ impl RegistreAppend {
         self.mot(OFF_PORTE).load(Ordering::Acquire) != 0
     }
 
-    /// Attend qu'elle s'ouvre, `au_plus`. Un mort ne la rouvrira pas : on le fait pour lui.
-    pub(crate) fn attendre_la_porte(&self, au_plus: Duration) {
+    /// Un mort ne la rouvrira pas : on le fait pour lui.
+    pub(crate) fn ouvrir_la_porte_d_un_mort(&self) {
         let mot = self.mot(OFF_PORTE);
-        let debut = Instant::now();
-        loop {
-            let courant = mot.load(Ordering::Acquire);
-            if courant == 0 || debut.elapsed() >= au_plus {
-                return;
-            }
-            if processus_mort(courant) {
-                let _ = mot.compare_exchange(courant, 0, Ordering::AcqRel, Ordering::Relaxed);
-                continue;
-            }
-            std::thread::sleep(Duration::from_micros(200));
+        let courant = mot.load(Ordering::Acquire);
+        if courant != 0 && processus_mort(courant) {
+            let _ = mot.compare_exchange(courant, 0, Ordering::AcqRel, Ordering::Relaxed);
         }
     }
 

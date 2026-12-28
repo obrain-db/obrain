@@ -2193,11 +2193,10 @@ impl WalWriter {
             .is_some_and(RegistreAppend::porte_fermee)
     }
 
-    /// Voir [`RegistreAppend::attendre_la_porte`].
-    #[cold]
-    pub(crate) fn attendre_la_porte(&self, au_plus: Duration) {
+    /// Voir [`RegistreAppend::ouvrir_la_porte_d_un_mort`].
+    pub(crate) fn ouvrir_la_porte_d_un_mort(&self) {
         if let Some(reg) = self.registre_existant() {
-            reg.attendre_la_porte(au_plus);
+            reg.ouvrir_la_porte_d_un_mort();
         }
     }
 
@@ -3766,7 +3765,7 @@ impl WalWriter {
             self.rafraichir_ancre_durable();
             self.adopter_l_ancre_partagee(reg);
             // Avant les têtes : si nous mourons ici, le suivant recommence.
-            reg.generation().fetch_add(1, Ordering::AcqRel);
+            reg.ouvrir_une_generation(None);
         }
         reg.fin_publiee().store(bord, Ordering::Release);
         reg.tete_reservee().store(bord, Ordering::Release);
@@ -3995,7 +3994,7 @@ impl WalWriter {
             }
             if !restauree && let Some((reg, _)) = &seul {
                 reg.ancre_partagee().fetch_max(nouvelle, Ordering::AcqRel);
-                reg.generation().fetch_add(1, Ordering::AcqRel);
+                reg.ouvrir_une_generation(None);
             }
             return match restauration {
                 Ok(()) => Err(e),
@@ -4015,13 +4014,10 @@ impl WalWriter {
         // l'annonce.
         if let Some((reg, _tour)) = &seul {
             reg.ancre_partagee().fetch_max(nouvelle, Ordering::AcqRel);
-            let generation = reg.generation().fetch_add(1, Ordering::AcqRel) + 1;
+            let generation = reg.ouvrir_une_generation(Some(taille));
             reg.fin_publiee().store(0, Ordering::Release);
             reg.tete_reservee().store(0, Ordering::Release);
             self.reg_generation_vue.store(generation, Ordering::Release);
-            if let Some(curseur) = self.curseur.get() {
-                curseur.segment_vide(taille, generation);
-            }
         }
         Ok(nouvelle)
     }
@@ -4182,7 +4178,7 @@ impl WalWriter {
         // La réparation retire des octets : elle s'annonce comme une troncature. Le registre
         // n'est pas créé pour autant dans la base d'un écrivain exclusif.
         if let Some(reg) = self.registre_existant() {
-            let generation = reg.generation().fetch_add(1, Ordering::AcqRel) + 1;
+            let generation = reg.ouvrir_une_generation(None);
             reg.fin_publiee().store(dernier_bon, Ordering::Release);
             reg.tete_reservee().store(dernier_bon, Ordering::Release);
             self.reg_generation_vue.store(generation, Ordering::Release);
