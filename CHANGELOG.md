@@ -27,6 +27,8 @@ vidé sans cesse. Chaque défaut ci-dessous y a été trouvé, mesuré, puis cor
   que ce qu'un autre venait de valider soit sur le disque.
 - **Corrigé** : la position où le rejeu commence pouvait dater d'un WAL vidé depuis. La
   réouverture le croyait abîmé, en coupait la fin, et défaisait une transaction validée.
+- **Corrigé** : `get_edge` rendait une relation du nœud 0 pour un emplacement réservé par un
+  processus et jamais écrit, et `delete_edge` la supprimait en faussant le compte.
 - **Corrigé** : tant que plusieurs processus écrivaient sans relâche, aucun checkpoint n'aboutissait
   et le WAL grossissait sans fin.
 - **Corrigé** : `ALTER NODE TYPE` et `ALTER EDGE TYPE` se perdaient à la réouverture, même avec un

@@ -464,6 +464,13 @@ impl EdgeRecord {
         self.flags & edge_flags::TOMBSTONED != 0
     }
 
+    /// Une relation, ni supprimée, ni un emplacement réservé que personne n'a écrit : celui-là
+    /// est à zéro, et aucun nœud ne porte le numéro 0.
+    #[inline]
+    pub fn est_vivante(&self) -> bool {
+        self.src != 0 && !self.is_tombstoned()
+    }
+
     #[inline]
     pub fn set_tombstoned(&mut self) {
         self.flags |= edge_flags::TOMBSTONED;

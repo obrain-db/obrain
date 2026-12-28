@@ -2,7 +2,7 @@
 //!
 //! Chaque écrivain est un vrai processus, tenu ouvert et commandé ligne à ligne : c'est ce qu'un
 //! pair a en mémoire (contraintes, types, index) qui est éprouvé, pas ce qu'il relit en s'ouvrant.
-#![cfg(feature = "cypher")]
+#![cfg(all(feature = "cypher", feature = "algos", unix))] // `CALL` vient avec `algos`
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
@@ -670,11 +670,12 @@ fn ce_qu_un_pair_declare_vaut_pour_les_autres() {
     let vues = b.dire("seule SHOW CONSTRAINTS");
     a.joue("CREATE CONSTRAINT w FOR (n:W) REQUIRE n.k IS NOT NULL");
     let nul = b.dire("seule CREATE (:W {z: 1})");
-    eprintln!("doublon {doublon}\ncontraintes {vues}\nnul {nul}");
     a.joue("DROP CONSTRAINT v");
     let apres = b.dire("seule CREATE (:V {k: 1})");
-    eprintln!("après DROP {apres}");
-    assert!(doublon.starts_with('!') && nul.starts_with('!') && !apres.starts_with('!'));
+    assert!(
+        doublon.starts_with('!') && nul.starts_with('!') && !apres.starts_with('!'),
+        "doublon {doublon}\ncontraintes {vues}\nnul {nul}\naprès DROP {apres}"
+    );
     a.finir();
     b.finir();
 }
@@ -707,13 +708,8 @@ fn une_relation_ne_survit_pas_a_son_noeud() {
     let db = ObrainDB::open(&base).unwrap();
     let dites = |q: &str| texte(db.session().execute_cypher(q));
     for i in 1..3000 {
-        if let Some(e) = db.get_edge(obrain_common::types::EdgeId(i)) {
-            eprintln!(
-                "VIVE {e:?} src {:?} dst {:?}",
-                db.get_node(e.src).is_some(),
-                db.get_node(e.dst).is_some()
-            );
-        }
+        let trouvee = db.get_edge(obrain_common::types::EdgeId(i));
+        assert!(trouvee.is_none(), "{trouvee:?}");
     }
     assert_eq!(
         dites("MATCH ()-[r]->() RETURN count(r)"),
