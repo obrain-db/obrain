@@ -109,8 +109,8 @@
 
 use crate::error::{SubstrateError, SubstrateResult};
 use crate::es::PoigneeSynchro;
-use crate::wal::{WAL_HEADER_SIZE, WalKind, WalPayload, WalRecord, crc_over};
 use crate::verrou_partage::Prise;
+use crate::wal::{WAL_HEADER_SIZE, WalKind, WalPayload, WalRecord, crc_over};
 use crate::wal_registre::{Porte, RegistreAppend, Tour};
 use parking_lot::{Condvar, Mutex};
 use std::cell::RefCell;
@@ -2183,7 +2183,8 @@ impl WalWriter {
 
     /// Voir [`RegistreAppend::fermer_la_porte`].
     pub(crate) fn fermer_la_porte(&self) -> Option<Porte<'_>> {
-        self.registre_existant().map(RegistreAppend::fermer_la_porte)
+        self.registre_existant()
+            .map(RegistreAppend::fermer_la_porte)
     }
 
     /// Voir [`RegistreAppend::porte_fermee`].
@@ -4132,7 +4133,9 @@ impl WalWriter {
     pub fn reparer_queue(&self) -> SubstrateResult<Option<ReparationQueue>> {
         self.refuser_si_lecture_seule("la réparation de la queue du WAL")?;
         let mut guard = self.inner.lock();
-        let _tour = self.registre_existant().map(RegistreAppend::prendre_le_tour);
+        let _tour = self
+            .registre_existant()
+            .map(RegistreAppend::prendre_le_tour);
         let taille = guard.taille_reelle()?;
         if taille == 0 || !matches!(guard.medium, WalMedium::File(_)) {
             guard.queue_a_repairer = None;
@@ -4176,7 +4179,9 @@ impl WalWriter {
     pub(crate) fn repartir_du_bord(&self, bord: u64, abime: bool) -> SubstrateResult<()> {
         self.refuser_si_lecture_seule("la réparation de la queue du WAL")?;
         let mut guard = self.inner.lock();
-        let _tour = self.registre_existant().map(RegistreAppend::prendre_le_tour);
+        let _tour = self
+            .registre_existant()
+            .map(RegistreAppend::prendre_le_tour);
         if guard.taille_reelle()? <= bord || !matches!(guard.medium, WalMedium::File(_)) {
             return Ok(());
         }
@@ -5395,7 +5400,11 @@ mod tests {
             append_borne(&pair, sample(99, true)).map(|(position, _)| position),
             Some(taille)
         );
-        assert_eq!(pair.tetes_reancrees(), 0, "rien n'était à remettre d'aplomb");
+        assert_eq!(
+            pair.tetes_reancrees(),
+            0,
+            "rien n'était à remettre d'aplomb"
+        );
     }
 
     /// Ce qu'un écrivain tué peut laisser, posé à la main, puis repris par un autre.
@@ -5434,7 +5443,11 @@ mod tests {
         vivant.append(sample(8, true)).unwrap();
         assert_eq!(vivant.tetes_reancrees(), 1);
         mort.append(sample(9, true)).unwrap();
-        assert_eq!(mort.tetes_reancrees(), 0, "une seule remise d'aplomb suffit");
+        assert_eq!(
+            mort.tetes_reancrees(),
+            0,
+            "une seule remise d'aplomb suffit"
+        );
 
         let taille = std::fs::metadata(&wal).unwrap().len();
         assert_eq!(reg.fin_publiee().load(Ordering::Acquire), taille);

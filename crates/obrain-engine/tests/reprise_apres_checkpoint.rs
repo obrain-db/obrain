@@ -26,13 +26,19 @@ fn ce_qui_suit_un_checkpoint_revient_apres_un_kill9() {
         db.checkpoint().unwrap();
         creer(300, 900);
         // SAFETY: `kill` sur soi-même : rien ne se ferme, comme un arrêt brutal.
-        unsafe { libc::kill(std::process::id() as i32, libc::SIGKILL) };
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::kill(std::process::id() as i32, libc::SIGKILL)
+        };
         unreachable!()
     }
     let dossier = tempfile::tempdir().unwrap();
     let base = dossier.path().join("base");
     let fin = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "ce_qui_suit_un_checkpoint_revient_apres_un_kill9"])
+        .args([
+            "--exact",
+            "ce_qui_suit_un_checkpoint_revient_apres_un_kill9",
+        ])
         .env(ROLE, &base)
         .env("OBRAIN_WAL_CHECKPOINT_BYTES", "20000")
         .status()
@@ -43,6 +49,9 @@ fn ce_qui_suit_un_checkpoint_revient_apres_un_kill9() {
         .execute_cypher("MATCH (n:N) RETURN count(n), count(DISTINCT n.i), count(n.t)")
         .unwrap()
         .rows;
-    assert_eq!(format!("{lignes:?}"), "[[Int64(900), Int64(900), Int64(900)]]");
+    assert_eq!(
+        format!("{lignes:?}"),
+        "[[Int64(900), Int64(900), Int64(900)]]"
+    );
     db.close().unwrap();
 }

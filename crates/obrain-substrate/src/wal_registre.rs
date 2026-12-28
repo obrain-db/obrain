@@ -28,7 +28,7 @@
 //! `O_APPEND` place chaque `write` à la fin RÉELLE du fichier : pour que
 //! `lsn = ancre + position` soit vrai, il faut être seul entre la lecture de la fin et
 //! sa publication. Le tour le garantit, pour deux opérations atomiques et aucun appel
-//! système ([`crate::verrou_partage`]).
+//! système (`verrou_partage`).
 //!
 //! ## Pourquoi un tour, et plus une chaîne de réservations
 //!

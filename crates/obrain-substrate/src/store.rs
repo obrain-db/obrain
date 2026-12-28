@@ -8242,7 +8242,11 @@ impl SubstrateStore {
         })
     }
 
-    /// Voir [`Self::lire_catalogue_strict`].
+    /// Comme [`Self::declarations_procedure`], mais un catalogue illisible est une erreur.
+    ///
+    /// # Errors
+    ///
+    /// Le fichier du catalogue existe et ne se lit pas.
     pub fn declarations_procedure_strict(&self) -> SubstrateResult<Vec<DeclarationProcedure>> {
         let contenu = lire_si_present(&self.chemin_catalogue_procedures())?;
         let mut sorties = Vec::new();
@@ -8598,7 +8602,6 @@ impl SubstrateStore {
             .map_or_else(Etiquettes::default, |r| r.etiquettes());
 
         self.total_live_edges.fetch_add(1, Ordering::Relaxed);
-        if std::env::var_os("TRACE_COMPTES").is_some() { eprintln!("COMPTE pid {} plus {id:?} fin {:?}", std::process::id(), self.writer.wal().publie()); }
         self.incr_edge_type_count(edge_type_id, 1);
         self.incr_out_degree(src_slot, 1);
         self.incr_in_degree(dst_slot, 1);
@@ -15221,8 +15224,7 @@ impl SubstrateStore {
         let stats = match self.writer.sous_exclusion_ecritures(|| {
             let mut guard = substrate.lock();
             let couvert = self.fin_synchronisee.load(Ordering::Acquire);
-            let stats =
-                crate::checkpoint::checkpoint_sous_fence(&mut guard, &wal, Some(couvert))?;
+            let stats = crate::checkpoint::checkpoint_sous_fence(&mut guard, &wal, Some(couvert))?;
             // Le segment a changé même si la publication du reçu échoue.
             self.borne_fenetre_rejeu.store(0, Ordering::Release);
             (self.segment_de_la_borne).store(self.segment_du_wal(), Ordering::Release);
@@ -30461,7 +30463,6 @@ impl SubstrateStore {
             }
         }
         self.total_live_edges.store(total_edges, Ordering::Relaxed);
-        if std::env::var_os("TRACE_COMPTES").is_some() { eprintln!("COMPTE pid {} refait {total_edges} fin {:?}", std::process::id(), self.writer.wal().publie()); }
         // Mise à jour EN PLACE, jamais `clear()` puis `insert` : un lecteur de
         // `live_count_by_edge_type` qui a déjà passé la vérification ne doit voir
         // à aucun instant un type d'arête absent (donc zéro) pendant un recomptage
@@ -33072,7 +33073,6 @@ impl GraphStoreMut for SubstrateStore {
         self.noter_props_modifiees();
         // T17h T1: live counter decrements.
         self.total_live_edges.fetch_sub(1, Ordering::Relaxed);
-        if std::env::var_os("TRACE_COMPTES").is_some() { eprintln!("COMPTE pid {} moins {id:?} fin {:?}", std::process::id(), self.writer.wal().publie()); }
         self.incr_edge_type_count(edge_type_id, -1);
         // T17h T5: degree column decrements.
         self.incr_out_degree(src_slot, -1);
@@ -51449,7 +51449,6 @@ impl SubstrateStore {
         // registry on demand; no DashMap to populate.
         // T17h T1: live counter increments (total + per-edge-type).
         self.total_live_edges.fetch_add(1, Ordering::Relaxed);
-        if std::env::var_os("TRACE_COMPTES").is_some() { eprintln!("COMPTE pid {} plus {id:?} fin {:?}", std::process::id(), self.writer.wal().publie()); }
         self.incr_edge_type_count(edge_type_id, 1);
         // T17h T5: degree column increments (src.out, dst.in).
         self.incr_out_degree(src.0 as u32, 1);

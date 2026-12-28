@@ -239,7 +239,6 @@ fn t2_checkpoint_d_un_processus_ne_perd_pas_l_append_de_l_autre() {
         lsn_min >= ancre_apres,
         "aucun LSN sous la base du segment courant"
     );
-
 }
 
 // ===========================================================================
