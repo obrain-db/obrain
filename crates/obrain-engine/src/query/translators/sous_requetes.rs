@@ -360,6 +360,46 @@ impl Releveur<'_> {
         Ok((entree, expression))
     }
 
+    /// Les sous-requêtes que lit un agrégat, dans une clé ou un argument, se calculent avant
+    /// lui. Le saut nu s'y évalue sur la ligne.
+    pub(crate) fn sous_l_agregat(
+        &self,
+        entree: &mut LogicalOperator,
+        cles: &mut [LogicalExpression],
+        agregats: &mut [AggregateExpr],
+    ) -> Result<()> {
+        let arguments = (agregats.iter_mut())
+            .flat_map(|a| a.expression.iter_mut().chain(a.expression2.iter_mut()));
+        for lue in cles.iter_mut().chain(arguments) {
+            self.relever_ici(entree, lue)?;
+        }
+        Ok(())
+    }
+
+    /// Celles qui entourent un agrégat se calculent après lui, sur le groupe.
+    pub(crate) fn sur_le_groupe(
+        &self,
+        groupe: LogicalOperator,
+        colonnes: Option<&mut Vec<ReturnItem>>,
+    ) -> Result<LogicalOperator> {
+        let mut groupe = groupe;
+        for colonne in colonnes.into_iter().flatten() {
+            self.relever_ici(&mut groupe, &mut colonne.expression)?;
+        }
+        Ok(groupe)
+    }
+
+    fn relever_ici(
+        &self,
+        entree: &mut LogicalOperator,
+        expression: &mut LogicalExpression,
+    ) -> Result<()> {
+        if a_relever_pour_ecrire(expression, entree) {
+            self.relever(entree, expression, Some(&(self.nom_neuf)()))?;
+        }
+        Ok(())
+    }
+
     /// Relève celles d'`expression`, et ajoute leurs `Apply` à `entree`. `alias` : le nom de
     /// la colonne, si `expression` est elle-même une sous-requête.
     ///

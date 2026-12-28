@@ -11,6 +11,7 @@ impl GqlTranslator {
     /// expression (e.g. `count(n) > 0 AS exists`).
     pub(super) fn extract_aggregates_and_groups(
         &self,
+        input: &mut LogicalOperator,
         items: &[ast::ReturnItem],
         pour_un_return: bool,
     ) -> Result<(
@@ -60,6 +61,8 @@ impl GqlTranslator {
             }
         }
 
+        self.releveur(|r| r.sous_l_agregat(input, &mut group_by, &mut aggregates))?;
+
         // Alias, clés calculées homonymes, agrégats sans alias : la règle de la
         // projection d'après-agrégat est commune à Cypher et à GQL.
         let post_return =
@@ -85,117 +88,32 @@ impl GqlTranslator {
         synthetic_alias: &str,
         aggs: &mut Vec<AggregateExpr>,
     ) -> Result<LogicalExpression> {
-        match expr {
-            ast::Expression::FunctionCall {
-                name,
-                args,
-                distinct,
-            } => {
-                // First, check if this function itself is an aggregate
-                let alias = if aggs.is_empty() {
-                    synthetic_alias.to_string()
-                } else {
-                    format!("{synthetic_alias}_{}", aggs.len())
-                };
-                if let Some(agg) = self.try_extract_aggregate(expr, &Some(alias.clone()))? {
-                    aggs.push(agg);
-                    return Ok(LogicalExpression::Variable(alias));
-                }
-                // Not an aggregate (e.g. COALESCE, toString, etc.) — recurse
-                // into every argument containing a nested aggregate.
-                if !args.iter().any(contains_aggregate) {
-                    return Err(Error::Query(QueryError::new(
-                        QueryErrorKind::Semantic,
-                        format!(
-                            "contains_aggregate was true but no aggregate found in arguments of {name}"
-                        ),
-                    )));
-                }
-                let mut translated_args = Vec::with_capacity(args.len());
-                for arg in args {
-                    if contains_aggregate(arg) {
-                        translated_args.push(self.extract_wrapped_aggregates_into(
-                            arg,
-                            synthetic_alias,
-                            aggs,
-                        )?);
-                    } else {
-                        translated_args.push(self.translate_expression(arg)?);
-                    }
-                }
-                Ok(LogicalExpression::FunctionCall {
-                    name: name.clone(),
-                    args: translated_args,
-                    distinct: *distinct,
-                })
-            }
-            ast::Expression::Binary { left, op, right } => {
-                let binary_op = self.translate_binary_op(*op);
-                // Chaque côté est extrait s'il contient un agrégat — y
-                // compris les DEUX à la fois (`sum(x) / count(x)`).
-                let left_sub = if contains_aggregate(left) {
-                    self.extract_wrapped_aggregates_into(left, synthetic_alias, aggs)?
-                } else {
-                    self.translate_expression(left)?
-                };
-                let right_sub = if contains_aggregate(right) {
-                    self.extract_wrapped_aggregates_into(right, synthetic_alias, aggs)?
-                } else {
-                    self.translate_expression(right)?
-                };
-                Ok(LogicalExpression::Binary {
-                    left: Box::new(left_sub),
-                    op: binary_op,
-                    right: Box::new(right_sub),
-                })
-            }
-            ast::Expression::Unary { op, operand } => {
-                let sub = self.extract_wrapped_aggregates_into(operand, synthetic_alias, aggs)?;
-                // Unary positive is identity: just return the operand
-                if *op == ast::UnaryOp::Pos {
-                    return Ok(sub);
-                }
-                let unary_op = self.translate_unary_op(*op);
-                Ok(LogicalExpression::Unary {
-                    op: unary_op,
-                    operand: Box::new(sub),
-                })
-            }
-            ast::Expression::Case {
-                input,
-                whens,
-                else_clause,
-            } => {
-                // Chaque agrégat du CASE est tiré dehors, où qu'il soit : opérande, condition
-                // ou branche. Ils étaient enregistrés, mais le CASE rendu gardait ses appels,
-                // que l'évaluateur ne connaît pas (« fonction inconnue : count », obrain#589).
-                let mut partie = |e: &ast::Expression| -> Result<LogicalExpression> {
-                    if contains_aggregate(e) {
-                        self.extract_wrapped_aggregates_into(e, synthetic_alias, aggs)
-                    } else {
-                        self.translate_expression(e)
-                    }
-                };
-                let operand = input.as_ref().map(|e| partie(e)).transpose()?.map(Box::new);
-                let mut when_clauses = Vec::with_capacity(whens.len());
-                for (condition, valeur) in whens {
-                    when_clauses.push((partie(condition)?, partie(valeur)?));
-                }
-                let else_clause = (else_clause.as_ref())
-                    .map(|e| partie(e))
-                    .transpose()?
-                    .map(Box::new);
-                Ok(LogicalExpression::Case {
-                    operand,
-                    when_clauses,
-                    else_clause,
-                })
-            }
-            _ => Err(Error::Query(QueryError::new(
-                QueryErrorKind::Semantic,
-                "Unsupported expression wrapping an aggregate",
-            ))),
+        let mut hisse = expr.clone();
+        self.hisser_les_agregats(&mut hisse, synthetic_alias, aggs)?;
+        self.translate_expression(&hisse)
+    }
+
+    /// Remplace dans `expr` chaque agrégat par la variable de sa colonne.
+    fn hisser_les_agregats(
+        &self,
+        expr: &mut ast::Expression,
+        synthetic_alias: &str,
+        aggs: &mut Vec<AggregateExpr>,
+    ) -> Result<()> {
+        let alias = if aggs.is_empty() {
+            synthetic_alias.to_string()
+        } else {
+            format!("{synthetic_alias}_{}", aggs.len())
+        };
+        if let Some(agg) = self.try_extract_aggregate(expr, &Some(alias.clone()))? {
+            aggs.push(agg);
+            *expr = ast::Expression::Variable(alias);
+            return Ok(());
         }
+        for partie in parties_mut(expr) {
+            self.hisser_les_agregats(partie, synthetic_alias, aggs)?;
+        }
+        Ok(())
     }
 
     /// Tries to extract an aggregate expression from an AST expression.
@@ -299,31 +217,75 @@ impl GqlTranslator {
 
 /// Checks if an AST expression contains an aggregate function call.
 pub(super) fn contains_aggregate(expr: &ast::Expression) -> bool {
-    match expr {
-        ast::Expression::FunctionCall { name, args, .. } => {
-            is_aggregate_function(name) || args.iter().any(contains_aggregate)
-        }
-        ast::Expression::Binary { left, right, .. } => {
-            contains_aggregate(left) || contains_aggregate(right)
-        }
-        ast::Expression::Unary { operand, .. } => contains_aggregate(operand),
-        ast::Expression::Case {
-            input,
-            whens,
-            else_clause,
-        } => {
-            input.as_deref().is_some_and(contains_aggregate)
-                || whens
-                    .iter()
-                    .any(|(w, t)| contains_aggregate(w) || contains_aggregate(t))
-                || else_clause.as_deref().is_some_and(contains_aggregate)
-        }
-        ast::Expression::List(items) => items.iter().any(contains_aggregate),
-        ast::Expression::ListComprehension {
-            filter_expr,
-            map_expr,
-            ..
-        } => filter_expr.as_deref().is_some_and(contains_aggregate) || contains_aggregate(map_expr),
-        _ => false,
-    }
+    matches!(expr, ast::Expression::FunctionCall { name, .. } if is_aggregate_function(name))
+        || parties(expr).into_iter().any(contains_aggregate)
 }
+
+macro_rules! parties {
+    ($nom:ident $(, $mut:tt)?) => {
+        /// Les sous-expressions directes. Ni le corps d'une sous-requête, ni un `LET … IN`, dont
+        /// les noms se remplacent en traduisant.
+        fn $nom(expr: &$($mut)? ast::Expression) -> Vec<&$($mut)? ast::Expression> {
+            use ast::Expression as E;
+            match expr {
+                E::FunctionCall { args, .. } | E::List(args) => args.into_iter().collect(),
+                E::Map(champs) => champs.into_iter().map(|(_, valeur)| valeur).collect(),
+                E::Unary { operand, .. } => vec![operand],
+                E::Binary { left, right, .. } => vec![left, right],
+                E::IndexAccess { base, index } => vec![base, index],
+                E::Case {
+                    input,
+                    whens,
+                    else_clause,
+                } => {
+                    let mut parties: Vec<&$($mut)? ast::Expression> = Vec::new();
+                    if let Some(e) = input {
+                        parties.push(e);
+                    }
+                    for (condition, valeur) in whens {
+                        parties.extend([condition, valeur]);
+                    }
+                    if let Some(e) = else_clause {
+                        parties.push(e);
+                    }
+                    parties
+                }
+                E::ListComprehension {
+                    list_expr,
+                    filter_expr,
+                    map_expr,
+                    ..
+                } => {
+                    let mut parties: Vec<&$($mut)? ast::Expression> = vec![list_expr];
+                    if let Some(e) = filter_expr {
+                        parties.push(e);
+                    }
+                    parties.push(map_expr);
+                    parties
+                }
+                E::ListPredicate {
+                    list_expr,
+                    predicate,
+                    ..
+                } => vec![list_expr, predicate],
+                E::Reduce {
+                    initial,
+                    list,
+                    expression,
+                    ..
+                } => vec![initial, list, expression],
+                E::Literal(_)
+                | E::Variable(_)
+                | E::Parameter(_)
+                | E::PropertyAccess { .. }
+                | E::LetIn { .. }
+                | E::ExistsSubquery { .. }
+                | E::CountSubquery { .. }
+                | E::ValueSubquery { .. }
+                | E::PatternComprehension { .. } => Vec::new(),
+            }
+        }
+    };
+}
+parties!(parties);
+parties!(parties_mut, mut);

@@ -928,14 +928,20 @@ impl super::ObrainDB {
         }
     }
 
-    /// Forces a WAL checkpoint.
-    ///
-    /// Flushes all pending WAL records to the main storage.
+    /// Forces a WAL checkpoint: everything the WAL describes is made durable in the main
+    /// storage, then the WAL is emptied. It happens by itself once the WAL has grown enough.
     ///
     /// # Errors
     ///
-    /// Returns an error if the checkpoint fails.
+    /// The WAL could not be emptied: a transaction is still open, here or in another process
+    /// sharing the database, or that process is checkpointing right now. Nothing is lost, and
+    /// calling again later works. Also fails on a read-only database.
     pub fn wal_checkpoint(&self) -> Result<()> {
+        if let Some(store) = &self.substrate_store {
+            store.checkpoint().map_err(|e| {
+                obrain_common::utils::error::Error::Internal(format!("WAL checkpoint: {e}"))
+            })?;
+        }
         #[cfg(feature = "wal")]
         if let Some(ref wal) = self.wal {
             // W3a: route through data_store() — substrate epoch in substrate mode.

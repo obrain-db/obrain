@@ -21,6 +21,7 @@ use obrain_core::graph::lpg::{Edge, Node};
 use obrain_core::graph::rdf::RdfStore;
 
 use crate::catalog::Catalog;
+use crate::catalog::durable::{GENRE_ARETE, GENRE_GRAPHE, GENRE_LIEN, GENRE_NOEUD, GENRE_SCHEMA};
 use crate::config::{AdaptiveConfig, GraphModel};
 use crate::database::QueryResult;
 use crate::query::cache::QueryCache;
@@ -640,23 +641,73 @@ impl Session {
         })
     }
 
-    /// Comme [`Self::persister_type_noeud`], pour un type de relation qui existe.
-    fn persister_type_arete(&self, nom: &str) -> Result<()> {
+    /// Garde sur disque une déclaration du catalogue, ou l'en retire (`None`).
+    fn persister(&self, genre: &str, nom: &str, def: Option<&impl serde::Serialize>) -> Result<()> {
         use obrain_common::utils::error::Error;
-        let (Some(sub), Some(def)) = (self.substrate_store(), self.catalog.get_edge_type_def(nom))
-        else {
+        let Some(sub) = self.substrate_store() else {
             return Ok(());
         };
-        let json = serde_json::to_string(&def).map_err(|e| {
-            Error::Serialization(format!(
-                "edge type '{nom}' cannot be serialized for persistence: {e}"
-            ))
-        })?;
-        sub.declarer_type("edge", nom, &json).map_err(|e| {
+        let Some(def) = def else {
+            return sub.retirer_type(genre, nom).map_err(|e| {
+                Error::Internal(format!(
+                    "{genre} '{nom}': its removal was not persisted (substrate.typecat): {e}"
+                ))
+            });
+        };
+        let json = serde_json::to_string(def)
+            .map_err(|e| Error::Serialization(format!("{genre} '{nom}': {e}")))?;
+        sub.declarer_type(genre, nom, &json).map_err(|e| {
             Error::Internal(format!(
-                "edge type '{nom}' could not be persisted (substrate.typecat): {e}"
+                "{genre} '{nom}' could not be persisted (substrate.typecat): {e}"
             ))
         })
+    }
+
+    fn persister_type_arete(&self, nom: &str) -> Result<()> {
+        self.persister(
+            GENRE_ARETE,
+            nom,
+            self.catalog.get_edge_type_def(nom).as_ref(),
+        )
+    }
+
+    fn persister_type_graphe(&self, nom: &str) -> Result<()> {
+        self.persister(
+            GENRE_GRAPHE,
+            nom,
+            self.catalog.get_graph_type_def(nom).as_ref(),
+        )
+    }
+
+    /// Entrer seul dans un changement de schéma, en partant de ce que les autres processus ont
+    /// laissé. L'appelant tient [`Catalog::ddl_guard`].
+    fn entrer_dans_le_schema(&self) -> Option<obrain_substrate::ChangementDeSchema<'_>> {
+        let sub = self.substrate_store()?;
+        let change = sub.changer_le_schema();
+        if (sub.generation_du_schema()).is_some_and(|g| g != self.catalog.generation_lue()) {
+            self.catalog.reprendre(sub, false);
+        }
+        Some(change)
+    }
+
+    /// Lie un graphe à son type, ou l'en délie (`None`), ici et sur le disque.
+    fn lier_au_type(&self, graphe: &str, type_: Option<String>) -> Result<()> {
+        use obrain_common::utils::error::{Error, QueryError, QueryErrorKind};
+        let _ddl = self.catalog.ddl_guard();
+        let mut change = self.entrer_dans_le_schema();
+        if type_.is_none() && self.catalog.get_graph_type_binding(graphe).is_none() {
+            return Ok(());
+        }
+        if let Some(change) = &mut change {
+            change.annoncer();
+        }
+        match &type_ {
+            Some(type_) => (self.catalog.bind_graph_type(graphe, type_.clone())).map_err(|e| {
+                Error::Query(QueryError::new(QueryErrorKind::Semantic, e.to_string()))
+            })?,
+            None => self.catalog.unbind_graph(graphe),
+        }
+        self.persister(GENRE_LIEN, graphe, type_.as_ref())
     }
 
     /// (O1) Vue zero-copy sur une propriété `String` d'un nœud : le `&str`
@@ -1322,22 +1373,15 @@ impl Session {
                 }
 
                 // Bind to graph type if specified
-                if let Some(type_name) = typed
-                    && let Err(e) = self
-                        .catalog
-                        .bind_graph_type(&storage_key, type_name.clone())
-                {
-                    return Err(Error::Query(QueryError::new(
-                        QueryErrorKind::Semantic,
-                        e.to_string(),
-                    )));
+                if let Some(type_name) = typed {
+                    self.lier_au_type(&storage_key, Some(type_name))?;
                 }
 
                 // LIKE: copy graph type binding from source
                 if let Some(ref src) = like_graph {
                     let src_key = self.effective_graph_key(src);
                     if let Some(src_type) = self.catalog.get_graph_type_binding(&src_key) {
-                        let _ = self.catalog.bind_graph_type(&storage_key, src_type);
+                        self.lier_au_type(&storage_key, Some(src_type))?;
                     }
                 }
 
@@ -1353,6 +1397,7 @@ impl Session {
                     )));
                 }
                 if dropped {
+                    self.lier_au_type(&storage_key, None)?;
                     #[cfg(feature = "wal")]
                     self.log_schema_wal(
                         &obrain_adapters::storage::wal::WalRecord::DropNamedGraph {
@@ -1556,14 +1601,7 @@ impl Session {
         let _ddl = self.catalog.ddl_guard();
         // Ni ici, ni dans un autre processus : celui-ci part de ce qu'ils ont laissé.
         let mut changement = None;
-        if ecrit && let Some(sub) = self.substrate_store() {
-            let mut change = sub.changer_le_schema();
-            if sub
-                .generation_du_schema()
-                .is_some_and(|g| g != self.catalog.generation_lue())
-            {
-                self.catalog.reprendre(sub, false);
-            }
+        if ecrit && let Some(mut change) = self.entrer_dans_le_schema() {
             // Un index ne change rien à ce qu'une transaction a le droit d'écrire.
             if !matches!(
                 cmd,
@@ -1698,7 +1736,6 @@ impl Session {
                     source_node_types: stmt.source_node_types.clone(),
                     target_node_types: stmt.target_node_types.clone(),
                 };
-                let definition_json = serde_json::to_string(&def).ok();
                 let result = if stmt.or_replace {
                     let _ = self.catalog.drop_edge_type_def(&stmt.name);
                     self.catalog.register_edge_type_def(def)
@@ -1715,15 +1752,7 @@ impl Session {
                                 constraints: Vec::new(),
                             }
                         );
-                        if let (Some(sub), Some(json)) = (self.substrate_store(), &definition_json)
-                            && let Err(e) = sub.declarer_type("edge", &stmt.name, json)
-                        {
-                            tracing::error!(
-                                erreur = %e,
-                                nom = %stmt.name,
-                                "declaration de type d'arete NON persistee (substrate.typecat)"
-                            );
-                        }
+                        self.persister_type_arete(&stmt.name)?;
                         Ok(QueryResult::status(format!(
                             "Created edge type '{}'",
                             stmt.name
@@ -1761,14 +1790,7 @@ impl Session {
                         wal_log!(self, WalRecord::DropNodeType { name: name.clone() });
                         // Miroir du CREATE : le type retiré ne doit pas revenir
                         // au prochain redémarrage par le catalogue durable.
-                        if let Some(sub) = self.substrate_store()
-                            && let Err(e) = sub.retirer_type("node", &name)
-                        {
-                            tracing::error!(
-                                erreur = %e, nom = %name,
-                                "retrait de declaration de type NON persiste (substrate.typecat)"
-                            );
-                        }
+                        self.persister(GENRE_NOEUD, &name, None::<&()>)?;
                         Ok(QueryResult::status(format!("Dropped node type '{name}'")))
                     }
                     Err(e) if if_exists => {
@@ -1785,14 +1807,7 @@ impl Session {
                 match self.catalog.drop_edge_type_def(&name) {
                     Ok(()) => {
                         wal_log!(self, WalRecord::DropEdgeType { name: name.clone() });
-                        if let Some(sub) = self.substrate_store()
-                            && let Err(e) = sub.retirer_type("edge", &name)
-                        {
-                            tracing::error!(
-                                erreur = %e, nom = %name,
-                                "retrait de declaration de type NON persiste (substrate.typecat)"
-                            );
-                        }
+                        self.persister(GENRE_ARETE, &name, None::<&()>)?;
                         Ok(QueryResult::status(format!("Dropped edge type '{name}'")))
                     }
                     Err(e) if if_exists => {
@@ -2186,6 +2201,7 @@ impl Session {
                             };
                             // Register or replace so inline defs override existing
                             self.catalog.register_or_replace_node_type(def);
+                            self.persister_type_noeud(name)?;
                             #[cfg(feature = "wal")]
                             {
                                 let props_for_wal: Vec<(String, String, bool)> = properties
@@ -2225,6 +2241,7 @@ impl Session {
                                 target_node_types: target_node_types.clone(),
                             };
                             self.catalog.register_or_replace_edge_type_def(def);
+                            self.persister_type_arete(name)?;
                             #[cfg(feature = "wal")]
                             {
                                 let props_for_wal: Vec<(String, String, bool)> = properties
@@ -2268,6 +2285,7 @@ impl Session {
                                 open,
                             }
                         );
+                        self.persister_type_graphe(&stmt.name)?;
                         Ok(QueryResult::status(format!(
                             "Created graph type '{}'",
                             stmt.name
@@ -2287,6 +2305,7 @@ impl Session {
                 match self.catalog.drop_graph_type(&name) {
                     Ok(()) => {
                         wal_log!(self, WalRecord::DropGraphType { name: name.clone() });
+                        self.persister_type_graphe(&name)?;
                         Ok(QueryResult::status(format!("Dropped graph type '{name}'")))
                     }
                     Err(e) if if_exists => {
@@ -2305,6 +2324,7 @@ impl Session {
             } => match self.catalog.register_schema_namespace(name.clone()) {
                 Ok(()) => {
                     wal_log!(self, WalRecord::CreateSchema { name: name.clone() });
+                    self.persister(GENRE_SCHEMA, &name, Some(&()))?;
                     Ok(QueryResult::status(format!("Created schema '{name}'")))
                 }
                 Err(e) if if_not_exists => {
@@ -2335,6 +2355,7 @@ impl Session {
                 match self.catalog.drop_schema_namespace(&name) {
                     Ok(()) => {
                         wal_log!(self, WalRecord::DropSchema { name: name.clone() });
+                        self.persister(GENRE_SCHEMA, &name, None::<&()>)?;
                         // If this session was using the dropped schema, reset it
                         let mut current = self.current_schema.lock();
                         if current
@@ -2525,6 +2546,7 @@ impl Session {
                         alterations: wal_alts,
                     }
                 );
+                self.persister_type_graphe(&stmt.name)?;
                 Ok(QueryResult::status(format!(
                     "Altered graph type '{}'",
                     stmt.name
