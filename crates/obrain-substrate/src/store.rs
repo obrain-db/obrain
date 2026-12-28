@@ -24086,7 +24086,7 @@ impl SubstrateStore {
         }
         match self.writer.read_edge(id.0) {
             Ok(Some(rec)) => {
-                if rec.flags & edge_flags::TOMBSTONED != 0 {
+                if !rec.est_vivante() {
                     return false;
                 }
                 // (jalon 3, cascade A1) SOUS PRINCIPAL SEULEMENT : une
@@ -26796,7 +26796,7 @@ impl GraphStore for SubstrateStore {
             return None;
         }
         let rec = self.writer.read_edge(id.0).ok().flatten()?;
-        if rec.is_tombstoned() {
+        if !rec.est_vivante() {
             return None;
         }
         // (jalon 3, cascade A1) Sous principal, le seek unitaire d'une
@@ -28490,7 +28490,7 @@ impl GraphStore for SubstrateStore {
             return None;
         }
         let rec = self.writer.read_edge(id.0).ok().flatten()?;
-        if rec.is_tombstoned() {
+        if !rec.est_vivante() {
             return None;
         }
         Some(self.resolve_edge_type_by_id(rec.edge_type))
@@ -34012,6 +34012,34 @@ mod tests {
         assert!(s.is_live_edge_on_disk(e));
         assert!(!s.is_live_edge_on_disk(EdgeId(0)));
         assert!(!s.is_live_edge_on_disk(EdgeId(1_000_000)));
+    }
+
+    /// Un écrivain partagé réserve ses emplacements par lots : ceux qu'il n'a pas écrits ne
+    /// sont pas des relations, et les supprimer ne change aucun compte.
+    #[cfg(unix)]
+    #[test]
+    fn un_emplacement_reserve_n_est_pas_une_relation() {
+        let td = tempfile::tempdir().unwrap();
+        SubstrateStore::create(td.path()).unwrap().flush().unwrap();
+        let s = SubstrateStore::open_shared_write(td.path()).unwrap();
+        let (a, b) = (s.create_node(&["N"]), s.create_node(&["N"]));
+        let e = s.create_edge(a, b, "R");
+        s.flush().unwrap();
+        drop(s);
+        let s = SubstrateStore::open(td.path()).unwrap();
+        let vides: Vec<EdgeId> = (e.0 + 1..s.next_edge_id.load(Ordering::Acquire))
+            .map(EdgeId)
+            .collect();
+        assert!(
+            !vides.is_empty(),
+            "le lot n'a rien laissé : test sans objet"
+        );
+        for vide in vides {
+            assert!(s.get_edge(vide).is_none() && s.edge_type(vide).is_none());
+            assert!(!s.is_live_edge_on_disk(vide) && !s.delete_edge(vide));
+        }
+        assert!(s.get_edge(e).is_some());
+        assert_eq!(s.edge_count(), 1);
     }
 
     /// (MP-3c) En mémoire (`borne_allocation == None`, donc aucun pair
