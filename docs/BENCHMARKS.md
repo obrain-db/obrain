@@ -921,7 +921,7 @@ Mêmes conditions (base disque, µs par instruction), branche contenant la réso
 | sans contrainte | 227 | 460 | 878 |
 | `UNIQUE (a)` | 217 | 426 | 903 |
 
-  Le verrou d'unicité (un mutex du processus, `GraphStoreMut::merge_guard`) ne se voit pas : le débit suit celui du fsync et croît avec le nombre de fils, avec ou sans contrainte (à 8 fils, 903 contre 878 : dans le bruit). Il n'est pas tenu pendant le fsync du commit.
+  Le verrou d'unicité (un mutex du processus) ne se voit pas : le débit suit celui du fsync et croît avec le nombre de fils, avec ou sans contrainte (à 8 fils, 903 contre 878 : dans le bruit). Il n'est pas tenu pendant le fsync du commit.
 
 ### VP-Tree `range_search` vs balayage, 2D géo — machine `dgx` (aarch64 GB10, 20 cœurs), 2026-11-21 13:26–13:44, base `52f093c9` + test/fix/bench
 

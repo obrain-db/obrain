@@ -31,16 +31,6 @@ mod index_gardes;
 /// Persistance navigateur (wasm32 seulement) : `open_browser` et `persist`.
 #[cfg(target_arch = "wasm32")]
 mod navigateur;
-/// (2026-09-07) Catalogue DURABLE des procedures stockees. Le catalogue GQL
-/// (`CREATE PROCEDURE`) vit en RAM par processus — la persistance substrate
-/// (`substrate.proccat`, meme pattern que les index) le rend rejouable a
-/// l'ouverture : declaration au CREATE/DROP, hydratation au boot.
-mod procedure_catalog;
-/// (2026-09-17) CATALOGUE DE TYPES — meme constat que les procedures, memes
-/// remedes : `CREATE NODE|EDGE TYPE` vivait en RAM par processus, donc
-/// disparaissait au redemarrage (quatre tests de `wal_recovery` le disaient).
-/// Declaration au CREATE/DROP, hydratation au boot depuis `substrate.typecat`.
-mod schema_catalog;
 /// (2026-09-17) L'INDEX TEXTE SURVIT AU PROCESSUS : les publications sont
 /// persistees (`substrate.textidx.<label>.<propriete>`) avec une EMPREINTE du
 /// store, et relues a la premiere recherche, completees de ce qui a change depuis.
@@ -1163,11 +1153,8 @@ impl ObrainDB {
         let mut db = Self::with_store(erased, config)?;
         db.substrate_store = Some(Arc::clone(&typed));
         // ── LE MODE LECTURE SEULE EST POSÉ AVANT TOUTE HYDRATATION ──
-        // `hydrater_types` (plus bas) RÉPARE `substrate.typecat` quand il y
-        // trouve des contraintes dupliquées ou sans nom — sauf en lecture
-        // seule, où il ne touche pas au disque. Il lit ce drapeau : posé
-        // seulement par l'appelant, après le retour, un lecteur sous verrou
-        // partagé réécrivait le fichier et pouvait écraser le DDL d'un
+        // Posé seulement par l'appelant, après le retour, un lecteur sous verrou
+        // partagé réparait `substrate.typecat` et pouvait écraser le DDL d'un
         // écrivain d'un autre processus.
         db.read_only = read_only;
 
@@ -1331,19 +1318,12 @@ impl ObrainDB {
             *db.cognitive_runtime.lock() = runtime;
         }
 
-        // (2026-09-07) CATALOGUE DE PROCEDURES — hydratation au boot.
-        // `substrate_store` est pose ci-dessus ; le catalogue RAM du moteur
-        // (`db.catalog`, partage avec les sessions via `SessionConfig`) est
-        // repeuple depuis `substrate.proccat`. Sans cela, un process neuf ne
-        // connaît aucune procedure creee par un process precedent (le WAL
-        // moteur CreateProcedure n'est jamais rejoue — meme constat que les
-        // index le 2026-08-14).
-        db.hydrater_procedures();
-        // (2026-09-17) CATALOGUE DE TYPES — hydratation au boot, dans le meme
-        // mouvement. `CREATE NODE TYPE` ecrivait un WalRecord que PERSONNE ne
-        // rejoue : le type vecu disparaissait a la fermeture. Le fichier
-        // `substrate.typecat` porte l'intention, le catalogue RAM s'y plie.
-        db.hydrater_types();
+        // Types, contraintes et procédures : le catalogue vit en mémoire, partagé avec les
+        // sessions, et se reprend du disque. En lecture seule, rien ne s'y répare.
+        {
+            let _ddl = db.catalog.ddl_guard();
+            db.catalog.reprendre(&typed, !read_only);
+        }
         // Les index texte déclarés suivent les écritures dès maintenant. Leur contenu se lit à
         // la première recherche.
         #[cfg(feature = "text-index")]

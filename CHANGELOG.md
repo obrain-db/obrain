@@ -6,6 +6,42 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Plusieurs processus qui écrivent la même base tiennent les mêmes promesses qu'un seul (#735)
+
+Quatre processus écrivent au hasard, l'un meurt en plein trafic, un autre le remplace, le WAL est
+vidé sans cesse. Chaque défaut ci-dessous y a été trouvé, mesuré, puis corrigé.
+
+- **Corrigé** : `UNIQUE`, `NODE KEY` et `MERGE` ne valaient qu'à l'intérieur d'un processus. Avec
+  quatre écrivains, 300 clés uniques donnaient 352 à 377 nœuds, et 200 `MERGE`, 206 à 355.
+- **Corrigé** : une contrainte, un type ou une procédure déclarés par un processus restaient
+  inconnus des autres jusqu'à leur réouverture. Une contrainte créée pendant que d'autres écrivent
+  tient si elle est acceptée.
+- **Corrigé** : un `kill -9` en plein trafic pouvait laisser aux autres processus des vues
+  différentes de la même base, et des mises à jour validées perdues : le WAL se ré-ancrait sous les
+  écrivains vivants. Écrire au WAL se fait maintenant chacun son tour. Un processus dont le fil
+  principal est fini, mais où un autre écrit encore, n'est plus pris pour mort.
+- **Corrigé** : deux relations créées en même temps depuis le même nœud, par deux processus : l'une
+  devenait introuvable. Une relation créée pendant que son nœud est supprimé lui survivait.
+- **Corrigé** : après un checkpoint fait par un autre processus, `DETACH DELETE` oubliait des
+  relations, et un compte de relations restait faux. Le checkpoint pouvait aussi vider le WAL avant
+  que ce qu'un autre venait de valider soit sur le disque.
+- **Corrigé** : la position où le rejeu commence pouvait dater d'un WAL vidé depuis. La
+  réouverture le croyait abîmé, en coupait la fin, et défaisait une transaction validée.
+- **Corrigé** : tant que plusieurs processus écrivaient sans relâche, aucun checkpoint n'aboutissait
+  et le WAL grossissait sans fin.
+- **Corrigé** : `ALTER NODE TYPE` et `ALTER EDGE TYPE` se perdaient à la réouverture, même avec un
+  seul processus.
+- **Corrigé** : un lecteur paniquait à la première zone à rejouer quand elle dépasse la mémoire de
+  la machine (Linux).
+- **Modifié** : valider une transaction commencée avant une nouvelle contrainte rend un conflit.
+  `CREATE CONSTRAINT` attend jusqu'à une seconde les transactions qui ont écrit, puis rend un
+  conflit.
+- **Modifié** : `open_shared_write` est refusé hors d'Unix, faute de pouvoir prouver la mort d'un
+  processus.
+- **Retiré** : `WalWriter::{publications_devancees, attentes_sur_pair_vivant,
+  reprises_de_reservation, fin_de_chaine_connue, forcer_delai_tete_bloquee}` et
+  `DELAI_TETE_BLOQUEE`, qui décrivaient la chaîne de réservations.
+
 ### Un index gardé sur disque se complète au lieu de se rebâtir (#731)
 
 - **Performance** : une seule écriture, même sans rapport, faisait jeter l'index texte, et

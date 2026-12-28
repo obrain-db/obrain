@@ -11,76 +11,61 @@
 //! soit Δ = 2 × 802 ns, exactement les deux `statx`. `VerrouExact` en payait cinq
 //! (les deux mêmes plus deux `flock` par record + un aller-retour).
 //!
-//! ## Le choix : un registre partagé, et une RÉSERVATION qui remplace la mesure
+//! ## Le choix : un registre partagé, et un TOUR à prendre
 //!
-//! Un `AtomicU64` dans une page `MAP_SHARED` est lisible et modifiable par tous
-//! les processus du store sans aucun appel système (~20 ns non-contendu, 40 ns au
-//! p50 CONTENDU, mesurés). Il porte donc ce que le `statx` allait chercher :
-//! **où écrire**. La position cesse d'être une MESURE (un `statx` par record) pour
-//! devenir une RÉSERVATION (un `compare_exchange` par record).
-//!
-//! Les QUATRE mots, et ce que chacun garantit :
+//! Un `AtomicU64` dans une page `MAP_SHARED` est lisible et modifiable par tous les
+//! processus du store sans appel système. Il porte ce que le `statx` allait chercher :
+//! **où écrire**.
 //!
 //! | mot              | qui l'écrit                                   | ce qu'il dit |
 //! |------------------|-----------------------------------------------|--------------|
-//! | `tete_reservee`  | tout append (un CAS)                           | fin de la chaîne des RÉSERVATIONS (qui a le droit d'écrire où) |
-//! | `fin_publiee`    | tout append, APRÈS un `write` complet          | fin de ce qui EXISTE dans le fichier |
-//! | `generation`     | le checkpoint ÉLU (une fois par troncature)    | « le fichier a été tronqué, l'ancre a changé » |
-//! | `ancre_partagee` | le checkpoint ÉLU, et tout pair qui en sait plus | base des LSN (`lsn = ancre + position`) |
+//! | `tour`           | tout append et toute troncature               | qui a le droit de toucher au fichier |
+//! | `tete_reservee`  | celui qui a le tour, AVANT son `write`        | jusqu'où il va écrire |
+//! | `fin_publiee`    | celui qui a le tour, APRÈS un `write` complet | fin de ce qui EXISTE dans le fichier |
+//! | `generation`     | la troncature                                 | « le fichier a été tronqué, l'ancre a changé » |
+//! | `ancre_partagee` | la troncature, et tout pair qui en sait plus  | base des LSN (`lsn = ancre + position`) |
 //!
-//! ── POURQUOI DEUX MOTS DE CHAÎNE, ET PAS UN SEUL (défaut MESURÉ) ────────────
-//! Un seul mot ne peut pas dire à la fois « cette plage est à moi » et « cette
-//! plage est écrite ». Conséquence, mesurée sur `mw_interprocess_append::t2`
-//! (6 processus × 1 500 records) avec un mot unique : **24,55 % des frames
-//! portaient un LSN différent de leur position**, et 595 LSN étaient réémis. La
-//! raison est structurelle : `O_APPEND` place chaque `write` à la fin RÉELLE du
-//! fichier, donc pour que `lsn = ancre + position` soit VRAI il faut écrire quand
-//! la fin réelle vaut DÉJÀ sa position de départ — c'est-à-dire attendre que le
-//! prédécesseur ait PUBLIÉ. Avec un mot unique, cette attente ne peut se faire
-//! qu'en lisant la taille du fichier (`statx`, un appel système par record) :
-//! exactement le coût que la pièce 7 supprime.
+//! `O_APPEND` place chaque `write` à la fin RÉELLE du fichier : pour que
+//! `lsn = ancre + position` soit vrai, il faut être seul entre la lecture de la fin et
+//! sa publication. Le tour le garantit, pour deux opérations atomiques et aucun appel
+//! système (`verrou_partage`).
 //!
-//! Avec `tete_reservee` ET `fin_publiee`, l'attente est un SPIN SUR UN ATOMIQUE
-//! partagé — **zéro appel système** — et l'ordre physique devient égal à l'ordre
-//! des LSN **par construction** : on n'écrit que lorsque tout ce qui est
-//! au-dessous a été publié. Le `statx` ne reste que sur les chemins d'ANOMALIE
-//! (troncature annoncée par la génération, prédécesseur mort), soit une fois par
-//! checkpoint ou par crash — jamais une fois par record.
+//! ## Pourquoi un tour, et plus une chaîne de réservations
 //!
-//! ## La CHAÎNE, et pourquoi ce n'est pas un compteur nu
+//! Jusqu'au 28/12/2026, chacun réservait sa plage par un `compare_exchange` sur
+//! `tete_reservee`, puis attendait que `fin_publiee` l'atteigne. L'attente rendait déjà
+//! les écritures successives : la chaîne n'apportait aucun parallélisme. Et elle ne se
+//! réparait pas : quand un écrivain mourait entre sa réservation et son `write`, celui
+//! qui s'en apercevait ramenait les deux têtes à la taille du fichier SOUS les
+//! réservations des autres, vivants. Deux écrivains obtenaient la même plage, l'un des
+//! deux publiait, et `fin_publiee` tombait au milieu d'une trame. Les pairs qui suivent
+//! le WAL perdaient la suite, commits compris (mesuré : avec des `kill -9` en plein
+//! trafic, 5 tirages sur 100 laissaient des processus qui ne lisaient plus les mêmes
+//! valeurs).
 //!
-//! Une réservation est un `compare_exchange` sur `tete_reservee`, de la valeur
-//! OBSERVÉE vers `observée + len` : deux écrivains ne peuvent donc pas obtenir la
-//! même plage, et l'offset rendu est EXACT sans qu'aucun appel système n'ait été
-//! fait. Deux propriétés que le compteur nu n'a pas :
+//! Avec un tour, personne d'autre n'a rien réservé : celui qui reprend le tour d'un mort
+//! est seul, et finit ou défait ce que le mort avait commencé.
 //!
-//! * **une réservation ne saute jamais un trou** : la valeur attendue du CAS est la
-//!   valeur LUE, donc si un pair a ré-ancré la tête entre notre lecture et notre
-//!   CAS, celui-ci ÉCHOUE au lieu d'écraser sa décision. C'est le CAS qui rend la
-//!   récupération d'un pair DÉTECTABLE au lieu d'être silencieuse.
-//! * **un écrivain tué entre son CAS et son `write` laisse sa plage réservée dans
-//!   la tête** : les suivants la voient, l'attendent (délai de récupération borné),
-//!   puis la récupèrent par le CHEMIN FROID (voir plus bas) — jamais en l'ignorant.
+//! ## La porte
 //!
-//! ## Ce que la chaîne ne garantit pas TOUTE SEULE, et le mot qui le ferme
+//! Une troncature emporte les déclarations du segment : elle est refusée tant qu'une
+//! transaction est ouverte. Quand plusieurs processus écrivent sans relâche, il y en a
+//! toujours une, et le WAL grossirait sans fin. Celui qui veut tronquer ferme donc la
+//! porte : les transactions ouvertes finissent, les suivantes attendent, un temps borné,
+//! avant leur première écriture. Ce n'est qu'une demande : seules les déclarations du
+//! WAL, relues à notre tour, disent si l'on peut tronquer.
 //!
-//! `O_APPEND` place chaque `write` à la fin RÉELLE du fichier, pas à la position
-//! réservée : la position physique n'est celle de la réservation que si tous les
-//! écrivains écrivent DANS L'ORDRE des réservations. C'est exactement ce que
-//! `fin_publiee` permet d'obtenir sans aucun appel système : l'écrivain SPINNE sur
-//! ce mot jusqu'à ce qu'il vaille son début de plage — c'est-à-dire jusqu'à ce que
-//! tout ce qui est au-dessous ait été ÉCRIT — et n'écrit qu'alors. L'ordre physique
-//! est donc égal à l'ordre des LSN **par construction**, et non par espérance.
+//! ## Ce que laisse un mort
 //!
-//! ## Ce que ce fichier NE contient pas
+//! `tete_reservee != fin_publiee`, ou un tour à son nom. Le suivant mesure le fichier :
+//! les trames entières sont publiées, une trame coupée (un `write` interrompu entre deux
+//! pages) est retirée, une troncature commencée est annoncée. Voir
+//! `WalWriter::remettre_d_aplomb`.
 //!
-//! Aucun verrou chaud : le seul `flock` du module est pris UNE fois, à la CRÉATION
-//! du fichier (chemin froid, une fois par vie de base), pour que deux processus qui
-//! créent le registre en même temps ne s'écrasent pas l'un l'autre. Le chemin chaud
-//! (écrivain seul) est exactement : deux lectures d'atomes (la chaîne est-elle
-//! quiescente et connue ?), un CAS, un `write`, une publication. Le chemin
-//! concurrent ajoute un spin sur `fin_publiee` — de la mémoire partagée, toujours
-//! zéro appel système.
+//! ## Le `flock`
+//!
+//! Il n'est pris qu'à la CRÉATION du fichier, pour que deux processus qui créent le
+//! registre en même temps ne s'écrasent pas l'un l'autre.
 
 #![allow(unsafe_code)]
 
@@ -90,7 +75,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use memmap2::{MmapMut, MmapOptions};
 
+use crate::borne_allocation::{jeton_du_processus, processus_mort};
 use crate::error::SubstrateResult;
+use crate::verrou_partage::{self, Prise};
 use crate::wal_presence::{EtatProcessus, etat_processus};
 
 /// Suffixe du registre, ajouté au chemin du WAL : `substrate.wal` →
@@ -133,6 +120,14 @@ pub(crate) const OFF_FIN_PUBLIEE: usize = 128;
 pub(crate) const OFF_GENERATION: usize = 192;
 /// Base des LSN du segment courant. Ligne de cache 4.
 const OFF_ANCRE: usize = 256;
+/// Où finissait le segment que la dernière troncature a vidé, et la génération qu'elle a
+/// ouverte. Voir [`RegistreAppend::ouvrir_une_generation`].
+pub(crate) const OFF_SEGMENT_VIDE: usize = 320;
+/// Le tour d'écrire (`crate::verrou_partage`). Sur sa propre ligne de cache.
+const OFF_TOUR: usize = 384;
+/// Celui qui va tronquer demande qu'aucune transaction ne commence. Voir
+/// [`RegistreAppend::fermer_la_porte`].
+const OFF_PORTE: usize = 448;
 
 // ── LES EMPLACEMENTS DE PRÉSENCE (preuve de vie, V1-T2B) ────────────────────
 //
@@ -146,8 +141,7 @@ const OFF_ANCRE: usize = 256;
 // Chaque emplacement (32 octets, 64 emplacements) porte :
 //   · pid du détenteur (0 = libre) ;
 //   · heure de démarrage du détenteur (voir `wal_presence`) ;
-//   · début de la plage réservée EN COURS, plus un (0 = aucune) : la plage
-//     annoncée AVANT le CAS, effacée à la publication ou à toute sortie ;
+//   · un mot qui n'est plus lu (le début de la plage réservée, du temps de la chaîne) ;
 //   · 1 quand le détenteur a fini de rejouer le WAL (0 : pas encore, ou binaire
 //     antérieur). Voir `un_autre_a_rejoue`.
 pub(crate) const OFF_EMPLACEMENTS: usize = 512;
@@ -157,7 +151,6 @@ pub const NB_EMPLACEMENTS: usize = 64;
 pub(crate) const TAILLE_EMPLACEMENT: usize = 32;
 pub(crate) const EMP_PID: usize = 0;
 pub(crate) const EMP_DEMARRAGE: usize = 8;
-const EMP_DEBUT_PLUS_UN: usize = 16;
 const EMP_REJOUE: usize = 24;
 
 /// Chemin du registre d'append d'un WAL.
@@ -184,6 +177,11 @@ fn mot(map: &MmapMut, offset: usize) -> &AtomicU64 {
     unsafe { &*(map.as_ptr().add(offset) as *const AtomicU64) }
 }
 
+/// Le mot de [`OFF_SEGMENT_VIDE`] : seize bits de la génération, la fin, et jamais zéro.
+pub(crate) fn segment_vide(generation: u64, fin: u64) -> u64 {
+    (generation << 48) | ((fin + 1) & ((1 << 48) - 1))
+}
+
 /// ── LE REGISTRE D'APPEND D'UN WAL ──────────────────────────────────────────
 #[derive(Debug)]
 pub struct RegistreAppend {
@@ -193,6 +191,30 @@ pub struct RegistreAppend {
     /// pas un mapping sur Linux, mais le garder rend la structure lisible — et
     /// c'est ce descripteur qui porte le `flock` de création).
     _fichier: File,
+}
+
+/// Le tour d'écrire. Rendu en tombant, y compris sur panique ; un `SIGKILL` le laisse au
+/// nom du mort, à qui il est repris.
+pub(crate) struct Tour<'a> {
+    mot: &'a AtomicU64,
+    pub(crate) prise: Prise,
+}
+
+/// La porte fermée. Rouverte en tombant.
+pub(crate) struct Porte<'a> {
+    mot: &'a AtomicU64,
+}
+
+impl Drop for Porte<'_> {
+    fn drop(&mut self) {
+        verrou_partage::rendre(self.mot);
+    }
+}
+
+impl Drop for Tour<'_> {
+    fn drop(&mut self) {
+        verrou_partage::rendre(self.mot);
+    }
 }
 
 impl RegistreAppend {
@@ -233,9 +255,8 @@ impl RegistreAppend {
     /// PÉRIMÉ (le WAL a été écrit HORS chaîne : mono-écrivain prouvé, fichier
     /// restauré) — est exactement « quiescent et en retard », et il est toujours
     /// recalé. Le cas « écrivain mort entre son `write` et sa publication » n'est
-    /// plus recalé ICI (sa plage est en vol : `tete > fin`) : il l'est par le
-    /// chemin froid du premier append, qui PROUVE la mort avant de ré-ancrer — au
-    /// prix du délai de récupération, une fois par crash, jamais par record.
+    /// pas recalé ICI (sa plage est en vol : `tete > fin`) : il l'est par le prochain
+    /// qui prend le tour.
     ///
     /// La mesure `fin_initiale` doit être prise AVANT la lecture des têtes (c'est
     /// le cas : l'appelant mesure puis appelle) : la chaîne n'avance jamais à
@@ -251,10 +272,7 @@ impl RegistreAppend {
         // ── RECALAGE : SEULEMENT SI LA CHAÎNE EST QUIESCENTE ET EN RETARD ───
         // (voir la doc de la fonction). L'ordre des deux CAS suit l'invariant
         // `tete_reservee >= fin_publiee` lu par les pairs : la fin d'abord, puis
-        // la tête. Dans la fenêtre entre les deux, un pair qui réserverait depuis
-        // l'ancienne tête verrait `fin_publiee > debut` et passerait par la
-        // récupération (une mesure, pas un délai) ; son CAS aurait de toute façon
-        // fait échouer le nôtre sur la tête.
+        // la tête.
         let tete = reg.mot(OFF_TETE_RESERVEE).load(Ordering::Acquire);
         let fin = reg.mot(OFF_FIN_PUBLIEE).load(Ordering::Acquire);
         if tete == fin && fin < fin_initiale {
@@ -337,35 +355,27 @@ impl RegistreAppend {
         &self.chemin
     }
 
-    /// Fin de la chaîne des RÉSERVATIONS : c'est le mot du `compare_exchange`
-    /// qui attribue une plage à un écrivain (offset du prochain octet réservable).
+    /// Jusqu'où va écrire celui qui a le tour. Égale à [`Self::fin_publiee`] quand
+    /// personne n'écrit.
     #[must_use]
     pub fn tete_reservee(&self) -> &AtomicU64 {
         self.mot(OFF_TETE_RESERVEE)
     }
 
     /// Fin de ce qui EXISTE dans le fichier : publiée par chaque écrivain APRÈS
-    /// un `write` complet, et jamais en arrière (`fetch_max`). C'est ce mot qui
-    /// permet à un écrivain d'attendre son prédécesseur **sans aucun appel
-    /// système** — et donc à `lsn = ancre + position` d'être vrai par
-    /// construction.
+    /// un `write` complet. C'est ce mot que suivent les pairs et les lecteurs.
     #[must_use]
     pub fn fin_publiee(&self) -> &AtomicU64 {
         self.mot(OFF_FIN_PUBLIEE)
     }
 
-    /// Publie une fin ÉCRITE. `fetch_max` et non `store` : l'ordre des
-    /// publications suit l'ordre des réservations (chacun n'écrit qu'après son
-    /// prédécesseur), donc la valeur ne recule jamais — et si une anomalie
-    /// tentait de la faire reculer, `fetch_max` la refuse au lieu de rendre une
-    /// plage déjà écrite « à écrire » à quelqu'un d'autre.
+    /// Publie une fin ÉCRITE, qui ne recule jamais.
     pub fn publier_la_fin(&self, fin: u64) {
         self.fin_publiee().fetch_max(fin, Ordering::Release);
     }
 
-    /// Génération du registre : incrémentée par le checkpoint ÉLU au moment où il
-    /// publie l'ancre et tronque. Un pair qui la voit changer SAIT que le fichier
-    /// a été tronqué, et n'a donc pas à attendre pour se ré-ancrer.
+    /// Génération du registre : incrémentée par qui tronque. Un pair qui la voit changer
+    /// relit l'ancre, et le WAL depuis son début.
     #[must_use]
     pub fn generation(&self) -> &AtomicU64 {
         self.mot(OFF_GENERATION)
@@ -384,11 +394,8 @@ impl RegistreAppend {
     /// Prend un emplacement pour cet écrivain et y écrit son identité. Rend son
     /// indice, ou `None` si la table est pleine de détenteurs VIVANTS.
     ///
-    /// Un emplacement dont le détenteur est MORT est repris : son éventuelle plage
-    /// annoncée ne peut plus être publiée par personne, elle est donc effacée.
-    /// L'ordre compte : la prise (CAS) précède l'effacement, car un autre écrivain
-    /// peut avoir pris l'emplacement entre-temps, et son annonce ne doit pas être
-    /// effacée par nous.
+    /// Un emplacement dont le détenteur est MORT est repris. La prise (CAS) précède
+    /// l'effacement : un autre écrivain peut avoir pris l'emplacement entre-temps.
     pub(crate) fn reclamer_emplacement(&self, pid: u64, demarrage: u64) -> Option<usize> {
         for i in 0..NB_EMPLACEMENTS {
             let proprietaire = self.mot_emplacement(i, EMP_PID);
@@ -407,8 +414,6 @@ impl RegistreAppend {
             {
                 self.mot_emplacement(i, EMP_REJOUE)
                     .store(0, Ordering::Release);
-                self.mot_emplacement(i, EMP_DEBUT_PLUS_UN)
-                    .store(0, Ordering::Release);
                 self.mot_emplacement(i, EMP_DEMARRAGE)
                     .store(demarrage, Ordering::Release);
                 return Some(i);
@@ -417,12 +422,9 @@ impl RegistreAppend {
         None
     }
 
-    /// Libère l'emplacement `i` : l'annonce d'abord, le pid ensuite, pour qu'un
-    /// lecteur ne voie jamais un détenteur sans plage (et inversement).
+    /// Libère l'emplacement `i`.
     pub(crate) fn liberer_emplacement(&self, i: usize) {
         self.mot_emplacement(i, EMP_REJOUE)
-            .store(0, Ordering::Release);
-        self.mot_emplacement(i, EMP_DEBUT_PLUS_UN)
             .store(0, Ordering::Release);
         self.mot_emplacement(i, EMP_PID).store(0, Ordering::Release);
     }
@@ -446,50 +448,55 @@ impl RegistreAppend {
         })
     }
 
-    /// Annonce, avant le CAS, la plage que l'écrivain `i` s'apprête à réserver à
-    /// `debut`. Un CAS perdu laisse une annonce périmée : elle est réécrite à la
-    /// tentative suivante, et elle ne désigne jamais qu'un écrivain VIVANT (son
-    /// propre pid), jamais un pair mort.
-    pub(crate) fn annoncer_reservation(&self, i: usize, debut: u64) {
-        self.mot_emplacement(i, EMP_DEBUT_PLUS_UN)
-            .store(debut + 1, Ordering::Release);
+    /// Le WAL repart de son début. `vide` : le segment finissait là, et personne n'en perd
+    /// rien qu'il aurait lu jusqu'au bout. `None` : il a pu perdre des trames, tout est à
+    /// relire. Les têtes suivent, une fois ceci dit : à n'appeler qu'en ayant le tour.
+    pub(crate) fn ouvrir_une_generation(&self, vide: Option<u64>) -> u64 {
+        let generation = self.generation().load(Ordering::Acquire) + 1;
+        self.mot(OFF_SEGMENT_VIDE).store(
+            vide.map_or(0, |fin| segment_vide(generation, fin)),
+            Ordering::Release,
+        );
+        self.generation().store(generation, Ordering::Release);
+        generation
     }
 
-    /// Efface l'annonce de l'écrivain `i` : sa plage est publiée, ou abandonnée.
-    pub(crate) fn effacer_reservation(&self, i: usize) {
-        self.mot_emplacement(i, EMP_DEBUT_PLUS_UN)
-            .store(0, Ordering::Release);
+    /// Attend son tour. Tant que le garde vit, personne d'autre n'écrit ni ne tronque.
+    pub(crate) fn prendre_le_tour(&self) -> Tour<'_> {
+        let mot = self.mot(OFF_TOUR);
+        let prise = verrou_partage::prendre(mot);
+        Tour { mot, prise }
     }
 
-    /// ── LA QUESTION QUE LE DÉLAI NE SAVAIT PAS POSER ────────────────────────
-    ///
-    /// Un écrivain a-t-il réservé la plage qui commence à `fin_publiee` (la plage
-    /// que tout le monde attend), et est-il ENCORE VIVANT ? Si oui, il finira de
-    /// publier : on doit l'attendre, et ne pas le déclarer mort.
-    ///
-    /// Rend `false` s'il n'existe AUCUNE annonce pour cette plage (écrivain sans
-    /// emplacement, binaire antérieur, ou plateforme sans preuve) : c'est alors
-    /// le comportement d'avant, le délai, qui tranche.
-    pub(crate) fn predecesseur_vivant(&self, fin_publiee: u64) -> bool {
-        for i in 0..NB_EMPLACEMENTS {
-            let annonce = self
-                .mot_emplacement(i, EMP_DEBUT_PLUS_UN)
-                .load(Ordering::Acquire);
-            if annonce != fin_publiee + 1 {
-                continue;
-            }
-            let pid = self.mot_emplacement(i, EMP_PID).load(Ordering::Acquire);
-            if pid == 0 {
-                continue;
-            }
-            let demarrage = self
-                .mot_emplacement(i, EMP_DEMARRAGE)
-                .load(Ordering::Acquire);
-            if etat_processus(pid, demarrage) == EtatProcessus::Vivant {
-                return true;
-            }
+    /// Un seul la ferme à la fois : le checkpointeur élu. Celle d'un mort s'écrase.
+    pub(crate) fn fermer_la_porte(&self) -> Porte<'_> {
+        let mot = self.mot(OFF_PORTE);
+        mot.store(jeton_du_processus(), Ordering::Release);
+        Porte { mot }
+    }
+
+    #[inline]
+    pub(crate) fn porte_fermee(&self) -> bool {
+        self.mot(OFF_PORTE).load(Ordering::Acquire) != 0
+    }
+
+    /// Un mort ne la rouvrira pas : on le fait pour lui.
+    pub(crate) fn ouvrir_la_porte_d_un_mort(&self) {
+        let mot = self.mot(OFF_PORTE);
+        let courant = mot.load(Ordering::Acquire);
+        if courant != 0 && processus_mort(courant) {
+            let _ = mot.compare_exchange(courant, 0, Ordering::AcqRel, Ordering::Relaxed);
         }
-        false
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tour_libre(&self) -> bool {
+        self.mot(OFF_TOUR).load(Ordering::Acquire) == 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tour_au_nom_de(&self, pid: u64) {
+        self.mot(OFF_TOUR).store(pid, Ordering::Release);
     }
 
     /// Première création (fichier neuf, d'une autre magie, ou d'un autre layout).
@@ -564,66 +571,48 @@ mod tests_presence {
     }
 
     #[test]
-    fn sans_annonce_aucun_pair_vivant() {
-        let (_td, reg) = registre_neuf();
-        assert!(!reg.predecesseur_vivant(0));
-    }
-
-    #[test]
-    fn un_pair_vivant_qui_a_annonce_sa_plage_bloque_la_recuperation() {
-        let (_td, reg) = registre_neuf();
-        let (pid, demarrage) = identite_du_processus_courant();
-        let i = reg
-            .reclamer_emplacement(pid, demarrage)
-            .expect("emplacement libre");
-        reg.annoncer_reservation(i, 100);
-        assert!(reg.predecesseur_vivant(100), "pair vivant annoncé en 100");
-        assert!(!reg.predecesseur_vivant(101), "aucune annonce en 101");
-        reg.effacer_reservation(i);
-        assert!(!reg.predecesseur_vivant(100), "annonce effacée");
-    }
-
-    #[test]
-    fn un_pair_mort_qui_a_annonce_sa_plage_ne_bloque_pas() {
-        let (_td, reg) = registre_neuf();
-        // Un pid qui n'existe plus : un enfant lancé puis récolté.
-        let mut enfant = std::process::Command::new("true").spawn().unwrap();
-        let pid_mort = u64::from(enfant.id());
-        enfant.wait().unwrap();
-        let i = reg
-            .reclamer_emplacement(pid_mort, 0)
-            .expect("emplacement libre");
-        reg.annoncer_reservation(i, 200);
-        assert!(
-            !reg.predecesseur_vivant(200),
-            "pair MORT : la plage est récupérable"
-        );
-    }
-
-    #[test]
-    fn un_emplacement_libere_ne_bloque_plus() {
-        let (_td, reg) = registre_neuf();
-        let (pid, demarrage) = identite_du_processus_courant();
-        let i = reg.reclamer_emplacement(pid, demarrage).unwrap();
-        reg.annoncer_reservation(i, 300);
-        reg.liberer_emplacement(i);
-        assert!(!reg.predecesseur_vivant(300));
-    }
-
-    #[test]
     fn un_emplacement_de_pair_mort_est_repris() {
         let (_td, reg) = registre_neuf();
         let mut enfant = std::process::Command::new("true").spawn().unwrap();
         let pid_mort = u64::from(enfant.id());
         enfant.wait().unwrap();
         let i_mort = reg.reclamer_emplacement(pid_mort, 0).unwrap();
-        reg.annoncer_reservation(i_mort, 400);
         let (pid, demarrage) = identite_du_processus_courant();
         let i = reg.reclamer_emplacement(pid, demarrage).expect("repris");
         assert_eq!(i, i_mort, "le pair mort cède son emplacement");
-        assert!(
-            !reg.predecesseur_vivant(400),
-            "l'annonce du mort a été effacée à la reprise"
-        );
+    }
+
+    /// Deux écrivains du même processus ne se confondent pas : le jeton est le même, mais
+    /// un mot tenu par un vivant ne se reprend pas.
+    #[test]
+    fn le_tour_n_a_qu_un_detenteur() {
+        let (_td, reg) = registre_neuf();
+        let compte = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..2_000 {
+                        let _tour = reg.prendre_le_tour();
+                        let lu = compte.load(Ordering::Relaxed);
+                        compte.store(lu + 1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(compte.load(Ordering::Relaxed), 8_000);
+        assert!(reg.tour_libre());
+    }
+
+    #[test]
+    fn le_tour_d_un_mort_est_repris_et_le_dit() {
+        let (_td, reg) = registre_neuf();
+        let mut enfant = std::process::Command::new("true").spawn().unwrap();
+        let mort = u64::from(enfant.id());
+        enfant.wait().unwrap();
+        reg.tour_au_nom_de(mort);
+        let tour = reg.prendre_le_tour();
+        assert_eq!(tour.prise, Prise::Reprise);
+        drop(tour);
+        assert_eq!(reg.prendre_le_tour().prise, Prise::Libre);
     }
 }

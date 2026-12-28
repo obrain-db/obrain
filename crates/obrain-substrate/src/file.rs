@@ -1662,7 +1662,10 @@ impl ZonePrivee {
             .fichier(&self.chemin)?;
         // SAFETY: voir `ouvrir` ; le fichier ne raccourcit jamais sous un
         // verrou partagé, `len` y tient donc toujours.
-        unsafe { MmapOptions::new().len(len).map_copy(&*f) }
+        //
+        // Sans réserver de mémoire pour toute la zone : seules les pages écrites en
+        // prendront, et Linux refuserait une zone plus grande que la mémoire de la machine.
+        unsafe { MmapOptions::new().no_reserve_swap().len(len).map_copy(&*f) }
     }
 
     fn longueur_disque(&self) -> u64 {
@@ -2699,6 +2702,15 @@ impl SubstrateFile {
             return Err(SubstrateError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!("substrate directory does not exist: {}", path.display()),
+            )));
+        }
+        // Un verrou partagé se reprend sur PREUVE que son détenteur est mort
+        // (`wal_presence`). Sans elle, il faudrait voler un vivant ou attendre un mort.
+        if cfg!(not(unix)) {
+            return Err(SubstrateError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "shared write needs a proof that a process is dead, which this platform \
+                 does not give",
             )));
         }
         // ── BASE HÉRITÉE : REFUS AVANT TOUTE OUVERTURE ───────────────────────
@@ -5032,6 +5044,34 @@ mod tests_zone_privee {
         unsafe { zp.grandir_avec_plafond(32_768, 1 << 20) }.unwrap();
         assert_eq!(zp.len(), 32_768);
         assert_eq!(std::fs::read(&chemin).unwrap(), vec![1u8; 16_384]);
+    }
+
+    /// Une zone plus grande que la mémoire se lit, et s'écrit en privé, page par page.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn une_zone_privee_peut_depasser_la_memoire() {
+        const TAILLE: u64 = 1 << 40;
+        let td = tempfile::tempdir().unwrap();
+        let chemin = td.path().join("zone");
+        let fichier = std::fs::File::create(&chemin).unwrap();
+        // Creux : un téraoctet de trou n'occupe rien.
+        if fichier.set_len(TAILLE).is_err() {
+            eprintln!("système de fichiers sans fichier d'un téraoctet : test non joué");
+            return;
+        }
+        let mut z =
+            ZoneFile::open_privee(std::sync::Arc::new(ZonePrivee::ouvrir(&chemin).unwrap()));
+        let place = TAILLE as usize - 5000;
+        z.as_slice_mut()[place] = 7;
+        assert_eq!(z.as_slice()[place], 7);
+        drop(z);
+        let relue = ZonePrivee::ouvrir(&chemin).unwrap();
+        // SAFETY: aucune vue mutable de cette zone.
+        assert_eq!(
+            unsafe { relue.as_slice() }[place],
+            0,
+            "le fichier n'a pas bougé"
+        );
     }
 
     /// `shrink_to` est refusé nommément : rétrécir, c'est `set_len`.
