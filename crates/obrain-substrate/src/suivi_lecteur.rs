@@ -474,10 +474,13 @@ impl CurseurWal {
         self.registre.get().map(Self::fin)
     }
 
-    /// Le segment lu jusqu'au bout vient d'être tronqué.
-    pub(crate) fn segment_neuf(&self) {
-        if let Some(r) = self.registre.get() {
-            self.avancer(Self::generation(r), 0);
+    /// Ce processus vient de vider le segment, qui finissait à `fin`. Lu jusque-là, il n'y a
+    /// rien à en réapprendre ; sinon, la suite sera lue comme celle d'un segment neuf.
+    pub(crate) fn segment_vide(&self, fin: u64, generation: u64) {
+        if self.fin_vue.load(Ordering::Acquire) == fin
+            && self.generation_vue.load(Ordering::Acquire) + 1 == generation
+        {
+            self.avancer(generation, 0);
         }
     }
 

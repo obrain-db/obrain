@@ -151,9 +151,15 @@ impl SuiviPairs {
         self.curseur.fin_publiee()
     }
 
-    /// Voir [`CurseurWal::segment_neuf`].
-    pub(crate) fn segment_neuf(&self) {
-        self.curseur.segment_neuf();
+    /// Une transaction, d'ici ou d'ailleurs, est-elle annoncée et pas close ?
+    pub(crate) fn une_ouverte(&self) -> bool {
+        !self.ouvertes.lock().is_empty()
+    }
+
+    /// Notre transaction est close : sa dernière trame ne nous sera pas relue si nous
+    /// étions à jour en l'écrivant ([`CurseurWal::passer_les_notres`]).
+    pub(crate) fn close_ici(&self, tx: u64) {
+        self.ouvertes.lock().remove(&tx);
     }
 
     /// Le processus qui tenait cette transaction est-il mort ?

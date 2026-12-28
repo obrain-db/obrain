@@ -46,6 +46,15 @@
 //! Avec un tour, personne d'autre n'a rien réservé : celui qui reprend le tour d'un mort
 //! est seul, et finit ou défait ce que le mort avait commencé.
 //!
+//! ## La porte
+//!
+//! Une troncature emporte les déclarations du segment : elle est refusée tant qu'une
+//! transaction est ouverte. Quand plusieurs processus écrivent sans relâche, il y en a
+//! toujours une, et le WAL grossirait sans fin. Celui qui veut tronquer ferme donc la
+//! porte : les transactions ouvertes finissent, les suivantes attendent, un temps borné,
+//! avant leur première écriture. Ce n'est qu'une demande : seules les déclarations du
+//! WAL, relues à notre tour, disent si l'on peut tronquer.
+//!
 //! ## Ce que laisse un mort
 //!
 //! `tete_reservee != fin_publiee`, ou un tour à son nom. Le suivant mesure le fichier :
@@ -63,9 +72,12 @@
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use memmap2::{MmapMut, MmapOptions};
+use web_time::Instant;
 
+use crate::borne_allocation::{jeton_du_processus, processus_mort};
 use crate::error::SubstrateResult;
 use crate::verrou_partage::{self, Prise};
 use crate::wal_presence::{EtatProcessus, etat_processus};
@@ -112,6 +124,9 @@ pub(crate) const OFF_GENERATION: usize = 192;
 const OFF_ANCRE: usize = 256;
 /// Le tour d'écrire (`crate::verrou_partage`). Sur sa propre ligne de cache.
 const OFF_TOUR: usize = 384;
+/// Celui qui va tronquer demande qu'aucune transaction ne commence. Voir
+/// [`RegistreAppend::fermer_la_porte`].
+const OFF_PORTE: usize = 448;
 
 // ── LES EMPLACEMENTS DE PRÉSENCE (preuve de vie, V1-T2B) ────────────────────
 //
@@ -177,6 +192,17 @@ pub struct RegistreAppend {
 pub(crate) struct Tour<'a> {
     mot: &'a AtomicU64,
     pub(crate) prise: Prise,
+}
+
+/// La porte fermée. Rouverte en tombant.
+pub(crate) struct Porte<'a> {
+    mot: &'a AtomicU64,
+}
+
+impl Drop for Porte<'_> {
+    fn drop(&mut self) {
+        verrou_partage::rendre(self.mot);
+    }
 }
 
 impl Drop for Tour<'_> {
@@ -421,6 +447,35 @@ impl RegistreAppend {
         let mot = self.mot(OFF_TOUR);
         let prise = verrou_partage::prendre(mot);
         Tour { mot, prise }
+    }
+
+    /// Un seul la ferme à la fois : le checkpointeur élu. Celle d'un mort s'écrase.
+    pub(crate) fn fermer_la_porte(&self) -> Porte<'_> {
+        let mot = self.mot(OFF_PORTE);
+        mot.store(jeton_du_processus(), Ordering::Release);
+        Porte { mot }
+    }
+
+    #[inline]
+    pub(crate) fn porte_fermee(&self) -> bool {
+        self.mot(OFF_PORTE).load(Ordering::Acquire) != 0
+    }
+
+    /// Attend qu'elle s'ouvre, `au_plus`. Un mort ne la rouvrira pas : on le fait pour lui.
+    pub(crate) fn attendre_la_porte(&self, au_plus: Duration) {
+        let mot = self.mot(OFF_PORTE);
+        let debut = Instant::now();
+        loop {
+            let courant = mot.load(Ordering::Acquire);
+            if courant == 0 || debut.elapsed() >= au_plus {
+                return;
+            }
+            if processus_mort(courant) {
+                let _ = mot.compare_exchange(courant, 0, Ordering::AcqRel, Ordering::Relaxed);
+                continue;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
     }
 
     #[cfg(test)]

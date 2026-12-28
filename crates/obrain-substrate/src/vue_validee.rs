@@ -1972,6 +1972,7 @@ impl GraphStore for VueValidee {
 /// Les écritures vont au store telles quelles.
 impl GraphStoreMut for VueValidee {
     fn seul_a_verifier(&self) -> Option<Box<dyn Garde + '_>> {
+        (self.base).attendre_la_porte(self.lecteur.load(Ordering::Acquire));
         self.base.seul_a_verifier()
     }
 

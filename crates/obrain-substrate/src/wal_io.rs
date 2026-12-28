@@ -111,7 +111,7 @@ use crate::error::{SubstrateError, SubstrateResult};
 use crate::es::PoigneeSynchro;
 use crate::wal::{WAL_HEADER_SIZE, WalKind, WalPayload, WalRecord, crc_over};
 use crate::verrou_partage::Prise;
-use crate::wal_registre::{RegistreAppend, Tour};
+use crate::wal_registre::{Porte, RegistreAppend, Tour};
 use parking_lot::{Condvar, Mutex};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -2176,6 +2176,31 @@ impl WalWriter {
         Some((generation, reg.fin_publiee().load(Ordering::Acquire)))
     }
 
+    /// Où finit le journal, tous écrivains compris.
+    pub(crate) fn fin_ecrite(&self) -> u64 {
+        self.publie().map_or_else(|| self.offset(), |(_, fin)| fin)
+    }
+
+    /// Voir [`RegistreAppend::fermer_la_porte`].
+    pub(crate) fn fermer_la_porte(&self) -> Option<Porte<'_>> {
+        self.registre_existant().map(RegistreAppend::fermer_la_porte)
+    }
+
+    /// Voir [`RegistreAppend::porte_fermee`].
+    #[inline]
+    pub(crate) fn porte_fermee(&self) -> bool {
+        self.registre_existant()
+            .is_some_and(RegistreAppend::porte_fermee)
+    }
+
+    /// Voir [`RegistreAppend::attendre_la_porte`].
+    #[cold]
+    pub(crate) fn attendre_la_porte(&self, au_plus: Duration) {
+        if let Some(reg) = self.registre_existant() {
+            reg.attendre_la_porte(au_plus);
+        }
+    }
+
     /// Un autre écrivain vivant a-t-il fini son rejeu ? Voir
     /// [`RegistreAppend::un_autre_a_rejoue`].
     pub(crate) fn un_autre_a_rejoue(&self) -> bool {
@@ -3873,16 +3898,13 @@ impl WalWriter {
     /// règle que `fetch_max` sur les filigranes d'allocation : une borne ne recule
     /// pas.
     pub fn truncate(&self) -> SubstrateResult<u64> {
-        self.tronquer_depuis(0)
+        self.tronquer(None)
     }
 
-    /// [`Self::truncate`], quand on sait qu'aucune transaction déclarée avant `depuis`
-    /// (une frontière de frame) n'est ouverte.
-    ///
-    /// Une transaction qu'un pair a commencée depuis, elle, serait jetée avec le segment :
-    /// ses écritures sont dans les zones, et plus rien ne dirait qu'elles attendent. La
-    /// chaîne fermée, on regarde donc une dernière fois (obrain#648).
-    pub(crate) fn tronquer_depuis(&self, depuis: u64) -> SubstrateResult<u64> {
+    /// [`Self::truncate`], par qui a rendu durable tout ce que le journal décrit jusqu'à
+    /// `couvert`, et n'y a vu aucune transaction ouverte. S'il a grandi depuis,
+    /// `TroncatureDifferee` : ce qui a été ajouté n'est peut-être que là.
+    pub(crate) fn tronquer(&self, couvert: Option<u64>) -> SubstrateResult<u64> {
         self.refuser_si_lecture_seule("la troncature du WAL")?;
         let mut guard = self.inner.lock();
         // ── L'ANCRE COMPTE LA TAILLE RÉELLE : LE TAMPON DOIT Y ÊTRE ──────────
@@ -3894,6 +3916,13 @@ impl WalWriter {
         // troncature juste après.
         self.poser_le_tampon(&mut guard, PoseTampon::VidageSansFsync)?;
         let taille = guard.taille_reelle()?;
+        if let Some(couvert) = couvert.filter(|c| *c != taille) {
+            return Err(SubstrateError::TroncatureDifferee {
+                taille,
+                tete: couvert,
+                raison: "le journal a grandi pendant la synchronisation des zones",
+            });
+        }
         let notre = self.ancre.load(Ordering::Acquire);
         // L'ancre antérieure EXACTE : c'est elle qu'une troncature qui échoue après
         // sa propre publication doit rétablir (#499, E5).
@@ -3913,8 +3942,9 @@ impl WalWriter {
         #[cfg(feature = "points-de-crash")]
         crate::store::point_de_reprise("wal:truncate:after_closure");
         if seul.is_some()
+            && couvert.is_none()
             && let Some(DeclarationEnVol { offset, tx }) =
-                plus_ancienne_declaration_en_vol(&self.path, depuis)?
+                plus_ancienne_declaration_en_vol(&self.path, 0)?
         {
             return Err(crate::SubstrateError::CheckpointDiffere { offset, tx });
         }
@@ -3989,6 +4019,9 @@ impl WalWriter {
             reg.fin_publiee().store(0, Ordering::Release);
             reg.tete_reservee().store(0, Ordering::Release);
             self.reg_generation_vue.store(generation, Ordering::Release);
+            if let Some(curseur) = self.curseur.get() {
+                curseur.segment_vide(taille, generation);
+            }
         }
         Ok(nouvelle)
     }
