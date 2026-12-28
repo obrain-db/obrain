@@ -464,6 +464,7 @@ impl BlobColumnWriter {
         if let Some(marque) = &self.marque {
             marque.oublier();
         }
+        self.idx.oublier_les_trous();
     }
 
     fn mot_commun(&mut self) -> SubstrateResult<&AtomicU64> {
@@ -826,6 +827,11 @@ impl BlobColumnWriter {
     /// `write_slot`s can extend the column. Called from `SubstrateStore::flush`.
     pub fn sync(&mut self) -> SubstrateResult<()> {
         self.rendre_durable(false)
+    }
+
+    /// Voir [`ZoneFile::creuser`].
+    pub(crate) fn creuser(&mut self, seuil: u64) -> u64 {
+        self.idx.creuser(seuil)
     }
 
     /// Corps commun de `finalize` et de `sync`. `controler` : avec le CRC du répertoire, qui
