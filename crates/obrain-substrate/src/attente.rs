@@ -365,6 +365,31 @@ struct Entites {
 }
 
 impl Etat {
+    /// Les nœuds et les relations que `tx` a créés et n'a pas supprimés.
+    pub(crate) fn creations_de(&self, tx: u64) -> (usize, usize) {
+        fn compter<K: std::hash::Hash + Eq + Copy, E>(
+            ids: &[K],
+            touchees: &FxHashMap<K, Touchee<E>>,
+            tx: u64,
+        ) -> usize {
+            let creees: FxHashSet<K> = (ids.iter().copied())
+                .filter(|id| {
+                    (touchees.get(id)).is_some_and(|t| {
+                        t.creee_par == Some(tx) && !t.suppression.0.iter().any(|(s, _)| *s == tx)
+                    })
+                })
+                .collect();
+            creees.len()
+        }
+        let Some(entites) = self.par_tx.get(&tx) else {
+            return (0, 0);
+        };
+        (
+            compter(&entites.noeuds, &self.noeuds, tx),
+            compter(&entites.aretes, &self.aretes, tx),
+        )
+    }
+
     /// Cette transaction est-elle de ce processus ?
     pub(crate) fn d_ici(&self, tx: u64) -> bool {
         (self.par_tx.get(&tx)).is_some_and(|e| e.origine == Origine::Ici)

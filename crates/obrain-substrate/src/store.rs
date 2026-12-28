@@ -3174,19 +3174,12 @@ pub struct SubstrateStore {
     /// Enables correct routing of Cypher patterns filtered by edge type
     /// (e.g. `MATCH (f:File)-[:IMPORTS]->()`). See `typed_degree.rs`.
     typed_degrees_cell: OnceLock<Arc<crate::typed_degree::TypedDegreeRegistry>>,
-    /// (2026-09-05) Santé des colonnes de degrés typées : après la
-    /// première vérification (auto-guérison en écriture, mémorisation
-    /// des types douteux en lecture seule), contient la liste des types
-    /// dont la colonne est PÉRIMÉE (CRC valide, compteurs faux) —
-    /// ceux-là voient leur pré-filtre typed-degree désactivé (retour au
-    /// scan générique correct, jamais de 0 silencieux). `None` = pas
-    /// encore vérifié. Voir `ensure_typed_degree_health`.
-    typed_degree_suspects: Mutex<Option<Vec<u16>>>,
-    /// (2026-09-05) Fast-path de `ensure_typed_degree_health` : la
-    /// vérification n'a lieu qu'une fois par store/process — un simple
-    /// load atomique sur le chemin chaud (`create_edge`,
-    /// `out_degree_by_type` par nœud) plutôt qu'un lock par appel.
-    typed_degree_health_checked: std::sync::atomic::AtomicBool,
+    /// Les types dont la colonne de degrés a été vérifiée, et si elle est juste. Une colonne au
+    /// CRC juste peut porter des comptes périmés : elle est refaite, ou son pré-filtre est
+    /// éteint. Voir [`Self::typed_degrees_de`].
+    degres_types_verifies: DashMap<u16, bool>,
+    /// Un seul fil vérifie et refait à la fois.
+    verification_des_degres_types: Mutex<()>,
     /// (2026-09-12) Même économie pour la colonne GÉNÉRIQUE (T5, celle que lit
     /// `out_degree`) : la vérification de cohérence n'a lieu qu'une fois par
     /// store et par processus.
@@ -12293,8 +12286,8 @@ impl SubstrateStore {
             edge_type_source_label_counts: DashMap::new(),
             degrees_cell: OnceLock::new(),
             typed_degrees_cell: OnceLock::new(),
-            typed_degree_suspects: Mutex::new(None),
-            typed_degree_health_checked: std::sync::atomic::AtomicBool::new(false),
+            degres_types_verifies: DashMap::new(),
+            verification_des_degres_types: Mutex::default(),
             sante_des_degres: SanteDesDegres::default(),
             props_decode_echecs: std::sync::atomic::AtomicU64::new(0),
             read_only: std::sync::atomic::AtomicBool::new(lecture_seule),
@@ -14943,7 +14936,7 @@ impl SubstrateStore {
                     && e.fin_wal == fin_commit
                     && generation == self.generation_pour_etendues()
             });
-        self.vec_columns.sync_all()?;
+        self.vec_columns.sync_all(self.ecriture_partagee)?;
         self.blob_columns.sync_all()?;
         // T17c Step 3a — flush the v2 props zone when enabled. Pure
         // plumbing step: no writes go through it yet (3b/3c wire the
@@ -30851,10 +30844,8 @@ impl SubstrateStore {
 
     /// Les degrés `(sortant, entrant)` d'un nœud sans la colonne tous types confondus.
     fn degres_sans_la_colonne(&self, node: NodeId) -> (u32, u32) {
-        let par_type = self.typed_degrees();
-        let toutes_justes = matches!(&*self.typed_degree_suspects.lock(), Some(s) if s.is_empty());
-        if toutes_justes {
-            return par_type.total(node.0 as u32);
+        if self.typed_degrees_tous() {
+            return self.typed_degrees().total(node.0 as u32);
         }
         let marche = |sens| self.degre_filtre_par_portee(node, sens, None) as u32;
         (marche(Direction::Outgoing), marche(Direction::Incoming))
@@ -30935,20 +30926,10 @@ impl SubstrateStore {
         self.degrees().read().in_degree(node.0 as u32)
     }
 
-    /// T17h T8 + T17i T1 — per-edge-type degree registry accessor with
-    /// deferred first-init. The registry Arc is materialised once via
-    /// `OnceLock::get_or_init`, then `ensure_initialized` is driven to
-    /// completion on every call (O(1) after first) so callers always
-    /// see a fully-populated registry before they increment counters
-    /// or query degrees.
-    ///
-    /// Why hydrate here rather than in `from_substrate` : the eager
-    /// path opens every persisted sidecar (1.3-4.7 ms/type × 65 types
-    /// on PO = +85 ms DB open). Deferring pushes that cost to the
-    /// first hot-path call — amortised across the session and
-    /// invisible to read-only queries that never touch typed degrees
-    /// (e.g. a `count(n)` / `count(n:Label)` traffic pattern).
-    pub(crate) fn typed_degrees(&self) -> &Arc<crate::typed_degree::TypedDegreeRegistry> {
+    /// T17h T8 + T17i T1 — the per-edge-type degree registry, materialised on first access.
+    /// Its columns are opened and checked one type at a time: go through
+    /// [`Self::typed_degrees_de`] before reading or changing one.
+    fn typed_degrees(&self) -> &Arc<crate::typed_degree::TypedDegreeRegistry> {
         let registry = self.typed_degrees_cell.get_or_init(|| {
             Arc::new(crate::typed_degree::TypedDegreeRegistry::new(
                 Arc::clone(&self.substrate),
@@ -30969,110 +30950,89 @@ impl SubstrateStore {
                 "typed_degrees ensure_initialized failed — registry may be incomplete"
             );
         }
-        // (2026-09-05) AUTO-GUÉRISON DES COLONNES PÉRIMÉES — vérification
-        // une fois par store/process (le hot path `create_edge` l'appelle
-        // à chaque fois : O(1) après la première — un lock uncontended +
-        // un `is_some`). Détection : somme out/in des colonnes vs les
-        // compteurs vivants par type (re-comptés à l'ouverture) ; heal en
-        // écriture (zero + rescan des arêtes du type), mémorisation des
-        // types douteux en lecture seule (le pré-filtre retombe sur le
-        // scan générique — jamais de 0 silencieux).
-        self.ensure_typed_degree_health();
         registry
     }
 
-    /// (2026-09-05) Vérification de santé des colonnes de degrés typées —
-    /// UNE fois par store/process. Voir la doc de
-    /// [`Self::typed_degrees`] pour le placement.
-    fn ensure_typed_degree_health(&self) {
-        if self
-            .typed_degree_health_checked
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return;
+    /// Le registre, la colonne de ce type ouverte et vérifiée. À appeler AVANT d'écrire ou de
+    /// supprimer une relation de ce type : la vérification compte celles de la zone, et celle
+    /// qu'on écrit s'y ajouterait deux fois.
+    ///
+    /// Une colonne en dessous des relations réelles ferait sauter tous les nœuds au pré-filtre,
+    /// donc rendre zéro ligne en silence. Une colonne périmée en annonce d'autres : toutes sont
+    /// alors vérifiées, et refaites en un seul parcours des relations. En lecture seule aussi :
+    /// les colonnes y sont privées, rien ne s'écrit.
+    fn typed_degrees_de(&self, type_id: u16) -> &Arc<crate::typed_degree::TypedDegreeRegistry> {
+        let registre = self.typed_degrees();
+        if self.degres_types_verifies.contains_key(&type_id) {
+            return registre;
         }
-        let mut guard = self.typed_degree_suspects.lock();
-        if guard.is_some() {
-            return;
+        let _seul = self.verification_des_degres_types.lock();
+        if self.degres_types_verifies.contains_key(&type_id) {
+            return registre;
         }
-        let suspects = self.detect_stale_typed_degree_types();
-        if suspects.is_empty() {
-            *guard = Some(Vec::new());
-            self.typed_degree_health_checked
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            return;
+        self.assurer_compteurs_verifies();
+        if self.degres_du_type_justes(registre, type_id) {
+            self.degres_types_verifies.insert(type_id, true);
+            return registre;
         }
-        // ── LA GUÉRISON VAUT AUSSI EN LECTURE SEULE, ET N'ÉCRIT RIEN ─────────
-        // Jusqu'ici un store en lecture seule ne guérissait pas (la guérison
-        // écrivait dans les sidecars) et se contentait de désactiver son
-        // pré-filtre. Ses colonnes sont désormais des projections PRIVÉES
-        // (`ZonePrivee`) : la reconstruction se fait dans la mémoire de ce
-        // processus, le fichier n'est pas touché, et le lecteur a des degrés
-        // typés EXACTS au lieu d'un pré-filtre éteint.
-        {
-            match self.heal_typed_degree_types(&suspects) {
-                Ok(healed) if healed == suspects.len() => {
-                    tracing::warn!(
-                        types = ?suspects,
-                        healed,
-                        "colonnes de degrés typées périmées détectées et RECONSTRUITES depuis le scan des arêtes"
-                    );
-                    *guard = Some(Vec::new());
-                    self.typed_degree_health_checked
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                Ok(healed) => {
-                    tracing::warn!(
-                        types = ?suspects,
-                        healed,
-                        "auto-guérison degrés typés PARTIELLE — types restants désactivés"
-                    );
-                    *guard = Some(suspects);
-                    self.typed_degree_health_checked
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        erreur = ?e,
-                        types = ?suspects,
-                        "auto-guérison degrés typés impossible — pré-filtre désactivé pour ces types"
-                    );
-                    *guard = Some(suspects);
-                    self.typed_degree_health_checked
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                }
+        let comptes: Vec<u16> = (self.edge_type_live_counts.iter().map(|e| *e.key()))
+            .filter(|id| !self.degres_types_verifies.contains_key(id))
+            .collect();
+        let mut perimees = Vec::new();
+        for id in comptes {
+            if self.degres_du_type_justes(registre, id) {
+                self.degres_types_verifies.insert(id, true);
+            } else {
+                perimees.push(id);
             }
         }
+        // `heal_typed_degree_types` y cherche par dichotomie.
+        perimees.sort_unstable();
+        let refaites = match self.heal_typed_degree_types(&perimees) {
+            Ok(()) => {
+                tracing::warn!(types = ?perimees,
+                    "colonnes de degrés typées périmées : reconstruites depuis les relations");
+                true
+            }
+            Err(e) => {
+                tracing::warn!(erreur = ?e, types = ?perimees,
+                    "colonnes de degrés typées périmées, non reconstruites : pré-filtre éteint");
+                false
+            }
+        };
+        for id in perimees {
+            self.degres_types_verifies.insert(id, refaites);
+        }
+        registre
     }
 
-    /// (2026-09-05) Détecte les types dont la colonne de degrés typée est
-    /// EN DESSOUS des arêtes réelles : pour chaque type ayant des arêtes
-    /// vivantes (`edge_type_live_counts`, re-comptés à l'ouverture), la
-    /// somme out/in de la colonne (slots 1..) doit couvrir le compte — un
-    /// écart `somme < compte` est exactement le risque du 0 silencieux
-    /// (le pré-filtre typed-degree saute alors tous les nœuds). Colonne
-    /// absente ou non hydratable ⇒ (0,0) ⇒ suspect.
-    fn detect_stale_typed_degree_types(&self) -> Vec<u16> {
-        self.assurer_compteurs_verifies();
-        let Some(registry) = self.typed_degrees_cell.get() else {
-            return Vec::new();
-        };
-        let mut suspects: Vec<u16> = Vec::new();
-        for entry in self.edge_type_live_counts.iter() {
-            let type_id = *entry.key();
-            let expected = entry.value().load(std::sync::atomic::Ordering::Relaxed);
-            if expected == 0 {
-                continue;
-            }
-            let (out_sum, in_sum) = registry.out_in_sums(type_id).unwrap_or((0, 0));
-            if out_sum < expected || in_sum < expected {
-                suspects.push(type_id);
-            }
+    /// Ouvre et vérifie la colonne de chaque type qui a des relations. Sont-elles toutes justes ?
+    fn typed_degrees_tous(&self) -> bool {
+        let types: Vec<u16> = self
+            .edge_type_live_counts
+            .iter()
+            .map(|e| *e.key())
+            .collect();
+        types.into_iter().fold(true, |justes, id| {
+            self.typed_degrees_de(id);
+            justes && self.degres_types_verifies.get(&id).is_some_and(|v| *v)
+        })
+    }
+
+    /// Les sommes de la colonne couvrent-elles les relations vivantes du type ?
+    fn degres_du_type_justes(
+        &self,
+        registre: &crate::typed_degree::TypedDegreeRegistry,
+        type_id: u16,
+    ) -> bool {
+        if let Err(e) = registre.ouvrir(type_id) {
+            tracing::warn!(erreur = ?e, type_id, "colonne de degrés typée illisible");
+            return false;
         }
-        // Ordre déterministe (l'itération DashMap est arbitraire) : le heal
-        // fait un `binary_search` sur cette liste et les logs warn l'affichent.
-        suspects.sort_unstable();
-        suspects
+        let vivantes =
+            (self.edge_type_live_counts.get(&type_id)).map_or(0, |n| n.load(Ordering::Relaxed));
+        let (sortants, entrants) = registre.out_in_sums(type_id).unwrap_or((0, 0));
+        sortants >= vivantes && entrants >= vivantes
     }
 
     /// (2026-09-05) Auto-guérison en place des colonnes périmées : remise à
@@ -31082,12 +31042,9 @@ impl SubstrateStore {
     /// opérateur, sans fermeture du store. L'appelant garantit qu'aucun
     /// mutateur concurrent n'incrémente les mêmes types pendant le rescan
     /// (au premier usage typed, avant tout service).
-    fn heal_typed_degree_types(&self, suspects: &[u16]) -> SubstrateResult<usize> {
-        if suspects.is_empty() {
-            return Ok(0);
-        }
+    fn heal_typed_degree_types(&self, suspects: &[u16]) -> SubstrateResult<()> {
         let Some(registry) = self.typed_degrees_cell.get() else {
-            return Ok(0);
+            return Ok(());
         };
         let n_slots_hint = self.next_node_id.load(std::sync::atomic::Ordering::Acquire);
         for &type_id in suspects {
@@ -31115,8 +31072,7 @@ impl SubstrateStore {
                 registry.incr_in(rec.edge_type, rec.dst, 1, n_slots_hint)?;
             }
         }
-        registry.flush()?;
-        Ok(suspects.len())
+        registry.flush()
     }
 
     /// (2026-09-05) Le pré-filtre/rewrite typed-degree peut-il faire
@@ -31124,17 +31080,13 @@ impl SubstrateStore {
     /// l'hydratation + la vérification de santé (une fois), puis consulte
     /// les types douteux mémorisés.
     pub(crate) fn typed_degree_trusted(&self, edge_type: &str) -> bool {
-        // Hydrate + vérifie (le premier appel exécute
-        // `ensure_typed_degree_health`).
-        let _ = self.typed_degrees();
         let Some(type_id) = self.edge_types.read().id_for(edge_type) else {
             return true; // type inconnu — pas de colonne, pas de pré-filtre
         };
-        let guard = self.typed_degree_suspects.lock();
-        match &*guard {
-            Some(suspects) => !suspects.contains(&type_id),
-            None => true, // défensif : pas encore vérifié → on fait confiance
-        }
+        self.typed_degrees_de(type_id);
+        self.degres_types_verifies
+            .get(&type_id)
+            .is_some_and(|juste| *juste)
     }
 
     /// (2026-09-01) Remède définitif aux colonnes de degrés PÉRIMÉES.
@@ -31177,7 +31129,7 @@ impl SubstrateStore {
         self.sante_des_degres.oublier();
         // Les colonnes TYPÉES ont leur propre auto-guérison (détection + heal,
         // 2026-09-05) : on les matérialise, on ne les efface pas.
-        let _ = self.typed_degrees();
+        self.typed_degrees_tous();
         Ok(0)
     }
 
@@ -31288,7 +31240,7 @@ impl SubstrateStore {
             return 0;
         };
         drop(reg);
-        self.typed_degrees().out_degree(id, node.0 as u32)
+        self.typed_degrees_de(id).out_degree(id, node.0 as u32)
     }
 
     /// T17h T8 — query in-degree for `(node, edge_type)`.
@@ -31298,16 +31250,16 @@ impl SubstrateStore {
             return 0;
         };
         drop(reg);
-        self.typed_degrees().in_degree(id, node.0 as u32)
+        self.typed_degrees_de(id).in_degree(id, node.0 as u32)
     }
 
     /// T17h T8 — increment typed out-degree. Hook called from
     /// `create_edge` alongside the total T5 increment.
     pub(crate) fn incr_typed_out_degree(&self, edge_type_id: u16, slot: u32, delta: i32) {
         let n_slots_hint = self.next_node_id.load(Ordering::Acquire);
-        if let Err(e) = self
-            .typed_degrees()
-            .incr_out(edge_type_id, slot, delta, n_slots_hint)
+        if let Err(e) =
+            self.typed_degrees_de(edge_type_id)
+                .incr_out(edge_type_id, slot, delta, n_slots_hint)
         {
             tracing::warn!(
                 error = ?e,
@@ -31321,9 +31273,9 @@ impl SubstrateStore {
     /// T17h T8 — increment typed in-degree.
     pub(crate) fn incr_typed_in_degree(&self, edge_type_id: u16, slot: u32, delta: i32) {
         let n_slots_hint = self.next_node_id.load(Ordering::Acquire);
-        if let Err(e) = self
-            .typed_degrees()
-            .incr_in(edge_type_id, slot, delta, n_slots_hint)
+        if let Err(e) =
+            self.typed_degrees_de(edge_type_id)
+                .incr_in(edge_type_id, slot, delta, n_slots_hint)
         {
             tracing::warn!(
                 error = ?e,
@@ -31946,6 +31898,10 @@ impl SubstrateStore {
 }
 
 impl GraphStoreMut for SubstrateStore {
+    fn creations_de(&self, tx: TransactionId) -> (usize, usize) {
+        self.attentes.lire().creations_de(tx.0)
+    }
+
     fn vue_validee(self: Arc<Self>, lecteur: Arc<AtomicU64>) -> Option<Arc<dyn GraphStoreMut>> {
         Some(Arc::new(crate::vue_validee::VueValidee::nouvelle(
             self, lecteur,
@@ -33081,7 +33037,7 @@ impl GraphStoreMut for SubstrateStore {
         // still-live edge and accounts for it. Our explicit
         // `incr_typed_*_degree(-1)` below then decrements it once,
         // leaving the correct final state.
-        let _ = self.typed_degrees();
+        let _ = self.typed_degrees_de(edge_type_id);
         // Splice the edge out of both chains before tombstoning the slot
         // — future walks must never encounter the dead edge.
         self.unlink_edge_from_chains(id, &rec);
@@ -41162,6 +41118,69 @@ mod tests {
             dict_avant, dict_apres,
             "un flush propre ne doit pas réécrire substrate.dict"
         );
+    }
+
+    /// Une colonne de degrés se lit en entier pour s'ouvrir, et il y en a une par type : à la
+    /// réouverture, seule celle du type demandé l'est. Et ses degrés restent justes, comme ceux
+    /// des types qu'on écrit ensuite.
+    #[test]
+    fn seule_la_colonne_du_type_demande_s_ouvre() {
+        let td = tempfile::tempdir().unwrap();
+        let types = ["CONTIENT", "IMPORTE", "APPELLE", "SUIT"];
+        let (a, b) = {
+            let s = SubstrateStore::create(td.path()).unwrap();
+            let (a, b) = (s.create_node(&["F"]), s.create_node(&["F"]));
+            for (i, t) in types.iter().enumerate() {
+                for _ in 0..=i {
+                    s.create_edge(a, b, t);
+                }
+            }
+            s.flush().unwrap();
+            (a, b)
+        };
+        let s = SubstrateStore::open(td.path()).unwrap();
+        assert_eq!(s.out_degree_by_type(a, "IMPORTE"), 2);
+        assert_eq!(s.typed_degrees().len(), 1);
+        assert!(GraphStore::typed_degree_reliable(&s, "IMPORTE"));
+        let e = s.create_edge(b, a, "SUIT");
+        s.create_edge(b, a, "NEUF");
+        assert!(s.delete_edge(e));
+        assert_eq!(s.typed_degrees().len(), 3);
+        s.flush().unwrap();
+        drop(s);
+        let s = SubstrateStore::open(td.path()).unwrap();
+        for (i, t) in types.iter().enumerate() {
+            let attendu = i as u32 + 1;
+            assert_eq!(s.out_degree_by_type(a, t), attendu, "{t}");
+            assert_eq!(s.in_degree_by_type(b, t), attendu, "{t}");
+        }
+        assert_eq!(s.out_degree_by_type(b, "NEUF"), 1);
+        assert_eq!(s.out_degree_by_type(b, "SUIT"), 0);
+    }
+
+    /// Une colonne périmée est refaite avec toutes celles qui le sont, en un parcours.
+    #[test]
+    fn une_colonne_effacee_est_refaite_sans_toucher_aux_autres() {
+        let td = tempfile::tempdir().unwrap();
+        let (a, b) = {
+            let s = SubstrateStore::create(td.path()).unwrap();
+            let (a, b) = (s.create_node(&["F"]), s.create_node(&["F"]));
+            for t in ["R", "S", "S", "T"] {
+                s.create_edge(a, b, t);
+            }
+            s.flush().unwrap();
+            (a, b)
+        };
+        for t in ["R", "S"] {
+            std::fs::remove_file(td.path().join(crate::typed_degree::filename_for_type(t)))
+                .unwrap();
+        }
+        let s = SubstrateStore::open(td.path()).unwrap();
+        for (t, n) in [("T", 1), ("S", 2), ("R", 1)] {
+            assert!(GraphStore::typed_degree_reliable(&s, t));
+            assert_eq!(s.out_degree_by_type(a, t), n, "{t}");
+            assert_eq!(s.in_degree_by_type(b, t), n, "{t}");
+        }
     }
 
     /// obrain#120 point 3 — le dirty-flag du sidecar hérité ne perd rien et ne
@@ -51484,7 +51503,7 @@ impl SubstrateStore {
         // iterates the pre-edge state and doesn't observe the new
         // edge — so our explicit `incr_typed_*_degree` below is the
         // single source of increment (no double-count).
-        let _ = self.typed_degrees();
+        let _ = self.typed_degrees_de(edge_type_id);
         let id = self.allocate_edge_id();
         if let Some(tx) = tx_en_vol {
             self.attendre_la_porte(tx);

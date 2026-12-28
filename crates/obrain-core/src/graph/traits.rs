@@ -1393,6 +1393,12 @@ pub trait GraphStoreMut: GraphStore {
         None
     }
 
+    /// Combien de nœuds et de relations `tx`, encore ouverte, a créés et n'a pas supprimés.
+    fn creations_de(&self, tx: TransactionId) -> (usize, usize) {
+        let _ = tx;
+        (0, 0)
+    }
+
     /// (obrain#532) Une AUTRE transaction a-t-elle supprimé ce nœud, validée ou non ?
     ///
     /// À demander après avoir créé une relation sur lui, comme [`Self::encore_relie`]
