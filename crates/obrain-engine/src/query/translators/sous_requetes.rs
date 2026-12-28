@@ -298,6 +298,20 @@ pub(crate) fn a_relever_pour_ecrire(
     }
 }
 
+/// Contient-elle une sous-requête que l'évaluateur ne sait pas jouer sur une ligne ? Il ne sait
+/// que chercher ou compter un saut seul.
+fn hors_de_l_evaluateur(expression: &LogicalExpression) -> bool {
+    match expression {
+        LogicalExpression::PatternComprehension { .. } | LogicalExpression::ValueSubquery(_) => {
+            true
+        }
+        LogicalExpression::CountSubquery(corps) | LogicalExpression::ExistsSubquery(corps) => {
+            corps.saut_seul().is_none()
+        }
+        autre => (autre.sur_la_ligne().into_iter()).any(hors_de_l_evaluateur),
+    }
+}
+
 /// Cette expression contient-elle une sous-requête, où que ce soit ?
 pub(crate) fn contient_une_sous_requete(expression: &LogicalExpression) -> bool {
     !sous_requetes(expression).is_empty()
@@ -361,7 +375,7 @@ impl Releveur<'_> {
     }
 
     /// Les sous-requêtes que lit un agrégat, dans une clé ou un argument, se calculent avant
-    /// lui. Le saut nu s'y évalue sur la ligne.
+    /// lui, sauf un saut seul, qui s'évalue sur la ligne.
     pub(crate) fn sous_l_agregat(
         &self,
         entree: &mut LogicalOperator,
@@ -394,7 +408,7 @@ impl Releveur<'_> {
         entree: &mut LogicalOperator,
         expression: &mut LogicalExpression,
     ) -> Result<()> {
-        if a_relever_pour_ecrire(expression, entree) {
+        if hors_de_l_evaluateur(expression) {
             self.relever(entree, expression, Some(&(self.nom_neuf)()))?;
         }
         Ok(())

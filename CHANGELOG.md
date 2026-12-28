@@ -6,6 +6,24 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Autour d'un agrégat, le schéma sur disque, et un checkpoint qui en est un (#737, #738, #739)
+
+- **Corrigé** : à côté d'un agrégat, une clé du groupe rendait NULL. `RETURN n.a, n.a + count(*)`
+  en Cypher, `WITH n.a AS a, n.a + count(*) AS s` en Cypher et en GQL, et `length(p)` après un
+  agrégat groupé par le chemin `p`.
+- **Modifié** : ce qui n'est pas une clé du groupe y est refusé, comme dans Neo4j 5 :
+  `RETURN n.a + count(*)` rendait NULL sans erreur.
+- **Ajouté** : une sous-requête ou une compréhension de motif dans un agrégat, dans une clé, ou
+  autour d'un agrégat : `RETURN size([(n)--(m) | m]) AS degre, count(*)`. En GQL, un agrégat dans
+  une liste, une carte, une compréhension ou un `reduce`.
+- **Corrigé** : graph types, schémas, types écrits dans un graph type et lien d'un graphe à son
+  type se perdaient à la réouverture. `DROP GRAPH` oublie le lien. `SHOW … TYPES` rend toujours le
+  même ordre.
+- **Corrigé** : `wal_checkpoint()` ne faisait rien sur une base ; il vide le WAL, ou dit pourquoi
+  il ne le peut pas.
+- **Performance** : une transaction explicite qui n'a fait que lire n'écrit plus dans le WAL et
+  n'attend plus le disque.
+
 ### Plusieurs processus qui écrivent la même base tiennent les mêmes promesses qu'un seul (#735)
 
 Quatre processus écrivent au hasard, l'un meurt en plein trafic, un autre le remplace, le WAL est
