@@ -505,6 +505,15 @@ impl GraphStore for WalGraphStore {
 // ---------------------------------------------------------------------------
 
 impl GraphStoreMut for WalGraphStore {
+    fn instantane(&self) -> Option<Arc<dyn GraphStoreMut>> {
+        Some(Arc::new(Self {
+            inner: self.inner.instantane()?,
+            wal: Arc::clone(&self.wal),
+            graph_name: self.graph_name.clone(),
+            wal_graph_context: Arc::clone(&self.wal_graph_context),
+        }))
+    }
+
     fn vue_validee(
         self: Arc<Self>,
         lecteur: Arc<std::sync::atomic::AtomicU64>,

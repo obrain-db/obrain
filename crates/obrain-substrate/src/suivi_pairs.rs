@@ -439,10 +439,12 @@ impl SuiviPairs {
             _ => {}
         }
         match trame {
-            WalPayload::TxNoeudEnAttente { tx, node_id } if self.creations && !a_nous(tx) => {
+            // Un lecteur cache déjà ce qui n'est pas validé (`suivi_lecteur`), mais il le montre
+            // dès sa validation, à une requête commencée avant aussi.
+            WalPayload::TxNoeudEnAttente { tx, node_id } if !a_nous(tx) => {
                 attentes.noeud_cree(Pair, tx, NodeId(u64::from(node_id)));
             }
-            WalPayload::TxAreteEnAttente { tx, edge_id } if self.creations && !a_nous(tx) => {
+            WalPayload::TxAreteEnAttente { tx, edge_id } if !a_nous(tx) => {
                 attentes.arete_creee(Pair, tx, EdgeId(edge_id));
             }
             WalPayload::TxPairPropriete {

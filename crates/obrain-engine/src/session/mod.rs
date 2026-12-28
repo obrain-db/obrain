@@ -5359,6 +5359,13 @@ impl Session {
         // Seul GQL le disait : les autres langages refaisaient à chaque ligne ce qu'une
         // lecture peut retenir.
         let read_only = !ecrit && self.current_transaction.lock().is_none();
+        // Ce qui n'écrit pas lit un seul instant. Ce qui écrit lit le présent : un `MERGE` doit
+        // voir ce qu'un autre vient de créer.
+        let store = if ecrit {
+            store
+        } else {
+            (self.transaction_manager).instantane(store, transaction_id)
+        };
 
         let session_context = self.build_session_context(Arc::clone(&store));
 

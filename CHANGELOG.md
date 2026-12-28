@@ -6,6 +6,14 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Une requête voit un seul instant (#750)
+
+- **Corrigé** : une requête qui ne fait que lire voit la base telle qu'elle était à son début. Si une
+  autre session validait pendant ce temps, elle pouvait lire une partie de cette transaction et l'état
+  d'avant du reste : avec deux écrivains sans relâche, 39 lectures sur 1 000 étaient fausses entre
+  fils, 47 entre processus. Aucune maintenant, sur 70 000, en lecture seule aussi. Deux requêtes d'une
+  même transaction peuvent encore différer.
+
 ### Chercher comme on écrit (#756)
 
 - **Ajouté** : `ObrainDB::text_search_words`. Un nœud qui a tous les mots de la question passe devant
