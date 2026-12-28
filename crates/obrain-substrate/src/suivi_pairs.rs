@@ -19,10 +19,9 @@
 //! inscrite, donc cachée, jusqu'à ce qu'un écrivain la défasse : à son
 //! ouverture ou à son checkpoint (`SubstrateStore::annuler_proprietes_en_vol`).
 //!
-//! ## Ce que ça ne couvre pas
+//! ## Deux processus qui écrivent la même entité
 //!
-//! Deux processus qui écrivent la MÊME propriété en même temps : rien n'arbitre entre
-//! eux, l'annulation de l'un peut effacer ce que l'autre a validé.
+//! Le premier la tient (`TxPairTient`, obrain#721) : l'autre reçoit un conflit.
 
 use std::path::PathBuf;
 use std::sync::Arc;

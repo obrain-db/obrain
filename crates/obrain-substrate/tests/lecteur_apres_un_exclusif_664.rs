@@ -27,10 +27,9 @@ fn lire_ne_coute_pas_une_attente() {
         s.set_node_property(id, "a", Value::Int64(7));
         s.checkpoint().unwrap();
         drop(s);
-        assert_eq!(
-            dir.join("substrate.wal.reg").exists(),
-            partage_avant,
-            "un écrivain exclusif ne crée pas de registre"
+        assert!(
+            !dir.join("substrate.wal.reg").exists(),
+            "un écrivain exclusif ne laisse pas de registre : il n'écrit pas ce qu'il dirait"
         );
         let lecteur = SubstrateStore::open_read_only(&dir).unwrap();
         let debut = Instant::now();
