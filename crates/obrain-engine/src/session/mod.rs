@@ -420,8 +420,6 @@ impl Session {
         *self.access_context.lock() = Some(access);
     }
 
-    /// (V3) Note la requete en cours pour l'audit des refus (tronquee).
-    /// Best effort : appele par execute/execute_with_params/execute_cypher.
     /// Un autre processus a pu changer le schéma : le reprendre avant la requête qui commence.
     /// Pendant qu'il change, on garde celui d'avant.
     fn suivre_le_schema(&self) {
@@ -471,6 +469,8 @@ impl Session {
         )))
     }
 
+    /// (V3) Note la requete en cours pour l'audit des refus (tronquee).
+    /// Best effort : appele par execute/execute_with_params/execute_cypher.
     fn note_requete_pour_audit(&self, query: &str) {
         if let Some(ctx) = &*self.access_context.lock() {
             ctx.note_requete(query);
@@ -583,7 +583,7 @@ impl Session {
     /// d'après sa définition courante dans le catalogue en mémoire.
     ///
     /// C'est ce qui rend durable une contrainte créée ou retirée : le fichier
-    /// est relu par `hydrater_types` à l'ouverture. Sur une base en mémoire il
+    /// est relu par `Catalog::reprendre` à l'ouverture. Sur une base en mémoire il
     /// n'y a rien à persister (le catalogue vit et meurt avec le processus,
     /// c'est le contrat) et l'appel réussit sans rien faire.
     ///
@@ -2071,7 +2071,7 @@ impl Session {
                 use crate::catalog::CatalogError;
                 // Le retrait porte sur le catalogue en mémoire ET sur la forme
                 // persistée : sans le second, la contrainte reviendrait à
-                // chaque ouverture (`hydrater_types`).
+                // chaque ouverture (`Catalog::reprendre`).
                 let retirees = match self.catalog.drop_constraint(&name) {
                     Ok(retirees) => retirees,
                     Err(CatalogError::ConstraintNotFound(_)) if if_exists => {

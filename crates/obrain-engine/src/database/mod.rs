@@ -31,14 +31,6 @@ mod index_gardes;
 /// Persistance navigateur (wasm32 seulement) : `open_browser` et `persist`.
 #[cfg(target_arch = "wasm32")]
 mod navigateur;
-/// (2026-09-07) Catalogue DURABLE des procedures stockees. Le catalogue GQL
-/// (`CREATE PROCEDURE`) vit en RAM par processus — la persistance substrate
-/// (`substrate.proccat`, meme pattern que les index) le rend rejouable a
-/// l'ouverture : declaration au CREATE/DROP, hydratation au boot.
-/// (2026-09-17) CATALOGUE DE TYPES — meme constat que les procedures, memes
-/// remedes : `CREATE NODE|EDGE TYPE` vivait en RAM par processus, donc
-/// disparaissait au redemarrage (quatre tests de `wal_recovery` le disaient).
-/// Declaration au CREATE/DROP, hydratation au boot depuis `substrate.typecat`.
 /// (2026-09-17) L'INDEX TEXTE SURVIT AU PROCESSUS : les publications sont
 /// persistees (`substrate.textidx.<label>.<propriete>`) avec une EMPREINTE du
 /// store, et relues a la premiere recherche, completees de ce qui a change depuis.

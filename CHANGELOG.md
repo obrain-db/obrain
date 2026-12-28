@@ -12,7 +12,7 @@ Quatre processus écrivent au hasard, l'un meurt en plein trafic, un autre le re
 vidé sans cesse. Chaque défaut ci-dessous y a été trouvé, mesuré, puis corrigé.
 
 - **Corrigé** : `UNIQUE`, `NODE KEY` et `MERGE` ne valaient qu'à l'intérieur d'un processus. Avec
-  quatre écrivains, 300 clés donnaient 386 nœuds, et 200 `MERGE`, 257.
+  quatre écrivains, 300 clés uniques donnaient 352 à 377 nœuds, et 200 `MERGE`, 206 à 355.
 - **Corrigé** : une contrainte, un type ou une procédure déclarés par un processus restaient
   inconnus des autres jusqu'à leur réouverture. Une contrainte créée pendant que d'autres écrivent
   tient si elle est acceptée.

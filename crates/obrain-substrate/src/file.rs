@@ -5046,7 +5046,6 @@ mod tests_zone_privee {
         assert_eq!(std::fs::read(&chemin).unwrap(), vec![1u8; 16_384]);
     }
 
-    /// `shrink_to` est refusé nommément : rétrécir, c'est `set_len`.
     /// Une zone plus grande que la mémoire se lit, et s'écrit en privé, page par page.
     #[cfg(target_os = "linux")]
     #[test]
@@ -5075,6 +5074,7 @@ mod tests_zone_privee {
         );
     }
 
+    /// `shrink_to` est refusé nommément : rétrécir, c'est `set_len`.
     #[test]
     fn retrecir_une_zone_privee_est_refuse_par_lecture_seule() {
         let td = tempfile::tempdir().unwrap();
