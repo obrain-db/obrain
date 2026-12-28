@@ -237,17 +237,6 @@ fn role_ecrivain() {
     if std::env::var("MW_COORD").as_deref() == Ok("verrou") {
         w.coordination(obrain_substrate::wal_io::CoordinationAppend::VerrouExact);
     }
-    // Expérience V1-T2B : un délai de « tête bloquée » minuscule force le chemin
-    // de récupération (un prédécesseur simplement préempté est pris pour mort)
-    // à chaque contention, au lieu d'attendre qu'une préemption de 25 ms
-    // survienne par hasard sous charge.
-    if let Some(ns) = std::env::var("MW_DELAI_TETE_NS")
-        .ok()
-        .filter(|v| !v.is_empty())
-    {
-        let ns: u64 = ns.parse().expect("MW_DELAI_TETE_NS");
-        w.forcer_delai_tete_bloquee(std::time::Duration::from_nanos(ns));
-    }
     // (MP-1, 2026-11-07, `t2d`) Un pair VIVANT mais lent entre sa réservation et
     // son `write` : la pause est prise SOUS le mutex d'append, à chaque append
     // tant qu'elle est posée — le pair reste vivant, et c'est la preuve de vie
@@ -304,15 +293,13 @@ fn role_ecrivain() {
     annoncer("FIN");
     // STATS lues par le parent : les compteurs de diagnostic de l'enfant.
     annoncer(&format!(
-        "STATS recalages={} courses={} devancees={} records={} micros={} reancrees={} attentes={} reprises={} generations={}",
+        "STATS recalages={} courses={} records={} micros={} reancrees={} attentes={} generations={}",
         w.recalages(),
         w.courses_suspectees(),
-        w.publications_devancees(),
         w.records_ecrits(),
         duree.as_micros(),
         w.tetes_reancrees(),
         w.attentes_de_publication(),
-        w.reprises_de_reservation(),
         w.generations_vues()
     ));
 }
@@ -471,43 +458,12 @@ fn t2_six_processus_zero_perte_eof_exact() {
 // T2b — LE RÉGIME EXACT : `VerrouExact` rend le LSN ÉGAL À LA POSITION
 // ===========================================================================
 //
-// Le verrou d'append inter-processus (`flock` sur le WAL) autour de la paire
-// [lire la fin, écrire] supprime la fenêtre : le LSN devient EXACTEMENT la
-// position, et le compteur de prédictions tombe à zéro. Le prix est MESURÉ ici
-// (et dans le bench de débit) : le verrou coûte plus cher que le `write` qu'il
-// protège, et le débit cumulé BAISSE quand N monte.
+// Un écrivain préempté entre l'annonce de sa plage et son `write` était pris pour mort
+// au bout de 25 ms, et sa frame posée après celle du suivant : 3 échecs sur 172 le
+// 01/11/2026. La preuve de vie, puis le tour, l'ont fermé.
 #[test]
-// (2026-11-01, V1-T2B) Désignoré le matin (vert sur e11bdd2a), ré-ignoré le soir
-// avec sa MESURE : 3 échecs sur 172 exécutions à 25 ms (dont un sur le runner
-// GitHub, PR #30), et 4 sur 31 avec le délai forcé à 100 µs (`t2c`). Toujours la
-// même assertion : `lsn == ancre + position` — la frame d'un écrivain PRÉEMPTÉ
-// plus longtemps que `DELAI_TETE_BLOQUEE` est posée APRÈS celle du successeur
-// qui l'a pris pour mort et a ré-ancré la chaîne. Zéro perte, EOF exact ; seul
-// le LSN est inexact. Le défaut est dans le design (un délai ne prouve pas une
-// mort), pas dans le test ; correctif proposé dans la tâche V1-T2B (preuve de
-// vie par pid dans le registre). Désormais exécuté par la suite par défaut.
-// (2026-11-07, MP-1) Les 2 échecs résiduels sur `courses` (LSN tous exacts) sont
-// isolés : `RegistreAppend::ouvrir` publiait, à l'ouverture d'un pair, la plage
-// d'un écrivain entre son `write` et sa publication (reproduit par
-// `wal_chaine_cas::la_creation_du_registre_ne_devance_pas_une_publication`, rouge
-// sur 3d81c35e, vert après le recalage conditionnel). Mesuré après : 20/20.
-// (2026-11-07) DÉS-IGNORÉS après la série de 3 000 exécutions de chacun, sous 32
-// boucles CPU, arrêt au premier échec : t2b 3 000/3 000, t2c 3 000/3 000 (0 échec),
-// sur le commit 7f1dd9bb de MP-1 (PR #73). Reste dans la suite par défaut.
 fn t2b_lsn_exact_par_verrou_d_append() {
-    t2b_corps("t2b_lsn_exact_par_verrou_d_append", None);
-}
-
-/// Même protocole que `t2b`, mais le délai de récupération d'une tête bloquée
-/// est forcé à 100 µs chez chaque écrivain : un pair préempté plus de 100 µs
-/// est pris pour mort et sa plage est ré-ancrée. Si l'exactitude des LSN tient
-/// ici, elle ne dépend pas de la rareté des préemptions de 25 ms.
-#[test]
-fn t2c_lsn_exact_malgre_recuperations_forcees() {
-    t2b_corps("t2c_lsn_exact_malgre_recuperations_forcees", Some(100_000));
-}
-
-fn t2b_corps(test: &str, delai_tete_ns: Option<u64>) {
+    let test = "t2b_lsn_exact_par_verrou_d_append";
     if role().as_deref() == Some("ecrivain") {
         role_ecrivain();
         return;
@@ -533,10 +489,6 @@ fn t2b_corps(test: &str, delai_tete_ns: Option<u64>) {
                     ("MW_TAG", tag.to_string()),
                     ("MW_M", M_T2.to_string()),
                     ("MW_GO", go.display().to_string()),
-                    (
-                        "MW_DELAI_TETE_NS",
-                        delai_tete_ns.map(|d| d.to_string()).unwrap_or_default(),
-                    ),
                 ],
             ),
         ));
@@ -589,16 +541,91 @@ fn t2b_corps(test: &str, delai_tete_ns: Option<u64>) {
     eprintln!(
         "T2b (VerrouExact) : {n} processus × {M_T2} records = {total} frames · \
          {:.3} s · {:.0} records/s cumulés · LSN non exacts (compteur)={} · \
-         publications devancées={} · têtes ré-ancrées={} attentes={} reprises CAS={} \
-         générations vues={}",
+         têtes ré-ancrées={} attentes={} générations vues={}",
         ecoule.as_secs_f64(),
         total as f64 / ecoule.as_secs_f64(),
         stats.get("courses").copied().unwrap_or(0),
-        stats.get("devancees").copied().unwrap_or(0),
         stats.get("reancrees").copied().unwrap_or(0),
         stats.get("attentes").copied().unwrap_or(0),
-        stats.get("reprises").copied().unwrap_or(0),
         stats.get("generations").copied().unwrap_or(0),
+    );
+}
+
+// ===========================================================================
+// T2c — DES ÉCRIVAINS TUÉS EN PLEIN TRAFIC
+// ===========================================================================
+//
+// Un écrivain peut mourir à n'importe quelle instruction, y compris entre l'annonce de
+// sa plage et son `write`, pendant que d'autres attendent derrière lui. Aucun de ceux
+// qui restent ne perd de frame, et le journal se lit jusqu'au bout.
+#[test]
+fn t2c_des_ecrivains_tues_n_abiment_pas_la_suite() {
+    let test = "t2c_des_ecrivains_tues_n_abiment_pas_la_suite";
+    if role().as_deref() == Some("ecrivain") {
+        role_ecrivain();
+        return;
+    }
+    const VIVANTS: u8 = 2;
+    const VICTIMES: u8 = 40;
+    const M: u64 = 60_000;
+
+    let td = tempfile::tempdir().unwrap();
+    let wal = td.path().join("substrate.wal");
+    std::fs::write(&wal, b"").unwrap();
+    let go = td.path().join("go");
+    let lancer = |tag: u8, m: u64| {
+        let mut e = Enfant::lancer(
+            test,
+            &[
+                ("MW_ROLE", "ecrivain".into()),
+                ("MW_MODE", "unitaire".into()),
+                ("MW_WAL", wal.display().to_string()),
+                ("MW_TAG", tag.to_string()),
+                ("MW_M", m.to_string()),
+                ("MW_GO", go.display().to_string()),
+            ],
+        );
+        e.attendre("PRET");
+        e
+    };
+    let mut vivants: Vec<_> = (1..=VIVANTS).map(|t| lancer(t, M)).collect();
+    std::fs::write(&go, b"go").unwrap();
+    for victimes in (1..=VICTIMES).collect::<Vec<_>>().chunks(4) {
+        let mut enfants: Vec<_> = (victimes.iter())
+            .map(|v| lancer(VIVANTS + v, u64::MAX))
+            .collect();
+        for (i, e) in enfants.iter_mut().enumerate() {
+            std::thread::sleep(Duration::from_micros(300 * i as u64 + 700));
+            e.tuer();
+        }
+    }
+    let mut stats = HashMap::new();
+    for e in &mut vivants {
+        e.attendre_et_cumuler("FIN", &mut stats);
+        e.drainer(&mut stats);
+    }
+
+    let audit = auditer(&wal);
+    assert_eq!(audit.erreurs, 0, "journal illisible : {:?}", audit.trou);
+    assert_eq!(audit.taille_fichier, audit.octets_frames, "EOF exact");
+    let mut suite: HashMap<u8, u64> = HashMap::new();
+    for (tag, seq) in &audit.frames {
+        let attendu = suite.entry(*tag).or_insert(0);
+        assert_eq!(seq, attendu, "écrivain {tag} : une frame perdue ou doublée");
+        *attendu += 1;
+    }
+    for tag in 1..=VIVANTS {
+        assert_eq!(suite.get(&tag), Some(&M), "écrivain {tag}");
+    }
+    let r = WalReader::open(&wal).unwrap();
+    for item in r.iter_from(0) {
+        let (rec, off, _) = item.unwrap();
+        assert_eq!(rec.lsn, ANCRE_INITIALE + off, "lsn == ancre + position");
+    }
+    eprintln!(
+        "T2c : {VICTIMES} écrivains tués, {} frames · {} remises d'aplomb",
+        audit.frames.len(),
+        stats.get("reancrees").copied().unwrap_or(0),
     );
 }
 
@@ -608,7 +635,7 @@ fn t2b_corps(test: &str, delai_tete_ns: Option<u64>) {
 //
 // (MP-1, 2026-11-07) Le scénario que `t2b`/`t2c` ne rencontrent que par hasard,
 // sous charge : un écrivain RÉSERVE sa plage, puis est préempté bien plus
-// longtemps que `DELAI_TETE_BLOQUEE` (25 ms) avant d'écrire. Ici la préemption
+// longtemps que 25 ms (le délai d'avant la preuve de vie) avant d'écrire. Ici la préemption
 // est FORCÉE (seam `forcer_pause_apres_reservation`, 200 ms, chez UN enfant)
 // pendant que trois pairs appendent sans relâche. Ce que le test exige :
 //
@@ -717,16 +744,13 @@ fn t2d_pair_lent_apres_reservation_est_attendu_pas_reancre() {
     );
     eprintln!(
         "T2d (OAppend, 1 lent à {} ms × {M_LENT} + 3 × {M_T2}) : {} frames · {:.3} s · \
-         têtes ré-ancrées={} LSN suspects={} publications devancées={} attentes={} \
-         reprises CAS={} générations vues={}",
+         têtes ré-ancrées={} LSN suspects={} attentes={} générations vues={}",
         PAUSE_NS / 1_000_000,
         n_frames,
         ecoule.as_secs_f64(),
         stats.get("reancrees").copied().unwrap_or(0),
         stats.get("courses").copied().unwrap_or(0),
-        stats.get("devancees").copied().unwrap_or(0),
         stats.get("attentes").copied().unwrap_or(0),
-        stats.get("reprises").copied().unwrap_or(0),
         stats.get("generations").copied().unwrap_or(0),
     );
 }

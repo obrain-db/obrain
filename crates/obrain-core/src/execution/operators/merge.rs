@@ -341,12 +341,8 @@ impl MergeOperator {
         // sans elle, deux MERGE concurrents peuvent créer chacun un nœud et
         // requêter l'index AVANT que l'insertion de l'autre soit visible →
         // chacun se croit vainqueur → doublons (flaky unicite_merge ~1/10).
-        if let Some(g) = self.store.merge_guard() {
-            let _guard = g.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.merge_node_for_row_impl(chunk, row)
-        } else {
-            self.merge_node_for_row_impl(chunk, row)
-        }
+        let _seul = self.store.seul_a_verifier();
+        self.merge_node_for_row_impl(chunk, row)
     }
 
     fn merge_node_for_row_impl(
@@ -440,9 +436,8 @@ impl MergeOperator {
     /// `ON MATCH SET` écrit sur un nœud existant comme le fait `SET` : il est
     /// soumis au même contrôle d'unicité, jugé sur l'état qu'aura le nœud
     /// (colonnes contraintes non écrites lues sur le nœud, nœud lui-même
-    /// exclu). Le contrôle n'est pas atomique vis-à-vis d'un écrivain
-    /// concurrent : `merge_node_for_row` ne tient son verrou que pour le
-    /// composé chercher-puis-créer, pas pour cette écriture.
+    /// exclu). `merge_node_for_row` est seul à vérifier jusqu'à la fin de cette
+    /// écriture.
     fn apply_on_match(
         &self,
         node_id: NodeId,
@@ -504,6 +499,9 @@ impl MergeOperator {
                 }
                 (None, _) => self.store.set_node_property(node_id, key, value.clone()),
             }
+        }
+        if let (Some(tid), false) = (self.transaction_id, resolved_on_match.is_empty()) {
+            self.store.reecrit(node_id, tid);
         }
         if let Some(v) = surveillant(self.validator.as_ref(), resolved_on_match) {
             v.noeud_ecrit(node_id, Ecrites::Cles(&cles(resolved_on_match)));
@@ -899,12 +897,7 @@ impl Operator for MergeRelationshipOperator {
                     store_ref,
                 )?;
 
-                let merge_guard = self.store.merge_guard();
-                let _guard = merge_guard.as_ref().map(|guard| {
-                    guard
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                });
+                let _seul = self.store.seul_a_verifier();
                 let autrui = self.store.attente_d_autrui();
                 let (edge_id, created) = if let Some(existing) =
                     self.find_matching_edge(store_ref, src_val, dst_val, &resolved_match)

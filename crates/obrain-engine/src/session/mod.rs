@@ -102,6 +102,9 @@ pub struct Session {
     transaction_manager: Arc<TransactionManager>,
     /// Query cache shared across sessions.
     query_cache: Arc<QueryCache>,
+    /// La génération des contraintes quand la transaction en cours a commencé
+    /// (`obrain_substrate::ChangementDeSchema`).
+    contraintes_vues: AtomicU64,
     /// Current transaction ID (if any). Behind a Mutex so that GQL commands
     /// (`START TRANSACTION`, `COMMIT`, `ROLLBACK`) can manage transactions
     /// from within `execute(&self)`.
@@ -350,6 +353,7 @@ impl Session {
             rdf_store: Arc::new(RdfStore::new()),
             transaction_manager: cfg.transaction_manager,
             query_cache: cfg.query_cache,
+            contraintes_vues: AtomicU64::new(0),
             current_transaction: parking_lot::Mutex::new(None),
             lecteur: Arc::default(),
             #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
@@ -414,6 +418,55 @@ impl Session {
     /// procedures) le voient tous via build_session_context.
     pub fn set_access_context(&self, access: Arc<obrain_core::execution::AccessContext>) {
         *self.access_context.lock() = Some(access);
+    }
+
+    /// Un autre processus a pu changer le schéma : le reprendre avant la requête qui commence.
+    /// Pendant qu'il change, on garde celui d'avant.
+    fn suivre_le_schema(&self) {
+        if let Some(sub) = self.substrate_store()
+            && let Some(generation) = sub.generation_du_schema()
+            && generation.is_multiple_of(2)
+            && generation != self.catalog.generation_lue()
+            && let Some(_ddl) = self.catalog.ddl_libre()
+        {
+            self.catalog.reprendre(sub, false);
+            self.query_cache.clear();
+        }
+    }
+
+    /// Comme [`Self::suivre_le_schema`], pour une transaction qui commence : elle attend le
+    /// schéma en train de changer, et retient ce qu'elle a vu ([`Self::contraintes_inchangees`]).
+    fn attendre_le_schema(&self) {
+        let Some(sub) = self.substrate_store() else {
+            return;
+        };
+        // Lue avant le schéma : au pire un conflit de trop, jamais une contrainte ignorée.
+        self.contraintes_vues
+            .store(sub.generation_des_contraintes(), Ordering::Release);
+        if let Some(generation) = sub.generation_stable_du_schema()
+            && generation != self.catalog.generation_lue()
+        {
+            let _ddl = self.catalog.ddl_guard();
+            self.catalog.reprendre(sub, false);
+            self.query_cache.clear();
+        }
+    }
+
+    /// Une contrainte créée depuis le début de `tx` ne l'a peut-être pas contrôlée.
+    fn contraintes_inchangees(&self, tx: TransactionId) -> Result<()> {
+        use obrain_common::utils::error::{Error, TransactionError};
+        let Some(sub) = self
+            .substrate_store()
+            .filter(|sub| sub.transaction_a_ecrit(tx.0))
+        else {
+            return Ok(());
+        };
+        if sub.generation_des_contraintes() == self.contraintes_vues.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        Err(Error::Transaction(TransactionError::WriteConflict(
+            "a constraint was created since this transaction started".into(),
+        )))
     }
 
     /// (V3) Note la requete en cours pour l'audit des refus (tronquee).
@@ -530,7 +583,7 @@ impl Session {
     /// d'après sa définition courante dans le catalogue en mémoire.
     ///
     /// C'est ce qui rend durable une contrainte créée ou retirée : le fichier
-    /// est relu par `hydrater_types` à l'ouverture. Sur une base en mémoire il
+    /// est relu par `Catalog::reprendre` à l'ouverture. Sur une base en mémoire il
     /// n'y a rien à persister (le catalogue vit et meurt avec le processus,
     /// c'est le contrat) et l'appel réussit sans rien faire.
     ///
@@ -583,6 +636,25 @@ impl Session {
             Error::Internal(format!(
                 "constraints of node type '{label}' could not be persisted \
                  (substrate.typecat): {e}"
+            ))
+        })
+    }
+
+    /// Comme [`Self::persister_type_noeud`], pour un type de relation qui existe.
+    fn persister_type_arete(&self, nom: &str) -> Result<()> {
+        use obrain_common::utils::error::Error;
+        let (Some(sub), Some(def)) = (self.substrate_store(), self.catalog.get_edge_type_def(nom))
+        else {
+            return Ok(());
+        };
+        let json = serde_json::to_string(&def).map_err(|e| {
+            Error::Serialization(format!(
+                "edge type '{nom}' cannot be serialized for persistence: {e}"
+            ))
+        })?;
+        sub.declarer_type("edge", nom, &json).map_err(|e| {
+            Error::Internal(format!(
+                "edge type '{nom}' could not be persisted (substrate.typecat): {e}"
             ))
         })
     }
@@ -761,6 +833,7 @@ impl Session {
             rdf_store: Arc::new(RdfStore::new()),
             transaction_manager: cfg.transaction_manager,
             query_cache: cfg.query_cache,
+            contraintes_vues: AtomicU64::new(0),
             current_transaction: parking_lot::Mutex::new(None),
             lecteur: Arc::default(),
             #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]
@@ -1481,6 +1554,27 @@ impl Session {
         // modification de l'autre. Le DDL est rare ; les écritures de données
         // ne prennent jamais ce verrou.
         let _ddl = self.catalog.ddl_guard();
+        // Ni ici, ni dans un autre processus : celui-ci part de ce qu'ils ont laissé.
+        let mut changement = None;
+        if ecrit && let Some(sub) = self.substrate_store() {
+            let mut change = sub.changer_le_schema();
+            if sub
+                .generation_du_schema()
+                .is_some_and(|g| g != self.catalog.generation_lue())
+            {
+                self.catalog.reprendre(sub, false);
+            }
+            // Un index ne change rien à ce qu'une transaction a le droit d'écrire.
+            if !matches!(
+                cmd,
+                SchemaStatement::CreateIndex(_)
+                    | SchemaStatement::CreateVectorIndex(_)
+                    | SchemaStatement::DropIndex { .. }
+            ) {
+                change.annoncer();
+            }
+            changement = Some(change);
+        }
 
         let result = match cmd {
             SchemaStatement::CreateNodeType(stmt) => {
@@ -1894,6 +1988,31 @@ impl Session {
                 // Limite : la contrainte est déjà en vigueur en mémoire pendant
                 // la passe (les écritures concurrentes y sont soumises), et la
                 // passe elle-même n'est pas un instantané.
+                //
+                // Les transactions qui ont déjà écrit finissent d'abord : la passe ne lit que
+                // le validé. Celles qui écrivent ensuite recevront un conflit
+                // (`contraintes_inchangees`).
+                if let (Some(sub), Some(change)) = (self.substrate_store(), &mut changement) {
+                    let avant = sub.generation_des_contraintes();
+                    change.contraindre();
+                    // La nôtre, s'il y en a une, est examinée par la passe.
+                    let _ = self.contraintes_vues.compare_exchange(
+                        avant,
+                        sub.generation_des_contraintes(),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                    let lecteur = self.lecteur.load(Ordering::Acquire);
+                    if !sub.attendre_les_autres(lecteur, BUDGET_RETENTATIVE_CONFLIT) {
+                        annuler(self);
+                        return Err(Error::Transaction(
+                            obrain_common::utils::error::TransactionError::WriteConflict(format!(
+                                "CREATE CONSTRAINT '{constraint_name}': another transaction has \
+                                 uncommitted writes"
+                            )),
+                        ));
+                    }
+                }
                 {
                     let mut rapport =
                         crate::database::verification_contraintes::RapportContraintes::default();
@@ -1952,7 +2071,7 @@ impl Session {
                 use crate::catalog::CatalogError;
                 // Le retrait porte sur le catalogue en mémoire ET sur la forme
                 // persistée : sans le second, la contrainte reviendrait à
-                // chaque ouverture (`hydrater_types`).
+                // chaque ouverture (`Catalog::reprendre`).
                 let retirees = match self.catalog.drop_constraint(&name) {
                     Ok(retirees) => retirees,
                     Err(CatalogError::ConstraintNotFound(_)) if if_exists => {
@@ -2286,6 +2405,7 @@ impl Session {
                         alterations: wal_alts,
                     }
                 );
+                self.persister_type_noeud(&stmt.name)?;
                 Ok(QueryResult::status(format!(
                     "Altered node type '{}'",
                     stmt.name
@@ -2341,6 +2461,7 @@ impl Session {
                         alterations: wal_alts,
                     }
                 );
+                self.persister_type_arete(&stmt.name)?;
                 Ok(QueryResult::status(format!(
                     "Altered edge type '{}'",
                     stmt.name
@@ -2553,6 +2674,8 @@ impl Session {
                 return self.execute_show_schemas();
             }
         };
+
+        drop(changement);
 
         // Invalidate all cached query plans after any successful DDL change.
         // DDL is rare, so clearing the entire cache is cheap and correct.
@@ -2966,6 +3089,7 @@ impl Session {
     fn execute_sur_place(&self, query: &str) -> Result<QueryResult> {
         self.require_lpg("GQL")?;
         self.note_requete_pour_audit(query);
+        self.suivre_le_schema();
         let marqueur = crate::query::plan::marqueur_segment_pour(query);
 
         use crate::query::{
@@ -3355,6 +3479,7 @@ impl Session {
         self.require_lpg("GQL")?;
         self.refuser_texte_gql_en_lecture_seule(query)?;
         self.note_requete_pour_audit(query);
+        self.suivre_le_schema();
 
         use crate::query::processor::QueryLanguage;
 
@@ -3384,6 +3509,7 @@ impl Session {
     fn execute_cypher_sur_place(&self, query: &str) -> Result<QueryResult> {
         let marqueur = crate::query::plan::marqueur_segment_pour(query);
         self.note_requete_pour_audit(query);
+        self.suivre_le_schema();
         use crate::query::{
             Executor, binder::Binder, cache::CacheKey, optimizer::Optimizer,
             processor::QueryLanguage, translators::cypher,
@@ -4140,6 +4266,7 @@ impl Session {
             return Ok(());
         }
 
+        self.attendre_le_schema();
         let active = self.active_store();
         self.transaction_start_node_count
             .store(active.node_count(), Ordering::Relaxed);
@@ -4214,7 +4341,9 @@ impl Session {
         // Validate the transaction first (conflict detection) before committing data.
         // If this fails, we rollback the data changes instead of making them permanent.
         let touched = self.touched_graphs.lock().clone();
-        let publication = match self.transaction_manager.commit_a_publier(transaction_id) {
+        let validee = (self.contraintes_inchangees(transaction_id))
+            .and_then(|()| self.transaction_manager.commit_a_publier(transaction_id));
+        let publication = match validee {
             Ok(publication) => publication,
             Err(e) => {
                 // Conflict detected: rollback the data changes
@@ -4766,6 +4895,7 @@ impl Session {
         F: FnMut() -> Result<QueryResult>,
     {
         let has_mutations = nature.mute();
+        self.suivre_le_schema();
         // ── LA FRONTIÈRE ÉCRITURE / LECTURE, POSÉE ICI ET NULLE PART
         //    AILLEURS (2026-08-24, revue adversariale) ──────────────────
         //

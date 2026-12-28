@@ -245,6 +245,18 @@ fn interpret_engram_weights(
     })
 }
 
+/// Pose `neuf` là où se trouvait `lu`, et seulement ce qui change de l'un à l'autre : un autre
+/// écrivain change peut-être le reste au même instant. Une relation neuve pose la tête de son
+/// origine pendant qu'une autre session étiquette ce nœud.
+fn poser_les_changements<T: bytemuck::Pod>(place: &mut [u8], lu: &T, neuf: &T) {
+    let (lu, neuf) = (bytemuck::bytes_of(lu), bytemuck::bytes_of(neuf));
+    for ((octet, avant), apres) in place.iter_mut().zip(lu).zip(neuf) {
+        if avant != apres {
+            *octet = *apres;
+        }
+    }
+}
+
 fn trame(payload: WalPayload) -> WalRecord {
     WalRecord {
         lsn: 0,
@@ -324,7 +336,7 @@ impl Writer {
         // pouvoir suivre ce qui se déclare (obrain#599). Avant la borne
         // d'allocation, dont la publication annonce l'écrivain au lecteur.
         if coordination == crate::wal_io::CoordinationAppend::OAppend {
-            wal.preparer_registre();
+            wal.preparer_registre()?;
         }
         let suivi = (substrate.est_lecture_seule() && !substrate.is_memory()).then(|| {
             Arc::new(crate::suivi_lecteur::SuiviLecteur::nouveau(
@@ -710,6 +722,18 @@ impl Writer {
     /// exactly as it was at commit time.
     #[tracing::instrument(level = "trace", skip(self, node))]
     pub fn update_node(&self, idx: u32, node: NodeRecord) -> SubstrateResult<()> {
+        let lu = self.read_node(idx)?.unwrap_or_default();
+        self.modifier_node(idx, &lu, node)
+    }
+
+    /// Comme [`Self::update_node`], pour un enregistrement `lu` par l'appelant : ce qu'il n'y a
+    /// pas changé garde la valeur que d'autres lui ont donnée depuis.
+    pub(crate) fn modifier_node(
+        &self,
+        idx: u32,
+        lu: &NodeRecord,
+        node: NodeRecord,
+    ) -> SubstrateResult<()> {
         // (jalon 1) meme regle que write_node — ALLOCATED avant le WAL,
         // pour que le payload NodeUpdate rejoue le bit a l'identique.
         let node = NodeRecord {
@@ -736,11 +760,9 @@ impl Writer {
         };
         // (obrain#674, #594) La tête des relations sortantes et l'ensemble ne sont pas dans la
         // trame : quand ils changent, ils ont la leur.
-        let avant = self.read_node(idx)?.unwrap_or_default();
-        let tete = (avant.first_edge_off != node.first_edge_off)
+        let tete = (lu.first_edge_off != node.first_edge_off)
             .then(|| trame_tete_sortante(idx, node.first_edge_off));
-        let ensemble =
-            (avant.ensemble != node.ensemble).then(|| trame_ensemble(idx, node.ensemble));
+        let ensemble = (lu.ensemble != node.ensemble).then(|| trame_ensemble(idx, node.ensemble));
         if tete.is_none() && ensemble.is_none() {
             self.wal.append(rec)?;
         } else {
@@ -751,8 +773,8 @@ impl Writer {
             let offset = idx as usize * NodeRecord::SIZE;
             ensure_room(zf, offset + NodeRecord::SIZE, self.min_headroom)?;
             let bits = etiquettes_a_noter(zf.as_slice(), offset, &node);
-            let bytes = bytemuck::bytes_of(&node);
-            zf.as_slice_mut()[offset..offset + NodeRecord::SIZE].copy_from_slice(bytes);
+            let place = &mut zf.as_slice_mut()[offset..offset + NodeRecord::SIZE];
+            poser_les_changements(place, lu, &node);
             Ok(bits)
         })?;
         self.index_labels.noter(idx, bits);
@@ -938,8 +960,8 @@ impl Writer {
             };
             let mut updated = cur;
             updated.set_tombstoned();
-            let bytes = bytemuck::bytes_of(&updated);
-            zf.as_slice_mut()[offset..offset + NodeRecord::SIZE].copy_from_slice(bytes);
+            let place = &mut zf.as_slice_mut()[offset..offset + NodeRecord::SIZE];
+            poser_les_changements(place, &cur, &updated);
             Ok(())
         })
     }
@@ -991,8 +1013,8 @@ impl Writer {
             if offset + NodeRecord::SIZE > zf.as_slice().len() {
                 return Ok(false);
             }
-            let bytes = bytemuck::bytes_of(&updated);
-            zf.as_slice_mut()[offset..offset + NodeRecord::SIZE].copy_from_slice(bytes);
+            let place = &mut zf.as_slice_mut()[offset..offset + NodeRecord::SIZE];
+            poser_les_changements(place, &cur, &updated);
             Ok(true)
         })?;
         // Un revenant a pu être compacté hors de ses listes : tous ses bits.
@@ -1038,8 +1060,8 @@ impl Writer {
             if offset + EdgeRecord::SIZE > zf.as_slice().len() {
                 return Ok(());
             }
-            let bytes = bytemuck::bytes_of(&updated);
-            zf.as_slice_mut()[offset..offset + EdgeRecord::SIZE].copy_from_slice(bytes);
+            let place = &mut zf.as_slice_mut()[offset..offset + EdgeRecord::SIZE];
+            poser_les_changements(place, &cur, &updated);
             Ok(())
         })
     }
@@ -1664,6 +1686,27 @@ impl Writer {
         })
     }
 
+    /// Change les maillons de la relation `idx`, et rien d'autre. L'appelant est seul à changer
+    /// les chaînes.
+    pub(crate) fn poser_liens(&self, idx: u64, edge: &EdgeRecord) -> SubstrateResult<()> {
+        let _rev = RevisionStructure(self);
+        self.wal.append(trame_liens(idx, edge))?;
+        self.with_edge_zone(|zf| {
+            let offset = idx as usize * EdgeRecord::SIZE;
+            let Some(place) = (zf.as_slice_mut()).get_mut(offset..offset + EdgeRecord::SIZE) else {
+                return Ok(());
+            };
+            let lu: EdgeRecord = *bytemuck::from_bytes(place);
+            let neuf = EdgeRecord {
+                next_from: edge.next_from,
+                next_to: edge.next_to,
+                ..lu
+            };
+            poser_les_changements(place, &lu, &neuf);
+            Ok(())
+        })
+    }
+
     /// Tombstone the edge at `idx`: logs `EdgeDelete` and flips the
     /// [`edge_flags::TOMBSTONED`](crate::record::edge_flags::TOMBSTONED) bit
     /// in place without touching the rest of the record.
@@ -1691,8 +1734,8 @@ impl Writer {
             };
             let mut updated = cur;
             updated.flags |= crate::record::edge_flags::TOMBSTONED;
-            let bytes = bytemuck::bytes_of(&updated);
-            zf.as_slice_mut()[offset..offset + EdgeRecord::SIZE].copy_from_slice(bytes);
+            let place = &mut zf.as_slice_mut()[offset..offset + EdgeRecord::SIZE];
+            poser_les_changements(place, &cur, &updated);
             Ok(())
         })
     }
@@ -1811,8 +1854,8 @@ impl Writer {
             };
             let mut updated = cur;
             updated.energy = new_energy_u16;
-            zf.as_slice_mut()[offset..offset + NodeRecord::SIZE]
-                .copy_from_slice(bytemuck::bytes_of(&updated));
+            let place = &mut zf.as_slice_mut()[offset..offset + NodeRecord::SIZE];
+            poser_les_changements(place, &cur, &updated);
             Ok(())
         })
     }
@@ -1869,8 +1912,8 @@ impl Writer {
             };
             let mut updated = cur;
             updated.scar_util_affinity = packed;
-            zf.as_slice_mut()[offset..offset + NodeRecord::SIZE]
-                .copy_from_slice(bytemuck::bytes_of(&updated));
+            let place = &mut zf.as_slice_mut()[offset..offset + NodeRecord::SIZE];
+            poser_les_changements(place, &cur, &updated);
             Ok(())
         })
     }
@@ -1933,8 +1976,8 @@ impl Writer {
 
             let mut updated = cur;
             updated.scar_util_affinity = new_packed;
-            zf.as_slice_mut()[offset..offset + NodeRecord::SIZE]
-                .copy_from_slice(bytemuck::bytes_of(&updated));
+            let place = &mut zf.as_slice_mut()[offset..offset + NodeRecord::SIZE];
+            poser_les_changements(place, &cur, &updated);
             Ok(())
         })
     }
@@ -2027,8 +2070,8 @@ impl Writer {
             //     observe an interleaved column / WAL state.
             let mut updated = cur;
             updated.weight_u16 = new_weight;
-            zf.as_slice_mut()[offset..offset + EdgeRecord::SIZE]
-                .copy_from_slice(bytemuck::bytes_of(&updated));
+            let place = &mut zf.as_slice_mut()[offset..offset + EdgeRecord::SIZE];
+            poser_les_changements(place, &cur, &updated);
             Ok(new_weight)
         })
     }
@@ -2093,8 +2136,8 @@ impl Writer {
             };
             let mut updated = cur;
             updated.weight_u16 = new_weight_u16;
-            zf.as_slice_mut()[offset..offset + EdgeRecord::SIZE]
-                .copy_from_slice(bytemuck::bytes_of(&updated));
+            let place = &mut zf.as_slice_mut()[offset..offset + EdgeRecord::SIZE];
+            poser_les_changements(place, &cur, &updated);
             Ok(())
         })
     }

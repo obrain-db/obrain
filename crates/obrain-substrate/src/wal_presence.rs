@@ -185,7 +185,12 @@ fn demarrage_connu(_pid: u64) -> u64 {
 }
 
 /// Linux : `/proc/<pid>/stat`. Le démarrage est le champ 22 (en ticks depuis le
-/// boot, stable pour toute la vie du processus) ; l'état est le champ 3.
+/// boot, stable pour toute la vie du processus) ; l'état est le champ 3, et le nombre de
+/// fils le champ 20.
+///
+/// L'état est celui du fil PRINCIPAL. Après un `kill -9`, il peut être zombie quand un
+/// autre fil écrit encore dans les zones : tant qu'il en reste un, le processus n'est pas
+/// mort.
 #[cfg(target_os = "linux")]
 fn lire_demarrage(pid: libc::pid_t) -> Lecture {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
@@ -197,7 +202,8 @@ fn lire_demarrage(pid: libc::pid_t) -> Lecture {
             };
             // `champs[0]` est le champ 3 (état) : le champ 22 est donc `champs[19]`.
             let champs: Vec<&str> = apres.split_whitespace().collect();
-            if matches!(champs.first(), Some(&"Z" | &"X")) {
+            let fils = champs.get(17).and_then(|t| t.parse::<u64>().ok());
+            if matches!(champs.first(), Some(&"Z" | &"X")) && fils.is_none_or(|n| n <= 1) {
                 return Lecture::Absent;
             }
             champs
@@ -281,6 +287,50 @@ mod tests {
         let mut enfant = Command::new("true").spawn().expect("lancer `true`");
         let pid = u64::from(enfant.id());
         enfant.wait().expect("récolter l'enfant");
+        assert_eq!(etat_processus(pid, 0), EtatProcessus::Mort);
+    }
+
+    /// Le fil principal finit, un autre continue : le processus écrit encore.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn un_fil_qui_reste_garde_le_processus_en_vie() {
+        const ROLE: &str = "OBRAIN_TEST_FIL_PRINCIPAL_PARTI";
+        if std::env::var_os(ROLE).is_some() {
+            // SAFETY: `tgkill`-like sur soi : `SYS_exit` ne termine que le fil appelant,
+            // ici le principal, qui ne tient rien.
+            extern "C" fn partir(_: libc::c_int) {
+                unsafe { libc::syscall(libc::SYS_exit, 0) };
+            }
+            let moi = std::process::id() as libc::pid_t;
+            // SAFETY: un gestionnaire de signal qui ne fait qu'un appel système, posé
+            // puis adressé au fil principal de ce même processus.
+            unsafe {
+                libc::signal(libc::SIGUSR1, partir as *const () as libc::sighandler_t);
+                libc::syscall(libc::SYS_tgkill, moi, moi, libc::SIGUSR1);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            return;
+        }
+        let mut enfant = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "wal_presence::tests::un_fil_qui_reste_garde_le_processus_en_vie",
+                "--test-threads=2",
+            ])
+            .env(ROLE, "1")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = u64::from(enfant.id());
+        let etat = || std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let debut = std::time::Instant::now();
+        while !etat().contains(") Z ") {
+            assert!(debut.elapsed().as_secs() < 20, "{}", etat());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(etat_processus(pid, 0), EtatProcessus::Vivant, "{}", etat());
+        enfant.kill().unwrap();
+        enfant.wait().unwrap();
         assert_eq!(etat_processus(pid, 0), EtatProcessus::Mort);
     }
 

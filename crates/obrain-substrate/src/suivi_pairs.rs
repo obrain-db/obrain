@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use obrain_common::types::{EdgeId, NodeId, PropertyKey, TransactionId};
-use obrain_common::utils::hash::FxHashMap;
+use obrain_common::utils::hash::{FxHashMap, FxHashSet};
 use parking_lot::Mutex;
 
 use crate::attente::{Entite, Origine};
@@ -50,6 +50,14 @@ struct Ouverte {
     ecrits: Vec<Ecrit>,
     /// Relations qu'elle crée ou supprime, à reprendre dans les chaînes entrantes d'ici.
     aretes: Vec<EdgeId>,
+    /// Ce qu'elle a écrit et que les index d'égalité d'ici ne savent pas encore.
+    a_apprendre: Vec<Ecrit>,
+    /// Relations qu'elle crée, que les têtes entrantes d'ici n'ont pas encore prises.
+    a_chainer: Vec<EdgeId>,
+    /// Relations qu'elle crée, dont les extrémités ne sont pas encore dans `bouts`.
+    a_situer: Vec<EdgeId>,
+    /// Les nœuds que ces relations touchent.
+    bouts: FxHashSet<u32>,
 }
 
 pub(crate) struct SuiviPairs {
@@ -64,6 +72,9 @@ pub(crate) struct SuiviPairs {
     /// Un pair a changé des relations depuis notre ouverture : les colonnes de degrés
     /// d'ici ne connaissent ni ses écritures ni les types qu'il a créés (obrain#657).
     degres_incertains: AtomicBool,
+    /// Des relations de pairs ont pu être créées sans que les têtes entrantes d'ici les
+    /// aient prises.
+    tetes_incertaines: AtomicBool,
     /// Combien de fois les pairs ont ajouté au WAL, vu d'ici, et quand pour la dernière.
     ajouts: AtomicU64,
     dernier_ajout: Mutex<Option<Instant>>,
@@ -82,6 +93,7 @@ impl SuiviPairs {
         let curseur = CurseurWal::nouveau(wal, borne);
         Self {
             degres_incertains: AtomicBool::new(false),
+            tetes_incertaines: AtomicBool::new(false),
             index: IndexInformes::default(),
             ajouts: AtomicU64::new(0),
             dernier_ajout: Mutex::new(Some(Instant::now())),
@@ -106,6 +118,13 @@ impl SuiviPairs {
     #[inline]
     pub(crate) fn degres_incertains(&self) -> bool {
         self.degres_incertains.load(Ordering::Acquire)
+    }
+
+    /// Vrai une fois : à qui le demande de les reprendre toutes.
+    #[inline]
+    pub(crate) fn tetes_a_reprendre(&self) -> bool {
+        self.tetes_incertaines.load(Ordering::Acquire)
+            && self.tetes_incertaines.swap(false, Ordering::AcqRel)
     }
 
     /// Avance avec chaque ajout des pairs, et ne revient jamais à une valeur déjà vue,
@@ -145,15 +164,65 @@ impl SuiviPairs {
         self.curseur.fin_publiee()
     }
 
-    /// Voir [`CurseurWal::segment_neuf`].
-    pub(crate) fn segment_neuf(&self) {
-        self.curseur.segment_neuf();
+    /// Une transaction, d'ici ou d'ailleurs, est-elle annoncée et pas close ?
+    pub(crate) fn une_ouverte(&self) -> bool {
+        !self.ouvertes.lock().is_empty()
+    }
+
+    /// Notre transaction est close : sa dernière trame ne nous sera pas relue si nous
+    /// étions à jour en l'écrivant ([`CurseurWal::passer_les_notres`]).
+    pub(crate) fn close_ici(&self, tx: u64) {
+        self.ouvertes.lock().remove(&tx);
     }
 
     /// Le processus qui tenait cette transaction est-il mort ?
     pub(crate) fn orpheline(&self, tx: u64) -> bool {
         let auteur = self.ouvertes.lock().get(&tx).and_then(|o| o.auteur);
         auteur.is_some_and(crate::borne_allocation::processus_mort)
+    }
+
+    pub(crate) fn a_des_orphelines(&self) -> bool {
+        let auteurs: Vec<u64> = (self.ouvertes.lock().values().filter_map(|o| o.auteur)).collect();
+        auteurs
+            .into_iter()
+            .any(crate::borne_allocation::processus_mort)
+    }
+
+    /// Les index d'égalité et les têtes entrantes d'ici apprennent ce que les pairs ont écrit
+    /// sans l'avoir validé.
+    ///
+    /// Une trame précède son écriture : à n'appeler qu'en étant seul à « vérifier puis
+    /// écrire », sinon une valeur à peine annoncée serait lue trop tôt.
+    pub(crate) fn apprendre_les_attentes(&self, store: &SubstrateStore) {
+        let mut ouvertes = self.ouvertes.lock();
+        let ecrits: Vec<Ecrit> = (ouvertes.values_mut())
+            .flat_map(|o| std::mem::take(&mut o.a_apprendre))
+            .collect();
+        for o in ouvertes.values_mut().filter(|o| !o.a_chainer.is_empty()) {
+            // Annoncée, pas encore posée : elle repassera.
+            let (posees, attendues) = (std::mem::take(&mut o.a_chainer).into_iter())
+                .partition(|arete| store.bouts_poses(*arete).is_some());
+            o.a_chainer = attendues;
+            store.reprendre_les_tetes(&posees);
+        }
+        drop(ouvertes);
+        store.apprendre_les_valeurs(&ecrits);
+    }
+
+    /// Un pair a-t-il créé, sans l'avoir validée, une relation sur ce nœud ?
+    pub(crate) fn relie_en_attente(&self, store: &SubstrateStore, id: NodeId) -> bool {
+        let mut ouvertes = self.ouvertes.lock();
+        ouvertes.values_mut().any(|o| {
+            // Annoncée, pas encore posée : elle repassera.
+            o.a_situer.retain(|arete| match store.bouts_poses(*arete) {
+                Some(bouts) => {
+                    o.bouts.extend(bouts);
+                    false
+                }
+                None => true,
+            });
+            u32::try_from(id.0).is_ok_and(|id| o.bouts.contains(&id))
+        })
     }
 
     #[inline]
@@ -183,6 +252,7 @@ impl SuiviPairs {
             store.oublier_les_index_batis();
             self.index.tout_retenir();
             self.degres_incertains.store(true, Ordering::Release);
+            self.tetes_incertaines.store(true, Ordering::Release);
             if self.creations {
                 store.apprendre_tous_les_noms();
             }
@@ -259,7 +329,11 @@ impl SuiviPairs {
             }
             // Un lecteur les suit déjà.
             WalPayload::TxAreteEnAttente { tx, edge_id: id } if self.creations && !a_nous(*tx) => {
-                noter(*tx, &|o| o.aretes.push(EdgeId(*id)));
+                noter(*tx, &|o| {
+                    o.aretes.push(EdgeId(*id));
+                    o.a_situer.push(EdgeId(*id));
+                    o.a_chainer.push(EdgeId(*id));
+                });
             }
             WalPayload::TxPairSuppression {
                 tx,
@@ -282,7 +356,10 @@ impl SuiviPairs {
             }
             WalPayload::TxNoeudEnAttente { tx, node_id } if !a_nous(*tx) => {
                 let id = NodeId(u64::from(*node_id));
-                noter(*tx, &|o| o.ecrits.push((id, Quoi::Tout)));
+                noter(*tx, &|o| {
+                    o.ecrits.push((id, Quoi::Tout));
+                    o.a_apprendre.push((id, Quoi::Tout));
+                });
             }
             WalPayload::TxPairPropriete {
                 tx,
@@ -303,7 +380,10 @@ impl SuiviPairs {
                     store.apprendre_les_valeurs(std::slice::from_ref(&ecrit));
                     self.index.retenir(&[ecrit]);
                 } else {
-                    noter(*tx, &|o| o.ecrits.push(ecrit.clone()));
+                    noter(*tx, &|o| {
+                        o.ecrits.push(ecrit.clone());
+                        o.a_apprendre.push(ecrit.clone());
+                    });
                 }
             }
             _ => {}
@@ -332,8 +412,12 @@ impl SuiviPairs {
                 entity_kind,
                 id,
             } if !a_nous(tx) => {
-                if let Some(entite) = Entite::de(entity_kind, id) {
-                    attentes.tenue(Pair, tx, entite);
+                // Déjà tenue : elle vient d'être réécrite ([`SubstrateStore::reecrit`]).
+                if let Some(entite) = Entite::de(entity_kind, id)
+                    && !attentes.tenue(Pair, tx, entite)
+                    && entity_kind == EntityKind::Node as u8
+                {
+                    noter(tx, &|o| o.a_apprendre.push((NodeId(id), Quoi::Tout)));
                 }
             }
             WalPayload::TxPairPropriete {

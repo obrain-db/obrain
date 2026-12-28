@@ -24,7 +24,7 @@ use obrain_common::memory::arena::AllocError;
 use obrain_common::types::{EdgeId, EpochId, NodeId, PropertyKey, TransactionId, Value};
 use obrain_common::utils::hash::{FxHashMap, FxHashSet};
 use obrain_core::graph::lpg::{CompareOp, Edge, Node};
-use obrain_core::graph::traits::{PredicatTexte, TypesDemandes, VueDeLecture};
+use obrain_core::graph::traits::{Garde, PredicatTexte, TypesDemandes, VueDeLecture};
 use obrain_core::graph::{Direction, ExternalEdge, GraphStore, GraphStoreMut};
 use obrain_core::statistics::Statistics;
 
@@ -1971,18 +1971,26 @@ impl GraphStore for VueValidee {
 
 /// Les écritures vont au store telles quelles.
 impl GraphStoreMut for VueValidee {
-    fn merge_guard(&self) -> Option<std::sync::Arc<std::sync::Mutex<()>>> {
-        GraphStoreMut::merge_guard(&*self.base)
+    fn seul_a_verifier(&self) -> Option<Box<dyn Garde + '_>> {
+        (self.base).attendre_la_porte(self.lecteur.load(Ordering::Acquire));
+        self.base.seul_a_verifier()
     }
 
     fn attente_d_autrui(&self) -> Option<&dyn GraphStore> {
         self.base.suivre_les_pairs();
-        (self.base.attentes())
-            .etrangeres(self.lecteur.load(Ordering::Acquire), TOUT)
-            .then_some(&*self.base as &dyn GraphStore)
+        let autrui = (self.base.attentes()).etrangeres(self.lecteur.load(Ordering::Acquire), TOUT);
+        autrui.then(|| {
+            self.base.apprendre_les_attentes();
+            &*self.base as &dyn GraphStore
+        })
+    }
+
+    fn reecrit(&self, id: NodeId, tx: TransactionId) {
+        self.base.reecrit(id, tx);
     }
 
     fn bout_perdu(&self, id: NodeId) -> bool {
+        std::sync::atomic::fence(Ordering::SeqCst);
         if self.base.is_live_on_disk(id) {
             return false;
         }
@@ -1995,6 +2003,14 @@ impl GraphStoreMut for VueValidee {
     }
 
     fn encore_relie(&self, id: NodeId) -> bool {
+        // Ma suppression se voit avant que je regarde ; de l'autre côté, sa relation se voit
+        // avant qu'elle regarde ce nœud ([`Self::bout_perdu`]). L'un des deux voit l'autre.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        // D'abord ce que les pairs n'ont pas validé : ce qu'ils valident pendant qu'on le lit
+        // entre dans les chaînes, parcourues ensuite.
+        if self.base.relie_par_un_pair(id) {
+            return true;
+        }
         let mut relie = false;
         let mut voir = |arete| relie |= self.base.is_live_edge_on_disk(arete);
         self.base.walk_outgoing_chain(id, |_, arete| voir(arete));

@@ -303,12 +303,6 @@ fn role_ecrivain() {
         Ok("verrou") => CoordinationAppend::VerrouExact,
         _ => CoordinationAppend::OAppend,
     });
-    // RÉGIME TESTÉ : aucun écrivain n'est préempté plus de 5 s. Un écrivain vivant
-    // mais préempté plus de `DELAI_TETE_BLOQUEE` (25 ms par défaut) est pris pour
-    // mort et ré-ancré : LSN inexact, décrit dans docs/LIMITES-v0.0.1.md. Cette
-    // limite est mesurée par `t2b`/`t2c` (mesures.yml), pas par ce test. Sans ce
-    // réglage, le test échoue sur tout runner chargé, pour une raison documentée.
-    w.forcer_delai_tete_bloquee(std::time::Duration::from_secs(5));
     annoncer("PRET");
     attendre_fichier(&go, "le top départ");
     for seq in 0..m {
@@ -316,8 +310,7 @@ fn role_ecrivain() {
     }
     annoncer("FIN");
     annoncer(&format!(
-        "STATS reprises={} attentes={} tetes={} generations={} records={}",
-        w.reprises_de_reservation(),
+        "STATS attentes={} tetes={} generations={} records={}",
         w.attentes_de_publication(),
         w.tetes_reancrees(),
         w.generations_vues(),
@@ -552,9 +545,6 @@ fn t2_ecrivain_tue_apres_reservation_bloque_la_tete_puis_recuperation_froide() {
     // ── LE SUIVANT EST RÉCUPÉRÉ PAR LE CHEMIN FROID ─────────────────────────
     let suivant = WalWriter::open(&wal, SyncMode::Never, ANCRE_INITIALE).unwrap();
     suivant.coordination(CoordinationAppend::OAppend);
-    // 150 ms au lieu des 25 ms de production : le chemin exercé est le même, et le
-    // test prouve qu'il a ATTENDU (mesure ci-dessous) sans attendre pour rien.
-    suivant.forcer_delai_tete_bloquee(Duration::from_millis(150));
     let debut = Instant::now();
     let (pos, len) = suivant
         .append(record(2, 0))
@@ -565,10 +555,10 @@ fn t2_ecrivain_tue_apres_reservation_bloque_la_tete_puis_recuperation_froide() {
         "la frame récupérée doit être posée à la fin RÉELLE (aucun trou de zéros \
          fabriqué pour remplir la plage du mort)"
     );
+    // La mort est PROUVÉE, pas déduite d'un délai : rien à attendre.
     assert!(
-        attente >= Duration::from_millis(140),
-        "le délai de récupération doit avoir été PAYÉ (mesuré {attente:?}) — sinon \
-         la tête n'était pas bloquée et le test ne prouve rien"
+        attente < Duration::from_secs(1),
+        "la récupération a pris {attente:?}"
     );
     assert!(
         suivant.tetes_reancrees() >= 1,
@@ -662,10 +652,6 @@ fn t3_troncature_etrangere_annoncee_le_pair_se_reancre_sans_attendre() {
     );
 
     // ── L'ÉCRIVAIN D'À CÔTÉ ÉCRIT : LA GÉNÉRATION DOIT L'AVOIR PRÉVENU ──────
-    // Le délai de récupération est ÉCARTÉ (5 s) : si l'append rend la main vite,
-    // c'est bien l'annonce de génération qui a dispensé d'attendre — et non un
-    // hasard de timing.
-    ecrivain.forcer_delai_tete_bloquee(Duration::from_secs(5));
     let debut = Instant::now();
     let (pos, len) = ecrivain
         .append(record(2, 0))
@@ -673,8 +659,7 @@ fn t3_troncature_etrangere_annoncee_le_pair_se_reancre_sans_attendre() {
     let duree = debut.elapsed();
     assert!(
         duree < Duration::from_secs(1),
-        "l'append doit se ré-ancrer SANS attendre le délai de récupération \
-         (mesuré {duree:?}) — c'est l'annonce de génération qui le dispense"
+        "l'append doit suivre la troncature sans attendre (mesuré {duree:?})"
     );
     assert_eq!(
         pos, taille_apres_pair,
@@ -749,11 +734,6 @@ fn t4_le_chemin_chaud_ne_paie_aucune_mesure() {
         "aucune tête ne doit être ré-ancrée : rien n'est bloqué, rien n'est hors chaîne"
     );
     assert_eq!(
-        w.reprises_de_reservation(),
-        0,
-        "aucun CAS ne doit échouer : personne d'autre ne réserve"
-    );
-    assert_eq!(
         w.courses_suspectees(),
         0,
         "aucun LSN ne doit être suspect : l'exactitude est structurelle"
@@ -823,33 +803,26 @@ fn t5_le_tampon_groupe_reserve_sa_plage_par_un_seul_cas() {
     let attentes_apres = w.attentes_de_publication();
     assert_eq!(w.poses(), 2, "deux poses pour deux tampons pleins");
     // ── LA MESURE QUI COMPTE : PAR PLAGE, JAMAIS PAR RECORD ─────────────────
-    // 8 192 records ont été écrits en DEUX plages réservées. Tout ce que la chaîne
-    // a pu coûter — attentes de publication et reprises de CAS — doit donc se
-    // compter en unités, pas en milliers : c'est exactement ce qui distingue la
-    // composition (une réservation par tampon) d'une régression (une par record).
+    // 8 192 records ont été écrits en DEUX plages : ce que le tour a coûté se compte en
+    // unités, pas en milliers.
     assert!(
-        attentes_apres + w.reprises_de_reservation() <= 8,
-        "la chaîne est payée par PLAGE, pas par record : {} attente(s) + {} reprise(s) \
-         de CAS pour {} records",
-        attentes_apres,
-        w.reprises_de_reservation(),
+        attentes_apres <= 8,
+        "le tour est pris par PLAGE, pas par record : {attentes_apres} attente(s) pour {} \
+         records",
         2 * n
     );
     assert!(len_pair > 0);
 
     // ── AUDIT : LE TAMPON EST INDISCERNABLE DE N APPENDS ────────────────────
-    let reprises = w.reprises_de_reservation();
     let attentes = w.attentes_de_publication();
     drop(pair);
     drop(w);
     let frames = verifier_contiguite_et_lsn_exact(&wal, ANCRE_INITIALE);
     assert_eq!(frames.len(), (2 * n + 1) as usize);
     eprintln!(
-        "T5 : group commit composé avec la chaîne · 2 poses de {n} records · \
-         {} attente(s) de publication et {} reprise(s) de CAS pour {} records — \
-         soit par PLAGE, jamais par record · frames contiguës et LSN exacts ({attentes} attentes au total)",
+        "T5 : group commit composé avec le tour · 2 poses de {n} records · {} attente(s) \
+         pour {} records · frames contiguës et LSN exacts ({attentes} attentes au total)",
         attentes_apres - attentes_avant,
-        reprises,
         2 * n
     );
 }
@@ -1013,12 +986,10 @@ fn la_creation_du_registre_ne_devance_pas_une_publication() {
     assert_eq!(frames[1].identite, (2, 0));
     eprintln!(
         "T8 : A (pause {} ms après write) puis B (ouverture du registre + append) : \
-         courses A={} B={}, devancées A={} B={}, LSN exacts et contigus",
+         courses A={} B={}, LSN exacts et contigus",
         PAUSE_A_MS,
         a.courses_suspectees(),
         b.courses_suspectees(),
-        a.publications_devancees(),
-        b.publications_devancees(),
     );
 }
 
