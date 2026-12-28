@@ -493,6 +493,45 @@ impl super::ObrainDB {
         Ok(index.read().search(query, k))
     }
 
+    /// Ce que les nœuds de l'index texte (`label`, `property`) ont de `query`, au plus `k`, le
+    /// meilleur d'abord, parmi ceux que `keep` accepte.
+    ///
+    /// [`Self::text_search`] classe par BM25, et ne trouve que des mots entiers. Ici, un nœud qui a
+    /// tous les mots de la question passe devant celui qui en répète un, le dernier mot peut être
+    /// en train de s'écrire, et une faute se rattrape : voir
+    /// [`InvertedIndex::search_words`](obrain_core::index::text::InvertedIndex::search_words).
+    /// `keep` n'est interrogé que d'un nœud sur le point d'être rendu ; l'index est tenu en
+    /// lecture pendant ce temps.
+    ///
+    /// # Errors
+    ///
+    /// Aucun index texte n'est déclaré sur ce couple.
+    #[cfg(feature = "text-index")]
+    pub fn text_search_words(
+        &self,
+        label: &str,
+        property: &str,
+        query: &str,
+        k: usize,
+        keep: impl FnMut(NodeId) -> bool,
+    ) -> Result<Vec<obrain_core::index::text::WordHit>> {
+        let absent = || {
+            Error::Internal(format!(
+                "Aucun index texte pour :{label}({property}). Appelle create_text_index() d'abord."
+            ))
+        };
+        if let Some(store) = &self.substrate_store {
+            self.informer_les_index();
+            let index = self.index_texte.trouver(store, label, property);
+            let index = index.ok_or_else(absent)?;
+            let contenu = index.ouvrir(&self.index_texte, store).read();
+            return Ok(contenu.search_words(query, k, keep));
+        }
+        let index = self.store.get_text_index(label, property);
+        let index = index.ok_or_else(absent)?;
+        Ok(index.read().search_words(query, k, keep))
+    }
+
     /// Performs hybrid search combining text (BM25) and vector similarity.
     ///
     /// Runs both text search and vector search, then fuses results using

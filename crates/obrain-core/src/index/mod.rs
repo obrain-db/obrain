@@ -34,7 +34,7 @@ pub use hash::HashIndex;
 #[cfg(feature = "ring-index")]
 pub use ring::{LeapfrogRing, RingIterator, SuccinctPermutation, TripleRing};
 #[cfg(feature = "text-index")]
-pub use text::{BM25Config, InvertedIndex, SimpleTokenizer, Tokenizer};
+pub use text::{BM25Config, InvertedIndex, SimpleTokenizer, Tokenizer, WordTokenizer};
 #[cfg(feature = "hybrid-search")]
 pub use text::{FusionMethod, fuse_results};
 pub use vector::{
