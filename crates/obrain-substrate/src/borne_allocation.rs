@@ -416,54 +416,10 @@ impl BorneAllocation {
 
     fn verrouiller(&self, rang: usize) -> VerrouEntite<'_> {
         let mot = self.mot_verrou(rang);
-        let jeton = Self::mon_jeton();
-        let mut tours: u32 = 0;
-        loop {
-            match mot.compare_exchange(0, jeton, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return VerrouEntite::neuf(mot, rang),
-                Err(courant) => {
-                    // `wrapping_add` et non `saturating_add` : à saturation
-                    // (u32::MAX, reste 63 modulo 64), la condition
-                    // `is_multiple_of(64)` ne serait plus jamais vraie et la
-                    // preuve de vie cesserait définitivement de tourner.
-                    tours = tours.wrapping_add(1);
-                    if tours > 64 && tours.is_multiple_of(64) {
-                        let pid = courant & 0xFFFF_FFFF;
-                        let empreinte = (courant >> 32) as u32;
-                        if crate::wal_presence::etat_processus_empreinte(pid, empreinte)
-                            == crate::wal_presence::EtatProcessus::Mort
-                        {
-                            // Le vol DOIT rendre le garde quand il réussit. Sans
-                            // ce `return`, la boucle réexamine le mot, y trouve
-                            // NOTRE jeton (que le CAS vient d'écrire), demande la
-                            // preuve de vie sur notre propre pid — vivant, à coup
-                            // sûr — et attend un verrou que nous tenons.
-                            // Mesuré le 24/11 (`t9c`) : attente infinie, mot à
-                            // `pid=nous`, verdict `Vivant`.
-                            if mot
-                                .compare_exchange(
-                                    courant,
-                                    jeton,
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
-                                )
-                                .is_ok()
-                            {
-                                self.compteur_des_reprises().fetch_add(1, Ordering::AcqRel);
-                                return VerrouEntite::neuf(mot, rang);
-                            }
-                        }
-                    }
-                    if tours < 64 {
-                        std::hint::spin_loop();
-                    } else if tours < 256 {
-                        std::thread::yield_now();
-                    } else {
-                        std::thread::sleep(std::time::Duration::from_micros(100));
-                    }
-                }
-            }
+        if crate::verrou_partage::prendre(mot) == crate::verrou_partage::Prise::Reprise {
+            self.compteur_des_reprises().fetch_add(1, Ordering::AcqRel);
         }
+        VerrouEntite::neuf(mot, rang)
     }
 
     pub(crate) fn generations(&self) -> crate::schema_partage::VueDesGenerations<'_> {
@@ -536,9 +492,7 @@ impl<'a> VerrouEntite<'a> {
 
 impl Drop for VerrouEntite<'_> {
     fn drop(&mut self) {
-        // `0` = libre. Le jeton du suivant sera publié par SON CAS : rien à
-        // effacer d'autre, donc aucun risque d'écraser son empreinte.
-        self.mot.store(0, Ordering::Release);
+        crate::verrou_partage::rendre(self.mot);
         #[cfg(test)]
         tranches::rendre(self.rang);
     }

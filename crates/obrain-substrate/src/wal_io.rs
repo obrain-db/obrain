@@ -88,22 +88,16 @@
 //! coordination partagée, la garde d'append relit la taille RÉELLE du fichier
 //! (`statx`, 802 ns mesurés) avant chaque `write`, puis l'observe après — **trois
 //! appels système par record**, et un LSN qui n'est qu'une BORNE INFÉRIEURE de la
-//! position. Le registre remplace la MESURE par une RÉSERVATION : une page
-//! `MAP_SHARED` porte quatre mots atomiques (`tete_reservee`, `fin_publiee`,
-//! `generation`, `ancre_partagee`), un `compare_exchange` y rend l'offset EXACT, et
-//! un spin sur `fin_publiee` attend que le prédécesseur ait PUBLIÉ sa plage — tout
-//! cela **sans un seul appel système**. Le chemin chaud devient **[CAS, `write`]**,
-//! et `lsn = ancre_partagee + position` cesse d'être une espérance pour devenir une
-//! propriété de la réservation.
+//! position. Le registre remplace la MESURE par un mot partagé : une page
+//! `MAP_SHARED` porte la fin de ce qui est écrit, et le TOUR d'écrire. Qui a le tour est
+//! seul entre la lecture de la fin et sa publication : l'offset est EXACT, et
+//! `lsn = ancre_partagee + position` est vrai par construction, sans appel système. Le
+//! chemin chaud est **[tour, `write`]**.
 //!
 //! Ce qui NE change PAS : le format des frames, le CRC, le rejeu, l'ancre durable,
 //! l'ordre physique, et le chemin mono-écrivain prouvé (`Aucune`), qui reste
-//! bit-identique (aucun registre n'est même créé pour lui). Ce qui change :
-//! `VerrouExact` ne prend plus de `flock` par record (l'exactitude vient de la
-//! réservation, plus sûre qu'un verrou chaud), l'exactitude du LSN devient une
-//! garantie de CONSTRUCTION au lieu d'un espoir, et le `statx` ne survit que sur
-//! les chemins d'ANOMALIE (troncature, écrivain mort) — soit une fois par
-//! checkpoint ou par crash, jamais par record. Voir [`crate::wal_registre`].
+//! bit-identique (aucun registre n'est même créé pour lui). Le `statx` ne survit que
+//! derrière un écrivain mort ou une troncature. Voir [`crate::wal_registre`].
 //!
 //! ## Replay
 //!
@@ -116,7 +110,8 @@
 use crate::error::{SubstrateError, SubstrateResult};
 use crate::es::PoigneeSynchro;
 use crate::wal::{WAL_HEADER_SIZE, WalKind, WalPayload, WalRecord, crc_over};
-use crate::wal_registre::RegistreAppend;
+use crate::verrou_partage::Prise;
+use crate::wal_registre::{RegistreAppend, Tour};
 use parking_lot::{Condvar, Mutex};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -231,61 +226,6 @@ struct EtatSynchro {
 // ---------------------------------------------------------------------------
 // Registre d'append mmapé partagé (2026-10-06) — voir `crate::wal_registre`
 // ---------------------------------------------------------------------------
-
-/// ── COMBIEN DE TEMPS AVANT DE DÉCLARER UNE RÉSERVATION ABANDONNÉE ───────────
-///
-/// La chaîne de réservation BLOQUE la tête quand un écrivain meurt entre son
-/// `compare_exchange` et son `write` : sa plage reste réservée, et les suivants
-/// attendent que la taille réelle l'atteigne. Ce délai est ce qui distingue
-/// « il est mort » de « il est préempté » — et il est donc, par construction, un
-/// COMPROMIS qu'aucune observation ne peut trancher :
-///
-/// * **trop court** : on ré-ancre la tête SOUS la réservation d'un pair vivant
-///   mais désordonnancé. Sa frame part alors à un offset inférieur à celui qu'il
-///   croit, donc son LSN n'est plus sa position — la propriété que tout ce
-///   chantier existe pour obtenir ;
-/// * **trop long** : un écrivain tué fige le WAL pour tout le monde pendant ce
-///   délai (une récupération de crash dure ce temps-là).
-///
-/// 25 ms est choisi du côté de l'EXACTITUDE : un écrivain vivant tient sa
-/// réservation pendant UN `write` (≈1 µs), ou pendant un quantum d'ordonnanceur
-/// s'il est préempté (quelques ms sous charge) — 25 ms couvrent plusieurs quanta,
-/// alors qu'un écrivain MORT, lui, ne se libère jamais. Le test
-/// `mw_chaine_cas::*` (tête bloquée) réduit ce délai par le seam
-/// [`WalWriter::forcer_delai_tete_bloquee`].
-pub const DELAI_TETE_BLOQUEE: Duration = Duration::from_millis(25);
-
-/// Des octets PUBLIÉS ont-ils disparu du fichier ? Rend `Some((fin_publiee,
-/// taille))` si une troncature est avérée, `None` sinon.
-///
-/// ── L'ORDRE DES DEUX LECTURES EST TOUT LE SUJET (défaut MESURÉ) ─────────────
-/// La fin publiée se lit AVANT la taille. Un écrivain publie après son `write` :
-/// à l'instant de la lecture de la fin, le fichier contient donc déjà ces octets,
-/// et il ne fait que grandir ensuite. Une taille mesurée APRÈS est donc au moins
-/// égale à cette fin, sauf si le fichier a été tronqué. L'ordre inverse (mesurer
-/// puis lire la fin, avec trois reprises) prenait pour une troncature un pair qui
-/// avait écrit entre les deux lectures : la chaîne était reculée d'une frame
-/// (153 à 158 octets mesurés en CI), et TOUS les LSN suivants portaient ce
-/// décalage constant (`t1`, 1 522 à 5 987 écarts sur 6 000 frames, `tetes=0`).
-///
-/// Fonction pure (les deux lectures sont injectées) pour que l'ordre soit testable
-/// sans processus ni charge.
-fn troncature_averee(
-    lire_fin_publiee: impl FnOnce() -> u64,
-    mesurer: impl FnOnce() -> std::io::Result<u64>,
-) -> std::io::Result<Option<(u64, u64)>> {
-    let fin = lire_fin_publiee();
-    let taille = mesurer()?;
-    Ok((fin > taille).then_some((fin, taille)))
-}
-
-/// Attente ACTIVE (rotation pure sur un atome partagé, sans aucun appel système)
-/// avant de rendre le processeur. L'attente d'un prédécesseur dure le temps d'un
-/// `write`, soit ~1 µs : un `yield_now` dès le premier tour coûterait un changement
-/// de contexte (des milliers de nanosecondes) pour attendre cinquante fois moins.
-/// Au-delà, on rend la main — un prédécesseur préempté ne doit pas transformer les
-/// autres écrivains en brûleurs de cœur.
-const ATTENTE_ACTIVE: Duration = Duration::from_micros(50);
 
 /// Combien de fois on tente de créer le registre d'append d'un WAL avant de
 /// considérer qu'il est INDISPONIBLE. Il ne l'est légitimement que dans des cas
@@ -1462,17 +1402,6 @@ pub struct WalWriter {
     courses_suspectees: AtomicU64,
     /// Échecs d'append mémorisés (voir [`EtatEchecsAppend`]).
     echecs_append: Mutex<EtatEchecsAppend>,
-    /// ── PUBLICATIONS DEVANCÉES (MP-1, 2026-11-07) ──────────────────────────
-    /// Appends dont la fin a été PUBLIÉE PAR UN AUTRE avant nous : à notre
-    /// publication, `fin_publiee >= position + len`. Notre frame est pourtant à
-    /// sa position — on n'écrit qu'après avoir attendu `fin_publiee == position`,
-    /// et ce qui a été publié au-delà l'a été par un pair qui a écrit AU-DESSUS
-    /// de nos octets. Ce n'est donc PAS un LSN suspect (voir `courses_suspectees`),
-    /// c'est une publication faite à notre place : l'ouverture d'un registre par
-    /// un pair (avant le recalage conditionnel de `RegistreAppend::ouvrir`), ou
-    /// un ré-ancrage sur mesure. Compté à part pour que `courses_suspectees` reste
-    /// ce que `t2b` exige : nul quand tous les LSN sont exacts.
-    publications_devancees: AtomicU64,
     /// Nombre d'enregistrements APPENDÉS par cet écrivain depuis son ouverture.
     ///
     /// ── POURQUOI CE COMPTEUR EXISTE (2026-10-06) ─────────────────────────────
@@ -1555,57 +1484,22 @@ pub struct WalWriter {
     /// [`MAX_TENTATIVES_REGISTRE`]).
     tentatives_registre: AtomicU64,
     /// Indice de l'emplacement de présence de cet écrivain dans le registre
-    /// (`usize::MAX` = aucun). C'est ce qui permet à un pair de savoir s'il attend
-    /// un écrivain VIVANT ou MORT (voir `wal_presence`).
+    /// (`usize::MAX` = aucun).
     emplacement_registre: AtomicUsize,
-    /// Attentes où le prédécesseur a dépassé le délai [`DELAI_TETE_BLOQUEE`] mais
-    /// s'est révélé VIVANT : la preuve de vie a évité un ré-ancrage faux.
-    attentes_sur_pair_vivant: AtomicU64,
-    /// ── LA VALEUR DE CHAÎNE QUE CET ÉCRIVAIN SAIT ÊTRE LA FIN RÉELLE ────────
-    /// Sa propre publication (après un `write` complet), ou une valeur qu'il a
-    /// VÉRIFIÉE par une mesure. C'est ce mot qui répond, avec deux lectures
-    /// d'atomes, à la question « puis-je écrire sans rien demander au noyau ? » :
-    /// la chaîne est prête quand `tete_reservee == fin_publiee == reg_fin_connue`
-    /// — aucune réservation en attente, et une fin publiée dont on sait qu'elle est
-    /// la taille du fichier. Sinon, on attend en mémoire partagée (aucun appel
-    /// système non plus), ou on mesure (chemins d'anomalie).
-    ///
-    /// `u64::MAX` est la sentinelle « je ne sais plus » (voir
-    /// [`WalWriter::oublier_la_tete`]) : elle ne peut égaler aucune taille de
-    /// fichier, donc elle force le chemin prudent.
-    reg_fin_connue: AtomicU64,
     /// Où en est le suivi des pairs (obrain#648) : il n'a pas à relire ce que ce
     /// processus vient d'écrire.
     curseur: std::sync::OnceLock<std::sync::Arc<crate::suivi_lecteur::CurseurWal>>,
-    /// Génération du registre que cet écrivain a réconciliée. Un changement
-    /// signifie « un checkpoint a tronqué et publié une ancre neuve » : c'est
-    /// l'ANNONCE qui dispense d'attendre pour se ré-ancrer (un pair qui a tronqué
-    /// ne va pas finir d'écrire une frame que le fichier ne contient plus).
+    /// Génération du registre que cet écrivain a réconciliée. Un changement dit qu'un
+    /// pair a tronqué et publié une ancre neuve.
     reg_generation_vue: AtomicU64,
-    /// Reprises du `compare_exchange` de réservation : un pair a réservé entre
-    /// notre lecture de la tête et notre CAS. C'est de la CONTENTION, pas un coût :
-    /// aucune de ces reprises ne paie d'appel système (l'ancien chemin payait, lui,
-    /// deux `statx` par record).
-    reprises_de_reservation: AtomicU64,
-    /// Combien de fois un append a dû ATTENDRE que son prédécesseur publie sa
-    /// plage (spin sur `fin_publiee`, **zéro appel système**). C'est la mesure qui
-    /// remplace l'ancien « deux `statx` par record » : le mono-écrivain partagé
-    /// reste à 0, le WAL réellement concurrent attend — en mémoire partagée.
+    /// Combien de fois un append a dû attendre son tour, sans appel système sauf si
+    /// l'attente dure.
     attentes_de_publication: AtomicU64,
-    /// Têtes de chaîne RÉ-ANCRÉES sur la taille réelle : un écrivain mort entre
-    /// sa réservation et son `write` (ou un pair écrivant hors chaîne) a laissé la
-    /// tête en avance sur le fichier. C'est le compteur de production du chemin
-    /// froid — sa croissance dit qu'un store récupère des écrivains tués.
+    /// Combien de fois il a fallu finir ou défaire ce qu'un écrivain mort, ou une écriture
+    /// refusée par le disque, avait laissé.
     tetes_reancrees: AtomicU64,
-    /// Troncatures étrangères vues par le registre (`generation` changée).
-    /// L'équivalent partagé de [`WalWriter::troncatures_subies`], mais connu SANS
-    /// `statx` : c'est ce qui rend la ré-ancrage immédiat au lieu d'attendu.
+    /// Troncatures étrangères vues par le registre (`generation` changée), sans `statx`.
     generations_vues: AtomicU64,
-    /// Délai avant de déclarer une réservation abandonnée, en nanosecondes.
-    /// Champ (et non constante) pour que les tests puissent le réduire : le défaut
-    /// ([`DELAI_TETE_BLOQUEE`], 25 ms) est choisi pour l'EXACTITUDE en production,
-    /// et le prouver sans attendre 25 ms exige un seam.
-    delai_tete_bloquee_ns: AtomicU64,
     /// Miroir ATOMIQUE de `groupe.seuil_temps` : permet au veilleur de recalculer
     /// une échéance sans prendre le verrou d'écriture (donc sans inverser l'ordre
     /// des verrous avec `armer_la_veille`). Tenu à jour par `forcer_seuil_temps`.
@@ -1912,9 +1806,9 @@ pub enum CoordinationAppend {
 #[cfg(test)]
 thread_local! {
     /// Sonde de test (#499) : fait échouer UNE fois la seconde mesure de taille de
-    /// `fermer_la_chaine_avant_troncature`, juste après le CAS de clôture. Locale au
-    /// thread : aucun autre test ne peut la consommer.
-    static ECHEC_TAILLE_APRES_CLOTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `seul_avant_troncature`, le tour pris. Locale au thread : aucun autre test ne peut
+    /// la consommer.
+    static ECHEC_SECONDE_MESURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -2083,7 +1977,6 @@ impl WalWriter {
             recalages: AtomicU64::new(0),
             courses_suspectees: AtomicU64::new(0),
             echecs_append: Mutex::new(EtatEchecsAppend::default()),
-            publications_devancees: AtomicU64::new(0),
             records_ecrits: AtomicU64::new(0),
             troncatures_subies: AtomicU64::new(0),
             reprises_apres_troncature: AtomicU64::new(0),
@@ -2105,19 +1998,15 @@ impl WalWriter {
             registre: OnceLock::new(),
             tentatives_registre: AtomicU64::new(0),
             emplacement_registre: AtomicUsize::new(usize::MAX),
-            attentes_sur_pair_vivant: AtomicU64::new(0),
             // ── LA VUE DE DÉPART DE LA CHAÎNE EST LA TAILLE RÉELLE MESURÉE ───
             // À l'ouverture, `taille` est une mesure (`file.metadata()`) : la tête
             // de chaîne peut donc lui être comparée sans rien devoir au noyau. Elle
             // sera re-synchronisée à la création du registre, qui relit la taille.
-            reg_fin_connue: AtomicU64::new(taille),
             curseur: std::sync::OnceLock::new(),
             reg_generation_vue: AtomicU64::new(0),
-            reprises_de_reservation: AtomicU64::new(0),
             attentes_de_publication: AtomicU64::new(0),
             tetes_reancrees: AtomicU64::new(0),
             generations_vues: AtomicU64::new(0),
-            delai_tete_bloquee_ns: AtomicU64::new(DELAI_TETE_BLOQUEE.as_nanos() as u64),
             seuil_temps_ns: AtomicU64::new(SEUIL_TEMPS.as_nanos() as u64),
             diag: DiagGroupe::default(),
         })
@@ -2151,7 +2040,6 @@ impl WalWriter {
             recalages: AtomicU64::new(0),
             courses_suspectees: AtomicU64::new(0),
             echecs_append: Mutex::new(EtatEchecsAppend::default()),
-            publications_devancees: AtomicU64::new(0),
             records_ecrits: AtomicU64::new(0),
             troncatures_subies: AtomicU64::new(0),
             reprises_apres_troncature: AtomicU64::new(0),
@@ -2173,18 +2061,14 @@ impl WalWriter {
             registre: OnceLock::new(),
             tentatives_registre: AtomicU64::new(0),
             emplacement_registre: AtomicUsize::new(usize::MAX),
-            attentes_sur_pair_vivant: AtomicU64::new(0),
             // Un WAL en mémoire n'a NI fichier NI registre : la chaîne de
             // réservation ne concerne qu'un média fichier partagé (aucun autre
             // processus ne peut l'écrire, et `registre` refusera de se créer).
-            reg_fin_connue: AtomicU64::new(0),
             curseur: std::sync::OnceLock::new(),
             reg_generation_vue: AtomicU64::new(0),
-            reprises_de_reservation: AtomicU64::new(0),
             attentes_de_publication: AtomicU64::new(0),
             tetes_reancrees: AtomicU64::new(0),
             generations_vues: AtomicU64::new(0),
-            delai_tete_bloquee_ns: AtomicU64::new(DELAI_TETE_BLOQUEE.as_nanos() as u64),
             seuil_temps_ns: AtomicU64::new(SEUIL_TEMPS.as_nanos() as u64),
             diag: DiagGroupe::default(),
         })
@@ -2241,15 +2125,6 @@ impl WalWriter {
     /// et c'est le test inter-processus qui mesure le taux vrai par relecture.
     pub fn courses_suspectees(&self) -> u64 {
         self.courses_suspectees.load(Ordering::Acquire)
-    }
-
-    /// Nombre d'appends dont la fin a été publiée PAR UN PAIR avant notre propre
-    /// publication (`fin_publiee >= position + len` à ce moment-là). Sur ces frames
-    /// la position est EXACTE (on n'écrit qu'après `fin_publiee == position`) :
-    /// ce compteur sépare « quelqu'un a publié à notre place » de « quelqu'un s'est
-    /// glissé avant nous » (`courses_suspectees`). Voir le champ (MP-1, 2026-11-07).
-    pub fn publications_devancees(&self) -> u64 {
-        self.publications_devancees.load(Ordering::Acquire)
     }
 
     /// ── COMBIEN DE FRAMES ONT ÉTÉ EMPORTÉES PAR UNE TRONCATURE CONCURRENTE ──
@@ -2314,35 +2189,14 @@ impl WalWriter {
         }
     }
 
-    /// Reprises du CAS de réservation (contention entre écrivains). Coût : quelques
-    /// nanosecondes, AUCUN appel système — l'ancien chemin payait deux `statx` par
-    /// record partagé.
-    pub fn reprises_de_reservation(&self) -> u64 {
-        self.reprises_de_reservation.load(Ordering::Acquire)
-    }
-
-    /// Nombre d'appends qui ont ATTENDU la publication de leur prédécesseur
-    /// (spin sur `fin_publiee`, en mémoire partagée, sans appel système).
-    ///
-    /// C'est la garantie qui rend `lsn = ancre + position` vrai par construction :
-    /// on n'écrit que quand la fin réelle vaut déjà notre début de plage. Sur un WAL
-    /// où un seul processus écrit, ce compteur reste à **0** — et l'append ne paie
-    /// alors qu'un CAS et un `write`.
+    /// Nombre d'appends qui ont attendu leur tour. Sur un WAL où un seul processus écrit,
+    /// il reste à **0**.
     pub fn attentes_de_publication(&self) -> u64 {
         self.attentes_de_publication.load(Ordering::Acquire)
     }
 
-    /// Attentes où la réservation d'un prédécesseur a dépassé le délai
-    /// [`DELAI_TETE_BLOQUEE`] mais s'est révélée VIVANTE (preuve de vie, V1-T2B) :
-    /// chaque comptage est une récupération que l'ancien délai aurait faussement
-    /// déclenchée. Un WAL sans concurrence la laisse à 0.
-    pub fn attentes_sur_pair_vivant(&self) -> u64 {
-        self.attentes_sur_pair_vivant.load(Ordering::Acquire)
-    }
-
-    /// Têtes de chaîne RÉ-ANCRÉES sur la taille réelle : un écrivain est mort
-    /// entre sa réservation et son `write`, ou un pair a écrit hors chaîne. Chaque
-    /// occurrence a coûté le délai [`DELAI_TETE_BLOQUEE`] avant d'être récupérée.
+    /// Combien de fois cet écrivain a trouvé le journal tel qu'un mort l'avait laissé, et
+    /// l'a remis d'aplomb.
     pub fn tetes_reancrees(&self) -> u64 {
         self.tetes_reancrees.load(Ordering::Acquire)
     }
@@ -2352,12 +2206,6 @@ impl WalWriter {
     /// connues par un atome, donc réparées immédiatement au lieu d'être attendues.
     pub fn generations_vues(&self) -> u64 {
         self.generations_vues.load(Ordering::Acquire)
-    }
-
-    /// Queue de chaîne connue de cet écrivain (voir [`WalWriter`] : c'est le mot
-    /// qui rend le chemin chaud gratuit). Diagnostic et tests.
-    pub fn fin_de_chaine_connue(&self) -> u64 {
-        self.reg_fin_connue.load(Ordering::Acquire)
     }
 
     /// Force la vérification post-écriture « un autre écrivain s'est-il glissé
@@ -2432,19 +2280,6 @@ impl WalWriter {
     #[doc(hidden)]
     pub fn forcer_pause_apres_reservation(&self, duree: std::time::Duration) {
         self.inner.lock().pause_apres_reservation = Some(duree);
-    }
-
-    /// ── SEAM DE TEST : RÉGLER LE DÉLAI DE RÉCUPÉRATION D'UNE TÊTE BLOQUÉE ────
-    ///
-    /// Le défaut ([`DELAI_TETE_BLOQUEE`], 25 ms) est choisi pour l'EXACTITUDE en
-    /// production : il doit couvrir plusieurs quanta d'ordonnanceur, pour ne
-    /// jamais prendre un pair VIVANT mais préempté pour un pair mort. Le prouver
-    /// sans attendre 25 ms par essai exige ce seam — le chemin exercé, lui, est le
-    /// chemin de production (le champ est lu par le chemin froid).
-    #[doc(hidden)]
-    pub fn forcer_delai_tete_bloquee(&self, duree: std::time::Duration) {
-        self.delai_tete_bloquee_ns
-            .store(duree.as_nanos() as u64, Ordering::Release);
     }
 
     /// Marque la queue comme « à réparer » — seam de test/diagnostic.
@@ -3450,33 +3285,33 @@ impl WalWriter {
         loop {
             // ── D'OÙ VIENT LA POSITION ? ─────────────────────────────────────
             // SEUL ÉCRIVAIN PROUVÉ (`Aucune`) : notre compteur EST la fin du
-            // fichier — personne d'autre ne peut écrire, aucune vérification
-            // n'est due, et le chemin chaud reste EXACTEMENT celui d'avant le fix
-            // (un `write`, rien d'autre). C'est la décision qui empêche ce
-            // chantier de coûter quoi que ce soit au cas normal.
+            // fichier, personne d'autre ne peut écrire, et le chemin chaud se réduit à
+            // un `write`.
             //
-            // WAL PARTAGÉ : la position vient d'une RÉSERVATION dans le registre
-            // d'append (`<wal>.reg`), pas d'une mesure. Un seul
-            // `compare_exchange` rend l'offset exact — au lieu du `statx` d'avant,
-            // et sans le `flock` que `VerrouExact` payait pour la même garantie.
-            // Quand le registre est indisponible, on retombe sur le chemin
-            // d'AVANT : une mesure (`statx`) sous le verrou, et un second `statx`
-            // après (voir `observe`). C'est la non-régression par repli.
+            // WAL PARTAGÉ : elle se lit dans le registre d'append (`<wal>.reg`), une fois
+            // notre tour venu. Sans registre, on retombe sur une mesure (`statx`), et un
+            // second `statx` après (voir `observe`).
             let reg = match guard.coordination {
                 CoordinationAppend::Aucune => None,
                 _ => self.registre(guard),
             };
-            // `_engagement` vit jusqu'à la fin de cette fonction : toute sortie sans
-            // publication efface l'annonce de notre plage (voir `EngagementReservation`).
-            let (position, chemin_froid, _engagement) = match reg {
+            // Le tour est rendu dès la fin publiée, ou à toute sortie.
+            let (position, tour) = match reg {
                 None if guard.coordination == CoordinationAppend::Aucune => {
-                    (self.offset.load(Ordering::Acquire), false, None)
+                    (self.offset.load(Ordering::Acquire), None)
                 }
                 None => {
                     let taille = guard.taille_reelle()?;
-                    (self.caler_sur_la_fin(guard, taille)?, true, None)
+                    (self.caler_sur_la_fin(guard, taille)?, None)
                 }
-                Some(reg) => self.reserver_dans_la_chaine(guard, reg, buf.len() as u64)?,
+                Some(reg) => {
+                    let tour = self.prendre_le_tour(guard, reg)?;
+                    let debut = reg.fin_publiee().load(Ordering::Acquire);
+                    // AVANT le `write` : si nous mourons, le suivant sait où regarder.
+                    reg.tete_reservee()
+                        .store(debut + buf.len() as u64, Ordering::Release);
+                    (debut, Some(tour))
+                }
             };
             // La prédiction faite HORS verrou est-elle tombée juste ? Sinon (WAL
             // partagé où un autre écrivain est passé), le lot est RÉ-ESTAMPILLÉ
@@ -3507,20 +3342,12 @@ impl WalWriter {
             }
 
             let len = buf.len();
-            // ── SEAM DE TEST : LA FENÊTRE « RÉSERVÉ PUIS MORT » (pièce 7) ────
-            // Placé EXACTEMENT là où la fenêtre est réelle : la plage est
-            // réservée dans `tete_reservee` (et RIEN n'est publié dans
-            // `fin_publiee`), donc aucun octet n'existe encore dans le fichier. Un enfant tué ici reproduit à volonté l'écrivain mort entre
-            // son CAS et son `write` que le chemin froid doit récupérer.
+            // Seam de test : la plage est annoncée, aucun octet n'est écrit. Un enfant tué
+            // ici reproduit l'écrivain mort avant son `write`.
             if let Some(duree) = guard.pause_apres_reservation {
                 std::thread::sleep(duree);
             }
 
-            // ── LA GÉNÉRATION EST LUE AVANT LE `write` ───────────────────────
-            // Elle sert, juste après, à savoir si un checkpoint a tronqué PENDANT
-            // notre écriture : c'est le seul signal qui reste disponible sans
-            // `statx` (voir `observe`).
-            let generation_avant = reg.map(|r| r.generation().load(Ordering::Acquire));
             // ── UN SEUL write, ET SON COMPTE RÉEL ────────────────────────────
             let ecrits = guard.ecrire_atomique(buf)?;
             if ecrits == 0 {
@@ -3529,14 +3356,8 @@ impl WalWriter {
                 // et aucune réparation n'est due. C'est le cas OPPOSÉ de
                 // l'écriture courte ci-dessous, et les confondre ferait
                 // tronquer un fichier sain.
-                //
-                // La RÉSERVATION, elle, doit être RELÂCHÉE : notre plage n'existe
-                // pas dans le fichier, et la laisser dans la tête ferait payer aux
-                // appends suivants le délai de récupération d'une tête qu'ils
-                // prendraient pour un écrivain mort.
-                if let Some(reg) = reg {
-                    self.relacher_la_reservation(reg, position + len as u64, position);
-                }
+                // Le registre, lui, annonce une plage qui n'existe pas : le prochain à
+                // prendre le tour le remettra d'aplomb.
                 return Err(SubstrateError::Io(std::io::Error::new(
                     std::io::ErrorKind::WriteZero,
                     "WAL : le disque a refusé la frame ENTIÈRE (0 octet écrit) — \
@@ -3573,16 +3394,8 @@ impl WalWriter {
                          pas deviner où trancher sans risquer d'emporter la frame d'un pair"
                     );
                     self.offset.store(courante, Ordering::Release);
-                    self.reg_fin_connue.store(courante, Ordering::Release);
                     guard.queue_a_repairer = Some(raison.clone());
                     return Err(SubstrateError::WalQueueAPreparer { raison });
-                }
-                // La RÉSERVATION est relâchée : la plage n'a jamais été écrite
-                // EN ENTIER, et la laisser dans la tête ferait passer notre échec
-                // pour un écrivain mort (les suivants paieraient le délai de
-                // récupération pour rien).
-                if let Some(reg) = reg {
-                    self.relacher_la_reservation(reg, position + len as u64, position);
                 }
                 return match guard.annuler_jusqua(position) {
                     Ok(()) => {
@@ -3613,103 +3426,20 @@ impl WalWriter {
                 std::thread::sleep(duree);
             }
             let fin = position + len as u64;
-            // ── PUBLIER LA FIN ÉCRITE (l'autre moitié du protocole) ───────────
-            // `fin_publiee` est ce qui autorise le SUIVANT à écrire : tant qu'il
-            // vaut moins que le début de sa plage, il attend (spin atomique). On ne
-            // le publie donc QUE si notre `write` a été COMPLET — c'est la règle du
-            // design, et c'est elle qui interdit à quiconque d'écrire par-dessus des
-            // octets qui n'existent pas.
-            //
-            // ── POURQUOI ON NE PUBLIE QUE SI LA CHAÎNE NOUS ATTEND ────────────
-            // Notre plage commence à `position` : la publier n'a de sens que si
-            // `fin_publiee` vaut ENCORE `position`, c'est-à-dire si notre prédécesseur
-            // a publié et que personne ne s'est glissé avant nous. Sinon un pair a
-            // été plus vite (ou une récupération a ré-ancré la chaîne) : publier
-            // `position + len` ferait sauter le marqueur par-dessus SA plage, et le
-            // suivant écrirait trop haut. On le COMPTE alors comme anomalie et on
-            // rend l'observation obligatoire — la mesure, elle, dira où nous sommes.
-            let mut chaine_intacte = true;
+            // Seulement si notre `write` a été COMPLET : c'est ce que les pairs vont lire.
             if let Some(reg) = reg {
-                let publiee = reg.fin_publiee().load(Ordering::Acquire);
-                if publiee == position {
-                    reg.publier_la_fin(fin);
-                    if let Some(curseur) = self.curseur.get() {
-                        curseur.passer_les_notres(position, fin);
-                    }
-                } else {
-                    chaine_intacte = false;
-                    // ── DEVANCÉ OU DOUBLÉ ? (MP-1, 2026-11-07) ────────────────
-                    // `publiee >= fin` : quelqu'un a publié AU-DELÀ de toute notre
-                    // plage. Nos octets sont bien à `position` (on n'a écrit qu'après
-                    // `fin_publiee == position`, et un pair ne publie qu'après avoir
-                    // écrit AU-DESSUS de nous) : ce n'est pas un LSN suspect, c'est
-                    // une publication faite à notre place — comptée à part, parce que
-                    // `courses_suspectees` doit rester nul quand tous les LSN sont
-                    // exacts (défaut mesuré : `t2b`, 2 échecs sur 40 sur ce seul
-                    // compteur). La mesure qui suit reste due : notre vue de la chaîne
-                    // (`reg_fin_connue`) ne vaut plus rien.
-                    //
-                    // `position < publiee < fin` : une fin a été publiée DANS notre
-                    // plage, donc hors chaîne — le cas d'avant, inchangé.
-                    if publiee >= fin {
-                        self.publications_devancees.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        self.courses_suspectees.fetch_add(1, Ordering::Relaxed);
-                    }
-                    guard.surveiller_les_courses = true;
-                    self.oublier_la_tete();
-                    tracing::warn!(
-                        position,
-                        fin,
-                        fin_publiee = publiee,
-                        devancee = publiee >= fin,
-                        "WAL partagé : la chaîne n'attendait plus notre plage à la fin de notre \
-                         write (un pair a publié avant nous, ou une récupération a ré-ancré la \
-                         chaîne) — la position est vérifiée par mesure"
-                    );
+                reg.publier_la_fin(fin);
+                if let Some(curseur) = self.curseur.get() {
+                    curseur.passer_les_notres(position, fin);
                 }
             }
             // ── L'OBSERVATION APRÈS ÉCRITURE DOIT-ELLE ÊTRE PAYÉE ? ──────────
-            // ── CE QU'ELLE EXISTE POUR VOIR, ET RIEN D'AUTRE ────────────────
-            // Un seul événement justifie ce `statx` : une TRONCATURE d'un pair
-            // pendant notre `write`, qui emporte la frame qu'on vient de poser
-            // (pièce 1 : la perte doit être réparée par celui qui l'a subie).
-            // Avant la pièce 7, la condition était « coordination partagée » :
-            // DEUX `statx` par record, dont un qui ne pouvait rien voir dans
-            // l'immense majorité des cas. Aujourd'hui la question est posée à des
-            // ATOMES, qui coûtent quelques nanosecondes :
-            //   · la GÉNÉRATION a-t-elle changé pendant notre `write` ? C'est
-            //     l'annonce explicite d'une troncature (elle est publiée `Release`
-            //     APRÈS la troncature et l'ancre devenue neuve) ;
-            //   · la CHAÎNE nous attendait-elle pour publier notre fin ? (voir la
-            //     publication juste au-dessus : la mesurer, c'est savoir qu'un pair
-            //     ou une récupération a bougé la tête sous nous) ;
-            //   · le CHEMIN FROID a-t-il servi ? (un pair a réservé depuis notre
-            //     dernière publication : un checkpoint de ce pair est possible) ;
-            //   · le drapeau `surveiller_les_courses` est-il allumé ? (il l'est dès
-            //     qu'un pair s'est manifesté — comportement d'avant, inchangé) ;
-            //   · le seam de pause est-il posé ? (les tests qui ouvrent la fenêtre
-            //     à la main en dépendent : le chemin doit rester celui de
-            //     production, donc l'observation doit rester due).
-            // En `Aucune` (seul écrivain prouvé) et en l'absence de drapeau, rien
-            // de tout cela ne peut arriver — et on ne paie rien, exactement comme
-            // avant. Le mono-écrivain partagé, lui, passe de deux `statx` à ZÉRO.
-            let generation_apres = reg.map(|r| r.generation().load(Ordering::Acquire));
-            let observe = if guard.coordination == CoordinationAppend::Aucune
-                && !guard.surveiller_les_courses
-            {
-                None
-            } else if reg.is_none() {
-                // Repli (pas de registre) : le comportement d'AVANT la pièce 7,
-                // à la lettre — c'est la non-régression quand `<wal>.reg` est
-                // impossible à créer (`/dev/full`, quota, répertoire en lecture
-                // seule).
-                Some(guard.taille_reelle()?)
-            } else if chemin_froid
-                || !chaine_intacte
-                || guard.surveiller_les_courses
-                || guard.pause_apres_ecriture.is_some()
-                || generation_apres != generation_avant
+            // Elle voit une troncature passée pendant notre `write`, ou un écrivain qui
+            // s'est glissé entre la mesure et lui. Celui qui a le tour est seul : elle ne
+            // lui est due que si le journal a déjà surpris (`surveiller_les_courses`).
+            // Sans registre, la position n'était qu'une mesure : elle l'est toujours.
+            let observe = if guard.surveiller_les_courses
+                || (reg.is_none() && guard.coordination != CoordinationAppend::Aucune)
             {
                 Some(guard.taille_reelle()?)
             } else {
@@ -3733,17 +3463,8 @@ impl WalWriter {
                     // avancée) : la relire évite d'estampiller le prochain append
                     // avec l'ancre du segment précédent.
                     self.rafraichir_ancre_durable();
-                    // ── LA CHAÎNE N'EST PLUS NOTRE VUE ──────────────────────
-                    // Notre réservation désignait un offset d'AVANT la troncature :
-                    // elle ne vaut plus rien. On OUBLIE la tête (voir
-                    // `oublier_la_tete`) : le prochain tour repassera par le chemin
-                    // froid, qui VÉRIFIE la tête — et attend, borné, qu'un pair qui
-                    // a réservé dans le nouveau segment ait publié. Écrire ici la
-                    // taille observée écraserait cette réservation-là.
                     if let Some(reg) = reg {
-                        self.oublier_la_tete();
-                        self.reg_generation_vue
-                            .store(reg.generation().load(Ordering::Acquire), Ordering::Release);
+                        self.remettre_d_aplomb(guard, reg)?;
                     }
                     tracing::warn!(
                         position,
@@ -3772,17 +3493,8 @@ impl WalWriter {
                     // nouveau segment.
                     self.rafraichir_ancre_durable();
                     guard.surveiller_les_courses = true;
-                    // ── LA CHAÎNE AUSSI DOIT ÊTRE OUBLIÉE (et non ré-ancrée) ──
-                    // La troncature a emporté notre frame : notre vue de la tête est
-                    // fausse (le checkpointer a remis la sienne à 0, et des pairs ont
-                    // pu réserver dans le nouveau segment). On l'OUBLIE sans toucher
-                    // au registre : la reprise qui suit (le `continue`) repasse par le
-                    // chemin froid, qui VÉRIFIE la tête partagée et attend le pair en
-                    // vol. Écrire ici la taille observée écraserait sa réservation.
                     if let Some(reg) = reg {
-                        self.oublier_la_tete();
-                        self.reg_generation_vue
-                            .store(reg.generation().load(Ordering::Acquire), Ordering::Release);
+                        self.remettre_d_aplomb(guard, reg)?;
                     }
                     guard.reconciliation = Some(Reconciliation::TroncatureEtrangere {
                         ancre: self.ancre.load(Ordering::Acquire),
@@ -3803,35 +3515,14 @@ impl WalWriter {
                     continue;
                 }
                 Some(apres) if apres != fin => {
-                    // Le fichier a GRANDI au-delà de notre frame.
-                    //
-                    // ── SOUS LA CHAÎNE, CE N'EST PAS UNE PRÉDICTION ───────────
-                    // Un pair a réservé APRÈS nous et a publié : notre frame est bien
-                    // à `position` (la discipline de vérification l'impose), et ce
-                    // n'est donc PAS le cas « un écrivain s'est glissé entre notre
-                    // lecture de la fin et notre write » du régime d'avant. Le
-                    // compter comme LSN suspect ferait mentir un compteur que le test
-                    // d'exactitude (`t2b`) exige à zéro.
-                    //
-                    // ── SANS REGISTRE (repli), LA SÉMANTIQUE D'AVANT SUBSISTE ─
-                    // Là, la position venait d'un `statx` : un pair a pu lire la même
-                    // fin que nous et écrire avant nous, donc notre LSN redevient une
-                    // borne inférieure — et le compteur doit le dire.
-                    if reg.is_none() {
-                        self.courses_suspectees.fetch_add(1, Ordering::Relaxed);
-                    }
+                    // Le fichier a GRANDI au-delà de notre frame : quelqu'un a écrit sans
+                    // prendre son tour (repli sans registre). Il a pu lire la même fin que
+                    // nous et écrire avant : notre LSN n'est qu'une borne inférieure, et
+                    // le compteur le dit.
+                    self.courses_suspectees.fetch_add(1, Ordering::Relaxed);
                     self.offset.store(apres, Ordering::Release);
-                    // ── ON N'ÉCRASE PAS LA TÊTE ICI (défaut trouvé en vérifiant) ──
-                    // Le fichier a GRANDI : c'est un pair qui a écrit. La tête, elle,
-                    // peut être en avance sur le fichier parce qu'un AUTRE pair a
-                    // réservé sans avoir encore écrit — la recaler sur `apres`
-                    // détruirait cette réservation, et la frame de ce pair partirait
-                    // sous son LSN. On oublie donc notre vue, sans toucher au
-                    // registre : la vérification (et l'avance, si le fichier dépasse
-                    // vraiment la tête) aura lieu au prochain append, dans
-                    // `attendre_la_tete`.
-                    if reg.is_some() {
-                        self.oublier_la_tete();
+                    if let Some(reg) = reg {
+                        self.remettre_d_aplomb(guard, reg)?;
                     }
                     tracing::warn!(
                         position,
@@ -3843,13 +3534,11 @@ impl WalWriter {
                 }
                 Some(_) | None => {
                     self.offset.store(fin, Ordering::Release);
-                    // La chaîne est vérifiée : `fin` EST la taille réelle (c'est ce
-                    // que l'observation vient de constater, ou ce que le chemin
-                    // chaud tient pour acquis). C'est ce mot qui rend le prochain
-                    // append GRATUIT.
-                    self.reg_fin_connue.store(fin, Ordering::Release);
                 }
             }
+
+            // Au suivant : un fsync ne se fait pas en tenant le tour.
+            drop(tour);
 
             self.records_ecrits
                 .fetch_add(records as u64, Ordering::Relaxed);
@@ -3951,31 +3640,18 @@ impl WalWriter {
             RegistreAppend::ouvrir(&self.path, taille, self.ancre.load(Ordering::Acquire)).ok();
         match &cree {
             Some(reg) => {
-                // Notre vue de départ : la tête vaut la taille RÉELLE, et la
-                // génération courante est TENUE POUR VUE (une génération non nulle
-                // dit qu'un checkpoint a déjà tronqué ce fichier — ne pas la
-                // réconcilier ferait prendre sa troncature pour la nôtre).
-                self.reg_fin_connue.store(taille, Ordering::Release);
-                self.reg_generation_vue
-                    .store(reg.generation().load(Ordering::Acquire), Ordering::Release);
-                // ── NOTRE PREUVE DE VIE (V1-T2B) ────────────────────────────
-                // Un emplacement porte notre pid et notre heure de démarrage : un
-                // pair qui attend notre plage peut ainsi savoir si nous sommes
-                // VIVANTS (on attend) ou MORTS (on récupère), au lieu de deviner
-                // par un délai. `None` (table pleine) = pas de preuve, comportement
-                // d'avant : ce n'est jamais une erreur.
+                // Notre preuve de vie. `None` (table pleine) : pas de preuve, rien d'autre.
                 let (pid, demarrage) = crate::wal_presence::identite_du_processus_courant();
                 if let Some(i) = reg.reclamer_emplacement(pid, demarrage) {
                     self.emplacement_registre.store(i, Ordering::Release);
                 }
+                // Des écrivains sont peut-être morts depuis, ou un écrivain exclusif a
+                // tronqué sans tenir le registre à jour : c'est le moment de mesurer.
+                let _tour = reg.prendre_le_tour();
+                self.remettre_d_aplomb(guard, reg).ok()?;
                 self.adopter_l_ancre_partagee(reg);
-                // ── LE REGISTRE PEUT ÊTRE EN AVANCE SUR LE FICHIER ──────────
-                // Cas vécu (`wal_append_unite::cas_3`) : le WAL a été tronqué
-                // HORS CHAÎNE (un `set_len` extérieur, un fichier restauré) pendant
-                // qu'aucun écrivain ne tournait. La création du registre est le seul
-                // moment où l'écrivain paie une mesure : c'est là qu'on peut le voir
-                // sans un `statx` par record.
-                let _ = self.reancrer_si_troncature(guard, reg).ok()?;
+                self.reg_generation_vue
+                    .store(reg.generation().load(Ordering::Acquire), Ordering::Release);
             }
             None => tracing::warn!(
                 chemin = %self.path.display(),
@@ -3995,456 +3671,81 @@ impl WalWriter {
         self.registre.get().and_then(Option::as_ref)
     }
 
-    /// ── LA RÉSERVATION EN CHAÎNE : LE CAS QUI REMPLACE LES DEUX `statx` ─────
-    ///
-    /// Rend `(offset réservé, chemin_froid)`. L'offset est EXACT **par
-    /// construction** : c'est la valeur observée de `tete_reservee`, et le
-    /// `compare_exchange` a échoué si elle avait bougé entre la lecture et la
-    /// réservation. Rien n'est mesuré, rien n'est prédit.
-    ///
-    /// ── LES QUATRE ÉTAPES, ET CE QUE CHACUNE COÛTE ──────────────────────────
-    /// 1. **Génération** — un checkpoint (le pair ÉLU, ou nous) a publié une ancre
-    ///    neuve et tronqué : on relit l'ancre (side-car + registre) et on OUBLIE
-    ///    notre vue du fichier. C'est le chemin froid « une fois par checkpoint ».
-    /// 2. **Quiescence** — la chaîne est-elle SANS réservation en attente
-    ///    (`tete_reservee == fin_publiee`) et cette valeur est-elle celle que NOUS
-    ///    savons être la fin réelle (notre propre publication, ou une mesure) ?
-    ///    Deux lectures d'atomes. Si oui, la taille réelle EST cette valeur :
-    ///    **zéro appel système**.
-    /// 3. **Réservation** — le `compare_exchange` qui attribue la plage. S'il
-    ///    échoue, un pair a réservé : on reprend AU-DESSUS de sa plage (on ne
-    ///    saute jamais la réservation de quelqu'un).
-    /// 4. **Attente de publication** — on n'écrit QUE lorsque tout ce qui est
-    ///    au-dessous a été publié (`fin_publiee == mon_debut`). C'est ce qui rend
-    ///    `lsn = ancre + position` vrai PAR CONSTRUCTION, et l'attente est un spin
-    ///    sur un ATOMIQUE partagé : **zéro appel système**, là où l'ancien chemin
-    ///    payait un `statx` (802 ns) par record pour la même information.
-    ///
-    /// ── CE QUI RESTE PAYANT, ET POURQUOI C'EST RARE ─────────────────────────
-    /// Un `statx` n'est plus payé que par la RÉCUPÉRATION : un prédécesseur mort
-    /// (tête bloquée, voir [`DELAI_TETE_BLOQUEE`]) ou des octets publiés au-delà
-    /// de notre début (écriture hors chaîne). Deux événements par crash et par
-    /// checkpoint — jamais par record.
-    fn reserver_dans_la_chaine<'r>(
+    /// Attend son tour d'écrire, et rend un journal d'aplomb : la fin publiée est celle du
+    /// fichier, l'ancre est celle du segment.
+    fn prendre_le_tour<'r>(
         &self,
         guard: &mut WriterInner,
         reg: &'r RegistreAppend,
-        len: u64,
-    ) -> SubstrateResult<(u64, bool, Option<EngagementReservation<'r>>)> {
-        let mut chemin_froid = false;
-        loop {
-            // ── 1. LA GÉNÉRATION : L'ANNONCE D'UNE TRONCATURE ───────────────
-            // Le checkpoint publie l'ancre (side-car ET registre), met les deux
-            // têtes à 0, PUIS incrémente la génération — c'est elle qui publie les
-            // autres (`Release`). La voir changer suffit donc à savoir que le
-            // fichier a été tronqué : aucun `statx` n'est dû pour le croire.
-            let generation = reg.generation().load(Ordering::Acquire);
-            if generation != self.reg_generation_vue.load(Ordering::Acquire) {
-                self.generations_vues.fetch_add(1, Ordering::Relaxed);
-                self.rafraichir_ancre_durable();
-                self.adopter_l_ancre_partagee(reg);
-                self.reg_generation_vue.store(generation, Ordering::Release);
-                // Notre vue du fichier est périmée : plus AUCUNE supposition.
-                self.oublier_la_tete();
-                chemin_froid = true;
-            }
-            // ── 2. LA CHAÎNE EST-ELLE QUIESCENTE, ET LA TÊTE CONNUE ? ───────
-            // `tete_reservee == fin_publiee` : aucune réservation n'attend d'être
-            // écrite, donc tout ce qui est réservé existe. Et si cette valeur est
-            // celle que NOUS savons égale à la fin réelle (notre publication, ou une
-            // mesure), alors la taille réelle EST la tête — sans le demander au
-            // noyau.
-            let tete = reg.tete_reservee().load(Ordering::Acquire);
-            let publiee = reg.fin_publiee().load(Ordering::Acquire);
-            if tete != publiee || publiee != self.reg_fin_connue.load(Ordering::Acquire) {
-                chemin_froid = true;
-            }
-            // ── 3. RÉSERVER (le CAS rend l'offset) ──────────────────────────
-            let emplacement = match self.emplacement_registre.load(Ordering::Acquire) {
-                usize::MAX => None,
-                i => Some(i),
-            };
-            let debut = self.reserver_depuis(reg, emplacement, tete, len);
-            // ── L'ENGAGEMENT : TANT QU'IL VIT, NOTRE PLAGE EST ANNONCÉE ─────
-            // Créé AUSSITÔT après le CAS, avant toute attente : si l'attente échoue
-            // (`?`) ou si la chaîne est ré-ancrée, l'annonce est effacée — un pair ne
-            // doit jamais attendre un écrivain qui ne publiera plus.
-            let engagement = emplacement.map(|i| EngagementReservation {
-                reg,
-                emplacement: i,
-            });
-            // ── 4. ATTENDRE QUE LE PRÉDÉCESSEUR AIT PUBLIÉ ──────────────────
-            if self.attendre_la_publication(guard, reg, debut)? {
-                // Notre `write` va publier `debut + len` : c'est donc cette valeur
-                // qui sera « la fin réelle connue » pour notre prochain append — et
-                // elle ne l'est qu'après un `write` COMPLET (voir la publication
-                // sous le verrou, et la libération en cas d'échec).
-                self.reg_fin_connue.store(debut + len, Ordering::Release);
-                return Ok((debut, chemin_froid, engagement));
-            }
-            // La récupération a ré-ancré : l'engagement est effacé en sortant du tour.
-            // La récupération a ré-ancré la chaîne : on réserve à nouveau (la
-            // boucle reprend par la vérification de génération, qui est gratuite).
-            chemin_froid = true;
+    ) -> SubstrateResult<Tour<'r>> {
+        let tour = reg.prendre_le_tour();
+        if tour.prise != Prise::Libre {
+            self.attentes_de_publication.fetch_add(1, Ordering::Relaxed);
         }
+        if tour.prise == Prise::Reprise
+            || reg.tete_reservee().load(Ordering::Acquire)
+                != reg.fin_publiee().load(Ordering::Acquire)
+        {
+            self.tetes_reancrees.fetch_add(1, Ordering::Relaxed);
+            self.remettre_d_aplomb(guard, reg)?;
+        }
+        let generation = reg.generation().load(Ordering::Acquire);
+        if generation != self.reg_generation_vue.load(Ordering::Acquire) {
+            self.generations_vues.fetch_add(1, Ordering::Relaxed);
+            self.rafraichir_ancre_durable();
+            self.adopter_l_ancre_partagee(reg);
+            self.reg_generation_vue.store(generation, Ordering::Release);
+        }
+        Ok(tour)
     }
 
-    /// Le CAS de réservation, et sa boucle de reprise.
+    /// Le registre redit ce qui est dans le fichier. À n'appeler qu'en ayant le tour.
     ///
-    /// ── POURQUOI LA BOUCLE N'EST PAS UNE ATTENTE ACTIVE ─────────────────────
-    /// Un CAS qui échoue signifie qu'un pair a réservé entre notre lecture et
-    /// nous : c'est un PROGRÈS (la chaîne a avancé), et la reprise repart de sa
-    /// valeur — au-dessus de sa plage, jamais dedans. Le nombre de tours est borné
-    /// par le nombre d'écrivains actifs, pas par une durée, et il ne coûte aucun
-    /// appel système.
-    fn reserver_depuis(
-        &self,
-        reg: &RegistreAppend,
-        emplacement: Option<usize>,
-        mut tete: u64,
-        len: u64,
-    ) -> u64 {
-        loop {
-            // ── L'ANNONCE PRÉCÈDE LE CAS ────────────────────────────────────
-            // Un pair qui voit la tête avancer sans voir notre annonce ne pourrait
-            // pas distinguer notre réservation d'une réservation sans détenteur.
-            // Annoncer AVANT le CAS garantit que toute réservation RÉUSSIE est
-            // annoncée (le CAS publie, `Release`, l'annonce qui le précède). Un CAS
-            // perdu laisse une annonce périmée, réécrite à la tentative suivante.
-            if let Some(i) = emplacement {
-                reg.annoncer_reservation(i, tete);
-            }
-            match reg.tete_reservee().compare_exchange(
-                tete,
-                tete + len,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return tete,
-                Err(courant) => {
-                    self.reprises_de_reservation.fetch_add(1, Ordering::Relaxed);
-                    tete = courant;
-                }
-            }
-        }
-    }
-
-    /// ── ATTENDRE QUE TOUT CE QUI EST AU-DESSOUS SOIT PUBLIÉ ─────────────────
-    ///
-    /// `O_APPEND` place notre `write` à la fin RÉELLE du fichier : pour que notre
-    /// frame occupe EXACTEMENT la plage que notre LSN annonce, il faut que la fin
-    /// réelle vaille déjà `debut`. C'est exactement `fin_publiee == debut` — un
-    /// ATOMIQUE partagé, donc une attente qui ne coûte **aucun appel système** :
-    /// c'est tout l'apport du mot `tete_reservee`/`fin_publiee` par rapport à un
-    /// mot unique (mesuré : 24,55 % de LSN inexacts sans lui).
-    ///
-    /// Rend `true` si la publication est acquise (on peut écrire), `false` si la
-    /// chaîne a été ré-ancrée (il faut réserver à nouveau).
-    ///
-    /// ── LES DEUX SEules ISSUES ANORMALES ────────────────────────────────────
-    /// * `fin_publiee > debut` : des octets publiés AU-DELÀ de notre début signifient
-    ///   qu'un pair a écrit hors chaîne (version antérieure, ou chaîne ré-ancrée) :
-    ///   la position n'est plus certaine, on MESURE et on répare ;
-    /// * le délai [`DELAI_TETE_BLOQUEE`] expire : le prédécesseur est mort entre sa
-    ///   réservation et son `write`. On MESURE (un `statx`) et on ré-ancre les deux
-    ///   têtes sur la taille réelle — sa plage devient un TROU DANS LES LSN, jamais
-    ///   un trou de zéros dans le fichier.
-    fn attendre_la_publication(
+    /// Un écrivain mort laisse l'un de ces états :
+    /// * rien d'écrit : la plage annoncée s'efface ;
+    /// * des trames écrites, pas publiées : elles le sont. Elles sont entières, et ses
+    ///   transactions sans `TxCommit` se défont comme toujours ;
+    /// * une trame coupée, si le signal est tombé entre deux pages : elle est retirée.
+    ///   Laissée là, elle cacherait à la reprise tout ce qui s'écrit derrière ;
+    /// * une troncature à moitié faite : l'ancre est publiée, le fichier vidé ou non. La
+    ///   génération l'annonce, et tous adoptent la même base de LSN.
+    fn remettre_d_aplomb(
         &self,
         guard: &mut WriterInner,
         reg: &RegistreAppend,
-        debut: u64,
-    ) -> SubstrateResult<bool> {
-        let depart = Instant::now();
-        let delai = Duration::from_nanos(self.delai_tete_bloquee_ns.load(Ordering::Acquire));
-        let generation_vue = self.reg_generation_vue.load(Ordering::Acquire);
-        let mut premier_tour = true;
-        let mut signale_vivant = false;
-        loop {
-            let publiee = reg.fin_publiee().load(Ordering::Acquire);
-            if publiee == debut {
-                return Ok(true);
+    ) -> SubstrateResult<()> {
+        let fin = reg.fin_publiee().load(Ordering::Acquire);
+        let taille = guard.taille_reelle()?;
+        let mut bord = taille;
+        if taille > fin {
+            // Depuis le début : la fin publiée peut dater d'un autre segment, et n'être le
+            // bord de rien dans celui-ci.
+            let lecteur = WalReader::open(&self.path)?;
+            let mut trames = lecteur.iter_from(0);
+            let mut lu = 0;
+            for (_, debut, longueur) in trames.by_ref().map_while(Result::ok) {
+                lu = debut + longueur as u64;
             }
-            // ── LA TRONCATURE EST ANNONCÉE : ON NE L'ATTEND PAS ─────────────
-            // `generation` change quand un checkpoint publie une ancre neuve et
-            // tronque. Notre réservation appartient alors au segment PRÉCÉDENT :
-            // personne ne publiera jamais sa fin, et attendre le délai de
-            // récupération serait attendre pour rien (mesuré : la rafale de
-            // `mw_interprocess_phase_b::t7` passait de quelques centaines de
-            // millisecondes à un blocage, un checkpoint par append payant 25 ms).
-            // Le délai, lui, garde tout son sens pour ce qu'il sait distinguer : un
-            // prédécesseur MORT d'un prédécesseur PRÉEMPTÉ.
-            if reg.generation().load(Ordering::Acquire) != generation_vue {
-                let taille = guard.taille_reelle()?;
+            if trames.queue_incomplete() {
                 tracing::warn!(
-                    debut_reserve = debut,
-                    fin_publiee = publiee,
-                    taille_reelle = taille,
-                    "WAL partagé : un checkpoint a tronqué le WAL pendant notre attente (génération                      changée) — la chaîne est ré-ancrée sur la taille réelle SANS délai, et la                      réservation est reprise dans le nouveau segment"
+                    bord = lu,
+                    taille,
+                    "WAL partagé : un écrivain est mort au milieu d'une trame, elle est retirée"
                 );
-                self.reancrer_la_chaine(reg, taille);
-                self.rafraichir_ancre_durable();
-                self.adopter_l_ancre_partagee(reg);
-                self.reg_generation_vue
-                    .store(reg.generation().load(Ordering::Acquire), Ordering::Release);
-                return Ok(false);
-            }
-            if publiee > debut {
-                // ── DES OCTETS EXISTENT AU-DELÀ DE NOTRE DÉBUT ───────────────
-                // Un écrivain a publié une plage que la chaîne ne lui avait pas
-                // donnée (version antérieure, ou tête ré-ancrée par une
-                // récupération). La chaîne ne dit plus la vérité : c'est le FICHIER
-                // qui fait foi, et il faut le MESURER (un `statx` — chemin
-                // d'anomalie, donc rare).
-                self.tetes_reancrees.fetch_add(1, Ordering::Relaxed);
-                let taille = guard.taille_reelle()?;
-                tracing::warn!(
-                    debut_reserve = debut,
-                    fin_publiee = publiee,
-                    taille_reelle = taille,
-                    "WAL partagé : des octets sont PUBLIÉS au-delà de notre réservation (écriture                      hors chaîne) — les deux têtes sont ré-ancrées sur la taille réelle, et la                      réservation est reprise"
-                );
-                self.reancrer_la_chaine(reg, taille);
-                let _ = self.reancrer_si_troncature(guard, reg)?;
-                return Ok(false);
-            }
-            // ── LE PRÉDÉCESSEUR N'A PAS ENCORE PUBLIÉ ───────────────────────
-            // ── LE DÉLAI NE SUFFIT PLUS, LA PREUVE DE VIE TRANCHE (V1-T2B) ──
-            // Au-delà du délai, on ne ré-ancre QUE si le détenteur de la plage est
-            // PROUVÉ mort (pid absent, zombie, ou démarrage différent : voir
-            // `wal_presence`). Un détenteur vivant mais préempté plus longtemps que
-            // le délai est ATTENDU : le ré-ancrer aurait posé sa frame après celle du
-            // successeur, avec un LSN inférieur à sa position (défaut mesuré).
-            // ── LA DÉCISION « MORT » SE PREND SUR UNE FIN ENCORE VALIDE ─────
-            // `publiee` date du DÉBUT du tour : une préemption peut l'avoir rendue
-            // périmée. Le détenteur qu'elle désignait a pu publier entre-temps, et
-            // un nouveau détenteur, vivant, attend alors la nouvelle fin. Décider
-            // « mort » sur la valeur périmée ré-ancrerait la chaîne sous un écrivain
-            // VIVANT (défaut mesuré : `t2c`, 4 échecs sur 10 après la preuve de vie,
-            // dont le déclencheur était exactement cette lecture périmée). On ne
-            // décide donc que si la fin n'a pas bougé depuis la vérification.
-            if depart.elapsed() >= delai
-                && !reg.predecesseur_vivant(publiee)
-                && reg.fin_publiee().load(Ordering::Acquire) == publiee
-            {
-                // Tête ABANDONNÉE : son détenteur est PROUVÉ mort, personne ne
-                // publiera jamais cette plage, donc attendre serait attendre
-                // indéfiniment. On mesure, et on ré-ancre.
-                self.tetes_reancrees.fetch_add(1, Ordering::Relaxed);
-                let taille = guard.taille_reelle()?;
-                tracing::warn!(
-                    debut_reserve = debut,
-                    fin_publiee = publiee,
-                    taille_reelle = taille,
-                    delai_ms = delai.as_millis(),
-                    "WAL partagé : une réservation est restée ABANDONNÉE (un écrivain est mort                      entre sa réservation et son write) — les deux têtes sont ré-ancrées sur la                      taille réelle ; sa plage devient un TROU DANS LES LSN, jamais un trou de                      zéros dans le fichier"
-                );
-                self.reancrer_la_chaine(reg, taille);
-                if self.reancrer_si_troncature(guard, reg)?.is_none() {
-                    // Pas une troncature : l'ancre a pu être publiée par un checkpoint
-                    // de pair (side-car) sans que le fichier ait été tronqué — on la
-                    // relit avant d'estampiller quoi que ce soit.
-                    self.rafraichir_ancre_durable();
-                    self.adopter_l_ancre_partagee(reg);
-                }
-                return Ok(false);
-            }
-            if premier_tour {
-                self.attentes_de_publication.fetch_add(1, Ordering::Relaxed);
-                premier_tour = false;
-            }
-            // Délai dépassé ET détenteur vivant (le bloc précédent n'a pas rendu la
-            // main) : c'est exactement le cas que la preuve de vie protège. Compté
-            // une fois par attente.
-            if depart.elapsed() >= delai && !signale_vivant {
-                signale_vivant = true;
-                self.attentes_sur_pair_vivant
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            if depart.elapsed() < ATTENTE_ACTIVE {
-                // Attente ACTIVE : le prédécesseur publie en ~1 µs (le temps d'un
-                // `write`), donc la quasi-totalité des attentes se terminent ici.
-                std::hint::spin_loop();
-            } else {
-                // Au-delà, on rend le processeur : un prédécesseur préempté ne doit
-                // pas transformer les autres écrivains en brûleurs de cœur.
-                std::thread::yield_now();
+                guard.annuler_jusqua(lu)?;
+                bord = lu;
             }
         }
-    }
-
-    /// ── UN RÉ-ANCRAGE EST UN ÉVÉNEMENT DE CHAÎNE : ON L'ANNONCE ─────────────
-    ///
-    /// La génération est ce que les pairs lisent sans `statx` pour savoir que le
-    /// monde a changé. Un ré-ancrage local qui ne l'incrémenterait pas laisserait
-    /// leurs vues locales (`reg_fin_connue`) périmées — chacun d'eux devrait alors
-    /// découvrir l'anomalie par sa propre mesure, c'est-à-dire par une tempête de
-    /// `statx`. L'annonce, elle, coûte un `fetch_add`.
-    fn annoncer_reancrage(&self, reg: &RegistreAppend) {
-        let generation = reg.generation().fetch_add(1, Ordering::AcqRel) + 1;
-        self.reg_generation_vue.store(generation, Ordering::Release);
-    }
-
-    /// ── LA SEULE PREUVE DE TRONCATURE QUE LA CHAÎNE PUISSE OBTENIR ──────────
-    /// `fin_publiee > taille_réelle` : des octets ont été PUBLIÉS — donc ils
-    /// existaient — et le fichier est maintenant plus court. Aucun écrivain conforme
-    /// ne publie des octets qui n'existent pas : c'est une TRONCATURE, et elle n'a
-    /// pas été annoncée par la génération (sinon on ne serait pas en train de la
-    /// découvrir).
-    ///
-    /// ── POURQUOI LA MESURE EST REPRISE PLUSIEURS FOIS (défaut MESURÉ) ───────
-    /// Une taille mesurée est PÉRIMÉE dès qu'un pair publie : mesurer 4 000 octets
-    /// puis constater que la fin publiée vaut 4 500 ne prouve RIEN — le pair a
-    /// simplement écrit entre les deux. La première version concluait pourtant à la
-    /// troncature, et RECULAIT la chaîne : mesuré sur
-    /// `wal_chaine_cas::t1_quatre_processus_lsn_exact_et_ordre_physique`, **5 966
-    /// frames sur 6 000 portaient un LSN faux**, décalées de la longueur des plages
-    /// écrasées, et l'ordre physique cessait de suivre l'ordre des LSN. Une
-    /// troncature, elle, est STABLE : la taille ne rattrape jamais la fin publiée.
-    /// On redemande donc la taille tant qu'elle progresse, et on ne conclut que si
-    /// elle reste en dessous.
-    ///
-    /// Rend `Some(taille)` si la troncature est AVÉRÉE (la chaîne a été ré-ancrée et
-    /// l'événement annoncé), `None` sinon.
-    fn reancrer_si_troncature(
-        &self,
-        guard: &mut WriterInner,
-        reg: &RegistreAppend,
-    ) -> SubstrateResult<Option<u64>> {
-        let Some((fin, taille)) = troncature_averee(
-            || reg.fin_publiee().load(Ordering::Acquire),
-            || {
-                std::thread::yield_now();
-                guard.taille_reelle()
-            },
-        )?
-        else {
-            return Ok(None);
-        };
-        tracing::warn!(
-            fin_publiee = fin,
-            taille_reelle = taille,
-            "WAL partagé : des octets PUBLIÉS ont disparu du fichier (troncature NON annoncée \
-             par la génération) — les deux têtes sont ré-ancrées sur la taille réelle et \
-             l'événement est annoncé aux pairs"
-        );
-        self.reancrer_la_chaine(reg, taille);
-        self.annoncer_reancrage(reg);
-        Ok(Some(taille))
-    }
-
-    /// ── RE-ANCRAGE DE LA CHAÎNE SUR UNE TAILLE MESURÉE ──────────────────────
-    ///
-    /// Deux usages, et un invariant :
-    /// * une TRONCATURE avérée ([`WalWriter::reancrer_si_troncature`]) : la fin
-    ///   publiée est ramenée à la taille réelle, et la tête avec elle ;
-    /// * une RÉSERVATION ABANDONNÉE ou une écriture hors chaîne (voir
-    ///   [`WalWriter::attendre_la_publication`]) : la tête est ramenée à la taille
-    ///   réelle — ce qui LIBÈRE la plage du détenteur mort — tandis que la fin
-    ///   publiée, elle, ne bouge que si elle la dépasse.
-    ///
-    /// L'INVARIANT est `tete_reservee >= fin_publiee`, et il est vrai par
-    /// construction : la fin publiée ne décrit que des octets ÉCRITS, la tête décrit
-    /// la fin des octets écrits **ou réservés**. Une tête plus basse que la fin
-    /// publiée donnerait à un pair une plage qui contient déjà des octets.
-    ///
-    /// ── POURQUOI UN CAS, ET PAS LE `store` NU DU DESIGN ─────────────────────
-    /// Un store NU écraserait une réservation qu'un pair vient de prendre ENTRE
-    /// notre mesure et cette ligne — c'est-à-dire exactement la plage que le
-    /// ré-ancrage prétend récupérer (c'est le défaut mesuré plus haut : 5 966 frames
-    /// sur 6 000). On tente donc un CAS DEPUIS LA VALEUR OBSERVÉE : si un pair a
-    /// réservé, le CAS échoue, on relit, on recommence — sa réservation survit.
-    ///
-    /// ── ET POURQUOI LE `store` RESTE, EN DERNIER RECOURS ────────────────────
-    /// Une tête abandonnée ne se libère JAMAIS toute seule : personne ne publiera la
-    /// plage d'un mort. Un CAS qui échouerait indéfiniment (parce que des pairs
-    /// réservent en boucle depuis la tête périmée) transformerait la récupération en
-    /// blocage définitif. Après `ESSAIS_REANCRAGE` tours, on FORCE donc le store :
-    /// c'est le seul chemin du chantier qui écrase une réservation, il est borné,
-    /// compté (`tetes_reancrees`) et TRACÉ.
-    fn reancrer_la_chaine(&self, reg: &RegistreAppend, taille: u64) {
-        const ESSAIS_REANCRAGE: u32 = 64;
-        // ── LA FIN PUBLIÉE EST REPOSÉE SUR LA MESURE, DANS LES DEUX SENS ────────
-        // C'est ce que dit le design (`fin_publiee.store(taille_reelle)`), et le
-        // premier jet ne le faisait qu'à la BAISSE — ce qui a produit un BLOCAGE
-        // DÉFINITIF, observé sur `mw_interprocess_phase_b::t7` (80 checkpoints
-        // concurrents) : état du registre au moment du blocage, relevé sur le
-        // fichier — `fin_publiee = 0`, `tete_reservee = 416 776`, WAL = 416 664
-        // octets. La fin publiée, restée à 0, ne pouvait plus JAMAIS rattraper la
-        // taille réelle (les écrivains qui auraient dû la faire avancer voyaient
-        // `fin_publiee != position` à la publication et la SAUTAIENT, par prudence),
-        // donc tous les appends attendaient 25 ms puis récupéraient en boucle.
-        //
-        // Relever la fin sur la taille MESURÉE est vrai, et c'est ce qui débloque :
-        // ces octets EXISTENT (on vient de les compter). La chaîne repart donc de la
-        // taille réelle, et tout ce qui était réservé au-dessus est libéré — c'est
-        // le prix, assumé, d'un chemin d'ANOMALIE.
-        reg.fin_publiee().store(taille, Ordering::Release);
-        let cible = taille;
-        for _ in 0..ESSAIS_REANCRAGE {
-            let courant = reg.tete_reservee().load(Ordering::Acquire);
-            if courant == cible {
-                break;
-            }
-            if reg
-                .tete_reservee()
-                .compare_exchange(courant, cible, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                break;
-            }
+        let durable = lire_ancre_sur(&self.ancre_path).map_or(0, |a| a.ancre);
+        if taille < fin || durable > reg.ancre_partagee().load(Ordering::Acquire) {
+            self.rafraichir_ancre_durable();
+            self.adopter_l_ancre_partagee(reg);
+            // Avant les têtes : si nous mourons ici, le suivant recommence.
+            reg.generation().fetch_add(1, Ordering::AcqRel);
         }
-        if reg.tete_reservee().load(Ordering::Acquire) != cible {
-            tracing::warn!(
-                tete_viser = cible,
-                "WAL partagé : des pairs réservaient SANS ARRÊT depuis une tête périmée — la tête \
-                 est forcée sur la taille réelle (dernier recours borné du ré-ancrage)"
-            );
-            reg.tete_reservee().store(cible, Ordering::Release);
-        }
-        self.reg_fin_connue.store(cible, Ordering::Release);
-    }
-
-    /// Relâche NOTRE réservation quand l'écriture a ÉCHOUÉ (0 octet, ou écriture
-    /// courte annulée).
-    ///
-    /// POURQUOI C'EST NÉCESSAIRE, ET PAS SEULEMENT PROPRE : une plage réservée dont
-    /// les octets n'existent pas est indistinguable, pour les autres écrivains, de
-    /// la plage d'un écrivain MORT — ils attendraient donc le délai de récupération
-    /// complet avant de pouvoir écrire, à chaque disque plein. Le CAS n'écrase QUE
-    /// notre propre réservation (si un pair est passé au-dessus, sa valeur reste).
-    fn relacher_la_reservation(&self, reg: &RegistreAppend, nôtre: u64, position: u64) {
-        let _ = reg.tete_reservee().compare_exchange(
-            nôtre,
-            position,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-        self.reg_fin_connue.store(position, Ordering::Release);
-    }
-
-    /// Oublie la tête de chaîne : notre vue locale n'est plus fiable (une
-    /// troncature est passée, ou notre frame a survécu ailleurs que prévu).
-    ///
-    /// ── POURQUOI OUBLIER PLUTÔT QUE RÉ-ANCRER (défaut MESURÉ) ───────────────
-    /// Une première version appelait ici `reancrer_la_chaine(reg, taille_observée)`.
-    /// Or `taille_observée` est la taille du FICHIER, pas la fin des réservations :
-    /// dans la fenêtre où un pair a réservé sans avoir encore écrit, la tête est
-    /// LÉGITIMEMENT en avance sur le fichier — et l'écraser « au nom de la mesure »
-    /// détruisait la réservation du pair. Sa frame partait alors à un offset qui
-    /// n'était pas celui de son LSN : exactement l'inexactitude que la chaîne
-    /// existe pour interdire.
-    ///
-    /// Oublier est STRICTEMENT plus sûr : le prochain append repasse par la
-    /// vérification de quiescence et par l'attente de publication, qui VÉRIFIENT la
-    /// chaîne partagée au lieu de la remplacer. La chaîne n'est reculée que par
-    /// [`WalWriter::reancrer_la_chaine`], sur une mesure prise dans un chemin
-    /// d'anomalie.
-    fn oublier_la_tete(&self) {
-        // `u64::MAX` est une sentinelle IMPOSSIBLE : elle ne peut égaler aucune
-        // taille de fichier, donc la vérification de quiescence échoue à coup sûr et
-        // le prochain append ne suppose rien.
-        self.reg_fin_connue.store(u64::MAX, Ordering::Release);
+        reg.fin_publiee().store(bord, Ordering::Release);
+        reg.tete_reservee().store(bord, Ordering::Release);
+        Ok(())
     }
 
     /// Adopte l'ancre partagée : publie la nôtre si elle est plus avancée, et lit
@@ -4508,10 +3809,6 @@ impl WalWriter {
             );
         }
         self.offset.store(taille, Ordering::Release);
-        // Le repli n'a pas de chaîne, donc pas de tête à tenir : on garde la vue
-        // locale cohérente avec la mesure, au cas où le registre deviendrait
-        // disponible plus tard (les tentatives de création sont bornées).
-        self.reg_fin_connue.store(taille, Ordering::Release);
         Ok(taille)
     }
 
@@ -4608,21 +3905,18 @@ impl WalWriter {
         // No production wait, format change, or change to append coordination.
         #[cfg(feature = "points-de-crash")]
         crate::store::point_de_reprise("wal:truncate:after_size");
-        // ── #499 : FERMER LA CHAÎNE AVANT DE JETER LE SEGMENT ───────────────
-        // `taille` est périmée dès qu'un pair publie. Sans exclusion PROUVÉE, un
-        // commit acquitté entre la mesure et `tronquer()` serait jeté hors de
-        // l'ancre (`base + taille`). Rend `None` si aucun pair ne peut exister.
-        let cloture = self.fermer_la_chaine_avant_troncature(&mut guard, taille)?;
+        // ── #499 : ÊTRE SEUL AVANT DE JETER LE SEGMENT ─────────────────────
+        // `taille` est périmée dès qu'un pair publie : sans exclusion, un commit
+        // acquitté entre la mesure et `tronquer()` serait jeté hors de l'ancre
+        // (`base + taille`). `None` si aucun pair ne peut exister.
+        let seul = self.seul_avant_troncature(&mut guard, taille)?;
         #[cfg(feature = "points-de-crash")]
         crate::store::point_de_reprise("wal:truncate:after_closure");
-        if let Some((reg, i)) = cloture {
-            let ouverte = plus_ancienne_declaration_en_vol(&self.path, depuis);
-            if !matches!(ouverte, Ok(None)) {
-                self.rouvrir_la_chaine(reg, i, taille);
-            }
-            if let Some(DeclarationEnVol { offset, tx }) = ouverte? {
-                return Err(crate::SubstrateError::CheckpointDiffere { offset, tx });
-            }
+        if seul.is_some()
+            && let Some(DeclarationEnVol { offset, tx }) =
+                plus_ancienne_declaration_en_vol(&self.path, depuis)?
+        {
+            return Err(crate::SubstrateError::CheckpointDiffere { offset, tx });
         }
         let jeter = (|| -> SubstrateResult<()> {
             if matches!(guard.medium, WalMedium::File(_)) {
@@ -4669,11 +3963,9 @@ impl WalWriter {
             if !restauree {
                 self.ancre.store(nouvelle, Ordering::Release);
             }
-            if let Some((reg, i)) = cloture {
-                if !restauree {
-                    reg.ancre_partagee().fetch_max(nouvelle, Ordering::AcqRel);
-                }
-                self.rouvrir_la_chaine(reg, i, taille);
+            if !restauree && let Some((reg, _)) = &seul {
+                reg.ancre_partagee().fetch_max(nouvelle, Ordering::AcqRel);
+                reg.generation().fetch_add(1, Ordering::AcqRel);
             }
             return match restauration {
                 Ok(()) => Err(e),
@@ -4686,80 +3978,37 @@ impl WalWriter {
         }
         self.ancre.store(nouvelle, Ordering::Release);
         self.offset.store(0, Ordering::Release);
-        // ── LA TRONCATURE EST ANNONCÉE (pièce 7) ────────────────────────────
-        // Les pairs doivent savoir, SANS `statx`, que le fichier a été tronqué et
-        // que l'ancre a changé : c'est exactement ce que porte `generation`. Trois
-        // écritures d'atomes, dans CET ordre :
-        //   1. la TÊTE à 0 (un pair qui la voit au moment où il allait réserver
-        //      repart du début, sans attendre le délai de récupération) ;
-        //   2. l'ANCRE partagée (le nouveau segment a une base neuve) ;
-        //   3. la GÉNÉRATION, en DERNIER et en `Release` : c'est elle qui PUBLIE
-        //      les deux autres — un pair qui la voit changée (Acquire) voit la
-        //      tête et l'ancre qui vont avec.
-        //
-        // ── POURQUOI ON CRÉE LE REGISTRE ICI SI BESOIN ──────────────────────
-        // Un checkpointeur qui n'a encore jamais appendé (le cas du processus qui ne
-        // fait que ça) doit quand même annoncer sa troncature : sans registre, ses
-        // pairs garderaient une tête périmée et écriraient à un offset qui n'existe
-        // plus — la frame serait estampillée sous la base du segment courant. On le
-        // crée donc au premier checkpoint d'un écrivain PARTAGÉ (`Aucune` n'a pas de
-        // pair, et ne doit pas imposer ce fichier). C'est un chemin FROID : un
-        // checkpoint par 8 Mio, et une seule création.
-        if guard.coordination != CoordinationAppend::Aucune
-            && matches!(guard.medium, WalMedium::File(_))
-            && let Some(reg) = self.registre(&mut guard)
-        {
-            reg.fin_publiee().store(0, Ordering::Release);
+        // ── LA TRONCATURE EST ANNONCÉE ─────────────────────────────────────
+        // Les pairs apprennent SANS `statx` que le fichier a été vidé et que l'ancre a
+        // changé. L'ancre d'abord, puis la génération, puis les têtes : si nous mourons
+        // en chemin, la fin publiée dépasse encore le fichier, et le suivant recommence
+        // l'annonce.
+        if let Some((reg, _tour)) = &seul {
             reg.ancre_partagee().fetch_max(nouvelle, Ordering::AcqRel);
-            if let Some((_, i)) = cloture {
-                // La tête reprend la valeur qu'elle avait sans fermeture ; les pairs
-                // réservés pendant la fermeture verront la génération changer et se
-                // ré-ancreront dans le nouveau segment (`attendre_la_publication`).
-                reg.tete_reservee().store(taille, Ordering::Release);
-                reg.effacer_reservation(i);
-            }
             let generation = reg.generation().fetch_add(1, Ordering::AcqRel) + 1;
+            reg.fin_publiee().store(0, Ordering::Release);
+            reg.tete_reservee().store(0, Ordering::Release);
             self.reg_generation_vue.store(generation, Ordering::Release);
-            self.reg_fin_connue.store(0, Ordering::Release);
         }
         Ok(nouvelle)
     }
 
     /// ── #499 : LA SEULE EXCLUSION QUE LA TRONCATURE PUISSE PROUVER ──────────
     ///
-    /// Le fence d'élection n'exclut que les AUTRES checkpointeurs ; un écrivain
-    /// pair n'écrit qu'après avoir RÉSERVÉ sa plage par un CAS sur `tete_reservee`
-    /// et vu `fin_publiee` atteindre son début. Fermer la chaîne, c'est donc
-    /// réserver nous-mêmes, par le même CAS, une plage démesurée qui commence
-    /// EXACTEMENT à `taille` :
-    /// * si le CAS réussit, aucune réservation n'existe au-delà de la taille
-    ///   mesurée, et toute réservation ultérieure commence au-delà de la clôture :
-    ///   son écrivain attend une publication qui ne viendra qu'avec la génération
-    ///   suivante, donc il écrira dans le NOUVEAU segment ;
-    /// * si le CAS échoue, un pair a réservé après la mesure : son commit peut
-    ///   être acquitté, la troncature est DIFFÉRÉE.
+    /// Le fence d'élection n'exclut que les AUTRES checkpointeurs ; un écrivain pair
+    /// n'écrit qu'à son tour. La troncature prend donc le sien, et le garde jusqu'à ce que
+    /// le segment soit vide et annoncé.
     ///
-    /// La clôture est ANNONCÉE dans notre emplacement de présence : un pair qui
-    /// attend plus que `DELAI_TETE_BLOQUEE` nous trouve VIVANT et ne ré-ancre pas
-    /// la chaîne sous nous (sans annonce, il la ré-ancrerait et écrirait dans
-    /// l'ancien segment).
-    ///
-    /// ── CE QUI N'EST PAS COUVERT, ET EST REFUSÉ PLUTÔT QUE SUPPOSÉ ─────────
-    /// Registre indisponible, table de présence pleine, tête différente de la
-    /// taille (écriture hors chaîne, réservation orpheline), ou octets apparus
-    /// après la fermeture : `TroncatureDifferee`. Un écrivain qui IGNORE la
-    /// chaîne (binaire antérieur au registre, ou repli `statx` d'un pair dont le
-    /// registre a échoué) n'est vu que s'il a écrit avant la seconde mesure : ce
-    /// cas reste NON prouvé, et c'est une limite déclarée.
-    fn fermer_la_chaine_avant_troncature<'r>(
-        &'r self,
+    /// `TroncatureDifferee` si le segment n'est plus celui qui a été mesuré : un pair a
+    /// écrit entre la mesure et notre tour, son commit peut être acquitté. De même si le
+    /// registre est indisponible. Un écrivain qui IGNORE le registre (repli `statx`)
+    /// n'est vu que s'il a écrit avant la seconde mesure : c'est pourquoi un store
+    /// partagé ne s'ouvre pas sans registre.
+    fn seul_avant_troncature(
+        &self,
         guard: &mut WriterInner,
         taille: u64,
-    ) -> SubstrateResult<Option<(&'r RegistreAppend, usize)>> {
-        /// Plage de clôture : assez grande pour qu'aucune réservation ultérieure
-        /// ne puisse retomber dans l'ancien segment, assez petite pour que
-        /// `tete + len` ne déborde jamais.
-        const CLOTURE: u64 = 1 << 62;
+    ) -> SubstrateResult<Option<(&RegistreAppend, Tour<'_>)>> {
         if guard.coordination == CoordinationAppend::Aucune
             || !matches!(guard.medium, WalMedium::File(_))
         {
@@ -4774,48 +4023,22 @@ impl WalWriter {
         let Some(reg) = self.registre(guard) else {
             return Err(refus(u64::MAX, "registre d'append partagé indisponible"));
         };
-        let i = self.emplacement_registre.load(Ordering::Acquire);
-        if i == usize::MAX {
-            return Err(refus(
-                reg.tete_reservee().load(Ordering::Acquire),
-                "aucun emplacement de présence pour annoncer la clôture",
-            ));
+        let tour = self.prendre_le_tour(guard, reg)?;
+        let fin = reg.fin_publiee().load(Ordering::Acquire);
+        if fin != taille {
+            return Err(refus(fin, "un pair a écrit après la mesure de taille"));
         }
-        reg.annoncer_reservation(i, taille);
-        if let Err(tete) = reg.tete_reservee().compare_exchange(
-            taille,
-            taille + CLOTURE,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            reg.effacer_reservation(i);
-            return Err(refus(tete, "un pair a réservé après la mesure de taille"));
-        }
-        // Seconde mesure : des octets apparus depuis la première viennent d'un
-        // écrivain hors chaîne. Ils ne sont pas couverts par l'ancre : on rouvre.
+        // Seconde mesure : des octets apparus sans tour viennent d'un écrivain sans
+        // registre. Ils ne sont pas couverts par l'ancre.
         #[cfg(test)]
-        let mesure = if ECHEC_TAILLE_APRES_CLOTURE.with(|f| f.replace(false)) {
-            Err(std::io::Error::other("échec injecté après la clôture"))
-        } else {
-            guard.taille_reelle()
-        };
-        #[cfg(not(test))]
-        let mesure = guard.taille_reelle();
-        // Une erreur ICI survient après le CAS et avant que `truncate` ne détienne la
-        // clôture : sans ce nettoyage, la tête resterait à `taille + 2^62` et notre
-        // annonce vivante, et un pair attendrait notre pid tant qu'il vit.
-        let apres = match mesure {
-            Ok(apres) => apres,
-            Err(e) => {
-                self.rouvrir_la_chaine(reg, i, taille);
-                return Err(e.into());
-            }
-        };
-        if apres != taille {
-            self.rouvrir_la_chaine(reg, i, taille);
-            return Err(refus(apres, "octets écrits hors chaîne après la mesure"));
+        if ECHEC_SECONDE_MESURE.with(|f| f.replace(false)) {
+            return Err(std::io::Error::other("échec injecté à la seconde mesure").into());
         }
-        Ok(Some((reg, i)))
+        let apres = guard.taille_reelle()?;
+        if apres != taille {
+            return Err(refus(apres, "octets écrits hors tour après la mesure"));
+        }
+        Ok(Some((reg, tour)))
     }
 
     /// Rétablit l'ancre du side-car telle qu'elle était AVANT la troncature, en
@@ -4829,16 +4052,6 @@ impl WalWriter {
             return Ok(());
         }
         publier_ancre_exacte(&self.ancre_path, a.ancre, a.plancher)
-    }
-
-    /// Rouvre une chaîne fermée SANS troncature (refus ou échec d'E/S) : la tête
-    /// revient à `taille`, et la génération est annoncée pour que les pairs
-    /// réservés au-delà de la clôture se ré-ancrent sur la taille réelle au lieu
-    /// d'attendre une publication qui ne viendra jamais.
-    fn rouvrir_la_chaine(&self, reg: &RegistreAppend, i: usize, taille: u64) {
-        reg.tete_reservee().store(taille, Ordering::Release);
-        reg.effacer_reservation(i);
-        self.annoncer_reancrage(reg);
     }
 
     /// Relève le PLANCHER du segment courant à sa taille réelle.
@@ -4871,6 +4084,7 @@ impl WalWriter {
     pub fn reparer_queue(&self) -> SubstrateResult<Option<ReparationQueue>> {
         self.refuser_si_lecture_seule("la réparation de la queue du WAL")?;
         let mut guard = self.inner.lock();
+        let _tour = self.registre_existant().map(RegistreAppend::prendre_le_tour);
         let taille = guard.taille_reelle()?;
         if taille == 0 || !matches!(guard.medium, WalMedium::File(_)) {
             guard.queue_a_repairer = None;
@@ -4914,6 +4128,7 @@ impl WalWriter {
     pub(crate) fn repartir_du_bord(&self, bord: u64, abime: bool) -> SubstrateResult<()> {
         self.refuser_si_lecture_seule("la réparation de la queue du WAL")?;
         let mut guard = self.inner.lock();
+        let _tour = self.registre_existant().map(RegistreAppend::prendre_le_tour);
         if guard.taille_reelle()? <= bord || !matches!(guard.medium, WalMedium::File(_)) {
             return Ok(());
         }
@@ -4927,20 +4142,17 @@ impl WalWriter {
         self.couper_la_queue(&mut guard, bord)
     }
 
+    /// À n'appeler qu'en ayant le tour.
     fn couper_la_queue(&self, guard: &mut WriterInner, dernier_bon: u64) -> SubstrateResult<()> {
         guard.annuler_jusqua(dernier_bon)?;
         self.offset.store(dernier_bon, Ordering::Release);
-        // ── LA RÉPARATION EST UNE TRONCATURE : ELLE S'ANNONCE ────────────────
-        // Elle retire des octets au fichier, donc toute réservation au-delà de
-        // `dernier_bon` désigne un offset qui n'existe plus. Les pairs doivent le
-        // savoir : `generation` + tête recalée, exactement comme `truncate` (on ne
-        // crée pas le registre ici : une réparation de queue est un chemin
-        // d'anomalie, elle n'a pas à imposer un fichier à un store mono-écrivain).
+        // La réparation retire des octets : elle s'annonce comme une troncature. Le registre
+        // n'est pas créé pour autant dans la base d'un écrivain exclusif.
         if let Some(reg) = self.registre_existant() {
-            reg.fin_publiee().store(dernier_bon, Ordering::Release);
             let generation = reg.generation().fetch_add(1, Ordering::AcqRel) + 1;
+            reg.fin_publiee().store(dernier_bon, Ordering::Release);
+            reg.tete_reservee().store(dernier_bon, Ordering::Release);
             self.reg_generation_vue.store(generation, Ordering::Release);
-            self.reg_fin_connue.store(dernier_bon, Ordering::Release);
         }
         publier_ancre_sur(
             &self.ancre_path,
@@ -5582,66 +4794,11 @@ impl<'a> Iterator for WalIter<'a> {
 // Tests
 // ---------------------------------------------------------------------------
 
-/// ── L'ENGAGEMENT D'UNE RÉSERVATION (V1-T2B) ────────────────────────────────
-///
-/// Tant qu'il vit, l'emplacement de cet écrivain annonce la plage qu'il a réservée
-/// dans la chaîne. Il s'efface à TOUTE sortie sans publication (erreur d'écriture,
-/// ré-ancrage, panique) : une annonce qui survivrait à son détenteur ferait attendre
-/// indéfiniment les pairs d'un écrivain qui ne publiera plus. Publier fait sortir
-/// la plage de l'annonce (la fin publiée dépasse son début), et l'effacement qui
-/// suit la publication est sans effet sur la chaîne.
-struct EngagementReservation<'a> {
-    reg: &'a RegistreAppend,
-    emplacement: usize,
-}
-
-impl Drop for EngagementReservation<'_> {
-    fn drop(&mut self) {
-        self.reg.effacer_reservation(self.emplacement);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::wal::WalPayload;
     use tempfile::tempdir;
-
-    /// Un pair écrit UNE frame (153 octets) entre deux lectures quelconques : le
-    /// fichier et la fin publiée avancent ensemble. Aucun octet publié n'a disparu,
-    /// donc il n'y a PAS de troncature, quel que soit l'entrelacement.
-    /// Mesuré en CI (t1) : 153 et 158 octets de LSN en moins sur toute la suite.
-    #[test]
-    fn un_pair_qui_ecrit_entre_deux_lectures_n_est_pas_une_troncature() {
-        use std::cell::Cell;
-        let monde = Cell::new((1_000u64, 1_000u64)); // (taille fichier, fin publiée)
-        let pas = || {
-            let (t, f) = monde.get();
-            monde.set((t + 153, f + 153));
-        };
-        let r = troncature_averee(
-            || {
-                let f = monde.get().1;
-                pas();
-                f
-            },
-            || {
-                let t = monde.get().0;
-                pas();
-                Ok(t)
-            },
-        )
-        .unwrap();
-        assert_eq!(r, None, "faux positif : un pair a écrit entre les lectures");
-    }
-
-    /// Une vraie troncature (fin publiée 1 000, fichier à 500, stable) est toujours
-    /// reconnue : le correctif ne désarme pas la détection.
-    #[test]
-    fn une_vraie_troncature_reste_avérée() {
-        let r = troncature_averee(|| 1_000, || Ok(500)).unwrap();
-        assert_eq!(r, Some((1_000, 500)));
-    }
 
     /// Le scénario MESURÉ sur runtime-dev : un processus tronque le WAL
     /// (checkpoint) pendant qu'un autre le tient ouvert ; ce dernier écrit
@@ -6127,16 +5284,10 @@ mod tests {
         ANCRE_INITIALE + off
     }
 
-    /// #499 — une erreur de la seconde mesure, APRÈS le CAS de clôture et AVANT que
-    /// `truncate` ne détienne la clôture, ne doit laisser ni tête fermée ni annonce
-    /// de présence. Un vrai pair (second `WalWriter`, même fichier) doit pouvoir
-    /// appender, sous un délai borné. Ne couvre PAS l'échec après publication de
-    /// l'ancre, ni crash, ni écrivain hors chaîne.
+    /// #499 : une troncature qui échoue rend son tour, et laisse le registre tel quel. Un
+    /// vrai pair (second `WalWriter`, même fichier) écrit aussitôt après.
     #[test]
-    fn erreur_apres_cloture_ne_laisse_ni_tete_fermee_ni_annonce() {
-        use std::sync::mpsc;
-        use std::time::Duration;
-        const CLOTURE: u64 = 1 << 62;
+    fn une_troncature_qui_echoue_rend_son_tour() {
         let dir = tempdir().unwrap();
         let wal = dir.path().join("w.wal");
         let w = WalWriter::open(&wal, SyncMode::Never, ANCRE_INITIALE).unwrap();
@@ -6147,50 +5298,156 @@ mod tests {
         let taille = w.offset();
         let ancre_avant = w.ancre();
 
-        ECHEC_TAILLE_APRES_CLOTURE.with(|f| f.set(true));
+        ECHEC_SECONDE_MESURE.with(|f| f.set(true));
         let err = w.truncate().expect_err("l'échec injecté doit remonter");
         assert!(matches!(err, SubstrateError::Io(_)), "{err:?}");
-        // La sonde a bien servi (sinon le test ne prouve rien) et rien n'est publié.
-        assert!(!ECHEC_TAILLE_APRES_CLOTURE.with(std::cell::Cell::get));
+        assert!(!ECHEC_SECONDE_MESURE.with(std::cell::Cell::get));
         assert_eq!(w.ancre(), ancre_avant);
         assert_eq!(std::fs::metadata(&wal).unwrap().len(), taille);
 
-        // État juste après l'erreur, AVANT tout pair : la tête a repris la fin, et
-        // aucune annonce de présence ne désigne plus la fin publiée.
         let reg = w
             .registre_existant()
             .expect("registre créé par les appends");
-        let tete = reg.tete_reservee().load(Ordering::Acquire);
-        let fin = reg.fin_publiee().load(Ordering::Acquire);
-        let annonce_vivante = reg.predecesseur_vivant(fin);
+        assert!(reg.tour_libre(), "le tour est rendu");
+        assert_eq!(reg.fin_publiee().load(Ordering::Acquire), taille);
+        assert_eq!(reg.tete_reservee().load(Ordering::Acquire), taille);
 
-        // Un VRAI pair : second écrivain, même fichier, thread à part, attente bornée.
-        let (tx, rx) = mpsc::channel();
-        let wal_pair = wal.clone();
-        let pair = std::thread::spawn(move || {
-            let p = WalWriter::open(&wal_pair, SyncMode::Never, ANCRE_INITIALE).unwrap();
-            p.coordination(CoordinationAppend::OAppend);
-            let _ = tx.send(p.append(sample(99, true)).is_ok());
-        });
-        let pair_a_ecrit = rx.recv_timeout(Duration::from_secs(2));
-        // Arrêt borné : si le pair attend encore, on publie la fin de SA plage pour
-        // le libérer avant de le joindre (il n'écrit alors qu'à la fin réelle).
-        if pair_a_ecrit.is_err() {
-            reg.publier_la_fin(taille + CLOTURE);
+        let pair = WalWriter::open(&wal, SyncMode::Never, ANCRE_INITIALE).unwrap();
+        pair.coordination(CoordinationAppend::OAppend);
+        let pair = std::sync::Arc::new(pair);
+        assert_eq!(
+            append_borne(&pair, sample(99, true)).map(|(position, _)| position),
+            Some(taille)
+        );
+        assert_eq!(pair.tetes_reancrees(), 0, "rien n'était à remettre d'aplomb");
+    }
+
+    /// Ce qu'un écrivain tué peut laisser, posé à la main, puis repris par un autre.
+    /// `ecrits` octets d'un lot de `len` sont dans le fichier, la plage est annoncée, et
+    /// le tour est au nom d'un mort.
+    #[cfg(unix)]
+    fn apres_un_mort(lot: &[WalRecord], ecrits: impl Fn(usize) -> usize) -> Vec<u64> {
+        use std::io::Write;
+        let dir = tempdir().unwrap();
+        let wal = dir.path().join("w.wal");
+        let ouvrir = || {
+            let w = WalWriter::open(&wal, SyncMode::Never, ANCRE_INITIALE).unwrap();
+            w.coordination(CoordinationAppend::OAppend);
+            w
+        };
+        let (vivant, mort) = (ouvrir(), ouvrir());
+        vivant.append(sample(1, true)).unwrap();
+        mort.append(sample(2, true)).unwrap();
+        let fin = vivant.offset().max(mort.offset());
+        let mut octets = Vec::new();
+        for r in lot {
+            let position = octets.len() as u64;
+            r.encode_append_with_lsn_into(&mut octets, mort.ancre() + fin + position, r.flags)
+                .unwrap();
         }
-        pair.join().unwrap();
+        let reg = mort.registre_existant().unwrap();
+        let mut enfant = std::process::Command::new("true").spawn().unwrap();
+        let pid = u64::from(enfant.id());
+        enfant.wait().unwrap();
+        reg.tour_au_nom_de(pid);
+        reg.tete_reservee()
+            .store(fin + octets.len() as u64, Ordering::Release);
+        let mut f = std::fs::OpenOptions::new().append(true).open(&wal).unwrap();
+        f.write_all(&octets[..ecrits(octets.len())]).unwrap();
 
-        assert_eq!(
-            tete, fin,
-            "tête fermée après l'erreur (tête {tete}, fin {fin})"
-        );
-        assert_eq!(fin, taille);
-        assert!(!annonce_vivante, "annonce de clôture encore vivante");
-        assert_eq!(
-            pair_a_ecrit,
-            Ok(true),
-            "le pair n'a pas pu appender sous 2 s : {pair_a_ecrit:?}"
-        );
+        vivant.append(sample(8, true)).unwrap();
+        assert_eq!(vivant.tetes_reancrees(), 1);
+        mort.append(sample(9, true)).unwrap();
+        assert_eq!(mort.tetes_reancrees(), 0, "une seule remise d'aplomb suffit");
+
+        let taille = std::fs::metadata(&wal).unwrap().len();
+        assert_eq!(reg.fin_publiee().load(Ordering::Acquire), taille);
+        let lecteur = WalReader::open(&wal).unwrap();
+        let mut trames = lecteur.iter_from(0);
+        let mut lues = Vec::new();
+        let mut attendu = 0;
+        for t in trames.by_ref() {
+            let (r, position, longueur) = t.expect("journal lisible jusqu'au bout");
+            assert_eq!(position, attendu);
+            assert_eq!(r.lsn, vivant.ancre() + position, "LSN exact");
+            attendu += longueur as u64;
+            lues.push(position);
+        }
+        assert!(!trames.queue_incomplete());
+        assert_eq!(attendu, taille);
+        lues
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn un_mort_avant_son_write_ne_laisse_rien() {
+        assert_eq!(apres_un_mort(&[sample(5, true)], |_| 0).len(), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn un_mort_avant_sa_publication_laisse_ses_trames() {
+        let lot = [sample(5, false), sample(6, true)];
+        assert_eq!(apres_un_mort(&lot, |n| n).len(), 6);
+    }
+
+    /// Le noyau peut interrompre un `write` entre deux pages. Sans rien retirer, la suite
+    /// du journal serait illisible, pour les pairs comme pour la reprise.
+    #[cfg(unix)]
+    #[test]
+    fn une_trame_coupee_par_la_mort_est_retiree() {
+        let lot = [sample(5, false), sample(6, true)];
+        assert_eq!(apres_un_mort(&lot, |n| n - 3).len(), 5);
+        assert_eq!(apres_un_mort(&lot, |_| 5).len(), 4);
+    }
+
+    /// Mort après avoir vidé le fichier, avant de l'annoncer : le suivant l'annonce, et
+    /// tous écrivent sur la même base de LSN.
+    #[cfg(unix)]
+    #[test]
+    fn une_troncature_interrompue_est_annoncee_par_le_suivant() {
+        for vide in [false, true] {
+            let dir = tempdir().unwrap();
+            let wal = dir.path().join("w.wal");
+            let ouvrir = || {
+                let w = WalWriter::open(&wal, SyncMode::Never, ANCRE_INITIALE).unwrap();
+                w.coordination(CoordinationAppend::OAppend);
+                w
+            };
+            let (a, b) = (ouvrir(), ouvrir());
+            a.append(sample(1, true)).unwrap();
+            b.append(sample(2, true)).unwrap();
+            let taille = std::fs::metadata(&wal).unwrap().len();
+            let nouvelle = a.ancre() + taille;
+            publier_ancre_exacte(&a.ancre_path, nouvelle, 0).unwrap();
+            if vide {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&wal)
+                    .unwrap()
+                    .set_len(0)
+                    .unwrap();
+            }
+            let reg = a.registre_existant().unwrap();
+            let generation = reg.generation().load(Ordering::Acquire);
+            let mut enfant = std::process::Command::new("true").spawn().unwrap();
+            let pid = u64::from(enfant.id());
+            enfant.wait().unwrap();
+            reg.tour_au_nom_de(pid);
+
+            let debut = if vide { 0 } else { taille };
+            let (pa, la) = a.append(sample(3, true)).unwrap();
+            let (pb, _) = b.append(sample(4, true)).unwrap();
+            assert_eq!((pa, pb), (debut, debut + la as u64));
+            assert_eq!((a.ancre(), b.ancre()), (nouvelle, nouvelle));
+            assert!(reg.generation().load(Ordering::Acquire) > generation);
+            let lsn: Vec<u64> = WalReader::open(&wal)
+                .unwrap()
+                .iter_from(debut)
+                .map(|t| t.unwrap().0.lsn)
+                .collect();
+            assert_eq!(lsn, [nouvelle + pa, nouvelle + pb]);
+        }
     }
 
     /// Append exécuté dans un thread, borné à 2 s : `None` = bloqué.

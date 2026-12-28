@@ -111,6 +111,7 @@ pub mod vec_column_registry;
 pub mod vec_projection;
 pub mod view;
 mod voies;
+mod verrou_partage;
 mod vue_validee;
 pub mod wal;
 pub mod wal_io;

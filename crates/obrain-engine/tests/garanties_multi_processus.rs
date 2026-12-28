@@ -287,7 +287,10 @@ fn banque(db: &ObrainDB, graine: u64, combien: u64) -> String {
         let (a, v) = (hasard(COMPTES), hasard(50));
         let b = (a + 1 + hasard(COMPTES - 1)) % COMPTES;
         let cle = hasard(150);
-        let genre = hasard(100);
+        let genre = match std::env::var("GENRES") {
+            Ok(g) => { let v: Vec<u64> = g.split(',').map(|x| x.parse().unwrap()).collect(); v[hasard(v.len() as u64) as usize] }
+            _ => hasard(100),
+        };
         let requetes: Vec<String> = match genre {
             0..=39 => vec![
                 format!("MATCH (c:Compte {{n: {a}}}) SET c.solde = c.solde - {v}"),
@@ -303,7 +306,7 @@ fn banque(db: &ObrainDB, graine: u64, combien: u64) -> String {
                     "x".repeat(300)
                 ),
                 format!(
-                    "MATCH (b:Billet {{cle: {cle}}}), (c:Compte {{n: {a}}}) CREATE (c)-[t:TIENT]->(b) RETURN id(b), id(t)"
+                    "MATCH (b:Billet {{cle: {cle}}}), (c:Compte {{n: {a}}}) CREATE (c)-[:TIENT]->(b)"
                 ),
             ],
             70..=79 => vec![format!("MATCH (b:Billet {{cle: {cle}}}) DETACH DELETE b")],
@@ -329,9 +332,9 @@ fn banque(db: &ObrainDB, graine: u64, combien: u64) -> String {
         };
         let mut session = db.session();
         session.begin_transaction().unwrap();
-        let mut rendus = Vec::new();
-        let jouees = (requetes.iter())
-            .try_for_each(|q| session.execute_cypher(q).map(|r| rendus.push(texte(Ok(r)))));
+        let jouees = requetes
+            .iter()
+            .try_for_each(|q| session.execute_cypher(q).map(|_| ()));
         let abandon = hasard(10) == 0;
         let rendu = match jouees {
             Ok(()) if !abandon => session.commit(),
@@ -340,25 +343,6 @@ fn banque(db: &ObrainDB, graine: u64, combien: u64) -> String {
                 autre
             }
         };
-        if std::env::var("JOURNAL").is_ok() {
-            let t = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_micros()
-                % 1_000_000_000;
-            let court: Vec<String> = requetes
-                .iter()
-                .map(|q| q.replace(&"x".repeat(300), "x"))
-                .collect();
-            eprintln!(
-                "J {t} p{} {tour} {} {court:?} {rendus:?}",
-                graine % 10,
-                match &rendu {
-                    Ok(()) => "VALIDE".to_string(),
-                    Err(e) => e.to_string().chars().take(160).collect(),
-                } + if abandon { " (abandon)" } else { "" }
-            );
-        }
         match rendu {
             Ok(()) => validees += 1,
             Err(e) => {
@@ -429,52 +413,67 @@ fn au_hasard_avec_des_morts() {
     let mut pairs: Vec<Pair> = (0..PAIRS).map(|_| Pair::ouvrir(&base)).collect();
     for m in 0..manches {
         for (i, pair) in pairs.iter_mut().enumerate() {
-            pair.envoyer(&format!("banque {} 250", graine * 1000 + m * 10 + i as u64));
+            pair.envoyer(&format!("banque {} {}", graine * 1000 + m * 10 + i as u64, std::env::var("TOURS").unwrap_or("250".into())));
         }
         // L'un d'eux meurt au milieu ; un autre prend sa place pendant que le reste écrit.
         std::thread::sleep(std::time::Duration::from_millis(
             20 + (graine * 37 + m * 61) % 200,
         ));
-        let sans = std::env::var("SANS_MORT").is_ok();
-        if !sans {
-            pairs.remove(m as usize % PAIRS).tuer();
-            pairs.push(Pair::ouvrir(&base));
-        }
-        let faits: Vec<String> = pairs[..PAIRS - usize::from(!sans)]
-            .iter_mut()
-            .map(Pair::lire)
-            .collect();
+        if std::env::var("SANS_MORT").is_ok() { pairs.push(Pair::ouvrir(&base)); pairs.pop().unwrap().finir(); let faits: Vec<String> = pairs.iter_mut().map(Pair::lire).collect(); eprintln!("{faits:?}"); for (requete, voulu) in invariants() { assert_eq!(pairs[0].joue(requete), voulu, "sans mort {m} {requete}"); } continue; }
+        pairs.remove(m as usize % PAIRS).tuer();
+        pairs.push(Pair::ouvrir(&base));
+        let faits: Vec<String> = pairs[..PAIRS - 1].iter_mut().map(Pair::lire).collect();
         let mut totaux = Vec::new();
         for (i, pair) in pairs.iter_mut().enumerate() {
             for (requete, voulu) in invariants() {
-                let vu = pair.joue(requete);
-                if vu != voulu {
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                    let encore = pair.joue(requete);
-                    let neuf = {
-                        let l = ObrainDB::open_read_only(&base).unwrap();
-                        texte(l.session().execute_cypher(requete))
-                    };
-                    let l = ObrainDB::open_read_only(&base).unwrap();
-                    eprintln!(
-                        "ORPHELIN {}",
-                        texte(l.session().execute_cypher(
-                            "MATCH (b:Billet) WHERE NOT (:Compte)-[:TIENT]->(b) RETURN id(b), b.cle"
-                        ))
-                    );
-                    for i in 1..4000 {
-                        if let Some(e) = l.get_edge(obrain_common::types::EdgeId(i)) {
-                            if e.src.0 != 0 && e.edge_type.as_str() == "TIENT" {
-                                eprintln!("ARETE {i} {} {}", e.src.0, e.dst.0);
-                            }
+                let lu = pair.joue(requete);
+                if lu != voulu {
+                    eprintln!("DIAG {requete} : {lu} pas {voulu}");
+                    let vers = format!("/tmp/sonde/base_{graine}");
+                    let _ = std::process::Command::new("cp").args(["-r", base.to_str().unwrap(), &vers]).status();
+                    for _ in 0..2 {
+                        for q in [requete, "MATCH (b:Billet) WHERE NOT (:Compte)-[:TIENT]->(b) RETURN id(b), b.cle", "MATCH (b:Billet) WHERE NOT (:Compte)-[:TIENT]->(b) MATCH (x)-[r]->(b) RETURN id(b), id(r), type(r), id(x), labels(x)", "MATCH (b:Billet) WHERE NOT (:Compte)-[:TIENT]->(b) MATCH (x)-[r]->(y) WHERE id(y) = id(b) RETURN id(b), id(r), type(r), id(x), labels(x)"] {
+                            eprintln!("DIAG {}", pair.joue(q));
                         }
+                        let l = ObrainDB::open_read_only(&base).unwrap();
+                        for q in [requete, "MATCH (b:Billet) WHERE NOT (:Compte)-[:TIENT]->(b) RETURN id(b), b.cle"] {
+                            eprintln!("DIAG lecteur {}", texte(l.session().execute_cypher(q)));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(500));
                     }
-                    panic!(
-                        "manche {m}, pair {i} : {requete} {faits:?} vu {vu} encore {encore} lecteur neuf {neuf} voulu {voulu}"
-                    );
                 }
+                assert_eq!(
+                    pair.joue(requete),
+                    voulu,
+                    "manche {m}, pair {i} : {requete} {faits:?}"
+                );
             }
             totaux.push(TOTAUX.map(|q| pair.joue(q)));
+            // Par l'index, chacun se retrouve.
+            for (n, c) in [("Billet", "cle"), ("Jour", "n")] {
+                let tous = pair.joue(&format!("MATCH (b:{n}) RETURN collect({{k: b.{c}, i: id(b)}})"));
+                let _ = &tous;
+                let combien: usize = pair.joue(&format!("MATCH (b:{n}) RETURN count(b)")).parse().unwrap();
+                let mut vus = 0;
+                let cles: Vec<u64> = if n == "Jour" { (0..10).collect() } else { (0..150).chain(1000..1150).collect() };
+                for k in cles {
+                    vus += pair.joue(&format!("MATCH (b:{n} {{{c}: {k}}}) RETURN count(b)")).parse::<usize>().unwrap();
+                }
+                if vus != combien { eprintln!("INDEX manche {m} pair {i} {n} : {vus} par l'index, {combien} en tout"); let vers = format!("/tmp/sonde/base_{graine}"); let _ = std::process::Command::new("cp").args(["-r", base.to_str().unwrap(), &vers]).status(); }
+                assert_eq!(vus, combien, "manche {m}, pair {i}, index {n}");
+            }
+        }
+        if !totaux.windows(2).all(|t| t[0] == t[1]) {
+            let vers = format!("/tmp/sonde/base_{graine}");
+            let _ = std::process::Command::new("cp").args(["-r", base.to_str().unwrap(), &vers]).status();
+            for tour in 0..2 {
+                for (i, pair) in pairs.iter_mut().enumerate() {
+                    for q in [TOTAUX[0], TOTAUX[1], "MATCH (b:Billet) RETURN count(b)", "MATCH (a)-[r:TIENT]->(b) RETURN count(r)", "MATCH (a:Compte)-[r:TIENT]->(b:Billet) RETURN count(r)", "MATCH ()-[r:TIENT]->() RETURN sum(id(r))", "MATCH ()-[r:TIENT]->() RETURN collect(id(r))"] {
+                        eprintln!("DIAG tour {tour} pair {i} {q} : {}", pair.joue(q));
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
         }
         assert!(
             totaux.windows(2).all(|t| t[0] == t[1]),
