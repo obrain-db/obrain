@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use obrain_common::types::{EdgeId, NodeId, PropertyKey, TransactionId};
-use obrain_common::utils::hash::FxHashMap;
+use obrain_common::utils::hash::{FxHashMap, FxHashSet};
 use parking_lot::Mutex;
 
 use crate::attente::{Entite, Origine};
@@ -50,6 +50,12 @@ struct Ouverte {
     ecrits: Vec<Ecrit>,
     /// Relations qu'elle crée ou supprime, à reprendre dans les chaînes entrantes d'ici.
     aretes: Vec<EdgeId>,
+    /// Ce qu'elle a écrit et que les index d'égalité d'ici ne savent pas encore.
+    a_apprendre: Vec<Ecrit>,
+    /// Relations qu'elle crée, dont les extrémités ne sont pas encore dans `bouts`.
+    a_situer: Vec<EdgeId>,
+    /// Les nœuds que ces relations touchent.
+    bouts: FxHashSet<u32>,
 }
 
 pub(crate) struct SuiviPairs {
@@ -156,6 +162,42 @@ impl SuiviPairs {
         auteur.is_some_and(crate::borne_allocation::processus_mort)
     }
 
+    pub(crate) fn a_des_orphelines(&self) -> bool {
+        let auteurs: Vec<u64> = (self.ouvertes.lock().values().filter_map(|o| o.auteur)).collect();
+        auteurs
+            .into_iter()
+            .any(crate::borne_allocation::processus_mort)
+    }
+
+    /// Les index d'égalité d'ici apprennent ce que les pairs ont écrit sans l'avoir validé.
+    ///
+    /// Une trame précède son écriture : à n'appeler qu'en étant seul à « vérifier puis
+    /// écrire », sinon une valeur à peine annoncée serait lue trop tôt.
+    pub(crate) fn apprendre_les_attentes(&self, store: &SubstrateStore) {
+        let mut ouvertes = self.ouvertes.lock();
+        let ecrits: Vec<Ecrit> = (ouvertes.values_mut())
+            .flat_map(|o| std::mem::take(&mut o.a_apprendre))
+            .collect();
+        drop(ouvertes);
+        store.apprendre_les_valeurs(&ecrits);
+    }
+
+    /// Un pair a-t-il créé, sans l'avoir validée, une relation sur ce nœud ?
+    pub(crate) fn relie_en_attente(&self, store: &SubstrateStore, id: NodeId) -> bool {
+        let mut ouvertes = self.ouvertes.lock();
+        ouvertes.values_mut().any(|o| {
+            // Annoncée, pas encore posée : elle repassera.
+            o.a_situer.retain(|arete| match store.bouts_poses(*arete) {
+                Some(bouts) => {
+                    o.bouts.extend(bouts);
+                    false
+                }
+                None => true,
+            });
+            u32::try_from(id.0).is_ok_and(|id| o.bouts.contains(&id))
+        })
+    }
+
     #[inline]
     pub(crate) fn a_jour(&self) -> bool {
         self.curseur.a_jour()
@@ -259,7 +301,10 @@ impl SuiviPairs {
             }
             // Un lecteur les suit déjà.
             WalPayload::TxAreteEnAttente { tx, edge_id: id } if self.creations && !a_nous(*tx) => {
-                noter(*tx, &|o| o.aretes.push(EdgeId(*id)));
+                noter(*tx, &|o| {
+                    o.aretes.push(EdgeId(*id));
+                    o.a_situer.push(EdgeId(*id));
+                });
             }
             WalPayload::TxPairSuppression {
                 tx,
@@ -282,7 +327,10 @@ impl SuiviPairs {
             }
             WalPayload::TxNoeudEnAttente { tx, node_id } if !a_nous(*tx) => {
                 let id = NodeId(u64::from(*node_id));
-                noter(*tx, &|o| o.ecrits.push((id, Quoi::Tout)));
+                noter(*tx, &|o| {
+                    o.ecrits.push((id, Quoi::Tout));
+                    o.a_apprendre.push((id, Quoi::Tout));
+                });
             }
             WalPayload::TxPairPropriete {
                 tx,
@@ -303,7 +351,10 @@ impl SuiviPairs {
                     store.apprendre_les_valeurs(std::slice::from_ref(&ecrit));
                     self.index.retenir(&[ecrit]);
                 } else {
-                    noter(*tx, &|o| o.ecrits.push(ecrit.clone()));
+                    noter(*tx, &|o| {
+                        o.ecrits.push(ecrit.clone());
+                        o.a_apprendre.push(ecrit.clone());
+                    });
                 }
             }
             _ => {}
@@ -332,8 +383,12 @@ impl SuiviPairs {
                 entity_kind,
                 id,
             } if !a_nous(tx) => {
-                if let Some(entite) = Entite::de(entity_kind, id) {
-                    attentes.tenue(Pair, tx, entite);
+                // Déjà tenue : elle vient d'être réécrite ([`SubstrateStore::reecrit`]).
+                if let Some(entite) = Entite::de(entity_kind, id)
+                    && !attentes.tenue(Pair, tx, entite)
+                    && entity_kind == EntityKind::Node as u8
+                {
+                    noter(tx, &|o| o.a_apprendre.push((NodeId(id), Quoi::Tout)));
                 }
             }
             WalPayload::TxPairPropriete {

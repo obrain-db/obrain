@@ -107,6 +107,22 @@ const OFF_REPRIS: usize = 56;
 const OFF_VERROUS_ENTITE: usize = 64;
 const NB_VERROUS_ENTITE: usize = 240;
 
+/// Les trois mots qui suivent les tranches d'entité, jusque-là nuls. Un binaire antérieur ouvert
+/// en même temps ne les connaît pas : il n'attend personne.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Section {
+    /// « Vérifier puis écrire » : une contrainte d'unicité, un `MERGE`.
+    Unicite = NB_VERROUS_ENTITE as isize,
+    /// Changer le schéma ([`crate::schema_partage`]).
+    Schema,
+    /// Coudre ou découdre une relation dans les chaînes de ses nœuds.
+    Chaines,
+}
+
+/// Les deux générations de [`crate::schema_partage`], après les sections. Mots jusque-là nuls.
+const OFF_GENERATION_SCHEMA: usize = OFF_VERROUS_ENTITE + (NB_VERROUS_ENTITE + 3) * 8;
+const OFF_GENERATION_CONTRAINTES: usize = OFF_GENERATION_SCHEMA + 8;
+
 /// ── LA BORNE, VUE PAR UN PROCESSUS ─────────────────────────────────────────
 ///
 /// Un `BorneAllocation` par store ouvert. Il tient le `File` (pour qu'il ne soit
@@ -390,7 +406,15 @@ impl BorneAllocation {
     /// La preuve de vie est un aller-retour noyau : elle n'est tentée qu'après
     /// 64 tours d'attente, et au plus tous les 64 tours ensuite.
     pub fn verrouiller_entite(&self, cle: u64) -> VerrouEntite<'_> {
-        let rang = Self::rang_verrou(cle);
+        self.verrouiller(Self::rang_verrou(cle))
+    }
+
+    /// Entrer seul, tous processus confondus, dans cette section.
+    pub(crate) fn entrer(&self, section: Section) -> VerrouEntite<'_> {
+        self.verrouiller(section as usize)
+    }
+
+    fn verrouiller(&self, rang: usize) -> VerrouEntite<'_> {
         let mot = self.mot_verrou(rang);
         let jeton = Self::mon_jeton();
         let mut tours: u32 = 0;
@@ -439,6 +463,13 @@ impl BorneAllocation {
                     }
                 }
             }
+        }
+    }
+
+    pub(crate) fn generations(&self) -> crate::schema_partage::VueDesGenerations<'_> {
+        crate::schema_partage::VueDesGenerations {
+            schema: mot(&self.map, OFF_GENERATION_SCHEMA),
+            contraintes: mot(&self.map, OFF_GENERATION_CONTRAINTES),
         }
     }
 

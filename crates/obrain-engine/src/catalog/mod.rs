@@ -12,6 +12,7 @@
 //! | Indexes | Which properties are indexed for fast lookups |
 
 mod check_eval;
+mod durable;
 mod suspectes;
 
 use std::collections::{HashMap, HashSet};
@@ -44,6 +45,9 @@ pub struct Catalog {
     /// line, and a rollback restores a snapshot that overwrites a concurrent
     /// change. DDL is rare; the lock is never taken by data writes.
     ddl: parking_lot::Mutex<()>,
+    /// Ce qui a été repris du disque, et à quelle génération ([`durable`]).
+    durables: Mutex<durable::Durables>,
+    generation_lue: std::sync::atomic::AtomicU64,
 }
 
 impl Catalog {
@@ -57,6 +61,8 @@ impl Catalog {
             indexes: IndexCatalog::new(),
             schema: Some(SchemaCatalog::new()),
             ddl: parking_lot::Mutex::new(()),
+            durables: Mutex::default(),
+            generation_lue: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -64,6 +70,11 @@ impl Catalog {
     /// whole read-modify-persist-rollback sequence of a schema statement.
     pub fn ddl_guard(&self) -> parking_lot::MutexGuard<'_, ()> {
         self.ddl.lock()
+    }
+
+    /// [`Self::ddl_guard`], if no schema statement is running.
+    pub(crate) fn ddl_libre(&self) -> Option<parking_lot::MutexGuard<'_, ()>> {
+        self.ddl.try_lock()
     }
 
     /// Creates a new catalog with schema constraints enabled.

@@ -40,6 +40,7 @@ impl Session {
             rdf_wal: None,
             transaction_manager: cfg.transaction_manager,
             query_cache: cfg.query_cache,
+            contraintes_vues: std::sync::atomic::AtomicU64::new(0),
             current_transaction: parking_lot::Mutex::new(None),
             lecteur: Arc::default(),
             read_only_tx: parking_lot::Mutex::new(cfg.read_only),
