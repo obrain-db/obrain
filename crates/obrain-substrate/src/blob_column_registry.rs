@@ -744,6 +744,13 @@ impl BlobColumnRegistry {
         }
         Ok(())
     }
+
+    /// Voir [`crate::file::ZoneFile::creuser`].
+    pub(crate) fn creuser(&self, seuil: u64) -> u64 {
+        (self.toutes())
+            .map(|c| c.ecrivain.write().creuser(seuil))
+            .sum()
+    }
 }
 
 /// Chantier SlotRemappable — chemin VIF, pendant blob de l'impl sur

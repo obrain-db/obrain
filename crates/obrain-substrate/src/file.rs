@@ -1525,21 +1525,120 @@ impl Descripteur {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod trous {
     use std::fs::File;
+    use std::ops::Range;
     use std::os::fd::AsRawFd as _;
 
-    /// Voir [`super::ZoneFile::fin_du_trou`]. `None` : il ne le dit pas, ou on ne s'y fie pas.
-    pub(super) fn suite(fichier: &File, position: u64) -> Option<u64> {
+    /// Les premiers octets que `fichier` porte à partir de `position`. Voir
+    /// [`super::ZoneFile::fin_du_trou`]. `None` : il ne le dit pas, ou on ne s'y fie pas.
+    pub(super) fn suite(fichier: &File, position: u64) -> Option<Range<u64>> {
         if !fiable(fichier) {
             return None;
         }
-        let position = libc::off_t::try_from(position).ok()?;
-        // SAFETY: un descripteur ouvert, et un appel qui ne lit que lui.
-        let lu = unsafe { libc::lseek(fichier.as_raw_fd(), position, libc::SEEK_DATA) };
-        if lu >= 0 {
-            return u64::try_from(lu).ok();
+        let chercher = |quoi, depuis: u64| {
+            let depuis = libc::off_t::try_from(depuis).ok()?;
+            // SAFETY: un descripteur ouvert, et un appel qui ne lit que lui.
+            let lu = unsafe { libc::lseek(fichier.as_raw_fd(), depuis, quoi) };
+            if lu >= 0 {
+                return u64::try_from(lu).ok();
+            }
+            // Plus rien jusqu'au bout.
+            let erreur = std::io::Error::last_os_error().raw_os_error();
+            (erreur == Some(libc::ENXIO)).then_some(u64::MAX)
+        };
+        let debut = chercher(libc::SEEK_DATA, position)?;
+        let fin = if debut == u64::MAX {
+            debut
+        } else {
+            chercher(libc::SEEK_HOLE, debut)?
+        };
+        Some(debut..fin)
+    }
+
+    /// Tous les trous de `fichier` jusqu'à `longueur`, dans l'ordre. `None` : on ne sait pas.
+    ///
+    /// Tant qu'une projection peut écrire dans un fichier, APFS répond à `SEEK_DATA` qu'il n'a
+    /// aucun trou. `F_LOG2PHYS_EXT` les dit, mais aussi là où une page écrite n'a pas encore sa
+    /// place sur le disque : `msync` la lui donne d'abord. `fsync` n'y suffit pas : mesuré, 8
+    /// pages écrites sur 40 passaient encore pour des trous.
+    #[cfg(target_os = "macos")]
+    pub(super) fn tous(fichier: &File, longueur: u64) -> Option<Vec<Range<u64>>> {
+        /// Au-delà, ce qui suit n'est pas relevé, et se lira.
+        const MAX: usize = 1 << 20;
+        if !fiable(fichier) {
+            return None;
         }
-        // Plus rien jusqu'au bout.
-        (std::io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO)).then_some(u64::MAX)
+        let taille = usize::try_from(longueur).ok()?;
+        // SAFETY: une projection partagée en lecture, rendue avant la fin de l'appel, sur un
+        // fichier que personne ne raccourcit pendant qu'il est projeté.
+        let ecrit = unsafe {
+            let map = memmap2::MmapOptions::new().len(taille).map(fichier).ok()?;
+            libc::msync(map.as_ptr().cast_mut().cast(), taille, libc::MS_SYNC) == 0
+        };
+        if !ecrit {
+            return None;
+        }
+        let (mut trous, mut position) = (Vec::new(), 0);
+        while position < longueur && trous.len() < MAX {
+            // SAFETY: des entiers, que l'appel remplit ; `packed`, donc lus par copie.
+            let mut ou: libc::log2phys = unsafe { std::mem::zeroed() };
+            ou.l2p_contigbytes = libc::off_t::try_from(longueur - position).ok()?;
+            ou.l2p_devoffset = libc::off_t::try_from(position).ok()?;
+            // SAFETY: un descripteur ouvert, et la structure que l'appel attend.
+            let r = unsafe {
+                libc::fcntl(
+                    fichier.as_raw_fd(),
+                    libc::F_LOG2PHYS_EXT,
+                    std::ptr::from_mut(&mut ou),
+                )
+            };
+            let (combien, sur_disque) = (ou.l2p_contigbytes, ou.l2p_devoffset);
+            if r != 0 || combien <= 0 {
+                return None;
+            }
+            let fin = position + u64::try_from(combien).ok()?;
+            if sur_disque == -1 {
+                trous.push(position..fin);
+            }
+            position = fin;
+        }
+        Some(trous)
+    }
+
+    /// Fait un trou dans `fichier` : ces octets se lisent à zéro et ne prennent plus de disque.
+    /// Le début et la longueur sont des multiples de la page.
+    pub(super) fn percer(fichier: &File, debut: u64, longueur: u64) -> std::io::Result<()> {
+        let octets = |n: u64| libc::off_t::try_from(n).map_err(std::io::Error::other);
+        let (debut, longueur) = (octets(debut)?, octets(longueur)?);
+        #[cfg(target_os = "linux")]
+        // SAFETY: un descripteur ouvert, et un appel qui ne lit que lui.
+        let r = unsafe {
+            libc::fallocate(
+                fichier.as_raw_fd(),
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                debut,
+                longueur,
+            )
+        };
+        #[cfg(target_os = "macos")]
+        // SAFETY: un descripteur ouvert, et une structure que l'appel ne fait que lire.
+        let r = unsafe {
+            let trou = libc::fpunchhole_t {
+                fp_flags: 0,
+                reserved: 0,
+                fp_offset: debut,
+                fp_length: longueur,
+            };
+            libc::fcntl(
+                fichier.as_raw_fd(),
+                libc::F_PUNCHHOLE,
+                std::ptr::from_ref(&trou),
+            )
+        };
+        if r == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
     }
 
     fn fiable(fichier: &File) -> bool {
@@ -2027,6 +2126,55 @@ pub struct ZoneFile {
     /// Projection en lecture seule (ouverte par `open_read_only_zone`) : une
     /// reprojection doit garder ce mode.
     lecture_seule: bool,
+    /// Voir [`Self::fin_du_trou`].
+    portee: Portee,
+    /// Ce que le fichier prenait sur le disque à l'ouverture.
+    disque: u64,
+    #[cfg(target_os = "macos")]
+    releve: Releve,
+}
+
+/// Les trous du fichier, relevés une fois, et la longueur qu'il avait alors. Voir
+/// [`ZoneFile::fin_du_trou_releve`].
+#[cfg(target_os = "macos")]
+type Releve = parking_lot::Mutex<Option<(u64, Vec<std::ops::Range<u64>>)>>;
+
+/// Ce que le fichier prend sur le disque, trous exclus. 0 où on ne le sait pas.
+fn sur_le_disque(etat: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    return std::os::unix::fs::MetadataExt::blocks(etat) * 512;
+    #[cfg(not(unix))]
+    {
+        let _ = etat;
+        0
+    }
+}
+
+/// Une étendue que le fichier porte, d'après le système : on n'y cherche pas de trou. Deux fils
+/// peuvent en mêler deux : au pire, on lit des zéros qu'un trou annonçait.
+#[derive(Debug, Default)]
+struct Portee {
+    debut: std::sync::atomic::AtomicU64,
+    fin: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Combien de fois le système a été interrogé sur les trous d'un fichier.
+    pub(crate) static TROUS_DEMANDES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Portee {
+    fn contient(&self, position: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.debut.load(Relaxed)..self.fin.load(Relaxed)).contains(&position)
+    }
+
+    fn retenir(&self, etendue: &std::ops::Range<u64>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.debut.store(etendue.start, Relaxed);
+        self.fin.store(etendue.end, Relaxed);
+    }
 }
 
 impl ZoneFile {
@@ -2054,6 +2202,10 @@ impl ZoneFile {
                 map,
             },
             remap_count: 0,
+            portee: Portee::default(),
+            #[cfg(target_os = "macos")]
+            releve: Releve::default(),
+            disque: 0,
             lecture_seule: true,
         })
     }
@@ -2086,7 +2238,8 @@ impl ZoneFile {
 
     /// Projection commune de [`Self::open_or_create`] et [`Self::open_existing`].
     fn depuis_fichier_ouvert(file: File, path: &Path) -> SubstrateResult<Self> {
-        let len = file.metadata()?.len();
+        let etat = file.metadata()?;
+        let len = etat.len();
         let map = if len == 0 {
             None
         } else {
@@ -2107,6 +2260,10 @@ impl ZoneFile {
                 map,
             },
             remap_count: 0,
+            portee: Portee::default(),
+            #[cfg(target_os = "macos")]
+            releve: Releve::default(),
+            disque: sur_le_disque(&etat),
             lecture_seule: false,
         })
     }
@@ -2122,6 +2279,10 @@ impl ZoneFile {
             len,
             backing: ZoneBacking::Ram(zone),
             remap_count: 0,
+            portee: Portee::default(),
+            #[cfg(target_os = "macos")]
+            releve: Releve::default(),
+            disque: 0,
             // Une zone EN MÉMOIRE n'a pas de projection en lecture seule :
             // `open_ram` est le mode « sans système de fichiers ».
             lecture_seule: false,
@@ -2136,6 +2297,10 @@ impl ZoneFile {
             len: zone.len() as u64,
             backing: ZoneBacking::Privee(zone),
             remap_count: 0,
+            portee: Portee::default(),
+            #[cfg(target_os = "macos")]
+            releve: Releve::default(),
+            disque: 0,
             lecture_seule: true,
         }
     }
@@ -2533,32 +2698,151 @@ impl ZoneFile {
     /// Où recommencent les octets que le fichier porte, à partir de `position` : ce qui précède
     /// est un trou, et se lit à zéro. `position` quand on ne sait pas.
     ///
+    /// Le demander coûte un appel, et rouvrir le fichier d'une zone par nom ([`Descripteur`]) :
+    /// 0,1 ms sur macOS. On retient donc l'étendue où l'on est tombé.
+    ///
     /// On ne le demande qu'aux systèmes de fichiers connus pour répondre de ce qu'une projection
     /// a écrit et que le disque n'a pas encore : ext4, XFS, Btrfs et tmpfs le comptent, APFS dit
     /// alors qu'il n'y a aucun trou. Un trou annoncé à tort ferait lire une valeur absente.
     pub(crate) fn fin_du_trou(&self, position: u64) -> u64 {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let (fichier, chemin) = match &self.backing {
-                ZoneBacking::Mmap { file, .. } => (file, self.path.as_path()),
-                // Écrite en privé, elle porte plus que son fichier.
-                ZoneBacking::Privee(z) if !z.est_figee() => match &z.fichier {
-                    Some(f) => (f, z.chemin.as_path()),
-                    None => return position,
-                },
-                _ => return position,
+            let Some((fichier, chemin)) = self.sur_disque() else {
+                return position;
             };
+            let longueur = self.len();
+            if position >= longueur || self.portee.contient(position) {
+                return position;
+            }
+            #[cfg(test)]
+            TROUS_DEMANDES.with(|n| n.set(n.get() + 1));
+            let Ok(f) = fichier.fichier(chemin) else {
+                return position;
+            };
+            let Some(portes) = trous::suite(&f, position) else {
+                // Il ne sait pas : inutile de le lui redemander.
+                self.portee.retenir(&(position..u64::MAX));
+                return position;
+            };
+            self.portee.retenir(&portes);
+            portes.start.min(longueur)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        position
+    }
+
+    /// [`Self::fin_du_trou`], pour qui sait ce qui s'est écrit depuis la première réponse : elle
+    /// a pu être relevée alors, et vaut jusqu'à [`Self::oublier_les_trous`].
+    ///
+    /// Sur macOS seulement, où chaque question oblige à rendre d'abord au disque ce qui est
+    /// écrit : 72 ms pour une zone de 27 Go.
+    pub(crate) fn fin_du_trou_releve(&self, position: u64) -> u64 {
+        #[cfg(not(target_os = "macos"))]
+        return self.fin_du_trou(position);
+        #[cfg(target_os = "macos")]
+        {
+            let mut releve = self.releve.lock();
             let longueur = self.len();
             if position >= longueur {
                 return position;
             }
-            let Ok(f) = fichier.fichier(chemin) else {
-                return position;
-            };
-            trous::suite(&f, position).map_or(position, |fin| fin.min(longueur))
+            if releve.as_ref().is_none_or(|(l, _)| position >= *l) {
+                #[cfg(test)]
+                TROUS_DEMANDES.with(|n| n.set(n.get() + 1));
+                let trous = self.sur_disque().and_then(|(fichier, chemin)| {
+                    trous::tous(&*fichier.fichier(chemin).ok()?, longueur)
+                });
+                *releve = Some((longueur, trous.unwrap_or_default()));
+            }
+            let trous = releve.as_ref().map_or(&[][..], |(_, trous)| trous);
+            let rang = trous.partition_point(|t| t.end <= position);
+            match trous.get(rang) {
+                Some(t) if t.start <= position => t.end.min(longueur),
+                _ => position,
+            }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        position
+    }
+
+    /// Voir [`Self::fin_du_trou_releve`].
+    pub(crate) fn oublier_les_trous(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            *self.releve.lock() = None;
+        }
+    }
+
+    /// Le fichier que cette zone projette, s'il porte tout ce qu'on y lit.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn sur_disque(&self) -> Option<(&Descripteur, &Path)> {
+        match &self.backing {
+            ZoneBacking::Mmap { file, .. } => Some((file, self.path.as_path())),
+            // Écrite en privé, elle porte plus que son fichier.
+            ZoneBacking::Privee(z) if !z.est_figee() => {
+                z.fichier.as_ref().map(|f| (f, z.chemin.as_path()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Rend au système le disque donné à des zéros, si le fichier a pris depuis son ouverture
+    /// plus de `seuil`, et plus du quart de ce qu'il prenait : le chercher relit ce qu'il porte.
+    /// Ce qu'on y lit ne change pas. Rend combien d'octets sont partis.
+    ///
+    /// macOS donne du disque à tout ce qui est entre deux pages écrites par une projection :
+    /// 81 pages écrites au hasard dans un fichier vide de 128 Mio lui en font prendre 128.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn creuser(&mut self, seuil: u64) -> u64 {
+        /// Un trou plus court ne vaut pas de couper le fichier en deux.
+        const GRAIN: usize = 1 << 16;
+        let ZoneBacking::Mmap {
+            file,
+            map: Some(map),
+        } = &self.backing
+        else {
+            return 0;
+        };
+        let Ok(fichier) = file.fichier(&self.path) else {
+            return 0;
+        };
+        let pris = |f: &File| f.metadata().map_or(0, |m| sur_le_disque(&m));
+        let avant = pris(&fichier);
+        if self.lecture_seule || avant <= self.disque + seuil.max(self.disque / 4) {
+            return 0;
+        }
+        self.oublier_les_trous();
+        let octets: &[u8] = map;
+        let nul = |grain: usize| {
+            (octets.get(grain * GRAIN..(grain + 1) * GRAIN)).is_some_and(crate::creux::nul)
+        };
+        let grains = octets.len() / GRAIN;
+        let mut grain = 0;
+        while grain < grains {
+            // Ce qui est déjà un trou n'est pas relu : une zone de 27 Go n'en porte parfois que 3.
+            let trou = self.fin_du_trou_releve((grain * GRAIN) as u64) / GRAIN as u64;
+            let debut = grain.max(usize::try_from(trou).unwrap_or(grains));
+            grain = debut;
+            while nul(grain) {
+                grain += 1;
+            }
+            let (de, combien) = (debut * GRAIN, (grain - debut) * GRAIN);
+            if combien != 0 && trous::percer(&fichier, de as u64, combien as u64).is_err() {
+                // Ce système de fichiers ne sait pas le faire.
+                break;
+            }
+            grain += 1;
+        }
+        let apres = pris(&fichier);
+        drop(fichier);
+        self.disque = apres;
+        self.portee = Portee::default();
+        self.oublier_les_trous();
+        avant.saturating_sub(apres)
+    }
+
+    /// Ce système ne sait pas faire de trous.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn creuser(&mut self, _seuil: u64) -> u64 {
+        0
     }
 
     pub fn msync(&self) -> SubstrateResult<()> {

@@ -6,6 +6,17 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Une colonne presque vide ne coûte plus rien sur un Mac
+
+- **Corrigé** : sur macOS, chaque lecture d'un nœud demandait au système où étaient les trous de
+  chaque colonne, en rouvrant son fichier (0,1 ms à chaque fois), pour apprendre qu'il n'y en avait
+  pas. Une base réelle de 6,5 millions de nœuds et 59 colonnes mettait 9 minutes à être relue. Les
+  trous se relèvent maintenant une fois par colonne, avec un appel qui les dit vraiment
+  (`F_LOG2PHYS_EXT`).
+- **Disque** : APFS donne de la place à tout ce qui est entre deux pages écrites ; ces 59 colonnes
+  prenaient 3,7 Go pour 0,3 Go d'entrées. Une colonne qui a pris plus de 32 Mio pendant qu'une base
+  était ouverte rend ses zéros quand la base se ferme.
+
 ### Une requête voit un seul instant (#750)
 
 - **Corrigé** : une requête qui ne fait que lire voit la base telle qu'elle était à son début. Si une

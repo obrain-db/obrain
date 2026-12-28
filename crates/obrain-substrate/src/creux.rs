@@ -158,6 +158,103 @@ mod tests {
         pleins(&zone, 1 << 30, |_| panic!("rien après la fin"));
     }
 
+    /// APFS donne du disque à tout ce qui est entre deux pages écrites : une colonne presque
+    /// vide y est pleine de zéros, que rien n'annonce.
+    #[test]
+    fn des_zeros_ecrits_ne_se_redemandent_pas_bloc_par_bloc() {
+        let rep = tempfile::tempdir().unwrap();
+        let chemin = rep.path().join("substrate.blobcol.node.0001.idx");
+        let mut octets = vec![0; 2000 * BLOC];
+        octets[1999 * BLOC] = 7;
+        std::fs::write(&chemin, octets).unwrap();
+        let zone = ZoneFile::open_or_create(&chemin).unwrap();
+        crate::file::TROUS_DEMANDES.with(|n| n.set(0));
+        let mut vus = 0;
+        pleins(&zone, 0, |bloc| vus += usize::from(bloc[0]));
+        assert_eq!(vus, 7);
+        let demandes = crate::file::TROUS_DEMANDES.with(std::cell::Cell::get);
+        assert!(demandes <= 2, "{demandes} fois");
+    }
+
+    /// Écrites par une projection, par une autre ou dans le fichier, sans que rien ne les ait
+    /// rendues au disque : aucune page n'est dans un trou annoncé.
+    #[test]
+    #[cfg(unix)]
+    fn un_trou_annonce_ne_cache_rien_de_ce_qui_est_ecrit() {
+        use std::os::unix::fs::FileExt as _;
+        const PAGES: usize = 1 << 18;
+        let rep = tempfile::tempdir().unwrap();
+        let chemin = rep.path().join("substrate.veccol.node.0001.f32.768");
+        let mut zone = ZoneFile::open_or_create(&chemin).unwrap();
+        zone.grow_to((PAGES * BLOC) as u64).unwrap();
+        let mut autre = ZoneFile::open_or_create(&chemin).unwrap();
+        let fichier = File::options().write(true).open(&chemin).unwrap();
+        let mut hasard = 7_usize;
+        let ecrites: Vec<usize> = (0..90)
+            .map(|n| {
+                hasard = (hasard * 1_103_515_245 + 12_345) % (1 << 31);
+                let page = hasard % PAGES;
+                match n % 3 {
+                    0 => zone.as_slice_mut()[page * BLOC + 9] = 1,
+                    1 => autre.as_slice_mut()[page * BLOC + 9] = 1,
+                    _ => fichier
+                        .write_all_at(&[1], (page * BLOC + 9) as u64)
+                        .unwrap(),
+                }
+                page
+            })
+            .collect();
+        for page in ecrites {
+            let position = (page * BLOC) as u64;
+            assert_eq!(zone.fin_du_trou_releve(position), position, "page {page}");
+            assert_eq!(zone.fin_du_trou(position), position, "page {page}");
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let en_trou = (0..PAGES as u64)
+                .filter(|p| zone.fin_du_trou_releve(p * BLOC as u64) != p * BLOC as u64)
+                .count();
+            // macOS a pu donner du disque à ce qui est entre deux pages.
+            println!("{en_trou} pages de trous sur {PAGES}");
+            #[cfg(target_os = "linux")]
+            assert!(en_trou > PAGES / 2, "{en_trou}");
+        }
+        // Ce qui s'est écrit depuis le relevé se redemande.
+        zone.as_slice_mut()[5 * BLOC] = 1;
+        zone.oublier_les_trous();
+        assert_eq!(zone.fin_du_trou_releve(5 * BLOC as u64), 5 * BLOC as u64);
+    }
+
+    #[test]
+    fn creuser_rend_les_zeros_et_garde_tout_le_reste() {
+        let rep = tempfile::tempdir().unwrap();
+        let chemin = rep.path().join("substrate.blobcol.node.0001.idx");
+        std::fs::write(&chemin, []).unwrap();
+        let mut zone = ZoneFile::open_or_create(&chemin).unwrap();
+        // Des zéros écrits, une valeur au milieu, et une fin qui ne tombe pas juste.
+        let mut octets = vec![0; (4 << 20) + 5];
+        octets[(2 << 20) + 3] = 7;
+        *octets.last_mut().unwrap() = 8;
+        zone.grow_to(octets.len() as u64).unwrap();
+        std::fs::write(&chemin, &octets).unwrap();
+        assert_eq!(
+            zone.creuser(8 << 20),
+            0,
+            "peu de disque pris : on n'y touche pas"
+        );
+        let rendus = zone.creuser(1 << 20);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert!(rendus > 3 << 20, "{rendus}");
+        assert!(zone.as_slice() == octets);
+        assert!(std::fs::read(&chemin).unwrap() == octets);
+        zone.as_slice_mut()[1 << 20] = 9;
+        assert_eq!(zone.creuser(1 << 20), 0, "déjà creusée");
+        zone.msync().unwrap();
+        drop(zone);
+        octets[1 << 20] = 9;
+        assert!(std::fs::read(&chemin).unwrap() == octets);
+    }
+
     #[test]
     fn une_copie_a_les_memes_octets_trous_ou_non() {
         let rep = tempfile::tempdir().unwrap();
