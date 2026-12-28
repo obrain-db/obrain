@@ -2981,7 +2981,11 @@ impl LogicalExpression {
 
     /// Passe à `f` chacune de ses sous-expressions, elle comprise, avec les noms que lient les
     /// compréhensions de liste qui l'entourent. Le corps d'une sous-requête n'est pas visité.
-    fn visiter(&mut self, lies: &mut Vec<String>, f: &mut dyn FnMut(&mut Self, &[String])) {
+    pub(crate) fn visiter(
+        &mut self,
+        lies: &mut Vec<String>,
+        f: &mut dyn FnMut(&mut Self, &[String]),
+    ) {
         f(self, lies);
         for sous_expression in self.sur_la_ligne_mut() {
             sous_expression.visiter(lies, f);

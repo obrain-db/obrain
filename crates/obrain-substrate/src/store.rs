@@ -3491,6 +3491,8 @@ pub struct SubstrateStore {
     aretes_creees_par_tx: DashMap<EdgeId, u64>,
     /// L'état d'avant de ce que les transactions ouvertes ont touché (obrain#532).
     attentes: crate::attente::Attentes,
+    /// Transactions validées sans avoir rien écrit, jusqu'à leur scellement (obrain#739).
+    sans_ecriture: Mutex<FxHashSet<u64>>,
 
     /// Voir [`GraphStoreMut::seul_a_verifier`].
     seul_a_verifier: Mutex<()>,
@@ -12349,6 +12351,7 @@ impl SubstrateStore {
             naissances_aretes: DashMap::new(),
             aretes_creees_par_tx: DashMap::new(),
             attentes: crate::attente::Attentes::default(),
+            sans_ecriture: Mutex::default(),
             seul_a_verifier: Mutex::default(),
             fin_synchronisee: AtomicU64::new(u64::MAX),
             prochain_checkpoint: AtomicU64::new(0),
@@ -32090,6 +32093,14 @@ impl GraphStoreMut for SubstrateStore {
         &self,
         transaction_id: TransactionId,
     ) -> std::result::Result<(), obrain_common::utils::error::Error> {
+        // Elle n'a fait que lire, et ce qu'elle a pu lire est durable : rien à sceller, ni à
+        // attendre du disque (obrain#739).
+        if self.sans_ecriture.lock().remove(&transaction_id.0)
+            && self.writer.wal().tout_est_durable()
+        {
+            frontiere_par_tx::enregistrer(self.writer.wal().offset());
+            return Ok(());
+        }
         // Le marqueur porte l'identifiant de la transaction : au rejeu, il
         // publie ce qu'elle avait déclaré en attente (`TxNoeudEnAttente`,
         // `TxAreteEnAttente`). `FLAG_COMMIT` déclenche le `fsync` sous
@@ -32230,6 +32241,10 @@ impl GraphStoreMut for SubstrateStore {
             .filter(|e| *e.value() == transaction_id.0)
             .map(|e| *e.key())
             .collect();
+        let mut a_ecrit = !a_publier.is_empty()
+            || self.attentes.lire().d_ici(transaction_id.0)
+            || self.tx_undo.read().contains_key(&transaction_id)
+            || (self.tx_avec_valeur_avant.lock()).contains(&transaction_id.0);
         for id in a_publier {
             self.en_attente_noeuds.remove(&id);
             if commit_epoch.0 > 0 {
@@ -32240,8 +32255,14 @@ impl GraphStoreMut for SubstrateStore {
         // Tout se montre d'un coup, une fois les naissances datées (obrain#532).
         self.attentes.clore(transaction_id.0, true, self);
         // Commitées : les arêtes de la transaction ne sont plus à elle seule.
-        self.aretes_creees_par_tx
-            .retain(|_, proprietaire| *proprietaire != transaction_id.0);
+        self.aretes_creees_par_tx.retain(|_, proprietaire| {
+            let sienne = *proprietaire == transaction_id.0;
+            a_ecrit |= sienne;
+            !sienne
+        });
+        if !a_ecrit {
+            self.sans_ecriture.lock().insert(transaction_id.0);
+        }
         // Les cartes peuvent etre redevenues vides : rendre sa chance au
         // chemin rapide.
         self.reevalue_mvcc_actif();

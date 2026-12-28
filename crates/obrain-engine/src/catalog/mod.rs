@@ -12,7 +12,7 @@
 //! | Indexes | Which properties are indexed for fast lookups |
 
 mod check_eval;
-mod durable;
+pub(crate) mod durable;
 mod suspectes;
 
 use std::collections::{HashMap, HashSet};
@@ -381,6 +381,13 @@ impl Catalog {
         }
     }
 
+    /// Registers or replaces a graph type definition.
+    pub fn register_or_replace_graph_type(&self, def: GraphTypeDefinition) {
+        if let Some(schema) = &self.schema {
+            schema.graph_types.write().insert(def.name.clone(), def);
+        }
+    }
+
     /// Drops a graph type definition.
     pub fn drop_graph_type(&self, name: &str) -> Result<(), CatalogError> {
         match &self.schema {
@@ -621,6 +628,13 @@ impl Catalog {
                 Ok(())
             }
             None => Err(CatalogError::SchemaNotEnabled),
+        }
+    }
+
+    /// Removes the graph type binding of a graph instance, if it has one.
+    pub fn unbind_graph(&self, graph_name: &str) {
+        if let Some(schema) = &self.schema {
+            schema.graph_type_bindings.write().remove(graph_name);
         }
     }
 
@@ -1550,7 +1564,9 @@ impl SchemaCatalog {
     /// Returns all registered node type names.
     #[must_use]
     pub fn all_node_types(&self) -> Vec<String> {
-        self.node_types.read().keys().cloned().collect()
+        let mut noms: Vec<String> = self.node_types.read().keys().cloned().collect();
+        noms.sort_unstable();
+        noms
     }
 
     /// Returns all registered node type definitions.
@@ -1594,7 +1610,9 @@ impl SchemaCatalog {
     /// Returns all registered edge type names.
     #[must_use]
     pub fn all_edge_types(&self) -> Vec<String> {
-        self.edge_types.read().keys().cloned().collect()
+        let mut noms: Vec<String> = self.edge_types.read().keys().cloned().collect();
+        noms.sort_unstable();
+        noms
     }
 
     /// Returns all registered edge type definitions.
@@ -1633,7 +1651,9 @@ impl SchemaCatalog {
     /// Returns all registered graph type names.
     #[must_use]
     pub fn all_graph_types(&self) -> Vec<String> {
-        self.graph_types.read().keys().cloned().collect()
+        let mut noms: Vec<String> = self.graph_types.read().keys().cloned().collect();
+        noms.sort_unstable();
+        noms
     }
 
     /// Returns all registered graph type definitions.

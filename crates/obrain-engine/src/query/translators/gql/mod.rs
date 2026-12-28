@@ -11,9 +11,10 @@ use std::collections::{HashMap, HashSet};
 
 use super::common::{
     AggregateItem, RelationLongue, VariableKind, bornes_du_plus_court_chemin,
-    bout_de_merge_sans_description, check_bound_kind, combine_with_and, distinguer_relations,
-    fermer_foreach, finalize_aggregate_projection, is_aggregate_function, is_binary_set_function,
-    jouer_pour_ses_ecritures, motif_d_un_selecteur, ouvrir_foreach, refuser_actions_sur_chemin,
+    bout_de_merge_sans_description, check_bound_kind, cles_du_groupe, combine_with_and,
+    distinguer_relations, fermer_foreach, finalize_aggregate_projection, is_aggregate_function,
+    is_binary_set_function, jouer_pour_ses_ecritures, lire_les_cles_du_groupe,
+    motif_d_un_selecteur, ouvrir_foreach, refuser_actions_sur_chemin, rester_dans_le_groupe,
     to_aggregate_function, unicite_a_confronter, visible_variables, wrap_distinct, wrap_filter,
     wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
@@ -36,7 +37,7 @@ use crate::query::plan::{
 };
 #[cfg(test)]
 use crate::query::plan::{FilterOp, LimitOp, SkipOp};
-use crate::query::planner::common::{default_aggregate_column_name, group_key_column_names};
+use crate::query::planner::common::default_aggregate_column_name;
 use obrain_adapters::query::gql::{self, ast};
 use obrain_common::types::Value;
 use obrain_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
@@ -762,7 +763,7 @@ impl GqlTranslator {
             //   1. An aggregate (`count(n)` with synthetic alias)
             //   2. A post-aggregate projection (`_agg_0 > 0 AS exists`)
             let (aggregates, auto_group_by, post_return) =
-                self.extract_aggregates_and_groups(&query.return_clause.items, true)?;
+                self.extract_aggregates_and_groups(&mut plan, &query.return_clause.items, true)?;
 
             // Separate horizontal aggregates (over group-list variables from
             // variable-length paths) from regular aggregates.
@@ -850,19 +851,18 @@ impl GqlTranslator {
             if query.having_clause.is_some()
                 || (query.return_clause.items.iter()).any(|item| enveloppe(&item.expression))
             {
-                let noms = group_key_column_names(&group_by);
-                cles = group_by.iter().cloned().zip(noms.iter().cloned()).collect();
+                cles = cles_du_groupe(&group_by);
                 for item in &query.return_clause.items {
                     let Some(alias) = &item.alias else { continue };
                     if contains_aggregate(&item.expression) {
                         continue;
                     }
                     let ecrite = self.translate_expression(&item.expression)?;
-                    if let Some(rang) = group_by.iter().position(|c| c.s_ecrit_comme(&ecrite)) {
-                        cles.push((
-                            LogicalExpression::Variable(alias.clone()),
-                            noms[rang].clone(),
-                        ));
+                    let colonne = (cles.iter())
+                        .find(|(cle, _)| cle.s_ecrit_comme(&ecrite))
+                        .map(|(_, colonne)| colonne.clone());
+                    if let Some(colonne) = colonne {
+                        cles.push((LogicalExpression::Variable(alias.clone()), colonne));
                     }
                 }
             }
@@ -926,10 +926,14 @@ impl GqlTranslator {
                 autre => autre,
             };
 
+            let mut post_return = post_return;
             let agg_op = if regular_aggregates.is_empty() && group_by.is_empty() {
                 // All aggregates were horizontal, no need for a HashAggregate
                 plan
             } else {
+                if let Some(items) = &mut post_return {
+                    rester_dans_le_groupe(items, &group_by, &cles, &regular_aggregates)?;
+                }
                 LogicalOperator::Aggregate(AggregateOp {
                     semantics: AggregateSemantics::Gql,
                     group_by,
@@ -939,10 +943,8 @@ impl GqlTranslator {
                 })
             };
 
-            if let Some(mut return_items) = post_return {
-                for item in &mut return_items {
-                    lire_les_cles_du_groupe(&mut item.expression, &cles);
-                }
+            let agg_op = self.releveur(|r| r.sur_le_groupe(agg_op, post_return.as_mut()))?;
+            if let Some(return_items) = post_return {
                 plan = wrap_return(agg_op, return_items, query.return_clause.distinct);
             } else {
                 plan = agg_op;
@@ -1390,8 +1392,12 @@ impl GqlTranslator {
             .any(|item| contains_aggregate(&item.expression));
 
         if has_aggregates {
-            let (aggregates, group_by, post_return) =
-                self.extract_aggregates_and_groups(&with_clause.items, false)?;
+            let (aggregates, group_by, mut post_return) =
+                self.extract_aggregates_and_groups(&mut plan, &with_clause.items, false)?;
+            if let Some(items) = &mut post_return {
+                let cles = cles_du_groupe(&group_by);
+                rester_dans_le_groupe(items, &group_by, &cles, &aggregates)?;
+            }
             // `WITH c, sum(e.w) AS poids` sur `-[e:T*1..2]->` : `e` est la liste des relations
             // du chemin, et l'agrégat ordinaire d'un `WITH` rendait NULL, sans erreur
             // (obrain#589).
@@ -1413,6 +1419,7 @@ impl GqlTranslator {
                 // projection — comme le veut Cypher/GQL.
                 having: None,
             });
+            plan = self.releveur(|r| r.sur_le_groupe(plan, post_return.as_mut()))?;
             // Les items qui ENVELOPPENT un agrégat (`sum(v) > 10 AS grand`)
             // sont recalculés après l'agrégat, sur les colonnes
             // synthétiques — sinon ils seraient évalués avant lui.
@@ -2441,19 +2448,6 @@ fn agregat_de_chemin_mal_place() -> Error {
          written alone, in RETURN. Next to a group key or another aggregate, or in WITH, write \
          reduce(total = 0, x IN e | total + x.w) instead",
     ))
-}
-
-/// Dans la condition d'un `HAVING`, une clé du groupe se lit dans sa colonne : `cles` donne,
-/// pour chaque écriture de la clé (son expression, ou le nom que le RETURN lui donne), le nom
-/// de cette colonne.
-fn lire_les_cles_du_groupe(e: &mut LogicalExpression, cles: &[(LogicalExpression, String)]) {
-    if let Some((_, colonne)) = cles.iter().find(|(cle, _)| cle.s_ecrit_comme(e)) {
-        *e = LogicalExpression::Variable(colonne.clone());
-        return;
-    }
-    for partie in e.sur_la_ligne_mut() {
-        lire_les_cles_du_groupe(partie, cles);
-    }
 }
 
 #[cfg(test)]

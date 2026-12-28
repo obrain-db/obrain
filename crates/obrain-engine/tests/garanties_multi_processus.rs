@@ -638,16 +638,21 @@ fn un_type_change_vaut_chez_tous_et_apres() {
         "ALTER NODE TYPE Capteur ADD PROPERTY lieu STRING NOT NULL",
         "CREATE EDGE TYPE MESURE (pas INTEGER)",
         "ALTER EDGE TYPE MESURE ADD PROPERTY seuil FLOAT",
+        "CREATE GRAPH TYPE plan (NODE TYPE Piece (n INTEGER))",
+        "ALTER GRAPH TYPE plan ADD NODE TYPE Capteur",
+        "CREATE SCHEMA essai",
         "CREATE PROCEDURE uns() RETURNS (n INT) AS { MATCH (a:Autre) RETURN count(a) AS n }",
     ] {
         let dit = a.gql(ordre);
         assert!(!dit.starts_with('!'), "{ordre} : {dit}");
     }
     let verifier = |dire: &mut dyn FnMut(&str) -> String, ou: &str| {
-        let types = dire("SHOW NODE TYPES") + &dire("SHOW EDGE TYPES");
-        for mot in ["Capteur", "lieu", "MESURE", "seuil"] {
+        let types = dire("SHOW NODE TYPES") + &dire("SHOW EDGE TYPES") + &dire("SHOW SCHEMAS");
+        for mot in ["Capteur", "lieu", "MESURE", "seuil", "Piece", "essai"] {
             assert!(types.contains(mot), "{ou} : {mot} absent de {types}");
         }
+        let plan = dire("SHOW GRAPH TYPES");
+        assert!(plan.contains("Piece, Capteur"), "{ou} : {plan}");
         let sans_lieu = dire("INSERT (:Capteur {id: 1})");
         assert!(sans_lieu.starts_with('!'), "{ou} : {sans_lieu}");
         assert_eq!(dire("CALL uns() YIELD n RETURN n"), "1", "{ou}");
