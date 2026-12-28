@@ -28,13 +28,21 @@
 //! lecture corrigée se refait si l'un d'eux a déclaré quelque chose entre-temps
 //! ([`Attentes::declarations`]).
 //!
+//! ## L'instant d'une requête
+//!
+//! Une requête qui ne fait que lire voit la base telle qu'elle était à son début
+//! (obrain#750). Une transaction validée pendant qu'elle court garde donc ses états
+//! d'avant ici, datés, jusqu'à la fin de la dernière requête qui a commencé avant elle.
+//! Qui lit pose toujours la même question à chaque état d'avant : est-ce que je vois
+//! cette transaction ([`Qui::voit`]) ?
+//!
 //! ## Verrous
 //!
 //! Les inscriptions se font au tout début des mutateurs versionnés, sans aucun autre
 //! verrou du store tenu. Un lecteur peut donc tenir ce registre en lecture pendant
 //! qu'il lit le store.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use obrain_common::types::{EdgeId, NodeId, PropertyKey, Value};
@@ -55,6 +63,41 @@ pub(crate) const PROPS_NOEUDS: u8 = 1 << 2;
 pub(crate) const PROPS_ARETES: u8 = 1 << 3;
 pub(crate) const TOUT: u8 = NOEUDS | ARETES | PROPS_NOEUDS | PROPS_ARETES;
 
+/// Qui lit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Lecteur {
+    /// Sa transaction, 0 sans.
+    pub(crate) tx: u64,
+    /// Ce qui est validé après cet instant lui reste caché.
+    pub(crate) instant: u64,
+}
+
+impl Lecteur {
+    /// Celui qui voit tout ce qui est validé.
+    pub(crate) fn du_present(tx: u64) -> Self {
+        Self {
+            tx,
+            instant: u64::MAX,
+        }
+    }
+}
+
+/// Un [`Lecteur`] devant un [`Etat`].
+#[derive(Clone, Copy)]
+pub(crate) struct Qui<'e> {
+    lecteur: Lecteur,
+    instants: &'e FxHashMap<u64, u64>,
+}
+
+impl Qui<'_> {
+    /// Voit-il ce que `tx` a écrit : c'est la sienne, ou elle était validée à son instant ?
+    #[inline]
+    pub(crate) fn voit(&self, tx: u64) -> bool {
+        tx == self.lecteur.tx
+            || (self.instants.get(&tx)).is_some_and(|validee| *validee <= self.lecteur.instant)
+    }
+}
+
 /// Les états d'avant d'UNE donnée, dans l'ordre où des transactions l'ont écrite.
 /// La valeur écrite par la transaction de rang `i` est l'état d'avant de rang
 /// `i + 1`, ou ce que portent les zones si elle est la dernière.
@@ -72,11 +115,10 @@ impl<T: Clone> Pile<T> {
         self.0.iter().any(|(t, _)| *t == tx)
     }
 
-    /// Ce que voit la transaction `lecteur` (0 : aucune). `None` : ce que portent les
-    /// zones.
-    pub(crate) fn vue(&self, lecteur: u64) -> Option<&T> {
+    /// Ce que voit ce lecteur. `None` : ce que portent les zones.
+    pub(crate) fn vue(&self, qui: Qui<'_>) -> Option<&T> {
         let suivant = (self.0.iter())
-            .rposition(|(t, _)| *t == lecteur)
+            .rposition(|(t, _)| qui.voit(*t))
             .map_or(0, |rang| rang + 1);
         self.0.get(suivant).map(|(_, avant)| avant)
     }
@@ -178,12 +220,12 @@ impl<E: Clone> Touchee<E> {
         neuve
     }
 
-    /// Existe-t-elle pour `lecteur` ? `None` : comme dans les zones.
-    pub(crate) fn existe(&self, lecteur: u64) -> Option<bool> {
-        if self.creee_par.is_some_and(|tx| tx != lecteur) {
+    /// Existe-t-elle pour ce lecteur ? `None` : comme dans les zones.
+    pub(crate) fn existe(&self, qui: Qui<'_>) -> Option<bool> {
+        if self.creee_par.is_some_and(|tx| !qui.voit(tx)) {
             return Some(false);
         }
-        self.suppression.vue(lecteur).map(Option::is_some)
+        self.suppression.vue(qui).map(Option::is_some)
     }
 }
 
@@ -342,6 +384,12 @@ pub(crate) struct Etat {
     pub(crate) coupees: FxHashMap<NodeId, FxHashSet<EdgeId>>,
     pub(crate) index: Index,
     par_tx: FxHashMap<u64, Entites>,
+    /// Les transactions validées dont une requête en cours ne doit rien voir, par instant.
+    validees: BTreeMap<u64, (u64, Entites)>,
+    /// L'instant de chacune.
+    instants: FxHashMap<u64, u64>,
+    /// Combien d'entités elles ont touchées en tout.
+    gardees: usize,
 }
 
 /// D'où vient une transaction.
@@ -362,6 +410,12 @@ struct Entites {
     aretes: Vec<EdgeId>,
     /// Les domaines où elle a écrit.
     domaines: u8,
+}
+
+impl Entites {
+    fn combien(&self) -> usize {
+        self.noeuds.len() + self.aretes.len()
+    }
 }
 
 impl Etat {
@@ -390,6 +444,30 @@ impl Etat {
         )
     }
 
+    /// `tx` est validée depuis `instant`, et ses états d'avant servent encore.
+    fn garder(&mut self, instant: u64, tx: u64, entites: Entites) {
+        for id in &entites.noeuds {
+            if let Some(t) = self.noeuds.get_mut(id) {
+                t.tenue_par.retain(|autre| *autre != tx);
+            }
+        }
+        for id in &entites.aretes {
+            if let Some(t) = self.aretes.get_mut(id) {
+                t.tenue_par.retain(|autre| *autre != tx);
+            }
+        }
+        self.gardees += entites.combien();
+        self.instants.insert(tx, instant);
+        self.validees.insert(instant, (tx, entites));
+    }
+
+    pub(crate) fn qui(&self, lecteur: Lecteur) -> Qui<'_> {
+        Qui {
+            lecteur,
+            instants: &self.instants,
+        }
+    }
+
     /// Cette transaction est-elle de ce processus ?
     pub(crate) fn d_ici(&self, tx: u64) -> bool {
         (self.par_tx.get(&tx)).is_some_and(|e| e.origine == Origine::Ici)
@@ -411,6 +489,8 @@ struct Ecrivains {
     combien: AtomicUsize,
     /// Le seul, s'il n'y en a qu'un ; 0 sinon.
     seul: AtomicU64,
+    /// L'instant de la dernière validée qui y a écrit et que l'on garde ; 0 sans.
+    validee: AtomicU64,
 }
 
 /// Une entité qu'un pair déclare ou rend. Qui lit longtemps y trouve ce qu'il doit relire,
@@ -491,28 +571,53 @@ pub(crate) struct Attentes {
     /// corrige un compteur doit attendre qu'aucune ne soit à mi-chemin.
     operations: RwLock<()>,
     etat: RwLock<Etat>,
+    /// Combien de validées `etat` garde.
+    gardees: AtomicUsize,
+    /// L'instant de la plus ancienne ; `u64::MAX` sans.
+    plus_ancienne_gardee: AtomicU64,
+    /// Se prend APRÈS `etat`.
+    instants: Mutex<Instants>,
 }
 
+/// L'heure, comptée en validations, et les requêtes qui lisent à un instant.
+#[derive(Debug, Default)]
+struct Instants {
+    present: u64,
+    /// Combien de requêtes, par instant.
+    en_cours: BTreeMap<u64, usize>,
+}
+
+/// Au-delà de tant d'entités, une requête qui dure ferait garder trop de choses : elle verra ce
+/// qui est validé, comme sans instant.
+const GARDEES_MAX: usize = 1_000_000;
+
 impl Attentes {
-    /// Une transaction AUTRE que `lecteur` a-t-elle quelque chose en attente dans l'un
-    /// de ces domaines ?
+    /// Y a-t-il, dans l'un de ces domaines, quelque chose que ce lecteur ne doit pas voir :
+    /// écrit par une autre transaction qui court encore, ou validé après son instant ?
     #[inline]
-    pub(crate) fn etrangeres(&self, lecteur: u64, domaines: u8) -> bool {
+    pub(crate) fn etrangeres(&self, lecteur: Lecteur, domaines: u8) -> bool {
+        // D'abord ce qui court : une transaction qui se valide passe de là aux gardées, qui se
+        // publient les premières.
+        let concernes =
+            || (self.domaines.iter().enumerate()).filter(|(rang, _)| domaines & (1 << rang) != 0);
         self.transactions.load(Ordering::Acquire) != 0
-            && (self.domaines.iter().enumerate()).any(|(rang, d)| {
-                domaines & (1 << rang) != 0
-                    && d.combien.load(Ordering::Acquire) != 0
-                    && (lecteur == 0 || d.seul.load(Ordering::Acquire) != lecteur)
+            && concernes().any(|(_, d)| {
+                d.combien.load(Ordering::Acquire) != 0
+                    && (lecteur.tx == 0 || d.seul.load(Ordering::Acquire) != lecteur.tx)
             })
+            || self.gardees.load(Ordering::Acquire) != 0
+                && concernes().any(|(_, d)| d.validee.load(Ordering::Acquire) > lecteur.instant)
     }
 
-    /// Les nœuds qu'une autre transaction que celle de `lecteur` a touchés.
-    pub(crate) fn noeuds_des_autres(&self, lecteur: u64) -> Vec<NodeId> {
-        if self.vides() {
+    /// Les nœuds où une transaction que ce lecteur ne voit pas a écrit.
+    pub(crate) fn noeuds_des_autres(&self, lecteur: Lecteur) -> Vec<NodeId> {
+        if self.vides() && self.gardees.load(Ordering::Acquire) == 0 {
             return Vec::new();
         }
-        (self.lire().noeuds.iter())
-            .filter(|(_, touchee)| touchee.ecrivains().any(|tx| tx != lecteur))
+        let etat = self.lire();
+        let qui = etat.qui(lecteur);
+        (etat.noeuds.iter())
+            .filter(|(_, touchee)| touchee.ecrivains().any(|tx| !qui.voit(tx)))
             .map(|(id, _)| *id)
             .collect()
     }
@@ -596,6 +701,77 @@ impl Attentes {
         }
         self.transactions
             .store(etat.par_tx.len(), Ordering::Release);
+    }
+
+    /// Avant [`Self::publier`] quand une transaction se valide : [`Self::etrangeres`] les lit
+    /// dans l'autre ordre.
+    fn publier_les_gardees(&self, etat: &Etat) {
+        for (rang, d) in self.domaines.iter().enumerate() {
+            let derniere = (etat.validees.iter().rev())
+                .find(|(_, (_, e))| e.domaines & (1 << rang) != 0)
+                .map_or(0, |(instant, _)| *instant);
+            d.validee.store(derniere, Ordering::Release);
+        }
+        let premiere = etat.validees.keys().next().copied();
+        self.plus_ancienne_gardee
+            .store(premiere.unwrap_or(u64::MAX), Ordering::Release);
+        self.gardees.store(etat.validees.len(), Ordering::Release);
+    }
+
+    /// Une requête commence : rien de ce qui se validera d'ici [`Self::finir`] ne lui sera
+    /// montré. Rend son instant.
+    pub(crate) fn commencer(&self) -> u64 {
+        let mut instants = self.instants.lock();
+        let present = instants.present;
+        *instants.en_cours.entry(present).or_default() += 1;
+        present
+    }
+
+    /// Celle qui avait commencé à `instant` est finie. Ce qu'elle seule faisait garder part.
+    pub(crate) fn finir(&self, instant: u64, zones: &impl Zones) {
+        let plus_ancienne = |instants: &Instants| instants.en_cours.keys().next().copied();
+        let reste = {
+            let mut instants = self.instants.lock();
+            if let Some(n) = instants.en_cours.get_mut(&instant) {
+                *n -= 1;
+                if *n == 0 {
+                    instants.en_cours.remove(&instant);
+                }
+            }
+            plus_ancienne(&instants)
+        };
+        // Une autre a encore besoin de tout.
+        if self.gardees.load(Ordering::Acquire) == 0
+            || reste.is_some_and(|r| r < self.plus_ancienne_gardee.load(Ordering::Acquire))
+        {
+            return;
+        }
+        let mut etat = self.etat.write();
+        let reste = plus_ancienne(&self.instants.lock());
+        self.oublier_les_validees(&mut etat, reste, zones);
+    }
+
+    /// Celles que plus personne n'a à ignorer : la plus ancienne requête en cours a commencé
+    /// à `plus_ancienne`.
+    fn oublier_les_validees(
+        &self,
+        etat: &mut Etat,
+        plus_ancienne: Option<u64>,
+        zones: &impl Zones,
+    ) {
+        let mut oubliees = false;
+        while let Some(premiere) = etat.validees.first_entry()
+            && plus_ancienne.is_none_or(|p| *premiere.key() <= p)
+        {
+            let (tx, entites) = premiere.remove();
+            etat.instants.remove(&tx);
+            etat.gardees -= entites.combien();
+            fermer(etat, tx, entites, true, zones);
+            oubliees = true;
+        }
+        if oubliees {
+            self.publier_les_gardees(etat);
+        }
     }
 
     /// `f` inscrit dans l'état et dit s'il y avait de quoi ; `domaine` se publie avant
@@ -786,13 +962,23 @@ impl Attentes {
             return;
         }
         let mut etat = self.etat.write();
-        let Etat { noeuds, index, .. } = &mut *etat;
+        let Etat {
+            noeuds,
+            index,
+            instants,
+            ..
+        } = &mut *etat;
         if let Some(p) = (noeuds.get_mut(&id)).and_then(|t| t.propriete_mut(cle)) {
-            for (_, avant) in &mut p.0 {
-                index.retirer_valeur(cle, avant.as_ref(), id);
-                *avant = valeur.cloned();
+            // Ce qu'une validée gardée a remplacé reste ce qu'on lisait avant elle.
+            for (tx, avant) in &mut p.0 {
+                if !instants.contains_key(tx) {
+                    index.retirer_valeur(cle, avant.as_ref(), id);
+                    *avant = valeur.cloned();
+                }
             }
-            index.ajouter_valeur(cle, valeur, id);
+            for (_, avant) in &p.0 {
+                index.ajouter_valeur(cle, avant.as_ref(), id);
+            }
         }
     }
 
@@ -807,8 +993,11 @@ impl Attentes {
             return;
         }
         let mut etat = self.etat.write();
-        if let Some(p) = (etat.aretes.get_mut(&id)).and_then(|t| t.propriete_mut(cle)) {
-            for (_, avant) in &mut p.0 {
+        let Etat {
+            aretes, instants, ..
+        } = &mut *etat;
+        if let Some(p) = (aretes.get_mut(&id)).and_then(|t| t.propriete_mut(cle)) {
+            for (_, avant) in p.0.iter_mut().filter(|(tx, _)| !instants.contains_key(tx)) {
                 *avant = valeur.cloned();
             }
         }
@@ -892,7 +1081,16 @@ impl Attentes {
                 }
             }
         }
-        if etat.par_tx.is_empty() {
+        if validee && let Some(instant) = self.a_garder() {
+            etat.garder(instant, tx, entites);
+            if etat.gardees > GARDEES_MAX {
+                self.oublier_les_validees(&mut etat, None, zones);
+            }
+            self.publier_les_gardees(&etat);
+            self.publier(&etat);
+            return;
+        }
+        if etat.par_tx.is_empty() && etat.validees.is_empty() {
             // Elle était seule : rien de ce registre ne lui survit.
             let ancien = std::mem::take(&mut *etat);
             if !validee {
@@ -903,64 +1101,77 @@ impl Attentes {
             drop(ancien);
             return;
         }
-        let Etat {
-            noeuds,
-            aretes,
-            coupees,
-            index,
-            ..
-        } = &mut *etat;
-        for id in entites.noeuds {
-            let Some(t) = noeuds.get_mut(&id) else {
-                continue;
-            };
-            index.retirer(id, t);
-            t.tenue_par.retain(|autre| *autre != tx);
-            clore_proprietes(t, tx, validee, |cle| zones.propriete_noeud(id, cle));
-            if validee {
-                t.etiquettes.valider(tx, || zones.etiquettes(id));
-                t.suppression.valider(tx, || zones.noeud(id));
-            } else {
-                t.etiquettes.annuler(tx);
-                t.suppression.annuler(tx);
-            }
-            if t.inutile() {
-                noeuds.remove(&id);
-            } else {
-                index.ajouter(id, t);
-            }
-        }
-        for id in entites.aretes {
-            let Some(t) = aretes.get_mut(&id) else {
-                continue;
-            };
-            let bouts: Vec<NodeId> = (t.suppression.0.iter())
-                .filter_map(|(_, avant)| avant.as_ref())
-                .flat_map(|a| [a.src, a.dst])
-                .collect();
-            t.tenue_par.retain(|autre| *autre != tx);
-            clore_proprietes(t, tx, validee, |cle| zones.propriete_arete(id, cle));
-            if validee {
-                t.suppression.valider(tx, || zones.arete(id));
-            } else {
-                t.suppression.annuler(tx);
-            }
-            if t.suppression.0.is_empty() {
-                for bout in &bouts {
-                    retirer_de(coupees, bout, &id);
-                }
-            }
-            if !t.structure() {
-                index.aretes.remove(&id);
-            }
-            if t.inutile() {
-                aretes.remove(&id);
-            }
-        }
+        fermer(&mut etat, tx, entites, validee, zones);
         if !validee {
             self.annulations.fetch_add(1, Ordering::AcqRel);
         }
         self.publier(&etat);
+    }
+
+    /// Une transaction se valide. L'instant où elle l'est, si une requête en cours ne doit rien
+    /// en voir.
+    fn a_garder(&self) -> Option<u64> {
+        let mut instants = self.instants.lock();
+        instants.present += 1;
+        (!instants.en_cours.is_empty()).then_some(instants.present)
+    }
+}
+
+/// Retire de `etat` ce que `tx` y a inscrit.
+fn fermer(etat: &mut Etat, tx: u64, entites: Entites, validee: bool, zones: &impl Zones) {
+    let Etat {
+        noeuds,
+        aretes,
+        coupees,
+        index,
+        ..
+    } = etat;
+    for id in entites.noeuds {
+        let Some(t) = noeuds.get_mut(&id) else {
+            continue;
+        };
+        index.retirer(id, t);
+        t.tenue_par.retain(|autre| *autre != tx);
+        clore_proprietes(t, tx, validee, |cle| zones.propriete_noeud(id, cle));
+        if validee {
+            t.etiquettes.valider(tx, || zones.etiquettes(id));
+            t.suppression.valider(tx, || zones.noeud(id));
+        } else {
+            t.etiquettes.annuler(tx);
+            t.suppression.annuler(tx);
+        }
+        if t.inutile() {
+            noeuds.remove(&id);
+        } else {
+            index.ajouter(id, t);
+        }
+    }
+    for id in entites.aretes {
+        let Some(t) = aretes.get_mut(&id) else {
+            continue;
+        };
+        let bouts: Vec<NodeId> = (t.suppression.0.iter())
+            .filter_map(|(_, avant)| avant.as_ref())
+            .flat_map(|a| [a.src, a.dst])
+            .collect();
+        t.tenue_par.retain(|autre| *autre != tx);
+        clore_proprietes(t, tx, validee, |cle| zones.propriete_arete(id, cle));
+        if validee {
+            t.suppression.valider(tx, || zones.arete(id));
+        } else {
+            t.suppression.annuler(tx);
+        }
+        if t.suppression.0.is_empty() {
+            for bout in &bouts {
+                retirer_de(coupees, bout, &id);
+            }
+        }
+        if !t.structure() {
+            index.aretes.remove(&id);
+        }
+        if t.inutile() {
+            aretes.remove(&id);
+        }
     }
 }
 
@@ -1017,34 +1228,41 @@ mod tests {
         Pile(entrees.iter().copied().collect())
     }
 
+    fn vue(pile: &Pile<i32>, tx: u64) -> Option<&i32> {
+        pile.vue(Qui {
+            lecteur: Lecteur::du_present(tx),
+            instants: &FxHashMap::default(),
+        })
+    }
+
     /// Deux transactions écrivent la même donnée : 0 validé, 7 écrit 1, 8 écrit 2.
     #[test]
     fn chacun_voit_le_valide_et_le_sien() {
         let p = pile(&[(7, 0), (8, 1)]);
-        assert_eq!(p.vue(0), Some(&0));
-        assert_eq!(p.vue(9), Some(&0));
-        assert_eq!(p.vue(7), Some(&1));
-        assert_eq!(p.vue(8), None, "ce que portent les zones");
+        assert_eq!(vue(&p, 0), Some(&0));
+        assert_eq!(vue(&p, 9), Some(&0));
+        assert_eq!(vue(&p, 7), Some(&1));
+        assert_eq!(vue(&p, 8), None, "ce que portent les zones");
     }
 
     #[test]
     fn valider_ou_annuler_dans_chaque_ordre() {
         let mut p = pile(&[(7, 0), (8, 1)]);
         p.valider(7, || unreachable!("8 garde ce que 7 a écrit"));
-        assert_eq!(p.vue(0), Some(&1));
+        assert_eq!(vue(&p, 0), Some(&1));
 
         let mut p = pile(&[(7, 0), (8, 1)]);
         p.valider(8, || 2);
-        assert_eq!(p.vue(0), Some(&2));
+        assert_eq!(vue(&p, 0), Some(&2));
 
         let mut p = pile(&[(7, 0), (8, 1)]);
         p.annuler(7);
-        assert_eq!(p.vue(0), Some(&0), "le 1 de 7 n'a jamais existé");
+        assert_eq!(vue(&p, 0), Some(&0), "le 1 de 7 n'a jamais existé");
 
         let mut p = pile(&[(7, 0), (8, 1)]);
         p.annuler(8);
-        assert_eq!(p.vue(0), Some(&0));
-        assert_eq!(p.vue(7), None);
+        assert_eq!(vue(&p, 0), Some(&0));
+        assert_eq!(vue(&p, 7), None);
     }
 
     struct Vide;
@@ -1072,15 +1290,24 @@ mod tests {
         let a = Attentes::default();
         let cle = PropertyKey::new("v");
         a.propriete_noeud(Origine::Ici, 7, NodeId(1), &cle, || Some(Value::Int64(1)));
-        assert!(a.etrangeres(0, PROPS_NOEUDS) && a.etrangeres(8, TOUT));
-        assert!(!a.etrangeres(0, NOEUDS | ARETES | PROPS_ARETES));
-        assert!(!a.etrangeres(7, TOUT));
+        assert!(
+            a.etrangeres(Lecteur::du_present(0), PROPS_NOEUDS)
+                && a.etrangeres(Lecteur::du_present(8), TOUT)
+        );
+        assert!(!a.etrangeres(Lecteur::du_present(0), NOEUDS | ARETES | PROPS_ARETES));
+        assert!(!a.etrangeres(Lecteur::du_present(7), TOUT));
         a.noeud_cree(Origine::Ici, 8, NodeId(2));
-        assert!(a.etrangeres(7, NOEUDS) && !a.etrangeres(7, PROPS_NOEUDS));
+        assert!(
+            a.etrangeres(Lecteur::du_present(7), NOEUDS)
+                && !a.etrangeres(Lecteur::du_present(7), PROPS_NOEUDS)
+        );
         a.clore(7, true, &Vide);
-        assert!(!a.etrangeres(8, TOUT) && a.etrangeres(0, NOEUDS));
+        assert!(
+            !a.etrangeres(Lecteur::du_present(8), TOUT)
+                && a.etrangeres(Lecteur::du_present(0), NOEUDS)
+        );
         a.clore(8, false, &Vide);
-        assert!(a.vides() && !a.etrangeres(0, TOUT));
+        assert!(a.vides() && !a.etrangeres(Lecteur::du_present(0), TOUT));
     }
 
     /// L'index suit les états d'avant : ni oubli, ni reste.
@@ -1120,5 +1347,69 @@ mod tests {
         }
         a.clore(9, true, &Vide);
         assert!(a.lire().noeuds.is_empty());
+    }
+
+    /// Une requête garde l'état de son début pendant que d'autres valident, et rien ne reste
+    /// quand elle finit.
+    #[test]
+    fn une_requete_garde_l_instant_de_son_debut() {
+        let a = Attentes::default();
+        let (v, id, neuf) = (PropertyKey::new("v"), NodeId(1), NodeId(2));
+        let lire = |instant: u64| {
+            let lecteur = Lecteur { tx: 0, instant };
+            let etat = a.lire();
+            let vue = (etat.noeuds.get(&id).and_then(|t| t.propriete(&v)))
+                .and_then(|p| p.vue(etat.qui(lecteur)).cloned());
+            let existe = (etat.noeuds.get(&neuf)).and_then(|t| t.existe(etat.qui(lecteur)));
+            (vue, existe, a.etrangeres(lecteur, TOUT))
+        };
+        let ecrire = |tx: u64, avant: i64| {
+            a.propriete_noeud(Origine::Ici, tx, id, &v, || Some(Value::Int64(avant)));
+        };
+        let des_zones = (None, None, false);
+
+        // Sans requête en cours, une validation ne laisse rien.
+        ecrire(7, 1);
+        a.clore(7, true, &Vide);
+        assert!(a.lire().noeuds.is_empty());
+
+        let premiere = a.commencer();
+        ecrire(8, 10);
+        a.noeud_cree(Origine::Ici, 8, neuf);
+        assert_eq!(
+            lire(premiere),
+            (Some(Some(Value::Int64(10))), Some(false), true)
+        );
+        a.clore(8, true, &Vide);
+        assert!(a.vides(), "validée, elle ne retient plus aucun écrivain");
+        let seconde = a.commencer();
+        ecrire(9, 20);
+        a.clore(9, true, &Vide);
+        // Chacune voit ce qui était validé à son début ; le présent, ce que portent les zones.
+        assert_eq!(
+            lire(premiere),
+            (Some(Some(Value::Int64(10))), Some(false), true)
+        );
+        assert_eq!(lire(seconde), (Some(Some(Value::Int64(20))), None, true));
+        assert_eq!(lire(u64::MAX), des_zones);
+        assert_eq!(a.noeuds_des_autres(Lecteur::du_present(0)), []);
+
+        // Une annulée ne compte pas, et une écriture hors transaction ne change pas le passé.
+        ecrire(10, 30);
+        a.clore(10, false, &Vide);
+        ecrire(11, 30);
+        a.ecrite_hors_transaction_noeud(id, &v, Some(&Value::Int64(31)));
+        assert_eq!(lire(u64::MAX).0, Some(Some(Value::Int64(31))));
+        assert_eq!(lire(seconde).0, Some(Some(Value::Int64(20))));
+        a.clore(11, false, &Vide);
+
+        a.finir(premiere, &Vide);
+        assert_eq!(lire(seconde), (Some(Some(Value::Int64(20))), None, true));
+        a.finir(seconde, &Vide);
+        assert_eq!(lire(seconde), des_zones);
+        let etat = a.lire();
+        assert!(etat.noeuds.is_empty() && etat.validees.is_empty() && etat.instants.is_empty());
+        assert!(etat.index.cles.is_empty() && etat.index.noeuds.is_empty());
+        assert_eq!(etat.gardees, 0);
     }
 }

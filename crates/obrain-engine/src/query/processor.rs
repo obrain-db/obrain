@@ -499,16 +499,24 @@ impl QueryProcessor {
         // Read-only fast path: safe when no mutations AND no active transaction
         // (an active transaction may have prior uncommitted writes from earlier statements)
         let is_read_only = !mute && self.transaction_context.is_none();
+        // Ce qui n'écrit pas lit un seul instant (obrain#750).
+        let store = Arc::clone(&self.graph_store);
+        let store = if mute {
+            store
+        } else {
+            let transaction = self.transaction_context.map(|(_, id)| id);
+            self.transaction_manager.instantane(store, transaction)
+        };
         let planner = if let Some((epoch, transaction_id)) = self.transaction_context {
             Planner::with_context(
-                Arc::clone(&self.graph_store),
+                store,
                 Arc::clone(&self.transaction_manager),
                 Some(transaction_id),
                 epoch,
             )
         } else {
             Planner::with_context(
-                Arc::clone(&self.graph_store),
+                store,
                 Arc::clone(&self.transaction_manager),
                 None,
                 self.transaction_manager.current_epoch(),

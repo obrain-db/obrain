@@ -1378,6 +1378,15 @@ pub trait GraphStoreMut: GraphStore {
         None
     }
 
+    /// (obrain#750) Ce store tel qu'il est maintenant, pour toute la durée d'une requête qui ne
+    /// fait que lire : ce que d'autres valident ensuite n'y paraît pas. Ce que la vue rendue
+    /// fait garder part avec elle.
+    ///
+    /// `None` : ce store ne sait pas le faire, la requête lit ce qui est validé quand elle passe.
+    fn instantane(&self) -> Option<Arc<dyn GraphStoreMut>> {
+        None
+    }
+
     /// (obrain#532) Le magasin AVEC ce que d'autres transactions y ont écrit sans
     /// l'avoir validé, ou `None` s'il n'y a rien de tel.
     ///
