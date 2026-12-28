@@ -690,13 +690,17 @@ impl VecColumnRegistry {
         out
     }
 
-    /// Durability barrier: walk every open writer and `sync` it
-    /// (header + msync + fsync). Called from `SubstrateStore::flush`
-    /// so the vec columns become durable at the same cadence as the
-    /// rest of the substrate.
-    pub(crate) fn sync_all(&self) -> SubstrateResult<()> {
+    /// Durability barrier: walk every open writer and `sync` it. Called from
+    /// `SubstrateStore::flush` so the vec columns become durable at the same cadence as the
+    /// rest of the substrate. `partagee` : see [`VecColumnWriter::sync_avec_les_pairs`].
+    pub(crate) fn sync_all(&self, partagee: bool) -> SubstrateResult<()> {
         for entry in self.writers.iter() {
-            entry.value().write().sync()?;
+            let mut colonne = entry.value().write();
+            if partagee {
+                colonne.sync_avec_les_pairs()?;
+            } else {
+                colonne.sync()?;
+            }
         }
         Ok(())
     }
@@ -919,7 +923,7 @@ mod tests {
         let v = vec![7.0_f32; 5];
         reg.write(&sub, &pk("emb"), EntityKind::Node, 0, 3, &v)
             .unwrap();
-        reg.sync_all().unwrap();
+        reg.sync_all(false).unwrap();
 
         let spec = reg
             .spec_for(&pk("emb"), EntityKind::Node)
@@ -939,7 +943,7 @@ mod tests {
         let v = vec![1.0_f32, 2.0, 3.0];
         reg1.write(&sub, &pk("embedding"), EntityKind::Node, 0, 7, &v)
             .unwrap();
-        reg1.sync_all().unwrap();
+        reg1.sync_all(false).unwrap();
         let specs = reg1.specs_snapshot();
         drop(reg1);
 

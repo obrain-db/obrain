@@ -529,6 +529,10 @@ impl GraphStoreMut for WalGraphStore {
         self.inner.reecrit(id, tx);
     }
 
+    fn creations_de(&self, tx: TransactionId) -> (usize, usize) {
+        self.inner.creations_de(tx)
+    }
+
     fn bout_perdu(&self, id: NodeId) -> bool {
         self.inner.bout_perdu(id)
     }

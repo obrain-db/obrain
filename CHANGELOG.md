@@ -6,6 +6,18 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Une grande base ne se relit plus pour commencer, traverser ou fermer (#741)
+
+- **Performance** : `begin_transaction` comptait tous les nœuds et toutes les relations. À côté
+  d'un autre écrivain, sur 6,3 M nœuds et 11,3 M relations, il y passait des secondes.
+- **Performance** : la première traversée par type lisait la colonne de degrés de tous les types ;
+  elle n'ouvre que celle qu'elle demande.
+- **Performance** : un flush, une fermeture et un checkpoint recalculaient le CRC de tous les
+  vecteurs. Une colonne où rien n'a été écrit n'est plus touchée, et celle qu'on écrit n'est plus
+  relue : son en-tête dit que le CRC n'est pas tenu.
+- **Modifié** : `CommitInfo::{nodes_written, edges_written}` comptent ce que la transaction crée,
+  sans ce que les autres valident pendant ce temps.
+
 ### Autour d'un agrégat, le schéma sur disque, et un checkpoint qui en est un (#737, #738, #739)
 
 - **Corrigé** : à côté d'un agrégat, une clé du groupe rendait NULL. `RETURN n.a, n.a + count(*)`
