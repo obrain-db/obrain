@@ -3067,6 +3067,9 @@ impl SubstrateFile {
         };
 
         crate::publication::retirer_les_abandonnes(&path, exclusif);
+        if exclusif {
+            crate::wal_registre::retirer(&path.join(zone::WAL));
+        }
 
         // SAFETY: we just opened the file and hold an advisory lock on it for
         // the lifetime of the returned `SubstrateFile` — exclusif (`open`) ou

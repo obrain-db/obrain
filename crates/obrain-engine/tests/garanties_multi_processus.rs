@@ -14,6 +14,8 @@ use obrain_core::graph::{Direction, GraphStore};
 use obrain_engine::ObrainDB;
 
 const BASE: &str = "OBRAIN_TEST_GARANTIES_BASE";
+/// Le processus ouvre la base pour lui seul.
+const EXCLUSIF: &str = "OBRAIN_TEST_GARANTIES_EXCLUSIF";
 
 const SEUIL_ORDINAIRE: u64 = 8 << 20;
 
@@ -31,7 +33,18 @@ impl Pair {
 
     /// `seuil` : la taille du WAL, en octets, à partir de laquelle un checkpoint le vide.
     fn ouvrir_avec(base: &Path, seuil: u64) -> Self {
-        let mut processus = Command::new(std::env::current_exe().unwrap())
+        Self::lancer(Command::new(std::env::current_exe().unwrap()), base, seuil)
+    }
+
+    /// Un écrivain exclusif dans son processus.
+    fn exclusif(base: &Path, seuil: u64) -> Self {
+        let mut commande = Command::new(std::env::current_exe().unwrap());
+        commande.env(EXCLUSIF, "1");
+        Self::lancer(commande, base, seuil)
+    }
+
+    fn lancer(mut commande: Command, base: &Path, seuil: u64) -> Self {
+        let mut processus = commande
             .args(["--exact", "un_pair", "--nocapture"])
             .env(BASE, base)
             .env("OBRAIN_WAL_CHECKPOINT_BYTES", seuil.to_string())
@@ -130,7 +143,11 @@ fn un_pair() {
         println!("»{mot}");
         std::io::stdout().flush().unwrap();
     };
-    let db = ObrainDB::open_shared_write(base).unwrap();
+    let db = if std::env::var_os(EXCLUSIF).is_some() {
+        ObrainDB::open(base).unwrap()
+    } else {
+        ObrainDB::open_shared_write(base).unwrap()
+    };
     let mut tenue = db.session();
     repondre("prêt");
     for ordre in std::io::stdin().lines() {
@@ -552,20 +569,19 @@ const TOTAUX: [&str; 3] = [
 /// prend sa place. Une graine impaire vide le WAL sans cesse, une paire presque jamais.
 #[test]
 fn au_hasard_avec_des_morts() {
-    let nombre = |nom: &str, sinon: u64| std::env::var(nom).map_or(sinon, |v| v.parse().unwrap());
     let premiere = nombre("OBRAIN_TEST_GRAINE", 7);
     for graine in premiere..premiere + nombre("OBRAIN_TEST_GRAINES", 2) {
         au_hasard(graine, nombre("OBRAIN_TEST_MANCHES", 4));
     }
 }
 
-fn au_hasard(graine: u64, manches: u64) {
+/// Ce que vaut une graine : la taille du WAL qui le vide, et la base de départ.
+fn depart(dossier: &tempfile::TempDir, graine: u64) -> (u64, PathBuf) {
     let seuil = if graine % 2 == 1 {
         64 << 10
     } else {
         SEUIL_ORDINAIRE
     };
-    let dossier = tempfile::tempdir().unwrap();
     // Une graine sur trois : soixante-quatre étiquettes d'abord, et celles du test n'ont plus de
     // bit dans l'enregistrement du nœud.
     let bits = if graine.is_multiple_of(3) {
@@ -580,7 +596,7 @@ fn au_hasard(graine: u64, manches: u64) {
         ":Autre".to_string()
     };
     let base = base(
-        &dossier,
+        dossier,
         &[
             &format!("CREATE ({bits})"),
             "CREATE CONSTRAINT b FOR (n:Billet) REQUIRE n.cle IS UNIQUE",
@@ -590,6 +606,50 @@ fn au_hasard(graine: u64, manches: u64) {
             ),
         ],
     );
+    (seuil, base)
+}
+
+fn nombre(nom: &str, sinon: u64) -> u64 {
+    std::env::var(nom).map_or(sinon, |v| v.parse().unwrap())
+}
+
+/// Un écrivain exclusif écrit au hasard et meurt en plein trafic ; un lecteur, puis le suivant,
+/// trouvent une base entière. Tué entre deux, partagé ou exclusif, c'est pareil.
+#[test]
+fn un_exclusif_tue_ne_laisse_rien_a_moitie() {
+    let premiere = nombre("OBRAIN_TEST_GRAINE", 7);
+    for graine in premiere..premiere + nombre("OBRAIN_TEST_GRAINES", 2) {
+        let dossier = tempfile::tempdir().unwrap();
+        let (seuil, base) = depart(&dossier, graine);
+        for m in 0..nombre("OBRAIN_TEST_MANCHES", 6) {
+            let ou = format!("graine {graine}, manche {m}");
+            let mut seul = if m % 3 == 2 {
+                Pair::ouvrir_avec(&base, seuil)
+            } else {
+                Pair::exclusif(&base, seuil)
+            };
+            for (requete, voulu) in invariants() {
+                assert_eq!(seul.joue(requete), voulu, "{ou}, repris : {requete}");
+            }
+            assert_eq!(seul.dire("index"), "d'accord", "{ou}, repris");
+            seul.envoyer(&format!("banque {} 5000", graine * 1000 + m));
+            std::thread::sleep(std::time::Duration::from_millis(
+                5 + (graine * 37 + m * 61) % 150,
+            ));
+            seul.tuer();
+            let lecteur = ObrainDB::open_read_only(&base).unwrap();
+            for (requete, voulu) in invariants() {
+                let lu = texte(lecteur.session().execute_cypher(requete));
+                assert_eq!(lu, voulu, "{ou}, lecteur : {requete}");
+            }
+            assert_eq!(par_l_index(&lecteur), "d'accord", "{ou}, lecteur");
+        }
+    }
+}
+
+fn au_hasard(graine: u64, manches: u64) {
+    let dossier = tempfile::tempdir().unwrap();
+    let (seuil, base) = depart(&dossier, graine);
     let ouvrir = || Pair::ouvrir_avec(&base, seuil);
     let mut pairs: Vec<Pair> = (0..PAIRS).map(|_| ouvrir()).collect();
     // Ouvert avant le trafic, il le suit jusqu'au bout.

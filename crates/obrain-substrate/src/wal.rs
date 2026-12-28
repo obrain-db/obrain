@@ -231,6 +231,9 @@ pub enum WalKind {
     /// restaure : celle-ci appartient peut-être à un processus VIVANT, que
     /// `TxPairDebut` nomme. Un binaire antérieur refuse d'ouvrir ce WAL, comme pour
     /// tout opcode nouveau.
+    ///
+    /// Un écrivain EXCLUSIF déclare de même ses étiquettes et ses suppressions (obrain#745),
+    /// sans `TxPairDebut` : qui s'ouvre et trouve la transaction ouverte le sait mort.
     TxPairPropriete = 0x5B,
     /// Voir [`Self::TxPairPropriete`].
     TxPairEtiquettes = 0x5C,

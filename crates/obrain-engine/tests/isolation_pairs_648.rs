@@ -262,6 +262,7 @@ fn s_ouvrir_sous_charge_ne_voit_ni_n_abime_rien() {
 }
 
 const BASE: &str = "OBRAIN_648_MORT";
+const EXCLUSIF: &str = "OBRAIN_TEST_648_EXCLUSIF";
 
 /// Joué par l'enfant de [`un_processus_tue_ne_laisse_rien`] : tout écrire, puis se tuer.
 #[test]
@@ -269,7 +270,11 @@ fn enfant_qui_se_tue() {
     let Some(chemin) = std::env::var_os(BASE) else {
         return;
     };
-    let db = ObrainDB::open_shared_write(chemin).unwrap();
+    let db = if std::env::var_os(EXCLUSIF).is_some() {
+        ObrainDB::open_substrate(chemin).unwrap()
+    } else {
+        ObrainDB::open_shared_write(chemin).unwrap()
+    };
     let mut s = db.session();
     s.begin_transaction().unwrap();
     for q in VOISINE.iter().chain(&[
@@ -284,8 +289,12 @@ fn enfant_qui_se_tue() {
     std::process::abort();
 }
 
-fn tuer_un_ecrivain(chemin: &Path) {
-    let etat = Command::new(std::env::current_exe().unwrap())
+fn tuer_un_ecrivain(chemin: &Path, exclusif: bool) {
+    let mut enfant = Command::new(std::env::current_exe().unwrap());
+    if exclusif {
+        enfant.env(EXCLUSIF, "1");
+    }
+    let etat = enfant
         .args(["--exact", "enfant_qui_se_tue"])
         .env(BASE, chemin)
         .stdout(Stdio::null())
@@ -303,16 +312,22 @@ fn un_processus_tue_ne_laisse_rien() {
     let temoin = ObrainDB::new_in_memory();
     remplir(&temoin);
     let avant = lire(&temoin.session());
-    for reprise in ["exclusif", "pair ouvert", "pair neuf"] {
+    for (mort_exclusif, reprise) in [
+        (false, "exclusif"),
+        (false, "pair ouvert"),
+        (false, "pair neuf"),
+        (true, "exclusif"),
+        (true, "pair neuf"),
+    ] {
         let td = tempfile::tempdir().unwrap();
         let chemin = base(&td);
-        let c = |quand: &str| format!("reprise {reprise}, {quand}");
+        let c = |quand: &str| format!("exclusif {mort_exclusif}, reprise {reprise}, {quand}");
         let ouvert = (reprise == "pair ouvert").then(|| {
             let db = ObrainDB::open_shared_write(&chemin).unwrap();
             egales(&c("au départ"), &lire(&db.session()), &avant);
             db
         });
-        tuer_un_ecrivain(&chemin);
+        tuer_un_ecrivain(&chemin, mort_exclusif);
         let lecteur = ObrainDB::open_read_only(&chemin).unwrap();
         egales(&c("lecteur"), &lire(&lecteur.session()), &avant);
         drop(lecteur);
