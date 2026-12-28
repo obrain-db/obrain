@@ -434,8 +434,8 @@ mod tests {
             let lire = |i: &InvertedIndex| i.search_words(question, 25, |_| true);
             assert_eq!(lire(&modifie), lire(&neuf), "{question}");
         }
-        assert!(neuf.search_words("", 10, |_| true).is_empty());
-        assert!(neuf.search_words("… —", 10, |_| true).is_empty());
-        assert!(neuf.search_words("note", 0, |_| true).is_empty());
+        assert_eq!(neuf.search_words("", 10, |_| true), []);
+        assert_eq!(neuf.search_words("… —", 10, |_| true), []);
+        assert_eq!(neuf.search_words("note", 0, |_| true), []);
     }
 }

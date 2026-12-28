@@ -189,9 +189,9 @@ mod tests {
         };
         assert_eq!(dits("mig"), ["migrer", "migration"]);
         assert_eq!(dits("ét"), ["été", "étés"]);
-        assert!(dits("m").is_empty(), "une lettre ne dit rien");
-        assert!(dits("zz").is_empty());
-        assert!(dits("").is_empty());
+        assert_eq!(dits("m"), [""; 0], "une lettre ne dit rien");
+        assert_eq!(dits("zz"), [""; 0]);
+        assert_eq!(dits(""), [""; 0]);
     }
 
     #[test]
@@ -210,6 +210,6 @@ mod tests {
         assert_eq!(dits("obrain", 1), ["obrai", "obrains", "obrian"]);
         assert_eq!(dits("obrxin", 1), ["obrain"]);
         assert_eq!(dits("obrxin", 2), ["obrain", "obrai", "obrains", "obrian"]);
-        assert!(dits("", 2).is_empty());
+        assert_eq!(dits("", 2), [""; 0]);
     }
 }
