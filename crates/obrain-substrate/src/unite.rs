@@ -166,6 +166,14 @@ impl SlotPage {
         Ok(free as u16)
     }
 
+    /// Retire toutes les entrées. Le propriétaire et l'unité suivante restent.
+    pub(crate) fn vider(&mut self) {
+        self.header.free_offset = 0;
+        self.header.entry_count = 0;
+        self.header.tombstones = 0;
+        self.payload.fill(0);
+    }
+
     /// Itère les entrées du slot (tombes incluses — filtrage par les walkers),
     /// dans l'ordre d'écriture.
     pub fn iter(

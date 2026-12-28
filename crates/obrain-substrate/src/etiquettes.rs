@@ -130,7 +130,8 @@ pub(crate) struct LabelRegistry {
 }
 
 impl LabelRegistry {
-    fn inserer(&mut self, id: u16, nom: ArcStr) {
+    fn inserer(&mut self, id: u16, nom: &str) {
+        let nom = crate::noms_durables::nom(nom);
         if let Some(membres) = membres_du_nom(&nom) {
             let ensemble = u32::from(id);
             for &membre in membres.iter() {
@@ -180,7 +181,7 @@ impl LabelRegistry {
                  inscrire {nom:?} — deux étiquettes pour un identifiant seraient confondues"
             )));
         }
-        self.inserer(id, nom.into());
+        self.inserer(id, nom);
         Ok(id)
     }
 
@@ -194,8 +195,8 @@ impl LabelRegistry {
 
     /// Inscrit un nom lu dans la table partagée. Le registre d'ici l'emporte : il désigne déjà
     /// des données.
-    pub(crate) fn poser_nom(&mut self, id: u16, nom: ArcStr) {
-        if self.porteur(id).is_none() && !self.ids.contains_key(nom.as_str()) {
+    pub(crate) fn poser_nom(&mut self, id: u16, nom: &str) {
+        if self.porteur(id).is_none() && !self.ids.contains_key(nom) {
             self.inserer(id, nom);
         }
     }
@@ -214,7 +215,7 @@ impl LabelRegistry {
                 "LabelIntern rejoué en conflit — ignoré");
             return;
         }
-        self.inserer(id, nom.into());
+        self.inserer(id, nom);
     }
 
     /// Les noms à leur rang, ensembles compris, un nom vide pour un trou : ce que le
@@ -239,7 +240,7 @@ impl LabelRegistry {
                 SubstrateError::Internal(format!("{} étiquettes au dictionnaire", noms.len()))
             })?;
             if !nom.is_empty() {
-                self.inserer(id, nom.as_str().into());
+                self.inserer(id, nom);
             }
         }
         Ok(())

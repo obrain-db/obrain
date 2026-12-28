@@ -69,6 +69,7 @@
 
 use crate::error::{SubstrateError, SubstrateResult};
 use crate::file::{SubstrateFile, ZoneFile};
+use crate::presence::{Examen, Marque, ParTranches};
 use crate::writer::ensure_room;
 use bytemuck::{Pod, Zeroable};
 
@@ -444,6 +445,23 @@ pub struct VecColumnWriter {
     remap_epoch: u32,
     /// L'en-tête du fichier, ou des vecteurs, sont à rendre durables.
     sale: bool,
+    /// Où dire les tranches qui portent un vecteur ; `None` hors d'un registre.
+    marque: Option<Marque>,
+}
+
+impl ParTranches for VecColumnWriter {
+    type Forme = VecColSpec;
+    /// Peu : un vecteur occupe des kilo-octets, et chercher où il y en a lit la tranche.
+    const TRANCHE: u32 = 16;
+
+    fn examiner(&self, tranche: u32) -> Examen {
+        let taille = Self::TRANCHE as usize * self.spec.slot_stride();
+        crate::presence::examiner(&self.zf, HEADER_SIZE, taille, tranche)
+    }
+
+    fn suivre_dans(&mut self, marque: Marque) {
+        self.marque = Some(marque);
+    }
 }
 
 impl VecColumnWriter {
@@ -474,7 +492,21 @@ impl VecColumnWriter {
             n_slots,
             remap_epoch,
             sale: n_slots == 0,
+            marque: None,
         })
+    }
+
+    /// Voir [`crate::blob_column::BlobColumnWriter::noter`].
+    fn noter(&self, slot: u32) {
+        if let Some(marque) = &self.marque {
+            marque.noter(slot / Self::TRANCHE);
+        }
+    }
+
+    fn oublier(&self) {
+        if let Some(marque) = &self.marque {
+            marque.oublier();
+        }
     }
 
     /// Write (or overwrite) slot `slot` with the raw byte content
@@ -495,6 +527,7 @@ impl VecColumnWriter {
         let slot_usize = slot as usize;
         let end = HEADER_SIZE + (slot_usize + 1) * stride;
         ensure_room(&mut self.zf, end, 0)?;
+        self.noter(slot);
         {
             let region = self.zf.as_slice_mut();
             let offset = HEADER_SIZE + slot_usize * stride;
@@ -510,6 +543,7 @@ impl VecColumnWriter {
     /// Un autre processus a écrit `slot` (obrain#665). Voir
     /// [`crate::blob_column::BlobColumnWriter::suivre`].
     pub(crate) fn suivre(&mut self, slot: u32, rendre: bool) -> SubstrateResult<bool> {
+        self.noter(slot);
         let suit = !rendre || self.zf.degeler()?;
         let fin = HEADER_SIZE + (slot as usize + 1) * self.spec.slot_stride();
         if fin > self.zf.as_slice().len() {
@@ -524,6 +558,7 @@ impl VecColumnWriter {
 
     /// Des trames ont été manquées : reprendre la colonne telle qu'elle est au fichier.
     pub(crate) fn reprendre(&mut self) -> SubstrateResult<()> {
+        self.oublier();
         self.zf.degeler()?;
         self.zf.rafraichir()?;
         if let Some(h) = VecColumnHeader::try_read(self.zf.as_slice())
@@ -552,6 +587,7 @@ impl VecColumnWriter {
 
     /// La colonne va jusqu'au dernier vecteur que son fichier porte. Voir [`Self::portes`].
     pub(crate) fn retrouver(&mut self, borne: u32) {
+        self.oublier();
         let portes = self.portes(borne);
         self.sale |= portes != self.n_slots;
         self.n_slots = portes;
@@ -726,6 +762,7 @@ impl VecColumnWriter {
         // rattrape la colonne restee pre-permutation).
         crate::slot_remap::fsync_repertoire(&live_path);
         self.zf = sub.open_named_zone(&self.spec.filename())?;
+        self.oublier();
         self.n_slots = needed_slots as u32;
         self.remap_epoch = epoch;
         Ok(())
@@ -866,6 +903,7 @@ pub fn remap_node_file_for_replay(
         n_slots: header.n_slots,
         remap_epoch: header._reserved[0],
         sale: false,
+        marque: None,
     };
     // Chemin REJEU : exactement le meme code que le chemin vif — c'est la
     // meilleure garantie que les deux ne divergent pas.

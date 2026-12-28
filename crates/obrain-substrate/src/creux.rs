@@ -9,11 +9,31 @@ use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::Path;
 
+use crate::file::ZoneFile;
+
 /// Ce que le système de fichiers donne ou laisse en trou.
 const BLOC: usize = 4096;
 
-fn nul(octets: &[u8]) -> bool {
-    octets.iter().all(|&o| o == 0)
+pub(crate) fn nul(octets: &[u8]) -> bool {
+    (octets.chunks(64)).all(|c| c.iter().fold(0, |tout, o| tout | o) == 0)
+}
+
+/// Donne à `voir` ce que porte `zone` à partir de `debut`, par blocs, sans les blocs nuls ni
+/// toucher aux pages d'un trou que le système de fichiers annonce.
+pub(crate) fn pleins(zone: &ZoneFile, debut: usize, mut voir: impl FnMut(&[u8])) {
+    let porte = zone.as_slice();
+    let mut position = debut;
+    while position < porte.len() {
+        let bloc = &porte[position..porte.len().min(position + BLOC)];
+        if !nul(bloc) {
+            voir(bloc);
+            position += BLOC;
+            continue;
+        }
+        // Demandé au premier bloc nul seulement : un appel système par trou.
+        let suite = usize::try_from(zone.fin_du_trou(position as u64)).unwrap_or(porte.len());
+        position += BLOC.max((suite - position) / BLOC * BLOC);
+    }
 }
 
 /// Copie `source` sur `cible`, sans toucher aux blocs qui disent déjà la même chose.
@@ -110,6 +130,32 @@ mod tests {
             effacer(&mut cible);
             assert!(nul(&cible));
         }
+    }
+
+    #[test]
+    fn les_blocs_pleins_sont_tous_vus_a_leur_place_et_eux_seuls() {
+        let rep = tempfile::tempdir().unwrap();
+        // Un en-tête, puis des places de seize octets.
+        let mut zone = ZoneFile::open_or_create(&rep.path().join("z")).unwrap();
+        zone.grow_to(64 + 3000 * BLOC as u64 + 48).unwrap();
+        let places = [0, 1, 700, 701, 300_000, (3000 * BLOC + 48) / 16 - 1];
+        for (n, place) in places.iter().enumerate() {
+            zone.as_slice_mut()[64 + place * 16] = n as u8 + 1;
+        }
+        let (mut vus, mut octets) = (Vec::new(), 0);
+        pleins(&zone, 64, |bloc| {
+            octets += bloc.len();
+            vus.extend(
+                bloc.as_chunks::<16>()
+                    .0
+                    .iter()
+                    .map(|p| p[0])
+                    .filter(|o| *o != 0),
+            );
+        });
+        assert_eq!(vus, [1, 2, 3, 4, 5, 6]);
+        assert!(octets <= places.len() * BLOC, "{octets}");
+        pleins(&zone, 1 << 30, |_| panic!("rien après la fin"));
     }
 
     #[test]

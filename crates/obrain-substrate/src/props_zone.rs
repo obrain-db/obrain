@@ -358,7 +358,7 @@ impl PropsZone {
 
     /// (MP-3) Frontière d'allocation des pages de propriétés : le maximum du
     /// miroir local et de la borne partagée (des pairs ont pu réserver au-delà).
-    fn frontiere_pages(&self) -> u32 {
+    pub(crate) fn frontiere_pages(&self) -> u32 {
         self.borne.as_ref().map_or(self.next_page_idx, |b| {
             self.next_page_idx.max(Self::en_u32(b.pages_props()))
         })
@@ -1556,8 +1556,9 @@ impl PropsZone {
         //
         // Le chemin de LECTURE faisait déjà ce rafraîchissement
         // (`reprojeter_si_zone_agrandie`) ; le chemin d'ÉCRITURE ne le faisait
-        // pas. Deux lectures atomiques de longueur de fichier, pas un verrou.
-        if self.a_grandi_sur_disque() {
+        // pas. Deux appels système, un huitième du coût d'une écriture : une
+        // ouverture exclusive, que nul ne peut agrandir, s'en passe.
+        if (self.partage || self.borne.is_none()) && self.a_grandi_sur_disque() {
             self.rafraichir_projection()?;
         }
         let need = entry.encoded_len();
@@ -1616,6 +1617,128 @@ impl PropsZone {
                 }
             }
         }
+    }
+
+    /// Ce que serait l'unité de tête d'une chaîne sans les valeurs que d'autres y ont
+    /// remplacées, `entry` ajoutée. À poser avec [`Self::remplacer`].
+    ///
+    /// Récrire une propriété ajoute une entrée et laisse la précédente. Une tête pleine était
+    /// alors doublée d'une page de 4 Kio, puis d'une autre, sans fin : récrire un entier trois
+    /// fois sur chacun d'un million de nœuds faisait passer la zone de 570 Mo à 1,35 Go.
+    ///
+    /// Une entrée ne s'en va que si une autre de la même unité l'emporte sur elle : la chaîne se
+    /// lit comme avant. `None` : `entry` tient encore dans la tête, ou tasser ne rendrait pas un
+    /// quart de sa place et serait à refaire aussitôt, ou un autre processus peut la lire en ce
+    /// moment, ou rien ne journalise ce qui s'y écrit.
+    pub(crate) fn tasser_la_tete(
+        &self,
+        owner_id: u32,
+        kind: OwnerKind,
+        head: u64,
+        entry: &PropertyEntry,
+    ) -> Option<Remplacement> {
+        use crate::unite::{SlotPage, UNITE_SIZE, UniteAddr};
+        let a_nous_seuls = !self.partage && self.borne.is_some() && self.ecrits.is_some();
+        if !a_nous_seuls && !self.props.en_memoire() {
+            return None;
+        }
+        match crate::unite::decode_unite(head) {
+            UniteAddr::Aucune => None,
+            UniteAddr::Legacy(page) => {
+                let mut unite: PropertyPage = *bytemuck::from_bytes(self.page_slice(page)?);
+                if (unite.owner_kind(), unite.header.node_id) != (Some(kind), owner_id) {
+                    return None;
+                }
+                let restent = Self::entrees_courantes(unite.cursor(), unite.payload.len(), entry)?;
+                unite.vider();
+                for e in &restent {
+                    unite.append_entry(e).ok()?;
+                }
+                unite.seal_crc32();
+                let octets = bytemuck::bytes_of(&unite).into();
+                Some(Remplacement {
+                    head,
+                    page,
+                    debut: 0,
+                    octets,
+                })
+            }
+            UniteAddr::Slot { carrier, unite } => {
+                let debut = usize::from(unite) * UNITE_SIZE;
+                let base = self.page_slice(carrier)?;
+                let mut unite: SlotPage = *bytemuck::from_bytes(&base[debut..debut + UNITE_SIZE]);
+                let identite = (
+                    OwnerKind::from_magic(unite.header.magic),
+                    unite.header.node_id,
+                );
+                if identite != (Some(kind), owner_id) {
+                    return None;
+                }
+                let occupes = unite.payload.get(..usize::from(unite.header.free_offset))?;
+                let entrees = PropertyCursor::au_dessus(occupes);
+                let restent = Self::entrees_courantes(entrees, unite.payload.len(), entry)?;
+                unite.vider();
+                for e in &restent {
+                    unite.append_entry(e).ok()?;
+                }
+                unite.seal_crc32();
+                let octets = bytemuck::bytes_of(&unite).into();
+                Some(Remplacement {
+                    head,
+                    page: carrier,
+                    debut,
+                    octets,
+                })
+            }
+        }
+    }
+
+    /// Les entrées d'une unité qui l'emportent chacune pour sa clé, `ajoutee` comprise, dans
+    /// l'ordre où elles y sont. Voir [`Self::tasser_la_tete`] pour `None`.
+    fn entrees_courantes(
+        entrees: PropertyCursor<'_>,
+        capacite: usize,
+        ajoutee: &PropertyEntry,
+    ) -> Option<Vec<PropertyEntry>> {
+        if entrees.remaining() + ajoutee.encoded_len() <= capacite {
+            return None;
+        }
+        let mut courantes: Vec<PropertyEntry> = Vec::new();
+        for e in entrees.chain(std::iter::once(Ok(ajoutee.clone()))) {
+            // Illisible : ne rien en perdre.
+            let e = e.ok()?;
+            match courantes.iter().position(|c| c.prop_key == e.prop_key) {
+                Some(place) if Self::est_plus_recente(&e, Some(&courantes[place])) => {
+                    courantes.remove(place);
+                    courantes.push(e);
+                }
+                Some(_) => {}
+                None => courantes.push(e),
+            }
+        }
+        let occupes: usize = courantes.iter().map(PropertyEntry::encoded_len).sum();
+        (occupes <= capacite - capacite / 4).then_some(courantes)
+    }
+
+    /// Note `r` parmi les écritures à journaliser, sans rien changer encore : elle retire des
+    /// octets, et un processus tué en la posant doit la retrouver entière au journal.
+    pub(crate) fn annoncer(&mut self, r: &Remplacement) {
+        let position = r.page as usize * PAGE_SIZE + r.debut;
+        let avant = &self.props.as_slice()[position..position + r.octets.len()];
+        if let Some(ecrits) = &mut self.ecrits {
+            ecrits.noter(false, position as u64, avant, &r.octets, true);
+        }
+    }
+
+    /// Pose ce que [`Self::annoncer`] a dit, une fois au journal.
+    pub(crate) fn remplacer(&mut self, r: &Remplacement) {
+        let position = r.page as usize * PAGE_SIZE + r.debut;
+        // En deux fois : le banc qui tue à chaque pas voit aussi une unité récrite en partie.
+        let (debut, suite) = r.octets.split_at(r.octets.len() / 4);
+        self.props.as_slice_mut()[position..position + debut.len()].copy_from_slice(debut);
+        let position = position + debut.len();
+        self.props.as_slice_mut()[position..position + suite.len()].copy_from_slice(suite);
+        self.resumes.oublier(r.head);
     }
 
     /// Début de chaîne : carrier packé si la porte env est ouverte et que
@@ -2362,6 +2485,14 @@ pub(crate) struct EstampillesADominer {
     pub(crate) plus_haute_de_la_chaine: Option<u64>,
     /// Celle de l'entrée courante de la clé écrite.
     pub(crate) courante_de_la_cle: Option<u64>,
+}
+
+/// Une unité à récrire en place. Voir [`PropsZone::tasser_la_tete`].
+pub(crate) struct Remplacement {
+    head: u64,
+    page: u32,
+    debut: usize,
+    octets: Box<[u8]>,
 }
 
 // ---------------------------------------------------------------------------

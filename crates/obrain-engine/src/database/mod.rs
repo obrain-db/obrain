@@ -1205,8 +1205,7 @@ impl ObrainDB {
         // mutation. Prod-readiness §9.5 point 1.
         #[cfg(feature = "cdc")]
         {
-            // Opt-out imports bulk : le CDC ouvre son journal/tail à chaque
-            // mutation (~14 opens/nœud) — réservé au hot path applicatif.
+            // Opt-out imports bulk : le CDC raconte chaque mutation.
             let cdc_off = std::env::var("OBRAIN_DISABLE_CDC").is_ok();
             if !cdc_off {
                 db.cdc_log
