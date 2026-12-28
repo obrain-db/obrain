@@ -25088,62 +25088,7 @@ impl SubstrateStore {
         if let Some(pz_lock) = self.props_zone.as_ref()
             && rec.first_prop_off.to_u64() != 0
         {
-            let pz = pz_lock.read();
-            let mut live: FxHashMap<u16, crate::page::PropertyEntry> = FxHashMap::default();
-            let mut tombstoned: FxHashSet<u16> = FxHashSet::default();
-            if let Err(err) = pz.collect_live_props_by_key_unite(
-                Some(rec.first_prop_off.to_u64()),
-                &mut live,
-                &mut tombstoned,
-            ) {
-                let total = self.props_decode_echecs.fetch_add(1, Ordering::Relaxed) + 1;
-                if Self::palier_de_journal(total) {
-                    tracing::warn!(
-                        node_id = id.0,
-                        error = %err,
-                        total,
-                        "T17k: PropsZone v2 bulk collect failed — skipping (agrégé)"
-                    );
-                }
-            } else {
-                let registry = self.prop_keys.read();
-                for (pk_id, entry) in live {
-                    let Some(name) = registry.name_for(pk_id) else {
-                        continue;
-                    };
-                    // POURQUOI `PropertyKey::new(name)` et non
-                    // `new(name.as_str())` : `name` est déjà l'`ArcStr` interné
-                    // du registre. Le passer tel quel le DÉPLACE (clone de
-                    // refcount, O(1)) au lieu de ré-interner la chaîne (O(n)).
-                    let key = PropertyKey::new(name);
-                    match crate::props_codec::decode_value(&pz, &entry.value) {
-                        Ok(v) => ops.push((key, Some(v))),
-                        Err(err) => {
-                            let total =
-                                self.props_decode_echecs.fetch_add(1, Ordering::Relaxed) + 1;
-                            if Self::palier_de_journal(total) {
-                                tracing::warn!(
-                                    node_id = id.0,
-                                    prop_key = %key.as_str(),
-                                    error = %err,
-                                    total,
-                                    "T17k: PropsZone v2 decode failed — skipping key \
-                                     (journal AGRÉGÉ : ce message ne se répète plus à chaque \
-                                     nœud, seul le total avance)"
-                                );
-                            }
-                        }
-                    }
-                }
-                for pk_id in tombstoned {
-                    let Some(name) = registry.name_for(pk_id) else {
-                        continue;
-                    };
-                    // Tombstone = suppression LWW : `None` retire la clef des
-                    // passes antérieures (pass 1).
-                    ops.push((PropertyKey::new(name), None));
-                }
-            }
+            self.ops_d_une_chaine(&pz_lock.read(), rec.first_prop_off.to_u64(), &id, &mut ops);
         }
 
         // Pass 3 — blob_columns (String/Bytes). Overwrites v2 live.
@@ -25164,6 +25109,47 @@ impl SubstrateStore {
         }
 
         property_map_depuis_ops(ops)
+    }
+
+    /// Ce que la chaîne d'une entité dit de chaque clé : sa valeur, ou `None` pour une clé effacée,
+    /// qui retire celle d'une passe antérieure.
+    ///
+    /// Une chaîne ou une valeur illisible est sautée. Le journal est agrégé : il ne se répète pas
+    /// à chaque entité, seul le total avance.
+    fn ops_d_une_chaine(
+        &self,
+        pz: &crate::props_zone::PropsZone,
+        tete: u64,
+        entite: &dyn std::fmt::Debug,
+        ops: &mut Vec<(PropertyKey, Option<Value>)>,
+    ) {
+        let echec = |quoi: &str, cle: &str, erreur: &dyn std::fmt::Display| {
+            let total = self.props_decode_echecs.fetch_add(1, Ordering::Relaxed) + 1;
+            if Self::palier_de_journal(total) {
+                tracing::warn!(?entite, prop_key = cle, error = %erreur, total, "PropsZone v2 : {quoi}");
+            }
+        };
+        let entrees = match pz.dernieres(Some(tete)) {
+            Ok(entrees) => entrees,
+            Err(err) => return echec("chaîne illisible, sautée", "", &err),
+        };
+        let registre = self.prop_keys.read();
+        for entree in entrees {
+            // Le nom est déjà l'`ArcStr` interné du registre : le passer tel quel le déplace, au
+            // lieu d'interner la chaîne une deuxième fois.
+            let Some(nom) = registre.name_for(entree.prop_key) else {
+                continue;
+            };
+            let cle = PropertyKey::new(nom);
+            if entree.is_tombstone() {
+                ops.push((cle, None));
+                continue;
+            }
+            match crate::props_codec::decode_value(pz, &entree.value) {
+                Ok(valeur) => ops.push((cle, Some(valeur))),
+                Err(err) => echec("valeur illisible, clé sautée", cle.as_str(), &err),
+            }
+        }
     }
 
     /// T17k — edge variant of [`Self::read_all_properties_for_node`].
@@ -25191,35 +25177,7 @@ impl SubstrateStore {
         if let Some(pz_lock) = self.props_zone.as_ref()
             && rec.first_prop_off.to_u64() != 0
         {
-            let pz = pz_lock.read();
-            let mut live: FxHashMap<u16, crate::page::PropertyEntry> = FxHashMap::default();
-            let mut tombstoned: FxHashSet<u16> = FxHashSet::default();
-            if pz
-                .collect_live_props_by_key_unite(
-                    Some(rec.first_prop_off.to_u64()),
-                    &mut live,
-                    &mut tombstoned,
-                )
-                .is_ok()
-            {
-                let registry = self.prop_keys.read();
-                for (pk_id, entry) in live {
-                    let Some(name) = registry.name_for(pk_id) else {
-                        continue;
-                    };
-                    // `ArcStr` interné déplacé, pas ré-interné.
-                    let key = PropertyKey::new(name);
-                    if let Ok(v) = crate::props_codec::decode_value(&pz, &entry.value) {
-                        ops.push((key, Some(v)));
-                    }
-                }
-                for pk_id in tombstoned {
-                    let Some(name) = registry.name_for(pk_id) else {
-                        continue;
-                    };
-                    ops.push((PropertyKey::new(name), None));
-                }
-            }
+            self.ops_d_une_chaine(&pz_lock.read(), rec.first_prop_off.to_u64(), &id, &mut ops);
         }
 
         // Pass 3 — blob_columns for Edge. `EdgeId` is `u64`; slots fit
