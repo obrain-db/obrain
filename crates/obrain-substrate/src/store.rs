@@ -30662,59 +30662,58 @@ impl SubstrateStore {
         })
     }
 
-    /// T17h T5 — one-shot scan to rebuild the degree column. Scans the
-    /// edges zone sequentially and populates out/in degrees. Persists
-    /// CRC + msync before returning so the subsequent open (same session
-    /// or next open) finds a valid sidecar.
-    ///
-    /// (2026-08-07) Le commentaire d'origine disait « Sequential because
-    /// `writer.read_edge` takes the zone-cache mutex (rayon would contend).
-    /// Typical cost : ≤ 30 s on Wikipedia (119M edges) ». Le constat était
-    /// juste — `read_edge` reprenait bien le verrou à chaque arête — mais la
-    /// conclusion s'arrêtait à contourner le symptôme. En sortant le verrou
-    /// de la boucle (`for_each_edge_record`), les 119 M acquisitions
-    /// deviennent une seule, et le parcours redevient une lecture séquentielle
-    /// de mmap. La parallélisation par rayon redevient d'ailleurs possible,
-    /// mais on ne la fait pas ici : un chantier à la fois.
+    /// T17h T5 — one-shot scan to rebuild the degree column.
     fn rebuild_degrees_from_scan(&self) -> SubstrateResult<crate::degree_column::DegreeColumn> {
         let n_slots = self.next_node_id.load(Ordering::Acquire);
-        let sub = self.substrate.lock();
-        let mut col = crate::degree_column::DegreeColumn::create(&sub, n_slots)?;
-        drop(sub);
-        let edge_hw = self.next_edge_id.load(Ordering::Acquire);
-        let mut echec: Option<crate::error::SubstrateError> = None;
-        self.writer.for_each_edge_record(edge_hw, |_slot, rec| {
-            if rec.flags & crate::record::edge_flags::TOMBSTONED != 0 {
-                return true;
-            }
-            // ── TROU-AWARE (allocation par blocs) ─────────────────────────
-            // Un slot jamais écrit (src/dst == 0) est un TROU du bloc réservé,
-            // pas une arête : ne pas l'incrémenter dans la colonne générique.
-            // Sans cette garde, le trou compterait comme une arête sortante du
-            // nœud 0 (sentinelle) — un degré faux, jamais réparé par le CRC.
-            if rec.src == 0 || rec.dst == 0 {
-                return true;
-            }
-            // Endpoints must be within n_slots (allocator invariant :
-            // edges never reference unallocated nodes). Defensive
-            // ensure_slot keeps us safe if a test violates this.
-            if rec.src >= n_slots || rec.dst >= n_slots {
-                let max = rec.src.max(rec.dst);
-                if let Err(e) = col.ensure_slot(max) {
-                    echec = Some(e);
-                    return false;
-                }
-            }
-            col.incr_out(rec.src, 1);
-            col.incr_in(rec.dst, 1);
-            true
-        })?;
-        if let Some(e) = echec {
-            return Err(e);
-        }
-        col.persist_header_crc();
-        col.msync()?;
+        let mut col = crate::degree_column::DegreeColumn::create(&self.substrate.lock(), n_slots)?;
+        self.compter_les_relations(&mut col, None)?;
         Ok(col)
+    }
+
+    /// Refait `colonne` : les relations vivantes de ce type, ou toutes, en un balayage parallèle.
+    /// L'appelant est seul à y compter.
+    fn compter_les_relations(
+        &self,
+        colonne: &mut crate::degree_column::DegreeColumn,
+        type_id: Option<u16>,
+    ) -> SubstrateResult<()> {
+        use rayon::prelude::*;
+
+        let edge_hw = self.next_edge_id.load(Ordering::Acquire);
+        let lots: Vec<u64> = (1..edge_hw).step_by(Self::LOT_DE_RELATIONS).collect();
+        let mut places = self.next_node_id.load(Ordering::Acquire);
+        loop {
+            colonne.ensure_slot(places.saturating_sub(1))?;
+            colonne.zero_out_in();
+            let (n_slots, au_dela) = (colonne.n_slots(), AtomicU32::new(0));
+            let ici = &*colonne;
+            lots.par_iter().for_each(|premiere| {
+                self.relations_vivantes(
+                    *premiere,
+                    edge_hw,
+                    |_| true,
+                    |_, rec| {
+                        if rec.dst == 0 || type_id.is_some_and(|t| t != rec.edge_type) {
+                            return;
+                        }
+                        let bout = rec.src.max(rec.dst);
+                        if bout >= n_slots {
+                            au_dela.fetch_max(bout, Ordering::Relaxed);
+                            return;
+                        }
+                        ici.incr_out(rec.src, 1);
+                        ici.incr_in(rec.dst, 1);
+                    },
+                );
+            });
+            match au_dela.into_inner() {
+                0 => break,
+                // Un nœud qu'un autre processus vient de créer.
+                bout => places = bout + 1,
+            }
+        }
+        colonne.persist_header_crc();
+        colonne.msync()
     }
 
     /// T17h T5 — increment out-degree for `slot`. Grows column if needed
@@ -30797,7 +30796,7 @@ impl SubstrateStore {
         let compte = || self.degrees().read().compte_ces_relations(relations);
         let mut juste = compte();
         if !juste {
-            let refaite = self.refaire_la_colonne_des_degres();
+            let refaite = self.compter_les_relations(&mut self.degrees().write(), None);
             juste = refaite.is_ok() && compte();
             tracing::warn!(
                 target: "substrate::degrees",
@@ -30816,33 +30815,6 @@ impl SubstrateStore {
         }
         let marche = |sens| self.degre_filtre_par_portee(node, sens, None) as u32;
         (marche(Direction::Outgoing), marche(Direction::Incoming))
-    }
-
-    /// La remet à zéro et y compte les relations, dans le même fichier : il est déjà ouvert.
-    fn refaire_la_colonne_des_degres(&self) -> SubstrateResult<()> {
-        let mut colonne = self.degrees().write();
-        colonne.ensure_slot(self.next_node_id.load(Ordering::Acquire).saturating_sub(1))?;
-        colonne.zero_out_in();
-        let mut echec = None;
-        let edge_hw = self.next_edge_id.load(Ordering::Acquire);
-        self.writer.for_each_edge_record(edge_hw, |_slot, rec| {
-            // Un emplacement réservé et jamais écrit n'est pas une relation du nœud 0.
-            if !rec.est_vivante() || rec.dst == 0 {
-                return true;
-            }
-            if let Err(e) = colonne.ensure_slot(rec.src.max(rec.dst)) {
-                echec = Some(e);
-                return false;
-            }
-            colonne.incr_out(rec.src, 1);
-            colonne.incr_in(rec.dst, 1);
-            true
-        })?;
-        if let Some(e) = echec {
-            return Err(e);
-        }
-        colonne.persist_header_crc();
-        colonne.msync()
     }
 
     /// T17h T5 — query out-degree for a node. O(1) atomic load (après la
@@ -30884,9 +30856,7 @@ impl SubstrateStore {
         // Errors during init are logged and swallowed — the registry
         // remains uninitialised and subsequent accesses re-attempt
         // (a disk glitch should eventually resolve).
-        if let Err(e) =
-            registry.ensure_initialized(|reg| Self::rebuild_typed_degrees_into(reg, self))
-        {
+        if let Err(e) = registry.ensure_initialized() {
             tracing::warn!(
                 error = ?e,
                 "typed_degrees ensure_initialized failed — registry may be incomplete"
@@ -30952,9 +30922,8 @@ impl SubstrateStore {
     /// qu'on écrit s'y ajouterait deux fois.
     ///
     /// Une colonne fausse ferait sauter des nœuds au pré-filtre, donc perdre des lignes en
-    /// silence. Une colonne périmée en annonce d'autres : toutes sont
-    /// alors vérifiées, et refaites en un seul parcours des relations. En lecture seule aussi :
-    /// les colonnes y sont privées, rien ne s'écrit.
+    /// silence : absente ou fausse, elle est refaite. En lecture seule aussi : les colonnes y
+    /// sont privées, rien ne s'écrit.
     fn typed_degrees_de(&self, type_id: u16) -> &Arc<crate::typed_degree::TypedDegreeRegistry> {
         let registre = self.typed_degrees();
         if self.degres_types_verifies.contains_key(&type_id) {
@@ -30969,34 +30938,15 @@ impl SubstrateStore {
             self.degres_types_verifies.insert(type_id, true);
             return registre;
         }
-        let comptes: Vec<u16> = (self.edge_type_live_counts.iter().map(|e| *e.key()))
-            .filter(|id| !self.degres_types_verifies.contains_key(id))
-            .collect();
-        let mut perimees = Vec::new();
-        for id in comptes {
-            if self.degres_du_type_justes(registre, id) {
-                self.degres_types_verifies.insert(id, true);
-            } else {
-                perimees.push(id);
-            }
+        let refaite = registre.refaire(type_id, |colonne| {
+            self.compter_les_relations(colonne, Some(type_id))
+        });
+        match &refaite {
+            Ok(()) => tracing::info!(type_id, "colonne de degrés typée refaite"),
+            Err(e) => tracing::warn!(erreur = ?e, type_id,
+                "colonne de degrés typée non refaite : pré-filtre éteint"),
         }
-        // `heal_typed_degree_types` y cherche par dichotomie.
-        perimees.sort_unstable();
-        let refaites = match self.heal_typed_degree_types(&perimees) {
-            Ok(()) => {
-                tracing::warn!(types = ?perimees,
-                    "colonnes de degrés typées périmées : reconstruites depuis les relations");
-                true
-            }
-            Err(e) => {
-                tracing::warn!(erreur = ?e, types = ?perimees,
-                    "colonnes de degrés typées périmées, non reconstruites : pré-filtre éteint");
-                false
-            }
-        };
-        for id in perimees {
-            self.degres_types_verifies.insert(id, refaites);
-        }
+        self.degres_types_verifies.insert(type_id, refaite.is_ok());
         registre
     }
 
@@ -31028,46 +30978,6 @@ impl SubstrateStore {
         registre.compte_ces_relations(type_id, vivantes)
     }
 
-    /// (2026-09-05) Auto-guérison en place des colonnes périmées : remise à
-    /// zéro des colonnes des types suspects puis UN seul rescan des arêtes
-    /// (non-tombstonées) qui ré-incrémente les colonnes des types suspects,
-    /// puis flush (CRC + msync). Équivalent automatisé du `repair-degrees`
-    /// opérateur, sans fermeture du store. L'appelant garantit qu'aucun
-    /// mutateur concurrent n'incrémente les mêmes types pendant le rescan
-    /// (au premier usage typed, avant tout service).
-    fn heal_typed_degree_types(&self, suspects: &[u16]) -> SubstrateResult<()> {
-        let Some(registry) = self.typed_degrees_cell.get() else {
-            return Ok(());
-        };
-        let n_slots_hint = self.next_node_id.load(std::sync::atomic::Ordering::Acquire);
-        for &type_id in suspects {
-            registry.zero_type(type_id, n_slots_hint)?;
-        }
-        let edge_hw = self.next_edge_id.load(std::sync::atomic::Ordering::Acquire);
-        for slot in 1..edge_hw {
-            let Some(rec) = self.writer.read_edge(slot)? else {
-                continue;
-            };
-            if rec.flags & crate::record::edge_flags::TOMBSTONED != 0 {
-                continue;
-            }
-            // ── TROU-AWARE (allocation par blocs) ─────────────────────────
-            // Même garde que `rebuild_typed_degrees_into` : un slot jamais
-            // écrit (src/dst == 0) est un TROU du bloc, pas une arête, et son
-            // `edge_type == 0` (sentinelle) déclencherait `name_for(0) == None`
-            // au `binary_search` ci-dessous. On ne ré-incrémente que les types
-            // d'arêtes RÉELLEMENT écrites.
-            if rec.src == 0 || rec.dst == 0 {
-                continue;
-            }
-            if suspects.binary_search(&rec.edge_type).is_ok() {
-                registry.incr_out(rec.edge_type, rec.src, 1, n_slots_hint)?;
-                registry.incr_in(rec.edge_type, rec.dst, 1, n_slots_hint)?;
-            }
-        }
-        registry.flush()
-    }
-
     /// (2026-09-05) Le pré-filtre/rewrite typed-degree peut-il faire
     /// confiance à la colonne de degrés du type demandé ? Déclenche
     /// l'hydratation + la vérification de santé (une fois), puis consulte
@@ -31094,9 +31004,7 @@ impl SubstrateStore {
     /// sans messages).
     ///
     /// Supprime les sidecars puis force le lazy-rebuild depuis un scan
-    /// des arêtes (les deux chemins existants : `rebuild_degrees_from_scan`
-    /// et `rebuild_typed_degrees_into`, qui repersistent des colonnes
-    /// fraîches). Idempotent ; nécessite une base SAINE (ouverte
+    /// des arêtes (`compter_les_relations`). Idempotent ; nécessite une base SAINE (ouverte
     /// normalement) et un lock exclusif (store fermé ailleurs).
     pub fn rebuild_degree_columns(&self) -> SubstrateResult<usize> {
         self.exiger_ecriture("la reconstruction des colonnes de degrés")?;
@@ -31117,54 +31025,13 @@ impl SubstrateStore {
         //
         // La reconstruction n'a jamais eu besoin de supprimer : il suffit de
         // REMETTRE À ZÉRO et de rescanner, sur la colonne existante. C'est ce que
-        // fait `refaire_la_colonne_des_degres`, et c'est ce qu'on appelle ici.
-        self.refaire_la_colonne_des_degres()?;
+        // fait `compter_les_relations`, et c'est ce qu'on appelle ici.
+        self.compter_les_relations(&mut self.degrees().write(), None)?;
         self.sante_des_degres.oublier();
         // Les colonnes TYPÉES ont leur propre auto-guérison (détection + heal,
         // 2026-09-05) : on les matérialise, on ne les efface pas.
         self.typed_degrees_tous();
         Ok(0)
-    }
-
-    /// T17i T1 — one-shot rebuild that populates a given registry from
-    /// the substrate edge zone. Called by `ensure_initialized` when no
-    /// sidecars exist on disk. Sequential (zone-cache Mutex contention
-    /// rules out rayon) ; ~30 s worst-case on Wikipedia (119 M edges).
-    ///
-    /// Associated function rather than a method so the closure passed
-    /// to `ensure_initialized` doesn't capture `self` and form a
-    /// self-reference cycle with the registry.
-    fn rebuild_typed_degrees_into(
-        registry: &crate::typed_degree::TypedDegreeRegistry,
-        store: &Self,
-    ) -> SubstrateResult<()> {
-        let n_slots_hint = store.next_node_id.load(Ordering::Acquire);
-        let edge_hw = store.next_edge_id.load(Ordering::Acquire);
-        for slot in 1..edge_hw {
-            let Some(rec) = store.writer.read_edge(slot)? else {
-                continue;
-            };
-            if rec.flags & crate::record::edge_flags::TOMBSTONED != 0 {
-                continue;
-            }
-            // ── TROU-AWARE (allocation par blocs) ─────────────────────────
-            // Un slot jamais écrit (src == 0 ET dst == 0) est un TROU du bloc
-            // réservé [d, d+K), pas une arête. Son `edge_type` est 0, la
-            // sentinelle nulle : le laisser passer ferait `incr_*` sur un type
-            // inconnu (`name_for(0) == None` → Err), laissant la reconstruction
-            // à moitié faite puis RE-COMPTÉE au prochain appel (double comptage
-            // observé : degré 2 au lieu de 1). On ne compte que les arêtes
-            // RÉELLEMENT écrites (src/dst != 0), jamais les trous.
-            if rec.src == 0 || rec.dst == 0 {
-                continue;
-            }
-            registry.incr_out(rec.edge_type, rec.src, 1, n_slots_hint)?;
-            registry.incr_in(rec.edge_type, rec.dst, 1, n_slots_hint)?;
-        }
-        // Persist sidecars so subsequent opens take the fast `open_existing`
-        // path inside `ensure_initialized`.
-        registry.flush()?;
-        Ok(())
     }
 
     /// FORME UNIFICATRICE (2026-08-31) — matérialise la jump `A∘B` :
