@@ -342,15 +342,29 @@ fn chemin_fence_dictionnaire(dict: &Path) -> std::path::PathBuf {
 /// publié entre notre lecture et notre écriture ne serait dans aucune de nos trois
 /// sources. Un store qui refuserait de flusher parce qu'il n'a pas pu prendre sa
 /// ceinture transformerait une gêne en panne.
-struct VerrouDictionnaire {
+pub(crate) struct VerrouDictionnaire {
     /// Porte le `flock`. Jamais lu — c'est sa DURÉE DE VIE qui compte.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fichier: Option<Box<dyn crate::es::FichierVerrou>>,
 }
 
+/// Avant de vider le segment, et sous [`VerrouDictionnaire`] : la position où le rejeu devait
+/// commencer n'y désignera plus rien.
+pub(crate) fn oublier_la_reprise(dict: &Path) -> SubstrateResult<()> {
+    if !dict.exists() {
+        return Ok(());
+    }
+    let mut lu = crate::dict::DictSnapshot::load(dict)?;
+    if lu.wal_offset_at_flush != 0 {
+        lu.wal_offset_at_flush = 0;
+        lu.persist(dict)?;
+    }
+    Ok(())
+}
+
 impl VerrouDictionnaire {
     /// Prend le fence (BLOQUANT) ou rend `None` — auquel cas on publie sans lui.
-    fn prendre(dict: &Path) -> Option<Self> {
+    pub(crate) fn prendre(dict: &Path) -> Option<Self> {
         #[cfg(target_arch = "wasm32")]
         {
             // Aucun multi-processus dans un navigateur, et `fs2` n'y compile pas :
@@ -2536,6 +2550,8 @@ pub struct SubstrateStore {
     /// (`wal_offset_at_flush`) ; `dernier_offset_flush` garde son rôle d'offset
     /// brut pour la détection « WAL immobile ».
     borne_fenetre_rejeu: AtomicU64,
+    /// Le segment du WAL où cette borne se lit (sa génération). Un pair a pu le vider depuis.
+    segment_de_la_borne: AtomicU64,
     /// (O-VEC C3) Nombre d'écritures `Value::Vector` de NŒUDS routées vers
     /// les colonnes de vecteurs par CE processus (`route_vector_write`).
     /// Sert au moteur à vérifier qu'un index vectoriel en mémoire a vu
@@ -11779,7 +11795,7 @@ impl SubstrateStore {
         // peut pas écrire faute de répertoire. Sans cette branche, un store
         // restauré en mémoire aurait des zones exactes et des registres VIDES :
         // il ne saurait plus nommer ses labels.
-        let snapshot = if sub.is_memory() {
+        let mut snapshot = if sub.is_memory() {
             match sub.open_named_zone_read_only(DICT_FILENAME) {
                 Ok(zf) if !zf.is_empty() => crate::dict::DictSnapshot::from_bytes(zf.as_slice())?,
                 _ => crate::dict::DictSnapshot::default(),
@@ -11787,6 +11803,18 @@ impl SubstrateStore {
         } else {
             crate::dict::DictSnapshot::load(&dict_path)?
         };
+        // Cette position peut dater d'un segment vidé depuis : la suivre lirait le journal
+        // au milieu d'une trame, et le prendrait pour abîmé.
+        if snapshot.wal_offset_at_flush != 0
+            && !sub.is_memory()
+            && !crate::wal_io::est_un_bord(&sub.wal_path(), snapshot.wal_offset_at_flush)
+        {
+            tracing::debug!(
+                position = snapshot.wal_offset_at_flush,
+                "la position de reprise n'est pas de ce segment : tout le WAL est rejoué"
+            );
+            snapshot.wal_offset_at_flush = 0;
+        }
 
         // Avant le rejeu ou la croissance d'une zone, ne pas laisser un
         // écrivain entériner une copie plus courte que le reçu persistant.
@@ -12326,6 +12354,7 @@ impl SubstrateStore {
             deces_aretes: DashMap::new(),
             dernier_offset_flush: AtomicU64::new(0),
             borne_fenetre_rejeu: AtomicU64::new(0),
+            segment_de_la_borne: AtomicU64::new(0),
             ecritures_vectorielles_noeuds: AtomicU64::new(0),
             props_lot_chainees_sur_existant: AtomicU64::new(0),
             props_lot_poses_perdues: AtomicU64::new(0),
@@ -14437,7 +14466,7 @@ impl SubstrateStore {
             // restore in O(1) (no zone scan).
             counters: Some(self.snapshot_counters()),
             // MP-8 : la BORNE (pas l'offset brut) — voir `borne_de_fenetre`.
-            wal_offset_at_flush: self.borne_fenetre_rejeu.load(Ordering::Acquire),
+            wal_offset_at_flush: self.borne_de_ce_segment(),
             etendues: None,
         }
     }
@@ -14739,6 +14768,10 @@ impl SubstrateStore {
                     }
                     snapshot.etendues = Some(precedent);
                 }
+                // Un pair a pu vider le segment depuis : il a remis cette position à zéro
+                // sous ce même verrou ([`oublier_la_reprise`]).
+                snapshot.wal_offset_at_flush =
+                    (snapshot.wal_offset_at_flush).min(self.borne_de_ce_segment());
                 snapshot.next_node_id = snapshot.next_node_id.max(disque.next_node_id);
                 snapshot.next_edge_id = snapshot.next_edge_id.max(disque.next_edge_id);
                 snapshot.next_engram_id = snapshot.next_engram_id.max(disque.next_engram_id);
@@ -14856,6 +14889,7 @@ impl SubstrateStore {
         let generation = self.generation_pour_etendues();
         let wal = self.writer.wal();
         let ancre = wal.ancre();
+        let segment = self.segment_du_wal();
         let offset_du_flush = wal.offset();
         let fin_attendue = offset_du_flush + wal.octets_en_tampon();
         self.dernier_offset_flush
@@ -14877,6 +14911,7 @@ impl SubstrateStore {
         // sans déplacer la borne de rejeu au-delà de l'offset initial.
         let bord = self.borne_de_fenetre(debut_commit)?;
         let borne = offset_du_flush.min(bord);
+        self.segment_de_la_borne.store(segment, Ordering::Release);
         self.borne_fenetre_rejeu.store(borne, Ordering::Release);
         // (MP-3, revue du 24/11 — S2) La borne partagée porte désormais les
         // curseurs de PAGES de propriétés et de tas. En écriture partagée, une
@@ -15076,6 +15111,7 @@ impl SubstrateStore {
     /// Si une transaction reste ouverte, la borne reste figée et le WAL ne se
     /// tronque plus (refus au checkpoint, journalisé en `warn`).
     fn borne_de_fenetre(&self, offset_du_flush: u64) -> SubstrateResult<u64> {
+        // Un pair qui viderait le segment ici ferait relire le nouveau depuis son début.
         let wal = self.writer.wal();
         // Poser le tampon du group commit : le balayage doit voir toutes les
         // déclarations, y compris celles encore en mémoire.
@@ -15083,7 +15119,7 @@ impl SubstrateStore {
             wal.fsync()?;
         }
         let fin = wal.offset();
-        let depuis = self.borne_fenetre_rejeu.load(Ordering::Acquire);
+        let depuis = self.borne_de_ce_segment();
         let bord = match crate::wal_io::plus_ancienne_declaration_en_vol(wal.path(), depuis)? {
             Some(decl) => {
                 tracing::debug!(
@@ -15096,6 +15132,22 @@ impl SubstrateStore {
             None => fin,
         };
         Ok(offset_du_flush.min(bord))
+    }
+
+    /// La génération du WAL partagé. Constante pour un écrivain exclusif : personne d'autre
+    /// ne vide son segment.
+    fn segment_du_wal(&self) -> u64 {
+        self.writer.wal().publie().map_or(0, |(g, _)| g)
+    }
+
+    /// Où le rejeu peut commencer, 0 si le segment n'est plus celui du dernier flush.
+    fn borne_de_ce_segment(&self) -> u64 {
+        let borne = self.borne_fenetre_rejeu.load(Ordering::Acquire);
+        if self.segment_de_la_borne.load(Ordering::Acquire) == self.segment_du_wal() {
+            borne
+        } else {
+            0
+        }
     }
 
     /// ── CHECKPOINT ÉLU (Phase B, pièce 1) ────────────────────────────────────
@@ -15173,6 +15225,7 @@ impl SubstrateStore {
                 crate::checkpoint::checkpoint_sous_fence(&mut guard, &wal, Some(couvert))?;
             // Le segment a changé même si la publication du reçu échoue.
             self.borne_fenetre_rejeu.store(0, Ordering::Release);
+            (self.segment_de_la_borne).store(self.segment_du_wal(), Ordering::Release);
             // La troncature vient de changer de segment. Le checkpoint a
             // synchronisé les zones fraîches et exclu les transactions en vol.
             if generation.is_some() {

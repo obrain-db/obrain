@@ -487,8 +487,13 @@ fn au_hasard_avec_des_morts() {
         );
     }
     let totaux = TOTAUX.map(|q| pairs[0].joue(q));
+    let soldes = pairs[0].joue("MATCH (c:Compte) RETURN c.n, c.solde ORDER BY c.n");
     pairs.into_iter().for_each(Pair::finir);
+    let vers = format!("/tmp/sonde/base_{graine}");
+    let _ = std::process::Command::new("cp").args(["-r", base.to_str().unwrap(), &vers]).status();
     let db = ObrainDB::open(&base).unwrap();
+    let apres = texte(db.session().execute_cypher("MATCH (c:Compte) RETURN c.n, c.solde ORDER BY c.n"));
+    if apres != soldes { eprintln!("SOLDES avant {soldes}\nSOLDES apres {apres}"); } else { let _ = std::fs::remove_dir_all(&vers); }
     for (requete, voulu) in invariants() {
         assert_eq!(
             texte(db.session().execute_cypher(requete)),

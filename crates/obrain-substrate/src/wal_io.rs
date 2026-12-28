@@ -4392,6 +4392,34 @@ pub struct DeclarationEnVol {
     pub tx: u64,
 }
 
+/// Une trame de CE segment commence-t-elle à `position`, ou le journal y finit-il ? Son LSN
+/// le dit : c'est l'ancre du segment plus sa position.
+pub(crate) fn est_un_bord(wal: &Path, position: u64) -> bool {
+    let lire = |debut: u64, longueur: usize| -> Option<Vec<u8>> {
+        let mut octets = vec![0u8; longueur];
+        let fichier = crate::es::espace().ouvrir_donnees(wal, false).ok()?;
+        fichier.lire_a(debut, &mut octets).ok()?;
+        Some(octets)
+    };
+    let Ok(taille) = std::fs::metadata(wal).map(|m| m.len()) else {
+        return false;
+    };
+    if position >= taille {
+        return position == taille;
+    }
+    let Some(entete) = lire(position, WAL_HEADER_SIZE) else {
+        return false;
+    };
+    let longueur = u32::from_le_bytes([entete[0], entete[1], entete[2], entete[3]]) as usize;
+    if position + (WAL_HEADER_SIZE + longueur) as u64 > taille {
+        return false;
+    }
+    let ancre = lire_ancre_durable(wal).map_or(ANCRE_INITIALE, |a| a.ancre);
+    lire(position, WAL_HEADER_SIZE + longueur)
+        .and_then(|octets| WalRecord::decode(&octets).ok())
+        .is_some_and(|(rec, _)| rec.lsn == ancre + position)
+}
+
 /// Balaie le WAL à partir de `depuis` et rend la déclaration en vol NON SCELLÉE
 /// la plus ancienne, s'il en existe une. C'est la BORNE de la fenêtre de rejeu
 /// (MP-8) : tant qu'une déclaration de ce genre existe, le rejeu doit la voir,

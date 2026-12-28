@@ -240,6 +240,9 @@ pub(crate) fn checkpoint_sous_fence(
         // DIFFÉRÉE comme MP-8 (`tx = 0` : aucune transaction ne borne). Le méta écrit en (2)
         // annonce `last_wal_offset = 0` sur un WAL intact : c'est l'état d'un arrêt entre
         // (2) et (3), que le rejeu idempotent couvre déjà.
+        let dict = substrate.path().join(crate::store::DICT_FILENAME_PUB);
+        let _dict = crate::store::VerrouDictionnaire::prendre(&dict);
+        crate::store::oublier_la_reprise(&dict)?;
         match wal.tronquer(Some(fin)) {
             Ok(_) => break,
             Err(SubstrateError::TroncatureDifferee { .. }) if essai < ESSAIS => essai += 1,
