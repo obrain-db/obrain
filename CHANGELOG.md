@@ -6,6 +6,12 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Lire une entité entière coûte un tiers de moins
+
+- **Performance** : `get_node` et `get_edge` dressaient quatre cartes par entité pour trier ses
+  propriétés. Une liste suffit : un nœud de vingt propriétés se lit en 3,0 µs au lieu de 4,5, une
+  relation de sept en 1,1 µs au lieu de 1,5.
+
 ### Un compte ne contredit plus le balayage de la même requête (#759)
 
 - **Corrigé** : dans une transaction, `count(b)` disait aussi les nœuds validés par une autre session

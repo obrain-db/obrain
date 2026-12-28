@@ -219,8 +219,10 @@ pub struct PropsZone {
     morts_vus: u64,
 }
 
-/// L'entrée courante de chaque clé, et le rang de l'unité d'où elle vient (0 : la tête).
-type Courantes = FxHashMap<u16, (u32, PropertyEntry)>;
+/// L'entrée courante de chaque clé, une fois chacune, et le rang de l'unité d'où elle vient (0 : la
+/// tête). Une liste : une entité a quelques dizaines de clés, et une carte coûtait plus à dresser,
+/// pour chaque nœud lu, que ce qu'elle faisait gagner.
+type Courantes = Vec<(u32, PropertyEntry)>;
 
 /// Ce qu'a lu un parcours de chaîne.
 #[derive(Default)]
@@ -2008,9 +2010,8 @@ impl PropsZone {
         live: &mut FxHashMap<u16, PropertyEntry>,
         tombstoned: &mut FxHashSet<u16>,
     ) -> SubstrateResult<()> {
-        let (courantes, _, lu) = self.courantes(head, "collect_live_props_by_key")?;
-        self.tenir_les_resumes(&lu);
-        for (k, (_, e)) in courantes {
+        for e in self.dernieres(head)? {
+            let k = e.prop_key;
             // Une clé que l'appelant a déjà tranchée reste la sienne.
             if live.contains_key(&k) || tombstoned.contains(&k) {
                 continue;
@@ -2022,6 +2023,16 @@ impl PropsZone {
             }
         }
         Ok(())
+    }
+
+    /// La dernière entrée de chaque clé d'une chaîne, une fois chacune, effacements compris.
+    pub(crate) fn dernieres(
+        &self,
+        head: Option<u64>,
+    ) -> SubstrateResult<impl Iterator<Item = PropertyEntry> + use<>> {
+        let (courantes, _, lu) = self.courantes(head, "collect_live_props_by_key")?;
+        self.tenir_les_resumes(&lu);
+        Ok(courantes.into_iter().map(|(_, e)| e))
     }
 
     /// T17c Step 3c — Resolve the current entry (live or tombstone) for
@@ -2191,15 +2202,18 @@ impl PropsZone {
         head: Option<u64>,
         qui: &str,
     ) -> SubstrateResult<(Courantes, Option<u64>, Parcours)> {
-        let mut courantes = Courantes::default();
+        let mut courantes = Courantes::with_capacity(16);
+        // Leurs clés, au même rang : les parcourir ne touche que quelques octets.
+        let mut cles: Vec<u16> = Vec::with_capacity(16);
         let mut plus_haute = None;
         let mut voir = |rang, e: PropertyEntry| {
             plus_haute = plus_haute.max(e.horloge);
-            match courantes.get_mut(&e.prop_key) {
+            match cles.iter().position(|cle| *cle == e.prop_key) {
                 None => {
-                    courantes.insert(e.prop_key, (rang, e));
+                    cles.push(e.prop_key);
+                    courantes.push((rang, e));
                 }
-                Some(tenue) if Self::l_emporte(rang, &e, tenue) => *tenue = (rang, e),
+                Some(ou) if Self::l_emporte(rang, &e, &courantes[ou]) => courantes[ou] = (rang, e),
                 Some(_) => {}
             }
         };
@@ -2266,7 +2280,9 @@ impl PropsZone {
         // Une chaîne illisible a déjà fait échouer le parcours qui nous amène ici.
         if let Ok((courantes, plus_haute, dessous)) = self.courantes(Some(unite), "résumé") {
             let resume = Resume {
-                courantes: (courantes.into_iter()).map(|(k, (_, e))| (k, e)).collect(),
+                courantes: (courantes.into_iter())
+                    .map(|(_, e)| (e.prop_key, e))
+                    .collect(),
                 plus_haute,
                 longueur: dessous.longueur_de_tete,
             };
