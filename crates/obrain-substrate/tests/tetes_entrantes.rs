@@ -85,6 +85,39 @@ fn une_suppression_annulee() {
     }
 }
 
+/// Poids, courbure, empreinte et propriétés : annuler la suppression les rend, et le rejeu aussi.
+#[test]
+fn une_relation_retablie_garde_ce_qu_elle_portait() {
+    let td = tempfile::tempdir().unwrap();
+    let (chemin, centre, autour) = base(&td);
+    let s = SubstrateStore::open(&chemin).unwrap();
+    let e = s.create_edge(autour[0], centre, "R");
+    s.create_edge(autour[0], centre, "R");
+    s.set_edge_property(e, "k", 7.into());
+    let mut rec = s.writer().read_edge(e.0).unwrap().unwrap();
+    (rec.weight_u16, rec.ricci_u8, rec.engram_tag) = (300, 40, 5);
+    s.writer().update_edge(e.0, rec).unwrap();
+    s.flush().unwrap();
+    annuler_une_suppression(&s, e, 40);
+    let porte = |s: &SubstrateStore| {
+        let r = s.writer().read_edge(e.0).unwrap().unwrap();
+        (r.weight_u16, r.ricci_u8, r.engram_tag, r.first_prop_off)
+    };
+    assert_eq!(porte(&s), (300, 40, 5, rec.first_prop_off));
+    // Sans flush ni fermeture : la copie se rejoue.
+    let copie = td.path().join("copie");
+    std::fs::create_dir(&copie).unwrap();
+    for f in std::fs::read_dir(&chemin).unwrap() {
+        let f = f.unwrap();
+        if f.file_type().unwrap().is_file() {
+            std::fs::copy(f.path(), copie.join(f.file_name())).unwrap();
+        }
+    }
+    let rejouee = SubstrateStore::open(&copie).unwrap();
+    assert_eq!(porte(&rejouee), (300, 40, 5, rec.first_prop_off));
+    assert_eq!(rejouee.get_edge_property(e, &"k".into()), Some(7.into()));
+}
+
 #[test]
 fn deux_ecrivains_partages() {
     let td = tempfile::tempdir().unwrap();

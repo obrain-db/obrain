@@ -42,13 +42,17 @@
 //! dérivé de la zone que le rejeu a restaurée : il ne peut pas la contredire,
 //! et il n'ajoute ni format, ni fichier, ni ligne au rejeu.
 //!
-//! ## Où il est INACTIF (le balayage reste le chemin)
+//! ## Quand d'autres processus écrivent
 //!
-//! En écriture partagée (`open_shared_write`) et en lecture seule
-//! (`open_read_only`), d'AUTRES processus écrivent dans la zone mappée : un
-//! pair qui pose un label le pose dans les pages que ce processus lit, sans
-//! passer par SON `Writer`. Un index local manquerait ce slot. Ces deux modes
-//! gardent donc le balayage, exact par construction.
+//! En écriture partagée (`open_shared_write`) et en lecture seule (`open_read_only`), un autre
+//! processus écrit la même zone sans passer par ce `Writer`. Mais il l'annonce au WAL, dans
+//! cet ordre : la trame du nœud, le nœud, puis la fin de sa transaction. Le suivi des pairs
+//! (`crate::suivi_pairs`) note donc ce que dit la trame, et relit les nœuds de la transaction
+//! quand elle finit. Reste une trame suivie avant que l'index existe, dont le nœud s'écrit après
+//! le passage qui le bâtit : les dernières trames sont gardées, et notées une fois bâti.
+//!
+//! Des trames manquées (segment vidé avant d'être lu) l'invalident. Et rien ne s'y compacte :
+//! un candidat sans l'étiquette est peut-être un nœud annoncé qui n'est pas encore écrit.
 //!
 //! ## Verrous
 //!
@@ -60,13 +64,17 @@
 //! crochet concurrent attend, et note son slot APRÈS — rien ne se perd entre
 //! la lecture de la zone et la publication de l'index.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use obrain_common::utils::hash::FxHashMap;
-use parking_lot::{RwLock, RwLockReadGuard, RwLockUpgradableReadGuard, RwLockWriteGuard};
+use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockUpgradableReadGuard, RwLockWriteGuard};
 
 use crate::etiquettes::{Etiquettes, ids_des_bits};
 use crate::record::NodeRecord;
+
+/// Combien de trames des pairs sont gardées tant que l'index n'est pas bâti.
+const TRAMES_GARDEES: usize = 4096;
 
 /// Combien d'étiquettes ont un bit du record.
 pub(crate) const NB_BITS: usize = 64;
@@ -208,8 +216,6 @@ impl Etat {
 /// Instantané de diagnostic de l'index (tests, mesures).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DiagnosticIndexLabels {
-    /// L'index sert-il ce store ? (`false` : lecture seule, écriture partagée.)
-    pub actif: bool,
     /// Est-il construit en ce moment ?
     pub construit: bool,
     /// Constructions depuis l'ouverture (1re requête + une par invalidation).
@@ -226,7 +232,10 @@ pub struct DiagnosticIndexLabels {
 
 /// L'index label → slots d'un `Writer`.
 pub(crate) struct IndexLabels {
-    actif: bool,
+    /// D'autres processus écrivent la même zone.
+    partage: bool,
+    /// Ce que les pairs ont annoncé quand l'index n'était pas bâti.
+    annoncees: Mutex<VecDeque<(u32, Etiquettes)>>,
     etat: RwLock<Option<Etat>>,
     constructions: AtomicU64,
     requetes: AtomicU64,
@@ -234,9 +243,10 @@ pub(crate) struct IndexLabels {
 }
 
 impl IndexLabels {
-    pub(crate) fn new(actif: bool) -> Self {
+    pub(crate) fn new(partage: bool) -> Self {
         Self {
-            actif,
+            partage,
+            annoncees: Mutex::default(),
             etat: RwLock::new(None),
             constructions: AtomicU64::new(0),
             requetes: AtomicU64::new(0),
@@ -244,8 +254,8 @@ impl IndexLabels {
         }
     }
 
-    pub(crate) fn actif(&self) -> bool {
-        self.actif
+    pub(crate) fn partage(&self) -> bool {
+        self.partage
     }
 
     /// Crochet d'écriture : `bits` vient d'apparaître (ou de revivre) au slot
@@ -253,7 +263,7 @@ impl IndexLabels {
     /// Sans effet tant que l'index n'est pas construit : la construction lira
     /// la zone, écriture comprise.
     pub(crate) fn noter(&self, slot: u32, etiquettes: Etiquettes) {
-        if !self.actif || etiquettes == Etiquettes::default() {
+        if etiquettes == Etiquettes::default() {
             return;
         }
         if let Some(e) = self.etat.write().as_mut() {
@@ -261,11 +271,26 @@ impl IndexLabels {
         }
     }
 
+    /// Un pair écrit, ou va écrire, ces étiquettes au slot `slot`.
+    pub(crate) fn annoncer(&self, slot: u32, etiquettes: Etiquettes) {
+        if etiquettes == Etiquettes::default() {
+            return;
+        }
+        let mut etat = self.etat.write();
+        if let Some(e) = etat.as_mut() {
+            e.noter(slot, etiquettes);
+            return;
+        }
+        let mut annoncees = self.annoncees.lock();
+        if annoncees.len() == TRAMES_GARDEES {
+            annoncees.pop_front();
+        }
+        annoncees.push_back((slot, etiquettes));
+    }
+
     /// Oublie l'index : la prochaine requête le reconstruit depuis la zone.
     pub(crate) fn invalider(&self) {
-        if self.actif {
-            *self.etat.write() = None;
-        }
+        *self.etat.write() = None;
     }
 
     /// Garde qui invalide l'index à sa destruction (y compris sur `?`).
@@ -277,7 +302,8 @@ impl IndexLabels {
     /// Rend l'index en LECTURE, construit et la liste `bit` fusionnée.
     ///
     /// `batir` reçoit un collecteur `(slot, label_bitset)` et doit lui passer
-    /// chaque record NON tombstoné de toute la zone ; il rend `false` en cas
+    /// chaque record NON tombstoné de toute la zone (tous, en écriture partagée : un pair
+    /// qui annule sa suppression n'en dit pas les étiquettes sans bit) ; il rend `false` en cas
     /// d'échec (l'index reste alors non construit et l'appelant balaie). Il est
     /// appelé index tenu en ÉCRITURE : il peut lire la zone, pas reprendre
     /// l'index.
@@ -286,9 +312,6 @@ impl IndexLabels {
         cle: Cle,
         batir: impl FnOnce(&mut dyn FnMut(u32, Etiquettes)) -> bool,
     ) -> Option<RwLockReadGuard<'_, Option<Etat>>> {
-        if !self.actif {
-            return None;
-        }
         let g = self.etat.upgradable_read();
         if (g.as_ref()).is_some_and(|e| e.liste(cle).is_none_or(|l| l.ajouts.is_empty())) {
             self.requetes.fetch_add(1, Ordering::Relaxed);
@@ -299,6 +322,9 @@ impl IndexLabels {
             let mut e = Etat::vide();
             if !batir(&mut |slot, etiquettes| e.noter(slot, etiquettes)) {
                 return None;
+            }
+            for (slot, etiquettes) in self.annoncees.lock().drain(..) {
+                e.noter(slot, etiquettes);
             }
             // La croissance par doublement réserve jusqu'à 2× : 32 Mo pour
             // 5 M d'entrées mesurées, 20 Mo utiles.
@@ -320,7 +346,7 @@ impl IndexLabels {
     /// garder ; il est appelé index tenu en ÉCRITURE (même ordre de verrous que
     /// la construction).
     pub(crate) fn compacter(&self, cle: Cle, filtrer: impl FnOnce(&[u32]) -> Option<Vec<u32>>) {
-        if !self.actif {
+        if self.partage {
             return;
         }
         let mut w = self.etat.write();
@@ -348,7 +374,6 @@ impl IndexLabels {
             None => (false, 0, 0),
         };
         DiagnosticIndexLabels {
-            actif: self.actif,
             construit,
             constructions: self.constructions.load(Ordering::Relaxed),
             requetes: self.requetes.load(Ordering::Relaxed),

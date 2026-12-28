@@ -88,6 +88,14 @@ pub(crate) struct SuiviPairs {
 /// fin : un décompte attend que la dernière lue soit posée.
 pub(crate) const POSE: Duration = Duration::from_millis(20);
 
+fn relire_les_etiquettes(store: &SubstrateStore, ecrits: &[Ecrit]) {
+    for (id, quoi) in ecrits {
+        if !matches!(quoi, Quoi::Propriete(_)) {
+            store.writer().relire_etiquettes(*id);
+        }
+    }
+}
+
 impl SuiviPairs {
     pub(crate) fn nouveau(wal: PathBuf, borne: &std::path::Path, creations: bool) -> Self {
         let curseur = CurseurWal::nouveau(wal, borne);
@@ -118,6 +126,11 @@ impl SuiviPairs {
     #[inline]
     pub(crate) fn degres_incertains(&self) -> bool {
         self.degres_incertains.load(Ordering::Acquire)
+    }
+
+    /// Les degrés se comptent en parcourant, jusqu'à la fermeture.
+    pub(crate) fn douter_des_degres(&self) {
+        self.degres_incertains.store(true, Ordering::Release);
     }
 
     /// Vrai une fois : à qui le demande de les reprendre toutes.
@@ -207,6 +220,7 @@ impl SuiviPairs {
         }
         drop(ouvertes);
         store.apprendre_les_valeurs(&ecrits);
+        relire_les_etiquettes(store, &ecrits);
     }
 
     /// Un pair a-t-il créé, sans l'avoir validée, une relation sur ce nœud ?
@@ -250,6 +264,7 @@ impl SuiviPairs {
             self.ouvertes.lock().clear();
             // Ce que portait la fin de l'ancien segment n'a peut-être pas été lu.
             store.oublier_les_index_batis();
+            store.writer().oublier_l_index_des_etiquettes();
             self.index.tout_retenir();
             self.degres_incertains.store(true, Ordering::Release);
             self.tetes_incertaines.store(true, Ordering::Release);
@@ -293,6 +308,41 @@ impl SuiviPairs {
             quoi(self.ouvertes.lock().entry(tx).or_default());
         };
         match &trame {
+            WalPayload::NodeInsert {
+                node_id,
+                label_bitset,
+            }
+            | WalPayload::NodeInsertV3 {
+                node_id,
+                label_bitset,
+                ..
+            }
+            | WalPayload::NodeUpdate {
+                node_id,
+                label_bitset,
+                ..
+            }
+            | WalPayload::NodeUpdateV3 {
+                node_id,
+                label_bitset,
+                ..
+            } => store.writer().annoncer_etiquettes(
+                *node_id,
+                Etiquettes {
+                    bits: *label_bitset,
+                    ensemble: 0,
+                },
+            ),
+            WalPayload::EnsembleNoeud { node_id, ensemble } => store.writer().annoncer_etiquettes(
+                *node_id,
+                Etiquettes {
+                    bits: 0,
+                    ensemble: *ensemble,
+                },
+            ),
+            _ => {}
+        }
+        match &trame {
             WalPayload::NodeInsert { node_id, .. }
             | WalPayload::NodeInsertV3 { node_id, .. }
             | WalPayload::NodeUpdate { node_id, .. }
@@ -324,6 +374,7 @@ impl SuiviPairs {
                 let close = self.ouvertes.lock().remove(tx).unwrap_or_default();
                 // Une entrée en trop est sans effet : les candidats sont revérifiés.
                 store.apprendre_les_valeurs(&close.ecrits);
+                relire_les_etiquettes(store, &close.ecrits);
                 self.index.retenir(&close.ecrits);
                 store.reprendre_les_tetes(&close.aretes);
             }

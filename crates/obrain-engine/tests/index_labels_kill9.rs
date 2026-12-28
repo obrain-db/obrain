@@ -192,7 +192,7 @@ fn index_de_labels_egal_au_balayage_apres_kill_9() {
         assert_eq!(index, balayage, "après kill -9 : index ≠ balayage pour {l}");
     }
     let d = store.diagnostic_index_labels();
-    assert!(d.actif && d.construit, "anti-vacuité : {d:?}");
+    assert!(d.construit, "anti-vacuité : {d:?}");
 
     let attendu = std::fs::read_to_string(td.path().join("attendu")).unwrap();
     for ligne in attendu.lines() {
