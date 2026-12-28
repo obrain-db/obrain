@@ -104,6 +104,10 @@ pub const HEADER_SIZE: usize = 64;
 /// plutôt que servie à moitié permutée.
 pub const FLAG_REMAP_IN_PROGRESS: u32 = 1 << 1;
 
+/// `crc32` ne dit rien. Une colonne qu'on écrit encore ne le recalcule pas à chaque flush : il
+/// porte sur TOUS les vecteurs, et le recalculer relisait des gigaoctets pour en avoir écrit un.
+pub const FLAG_SANS_CRC: u32 = 1 << 2;
+
 // ---------------------------------------------------------------------------
 // Entity kind + dtype
 // ---------------------------------------------------------------------------
@@ -362,6 +366,11 @@ impl VecColumnHeader {
         bytemuck::try_pod_read_unaligned::<VecColumnHeader>(&bytes[..HEADER_SIZE]).ok()
     }
 
+    /// Ces vecteurs sont-ils ceux que l'en-tête annonce ? Vrai s'il n'en annonce pas le CRC.
+    fn crc_juste(&self, vecteurs: &[u8]) -> bool {
+        self.flags & FLAG_SANS_CRC != 0 || crc32fast::hash(vecteurs) == self.crc32
+    }
+
     /// Validate that this header matches the expected spec. Returns
     /// `Ok(())` on match; any mismatch is reported as a descriptive
     /// error string so upstream can log it before falling back to
@@ -433,6 +442,8 @@ pub struct VecColumnWriter {
     /// `header._reserved[0]` par chaque écriture d'en-tête, hérité au
     /// `create` — 0 = « jamais remappée ». Voir `crate::slot_remap`.
     remap_epoch: u32,
+    /// L'en-tête du fichier, ou des vecteurs, sont à rendre durables.
+    sale: bool,
 }
 
 impl VecColumnWriter {
@@ -462,6 +473,7 @@ impl VecColumnWriter {
             zf,
             n_slots,
             remap_epoch,
+            sale: n_slots == 0,
         })
     }
 
@@ -491,6 +503,7 @@ impl VecColumnWriter {
         if slot + 1 > self.n_slots {
             self.n_slots = slot + 1;
         }
+        self.sale = true;
         Ok(())
     }
 
@@ -505,6 +518,7 @@ impl VecColumnWriter {
         if fin <= self.zf.as_slice().len() {
             self.n_slots = self.n_slots.max(slot + 1);
         }
+        self.sale = true;
         Ok(suit)
     }
 
@@ -538,7 +552,9 @@ impl VecColumnWriter {
 
     /// La colonne va jusqu'au dernier vecteur que son fichier porte. Voir [`Self::portes`].
     pub(crate) fn retrouver(&mut self, borne: u32) {
-        self.n_slots = self.portes(borne);
+        let portes = self.portes(borne);
+        self.sale |= portes != self.n_slots;
+        self.n_slots = portes;
     }
 
     /// Finalise the column: compute the CRC over the live payload
@@ -549,13 +565,13 @@ impl VecColumnWriter {
     /// `write_slot` is valid and produces a header with `n_slots=0`;
     /// a subsequent reader sees an empty column.
     pub fn finalize(mut self) -> SubstrateResult<()> {
-        self.write_header_crc_durable()
+        self.rendre_durable(true)
     }
 
-    /// Corps commun de `finalize` / `sync` : CRC sur le payload vivant,
-    /// en-tête écrit EN DERNIER (avec le `remap_epoch` courant dans
-    /// `_reserved[0]`), puis `msync` + `fsync`.
-    fn write_header_crc_durable(&mut self) -> SubstrateResult<()> {
+    /// Corps commun de `finalize` / `sync` : l'en-tête, écrit EN DERNIER (avec le `remap_epoch`
+    /// courant dans `_reserved[0]`), puis `msync` + `fsync`. `controler` : avec le CRC des
+    /// vecteurs, qui les relit tous.
+    fn rendre_durable(&mut self, controler: bool) -> SubstrateResult<()> {
         // ÉCRITURE PARTAGÉE (multi-processus) : un autre écrivain a pu agrandir
         // la colonne depuis notre ouverture. Notre `n_slots` en mémoire est alors
         // PÉRIMÉ ; l'écrire tel quel effacerait les slots de l'autre (mesuré : un
@@ -572,18 +588,12 @@ impl VecColumnWriter {
         let total = HEADER_SIZE + payload_bytes;
         ensure_room(&mut self.zf, total, 0)?;
 
-        // CRC over the payload. Zero-slot columns hash an empty
-        // slice, which `crc32fast` maps to `0`.
-        let crc = {
-            let slice = self.zf.as_slice();
-            let payload = &slice[HEADER_SIZE..HEADER_SIZE + payload_bytes];
-            let mut h = crc32fast::Hasher::new();
-            h.update(payload);
-            h.finalize()
-        };
-
         let mut header = VecColumnHeader::new(&self.spec, self.n_slots);
-        header.crc32 = crc;
+        if controler {
+            header.crc32 = crc32fast::hash(&self.zf.as_slice()[HEADER_SIZE..total]);
+        } else {
+            header.flags |= FLAG_SANS_CRC;
+        }
         // Préservation de l'epoch de remap : un flush ne doit JAMAIS
         // remettre l'epoch à zéro, sinon un rejeu ultérieur du record de
         // repermutation ré-appliquerait la permutation à une colonne
@@ -596,6 +606,7 @@ impl VecColumnWriter {
 
         self.zf.msync()?;
         self.zf.fsync()?;
+        self.sale = false;
         Ok(())
     }
 
@@ -772,14 +783,22 @@ impl VecColumnWriter {
         bytemuck::try_cast_slice::<u8, f32>(bytes).ok()
     }
 
-    /// Force-finalise the current state: compute the payload CRC,
-    /// write the header, `msync` + `fsync`. Unlike
-    /// [`Self::finalize`], the writer stays alive so subsequent
-    /// `write_slot`s can extend the column after the fact. Used by
-    /// `SubstrateStore::flush` to make all open vec columns durable
-    /// without dropping the registry.
+    /// Rend durables les vecteurs écrits depuis la dernière fois. Le writer reste ouvert :
+    /// `SubstrateStore::flush` l'appelle sur chaque colonne.
     pub fn sync(&mut self) -> SubstrateResult<()> {
-        self.write_header_crc_durable()
+        if self.sale {
+            self.rendre_durable(false)?;
+        }
+        Ok(())
+    }
+
+    /// Pareil, et ceux qu'un autre processus a pu écrire sans que celui-ci les ait encore lus.
+    pub(crate) fn sync_avec_les_pairs(&mut self) -> SubstrateResult<()> {
+        if self.sale {
+            return self.sync();
+        }
+        self.zf.msync()?;
+        self.zf.fsync()
     }
 }
 
@@ -834,13 +853,7 @@ pub fn remap_node_file_for_replay(
     if zf.as_slice().len() < expected_end {
         return Ok(VecRemapOutcome::Absent);
     }
-    let crc = {
-        let payload = &zf.as_slice()[HEADER_SIZE..expected_end];
-        let mut h = crc32fast::Hasher::new();
-        h.update(payload);
-        h.finalize()
-    };
-    if crc != header.crc32 {
+    if !header.crc_juste(&zf.as_slice()[HEADER_SIZE..expected_end]) {
         return Ok(VecRemapOutcome::Absent);
     }
 
@@ -852,6 +865,7 @@ pub fn remap_node_file_for_replay(
         zf,
         n_slots: header.n_slots,
         remap_epoch: header._reserved[0],
+        sale: false,
     };
     // Chemin REJEU : exactement le meme code que le chemin vif — c'est la
     // meilleure garantie que les deux ne divergent pas.
@@ -918,14 +932,7 @@ impl VecColumnReader {
             return Ok(None);
         }
 
-        // CRC check.
-        let crc = {
-            let payload = &slice[HEADER_SIZE..expected_end];
-            let mut h = crc32fast::Hasher::new();
-            h.update(payload);
-            h.finalize()
-        };
-        if crc != header.crc32 {
+        if !header.crc_juste(&slice[HEADER_SIZE..expected_end]) {
             return Ok(None);
         }
 
@@ -1213,6 +1220,34 @@ mod tests {
 
         let r = VecColumnReader::open(&sub, spec).unwrap();
         assert!(r.is_none(), "corrupt CRC must degrade to None");
+    }
+
+    /// Un flush ne relit pas les vecteurs, et ne touche pas à une colonne où rien n'a été écrit.
+    #[test]
+    fn une_synchronisation_ne_relit_pas_la_colonne() {
+        let sub = SubstrateFile::open_tempfile().unwrap();
+        let spec = sample_spec_f32(1, 4);
+        let entete = || {
+            let zf = sub.open_named_zone(&spec.filename()).unwrap();
+            VecColumnHeader::try_read(zf.as_slice()).unwrap()
+        };
+        let mut w = VecColumnWriter::create(&sub, spec).unwrap();
+        w.write_slot(0, bytemuck::cast_slice(&[1.0f32; 4])).unwrap();
+        w.finalize().unwrap();
+        let controle = entete();
+        assert!(controle.crc32 != 0 && controle.flags & FLAG_SANS_CRC == 0);
+
+        let mut w = VecColumnWriter::create(&sub, spec).unwrap();
+        w.sync().unwrap();
+        assert_eq!(entete(), controle, "rien d'écrit : l'en-tête reste");
+        w.write_slot(1, bytemuck::cast_slice(&[2.0f32; 4])).unwrap();
+        w.sync().unwrap();
+        assert!(!w.sale);
+        let suivi = entete();
+        assert_eq!((suivi.n_slots, suivi.crc32), (2, 0));
+        assert!(suivi.flags & FLAG_SANS_CRC != 0);
+        let r = VecColumnReader::open(&sub, spec).unwrap().unwrap();
+        assert_eq!(r.read_slot_f32(1).unwrap(), &[2.0f32; 4]);
     }
 
     #[test]

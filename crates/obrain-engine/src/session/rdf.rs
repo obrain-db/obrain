@@ -4,7 +4,6 @@
 //! The entire module is gated behind `#[cfg(feature = "rdf")]` in the parent.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 #[cfg(all(feature = "metrics", not(target_arch = "wasm32")))]
 use web_time::Instant;
 
@@ -52,8 +51,6 @@ impl Session {
             query_timeout: cfg.query_timeout,
             commit_counter: cfg.commit_counter,
             gc_interval: cfg.gc_interval,
-            transaction_start_node_count: AtomicUsize::new(0),
-            transaction_start_edge_count: AtomicUsize::new(0),
             #[cfg(feature = "cognitive")]
             cognitive_engine: None,
             #[cfg(all(feature = "cognitive", not(target_arch = "wasm32")))]

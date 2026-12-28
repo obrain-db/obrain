@@ -150,10 +150,6 @@ pub struct Session {
     commit_counter: Arc<AtomicUsize>,
     /// GC every N commits (0 = disabled).
     gc_interval: usize,
-    /// Node count at the start of the current transaction (for PreparedCommit stats).
-    transaction_start_node_count: AtomicUsize,
-    /// Edge count at the start of the current transaction (for PreparedCommit stats).
-    transaction_start_edge_count: AtomicUsize,
     /// Optional cognitive engine (3 piliers : causal spreading activation,
     /// gap detection, dynamic synthesis) shared with the owning `ObrainDB`.
     /// Wired via `set_cognitive_engine` right after session creation (same
@@ -371,8 +367,6 @@ impl Session {
             query_timeout: cfg.query_timeout,
             commit_counter: cfg.commit_counter,
             gc_interval: cfg.gc_interval,
-            transaction_start_node_count: AtomicUsize::new(0),
-            transaction_start_edge_count: AtomicUsize::new(0),
             #[cfg(feature = "cognitive")]
             cognitive_engine: None,
             substrate_store: None,
@@ -901,8 +895,6 @@ impl Session {
             query_timeout: cfg.query_timeout,
             commit_counter: cfg.commit_counter,
             gc_interval: cfg.gc_interval,
-            transaction_start_node_count: AtomicUsize::new(0),
-            transaction_start_edge_count: AtomicUsize::new(0),
             #[cfg(feature = "cognitive")]
             cognitive_engine: None,
             substrate_store: None,
@@ -4289,11 +4281,6 @@ impl Session {
         }
 
         self.attendre_le_schema();
-        let active = self.active_store();
-        self.transaction_start_node_count
-            .store(active.node_count(), Ordering::Relaxed);
-        self.transaction_start_edge_count
-            .store(active.edge_count(), Ordering::Relaxed);
         let transaction_id = if let Some(level) = isolation_level {
             self.transaction_manager.begin_with_isolation(level)
         } else {
@@ -4835,22 +4822,14 @@ impl Session {
         &self.transaction_manager
     }
 
-    /// Returns the store's current node count and the count at transaction start.
+    /// How many nodes and relationships the current transaction creates, in every graph it
+    /// has touched.
     #[must_use]
-    pub(crate) fn node_count_delta(&self) -> (usize, usize) {
-        (
-            self.transaction_start_node_count.load(Ordering::Relaxed),
-            self.active_store().node_count(),
-        )
-    }
-
-    /// Returns the store's current edge count and the count at transaction start.
-    #[must_use]
-    pub(crate) fn edge_count_delta(&self) -> (usize, usize) {
-        (
-            self.transaction_start_edge_count.load(Ordering::Relaxed),
-            self.active_store().edge_count(),
-        )
+    pub(crate) fn creations(&self, tx: TransactionId) -> (usize, usize) {
+        let touches = self.touched_graphs.lock().clone();
+        (touches.iter())
+            .map(|graphe| self.resolve_store(graphe).creations_de(tx))
+            .fold((0, 0), |(n, r), (dn, dr)| (n + dn, r + dr))
     }
 
     /// Prepares the current transaction for a two-phase commit.

@@ -222,11 +222,9 @@ impl TypedDegreeRegistry {
     ///
     /// ### Body semantics
     ///
-    /// The `rebuild_scan` closure is invoked **only** when no column is
-    /// there after [`Self::open_existing_columns`] (no sidecars
-    /// persisted on disk yet — a fresh store or a pre-T8 upgrade).
-    /// When sidecars exist, `open_existing_columns` mmaps them in
-    /// place and the rebuild is skipped.
+    /// The `rebuild_scan` closure is invoked **only** when no sidecar is
+    /// persisted on disk yet — a fresh store or a pre-T8 upgrade. When
+    /// some exist, each opens on first use and the rebuild is skipped.
     ///
     /// ### Concurrency
     ///
@@ -264,11 +262,15 @@ impl TypedDegreeRegistry {
         }
         // First init — do the work under the lock so concurrent
         // callers wait for us.
-        self.open_existing_columns()?;
-        // Colonnes déjà là — ouvertes à l'instant, ou par une repermutation d'avant : les
-        // recompter par-dessus doublerait chaque degré. Celle qui manque est refaite par la
-        // vérification de santé du store.
-        if self.columns.is_empty() {
+        //
+        // Une colonne se lit en entier pour s'ouvrir (son CRC), et il y en a une par type : on
+        // n'ouvre que celle qu'on demande ([`Self::ouvrir`]). Celle qui manque ou qui ne vaut
+        // rien est refaite par la vérification du store. Recompter par-dessus des colonnes déjà
+        // là doublerait chaque degré.
+        if self.des_noms_d_avant() {
+            self.open_existing_columns()?;
+        }
+        if self.columns.is_empty() && !self.une_sur_le_disque() {
             rebuild_scan(self)?;
         }
         *state = InitState::Initialized;
@@ -544,6 +546,50 @@ impl TypedDegreeRegistry {
         let mut ids: Vec<u16> = self.columns.iter().map(|e| *e.key()).collect();
         ids.sort_unstable();
         ids
+    }
+
+    /// Ouvre la colonne persistée de ce type, si elle existe et que son CRC est juste. Sans effet
+    /// sur une colonne déjà en mémoire.
+    pub(crate) fn ouvrir(&self, edge_type_id: u16) -> SubstrateResult<()> {
+        if self.columns.contains_key(&edge_type_id) {
+            return Ok(());
+        }
+        let Some(nom) = (self.edge_type_names.read())
+            .name_for(edge_type_id)
+            .map(|nom| nom.to_string())
+        else {
+            return Ok(());
+        };
+        let fichier = filename_for_type(&nom);
+        let ouverte = {
+            let sub = self.substrate.lock();
+            if !sub.path().join(&fichier).is_file() {
+                return Ok(());
+            }
+            DegreeColumn::open_by_filename(&sub, &fichier)?
+        };
+        if let Some(col) = ouverte {
+            // Un autre fil a pu l'ouvrir, et y compter : la sienne reste.
+            (self.columns.entry(edge_type_id))
+                .or_insert_with(|| Arc::new(TypedColumn::opened(col)));
+        }
+        Ok(())
+    }
+
+    /// La colonne d'un type connu est-elle sur le disque ?
+    fn une_sur_le_disque(&self) -> bool {
+        let dossier = self.substrate.lock().path().to_path_buf();
+        (self.edge_type_names.read().tous().iter())
+            .any(|(_, nom)| dossier.join(filename_for_type(nom)).is_file())
+    }
+
+    /// Une base d'avant : la colonne d'un nom inhabituel y est sous son ancien nom.
+    fn des_noms_d_avant(&self) -> bool {
+        let dossier = self.substrate.lock().path().to_path_buf();
+        (self.edge_type_names.read().tous().iter()).any(|(_, nom)| {
+            let (ancien, neuf) = (ancien_fichier(nom), filename_for_type(nom));
+            ancien != neuf && dossier.join(ancien).is_file() && !dossier.join(neuf).is_file()
+        })
     }
 
     /// Ouvre la colonne persistée de chaque type connu. Sans effet sur une colonne déjà en

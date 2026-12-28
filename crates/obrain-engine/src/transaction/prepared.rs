@@ -40,9 +40,9 @@ pub struct CommitInfo {
     pub txn_id: TransactionId,
     /// Snapshot epoch the transaction read from.
     pub start_epoch: EpochId,
-    /// Number of node entities in the write set.
+    /// Number of nodes this transaction creates.
     pub nodes_written: u64,
-    /// Number of edge entities in the write set.
+    /// Number of relationships this transaction creates.
     pub edges_written: u64,
 }
 
@@ -74,17 +74,12 @@ impl<'a> PreparedCommit<'a> {
             .start_epoch(transaction_id)
             .unwrap_or(EpochId::new(0));
 
-        // Compute mutation counts from store deltas since begin_transaction.
-        let (start_nodes, current_nodes) = session.node_count_delta();
-        let (start_edges, current_edges) = session.edge_count_delta();
-        let nodes_written = current_nodes.saturating_sub(start_nodes) as u64;
-        let edges_written = current_edges.saturating_sub(start_edges) as u64;
-
+        let (nodes_written, edges_written) = session.creations(transaction_id);
         let info = CommitInfo {
             txn_id: transaction_id,
             start_epoch,
-            nodes_written,
-            edges_written,
+            nodes_written: nodes_written as u64,
+            edges_written: edges_written as u64,
         };
 
         Ok(Self {
@@ -162,10 +157,7 @@ mod tests {
         let prepared = session.prepare_commit().unwrap();
         let info = prepared.info();
 
-        // Uncommitted versions use EpochId::PENDING, so they are invisible to
-        // node_count() which is used by node_count_delta(). The write set
-        // counter therefore reports 0 until the epochs are finalized at commit.
-        assert_eq!(info.edges_written, 0);
+        assert_eq!((info.nodes_written, info.edges_written), (1, 0));
 
         let epoch = prepared.commit().unwrap();
         assert!(epoch.as_u64() > 0);

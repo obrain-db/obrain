@@ -1989,6 +1989,10 @@ impl GraphStoreMut for VueValidee {
         self.base.reecrit(id, tx);
     }
 
+    fn creations_de(&self, tx: TransactionId) -> (usize, usize) {
+        self.base.creations_de(tx)
+    }
+
     fn bout_perdu(&self, id: NodeId) -> bool {
         std::sync::atomic::fence(Ordering::SeqCst);
         if self.base.is_live_on_disk(id) {
