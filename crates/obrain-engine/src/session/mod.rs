@@ -5366,6 +5366,14 @@ impl Session {
         } else {
             (self.transaction_manager).instantane(store, transaction_id)
         };
+        // L'époque se relève APRÈS l'instant, qui cache ce qui suit. Relevée avant, elle cachait
+        // aux balayages, et pas aux comptes, ce qu'un autre validait entre les deux.
+        let au_present = transaction_id.is_none() && self.viewing_epoch_override.lock().is_none();
+        let viewing_epoch = if au_present && !ecrit {
+            self.transaction_manager.current_epoch()
+        } else {
+            viewing_epoch
+        };
 
         let session_context = self.build_session_context(Arc::clone(&store));
 
