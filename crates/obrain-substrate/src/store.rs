@@ -1226,18 +1226,55 @@ impl<A> std::ops::Deref for Filigrane<A> {
 struct RegistreNoms<T> {
     registre: Arc<RwLock<T>>,
     lecteur: Option<Arc<Writer>>,
+    a_dire: NomsADire,
+}
+
+/// Les noms connus ici sans que rien ne prouve qu'ils sont au WAL ou au dictionnaire : lus dans la
+/// table partagée, que rien ne synchronise, ou tout juste internés. Celui qui les a donnés a pu
+/// mourir avant de les journaliser ; le premier qui s'en sert le fait donc, avant de s'en servir.
+#[derive(Default)]
+struct NomsADire {
+    ids: Mutex<std::collections::HashSet<u16>>,
+    quelques_uns: std::sync::atomic::AtomicBool,
+}
+
+impl NomsADire {
+    fn noter(&self, id: u16) {
+        let mut ids = self.ids.lock();
+        ids.insert(id);
+        self.quelques_uns.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn reste(&self, id: u16) -> bool {
+        self.quelques_uns.load(Ordering::Acquire) && self.ids.lock().contains(&id)
+    }
+
+    /// Sa trame est au WAL.
+    fn dit(&self, id: u16) {
+        if self.quelques_uns.load(Ordering::Acquire) {
+            let mut ids = self.ids.lock();
+            ids.remove(&id);
+            self.quelques_uns.store(!ids.is_empty(), Ordering::Release);
+        }
+    }
 }
 
 /// Ce qu'un registre de noms offre au suivi d'un lecteur.
 trait ApprendNom {
     const ESPACE: crate::registres_partages::Espace;
     fn apprendre(&mut self, indice: u16, nom: &str);
+    fn connait(&self, nom: &str) -> bool;
 }
 
 impl ApprendNom for LabelRegistry {
     const ESPACE: crate::registres_partages::Espace = crate::registres_partages::Espace::Labels;
     fn apprendre(&mut self, indice: u16, nom: &str) {
         self.rejouer_intern(indice, nom);
+    }
+
+    fn connait(&self, nom: &str) -> bool {
+        self.id_de(nom).is_some()
     }
 }
 
@@ -1246,12 +1283,20 @@ impl ApprendNom for EdgeTypeRegistry {
     fn apprendre(&mut self, indice: u16, nom: &str) {
         self.rejouer_intern(indice, nom);
     }
+
+    fn connait(&self, nom: &str) -> bool {
+        self.id_for(nom).is_some()
+    }
 }
 
 impl ApprendNom for PropertyKeyRegistry {
     const ESPACE: crate::registres_partages::Espace = crate::registres_partages::Espace::Cles;
     fn apprendre(&mut self, indice: u16, nom: &str) {
         self.rejouer_intern(indice, nom);
+    }
+
+    fn connait(&self, nom: &str) -> bool {
+        self.lookup(nom).is_some()
     }
 }
 
@@ -1260,6 +1305,7 @@ impl<T: ApprendNom> RegistreNoms<T> {
         Self {
             registre: Arc::new(RwLock::new(registre)),
             lecteur: writer.suivi().is_some().then(|| Arc::clone(writer)),
+            a_dire: NomsADire::default(),
         }
     }
 
@@ -1277,11 +1323,20 @@ impl<T: ApprendNom> RegistreNoms<T> {
         self.registre.write()
     }
 
-    /// Des noms qu'un pair a internés, pour un écrivain partagé (obrain#657).
-    fn apprendre_de(&self, noms: impl IntoIterator<Item = (u16, String)>) {
+    /// Un nom qu'un pair a interné et journalisé, pour un écrivain partagé (obrain#657).
+    fn apprendre_du_wal(&self, indice: u16, nom: &str) {
+        self.registre.write().apprendre(indice, nom);
+        self.a_dire.dit(indice);
+    }
+
+    /// Des noms lus dans la table partagée.
+    fn apprendre_de_la_table(&self, noms: impl IntoIterator<Item = (u16, String)>) {
         let mut registre = self.registre.write();
         for (indice, nom) in noms {
-            registre.apprendre(indice, &nom);
+            if !registre.connait(&nom) {
+                registre.apprendre(indice, &nom);
+                self.a_dire.noter(indice);
+            }
         }
     }
 
@@ -9234,13 +9289,13 @@ impl SubstrateStore {
         &self,
         espace: crate::registres_partages::Espace,
         indice: u16,
-        nom: String,
+        nom: &str,
     ) {
         use crate::registres_partages::Espace;
         match espace {
-            Espace::Labels => self.labels.apprendre_de([(indice, nom)]),
-            Espace::Types => self.edge_types.apprendre_de([(indice, nom)]),
-            Espace::Cles => self.prop_keys.apprendre_de([(indice, nom)]),
+            Espace::Labels => self.labels.apprendre_du_wal(indice, nom),
+            Espace::Types => self.edge_types.apprendre_du_wal(indice, nom),
+            Espace::Cles => self.prop_keys.apprendre_du_wal(indice, nom),
         }
     }
 
@@ -9254,9 +9309,9 @@ impl SubstrateStore {
             (table.noms_indexes(espace).into_iter().enumerate())
                 .filter_map(|(i, nom)| Some((u16::try_from(i).ok()?, nom?.to_string())))
         };
-        self.labels.apprendre_de(noms(Espace::Labels));
-        self.edge_types.apprendre_de(noms(Espace::Types));
-        self.prop_keys.apprendre_de(noms(Espace::Cles));
+        self.labels.apprendre_de_la_table(noms(Espace::Labels));
+        self.edge_types.apprendre_de_la_table(noms(Espace::Types));
+        self.prop_keys.apprendre_de_la_table(noms(Espace::Cles));
     }
 
     /// Les index d'égalité et de texte seront rebâtis à la prochaine recherche de leur
@@ -9861,6 +9916,14 @@ impl SubstrateStore {
         } else {
             None
         };
+        // Un mort a pu écrire son `TxCommit` sans l'annoncer : ce qui suit le lit dans le
+        // fichier, le suivi des pairs doit le lire aussi.
+        if partage && !lecture_seule {
+            if let Err(e) = self.writer.wal().publier_ce_qu_un_mort_a_laisse() {
+                tracing::warn!(error = %e, "la fin du WAL d'un écrivain mort n'est pas publiée");
+            }
+            self.suivre_les_pairs();
+        }
         let reader = match crate::wal_io::WalReader::open(&wal_path) {
             Ok(r) => r,
             Err(e) => {
@@ -10141,6 +10204,15 @@ impl SubstrateStore {
         if lecture_seule {
             self.restauration_privee.store(false, Ordering::Release);
             self.writer.wal().rendre_muet_en_lecture_seule(false);
+            // Défaites ici : elles ne sont plus en attente pour ce lecteur.
+            for tx in &en_vol {
+                if self.attentes.d_un_pair(*tx) {
+                    self.attentes.clore(*tx, false, self);
+                }
+                if let Some(pairs) = &self.pairs {
+                    pairs.close_ici(*tx);
+                }
+            }
         } else {
             // Les réécritures sont au WAL ; la clôture les suit, scellée
             // (`FLAG_COMMIT` : `fsync` sous `EveryCommit`). Un crash avant elle
@@ -12537,12 +12609,17 @@ impl SubstrateStore {
                 // Lecteur : le rejeu dit aussi où le suivi du WAL reprend.
                 // Sous un écrivain vivant, les zones sont déjà la vérité.
                 Some(suivi) if suivi.ecrivain_vivant() => {
-                    crate::replay::amorcer_sans_rejouer(&guard, debut).map(|a| {
+                    let publiee = suivi.fin_publiee();
+                    crate::replay::amorcer_sans_rejouer(&guard, debut, publiee).map(|a| {
                         suivi.amorcer(a);
                         crate::replay::ReplayStats::default()
                     })
                 }
                 Some(suivi) => crate::replay::replay_from_amorce(&guard, debut).map(|(st, a)| {
+                    // Rejoué jusqu'au bout du fichier, publié ou non : les deux suivis du WAL
+                    // s'arrêtent là.
+                    let pairs = store.pairs.as_ref().map(|p| p.curseur());
+                    suivi.fichier_lu(a.fin, pairs.as_deref());
                     suivi.amorcer(a);
                     st
                 }),
@@ -16658,20 +16735,27 @@ impl SubstrateStore {
         let global = self.interne_global(Espace::Cles, key)?;
         let id = {
             let mut reg = self.prop_keys.write();
-            self.inscrire_avec_global(
+            let id = self.inscrire_avec_global(
                 global,
                 |i| reg.interner_a(key, i),
                 |g| u16::try_from(g).ok(),
-            )?
+            )?;
+            // Sous le verrou : un autre fil qui trouve le nom le sait à dire.
+            if neuf {
+                self.prop_keys.a_dire.noter(id);
+            }
+            id
         };
-        if neuf {
-            let nom = key.to_string();
-            let _ = self
+        if self.prop_keys.a_dire.reste(id)
+            && self
                 .writer
                 .append_payload(crate::wal::WalPayload::KeyIntern {
                     key_id: id,
-                    name: nom,
-                });
+                    name: key.to_string(),
+                })
+                .is_ok()
+        {
+            self.prop_keys.a_dire.dit(id);
         }
         Ok(id)
     }
@@ -20949,21 +21033,11 @@ impl SubstrateStore {
             .edge_types
             .read()
             .id_for(crate::record::COACT_EDGE_TYPE_NAME)
+            .filter(|id| !self.edge_types.a_dire.reste(*id))
         {
             return Ok(id);
         }
-        // Slow-path: take the write lock and intern — l'id vient de la table
-        // partagée (Phase B, pièce 3), comme tout internement de type d'arête.
-        let global = self.interne_global(
-            crate::registres_partages::Espace::Types,
-            crate::record::COACT_EDGE_TYPE_NAME,
-        )?;
-        let mut reg = self.edge_types.write();
-        self.inscrire_avec_global(
-            global,
-            |i| reg.interner_a(crate::record::COACT_EDGE_TYPE_NAME, i),
-            |g| u16::try_from(g).ok(),
-        )
+        self.intern_edge_type(crate::record::COACT_EDGE_TYPE_NAME)
     }
 
     /// Saturating-add `delta` (clamped to `[0.0, 1.0]`) to the COACT
@@ -22773,20 +22847,23 @@ impl SubstrateStore {
                 )?;
                 ids.push(id);
                 if neuf {
+                    self.labels.a_dire.noter(id);
+                }
+                if self.labels.a_dire.reste(id) {
                     nouveaux.push((id, (*l).to_string()));
                 }
             }
         }
         for (label_id, name) in nouveaux {
-            if let Err(e) = self
+            match self
                 .writer
                 .append_payload(crate::wal::WalPayload::LabelIntern {
                     label_id,
                     name: name.clone(),
-                })
-            {
-                tracing::warn!(label = %name, error = %e,
-                    "LabelIntern non journalise — un crash avant flush perdrait ce nom");
+                }) {
+                Ok(()) => self.labels.a_dire.dit(label_id),
+                Err(e) => tracing::warn!(label = %name, error = %e,
+                    "LabelIntern non journalise — un crash avant flush perdrait ce nom"),
             }
         }
         Ok(ids)
@@ -22980,7 +23057,10 @@ impl SubstrateStore {
                     |i| reg.interner_a(key, i),
                     |g| u16::try_from(g).ok(),
                 ) {
-                    Ok(id) => Some(id),
+                    Ok(id) => {
+                        self.prop_keys.a_dire.noter(id);
+                        Some(id)
+                    }
                     Err(e) => {
                         tracing::error!(
                             target: "substrate::vec_columns",
@@ -23534,12 +23614,18 @@ impl SubstrateStore {
         };
         let prop_key_id = {
             let mut reg = self.prop_keys.write();
+            let neuf = reg.lookup(key).is_none();
             match self.inscrire_avec_global(
                 global,
                 |i| reg.interner_a(key, i),
                 |g| u16::try_from(g).ok(),
             ) {
-                Ok(id) => id,
+                Ok(id) => {
+                    if neuf {
+                        self.prop_keys.a_dire.noter(id);
+                    }
+                    id
+                }
                 Err(e) => {
                     tracing::error!(
                         target: "substrate::blob_columns",
@@ -24220,22 +24306,27 @@ impl SubstrateStore {
         };
         let id = {
             let mut reg = self.edge_types.write();
-            self.inscrire_avec_global(
+            let id = self.inscrire_avec_global(
                 global,
                 |i| reg.interner_a(name, i),
                 |g| u16::try_from(g).ok(),
-            )?
+            )?;
+            if neuf {
+                self.edge_types.a_dire.noter(id);
+            }
+            id
         };
-        if neuf
-            && let Err(e) = self
+        if self.edge_types.a_dire.reste(id) {
+            match self
                 .writer
                 .append_payload(crate::wal::WalPayload::EdgeTypeIntern {
                     type_id: id,
                     name: name.to_string(),
-                })
-        {
-            tracing::warn!(edge_type = %name, error = %e,
-                    "EdgeTypeIntern non journalise — un crash avant flush perdrait ce nom");
+                }) {
+                Ok(()) => self.edge_types.a_dire.dit(id),
+                Err(e) => tracing::warn!(edge_type = %name, error = %e,
+                    "EdgeTypeIntern non journalise — un crash avant flush perdrait ce nom"),
+            }
         }
         Ok(id)
     }

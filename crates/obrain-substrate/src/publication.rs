@@ -44,6 +44,7 @@ impl Temporaire {
     ///
     /// Le `rename` a échoué : `cible` reste ce qu'elle était.
     pub fn publier(mut self, cible: &Path) -> io::Result<()> {
+        obrain_common::utils::panne::pas();
         std::fs::rename(&self.chemin, cible)?;
         self.publie = true;
         Ok(())

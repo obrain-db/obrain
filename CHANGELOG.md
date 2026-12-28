@@ -6,6 +6,24 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Tué à n'importe quel pas de l'écriture, un processus ne laisse rien à moitié (#749)
+
+Chaque écriture sur disque est maintenant un pas où un test tue le processus, l'un après l'autre.
+
+- **Corrigé** : un lecteur ouvert après une coupure de courant, sur une base écrite à plusieurs,
+  abandonnait à sa première lecture ce qu'il venait de rejouer. Ce que seul le WAL portait manquait.
+- **Corrigé** : un écrivain partagé tué pendant un `ROLLBACK` pouvait laisser voir à un lecteur un
+  nœud sans sa relation, ou une relation supprimée à côté de celle qui la remplaçait.
+- **Corrigé** : une étiquette, une clé ou un type donnés par un processus tué aussitôt n'entraient
+  jamais au WAL. Un lecteur déjà ouvert ne les voyait pas, et une coupure de courant avant le
+  checkpoint suivant les perdait. Le premier qui s'en sert les journalise.
+- **Corrigé** : une transaction validée par un processus tué avant de l'annoncer retenait ses
+  entités : chaque écriture y rendait un conflit. Un lecteur neuf la disait ouverte, ou validée,
+  selon ce qu'il lisait.
+- **Corrigé** : un lecteur pouvait s'arrêter net (`SIGSEGV`) en défaisant la suppression d'un
+  écrivain exclusif tué, ou servir une transaction à moitié défaite quand celui qui la défaisait
+  était tué à son tour.
+
 ### Un écrivain exclusif tué ne laisse plus rien à moitié (#745)
 
 - **Corrigé** : tué au milieu d'une transaction, ou d'une requête seule, un écrivain exclusif

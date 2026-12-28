@@ -202,9 +202,15 @@ impl DegreeColumn {
     /// `rebuild_from_scan`. This matches the graceful-degradation
     /// contract of tier zones (never fatal at open).
     pub fn open_by_filename(sub: &SubstrateFile, filename: &str) -> SubstrateResult<Option<Self>> {
-        let zf = sub.open_zone_de_degres(filename)?;
+        let mut zf = sub.open_zone_de_degres(filename)?;
         if zf.is_empty() {
             return Ok(None);
+        }
+        // Un lecteur compte en privé ce qu'il défait d'un écrivain mort. Les degrés changent par
+        // un atomique, à travers une vue partagée : sans copie prise d'abord, l'écriture tombe
+        // sur une projection en lecture seule, et le processus avec.
+        if sub.est_lecture_seule() {
+            zf.as_slice_mut();
         }
         let slice = zf.as_slice();
         if slice.len() < HEADER_SIZE {

@@ -335,7 +335,16 @@ pub(crate) struct CurseurWal {
     publications_vues: AtomicU64,
     generation_vue: AtomicU64,
     fin_vue: AtomicU64,
+    /// Ce que le registre disait à la construction : `(génération, fin publiée)`.
+    dit_au_depart: Option<(u64, u64)>,
+    /// Jusqu'où l'ouverture d'un lecteur a lu le FICHIER, quand personne n'écrivait. Ce que dit
+    /// le registre est alors ce qu'un mort en a laissé : sa dernière trame peut manquer, et un
+    /// écrivain exclusif écrit sans le tenir, ou le retire. Fait foi tant que rien n'y change.
+    fichier_lu: AtomicU64,
 }
+
+/// `fichier_lu` ne dit rien.
+const RIEN_LU: u64 = u64::MAX;
 
 /// Ce qui s'est ajouté depuis la dernière lecture.
 pub(crate) struct Suite {
@@ -353,18 +362,20 @@ impl CurseurWal {
         // Les publications AVANT le registre : un écrivain qui s'ouvre entre les
         // deux lectures sera vu au premier contrôle.
         let publications = borne.as_ref().map_or(0, Self::publications);
-        let curseur = Self {
+        let mut curseur = Self {
             wal,
             registre: OnceLock::new(),
             borne,
             publications_vues: AtomicU64::new(publications),
             generation_vue: AtomicU64::new(0),
             fin_vue: AtomicU64::new(0),
+            dit_au_depart: None,
+            fichier_lu: AtomicU64::new(RIEN_LU),
         };
         if let Some(r) = curseur.ouvrir_registre() {
-            curseur
-                .generation_vue
-                .store(Self::generation(&r), Ordering::Release);
+            let generation = Self::generation(&r);
+            curseur.generation_vue.store(generation, Ordering::Release);
+            curseur.dit_au_depart = Some((generation, Self::fin(&r)));
             let _ = curseur.registre.set(r);
         }
         curseur
@@ -400,16 +411,51 @@ impl CurseurWal {
             .then_some(page)
     }
 
+    /// L'ouverture a lu le fichier jusqu'à `fin`, et aucun écrivain ne vivait.
+    pub(crate) fn fichier_lu(&self, fin: u64) {
+        self.fichier_lu.store(fin, Ordering::Release);
+    }
+
+    /// Jusqu'où lire : la fin publiée, ou celle du fichier si personne n'écrit depuis l'ouverture.
+    #[inline]
+    fn fin_a_lire(&self, registre: &PagePartagee) -> u64 {
+        let lu = self.fichier_lu.load(Ordering::Acquire);
+        if lu == RIEN_LU {
+            return Self::fin(registre);
+        }
+        self.fin_depuis_l_ouverture(registre, lu)
+    }
+
+    #[cold]
+    fn fin_depuis_l_ouverture(&self, registre: &PagePartagee, lu: u64) -> u64 {
+        let dit = (Self::generation(registre), Self::fin(registre));
+        if self.dit_au_depart == Some(dit) {
+            return lu;
+        }
+        // Quelqu'un écrit : ce qu'il publie fait foi désormais.
+        self.fichier_lu.store(RIEN_LU, Ordering::Release);
+        dit.1
+    }
+
     #[inline]
     pub(crate) fn a_jour(&self) -> bool {
+        let vue = self.fin_vue.load(Ordering::Acquire);
         if let Some(r) = self.registre.get() {
             Self::generation(r) == self.generation_vue.load(Ordering::Acquire)
-                && Self::fin(r) == self.fin_vue.load(Ordering::Acquire)
+                && self.fin_a_lire(r) == vue
         } else {
-            self.borne.as_ref().is_none_or(|b| {
-                Self::publications(b) == self.publications_vues.load(Ordering::Acquire)
-            })
+            self.reste_du_fichier(vue).is_none()
+                && self.borne.as_ref().is_none_or(|b| {
+                    Self::publications(b) == self.publications_vues.load(Ordering::Acquire)
+                })
         }
+    }
+
+    /// Sans registre, ce que l'ouverture a lu du fichier et que ce curseur n'a pas encore vu.
+    #[inline]
+    fn reste_du_fichier(&self, vue: u64) -> Option<u64> {
+        let lu = self.fichier_lu.load(Ordering::Acquire);
+        (lu != RIEN_LU && lu > vue).then_some(lu)
     }
 
     /// Ce qui s'est ajouté, ou `None` si rien. Une seule lecture à la fois :
@@ -425,14 +471,20 @@ impl CurseurWal {
             let Some(r) = self.ouvrir_registre() else {
                 self.publications_vues
                     .store(publications, Ordering::Release);
-                return None;
+                let debut = self.fin_vue.load(Ordering::Acquire);
+                return self.reste_du_fichier(debut).map(|fin| Suite {
+                    neuf: false,
+                    lecteur: WalReader::depuis_octets(lire_plage(&self.wal, debut, fin)),
+                    generation: self.generation_vue.load(Ordering::Acquire),
+                    fin,
+                });
             };
             self.registre.get_or_init(|| r)
         };
         let mut essais = 0;
         loop {
             let generation = Self::generation(registre);
-            let fin = Self::fin(registre);
+            let fin = self.fin_a_lire(registre);
             let debut = self.fin_vue.load(Ordering::Acquire);
             let change = generation != self.generation_vue.load(Ordering::Acquire);
             let neuf = if change {
@@ -591,6 +643,22 @@ impl SuiviLecteur {
             Ordering::Release,
         );
         self.curseur.fin_vue.store(amorce.fin, Ordering::Release);
+        // L'ouverture a suivi le WAL avant de le rejouer : ce qu'elle y a vu bouger est dans ce
+        // que le rejeu vient de figer. Rendre ces zones au fichier perdrait ce qu'il n'a pas.
+        self.a_bouge.store(false, Ordering::Release);
+    }
+
+    /// Le rejeu de l'ouverture a lu le fichier jusqu'à `fin` : ce suivi du WAL et `autre`,
+    /// celui des transactions, ne s'arrêtent pas avant.
+    pub(crate) fn fichier_lu(&self, fin: u64, autre: Option<&CurseurWal>) {
+        for curseur in std::iter::once(&self.curseur).chain(autre) {
+            curseur.fichier_lu(fin);
+        }
+    }
+
+    /// La fin que les écrivains ont publiée. Sans registre, personne ne publie : tout.
+    pub(crate) fn fin_publiee(&self) -> u64 {
+        self.curseur.fin_publiee().unwrap_or(u64::MAX)
     }
 
     /// Le WAL a-t-il été tronqué depuis la construction de ce suivi ? Un registre
@@ -1080,6 +1148,42 @@ mod tests {
         registre.fin_publiee().store(50, Ordering::Release);
         let suite = curseur.lire().expect("le segment suivant");
         assert!(suite.neuf && suite.fin == 50);
+    }
+
+    /// Personne n'écrit : le fichier dit où finit le WAL, pas le registre qu'un mort a laissé en
+    /// deçà ou au-delà, ni son absence. Dès que quelqu'un écrit, ce qu'il publie fait foi.
+    #[test]
+    fn le_fichier_fait_foi_tant_que_personne_n_ecrit() {
+        use crate::wal_registre::RegistreAppend;
+        for publiee in [100, 200] {
+            let td = tempfile::tempdir().unwrap();
+            let wal = td.path().join("substrate.wal");
+            std::fs::write(&wal, vec![0u8; 140]).unwrap();
+            let registre = RegistreAppend::ouvrir(&wal, publiee, 0).unwrap();
+            let borne = crate::borne_allocation::BorneAllocation::chemin_pour(td.path());
+            let curseur = CurseurWal::nouveau(wal.clone(), &borne);
+            curseur.fichier_lu(140);
+            let suite = curseur.lire().expect("tout le fichier");
+            assert_eq!((suite.neuf, suite.fin), (false, 140), "publiée {publiee}");
+            curseur.avancer(suite.generation, suite.fin);
+            assert!(curseur.a_jour(), "publiée {publiee}");
+            std::fs::write(&wal, vec![0u8; 180]).unwrap();
+            registre.ouvrir_une_generation(None);
+            registre.fin_publiee().store(180, Ordering::Release);
+            let suite = curseur.lire().expect("un écrivain est passé");
+            assert_eq!((suite.neuf, suite.fin), (true, 180), "publiée {publiee}");
+        }
+        let td = tempfile::tempdir().unwrap();
+        let wal = td.path().join("substrate.wal");
+        std::fs::write(&wal, vec![0u8; 140]).unwrap();
+        let borne = crate::borne_allocation::BorneAllocation::chemin_pour(td.path());
+        let curseur = CurseurWal::nouveau(wal, &borne);
+        assert!(curseur.a_jour());
+        curseur.fichier_lu(140);
+        let suite = curseur.lire().expect("sans registre, le fichier");
+        assert_eq!((suite.neuf, suite.fin), (false, 140));
+        curseur.avancer(suite.generation, suite.fin);
+        assert!(curseur.a_jour() && curseur.lire().is_none());
     }
 
     fn noeud_en_attente(tx: u64, node_id: u32) -> WalPayload {
