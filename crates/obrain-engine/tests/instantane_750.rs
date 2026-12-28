@@ -181,6 +181,35 @@ fn ce_qui_a_ete_lu_puis_change_ne_s_ecrit_pas() {
     assert_eq!(entiers(&db, "MATCH (n:C) RETURN n.c"), [FILS * CHACUN]);
 }
 
+/// Dans une transaction, un compte dit autant de nœuds et de relations que la même requête en rend.
+#[test]
+fn un_compte_et_un_balayage_disent_la_meme_chose() {
+    let db = ObrainDB::new_in_memory();
+    let creer = |n: i64| {
+        let q = format!("CREATE (:B {{n: {n}}})-[:R]->(:C {{n: {n}}})");
+        db.session().execute_cypher(&q).unwrap();
+    };
+    creer(1);
+    let mut session = db.session();
+    session.begin_transaction().unwrap();
+    for tour in 1..3 {
+        for (compte, lus) in [
+            ("MATCH (b:B) RETURN count(b)", "MATCH (b:B) RETURN b.n"),
+            ("MATCH (b) RETURN count(b)", "MATCH (b) RETURN b.n"),
+            ("MATCH (b:B) RETURN count(*)", "MATCH (b:B) RETURN b.n"),
+            (
+                "MATCH ()-[r:R]->() RETURN count(r)",
+                "MATCH (b)-[r:R]->() RETURN b.n",
+            ),
+        ] {
+            let compte = session.execute_cypher(compte).unwrap().rows[0][0].as_int64();
+            let lus = session.execute_cypher(lus).unwrap().rows.len();
+            assert_eq!(compte, Some(lus as i64), "tour {tour}");
+        }
+        creer(tour + 1);
+    }
+}
+
 /// Pas un test : un écrivain partagé, dans son processus.
 #[test]
 fn un_ecrivain() {

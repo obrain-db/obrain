@@ -669,7 +669,11 @@ impl super::Planner {
         // commitee_d_une_autre_session). On renonce au raccourci et le plan
         // repasse par le balayage filtré : toujours juste, brièvement plus
         // lent — l'état « écritures en attente » est transitoire par nature.
-        if self.store.has_pending_writes() {
+        //
+        // Pareil quand cette requête lit une époque passée : une transaction dont une autre a
+        // validé des nœuds depuis le début, ou un voyage dans le temps. Les balayages les
+        // taisent, les compteurs non.
+        if self.store.has_pending_writes() || self.viewing_epoch != self.store.current_epoch() {
             return None;
         }
 

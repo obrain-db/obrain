@@ -655,6 +655,13 @@ impl VecColumnRegistry {
         }
         Ok(())
     }
+
+    /// Voir [`crate::file::ZoneFile::creuser`].
+    pub(crate) fn creuser(&self, seuil: u64) -> u64 {
+        (self.toutes())
+            .map(|c| c.ecrivain.write().creuser(seuil))
+            .sum()
+    }
 }
 
 /// Chantier SlotRemappable — chemin VIF : les writers ouverts du registre

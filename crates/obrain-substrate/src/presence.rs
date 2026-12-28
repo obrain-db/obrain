@@ -47,7 +47,7 @@ pub(crate) trait ParTranches {
 /// Ce que porte une tranche de `taille` octets d'une zone, la première juste après l'en-tête.
 pub(crate) fn examiner(zone: &ZoneFile, en_tete: usize, taille: usize, tranche: u32) -> Examen {
     let debut = en_tete + tranche as usize * taille;
-    let trou = (zone.fin_du_trou(debut as u64) as usize).saturating_sub(debut) / taille;
+    let trou = (zone.fin_du_trou_releve(debut as u64) as usize).saturating_sub(debut) / taille;
     if let Ok(vides @ 1..) = u32::try_from(trou) {
         return Examen::VideJusqua(tranche.saturating_add(vides));
     }

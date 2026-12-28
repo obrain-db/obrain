@@ -298,6 +298,7 @@ pub(super) fn try_plan_reachable_count_pushdown(
         || planner.session_context.base_registry.is_some()
         || !planner.read_only
         || planner.store.has_pending_writes()
+        || planner.viewing_epoch != planner.store.current_epoch()
     {
         return None;
     }
