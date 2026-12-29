@@ -17,21 +17,116 @@ def passing_log():
     )
 
 
+def source_shaped_reports():
+    # Synthetic metrics, not measured data; keys and sweep sizes are copied
+    # independently from the five Rust JSON producers.
+    base = {"plan": "69e59065"}
+    sizes = {"1k": 1000, "10k": 10000, "100k": 100000}
+    percentiles = {"p50_ns": 200000, "p95_ns": 400000, "p99_ns": 600000}
+    feedback = dict(base, gate_p99_ms=50.0, gate_write_amplification=5.0,
+                    all_gates_pass=False, scenarios={
+                        label: dict(percentiles, synapses_seeded=n, cycles=100, nodes_per_cycle=32,
+                                    reinforces_per_cycle=496, p99_ms=0.6,
+                                    scans_total_delta=300000, reinforces_total_delta=49600,
+                                    write_amplification_ratio=6.05,
+                                    gate_p99_pass=True, gate_amplification_pass=False)
+                        for label, n in sizes.items()})
+    scaling = dict(base, current_fallback_cap=8, gate_p99_ms=50.0, safety_factor=2.0,
+                   safety_threshold_ms=25.0, seed_synapses=10000, largest_safe_n=32,
+                   recommendation="FALLBACK_CAP can be safely raised from 8 to 32.",
+                   scenarios={
+                       str(n): dict(percentiles, n_context_nodes=n, pairs_per_cycle=n*(n-1)//2,
+                                    cycles=100, p99_ms=0.6 if n <= 32 else 40.0,
+                                    scans_total_delta=100, reinforces_total_delta=500,
+                                    scans_per_reinforce=0.2, safe_under_gate_div_safety=n <= 32)
+                       for n in (8, 16, 24, 32, 48, 64, 100, 200)})
+    reward = dict(base, gate_p99_ms=50.0, all_gates_pass=True, scenarios={
+        label: dict(percentiles, nodes=n, pre_seeded_with_reward=n//2, cycles=100,
+                    ops_per_cycle=16, p99_ms=0.6, gate_p99_pass=True)
+        for label, n in sizes.items()})
+    contention = dict(base, thread_sweep=[1, 2, 4, 8, 16, 21, 32], ops_per_thread=5000,
+                      workloads={
+                          workload: {str(n): dict(percentiles, p999_ns=900000, threads=n,
+                                                 ops_per_thread=5000, throughput_ops_per_sec=2000.0*n,
+                                                 scaling_efficiency=1.0, p99_ms=0.6,
+                                                 p99_amplification_vs_1thread=1.0,
+                                                 dashmap_full_scans_delta=0)
+                                     for n in (1, 2, 4, 8, 16, 21, 32)}
+                          for workload in ("shared", "disjoint")},
+                      headline_21_threads={
+                          workload: dict(threads_at_crash_scenario=21, p99_amplification_21t_vs_1t=1.0,
+                                         scaling_efficiency_21t=1.0, throughput_21t_ops_per_sec=42000.0,
+                                         p99_ms_21t=0.6)
+                          for workload in ("shared", "disjoint")})
+    micro = dict(base, n_reinforces=10000, plan_aspiration_total_ms=50.0, hard_gate_total_ms=250.0,
+                 substrate=dict(total_ms=300.0, p50_ns=20000, p99_ns=60000, p999_ns=90000,
+                                queued_metadata_writes=10000, passes_aspiration=False, passes_hard_gate=False),
+                 legacy=dict(total_ms=100.0, p50_ns=8000, p99_ns=20000),
+                 decomposition=dict(ram_floor_ms=100.0, substrate_column_wal_overhead_ms=200.0,
+                                    lpg_writes_in_hot_path=0),
+                 feedback_sla_projection=dict(fallback_cap=32, reinforces_per_feedback_worst_case=496,
+                                              projected_feedback_ms_at_measured_per_call=14.88,
+                                              feedback_sla_ms=50.0))
+    return dict(zip(
+        ("feedback-baseline.json", "feedback-scaling.json", "reward-path-baseline.json",
+         "synapse-lock-contention.json", "synapse-reinforce-micro.json"),
+        (feedback, scaling, reward, contention, micro),
+    ))
+
+
 class ReceiptGate(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.directory = Path(self.temp.name)
-        for filename, _, keys in TARGETS.values():
-            report = {"plan": "69e59065"}
-            report.update({key: {"measured": 1} for key in keys})
-            if "all_gates_pass" in keys:
-                report["all_gates_pass"] = False  # legitimate unarmed observation
+        self.reports = source_shaped_reports()
+        for filename, report in self.reports.items():
             (self.directory / filename).write_text(json.dumps(report), encoding="utf-8")
 
     def test_complete(self):
         verify_receipts(self.directory)
         verify_results(passing_log())
+
+    def test_no_safe_n_is_a_valid_observation(self):
+        report = self.reports["feedback-scaling.json"]
+        report["largest_safe_n"] = None
+        report["recommendation"] = "Even N=8 exceeds the safety threshold."
+        for scenario in report["scenarios"].values():
+            scenario["safe_under_gate_div_safety"] = False
+        (self.directory / "feedback-scaling.json").write_text(json.dumps(report), encoding="utf-8")
+        verify_receipts(self.directory)
+
+    def test_malformed_measurements(self):
+        mutants = [
+            ("feedback-scaling.json", ("largest_safe_n",), {}),
+            ("feedback-scaling.json", ("largest_safe_n",), True),
+            ("feedback-scaling.json", ("largest_safe_n",), 5),
+            ("feedback-scaling.json", ("largest_safe_n",), 64),  # inconsistent otherwise legitimate N
+            ("feedback-scaling.json", ("recommendation",), {}),
+            ("feedback-scaling.json", ("recommendation",), " "),
+            ("synapse-lock-contention.json", ("headline_21_threads",), None),
+            ("synapse-lock-contention.json", ("headline_21_threads", "shared", "threads_at_crash_scenario"), 20),
+            ("synapse-lock-contention.json", ("headline_21_threads", "disjoint", "throughput_21t_ops_per_sec"), None),
+            ("synapse-reinforce-micro.json", ("n_reinforces",), True),
+            ("synapse-reinforce-micro.json", ("n_reinforces",), 10001),
+            ("synapse-reinforce-micro.json", ("substrate", "total_ms"), None),
+            ("feedback-baseline.json", ("scenarios", "1k", "p99_ms"), None),
+            ("reward-path-baseline.json", ("scenarios", "10k", "p99_ns"), "123"),
+            ("synapse-reinforce-micro.json", ("decomposition", "ram_floor_ms"), -1.0),
+        ]
+        for filename, keys, value in mutants:
+            with self.subTest(filename=filename, keys=keys, value=value):
+                changed = json.loads(json.dumps(self.reports[filename]))
+                target = changed
+                for key in keys[:-1]:
+                    target = target[key]
+                target[keys[-1]] = value
+                path = self.directory / filename
+                path.write_text(json.dumps(changed), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    verify_receipts(self.directory)
+                path.write_text(json.dumps(self.reports[filename]), encoding="utf-8")
+        verify_receipts(self.directory)
 
     def test_missing_and_unexpected(self):
         path = self.directory / "feedback-baseline.json"
@@ -40,14 +135,16 @@ class ReceiptGate(unittest.TestCase):
             verify_receipts(self.directory)
 
     def test_truncated_or_non_json(self):
-        for bad in ['{"plan":', '{"plan":"69e59065","scenarios":{"x":NaN},"all_gates_pass":true}']:
+        good = json.dumps(self.reports["feedback-baseline.json"])
+        for bad in ['{"plan":', good.replace('"p99_ms": 0.6', '"p99_ms": NaN', 1),
+                    good.replace('"p99_ms": 0.6', '"p99_ms": 1e999', 1)]:
             (self.directory / "feedback-baseline.json").write_text(bad, encoding="utf-8")
             with self.assertRaises(ValueError):
                 verify_receipts(self.directory)
 
     def test_duplicate_keys(self):
         (self.directory / "feedback-baseline.json").write_text(
-            '{"plan":"69e59065","scenarios":{"x":1},"all_gates_pass":true,"all_gates_pass":false}',
+            json.dumps(self.reports["feedback-baseline.json"])[:-1] + ', "all_gates_pass": true}',
             encoding="utf-8",
         )
         with self.assertRaises(ValueError):
@@ -55,7 +152,7 @@ class ReceiptGate(unittest.TestCase):
 
     def test_wrong_report_identity(self):
         path = self.directory / "feedback-baseline.json"
-        path.write_text('{"plan":"old","scenarios":{"x":1},"all_gates_pass":true}', encoding="utf-8")
+        path.write_text(json.dumps(dict(self.reports["feedback-baseline.json"], plan="old")), encoding="utf-8")
         with self.assertRaises(ValueError):
             verify_receipts(self.directory)
 

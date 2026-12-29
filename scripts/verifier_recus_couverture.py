@@ -66,6 +66,119 @@ def unique_pairs(items):
     return result
 
 
+# Match the five Rust producers, without reinterpreting their performance gates.
+SWEEP = (8, 16, 24, 32, 48, 64, 100, 200)
+THREADS = (1, 2, 4, 8, 16, 21, 32)
+SIZES = {"1k": 1000, "10k": 10000, "100k": 100000}
+WORKLOADS = ("shared", "disjoint")
+PERCENTILES = "p50_ns p95_ns p99_ns"
+
+
+def fields(report, where, integers="", numbers="", booleans=""):
+    if not isinstance(report, dict):
+        raise ValueError(f"{where}: expected object")
+    for key in integers.split():
+        value = report.get(key)
+        if type(value) is not int or value < 0:
+            raise ValueError(f"{where}.{key}: expected nonnegative integer")
+    for key in numbers.split():
+        value = report.get(key)
+        # serde_json maps nonfinite floating-point values to null. Reject null
+        # and bool explicitly, not just malformed JSON NaN/Infinity tokens.
+        if not (type(value) is int and value >= 0 or
+                type(value) is float and math.isfinite(value) and value >= 0):
+            raise ValueError(f"{where}.{key}: expected finite nonnegative number")
+    for key in booleans.split():
+        if type(report.get(key)) is not bool:
+            raise ValueError(f"{where}.{key}: expected boolean")
+
+
+def exact_count(report, key, expected, where):
+    value = report.get(key)
+    if type(value) is not int or value != expected:
+        raise ValueError(f"{where}.{key}: expected {expected}")
+
+
+def exact_map(value, keys, where):
+    if not isinstance(value, dict) or set(value) != set(keys):
+        raise ValueError(f"{where}: incomplete or unexpected scenario/workload keys")
+    return value
+
+
+def verify_measurements(filename, report):
+    if filename in ("feedback-baseline.json", "reward-path-baseline.json"):
+        scenarios = exact_map(report["scenarios"], SIZES, filename)
+        for label, n in SIZES.items():
+            where = f"{filename}.{label}"
+            entry = scenarios[label]
+            if filename == "feedback-baseline.json":
+                fields(entry, where,
+                       PERCENTILES + " synapses_seeded cycles nodes_per_cycle reinforces_per_cycle"
+                       " scans_total_delta reinforces_total_delta",
+                       "p99_ms write_amplification_ratio",
+                       "gate_p99_pass gate_amplification_pass")
+                exact_count(entry, "synapses_seeded", n, where)
+            else:
+                fields(entry, where, PERCENTILES + " nodes pre_seeded_with_reward cycles ops_per_cycle",
+                       "p99_ms", "gate_p99_pass")
+                exact_count(entry, "nodes", n, where)
+        fields(report, filename, numbers="gate_p99_ms", booleans="all_gates_pass")
+        if filename == "feedback-baseline.json":
+            fields(report, filename, numbers="gate_write_amplification")
+    elif filename == "feedback-scaling.json":
+        scenarios = exact_map(report["scenarios"], map(str, SWEEP), filename)
+        for n in SWEEP:
+            where = f"{filename}.{n}"
+            entry = scenarios[str(n)]
+            fields(entry, where,
+                   PERCENTILES + " n_context_nodes pairs_per_cycle cycles scans_total_delta reinforces_total_delta",
+                   "p99_ms scans_per_reinforce", "safe_under_gate_div_safety")
+            exact_count(entry, "n_context_nodes", n, where)
+        largest = report["largest_safe_n"]
+        if largest is not None and (type(largest) is not int or largest not in SWEEP):
+            raise ValueError(f"{filename}.largest_safe_n: expected null or a sweep member")
+        expected = max((n for n in SWEEP if scenarios[str(n)]["safe_under_gate_div_safety"]),
+                       default=None)
+        if largest != expected:
+            raise ValueError(f"{filename}.largest_safe_n: inconsistent with measured sweep")
+        if not isinstance(report["recommendation"], str) or not report["recommendation"].strip():
+            raise ValueError(f"{filename}.recommendation: expected nonempty string")
+        fields(report, filename, "current_fallback_cap seed_synapses",
+               "gate_p99_ms safety_factor safety_threshold_ms")
+    elif filename == "synapse-lock-contention.json":
+        workloads = exact_map(report["workloads"], WORKLOADS, filename)
+        headlines = exact_map(report["headline_21_threads"], WORKLOADS, filename + ".headline")
+        for workload in WORKLOADS:
+            entries = exact_map(workloads[workload], map(str, THREADS), filename + "." + workload)
+            for n in THREADS:
+                where = f"{filename}.{workload}.{n}"
+                entry = entries[str(n)]
+                fields(entry, where, PERCENTILES + " p999_ns threads ops_per_thread dashmap_full_scans_delta",
+                       "throughput_ops_per_sec scaling_efficiency p99_ms p99_amplification_vs_1thread")
+                exact_count(entry, "threads", n, where)
+            where = f"{filename}.headline.{workload}"
+            fields(headlines[workload], where, "threads_at_crash_scenario",
+                   "p99_amplification_21t_vs_1t scaling_efficiency_21t throughput_21t_ops_per_sec p99_ms_21t")
+            exact_count(headlines[workload], "threads_at_crash_scenario", 21, where)
+        if (type(report.get("thread_sweep")) is not list
+                or any(type(n) is not int for n in report["thread_sweep"])
+                or report["thread_sweep"] != list(THREADS)):
+            raise ValueError(f"{filename}.thread_sweep: inconsistent sweep")
+        fields(report, filename, "ops_per_thread")
+    elif filename == "synapse-reinforce-micro.json":
+        exact_count(report, "n_reinforces", 10000, filename)
+        fields(report, filename, numbers="plan_aspiration_total_ms hard_gate_total_ms")
+        fields(report["substrate"], filename + ".substrate",
+               "p50_ns p99_ns p999_ns queued_metadata_writes",
+               "total_ms", "passes_aspiration passes_hard_gate")
+        fields(report["legacy"], filename + ".legacy", "p50_ns p99_ns", "total_ms")
+        fields(report.get("decomposition"), filename + ".decomposition",
+               "lpg_writes_in_hot_path", "ram_floor_ms substrate_column_wal_overhead_ms")
+        fields(report.get("feedback_sla_projection"), filename + ".feedback_sla_projection",
+               "fallback_cap reinforces_per_feedback_worst_case",
+               "projected_feedback_ms_at_measured_per_call feedback_sla_ms")
+
+
 def verify_receipts(directory):
     expected = {value[0] for value in TARGETS.values()}
     names = {p.name for p in directory.iterdir()}
@@ -85,10 +198,9 @@ def verify_receipts(directory):
         for key in ("scenarios", "workloads", "substrate", "legacy"):
             if key in keys and (not isinstance(report[key], dict) or not report[key]):
                 raise ValueError(f"{filename}: invalid {key}")
-        # A non-armed benchmark may legitimately report a missed performance
-        # target. Its actual libtest result is checked separately.
-        if "all_gates_pass" in keys and type(report["all_gates_pass"]) is not bool:
-            raise ValueError(f"{filename}: invalid gate observation")
+        # A non-armed benchmark may report a missed performance target.
+        # Its actual libtest result remains checked separately.
+        verify_measurements(filename, report)
 
 
 def verify_results(log):

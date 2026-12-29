@@ -340,10 +340,10 @@ jobs:
           trap 'coverage_storage "après profil défaut"' EXIT
           ulimit -n 8192
           recus="$(mktemp -d "$TMPDIR/recus-defaut.XXXXXX")"
+          printf 'recus=%s\n' "$recus" >> "$GITHUB_OUTPUT"
           export OBRAIN_TEST_REPORT_DIR="$recus"
           cargo llvm-cov --no-report ${{ steps.perimetre.outputs.scope }} --ignore-run-fail 2>&1 | tee "$recus.log"
           python3 scripts/verifier_recus_couverture.py "$recus" "$recus.log"
-          printf 'recus=%s\n' "$recus" >> "$GITHUB_OUTPUT"
       - name: Mesure, profil 2/2 — toutes les features
         id: profil_complet
         shell: bash
@@ -355,17 +355,26 @@ jobs:
           trap 'coverage_storage "après profil complet"' EXIT
           ulimit -n 8192
           recus="$(mktemp -d "$TMPDIR/recus-complet.XXXXXX")"
+          printf 'recus=%s\n' "$recus" >> "$GITHUB_OUTPUT"
           export OBRAIN_TEST_REPORT_DIR="$recus"
           cargo llvm-cov --no-report ${{ steps.perimetre.outputs.scope }} --all-features --ignore-run-fail 2>&1 | tee "$recus.log"
           python3 scripts/verifier_recus_couverture.py "$recus" "$recus.log"
-          printf 'recus=%s\n' "$recus" >> "$GITHUB_OUTPUT"
-      - name: Artefact des cinq reçus par profil vérifiés
+      - name: Diagnostic des reçus — profil défaut (même en échec)
+        if: always() && steps.profil_defaut.outputs.recus != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: couverture-recus
+          name: couverture-recus-defaut
           path: |
             ${{ steps.profil_defaut.outputs.recus }}
             ${{ steps.profil_defaut.outputs.recus }}.log
+          if-no-files-found: error
+          retention-days: 7
+      - name: Diagnostic des reçus — profil complet (même en échec)
+        if: always() && steps.profil_complet.outputs.recus != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: couverture-recus-complet
+          path: |
             ${{ steps.profil_complet.outputs.recus }}
             ${{ steps.profil_complet.outputs.recus }}.log
           if-no-files-found: error
