@@ -5,6 +5,14 @@ pub trait Tokenizer: Send + Sync {
     /// Tokenizes text into a list of normalized terms.
     fn tokenize(&self, text: &str) -> Vec<String>;
 
+    /// Shows each term of `text`, in the order of the text, with the place of its word: for who
+    /// looks for some of them, and keeps none.
+    fn visit(&self, text: &str, see: &mut dyn FnMut(usize, &str)) {
+        for (place, term) in self.tokenize(text).iter().enumerate() {
+            see(place, term);
+        }
+    }
+
     /// ── L'IDENTITÉ DU TOKENIZER, POUR QUE L'INDEX DISE QUI L'A FAIT ────────
     ///
     /// Un index inverti n'est valide que pour le tokenizer qui l'a produit : les
@@ -82,15 +90,15 @@ fn without_accent(c: char, to: &mut String) {
     to.push_str(plain);
 }
 
-/// `run` in lower case and without its accents.
-fn plain(run: &str) -> String {
-    let mut word = String::with_capacity(run.len());
+/// Writes `run` in `word`, in lower case and without its accents.
+fn plain<'w>(run: &str, word: &'w mut String) -> &'w str {
+    word.clear();
     if run.is_ascii() {
         word.push_str(run);
         word.make_ascii_lowercase();
     } else {
         for c in run.chars().flat_map(char::to_lowercase) {
-            without_accent(c, &mut word);
+            without_accent(c, word);
         }
     }
     word
@@ -101,17 +109,17 @@ fn of_a_word(c: char) -> bool {
     c.is_alphanumeric() || ('\u{300}'..='\u{36f}').contains(&c)
 }
 
-/// The words of `run`, a run of letters and digits: itself, then its parts if its case changes.
-fn words_of_a_run(run: &str, words: &mut Vec<String>) {
-    if run.len() > LONGEST_WORD {
+/// Shows the words of `run`, a run of letters and digits: itself, then its parts if its case changes.
+/// `word` is where they are written, one after another.
+fn words_of_a_run(run: &str, word: &mut String, mut see: impl FnMut(&str)) {
+    if run.len() > LONGEST_WORD || plain(run, word).is_empty() {
         return;
     }
-    let whole = words.len();
-    let word = plain(run);
-    if word.is_empty() {
+    see(word);
+    // Most words are written in one case, or with a capital.
+    if run.is_ascii() && !run.bytes().skip(1).any(|b| b.is_ascii_uppercase()) {
         return;
     }
-    words.push(word);
     let mut start = 0;
     let mut before: Option<char> = None;
     let mut chars = run.char_indices().peekable();
@@ -124,13 +132,13 @@ fn words_of_a_run(run: &str, words: &mut Vec<String>) {
                     || (b.is_uppercase() && chars.peek().is_some_and(|(_, n)| n.is_lowercase()))
             });
         if begins {
-            words.push(plain(&run[start..at]));
+            see(plain(&run[start..at], word));
             start = at;
         }
         before = Some(c);
     }
-    if words.len() > whole + 1 {
-        words.push(plain(&run[start..]));
+    if start > 0 {
+        see(plain(&run[start..], word));
     }
 }
 
@@ -142,10 +150,15 @@ pub(super) fn runs(text: &str) -> impl Iterator<Item = &str> {
 impl Tokenizer for WordTokenizer {
     fn tokenize(&self, text: &str) -> Vec<String> {
         let mut words = Vec::new();
-        for run in runs(text) {
-            words_of_a_run(run, &mut words);
-        }
+        self.visit(text, &mut |_, word| words.push(word.to_string()));
         words
+    }
+
+    fn visit(&self, text: &str, see: &mut dyn FnMut(usize, &str)) {
+        let mut word = String::new();
+        for (place, run) in runs(text).enumerate() {
+            words_of_a_run(run, &mut word, |term| see(place, term));
+        }
     }
 
     fn identite(&self) -> String {
