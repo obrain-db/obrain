@@ -9,10 +9,13 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 ### Le passage que l'on se rappelle vient en premier
 
 - **Changé** : `ObrainDB::text_search_words` départage deux nœuds qui ont autant de la question par la
-  place de ses mots : s'ils se suivent, et s'ils viennent tôt, avec BM25. Les 64 mieux placés sont
-  relus pour cela. Mesuré sur PLACEHOLDER
+  place de ses mots, avec BM25 : s'ils se suivent, et s'ils viennent tôt. Les 64 mieux placés sont
+  relus pour cela. Sur 500 notes réelles parmi 36 000, cherchées par le début d'une phrase, la bonne
+  est la première 90 fois sur 100 au lieu de 78, et 82 au lieu de 68 quand le dernier mot n'est pas
+  fini. Une question prend 2 ms au lieu de 0,5.
 - **Changé** : `InvertedIndex::search_words` devient `word_candidates`, dont `ranked` rend les
   meilleurs. `WordHit` dit la place des mots (`closeness`) et ce qui départage (`tie_break`).
+- **Ajouté** : `Tokenizer::visit` montre les termes d'un texte sans les garder.
 
 ### Lire une entité entière coûte un tiers de moins
 

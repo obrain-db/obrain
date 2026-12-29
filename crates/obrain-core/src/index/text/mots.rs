@@ -89,7 +89,7 @@ pub struct WordCandidates {
 impl WordCandidates {
     /// The `k` best, the best first: those that have the most of the query, and among these by
     /// [`WordHit::tie_break`]. `text` gives the text of a document as it was indexed; it is asked
-    /// for a query of several words, and for a few dozen documents at most.
+    /// only for a query of several words: of `k` documents, or of the 64 best when `k` is less.
     pub fn ranked<T: AsRef<str>>(
         mut self,
         mut text: impl FnMut(NodeId) -> Option<T>,
