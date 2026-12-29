@@ -6,6 +6,12 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Vider le journal ne relit plus les degrés
+
+- **Performance** : à chaque vidage complet, le CRC de chaque colonne de degrés touchée se refaisait
+  sur toute la colonne : 52 Mo par type de relation sur une base de 6,5 millions de nœuds. Il se
+  compose maintenant de celui de chaque mébioctet, et seuls ceux qui ont changé sont relus.
+
 ### Le passage que l'on se rappelle vient en premier
 
 - **Changé** : `ObrainDB::text_search_words` départage deux nœuds qui ont autant de la question par la
