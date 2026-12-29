@@ -6,10 +6,11 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashSet};
 use std::sync::Arc;
 
 use obrain_common::types::NodeId;
+use obrain_common::utils::hash::FxHashMap;
 
 use super::inverted_index::{InvertedIndex, RETIRE, melange};
 use super::tokenizer::{Tokenizer, runs};
@@ -60,7 +61,7 @@ const VOISINS: usize = 16;
 /// Combien de documents, au plus, sont relus pour savoir si les mots s'y suivent.
 const RELUS: usize = 64;
 /// Et combien d'octets de chacun : ce que l'on cherche est rarement plus loin.
-const RELU: usize = 32 * 1024;
+const RELU: usize = 16 * 1024;
 /// À partir de combien de mots d'écart deux mots ne se suivent plus.
 const LOIN: usize = 8;
 /// Le mot après lequel un autre compte deux fois moins que s'il venait en premier.
@@ -81,7 +82,7 @@ pub struct WordCandidates {
     k: usize,
     tokenizer: Arc<dyn Tokenizer>,
     /// Les termes qui trouvent chaque mot de la question, et le rang de ces mots.
-    rangs: HashMap<String, Vec<usize>>,
+    rangs: FxHashMap<String, Vec<usize>>,
     mots: usize,
 }
 
@@ -89,12 +90,15 @@ impl WordCandidates {
     /// The `k` best, the best first: those that have the most of the query, and among these by
     /// [`WordHit::tie_break`]. `text` gives the text of a document as it was indexed; it is asked
     /// for a query of several words, and for a few dozen documents at most.
-    pub fn ranked(mut self, mut text: impl FnMut(NodeId) -> Option<String>) -> Vec<WordHit> {
-        if self.mots > 1 && self.hits.len() > 1 {
+    pub fn ranked<T: AsRef<str>>(
+        mut self,
+        mut text: impl FnMut(NodeId) -> Option<T>,
+    ) -> Vec<WordHit> {
+        if self.mots > 1 {
             for hit in &mut self.hits {
                 let lu = text(hit.node);
                 hit.closeness = lu.map_or(0.0, |lu| {
-                    places(&*self.tokenizer, &self.rangs, self.mots, &lu)
+                    places(&*self.tokenizer, &self.rangs, self.mots, lu.as_ref())
                 });
             }
         }
@@ -109,7 +113,7 @@ impl WordCandidates {
 /// chacun et le suivant, là où il est le plus petit, et la première place de chacun.
 fn places(
     tokenizer: &dyn Tokenizer,
-    rangs: &HashMap<String, Vec<usize>>,
+    rangs: &FxHashMap<String, Vec<usize>>,
     combien: usize,
     texte: &str,
 ) -> f64 {
@@ -117,7 +121,7 @@ fn places(
     let mut premiere: Vec<Option<usize>> = vec![None; combien];
     let mut derniere = premiere.clone();
     let mut ecarts = vec![LOIN; combien - 1];
-    for (place, terme) in tokenizer.tokenize(debut).iter().enumerate() {
+    tokenizer.visit(debut, &mut |place, terme| {
         for &rang in rangs.get(terme).into_iter().flatten() {
             if let Some(avant) = rang.checked_sub(1).and_then(|avant| derniere[avant]) {
                 ecarts[rang - 1] = ecarts[rang - 1].min((place - avant).max(1));
@@ -129,7 +133,7 @@ fn places(
             premiere[rang].get_or_insert(place);
             derniere[rang] = Some(place);
         }
-    }
+    });
     let suite: usize = ecarts.iter().map(|ecart| LOIN - ecart).sum();
     let suite = suite as f64 / (ecarts.len() * (LOIN - 1)) as f64;
     let tot = premiere
@@ -206,7 +210,7 @@ impl InvertedIndex {
         mut keep: impl FnMut(NodeId) -> bool,
     ) -> WordCandidates {
         let mots = self.mots_de(query, k);
-        let mut rangs: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut rangs: FxHashMap<String, Vec<usize>> = FxHashMap::default();
         for (rang, mot) in mots.iter().enumerate() {
             for &(terme, _) in &mot.trouve_par {
                 let terme = self.vocabulaire.mot(terme).to_string();
@@ -436,7 +440,9 @@ mod tests {
         k: usize,
         garder: impl FnMut(NodeId) -> bool,
     ) -> Vec<WordHit> {
-        index.word_candidates(question, k, garder).ranked(|_| None)
+        index
+            .word_candidates(question, k, garder)
+            .ranked(|_| None::<String>)
     }
 
     fn trouves(index: &InvertedIndex, question: &str) -> Vec<u64> {
@@ -532,7 +538,7 @@ mod tests {
             "on a fini par copier la base entière avant de relire tout ce qui restait à dire",
         ];
         let sans = index(&textes).word_candidates("copier la base", 2, |_| true);
-        assert_eq!(sans.ranked(|_| None)[0].node, NodeId::new(0));
+        assert_eq!(sans.ranked(|_| None::<String>)[0].node, NodeId::new(0));
         let hits = classer(&textes, "copier la base", 2);
         assert_eq!(hits[0].node, NodeId::new(1), "{hits:?}");
         assert!(hits[0].closeness > hits[1].closeness);

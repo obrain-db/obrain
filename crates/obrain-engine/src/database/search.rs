@@ -6,7 +6,7 @@
     feature = "hybrid-search"
 ))]
 use obrain_common::types::NodeId;
-#[cfg(feature = "vector-index")]
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
 use obrain_common::types::Value;
 #[cfg(any(feature = "text-index", feature = "hybrid-search"))]
 use obrain_common::utils::error::Error;
@@ -521,9 +521,9 @@ impl super::ObrainDB {
             ))
         };
         let cle = obrain_common::types::PropertyKey::new(property);
-        let texte = |noeud| {
-            let valeur = self.store().get_node_property(noeud, &cle)?;
-            valeur.as_str().map(str::to_string)
+        let texte = |noeud| match self.store().get_node_property(noeud, &cle)? {
+            Value::String(texte) => Some(texte),
+            _ => None,
         };
         if let Some(store) = &self.substrate_store {
             self.informer_les_index();
