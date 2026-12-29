@@ -2859,6 +2859,9 @@ impl ZoneFile {
                     "EIO simule (failpoint de test) : msync refuse",
                 )));
             }
+            let nom = self.path.file_name().unwrap_or_default();
+            let nom = nom.to_string_lossy().into_owned();
+            crate::writer::MSYNC_FAITS.with(|c| c.borrow_mut().push(nom));
         }
         match &self.backing {
             ZoneBacking::Mmap { map, .. } => {
@@ -2877,7 +2880,7 @@ impl ZoneFile {
     /// Fsync the underlying file descriptor.
     pub fn fsync(&self) -> SubstrateResult<()> {
         if let ZoneBacking::Mmap { file, .. } = &self.backing {
-            file.fichier(&self.path)?.sync_all()?;
+            crate::es::synchroniser(&*file.fichier(&self.path)?)?;
         }
         Ok(())
     }

@@ -416,7 +416,7 @@ impl PropsOrdIndexZone {
         if let Some(rep) = self.chemin.parent()
             && let Ok(d) = std::fs::File::open(rep)
         {
-            let _ = d.sync_all();
+            let _ = crate::es::synchroniser(&d);
         }
 
         let rouvert = Self::ouvrir_chemin(&self.chemin);
