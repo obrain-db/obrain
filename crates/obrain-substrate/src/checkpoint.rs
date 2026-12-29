@@ -243,6 +243,7 @@ pub(crate) fn checkpoint_sous_fence(
         let dict = substrate.path().join(crate::store::DICT_FILENAME_PUB);
         let _dict = crate::store::VerrouDictionnaire::prendre(&dict);
         crate::store::oublier_la_reprise(&dict)?;
+        crate::es::jusqu_au_support(wal.path())?;
         match wal.tronquer(Some(fin)) {
             Ok(_) => break,
             Err(SubstrateError::TroncatureDifferee { .. }) if essai < ESSAIS => essai += 1,
@@ -496,6 +497,68 @@ mod tests {
             taille,
             "rien n'est raccourci"
         );
+    }
+
+    /// Un store dont le WAL a dépassé son seuil : le prochain `flush()` le vide.
+    fn store_au_wal_trop_gros(chemin: &Path) -> crate::SubstrateStore {
+        use obrain_core::graph::GraphStoreMut as _;
+        let s = crate::SubstrateStore::create(chemin).unwrap();
+        for i in 0..200_i64 {
+            let n = s.create_node(&["N"]);
+            s.set_node_property(n, "i", obrain_common::types::Value::Int64(i));
+        }
+        s.fsync_wal().unwrap();
+        s.definir_seuil_checkpoint(1024);
+        s
+    }
+
+    fn octets_du_wal(chemin: &Path) -> u64 {
+        fs::metadata(chemin.join("substrate.wal")).unwrap().len()
+    }
+
+    /// Vider le WAL commence par tout rendre durable : `flush()` ne le fait pas une première fois
+    /// pour rien. Il le faisait, et tenait l'écrivain deux fois plus longtemps.
+    #[test]
+    fn un_flush_qui_vide_le_wal_ne_pousse_les_colonnes_qu_une_fois() {
+        let td = tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        let s = store_au_wal_trop_gros(&chemin);
+        let avant = octets_du_wal(&chemin);
+        crate::writer::MSYNC_FAITS.with(|c| c.borrow_mut().clear());
+        s.flush().unwrap();
+        assert!(octets_du_wal(&chemin) < avant, "le WAL n'a pas été vidé");
+        let pousses = crate::writer::MSYNC_FAITS.with(|c| c.borrow().clone());
+        let fois = |zone: &str| pousses.iter().filter(|z| *z == zone).count();
+        assert_eq!(fois(crate::props_zone::PROPS_V2_FILENAME), 1, "{pousses:?}");
+        assert_eq!(
+            fois(crate::props_zone::PROPS_HEAP_V2_FILENAME),
+            1,
+            "{pousses:?}"
+        );
+        drop(s);
+        let s = crate::SubstrateStore::open(&chemin).unwrap();
+        use obrain_core::graph::GraphStore as _;
+        assert_eq!(s.node_count(), 200);
+    }
+
+    /// Un checkpoint automatique raté n'est pas une panne ; des zones que le système a refusé
+    /// d'écrire en sont une, même quand c'est lui qui les poussait. La redemander ne prouverait rien :
+    /// après un `msync` refusé, le suivant peut réussir sans avoir écrit.
+    #[test]
+    fn un_flush_qui_vide_le_wal_dit_que_les_zones_ne_sont_pas_ecrites() {
+        let td = tempdir().unwrap();
+        let chemin = td.path().join("kb");
+        let s = store_au_wal_trop_gros(&chemin);
+        let avant = octets_du_wal(&chemin);
+        crate::writer::armer_echec_msync("substrate.nodes");
+        assert!(s.flush().is_err());
+        assert!(crate::writer::echec_msync_a_tire());
+        assert!(
+            octets_du_wal(&chemin) >= avant,
+            "le WAL a été vidé malgré l'échec"
+        );
+        s.flush().unwrap();
+        assert!(octets_du_wal(&chemin) < avant);
     }
 
     #[test]

@@ -15,6 +15,91 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 
+// ── UNE SUITE DE FICHIERS, UN SEUL VIDAGE DU DISQUE ─────────────────────────
+
+thread_local! {
+    /// Combien de [`Suite`] ce thread a en cours.
+    static SUITES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Des fichiers rendus durables l'un après l'autre, et qui ne valent qu'ensemble : un flush, un
+/// checkpoint.
+///
+/// Chez Apple, `File::sync_all` ne pousse pas seulement le fichier : il attend que le disque ait vidé
+/// tout son cache (`F_FULLFSYNC`), donc aussi ce que les autres programmes écrivent. Un flush qui vide
+/// le WAL en comptait trente, et tenait l'écrivain dix secondes pendant qu'un compilateur chargeait le
+/// disque. Dans une suite, chaque fichier est poussé puis suivi d'une BARRIÈRE (`F_BARRIERFSYNC`) :
+/// rien de ce qui vient après n'atteint le support avant lui. L'ordre est donc le même à chaque étape,
+/// et une coupure laisse un des états qu'elle laissait déjà ; seul [`Self::finir`] attend le disque,
+/// pour tout ce qui précède. Ailleurs, rien ne change.
+///
+/// Ne vaut que pour son thread, et jamais pour le WAL : un autre peut attendre son `fsync` pour
+/// acquitter une transaction.
+pub(crate) struct Suite<'a> {
+    /// Un fichier de la base, par lequel demander au disque de se vider.
+    temoin: &'a Path,
+    _de_ce_thread: std::marker::PhantomData<*const ()>,
+}
+
+impl<'a> Suite<'a> {
+    pub(crate) fn commencer(temoin: &'a Path) -> Self {
+        SUITES.with(|n| n.set(n.get() + 1));
+        Self {
+            temoin,
+            _de_ce_thread: std::marker::PhantomData,
+        }
+    }
+
+    /// Tout ce qui a été poussé depuis le début est sur le support au retour. Une suite abandonnée
+    /// (une erreur) ne promet rien, et son appelant non plus.
+    pub(crate) fn finir(self) -> io::Result<()> {
+        jusqu_au_support(self.temoin)
+    }
+}
+
+impl Drop for Suite<'_> {
+    fn drop(&mut self) {
+        SUITES.with(|n| n.set(n.get() - 1));
+    }
+}
+
+/// Dans une [`Suite`], attend que ce qu'elle a déjà poussé soit sur le support : avant de détruire ce
+/// qui permettrait de le refaire. Hors d'une suite, tout l'est déjà.
+pub(crate) fn jusqu_au_support(temoin: &Path) -> io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    if SUITES.with(std::cell::Cell::get) > 0 {
+        return File::open(temoin)?.sync_all();
+    }
+    let _ = temoin;
+    Ok(())
+}
+
+/// Le contenu d'un fichier (ou les noms d'un répertoire) sur le support ; dans une [`Suite`], au plus
+/// tard à sa fin, et avant tout ce qui la suit.
+#[cfg_attr(target_vendor = "apple", allow(unsafe_code))]
+pub(crate) fn synchroniser(fichier: &File) -> io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    if SUITES.with(std::cell::Cell::get) > 0 {
+        use std::os::fd::AsRawFd as _;
+        /// `<sys/fcntl.h>`.
+        const F_BARRIERFSYNC: libc::c_int = 85;
+        // SAFETY: le descripteur est celui d'un `File` emprunté ; la commande ne prend rien d'autre.
+        if unsafe { libc::fcntl(fichier.as_raw_fd(), F_BARRIERFSYNC) } != -1 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        // Un système de fichiers sans barrière. Toute autre erreur est celle de l'écriture : la
+        // redemander autrement pourrait réussir sans avoir rien écrit.
+        if !matches!(
+            e.raw_os_error(),
+            Some(libc::ENOTSUP | libc::EINVAL | libc::ENOTTY)
+        ) {
+            return Err(e);
+        }
+    }
+    fichier.sync_all()
+}
+
 /// Opérations de fichier non mappées du substrat.
 pub trait EspaceFichiers: Send + Sync + std::fmt::Debug {
     /// Lit tout le contenu d'un fichier.
@@ -348,7 +433,7 @@ impl EspaceFichiers for Natif {
             .truncate(true)
             .open(chemin)?;
         f.write_all(octets)?;
-        f.sync_all()
+        synchroniser(&f)
     }
 
     fn ecrire_tout(&self, chemin: &Path, octets: &[u8]) -> io::Result<()> {
@@ -367,7 +452,7 @@ impl EspaceFichiers for Natif {
     fn synchroniser_repertoire(&self, repertoire: &Path) -> io::Result<()> {
         #[cfg(unix)]
         {
-            File::open(repertoire)?.sync_all()
+            synchroniser(&File::open(repertoire)?)
         }
         #[cfg(not(unix))]
         {

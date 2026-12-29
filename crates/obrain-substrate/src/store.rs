@@ -14946,6 +14946,47 @@ impl SubstrateStore {
     ///    WAL as source of truth (replay will reconstruct both).
     pub fn flush(&self) -> SubstrateResult<()> {
         self.exiger_ecriture("flush")?;
+        let wal = self.writer.wal();
+        let suite = crate::es::Suite::commencer(wal.path());
+        // Vider un journal trop gros commence par tout rendre durable : autant ne pas l'avoir
+        // déjà fait. Sinon, et pour ce qui a grandi entre-temps, voir à la fin de `rendre_durable`.
+        if !self.vider_un_wal_trop_gros()? {
+            self.rendre_durable()?;
+            // Surveillance du WAL, EN DERNIER : tout est durable a ce point, donc
+            // un checkpoint declenche ici ne peut rien perdre.
+            self.vider_un_wal_trop_gros()?;
+        }
+        self.noter_la_fin_du_flush();
+        self.fusionner_les_index();
+        suite.finir()?;
+        Ok(())
+    }
+
+    /// Où le WAL en était quand tout ce qu'il porte est devenu durable.
+    fn noter_la_fin_du_flush(&self) {
+        // ── Chantier SlotRemappable — publication de la BASELINE ──
+        //
+        // APRES le checkpoint eventuel (qui TRONQUE le WAL et remet son
+        // offset a zero : publier avant aurait fige une valeur qui
+        // n'existe plus), et APRES le commit de ce flush.
+        //
+        // Le dict, lui, retient l'offset PRE-commit (`offset_du_flush`) :
+        // la fenetre de rejeu contient donc au plus le marqueur de commit
+        // de ce flush, un NoOp qui n'adresse aucun slot. C'est pourquoi la
+        // baseline publiee ici est l'offset COURANT et non `offset_du_flush`
+        // — ce que le writer verifie, c'est « aucune ecriture porteuse de
+        // slots ne traine dans la fenetre de rejeu ».
+        let offset = self.writer.wal().offset();
+        self.writer.note_durable_baseline(offset);
+        // Garde de fermeture : on note l offset APRES commit, seul moment
+        // ou il reflete vraiment « tout est ecrit ».
+        self.offset_wal_au_dernier_flush
+            .store(offset, Ordering::Release);
+    }
+
+    /// Ce que [`Self::flush`] rend durable, sans vider le journal ni ré-ancrer les index : l'appelant
+    /// le fait, une fois le journal dans son état définitif.
+    fn rendre_durable(&self) -> SubstrateResult<()> {
         // Numéro des échecs d'append connus AVANT ce flush : seuls ceux-là sont
         // couverts par les zones persistées ci-dessous (voir `lever_echecs_append_jusqua`).
         let echecs_avant_flush = self.writer.wal().compteur_echecs_append();
@@ -15057,39 +15098,19 @@ impl SubstrateStore {
         self.writer
             .wal()
             .lever_echecs_append_jusqua(echecs_avant_flush);
+        Ok(())
+    }
 
-        // Surveillance du WAL, EN DERNIER : tout est durable a ce point, donc
-        // un checkpoint declenche ici ne peut rien perdre. Le drapeau de
-        // reentrance empeche la recursion (checkpoint -> flush -> checkpoint).
-        self.checkpoint_si_wal_trop_gros();
-
-        // ── Chantier SlotRemappable — publication de la BASELINE ──
-        //
-        // APRES le checkpoint eventuel (qui TRONQUE le WAL et remet son
-        // offset a zero : publier avant aurait fige une valeur qui
-        // n'existe plus), et APRES le commit de ce flush.
-        //
-        // Le dict, lui, retient l'offset PRE-commit (`offset_du_flush`) :
-        // la fenetre de rejeu contient donc au plus le marqueur de commit
-        // de ce flush, un NoOp qui n'adresse aucun slot. C'est pourquoi la
-        // baseline publiee ici est l'offset COURANT et non `offset_du_flush`
-        // — ce que le writer verifie, c'est « aucune ecriture porteuse de
-        // slots ne traine dans la fenetre de rejeu ».
-        let _ = offset_du_flush;
-        self.writer
-            .note_durable_baseline(self.writer.wal().offset());
-
-        // ── FUSION DE L'INDEX ORDONNÉ, APRÈS le checkpoint éventuel ──
-        //
-        // L'ordre est ce qui rend l'ancre juste : un checkpoint TRONQUE le
-        // WAL et remet son offset à zéro. Fusionner avant l'aurait ancré sur
-        // un offset qui n'existe plus une seconde plus tard, et l'index se
-        // serait déclaré non fiable à la réouverture suivante — sans faute,
-        // mais sans jamais servir non plus.
-        //
-        // Un échec ici ne doit PAS faire échouer le flush : les données sont
-        // durables, seul l'index ne l'est pas. On avertit, et l'index se
-        // taira à la réouverture (ancres divergentes) au lieu de mentir.
+    /// ── FUSION DES INDEX, une fois le journal dans son état définitif ──
+    ///
+    /// L'ordre est ce qui rend l'ancre juste : un checkpoint TRONQUE le WAL et remet son offset à
+    /// zéro. Fusionner avant l'aurait ancré sur un offset qui n'existe plus une seconde plus tard, et
+    /// l'index se serait déclaré non fiable à la réouverture suivante — sans faute, mais sans jamais
+    /// servir non plus.
+    ///
+    /// Un échec ici ne fait PAS échouer l'appelant : les données sont durables, seul l'index ne l'est
+    /// pas. On avertit, et l'index se tait à la réouverture (ancres divergentes) au lieu de mentir.
+    fn fusionner_les_index(&self) {
         if let Err(e) = self.fusionner_index_ordonne() {
             tracing::warn!(erreur = %e, "fusion de l'index ordonné echouee — \
                  l index restera muet jusqu a une reconstruction");
@@ -15097,23 +15118,17 @@ impl SubstrateStore {
         // (NATIF-J6) La zone ORDONNEE PAR VALEUR se re-synchronise au meme
         // instant, rebatie depuis les chaines (source de verite, jamais
         // perimee) sous les ancres fraiches. Sans effet si rien n'y est encore
-        // indexe. Un echec ne fait pas echouer le flush.
+        // indexe.
         if let Err(e) = self.fusionner_index_ord_valeur() {
             tracing::warn!(erreur = %e, "re-sync index ordonne-valeur echouee — \
                  ORDER BY/min-max balaieront jusqu a une reconstruction");
         }
         // (T7) L'index d'ÉGALITÉ se fusionne au même instant et sous les
-        // mêmes ancres — et son échec ne fait pas davantage échouer le
-        // flush : la reconstruction par processus reste le filet.
+        // mêmes ancres : la reconstruction par processus reste le filet.
         if let Err(e) = self.fusionner_index_egalite() {
             tracing::warn!(erreur = %e, "fusion de l'index d'égalité échouée — \
                  reconstruction par processus à la prochaine ouverture");
         }
-        // Garde de fermeture : on note l offset APRES commit, seul moment
-        // ou il reflete vraiment « tout est ecrit ».
-        self.offset_wal_au_dernier_flush
-            .store(self.writer.wal().offset(), Ordering::Release);
-        Ok(())
     }
 
     /// [`Self::flush`], then a full [`crate::checkpoint::checkpoint`]:
@@ -15238,6 +15253,20 @@ impl SubstrateStore {
     /// jamais — c'est tout l'objet de la pièce 1 (la troncature est rendue
     /// récupérable par l'écrivain qui la subit, `wal_io::append_sous_verrou`).
     pub fn checkpoint_elu(&self) -> SubstrateResult<crate::checkpoint::CheckpointOutcome> {
+        let wal = self.writer.wal();
+        let suite = crate::es::Suite::commencer(wal.path());
+        let issue = self.checkpoint_ou_echec_du_flush(&mut false)?;
+        suite.finir()?;
+        Ok(issue)
+    }
+
+    /// [`Self::checkpoint_elu`]. `echec_du_flush` dit que l'erreur vient de [`Self::rendre_durable`] :
+    /// celle-là se dit à qui demandait que tout soit durable, et ne se retente pas (un `msync` qui a
+    /// échoué peut réussir ensuite sans avoir écrit ce qu'il devait).
+    fn checkpoint_ou_echec_du_flush(
+        &self,
+        echec_du_flush: &mut bool,
+    ) -> SubstrateResult<crate::checkpoint::CheckpointOutcome> {
         self.exiger_ecriture("checkpoint")?;
         use crate::checkpoint::CheckpointOutcome;
         // ── L'ÉLECTION D'ABORD, LE FLUSH ENSUITE ────────────────────────────
@@ -15259,8 +15288,10 @@ impl SubstrateStore {
             }
         }
         // Flush BEFORE truncating: the WAL is only redundant once the
-        // zones, dict and sidecar are all current.
-        self.flush()?;
+        // zones, dict and sidecar are all current. Les index attendent le WAL neuf.
+        self.rendre_durable()
+            .inspect_err(|_| *echec_du_flush = true)?;
+        self.noter_la_fin_du_flush();
         // Le plus long est fait, porte ouverte. Plus rien ne commence jusqu'à la troncature.
         let _porte = (self.ecriture_partagee).then(|| {
             let porte = wal.fermer_la_porte();
@@ -15324,28 +15355,18 @@ impl SubstrateStore {
             // MP-8 : une transaction en vol non scellée borne la troncature. Rien
             // n'a été tronqué ; la fenêtre persistée reste celle du flush ci-dessus.
             Err(SubstrateError::CheckpointDiffere { offset, tx }) => {
+                self.fusionner_les_index();
                 return Ok(CheckpointOutcome::Differe { offset, tx });
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                self.fusionner_les_index();
+                return Err(e);
+            }
         };
         drop(journal);
-        // La troncature vient d'invalider l'ancre WAL posée par le `flush()`
-        // ci-dessus. On la repose sur le WAL NEUF, sans quoi l'index serait
-        // declare non fiable a chaque reouverture suivant un checkpoint.
-        if let Err(e) = self.fusionner_index_ordonne() {
-            tracing::warn!(erreur = %e, "re-ancrage de l'index ordonné apres checkpoint echoue");
-        }
-        // (NATIF-J6) Meme re-ancrage pour la zone ordonnee par valeur, rebatie
-        // depuis les chaines sous le WAL neuf.
-        if let Err(e) = self.fusionner_index_ord_valeur() {
-            tracing::warn!(erreur = %e, "re-ancrage index ordonne-valeur apres checkpoint echoue");
-        }
-        // (T7) Même re-ancrage pour l'index d'égalité : sans lui, la
-        // troncature du WAL le déclarerait non fiable à chaque réouverture
-        // suivant un checkpoint.
-        if let Err(e) = self.fusionner_index_egalite() {
-            tracing::warn!(erreur = %e, "re-ancrage de l'index d'égalité apres checkpoint echoue");
-        }
+        // Sur le WAL NEUF : ancrés sur l'ancien, les index seraient déclarés non fiables à chaque
+        // réouverture suivant un checkpoint.
+        self.fusionner_les_index();
         // Le fence est rendu ICI, à la fin du travail qu'il protégeait — pas
         // avant : un pair qui prendrait le fence pendant le ré-ancrage des index
         // tronquerait un WAL que ces index décrivent encore.
@@ -15421,23 +15442,32 @@ impl SubstrateStore {
     /// Appele depuis le chemin de commit, ou le cout d'une lecture d'offset
     /// est negligeable devant celui d'un fsync deja paye.
     pub fn checkpoint_si_wal_trop_gros(&self) {
+        if let Err(e) = self.vider_un_wal_trop_gros() {
+            tracing::warn!(erreur = %e, "checkpoint automatique echoue");
+        }
+    }
+
+    /// [`Self::checkpoint_si_wal_trop_gros`]. Rend `true` quand tout ce qui était écrit est devenu
+    /// durable au passage. Une erreur est celle de cette étape-là : un checkpoint raté après elle n'en
+    /// est pas une.
+    fn vider_un_wal_trop_gros(&self) -> SubstrateResult<bool> {
         // Lecture seule : aucun checkpoint, jamais (le WAL n'est pas le nôtre).
         if self.est_lecture_seule() {
-            return;
+            return Ok(false);
         }
         let seuil = self.seuil_checkpoint();
         if seuil == 0 {
-            return;
+            return Ok(false);
         }
         let taille = self.writer.wal().offset();
         if taille < seuil || taille < self.prochain_checkpoint.load(Ordering::Relaxed) {
-            return;
+            return Ok(false);
         }
-        // Un seul checkpoint a la fois, et pas de recursion via `flush()`.
+        // Un seul checkpoint a la fois.
         // `swap` plutot que `load` puis `store` : deux threads qui franchissent
         // le seuil en meme temps ne doivent pas checkpointer tous les deux.
         if self.checkpoint_en_cours.swap(true, Ordering::Acquire) {
-            return;
+            return Ok(false);
         }
         let t = web_time::Instant::now();
         // ── PHASE B, PIÈCE 1 : LE CHECKPOINT AUTOMATIQUE PASSE PAR L'ÉLECTION ──
@@ -15453,7 +15483,16 @@ impl SubstrateStore {
         // « Non élu » n'est PAS un échec : c'est le système qui a fonctionné. On
         // le journalise en `debug` — pas en `warn` — sinon chaque flush d'un store
         // multi-écrivains produirait un avertissement mensonger.
-        match self.checkpoint_elu() {
+        let mut echec_du_flush = false;
+        let issue = self.checkpoint_ou_echec_du_flush(&mut echec_du_flush);
+        self.checkpoint_en_cours.store(false, Ordering::Release);
+        let durable = matches!(
+            issue,
+            Ok(crate::checkpoint::CheckpointOutcome::Fait(_)
+                | crate::checkpoint::CheckpointOutcome::Differe { .. })
+        );
+        match issue {
+            Err(e) if echec_du_flush => return Err(e),
             Ok(crate::checkpoint::CheckpointOutcome::Fait(stats)) => {
                 self.prochain_checkpoint.store(0, Ordering::Relaxed);
                 tracing::info!(
@@ -15483,7 +15522,7 @@ impl SubstrateStore {
             // l'ecriture en cours transformerait une gene en panne.
             Err(e) => tracing::warn!(erreur = %e, "checkpoint automatique echoue"),
         }
-        self.checkpoint_en_cours.store(false, Ordering::Release);
+        Ok(durable)
     }
 
     /// Returns `true` when the v2 props zone
@@ -15628,7 +15667,7 @@ impl SubstrateStore {
         if let Some(rep) = chemin.parent()
             && let Ok(d) = std::fs::File::open(rep)
         {
-            let _ = d.sync_all();
+            let _ = crate::es::synchroniser(&d);
         }
         tracing::info!(
             marqueur = %chemin.display(),

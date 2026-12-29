@@ -4767,6 +4767,13 @@ pub(crate) fn armer_echec_msync(suffixe: &str) {
     ECHEC_MSYNC.with(|c| *c.borrow_mut() = Some(suffixe.to_string()));
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Les noms des zones que ce thread a poussées ([`crate::file::ZoneFile::msync`]), dans l'ordre.
+    pub(crate) static MSYNC_FAITS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Vrai si le failpoint de `msync` a TIRE (donc s'est desarme).
 #[cfg(test)]
 pub(crate) fn echec_msync_a_tire() -> bool {

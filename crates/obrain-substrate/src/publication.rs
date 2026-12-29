@@ -34,7 +34,7 @@ impl Temporaire {
             publie: false,
         };
         ecrire(&mut fichier)?;
-        fichier.sync_all()?;
+        crate::es::synchroniser(&fichier)?;
         Ok(temporaire)
     }
 
