@@ -68,7 +68,7 @@
 
 #![allow(unsafe_code)]
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 
@@ -116,10 +116,58 @@ pub struct DegreeHeader {
 // Static check: the header MUST be exactly 64 B.
 const _: [(); 1] = [(); (std::mem::size_of::<DegreeHeader>() == HEADER_SIZE) as usize];
 
+/// Combien d'octets de degrés chaque somme de [`Sommes`] couvre.
+const PAR_SOMME: usize = 1 << 20;
+
+/// Le CRC de chaque mébioctet de degrés, et lesquels ont changé depuis. Celui de l'en-tête s'en
+/// compose : il ne coûte que ce qui a changé, et non toute la colonne à chaque vidage.
+#[derive(Default)]
+struct Sommes(Vec<(u32, AtomicBool)>);
+
+impl Sommes {
+    /// Une somme pour chaque mébioctet de `octets`, celles que l'on ne sait pas encore à refaire.
+    fn couvrir(&mut self, octets: usize) {
+        // Le dernier mébioctet pouvait être entamé : il a grandi.
+        if let Some((_, sale)) = self.0.last_mut() {
+            *sale.get_mut() = true;
+        }
+        (self.0).resize_with(octets.div_ceil(PAR_SOMME), || (0, AtomicBool::new(true)));
+    }
+
+    /// Le mébioctet de ce slot a changé.
+    fn salir(&self, slot: u32) {
+        let (_, sale) = &self.0[slot as usize * DEGREE_RECORD_SIZE / PAR_SOMME];
+        // Presque toujours déjà dit : le relire ne dispute pas la ligne de cache.
+        if !sale.load(Ordering::Relaxed) {
+            sale.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn tout_salir(&mut self) {
+        for (_, sale) in &mut self.0 {
+            *sale.get_mut() = true;
+        }
+    }
+
+    /// Le CRC de tous ces degrés.
+    fn de(&mut self, degres: &[u8]) -> u32 {
+        let mut toutes = crc32fast::Hasher::new();
+        for ((somme, sale), bloc) in self.0.iter_mut().zip(degres.chunks(PAR_SOMME)) {
+            if std::mem::take(sale.get_mut()) {
+                *somme = crc32fast::hash(bloc);
+            }
+            let bloc = crc32fast::Hasher::new_with_initial_len(*somme, bloc.len() as u64);
+            toutes.combine(&bloc);
+        }
+        toutes.finalize()
+    }
+}
+
 /// In-memory degree column handle. Wraps a mmap'd zone file.
 pub struct DegreeColumn {
     zf: ZoneFile,
     n_slots: u32,
+    sommes: Sommes,
 }
 
 impl DegreeColumn {
@@ -183,7 +231,13 @@ impl DegreeColumn {
         };
         header._reserved[0] = remap_epoch;
         zf.as_slice_mut()[..HEADER_SIZE].copy_from_slice(bytemuck::bytes_of(&header));
-        Ok(Self { zf, n_slots })
+        let mut sommes = Sommes::default();
+        sommes.couvrir(payload_bytes);
+        Ok(Self {
+            zf,
+            n_slots,
+            sommes,
+        })
     }
 
     /// Open an existing total-degree column (T5 default filename).
@@ -232,17 +286,19 @@ impl DegreeColumn {
             return Ok(None);
         }
         // CRC validation (IEEE polynomial via crc32fast).
-        let payload = &slice[HEADER_SIZE..expected_end];
-        let mut h = crc32fast::Hasher::new();
-        h.update(payload);
-        let computed = h.finalize();
-        if computed != header.crc32 {
+        let mut sommes = Sommes::default();
+        sommes.couvrir(payload_bytes);
+        if sommes.de(&slice[HEADER_SIZE..expected_end]) != header.crc32 {
             return Ok(None);
         }
         // Copy n_slots out before we move zf (borrow on `header` keeps
         // `zf` alive otherwise).
         let n_slots = header.n_slots;
-        Ok(Some(Self { zf, n_slots }))
+        Ok(Some(Self {
+            zf,
+            n_slots,
+            sommes,
+        }))
     }
 
     /// Number of slots currently covered (including slot 0 sentinel).
@@ -297,6 +353,7 @@ impl DegreeColumn {
         } else {
             atomic.fetch_sub((-delta) as u32, Ordering::Relaxed);
         }
+        self.sommes.salir(slot);
     }
 
     /// Atomically increment in-degree for `slot` by `delta`. Same as
@@ -319,6 +376,7 @@ impl DegreeColumn {
         } else {
             atomic.fetch_sub((-delta) as u32, Ordering::Relaxed);
         }
+        self.sommes.salir(slot);
     }
 
     /// Ensure `slot` is covered by the column. If `slot >= n_slots`,
@@ -346,6 +404,7 @@ impl DegreeColumn {
         // courant de l'en-tête est PRÉSERVÉ (chantier SlotRemappable).
         let remap_epoch = self.header_remap_epoch();
         self.n_slots = new_n_slots;
+        self.sommes.couvrir(payload_bytes);
         let mut header = DegreeHeader {
             magic: DEGREE_MAGIC,
             version: DEGREE_VERSION,
@@ -380,6 +439,7 @@ impl DegreeColumn {
     pub(crate) fn zero_out_in(&mut self) {
         let payload_end = HEADER_SIZE + (self.n_slots as usize) * DEGREE_RECORD_SIZE;
         crate::creux::effacer(&mut self.zf.as_slice_mut()[HEADER_SIZE..payload_end]);
+        self.sommes.tout_salir();
     }
 
     /// Ces degrés comptent-ils `relations` ? Chacune compte 1 chez chacun de ses bouts : les
@@ -433,11 +493,9 @@ impl DegreeColumn {
         self.n_slots = (permuted.len() / DEGREE_RECORD_SIZE) as u32;
 
         // En-tête complet EN DERNIER : CRC + epoch, puis durabilité.
-        let crc = {
-            let mut h = crc32fast::Hasher::new();
-            h.update(&self.zf.as_slice()[HEADER_SIZE..HEADER_SIZE + permuted.len()]);
-            h.finalize()
-        };
+        self.sommes = Sommes::default();
+        self.sommes.couvrir(permuted.len());
+        let crc = self.sommes.de(&permuted);
         let mut header = DegreeHeader {
             magic: DEGREE_MAGIC,
             version: DEGREE_VERSION,
@@ -456,14 +514,13 @@ impl DegreeColumn {
         Ok(())
     }
 
-    /// Compute CRC over the payload and patch the header. Call before
-    /// `msync` / `fsync` for durability.
+    /// Patch the header with the CRC of the payload. Call before `msync` / `fsync` for durability.
+    ///
+    /// It reads again only what changed since the last call.
     pub fn persist_header_crc(&mut self) {
         let payload_bytes = (self.n_slots as usize) * DEGREE_RECORD_SIZE;
         let payload_end = HEADER_SIZE + payload_bytes;
-        let mut h = crc32fast::Hasher::new();
-        h.update(&self.zf.as_slice()[HEADER_SIZE..payload_end]);
-        let crc = h.finalize();
+        let crc = (self.sommes).de(&self.zf.as_slice()[HEADER_SIZE..payload_end]);
         // Patch crc32 field in-place in the mmap'd header.
         let bytes = self.zf.as_slice_mut();
         bytes[16..20].copy_from_slice(&crc.to_le_bytes());
@@ -564,6 +621,41 @@ mod tests {
         assert_eq!(col.out_degree(10), 42);
         assert_eq!(col.in_degree(10), 17);
         assert_eq!(col.out_degree(20), 3);
+    }
+
+    /// Le CRC de l'en-tête, composé de ce qui a changé, est celui de tout ce que le fichier tient.
+    #[test]
+    fn le_crc_de_ce_qui_a_change_est_celui_de_toute_la_colonne() {
+        let (td, sub) = fresh_substrate();
+        let par_somme = (PAR_SOMME / DEGREE_RECORD_SIZE) as u32;
+        let mut col = DegreeColumn::create(&sub, 2 * par_somme + 7).unwrap();
+        let juste = |col: &mut DegreeColumn| {
+            col.persist_header_crc();
+            let fin = HEADER_SIZE + col.n_slots() as usize * DEGREE_RECORD_SIZE;
+            let octets = &col.zf.as_slice()[..fin];
+            let ecrit = u32::from_le_bytes(octets[16..20].try_into().unwrap());
+            assert_eq!(ecrit, crc32fast::hash(&octets[HEADER_SIZE..]));
+        };
+        juste(&mut col);
+        for slot in [1, par_somme - 1, par_somme, 2 * par_somme + 6] {
+            col.incr_out(slot, 3);
+            juste(&mut col);
+            col.incr_in(slot, 1);
+            juste(&mut col);
+        }
+        // Elle grandit au milieu d'un mébioctet, puis s'efface.
+        col.ensure_slot(5 * par_somme).unwrap();
+        juste(&mut col);
+        col.incr_in(5 * par_somme, 1);
+        juste(&mut col);
+        col.msync().unwrap();
+        drop(col);
+        let mut col = DegreeColumn::open(&sub).unwrap().expect("CRC juste");
+        col.incr_out(par_somme, -3);
+        juste(&mut col);
+        col.zero_out_in();
+        juste(&mut col);
+        drop((col, sub, td));
     }
 
     #[test]
