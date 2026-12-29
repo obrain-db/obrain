@@ -53,6 +53,8 @@
 
 #![cfg(all(feature = "synapse", feature = "substrate"))]
 
+mod report_receipt;
+
 use std::sync::Arc;
 use std::time::Duration;
 use web_time::Instant;
@@ -256,9 +258,8 @@ fn t3_micro_bench_10k_reinforces() {
             "feedback_sla_ms": 50.0,
         },
     });
-    let path = "/tmp/synapse-reinforce-micro.json";
-    std::fs::write(path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
-    eprintln!("[T3.4] report → {}", path);
+    let path = report_receipt::write_report("synapse-reinforce-micro.json", &report);
+    eprintln!("[T3.4] report → {}", path.display());
 
     // Substrate scenario must produce queue_count == N_REINFORCES
     // (one MetadataDelta per reinforce call).

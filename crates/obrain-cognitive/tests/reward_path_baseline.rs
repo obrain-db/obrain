@@ -28,6 +28,8 @@
 
 #![cfg(all(feature = "synapse", feature = "substrate"))]
 
+mod report_receipt;
+
 use web_time::Instant;
 
 use obrain_common::types::{NodeId, Value};
@@ -180,10 +182,8 @@ fn reward_path_baseline_emits_json_and_passes_gate() {
         "all_gates_pass": all_ok,
     });
 
-    let path = "/tmp/reward-path-baseline.json";
-    std::fs::write(path, serde_json::to_string_pretty(&final_report).unwrap())
-        .expect("write reward-path-baseline.json");
-    eprintln!("[T5.bench] report → {path}");
+    let path = report_receipt::write_report("reward-path-baseline.json", &final_report);
+    eprintln!("[T5.bench] report → {}", path.display());
 
     // Note: this assert tells us whether T5's RAM-only refactor is
     // necessary for the SLA. PASS → T5 becomes a backlog optimisation
@@ -191,6 +191,6 @@ fn reward_path_baseline_emits_json_and_passes_gate() {
     assert!(
         all_ok,
         "reward path p99 over 50 ms gate — T5 RewardStore refactor required (see {})",
-        path
+        path.display()
     );
 }

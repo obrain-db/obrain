@@ -4,7 +4,7 @@
 //! "reinforce N context pairs" with N = `FALLBACK_CAP` (the post-T2
 //! worst case from `feedback.rs`) on a `SynapseStore` pre-loaded with
 //! 1k, 10k, and 100k synapses. Emits per-scenario p50/p95/p99 plus
-//! delta-counter snapshots to `/tmp/feedback-baseline.json` and asserts
+//! delta-counter snapshots to `/tmp/feedback-baseline.json` (or `OBRAIN_TEST_REPORT_DIR`) and asserts
 //! the plan-level performance gates.
 //!
 //! `NODES_PER_CYCLE` tracks `FALLBACK_CAP` directly so the bench
@@ -31,6 +31,8 @@
 //!        --features synapse,substrate -- --nocapture`
 
 #![cfg(all(feature = "synapse", feature = "substrate"))]
+
+mod report_receipt;
 
 use std::sync::Arc;
 use web_time::Instant;
@@ -224,16 +226,14 @@ fn feedback_baseline_emits_json_and_passes_gates() {
         "all_gates_pass": all_ok,
     });
 
-    let path = "/tmp/feedback-baseline.json";
-    std::fs::write(path, serde_json::to_string_pretty(&final_report).unwrap())
-        .expect("write feedback-baseline.json");
-    eprintln!("[T1.3] report → {path}");
+    let path = report_receipt::write_report("feedback-baseline.json", &final_report);
+    eprintln!("[T1.3] report → {}", path.display());
 
     if porte_armee() {
         assert!(
             all_ok,
             "one or more scenarios failed performance gates — see {}",
-            path
+            path.display()
         );
     } else if !all_ok {
         eprintln!(
