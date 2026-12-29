@@ -6,7 +6,7 @@
     feature = "hybrid-search"
 ))]
 use obrain_common::types::NodeId;
-#[cfg(feature = "vector-index")]
+#[cfg(any(feature = "vector-index", feature = "text-index"))]
 use obrain_common::types::Value;
 #[cfg(any(feature = "text-index", feature = "hybrid-search"))]
 use obrain_common::utils::error::Error;
@@ -497,11 +497,11 @@ impl super::ObrainDB {
     /// meilleur d'abord, parmi ceux que `keep` accepte.
     ///
     /// [`Self::text_search`] classe par BM25, et ne trouve que des mots entiers. Ici, un nœud qui a
-    /// tous les mots de la question passe devant celui qui en répète un, le dernier mot peut être
-    /// en train de s'écrire, et une faute se rattrape : voir
-    /// [`InvertedIndex::search_words`](obrain_core::index::text::InvertedIndex::search_words).
-    /// `keep` n'est interrogé que d'un nœud sur le point d'être rendu ; l'index est tenu en
-    /// lecture pendant ce temps.
+    /// tous les mots de la question passe devant celui qui en répète un, et à égalité celui où ils
+    /// se suivent. Le dernier mot peut être en train de s'écrire, et une faute se rattrape : voir
+    /// [`InvertedIndex::word_candidates`](obrain_core::index::text::InvertedIndex::word_candidates).
+    /// `keep` n'est interrogé que des mieux placés ; l'index est tenu en lecture pendant ce temps,
+    /// et ne l'est plus quand leurs textes sont relus.
     ///
     /// # Errors
     ///
@@ -520,16 +520,24 @@ impl super::ObrainDB {
                 "Aucun index texte pour :{label}({property}). Appelle create_text_index() d'abord."
             ))
         };
+        let cle = obrain_common::types::PropertyKey::new(property);
+        let texte = |noeud| match self.store().get_node_property(noeud, &cle)? {
+            Value::String(texte) => Some(texte),
+            _ => None,
+        };
         if let Some(store) = &self.substrate_store {
             self.informer_les_index();
             let index = self.index_texte.trouver(store, label, property);
             let index = index.ok_or_else(absent)?;
             let contenu = index.ouvrir(&self.index_texte, store).read();
-            return Ok(contenu.search_words(query, k, keep));
+            let candidats = contenu.word_candidates(query, k, keep);
+            drop(contenu);
+            return Ok(candidats.ranked(texte));
         }
         let index = self.store.get_text_index(label, property);
         let index = index.ok_or_else(absent)?;
-        Ok(index.read().search_words(query, k, keep))
+        let candidats = index.read().word_candidates(query, k, keep);
+        Ok(candidats.ranked(texte))
     }
 
     /// Performs hybrid search combining text (BM25) and vector similarity.
