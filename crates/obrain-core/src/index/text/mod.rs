@@ -37,7 +37,7 @@ mod tokenizer;
 mod vocabulaire;
 
 pub use inverted_index::{BM25Config, InvertedIndex};
-pub use mots::WordHit;
+pub use mots::{WordCandidates, WordHit};
 pub use tokenizer::{SimpleTokenizer, Tokenizer, WordTokenizer};
 
 #[cfg(feature = "hybrid-search")]

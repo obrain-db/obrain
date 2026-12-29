@@ -6,6 +6,7 @@ use super::vocabulaire::Vocabulaire;
 use obrain_common::types::NodeId;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
+use std::sync::Arc;
 
 /// Configuration for BM25 scoring.
 #[derive(Debug, Clone)]
@@ -86,7 +87,7 @@ pub struct InvertedIndex {
     /// See [`Self::revision`].
     revision: u64,
     /// Tokenizer used for indexing and querying.
-    pub(super) tokenizer: Box<dyn Tokenizer>,
+    pub(super) tokenizer: Arc<dyn Tokenizer>,
     /// BM25 configuration.
     pub(super) config: BM25Config,
 }
@@ -193,7 +194,7 @@ impl InvertedIndex {
             live_docs: 0,
             total_length: 0,
             revision: 0,
-            tokenizer: Box::new(WordTokenizer),
+            tokenizer: Arc::new(WordTokenizer),
             config,
         }
     }
@@ -210,7 +211,7 @@ impl InvertedIndex {
             live_docs: 0,
             total_length: 0,
             revision: 0,
-            tokenizer,
+            tokenizer: Arc::from(tokenizer),
             config,
         }
     }

@@ -6,6 +6,14 @@ This project was forked from [GrafeoDB/grafeo](https://github.com/GrafeoDB/grafe
 
 ## [0.0.1] — en préparation (branche de release, 2026-11)
 
+### Le passage que l'on se rappelle vient en premier
+
+- **Changé** : `ObrainDB::text_search_words` départage deux nœuds qui ont autant de la question par la
+  place de ses mots : s'ils se suivent, et s'ils viennent tôt, avec BM25. Les 64 mieux placés sont
+  relus pour cela. Mesuré sur PLACEHOLDER
+- **Changé** : `InvertedIndex::search_words` devient `word_candidates`, dont `ranked` rend les
+  meilleurs. `WordHit` dit la place des mots (`closeness`) et ce qui départage (`tie_break`).
+
 ### Lire une entité entière coûte un tiers de moins
 
 - **Performance** : `get_node` et `get_edge` dressaient quatre cartes par entité pour trier ses
