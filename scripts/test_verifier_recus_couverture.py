@@ -98,6 +98,13 @@ class ReceiptGate(unittest.TestCase):
 
     def test_malformed_measurements(self):
         mutants = [
+            ("feedback-baseline.json", ("all_gates_pass",), True),
+            ("feedback-baseline.json", ("scenarios", "1k", "reinforces_per_cycle"), 0),
+            ("reward-path-baseline.json", ("scenarios", "10k", "gate_p99_pass"), False),
+            ("feedback-scaling.json", ("scenarios", "16", "pairs_per_cycle"), 0),
+            ("synapse-reinforce-micro.json", ("substrate", "queued_metadata_writes"), 9999),
+            ("synapse-lock-contention.json", ("workloads", "shared", "21", "ops_per_thread"), 0),
+            ("synapse-lock-contention.json", ("headline_21_threads", "shared", "throughput_21t_ops_per_sec"), 0.0),
             ("feedback-scaling.json", ("largest_safe_n",), {}),
             ("feedback-scaling.json", ("largest_safe_n",), True),
             ("feedback-scaling.json", ("largest_safe_n",), 5),

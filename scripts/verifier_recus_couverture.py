@@ -118,6 +118,8 @@ def verify_measurements(filename, report):
                        "p99_ms write_amplification_ratio",
                        "gate_p99_pass gate_amplification_pass")
                 exact_count(entry, "synapses_seeded", n, where)
+                nodes = entry["nodes_per_cycle"]
+                exact_count(entry, "reinforces_per_cycle", nodes * (nodes - 1) // 2, where)
             else:
                 fields(entry, where, PERCENTILES + " nodes pre_seeded_with_reward cycles ops_per_cycle",
                        "p99_ms", "gate_p99_pass")
@@ -125,6 +127,12 @@ def verify_measurements(filename, report):
         fields(report, filename, numbers="gate_p99_ms", booleans="all_gates_pass")
         if filename == "feedback-baseline.json":
             fields(report, filename, numbers="gate_write_amplification")
+        # Check the Rust producer's own verdicts, including valid non-armed misses.
+        expected = all(entry["gate_p99_pass"] and
+                       (filename != "feedback-baseline.json" or entry["gate_amplification_pass"])
+                       for entry in scenarios.values())
+        if report["all_gates_pass"] != expected:
+            raise ValueError(f"{filename}.all_gates_pass: inconsistent with scenario verdicts")
     elif filename == "feedback-scaling.json":
         scenarios = exact_map(report["scenarios"], map(str, SWEEP), filename)
         for n in SWEEP:
@@ -134,6 +142,7 @@ def verify_measurements(filename, report):
                    PERCENTILES + " n_context_nodes pairs_per_cycle cycles scans_total_delta reinforces_total_delta",
                    "p99_ms scans_per_reinforce", "safe_under_gate_div_safety")
             exact_count(entry, "n_context_nodes", n, where)
+            exact_count(entry, "pairs_per_cycle", n * (n - 1) // 2, where)
         largest = report["largest_safe_n"]
         if largest is not None and (type(largest) is not int or largest not in SWEEP):
             raise ValueError(f"{filename}.largest_safe_n: expected null or a sweep member")
@@ -146,6 +155,7 @@ def verify_measurements(filename, report):
         fields(report, filename, "current_fallback_cap seed_synapses",
                "gate_p99_ms safety_factor safety_threshold_ms")
     elif filename == "synapse-lock-contention.json":
+        fields(report, filename, "ops_per_thread")
         workloads = exact_map(report["workloads"], WORKLOADS, filename)
         headlines = exact_map(report["headline_21_threads"], WORKLOADS, filename + ".headline")
         for workload in WORKLOADS:
@@ -156,21 +166,31 @@ def verify_measurements(filename, report):
                 fields(entry, where, PERCENTILES + " p999_ns threads ops_per_thread dashmap_full_scans_delta",
                        "throughput_ops_per_sec scaling_efficiency p99_ms p99_amplification_vs_1thread")
                 exact_count(entry, "threads", n, where)
+                exact_count(entry, "ops_per_thread", report["ops_per_thread"], where)
             where = f"{filename}.headline.{workload}"
             fields(headlines[workload], where, "threads_at_crash_scenario",
                    "p99_amplification_21t_vs_1t scaling_efficiency_21t throughput_21t_ops_per_sec p99_ms_21t")
             exact_count(headlines[workload], "threads_at_crash_scenario", 21, where)
+            for headline, key in (
+                ("p99_amplification_21t_vs_1t", "p99_amplification_vs_1thread"),
+                ("scaling_efficiency_21t", "scaling_efficiency"),
+                ("throughput_21t_ops_per_sec", "throughput_ops_per_sec"),
+                ("p99_ms_21t", "p99_ms"),
+            ):
+                if headlines[workload][headline] != entries["21"][key]:
+                    raise ValueError(f"{where}.{headline}: inconsistent with 21-thread measurement")
         if (type(report.get("thread_sweep")) is not list
                 or any(type(n) is not int for n in report["thread_sweep"])
                 or report["thread_sweep"] != list(THREADS)):
             raise ValueError(f"{filename}.thread_sweep: inconsistent sweep")
-        fields(report, filename, "ops_per_thread")
     elif filename == "synapse-reinforce-micro.json":
         exact_count(report, "n_reinforces", 10000, filename)
         fields(report, filename, numbers="plan_aspiration_total_ms hard_gate_total_ms")
         fields(report["substrate"], filename + ".substrate",
                "p50_ns p99_ns p999_ns queued_metadata_writes",
                "total_ms", "passes_aspiration passes_hard_gate")
+        exact_count(report["substrate"], "queued_metadata_writes",
+                    report["n_reinforces"], filename + ".substrate")
         fields(report["legacy"], filename + ".legacy", "p50_ns p99_ns", "total_ms")
         fields(report.get("decomposition"), filename + ".decomposition",
                "lpg_writes_in_hot_path", "ram_floor_ms substrate_column_wal_overhead_ms")
