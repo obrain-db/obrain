@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from verifier_recus_couverture import TARGETS, verify_receipts, verify_results
+from verifier_recus_couverture import TARGETS, verify_profile, verify_receipts, verify_results
 
 
 def passing_log():
@@ -28,20 +28,21 @@ def source_shaped_reports():
                         label: dict(percentiles, synapses_seeded=n, cycles=100, nodes_per_cycle=32,
                                     reinforces_per_cycle=496, p99_ms=0.6,
                                     scans_total_delta=300000, reinforces_total_delta=49600,
-                                    write_amplification_ratio=6.05,
+                                    write_amplification_ratio=300000/49600,
                                     gate_p99_pass=True, gate_amplification_pass=False)
                         for label, n in sizes.items()})
-    scaling = dict(base, current_fallback_cap=8, gate_p99_ms=50.0, safety_factor=2.0,
-                   safety_threshold_ms=25.0, seed_synapses=10000, largest_safe_n=32,
+    scaling = dict(base, current_fallback_cap=8, gate_p99_ms=50.0, safety_factor=4.0,
+                   safety_threshold_ms=12.5, seed_synapses=10000, largest_safe_n=32,
                    recommendation="FALLBACK_CAP can be safely raised from 8 to 32.",
                    scenarios={
                        str(n): dict(percentiles, n_context_nodes=n, pairs_per_cycle=n*(n-1)//2,
-                                    cycles=100, p99_ms=0.6 if n <= 32 else 40.0,
-                                    scans_total_delta=100, reinforces_total_delta=500,
-                                    scans_per_reinforce=0.2, safe_under_gate_div_safety=n <= 32)
+                                    cycles=100, p99_ns=600000 if n <= 32 else 40000000,
+                                    p99_ms=0.6 if n <= 32 else 40.0,
+                                    scans_total_delta=0, reinforces_total_delta=100*n*(n-1)//2,
+                                    scans_per_reinforce=0.0, safe_under_gate_div_safety=n <= 32)
                        for n in (8, 16, 24, 32, 48, 64, 100, 200)})
     reward = dict(base, gate_p99_ms=50.0, all_gates_pass=True, scenarios={
-        label: dict(percentiles, nodes=n, pre_seeded_with_reward=n//2, cycles=100,
+        label: dict(percentiles, nodes=n, pre_seeded_with_reward=n//4, cycles=100,
                     ops_per_cycle=16, p99_ms=0.6, gate_p99_pass=True)
         for label, n in sizes.items()})
     contention = dict(base, thread_sweep=[1, 2, 4, 8, 16, 21, 32], ops_per_thread=5000,
@@ -78,7 +79,8 @@ class ReceiptGate(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.directory = Path(self.temp.name)
+        self.directory = Path(self.temp.name) / "recus-defaut.abc123"
+        self.directory.mkdir()
         self.reports = source_shaped_reports()
         for filename, report in self.reports.items():
             (self.directory / filename).write_text(json.dumps(report), encoding="utf-8")
@@ -92,12 +94,47 @@ class ReceiptGate(unittest.TestCase):
         report["largest_safe_n"] = None
         report["recommendation"] = "Even N=8 exceeds the safety threshold."
         for scenario in report["scenarios"].values():
-            scenario["safe_under_gate_div_safety"] = False
+            # The scaling producer uses a strict threshold, unlike the baselines.
+            scenario.update(p99_ms=12.5, p99_ns=12500000, safe_under_gate_div_safety=False)
         (self.directory / "feedback-scaling.json").write_text(json.dumps(report), encoding="utf-8")
+        verify_receipts(self.directory)
+
+    def test_equal_to_gate_is_a_pass_for_baselines_and_micro(self):
+        for filename in ("feedback-baseline.json", "reward-path-baseline.json"):
+            report = self.reports[filename]
+            report["scenarios"]["1k"].update(p99_ns=50000000, p99_ms=50.0)
+            (self.directory / filename).write_text(json.dumps(report), encoding="utf-8")
+        filename = "synapse-reinforce-micro.json"
+        report = self.reports[filename]
+        report["substrate"].update(total_ms=250.0, passes_hard_gate=True)
+        report["decomposition"]["substrate_column_wal_overhead_ms"] = 150.0
+        report["feedback_sla_projection"]["projected_feedback_ms_at_measured_per_call"] = 12.4
+        (self.directory / filename).write_text(json.dumps(report), encoding="utf-8")
         verify_receipts(self.directory)
 
     def test_malformed_measurements(self):
         mutants = [
+            ("feedback-baseline.json", ("scenarios", "1k", "cycles"), 0),
+            ("feedback-baseline.json", ("scenarios", "10k", "reinforces_total_delta"), 1),
+            ("feedback-baseline.json", ("scenarios", "1k", "write_amplification_ratio"), 2.0),
+            ("feedback-baseline.json", ("scenarios", "1k", "gate_p99_pass"), False),
+            ("feedback-baseline.json", ("scenarios", "1k", "gate_amplification_pass"), True),
+            ("reward-path-baseline.json", ("scenarios", "1k", "pre_seeded_with_reward"), 2000),
+            ("reward-path-baseline.json", ("scenarios", "1k", "pre_seeded_with_reward"), 249),
+            ("reward-path-baseline.json", ("scenarios", "1k", "ops_per_cycle"), 0),
+            ("reward-path-baseline.json", ("scenarios", "1k", "cycles"), 0),
+            ("feedback-scaling.json", ("scenarios", "16", "cycles"), 0),
+            ("feedback-scaling.json", ("scenarios", "16", "p99_ns"), 0),
+            ("feedback-scaling.json", ("scenarios", "16", "p99_ns"), 10**400),
+            ("feedback-scaling.json", ("scenarios", "16", "p99_ms"), 0.1),
+            ("feedback-scaling.json", ("scenarios", "16", "safe_under_gate_div_safety"), False),
+            ("feedback-scaling.json", ("safety_factor",), 0.0),
+            ("feedback-scaling.json", ("safety_threshold_ms",), 13.0),
+            ("synapse-reinforce-micro.json", ("substrate", "passes_aspiration"), True),
+            ("synapse-reinforce-micro.json", ("substrate", "passes_hard_gate"), True),
+            ("synapse-reinforce-micro.json", ("legacy", "p50_ns"), 30000),
+            ("synapse-lock-contention.json", ("workloads", "shared", "1", "p999_ns"), 10),
+            ("synapse-lock-contention.json", ("workloads", "shared", "2", "p99_ms"), 12.0),
             ("feedback-baseline.json", ("all_gates_pass",), True),
             ("feedback-baseline.json", ("scenarios", "1k", "reinforces_per_cycle"), 0),
             ("reward-path-baseline.json", ("scenarios", "10k", "gate_p99_pass"), False),
@@ -194,8 +231,44 @@ class ReceiptGate(unittest.TestCase):
             "\nerror[E0308]: mismatched types",
         ]
         for change in mutants:
-            with self.subTest(change=change), self.assertRaises(ValueError):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "unclassified"):
                 verify_results(good + change)
+
+    def test_unfinished_target_before_next_launch_or_eof(self):
+        for header in ("Running tests/next.rs (target/debug/next)",
+                       "Running unittests src/lib.rs (target/debug/lib)"):
+            for tail in ("", "\nrunning 1 test\ntest next ... ok",
+                         "\nrunning 0 tests\ntest result: ok. 0 passed; 0 failed;"):
+                unfinished = "\x1b[32m" + header + "\x1b[0m" + tail
+                for log in (passing_log() + "\n" + unfinished, unfinished + "\n" + passing_log()):
+                    with self.subTest(header=header, tail=tail), self.assertRaises(ValueError):
+                        verify_results(log)
+
+    def test_only_outer_counts_must_match(self):
+        # A child harness can print its own summary, or be deliberately
+        # terminated by the parent test without getting to its summary.
+        child = ("\nrunning 1 test\ntest child ... ok\n"
+                 "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.01s")
+        started = passing_log() + "\nRunning tests/children.rs (bin)\nrunning 2 tests" + child
+        with self.assertRaises(ValueError):
+            verify_results(started)
+        with self.assertRaises(ValueError):
+            verify_results(started.replace("running 2 tests", "running 1 test") + "\ntest parent ... ok")
+        verify_results(started + "\nrunning 1 test\ntest parent ... ok\ntest sibling ... ignored\n"
+                       "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 2 filtered out; finished in 0.03s")
+        verify_results(passing_log() + "\nRunning unittests src/main.rs (bin)\nrunning 0 tests\n"
+                       "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s")
+
+    def test_profile_log_pair(self):
+        log = self.directory.with_name(self.directory.name + ".log")
+        log.write_text(passing_log(), encoding="utf-8")
+        verify_profile(self.directory, log)
+        for name in ("recus-complet.abc123.log", "recus-defaut.xyz987.log", "other/" + log.name):
+            other = log.parent / name
+            other.parent.mkdir(exist_ok=True)
+            other.write_text(passing_log(), encoding="utf-8")
+            with self.subTest(log=name), self.assertRaises(ValueError):
+                verify_profile(self.directory, other)
 
     def test_absent_duplicate_and_wrong_context(self):
         log = passing_log()
