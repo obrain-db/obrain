@@ -1,3 +1,5 @@
+//! Integration contract for the five cognitive bench receipt destinations.
+
 mod report_receipt;
 
 use std::ffi::OsStr;
@@ -28,7 +30,9 @@ fn report_destination_contract() {
         serde_json::to_string_pretty(&json).unwrap()
     );
     assert_eq!(
-        report_receipt::write_in(dir, name, &json).unwrap_err().kind(),
+        report_receipt::write_in(dir, name, &json)
+            .unwrap_err()
+            .kind(),
         std::io::ErrorKind::AlreadyExists
     );
     assert!(report_receipt::path_in(Some(OsStr::new("")), name).is_err());
