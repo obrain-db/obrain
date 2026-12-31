@@ -58,6 +58,8 @@
 
 #![cfg(all(feature = "synapse", feature = "substrate"))]
 
+mod report_receipt;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use web_time::Instant;
@@ -298,9 +300,8 @@ fn synapse_lock_contention_sweep() {
         "headline_21_threads": headline,
     });
 
-    let path = "/tmp/synapse-lock-contention.json";
-    std::fs::write(path, serde_json::to_string_pretty(&final_report).unwrap()).expect("write");
-    eprintln!("\n[contention] report → {}", path);
+    let path = report_receipt::write_report("synapse-lock-contention.json", &final_report);
+    eprintln!("\n[contention] report → {}", path.display());
 
     // Don't assert. The bench is purely informational — its job is to
     // produce the data needed to confirm or refute the lock contention

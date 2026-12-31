@@ -18,7 +18,7 @@
 //! for i in 0..N { for j in i+1..N { synapse_store.reinforce(a, b, amt); } }
 //! ```
 //!
-//! Reports `/tmp/feedback-scaling.json` with p50/p95/p99 + scans counter
+//! Reports `/tmp/feedback-scaling.json` (or `OBRAIN_TEST_REPORT_DIR`) with p50/p95/p99 + scans counter
 //! delta + reinforces-per-cycle, and prints a verdict picking the largest
 //! N that stays under `GATE / SAFETY_FACTOR`.
 //!
@@ -26,6 +26,8 @@
 //!        --features synapse,substrate --release -- --nocapture`
 
 #![cfg(all(feature = "synapse", feature = "substrate"))]
+
+mod report_receipt;
 
 use std::sync::Arc;
 use web_time::Instant;
@@ -193,11 +195,9 @@ fn feedback_scaling_finds_safe_fallback_cap() {
         "scenarios": report,
     });
 
-    let path = "/tmp/feedback-scaling.json";
-    std::fs::write(path, serde_json::to_string_pretty(&final_report).unwrap())
-        .expect("write feedback-scaling.json");
+    let path = report_receipt::write_report("feedback-scaling.json", &final_report);
 
-    eprintln!("\n[scaling] report → {}", path);
+    eprintln!("\n[scaling] report → {}", path.display());
     if let Some(n) = largest_safe_n {
         eprintln!(
             "[scaling] VERDICT: largest safe N = {n} (current FALLBACK_CAP = 8). \
