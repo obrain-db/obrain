@@ -4607,7 +4607,7 @@ impl SubstrateStore {
     /// Lecture du slot sans convertir une erreur de décodage du nœud en
     /// absence. La portée tenant reste celle de is_live_on_disk.
     fn lire_noeud_conditionnel(&self, id: NodeId) -> SubstrateResult<Option<NodeRecord>> {
-        if !self.est_reserve(id) {
+        if !self.est_reserve_resultat(id)? {
             return Ok(None);
         }
         Ok(self
@@ -23030,31 +23030,38 @@ impl SubstrateStore {
     /// fichier (des slots réservés mais pas encore écrits). Avancer le miroir
     /// à la borne ferait passer des écritures futures du pair sur le chemin
     /// chaud (`id < miroir`) sans reprojection, et on les manquerait.
-    fn rafraichir_noeuds_si_pair_a_grandi(&self, id: u64) -> bool {
+    fn rafraichir_noeuds_si_pair_a_grandi(&self, id: u64) -> SubstrateResult<bool> {
         let Some(b) = self.borne_allocation.as_ref() else {
-            return false;
+            return Ok(false);
         };
         if b.noeud() <= id {
-            return false;
+            return Ok(false);
         }
-        // Échec de reprojection ⇒ on ne peut pas PROUVER que l'entité existe :
-        // on répond « absente » (fail-closed). Pas de branche de journalisation
-        // ici : elle serait inatteignable par un test.
-        self.writer.rafraichir_zone_noeuds().is_ok()
+        // Le booléen représente la réservation, pas la croissance effective
+        // de la projection. Une erreur de remap ne prouve aucune absence.
+        self.writer.rafraichir_zone_noeuds()?;
+        Ok(true)
     }
 
     /// Cet identifiant est-il dans la plage que la base a réservée ? Un nœud ne l'a pas forcément
-    /// pris : elle réserve par blocs.
-    fn est_reserve(&self, id: NodeId) -> bool {
+    /// pris : elle réserve par blocs. Le chemin conditionnel remonte les erreurs de projection.
+    fn est_reserve_resultat(&self, id: NodeId) -> SubstrateResult<bool> {
         // Slot 0 is reserved; ids above the high-water mark are unallocated.
         // (MP-3c) `id` au-delà de NOTRE miroir : soit réellement inalloué, soit
         // réservé par un PAIR depuis notre ouverture (notre projection de zone
         // est alors en retard). On relit la borne partagée ; si elle a dépassé
         // `id`, on reprojette la zone des nœuds avant de conclure « absent ».
         // Jamais sur le chemin chaud : `id < miroir` lit la zone directement.
-        id.0 != 0
+        Ok(id.0 != 0
             && (id.0 < u64::from(self.next_node_id.load(Ordering::Acquire))
-                || self.rafraichir_noeuds_si_pair_a_grandi(id.0))
+                || self.rafraichir_noeuds_si_pair_a_grandi(id.0)?))
+    }
+
+    fn est_reserve(&self, id: NodeId) -> bool {
+        // Les lecteurs historiques ont un port booléen fail-closed. Ne pas
+        // changer leur contrat : seules les lectures conditionnelles
+        // utilisent le résultat strict ci-dessus.
+        self.est_reserve_resultat(id).unwrap_or(false)
     }
 
     pub(crate) fn is_live_on_disk(&self, id: NodeId) -> bool {
