@@ -232,7 +232,7 @@ fn un_pair() {
                 vide(session.rollback())
             }
             // `chaque DE A requête` : `{i}` prend chaque valeur ; rend le nombre de réussites.
-            "chaque" => {
+            "chaque" | "chaque_detail" => {
                 let mut mots = reste.splitn(3, ' ');
                 let de: usize = mots.next().unwrap().parse().unwrap();
                 let a: usize = mots.next().unwrap().parse().unwrap();
@@ -240,7 +240,18 @@ fn un_pair() {
                 let faits = (de..a)
                     .filter(|i| {
                         let q = requete.replace("{i}", &i.to_string());
-                        db.session().execute_cypher(&q).is_ok()
+                        match db.session().execute_cypher(&q) {
+                            Ok(_) => true,
+                            Err(e) => {
+                                if verbe == "chaque_detail" {
+                                    eprintln!(
+                                        "merge relation: pid={} key={i} error={e:?}",
+                                        std::process::id()
+                                    );
+                                }
+                                false
+                            }
+                        }
                     })
                     .count();
                 faits.to_string()
@@ -415,18 +426,52 @@ fn merge_d_une_relation_ne_la_cree_qu_une_fois() {
     );
     let mut pairs: Vec<Pair> = (0..PAIRS).map(|_| Pair::ouvrir(&base)).collect();
     let faits = ensemble(&mut pairs, |_| {
-        "chaque 0 150 MATCH (a:A), (b:B {k: {i}}) MERGE (a)-[r:R]->(b) \
+        "chaque_detail 0 150 MATCH (a:A), (b:B {k: {i}}) MERGE (a)-[r:R]->(b) \
          ON CREATE SET r.c = 1 ON MATCH SET r.c = r.c + 1"
             .into()
     });
+    // Preserve the live oracle and also distinguish stale projection from
+    // persistent refusal/loss. Collect all views before asserting, so children
+    // finish normally even when a write or aggregate is incorrect.
+    let aggregate = "MATCH (:A)-[r:R]->(b:B) RETURN count(r), count(DISTINCT b), sum(r.c)";
+    let details = "MATCH (:A)-[r:R]->(b:B) RETURN b.k, r.c";
+    let mut vus = Vec::new();
+    let mut cles = Vec::new();
     for pair in &mut pairs {
-        assert_eq!(
-            pair.joue("MATCH (:A)-[r:R]->(b:B) RETURN count(r), count(DISTINCT b), sum(r.c)"),
-            "150,150,600",
-            "{faits:?}"
-        );
+        vus.push(pair.dire(&format!("seule {aggregate}")));
+        cles.push(pair.dire(&format!("seule {details}")));
     }
     pairs.into_iter().for_each(Pair::finir);
+    let db = ObrainDB::open(&base).unwrap();
+    let froid = texte(db.session().execute_cypher(aggregate));
+    let cles_froides = texte(db.session().execute_cypher(details));
+    db.close().unwrap();
+    eprintln!("merge relation: receipts={faits:?}, live={vus:?}, cold={froid}");
+    let mut attendu: Vec<String> = (0..150).map(|k| format!("{k},4")).collect();
+    attendu.sort_unstable();
+    for (i, vue) in cles.iter().chain(std::iter::once(&cles_froides)).enumerate() {
+        let mut lignes: Vec<&str> = vue.split(';').collect();
+        lignes.sort_unstable();
+        let missing: Vec<_> = attendu
+            .iter()
+            .filter(|k| !lignes.contains(&k.as_str()))
+            .collect();
+        let extra: Vec<_> = lignes
+            .iter()
+            .filter(|k| attendu.binary_search(&k.to_string()).is_err())
+            .collect();
+        eprintln!("merge relation: view={i} missing={missing:?} extra={extra:?}");
+    }
+    for vue in &vus {
+        assert_eq!(vue, "150,150,600", "{faits:?}");
+    }
+    assert_eq!(froid, "150,150,600", "{faits:?}");
+    assert_eq!(faits, vec!["150"; PAIRS]);
+    for vue in cles.iter().chain(std::iter::once(&cles_froides)) {
+        let mut lignes: Vec<&str> = vue.split(';').collect();
+        lignes.sort_unstable();
+        assert_eq!(lignes, attendu.iter().map(String::as_str).collect::<Vec<_>>());
+    }
 }
 
 /// Un index bâti chez l'un sait ce que les autres écrivent, segment du WAL vidé ou non.
