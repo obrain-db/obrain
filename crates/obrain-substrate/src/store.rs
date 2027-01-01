@@ -4616,7 +4616,11 @@ impl SubstrateStore {
             .filter(|rec| rec.est_visible_pour(self.portee_tenant())))
     }
 
-    fn lire_etat_propriete_une_fois(&self, id: NodeId, key: &str) -> SubstrateResult<EtatPropriete> {
+    fn lire_etat_propriete_une_fois(
+        &self,
+        id: NodeId,
+        key: &str,
+    ) -> SubstrateResult<EtatPropriete> {
         let Some(pz_lock) = self.props_zone.as_ref() else {
             return Err(SubstrateError::Internal(
                 "lire_etat_propriete : pas de props_zone".to_string(),
