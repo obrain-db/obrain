@@ -449,7 +449,11 @@ fn merge_d_une_relation_ne_la_cree_qu_une_fois() {
     eprintln!("merge relation: receipts={faits:?}, live={vus:?}, cold={froid}");
     let mut attendu: Vec<String> = (0..150).map(|k| format!("{k},4")).collect();
     attendu.sort_unstable();
-    for (i, vue) in cles.iter().chain(std::iter::once(&cles_froides)).enumerate() {
+    for (i, vue) in cles
+        .iter()
+        .chain(std::iter::once(&cles_froides))
+        .enumerate()
+    {
         let mut lignes: Vec<&str> = vue.split(';').collect();
         lignes.sort_unstable();
         let missing: Vec<_> = attendu
@@ -470,7 +474,10 @@ fn merge_d_une_relation_ne_la_cree_qu_une_fois() {
     for vue in cles.iter().chain(std::iter::once(&cles_froides)) {
         let mut lignes: Vec<&str> = vue.split(';').collect();
         lignes.sort_unstable();
-        assert_eq!(lignes, attendu.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(
+            lignes,
+            attendu.iter().map(String::as_str).collect::<Vec<_>>()
+        );
     }
 }
 
