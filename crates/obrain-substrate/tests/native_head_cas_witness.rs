@@ -36,7 +36,10 @@ const ROUNDS: usize = 8;
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 fn digest(s: &str) -> String {
-    format!("{:x}", Sha256::digest(s.as_bytes()))
+    Sha256::digest(s.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn initial(round: usize) -> String {
@@ -188,7 +191,9 @@ fn verify_cold(root: &Path, ids: &[NodeId]) {
             // Fresh capture from the reopened, independently observed store:
             // a host presenting old rev+digest cannot prepare a new write.
             if prepare_expected(&s, id, &initial(r), &candidate(r, "stale")).is_some() {
-                failures.push(format!("round {r}: stale expected head not refused by capture"));
+                failures.push(format!(
+                    "round {r}: stale expected head not refused by capture"
+                ));
             }
         } else {
             failures.push(format!(
@@ -214,7 +219,9 @@ fn verify_cold(root: &Path, ids: &[NodeId]) {
                 }
                 Err(e) => {
                     eprintln!("round={r}, writer={role}, historical_error={e:?}");
-                    failures.push(format!("round {r}: cannot resolve historical attempt {role}"));
+                    failures.push(format!(
+                        "round {r}: cannot resolve historical attempt {role}"
+                    ));
                 }
             }
             // Non-Engage is NOT proof of absence, only a native conflict
@@ -393,7 +400,11 @@ fn native_head_cas_two_shared_processes() {
         .map(|role| {
             ChildGuard(
                 Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "native_head_cas_two_shared_processes", "--nocapture"])
+                    .args([
+                        "--exact",
+                        "native_head_cas_two_shared_processes",
+                        "--nocapture",
+                    ])
                     .env(ROOT, &root)
                     .env(ROLE, role)
                     .env(NONCE, &nonce)
