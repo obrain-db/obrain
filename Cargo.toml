@@ -61,7 +61,7 @@ rayon = "1"
 
 # Data structures
 hashbrown = "0.17"
-smallvec = "1"
+smallvec = "2"
 bumpalo = "3"
 indexmap = "2"
 dashmap = "6"
@@ -137,7 +137,7 @@ tempfile = "3"
 
 # Allocators (platform-optimized)
 tikv-jemallocator = "0.8"
-mimalloc = "0.1"
+mimalloc = "3.7"
 
 # Vector index support
 ordered-float = "5"
