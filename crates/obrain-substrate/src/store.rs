@@ -4568,6 +4568,55 @@ impl SubstrateStore {
     /// horloge), en distinguant les états. Les erreurs de lecture/corruption
     /// remontent (pas de `.ok()` qui les convertirait en absence).
     pub fn lire_etat_propriete(&self, id: NodeId, key: &str) -> SubstrateResult<EtatPropriete> {
+        self.lire_conditionnelle_avec_reprojection(|| self.lire_etat_propriete_une_fois(id, key))
+    }
+
+    /// Une vue longue peut manquer une page de propriétés OU de tas publiée
+    /// par un pair. La lecture entière (tête, clé, entrée, valeur) est reprise
+    /// une fois, APRÈS libération des gardes de lecture. Une erreur persistante
+    /// ou de reprojection reste une erreur, jamais une absence.
+    fn lire_conditionnelle_avec_reprojection<T>(
+        &self,
+        lire: impl Fn() -> SubstrateResult<T>,
+    ) -> SubstrateResult<T> {
+        match lire() {
+            Err(SubstrateError::WalBadFrame(_)) if self.pairs.is_some() => {
+                if let Some(zone) = &self.props_zone {
+                    // Même si un autre fil a déjà reprojeté, il faut relire.
+                    zone.write().rafraichir_projection()?;
+                }
+                lire()
+            }
+            autre => autre,
+        }
+    }
+
+    /// Une lecture conditionnelle ne doit ni interner un nom ni confondre
+    /// l'absence de sa copie locale avec celle dans le registre partagé.
+    fn cle_conditionnelle(&self, key: &str) -> SubstrateResult<Option<u16>> {
+        if let Some(id) = self.prop_keys.read().lookup(key) {
+            return Ok(Some(id));
+        }
+        self.registres_partages
+            .as_ref()
+            .and_then(|r| r.indice_de(crate::registres_partages::Espace::Cles, key))
+            .map(|id| u16::try_from(id).map_err(|e| SubstrateError::Internal(e.to_string())))
+            .transpose()
+    }
+
+    /// Lecture du slot sans convertir une erreur de décodage du nœud en
+    /// absence. La portée tenant reste celle de is_live_on_disk.
+    fn lire_noeud_conditionnel(&self, id: NodeId) -> SubstrateResult<Option<NodeRecord>> {
+        if !self.est_reserve(id) {
+            return Ok(None);
+        }
+        Ok(self
+            .writer
+            .read_node(id.0 as u32)?
+            .filter(|rec| rec.est_visible_pour(self.portee_tenant())))
+    }
+
+    fn lire_etat_propriete_une_fois(&self, id: NodeId, key: &str) -> SubstrateResult<EtatPropriete> {
         let Some(pz_lock) = self.props_zone.as_ref() else {
             return Err(SubstrateError::Internal(
                 "lire_etat_propriete : pas de props_zone".to_string(),
@@ -4576,14 +4625,11 @@ impl SubstrateStore {
         // Distingue « ressource inexistante (ou supprimée) » de « propriété
         // absente » : la vivacité se lit sur le record du nœud, pas sur la
         // simple présence d'un slot dans la zone.
-        if !self.is_live_on_disk(id) {
+        let Some(rec) = self.lire_noeud_conditionnel(id)? else {
             return Ok(EtatPropriete::RessourceInexistante);
-        }
-        let rec = self.writer.read_node(id.0 as u32)?.ok_or_else(|| {
-            SubstrateError::Internal("lire_etat_propriete : nœud vivant sans record".to_string())
-        })?;
+        };
         let tete = (rec.first_prop_off.to_u64() != 0).then(|| rec.first_prop_off.to_u64());
-        let Some(prop_key_id) = self.prop_keys.read().lookup(key) else {
+        let Some(prop_key_id) = self.cle_conditionnelle(key)? else {
             return Ok(EtatPropriete::Absente);
         };
         let pz = pz_lock.read();
@@ -4623,6 +4669,7 @@ impl SubstrateStore {
         auteur: u64,
         horloge: u64,
     ) -> SubstrateResult<ResolutionEffet> {
+        let _verrou_entite = self.verrou_entite(cible.0);
         let _un_ecrivain = self.verrou_ecriture_noeud(cible).lock();
         self.resoudre_effet_historique_verrouille(cible, key, auteur, horloge)
     }
@@ -4639,19 +4686,28 @@ impl SubstrateStore {
         auteur: u64,
         horloge: u64,
     ) -> SubstrateResult<ResolutionEffet> {
+        self.lire_conditionnelle_avec_reprojection(|| {
+            self.resoudre_effet_historique_une_fois(cible, key, auteur, horloge)
+        })
+    }
+
+    fn resoudre_effet_historique_une_fois(
+        &self,
+        cible: NodeId,
+        key: &str,
+        auteur: u64,
+        horloge: u64,
+    ) -> SubstrateResult<ResolutionEffet> {
         let Some(pz_lock) = self.props_zone.as_ref() else {
             return Err(SubstrateError::Internal(
                 "resoudre_effet_historique : pas de props_zone".to_string(),
             ));
         };
-        if !self.is_live_on_disk(cible) {
+        let Some(rec) = self.lire_noeud_conditionnel(cible)? else {
             return Ok(ResolutionEffet::Indetermine);
-        }
-        let rec = self.writer.read_node(cible.0 as u32)?.ok_or_else(|| {
-            SubstrateError::Internal("resoudre_effet_historique : nœud absent".to_string())
-        })?;
+        };
         let tete = (rec.first_prop_off.to_u64() != 0).then(|| rec.first_prop_off.to_u64());
-        let Some(prop_key_id) = self.prop_keys.read().lookup(key) else {
+        let Some(prop_key_id) = self.cle_conditionnelle(key)? else {
             return Ok(ResolutionEffet::Indetermine);
         };
         let pz = pz_lock.read();
@@ -4724,6 +4780,7 @@ impl SubstrateStore {
         // UNE seule acquisition du verrou de nœud pour TOUTES les clés : l'agrégat
         // est un instantané COHÉRENT (toutes les clés lues contre le même état),
         // pas une concaténation d'observations issues d'états différents.
+        let _verrou_entite = self.verrou_entite(reference.cible.0);
         let _un_ecrivain = self.verrou_ecriture_noeud(reference.cible).lock();
         let mut par_cle = Vec::with_capacity(reference.effets.len());
         for (i, cle) in reference.effets.iter().enumerate() {
@@ -4802,9 +4859,10 @@ impl SubstrateStore {
         *self.horloge_forcee.lock() = Some(horloge);
     }
 
-    /// Capture COHÉRENTE de plusieurs propriétés d'un nœud sous le verrou
-    /// d'écriture du nœud (l'autorité commune des écrivains) : un écrivain
-    /// concurrent ne peut pas intercaler une écriture entre deux lectures.
+    /// Capture de plusieurs propriétés d'un nœud sous le verrou d'écriture
+    /// local, précédé du verrou d'entité en écriture partagée. Les écrivains
+    /// utilisant ces mêmes verrous ne peuvent intercaler une modification.
+    /// Une ouverture en lecture seule n'acquiert pas le verrou d'entité.
     /// Rend une [`Precondition`] liée à ce store et à cette cible — directement
     /// réutilisable par `publier_si_precondition_intacte`.
     pub fn capturer_precondition(
@@ -4812,6 +4870,9 @@ impl SubstrateStore {
         cible: NodeId,
         cles: &[&str],
     ) -> SubstrateResult<Precondition> {
+        // L'ordre est celui des écritures ordinaires en mode partagé :
+        // verrou inter-processus EXTERNE, puis verrou local.
+        let _verrou_entite = self.verrou_entite(cible.0);
         let _un_ecrivain = self.verrou_ecriture_noeud(cible).lock();
         let mut dependances = Vec::with_capacity(cles.len());
         for &k in cles {
@@ -4883,10 +4944,16 @@ impl SubstrateStore {
             ));
         };
         let slot = cible.0 as u32;
-        let node_rec = self.writer.read_node(slot)?.ok_or_else(|| {
-            SubstrateError::Internal("preparer_transformation : nœud absent".to_string())
-        })?;
-        let tete_origine = node_rec.first_prop_off.to_u64();
+        // La tête (champ de six octets) est lue sous les mêmes verrous que
+        // sa publication. Ils sont relâchés AVANT la préparation privée.
+        let tete_origine = {
+            let _verrou_entite = self.verrou_entite(cible.0);
+            let _un_ecrivain = self.verrou_ecriture_noeud(cible).lock();
+            let node_rec = self.writer.read_node(slot)?.ok_or_else(|| {
+                SubstrateError::Internal("preparer_transformation : nœud absent".to_string())
+            })?;
+            node_rec.first_prop_off.to_u64()
+        };
         let auteur = self.writer_id;
         let millis = crate::horloge_hybride::horloge_murale_millis();
 
@@ -5005,7 +5072,7 @@ impl SubstrateStore {
     }
 
     /// Publie une transformation préparée SI la précondition tient toujours,
-    /// sous le verrou d'écriture du nœud (autorité commune des écrivains).
+    /// sous le verrou d'entité en écriture partagée puis le verrou local.
     /// `prep` est CONSOMMÉ (par valeur) : une transformation ne peut être
     /// publiée qu'une fois. Rend :
     /// - `PublieIntegrale` : tête basculée, tous les effets écrits canoniques.
@@ -5044,6 +5111,9 @@ impl SubstrateStore {
             ));
         };
         let slot = prep.cible.0 as u32;
+        // Une seule autorité par cible, commune aux écrivains partagés, de
+        // la relecture jusqu'à la bascule WAL. Le fsync reste à l'appelant.
+        let _verrou_entite = self.verrou_entite(prep.cible.0);
         let _un_ecrivain = self.verrou_ecriture_noeud(prep.cible).lock();
         // Cible vivante (suppression ou recréation → refus).
         if !self.is_live_on_disk(prep.cible) {
@@ -5253,6 +5323,7 @@ impl SubstrateStore {
         // obsolète — seulement, dans le cas rare d'une écriture concurrente
         // intercalée, une allocation déjà amortie).
         {
+            let _verrou_entite = self.verrou_entite(prep.cible.0);
             let _un_ecrivain = self.verrou_ecriture_noeud(prep.cible).lock();
             if !self.is_live_on_disk(prep.cible) {
                 return Err(SubstrateError::Internal(
