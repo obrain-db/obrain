@@ -6,6 +6,8 @@
 
 use std::{
     fs,
+    io::Read,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::Arc,
@@ -27,6 +29,9 @@ use sha2::{Digest, Sha256};
 const HEAD: &str = "conversation_head_cas_witness_v1";
 const ROOT: &str = "OBRAIN_HEAD_CAS_WITNESS_DIRECTORY";
 const ROLE: &str = "OBRAIN_HEAD_CAS_WITNESS_ROLE";
+const NONCE: &str = "OBRAIN_HEAD_CAS_WITNESS_NONCE";
+const PREFIX: &str = "obrain-head-cas-";
+const MARKER_LIMIT: u64 = 4096;
 const ROUNDS: usize = 8;
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -86,16 +91,6 @@ fn provision(root: &Path) -> Vec<NodeId> {
         .collect::<Vec<_>>()
         .join("\n");
     atomic_file(&root.join("nodes"), text.as_bytes());
-    ids
-}
-
-fn read_nodes(root: &Path) -> Vec<NodeId> {
-    let ids: Vec<_> = fs::read_to_string(root.join("nodes"))
-        .unwrap()
-        .lines()
-        .map(|s| NodeId(s.parse().unwrap()))
-        .collect();
-    assert_eq!(ids.len(), ROUNDS);
     ids
 }
 
@@ -273,48 +268,144 @@ impl Drop for ChildGuard {
     }
 }
 
+// This is an accidental-base access guard for the test launcher, not an IAM
+// protocol. The parent creates a private TempDir and a fresh random marker,
+// binds the root and db inode identities, and keeps ownership until children
+// exit. No path is opened as an Obrain database until this guard succeeds.
+fn launch_marker_path(root: &Path, nonce: &str) -> PathBuf {
+    root.join(format!("launch-{nonce}"))
+}
+
+fn launch_marker_bytes(root: &Path, nonce: &str) -> Vec<u8> {
+    let dir = fs::symlink_metadata(root).unwrap();
+    let db = fs::symlink_metadata(root.join("db")).unwrap();
+    assert!(dir.is_dir() && db.is_dir());
+    assert_eq!(db.uid(), dir.uid());
+    format!(
+        "obrain-head-cas-launch/v1\n{nonce}\n{}\n{}:{}\n{}:{}\n",
+        root.to_str().expect("test temp path must be UTF-8"),
+        dir.dev(),
+        dir.ino(),
+        db.dev(),
+        db.ino()
+    )
+    .into_bytes()
+}
+
+fn read_launch_file(path: &Path, owner: u32) -> Vec<u8> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .expect("test launch file missing or unreadable");
+    let metadata = file.metadata().unwrap();
+    assert!(metadata.is_file() && metadata.uid() == owner);
+    assert!(metadata.len() <= MARKER_LIMIT);
+    let mut bytes = Vec::new();
+    file.take(MARKER_LIMIT + 1).read_to_end(&mut bytes).unwrap();
+    assert!(bytes.len() as u64 <= MARKER_LIMIT);
+    bytes
+}
+
+fn check_child_launch(raw: &Path, nonce: &str) -> (PathBuf, Vec<NodeId>) {
+    assert!(
+        nonce.len() == 64
+            && nonce
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "invalid test launch nonce"
+    );
+    assert!(raw.is_absolute());
+    let root = raw.canonicalize().expect("test launch root missing");
+    assert_eq!(root, raw, "test launch root must be canonical");
+    let temp_parent = std::env::temp_dir().canonicalize().unwrap();
+    assert_eq!(root.parent(), Some(temp_parent.as_path()));
+    assert!(
+        root.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(PREFIX))
+    );
+    let dir = fs::symlink_metadata(&root).unwrap();
+    assert!(dir.is_dir() && dir.mode() & 0o077 == 0);
+    let db = root.join("db");
+    let db_meta = fs::symlink_metadata(&db).unwrap();
+    assert!(db_meta.is_dir() && db_meta.uid() == dir.uid());
+    assert_eq!(db.canonicalize().unwrap(), db);
+    let actual = read_launch_file(&launch_marker_path(&root, nonce), dir.uid());
+    assert_eq!(actual, launch_marker_bytes(&root, nonce));
+    let bytes = read_launch_file(&root.join("nodes"), dir.uid());
+    let ids: Vec<_> = std::str::from_utf8(&bytes)
+        .unwrap()
+        .lines()
+        .map(|s| NodeId(s.parse().unwrap()))
+        .collect();
+    assert_eq!(ids.len(), ROUNDS);
+    (root, ids)
+}
+
 #[test]
 fn native_head_cas_two_shared_processes() {
-    if let Some(root) = std::env::var_os(ROOT) {
-        let root = PathBuf::from(root);
-        let role = std::env::var(ROLE).unwrap();
-        let declared_writer = match role.as_str() {
-            "a" => 0x5EED_0000_0000_0011,
-            "b" => 0x5EED_0000_0000_0012,
-            _ => panic!("invalid test role"),
-        };
-        let s = SubstrateStore::open_shared_write_pour_ecrivain(
-            root.join("db"),
-            EcrivainOuverture::Id(declared_writer),
-        )
-        .unwrap();
-        writer(&s, &root, &read_nodes(&root), &role);
-        // All successful attempts were explicitly fsynced before receipts.
-        // No close while the peer is still publishing: both children exit
-        // only after the parent has observed all round results.
-        wait_for(&root.join("done"));
-        drop(s);
-        return;
+    // All three variables are a child launch protocol, not arbitrary base
+    // selection. Any partial or malformed protocol fails closed before open.
+    match (
+        std::env::var_os(ROOT),
+        std::env::var_os(ROLE),
+        std::env::var_os(NONCE),
+    ) {
+        (Some(root), Some(role), Some(nonce)) => {
+            let role = role.into_string().expect("invalid test role encoding");
+            let nonce = nonce.into_string().expect("invalid test nonce encoding");
+            let declared_writer = match role.as_str() {
+                "a" => 0x5EED_0000_0000_0011,
+                "b" => 0x5EED_0000_0000_0012,
+                _ => panic!("invalid test role"),
+            };
+            let (root, ids) = check_child_launch(Path::new(&root), &nonce);
+            let s = SubstrateStore::open_shared_write_pour_ecrivain(
+                root.join("db"),
+                EcrivainOuverture::Id(declared_writer),
+            )
+            .unwrap();
+            writer(&s, &root, &ids, &role);
+            // All successful attempts were explicitly fsynced before receipts.
+            // No close while the peer is still publishing.
+            wait_for(&root.join("done"));
+            drop(s);
+            return;
+        }
+        (None, None, None) => {}
+        _ => panic!("incomplete test child launch protocol"),
     }
-    let tmp = tempfile::tempdir().unwrap();
-    let ids = provision(tmp.path());
+    let tmp = tempfile::Builder::new().prefix(PREFIX).tempdir().unwrap();
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let ids = provision(&root);
+    let nonce = rand::random::<[u8; 32]>()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let marker = launch_marker_bytes(&root, &nonce);
+    atomic_file(&launch_marker_path(&root, &nonce), &marker);
+    // Keep tmp alive until both children have exited and the independent
+    // cold oracle has finished. The launch marker names this root AND db.
     let mut children: Vec<_> = ["a", "b"]
         .into_iter()
         .map(|role| {
             ChildGuard(
                 Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", "native_head_cas_two_shared_processes", "--nocapture"])
-                    .env(ROOT, tmp.path())
+                    .env(ROOT, &root)
                     .env(ROLE, role)
+                    .env(NONCE, &nonce)
                     .spawn()
                     .unwrap(),
             )
         })
         .collect();
-    coordinate(tmp.path());
-    atomic_file(&tmp.path().join("done"), b"done");
+    coordinate(&root);
+    atomic_file(&root.join("done"), b"done");
     for child in &mut children {
         child.finish();
     }
-    verify_cold(tmp.path(), &ids);
+    verify_cold(&root, &ids);
 }
